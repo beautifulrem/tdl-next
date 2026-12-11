@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -179,10 +180,20 @@ async fn run_remove(
     for name in names {
         validate_extension_name_segment(name)?;
     }
+    let names_owned = names.to_vec();
+    let data_dir_for_preflight = data_dir.clone();
+    let ext_root_for_preflight = ext_root.clone();
+    let dirs = tokio::task::spawn_blocking(move || {
+        collect_legacy_extension_removals(
+            &data_dir_for_preflight,
+            &ext_root_for_preflight,
+            &names_owned,
+        )
+    })
+    .await
+    .map_err(|e| CliError::General(format!("extension remove preflight task failed: {e}")))??;
     if !dry_run {
-        let names_owned = names.to_vec();
         tokio::task::spawn_blocking(move || -> Result<(), CliError> {
-            let dirs = collect_legacy_extension_removals(&data_dir, &ext_root, &names_owned)?;
             for dir in dirs {
                 fs::remove_dir_all(&dir)?;
             }
@@ -364,8 +375,13 @@ fn collect_legacy_extension_removals(
     names: &[String],
 ) -> Result<Vec<PathBuf>, CliError> {
     let mut dirs = Vec::new();
+    let mut seen = HashSet::new();
     for name in names {
-        dirs.extend(collect_legacy_extension_dirs(data_dir, ext_root, name)?);
+        for dir in collect_legacy_extension_dirs(data_dir, ext_root, name)? {
+            if seen.insert(dir.clone()) {
+                dirs.push(dir);
+            }
+        }
     }
     Ok(dirs)
 }
@@ -418,6 +434,44 @@ mod tests {
         .expect_err("missing extension must fail preflight");
         assert!(err.to_string().contains("not found"), "{err}");
         assert!(ext_root.join("tdl-alpha").is_dir());
+    }
+
+    #[test]
+    fn remove_preflight_deduplicates_overlapping_names() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ext_root = tmp.path().join("extensions");
+        fs::create_dir_all(ext_root.join("tdl-alpha")).expect("create alpha");
+        let dirs = collect_legacy_extension_removals(
+            tmp.path(),
+            &ext_root,
+            &["alpha".to_string(), "tdl-alpha".to_string()],
+        )
+        .expect("collect aliases");
+        assert_eq!(dirs, vec![ext_root.join("tdl-alpha")]);
+    }
+
+    #[tokio::test]
+    async fn remove_dry_run_still_preflights_missing_entries() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ext_root = tmp.path().join("extensions");
+        let output = OutputConfig {
+            json: false,
+            jsonl: false,
+            no_color: true,
+            stdout_is_tty: false,
+            stderr_is_tty: false,
+            term_dumb: true,
+        };
+        let err = run_remove(
+            tmp.path().to_path_buf(),
+            ext_root,
+            &["missing".to_string()],
+            true,
+            &output,
+        )
+        .await
+        .expect_err("dry-run must reject missing entries");
+        assert!(err.to_string().contains("not found"), "{err}");
     }
 
     #[cfg(unix)]
