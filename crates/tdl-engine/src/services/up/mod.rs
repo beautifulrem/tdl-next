@@ -455,8 +455,8 @@ fn remove_uploaded_source(
     removed_files: &mut Vec<PathBuf>,
 ) -> Result<(), EngineError> {
     let src = &file.path;
-    let quarantined = match quarantine_upload_source(src) {
-        Ok(path) => path,
+    let meta = match std::fs::symlink_metadata(src) {
+        Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(err) => {
             return Err(EngineError::from_io_with_path(
@@ -465,51 +465,17 @@ fn remove_uploaded_source(
             ));
         }
     };
-    let meta = std::fs::symlink_metadata(&quarantined)
-        .map_err(|e| EngineError::from_io_with_path(quarantined.display().to_string(), e))?;
     let expected = expected.unwrap_or(&file.identity);
     if meta.file_type().is_symlink() || !meta.is_file() || !expected.matches(&meta) {
-        let restore = crate::disk::move_file_checked(&quarantined, src, false, || {
-            format!(
-                "refusing to overwrite '{}' while restoring replaced upload source",
-                src.display()
-            )
-        });
-        let detail = match restore {
-            Ok(()) => "replacement restored".to_string(),
-            Err(_) => format!("replacement preserved at '{}'", quarantined.display()),
-        };
         return Err(EngineError::UnsafePath(format!(
-            "upload source '{}' changed after upload; {detail}",
+            "upload source '{}' changed after upload; refusing to remove it",
             src.display()
         )));
     }
-    std::fs::remove_file(&quarantined)
-        .map_err(|e| EngineError::from_io_with_path(quarantined.display().to_string(), e))?;
+    std::fs::remove_file(src)
+        .map_err(|e| EngineError::from_io_with_path(src.display().to_string(), e))?;
     removed_files.push(src.clone());
     Ok(())
-}
-
-fn quarantine_upload_source(src: &Path) -> std::io::Result<PathBuf> {
-    let parent = src
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let quarantined = parent.join(format!(
-        ".tdln-rm-{}.tmp",
-        TransferId::new().as_uuid().simple()
-    ));
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        use rustix::fs::{RenameFlags, renameat_with};
-        let cwd = std::fs::File::open(".")?;
-        renameat_with(&cwd, src, &cwd, &quarantined, RenameFlags::NOREPLACE)?;
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        std::fs::rename(src, &quarantined)?;
-    }
-    Ok(quarantined)
 }
 
 fn remove_thumb_if_exists(
@@ -611,14 +577,5 @@ mod tests {
             b"replacement"
         );
         assert!(removed.is_empty());
-        assert!(
-            std::fs::read_dir(dir.path())
-                .expect("read dir")
-                .all(|entry| !entry
-                    .expect("entry")
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with(".tdln-rm-"))
-        );
     }
 }
