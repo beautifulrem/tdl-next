@@ -249,27 +249,12 @@ fn part_progress_check(
 fn inspect_header(path: &Path, meta: &Metadata, total_size: u64, expected_crc: u32) -> HeaderCheck {
     let mut header = [0u8; 4096];
     let header = &mut header[..total_size.min(4096) as usize];
-    let mut file = match std::fs::File::open(path) {
-        Ok(f) => f,
+    let (mut file, _fd_meta) = match crate::fs_sec::open_regular_file_verified_io(path, meta) {
+        Ok(opened) => opened,
         Err(e) if e.kind() == ErrorKind::NotFound => return HeaderCheck::Mismatch,
+        Err(e) if e.kind() == ErrorKind::InvalidInput => return HeaderCheck::UnsafePath,
         Err(_) => return HeaderCheck::TransientIo,
     };
-    let fd_meta = match file.metadata() {
-        Ok(m) => m,
-        Err(_) => return HeaderCheck::TransientIo,
-    };
-    if !fd_meta.is_file() {
-        return HeaderCheck::UnsafePath;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if (meta.dev(), meta.ino()) != (fd_meta.dev(), fd_meta.ino()) {
-            return HeaderCheck::UnsafePath;
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = meta;
 
     match file.read_exact(header) {
         Ok(()) if compute_part_header_crc32(header) == expected_crc => HeaderCheck::Match,

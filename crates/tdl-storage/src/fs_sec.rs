@@ -265,7 +265,7 @@ pub fn open_regular_file_rw_nofollow(
 ) -> Result<(File, std::fs::Metadata), StorageError> {
     let meta = symlink_metadata_stable(path)?;
     ensure_regular_file_meta(path, &meta)?;
-    open_regular_file_with(path, &meta, true)
+    open_regular_file_with(path, &meta, true).map_err(map_open_regular_file_error)
 }
 
 fn ensure_regular_file_meta(path: &Path, meta: &std::fs::Metadata) -> Result<(), StorageError> {
@@ -284,14 +284,29 @@ pub(crate) fn open_regular_file_verified(
     path: &Path,
     lstat_meta: &std::fs::Metadata,
 ) -> Result<(File, std::fs::Metadata), StorageError> {
+    open_regular_file_verified_io(path, lstat_meta).map_err(map_open_regular_file_error)
+}
+
+pub(crate) fn open_regular_file_verified_io(
+    path: &Path,
+    lstat_meta: &std::fs::Metadata,
+) -> std::io::Result<(File, std::fs::Metadata)> {
     open_regular_file_with(path, lstat_meta, false)
+}
+
+fn map_open_regular_file_error(err: std::io::Error) -> StorageError {
+    if err.kind() == ErrorKind::InvalidInput {
+        StorageError::UnsafePath(err.to_string())
+    } else {
+        err.into()
+    }
 }
 
 fn open_regular_file_with(
     path: &Path,
     lstat_meta: &std::fs::Metadata,
     write: bool,
-) -> Result<(File, std::fs::Metadata), StorageError> {
+) -> std::io::Result<(File, std::fs::Metadata)> {
     #[cfg(windows)]
     let path_handle = match same_file::Handle::from_path(path) {
         Ok(handle) => Some(handle),
@@ -312,17 +327,20 @@ fn open_regular_file_with(
     };
     let fd_meta = file.metadata()?;
     if !fd_meta.is_file() {
-        return Err(StorageError::UnsafePath(format!(
-            "path '{}' is not a regular file",
-            path.display()
-        )));
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("path '{}' is not a regular file", path.display()),
+        ));
     }
     #[cfg(unix)]
     if (lstat_meta.dev(), lstat_meta.ino()) != (fd_meta.dev(), fd_meta.ino()) {
-        return Err(StorageError::UnsafePath(format!(
-            "path '{}' changed during open (possible symlink swap)",
-            path.display()
-        )));
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "path '{}' changed during open (possible symlink swap)",
+                path.display()
+            ),
+        ));
     }
     #[cfg(windows)]
     {
@@ -330,10 +348,10 @@ fn open_regular_file_with(
 
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
         if fd_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(StorageError::UnsafePath(format!(
-                "path '{}' is a reparse point",
-                path.display()
-            )));
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("path '{}' is a reparse point", path.display()),
+            ));
         }
         let expected = match path_handle {
             Some(handle) => handle,
@@ -341,10 +359,13 @@ fn open_regular_file_with(
         };
         let opened = same_file::Handle::from_file(file.try_clone()?)?;
         if expected != opened {
-            return Err(StorageError::UnsafePath(format!(
-                "path '{}' changed during open (possible file swap)",
-                path.display()
-            )));
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "path '{}' changed during open (possible file swap)",
+                    path.display()
+                ),
+            ));
         }
     }
     #[cfg(not(any(unix, windows)))]
