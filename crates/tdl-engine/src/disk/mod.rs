@@ -211,15 +211,7 @@ pub(crate) async fn acquire_destination_lock(
     final_path: &Path,
     cancel: &CancelToken,
 ) -> Result<File, EngineError> {
-    let lock_dir = destination_lock_dir();
-    tdl_storage::ensure_secure_dir(&lock_dir)?;
-    let digest = destination_lock_digest(final_path);
-    let lock_path = lock_dir.join(format!(
-        ".tdln-{}.lock",
-        tdl_protocol::encode_hex_lower(&digest)
-    ));
-    let lock_str = lock_path.display().to_string();
-    let file = tdl_storage::open_secure_rw(&lock_path).map_err(EngineError::from)?;
+    let (file, lock_str) = open_destination_lock(final_path)?;
     loop {
         match file.try_lock() {
             Ok(()) => return Ok(file),
@@ -235,6 +227,30 @@ pub(crate) async fn acquire_destination_lock(
             }
         }
     }
+}
+
+pub(crate) async fn try_acquire_destination_lock(
+    final_path: &Path,
+) -> Result<Option<File>, EngineError> {
+    let (file, lock_str) = open_destination_lock(final_path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(err) => Err(EngineError::from_io_with_path(&lock_str, err.into())),
+    }
+}
+
+fn open_destination_lock(final_path: &Path) -> Result<(File, String), EngineError> {
+    let lock_dir = destination_lock_dir();
+    tdl_storage::ensure_secure_dir(&lock_dir)?;
+    let digest = destination_lock_digest(final_path);
+    let lock_path = lock_dir.join(format!(
+        ".tdln-{}.lock",
+        tdl_protocol::encode_hex_lower(&digest)
+    ));
+    let lock_str = lock_path.display().to_string();
+    let file = tdl_storage::open_secure_rw(&lock_path).map_err(EngineError::from)?;
+    Ok((file, lock_str))
 }
 
 fn destination_lock_dir() -> std::path::PathBuf {
@@ -344,6 +360,28 @@ pub(crate) async fn stream_md5_hex(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn try_acquire_destination_lock_reports_contention() {
+        let path = Path::new("/tmp/tdl-destination-lock-test.bin");
+        let first = try_acquire_destination_lock(path)
+            .await
+            .expect("first lock")
+            .expect("uncontended");
+        assert!(
+            try_acquire_destination_lock(path)
+                .await
+                .expect("second lock")
+                .is_none()
+        );
+        drop(first);
+        assert!(
+            try_acquire_destination_lock(path)
+                .await
+                .expect("retry lock")
+                .is_some()
+        );
+    }
 
     #[test]
     fn destination_lock_key_matches_in_process_case_folding() {

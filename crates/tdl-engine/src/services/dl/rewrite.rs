@@ -229,6 +229,14 @@ pub(crate) fn maybe_rewrite_ext(
     // Reserve the rewritten target against concurrent active downloads before checking
     // existence or renaming so `--rewrite-ext` never races with another download's finalize.
     let _path_guard = engine.try_reserve_download_path(target_p)?;
+    let _target_lock = tokio::runtime::Handle::current()
+        .block_on(crate::disk::try_acquire_destination_lock(target_p))?
+        .ok_or_else(|| {
+            EngineError::Io(format!(
+                "rewrite target '{}' is busy in another process",
+                target_p.display()
+            ))
+        })?;
 
     crate::disk::move_file_checked(downloaded_path, target_p, overwrite, || {
         format!(
