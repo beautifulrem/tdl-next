@@ -390,6 +390,15 @@ fn stage_bundle_import(
                 )));
             }
         }
+        let mut seen_peers = HashSet::with_capacity(entry.peers.len());
+        for peer in &entry.peers {
+            if !seen_peers.insert((peer.kind, peer.id)) {
+                return Err(StorageError::BackupFormat(format!(
+                    "duplicate peer {:?} {}{context}",
+                    peer.kind, peer.id
+                )));
+            }
+        }
         if let Some(ref updates_state) = entry.updates_state {
             let mut seen_channels = HashSet::with_capacity(updates_state.channels.len());
             for ch in &updates_state.channels {
@@ -601,7 +610,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn import_bundle_rejects_duplicate_dc_and_channel_ids_before_mutating_secrets() {
+    async fn import_bundle_rejects_duplicate_keys_before_mutating_secrets() {
         let dir = tempfile::tempdir().expect("tempdir");
         let storage = StorageHandle::open_in_dir(dir.path())
             .await
@@ -660,11 +669,37 @@ mod tests {
         });
         let dup_ch_bundle = NamespaceBackupBundle {
             version: BACKUP_BUNDLE_VERSION,
-            namespaces: BTreeMap::from([(ns.to_string(), dup_dc_entry)]),
+            namespaces: BTreeMap::from([(ns.to_string(), dup_dc_entry.clone())]),
         };
         let err = BackupManager::import_bundle(&storage, &secrets, &dup_ch_bundle, 100)
             .await
             .expect_err("duplicate channel_id must fail");
+        assert!(matches!(err, StorageError::BackupFormat(_)), "got: {err:?}");
+        assert!(matches!(
+            secrets.load_account(&ns),
+            Err(StorageError::SecretNotFound(_))
+        ));
+
+        let peer = CachedPeerRecord {
+            kind: tdl_protocol::PeerIdKind::User,
+            id: 42,
+            access_hash: None,
+            bot: None,
+            is_self: None,
+            username: None,
+            title: None,
+            phone: None,
+            contacts_hash: None,
+        };
+        dup_dc_entry.peers = vec![peer.clone(), peer];
+        dup_dc_entry.updates_state = None;
+        let dup_peer_bundle = NamespaceBackupBundle {
+            version: BACKUP_BUNDLE_VERSION,
+            namespaces: BTreeMap::from([(ns.to_string(), dup_dc_entry)]),
+        };
+        let err = BackupManager::import_bundle(&storage, &secrets, &dup_peer_bundle, 100)
+            .await
+            .expect_err("duplicate peer must fail");
         assert!(matches!(err, StorageError::BackupFormat(_)), "got: {err:?}");
         assert!(matches!(
             secrets.load_account(&ns),
