@@ -511,41 +511,17 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn upload_idem_key_distinguishes_non_utf8_paths() {
+    fn upload_idem_path_hash_distinguishes_non_utf8_bytes() {
         use std::ffi::OsString;
         use std::os::unix::ffi::OsStringExt;
 
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let first = tmp
-            .path()
-            .join(OsString::from_vec(b"clip_\xff.bin".to_vec()));
-        let second = tmp
-            .path()
-            .join(OsString::from_vec(b"clip_\xfe.bin".to_vec()));
-        if std::fs::write(&first, b"payload").is_err() {
-            return;
-        }
-        std::fs::write(&second, b"payload").expect("write second");
-        let first_items: Vec<_> = collect_upload_files(&[first], &[], &[])
-            .expect("collect first")
-            .into_iter()
-            .map(|f| prepare_upload_item(f, false).expect("prepare first"))
-            .collect();
-        let second_items: Vec<_> = collect_upload_files(&[second], &[], &[])
-            .expect("collect second")
-            .into_iter()
-            .map(|f| prepare_upload_item(f, false).expect("prepare second"))
-            .collect();
-        let ns = Namespace::default();
-        let target = PeerRefData {
-            kind: PeerIdKind::User,
-            id: 42,
-            access_hash: None,
-        };
-        assert_ne!(
-            compute_upload_idem_key(&ns, &target, None, "cap", &first_items),
-            compute_upload_idem_key(&ns, &target, None, "cap", &second_items)
-        );
+        let first = PathBuf::from(OsString::from_vec(b"/dir_\xff/clip.bin".to_vec()));
+        let second = PathBuf::from(OsString::from_vec(b"/dir_\xfe/clip.bin".to_vec()));
+        let mut first_hash = Sha256::new();
+        hash_idem_path(&mut first_hash, &first);
+        let mut second_hash = Sha256::new();
+        hash_idem_path(&mut second_hash, &second);
+        assert_ne!(first_hash.finalize(), second_hash.finalize());
     }
 
     #[cfg(unix)]
