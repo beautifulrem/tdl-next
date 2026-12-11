@@ -50,9 +50,13 @@ fn checkpoint_truncate_impl(
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })?;
     if busy != 0 {
-        return Err(StorageError::Sqlite(format!(
-            "WAL checkpoint busy: {busy} frames remain ({checkpointed_frames}/{log_frames} checkpointed)"
-        )));
+        tracing::debug!(
+            busy,
+            log_frames,
+            checkpointed_frames,
+            "WAL checkpoint remained busy; leaving sidecars intact"
+        );
+        return Ok(());
     }
     cfg.metrics
         .wal_checkpoint_count
@@ -464,7 +468,7 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_truncate_reports_busy_without_counting_success() {
+    fn checkpoint_truncate_skips_success_metrics_when_busy() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let db_path = tmp.path().join("tdln.sqlite");
         let writer = crate::migrations::open_writer_connection(&db_path, 100).expect("open writer");
@@ -485,9 +489,8 @@ mod tests {
         };
         let mut sidecar_ready = false;
 
-        let err = checkpoint_truncate_impl(&writer, &cfg, &mut sidecar_ready)
-            .expect_err("pinned reader must busy the checkpoint");
-        assert!(matches!(err, StorageError::Sqlite(_)));
+        checkpoint_truncate_impl(&writer, &cfg, &mut sidecar_ready)
+            .expect("busy checkpoint is best-effort during concurrent shutdown");
         assert_eq!(cfg.metrics.wal_checkpoint_count.load(Ordering::Relaxed), 0);
         assert!(!sidecar_ready);
 
