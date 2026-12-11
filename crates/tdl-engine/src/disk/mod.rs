@@ -188,7 +188,17 @@ pub(crate) enum DestCollisionKey {
 }
 
 pub(crate) fn dest_collision_key(path: &Path) -> DestCollisionKey {
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(target_os = "macos")]
+    {
+        use unicode_normalization::UnicodeNormalization as _;
+        DestCollisionKey::Folded(
+            path.to_string_lossy()
+                .nfd()
+                .collect::<String>()
+                .to_lowercase(),
+        )
+    }
+    #[cfg(windows)]
     {
         DestCollisionKey::Folded(path.to_string_lossy().to_lowercase())
     }
@@ -391,6 +401,11 @@ mod tests {
         assert_eq!(
             destination_lock_digest(upper),
             destination_lock_digest(lower)
+        );
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            destination_lock_digest(Path::new("/tmp/café.jpg")),
+            destination_lock_digest(Path::new("/tmp/cafe\u{301}.jpg"))
         );
         #[cfg(not(any(target_os = "macos", windows)))]
         assert_ne!(

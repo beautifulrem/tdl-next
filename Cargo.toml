@@ -88,6 +88,7 @@ getrandom = "0.4"
 zeroize = "1"
 
 same-file = "1"
+unicode-normalization = "0.1"
 
 # Serialization, URLs, time, errors & observability
 url = "2.5"
