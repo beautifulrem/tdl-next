@@ -396,7 +396,11 @@ impl SafePath {
             }
         }
         #[cfg(not(unix))]
-        let _ = expected;
+        if expected.is_some() {
+            // Unix exposes a stable inode identity here. On other platforms, preserve the
+            // file when identity cannot be proven rather than risk deleting a replacement.
+            return Ok(false);
+        }
         parent.remove_file(name)?;
         Ok(true)
     }
