@@ -407,11 +407,25 @@ fn create_and_preallocate_staging(
         .part_path
         .open_staged_new()
         .map_err(|err| map_core_open_err(part_str, err))?;
+    #[cfg(not(windows))]
     let created_meta = f.metadata().ok();
+    #[cfg(windows)]
+    let created_identity = f
+        .try_clone()
+        .ok()
+        .and_then(|file| same_file::Handle::from_file(file).ok());
     if total_size > 0
         && let Err(e) = f.set_len(total_size)
     {
         drop(f);
+        #[cfg(windows)]
+        if let Some(expected) = created_identity
+            && let Ok(actual) = same_file::Handle::from_path(paths.part_path.as_path())
+            && actual == expected
+        {
+            let _ = paths.part_path.remove_existing_file_checked(None);
+        }
+        #[cfg(not(windows))]
         if let Some(meta) = created_meta {
             let _ = paths.part_path.remove_existing_file_if_same(&meta);
         }
