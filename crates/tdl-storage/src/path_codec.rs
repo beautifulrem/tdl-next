@@ -8,6 +8,9 @@ const ENCODED_PATH_PREFIX: &str = "\0tdln-path-v1:";
 /// Encodes a path losslessly in a SQLite TEXT column. The NUL prefix cannot occur in a real
 /// filesystem path, so legacy UTF-8 rows remain unambiguous.
 pub(crate) fn encode_path(path: &Path) -> String {
+    if let Some(value) = path.to_str() {
+        return value.to_owned();
+    }
     let mut out = String::with_capacity(ENCODED_PATH_PREFIX.len() + path.as_os_str().len() * 2);
     out.push_str(ENCODED_PATH_PREFIX);
     #[cfg(unix)]
@@ -95,6 +98,12 @@ mod tests {
             decode_path("/tmp/out.bin").expect("decode"),
             Path::new("/tmp/out.bin")
         );
+    }
+
+    #[test]
+    fn utf8_paths_keep_the_legacy_text_representation() {
+        let path = Path::new("/tmp/out.bin");
+        assert_eq!(encode_path(path), "/tmp/out.bin");
     }
 
     #[test]
