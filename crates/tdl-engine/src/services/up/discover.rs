@@ -46,27 +46,34 @@ pub(super) struct ValidatedThumb {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub(super) enum OsIdentity {
+    Pair((u64, u64)),
+    Hash(u64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct FileIdentity {
-    pub(super) os: Option<(u64, u64)>,
+    pub(super) os: Option<OsIdentity>,
     pub(super) size: u64,
     pub(super) mtime_secs: i64,
     pub(super) mtime_subsec_nanos: u32,
 }
 
 impl FileIdentity {
-    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+    fn from_path(_path: &Path, meta: &std::fs::Metadata) -> Self {
         #[cfg(unix)]
         let os = {
             use std::os::unix::fs::MetadataExt;
-            Some((meta.dev(), meta.ino()))
+            Some(OsIdentity::Pair((meta.dev(), meta.ino())))
         };
         #[cfg(windows)]
-        let os = {
-            use std::os::windows::fs::MetadataExt;
-            meta.volume_serial_number()
-                .zip(meta.file_index())
-                .map(|(volume, index)| (u64::from(volume), index))
-        };
+        let os = same_file::Handle::from_path(_path).ok().map(|handle| {
+            use std::hash::{Hash as _, Hasher as _};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            handle.hash(&mut hasher);
+            OsIdentity::Hash(hasher.finish())
+        });
         #[cfg(not(any(unix, windows)))]
         let os = None;
         let (mtime_secs, mtime_subsec_nanos) = modified_parts(meta);
@@ -78,8 +85,8 @@ impl FileIdentity {
         }
     }
 
-    pub(super) fn matches(&self, meta: &std::fs::Metadata) -> bool {
-        let current = Self::from_metadata(meta);
+    pub(super) fn matches(&self, path: &Path, meta: &std::fs::Metadata) -> bool {
+        let current = Self::from_path(path, meta);
         self == &current
     }
 }
@@ -155,7 +162,7 @@ pub(super) fn collect_upload_files(
             )));
         }
         let (mtime_secs, mtime_subsec_nanos) = modified_parts(&meta);
-        let identity = FileIdentity::from_metadata(&meta);
+        let identity = FileIdentity::from_path(&path, &meta);
 
         out.push(DiscoveredFile {
             path,
@@ -435,6 +442,26 @@ pub(super) fn compute_upload_idem_key(
 mod tests {
     use super::*;
     use tdl_protocol::PeerIdKind;
+
+    #[test]
+    fn file_identity_accepts_legacy_pair_records() {
+        let legacy: FileIdentity = serde_json::from_value(serde_json::json!({
+            "os": [1, 2],
+            "size": 3,
+            "mtime_secs": 4,
+            "mtime_subsec_nanos": 5
+        }))
+        .expect("legacy identity");
+        assert_eq!(legacy.os, Some(OsIdentity::Pair((1, 2))));
+        let hashed: FileIdentity = serde_json::from_value(serde_json::json!({
+            "os": 99,
+            "size": 3,
+            "mtime_secs": 4,
+            "mtime_subsec_nanos": 5
+        }))
+        .expect("hashed identity");
+        assert_eq!(hashed.os, Some(OsIdentity::Hash(99)));
+    }
 
     #[test]
     fn upload_idem_key_uses_canonical_thumb_path() {
