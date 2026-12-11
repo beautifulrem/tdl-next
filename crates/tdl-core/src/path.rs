@@ -379,11 +379,19 @@ impl SafePath {
         #[cfg(unix)]
         if let Some(expected) = expected {
             use std::os::unix::fs::MetadataExt as _;
-            if (
+            let same_identity = (
                 cap_fs_ext::MetadataExt::dev(&meta),
                 cap_fs_ext::MetadataExt::ino(&meta),
-            ) != (expected.dev(), expected.ino())
-            {
+            ) == (expected.dev(), expected.ino());
+            let same_modified = match (meta.modified(), expected.modified()) {
+                (Ok(actual), Ok(original)) => actual.into_std() == original,
+                _ => false,
+            };
+            let same_created = match (meta.created(), expected.created()) {
+                (Ok(actual), Ok(original)) => actual.into_std() == original,
+                _ => false,
+            };
+            if !same_identity || !same_modified || !same_created || meta.len() != expected.len() {
                 return Ok(false);
             }
         }
