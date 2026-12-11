@@ -158,8 +158,8 @@ pub(super) async fn refresh_network(c: &Ctx, ntp_probe: Option<&str>) {
 }
 
 pub(super) async fn refresh_accounts(c: &Ctx) {
-    let accounts_res = c.engine.list_accounts().await;
-    let namespaces_res = c.storage.list_namespaces().await;
+    let (accounts_res, namespaces_res) =
+        tokio::join!(c.engine.list_accounts(), c.storage.list_namespaces());
     let error = match (&accounts_res, &namespaces_res) {
         (Err(err1), Err(err2)) => Some(format!("{err1}; {err2}")),
         (Err(err), Ok(_)) => Some(err.to_string()),
