@@ -10,6 +10,7 @@ mod fs_sec;
 mod handle;
 mod migrations;
 mod models;
+mod path_codec;
 mod pool;
 mod queries;
 mod reconcile;

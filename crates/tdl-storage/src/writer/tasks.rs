@@ -8,6 +8,7 @@ use crate::error::StorageError;
 use crate::models::{
     TaskClaimOutcome, TaskClaimPrecondition, TaskClaimSpec, TaskStateUpdateOutcome, u64_to_i64,
 };
+use crate::path_codec::encode_path;
 use crate::queries::load_task_row;
 
 pub(super) fn ensure_namespace_in_tx(
@@ -38,14 +39,8 @@ fn upsert_task_and_bitmap_in_tx(
         .map(serde_json::to_string)
         .transpose()
         .map_err(|e| StorageError::Sqlite(format!("serialize media_json: {e}")))?;
-    let dest_str = task
-        .destination
-        .as_ref()
-        .map(|p| p.to_string_lossy().into_owned());
-    let staging_str = task
-        .staging_path
-        .as_ref()
-        .map(|p| p.to_string_lossy().into_owned());
+    let dest_str = task.destination.as_ref().map(|p| encode_path(p));
+    let staging_str = task.staging_path.as_ref().map(|p| encode_path(p));
     let total_size_i64 = u64_to_i64(task.bitmap.total_size(), "total_size")?;
     let completed_i64 = u64_to_i64(task.bitmap.completed_bytes(), "completed_bytes")?;
     let compact = task.bitmap.to_compact_bytes();
@@ -273,10 +268,7 @@ fn apply_task_state_transition_in_tx(
     if task.state.is_terminal() || task.state == TransferState::Failed {
         let total_bytes = u64_to_i64(task.bitmap.total_size(), "total_size")?;
         let duration_ms = task.updated_at_ms.saturating_sub(task.created_at_ms).max(0);
-        let dest_str = task
-            .destination
-            .as_ref()
-            .map(|p| p.to_string_lossy().into_owned());
+        let dest_str = task.destination.as_ref().map(|p| encode_path(p));
         tx.prepare_cached(super::TRANSFER_HISTORY_INSERT_SQL)?
             .execute(params![
                 task.id.to_string(),
@@ -468,7 +460,7 @@ pub(crate) fn update_task_destination_tx(
     flush_seq: &AtomicU64,
 ) -> Result<(), StorageError> {
     let task_id_str = task_id.to_string();
-    let dest_str = destination.map(|p| p.to_string_lossy().into_owned());
+    let dest_str = destination.map(encode_path);
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     tx.prepare_cached("UPDATE tasks SET destination = ?1, updated_at_ms = ?2 WHERE id = ?3;")?
         .execute(params![dest_str, now_ms, &task_id_str])?;

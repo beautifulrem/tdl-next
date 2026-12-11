@@ -8,6 +8,53 @@ use tdl_storage::{
 };
 use tempfile::tempdir;
 
+#[cfg(unix)]
+#[tokio::test]
+async fn task_paths_roundtrip_non_utf8_and_history() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    use std::path::PathBuf;
+
+    let tmp = tempdir().expect("tempdir");
+    let handle = StorageHandle::open(StorageOptions::in_data_dir(&tmp.path().join("store")))
+        .await
+        .expect("open storage");
+    let destination = PathBuf::from(OsString::from_vec(b"/tmp/out-\xff".to_vec()));
+    let staging = PathBuf::from(OsString::from_vec(b"/tmp/out-\xff.part".to_vec()));
+    let mut task = TransferTask::new(Namespace::default(), TransferKind::Download, 4096, 1_000);
+    task.destination = Some(destination.clone());
+    task.staging_path = Some(staging.clone());
+    handle.upsert_task(&task).await.expect("upsert");
+
+    let loaded = handle.get_task(task.id).await.expect("get").expect("row");
+    assert_eq!(loaded.destination.as_deref(), Some(destination.as_path()));
+    assert_eq!(loaded.staging_path.as_deref(), Some(staging.as_path()));
+
+    let updated = PathBuf::from(OsString::from_vec(b"/tmp/out-\xfe".to_vec()));
+    handle
+        .update_task_destination(task.id, Some(&updated), false, 1_100)
+        .await
+        .expect("update destination");
+    handle
+        .update_task_state_via(
+            task.id,
+            &[TransferState::Running],
+            TransferState::Completed,
+            None,
+            None,
+            1_200,
+        )
+        .await
+        .expect("complete task");
+    let history = handle
+        .query_history(&Namespace::default(), 10)
+        .await
+        .expect("history");
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].destination.as_deref(), Some(updated.as_path()));
+    handle.shutdown().await.expect("shutdown");
+}
+
 #[tokio::test]
 async fn sqlite_wal_migrations_overlay_concurrency_and_history() {
     let tmp = tempdir().expect("tempdir");

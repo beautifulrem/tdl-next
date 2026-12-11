@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
 
 use rusqlite::{Connection, OptionalExtension, Params, Row, params, params_from_iter};
 use tdl_core::{ChunkBitmap, Namespace, TransferId, TransferTask};
@@ -10,6 +9,7 @@ use crate::models::{
     CachedPeerRecord, DcEndpointRecord, NamespaceRecord, TransferHistoryEntry, i64_to_u64,
     peer_kind_from_str, transfer_kind_from_str, transfer_state_from_str,
 };
+use crate::path_codec::decode_path;
 
 fn collect_rows<T>(
     stmt: &mut rusqlite::Statement<'_>,
@@ -142,7 +142,10 @@ pub(crate) fn query_transfer_history(
                 .map_err(|e| corrupt_field("transfer_history.namespace", e))?,
             kind: transfer_kind_from_str(&r.get::<_, String>(3)?)?,
             final_state: transfer_state_from_str(&r.get::<_, String>(4)?)?,
-            destination: r.get::<_, Option<String>>(5)?.map(PathBuf::from),
+            destination: r
+                .get::<_, Option<String>>(5)?
+                .map(|value| decode_path(&value))
+                .transpose()?,
             total_bytes: i64_to_u64(r.get(6)?, "total_bytes")?,
             duration_ms: r.get(7)?,
             completed_at_ms: r.get(8)?,
@@ -311,8 +314,14 @@ fn parse_task_row(r: &Row<'_>) -> Result<TransferTask, StorageError> {
         kind: transfer_kind_from_str(&r.get::<_, String>(2)?)?,
         state: transfer_state_from_str(&r.get::<_, String>(3)?)?,
         media,
-        destination: r.get::<_, Option<String>>(6)?.map(PathBuf::from),
-        staging_path: r.get::<_, Option<String>>(7)?.map(PathBuf::from),
+        destination: r
+            .get::<_, Option<String>>(6)?
+            .map(|value| decode_path(&value))
+            .transpose()?,
+        staging_path: r
+            .get::<_, Option<String>>(7)?
+            .map(|value| decode_path(&value))
+            .transpose()?,
         bitmap,
         created_at_ms: r.get(8)?,
         updated_at_ms: r.get(9)?,
