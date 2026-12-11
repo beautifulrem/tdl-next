@@ -37,3 +37,26 @@ pub enum ServeError {
 }
 
 const _: () = assert!(std::mem::size_of::<ServeError>() <= 128);
+
+impl Clone for ServeError {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Bind { addr, source } => Self::Bind {
+                addr: *addr,
+                source: clone_io_error(source),
+            },
+            Self::InvalidConfig(message) => Self::InvalidConfig(message.clone()),
+            Self::Engine(error) => Self::Engine(error.clone()),
+            Self::Storage(error) => Self::Storage(error.clone()),
+            Self::Io(error) => Self::Io(clone_io_error(error)),
+            Self::Http(message) => Self::Http(message.clone()),
+        }
+    }
+}
+
+fn clone_io_error(error: &std::io::Error) -> std::io::Error {
+    match error.raw_os_error() {
+        Some(code) => std::io::Error::from_raw_os_error(code),
+        None => std::io::Error::new(error.kind(), error.to_string()),
+    }
+}

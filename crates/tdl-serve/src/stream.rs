@@ -11,7 +11,7 @@ use tdl_protocol::MAX_DOWNLOAD_CHUNK_SIZE;
 use tokio::sync::{OwnedSemaphorePermit, mpsc};
 use tokio::time::Instant;
 
-use crate::cache::BlockFetchSlot;
+use crate::cache::{BlockFetchOutcome, BlockFetchSlot};
 use crate::error::ServeError;
 use crate::idle_io::ActiveRequestGuard;
 use crate::range::ByteRange;
@@ -197,8 +197,11 @@ async fn fetch_or_coalesce_block(
                     }
                     () = stream_cancel.cancelled() => return Ok(None),
                     res = wait_fut => match res {
-                        Ok(Some(bytes)) if bytes.len() == expected_block_len => Some(bytes),
-                        Ok(_) => None,
+                        Ok(Some(BlockFetchOutcome::Ready(bytes)))
+                            if bytes.len() == expected_block_len => Some(bytes),
+                        Ok(Some(BlockFetchOutcome::Ready(_))) | Ok(None) => None,
+                        Ok(Some(BlockFetchOutcome::Canceled)) => None,
+                        Ok(Some(BlockFetchOutcome::Failed(err))) => return Err(err),
                         Err(_) => return Err(ServeError::Http(format!(
                             "chunk fetch timed out after {fetch_timeout:?} at offset {block_start}"
                         ))),
@@ -221,17 +224,27 @@ async fn fetch_or_coalesce_block(
                     }
                     res = fetch_fut => match res {
                         Ok(Ok(bytes)) => bytes,
-                        Ok(Err(err)) => return Err(ServeError::Engine(err)),
-                        Err(_) => return Err(ServeError::Http(format!(
-                            "chunk fetch timed out after {fetch_timeout:?} at offset {block_start}"
-                        ))),
+                        Ok(Err(err)) => {
+                            let err = ServeError::Engine(err);
+                            leader.fail(err.clone());
+                            return Err(err);
+                        }
+                        Err(_) => {
+                            let err = ServeError::Http(format!(
+                                "chunk fetch timed out after {fetch_timeout:?} at offset {block_start}"
+                            ));
+                            leader.fail(err.clone());
+                            return Err(err);
+                        }
                     }
                 };
                 if fetched.len() != expected_block_len {
-                    return Err(ServeError::Engine(EngineError::Integrity(format!(
+                    let err = ServeError::Engine(EngineError::Integrity(format!(
                         "short upstream read at offset {block_start}: expected {expected_block_len} bytes, got {}",
                         fetched.len()
-                    ))));
+                    )));
+                    leader.fail(err.clone());
+                    return Err(err);
                 }
                 leader.complete(fetched.clone());
                 return Ok(Some(fetched));

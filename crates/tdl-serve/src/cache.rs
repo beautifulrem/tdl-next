@@ -6,8 +6,17 @@ use tdl_engine::{EngineHandle, ServeMediaEntry, ServeMediaRangeReader};
 use tdl_protocol::TakeoutSessionId;
 use tokio::sync::watch;
 
+use crate::error::ServeError;
+
 type BlockKey = (i64, i32, u64);
-type InFlightReceiver = watch::Receiver<Option<Bytes>>;
+type InFlightReceiver = watch::Receiver<Option<BlockFetchOutcome>>;
+
+#[derive(Debug, Clone)]
+pub(crate) enum BlockFetchOutcome {
+    Ready(Bytes),
+    Failed(ServeError),
+    Canceled,
+}
 
 const MAX_CACHE_ENTRIES: usize = 4096;
 
@@ -92,30 +101,36 @@ pub(crate) enum BlockFetchSlot {
 pub(crate) struct InFlightLeaderGuard {
     state: Arc<StdMutex<CacheState>>,
     key: BlockKey,
-    tx: watch::Sender<Option<Bytes>>,
+    tx: watch::Sender<Option<BlockFetchOutcome>>,
     completed: bool,
 }
 
 impl InFlightLeaderGuard {
     pub(crate) fn complete(mut self, data: Bytes) {
+        self.publish(BlockFetchOutcome::Ready(data));
+    }
+
+    pub(crate) fn fail(mut self, error: ServeError) {
+        self.publish(BlockFetchOutcome::Failed(error));
+    }
+
+    fn publish(&mut self, outcome: BlockFetchOutcome) {
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.lru.insert(self.key, data.clone());
+            if let BlockFetchOutcome::Ready(data) = &outcome {
+                st.lru.insert(self.key, data.clone());
+            }
             st.in_flight.remove(&self.key);
             self.completed = true;
         }
-        let _ = self.tx.send(Some(data));
+        let _ = self.tx.send(Some(outcome));
     }
 }
 
 impl Drop for InFlightLeaderGuard {
     fn drop(&mut self) {
         if !self.completed {
-            self.state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .in_flight
-                .remove(&self.key);
+            self.publish(BlockFetchOutcome::Canceled);
         }
     }
 }
@@ -272,6 +287,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_block_leader_publishes_the_error_to_waiters() {
+        let cache = ServerChunkCache::new(0);
+        let BlockFetchSlot::Leader(leader) = cache.acquire_block_slot(1, 1, 0, 2) else {
+            panic!("first request must lead");
+        };
+        let BlockFetchSlot::Waiter(mut waiter) = cache.acquire_block_slot(1, 1, 0, 2) else {
+            panic!("second request must wait");
+        };
+        leader.fail(ServeError::Http("upstream failed".to_string()));
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            waiter.wait_for(Option::is_some),
+        )
+        .await
+        .expect("wait")
+        .expect("failure outcome");
+        assert!(matches!(
+            outcome.as_ref(),
+            Some(BlockFetchOutcome::Failed(ServeError::Http(message)))
+                if message == "upstream failed"
+        ));
+        assert!(matches!(
+            cache.acquire_block_slot(1, 1, 0, 2),
+            BlockFetchSlot::Leader(_)
+        ));
+    }
+
+    #[tokio::test]
     async fn dropped_block_leader_releases_waiters_and_allows_retry() {
         let cache = ServerChunkCache::new(0);
         let BlockFetchSlot::Leader(leader) = cache.acquire_block_slot(1, 1, 0, 2) else {
@@ -281,33 +324,32 @@ mod tests {
             panic!("second request must wait");
         };
         drop(leader);
-        assert!(
-            tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                abandoned.wait_for(Option::is_some)
-            )
-            .await
-            .expect("abandoned wait")
-            .is_err()
-        );
+        let abandoned_outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            abandoned.wait_for(Option::is_some),
+        )
+        .await
+        .expect("abandoned wait")
+        .expect("cancel outcome");
+        assert!(matches!(
+            &*abandoned_outcome,
+            Some(BlockFetchOutcome::Canceled)
+        ));
         let BlockFetchSlot::Leader(retry) = cache.acquire_block_slot(1, 1, 0, 2) else {
             panic!("abandoned block must allow retry");
         };
         let BlockFetchSlot::Waiter(mut recovered) = cache.acquire_block_slot(1, 1, 0, 2) else {
             panic!("request must join retry");
         };
-        let bytes = Bytes::from_static(b"ok");
-        retry.complete(bytes.clone());
-        assert_eq!(
-            tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                recovered.wait_for(Option::is_some)
-            )
+        let expected = Bytes::from_static(b"ok");
+        retry.complete(expected.clone());
+        let recovered_outcome = recovered
+            .wait_for(Option::is_some)
             .await
-            .expect("recovered wait")
-            .expect("final value")
-            .as_ref(),
-            Some(&bytes)
-        );
+            .expect("recovered wait");
+        assert!(matches!(
+            &*recovered_outcome,
+            Some(BlockFetchOutcome::Ready(bytes)) if bytes == &expected
+        ));
     }
 }
