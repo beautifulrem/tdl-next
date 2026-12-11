@@ -38,7 +38,7 @@ pub(crate) fn decode_path(value: &str) -> Result<PathBuf, StorageError> {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStringExt;
-        let bytes = decode_hex(hex, 2)?
+        let bytes: Vec<u8> = decode_hex(hex, 2)?
             .into_iter()
             .map(|unit| unit as u8)
             .collect();
@@ -47,7 +47,7 @@ pub(crate) fn decode_path(value: &str) -> Result<PathBuf, StorageError> {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStringExt;
-        let units = decode_hex(hex, 4)?
+        let units: Vec<u16> = decode_hex(hex, 4)?
             .into_iter()
             .map(|unit| unit as u16)
             .collect();
