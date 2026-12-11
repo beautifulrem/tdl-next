@@ -45,6 +45,54 @@ pub(super) struct ValidatedThumb {
     pub(super) mime: &'static str,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct FileIdentity {
+    pub(super) os: Option<(u64, u64)>,
+    pub(super) size: u64,
+    pub(super) mtime_secs: i64,
+    pub(super) mtime_subsec_nanos: u32,
+}
+
+impl FileIdentity {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        let os = {
+            use std::os::unix::fs::MetadataExt;
+            Some((meta.dev(), meta.ino()))
+        };
+        #[cfg(windows)]
+        let os = {
+            use std::os::windows::fs::MetadataExt;
+            meta.volume_serial_number()
+                .zip(meta.file_index())
+                .map(|(volume, index)| (u64::from(volume), index))
+        };
+        #[cfg(not(any(unix, windows)))]
+        let os = None;
+        let (mtime_secs, mtime_subsec_nanos) = modified_parts(meta);
+        Self {
+            os,
+            size: meta.len(),
+            mtime_secs,
+            mtime_subsec_nanos,
+        }
+    }
+
+    pub(super) fn matches(&self, meta: &std::fs::Metadata) -> bool {
+        let current = Self::from_metadata(meta);
+        self == &current
+    }
+}
+
+fn modified_parts(meta: &std::fs::Metadata) -> (i64, u32) {
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .unwrap_or_default();
+    (mtime.as_secs() as i64, mtime.subsec_nanos())
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct DiscoveredFile {
     pub(super) path: PathBuf,
@@ -52,6 +100,7 @@ pub(super) struct DiscoveredFile {
     pub(super) size: u64,
     pub(super) mtime_secs: i64,
     pub(super) mtime_subsec_nanos: u32,
+    pub(super) identity: FileIdentity,
 }
 
 #[derive(Debug, Clone)]
@@ -105,18 +154,16 @@ pub(super) fn collect_upload_files(
                 path.display()
             )));
         }
-        let mtime = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .unwrap_or_default();
+        let (mtime_secs, mtime_subsec_nanos) = modified_parts(&meta);
+        let identity = FileIdentity::from_metadata(&meta);
 
         out.push(DiscoveredFile {
             path,
             canon_path: canon,
             size,
-            mtime_secs: mtime.as_secs() as i64,
-            mtime_subsec_nanos: mtime.subsec_nanos(),
+            mtime_secs,
+            mtime_subsec_nanos,
+            identity,
         });
     }
 

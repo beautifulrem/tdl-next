@@ -15,8 +15,8 @@ use crate::services::{
     deterministic_transfer_id, ext_filters, html, resolve_peer_str, retry_on_flood_and_slowmode,
 };
 use discover::{
-    PreparedUploadItem, UploadKind, collect_upload_files, compute_upload_idem_key,
-    group_upload_batches, prepare_upload_item,
+    DiscoveredFile, FileIdentity, PreparedUploadItem, UploadKind, collect_upload_files,
+    compute_upload_idem_key, group_upload_batches, prepare_upload_item,
 };
 
 /// Headless options for `EngineHandle::submit_upload`.
@@ -56,6 +56,8 @@ pub struct UploadSummary {
 struct UploadIdemRecord {
     completed: bool,
     sent_message_ids: Vec<i32>,
+    #[serde(default)]
+    source_identities: Vec<FileIdentity>,
 }
 
 pub(crate) async fn submit_upload(
@@ -143,6 +145,7 @@ pub(crate) async fn submit_upload(
             && rec.completed
         {
             if opts.remove {
+                release_skipped_batch_sources(&batch, &rec, &mut summary.removed_files).await?;
                 release_skipped_batch_thumbs(&batch, &mut thumbs, &mut summary.removed_files)
                     .await?;
             }
@@ -173,6 +176,32 @@ struct UploadBatchCtx<'a> {
     caption: &'a str,
     caption_entities: &'a [MessageEntityData],
     restart: bool,
+}
+
+async fn release_skipped_batch_sources(
+    batch: &[PreparedUploadItem],
+    rec: &UploadIdemRecord,
+    removed_files: &mut Vec<PathBuf>,
+) -> Result<(), EngineError> {
+    if rec.source_identities.len() != batch.len() {
+        return Ok(());
+    }
+    let to_remove: Vec<(DiscoveredFile, FileIdentity)> = batch
+        .iter()
+        .zip(&rec.source_identities)
+        .map(|(item, identity)| (item.file.clone(), *identity))
+        .collect();
+    let removed = tokio::task::spawn_blocking(move || {
+        let mut removed = Vec::new();
+        for (file, expected) in to_remove {
+            remove_uploaded_source(&file, Some(&expected), &mut removed)?;
+        }
+        Ok::<Vec<PathBuf>, EngineError>(removed)
+    })
+    .await
+    .map_err(|e| EngineError::Io(format!("release uploaded sources task panicked: {e}")))??;
+    removed_files.extend(removed);
+    Ok(())
 }
 
 async fn release_skipped_batch_thumbs(
@@ -226,7 +255,7 @@ async fn record_confirmed_batch(
     }
     // Strictly post-confirm removal of source files, and ref-counted removal of .thumb
     // sidecars only after the final batch referencing them confirms delivery.
-    let to_remove: Vec<(PathBuf, Option<PathBuf>)> = batch
+    let to_remove: Vec<(DiscoveredFile, Option<PathBuf>)> = batch
         .iter()
         .map(|item| {
             let thumb_to_delete = item.thumb.as_ref().and_then(|thumb| {
@@ -234,15 +263,13 @@ async fn record_confirmed_batch(
                     .release(&thumb.canon_path, true)
                     .then(|| thumb.path.clone())
             });
-            (item.file.path.clone(), thumb_to_delete)
+            (item.file.clone(), thumb_to_delete)
         })
         .collect();
     let removed = tokio::task::spawn_blocking(move || {
         let mut removed = Vec::new();
-        for (src, thumb_opt) in to_remove {
-            std::fs::remove_file(&src)
-                .map_err(|e| EngineError::from_io_with_path(src.display().to_string(), e))?;
-            removed.push(src);
+        for (file, thumb_opt) in to_remove {
+            remove_uploaded_source(&file, None, &mut removed)?;
             if let Some(thumb) = thumb_opt {
                 remove_thumb_if_exists(&thumb, &mut removed)?;
             }
@@ -372,6 +399,7 @@ async fn upload_and_send_batch(
     let rec_json = serde_json::to_string(&UploadIdemRecord {
         completed: true,
         sent_message_ids: sent_ids.clone(),
+        source_identities: batch.iter().map(|item| item.file.identity).collect(),
     })
     .map_err(|e| EngineError::Io(e.to_string()))?;
     engine
@@ -419,6 +447,69 @@ impl ThumbRefs {
             remaining == Some(0) && self.sent_this_run.contains(canon)
         }
     }
+}
+
+fn remove_uploaded_source(
+    file: &DiscoveredFile,
+    expected: Option<&FileIdentity>,
+    removed_files: &mut Vec<PathBuf>,
+) -> Result<(), EngineError> {
+    let src = &file.path;
+    let quarantined = match quarantine_upload_source(src) {
+        Ok(path) => path,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(EngineError::from_io_with_path(
+                src.display().to_string(),
+                err,
+            ));
+        }
+    };
+    let meta = std::fs::symlink_metadata(&quarantined)
+        .map_err(|e| EngineError::from_io_with_path(quarantined.display().to_string(), e))?;
+    let expected = expected.unwrap_or(&file.identity);
+    if meta.file_type().is_symlink() || !meta.is_file() || !expected.matches(&meta) {
+        let restore = crate::disk::move_file_checked(&quarantined, src, false, || {
+            format!(
+                "refusing to overwrite '{}' while restoring replaced upload source",
+                src.display()
+            )
+        });
+        let detail = match restore {
+            Ok(()) => "replacement restored".to_string(),
+            Err(_) => format!("replacement preserved at '{}'", quarantined.display()),
+        };
+        return Err(EngineError::UnsafePath(format!(
+            "upload source '{}' changed after upload; {detail}",
+            src.display()
+        )));
+    }
+    std::fs::remove_file(&quarantined)
+        .map_err(|e| EngineError::from_io_with_path(quarantined.display().to_string(), e))?;
+    removed_files.push(src.clone());
+    Ok(())
+}
+
+fn quarantine_upload_source(src: &Path) -> std::io::Result<PathBuf> {
+    let parent = src
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let quarantined = parent.join(format!(
+        ".tdln-rm-{}.tmp",
+        TransferId::new().as_uuid().simple()
+    ));
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use rustix::fs::{RenameFlags, renameat_with};
+        let cwd = std::fs::File::open(".")?;
+        renameat_with(&cwd, src, &cwd, &quarantined, RenameFlags::NOREPLACE)?;
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        std::fs::rename(src, &quarantined)?;
+    }
+    Ok(quarantined)
 }
 
 fn remove_thumb_if_exists(
@@ -479,4 +570,55 @@ async fn resolve_upload_task_id(
         return Ok((retry_id, false, guard));
     }
     Ok((det_id, false, guard))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn discover(path: &Path) -> DiscoveredFile {
+        collect_upload_files(&[path.to_path_buf()], &[], &[])
+            .expect("discover")
+            .pop()
+            .expect("file")
+    }
+
+    #[test]
+    fn remove_uploaded_source_deletes_the_confirmed_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("source.bin");
+        std::fs::write(&path, b"original").expect("write");
+        let file = discover(&path);
+        let mut removed = Vec::new();
+        remove_uploaded_source(&file, None, &mut removed).expect("remove");
+        assert!(!path.exists());
+        assert_eq!(removed, vec![path]);
+    }
+
+    #[test]
+    fn remove_uploaded_source_preserves_a_replacement() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("source.bin");
+        std::fs::write(&path, b"original").expect("write original");
+        let file = discover(&path);
+        std::fs::write(&path, b"replacement").expect("write replacement");
+        let mut removed = Vec::new();
+        let err = remove_uploaded_source(&file, None, &mut removed)
+            .expect_err("replacement must not be deleted");
+        assert!(matches!(err, EngineError::UnsafePath(_)));
+        assert_eq!(
+            std::fs::read(&path).expect("read replacement"),
+            b"replacement"
+        );
+        assert!(removed.is_empty());
+        assert!(
+            std::fs::read_dir(dir.path())
+                .expect("read dir")
+                .all(|entry| !entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".tdln-rm-"))
+        );
+    }
 }

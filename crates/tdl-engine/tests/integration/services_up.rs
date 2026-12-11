@@ -785,8 +785,12 @@ async fn up_remove_keeps_a_shared_thumb_until_a_batch_of_this_run_sends_it() {
     let skipped = upload(all_sent, true).await.expect("skipping run");
     assert_eq!(skipped.skipped_idempotent, 2);
     assert!(skipped.uploaded.is_empty());
-    assert!(skipped.removed_files.is_empty());
-    assert!(c_bin.exists() && c_mp4.exists());
+    let mut skipped_removed = skipped.removed_files;
+    skipped_removed.sort();
+    let mut expected_removed = vec![c_bin.clone(), c_mp4.clone()];
+    expected_removed.sort();
+    assert_eq!(skipped_removed, expected_removed);
+    assert!(!c_bin.exists() && !c_mp4.exists());
     assert!(c_thumb.exists(), "no batch of this run sent the thumb");
 
     // The batch sent now comes first and the skipped one last: the skip releases the thumb.
@@ -807,12 +811,16 @@ async fn up_remove_keeps_a_shared_thumb_until_a_batch_of_this_run_sends_it() {
     assert_eq!(mixed.uploaded.len(), 1);
     assert_eq!(mixed.uploaded[0].source_path, d_bin);
     assert!(!d_bin.exists(), "the sent source is removed");
-    assert!(d_mp4.exists(), "a skipped source is kept");
+    assert!(!d_mp4.exists(), "the skipped source is removed on retry");
     assert!(
         !d_thumb.exists(),
         "the last batch using the thumb released it"
     );
-    assert_eq!(mixed.removed_files, vec![d_bin, d_thumb]);
+    let mut mixed_removed = mixed.removed_files;
+    mixed_removed.sort();
+    let mut expected_removed = vec![d_bin, d_mp4, d_thumb];
+    expected_removed.sort();
+    assert_eq!(mixed_removed, expected_removed);
 
     engine.shutdown().await.expect("shutdown");
     backend.shutdown().await;
