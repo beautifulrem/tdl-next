@@ -83,13 +83,18 @@ def test_f25_t1_extension_dry_run_flags_accepted_without_side_effects(
     )
     assert not (ext_root / "tdl-whoami").exists()
 
+    installed = ext_root / "tdl-whoami"
+    installed.mkdir(parents=True)
+    marker = installed / "marker"
+    marker.write_text("keep", encoding="utf-8")
     res_remove = runner.run(["ext", "remove", "--dry-run", "whoami"], check=True)
     combined_remove = res_remove.stdout + res_remove.stderr
     assert "panicked at" not in combined_remove.lower()
     assert "[dry-run]" in res_remove.stdout.lower(), (
         f"Expected [dry-run] preview in stdout, got:\n{combined_remove}"
     )
-    assert not ext_root.exists() or list(ext_root.iterdir()) == []
+    assert marker.read_text(encoding="utf-8") == "keep"
+    assert list(ext_root.iterdir()) == [installed]
 
 
 def test_f25_t1_no_color_guidance_stays_clean(
