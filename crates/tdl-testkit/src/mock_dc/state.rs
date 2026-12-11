@@ -575,6 +575,9 @@ impl MockClusterShared {
         let map = parts.get(&file_id)?;
         let mut keys: Vec<i32> = map.keys().copied().collect();
         keys.sort_unstable();
+        if keys.is_empty() || !keys.iter().enumerate().all(|(idx, key)| *key == idx as i32) {
+            return None;
+        }
         let mut assembled = Vec::new();
         for k in keys {
             if let Some(chunk) = map.get(&k) {
