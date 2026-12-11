@@ -214,7 +214,6 @@ impl TuiApp {
 
     /// Shared tail of the code-sent and password-required steps: open the input modal.
     fn auth_input_required(&mut self, modal: AuthModal, message: &str) {
-        self.auth_req = None;
         self.show_help = false;
         self.auth_modal = Some(modal);
         self.set_status(false, message);
