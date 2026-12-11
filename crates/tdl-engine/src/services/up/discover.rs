@@ -404,9 +404,7 @@ pub(super) fn compute_upload_idem_key(
     hasher.update(ns.as_str().as_bytes());
     hasher.update([0u8]);
     for (idx, item) in batch.iter().enumerate() {
-        let path_bytes = item.file.canon_path.to_string_lossy();
-        hasher.update((path_bytes.len() as u64).to_le_bytes());
-        hasher.update(path_bytes.as_bytes());
+        hash_idem_path(&mut hasher, &item.file.canon_path);
         hasher.update(item.file.size.to_le_bytes());
         hasher.update(item.file.mtime_secs.to_le_bytes());
         hasher.update(item.file.mtime_subsec_nanos.to_le_bytes());
@@ -421,10 +419,8 @@ pub(super) fn compute_upload_idem_key(
             hasher.update(caption.as_bytes());
         }
         if let Some(ref thumb) = item.thumb {
-            let tp_str = thumb.canon_path.to_string_lossy();
             hasher.update([1u8]);
-            hasher.update((tp_str.len() as u64).to_le_bytes());
-            hasher.update(tp_str.as_bytes());
+            hash_idem_path(&mut hasher, &thumb.canon_path);
             let (t_size, t_secs, t_nanos) = thumb.meta;
             hasher.update(t_size.to_le_bytes());
             hasher.update(t_secs.to_le_bytes());
@@ -436,6 +432,12 @@ pub(super) fn compute_upload_idem_key(
     }
     let hex = encode_hex_lower(&hasher.finalize());
     format!("upload_idem:{}:{hex}", ns.as_str())
+}
+
+fn hash_idem_path(hasher: &mut Sha256, path: &Path) {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    hasher.update((bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
 }
 
 #[cfg(test)]
@@ -505,6 +507,45 @@ mod tests {
         let k1 = compute_upload_idem_key(&ns, &target, None, "cap", &direct_items);
         let k2 = compute_upload_idem_key(&ns, &target, None, "cap", &dotted_items);
         assert_eq!(k1, k2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn upload_idem_key_distinguishes_non_utf8_paths() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let first = tmp
+            .path()
+            .join(OsString::from_vec(b"clip_\xff.bin".to_vec()));
+        let second = tmp
+            .path()
+            .join(OsString::from_vec(b"clip_\xfe.bin".to_vec()));
+        if std::fs::write(&first, b"payload").is_err() {
+            return;
+        }
+        std::fs::write(&second, b"payload").expect("write second");
+        let first_items: Vec<_> = collect_upload_files(&[first], &[], &[])
+            .expect("collect first")
+            .into_iter()
+            .map(|f| prepare_upload_item(f, false).expect("prepare first"))
+            .collect();
+        let second_items: Vec<_> = collect_upload_files(&[second], &[], &[])
+            .expect("collect second")
+            .into_iter()
+            .map(|f| prepare_upload_item(f, false).expect("prepare second"))
+            .collect();
+        let ns = Namespace::default();
+        let target = PeerRefData {
+            kind: PeerIdKind::User,
+            id: 42,
+            access_hash: None,
+        };
+        assert_ne!(
+            compute_upload_idem_key(&ns, &target, None, "cap", &first_items),
+            compute_upload_idem_key(&ns, &target, None, "cap", &second_items)
+        );
     }
 
     #[cfg(unix)]
