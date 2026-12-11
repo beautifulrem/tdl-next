@@ -167,10 +167,10 @@ async fn resolve_cdn_hashes(
             .collect();
     }
     let mut all = build_cdn_hashes_for_token(file_token, shared).await;
+    if let Some(off) = min_offset {
+        all.retain(|tl::enums::FileHash::Hash(h)| h.offset >= off);
+    }
     if let Some(cap) = faults.partial_cdn_hashes_max_blocks {
-        if let Some(off) = min_offset {
-            all.retain(|tl::enums::FileHash::Hash(h)| h.offset >= off);
-        }
         all.truncate(cap);
     }
     all
