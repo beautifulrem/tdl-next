@@ -9,7 +9,7 @@ use crate::fs_sec::{
 };
 
 /// Latest schema migration version applied when opening storage.
-pub const LATEST_SCHEMA_VERSION: u32 = 3;
+pub const LATEST_SCHEMA_VERSION: u32 = 4;
 
 /// The cumulative schema: every table and index as of [`LATEST_SCHEMA_VERSION`].
 const SCHEMA_SQL: &str = include_str!("schema.sql");
@@ -41,6 +41,11 @@ const MIGRATIONS: &[Migration] = &[
              DELETE FROM config_audit
                  WHERE namespace NOT IN (SELECT namespace FROM namespaces);",
         ],
+    },
+    Migration {
+        version: 4,
+        name: "lossless_transfer_paths",
+        steps: &[],
     },
 ];
 
