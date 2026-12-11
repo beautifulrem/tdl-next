@@ -13,7 +13,7 @@ use crate::CancelToken;
 use crate::error::EngineError;
 use crate::events::{EngineEvent, RateLimitKind, TaskProgressSnapshot};
 use crate::pool::DcPoolCoordinator;
-use crate::rate_limit::flood_retry_budget_exhausted;
+use crate::rate_limit::{clamp_cooldown_secs, flood_retry_budget_exhausted};
 
 /// Parameters for a single download chunk fetch (CDN or master DC).
 struct ChunkFetchParams<'a> {
@@ -714,6 +714,7 @@ impl TransferKernel {
         if cancel.is_cancelled() {
             return Err(EngineError::Canceled);
         }
+        let seconds = clamp_cooldown_secs(seconds);
         let wait = Duration::from_secs(u64::from(seconds));
         let until_ms = now_unix_ms().saturating_add(i64::from(seconds).saturating_mul(1000));
         self.apply_rate_limit_transition(
