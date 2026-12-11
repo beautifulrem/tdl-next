@@ -318,27 +318,14 @@ impl Worker {
     /// Installs release `version` in the background, when this copy replaces itself.
     fn install_update(&mut self, version: String) {
         let Some(notifier) = &self.update_notifier else {
-            let tx = self.ctx.tx.clone();
-            self.update_tasks.spawn(async move {
-                let _ = tx
-                    .send(WorkerUpdate::UpdateFailed {
-                        version,
-                        message: "self-update is unavailable in this session".to_string(),
-                    })
-                    .await;
-            });
+            self.spawn_update_failure(version, "self-update is unavailable in this session");
             return;
         };
         if notifier.channel().route(&version) != UpdateRoute::SelfUpdate {
-            let tx = self.ctx.tx.clone();
-            self.update_tasks.spawn(async move {
-                let _ = tx
-                    .send(WorkerUpdate::UpdateFailed {
-                        version,
-                        message: "this installation is managed externally; update via its package manager".to_string(),
-                    })
-                    .await;
-            });
+            self.spawn_update_failure(
+                version,
+                "this installation is managed externally; update via its package manager",
+            );
             return;
         }
         self.update_tasks.spawn(update::install_update(
@@ -348,6 +335,18 @@ impl Worker {
             self.ctx.tx.clone(),
             self.cancel.child_token(),
         ));
+    }
+
+    fn spawn_update_failure(&mut self, version: String, message: &'static str) {
+        let tx = self.ctx.tx.clone();
+        self.update_tasks.spawn(async move {
+            let _ = tx
+                .send(WorkerUpdate::UpdateFailed {
+                    version,
+                    message: message.to_string(),
+                })
+                .await;
+        });
     }
 
     fn spawn_task_control(&mut self, id: TransferId, action: TaskControlAction) {
