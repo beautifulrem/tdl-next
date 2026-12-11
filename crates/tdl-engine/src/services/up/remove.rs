@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use tdl_core::TransferId;
 use tdl_protocol::encode_hex_lower;
 use tdl_storage::{decode_path, encode_path};
@@ -158,7 +159,7 @@ fn execute_removal(
     }
     let meta = std::fs::symlink_metadata(quarantine)
         .map_err(|e| EngineError::from_io_with_path(quarantine.display().to_string(), e))?;
-    if !meta.file_type().is_symlink() && meta.is_file() && identity.matches(&meta) {
+    if !meta.file_type().is_symlink() && meta.is_file() && identity.matches(quarantine, &meta) {
         std::fs::remove_file(quarantine)
             .map_err(|e| EngineError::from_io_with_path(quarantine.display().to_string(), e))?;
         return Ok(RemovalOutcome::Removed);
@@ -180,7 +181,7 @@ fn recover_entry(
                     .map_err(|e| EngineError::from_io_with_path(source.display().to_string(), e))?;
                 if !source_meta.file_type().is_symlink()
                     && source_meta.is_file()
-                    && identity.matches(&source_meta)
+                    && identity.matches(source, &source_meta)
                 {
                     execute_removal(source, quarantine, identity)?;
                 }
@@ -200,7 +201,7 @@ fn recover_entry(
             quarantine.display()
         )));
     }
-    if meta.is_file() && identity.matches(&meta) {
+    if meta.is_file() && identity.matches(quarantine, &meta) {
         std::fs::remove_file(quarantine)
             .map_err(|e| EngineError::from_io_with_path(quarantine.display().to_string(), e))?;
         return Ok(());
@@ -213,7 +214,7 @@ fn recover_entry(
                 .map_err(|e| EngineError::from_io_with_path(source.display().to_string(), e))?;
             if !source_meta.file_type().is_symlink()
                 && source_meta.is_file()
-                && identity.matches(&source_meta)
+                && identity.matches(source, &source_meta)
             {
                 execute_removal(source, quarantine, identity)?;
             }
