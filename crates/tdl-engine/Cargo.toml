@@ -41,6 +41,8 @@ zip.workspace = true
 rustix.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+cap-primitives.workspace = true
+io-lifetimes.workspace = true
 same-file.workspace = true
 
 [dev-dependencies]

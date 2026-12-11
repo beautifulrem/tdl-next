@@ -354,8 +354,6 @@ fn remove_tdata_account_files_safe(tdata_dir: &Path, file_key: &str) -> Result<(
 }
 
 fn open_tdata_root(tdata_dir: &Path) -> Result<cap_std::fs::Dir, EngineError> {
-    use cap_fs_ext::DirExt as _;
-
     let path = crate::disk::strip_trailing_for_lstat(tdata_dir);
     let parent = path
         .parent()
@@ -369,9 +367,52 @@ fn open_tdata_root(tdata_dir: &Path) -> Result<cap_std::fs::Dir, EngineError> {
     })?;
     let parent_dir = cap_std::fs::Dir::open_ambient_dir(parent, cap_std::ambient_authority())
         .map_err(|e| EngineError::from_io_with_path(parent.display().to_string(), e))?;
-    parent_dir
-        .open_dir_nofollow(name)
+    open_tdata_dir_nofollow(&parent_dir, Path::new(name))
         .map_err(|e| EngineError::from_io_with_path(path.display().to_string(), e))
+}
+
+fn open_tdata_dir_nofollow(
+    parent: &cap_std::fs::Dir,
+    name: &Path,
+) -> std::io::Result<cap_std::fs::Dir> {
+    #[cfg(unix)]
+    {
+        use cap_fs_ext::DirExt as _;
+        parent.open_dir_nofollow(name)
+    }
+    #[cfg(windows)]
+    {
+        use cap_primitives::fs::{OpenOptions, OpenOptionsExt as _, open};
+        use io_lifetimes::AsFilelike as _;
+        use std::os::windows::fs::MetadataExt;
+
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+        const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+
+        let mut options = OpenOptions::new();
+        options
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+        let file = open(&parent.as_filelike_view::<std::fs::File>(), name, &options)?;
+        let meta = file.metadata()?;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !meta.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "tdata directory changed to a non-directory or reparse point during open",
+            ));
+        }
+        Ok(cap_std::fs::Dir::from_std_file(file))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        use cap_fs_ext::DirExt as _;
+        parent.open_dir_nofollow(name)
+    }
 }
 
 fn remove_non_symlink_path_at(
@@ -404,20 +445,18 @@ fn remove_dir_no_symlinks_at(
     name: &Path,
     depth: usize,
 ) -> Result<(), EngineError> {
-    use cap_fs_ext::DirExt as _;
-
     if depth > MAX_TDATA_DIR_DEPTH {
         return Err(EngineError::UnsafePath(format!(
             "tdata directory nesting exceeded limit ({MAX_TDATA_DIR_DEPTH}) at '{}'",
             name.display()
         )));
     }
-    let dir = parent
-        .open_dir_nofollow(name)
+    let dir = open_tdata_dir_nofollow(parent, name)
         .map_err(|e| EngineError::from_io_with_path(name.display().to_string(), e))?;
     let entries = dir
         .entries()
         .map_err(|e| EngineError::from_io_with_path(name.display().to_string(), e))?;
+    let mut children = Vec::new();
     for entry in entries {
         let entry =
             entry.map_err(|e| EngineError::from_io_with_path(name.display().to_string(), e))?;
@@ -431,6 +470,9 @@ fn remove_dir_no_symlinks_at(
                 child_name.display()
             )));
         }
+        children.push((child_name, meta));
+    }
+    for (child_name, meta) in children {
         if meta.is_dir() {
             remove_dir_no_symlinks_at(&dir, &child_name, depth + 1)?;
         } else {
