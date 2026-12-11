@@ -226,7 +226,14 @@ impl SafePath {
     /// and Windows reserved names.
     pub fn resolve_contained(base_dir: &Path, rel_path: &Path) -> Result<Self, CoreError> {
         let segments = parse_and_validate_relative(rel_path)?;
-        Self::resolve_contained_segments(base_dir, &segments)
+        Self::resolve_contained_segments(base_dir, &segments, false)
+    }
+
+    /// Resolves `rel_path` to an existing directory strictly inside `base_dir`, with the same
+    /// traversal and symlink protections as [`Self::resolve_contained`].
+    pub fn resolve_contained_dir(base_dir: &Path, rel_path: &Path) -> Result<Self, CoreError> {
+        let segments = parse_and_validate_relative(rel_path)?;
+        Self::resolve_contained_segments(base_dir, &segments, true)
     }
 
     /// Validates `rel_path`, creates `base_dir` if it does not yet exist, then resolves `rel_path`
@@ -237,10 +244,14 @@ impl SafePath {
     ) -> Result<Self, CoreError> {
         let segments = parse_and_validate_relative(rel_path)?;
         std::fs::create_dir_all(base_dir)?;
-        Self::resolve_contained_segments(base_dir, &segments)
+        Self::resolve_contained_segments(base_dir, &segments, false)
     }
 
-    fn resolve_contained_segments(base_dir: &Path, segments: &[String]) -> Result<Self, CoreError> {
+    fn resolve_contained_segments(
+        base_dir: &Path,
+        segments: &[String],
+        allow_dir_last: bool,
+    ) -> Result<Self, CoreError> {
         let canon_base = std::fs::canonicalize(base_dir).map_err(|e| {
             CoreError::UnsafePath(format!(
                 "cannot canonicalize base directory '{}': {e}",
@@ -256,7 +267,7 @@ impl SafePath {
         }
 
         let root = Dir::open_ambient_dir(&canon_base, ambient_authority())?;
-        let resolved_path = walk_and_verify_contained(&canon_base, segments)?;
+        let resolved_path = walk_and_verify_contained(&canon_base, segments, allow_dir_last)?;
         let mut clean_rel = PathBuf::new();
         for seg in segments {
             clean_rel.push(seg);
@@ -330,7 +341,7 @@ impl SafePath {
     /// Re-verifies every existing segment inside `base_dir` to detect symlink swaps prior to rename/open.
     pub fn reverify(&self) -> Result<(), CoreError> {
         let segments = parse_and_validate_relative(&self.relative_path)?;
-        let verified = walk_and_verify_contained(&self.canon_base, &segments)?;
+        let verified = walk_and_verify_contained(&self.canon_base, &segments, false)?;
         if verified != self.resolved_path {
             return Err(CoreError::UnsafePath(
                 "resolved path changed during reverification".to_string(),
@@ -354,15 +365,13 @@ impl SafePath {
     }
 
     fn remove_file_checked(&self, expected: Option<&std::fs::Metadata>) -> Result<bool, CoreError> {
-        use cap_fs_ext::DirExt as _;
-
         let segments = parse_and_validate_relative(&self.relative_path)?;
         let (name, parents) = segments
             .split_last()
             .ok_or_else(|| CoreError::UnsafePath("empty relative path".to_string()))?;
         let mut parent = self.root.try_clone()?;
         for segment in parents {
-            parent = parent.open_dir_nofollow(segment)?;
+            parent = open_dir_nofollow_deletable(&parent, Path::new(segment))?;
         }
         let name = Path::new(name);
         let meta = match parent.symlink_metadata(name) {
@@ -405,6 +414,20 @@ impl SafePath {
         Ok(true)
     }
 
+    /// Removes an existing directory tree through capability-relative handles, refusing
+    /// symlinks at every level. Returns `false` when the directory is already absent.
+    pub fn remove_dir_tree_checked(&self) -> Result<bool, CoreError> {
+        let segments = parse_and_validate_relative(&self.relative_path)?;
+        let (name, parents) = segments
+            .split_last()
+            .ok_or_else(|| CoreError::UnsafePath("empty relative path".to_string()))?;
+        let mut parent = self.root.try_clone()?;
+        for segment in parents {
+            parent = open_dir_nofollow_deletable(&parent, Path::new(segment))?;
+        }
+        remove_dir_tree_at(&parent, Path::new(name), 0)
+    }
+
     /// Creates parent directories safely, reverifies containment, and atomically creates a new file
     /// for reading and writing. Existing files and final-path symlinks are refused.
     pub fn open_staged_new(&self) -> Result<File, CoreError> {
@@ -424,6 +447,100 @@ impl SafePath {
             .root
             .open_with(&self.relative_path, &options)?
             .into_std())
+    }
+}
+
+fn open_dir_nofollow_deletable(parent: &Dir, name: &Path) -> std::io::Result<Dir> {
+    #[cfg(unix)]
+    {
+        use cap_fs_ext::DirExt as _;
+        parent.open_dir_nofollow(name)
+    }
+    #[cfg(windows)]
+    {
+        use cap_primitives::fs::{OpenOptions, OpenOptionsExt as _, open};
+        use io_lifetimes::AsFilelike as _;
+        use std::os::windows::fs::MetadataExt;
+
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+        const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+
+        let mut options = OpenOptions::new();
+        options
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+        let file = open(&parent.as_filelike_view::<std::fs::File>(), name, &options)?;
+        let meta = file.metadata()?;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !meta.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "directory changed to a non-directory or reparse point during open",
+            ));
+        }
+        Ok(Dir::from_std_file(file))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        use cap_fs_ext::DirExt as _;
+        parent.open_dir_nofollow(name)
+    }
+}
+
+const MAX_REMOVED_TREE_DEPTH: usize = 64;
+
+fn remove_dir_tree_at(parent: &Dir, name: &Path, depth: usize) -> Result<bool, CoreError> {
+    if depth > MAX_REMOVED_TREE_DEPTH {
+        return Err(CoreError::UnsafePath(format!(
+            "directory removal nesting exceeded limit ({MAX_REMOVED_TREE_DEPTH}) at '{}'",
+            name.display()
+        )));
+    }
+    let meta = match parent.symlink_metadata(name) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err.into()),
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(CoreError::UnsafePath(format!(
+            "refusing to remove non-directory or symlink '{}'",
+            name.display()
+        )));
+    }
+    let dir = open_dir_nofollow_deletable(parent, name)?;
+    let entries = dir.entries()?;
+    let mut children = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let child_name = PathBuf::from(entry.file_name());
+        let child_type = entry.file_type()?;
+        if child_type.is_symlink() {
+            return Err(CoreError::UnsafePath(format!(
+                "refusing to remove symlink inside directory '{}'",
+                child_name.display()
+            )));
+        }
+        children.push((child_name, child_type));
+    }
+    for (child_name, child_type) in children {
+        if child_type.is_dir() {
+            remove_dir_tree_at(&dir, &child_name, depth + 1)?;
+        } else {
+            match dir.remove_file(&child_name) {
+                Ok(()) => {}
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+    match parent.remove_dir(name) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err.into()),
     }
 }
 
@@ -536,6 +653,7 @@ fn check_contained_segment(
     canon_base: &Path,
     next: &Path,
     is_last: bool,
+    allow_dir_last: bool,
     attempts: &mut u8,
 ) -> Result<SegmentStep, CoreError> {
     let meta = match std::fs::symlink_metadata(next) {
@@ -556,7 +674,7 @@ fn check_contained_segment(
             next.display()
         )));
     }
-    if is_last && !meta.is_file() {
+    if is_last && !((allow_dir_last && meta.is_dir()) || (!allow_dir_last && meta.is_file())) {
         let detail = if meta.is_dir() {
             "is a directory"
         } else {
@@ -597,7 +715,11 @@ fn check_contained_segment(
     Ok(SegmentStep::Verified)
 }
 
-fn walk_and_verify_contained(canon_base: &Path, segments: &[String]) -> Result<PathBuf, CoreError> {
+fn walk_and_verify_contained(
+    canon_base: &Path,
+    segments: &[String],
+    allow_dir_last: bool,
+) -> Result<PathBuf, CoreError> {
     let mut cur = canon_base.to_path_buf();
     let last_idx = segments.len() - 1;
 
@@ -605,7 +727,13 @@ fn walk_and_verify_contained(canon_base: &Path, segments: &[String]) -> Result<P
         let next = cur.join(seg);
         let mut attempts = 0u8;
         let missing_tail = loop {
-            match check_contained_segment(canon_base, &next, idx == last_idx, &mut attempts)? {
+            match check_contained_segment(
+                canon_base,
+                &next,
+                idx == last_idx,
+                allow_dir_last,
+                &mut attempts,
+            )? {
                 SegmentStep::Verified => break false,
                 SegmentStep::Missing => break true,
                 SegmentStep::Retry => continue,
@@ -722,6 +850,47 @@ mod tests {
         assert_eq!(
             std::fs::read(safe.as_path()).expect("read replacement"),
             b"replacement"
+        );
+    }
+
+    #[test]
+    fn remove_dir_tree_checked_removes_nested_entries() {
+        let tmp = tempdir().expect("tempdir");
+        let base = tmp.path().join("dl");
+        let tree = base.join("extension");
+        std::fs::create_dir_all(&base).expect("base");
+        let safe = SafePath::resolve_contained(&base, Path::new("extension")).expect("contained");
+        std::fs::create_dir_all(tree.join("nested")).expect("mkdir");
+        std::fs::write(tree.join("nested/file.bin"), b"data").expect("write");
+
+        assert!(safe.remove_dir_tree_checked().expect("remove tree"));
+        assert!(!tree.exists());
+        assert!(!safe.remove_dir_tree_checked().expect("already absent"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_dir_tree_checked_rejects_symlinks_without_touching_targets() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempdir().expect("tempdir");
+        let base = tmp.path().join("dl");
+        let tree = base.join("extension");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&base).expect("base");
+        let safe = SafePath::resolve_contained(&base, Path::new("extension")).expect("contained");
+        std::fs::create_dir_all(&tree).expect("mkdir tree");
+        std::fs::create_dir_all(&outside).expect("mkdir outside");
+        std::fs::write(outside.join("keep"), b"keep").expect("write keep");
+        symlink(&outside, tree.join("link")).expect("symlink");
+
+        assert!(matches!(
+            safe.remove_dir_tree_checked(),
+            Err(CoreError::UnsafePath(_))
+        ));
+        assert_eq!(
+            std::fs::read(outside.join("keep")).expect("read keep"),
+            b"keep"
         );
     }
 

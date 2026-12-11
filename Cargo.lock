@@ -3393,7 +3393,9 @@ name = "tdl-core"
 version = "0.1.6"
 dependencies = [
  "cap-fs-ext",
+ "cap-primitives",
  "cap-std",
+ "io-lifetimes 3.0.2",
  "md5",
  "pbkdf2",
  "proptest",
