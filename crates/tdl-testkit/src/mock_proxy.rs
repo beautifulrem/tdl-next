@@ -446,6 +446,39 @@ async fn handle_socks5(
     Ok(())
 }
 
+const MAX_HTTP_CONNECT_LINE_BYTES: usize = 16 * 1024;
+
+async fn read_http_connect_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+) -> io::Result<Option<String>> {
+    let mut bytes = Vec::new();
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if bytes.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        let newline = available.iter().position(|byte| *byte == b'\n');
+        let take = newline.map_or(available.len(), |idx| idx + 1);
+        bytes.extend_from_slice(&available[..take]);
+        reader.consume(take);
+        if newline.is_some() || bytes.len() > MAX_HTTP_CONNECT_LINE_BYTES {
+            break;
+        }
+    }
+    if bytes.len() > MAX_HTTP_CONNECT_LINE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "HTTP CONNECT line exceeds limit",
+        ));
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "HTTP CONNECT line is not UTF-8"))
+}
+
 fn split_connect_authority(authority: &str) -> Result<(String, u16), String> {
     if let Some(rest) = authority.strip_prefix('[') {
         let (host, port_s) = rest
@@ -471,24 +504,24 @@ async fn handle_http_connect<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let (method, target, proxy_auth) = {
+    let request = async {
         let mut reader = BufReader::new(&mut stream);
-        let mut req_line = String::new();
-        reader
-            .read_line(&mut req_line)
+        let req_line = read_http_connect_line(&mut reader)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())?
+            .unwrap_or_default();
         let mut parts = req_line.split_whitespace();
         let method = parts.next().unwrap_or_default().to_string();
         let target = parts.next().unwrap_or_default().to_string();
         let mut proxy_auth: Option<String> = None;
         for _ in 0..128 {
-            let mut line = String::new();
-            let n = reader
-                .read_line(&mut line)
+            let Some(line) = read_http_connect_line(&mut reader)
                 .await
-                .map_err(|e| e.to_string())?;
-            if n == 0 || line == "\r\n" || line == "\n" {
+                .map_err(|e| e.to_string())?
+            else {
+                break;
+            };
+            if line == "\r\n" || line == "\n" {
                 break;
             }
             if let Some((k, v)) = line.split_once(':')
@@ -497,7 +530,18 @@ where
                 proxy_auth = Some(v.trim().to_string());
             }
         }
-        (method, target, proxy_auth)
+        Ok::<_, String>((method, target, proxy_auth))
+    }
+    .await;
+    let (method, target, proxy_auth) = match request {
+        Ok(request) => request,
+        Err(error) => {
+            let _ = stream
+                .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+                .await;
+            let _ = stream.flush().await;
+            return Err(error);
+        }
     };
 
     if !method.eq_ignore_ascii_case("CONNECT") || target.is_empty() {
@@ -568,4 +612,28 @@ where
         }
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn http_connect_lines_are_bounded() {
+        let valid = "CONNECT example.com:443 HTTP/1.1\r\n";
+        let mut reader = BufReader::new(std::io::Cursor::new(valid));
+        assert_eq!(
+            read_http_connect_line(&mut reader)
+                .await
+                .expect("valid line"),
+            Some(valid.to_string())
+        );
+
+        let oversized = format!("{}\n", "x".repeat(MAX_HTTP_CONNECT_LINE_BYTES + 1));
+        let mut reader = BufReader::new(std::io::Cursor::new(oversized));
+        let err = read_http_connect_line(&mut reader)
+            .await
+            .expect_err("oversized line must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
 }
