@@ -171,11 +171,9 @@ pub(super) fn matches_existing_post_rewrite(
 }
 
 fn file_matches_size(path: &Path, expected_size: Option<u64>) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|meta| metadata_matches_size(&meta, expected_size))
-}
-
-fn metadata_matches_size(meta: &std::fs::Metadata, expected_size: Option<u64>) -> bool {
-    meta.is_file() && expected_size.is_none_or(|expected| meta.len() == expected)
+    std::fs::symlink_metadata(path).is_ok_and(|meta| {
+        meta.is_file() && expected_size.is_none_or(|expected| meta.len() == expected)
+    })
 }
 
 pub(crate) fn maybe_rewrite_ext(
