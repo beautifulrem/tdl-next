@@ -19,8 +19,8 @@ use crate::models::{
 };
 use crate::pool::WalReadPool;
 use crate::queries::{
-    query_all_namespaces, query_app_metadata, query_journal_mode, query_namespace,
-    query_schema_version,
+    query_all_namespaces, query_app_metadata, query_app_metadata_prefix, query_journal_mode,
+    query_namespace, query_schema_version,
 };
 use crate::reconcile::reconcile_storage;
 use crate::writer::{
@@ -352,6 +352,18 @@ impl StorageHandle {
         self.inner
             .read_pool
             .query(move |conn| query_app_metadata(conn, &key_str))
+            .await
+    }
+
+    /// Loads all metadata entries whose keys start with `prefix`.
+    pub async fn list_app_metadata_prefix(
+        &self,
+        prefix: &str,
+    ) -> Result<Vec<(String, String)>, StorageError> {
+        let prefix = prefix.to_string();
+        self.inner
+            .read_pool
+            .query(move |conn| query_app_metadata_prefix(conn, &prefix))
             .await
     }
 

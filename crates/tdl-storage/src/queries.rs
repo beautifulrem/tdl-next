@@ -243,6 +243,17 @@ pub(crate) fn query_app_metadata(
     Ok(stmt.query_row(params![key], |r| r.get(0)).optional()?)
 }
 
+pub(crate) fn query_app_metadata_prefix(
+    conn: &Connection,
+    prefix: &str,
+) -> Result<Vec<(String, String)>, StorageError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT key, value_json FROM app_metadata WHERE substr(key, 1, length(?1)) = ?1 ORDER BY key;",
+    )?;
+    let rows = stmt.query_map([prefix], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+}
+
 pub(crate) fn query_journal_mode(conn: &Connection) -> Result<String, StorageError> {
     Ok(conn.query_row("PRAGMA journal_mode;", [], |r| r.get(0))?)
 }

@@ -34,6 +34,7 @@ pub use models::{
     StorageOptions, TaskClaimOutcome, TaskClaimPrecondition, TaskClaimSpec, TaskStateUpdateOutcome,
     TransferHistoryEntry, compute_part_header_crc32,
 };
+pub use path_codec::{decode_path, encode_path};
 pub use reconcile::validate_part_for_resume;
 pub use secrets::{
     AccountCredentials, SecretBackendKind, SecretBackendMode, SecretBackendStatus, SecretStore,
