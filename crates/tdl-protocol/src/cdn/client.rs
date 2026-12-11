@@ -719,7 +719,7 @@ fn verify_and_slice_chunk(
     limit: i32,
     hashes: &[FileHashEntry],
 ) -> Result<DownloadChunk, ProtocolError> {
-    if matches!(coverage, HashCoverage::Missing) {
+    if matches!(coverage, HashCoverage::Missing) || offset < fetch_start || req_end > fetch_end {
         return Err(ProtocolError::CdnHashMismatch {
             offset,
             limit: limit as usize,
@@ -745,6 +745,12 @@ fn verify_and_slice_chunk(
     full_plaintext.truncate(rel_end);
     if rel_start > 0 {
         full_plaintext.drain(..rel_start);
+    }
+    if full_plaintext.len() != limit as usize {
+        return Err(ProtocolError::CdnHashMismatch {
+            offset: offset.saturating_add(full_plaintext.len() as u64),
+            limit: (limit as usize).saturating_sub(full_plaintext.len()),
+        });
     }
     Ok(DownloadChunk {
         offset,
@@ -1015,7 +1021,7 @@ mod tests {
             },
         ];
         let err_b = verify_and_slice_chunk(
-            block,
+            block.clone(),
             HashCoverage::Missing,
             (0, 524_288),
             (0, 524_288),
@@ -1025,6 +1031,26 @@ mod tests {
         .expect_err("Missing coverage across hash gap must fail closed on short read");
         assert!(matches!(
             err_b,
+            ProtocolError::CdnHashMismatch {
+                offset: 0,
+                limit: 524_288
+            }
+        ));
+        // Scenario C: partial coverage must not return a successful short prefix.
+        let err_c = verify_and_slice_chunk(
+            block,
+            HashCoverage::Partial {
+                fetch_start: 0,
+                covered_until: 131_072,
+            },
+            (0, 131_072),
+            (0, 524_288),
+            524_288,
+            &hashes_b[..1],
+        )
+        .expect_err("Partial coverage must fail instead of returning a prefix");
+        assert!(matches!(
+            err_c,
             ProtocolError::CdnHashMismatch {
                 offset: 0,
                 limit: 524_288
