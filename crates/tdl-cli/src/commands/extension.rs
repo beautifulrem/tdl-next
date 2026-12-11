@@ -3,7 +3,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use tdl_core::{AppConfig, validate_path_segment};
+use tdl_core::{AppConfig, SafePath, validate_path_segment};
 
 use crate::cli::{ExtensionArgs, ExtensionCommands};
 use crate::exit_code::{CliError, CliExit};
@@ -195,7 +195,7 @@ async fn run_remove(
     if !dry_run {
         tokio::task::spawn_blocking(move || -> Result<(), CliError> {
             for dir in dirs {
-                fs::remove_dir_all(&dir)?;
+                dir.remove_dir_tree_checked()?;
             }
             Ok(())
         })
@@ -316,7 +316,7 @@ fn collect_legacy_extension_dirs(
     data_dir: &Path,
     ext_root: &Path,
     name: &str,
-) -> Result<Vec<PathBuf>, CliError> {
+) -> Result<Vec<SafePath>, CliError> {
     let root_meta = match fs::symlink_metadata(ext_root) {
         Ok(m) => m,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -356,7 +356,13 @@ fn collect_legacy_extension_dirs(
             }
             if meta.is_dir() {
                 ensure_direct_child_of(&canon_root, &dir)?;
-                dirs_to_remove.push(dir);
+                let file_name = dir.file_name().ok_or_else(|| {
+                    CliError::Usage(format!("invalid extension path '{}'", dir.display()))
+                })?;
+                dirs_to_remove.push(SafePath::resolve_contained_dir(
+                    &canon_root,
+                    Path::new(file_name),
+                )?);
             }
         }
     }
@@ -373,12 +379,12 @@ fn collect_legacy_extension_removals(
     data_dir: &Path,
     ext_root: &Path,
     names: &[String],
-) -> Result<Vec<PathBuf>, CliError> {
+) -> Result<Vec<SafePath>, CliError> {
     let mut dirs = Vec::new();
     let mut seen = HashSet::new();
     for name in names {
         for dir in collect_legacy_extension_dirs(data_dir, ext_root, name)? {
-            if seen.insert(dir.clone()) {
+            if seen.insert(dir.as_path().to_path_buf()) {
                 dirs.push(dir);
             }
         }
@@ -414,7 +420,7 @@ mod tests {
         let dirs =
             collect_legacy_extension_dirs(tmp.path(), &ext_root, "alpha").expect("collect alpha");
         for dir in dirs {
-            fs::remove_dir_all(&dir).expect("remove alpha");
+            dir.remove_dir_tree_checked().expect("remove alpha");
         }
         assert!(!ext_root.join("tdl-alpha").exists());
         assert!(ext_root.join("stray.txt").exists());
@@ -447,7 +453,11 @@ mod tests {
             &["alpha".to_string(), "tdl-alpha".to_string()],
         )
         .expect("collect aliases");
-        assert_eq!(dirs, vec![ext_root.join("tdl-alpha")]);
+        assert_eq!(dirs.len(), 1);
+        assert_eq!(
+            dirs[0].as_path().file_name().and_then(|name| name.to_str()),
+            Some("tdl-alpha")
+        );
     }
 
     #[tokio::test]
@@ -472,6 +482,35 @@ mod tests {
         .await
         .expect_err("dry-run must reject missing entries");
         assert!(err.to_string().contains("not found"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_uses_retained_root_after_extensions_directory_is_swapped() {
+        use std::os::unix::fs::symlink;
+
+        let data = tempfile::tempdir().expect("data");
+        let outside = tempfile::tempdir().expect("outside");
+        let ext_root = data.path().join("extensions");
+        fs::create_dir_all(ext_root.join("tdl-alpha")).expect("create alpha");
+        fs::write(ext_root.join("tdl-alpha/file"), b"old").expect("write old");
+        fs::create_dir_all(outside.path().join("tdl-alpha")).expect("create outside");
+        fs::write(outside.path().join("tdl-alpha/keep"), b"keep").expect("write keep");
+        let dirs =
+            collect_legacy_extension_removals(data.path(), &ext_root, &["alpha".to_string()])
+                .expect("preflight");
+
+        let original_root = data.path().join("extensions-old");
+        fs::rename(&ext_root, &original_root).expect("rename root");
+        symlink(outside.path(), &ext_root).expect("swap root");
+        for dir in dirs {
+            dir.remove_dir_tree_checked().expect("remove retained tree");
+        }
+        assert!(!original_root.join("tdl-alpha").exists());
+        assert_eq!(
+            fs::read(outside.path().join("tdl-alpha/keep")).expect("read keep"),
+            b"keep"
+        );
     }
 
     #[cfg(unix)]
