@@ -216,6 +216,8 @@ fn negative_topic_and_reply_flags_fail_with_usage_exit_code_2() {
 #[test]
 fn extension_subcommands_honor_json_and_jsonl_output_contracts() {
     let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(tmp.path().join("extensions/tdl-foo"))
+        .expect("create legacy extension");
 
     for (args, expected_code, expected_action) in [
         (
