@@ -126,8 +126,17 @@ impl SecretStore {
         };
 
         let aad = self.vault_aad(&raw[0..41]);
-        let plaintext =
-            aead_open_chacha20(&key, nonce_bytes, &aad, ciphertext).ok_or_else(|| {
+        let plaintext = aead_open_chacha20(&key, nonce_bytes, &aad, ciphertext)
+            .or_else(|| {
+                let legacy_hash = compute_legacy_dir_hash16(&self.canon_dir);
+                if legacy_hash == self.dir_hash16 {
+                    None
+                } else {
+                    let legacy_aad = self.vault_aad_with_hash(&raw[0..41], &legacy_hash);
+                    aead_open_chacha20(&key, nonce_bytes, &legacy_aad, ciphertext)
+                }
+            })
+            .ok_or_else(|| {
                 StorageError::VaultCorrupted(
                     "vault AEAD authentication failed (corrupted or wrong key)".to_string(),
                 )
@@ -228,9 +237,13 @@ impl SecretStore {
     }
 
     fn vault_aad(&self, header_prefix: &[u8]) -> Vec<u8> {
-        let mut aad = Vec::with_capacity(header_prefix.len() + self.dir_hash16.len() + 16);
+        self.vault_aad_with_hash(header_prefix, &self.dir_hash16)
+    }
+
+    fn vault_aad_with_hash(&self, header_prefix: &[u8], dir_hash: &str) -> Vec<u8> {
+        let mut aad = Vec::with_capacity(header_prefix.len() + dir_hash.len() + 16);
         aad.extend_from_slice(b"tdl-storage-vault-v1:");
-        aad.extend_from_slice(self.dir_hash16.as_bytes());
+        aad.extend_from_slice(dir_hash.as_bytes());
         aad.extend_from_slice(header_prefix);
         aad
     }
@@ -387,6 +400,30 @@ pub(crate) fn fill_random(
 }
 
 pub(super) fn compute_dir_hash16(canon_dir: &Path) -> String {
+    let hash = digest::digest(&digest::SHA256, canon_dir.as_os_str().as_encoded_bytes());
+    tdl_protocol::encode_hex_lower(&hash.as_ref()[..8])
+}
+
+fn compute_legacy_dir_hash16(canon_dir: &Path) -> String {
     let hash = digest::digest(&digest::SHA256, canon_dir.to_string_lossy().as_bytes());
     tdl_protocol::encode_hex_lower(&hash.as_ref()[..8])
+}
+
+#[cfg(all(test, unix))]
+mod path_hash_tests {
+    use super::*;
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    use std::path::PathBuf;
+
+    #[test]
+    fn non_utf8_directories_have_distinct_keyring_scopes() {
+        let first = PathBuf::from(OsString::from_vec(b"/tmp/data-\xff".to_vec()));
+        let second = PathBuf::from(OsString::from_vec(b"/tmp/data-\xfe".to_vec()));
+        assert_ne!(compute_dir_hash16(&first), compute_dir_hash16(&second));
+        assert_eq!(
+            compute_dir_hash16(Path::new("/tmp/data")),
+            compute_legacy_dir_hash16(Path::new("/tmp/data"))
+        );
+    }
 }
