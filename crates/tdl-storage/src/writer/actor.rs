@@ -45,7 +45,15 @@ fn checkpoint_truncate_impl(
     cfg: &WriterConfig,
     sidecar_ready: &mut bool,
 ) -> Result<(), StorageError> {
-    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+    let (busy, log_frames, checkpointed_frames): (i64, i64, i64) =
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?;
+    if busy != 0 {
+        return Err(StorageError::Sqlite(format!(
+            "WAL checkpoint busy: {busy} frames remain ({checkpointed_frames}/{log_frames} checkpointed)"
+        )));
+    }
     cfg.metrics
         .wal_checkpoint_count
         .fetch_add(1, Ordering::Relaxed);
@@ -453,6 +461,39 @@ mod tests {
             Duration::from_secs(2)
         );
         assert!(next_flush_backoff(Duration::ZERO, 1) >= Duration::from_millis(10));
+    }
+
+    #[test]
+    fn checkpoint_truncate_reports_busy_without_counting_success() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("tdln.sqlite");
+        let writer = crate::migrations::open_writer_connection(&db_path, 100).expect("open writer");
+        writer
+            .execute_batch("CREATE TABLE sample(value INTEGER); INSERT INTO sample VALUES (1);")
+            .expect("seed");
+        let reader = crate::migrations::open_reader_connection(&db_path).expect("open reader");
+        reader
+            .execute_batch("BEGIN; SELECT * FROM sample;")
+            .expect("pin read snapshot");
+        let cfg = WriterConfig {
+            db_path: db_path.clone(),
+            flush_interval: Duration::from_millis(20),
+            flush_batch_size: 16,
+            overlay: Arc::new(RwLock::new(HashMap::new())),
+            flush_seq: Arc::new(AtomicU64::new(0)),
+            metrics: Arc::new(AtomicMetrics::default()),
+        };
+        let mut sidecar_ready = false;
+
+        let err = checkpoint_truncate_impl(&writer, &cfg, &mut sidecar_ready)
+            .expect_err("pinned reader must busy the checkpoint");
+        assert!(matches!(err, StorageError::Sqlite(_)));
+        assert_eq!(cfg.metrics.wal_checkpoint_count.load(Ordering::Relaxed), 0);
+        assert!(!sidecar_ready);
+
+        reader.execute_batch("ROLLBACK;").expect("release snapshot");
+        checkpoint_truncate_impl(&writer, &cfg, &mut sidecar_ready).expect("checkpoint");
+        assert_eq!(cfg.metrics.wal_checkpoint_count.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]
