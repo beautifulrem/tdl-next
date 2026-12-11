@@ -183,13 +183,7 @@ pub(crate) async fn acquire_destination_lock(
     final_path: &Path,
     cancel: &CancelToken,
 ) -> Result<File, EngineError> {
-    let user = std::env::var_os("USER")
-        .or_else(|| std::env::var_os("USERNAME"))
-        .unwrap_or_default();
-    let scope = tdl_protocol::encode_hex_lower(&Sha256::digest(user.as_encoded_bytes()));
-    let lock_dir = std::env::temp_dir()
-        .join("tdl-next-locks")
-        .join(&scope[..16]);
+    let lock_dir = destination_lock_dir();
     tdl_storage::ensure_secure_dir(&lock_dir)?;
     let digest = Sha256::digest(final_path.as_os_str().as_encoded_bytes());
     let lock_path = lock_dir.join(format!(
@@ -213,6 +207,14 @@ pub(crate) async fn acquire_destination_lock(
             }
         }
     }
+}
+
+fn destination_lock_dir() -> std::path::PathBuf {
+    let user = std::env::var_os("USER")
+        .or_else(|| std::env::var_os("USERNAME"))
+        .unwrap_or_default();
+    let scope = tdl_protocol::encode_hex_lower(&Sha256::digest(user.as_encoded_bytes()));
+    std::env::temp_dir().join(format!("tdl-next-locks-{}", &scope[..16]))
 }
 
 #[cfg(unix)]
@@ -314,6 +316,18 @@ pub(crate) async fn stream_md5_hex(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn destination_lock_directory_is_private_and_per_user() {
+        let lock_dir = destination_lock_dir();
+        assert_eq!(lock_dir.parent(), Some(std::env::temp_dir().as_path()));
+        assert!(
+            lock_dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("tdl-next-locks-"))
+        );
+    }
 
     #[test]
     fn resolve_download_paths_handles_255_byte_filename_and_rejects_traversal() {
