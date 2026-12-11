@@ -503,7 +503,7 @@ async fn generate_auth_key_with_rsa_inner(
         .to_bytes(),
     );
     let client_sha: Zeroizing<[u8; 20]> = Zeroizing::new(Sha1::digest(&*client_inner).into());
-    let mut client_buf = Vec::with_capacity(20 + client_inner.len() + 16);
+    let mut client_buf = Zeroizing::new(Vec::with_capacity(20 + client_inner.len() + 16));
     client_buf.extend_from_slice(client_sha.as_ref());
     client_buf.extend_from_slice(&client_inner);
     let pad_len = (16 - (client_buf.len() % 16)) % 16;
@@ -515,7 +515,7 @@ async fn generate_auth_key_with_rsa_inner(
         sender.invoke(&tl::functions::SetClientDhParams {
             nonce: step1.nonce,
             server_nonce: step1.server_nonce,
-            encrypted_data: client_buf,
+            encrypted_data: std::mem::take(&mut *client_buf),
         }),
     )
     .await?
