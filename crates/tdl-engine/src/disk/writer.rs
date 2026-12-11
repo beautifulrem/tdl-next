@@ -423,7 +423,7 @@ fn create_and_preallocate_staging(
             && let Ok(actual) = same_file::Handle::from_path(paths.part_path.as_path())
             && actual == expected
         {
-            let _ = paths.part_path.remove_existing_file_checked(None);
+            let _ = paths.part_path.remove_existing_file_checked();
         }
         #[cfg(not(windows))]
         if let Some(meta) = created_meta {
