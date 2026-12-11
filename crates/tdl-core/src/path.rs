@@ -518,22 +518,28 @@ fn remove_dir_tree_at(parent: &Dir, name: &Path, depth: usize) -> Result<bool, C
         let entry = entry?;
         let child_name = PathBuf::from(entry.file_name());
         let child_type = entry.file_type()?;
-        if child_type.is_symlink() {
-            return Err(CoreError::UnsafePath(format!(
-                "refusing to remove symlink inside directory '{}'",
-                child_name.display()
-            )));
-        }
         children.push((child_name, child_type));
     }
     for (child_name, child_type) in children {
-        if child_type.is_dir() {
+        if child_type.is_dir() && !child_type.is_symlink() {
             remove_dir_tree_at(&dir, &child_name, depth + 1)?;
         } else {
             match dir.remove_file(&child_name) {
                 Ok(()) => {}
                 Err(err) if err.kind() == ErrorKind::NotFound => {}
-                Err(err) => return Err(err.into()),
+                Err(err) => {
+                    #[cfg(windows)]
+                    {
+                        // Directory symlinks require RemoveDirectoryW on Windows. Both
+                        // operations act on the link itself and never follow its target.
+                        match dir.remove_dir(&child_name) {
+                            Ok(()) => {}
+                            Err(_) => return Err(err.into()),
+                        }
+                    }
+                    #[cfg(not(windows))]
+                    return Err(err.into());
+                }
             }
         }
     }
@@ -870,7 +876,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn remove_dir_tree_checked_rejects_symlinks_without_touching_targets() {
+    fn remove_dir_tree_checked_unlinks_symlinks_without_touching_targets() {
         use std::os::unix::fs::symlink;
 
         let tmp = tempdir().expect("tempdir");
@@ -878,16 +884,15 @@ mod tests {
         let tree = base.join("extension");
         let outside = tmp.path().join("outside");
         std::fs::create_dir_all(&base).expect("base");
-        let safe = SafePath::resolve_contained(&base, Path::new("extension")).expect("contained");
+        let safe =
+            SafePath::resolve_contained_dir(&base, Path::new("extension")).expect("contained");
         std::fs::create_dir_all(&tree).expect("mkdir tree");
         std::fs::create_dir_all(&outside).expect("mkdir outside");
         std::fs::write(outside.join("keep"), b"keep").expect("write keep");
         symlink(&outside, tree.join("link")).expect("symlink");
 
-        assert!(matches!(
-            safe.remove_dir_tree_checked(),
-            Err(CoreError::UnsafePath(_))
-        ));
+        assert!(safe.remove_dir_tree_checked().expect("remove tree"));
+        assert!(!tree.exists());
         assert_eq!(
             std::fs::read(outside.join("keep")).expect("read keep"),
             b"keep"
