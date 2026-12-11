@@ -112,7 +112,9 @@ impl InstallChannel {
         let version = super::strip_v_prefix(version);
         match self {
             Self::Standalone => UpdateRoute::SelfUpdate,
-            Self::Node { manager, scope } => UpdateRoute::Command(node_command(*manager, *scope)),
+            Self::Node { manager, scope } => {
+                UpdateRoute::Command(node_command(*manager, *scope, version))
+            }
             Self::Cargo => UpdateRoute::Command(format!(
                 "cargo install --locked --git https://github.com/{UPDATE_REPO_OWNER}/{UPDATE_REPO_NAME}.git --tag v{version} tdl-cli"
             )),
@@ -144,8 +146,8 @@ impl InstallChannel {
     }
 }
 
-fn node_command(manager: NodeManager, scope: NodeScope) -> String {
-    let pkg = format!("{NPM_PACKAGE}@latest");
+fn node_command(manager: NodeManager, scope: NodeScope, version: &str) -> String {
+    let pkg = format!("{NPM_PACKAGE}@{version}");
     match (manager, scope) {
         (NodeManager::Npm, NodeScope::Global) => format!("npm install -g {pkg}"),
         (NodeManager::Npm, NodeScope::Project) => format!("npm install {pkg}"),
@@ -484,11 +486,11 @@ mod tests {
         );
         assert_eq!(
             node(NodeManager::Npm, NodeScope::Global).route("0.1.7"),
-            UpdateRoute::Command("npm install -g tdl-next@latest".to_string())
+            UpdateRoute::Command("npm install -g tdl-next@0.1.7".to_string())
         );
         assert_eq!(
             node(NodeManager::Bun, NodeScope::OneOff).route("0.1.7"),
-            UpdateRoute::Command("bunx tdl-next@latest".to_string())
+            UpdateRoute::Command("bunx tdl-next@0.1.7".to_string())
         );
         assert_eq!(
             InstallChannel::Cargo.route("v0.1.7"),
@@ -511,6 +513,24 @@ mod tests {
     }
 
     #[test]
+    fn node_routes_pin_the_requested_version_for_every_manager_and_scope() {
+        for manager in [
+            NodeManager::Npm,
+            NodeManager::Pnpm,
+            NodeManager::Bun,
+            NodeManager::Yarn,
+        ] {
+            for scope in [NodeScope::Global, NodeScope::Project, NodeScope::OneOff] {
+                let UpdateRoute::Command(command) = node(manager, scope).route("0.1.7") else {
+                    panic!("node route must be a command");
+                };
+                assert!(command.contains("tdl-next@0.1.7"), "{command}");
+                assert!(!command.contains("@latest"), "{command}");
+            }
+        }
+    }
+
+    #[test]
     fn only_package_managers_and_containers_keep_tdln_update_out() {
         assert!(InstallChannel::Standalone.self_updates());
         assert!(InstallChannel::Source.self_updates());
@@ -528,7 +548,7 @@ mod tests {
         );
         assert_eq!(
             node(NodeManager::Npm, NodeScope::Project).managed_update_hint("0.1.7"),
-            Some("npm install tdl-next@latest".to_string())
+            Some("npm install tdl-next@0.1.7".to_string())
         );
     }
 
