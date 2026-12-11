@@ -381,14 +381,13 @@ impl Worker {
 
     fn load_chat_media(&mut self, peer: tdl_protocol::PeerRefData, is_forum: bool) {
         self.spawn(move |c| async move {
-            let topics = if is_forum {
-                c.engine
-                    .backend()
-                    .list_forum_topics(&peer)
-                    .await
-                    .unwrap_or_default()
+            let (topics, topic_error) = if is_forum {
+                match c.engine.backend().list_forum_topics(&peer).await {
+                    Ok(topics) => (topics, None),
+                    Err(err) => (Vec::new(), Some(err.to_string())),
+                }
             } else {
-                Vec::new()
+                (Vec::new(), None)
             };
             let query = HistoryQuery {
                 limit: 50,
@@ -406,6 +405,10 @@ impl Worker {
                 error,
             })
             .await;
+            if let Some(err) = topic_error {
+                c.banner(true, format!("Failed to load forum topics: {err}"))
+                    .await;
+            }
         });
     }
 
