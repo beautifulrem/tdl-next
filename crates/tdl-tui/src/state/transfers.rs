@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use tdl_core::{TransferState, TransferTask};
+use tdl_core::{TransferId, TransferState, TransferTask};
 use tdl_engine::{EngineEvent, EngineSnapshot, TaskProgressSnapshot};
 
 use super::types::{RateLimitRecord, stored_progress};
@@ -64,38 +64,41 @@ impl TuiApp {
             .fold(0u64, u64::saturating_add)
     }
 
+    /// Returns whether an incoming snapshot is older than either live or persisted state.
+    fn is_stale_snapshot(
+        &self,
+        task_id: TransferId,
+        updated_at_ms: i64,
+        state: TransferState,
+        progress_only: bool,
+    ) -> bool {
+        self.live_snapshots.get(&task_id).is_some_and(|existing| {
+            is_stale_update(
+                existing.updated_at_ms,
+                existing.state,
+                updated_at_ms,
+                state,
+                progress_only,
+            )
+        }) || self.persisted_tasks.get(&task_id).is_some_and(|persisted| {
+            is_stale_update(
+                persisted.updated_at_ms,
+                persisted.state,
+                updated_at_ms,
+                state,
+                progress_only,
+            )
+        })
+    }
+
     /// Merges an out-of-band engine snapshot without regressing newer live/persisted state.
     pub(super) fn apply_engine_snapshot(&mut self, snap: EngineSnapshot) {
-        let mut needs_clamp = false;
         for mut t in snap.tasks {
             if t.namespace != self.active_namespace {
                 continue;
             }
             normalize_engine_snapshot(&mut t);
-            if self.live_snapshots.get(&t.task_id).is_some_and(|existing| {
-                is_stale_update(
-                    existing.updated_at_ms,
-                    existing.state,
-                    t.updated_at_ms,
-                    t.state,
-                    false,
-                )
-            }) {
-                continue;
-            }
-            if self
-                .persisted_tasks
-                .get(&t.task_id)
-                .is_some_and(|persisted| {
-                    is_stale_update(
-                        persisted.updated_at_ms,
-                        persisted.state,
-                        t.updated_at_ms,
-                        t.state,
-                        false,
-                    )
-                })
-            {
+            if self.is_stale_snapshot(t.task_id, t.updated_at_ms, t.state, false) {
                 continue;
             }
             if !t.state.is_active()
@@ -107,20 +110,10 @@ impl TuiApp {
             {
                 continue;
             }
-            let prev_active = self
-                .live_snapshots
-                .get(&t.task_id)
-                .map(|prev| prev.state.is_active());
-            if prev_active.is_none_or(|a| a != t.state.is_active()) {
-                needs_clamp = true;
-            }
             self.live_snapshots.insert(t.task_id, t);
         }
         if self.switching_from.is_none() {
             self.pool_telemetry = snap.pool;
-        }
-        if needs_clamp {
-            self.clamp_active_selection();
         }
     }
 
@@ -155,14 +148,7 @@ impl TuiApp {
             EngineEvent::TaskStateChanged {
                 task_id, to, at_ms, ..
             } => {
-                if self
-                    .live_snapshots
-                    .get(&task_id)
-                    .is_some_and(|s| is_stale_update(s.updated_at_ms, s.state, at_ms, to, false))
-                    || self.persisted_tasks.get(&task_id).is_some_and(|t| {
-                        is_stale_update(t.updated_at_ms, t.state, at_ms, to, false)
-                    })
-                {
+                if self.is_stale_snapshot(task_id, at_ms, to, false) {
                     return;
                 }
                 let was_completed = self
@@ -185,23 +171,7 @@ impl TuiApp {
             }
             EngineEvent::TransferProgress(mut snap) => {
                 normalize_engine_snapshot(&mut snap);
-                if self.live_snapshots.get(&snap.task_id).is_some_and(|s| {
-                    is_stale_update(
-                        s.updated_at_ms,
-                        s.state,
-                        snap.updated_at_ms,
-                        snap.state,
-                        true,
-                    )
-                }) || self.persisted_tasks.get(&snap.task_id).is_some_and(|t| {
-                    is_stale_update(
-                        t.updated_at_ms,
-                        t.state,
-                        snap.updated_at_ms,
-                        snap.state,
-                        true,
-                    )
-                }) {
+                if self.is_stale_snapshot(snap.task_id, snap.updated_at_ms, snap.state, true) {
                     return;
                 }
                 let prev_state = self
