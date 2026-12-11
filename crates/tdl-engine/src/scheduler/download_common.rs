@@ -11,7 +11,7 @@ use super::TransferKernel;
 use super::resume::now_unix_ms;
 use crate::CancelToken;
 use crate::error::EngineError;
-use crate::events::TaskProgressSnapshot;
+use crate::events::{EngineEvent, RateLimitKind, TaskProgressSnapshot};
 use crate::pool::DcPoolCoordinator;
 use crate::rate_limit::flood_retry_budget_exhausted;
 
@@ -714,7 +714,8 @@ impl TransferKernel {
         if cancel.is_cancelled() {
             return Err(EngineError::Canceled);
         }
-        let until_ms = self.pool.cooldowns().record_slowmode(0, seconds);
+        let wait = Duration::from_secs(u64::from(seconds));
+        let until_ms = now_unix_ms().saturating_add(i64::from(seconds).saturating_mul(1000));
         self.apply_rate_limit_transition(
             task_id,
             target,
@@ -723,10 +724,21 @@ impl TransferKernel {
         )
         .await?;
 
-        self.pool
-            .cooldowns()
-            .wait_slowmode_ready(0, Some(task_id), cancel, self.pool.bus())
-            .await?;
+        // Download errors do not carry a peer ID. Keep this wait task-local rather than
+        // sharing a synthetic peer-0 cooldown across unrelated downloads.
+        self.pool.bus().emit(EngineEvent::RateLimitWait {
+            task_id: Some(task_id),
+            dc_id: None,
+            peer_id: None,
+            wait_seconds: seconds.max(1),
+            premium: false,
+            kind: RateLimitKind::SlowmodeWait,
+            until_ms,
+        });
+        tokio::select! {
+            () = tokio::time::sleep(wait) => {}
+            () = cancel.cancelled() => return Err(EngineError::Canceled),
+        }
 
         self.apply_rate_limit_transition(task_id, target, None, cancel)
             .await
