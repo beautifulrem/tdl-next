@@ -15,6 +15,7 @@ use crate::cdn::{RsaPublicKeyEntry, ensure_dc_auth_key};
 use crate::error::ProtocolError;
 use crate::grammers_backend::{MainHandle, invoke_dc_raw_with_timeout, invoke_dc_with_timeout};
 use crate::session::TdlSession;
+use crate::timeout::with_timeout;
 
 /// Token returned by `request_login_code` to complete phone/code sign-in.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -255,6 +256,7 @@ fn extract_algo_params(algo: &tl::enums::PasswordKdfAlgo) -> Result<AlgoParams<'
 async fn compute_srp_if_valid(
     pwd: &tl::types::account::Password,
     password: &[u8],
+    reconnect_timeout: Option<Duration>,
 ) -> Result<Option<(i64, Vec<u8>, Vec<u8>)>, ProtocolError> {
     let algo = pwd.current_algo.as_ref().ok_or_else(|| {
         ProtocolError::ProtocolViolation("account.password missing current_algo".to_string())
@@ -288,7 +290,7 @@ async fn compute_srp_if_valid(
     }
 
     let pw_owned = Zeroizing::new(password.to_vec());
-    tokio::task::spawn_blocking(move || {
+    let task = tokio::task::spawn_blocking(move || {
         if !check_dh_prime(&p_big, g).unwrap_or(false) {
             return None;
         }
@@ -302,9 +304,15 @@ async fn compute_srp_if_valid(
             &pw_owned,
         );
         Some((srp_id, g_a.to_vec(), m1.to_vec()))
-    })
-    .await
-    .map_err(|e| ProtocolError::ProtocolViolation(format!("2FA SRP task panicked: {e}")))
+    });
+    with_timeout(reconnect_timeout, task)
+        .await
+        .map_err(|dur| {
+            ProtocolError::TransientDisconnect(format!(
+                "2FA SRP computation timed out after {dur:?}"
+            ))
+        })?
+        .map_err(|e| ProtocolError::ProtocolViolation(format!("2FA SRP task panicked: {e}")))
 }
 
 pub(crate) async fn check_password_rpc(
@@ -317,19 +325,22 @@ pub(crate) async fn check_password_rpc(
     let home_dc = session.home_dc_id();
     let mut pwd = (*challenge.password_tl).clone();
 
-    let (mut srp_id, mut a, mut m1) = match compute_srp_if_valid(&pwd, password).await? {
-        Some(srp) => srp,
-        None => {
-            pwd = *fetch_password_challenge(handle, home_dc, reconnect_timeout)
-                .await?
-                .password_tl;
-            compute_srp_if_valid(&pwd, password).await?.ok_or_else(|| {
-                ProtocolError::ProtocolViolation(
-                    "invalid 2FA DH parameters from server".to_string(),
-                )
-            })?
-        }
-    };
+    let (mut srp_id, mut a, mut m1) =
+        match compute_srp_if_valid(&pwd, password, reconnect_timeout).await? {
+            Some(srp) => srp,
+            None => {
+                pwd = *fetch_password_challenge(handle, home_dc, reconnect_timeout)
+                    .await?
+                    .password_tl;
+                compute_srp_if_valid(&pwd, password, reconnect_timeout)
+                    .await?
+                    .ok_or_else(|| {
+                        ProtocolError::ProtocolViolation(
+                            "invalid 2FA DH parameters from server".to_string(),
+                        )
+                    })?
+            }
+        };
 
     for attempt in 0..2 {
         let req = tl::functions::auth::CheckPassword {
@@ -358,11 +369,13 @@ pub(crate) async fn check_password_rpc(
                 pwd = *fetch_password_challenge(handle, home_dc, reconnect_timeout)
                     .await?
                     .password_tl;
-                (srp_id, a, m1) = compute_srp_if_valid(&pwd, password).await?.ok_or_else(|| {
-                    ProtocolError::ProtocolViolation(
-                        "invalid 2FA DH parameters from server".to_string(),
-                    )
-                })?;
+                (srp_id, a, m1) = compute_srp_if_valid(&pwd, password, reconnect_timeout)
+                    .await?
+                    .ok_or_else(|| {
+                        ProtocolError::ProtocolViolation(
+                            "invalid 2FA DH parameters from server".to_string(),
+                        )
+                    })?;
             }
             Err(err) => return Err(ProtocolError::from_invocation_error(err)),
         }
@@ -505,7 +518,7 @@ mod tests {
         ] {
             let pwd = sample_password(g, p.clone(), srp_b);
             assert!(
-                compute_srp_if_valid(&pwd, b"pw")
+                compute_srp_if_valid(&pwd, b"pw", None)
                     .await
                     .expect("must not error")
                     .is_none(),
@@ -520,7 +533,7 @@ mod tests {
         small_gb[255] = 5;
         let pwd = sample_password(3, small_safe_prime, small_gb);
         assert!(
-            compute_srp_if_valid(&pwd, b"pw")
+            compute_srp_if_valid(&pwd, b"pw", None)
                 .await
                 .expect("must not error")
                 .is_none(),
