@@ -6,7 +6,7 @@ use tdl_core::brand::{Banner, Ink as Part, LABEL, TAGLINE};
 
 use crate::cli::VersionArgs;
 use crate::exit_code::CliError;
-use crate::output::{OutputConfig, cursor_up_after_lines, write_json, write_stdout_str};
+use crate::output::{OutputConfig, cursor_up_after_lines, write_json, write_stdout_bytes};
 use crate::style::{Ink, Paint};
 
 #[derive(Debug, Serialize)]
@@ -48,7 +48,7 @@ pub async fn run(args: VersionArgs, output: OutputConfig) -> Result<(), CliError
         "Version: {}\nOS/Arch: {}/{}\nRepository: {}\n",
         info.version, info.os, info.arch, info.repository
     );
-    write_stdout_str(&paint.fields(&text))
+    write_stdout_bytes(paint.fields(&text).as_bytes())
 }
 
 /// Prints the banner, sweeping a laser across it first when `animate` is set. The last
@@ -70,7 +70,7 @@ async fn draw_banner(banner: &Banner, paint: &Paint, animate: bool) -> Result<()
             text.push_str(&banner_row(banner, paint, y, laser));
             text.push('\n');
         }
-        write_stdout_str(&text)?;
+        write_stdout_bytes(text.as_bytes())?;
         if frame < frames {
             tokio::time::sleep(FRAME).await;
         }

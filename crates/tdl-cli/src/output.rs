@@ -77,10 +77,6 @@ pub fn write_stdout_bytes(bytes: &[u8]) -> Result<(), CliError> {
     write_out(&mut io::stdout().lock(), bytes)
 }
 
-pub fn write_stdout_str(text: &str) -> Result<(), CliError> {
-    write_stdout_bytes(text.as_bytes())
-}
-
 /// Writes `line` and a newline to `out` with the stdout rules of [`write_stdout_bytes`].
 pub fn write_line<W: Write>(out: &mut W, line: &str) -> Result<(), CliError> {
     write_out(out, format!("{line}\n").as_bytes())

@@ -250,7 +250,7 @@ pub(crate) fn write_rendered_output(rendered: &str) -> Result<(), CliError> {
         return Ok(());
     }
     if rendered.ends_with('\n') {
-        crate::output::write_stdout_str(rendered)
+        crate::output::write_stdout_bytes(rendered.as_bytes())
     } else {
         crate::output::write_stdout_line(rendered)
     }
