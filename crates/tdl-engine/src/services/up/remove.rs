@@ -176,6 +176,8 @@ fn execute_removal(
     let meta = std::fs::symlink_metadata(quarantine)
         .map_err(|e| EngineError::from_io_with_path(quarantine.display().to_string(), e))?;
     if !meta.file_type().is_symlink() && meta.is_file() && identity.matches(quarantine, &meta) {
+        #[cfg(windows)]
+        clear_windows_readonly(quarantine)?;
         std::fs::remove_file(quarantine)
             .map_err(|e| EngineError::from_io_with_path(quarantine.display().to_string(), e))?;
         return Ok(RemovalOutcome::Removed);
@@ -218,12 +220,16 @@ fn recover_entry(
         )));
     }
     if meta.is_file() && identity.matches(quarantine, &meta) {
+        #[cfg(windows)]
+        clear_windows_readonly(quarantine)?;
         std::fs::remove_file(quarantine)
             .map_err(|e| EngineError::from_io_with_path(quarantine.display().to_string(), e))?;
         return Ok(());
     }
     if path_entry_exists(source)? {
         if meta.is_file() && meta.len() == 0 {
+            #[cfg(windows)]
+            clear_windows_readonly(quarantine)?;
             std::fs::remove_file(quarantine)
                 .map_err(|e| EngineError::from_io_with_path(quarantine.display().to_string(), e))?;
             let source_meta = std::fs::symlink_metadata(source)
@@ -243,6 +249,27 @@ fn recover_entry(
         )));
     }
     restore_source(quarantine, source)
+}
+
+#[cfg(windows)]
+fn clear_windows_readonly(path: &Path) -> Result<(), EngineError> {
+    use std::os::windows::fs::PermissionsExt as _;
+
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| EngineError::from_io_with_path(path.display().to_string(), e))?;
+    if meta.file_type().is_symlink() {
+        return Err(EngineError::UnsafePath(format!(
+            "refusing to change permissions on symlink quarantine '{}'",
+            path.display()
+        )));
+    }
+    let mut permissions = meta.permissions();
+    if permissions.readonly() {
+        permissions.set_readonly(false);
+        std::fs::set_permissions(path, permissions)
+            .map_err(|e| EngineError::from_io_with_path(path.display().to_string(), e))?;
+    }
+    Ok(())
 }
 
 fn quarantine_path(source: &Path) -> std::io::Result<PathBuf> {
@@ -373,6 +400,44 @@ mod tests {
         std::fs::rename(&source, &quarantine).expect("simulate interrupted rename");
         recover_entry(&source, &quarantine, &file.identity).expect("recover");
         assert!(!source.exists() && !quarantine.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn removal_and_recovery_clear_windows_readonly_attributes() {
+        use std::os::windows::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("source.bin");
+        let quarantine = dir.path().join("quarantine.tmp");
+        std::fs::write(&source, b"original").expect("write");
+        let mut permissions = std::fs::metadata(&source).expect("metadata").permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&source, permissions).expect("set readonly");
+        let file = discover(&source);
+        assert_eq!(
+            execute_removal(&source, &quarantine, &file.identity).expect("remove"),
+            RemovalOutcome::Removed
+        );
+
+        let recovery_source = dir.path().join("recovery.bin");
+        let recovery_quarantine = dir.path().join("recovery-quarantine.tmp");
+        std::fs::write(&recovery_source, b"original").expect("write recovery");
+        let recovery_file = discover(&recovery_source);
+        std::fs::rename(&recovery_source, &recovery_quarantine).expect("rename recovery");
+        let mut permissions = std::fs::metadata(&recovery_quarantine)
+            .expect("quarantine metadata")
+            .permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&recovery_quarantine, permissions)
+            .expect("set quarantine readonly");
+        recover_entry(
+            &recovery_source,
+            &recovery_quarantine,
+            &recovery_file.identity,
+        )
+        .expect("recover readonly quarantine");
+        assert!(!recovery_source.exists() && !recovery_quarantine.exists());
     }
 
     #[test]
