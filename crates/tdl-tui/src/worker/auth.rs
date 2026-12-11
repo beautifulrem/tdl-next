@@ -20,11 +20,7 @@ impl Worker {
                     req_id,
                     token,
                 },
-                Err(err) => WorkerUpdate::AuthFailed {
-                    namespace,
-                    req_id,
-                    message: format!("Login code start failed: {err}"),
-                },
+                Err(err) => auth_failed(&c, req_id, format!("Login code start failed: {err}")),
             };
             c.send(upd).await;
         });
@@ -109,12 +105,8 @@ impl Worker {
                     } else {
                         "QR login step failed"
                     };
-                    c.send(WorkerUpdate::AuthFailed {
-                        namespace: c.ns.clone(),
-                        req_id,
-                        message: format!("{label}: {err}"),
-                    })
-                    .await;
+                    c.send(auth_failed(&c, req_id, format!("{label}: {err}")))
+                        .await;
                 }
             }
         });
@@ -139,19 +131,19 @@ impl Worker {
                     .await;
                 }
                 Ok(Err(err)) => {
-                    c.send(WorkerUpdate::AuthFailed {
-                        namespace: c.ns.clone(),
+                    c.send(auth_failed(
+                        &c,
                         req_id,
-                        message: format!("tdata inspect failed: {err}"),
-                    })
+                        format!("tdata inspect failed: {err}"),
+                    ))
                     .await;
                 }
                 Err(err) => {
-                    c.send(WorkerUpdate::AuthFailed {
-                        namespace: c.ns.clone(),
+                    c.send(auth_failed(
+                        &c,
                         req_id,
-                        message: format!("tdata inspect task failed: {err}"),
-                    })
+                        format!("tdata inspect task failed: {err}"),
+                    ))
                     .await;
                 }
             }
@@ -205,11 +197,11 @@ impl Worker {
             }
             Err(err) => {
                 self.ctx
-                    .send(WorkerUpdate::AuthFailed {
-                        namespace: self.ctx.ns.clone(),
+                    .send(auth_failed(
+                        &self.ctx,
                         req_id,
-                        message: format!("tdata import failed: {err}"),
-                    })
+                        format!("tdata import failed: {err}"),
+                    ))
                     .await;
             }
         }
@@ -299,14 +291,18 @@ async fn signed_in(c: &Ctx, req_id: u64, info: AuthSessionInfo) {
     load_dialogs(c).await;
 }
 
-fn login_failed(c: &Ctx, req_id: u64, err: &tdl_engine::EngineError) -> WorkerUpdate {
-    let message = match err {
-        tdl_engine::EngineError::AuthError(inner) => format!("Login failed: {inner}"),
-        other => format!("Login failed: {other}"),
-    };
+fn auth_failed(c: &Ctx, req_id: u64, message: String) -> WorkerUpdate {
     WorkerUpdate::AuthFailed {
         namespace: c.ns.clone(),
         req_id,
         message,
     }
+}
+
+fn login_failed(c: &Ctx, req_id: u64, err: &tdl_engine::EngineError) -> WorkerUpdate {
+    let message = match err {
+        tdl_engine::EngineError::AuthError(inner) => format!("Login failed: {inner}"),
+        other => format!("Login failed: {other}"),
+    };
+    auth_failed(c, req_id, message)
 }
