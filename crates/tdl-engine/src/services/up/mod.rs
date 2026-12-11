@@ -5,8 +5,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tdl_core::{Namespace, TransferId};
-use tdl_protocol::{MessageEntityData, PeerRefData, SendMediaRequest};
+use tdl_protocol::{MessageEntityData, PeerRefData, SendMediaRequest, encode_hex_lower};
 
 use crate::CancelToken;
 use crate::engine::EngineHandle;
@@ -14,6 +15,9 @@ use crate::error::EngineError;
 use crate::scheduler::{KernelUploadRequest, now_unix_ms};
 use crate::services::{
     deterministic_transfer_id, ext_filters, html, resolve_peer_str, retry_on_flood_and_slowmode,
+};
+use crate::transfer_lock::{
+    ExclusiveTransferLock, TransferLockGuard, transfer_lock_path, try_exclusive_transfer_lock,
 };
 use discover::{
     FileIdentity, PreparedUploadItem, UploadKind, collect_upload_files, compute_upload_idem_key,
@@ -142,6 +146,7 @@ pub(crate) async fn submit_upload(
         }
         let idem_key =
             compute_upload_idem_key(&opts.namespace, &target_peer, topic_id, raw_caption, &batch);
+        let _idem_lock = acquire_upload_idem_lock(engine, &idem_key, &cancel).await?;
         if !opts.restart
             && let Some(raw) = engine.storage().get_app_metadata(&idem_key).await?
             && let Ok(rec) = serde_json::from_str::<UploadIdemRecord>(&raw)
@@ -172,6 +177,30 @@ pub(crate) async fn submit_upload(
     }
 
     Ok(summary)
+}
+
+async fn acquire_upload_idem_lock(
+    engine: &EngineHandle,
+    idem_key: &str,
+    cancel: &CancelToken,
+) -> Result<Option<TransferLockGuard>, EngineError> {
+    let Some(base) = transfer_lock_path(engine.storage(), engine.config()) else {
+        return Ok(None);
+    };
+    let digest = Sha256::digest(idem_key.as_bytes());
+    let lock_path = base.with_file_name(format!("tdln.upload.{}.lock", encode_hex_lower(&digest)));
+    loop {
+        if cancel.is_cancelled() {
+            return Err(EngineError::Canceled);
+        }
+        match try_exclusive_transfer_lock(Some(lock_path.clone())).await? {
+            ExclusiveTransferLock::Acquired(guard) => return Ok(guard),
+            ExclusiveTransferLock::Contended => tokio::select! {
+                () = cancel.cancelled() => return Err(EngineError::Canceled),
+                () = tokio::time::sleep(std::time::Duration::from_millis(25)) => {}
+            },
+        }
+    }
 }
 
 struct UploadBatchCtx<'a> {

@@ -144,6 +144,46 @@ async fn up_resends_same_length_file_edited_within_a_second() {
 }
 
 #[tokio::test]
+async fn up_concurrent_identical_submissions_send_once() {
+    let cluster = MockTelegramCluster::start().await;
+    cluster
+        .seed_channel(MockChannelSpec {
+            id: 3002,
+            access_hash: 300_222,
+            title: "Upload Target".into(),
+            username: Some("upchan2".into()),
+            broadcast: false,
+            megagroup: true,
+            forum: false,
+            noforwards: false,
+            photo_id: None,
+        })
+        .await;
+
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let path = tmp.path().join("concurrent.bin");
+    std::fs::write(&path, b"payload").expect("write");
+    let opts = || UploadOptions {
+        paths: vec![path.clone()],
+        chat: Some("upchan2".into()),
+        ..Default::default()
+    };
+
+    let (first, second) = tokio::join!(
+        engine.submit_upload(opts(), engine.cancel_token()),
+        engine.submit_upload(opts(), engine.cancel_token())
+    );
+    let first = first.expect("first upload");
+    let second = second.expect("second upload");
+    assert_eq!(first.uploaded.len() + second.uploaded.len(), 1);
+    assert_eq!(first.skipped_idempotent + second.skipped_idempotent, 1);
+    assert_eq!(cluster.sent_records().await.len(), 1);
+
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
 async fn up_thumb_mp4_group_11_album_idempotency_and_post_confirm_rm() {
     let cluster = MockTelegramCluster::start().await;
     cluster
