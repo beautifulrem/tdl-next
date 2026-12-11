@@ -1,4 +1,5 @@
 mod discover;
+mod remove;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -15,9 +16,10 @@ use crate::services::{
     deterministic_transfer_id, ext_filters, html, resolve_peer_str, retry_on_flood_and_slowmode,
 };
 use discover::{
-    DiscoveredFile, FileIdentity, PreparedUploadItem, UploadKind, collect_upload_files,
-    compute_upload_idem_key, group_upload_batches, prepare_upload_item,
+    FileIdentity, PreparedUploadItem, UploadKind, collect_upload_files, compute_upload_idem_key,
+    group_upload_batches, prepare_upload_item,
 };
+use remove::{recover_pending, remove_source};
 
 /// Headless options for `EngineHandle::submit_upload`.
 #[derive(Debug, Clone, Default)]
@@ -82,6 +84,7 @@ pub(crate) async fn submit_upload(
         ));
     }
     let (include_exts, exclude_exts) = ext_filters(&opts.include_exts, &opts.exclude_exts)?;
+    recover_pending(engine).await?;
 
     let paths_for_scan = opts.paths;
     let discovered = tokio::task::spawn_blocking(move || {
@@ -145,7 +148,8 @@ pub(crate) async fn submit_upload(
             && rec.completed
         {
             if opts.remove {
-                release_skipped_batch_sources(&batch, &rec, &mut summary.removed_files).await?;
+                release_skipped_batch_sources(engine, &batch, &rec, &mut summary.removed_files)
+                    .await?;
                 release_skipped_batch_thumbs(&batch, &mut thumbs, &mut summary.removed_files)
                     .await?;
             }
@@ -156,6 +160,7 @@ pub(crate) async fn submit_upload(
         let sent_ids =
             upload_and_send_batch(engine, &batch_ctx, &idem_key, &batch, &cancel).await?;
         record_confirmed_batch(
+            engine,
             &batch,
             &target_peer,
             &sent_ids,
@@ -179,6 +184,7 @@ struct UploadBatchCtx<'a> {
 }
 
 async fn release_skipped_batch_sources(
+    engine: &EngineHandle,
     batch: &[PreparedUploadItem],
     rec: &UploadIdemRecord,
     removed_files: &mut Vec<PathBuf>,
@@ -186,21 +192,11 @@ async fn release_skipped_batch_sources(
     if rec.source_identities.len() != batch.len() {
         return Ok(());
     }
-    let to_remove: Vec<(DiscoveredFile, FileIdentity)> = batch
-        .iter()
-        .zip(&rec.source_identities)
-        .map(|(item, identity)| (item.file.clone(), *identity))
-        .collect();
-    let removed = tokio::task::spawn_blocking(move || {
-        let mut removed = Vec::new();
-        for (file, expected) in to_remove {
-            remove_uploaded_source(&file, Some(&expected), &mut removed)?;
+    for (item, identity) in batch.iter().zip(&rec.source_identities) {
+        if remove_source(engine, &item.file, Some(identity)).await? {
+            removed_files.push(item.file.path.clone());
         }
-        Ok::<Vec<PathBuf>, EngineError>(removed)
-    })
-    .await
-    .map_err(|e| EngineError::Io(format!("release uploaded sources task panicked: {e}")))??;
-    removed_files.extend(removed);
+    }
     Ok(())
 }
 
@@ -235,6 +231,7 @@ async fn release_skipped_batch_thumbs(
 }
 
 async fn record_confirmed_batch(
+    engine: &EngineHandle,
     batch: &[PreparedUploadItem],
     target_peer: &PeerRefData,
     sent_ids: &[i32],
@@ -255,24 +252,21 @@ async fn record_confirmed_batch(
     }
     // Strictly post-confirm removal of source files, and ref-counted removal of .thumb
     // sidecars only after the final batch referencing them confirms delivery.
-    let to_remove: Vec<(DiscoveredFile, Option<PathBuf>)> = batch
-        .iter()
-        .map(|item| {
-            let thumb_to_delete = item.thumb.as_ref().and_then(|thumb| {
-                thumbs
-                    .release(&thumb.canon_path, true)
-                    .then(|| thumb.path.clone())
-            });
-            (item.file.clone(), thumb_to_delete)
-        })
-        .collect();
+    let mut thumbs_to_remove = Vec::new();
+    for item in batch {
+        if remove_source(engine, &item.file, None).await? {
+            summary.removed_files.push(item.file.path.clone());
+        }
+        if let Some(thumb) = item.thumb.as_ref()
+            && thumbs.release(&thumb.canon_path, true)
+        {
+            thumbs_to_remove.push(thumb.path.clone());
+        }
+    }
     let removed = tokio::task::spawn_blocking(move || {
         let mut removed = Vec::new();
-        for (file, thumb_opt) in to_remove {
-            remove_uploaded_source(&file, None, &mut removed)?;
-            if let Some(thumb) = thumb_opt {
-                remove_thumb_if_exists(&thumb, &mut removed)?;
-            }
+        for thumb in thumbs_to_remove {
+            remove_thumb_if_exists(&thumb, &mut removed)?;
         }
         Ok::<Vec<PathBuf>, EngineError>(removed)
     })
@@ -449,35 +443,6 @@ impl ThumbRefs {
     }
 }
 
-fn remove_uploaded_source(
-    file: &DiscoveredFile,
-    expected: Option<&FileIdentity>,
-    removed_files: &mut Vec<PathBuf>,
-) -> Result<(), EngineError> {
-    let src = &file.path;
-    let meta = match std::fs::symlink_metadata(src) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => {
-            return Err(EngineError::from_io_with_path(
-                src.display().to_string(),
-                err,
-            ));
-        }
-    };
-    let expected = expected.unwrap_or(&file.identity);
-    if meta.file_type().is_symlink() || !meta.is_file() || !expected.matches(&meta) {
-        return Err(EngineError::UnsafePath(format!(
-            "upload source '{}' changed after upload; refusing to remove it",
-            src.display()
-        )));
-    }
-    std::fs::remove_file(src)
-        .map_err(|e| EngineError::from_io_with_path(src.display().to_string(), e))?;
-    removed_files.push(src.clone());
-    Ok(())
-}
-
 fn remove_thumb_if_exists(
     thumb: &Path,
     removed_files: &mut Vec<PathBuf>,
@@ -536,46 +501,4 @@ async fn resolve_upload_task_id(
         return Ok((retry_id, false, guard));
     }
     Ok((det_id, false, guard))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn discover(path: &Path) -> DiscoveredFile {
-        collect_upload_files(&[path.to_path_buf()], &[], &[])
-            .expect("discover")
-            .pop()
-            .expect("file")
-    }
-
-    #[test]
-    fn remove_uploaded_source_deletes_the_confirmed_file() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("source.bin");
-        std::fs::write(&path, b"original").expect("write");
-        let file = discover(&path);
-        let mut removed = Vec::new();
-        remove_uploaded_source(&file, None, &mut removed).expect("remove");
-        assert!(!path.exists());
-        assert_eq!(removed, vec![path]);
-    }
-
-    #[test]
-    fn remove_uploaded_source_preserves_a_replacement() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("source.bin");
-        std::fs::write(&path, b"original").expect("write original");
-        let file = discover(&path);
-        std::fs::write(&path, b"replacement").expect("write replacement");
-        let mut removed = Vec::new();
-        let err = remove_uploaded_source(&file, None, &mut removed)
-            .expect_err("replacement must not be deleted");
-        assert!(matches!(err, EngineError::UnsafePath(_)));
-        assert_eq!(
-            std::fs::read(&path).expect("read replacement"),
-            b"replacement"
-        );
-        assert!(removed.is_empty());
-    }
 }

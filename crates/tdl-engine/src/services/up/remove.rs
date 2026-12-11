@@ -1,0 +1,288 @@
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+use tdl_core::TransferId;
+use tdl_protocol::encode_hex_lower;
+use tdl_storage::{decode_path, encode_path};
+
+use super::discover::{DiscoveredFile, FileIdentity};
+use crate::disk::{move_file_checked, rename_noreplace};
+use crate::engine::EngineHandle;
+use crate::error::EngineError;
+use crate::scheduler::now_unix_ms;
+
+const JOURNAL_PREFIX: &str = "upload_rm_recovery:";
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Journal {
+    source: String,
+    quarantine: String,
+    identity: FileIdentity,
+}
+
+pub(super) async fn recover_pending(engine: &EngineHandle) -> Result<(), EngineError> {
+    let _lock = acquire_lock(engine).await?;
+    let entries = engine
+        .storage()
+        .list_app_metadata_prefix(JOURNAL_PREFIX)
+        .await?;
+    for (key, raw) in entries {
+        let journal: Journal = serde_json::from_str(&raw)
+            .map_err(|e| EngineError::Io(format!("invalid upload removal journal '{key}': {e}")))?;
+        let source = decode_path(&journal.source)?;
+        let quarantine = decode_path(&journal.quarantine)?;
+        tokio::task::spawn_blocking(move || recover_entry(&source, &quarantine, &journal.identity))
+            .await
+            .map_err(|e| {
+                EngineError::Io(format!("upload removal recovery task panicked: {e}"))
+            })??;
+        engine.storage().delete_app_metadata(&key).await?;
+    }
+    Ok(())
+}
+
+pub(super) async fn remove_source(
+    engine: &EngineHandle,
+    file: &DiscoveredFile,
+    expected: Option<&FileIdentity>,
+) -> Result<bool, EngineError> {
+    let _lock = acquire_lock(engine).await?;
+    let identity = expected.copied().unwrap_or(file.identity);
+    let quarantine = file.path.with_file_name(format!(
+        ".tdln-rm-{}.tmp",
+        TransferId::new().as_uuid().simple()
+    ));
+    let journal = Journal {
+        source: encode_path(&file.path),
+        quarantine: encode_path(&quarantine),
+        identity,
+    };
+    let raw = serde_json::to_string(&journal)
+        .map_err(|e| EngineError::Io(format!("serialize upload removal journal: {e}")))?;
+    let key = journal_key(&file.path);
+    engine
+        .storage()
+        .save_app_metadata(&key, &raw, now_unix_ms())
+        .await?;
+
+    let source = file.path.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        execute_removal(&source, &quarantine, &journal.identity)
+    })
+    .await
+    .map_err(|e| EngineError::Io(format!("upload source removal task panicked: {e}")))?;
+    match result {
+        Ok(RemovalOutcome::Removed) => {
+            engine.storage().delete_app_metadata(&key).await?;
+            Ok(true)
+        }
+        Ok(RemovalOutcome::Missing) => {
+            engine.storage().delete_app_metadata(&key).await?;
+            Ok(false)
+        }
+        Ok(RemovalOutcome::Restored) => {
+            engine.storage().delete_app_metadata(&key).await?;
+            Err(EngineError::UnsafePath(format!(
+                "upload source '{}' changed after upload; refusing to remove it",
+                file.path.display()
+            )))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+async fn acquire_lock(engine: &EngineHandle) -> Result<std::fs::File, EngineError> {
+    let dir = &engine.config().app.data_dir;
+    tdl_storage::ensure_secure_dir(dir)?;
+    let path = dir.join("upload-rm.lock");
+    let file = tdl_storage::open_secure_rw(&path)?;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            Err(std::fs::TryLockError::Error(err)) => {
+                return Err(EngineError::from_io_with_path(
+                    path.display().to_string(),
+                    err,
+                ));
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RemovalOutcome {
+    Removed,
+    Missing,
+    Restored,
+}
+
+fn execute_removal(
+    source: &Path,
+    quarantine: &Path,
+    identity: &FileIdentity,
+) -> Result<RemovalOutcome, EngineError> {
+    match rename_source(source, quarantine) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RemovalOutcome::Missing);
+        }
+        Err(err) => {
+            return Err(EngineError::from_io_with_path(
+                source.display().to_string(),
+                err,
+            ));
+        }
+    }
+    let meta = std::fs::symlink_metadata(quarantine)
+        .map_err(|e| EngineError::from_io_with_path(quarantine.display().to_string(), e))?;
+    if !meta.file_type().is_symlink() && meta.is_file() && identity.matches(&meta) {
+        std::fs::remove_file(quarantine)
+            .map_err(|e| EngineError::from_io_with_path(quarantine.display().to_string(), e))?;
+        return Ok(RemovalOutcome::Removed);
+    }
+    restore_source(quarantine, source)?;
+    Ok(RemovalOutcome::Restored)
+}
+
+fn recover_entry(
+    source: &Path,
+    quarantine: &Path,
+    identity: &FileIdentity,
+) -> Result<(), EngineError> {
+    let meta = match std::fs::symlink_metadata(quarantine) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(EngineError::from_io_with_path(
+                quarantine.display().to_string(),
+                err,
+            ));
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return Err(EngineError::UnsafePath(format!(
+            "refusing to recover symlink quarantine '{}'",
+            quarantine.display()
+        )));
+    }
+    if meta.is_file() && identity.matches(&meta) {
+        std::fs::remove_file(quarantine)
+            .map_err(|e| EngineError::from_io_with_path(quarantine.display().to_string(), e))?;
+        return Ok(());
+    }
+    if path_entry_exists(source)? {
+        return Err(EngineError::UnsafePath(format!(
+            "upload source '{}' and changed quarantine '{}' both exist; manual recovery required",
+            source.display(),
+            quarantine.display()
+        )));
+    }
+    restore_source(quarantine, source)
+}
+
+fn rename_source(source: &Path, quarantine: &Path) -> std::io::Result<()> {
+    match rename_noreplace(source, quarantine) {
+        Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
+            std::fs::rename(source, quarantine)
+        }
+        result => result,
+    }
+}
+
+fn restore_source(quarantine: &Path, source: &Path) -> Result<(), EngineError> {
+    move_file_checked(quarantine, source, false, || {
+        format!(
+            "refusing to overwrite '{}' while restoring upload source",
+            source.display()
+        )
+    })
+}
+
+fn path_entry_exists(path: &Path) -> Result<bool, EngineError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(EngineError::from_io_with_path(
+            path.display().to_string(),
+            err,
+        )),
+    }
+}
+
+fn journal_key(source: &Path) -> String {
+    let hash = Sha256::digest(source.as_os_str().as_encoded_bytes());
+    format!("{JOURNAL_PREFIX}{}", encode_hex_lower(&hash))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::discover::collect_upload_files;
+    use super::*;
+
+    fn discover(path: &Path) -> DiscoveredFile {
+        collect_upload_files(&[path.to_path_buf()], &[], &[])
+            .expect("discover")
+            .pop()
+            .expect("file")
+    }
+
+    #[test]
+    fn removal_deletes_the_confirmed_source() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("source.bin");
+        let quarantine = dir.path().join("quarantine.tmp");
+        std::fs::write(&source, b"original").expect("write");
+        let file = discover(&source);
+        assert_eq!(
+            execute_removal(&source, &quarantine, &file.identity).expect("remove"),
+            RemovalOutcome::Removed
+        );
+        assert!(!source.exists() && !quarantine.exists());
+    }
+
+    #[test]
+    fn removal_restores_a_replacement() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("source.bin");
+        let quarantine = dir.path().join("quarantine.tmp");
+        std::fs::write(&source, b"original").expect("write original");
+        let file = discover(&source);
+        std::fs::write(&source, b"replacement").expect("write replacement");
+        assert_eq!(
+            execute_removal(&source, &quarantine, &file.identity).expect("restore"),
+            RemovalOutcome::Restored
+        );
+        assert_eq!(std::fs::read(&source).expect("read source"), b"replacement");
+        assert!(!quarantine.exists());
+    }
+
+    #[test]
+    fn recovery_finishes_an_interrupted_removal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("source.bin");
+        let quarantine = dir.path().join("quarantine.tmp");
+        std::fs::write(&source, b"original").expect("write");
+        let file = discover(&source);
+        std::fs::rename(&source, &quarantine).expect("simulate interrupted rename");
+        recover_entry(&source, &quarantine, &file.identity).expect("recover");
+        assert!(!source.exists() && !quarantine.exists());
+    }
+
+    #[test]
+    fn recovery_preserves_a_new_file_at_the_source_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("source.bin");
+        let quarantine = dir.path().join("quarantine.tmp");
+        std::fs::write(&source, b"original").expect("write");
+        let file = discover(&source);
+        std::fs::rename(&source, &quarantine).expect("simulate interrupted rename");
+        std::fs::write(&source, b"replacement").expect("write replacement");
+        recover_entry(&source, &quarantine, &file.identity).expect("recover");
+        assert_eq!(std::fs::read(&source).expect("read source"), b"replacement");
+        assert!(!quarantine.exists());
+    }
+}

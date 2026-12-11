@@ -70,7 +70,7 @@ pub(crate) fn move_file_checked(
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn rename_noreplace(src: &Path, dst: &Path) -> std::io::Result<()> {
+pub(crate) fn rename_noreplace(src: &Path, dst: &Path) -> std::io::Result<()> {
     use rustix::fs::{RenameFlags, renameat_with};
 
     let cwd = File::open(".")?;
@@ -78,7 +78,7 @@ fn rename_noreplace(src: &Path, dst: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn rename_noreplace(_src: &Path, _dst: &Path) -> std::io::Result<()> {
+pub(crate) fn rename_noreplace(_src: &Path, _dst: &Path) -> std::io::Result<()> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "atomic no-replace rename is unavailable on this platform",
