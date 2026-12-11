@@ -741,6 +741,42 @@ async fn forward_and_upload_retry_on_flood_wait_and_bound_persistent_flood() {
 }
 
 #[tokio::test]
+async fn up_continues_when_a_removal_journal_needs_manual_recovery() {
+    let cluster = MockTelegramCluster::start().await;
+    cluster.seed_default_e2e().await;
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let source = tmp.path().join("journal-test.bin");
+    std::fs::write(&source, b"payload").expect("write source");
+    engine
+        .storage()
+        .save_app_metadata("upload_rm_recovery:broken", "{", 1)
+        .await
+        .expect("seed broken journal");
+
+    let summary = engine
+        .submit_upload(
+            UploadOptions {
+                paths: vec![source],
+                ..Default::default()
+            },
+            engine.cancel_token(),
+        )
+        .await
+        .expect("upload must continue past an unrelated broken journal");
+    assert_eq!(summary.uploaded.len(), 1);
+    assert!(
+        engine
+            .storage()
+            .get_app_metadata("upload_rm_recovery:broken")
+            .await
+            .expect("journal")
+            .is_some()
+    );
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
 async fn up_remove_keeps_a_shared_thumb_until_a_batch_of_this_run_sends_it() {
     let cluster = MockTelegramCluster::start().await;
     cluster
