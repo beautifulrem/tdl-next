@@ -355,12 +355,16 @@ fn spawn_check(app: &AppConfig, notifier: &UpdateNotifier) -> Option<Child> {
         cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
     }
     let mut child = cmd.spawn().ok()?;
-    // Persist `started_at` before closing the child's stdin so `run_check_child` blocks on
-    // `stdin.read_to_end` and cannot race its `refresh()` write against `mark_check_started()`.
-    notifier.mark_check_started();
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(&request);
+    if let Some(mut stdin) = child.stdin.take()
+        && stdin.write_all(&request).is_err()
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
     }
+    // Mark only after the request is fully written and stdin is closed, so a failed IPC
+    // attempt cannot suppress the next daily check.
+    notifier.mark_check_started();
     Some(child)
 }
 
