@@ -182,8 +182,9 @@ async fn run_remove(
     if !dry_run {
         let names_owned = names.to_vec();
         tokio::task::spawn_blocking(move || -> Result<(), CliError> {
-            for name in &names_owned {
-                remove_legacy_extension_dir(&data_dir, &ext_root, name)?;
+            let dirs = collect_legacy_extension_removals(&data_dir, &ext_root, &names_owned)?;
+            for dir in dirs {
+                fs::remove_dir_all(&dir)?;
             }
             Ok(())
         })
@@ -300,11 +301,11 @@ fn ensure_extensions_root_under_data_dir(
     Ok(canon_root)
 }
 
-fn remove_legacy_extension_dir(
+fn collect_legacy_extension_dirs(
     data_dir: &Path,
     ext_root: &Path,
     name: &str,
-) -> Result<(), CliError> {
+) -> Result<Vec<PathBuf>, CliError> {
     let root_meta = match fs::symlink_metadata(ext_root) {
         Ok(m) => m,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -354,10 +355,19 @@ fn remove_legacy_extension_dir(
             ext_root.display()
         )));
     }
-    for dir in dirs_to_remove {
-        fs::remove_dir_all(&dir)?;
+    Ok(dirs_to_remove)
+}
+
+fn collect_legacy_extension_removals(
+    data_dir: &Path,
+    ext_root: &Path,
+    names: &[String],
+) -> Result<Vec<PathBuf>, CliError> {
+    let mut dirs = Vec::new();
+    for name in names {
+        dirs.extend(collect_legacy_extension_dirs(data_dir, ext_root, name)?);
     }
-    Ok(())
+    Ok(dirs)
 }
 
 fn ensure_direct_child_of(canon_root: &Path, child: &Path) -> Result<(), CliError> {
@@ -385,9 +395,29 @@ mod tests {
         let listed = list_legacy_extension_dirs(tmp.path(), &ext_root).expect("list");
         assert_eq!(listed, vec!["tdl-alpha".to_string()]);
 
-        remove_legacy_extension_dir(tmp.path(), &ext_root, "alpha").expect("remove");
+        let dirs =
+            collect_legacy_extension_dirs(tmp.path(), &ext_root, "alpha").expect("collect alpha");
+        for dir in dirs {
+            fs::remove_dir_all(&dir).expect("remove alpha");
+        }
         assert!(!ext_root.join("tdl-alpha").exists());
         assert!(ext_root.join("stray.txt").exists());
+    }
+
+    #[test]
+    fn remove_preflight_preserves_earlier_entries_when_a_later_name_is_missing() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ext_root = tmp.path().join("extensions");
+        fs::create_dir_all(ext_root.join("tdl-alpha")).expect("create alpha");
+
+        let err = collect_legacy_extension_removals(
+            tmp.path(),
+            &ext_root,
+            &["alpha".to_string(), "missing".to_string()],
+        )
+        .expect_err("missing extension must fail preflight");
+        assert!(err.to_string().contains("not found"), "{err}");
+        assert!(ext_root.join("tdl-alpha").is_dir());
     }
 
     #[cfg(unix)]
@@ -408,7 +438,7 @@ mod tests {
             .expect_err("symlinked extensions root must fail list");
         assert!(list_err.to_string().contains("symlinked"), "{list_err}");
 
-        let rm_err = remove_legacy_extension_dir(data.path(), &ext_root, "victim")
+        let rm_err = collect_legacy_extension_dirs(data.path(), &ext_root, "victim")
             .expect_err("symlinked extensions root must fail remove");
         assert!(rm_err.to_string().contains("symlinked"), "{rm_err}");
         assert!(
