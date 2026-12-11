@@ -493,8 +493,6 @@ fn open_dir_nofollow_deletable(parent: &Dir, name: &Path) -> std::io::Result<Dir
 
 #[cfg(windows)]
 fn clear_windows_readonly(dir: &Dir, name: &Path) -> std::io::Result<()> {
-    use std::os::windows::fs::PermissionsExt as _;
-
     let meta = match dir.symlink_metadata(name) {
         Ok(meta) => meta,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
@@ -926,8 +924,6 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn remove_dir_tree_checked_clears_windows_readonly_attributes() {
-        use std::os::windows::fs::PermissionsExt as _;
-
         let tmp = tempdir().expect("tempdir");
         let base = tmp.path().join("dl");
         let tree = base.join("extension");

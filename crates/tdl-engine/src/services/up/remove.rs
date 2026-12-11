@@ -253,8 +253,6 @@ fn recover_entry(
 
 #[cfg(windows)]
 fn clear_windows_readonly(path: &Path) -> Result<(), EngineError> {
-    use std::os::windows::fs::PermissionsExt as _;
-
     let meta = std::fs::symlink_metadata(path)
         .map_err(|e| EngineError::from_io_with_path(path.display().to_string(), e))?;
     if meta.file_type().is_symlink() {
@@ -405,8 +403,6 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn removal_and_recovery_clear_windows_readonly_attributes() {
-        use std::os::windows::fs::PermissionsExt as _;
-
         let dir = tempfile::tempdir().expect("tempdir");
         let source = dir.path().join("source.bin");
         let quarantine = dir.path().join("quarantine.tmp");
