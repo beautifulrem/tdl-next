@@ -257,6 +257,35 @@ fn proxy_ca_precedence_order_independence_and_harness_envs() {
 }
 
 #[test]
+fn read_bounded_ca_pem_allows_symlinks_to_regular_files() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let target = dir.path().join("ca.pem");
+    std::fs::write(&target, b"ca-bundle").expect("write ca");
+    let link = dir.path().join("ca-link.pem");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target, &link).expect("symlink");
+    #[cfg(windows)]
+    if std::os::windows::fs::symlink_file(&target, &link).is_err() {
+        return;
+    }
+    assert_eq!(read_bounded_ca_pem(&link).expect("read ca"), b"ca-bundle");
+}
+
+#[cfg(unix)]
+#[test]
+fn read_bounded_ca_pem_rejects_fifo_without_blocking() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fifo = dir.path().join("ca.fifo");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("mkfifo");
+    assert!(status.success(), "mkfifo failed: {status}");
+    let err = read_bounded_ca_pem(&fifo).expect_err("FIFO must be rejected");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+}
+
+#[test]
 fn storage_config_accepts_sqlite_and_rejects_legacy_kinds() {
     let bare = StorageConfig::parse("sqlite").expect("bare sqlite");
     assert_eq!(bare.kind, StorageKind::Sqlite);
