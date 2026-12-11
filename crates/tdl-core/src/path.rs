@@ -339,6 +339,60 @@ impl SafePath {
         Ok(())
     }
 
+    /// Removes an existing regular file through capability-relative parent handles.
+    /// Symlinks and non-regular files are refused.
+    pub fn remove_existing_file_checked(&self) -> Result<bool, CoreError> {
+        self.remove_file_checked(None)
+    }
+
+    /// Removes an existing regular file only when it still has the expected identity.
+    pub fn remove_existing_file_if_same(
+        &self,
+        expected: &std::fs::Metadata,
+    ) -> Result<bool, CoreError> {
+        self.remove_file_checked(Some(expected))
+    }
+
+    fn remove_file_checked(&self, expected: Option<&std::fs::Metadata>) -> Result<bool, CoreError> {
+        use cap_fs_ext::DirExt as _;
+
+        let segments = parse_and_validate_relative(&self.relative_path)?;
+        let (name, parents) = segments
+            .split_last()
+            .ok_or_else(|| CoreError::UnsafePath("empty relative path".to_string()))?;
+        let mut parent = self.root.try_clone()?;
+        for segment in parents {
+            parent = parent.open_dir_nofollow(segment)?;
+        }
+        let name = Path::new(name);
+        let meta = match parent.symlink_metadata(name) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(CoreError::UnsafePath(format!(
+                "staged path '{}' is not a regular file",
+                self.resolved_path.display()
+            )));
+        }
+        #[cfg(unix)]
+        if let Some(expected) = expected {
+            use std::os::unix::fs::MetadataExt as _;
+            if (
+                cap_fs_ext::MetadataExt::dev(&meta),
+                cap_fs_ext::MetadataExt::ino(&meta),
+            ) != (expected.dev(), expected.ino())
+            {
+                return Ok(false);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = expected;
+        parent.remove_file(name)?;
+        Ok(true)
+    }
+
     /// Creates parent directories safely, reverifies containment, and atomically creates a new file
     /// for reading and writing. Existing files and final-path symlinks are refused.
     pub fn open_staged_new(&self) -> Result<File, CoreError> {
@@ -599,6 +653,64 @@ mod tests {
         assert!(sp.as_path().starts_with(sp.base_dir()));
         let _f = sp.open_staged_new().expect("create staged");
         assert!(sp.as_path().exists());
+    }
+
+    #[test]
+    fn remove_existing_file_checked_uses_the_contained_parent() {
+        let tmp = tempdir().expect("tempdir");
+        let base = tmp.path().join("dl");
+        let parent = base.join("nested");
+        std::fs::create_dir_all(&parent).expect("mkdir");
+        let safe =
+            SafePath::resolve_contained(&base, Path::new("nested/file.part")).expect("contained");
+        std::fs::write(safe.as_path(), b"old").expect("write");
+
+        assert!(safe.remove_existing_file_checked().expect("remove"));
+        assert!(!safe.as_path().exists());
+        assert!(!safe.remove_existing_file_checked().expect("missing"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_existing_file_checked_rejects_a_swapped_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempdir().expect("tempdir");
+        let base = tmp.path().join("dl");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&base).expect("base");
+        std::fs::write(&outside, b"keep").expect("outside");
+        let safe = SafePath::resolve_contained(&base, Path::new("file.part")).expect("contained");
+        symlink(&outside, safe.as_path()).expect("symlink");
+
+        assert!(matches!(
+            safe.remove_existing_file_checked(),
+            Err(CoreError::UnsafePath(_))
+        ));
+        assert_eq!(std::fs::read(&outside).expect("read outside"), b"keep");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_existing_file_if_same_preserves_a_replacement() {
+        let tmp = tempdir().expect("tempdir");
+        let base = tmp.path().join("dl");
+        std::fs::create_dir_all(&base).expect("base");
+        let safe = SafePath::resolve_contained(&base, Path::new("file.part")).expect("contained");
+        std::fs::write(safe.as_path(), b"old").expect("write old");
+        let original = std::fs::metadata(safe.as_path()).expect("metadata");
+        std::fs::remove_file(safe.as_path()).expect("remove old");
+        std::fs::write(safe.as_path(), b"replacement").expect("write replacement");
+
+        assert!(
+            !safe
+                .remove_existing_file_if_same(&original)
+                .expect("identity check")
+        );
+        assert_eq!(
+            std::fs::read(safe.as_path()).expect("read replacement"),
+            b"replacement"
+        );
     }
 
     #[cfg(unix)]

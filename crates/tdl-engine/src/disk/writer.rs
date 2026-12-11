@@ -398,25 +398,6 @@ fn ensure_regular_staging_file(meta: &std::fs::Metadata, part_p: &Path) -> Resul
     Ok(())
 }
 
-fn remove_staging_if_same(path: &Path, created_meta: Option<&std::fs::Metadata>) {
-    let Ok(link_meta) = std::fs::symlink_metadata(path) else {
-        return;
-    };
-    if link_meta.file_type().is_symlink() || !link_meta.is_file() {
-        return;
-    }
-    #[cfg(unix)]
-    if let Some(created) = created_meta {
-        use std::os::unix::fs::MetadataExt as _;
-        if (link_meta.dev(), link_meta.ino()) != (created.dev(), created.ino()) {
-            return;
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = created_meta;
-    let _ = std::fs::remove_file(path);
-}
-
 fn create_and_preallocate_staging(
     paths: &StagingPaths,
     part_str: &str,
@@ -426,12 +407,14 @@ fn create_and_preallocate_staging(
         .part_path
         .open_staged_new()
         .map_err(|err| map_core_open_err(part_str, err))?;
+    let created_meta = f.metadata().ok();
     if total_size > 0
         && let Err(e) = f.set_len(total_size)
     {
-        let created_meta = f.metadata().ok();
         drop(f);
-        remove_staging_if_same(paths.part_path.as_path(), created_meta.as_ref());
+        if let Some(meta) = created_meta {
+            let _ = paths.part_path.remove_existing_file_if_same(&meta);
+        }
         return Err(EngineError::from_io_with_path(part_str, e));
     }
     Ok(f)
@@ -490,15 +473,10 @@ fn open_staging_file(
             Err(e) => return Err(EngineError::from_io_with_path(&part_str, e)),
         },
         StagingOpenMode::Fresh => {
-            match std::fs::symlink_metadata(part_p) {
-                Ok(meta) => {
-                    ensure_regular_staging_file(&meta, part_p)?;
-                    std::fs::remove_file(part_p)
-                        .map_err(|e| EngineError::from_io_with_path(&part_str, e))?;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(EngineError::from_io_with_path(&part_str, e)),
-            }
+            paths
+                .part_path
+                .remove_existing_file_checked()
+                .map_err(|err| map_core_open_err(&part_str, err))?;
             create_and_preallocate_staging(paths, &part_str, total_size)?
         }
     };
