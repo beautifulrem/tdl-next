@@ -12,10 +12,25 @@ use super::{MAX_TDF_FILE_BYTES, STRONG_ITERATIONS_COUNT, TDF_MAGIC};
 use crate::error::CoreError;
 
 /// Decoded `TDF$` container file.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct TdfFile {
     pub version: [u8; 4],
     pub data: Vec<u8>,
+}
+
+impl std::fmt::Debug for TdfFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TdfFile")
+            .field("version", &self.version)
+            .field("data_len", &self.data.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for TdfFile {
+    fn drop(&mut self) {
+        self.data.zeroize();
+    }
 }
 
 /// Computes `MD5(data || uint32_le(data.len()) || version[0..4] || "TDF$")`.
@@ -347,6 +362,17 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[test]
+    fn tdf_debug_redacts_decrypted_payload() {
+        let file = TdfFile {
+            version: [1, 0, 0, 0],
+            data: b"secret-session-material".to_vec(),
+        };
+        let debug = format!("{file:?}");
+        assert!(debug.contains("data_len: 23"));
+        assert!(!debug.contains("secret-session-material"));
+    }
 
     #[test]
     fn open_tdf_file_preserves_corruption_error_when_later_suffixes_missing() {
