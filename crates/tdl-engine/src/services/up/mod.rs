@@ -243,18 +243,25 @@ async fn release_skipped_batch_thumbs(
                 .then(|| thumb.path.clone())
         })
         .collect();
-    if to_delete.is_empty() {
+    remove_thumb_files(to_delete, removed_files).await
+}
+
+async fn remove_thumb_files(
+    thumb_paths: Vec<PathBuf>,
+    removed_files: &mut Vec<PathBuf>,
+) -> Result<(), EngineError> {
+    if thumb_paths.is_empty() {
         return Ok(());
     }
     let removed = tokio::task::spawn_blocking(move || {
         let mut removed = Vec::new();
-        for thumb in to_delete {
+        for thumb in thumb_paths {
             remove_thumb_if_exists(&thumb, &mut removed)?;
         }
         Ok::<Vec<PathBuf>, EngineError>(removed)
     })
     .await
-    .map_err(|e| EngineError::Io(format!("release upload thumbs task panicked: {e}")))??;
+    .map_err(|e| EngineError::Io(format!("remove upload thumbs task panicked: {e}")))??;
     removed_files.extend(removed);
     Ok(())
 }
@@ -292,17 +299,7 @@ async fn record_confirmed_batch(
             thumbs_to_remove.push(thumb.path.clone());
         }
     }
-    let removed = tokio::task::spawn_blocking(move || {
-        let mut removed = Vec::new();
-        for thumb in thumbs_to_remove {
-            remove_thumb_if_exists(&thumb, &mut removed)?;
-        }
-        Ok::<Vec<PathBuf>, EngineError>(removed)
-    })
-    .await
-    .map_err(|e| EngineError::Io(format!("remove uploaded files task panicked: {e}")))??;
-    summary.removed_files.extend(removed);
-    Ok(())
+    remove_thumb_files(thumbs_to_remove, &mut summary.removed_files).await
 }
 
 async fn upload_single_file(
