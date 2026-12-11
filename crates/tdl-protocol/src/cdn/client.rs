@@ -726,6 +726,9 @@ fn verify_and_slice_chunk(
         });
     }
 
+    // Partial coverage is authoritative EOF: the master DC supplied no continuation hash.
+    // The requested limit may exceed the remaining file bytes, so a verified short chunk is valid.
+
     let max_expected_len = (fetch_end - fetch_start) as usize;
     if full_plaintext.len() > max_expected_len {
         full_plaintext.truncate(max_expected_len);
