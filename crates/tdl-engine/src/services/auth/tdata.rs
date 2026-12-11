@@ -342,75 +342,105 @@ fn read_tdata_accounts_safe(
     Ok(TdataReader::read_dir_with_key_data(tdata_dir, &key_data)?)
 }
 
-fn remove_non_symlink_path(path: &Path, allow_dir: bool) -> Result<(), EngineError> {
-    match fs::symlink_metadata(path) {
+fn remove_tdata_account_files_safe(tdata_dir: &Path, file_key: &str) -> Result<(), EngineError> {
+    reject_tdata_symlinks(tdata_dir)?;
+    verify_tdf_suffixes_non_symlink(tdata_dir, file_key)?;
+    let root = open_tdata_root(tdata_dir)?;
+
+    for suffix in ['0', '1', 's'] {
+        remove_non_symlink_path_at(&root, Path::new(&format!("{file_key}{suffix}")), false)?;
+    }
+    remove_non_symlink_path_at(&root, Path::new(file_key), true)
+}
+
+fn open_tdata_root(tdata_dir: &Path) -> Result<cap_std::fs::Dir, EngineError> {
+    use cap_fs_ext::DirExt as _;
+
+    let path = crate::disk::strip_trailing_for_lstat(tdata_dir);
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = path.file_name().ok_or_else(|| {
+        EngineError::UnsafePath(format!(
+            "tdata path '{}' has no directory name",
+            path.display()
+        ))
+    })?;
+    let parent_dir = cap_std::fs::Dir::open_ambient_dir(parent, cap_std::ambient_authority())
+        .map_err(|e| EngineError::from_io_with_path(parent.display().to_string(), e))?;
+    parent_dir
+        .open_dir_nofollow(name)
+        .map_err(|e| EngineError::from_io_with_path(path.display().to_string(), e))
+}
+
+fn remove_non_symlink_path_at(
+    dir: &cap_std::fs::Dir,
+    name: &Path,
+    allow_dir: bool,
+) -> Result<(), EngineError> {
+    match dir.symlink_metadata(name) {
         Ok(m) if m.file_type().is_symlink() => Err(EngineError::UnsafePath(format!(
             "refusing to delete symlink '{}'",
-            path.display()
+            name.display()
         ))),
-        Ok(m) if allow_dir && m.is_dir() => remove_dir_no_symlinks(path, 0),
-        Ok(m) if m.is_file() => fs::remove_file(path)
-            .map_err(|e| EngineError::from_io_with_path(path.display().to_string(), e)),
+        Ok(m) if allow_dir && m.is_dir() => remove_dir_no_symlinks_at(dir, name, 0),
+        Ok(m) if m.is_file() => dir
+            .remove_file(name)
+            .map_err(|e| EngineError::from_io_with_path(name.display().to_string(), e)),
         Ok(_) => Ok(()),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
         Err(e) => Err(EngineError::from_io_with_path(
-            path.display().to_string(),
+            name.display().to_string(),
             e,
         )),
     }
 }
 
-fn remove_tdata_account_files_safe(tdata_dir: &Path, file_key: &str) -> Result<(), EngineError> {
-    let dir_or_file = tdata_dir.join(file_key);
-    reject_tdata_symlinks(&dir_or_file)?;
-    verify_tdf_suffixes_non_symlink(tdata_dir, file_key)?;
-
-    for suffix in ['0', '1', 's'] {
-        remove_non_symlink_path(&tdata_dir.join(format!("{file_key}{suffix}")), false)?;
-    }
-    remove_non_symlink_path(&dir_or_file, true)
-}
-
 const MAX_TDATA_DIR_DEPTH: usize = 32;
 
-fn remove_dir_no_symlinks(dir: &Path, depth: usize) -> Result<(), EngineError> {
+fn remove_dir_no_symlinks_at(
+    parent: &cap_std::fs::Dir,
+    name: &Path,
+    depth: usize,
+) -> Result<(), EngineError> {
+    use cap_fs_ext::DirExt as _;
+
     if depth > MAX_TDATA_DIR_DEPTH {
         return Err(EngineError::UnsafePath(format!(
             "tdata directory nesting exceeded limit ({MAX_TDATA_DIR_DEPTH}) at '{}'",
-            dir.display()
+            name.display()
         )));
     }
-    let meta = fs::symlink_metadata(dir)
-        .map_err(|e| EngineError::from_io_with_path(dir.display().to_string(), e))?;
-    if meta.file_type().is_symlink() {
-        return Err(EngineError::UnsafePath(format!(
-            "refusing to delete symlink '{}'",
-            dir.display()
-        )));
-    }
-    let entries = fs::read_dir(dir)
-        .map_err(|e| EngineError::from_io_with_path(dir.display().to_string(), e))?;
+    let dir = parent
+        .open_dir_nofollow(name)
+        .map_err(|e| EngineError::from_io_with_path(name.display().to_string(), e))?;
+    let entries = dir
+        .entries()
+        .map_err(|e| EngineError::from_io_with_path(name.display().to_string(), e))?;
     for entry in entries {
         let entry =
-            entry.map_err(|e| EngineError::from_io_with_path(dir.display().to_string(), e))?;
-        let p = entry.path();
-        let em = fs::symlink_metadata(&p)
-            .map_err(|e| EngineError::from_io_with_path(p.display().to_string(), e))?;
-        if em.file_type().is_symlink() {
+            entry.map_err(|e| EngineError::from_io_with_path(name.display().to_string(), e))?;
+        let child_name = PathBuf::from(entry.file_name());
+        let meta = entry
+            .file_type()
+            .map_err(|e| EngineError::from_io_with_path(child_name.display().to_string(), e))?;
+        if meta.is_symlink() {
             return Err(EngineError::UnsafePath(format!(
                 "refusing to delete symlink inside tdata '{}'",
-                p.display()
+                child_name.display()
             )));
         }
-        if em.is_dir() {
-            remove_dir_no_symlinks(&p, depth + 1)?;
+        if meta.is_dir() {
+            remove_dir_no_symlinks_at(&dir, &child_name, depth + 1)?;
         } else {
-            fs::remove_file(&p)
-                .map_err(|e| EngineError::from_io_with_path(p.display().to_string(), e))?;
+            dir.remove_file(&child_name)
+                .map_err(|e| EngineError::from_io_with_path(child_name.display().to_string(), e))?;
         }
     }
-    fs::remove_dir(dir)
-        .map_err(|e| EngineError::from_io_with_path(dir.display().to_string(), e))?;
+    parent
+        .remove_dir(name)
+        .map_err(|e| EngineError::from_io_with_path(name.display().to_string(), e))?;
     Ok(())
 }
 

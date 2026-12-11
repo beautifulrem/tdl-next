@@ -3418,6 +3418,8 @@ dependencies = [
  "async-trait",
  "base64",
  "bytes",
+ "cap-fs-ext",
+ "cap-std",
  "flate2",
  "md5",
  "proptest",

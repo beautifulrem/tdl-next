@@ -18,6 +18,8 @@ tdl-storage.workspace = true
 
 base64.workspace = true
 bytes.workspace = true
+cap-fs-ext.workspace = true
+cap-std.workspace = true
 flate2.workspace = true
 md5.workspace = true
 reqwest.workspace = true
