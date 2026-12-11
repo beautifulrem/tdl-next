@@ -69,21 +69,13 @@ fn delete_namespace_upload_state_in_tx(
     tx: &Connection,
     ns: &Namespace,
 ) -> Result<(), StorageError> {
-    let mut upload_ids: Vec<String> = Vec::new();
-    {
-        let mut stmt =
-            tx.prepare_cached("SELECT id FROM tasks WHERE namespace = ?1 AND kind = 'upload';")?;
-        let rows = stmt.query_map(params![ns.as_str()], |row| row.get::<_, String>(0))?;
-        for r in rows {
-            upload_ids.push(r?);
-        }
-    }
-    if !upload_ids.is_empty() {
-        let mut del = tx.prepare_cached("DELETE FROM app_metadata WHERE key = ?1;")?;
-        for id in upload_ids {
-            del.execute(params![format!("upload_state:{id}")])?;
-        }
-    }
+    tx.execute(
+        "DELETE FROM app_metadata
+         WHERE key IN (
+             SELECT 'upload_state:' || id FROM tasks WHERE namespace = ?1 AND kind = 'upload'
+         );",
+        params![ns.as_str()],
+    )?;
     Ok(())
 }
 
@@ -104,14 +96,17 @@ pub(crate) fn delete_namespace_tx(
             }
         }
     }
-    if !task_ids.is_empty() {
-        let mut del_meta = tx.prepare_cached("DELETE FROM app_metadata WHERE key = ?1;")?;
-        for id in &task_ids {
-            for prefix in ["upload_state:", "dl_retry:", "upload_retry:"] {
-                del_meta.execute(params![format!("{prefix}{id}")])?;
-            }
-        }
-    }
+    tx.execute(
+        "DELETE FROM app_metadata
+         WHERE key IN (
+             SELECT 'upload_state:' || id FROM tasks WHERE namespace = ?1
+             UNION ALL
+             SELECT 'dl_retry:' || id FROM tasks WHERE namespace = ?1
+             UNION ALL
+             SELECT 'upload_retry:' || id FROM tasks WHERE namespace = ?1
+         );",
+        params![ns.as_str()],
+    )?;
     delete_namespace_upload_idem_in_tx(&tx, ns)?;
     {
         let mut audit_stmt = tx.prepare_cached("DELETE FROM config_audit WHERE namespace = ?1;")?;
