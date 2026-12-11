@@ -731,6 +731,39 @@ mod tests {
     }
 
     #[test]
+    fn oversized_vault_write_preserves_the_existing_vault() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store =
+            SecretStore::open(dir.path(), SecretBackendMode::EncryptedFileOnly).expect("open");
+        let ns = Namespace::default();
+        let valid = AccountCredentials {
+            namespace: ns.clone(),
+            user_id: Some(42),
+            app_id: 1,
+            app_hash: Zeroizing::new("hash".to_string()),
+            app_kind: "builtin".to_string(),
+            dc_auth_keys: BTreeMap::from([(1, Zeroizing::new([7u8; 256]))]),
+            proxy_password: None,
+        };
+        store.store_account(&valid).expect("store valid account");
+
+        let mut vault = store.read_or_init_vault().expect("read vault");
+        vault
+            .accounts
+            .get_mut(ns.as_str())
+            .expect("account dto")
+            .proxy_password = Some("x".repeat(16 * 1024 * 1024));
+        let err = store
+            .write_vault(&vault)
+            .expect_err("oversized vault write must fail");
+        assert!(matches!(err, StorageError::VaultCorrupted(_)));
+        assert_eq!(
+            store.load_account(&ns).expect("load after failed write"),
+            valid
+        );
+    }
+
+    #[test]
     fn corrupt_existing_vault_entry_does_not_block_purge_or_overwrite() {
         let dir = tempfile::tempdir().expect("tempdir");
         let store =

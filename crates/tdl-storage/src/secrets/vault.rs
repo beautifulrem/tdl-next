@@ -195,7 +195,14 @@ impl SecretStore {
         let ciphertext = aead_seal_chacha20(&key, &nonce_bytes, &aad, &plaintext)
             .ok_or_else(|| StorageError::VaultCorrupted("vault encryption failed".to_string()))?;
 
-        let mut out = Vec::with_capacity(VAULT_HEADER_LEN + ciphertext.len());
+        let total_bytes = VAULT_HEADER_LEN + ciphertext.len();
+        if total_bytes > MAX_VAULT_FILE_BYTES {
+            return Err(StorageError::VaultCorrupted(format!(
+                "vault size {total_bytes} exceeds limit {MAX_VAULT_FILE_BYTES}"
+            )));
+        }
+
+        let mut out = Vec::with_capacity(total_bytes);
         out.extend_from_slice(&header_prefix);
         out.extend_from_slice(&nonce_bytes);
         out.extend_from_slice(&ciphertext);
