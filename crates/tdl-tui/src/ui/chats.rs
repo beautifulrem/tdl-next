@@ -9,6 +9,7 @@ use crate::text::{sanitize_single_line, truncate_to_width};
 use crate::ui::kit::{self, Align, ListRender};
 
 pub(super) fn render(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
+    let dialogs = app.filtered_dialogs();
     let (chats_area, media_area) = if area.width < 30 {
         match app.chats_focus {
             ChatsPaneFocus::ChatsList => (Some(area), None),
@@ -25,13 +26,13 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
             .areas(area);
         (Some(a), Some(b))
     };
-    if let Some(a) = chats_area {
-        let (rows, offset) = draw_chats(frame, app, a);
+    let chat_draw = chats_area.map(|a| draw_chats(frame, app, a, &dialogs));
+    let media_draw = media_area.map(|b| draw_media(frame, app, b, &dialogs));
+    if let Some((rows, offset)) = chat_draw {
         app.hitboxes.primary_list_area = rows;
         app.hitboxes.primary_list_offset = offset;
     }
-    if let Some(b) = media_area {
-        let (rows, offset) = draw_media(frame, app, b);
+    if let Some((rows, offset)) = media_draw {
         app.hitboxes.secondary_list_area = rows;
         app.hitboxes.secondary_list_offset = offset;
     }
@@ -54,9 +55,13 @@ fn chat_kind(entry: &ChatEntry) -> &'static str {
     }
 }
 
-fn draw_chats(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>, usize) {
+fn draw_chats(
+    frame: &mut Frame<'_>,
+    app: &TuiApp,
+    area: Rect,
+    dialogs: &[&ChatEntry],
+) -> (Option<Rect>, usize) {
     let theme = &app.theme;
-    let dialogs = app.filtered_dialogs();
     let focused = app.chats_focus == ChatsPaneFocus::ChatsList;
     let title = if app.dialogs_error.is_some() && !dialogs.is_empty() {
         "Chats [!]"
@@ -156,10 +161,14 @@ fn media_empty_state(
     None
 }
 
-fn draw_media(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>, usize) {
+fn draw_media(
+    frame: &mut Frame<'_>,
+    app: &TuiApp,
+    area: Rect,
+    dialogs: &[&ChatEntry],
+) -> (Option<Rect>, usize) {
     let theme = &app.theme;
     let focused = app.chats_focus == ChatsPaneFocus::MediaList;
-    let dialogs = app.filtered_dialogs();
     let entry = dialogs.get(app.chats_selected).copied();
     let title = entry.map_or_else(
         || "Media".to_string(),
