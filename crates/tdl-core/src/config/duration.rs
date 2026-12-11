@@ -22,13 +22,18 @@ pub fn parse_go_duration(raw: &str) -> Result<Duration, CoreError> {
         s
     };
 
+    if s.is_empty() {
+        return Err(CoreError::InvalidConfig(format!(
+            "invalid duration '{raw}'"
+        )));
+    }
+
     if s == "0" {
         return Ok(Duration::ZERO);
     }
 
     let mut total_ns: u128 = 0;
     let mut rest = s;
-    let mut parsed_any = false;
 
     while !rest.is_empty() {
         // Parse integer or decimal magnitude
@@ -73,13 +78,6 @@ pub fn parse_go_duration(raw: &str) -> Result<Duration, CoreError> {
         total_ns = total_ns
             .checked_add(seg_ns)
             .ok_or_else(|| CoreError::InvalidConfig(format!("duration overflow in '{raw}'")))?;
-        parsed_any = true;
-    }
-
-    if !parsed_any {
-        return Err(CoreError::InvalidConfig(format!(
-            "invalid duration '{raw}'"
-        )));
     }
 
     let secs = u64::try_from(total_ns / 1_000_000_000)
