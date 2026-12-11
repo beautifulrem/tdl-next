@@ -328,7 +328,7 @@ def test_f24_t1_package_manager_installs_get_their_own_command(
             rc, out = run_pty([str(local_bin), "account", "ls"], env, sandbox.workdir)
             assert rc == 0, out
             assert "tdln 9.9.9 is available" in out
-            assert "Update with: npm install tdl-next@latest" in out
+            assert "Update with: npm install tdl-next@9.9.9" in out
             assert PROMPT not in out
             assert read_notice(data_dir)["reminded"] == "9.9.9"
 
@@ -340,7 +340,7 @@ def test_f24_t1_package_manager_installs_get_their_own_command(
                 env={"TDLN_INSTALL_CHANNEL": "npm", "TDLN_UPDATE_BASE_URL": srv.base_url},
             ).assert_ok()
             assert "tdln 9.9.9 is available" in res.stdout
-            assert "npm install tdl-next@latest" in res.stdout
+            assert "npm install tdl-next@9.9.9" in res.stdout
             assert "tdln update --force" in res.stdout
             assert not any(p.startswith("/downloads/") for p in request_paths(srv))
             assert local_bin.read_bytes() == orig
