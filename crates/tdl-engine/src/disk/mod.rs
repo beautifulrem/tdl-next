@@ -179,13 +179,41 @@ pub(crate) fn resolve_download_paths_for_resume(
     Ok(paths)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum DestCollisionKey {
+    #[cfg(any(target_os = "macos", windows))]
+    Folded(String),
+    #[cfg(not(any(target_os = "macos", windows)))]
+    Exact(PathBuf),
+}
+
+pub(crate) fn dest_collision_key(path: &Path) -> DestCollisionKey {
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        DestCollisionKey::Folded(path.to_string_lossy().to_lowercase())
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        DestCollisionKey::Exact(path.to_path_buf())
+    }
+}
+
+fn destination_lock_digest(path: &Path) -> [u8; 32] {
+    match dest_collision_key(path) {
+        #[cfg(any(target_os = "macos", windows))]
+        DestCollisionKey::Folded(path) => Sha256::digest(path.as_bytes()).into(),
+        #[cfg(not(any(target_os = "macos", windows)))]
+        DestCollisionKey::Exact(path) => Sha256::digest(path.as_os_str().as_encoded_bytes()).into(),
+    }
+}
+
 pub(crate) async fn acquire_destination_lock(
     final_path: &Path,
     cancel: &CancelToken,
 ) -> Result<File, EngineError> {
     let lock_dir = destination_lock_dir();
     tdl_storage::ensure_secure_dir(&lock_dir)?;
-    let digest = Sha256::digest(final_path.as_os_str().as_encoded_bytes());
+    let digest = destination_lock_digest(final_path);
     let lock_path = lock_dir.join(format!(
         ".tdln-{}.lock",
         tdl_protocol::encode_hex_lower(&digest)
@@ -316,6 +344,22 @@ pub(crate) async fn stream_md5_hex(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn destination_lock_key_matches_in_process_case_folding() {
+        let upper = Path::new("/tmp/Photo.jpg");
+        let lower = Path::new("/tmp/photo.jpg");
+        #[cfg(any(target_os = "macos", windows))]
+        assert_eq!(
+            destination_lock_digest(upper),
+            destination_lock_digest(lower)
+        );
+        #[cfg(not(any(target_os = "macos", windows)))]
+        assert_ne!(
+            destination_lock_digest(upper),
+            destination_lock_digest(lower)
+        );
+    }
 
     #[test]
     fn destination_lock_directory_is_private_and_per_user() {

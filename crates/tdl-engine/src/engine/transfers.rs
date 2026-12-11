@@ -11,30 +11,11 @@ use super::{
     EngineInner, TaskControl, TaskTransitionGuard,
 };
 use crate::CancelToken;
-use crate::disk::StagingPaths;
+use crate::disk::{DestCollisionKey, StagingPaths, dest_collision_key};
 use crate::error::EngineError;
 use crate::scheduler::{
     KernelDownloadRequest, KernelDownloadResult, KernelUploadRequest, UploadedFileHandle,
 };
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) enum DestCollisionKey {
-    #[cfg(any(target_os = "macos", windows))]
-    Folded(String),
-    #[cfg(not(any(target_os = "macos", windows)))]
-    Exact(std::path::PathBuf),
-}
-
-pub(crate) fn dest_collision_key(path: &Path) -> DestCollisionKey {
-    #[cfg(any(target_os = "macos", windows))]
-    {
-        DestCollisionKey::Folded(path.to_string_lossy().to_lowercase())
-    }
-    #[cfg(not(any(target_os = "macos", windows)))]
-    {
-        DestCollisionKey::Exact(path.to_path_buf())
-    }
-}
 
 pub(crate) struct ActiveDownloadPathsGuard {
     inner: Arc<EngineInner>,

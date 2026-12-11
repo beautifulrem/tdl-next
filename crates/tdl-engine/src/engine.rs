@@ -28,7 +28,7 @@ mod services;
 mod tests;
 mod transfers;
 
-pub(crate) use transfers::{DestCollisionKey, dest_collision_key};
+pub(crate) use crate::disk::{DestCollisionKey, dest_collision_key};
 
 const CTRL_NONE: u8 = 0;
 const CTRL_PAUSE: u8 = 1;
