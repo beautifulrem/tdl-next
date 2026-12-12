@@ -14,6 +14,14 @@ use tempfile::tempdir;
 use crate::{EngineConfig, EngineError, EngineHandle, KernelDownloadRequest};
 
 async fn open_in_mem_engine(data_dir: &Path, app: AppConfig) -> EngineHandle {
+    open_in_mem_engine_with(data_dir, app, InMemBackend::new(1)).await
+}
+
+async fn open_in_mem_engine_with(
+    data_dir: &Path,
+    app: AppConfig,
+    backend: InMemBackend,
+) -> EngineHandle {
     let storage = StorageHandle::open(StorageOptions::in_data_dir(data_dir))
         .await
         .expect("open storage");
@@ -24,7 +32,7 @@ async fn open_in_mem_engine(data_dir: &Path, app: AppConfig) -> EngineHandle {
         ..app
     })
     .expect("engine config");
-    let mock = Arc::new(InMemBackend::new(1));
+    let mock = Arc::new(backend);
     EngineHandle::open(
         cfg,
         storage,
@@ -283,6 +291,121 @@ async fn resume_rejects_stale_clone_staging() {
     );
     assert!(!base_dir.exists(), "clone staging dir must not be created");
     engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn transfer_previews_reject_session_replacement_during_peer_resolution() {
+    use crate::{DownloadOptions, ForwardOptions, UploadOptions};
+    use tdl_protocol::{LinkTarget, PeerIdKind, PeerRefData, ProtocolError, SessionSnapshot};
+
+    struct ReplaceSession {
+        store: StorageHandle,
+        secrets: SecretStore,
+        snapshot: SessionSnapshot,
+    }
+
+    #[async_trait::async_trait]
+    impl tdl_testkit::InMemHooks for ReplaceSession {
+        async fn on_resolve_peer(
+            &self,
+            _target: &LinkTarget,
+        ) -> Option<Result<PeerRefData, ProtocolError>> {
+            self.store
+                .save_session_split_with_proxy(
+                    &self.secrets,
+                    &Namespace::default(),
+                    &tdl_core::AppProfile::desktop(),
+                    (Some(1001), None),
+                    &self.snapshot,
+                    100,
+                )
+                .await
+                .expect("replace session while resolving");
+            None
+        }
+    }
+
+    let tmp = tempdir().expect("tempdir");
+    let dir = tmp.path().join("state");
+    let cluster = MockTelegramCluster::start().await;
+    let other = StorageHandle::open_in_dir(&dir)
+        .await
+        .expect("second process");
+    let hook = Arc::new(ReplaceSession {
+        store: other.clone(),
+        secrets: SecretStore::open(&dir, SecretBackendMode::EncryptedFileOnly).expect("secrets"),
+        snapshot: cluster.build_client_session().export_snapshot(),
+    });
+    let mut backend = InMemBackend::with_hooks(1, hook);
+    let peer = PeerRefData {
+        id: 42,
+        kind: PeerIdKind::Channel,
+        access_hash: Some(555),
+    };
+    backend.seed_message(peer, 7, 1, 4096, "file.bin");
+    let engine = open_in_mem_engine_with(&dir, AppConfig::default(), backend).await;
+    let source = tmp.path().join("file.bin");
+    std::fs::write(&source, b"preview").expect("source");
+    let output = tmp.path().join("downloads");
+    let ns = Namespace::default();
+    for action in ["download", "upload", "forward"] {
+        let revision = other.session_revision(&ns).await.expect("revision");
+        engine.bind_session(Some(1001), revision);
+        let links = vec!["https://t.me/c/42/7".into()];
+        let cancel = engine.cancel_token();
+        let result = match action {
+            "download" => engine
+                .preview_download(
+                    DownloadOptions {
+                        dir: output.clone(),
+                        sources: links,
+                        ..Default::default()
+                    },
+                    cancel,
+                )
+                .await
+                .map(drop),
+            "upload" => engine
+                .preview_upload(
+                    UploadOptions {
+                        paths: vec![source.clone()],
+                        chat: Some("target".into()),
+                        remove: true,
+                        ..Default::default()
+                    },
+                    cancel,
+                )
+                .await
+                .map(drop),
+            _ => engine
+                .submit_forward(
+                    ForwardOptions {
+                        from: links,
+                        to: Some("target".into()),
+                        dry_run: true,
+                        ..Default::default()
+                    },
+                    cancel,
+                )
+                .await
+                .map(drop),
+        };
+        assert!(
+            matches!(&result, Err(EngineError::InvalidInput(reason)) if reason.contains("changed")),
+            "{action}: {result:?}"
+        );
+    }
+    assert!(!output.exists());
+    assert!(source.is_file());
+    assert!(
+        other
+            .list_tasks(None, None)
+            .await
+            .expect("tasks")
+            .is_empty()
+    );
+    engine.shutdown().await.expect("shutdown");
+    other.shutdown().await.expect("second process exit");
 }
 
 #[tokio::test]

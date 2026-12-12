@@ -51,6 +51,7 @@ impl EngineHandle {
         let mut items = Vec::new();
         let summary =
             crate::services::dl::submit_download(self, opts, cancel, Some(&mut items)).await?;
+        self.ensure_current_session().await?;
         Ok((items, summary))
     }
 
@@ -90,6 +91,7 @@ impl EngineHandle {
         let mut items = Vec::new();
         let summary =
             crate::services::up::submit_upload(self, opts, cancel, Some(&mut items)).await?;
+        self.ensure_current_session().await?;
         Ok((items, summary))
     }
 
@@ -103,7 +105,9 @@ impl EngineHandle {
         if opts.dry_run {
             self.validate_transfer_namespace(&opts.namespace)?;
             self.ensure_current_session().await?;
-            return crate::services::forward::submit_forward(self, opts, cancel).await;
+            let summary = crate::services::forward::submit_forward(self, opts, cancel).await?;
+            self.ensure_current_session().await?;
+            return Ok(summary);
         }
         let _locks = self
             .acquire_transfer_locks(&opts.namespace, &cancel)
