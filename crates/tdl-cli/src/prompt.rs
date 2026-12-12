@@ -194,6 +194,14 @@ async fn prompt_non_tty_line(
         err.write_all(prompt.as_bytes())?;
         err.flush()?;
     }
+    // Piped stdin never echoes Enter. End the prompt before any error record, even on cancellation.
+    struct EndPrompt;
+    impl Drop for EndPrompt {
+        fn drop(&mut self) {
+            let _ = writeln!(io::stderr().lock());
+        }
+    }
+    let _end = EndPrompt;
     let thread_name = if echo {
         "tdln-prompt-line"
     } else {
@@ -206,9 +214,6 @@ async fn prompt_non_tty_line(
             let res = (|| -> Result<PromptLine, CliError> {
                 let mut buf = Zeroizing::new(String::with_capacity(256));
                 if io::stdin().lock().read_line(&mut buf)? == 0 {
-                    let mut err = io::stderr().lock();
-                    let _ = err.write_all(b"\n");
-                    let _ = err.flush();
                     return Ok(None);
                 }
                 while buf.ends_with('\n') || buf.ends_with('\r') {

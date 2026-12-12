@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::io::Write;
 use std::path::Path;
 use std::process::Output;
 
@@ -169,6 +170,8 @@ fn json_errors_wrap_process_level_failures_without_leaking_argv() {
             "usage",
         ),
         (vec!["dl", "--jsonl", "--json-errors"], 2, "usage"),
+        (vec!["nonexistent_cmd", "--json-errors"], 2, "usage"),
+        (vec!["--json-errors", "nonexistent_cmd"], 2, "usage"),
         (
             vec![
                 "--json-errors",
@@ -227,6 +230,46 @@ fn json_errors_wrap_process_level_failures_without_leaking_argv() {
     let plain = run_isolated(&tmp, &data_dir, &["version", "--", "--json-errors"]);
     assert_eq!(plain.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&plain.stderr).contains("error:"));
+
+    let plain = run_isolated(&tmp, &data_dir, &["nonexistent_cmd", "--", "--json-errors"]);
+    assert_eq!(plain.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&plain.stderr).contains("error:"));
+}
+
+#[test]
+fn piped_prompt_keeps_final_error_on_its_own_line() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data_dir = tmp.path().join("data");
+    let dst = tmp.path().join("backup.tar");
+    let mut child = tdln_cmd()
+        .args([
+            "backup",
+            "--encrypt",
+            "--json-errors",
+            "--json",
+            "-d",
+            dst.to_str().expect("utf8 tmp"),
+        ])
+        .env("HOME", tmp.path())
+        .env("TDLN_DATA_DIR", &data_dir)
+        .env("TDLN_NO_SYSTEM_PROXY", "1")
+        .env_remove("TDLN_BACKUP_PASSPHRASE")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn tdln");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(b"\n")
+        .expect("write newline");
+    let out = child.wait_with_output().expect("wait");
+    assert_eq!(out.status.code(), Some(2));
+    let record = last_error_record(&out.stderr);
+    assert_eq!(record["type"], "error");
+    assert_eq!(record["code"], "usage");
 }
 
 #[test]

@@ -114,7 +114,8 @@ where
         .proxy
         .as_deref()
         .and_then(system_proxy::redact_endpoint);
-    let json_errors = cli.global.json_errors;
+    let json_errors = cli.global.json_errors
+        || (matches!(&cli.command, cli::Commands::External(_)) && parse_json_errors);
     let failure = match &cli.command {
         cli::Commands::Download(_) => ("batch_failed", "One or more downloads failed"),
         cli::Commands::Doctor(_) => ("unhealthy", "One or more diagnostic checks failed"),
