@@ -37,6 +37,9 @@ shellcheck scripts/install.sh scripts/npm-bootstrap.sh tests/e2e/run_e2e.sh benc
 pwsh -NoProfile -Command '$e = $null; [System.Management.Automation.Language.Parser]::ParseFile("scripts/install.ps1", [ref]$null, [ref]$e) > $null; if ($e.Count -gt 0) { $e; exit 1 }'
 python3 scripts/stage-npm.py --self-test
 python3 -m unittest discover -s benches/rust_baseline
+for workflow in .github/workflows/{release,npm-publish}.yml; do
+  yq -e '.concurrency.queue == "max" and .concurrency.cancel-in-progress == false' "$workflow" || exit 1
+done
 actionlint -color .github/workflows/ci.yml .github/workflows/release.yml .github/workflows/npm-publish.yml
 
 # rust-test: workspace tests (Linux, macOS, Windows), then the tdl-cli feature subsets (Linux only)

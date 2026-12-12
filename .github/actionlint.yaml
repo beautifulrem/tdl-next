@@ -1,0 +1,5 @@
+# v1.7.12 predates concurrency.queue. CI checks this key with yq.
+paths:
+  ".github/workflows/{release,npm-publish}.yml":
+    ignore:
+      - '^unexpected key "queue" for "concurrency" section\. expected one of "cancel-in-progress", "group"$'

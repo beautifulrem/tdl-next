@@ -32,8 +32,9 @@ permissions:
 
 concurrency:
   # All stable versions share the same registry dist-tags.
-  group: npm-publish
+  group: ${{ inputs.dry_run && format('npm-preview-{0}', github.run_id) || 'npm-publish' }}
   cancel-in-progress: false
+  queue: max
 
 jobs:
   publish:
