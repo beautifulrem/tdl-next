@@ -87,6 +87,101 @@ fn open_transfer_lock_file(lock_path: &Path) -> Result<std::fs::File, EngineErro
     Ok(tdl_storage::open_secure_rw(lock_path)?)
 }
 
+/// A short-lived lock for one destination or upload batch. Unlike the global
+/// and account locks, these would otherwise grow with every transferred file.
+#[derive(Debug)]
+pub(crate) struct ItemLock {
+    file: std::fs::File,
+    path: PathBuf,
+}
+
+fn is_current_lock(file: &std::fs::File, path: &Path) -> std::io::Result<bool> {
+    let named = match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => meta,
+        Ok(_) => return Ok(false),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let opened = file.metadata()?;
+        Ok((opened.dev(), opened.ino()) == (named.dev(), named.ino()))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        if named.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Ok(false);
+        }
+        Ok(same_file::Handle::from_file(file.try_clone()?)? == same_file::Handle::from_path(path)?)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (file, named);
+        Ok(true)
+    }
+}
+
+impl Drop for ItemLock {
+    fn drop(&mut self) {
+        // Unlink under the exclusive lock. A process that opened the old
+        // file must verify its identity after locking, before doing any work.
+        if cfg!(any(unix, windows))
+            && self.file.metadata().is_ok_and(|m| m.len() == 0)
+            && is_current_lock(&self.file, &self.path).unwrap_or(false)
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
+        let _ = self.file.unlock();
+    }
+}
+
+fn try_lock_item_file(path: &Path, file: std::fs::File) -> Result<Option<ItemLock>, EngineError> {
+    match file.try_lock() {
+        Ok(()) if is_current_lock(&file, path)? => Ok(Some(ItemLock {
+            file,
+            path: path.to_owned(),
+        })),
+        Ok(()) | Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(err) => Err(EngineError::from_io_with_path(
+            path.display().to_string(),
+            err.into(),
+        )),
+    }
+}
+
+pub(crate) fn try_item_lock(path: &Path) -> Result<Option<ItemLock>, EngineError> {
+    // A previous owner can unlink between open and path verification.
+    let Some(file) = tdl_storage::try_open_secure_rw(path)? else {
+        return Ok(None);
+    };
+    try_lock_item_file(path, file)
+}
+
+pub(crate) async fn acquire_item_lock(
+    path: &Path,
+    cancel: &CancelToken,
+) -> Result<ItemLock, EngineError> {
+    loop {
+        if cancel.is_cancelled() {
+            return Err(EngineError::Canceled);
+        }
+        let name = path.to_owned();
+        if let Some(guard) = tokio::task::spawn_blocking(move || try_item_lock(&name))
+            .await
+            .map_err(|e| EngineError::Io(format!("item lock task panicked: {e}")))??
+        {
+            return Ok(guard);
+        }
+        tokio::select! {
+            () = cancel.cancelled() => return Err(EngineError::Canceled),
+            () = tokio::time::sleep(Duration::from_millis(25)) => {}
+        }
+    }
+}
+
 pub(crate) async fn acquire_shared_transfer_lock(
     lock_path: Option<PathBuf>,
     cancel: &CancelToken,
@@ -156,6 +251,60 @@ pub(crate) async fn try_exclusive_transfer_lock(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_waiter_on_a_retired_lock_cannot_claim_the_replacement() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("item.lock");
+        let first = try_item_lock(&path).expect("open").expect("first");
+        let stale = open_transfer_lock_file(&path).expect("open waiter");
+        drop(first);
+        let second = try_item_lock(&path).expect("reopen").expect("second");
+        assert!(try_lock_item_file(&path, stale).expect("stale").is_none());
+        assert!(try_item_lock(&path).expect("third").is_none());
+        drop(second);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn contending_item_locks_do_not_overlap_or_leave_idle_files() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("batch.lock");
+        let inside = AtomicBool::new(false);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        std::thread::scope(|threads| {
+            for _ in 0..6 {
+                threads.spawn(|| {
+                    for _ in 0..16 {
+                        let _lock = loop {
+                            assert!(std::time::Instant::now() < deadline);
+                            if let Some(guard) = try_item_lock(&path).expect("try lock") {
+                                break guard;
+                            }
+                            std::thread::sleep(Duration::from_millis(1));
+                        };
+                        assert!(!inside.swap(true, Ordering::SeqCst));
+                        std::thread::yield_now();
+                        inside.store(false, Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn item_lock_never_removes_nonempty_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("item.lock");
+        std::fs::write(&path, b"keep").expect("existing data");
+        let lock = try_item_lock(&path).expect("open").expect("lock");
+        drop(lock);
+        assert_eq!(std::fs::read(path).expect("read"), b"keep");
+    }
 
     #[test]
     fn open_transfer_lock_file_creates_regular_file_and_rejects_symlinks() {

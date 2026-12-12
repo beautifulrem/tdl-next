@@ -414,6 +414,14 @@ pub(crate) fn parent_dir_or_dot(path: &Path) -> Result<&Path, StorageError> {
 
 /// Opens or creates a regular file with `0o600` permissions (never following symlinks on creation).
 pub fn open_secure_rw(path: &Path) -> Result<File, StorageError> {
+    try_open_secure_rw(path)?.ok_or_else(|| {
+        StorageError::UnsafePath(format!("path '{}' changed during open", path.display()))
+    })
+}
+
+/// As [`open_secure_rw`], but a regular file being retired or replaced during
+/// open returns `None`. Callers handling short-lived locks can retry by name.
+pub fn try_open_secure_rw(path: &Path) -> Result<Option<File>, StorageError> {
     validate_file_target_path(path)?;
     ensure_secure_dir(parent_dir_or_dot(path)?)?;
     validate_file_target_path(path)?;
@@ -439,15 +447,13 @@ pub fn open_secure_rw(path: &Path) -> Result<File, StorageError> {
     }
     #[cfg(unix)]
     {
-        let path_meta = symlink_metadata_stable(path)?;
-        if path_meta.file_type().is_symlink()
-            || !path_meta.is_file()
-            || (path_meta.dev(), path_meta.ino()) != (meta.dev(), meta.ino())
-        {
-            return Err(StorageError::UnsafePath(format!(
-                "path '{}' changed during open (possible symlink swap)",
-                path.display()
-            )));
+        let path_meta = match symlink_metadata_stable(path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            result => result?,
+        };
+        ensure_regular_file_meta(path, &path_meta)?;
+        if (path_meta.dev(), path_meta.ino()) != (meta.dev(), meta.ino()) {
+            return Ok(None);
         }
         if meta.permissions().mode() & 0o777 != 0o600 {
             file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
@@ -466,17 +472,17 @@ pub fn open_secure_rw(path: &Path) -> Result<File, StorageError> {
         }
         let expected = match path_handle {
             Some(handle) => handle,
-            None => same_file::Handle::from_path(path)?,
+            None => match same_file::Handle::from_path(path) {
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+                result => result?,
+            },
         };
         let opened = same_file::Handle::from_file(file.try_clone()?)?;
         if expected != opened {
-            return Err(StorageError::UnsafePath(format!(
-                "path '{}' changed during open (possible file swap)",
-                path.display()
-            )));
+            return Ok(None);
         }
     }
-    Ok(file)
+    Ok(Some(file))
 }
 
 /// Atomically writes `bytes` to `target` with `0o600` file permissions and `0o700` parent directory,

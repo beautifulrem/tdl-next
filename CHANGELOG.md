@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Per-file download locks and upload batch locks are removed on release. A waiter checks that its handle still names the current lock file before transferring data.
 - GitHub and GHCR keep the newest stable release as `latest` when an older tag is published again.
 - The TUI render benchmark now draws populated transfer, queue and history views with Unicode file names throughout the run.
 - Direct forwarding checks caption removal and author attribution before sending any item in a batch. Use `--drop-author` with `--drop-captions` or choose `--mode clone`.

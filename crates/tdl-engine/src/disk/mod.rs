@@ -10,6 +10,7 @@ use tdl_core::{SafePath, TransferId, validate_path_segment};
 
 use crate::CancelToken;
 use crate::error::EngineError;
+use crate::transfer_lock::{ItemLock, acquire_item_lock, try_item_lock};
 
 pub use writer::BoundedDiskWriter;
 pub(crate) use writer::StagingOpenMode;
@@ -105,7 +106,7 @@ fn is_hard_link_unsupported(err: &std::io::Error) -> bool {
 
 /// Reserved `--rewrite-ext` destination: the resolved target plus the active-path guard and
 /// cross-process destination lock that must stay held until the staged bytes are published.
-pub(crate) type RewriteTarget = (SafePath, crate::engine::ActiveDownloadPathsGuard, File);
+pub(crate) type RewriteTarget = (SafePath, crate::engine::ActiveDownloadPathsGuard, ItemLock);
 
 /// Contained staging `.part` and final destination paths inside the same parent directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -224,47 +225,22 @@ fn destination_lock_digest(path: &Path) -> [u8; 32] {
 pub(crate) async fn acquire_destination_lock(
     final_path: &Path,
     cancel: &CancelToken,
-) -> Result<File, EngineError> {
-    let (file, lock_str) = open_destination_lock(final_path)?;
-    loop {
-        match file.try_lock() {
-            Ok(()) => return Ok(file),
-            Err(std::fs::TryLockError::WouldBlock) => {
-                tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => return Err(EngineError::Canceled),
-                    () = tokio::time::sleep(std::time::Duration::from_millis(25)) => {}
-                }
-            }
-            Err(err) => {
-                return Err(EngineError::from_io_with_path(&lock_str, err.into()));
-            }
-        }
-    }
+) -> Result<ItemLock, EngineError> {
+    acquire_item_lock(&destination_lock_path(final_path), cancel).await
 }
 
-pub(crate) async fn try_acquire_destination_lock(
+pub(crate) fn try_acquire_destination_lock(
     final_path: &Path,
-) -> Result<Option<File>, EngineError> {
-    let (file, lock_str) = open_destination_lock(final_path)?;
-    match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
-        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-        Err(err) => Err(EngineError::from_io_with_path(&lock_str, err.into())),
-    }
+) -> Result<Option<ItemLock>, EngineError> {
+    try_item_lock(&destination_lock_path(final_path))
 }
 
-fn open_destination_lock(final_path: &Path) -> Result<(File, String), EngineError> {
-    let lock_dir = destination_lock_dir();
-    tdl_storage::ensure_secure_dir(&lock_dir)?;
+fn destination_lock_path(final_path: &Path) -> PathBuf {
     let digest = destination_lock_digest(final_path);
-    let lock_path = lock_dir.join(format!(
+    destination_lock_dir().join(format!(
         ".tdln-{}.lock",
         tdl_protocol::encode_hex_lower(&digest)
-    ));
-    let lock_str = lock_path.display().to_string();
-    let file = tdl_storage::open_secure_rw(&lock_path).map_err(EngineError::from)?;
-    Ok((file, lock_str))
+    ))
 }
 
 fn destination_lock_dir() -> std::path::PathBuf {
@@ -375,23 +351,23 @@ pub(crate) async fn stream_md5_hex(
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn try_acquire_destination_lock_reports_contention() {
-        let path = Path::new("/tmp/tdl-destination-lock-test.bin");
+    #[test]
+    fn try_acquire_destination_lock_reports_contention() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = &tmp.path().join("destination.bin");
+        let lock_path = destination_lock_path(path);
         let first = try_acquire_destination_lock(path)
-            .await
             .expect("first lock")
             .expect("uncontended");
         assert!(
             try_acquire_destination_lock(path)
-                .await
                 .expect("second lock")
                 .is_none()
         );
         drop(first);
+        assert!(!lock_path.exists(), "idle lock file left behind");
         assert!(
             try_acquire_destination_lock(path)
-                .await
                 .expect("retry lock")
                 .is_some()
         );

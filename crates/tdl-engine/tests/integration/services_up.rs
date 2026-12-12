@@ -313,6 +313,16 @@ async fn up_concurrent_identical_submissions_send_once() {
     assert_eq!(first.uploaded.len() + second.uploaded.len(), 1);
     assert_eq!(first.skipped_idempotent + second.skipped_idempotent, 1);
     assert_eq!(cluster.sent_records().await.len(), 1);
+    let state = engine
+        .storage()
+        .db_path()
+        .parent()
+        .expect("state directory");
+    assert!(!std::fs::read_dir(state).expect("list state").any(|entry| {
+        let name = entry.expect("entry").file_name();
+        let name = name.to_string_lossy();
+        name.starts_with("tdln.upload.") && name.ends_with(".lock")
+    }));
 
     engine.shutdown().await.expect("shutdown");
     backend.shutdown().await;

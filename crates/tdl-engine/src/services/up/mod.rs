@@ -16,9 +16,7 @@ use crate::scheduler::{KernelUploadRequest, UploadChecks, now_unix_ms, select_up
 use crate::services::{
     deterministic_transfer_id, ext_filters, html, resolve_peer_str, retry_on_flood_and_slowmode,
 };
-use crate::transfer_lock::{
-    ExclusiveTransferLock, TransferLockGuard, transfer_lock_path, try_exclusive_transfer_lock,
-};
+use crate::transfer_lock::{ItemLock, acquire_item_lock, transfer_lock_path};
 pub(super) use discover::FileIdentity;
 use discover::{
     PreparedUploadItem, UploadKind, ValidatedThumb, collect_upload_files, compute_upload_idem_key,
@@ -309,24 +307,13 @@ async fn acquire_upload_idem_lock(
     engine: &EngineHandle,
     idem_key: &str,
     cancel: &CancelToken,
-) -> Result<Option<TransferLockGuard>, EngineError> {
+) -> Result<Option<ItemLock>, EngineError> {
     let Some(base) = transfer_lock_path(engine.storage(), engine.config()) else {
         return Ok(None);
     };
     let digest = Sha256::digest(idem_key.as_bytes());
     let lock_path = base.with_file_name(format!("tdln.upload.{}.lock", encode_hex_lower(&digest)));
-    loop {
-        if cancel.is_cancelled() {
-            return Err(EngineError::Canceled);
-        }
-        match try_exclusive_transfer_lock(Some(lock_path.clone())).await? {
-            ExclusiveTransferLock::Acquired(guard) => return Ok(guard),
-            ExclusiveTransferLock::Contended => tokio::select! {
-                () = cancel.cancelled() => return Err(EngineError::Canceled),
-                () = tokio::time::sleep(std::time::Duration::from_millis(25)) => {}
-            },
-        }
-    }
+    acquire_item_lock(&lock_path, cancel).await.map(Some)
 }
 
 struct UploadBatchCtx<'a> {
