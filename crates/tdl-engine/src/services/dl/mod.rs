@@ -25,7 +25,7 @@ use crate::services::{
 };
 use crate::takeout::TakeoutLease;
 use crate::transfer_lock::{transfer_lock_path, try_item_lock};
-use rewrite::{DirStemIndex, compute_dl_task_id, existing_post_rewrite};
+use rewrite::{RewriteIndex, compute_dl_task_id, existing_post_rewrite};
 pub use serve::ServeSession;
 pub(crate) use serve::prepare_serve_session;
 use sources::{DialogSourceSpec, collect_message_sources, fetch_dialog_message_groups};
@@ -320,7 +320,7 @@ async fn collect_download_candidates(
     let opts = plan_ctx.opts;
     let mut seen_messages: HashSet<(PeerIdKind, i64, i32)> = HashSet::new();
     let mut candidates = Vec::new();
-    let mut dir_index = DirStemIndex::default();
+    let mut dir_index = RewriteIndex::default();
     let mut skipped_paths: HashSet<DestCollisionKey> = HashSet::new();
     let now_secs = now_unix_ms() / 1000;
 

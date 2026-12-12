@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use tdl_core::{Namespace, SafePath, TransferId};
@@ -28,91 +28,52 @@ pub(super) fn compute_dl_task_id(
     deterministic_transfer_id(&seed)
 }
 
-struct DirStemCache {
-    by_stem: HashMap<String, Vec<(u64, String)>>,
-    with_ext: Vec<(String, String, u64)>,
-    max_ext_len: usize,
-}
+type ExtensionsBySize = HashMap<u64, BTreeSet<String>>;
 
-/// Per-directory cache of existing regular files with non-empty extensions indexed by `file_stem`,
-/// avoiding O(N × M) repeated `read_dir` syscalls during `--skip-same --rewrite-ext` planning.
+/// Scan each directory once. Each file size has at most one entry per known rewrite
+/// extension, regardless of the number of files or the spelling of their stems.
 #[derive(Default)]
-pub(super) struct DirStemIndex {
-    dirs: HashMap<PathBuf, DirStemCache>,
+pub(super) struct RewriteIndex {
+    dirs: HashMap<PathBuf, ExtensionsBySize>,
 }
 
-impl DirStemIndex {
+impl RewriteIndex {
     fn lookup(&mut self, original: &Path, stem: &str, expected_size: u64) -> Option<PathBuf> {
         let parent = original.parent()?;
-        let cache = self
+        let extensions = self
             .dirs
             .entry(parent.to_path_buf())
-            .or_insert_with(|| scan_dir_stems(parent));
-        // Rewrite output is always a clamped+trimmed name, so a trailing space/dot or an
-        // overlong stem must only compare via `with_ext` — the literal stem index would
-        // match siblings the rewrite could never have produced.
-        if stem.ends_with([' ', '.'])
-            || stem.len().saturating_add(cache.max_ext_len) > MAX_REWRITE_FILENAME_BYTES
-        {
-            return cache
-                .with_ext
-                .iter()
-                .find(|(name, dot_ext, size)| {
-                    *size == expected_size
-                        && possible_rewrite(original, dot_ext.trim_start_matches('.'))
-                        && clamped_rewrite_name(stem, dot_ext).as_deref() == Some(name.as_str())
-                })
-                .map(|(name, ..)| parent.join(name));
-        }
-        cache
-            .by_stem
-            .get(stem)?
+            .or_insert_with(|| scan_extensions(parent))
+            .get(&expected_size)?;
+
+        // Probe the actual output name so the filesystem decides case and Unicode
+        // equivalence, including for names trimmed or truncated during rewriting.
+        extensions
             .iter()
-            .find(|(size, ext)| *size == expected_size && possible_rewrite(original, ext))
-            .map(|(_, ext)| parent.join(format!("{stem}.{ext}")))
+            .filter(|ext| possible_rewrite(original, ext))
+            .filter_map(|ext| clamped_rewrite_name(stem, &format!(".{ext}")))
+            .map(|name| parent.join(name))
+            .find(|path| file_matches_size(path, expected_size))
     }
 }
 
-fn scan_dir_stems(parent: &Path) -> DirStemCache {
-    let mut cache = DirStemCache {
-        by_stem: HashMap::new(),
-        with_ext: Vec::new(),
-        max_ext_len: 0,
-    };
+fn scan_extensions(parent: &Path) -> ExtensionsBySize {
+    let mut cache = ExtensionsBySize::new();
     let Ok(entries) = std::fs::read_dir(parent) else {
         return cache;
     };
     for entry in entries.flatten() {
-        let p = entry.path();
-        let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+        let path = entry.path();
+        let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
             continue;
         };
-        let Some(ext) = p
-            .extension()
-            .and_then(|s| s.to_str())
-            .filter(|ext| mime::is_rewrite_extension(ext))
-        else {
-            continue;
-        };
-        let Ok(meta) = std::fs::symlink_metadata(&p) else {
-            continue;
-        };
-        if !meta.is_file() {
-            continue;
-        }
-        let size = meta.len();
-        if let Some(stem) = p.file_stem().and_then(|s| s.to_str())
-            && stem != name
+        let ext = ext.to_ascii_lowercase();
+        if mime::is_rewrite_extension(&ext)
+            && let Ok(meta) = std::fs::symlink_metadata(&path)
+            && meta.is_file()
         {
-            cache
-                .by_stem
-                .entry(stem.to_string())
-                .or_default()
-                .push((size, ext.to_owned()));
+            cache.entry(meta.len()).or_default().insert(ext);
         }
-        let dot_ext = format!(".{ext}");
-        cache.max_ext_len = cache.max_ext_len.max(dot_ext.len());
-        cache.with_ext.push((name.to_string(), dot_ext, size));
     }
     cache
 }
@@ -177,7 +138,7 @@ pub(super) fn existing_post_rewrite(
     mime_hint: Option<&str>,
     expected_size: Option<u64>,
     rewrite_ext: bool,
-    dir_index: &mut DirStemIndex,
+    dir_index: &mut RewriteIndex,
 ) -> Option<PathBuf> {
     let expected_size = expected_size?;
     if !rewrite_ext {
@@ -309,7 +270,7 @@ mod tests {
         mime_hint: Option<&str>,
         expected_size: Option<u64>,
         rewrite_ext: bool,
-        dir_index: &mut DirStemIndex,
+        dir_index: &mut RewriteIndex,
     ) -> bool {
         existing_post_rewrite(exact_path, mime_hint, expected_size, rewrite_ext, dir_index)
             .is_some()
@@ -363,7 +324,7 @@ mod tests {
             None,
             Some(2),
             true,
-            &mut DirStemIndex::default()
+            &mut RewriteIndex::default()
         ));
         assert!(is_rewritten_destination(&base.join(".json"), &target));
     }
@@ -380,7 +341,7 @@ mod tests {
                     Some("application/pdf"),
                     Some(64),
                     true,
-                    &mut DirStemIndex::default()
+                    &mut RewriteIndex::default()
                 ),
                 "untrimmed sibling {wrong} must not match planned {planned}"
             );
@@ -400,7 +361,7 @@ mod tests {
         ] {
             std::fs::write(base.join(name), vec![0u8; 64]).expect("write sibling");
         }
-        let mut idx = DirStemIndex::default();
+        let mut idx = RewriteIndex::default();
         for hint in [
             None,
             Some("application/json"),
@@ -438,7 +399,7 @@ mod tests {
 
         // An ordinary rewritten extension keeps matching (fresh index sees the new file).
         std::fs::write(base.join("sample.png"), vec![0u8; 64]).expect("write png");
-        let mut idx2 = DirStemIndex::default();
+        let mut idx2 = RewriteIndex::default();
         assert!(matches_existing_post_rewrite(
             &base.join("sample.bin"),
             None,
@@ -476,7 +437,7 @@ mod tests {
 
         let safe_long =
             SafePath::resolve_contained(base, Path::new(&original_255)).expect("safe long");
-        let mut idx = DirStemIndex::default();
+        let mut idx = RewriteIndex::default();
         assert!(matches_existing_post_rewrite(
             safe_long.as_path(),
             None,
@@ -502,7 +463,7 @@ mod tests {
         let safe_space =
             SafePath::resolve_contained(base, Path::new("report .bin")).expect("safe space");
         let safe_dot = SafePath::resolve_contained(base, Path::new("v1..bin")).expect("safe dot");
-        let mut idx2 = DirStemIndex::default();
+        let mut idx2 = RewriteIndex::default();
         assert!(matches_existing_post_rewrite(
             safe_space.as_path(),
             None,
@@ -528,7 +489,7 @@ mod tests {
         std::fs::write(base.join("archive.tar"), vec![0u8; 64]).expect("write archive.tar");
         std::fs::write(base.join("backup.bak"), [0u8; 64]).expect("write backup");
 
-        let mut idx = DirStemIndex::default();
+        let mut idx = RewriteIndex::default();
         let photo_jpg = SafePath::resolve_contained(base, Path::new("photo.jpg")).expect("safe");
         let archive_gz =
             SafePath::resolve_contained(base, Path::new("archive.tar.gz")).expect("safe");
@@ -564,7 +525,7 @@ mod tests {
         #[cfg(unix)]
         {
             std::fs::write(base.join("foo."), vec![0u8; 64]).expect("write trailing dot");
-            let mut idx_dot = DirStemIndex::default();
+            let mut idx_dot = RewriteIndex::default();
             let foo_jpg = SafePath::resolve_contained(base, Path::new("foo.jpg")).expect("safe");
             assert!(
                 !matches_existing_post_rewrite(
@@ -583,7 +544,7 @@ mod tests {
     fn skip_same_requires_a_known_size_even_after_rewriting() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("image.png"), b"abc").expect("write existing image");
-        let mut index = DirStemIndex::default();
+        let mut index = RewriteIndex::default();
         for (name, rewrite, mime) in [
             ("image.png", false, None),
             ("image.bin", true, Some("image/png")),

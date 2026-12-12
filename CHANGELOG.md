@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- `dl --skip-same --rewrite-ext` now checks the rewritten name using the destination filesystem’s case and Unicode rules, preserving matching files even with `--overwrite`.
 - An unreadable upload source keeps its cleanup journal until its contents can be checked. A temporary read failure no longer forgets a confirmed delivery.
 - `chat ls` adds a copyable `Target` column and JSON `target` field. Same-numbered basic groups, supergroups and users can be selected unambiguously.
 - Slowmode notices identify the chat and suppress repeats only for that chat. DC-wide waits retain their own notices.

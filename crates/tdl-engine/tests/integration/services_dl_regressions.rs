@@ -8,6 +8,74 @@ use tdl_engine::{DownloadOptions, EngineError, EngineEvent};
 use tdl_testkit::{MockChannelSpec, MockMessageExtras, MockMessageSpec, MockTelegramCluster};
 
 #[tokio::test]
+async fn skip_same_uses_filesystem_case_rules_for_sniffed_extensions() {
+    let cluster = MockTelegramCluster::start().await;
+    cluster
+        .seed_channel(MockChannelSpec {
+            id: 7203,
+            access_hash: 720_333,
+            title: "Rewritten files".into(),
+            username: None,
+            broadcast: true,
+            megagroup: false,
+            forum: false,
+            noforwards: false,
+            photo_id: None,
+        })
+        .await;
+    let png = minimal_png_bytes();
+    cluster.seed_file(7251, png.clone()).await;
+    cluster
+        .seed_message(MockMessageSpec {
+            id: 51,
+            peer_id: 7203,
+            grouped_id: None,
+            text: String::new(),
+            file_id: 7251,
+            file_name: "photo.bin".into(),
+            dc_id: 1,
+        })
+        .await;
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let existing = tmp.path().join("Photo.PNG");
+    let target = tmp.path().join("photo.png");
+    let original = vec![7; png.len()];
+    std::fs::write(&existing, &original).expect("write existing file");
+    let aliases = target.try_exists().expect("probe case sensitivity");
+    let result = engine
+        .submit_download(
+            DownloadOptions {
+                dir: tmp.path().to_owned(),
+                template: "{{ .FileName }}".into(),
+                sources: vec!["https://t.me/c/7203/51".into()],
+                rewrite_ext: true,
+                skip_same: true,
+                overwrite: true,
+                ..Default::default()
+            },
+            engine.cancel_token(),
+        )
+        .await
+        .expect("download");
+    assert_eq!(result.skipped_existing, usize::from(aliases));
+    assert_eq!(result.completed.len(), usize::from(!aliases));
+    assert_eq!(std::fs::read(existing).expect("original"), original);
+    if aliases {
+        let metrics = cluster.dc1_media.metrics().await;
+        assert!(
+            metrics
+                .request_log
+                .iter()
+                .all(|r| r.constructor_id != 0xbe53_35be)
+        );
+    } else {
+        assert_eq!(std::fs::read(target).expect("rewritten file"), png);
+    }
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
 async fn r2_regression_dl_rewrite_ext_orphan_cleanup_and_20_item_group_from_anchor_1() {
     let cluster = MockTelegramCluster::start().await;
     cluster
