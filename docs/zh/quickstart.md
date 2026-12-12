@@ -21,7 +21,8 @@
 `tdln login` 通过 `-T` / `--type` 支持三种登录方式：
 
 ```sh
-# 导入本地 Telegram Desktop 会话（默认方式；除非传入 --logout-desktop，否则只读）
+# 导入本地 Telegram Desktop 会话（默认方式）
+# 要保留所选会话的本地文件，请在退出提示时回答 N。--logout-desktop 会跳过确认并删除这些文件。
 tdln login -T desktop
 tdln login -T desktop --account-index 0
 

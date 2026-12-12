@@ -19,7 +19,8 @@ Common workflows with **`tdln`**. If `tdln` is not installed yet, start with [In
 `tdln login` supports three login flows via `-T` / `--type`:
 
 ```sh
-# Import a local Telegram Desktop session (default; read-only unless --logout-desktop is passed)
+# Import a local Telegram Desktop session (default).
+# Answer N to keep the selected session's files. --logout-desktop deletes them without prompting.
 tdln login -T desktop
 tdln login -T desktop --account-index 0
 
