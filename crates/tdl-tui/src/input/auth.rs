@@ -90,11 +90,24 @@ impl TuiApp {
         let next_req = self.auth_req_seq.wrapping_add(1).max(1);
         let mut set_qr_token = false;
         let cmd = match modal {
-            AuthModal::ConfirmLogout { namespace } => match key.code {
+            AuthModal::ConfirmLogout {
+                namespace,
+                revision,
+            } => match key.code {
                 KeyCode::Char('y' | 'Y') => {
-                    let ns = namespace.clone();
+                    let namespace = namespace.clone();
+                    let revision = revision.take();
                     self.auth_modal = None;
-                    Some(UiCommand::Logout(Some(ns)))
+                    match revision {
+                        Some(revision) => Some(UiCommand::LogoutSession {
+                            namespace,
+                            revision,
+                        }),
+                        None if namespace == self.active_namespace => {
+                            Some(UiCommand::Logout(Some(namespace)))
+                        }
+                        None => Some(UiCommand::RefreshAll),
+                    }
                 }
                 _ => {
                     self.auth_modal = None;

@@ -241,7 +241,15 @@ impl TuiApp {
                     .get(self.accounts_selected)
                     .map(|a| a.namespace.clone())?;
                 self.status = None;
-                self.auth_modal = Some(AuthModal::ConfirmLogout { namespace: ns });
+                let revision = self.account_revisions.get(&ns).cloned();
+                if revision.is_none() && ns != self.active_namespace {
+                    self.set_status(true, "Refresh accounts before logging out");
+                    return Some(UiCommand::RefreshAll);
+                }
+                self.auth_modal = Some(AuthModal::ConfirmLogout {
+                    namespace: ns,
+                    revision,
+                });
                 None
             }
             _ => None,
@@ -719,6 +727,7 @@ mod tests {
 
         app.auth_modal = Some(AuthModal::ConfirmLogout {
             namespace: ns.clone(),
+            revision: None,
         });
         let confirmed = app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
         assert!(matches!(confirmed, Some(UiCommand::Logout(Some(target))) if target == ns));
@@ -992,6 +1001,7 @@ mod tests {
             },
             AuthModal::ConfirmLogout {
                 namespace: Namespace::default(),
+                revision: None,
             },
         ] {
             app.auth_modal = Some(modal);

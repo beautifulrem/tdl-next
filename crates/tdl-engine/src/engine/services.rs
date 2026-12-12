@@ -207,7 +207,17 @@ impl EngineHandle {
         &self,
         namespace: Option<&Namespace>,
     ) -> Result<LogoutSummary, EngineError> {
-        crate::services::account::logout(self, namespace).await
+        crate::services::account::logout(self, namespace, None).await
+    }
+
+    /// Log out only the session the user confirmed, checking its revision
+    /// under the account lock before contacting Telegram or removing data.
+    pub async fn logout_if_current(
+        &self,
+        namespace: Option<&Namespace>,
+        expected: &tdl_storage::SessionRevision,
+    ) -> Result<LogoutSummary, EngineError> {
+        crate::services::account::logout(self, namespace, Some(expected)).await
     }
 
     /// Exports all namespaces into a native `.backup.tdln` or encrypted `.backup.tdln.enc` archive.

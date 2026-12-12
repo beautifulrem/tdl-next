@@ -410,6 +410,26 @@ impl StorageHandle {
         .await
     }
 
+    /// Read the displayed profiles and their session revisions in the same
+    /// SQLite snapshot, so a confirmation can refer to the exact row shown.
+    pub async fn list_namespaces_with_revisions(
+        &self,
+    ) -> Result<Vec<(NamespaceRecord, SessionRevision)>, StorageError> {
+        let storage = self.clone();
+        run_secret_blocking(move || {
+            storage.read_snapshot_blocking(|conn| {
+                query_all_namespaces(conn)?
+                    .into_iter()
+                    .map(|record| {
+                        let revision = query_session_revision(conn, &record.namespace)?;
+                        Ok((record, revision))
+                    })
+                    .collect()
+            })
+        })
+        .await
+    }
+
     /// Capture a namespace's revision before contacting the remote service.
     pub async fn session_revision(
         &self,

@@ -283,6 +283,7 @@ fn seed_rich_app(theme: TuiTheme) -> TuiApp {
     app.on_tick();
 
     app.apply_worker_update(WorkerUpdate::AccountsLoaded {
+        revisions: Default::default(),
         accounts: vec![
             AccountSummary {
                 namespace: ns_default.clone(),
@@ -1498,6 +1499,7 @@ fn every_view_dialog_and_effect_draws_the_same_cells() {
             },
             tdl_tui::AuthModal::ConfirmLogout {
                 namespace: Namespace::default(),
+                revision: None,
             },
         ];
         for modal in modals {

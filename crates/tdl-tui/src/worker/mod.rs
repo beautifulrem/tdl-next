@@ -337,7 +337,13 @@ impl Worker {
                     .import_tdata(req_id, path, passcode, account_index)
                     .await;
             }
-            UiCommand::Logout(ns) => return self.logout(ns).await,
+            UiCommand::Logout(ns) => return self.logout(ns, None).await,
+            UiCommand::LogoutSession {
+                namespace,
+                revision,
+            } => {
+                return self.logout(Some(namespace), Some(revision)).await;
+            }
             UiCommand::InstallUpdate { version } => self.install_update(version),
             UiCommand::SkipUpdate { version } => {
                 if let Some(notifier) = self.update_notifier.clone() {

@@ -12,7 +12,7 @@ use tdl_engine::{
 use tdl_protocol::{
     CodeToken, DialogSummary, FileLocation, ForumTopicSummary, MessageSummary, PeerRefData,
 };
-use tdl_storage::{NamespaceRecord, TransferHistoryEntry};
+use tdl_storage::{NamespaceRecord, SessionRevision, TransferHistoryEntry};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::config::TuiView;
@@ -94,6 +94,7 @@ pub enum AuthModal {
     },
     ConfirmLogout {
         namespace: Namespace,
+        revision: Option<SessionRevision>,
     },
     TdataImport {
         path: String,
@@ -301,6 +302,10 @@ pub enum UiCommand {
         account_index: Option<u32>,
     },
     Logout(Option<Namespace>),
+    LogoutSession {
+        namespace: Namespace,
+        revision: SessionRevision,
+    },
     /// Replaces this binary with release `version`.
     InstallUpdate {
         version: String,
@@ -375,6 +380,7 @@ pub enum WorkerUpdate {
     AccountsLoaded {
         accounts: Vec<AccountSummary>,
         namespaces: Vec<NamespaceRecord>,
+        revisions: std::collections::HashMap<Namespace, SessionRevision>,
         error: Option<String>,
     },
     /// Building the engine for `requested` failed; the worker stays on `active_namespace`.

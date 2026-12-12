@@ -165,17 +165,41 @@ pub(super) async fn refresh_network(c: &Ctx, ntp_probe: Option<&str>) {
 }
 
 pub(super) async fn refresh_accounts(c: &Ctx) {
-    let (accounts_res, namespaces_res) =
-        tokio::join!(c.engine.list_accounts(), c.storage.list_namespaces());
+    let (accounts_res, namespaces_res) = tokio::join!(
+        c.engine.list_accounts(),
+        c.storage.list_namespaces_with_revisions()
+    );
     let error = match (&accounts_res, &namespaces_res) {
         (Err(err1), Err(err2)) => Some(format!("{err1}; {err2}")),
         (Err(err), Ok(_)) => Some(err.to_string()),
         (Ok(_), Err(err)) => Some(err.to_string()),
         (Ok(_), Ok(_)) => None,
     };
+    let accounts = accounts_res.unwrap_or_default();
+    // Authentication is read separately from the key store. If it raced a
+    // profile replacement, never attach a new revision to an older identity.
+    let identities: std::collections::HashMap<_, _> = accounts
+        .iter()
+        .map(|a| (&a.namespace, (a.user_id, a.updated_at_ms)))
+        .collect();
+    let mut revisions = std::collections::HashMap::new();
+    let namespaces: Vec<_> = namespaces_res
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(row, revision)| {
+            if identities
+                .get(&row.namespace)
+                .is_none_or(|identity| *identity == (row.user_id, row.updated_at_ms))
+            {
+                revisions.insert(row.namespace.clone(), revision);
+            }
+            row
+        })
+        .collect();
     c.send(WorkerUpdate::AccountsLoaded {
-        accounts: accounts_res.unwrap_or_default(),
-        namespaces: namespaces_res.unwrap_or_default(),
+        accounts,
+        namespaces,
+        revisions,
         error,
     })
     .await;

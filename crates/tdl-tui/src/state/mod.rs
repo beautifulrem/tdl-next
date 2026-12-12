@@ -87,6 +87,7 @@ pub struct TuiApp {
 
     // View 6: Accounts / Settings
     pub accounts: Vec<AccountEntry>,
+    pub(crate) account_revisions: HashMap<Namespace, tdl_storage::SessionRevision>,
     pub accounts_error: Option<String>,
     pub accounts_selected: usize,
 
@@ -163,6 +164,7 @@ impl TuiApp {
             rate_limits: VecDeque::new(),
             network_selected: 0,
             accounts: vec![initial_account],
+            account_revisions: HashMap::new(),
             accounts_error: None,
             accounts_selected: 0,
             hitboxes: RenderHitboxes::default(),
@@ -416,6 +418,7 @@ impl TuiApp {
                 self.clear_active_account_data(false);
                 self.live_snapshots.clear();
                 self.accounts.clear();
+                self.account_revisions.clear();
                 self.accounts_selected = 0;
                 self.show_transfer_detail = false;
                 self.show_help = false;
@@ -497,8 +500,10 @@ impl TuiApp {
             WorkerUpdate::AccountsLoaded {
                 accounts,
                 namespaces,
+                revisions,
                 error,
             } => {
+                self.account_revisions = revisions;
                 self.apply_accounts_loaded(accounts, namespaces, error);
             }
             // Gated on `requested`: a failure for a switch the UI already moved past must not

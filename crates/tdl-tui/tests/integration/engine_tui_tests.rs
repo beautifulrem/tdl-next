@@ -575,6 +575,151 @@ async fn offline_closed_endpoint_degrades_gracefully_across_all_views() {
 }
 
 #[tokio::test]
+async fn logout_confirmation_cannot_revoke_a_replaced_inactive_session() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let cluster = MockTelegramCluster::start().await;
+    let (tmp, engine, backend, storage) = setup_test_engine_with_backend(Some(&cluster)).await;
+    let ns = Namespace::new("work").expect("namespace");
+    let profile = tdl_core::AppProfile::builtin();
+    storage
+        .save_session_split_with_proxy(
+            engine.secrets(),
+            &ns,
+            &profile,
+            (Some(9001), None),
+            &cluster.build_client_session().export_snapshot(),
+            100,
+        )
+        .await
+        .expect("original account");
+    let cfg = TuiConfig {
+        initial_view: TuiView::Accounts,
+        ..Default::default()
+    };
+    let cancel = CancelToken::new();
+    let mut worker = spawn_worker_with_backend(
+        Arc::clone(&engine),
+        Some(backend),
+        None,
+        storage.clone(),
+        cfg.clone(),
+        cancel.clone(),
+    );
+    let mut app = TuiApp::new(cfg, TuiTheme::from_mode(TuiColorMode::Mono));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !app.accounts.iter().any(|a| a.user_id == Some(9001)) {
+            app.apply_worker_update(worker.update_rx.recv().await.expect("accounts"));
+        }
+    })
+    .await
+    .expect("load accounts");
+    app.accounts_selected = app
+        .accounts
+        .iter()
+        .position(|a| a.namespace == ns)
+        .expect("work");
+    let key = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE);
+    assert!(app.handle_key(key('L')).is_none());
+    assert!(
+        matches!(&app.auth_modal, Some(tdl_tui::AuthModal::ConfirmLogout {namespace, ..}) if namespace == &ns)
+    );
+
+    let other = StorageHandle::open_in_dir(&tmp.path().join("state"))
+        .await
+        .expect("second process");
+    other
+        .save_session_split_with_proxy(
+            engine.secrets(),
+            &ns,
+            &profile,
+            (Some(9002), None),
+            &cluster.build_client_session().export_snapshot(),
+            101,
+        )
+        .await
+        .expect("replace inactive account");
+    let revision = other
+        .session_revision(&ns)
+        .await
+        .expect("replacement revision");
+    cluster.clear_audit_log().await;
+    worker
+        .cmd_tx
+        .send(app.handle_key(key('y')).expect("confirmation"))
+        .await
+        .expect("logout");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match worker.update_rx.recv().await.expect("logout result") {
+                WorkerUpdate::LoggedOut(_) => panic!("logged out the replacement"),
+                WorkerUpdate::StatusBanner {
+                    is_error: true,
+                    message,
+                    ..
+                } => {
+                    assert!(message.contains("changed"), "{message}");
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("reject stale confirmation");
+    assert_eq!(
+        other.session_revision(&ns).await.expect("revision"),
+        revision
+    );
+    assert_eq!(
+        engine
+            .secrets()
+            .load_account(&ns)
+            .expect("credentials")
+            .user_id,
+        Some(9002)
+    );
+    assert!(
+        cluster
+            .audit_log()
+            .await
+            .iter()
+            .all(|e| e.rpc_name != "auth.logOut")
+    );
+    // A fresh confirmation of the newly displayed session still works.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !app.accounts.iter().any(|a| a.user_id == Some(9002)) {
+            app.apply_worker_update(worker.update_rx.recv().await.expect("refresh accounts"));
+        }
+        app.accounts_selected = app
+            .accounts
+            .iter()
+            .position(|a| a.namespace == ns)
+            .expect("work");
+        assert!(app.handle_key(key('L')).is_none());
+        worker
+            .cmd_tx
+            .send(app.handle_key(key('y')).expect("confirm again"))
+            .await
+            .expect("logout");
+        loop {
+            if let WorkerUpdate::LoggedOut(summary) = worker.update_rx.recv().await.expect("result")
+            {
+                assert_eq!(summary.namespace, ns);
+                assert!(summary.remote_logged_out && summary.local_purged);
+                break;
+            }
+        }
+    })
+    .await
+    .expect("logout after refresh");
+    assert!(engine.secrets().load_account(&ns).is_err());
+    cancel.cancel();
+    worker.join_handle.await.expect("worker exit");
+    other.shutdown().await.expect("second process exit");
+}
+
+#[tokio::test]
 async fn external_session_replacement_requires_reopening_before_more_chat_queries() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 

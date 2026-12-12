@@ -208,7 +208,11 @@ impl Worker {
         ControlFlow::Continue(())
     }
 
-    pub(super) async fn logout(&mut self, ns: Option<Namespace>) -> ControlFlow<()> {
+    pub(super) async fn logout(
+        &mut self,
+        ns: Option<Namespace>,
+        expected: Option<tdl_storage::SessionRevision>,
+    ) -> ControlFlow<()> {
         let target_is_active = ns.as_ref().is_none_or(|n| n == &self.ctx.ns);
         if target_is_active {
             self.quiesce().await;
@@ -230,7 +234,12 @@ impl Worker {
         let logout_res = tokio::select! {
             biased;
             () = self.cancel.cancelled() => None,
-            res = logout_eng.logout(logout_ns) => Some(res),
+            res = async {
+                match &expected {
+                    Some(revision) => logout_eng.logout_if_current(logout_ns, revision).await,
+                    None => logout_eng.logout(logout_ns).await,
+                }
+            } => Some(res),
         };
         if let Some((temp_eng, temp_backend)) = temp {
             temp_eng.persist_resolved_peers().await;
@@ -277,6 +286,7 @@ impl Worker {
                     });
                 } else {
                     self.ctx.banner(true, format!("Logout failed: {err}")).await;
+                    self.spawn(|c| async move { refresh_accounts(&c).await });
                 }
             }
         }

@@ -55,7 +55,7 @@ pub(super) fn render_auth_modal(frame: &mut Frame<'_>, app: &mut TuiApp, area: R
     // Border plus one column of padding on each side.
     let w = usize::from(modal_w.saturating_sub(4)).max(1);
     let modal_ns = match modal_state {
-        AuthModal::ConfirmLogout { namespace } => namespace.as_str(),
+        AuthModal::ConfirmLogout { namespace, .. } => namespace.as_str(),
         _ => app.active_namespace.as_str(),
     };
     let ns = sanitize_single_line(modal_ns);
@@ -155,7 +155,7 @@ fn build_modal_body(
             expires_unix,
             status,
         } => build_qr_modal_body(app, login_url, *expires_unix, status, qr_rows, qr_fits, w),
-        AuthModal::ConfirmLogout { namespace } => (
+        AuthModal::ConfirmLogout { namespace, .. } => (
             "Log out",
             vec![
                 text(&format!("Log out of {namespace}?"), theme.title),
@@ -339,6 +339,7 @@ mod tests {
         app.active_namespace = Namespace::new("default").expect("default");
         app.auth_modal = Some(AuthModal::ConfirmLogout {
             namespace: Namespace::new("work").expect("work"),
+            revision: None,
         });
 
         let mut term = Terminal::new(TestBackend::new(80, 20)).expect("terminal");

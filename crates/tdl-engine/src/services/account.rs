@@ -146,6 +146,7 @@ pub(crate) async fn backfill_profile(engine: &EngineHandle) -> Result<(), Engine
 pub(crate) async fn logout(
     engine: &EngineHandle,
     namespace: Option<&Namespace>,
+    expected: Option<&tdl_storage::SessionRevision>,
 ) -> Result<LogoutSummary, EngineError> {
     let target_ns = namespace
         .cloned()
@@ -158,6 +159,11 @@ pub(crate) async fn logout(
         )));
     };
     let revision = engine.checked_revision(&target_ns).await?;
+    if expected.is_some_and(|observed| observed != &revision) {
+        return Err(EngineError::InvalidInput(format!(
+            "session for namespace '{target_ns}' changed. Refresh the account list and confirm again"
+        )));
+    }
     let in_sqlite = engine.storage().get_namespace(&target_ns).await?.is_some();
     let secrets = engine.secrets().clone();
     let ns_probe = target_ns.clone();
