@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import signal
 import sqlite3
 import time
@@ -157,6 +158,46 @@ def test_partial_album_cleanup_cannot_resend_the_remaining_file(
             assert len(cluster.state.sent_media) == 1
             assert not first.exists() and not second.exists()
             assert retry.returncode == 0 or "no eligible files" in retry.stderr
+            assert not conn.execute(
+                "SELECT 1 FROM app_metadata WHERE key GLOB 'upload_rm_recovery:*'"
+            ).fetchone()
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or os.geteuid() == 0,
+    reason="requires unprivileged Unix file permissions",
+)
+def test_unreadable_album_member_retains_its_removal_journal(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    directory = sandbox.workdir / "unreadable"
+    first, _ = write_media_file(directory / "a.bin", 8192, seed=36)
+    second, _ = write_media_file(directory / "b.bin", 8192, seed=37)
+    other, _ = write_media_file(sandbox.workdir / "other.bin", 1024, seed=38)
+    args = ["up", "-p", str(directory), "-c", "testchannel", "--group", "--rm"]
+    with MultiDcMockCluster() as cluster:
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        (db,) = [p for p in find_sqlite_dbs(sandbox) if p.name == "tdln.sqlite"]
+        with closing(sqlite3.connect(db)) as conn:
+            conn.execute(
+                "CREATE TRIGGER stop_after_first BEFORE DELETE ON app_metadata "
+                "WHEN OLD.key GLOB 'upload_rm_recovery:*' "
+                "BEGIN SELECT RAISE(ABORT, 'interrupted cleanup'); END"
+            )
+            assert runner.run(args, env=env).returncode != 0
+            assert not first.exists() and second.exists()
+            conn.execute("DROP TRIGGER stop_after_first")
+            second.chmod(0)
+            try:
+                runner.run(["up", "-p", str(other)], env=env, check=True)
+                assert conn.execute(
+                    "SELECT count(*) FROM app_metadata WHERE key GLOB 'upload_rm_recovery:*'"
+                ).fetchone() == (1,)
+            finally:
+                second.chmod(0o600)
+            runner.run(args, env=env)
+            assert not second.exists()
+            assert len(cluster.state.sent_media) == 2
             assert not conn.execute(
                 "SELECT 1 FROM app_metadata WHERE key GLOB 'upload_rm_recovery:*'"
             ).fetchone()

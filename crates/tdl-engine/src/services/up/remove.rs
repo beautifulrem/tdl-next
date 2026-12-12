@@ -181,7 +181,18 @@ fn execute_removal(
     }
     let meta = std::fs::symlink_metadata(quarantine)
         .map_err(|e| EngineError::from_io_with_path(quarantine.display().to_string(), e))?;
-    if !meta.file_type().is_symlink() && meta.is_file() && identity.matches(quarantine, &meta) {
+    let matches = if !meta.file_type().is_symlink() && meta.is_file() {
+        match identity.matches(quarantine, &meta) {
+            Ok(matches) => matches,
+            Err(err) => {
+                restore_source(quarantine, source)?;
+                return Err(err);
+            }
+        }
+    } else {
+        false
+    };
+    if matches {
         #[cfg(windows)]
         clear_windows_readonly(quarantine)?;
         std::fs::remove_file(quarantine)
@@ -205,7 +216,7 @@ fn recover_entry(
                     .map_err(|e| EngineError::from_io_with_path(source.display().to_string(), e))?;
                 if !source_meta.file_type().is_symlink()
                     && source_meta.is_file()
-                    && identity.matches(source, &source_meta)
+                    && identity.matches(source, &source_meta)?
                 {
                     execute_removal(source, quarantine, identity)?;
                 }
@@ -225,7 +236,7 @@ fn recover_entry(
             quarantine.display()
         )));
     }
-    if meta.is_file() && identity.matches(quarantine, &meta) {
+    if meta.is_file() && identity.matches(quarantine, &meta)? {
         #[cfg(windows)]
         clear_windows_readonly(quarantine)?;
         std::fs::remove_file(quarantine)
@@ -244,7 +255,7 @@ fn recover_entry(
                 .map_err(|e| EngineError::from_io_with_path(source.display().to_string(), e))?;
             if !source_meta.file_type().is_symlink()
                 && source_meta.is_file()
-                && identity.matches(source, &source_meta)
+                && identity.matches(source, &source_meta)?
             {
                 execute_removal(source, quarantine, identity)?;
             }
@@ -356,6 +367,17 @@ mod tests {
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].path, ordinary);
         assert_eq!(discover(&quarantine).path, quarantine);
+    }
+
+    #[test]
+    fn an_interrupted_identity_read_is_not_a_confirmed_mismatch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("source.bin");
+        std::fs::write(&path, b"confirmed").expect("write");
+        let file = discover(&path);
+        let meta = std::fs::metadata(&path).expect("stat");
+        std::fs::rename(&path, dir.path().join("moved.bin")).expect("move after stat");
+        assert!(file.identity.matches(&path, &meta).is_err());
     }
 
     #[test]

@@ -141,19 +141,33 @@ impl FileIdentity {
         Ok(checks)
     }
 
-    pub(super) fn matches(&self, path: &Path, meta: &std::fs::Metadata) -> bool {
+    /// A changed identity is conclusive. Failed reads must leave removal
+    /// pending so recovery can retry without losing the delivery record.
+    pub(super) fn matches(
+        &self,
+        path: &Path,
+        meta: &std::fs::Metadata,
+    ) -> Result<bool, EngineError> {
+        if self.sha256.is_none() {
+            return Ok(false);
+        }
         let mut current = Self::from_path(path, meta);
+        if self.os.is_some() && current.os.is_none() {
+            return Err(EngineError::Io(format!(
+                "cannot verify upload file identity at '{}'",
+                path.display()
+            )));
+        }
         if current
             != (Self {
                 sha256: None,
                 ..*self
             })
         {
-            return false;
+            return Ok(false);
         }
-        // Fail closed: only a recorded digest can prove the bytes were inspected; legacy
-        // identities never authorize removal.
-        self.sha256.is_some() && current.fingerprint(path, None, None).is_ok() && self == &current
+        current.fingerprint(path, None, None)?;
+        Ok(self == &current)
     }
 }
 

@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- An unreadable upload source keeps its cleanup journal until its contents can be checked. A temporary read failure no longer forgets a confirmed delivery.
 - `chat ls` adds a copyable `Target` column and JSON `target` field. Same-numbered basic groups, supergroups and users can be selected unambiguously.
 - Slowmode notices identify the chat and suppress repeats only for that chat. DC-wide waits retain their own notices.
 - Cooldown telemetry and progress events round remaining wait time up to the next whole second.
