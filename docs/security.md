@@ -33,7 +33,7 @@ Every output path — including rendered `--template` paths and staging `.part` 
 2. Rejects `..`, absolute paths, Windows drive/UNC prefixes, NUL/control bytes, Unicode bidirectional overrides/isolates (`U+061C`, `U+200E`, `U+200F`, `U+202A`–`U+202E`, `U+2066`–`U+2069`), reserved Windows device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`), and trailing dots or spaces.
 3. Rejects symlinks (including dangling symlinks) anywhere beneath `base_dir`, and checks each created parent directory against symlink swaps.
 
-Downloads stage into `<filename>.part` (or `.tdln.<uuid>.part` when `<filename>.part` would exceed 255 bytes) opened with `O_CREAT | O_EXCL`, guard against duplicate destination path collisions within a batch, verify exact media IDs on `FILE_REFERENCE_EXPIRED` refreshes (preventing cross-file splice if a message attachment was replaced), `fsync` on completion, re-verify `SafePath`, and atomically rename into place.
+New downloads use `.tdln.<32-hex-digit-task-id>.part` in the destination directory. Older tasks can resume from `<filename>.part`. New staging files are created exclusively. Downloads check for duplicate paths within a batch and verify media IDs when refreshing expired file references. Before the atomic rename, the writer syncs the file and checks the path, file identity and length.
 
 ## Local HTTP Range server (`tdln dl --serve`)
 
