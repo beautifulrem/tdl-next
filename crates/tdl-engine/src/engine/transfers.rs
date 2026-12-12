@@ -284,6 +284,29 @@ impl EngineHandle {
         self.run_download_with_rewrite(req, None, cancel).await
     }
 
+    /// Re-dispatches a persisted download with its original extension policy. Never opts into overwriting existing files.
+    pub async fn resume_download(
+        &self,
+        mut req: KernelDownloadRequest,
+        cancel: CancelToken,
+    ) -> Result<KernelDownloadResult, EngineError> {
+        let id = req
+            .task_id
+            .ok_or_else(|| EngineError::InvalidInput("missing resume task id".into()))?;
+        let rewrite = self
+            .inner
+            .storage
+            .get_app_metadata(&format!("download_rewrite:{id}"))
+            .await?
+            .as_deref()
+            == Some("true");
+        req.restart = false;
+        req.overwrite = false;
+        let batch = rewrite.then(crate::services::dl::BatchDestinations::default);
+        self.run_download_with_rewrite(req, batch.as_ref(), cancel)
+            .await
+    }
+
     pub(crate) async fn run_download_with_rewrite(
         &self,
         req: KernelDownloadRequest,

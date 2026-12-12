@@ -214,9 +214,23 @@ pub(super) async fn resume_task(
     let Some(resume_slot) = op_guard.try_arm_resume(item_cancel.clone()) else {
         return;
     };
-    if let Ok(Some(task)) = st.get_task(id).await
-        && task.kind != TransferKind::Download
-    {
+    let task = match st.get_task(id).await {
+        Ok(Some(task)) => task,
+        Ok(None) => {
+            drop(resume_slot);
+            drop(op_guard);
+            c.banner(true, format!("Task {id} not found")).await;
+            return;
+        }
+        Err(err) => {
+            drop(resume_slot);
+            drop(op_guard);
+            c.banner(true, format!("Failed to load task {id}: {err}"))
+                .await;
+            return;
+        }
+    };
+    if task.kind != TransferKind::Download {
         let cmd = if task.kind == TransferKind::Upload {
             "up"
         } else {
@@ -230,35 +244,23 @@ pub(super) async fn resume_task(
         c.banner(true, message).await;
         return;
     }
-    if let Err(err) = eng.resume_task(id).await {
-        drop(resume_slot);
-        drop(op_guard);
-        c.banner(true, format!("Resume failed: {err}")).await;
+    // The download path claims Paused/Failed/Queued tasks itself; setting Queued eagerly would
+    // strand the task if validation fails before the claim.
+    if !matches!(
+        task.state,
+        TransferState::Paused | TransferState::Failed | TransferState::Queued
+    ) {
         return;
     }
-
-    let task = match st.get_task(id).await {
-        Ok(Some(task)) if task.state == TransferState::Queued => task,
-        Ok(Some(_)) => return,
-        Ok(None) => {
-            drop(resume_slot);
-            drop(op_guard);
-            c.banner(false, format!("Task {id} queued")).await;
-            return;
-        }
-        Err(err) => {
-            drop(resume_slot);
-            drop(op_guard);
-            c.banner(true, format!("Failed to load task {id}: {err}"))
-                .await;
-            return;
-        }
-    };
     let name = task_name(&task);
     let (Some(media), Some(dest)) = (task.media, task.destination) else {
         drop(resume_slot);
         drop(op_guard);
-        c.banner(false, format!("Queued '{name}'")).await;
+        c.banner(
+            true,
+            format!("Cannot resume '{name}': missing media or destination"),
+        )
+        .await;
         return;
     };
     let base_dir = dest
@@ -276,7 +278,7 @@ pub(super) async fn resume_task(
     c.banner(false, format!("Resumed '{name}'")).await;
     drop(op_guard);
     let dl_res = eng
-        .run_download(
+        .resume_download(
             KernelDownloadRequest {
                 task_id: Some(task.id),
                 namespace: task.namespace,
