@@ -566,6 +566,7 @@ fn collect_update_list_msg_ids(
             }
             tl::enums::Update::NewMessage(m) => {
                 if let tl::enums::Message::Message(inner) = m.message
+                    && inner.out
                     && crate::fileref::tl_peer_key(&inner.peer_id) == (target.kind, target.id)
                 {
                     push_unique_id(&mut by_target_peer, inner.id);
@@ -573,6 +574,7 @@ fn collect_update_list_msg_ids(
             }
             tl::enums::Update::NewChannelMessage(m) => {
                 if let tl::enums::Message::Message(inner) = m.message
+                    && inner.out
                     && crate::fileref::tl_peer_key(&inner.peer_id) == (target.kind, target.id)
                 {
                     push_unique_id(&mut by_target_peer, inner.id);
@@ -629,9 +631,9 @@ mod tests {
     use super::*;
     use crate::types::PeerIdKind;
 
-    fn bare_msg(id: i32, peer_id: tl::enums::Peer) -> tl::enums::Message {
+    fn bare_msg(id: i32, peer_id: tl::enums::Peer, out: bool) -> tl::enums::Message {
         tl::enums::Message::Message(tl::types::Message {
-            out: false,
+            out,
             mentioned: false,
             media_unread: false,
             silent: false,
@@ -716,6 +718,7 @@ mod tests {
                     message: bare_msg(
                         999,
                         tl::enums::Peer::User(tl::types::PeerUser { user_id: 555 }),
+                        true,
                     ),
                     pts: 1,
                     pts_count: 1,
@@ -724,6 +727,7 @@ mod tests {
                     message: bare_msg(
                         888,
                         tl::enums::Peer::Channel(tl::types::PeerChannel { channel_id: 42 }),
+                        true,
                     ),
                     pts: 2,
                     pts_count: 1,
@@ -737,32 +741,37 @@ mod tests {
         let ids = collect_update_msg_ids(updates, &target, &[12345]);
         assert_eq!(ids, vec![777]);
 
-        // Without matching random_id, peer-scoped NewChannelMessage wins over unrelated chat.
-        let peer_only = tl::enums::Updates::Updates(tl::types::Updates {
-            updates: vec![
-                tl::enums::Update::NewMessage(tl::types::UpdateNewMessage {
-                    message: bare_msg(
-                        999,
-                        tl::enums::Peer::User(tl::types::PeerUser { user_id: 555 }),
-                    ),
-                    pts: 1,
-                    pts_count: 1,
-                }),
-                tl::enums::Update::NewChannelMessage(tl::types::UpdateNewChannelMessage {
-                    message: bare_msg(
-                        888,
-                        tl::enums::Peer::Channel(tl::types::PeerChannel { channel_id: 42 }),
-                    ),
-                    pts: 2,
-                    pts_count: 1,
-                }),
-            ],
-            users: Vec::new(),
-            chats: Vec::new(),
-            date: 100,
-            seq: 1,
-        });
-        let peer_ids = collect_update_msg_ids(peer_only, &target, &[54321]);
+        // An incoming message from the right peer still cannot acknowledge our send.
+        let peer_only = |out| {
+            tl::enums::Updates::Updates(tl::types::Updates {
+                updates: vec![
+                    tl::enums::Update::NewMessage(tl::types::UpdateNewMessage {
+                        message: bare_msg(
+                            999,
+                            tl::enums::Peer::User(tl::types::PeerUser { user_id: 555 }),
+                            true,
+                        ),
+                        pts: 1,
+                        pts_count: 1,
+                    }),
+                    tl::enums::Update::NewChannelMessage(tl::types::UpdateNewChannelMessage {
+                        message: bare_msg(
+                            888,
+                            tl::enums::Peer::Channel(tl::types::PeerChannel { channel_id: 42 }),
+                            out,
+                        ),
+                        pts: 2,
+                        pts_count: 1,
+                    }),
+                ],
+                users: Vec::new(),
+                chats: Vec::new(),
+                date: 100,
+                seq: 1,
+            })
+        };
+        assert!(collect_update_msg_ids(peer_only(false), &target, &[54321]).is_empty());
+        let peer_ids = collect_update_msg_ids(peer_only(true), &target, &[54321]);
         assert_eq!(peer_ids, vec![888]);
     }
 }
