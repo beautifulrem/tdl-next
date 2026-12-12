@@ -9,7 +9,7 @@ name: npm-publish
 #   workflow npm sees. Configure it as the trusted publisher (workflow `npm-publish.yml`)
 #   on every package; see docs/releasing.md.
 # - Run it manually to backfill or retry a stable release:
-#   `gh workflow run npm-publish.yml -f tag=v0.1.6`
+#   `gh workflow run npm-publish.yml --ref main -f tag=v0.1.6`
 #
 # Versions already on the registry are skipped, so re-runs are safe.
 
@@ -41,9 +41,6 @@ jobs:
     name: Publish npm packages (${{ inputs.tag }})
     runs-on: ubuntu-24.04
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
       - name: Setup Node.js
         uses: actions/setup-node@v7
         with:
@@ -73,27 +70,43 @@ jobs:
           VERSION="${TAG#v}"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
+      - name: Check out packaging files from the verified release
+        uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+
       - name: Download and verify release assets
+        id: assets
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist --pattern 'tdln_*'
+          launcher="$(jq -er '.bin["tdl-next"]' npm/tdl-next/package.json)"
+          case "$launcher" in
+            bin/tdln.js) prefix=tdln ;;
+            bin/tdl.js) prefix=tdl ;;
+            *) echo "::error::Unknown launcher for $TAG"; exit 1 ;;
+          esac
+          echo "launcher=$launcher" >> "$GITHUB_OUTPUT"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist --pattern "${prefix}_*"
           cd dist
           ls -la
-          sha256sum -c tdln_checksums.txt
+          sha256sum -c "${prefix}_checksums.txt"
 
       - name: Stage packages and smoke-test the launcher
         env:
           TAG: ${{ inputs.tag }}
           VERSION: ${{ steps.meta.outputs.version }}
+          LAUNCHER: ${{ steps.assets.outputs.launcher }}
         run: |
           set -euo pipefail
           python3 scripts/stage-npm.py --version "$TAG" --artifacts-dir dist --out-dir npm_stage
           mkdir -p npm_stage/tdl-next/node_modules
           cp -R npm_stage/tdl-next-linux-x64-gnu npm_stage/tdl-next/node_modules/
-          OUT="$(node npm_stage/tdl-next/bin/tdln.js version --json)"
+          cmp "npm/tdl-next/$LAUNCHER" "npm_stage/tdl-next/$LAUNCHER"
+          OUT="$(node "npm_stage/tdl-next/$LAUNCHER" version --json)"
           echo "$OUT"
           jq -e --arg version "$VERSION" '.version == $version' <<<"$OUT"
           rm -rf npm_stage/tdl-next/node_modules

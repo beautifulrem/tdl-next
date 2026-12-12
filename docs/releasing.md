@@ -30,8 +30,10 @@ How **tdl-next** (`tdln`) releases are versioned, built, attested, and published
 4. Merge to `main`, wait for CI, then push an annotated tag:
 
    ```sh
-   git tag -a v0.1.0 -m "Release v0.1.0"
-   git push origin v0.1.0
+   TAG="$(cargo metadata --format-version 1 --no-deps --locked | jq -er '.packages[] | select(.name == "tdl-cli") | "v" + .version')"
+   python3 scripts/stage-npm.py --check-release-tag "$TAG" &&
+     git tag -a "$TAG" -m "Release $TAG" &&
+     git push origin "$TAG"
    ```
 
 ## Release pipeline (`release.yml`)
@@ -71,13 +73,14 @@ How **tdl-next** (`tdln`) releases are versioned, built, attested, and published
 | `tdl-next-linux-arm64-gnu` | `linux` / `arm64` / `glibc` | `bin/tdln` |
 | `tdl-next-windows-x64` | `win32` / `x64` | `bin/tdln.exe` |
 
-`npm-publish.yml` strictly validates that `tag` is a stable `vX.Y.Z` GitHub Release (neither draft nor pre-release), downloads `tdln_*`, verifies `tdln_checksums.txt`, stages packages with `scripts/stage-npm.py`, smoke-tests `bin/tdln.js` on Linux x64, publishes any unpublished platform packages followed by `tdl-next`, and waits for registry propagation. Publishing runs are queued across versions. A dry run uses its own group and cannot displace a pending publish. Each package retains its current `latest` when an older version is published under `backfill`. A failed version lookup stops publication. Re-running `gh workflow run npm-publish.yml -f tag=v0.1.0` (or `-f dry_run=true`) safely skips already-published versions. If a new platform package is ever added, stage a stable release and run `scripts/npm-bootstrap.sh` as a 2FA-authenticated owner with npm 11.15+ and `jq`. It verifies the names and common stable version of missing packages before publishing them and registering `npm trust github`. It skips an existing publisher only if the repository, workflow and publish permission match. Resolve conflicting settings before retrying.
+`npm-publish.yml` strictly validates that `tag` is a stable `vX.Y.Z` GitHub Release (neither draft nor pre-release), checks out the release tag for its packaging script and launcher, verifies the matching release checksums, stages the packages, smoke-tests the tagged launcher on Linux x64, publishes any unpublished platform packages followed by `tdl-next`, and waits for registry propagation. Publishing runs are queued across versions. A dry run uses its own group and cannot displace a pending publish. Each package retains its current `latest` when an older version is published under `backfill`. A failed version lookup stops publication. Release `v0.1.0` uses the legacy `tdl_*` archive names and `bin/tdl.js`. Re-running `gh workflow run npm-publish.yml --ref main -f tag=v0.1.6` (or `-f dry_run=true`) safely skips already-published versions. If a new platform package is ever added, stage a stable release and run `scripts/npm-bootstrap.sh` as a 2FA-authenticated owner with npm 11.15+ and `jq`. It verifies the names and common stable version of missing packages before publishing them and registering `npm trust github`. It skips an existing publisher only if the repository, workflow and publish permission match. Resolve conflicting settings before retrying.
 
 ## Post-release verification
 
 ```sh
-gh release view v0.1.0
+gh release view "$TAG"
+gh release download "$TAG" --pattern tdln_Linux_64bit.tar.gz
 gh attestation verify tdln_Linux_64bit.tar.gz --repo beautifulrem/tdl-next
-docker run --rm ghcr.io/beautifulrem/tdl-next:v0.1.0 version
+docker run --rm "ghcr.io/beautifulrem/tdl-next:$TAG" version
 npm view tdl-next dist-tags
 ```
