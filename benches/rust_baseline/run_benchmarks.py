@@ -305,10 +305,10 @@ def run_rust_scenario(
                 else 0.0
             )
             ops_s = (spec.ops_per_iter / sec_per_op) if sec_per_op > 0 else 0.0
-            cpu_per_op_s = res["cpu_total_s"] / float(spec.iters)
-            cpu_per_op_ms = cpu_per_op_s * 1000.0
+            cpu_per_iter_s = res["cpu_total_s"] / spec.iters
+            cpu_per_op_ms = cpu_per_iter_s * 1000.0 / spec.ops_per_iter
             cpu_per_gib_s = (
-                cpu_per_op_s / (payload_bytes / (1024.0**3))
+                cpu_per_iter_s / (payload_bytes / (1024.0**3))
                 if payload_bytes > 0
                 else 0.0
             )
@@ -509,7 +509,7 @@ def format_markdown_table(rust_results: list[dict[str, Any]], tier: str) -> str:
     if not rows:
         return ""
     lines = [
-        "| Scenario | Runs | Median (ms) | P95 (ms) | Stddev (ms) | Throughput | CPU/op (ms) | CPU/GiB (s) | Peak RSS (MiB) | Notes |",
+        "| Scenario | Runs | Median (ms/iter) | P95 (ms/iter) | Stddev (ms/iter) | Throughput | CPU/op (ms) | CPU/GiB (s) | Peak RSS (MiB) | Notes |",
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|---|",
     ]
     for r in rows:

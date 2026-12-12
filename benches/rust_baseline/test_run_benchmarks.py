@@ -36,6 +36,17 @@ def measure(scenario, *outputs):
 
 
 class ReportTests(unittest.TestCase):
+    def test_batch_cpu_uses_operations_for_latency_and_full_payload_for_cost(self):
+        output = 200 * 512 * 2, {}
+        result = measure("S9_sqlite_wal_200ops", output, output)
+        self.assertEqual(result["ops_per_s"]["median"], 400)
+        self.assertEqual(result["cpu_per_op_ms"]["median"], 2.5)
+        self.assertEqual(result["cpu_per_gib_s"]["median"], 1024**3 / output[0])
+
+    def test_cpu_per_operation_accounts_for_repeated_batches(self):
+        result = measure("S10a_tmessage_parse_2000", (0, {}), (0, {}))
+        self.assertEqual(result["cpu_per_op_ms"]["median"], 1000 / (50 * 2000))
+
     def test_frame_report_rejects_old_binaries_with_only_summary_statistics(self):
         output = 0, {"frames": 200, "frame_max_ms": 1}
         with self.assertRaisesRegex(ValueError, "Rebuild tdl-bench"):
