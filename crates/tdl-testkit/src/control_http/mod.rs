@@ -28,7 +28,7 @@ use net_handlers::{NetServerRegistry, handle_net_ntp, handle_net_proxy, handle_n
 use seed_handlers::{
     handle_auth_config, handle_reset, handle_seed_auth_key, handle_seed_blocked_peer,
     handle_seed_channel, handle_seed_file, handle_seed_forum_topics, handle_seed_message,
-    handle_seed_participants, handle_seed_user,
+    handle_seed_messages, handle_seed_participants, handle_seed_user,
 };
 use snapshot_json::snapshot_to_json;
 
@@ -192,6 +192,7 @@ async fn handle_http(
             | "/v1/seed/user"
             | "/v1/seed/channel"
             | "/v1/seed/message"
+            | "/v1/seed/messages"
             | "/v1/seed/file"
             | "/v1/seed/forum_topics"
             | "/v1/seed/participants"
@@ -216,6 +217,7 @@ async fn handle_http(
         "/v1/seed/user" => handle_seed_user(&body_bytes, &cluster).await,
         "/v1/seed/channel" => handle_seed_channel(&body_bytes, &cluster).await,
         "/v1/seed/message" => handle_seed_message(&body_bytes, &cluster).await,
+        "/v1/seed/messages" => handle_seed_messages(&body_bytes, &cluster).await,
         "/v1/seed/file" => handle_seed_file(&body_bytes, &cluster).await,
         "/v1/seed/forum_topics" => handle_seed_forum_topics(&body_bytes, &cluster).await,
         "/v1/seed/participants" => handle_seed_participants(&body_bytes, &cluster).await,

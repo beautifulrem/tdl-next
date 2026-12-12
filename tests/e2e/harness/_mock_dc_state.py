@@ -149,8 +149,11 @@ class _MessageDictProxy(UserDict[int, _TrackedList]):
         cid = int(key)
         wrapped = self._wrap_messages(cid, item or ())
         self.data[cid] = wrapped
-        if wrapped:
-            self._state._sync_messages_for_chat(cid)
+        self._state._sync_messages_for_chat(cid)
+
+    def __delitem__(self, key: int) -> None:
+        del self.data[key]
+        self._state._sync_messages_for_chat(key)
 
 
 def _normalize_sent_record(rec: Mapping[str, Any]) -> dict[str, Any]:
@@ -281,16 +284,24 @@ class _MockClusterState:
                 ):
                     self._sync_message(msg)
 
-    def _sync_message(self, msg: MockMessage) -> None:
+    def _ensure_message_file(self, msg: MockMessage) -> None:
         if msg.file is not None and msg.file.file_id not in self.files:
             msg.file._state = self
             self.files[msg.file.file_id] = msg.file
             self._sync_file(msg.file)
+
+    def _sync_message(self, msg: MockMessage) -> None:
+        self._ensure_message_file(msg)
         self._http.post("/v1/seed/message", msg.to_dict())
 
     def _sync_messages_for_chat(self, chat_id: int) -> None:
-        for msg in self.messages.get(chat_id, ()):
-            self._sync_message(msg)
+        messages = self.messages.get(chat_id, ())
+        for msg in messages:
+            self._ensure_message_file(msg)
+        self._http.post(
+            "/v1/seed/messages",
+            {"peer_id": chat_id, "messages": [msg.to_dict() for msg in messages]},
+        )
 
     def _seed_auth_key_remote(
         self,

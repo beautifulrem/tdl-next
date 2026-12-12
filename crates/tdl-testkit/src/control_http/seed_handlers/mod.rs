@@ -15,7 +15,7 @@ use super::{
     parse_optional_json,
 };
 
-pub(super) use media::{handle_seed_file, handle_seed_message};
+pub(super) use media::{handle_seed_file, handle_seed_message, handle_seed_messages};
 
 #[derive(Debug, Default, Deserialize)]
 struct ResetRequest {

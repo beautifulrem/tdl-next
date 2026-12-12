@@ -443,7 +443,14 @@ class MockMessage:
             return
         state = getattr(self, "_state", None)
         if state is not None:
-            state._sync_message(self)
+            chat = self.peer_channel_id or self.peer_user_id
+            if chat is not None and any(
+                m is self for m in state.messages.get(chat, ())
+            ):
+                if name == "id":
+                    state._sync_messages_for_chat(chat)
+                else:
+                    state._sync_message(self)
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {

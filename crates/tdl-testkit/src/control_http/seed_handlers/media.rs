@@ -46,13 +46,47 @@ pub(in crate::control_http) async fn handle_seed_message(
         Ok(r) => r,
         Err(e) => return bad_request(e),
     };
+    let (spec, extras) = match message_parts(req) {
+        Ok(parts) => parts,
+        Err(err) => return bad_request(err),
+    };
+    cluster.seed_message_rich(spec, extras).await;
+    json_resp(StatusCode::OK, &json!({ "ok": true }))
+}
+
+pub(in crate::control_http) async fn handle_seed_messages(
+    bytes: &[u8],
+    cluster: &MockTelegramCluster,
+) -> Response<Full<Bytes>> {
+    #[derive(Deserialize)]
+    struct ChatMessages {
+        peer_id: i64,
+        messages: Vec<SeedMessageRequest>,
+    }
+    let req: ChatMessages = match parse_json(bytes) {
+        Ok(req) => req,
+        Err(err) => return bad_request(err),
+    };
+    let mut messages = Vec::with_capacity(req.messages.len());
+    for msg in req.messages {
+        match message_parts(msg) {
+            Ok(parts) if parts.0.peer_id == req.peer_id => messages.push(parts),
+            Ok(_) => return bad_request("message belongs to a different chat".into()),
+            Err(err) => return bad_request(err),
+        }
+    }
+    cluster.replace_chat_messages(req.peer_id, messages).await;
+    json_resp(StatusCode::OK, &json!({ "ok": true }))
+}
+
+fn message_parts(req: SeedMessageRequest) -> Result<(MockMessageSpec, MockMessageExtras), String> {
     let Some(peer_id) = req
         .peer_id
         .or(req.peer_channel_id)
         .or(req.peer_chat_id)
         .or(req.peer_user_id)
     else {
-        return bad_request(
+        return Err(
             "one of peer_id, peer_channel_id, peer_chat_id, or peer_user_id is required"
                 .to_string(),
         );
@@ -87,8 +121,7 @@ pub(in crate::control_http) async fn handle_seed_message(
         views: req.views,
         forwards: req.forwards,
     };
-    cluster.seed_message_rich(spec, extras).await;
-    json_resp(StatusCode::OK, &json!({ "ok": true }))
+    Ok((spec, extras))
 }
 
 #[derive(Debug, Deserialize)]

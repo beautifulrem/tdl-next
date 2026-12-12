@@ -20,7 +20,9 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.tier1
 
 
-def test_f22_t1_chat_ls_table_json_and_jsonl(runner: TdlRunner, sandbox: Sandbox) -> None:
+def test_f22_t1_chat_ls_table_json_and_jsonl(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
     """`chat ls` supports table, json, and jsonl output formats with dialog metadata."""
     with MultiDcMockCluster() as cluster:
         cluster.state.channels[2002] = MockChannel(
@@ -98,6 +100,53 @@ def test_f22_t1_chat_ls_json_channel_group_and_forum_fields(
         )
 
 
+def test_export_reflects_mock_message_removals(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    with MultiDcMockCluster() as cluster:
+        cluster.state.channels[2002] = MockChannel(
+            id=2002, access_hash=333344445555, title="Second", username="second"
+        )
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        for chat_id, msg_id in [(2001, 11), (2001, 12), (2002, 11)]:
+            seed_file(
+                cluster, file_id=chat_id * 100 + msg_id, chat_id=chat_id, msg_id=msg_id
+            )
+
+        def exported(chat: str) -> set[int]:
+            out = sandbox.workdir / f"{chat}.json"
+            out.unlink(missing_ok=True)
+            runner.run(
+                [
+                    "chat",
+                    "export",
+                    "-c",
+                    chat,
+                    "-T",
+                    "last",
+                    "-i",
+                    "20",
+                    "-o",
+                    str(out),
+                ],
+                env=env,
+                check=True,
+            )
+            return {msg["id"] for msg in json.loads(out.read_text())["messages"]}
+
+        messages = cluster.state.messages[2001]
+        assert {11, 12} <= exported("testchannel")
+        removed = messages.pop()
+        assert 12 not in exported("testchannel")
+        removed.text = "detached"
+        assert 12 not in exported("testchannel")
+        cluster.state.messages[2001] = [removed]
+        assert exported("testchannel") == {12}
+        cluster.state.messages[2001].clear()
+        assert exported("testchannel") == set()
+        assert exported("second") == {11}
+
+
 def test_f22_t1_chat_export_types_id_time_and_last(
     runner: TdlRunner, sandbox: Sandbox
 ) -> None:
@@ -140,7 +189,18 @@ def test_f22_t1_chat_export_types_id_time_and_last(
         )
 
         runner.run(
-            ["chat", "export", "-c", "testchannel", "-T", "id", "-i", "11,12", "-o", str(out_id)],
+            [
+                "chat",
+                "export",
+                "-c",
+                "testchannel",
+                "-T",
+                "id",
+                "-i",
+                "11,12",
+                "-o",
+                str(out_id),
+            ],
             env=env,
             check=True,
         )
@@ -167,7 +227,18 @@ def test_f22_t1_chat_export_types_id_time_and_last(
         assert {m["id"] for m in data_time["messages"]} == {12}
 
         runner.run(
-            ["chat", "export", "-c", "testchannel", "-T", "last", "-i", "2", "-o", str(out_last)],
+            [
+                "chat",
+                "export",
+                "-c",
+                "testchannel",
+                "-T",
+                "last",
+                "-i",
+                "2",
+                "-o",
+                str(out_last),
+            ],
             env=env,
             check=True,
         )

@@ -530,6 +530,23 @@ impl MockTelegramCluster {
         self.shared.message_extras.write().await.insert(key, extras);
     }
 
+    pub(crate) async fn replace_chat_messages(
+        &self,
+        peer_id: i64,
+        batch: Vec<(MockMessageSpec, MockMessageExtras)>,
+    ) {
+        // Match the reader lock order so history sees a consistent batch.
+        let mut messages = self.shared.messages.write().await;
+        let mut extras = self.shared.message_extras.write().await;
+        messages.retain(|(peer, _), _| *peer != peer_id);
+        extras.retain(|(peer, _), _| *peer != peer_id);
+        for (spec, meta) in batch {
+            let key = (peer_id, spec.id);
+            messages.insert(key, spec);
+            extras.insert(key, meta);
+        }
+    }
+
     /// Updates the fresh `file_reference` returned by `messages.getMessages` / `channels.getMessages`.
     pub async fn set_fresh_file_ref(&self, r: Vec<u8>) {
         *self.shared.fresh_file_ref.write().await = r;
