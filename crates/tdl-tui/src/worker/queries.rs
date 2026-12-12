@@ -83,6 +83,10 @@ impl RefreshGate {
 }
 
 pub(super) async fn refresh_tasks_and_history(c: &Ctx) {
+    // Bitmap flushes can advance progress without changing the task timestamp.
+    // Serialize reads through publication, including refreshes after commands,
+    // so a slower earlier poll cannot overwrite a newer sample or a real reset.
+    let _order = c.task_refresh.lock().await;
     match c.storage.list_unfinished_tasks(Some(&c.ns)).await {
         Ok(tasks) => {
             let namespace = c.ns.clone();

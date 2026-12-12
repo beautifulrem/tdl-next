@@ -815,6 +815,52 @@ async fn switch_namespace_clears_stale_dialogs_and_rebinds_worker_engine() {
 }
 
 #[tokio::test]
+async fn task_refreshes_finish_publishing_before_the_next_read() {
+    let (_tmp, engine, storage) = setup_test_engine(None).await;
+    let cancel = CancelToken::new();
+    let mut worker = spawn_worker(engine, storage, TuiConfig::default(), cancel.clone());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !matches!(
+            worker.update_rx.recv().await.expect("startup"),
+            WorkerUpdate::AccountsLoaded { .. }
+        ) {}
+        // Manual refreshes run alongside the coalesced progress poll.
+        for _ in 0..8 {
+            worker
+                .cmd_tx
+                .send(UiCommand::RefreshAll)
+                .await
+                .expect("manual");
+            worker
+                .cmd_tx
+                .send(UiCommand::RefreshTasks)
+                .await
+                .expect("timer");
+        }
+        let mut pending_history = false;
+        let mut completed = 0;
+        while completed < 9 {
+            match worker.update_rx.recv().await.expect("update") {
+                WorkerUpdate::TasksLoaded { .. } => {
+                    assert!(!pending_history, "overlapping task snapshots");
+                    pending_history = true;
+                }
+                WorkerUpdate::HistoryLoaded { .. } => {
+                    assert!(pending_history);
+                    pending_history = false;
+                    completed += 1;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("manual refreshes and at least one timer poll");
+    cancel.cancel();
+    let _ = worker.join_handle.await;
+}
+
+#[tokio::test]
 async fn network_refreshes_include_external_transfer_progress() {
     let (_tmp, engine, storage) = setup_test_engine(None).await;
     let cancel = CancelToken::new();

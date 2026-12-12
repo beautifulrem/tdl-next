@@ -76,6 +76,7 @@ pub fn spawn_worker_with_backend(
             tx: update_tx,
             history_limit: config.history_limit,
             task_ops: Arc::new(TaskOpGates::default()),
+            task_refresh: Arc::default(),
         },
         managed_backend: initial_backend,
         download_dir: config.download_dir,
@@ -108,6 +109,7 @@ pub(super) struct Ctx {
     pub(super) tx: mpsc::Sender<WorkerUpdate>,
     pub(super) history_limit: usize,
     task_ops: Arc<TaskOpGates>,
+    task_refresh: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Ctx {
