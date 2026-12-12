@@ -11,7 +11,7 @@ use tdl_storage::{
     CachedPeerRecord, ReconcileReport, SecretStore, SessionRevision, StorageHandle,
     TaskStateUpdateOutcome,
 };
-use tokio::sync::{Mutex, broadcast, watch};
+use tokio::sync::{Mutex, broadcast, oneshot, watch};
 
 use crate::CancelToken;
 use crate::config::EngineConfig;
@@ -53,11 +53,27 @@ pub(crate) enum ClaimPhase {
 /// Tracks whether a tracked transfer execution claimed its SQLite row and whether it already
 /// committed a non-active terminal/idle state before returning to `run_tracked_task`.
 #[derive(Debug, Default)]
-pub(crate) struct ClaimTracker(AtomicU8);
+pub(crate) struct ClaimTracker {
+    phase: AtomicU8,
+    pending: StdMutex<Option<oneshot::Receiver<()>>>,
+}
 
 impl ClaimTracker {
+    pub(crate) fn begin_claim(&self) -> oneshot::Sender<()> {
+        let (tx, rx) = oneshot::channel();
+        *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx);
+        tx
+    }
+
+    pub(crate) fn take_pending(&self) -> Option<oneshot::Receiver<()>> {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
     pub(crate) fn mark_active(&self) {
-        self.0.store(CLAIM_ACTIVE, Ordering::Release);
+        self.phase.store(CLAIM_ACTIVE, Ordering::Release);
     }
 
     pub(crate) fn mark_settled(&self, state: TransferState) {
@@ -68,11 +84,11 @@ impl ClaimTracker {
             TransferState::Completed => CLAIM_SETTLED_COMPLETED,
             _ => return,
         };
-        self.0.store(code, Ordering::Release);
+        self.phase.store(code, Ordering::Release);
     }
 
     pub(crate) fn phase(&self) -> ClaimPhase {
-        match self.0.load(Ordering::Acquire) {
+        match self.phase.load(Ordering::Acquire) {
             CLAIM_ACTIVE => ClaimPhase::Active,
             CLAIM_SETTLED_PAUSED => ClaimPhase::Settled(TransferState::Paused),
             CLAIM_SETTLED_FAILED => ClaimPhase::Settled(TransferState::Failed),

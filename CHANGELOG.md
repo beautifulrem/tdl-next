@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Interrupting a transfer while the database commits its claim no longer leaves an orphaned running task. Cleanup waits for confirmation of ownership.
 - A queued download now resolves its retry when it starts. Progress saved by another process while it was waiting stays resumable.
 - Per-file download locks and upload batch locks are removed on release. A waiter checks that its handle still names the current lock file before transferring data.
 - GitHub and GHCR keep the newest stable release as `latest` when an older tag is published again.

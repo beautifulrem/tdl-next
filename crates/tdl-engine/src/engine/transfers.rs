@@ -170,12 +170,13 @@ impl Drop for ActiveTaskGuard<'_> {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let entry = tasks.remove(&self.task_id);
-        if self.claim.phase() == ClaimPhase::Active
+        let pending = self.claim.take_pending();
+        if (self.claim.phase() == ClaimPhase::Active || pending.is_some())
             && let Some(ActiveTaskEntry::Running(ctrl)) = entry
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
-            // The runner was dropped after claiming its row. Keep local controls and startup
-            // reconciliation out until the interrupted attempt has settled.
+            // Keep controls and reconciliation out until the writer has settled
+            // any in-flight claim and our interrupted attempt has been retired.
             ctrl.cancel.cancel();
             let (tx, rx) = tokio::sync::watch::channel(());
             let task_id = self.task_id;
@@ -193,6 +194,15 @@ impl Drop for ActiveTaskGuard<'_> {
             let paths = self.paths_guard.take();
             let transfer_lock = self.transfer_lock.take();
             runtime.spawn(async move {
+                if let Some(receipt) = pending
+                    && receipt.await.is_err()
+                {
+                    // We did not claim this row. An active row can belong to another process.
+                    drop(paths);
+                    drop(transfer_lock);
+                    drop(guard);
+                    return;
+                }
                 let forced = ctrl.requested_control.load(Ordering::Acquire) == CTRL_CANCEL;
                 let keys = paths.as_ref().map_or(&[][..], |g| g.keys.as_slice());
                 if let Err(err) = engine

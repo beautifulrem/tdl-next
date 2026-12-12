@@ -1534,35 +1534,51 @@ async fn claim_task_running_serializes_across_independent_storage_handles() {
     let mut cand_b = seed.clone();
     cand_b.updated_at_ms = 201;
 
+    let (ack_a, receipt_a) = tokio::sync::oneshot::channel();
+    let (ack_b, receipt_b) = tokio::sync::oneshot::channel();
     let (res_a, res_b) = tokio::join!(
-        handle_a.claim_task_running(tdl_storage::TaskClaimSpec {
-            task: cand_a,
-            restart: false,
-            precondition: tdl_storage::TaskClaimPrecondition::Matches {
-                state: seed.state,
-                attempt: seed.attempt,
-                updated_at_ms: seed.updated_at_ms,
+        handle_a.claim_task_running_with_receipt(
+            tdl_storage::TaskClaimSpec {
+                task: cand_a,
+                restart: false,
+                precondition: tdl_storage::TaskClaimPrecondition::Matches {
+                    state: seed.state,
+                    attempt: seed.attempt,
+                    updated_at_ms: seed.updated_at_ms,
+                },
+                part_header_crc32: None,
+                metadata_update: Some((meta_key.clone(), Some("{\"file_id\":2}".to_string()))),
+                now_ms: 200,
             },
-            part_header_crc32: None,
-            metadata_update: Some((meta_key.clone(), Some("{\"file_id\":2}".to_string()))),
-            now_ms: 200,
-        }),
-        handle_b.claim_task_running(tdl_storage::TaskClaimSpec {
-            task: cand_b,
-            restart: false,
-            precondition: tdl_storage::TaskClaimPrecondition::Matches {
-                state: seed.state,
-                attempt: seed.attempt,
-                updated_at_ms: seed.updated_at_ms,
+            Some(ack_a)
+        ),
+        handle_b.claim_task_running_with_receipt(
+            tdl_storage::TaskClaimSpec {
+                task: cand_b,
+                restart: false,
+                precondition: tdl_storage::TaskClaimPrecondition::Matches {
+                    state: seed.state,
+                    attempt: seed.attempt,
+                    updated_at_ms: seed.updated_at_ms,
+                },
+                part_header_crc32: None,
+                metadata_update: Some((meta_key.clone(), Some("{\"file_id\":3}".to_string()))),
+                now_ms: 201,
             },
-            part_header_crc32: None,
-            metadata_update: Some((meta_key.clone(), Some("{\"file_id\":3}".to_string()))),
-            now_ms: 201,
-        }),
+            Some(ack_b)
+        ),
     );
 
     let out_a = res_a.expect("claim A");
     let out_b = res_b.expect("claim B");
+    assert_eq!(
+        receipt_a.await.is_ok(),
+        matches!(out_a, tdl_storage::TaskClaimOutcome::Claimed { .. })
+    );
+    assert_eq!(
+        receipt_b.await.is_ok(),
+        matches!(out_b, tdl_storage::TaskClaimOutcome::Claimed { .. })
+    );
     let (winner_meta, winner_attempt) = match (&out_a, &out_b) {
         (
             tdl_storage::TaskClaimOutcome::Claimed { prev_state, task },

@@ -779,6 +779,59 @@ async fn active_transfer_blocks_only_its_own_namespace_logout() {
 }
 
 #[tokio::test]
+async fn dropping_before_the_claim_reply_retires_the_committed_task() {
+    let cluster = MockTelegramCluster::start().await;
+    let loc = cluster.seed_file(5202, vec![42; 4096]).await;
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let id = TransferId::new();
+    let req = download_request_for_file(
+        Some(id),
+        tmp.path().to_owned(),
+        "claim.bin",
+        4096,
+        loc,
+        true,
+        true,
+    );
+    let mut events = engine.subscribe();
+    let mut running = Box::pin(engine.run_download(req, engine.cancel_token()));
+    // Drive the caller one poll at a time. Let the writer commit independently
+    // and drop the caller before it can consume the claim response.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            std::future::poll_fn(|cx| {
+                assert!(running.as_mut().poll(cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            if let Some(task) = engine.get_task(id).await.expect("read claim") {
+                assert_eq!(task.state, TransferState::Running);
+                break;
+            }
+        }
+    })
+    .await
+    .expect("claim commit");
+    while let Ok(ev) = events.try_recv() {
+        assert!(!matches!(ev, EngineEvent::TaskAdded { task_id, .. } if task_id == id));
+    }
+    drop(running);
+    engine
+        .cancel_task(id)
+        .await
+        .expect("cancel after interrupted claim");
+    let task = engine
+        .get_task(id)
+        .await
+        .expect("read task")
+        .expect("claimed task");
+    assert_eq!(task.state, TransferState::Canceled);
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
 async fn dropping_a_running_download_lets_cancel_task_reach_its_row() {
     let cluster = MockTelegramCluster::start().await;
     let payload = MockTelegramCluster::deterministic_bytes(2 * 1024 * 1024, 0x4D);

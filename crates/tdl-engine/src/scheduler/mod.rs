@@ -680,7 +680,14 @@ impl TransferKernel {
         let id = spec.task.id;
         let kind = spec.task.kind;
         let namespace = spec.task.namespace.clone();
-        match self.storage.claim_task_running(spec).await? {
+        let receipt = claim_tracker.begin_claim();
+        let outcome = self
+            .storage
+            .claim_task_running_with_receipt(spec, Some(receipt))
+            .await;
+        // No await between consuming the reply and recording ownership.
+        drop(claim_tracker.take_pending());
+        match outcome? {
             TaskClaimOutcome::Claimed { prev_state, task } => {
                 let task = *task;
                 claim_tracker.mark_active();

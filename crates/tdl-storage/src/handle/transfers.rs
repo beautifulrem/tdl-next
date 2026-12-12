@@ -47,10 +47,26 @@ impl StorageHandle {
         &self,
         spec: TaskClaimSpec,
     ) -> Result<TaskClaimOutcome, StorageError> {
+        self.claim_task_running_with_receipt(spec, None).await
+    }
+
+    /// The writer sends a receipt only after this claim commits. It can reach
+    /// the task's cleanup guard even when the caller drops the response future.
+    pub async fn claim_task_running_with_receipt(
+        &self,
+        spec: TaskClaimSpec,
+        receipt: Option<tokio::sync::oneshot::Sender<()>>,
+    ) -> Result<TaskClaimOutcome, StorageError> {
         let _ns_guard = self.inner.ns_sync.read().await;
         let _task_guard = self.inner.task_shard_lock(spec.task.id).lock().await;
         self.run_write(move |conn, cfg| {
-            claim_task_running_tx(conn, spec, &cfg.overlay, &cfg.flush_seq)
+            let outcome = claim_task_running_tx(conn, spec, &cfg.overlay, &cfg.flush_seq)?;
+            if matches!(outcome, TaskClaimOutcome::Claimed { .. })
+                && let Some(receipt) = receipt
+            {
+                let _ = receipt.send(());
+            }
+            Ok(outcome)
         })
         .await
     }
