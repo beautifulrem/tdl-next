@@ -12,7 +12,7 @@ How **tdl-next** (`tdln`) releases are versioned, built, attested, and published
 |---|---|---|---|
 | GitHub Release | Marked as `latest` | Rolling `nightly` (`prerelease`, overwrites assets) | Flagged as `prerelease` |
 | GHCR (`ghcr.io/beautifulrem/tdl-next`) | `:vX.Y.Z` and `:latest` | `:edge` | `:vX.Y.Z-rc.N` only |
-| npm (`tdl-next`) | Published (`latest`) | Not published | Not published |
+| npm (`tdl-next`) | Published (`latest` for new versions, `backfill` for older versions) | Not published | Not published |
 | `install.{sh,ps1}` | Default target | Opt-in via `--version nightly` / `-Version nightly` | Opt-in via `--version` / `-Version` |
 | `tdln update` | Default target | Not targeted automatically | Opt-in via `--version` (or fallback if no stable release exists) |
 
@@ -71,7 +71,7 @@ How **tdl-next** (`tdln`) releases are versioned, built, attested, and published
 | `tdl-next-linux-arm64-gnu` | `linux` / `arm64` / `glibc` | `bin/tdln` |
 | `tdl-next-windows-x64` | `win32` / `x64` | `bin/tdln.exe` |
 
-`npm-publish.yml` strictly validates that `tag` is a stable `vX.Y.Z` GitHub Release (neither draft nor pre-release), downloads `tdln_*`, verifies `tdln_checksums.txt`, stages packages with `scripts/stage-npm.py`, smoke-tests `bin/tdln.js` on Linux x64, publishes any unpublished platform packages followed by `tdl-next` (`--tag latest`), and waits for registry propagation. Re-running `gh workflow run npm-publish.yml -f tag=v0.1.0` (or `-f dry_run=true`) safely skips already-published versions. If a new platform package is ever added, run `scripts/npm-bootstrap.sh` once as a 2FA-authenticated owner to create the package and register `npm trust github`.
+`npm-publish.yml` strictly validates that `tag` is a stable `vX.Y.Z` GitHub Release (neither draft nor pre-release), downloads `tdln_*`, verifies `tdln_checksums.txt`, stages packages with `scripts/stage-npm.py`, smoke-tests `bin/tdln.js` on Linux x64, publishes any unpublished platform packages followed by `tdl-next`, and waits for registry propagation. One workflow publishes at a time. Each package retains its current `latest` when an older version is published under `backfill`. A failed version lookup stops publication. Re-running `gh workflow run npm-publish.yml -f tag=v0.1.0` (or `-f dry_run=true`) safely skips already-published versions. If a new platform package is ever added, run `scripts/npm-bootstrap.sh` once as a 2FA-authenticated owner to create the package and register `npm trust github`.
 
 ## Post-release verification
 

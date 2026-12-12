@@ -31,7 +31,8 @@ permissions:
   id-token: write
 
 concurrency:
-  group: npm-publish-${{ inputs.tag }}
+  # All stable versions share the same registry dist-tags.
+  group: npm-publish
   cancel-in-progress: false
 
 jobs:
@@ -52,14 +53,14 @@ jobs:
       - name: Upgrade npm (trusted publishing needs npm >= 11.5.1)
         run: npm install -g npm@11 && npm --version
 
-      - name: Validate stable release tag and dist-tag
+      - name: Validate stable release tag
         id: meta
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          if [[ ! "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
             echo "::error::'$TAG' is not a stable vMAJOR.MINOR.PATCH tag (pre-releases are never published to npm)"
             exit 1
           fi
@@ -69,10 +70,7 @@ jobs:
             exit 1
           fi
           VERSION="${TAG#v}"
-          DIST_TAG="latest"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "dist_tag=$DIST_TAG" >> "$GITHUB_OUTPUT"
-          echo "Publishing stable $VERSION with dist-tag '$DIST_TAG'"
 
       - name: Download and verify release assets
         env:
@@ -96,8 +94,7 @@ jobs:
           cp -R npm_stage/tdl-next-linux-x64-gnu npm_stage/tdl-next/node_modules/
           OUT="$(node npm_stage/tdl-next/bin/tdln.js version --json)"
           echo "$OUT"
-          # Binaries report the Cargo version; match the exact quoted stable version.
-          grep -Fq "\"${VERSION}\"" <<<"$OUT"
+          jq -e --arg version "$VERSION" '.version == $version' <<<"$OUT"
           rm -rf npm_stage/tdl-next/node_modules
 
       - name: Upload staged packages
@@ -110,12 +107,9 @@ jobs:
       - name: Publish to npmjs.org
         env:
           VERSION: ${{ steps.meta.outputs.version }}
-          DIST_TAG: ${{ steps.meta.outputs.dist_tag }}
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
           set -euo pipefail
-          extra=()
-          if [[ "$DRY_RUN" == "true" ]]; then extra+=(--dry-run); fi
           # Platform packages first so the launcher's optionalDependencies resolve on install.
           for pkg in \
             tdl-next-darwin-arm64 \
@@ -124,13 +118,29 @@ jobs:
             tdl-next-linux-arm64-gnu \
             tdl-next-windows-x64 \
             tdl-next; do
-            if [[ "$(npm view "$pkg@$VERSION" version 2>/dev/null || true)" == "$VERSION" ]]; then
+            if [[ "$(npm view "$pkg@$VERSION" version --prefer-online 2>/dev/null || true)" == "$VERSION" ]]; then
               echo "$pkg@$VERSION is already published; skipping."
               continue
             fi
-            echo "Publishing $pkg@$VERSION (dist-tag: $DIST_TAG)..."
+            # A retry can encounter different latest versions across packages.
+            latest="$(npm view "$pkg" dist-tags.latest --prefer-online)"
+            if [[ ! "$latest" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::Unable to verify the stable latest version for $pkg"
+              exit 1
+            fi
+            if [[ "$VERSION" == "$latest" ]]; then
+              echo "$pkg@$VERSION is already latest; skipping."
+              continue
+            fi
+            args=(--access public)
+            if [[ "$DRY_RUN" == "true" ]]; then args+=(--dry-run); fi
+            # Leave the tag implicit for new releases to keep npm's downgrade check.
+            if printf '%s\n%s\n' "$VERSION" "$latest" | sort -V -C; then
+              args+=(--tag backfill)
+            fi
+            echo "Publishing $pkg@$VERSION (current latest: $latest)..."
             # Trusted publishing authenticates via OIDC and adds provenance automatically.
-            if ! out="$(npm publish "./npm_stage/$pkg" --access public --tag "$DIST_TAG" "${extra[@]}" 2>&1)"; then
+            if ! out="$(npm publish "./npm_stage/$pkg" "${args[@]}" 2>&1)"; then
               echo "$out"
               # `npm view` can lag a fresh publish by minutes; the registry is authoritative.
               if grep -q "cannot publish over the previously published version" <<<"$out"; then
