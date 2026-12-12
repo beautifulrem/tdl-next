@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Album cleanup records all authorized source and thumbnail removals in one transaction before deleting the first file. A retry can finish cleanup without resending the remaining files.
 - Manual and automatic task refreshes publish in order, preventing stale cross-process samples from rewinding progress or inflating the displayed rate.
 - Upload plans and receipts now identify the recipient type. Forward previews identify the source and destination types alongside numeric IDs.
 - Numeric recipients that match multiple peer types are rejected before sending. Select a user explicitly with `user:ID`. Typed exports keep their original peer type.

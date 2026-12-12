@@ -364,7 +364,17 @@ impl StorageHandle {
     ) -> Result<(), StorageError> {
         let key = key.to_string();
         let value_json = value_json.to_string();
-        self.run_write(move |conn, _| save_app_metadata_tx(conn, &key, &value_json, now_ms))
+        self.run_write(move |conn, _| save_app_metadata_tx(conn, &[(key, value_json)], now_ms))
+            .await
+    }
+
+    /// Stores a batch of metadata entries atomically, including all or none on failure.
+    pub async fn save_app_metadata_batch(
+        &self,
+        entries: Vec<(String, String)>,
+        now_ms: i64,
+    ) -> Result<(), StorageError> {
+        self.run_write(move |conn, _| save_app_metadata_tx(conn, &entries, now_ms))
             .await
     }
 

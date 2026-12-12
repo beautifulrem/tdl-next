@@ -22,10 +22,10 @@ use crate::services::{
 use crate::transfer_lock::{ItemLock, acquire_item_lock, transfer_lock_path};
 pub(super) use discover::FileIdentity;
 use discover::{
-    PreparedUploadItem, UploadKind, ValidatedThumb, collect_upload_files, compute_upload_idem_key,
+    PreparedUploadItem, UploadKind, collect_upload_files, compute_upload_idem_key,
     group_upload_batches, prepare_upload_item,
 };
-use remove::{recover_pending, remove_source, remove_thumbnail};
+use remove::{Removal, recover_pending, remove_batch};
 
 /// Headless options for `EngineHandle::submit_upload`.
 #[derive(Debug, Clone, Default)]
@@ -253,12 +253,9 @@ pub(crate) async fn submit_upload(
                         &mut summary.would_remove_files,
                     );
                 } else {
-                    release_skipped_batch_sources(engine, &batch, &rec, &mut summary.removed_files)
-                        .await?;
-                    release_skipped_batch_thumbs(
+                    remove_batch(
                         engine,
-                        &batch,
-                        &mut thumbs,
+                        batch_removals(&batch, Some(&rec), &mut thumbs, false),
                         &mut summary.removed_files,
                     )
                     .await?;
@@ -330,87 +327,55 @@ struct UploadBatchCtx<'a> {
     restart: bool,
 }
 
-/// Mirrors the real `--rm` decisions for a previewed batch: sources list when the prior
-/// run's identity snapshot matches the file on disk now, thumbs through the same shared
-/// refcount release. A fresh batch is assumed sent (`prior.is_none()`); a skipped batch
-/// releases thumbs with `sent == false` like the real path.
-fn preview_removals(
-    batch: &[PreparedUploadItem],
+/// Apply the same eligibility and shared-thumbnail rules to preview and execution.
+fn batch_removals<'a>(
+    batch: &'a [PreparedUploadItem],
     prior: Option<&UploadIdemRecord>,
     thumbs: &mut ThumbRefs,
-    files: &mut Vec<PathBuf>,
-) {
+    preview: bool,
+) -> Vec<Removal<'a>> {
+    let mut files = Vec::new();
     for (i, item) in batch.iter().enumerate() {
         if prior.is_none_or(|rec| {
             rec.source_identities.len() == batch.len()
                 && rec.source_identities[i].sha256.is_some()
                 && rec.source_identities[i] == item.file.identity
         }) {
-            files.push(item.file.path.clone());
+            files.push(Removal {
+                source: &item.file.canon_path,
+                display_path: &item.file.path,
+                identity: item.file.identity,
+            });
         }
     }
     for thumb in batch.iter().filter_map(|item| item.thumb.as_ref()) {
-        // Fresh previews have no digest. Model all references by discovery identity; actual
-        // removal also requires a confirmed digest.
-        let modeled = FileIdentity {
-            sha256: None,
-            ..thumb.identity
-        };
-        if thumbs.release(&thumb.canon_path, modeled, prior.is_none()) {
-            files.push(thumb.path.clone());
+        // Fresh previews have no digest, so model all references by discovery identity.
+        let mut identity = thumb.identity;
+        if preview {
+            identity.sha256 = None;
+        }
+        if thumbs.release(&thumb.canon_path, identity, prior.is_none()) {
+            files.push(Removal {
+                source: &thumb.canon_path,
+                display_path: &thumb.path,
+                identity,
+            });
         }
     }
+    files
 }
 
-async fn release_skipped_batch_sources(
-    engine: &EngineHandle,
+fn preview_removals(
     batch: &[PreparedUploadItem],
-    rec: &UploadIdemRecord,
-    removed_files: &mut Vec<PathBuf>,
-) -> Result<(), EngineError> {
-    if rec.source_identities.len() != batch.len() {
-        return Ok(());
-    }
-    for (item, identity) in batch.iter().zip(&rec.source_identities) {
-        if identity.sha256.is_some()
-            && *identity == item.file.identity
-            && remove_source(engine, &item.file, Some(identity)).await?
-        {
-            removed_files.push(item.file.path.clone());
-        }
-    }
-    Ok(())
-}
-
-async fn release_skipped_batch_thumbs(
-    engine: &EngineHandle,
-    batch: &[PreparedUploadItem],
+    prior: Option<&UploadIdemRecord>,
     thumbs: &mut ThumbRefs,
-    removed_files: &mut Vec<PathBuf>,
-) -> Result<(), EngineError> {
-    let to_delete: Vec<&ValidatedThumb> = batch
-        .iter()
-        .filter_map(|item| {
-            let thumb = item.thumb.as_ref()?;
-            thumbs
-                .release(&thumb.canon_path, thumb.identity, false)
-                .then_some(thumb)
-        })
-        .collect();
-    remove_thumb_files(engine, to_delete, removed_files).await
-}
-
-async fn remove_thumb_files(
-    engine: &EngineHandle,
-    thumbnails: Vec<&ValidatedThumb>,
-    removed_files: &mut Vec<PathBuf>,
-) -> Result<(), EngineError> {
-    for thumb in thumbnails {
-        if remove_thumbnail(engine, thumb).await? {
-            removed_files.push(thumb.path.clone());
-        }
-    }
-    Ok(())
+    files: &mut Vec<PathBuf>,
+) {
+    files.extend(
+        batch_removals(batch, prior, thumbs, true)
+            .into_iter()
+            .map(|item| item.display_path.to_owned()),
+    );
 }
 
 async fn record_confirmed_batch(
@@ -433,20 +398,12 @@ async fn record_confirmed_batch(
     if !remove {
         return Ok(());
     }
-    // Strictly post-confirm removal of source files, and ref-counted removal of .thumb
-    // sidecars only after the final batch referencing them confirms delivery.
-    let mut thumbs_to_remove = Vec::new();
-    for item in batch {
-        if remove_source(engine, &item.file, None).await? {
-            summary.removed_files.push(item.file.path.clone());
-        }
-        if let Some(thumb) = item.thumb.as_ref()
-            && thumbs.release(&thumb.canon_path, thumb.identity, true)
-        {
-            thumbs_to_remove.push(thumb);
-        }
-    }
-    remove_thumb_files(engine, thumbs_to_remove, &mut summary.removed_files).await
+    remove_batch(
+        engine,
+        batch_removals(batch, None, thumbs, false),
+        &mut summary.removed_files,
+    )
+    .await
 }
 
 async fn upload_single_file(

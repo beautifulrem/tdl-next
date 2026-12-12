@@ -89,6 +89,69 @@ def test_upload_receipt_write_failure_does_not_repeat_delivery(
         assert len(cluster.state.sent_media) == 1
 
 
+@pytest.mark.parametrize("prior_receipt", [False, True])
+def test_partial_album_cleanup_cannot_resend_the_remaining_file(
+    runner: TdlRunner, sandbox: Sandbox, prior_receipt: bool
+) -> None:
+    directory = sandbox.workdir / "album"
+    first, _ = write_media_file(directory / "a.bin", 8192, seed=31)
+    second, _ = write_media_file(directory / "b.bin", 8192, seed=32)
+    args = ["up", "-p", str(directory), "-c", "testchannel", "--group"]
+    with MultiDcMockCluster() as cluster:
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        if prior_receipt:
+            runner.run(args, env=env, check=True)
+        (db,) = [p for p in find_sqlite_dbs(sandbox) if p.name == "tdln.sqlite"]
+        with closing(sqlite3.connect(db)) as conn:
+            conn.execute(
+                "CREATE TRIGGER interrupt_cleanup BEFORE DELETE ON app_metadata "
+                "WHEN OLD.key GLOB 'upload_rm_recovery:*' "
+                "BEGIN SELECT RAISE(ABORT, 'interrupted cleanup'); END"
+            )
+            result = runner.run([*args, "--rm"], env=env)
+            assert result.returncode != 0
+            assert [e["rpc"] for e in cluster.state.sent_media] == [
+                "messages.sendMultiMedia"
+            ]
+            assert not first.exists() and second.exists()
+            conn.execute("DROP TRIGGER interrupt_cleanup")
+            retry = runner.run([*args, "--rm"], env=env)
+            assert len(cluster.state.sent_media) == 1
+            assert not first.exists() and not second.exists()
+            assert retry.returncode == 0 or "no eligible files" in retry.stderr
+            assert not conn.execute(
+                "SELECT 1 FROM app_metadata WHERE key GLOB 'upload_rm_recovery:*'"
+            ).fetchone()
+
+
+def test_failed_album_journal_does_not_authorize_partial_cleanup(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    directory = sandbox.workdir / "album_atomic"
+    first, _ = write_media_file(directory / "a.bin", 8192, seed=33)
+    second, _ = write_media_file(directory / "b.bin", 8192, seed=34)
+    args = ["up", "-p", str(directory), "-c", "testchannel", "--group", "--rm"]
+    with MultiDcMockCluster() as cluster:
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        (db,) = [p for p in find_sqlite_dbs(sandbox) if p.name == "tdln.sqlite"]
+        with closing(sqlite3.connect(db)) as conn:
+            conn.execute(
+                "CREATE TRIGGER reject_second BEFORE INSERT ON app_metadata "
+                "WHEN NEW.key GLOB 'upload_rm_recovery:*' AND EXISTS "
+                "(SELECT 1 FROM app_metadata WHERE key GLOB 'upload_rm_recovery:*') "
+                "BEGIN SELECT RAISE(ABORT, 'second journal failed'); END"
+            )
+            assert runner.run(args, env=env).returncode != 0
+            assert first.exists() and second.exists()
+            assert not conn.execute(
+                "SELECT 1 FROM app_metadata WHERE key GLOB 'upload_rm_recovery:*'"
+            ).fetchone()
+            conn.execute("DROP TRIGGER reject_second")
+        runner.run(args, env=env, check=True)
+        assert len(cluster.state.sent_media) == 1
+        assert not first.exists() and not second.exists()
+
+
 def test_interrupted_send_requires_a_deliberate_restart(
     runner: TdlRunner, sandbox: Sandbox
 ) -> None:

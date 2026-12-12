@@ -342,19 +342,20 @@ fn save_updates_state_in_tx(
 
 pub(crate) fn save_app_metadata_tx(
     conn: &mut Connection,
-    key: &str,
-    value_json: &str,
+    entries: &[(String, String)],
     now_ms: i64,
 ) -> Result<(), StorageError> {
     with_immediate_tx(conn, |tx| {
-        tx.prepare_cached(
+        let mut stmt = tx.prepare_cached(
             "INSERT INTO app_metadata (key, value_json, updated_at_ms)
              VALUES (?1, ?2, ?3)
              ON CONFLICT(key) DO UPDATE SET
                  value_json = excluded.value_json,
                  updated_at_ms = excluded.updated_at_ms;",
-        )?
-        .execute(params![key, value_json, now_ms])?;
+        )?;
+        for (key, value_json) in entries {
+            stmt.execute(params![key, value_json, now_ms])?;
+        }
         Ok(())
     })
 }

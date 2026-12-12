@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use tdl_core::TransferId;
 use tdl_storage::{decode_path, encode_path};
 
-use super::discover::{DiscoveredFile, FileIdentity, ValidatedThumb};
+use super::discover::FileIdentity;
 use crate::disk::{move_file_checked, rename_noreplace};
 use crate::engine::EngineHandle;
 use crate::error::EngineError;
@@ -51,79 +51,64 @@ pub(super) async fn recover_pending(engine: &EngineHandle) -> Result<(), EngineE
     Ok(())
 }
 
-pub(super) async fn remove_source(
-    engine: &EngineHandle,
-    file: &DiscoveredFile,
-    expected: Option<&FileIdentity>,
-) -> Result<bool, EngineError> {
-    let identity = expected.copied().unwrap_or(file.identity);
-    remove_verified_path(engine, &file.canon_path, identity, &file.path).await
+pub(super) struct Removal<'a> {
+    pub(super) source: &'a Path,
+    pub(super) display_path: &'a Path,
+    pub(super) identity: FileIdentity,
 }
 
-pub(super) async fn remove_thumbnail(
+pub(super) async fn remove_batch(
     engine: &EngineHandle,
-    thumb: &ValidatedThumb,
-) -> Result<bool, EngineError> {
-    remove_verified_path(engine, &thumb.canon_path, thumb.identity, &thumb.path).await
-}
-
-async fn remove_verified_path(
-    engine: &EngineHandle,
-    source: &Path,
-    identity: FileIdentity,
-    display_path: &Path,
-) -> Result<bool, EngineError> {
+    files: Vec<Removal<'_>>,
+    removed: &mut Vec<PathBuf>,
+) -> Result<(), EngineError> {
+    if files.is_empty() {
+        return Ok(());
+    }
     let _lock = acquire_lock(engine).await?;
-    let source = source.to_path_buf();
-    let quarantine = quarantine_path(&source)?;
-    let journal = Journal {
-        source: encode_path(&source),
-        quarantine: encode_path(&quarantine),
-        identity,
-    };
-    let raw = serde_json::to_string(&journal)
-        .map_err(|e| EngineError::Io(format!("serialize upload removal journal: {e}")))?;
-    // A later upload of this path must not overwrite a still-unresolved recovery entry.
-    let key = format!("{JOURNAL_PREFIX}{}", TransferId::new());
-    if let Err(err) = engine
+    let mut entries = Vec::with_capacity(files.len());
+    let mut pending = Vec::with_capacity(files.len());
+    for file in files {
+        let quarantine = quarantine_path(file.source);
+        let journal = Journal {
+            source: encode_path(file.source),
+            quarantine: encode_path(&quarantine),
+            identity: file.identity,
+        };
+        let raw = serde_json::to_string(&journal)
+            .map_err(|e| EngineError::Io(format!("serialize upload removal journal: {e}")))?;
+        let key = format!("{JOURNAL_PREFIX}{}", TransferId::new());
+        entries.push((key.clone(), raw));
+        pending.push((key, file, quarantine));
+    }
+    // A retry discovers a different album as soon as one source disappears.
+    // Journal the complete authorized set before renaming the first file.
+    engine
         .storage()
-        .save_app_metadata(&key, &raw, now_unix_ms())
-        .await
-    {
-        let _ = std::fs::remove_file(&quarantine);
-        return Err(err.into());
+        .save_app_metadata_batch(entries, now_unix_ms())
+        .await?;
+    for (key, file, quarantine) in pending {
+        let source = file.source.to_owned();
+        let identity = file.identity;
+        let result =
+            tokio::task::spawn_blocking(move || execute_removal(&source, &quarantine, &identity))
+                .await
+                .map_err(|e| {
+                    EngineError::Io(format!("upload source removal task panicked: {e}"))
+                })??;
+        engine.storage().delete_app_metadata(&key).await?;
+        match result {
+            RemovalOutcome::Removed => removed.push(file.display_path.to_owned()),
+            RemovalOutcome::Missing => {}
+            RemovalOutcome::Restored => {
+                return Err(EngineError::UnsafePath(format!(
+                    "upload source '{}' changed after upload; refusing to remove it",
+                    file.display_path.display()
+                )));
+            }
+        }
     }
-
-    let source_for_removal = source.clone();
-    let quarantine_for_removal = quarantine.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        execute_removal(
-            &source_for_removal,
-            &quarantine_for_removal,
-            &journal.identity,
-        )
-    })
-    .await
-    .map_err(|e| EngineError::Io(format!("upload source removal task panicked: {e}")))?;
-    match result {
-        Ok(RemovalOutcome::Removed) => {
-            engine.storage().delete_app_metadata(&key).await?;
-            Ok(true)
-        }
-        Ok(RemovalOutcome::Missing) => {
-            let _ = std::fs::remove_file(&quarantine);
-            engine.storage().delete_app_metadata(&key).await?;
-            Ok(false)
-        }
-        Ok(RemovalOutcome::Restored) => {
-            engine.storage().delete_app_metadata(&key).await?;
-            Err(EngineError::UnsafePath(format!(
-                "upload source '{}' changed after upload; refusing to remove it",
-                display_path.display()
-            )))
-        }
-        Err(err) => Err(err),
-    }
+    Ok(())
 }
 
 async fn acquire_lock(engine: &EngineHandle) -> Result<std::fs::File, EngineError> {
@@ -272,29 +257,30 @@ fn clear_windows_readonly(path: &Path) -> Result<(), EngineError> {
     Ok(())
 }
 
-fn quarantine_path(source: &Path) -> std::io::Result<PathBuf> {
+fn quarantine_path(source: &Path) -> PathBuf {
     let parent = source
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let path = parent.join(format!(
+    parent.join(format!(
         ".tdln-rm-{}.tmp",
         TransferId::new().as_uuid().simple()
-    ));
-    // Reserve a placeholder where rename_noreplace is unavailable. Use the same
-    // task-specific naming convention on every platform so discovery skips it.
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)?;
-    Ok(path)
+    ))
 }
 
 fn rename_source(source: &Path, quarantine: &Path) -> std::io::Result<()> {
     match rename_noreplace(source, quarantine) {
         Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
-            std::fs::rename(source, quarantine)
+            // Reserve the fallback name only after the journal is durable.
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(quarantine)?;
+            if let Err(err) = std::fs::rename(source, quarantine) {
+                let _ = std::fs::remove_file(quarantine);
+                return Err(err);
+            }
+            Ok(())
         }
         result => result,
     }
@@ -322,7 +308,7 @@ fn path_entry_exists(path: &Path) -> Result<bool, EngineError> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::discover::collect_upload_files;
+    use super::super::discover::{DiscoveredFile, collect_upload_files};
     use super::*;
 
     fn discover(path: &Path) -> DiscoveredFile {
@@ -339,7 +325,7 @@ mod tests {
     #[test]
     fn recursive_upload_ignores_the_actual_quarantine_path() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let quarantine = quarantine_path(&dir.path().join("source.bin")).expect("quarantine");
+        let quarantine = quarantine_path(&dir.path().join("source.bin"));
         std::fs::write(&quarantine, b"pending removal").expect("write");
         let ordinary = dir.path().join("regular.tmp");
         std::fs::write(&ordinary, b"ordinary").expect("write");
