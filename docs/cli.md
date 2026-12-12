@@ -240,6 +240,8 @@ tdln update --notify on|off
 
 Checks or installs verified releases from `beautifulrem/tdl-next` (`--dry-run`, `-y`/`--yes`, `-v`/`--version <TAG>`, `-f`/`--force`). A copy installed by npm, pnpm, Bun, Yarn, Cargo, or Homebrew belongs to that tool: `tdln update` prints the tool's command instead of replacing the binary, and `--force` replaces it anyway. `--notify off` turns [release notices](#release-notices) off for the data directory and `--notify on` turns them back on (`--json` prints `{"notify": true|false}`).
 
+The updater rejects draft releases and verifies that the returned tag matches the version you selected before downloading any assets. A leading `v` is optional.
+
 #### Release notices
 
 After a command that leaves a result to read (`login`, `account`, `logout`, `dl`, `up`, `fwd`, `chat`, `backup`, `recover`, `doctor`), tdln mentions a newer stable release when one is out. It asks GitHub at most once a day (an hour after a failed check) from a separate background process, so no command waits on the network, and the next command shows the answer. Only the latest stable release counts, never drafts or pre-releases. What the notice offers depends on how tdln was installed:

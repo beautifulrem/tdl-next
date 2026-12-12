@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- The updater rejects drafts and mismatched release tags before fetching assets, including when an installation was confirmed for a specific version.
 - Canceling a download leaves the staging file alone if its parent directory was redirected.
 - Downloads now fail before publication if the staging file was replaced or truncated while the writer was open.
 - Switching accounts in a namespace clears the prior owner's transfer history, tasks and resume metadata without removing local files. `recover` refuses to replace account state during an active transfer.

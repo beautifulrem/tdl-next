@@ -132,6 +132,58 @@ async fn update_check_falls_back_to_newest_prerelease_when_latest_404s() {
 }
 
 #[tokio::test]
+async fn update_rejects_a_draft_or_a_different_release_before_fetching_assets() {
+    let app = AppConfig::default();
+    let cancel = CancelToken::new();
+    let server = MockUpdateServer::start(false).await;
+    let dir = tempdir().expect("tempdir");
+    let exe = dir.path().join("tdln");
+    fs::write(&exe, b"original").expect("write executable");
+    let opts = UpdateOptions {
+        base_url: Some(server.base_url().to_owned()),
+        target_version: Some("v9.9.9".into()),
+        current_version: Some("0.1.0".into()),
+        target_executable: Some(exe.clone()),
+        ..Default::default()
+    };
+    for (tag, draft) in [("v9.9.8", false), ("9.9.9+other", false), ("v9.9.9", true)] {
+        server
+            .configure_faults(|f| {
+                f.response_tag = Some(tag.into());
+                f.draft = draft;
+            })
+            .await;
+        let check = tdl_engine::check_update(&app, opts.clone(), &cancel).await;
+        let apply = tdl_engine::apply_update(&app, opts.clone(), &cancel).await;
+        assert!(
+            matches!(check, Err(EngineError::InvalidResponse(_))),
+            "{tag}: {check:?}"
+        );
+        assert!(
+            matches!(apply, Err(EngineError::InvalidResponse(_))),
+            "{tag}: {apply:?}"
+        );
+        assert_eq!(fs::read(&exe).expect("read"), b"original");
+        assert!(
+            server
+                .requested_paths()
+                .await
+                .iter()
+                .all(|p| p.ends_with("/releases/tags/v9.9.9"))
+        );
+    }
+    server
+        .configure_faults(|f| {
+            f.response_tag = Some("9.9.9".into());
+            f.draft = false;
+        })
+        .await;
+    tdl_engine::check_update(&app, opts, &cancel)
+        .await
+        .expect("equivalent tag");
+}
+
+#[tokio::test]
 async fn update_check_and_apply_with_ed25519_tls_proxy_and_faults() {
     let app = AppConfig::default();
     let cancel = CancelToken::new();

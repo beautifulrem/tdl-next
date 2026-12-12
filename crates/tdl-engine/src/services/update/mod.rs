@@ -199,6 +199,18 @@ async fn check_update_with_client(
         }
         other => other?,
     };
+    if release.draft {
+        return Err(EngineError::InvalidResponse(
+            "update source returned an unpublished draft".into(),
+        ));
+    }
+    if let Some(requested) = &opts.target_version
+        && strip_v_prefix(requested) != strip_v_prefix(&release.tag_name)
+    {
+        return Err(EngineError::InvalidResponse(
+            "release tag does not match the requested version".into(),
+        ));
+    }
     let current_version = opts
         .current_version
         .clone()

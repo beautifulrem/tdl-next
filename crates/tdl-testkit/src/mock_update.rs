@@ -42,6 +42,9 @@ const SUPPORTED_ASSETS: &[(&str, &str)] = &[
 /// Configurable fault-injection flags for [`MockUpdateServer`].
 #[derive(Debug, Clone, Default)]
 pub struct MockUpdateFaults {
+    /// Override only the tag returned in metadata, leaving the request route unchanged.
+    pub response_tag: Option<String>,
+    pub draft: bool,
     pub tamper_checksum: bool,
     pub tamper_archive: bool,
     pub include_signature: bool,
@@ -281,7 +284,8 @@ async fn handle_http(req: Request<Incoming>, state: Arc<MockUpdateState>) -> Res
     if path == "/repos/beautifulrem/tdl-next/releases/latest"
         || path == format!("/repos/beautifulrem/tdl-next/releases/tags/{tag_name}")
     {
-        let json = release_json(&state.base_url, &tag_name, &faults, false, false);
+        let tag = faults.response_tag.as_deref().unwrap_or(&tag_name);
+        let json = release_json(&state.base_url, tag, &faults, faults.draft, false);
         return json_resp(&json);
     }
 
