@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import json
 import signal
 import sqlite3
 import time
 from contextlib import closing
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
@@ -102,8 +104,9 @@ def test_upload_receipt_write_failure_does_not_repeat_delivery(
 
 
 @pytest.mark.parametrize("prior_receipt", [False, True])
+@pytest.mark.parametrize("blocked", [False, True])
 def test_partial_album_cleanup_cannot_resend_the_remaining_file(
-    runner: TdlRunner, sandbox: Sandbox, prior_receipt: bool
+    runner: TdlRunner, sandbox: Sandbox, prior_receipt: bool, blocked: bool
 ) -> None:
     directory = sandbox.workdir / "album"
     first, _ = write_media_file(directory / "a.bin", 8192, seed=31)
@@ -127,6 +130,29 @@ def test_partial_album_cleanup_cannot_resend_the_remaining_file(
             ]
             assert not first.exists() and second.exists()
             conn.execute("DROP TRIGGER interrupt_cleanup")
+            if blocked:
+                entries = conn.execute(
+                    "SELECT value_json FROM app_metadata WHERE key GLOB 'upload_rm_recovery:*'"
+                )
+                journals = [json.loads(raw) for (raw,) in entries]
+                (journal,) = [
+                    row for row in journals if Path(row["source"]).name == second.name
+                ]
+                quarantine = Path(journal["quarantine"])
+                quarantine.write_bytes(b"keep")
+                for extra in (["--dry-run"], [], []):
+                    retry = runner.run([*args, "--rm", *extra], env=env)
+                    assert (
+                        retry.returncode != 0 and "cleanup is pending" in retry.stderr
+                    )
+                    assert len(cluster.state.sent_media) == 1
+                    assert second.exists() and quarantine.read_bytes() == b"keep"
+                # An unrelated replacement at the same name is a new upload.
+                second.write_bytes(b"new contents")
+                runner.run(args, env=env, check=True)
+                assert len(cluster.state.sent_media) == 2
+                assert second.exists() and quarantine.read_bytes() == b"keep"
+                return
             retry = runner.run([*args, "--rm"], env=env)
             assert len(cluster.state.sent_media) == 1
             assert not first.exists() and not second.exists()

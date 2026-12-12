@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- An unresolved album cleanup blocks automatic resending of a remaining source with the same identity and digest. A replacement at the same path can still be uploaded.
 - Manual npm backfills now use the release tag's own launcher, packaging script, archive naming and checksums, including the original `tdl` binary name.
 - Mixed download batches can start smaller files while the large-file queue is full, without exceeding the concurrency limit or changing explicit descending order.
 - Transfer requests and previews on a bound engine must use the open account's namespace, including retries and local source cleanup.

@@ -25,7 +25,7 @@ use discover::{
     PreparedUploadItem, UploadKind, collect_upload_files, compute_upload_idem_key,
     group_upload_batches, prepare_upload_item,
 };
-use remove::{Removal, recover_pending, remove_batch};
+use remove::{Removal, pending_sources, remove_batch};
 
 /// Headless options for `EngineHandle::submit_upload`.
 #[derive(Debug, Clone, Default)]
@@ -129,9 +129,7 @@ pub(crate) async fn submit_upload(
         ));
     }
     let (include_exts, exclude_exts) = ext_filters(&opts.include_exts, &opts.exclude_exts)?;
-    if preview.is_none() {
-        recover_pending(engine).await?;
-    }
+    let pending = pending_sources(engine, preview.is_none()).await?;
 
     let paths_for_scan = opts.paths;
     let discovered = tokio::task::spawn_blocking(move || {
@@ -208,7 +206,12 @@ pub(crate) async fn submit_upload(
         // per-part digests in the same pass; fresh previews stay hash-free.
         let configured = engine.config().app.part_size;
         let verifying = preview.is_none();
-        let mut batch = if preview.is_none() || prior.is_some() {
+        let has_pending = !opts.restart
+            && !pending.is_empty()
+            && batch
+                .iter()
+                .any(|item| pending.contains_key(&item.file.canon_path));
+        let mut batch = if preview.is_none() || prior.is_some() || has_pending {
             let cancel = cancel.clone();
             tokio::task::spawn_blocking(move || {
                 let mut batch = batch;
@@ -235,6 +238,17 @@ pub(crate) async fn submit_upload(
         } else {
             batch
         };
+        if has_pending
+            && batch.iter().any(|item| {
+                pending
+                    .get(&item.file.canon_path)
+                    .is_some_and(|ids| ids.contains(&item.file.identity))
+            })
+        {
+            return Err(EngineError::InvalidInput(
+                "a previous upload was delivered but source cleanup is pending. Resolve the cleanup error or use --restart to resend".into()
+            ));
+        }
         if let Some(rec) = prior
             && rec.matches_content(&batch)
         {

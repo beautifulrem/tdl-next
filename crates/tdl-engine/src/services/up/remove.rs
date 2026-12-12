@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -19,18 +20,35 @@ struct Journal {
     identity: FileIdentity,
 }
 
-pub(super) async fn recover_pending(engine: &EngineHandle) -> Result<(), EngineError> {
-    let _lock = acquire_lock(engine).await?;
+/// An unresolved source can be rediscovered as a different batch after the
+/// other album members have been removed. Keep its exact confirmed identity.
+pub(super) async fn pending_sources(
+    engine: &EngineHandle,
+    recover: bool,
+) -> Result<HashMap<PathBuf, Vec<FileIdentity>>, EngineError> {
+    let _lock = if recover {
+        Some(acquire_lock(engine).await?)
+    } else {
+        None
+    };
+    let mut pending = HashMap::<PathBuf, Vec<FileIdentity>>::new();
     let entries = engine
         .storage()
         .list_app_metadata_prefix(JOURNAL_PREFIX)
         .await?;
     for (key, raw) in entries {
+        let mut candidate = None;
         let recovered = async {
             let journal: Journal = serde_json::from_str(&raw).map_err(|e| {
                 EngineError::Io(format!("invalid upload removal journal '{key}': {e}"))
             })?;
             let source = decode_path(&journal.source)?;
+            if journal.identity.sha256.is_some() {
+                candidate = Some((source.clone(), journal.identity));
+            }
+            if !recover {
+                return Ok(());
+            }
             let quarantine = decode_path(&journal.quarantine)?;
             tokio::task::spawn_blocking(move || {
                 recover_entry(&source, &quarantine, &journal.identity)
@@ -40,15 +58,20 @@ pub(super) async fn recover_pending(engine: &EngineHandle) -> Result<(), EngineE
         }
         .await;
         match recovered {
-            Ok(()) => {
+            Ok(()) if recover => {
                 engine.storage().delete_app_metadata(&key).await?;
+                continue;
             }
+            Ok(()) => {}
             Err(err) => {
                 tracing::warn!(key, %err, "preserving unresolved upload removal journal");
             }
         }
+        if let Some((path, identity)) = candidate {
+            pending.entry(path).or_default().push(identity);
+        }
     }
-    Ok(())
+    Ok(pending)
 }
 
 pub(super) struct Removal<'a> {
