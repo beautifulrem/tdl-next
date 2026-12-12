@@ -13,7 +13,6 @@ pub(crate) mod mime;
 pub(crate) mod up;
 pub(crate) mod update;
 
-use std::collections::HashSet;
 use std::path::Path;
 
 use sha2::{Digest as _, Sha256};
@@ -515,16 +514,14 @@ pub(crate) async fn expand_grouped_messages(
     const STEP: i32 = 30;
     for upward in [true, false] {
         let mut cursor = anchor.id;
-        let mut seen_cursors: HashSet<i32> = HashSet::new();
         for _ in 0..16 {
-            if cancel.is_cancelled() {
-                return Err(EngineError::Canceled);
-            }
-            if (!upward && cursor <= 1) || !seen_cursors.insert(cursor) {
+            if (upward && cursor == i32::MAX) || (!upward && cursor <= 1) {
                 break;
             }
             let (offset_id, min_id) = if upward {
-                (cursor.saturating_add(STEP).saturating_add(1), cursor)
+                // The offset is exclusive. Zero starts at the latest message,
+                // including i32::MAX when there is no representable higher ID.
+                (cursor.checked_add(STEP + 1).unwrap_or(0), cursor)
             } else {
                 (cursor, 0)
             };
@@ -535,36 +532,56 @@ pub(crate) async fn expand_grouped_messages(
                 min_id,
                 takeout_id,
             };
-            let batch =
-                retry_on_flood(engine, cancel, || engine.backend().get_history(peer, query))
-                    .await?;
-            if batch.is_empty() {
-                break;
-            }
-            let mut edge_id = if upward { i32::MIN } else { i32::MAX };
-            let mut edge_matches_group = false;
-            for m in batch {
-                let is_better_edge = if upward {
-                    m.id > edge_id
-                } else {
-                    m.id < edge_id
-                };
-                if is_better_edge {
-                    edge_id = m.id;
-                    edge_matches_group = m.grouped_id == Some(gid);
-                }
-                if m.grouped_id == Some(gid) {
-                    by_id.insert(m.id, m);
+            let batch = album_history_window(engine, peer, query, cancel).await?;
+            let edge = if upward {
+                batch.iter().map(|m| m.id).max()
+            } else {
+                batch.iter().map(|m| m.id).min()
+            };
+            let Some(edge) = edge else { break };
+            for msg in batch {
+                if msg.grouped_id == Some(gid) {
+                    by_id.insert(msg.id, msg);
                 }
             }
-            if !edge_matches_group || (upward && edge_id <= cursor) || (!upward && edge_id <= 1) {
+            if !by_id.contains_key(&edge) {
                 break;
             }
-            cursor = edge_id;
+            cursor = edge;
         }
     }
 
     Ok(by_id.into_values().collect())
+}
+
+/// History is returned newest first. A short first page can contain only
+/// unrelated messages above the album, so finish the window before deciding
+/// whether its far edge belongs to the group.
+async fn album_history_window(
+    engine: &EngineHandle,
+    peer: &PeerRefData,
+    mut query: tdl_protocol::HistoryQuery,
+    cancel: &CancelToken,
+) -> Result<Vec<MessageSummary>, EngineError> {
+    let mut window = Vec::new();
+    while query.limit > 0 {
+        if cancel.is_cancelled() {
+            return Err(EngineError::Canceled);
+        }
+        let mut page =
+            retry_on_flood(engine, cancel, || engine.backend().get_history(peer, query)).await?;
+        page.retain(|m| m.id > query.min_id && (query.offset_id == 0 || m.id < query.offset_id));
+        let Some(oldest) = page.iter().map(|m| m.id).min() else {
+            break;
+        };
+        query.limit -= page.len() as i32;
+        window.extend(page);
+        if oldest <= query.min_id + 1 {
+            break;
+        }
+        query.offset_id = oldest;
+    }
+    Ok(window)
 }
 
 #[cfg(test)]

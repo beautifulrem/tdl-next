@@ -8,6 +8,139 @@ use tdl_engine::{DownloadOptions, EngineError, EngineEvent};
 use tdl_testkit::{MockChannelSpec, MockMessageExtras, MockMessageSpec, MockTelegramCluster};
 
 #[tokio::test]
+async fn album_expansion_handles_short_descending_pages_and_the_last_message_id() {
+    use std::sync::{Arc, Mutex};
+    use tdl_core::{PeerIdKind, PeerRefData};
+    use tdl_engine::{EngineConfig, ForwardOptions};
+    use tdl_protocol::{
+        HistoryQuery, MessageSummary, MtprotoBackend, ProtocolError, TakeoutSessionId,
+    };
+    use tdl_testkit::{InMemBackend, InMemHooks};
+
+    struct ShortHistory {
+        messages: Vec<MessageSummary>,
+        queries: Mutex<Vec<HistoryQuery>>,
+    }
+
+    #[async_trait::async_trait]
+    impl InMemHooks for ShortHistory {
+        async fn on_get_messages(
+            &self,
+            _peer: &PeerRefData,
+            ids: &[i32],
+        ) -> Option<Result<Vec<MessageSummary>, ProtocolError>> {
+            Some(Ok(self
+                .messages
+                .iter()
+                .filter(|m| ids.contains(&m.id))
+                .cloned()
+                .collect()))
+        }
+
+        async fn on_get_history(
+            &self,
+            _peer: &PeerRefData,
+            query: &HistoryQuery,
+        ) -> Option<Result<Vec<MessageSummary>, ProtocolError>> {
+            self.queries.lock().expect("queries").push(*query);
+            let page = self
+                .messages
+                .iter()
+                .filter(|m| m.id > query.min_id && (query.offset_id == 0 || m.id < query.offset_id))
+                .max_by_key(|m| m.id);
+            Some(Ok(page.cloned().into_iter().collect()))
+        }
+    }
+
+    let peer = PeerRefData {
+        id: 7204,
+        kind: PeerIdKind::Channel,
+        access_hash: Some(555),
+    };
+    let mut seed = InMemBackend::new(1024);
+    let ids = [99, 100, 101, 102, i32::MAX - 1, i32::MAX];
+    for id in ids {
+        seed.seed_message(peer.clone(), id, i64::from(id), 1024, &format!("{id}.bin"));
+    }
+    let mut messages = seed.get_messages(&peer, &ids).await.expect("seed messages");
+    for m in &mut messages {
+        m.grouped_id = match m.id {
+            100 | 101 => Some(7),
+            id if id >= i32::MAX - 1 => Some(8),
+            _ => None,
+        };
+    }
+    let history = Arc::new(ShortHistory {
+        messages,
+        queries: Mutex::default(),
+    });
+    let backend = Arc::new(InMemBackend::with_hooks(1, history.clone()));
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let state = tmp.path().join("state");
+    let config = EngineConfig::from_app_config(AppConfig {
+        data_dir: state.clone(),
+        ..Default::default()
+    })
+    .expect("config");
+    let engine = crate::common::open_engine(&state, config, &backend).await;
+    for anchor in [100, i32::MAX - 1] {
+        let sources = vec![format!("https://t.me/c/7204/{anchor}")];
+        let opts = DownloadOptions {
+            sources: sources.clone(),
+            group: true,
+            dir: tmp.path().join("out"),
+            ..Default::default()
+        };
+        let (items, _) = engine
+            .preview_download(opts.clone(), engine.cancel_token())
+            .await
+            .expect("preview");
+        let expected = [anchor, anchor + 1];
+        assert_eq!(
+            items.iter().map(|m| m.message_id).collect::<Vec<_>>(),
+            expected
+        );
+
+        let forwarded = engine
+            .submit_forward(
+                ForwardOptions {
+                    from: sources,
+                    to: Some("7205".into()),
+                    dry_run: true,
+                    ..Default::default()
+                },
+                engine.cancel_token(),
+            )
+            .await
+            .expect("forward");
+        assert_eq!(forwarded.dry_run_items.len(), 1);
+        assert_eq!(forwarded.dry_run_items[0].message_ids, expected);
+
+        history.queries.lock().expect("queries").clear();
+        let summary = engine
+            .submit_download(
+                DownloadOptions {
+                    takeout: true,
+                    min_size: Some(2048),
+                    ..opts
+                },
+                engine.cancel_token(),
+            )
+            .await
+            .expect("takeout");
+        assert_eq!(summary.skipped_filtered, 2);
+        let queries = history.queries.lock().expect("queries");
+        assert!(!queries.is_empty());
+        assert!(
+            queries
+                .iter()
+                .all(|q| q.takeout_id == Some(TakeoutSessionId(1)))
+        );
+    }
+    engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
 async fn skip_same_uses_filesystem_case_rules_for_sniffed_extensions() {
     let cluster = MockTelegramCluster::start().await;
     cluster
