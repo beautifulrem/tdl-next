@@ -29,6 +29,7 @@ mod tests;
 mod transfers;
 
 pub(crate) use crate::disk::{DestCollisionKey, dest_collision_key};
+pub(crate) use transfers::ActiveDownloadPathsGuard;
 
 const CTRL_NONE: u8 = 0;
 const CTRL_PAUSE: u8 = 1;

@@ -11,7 +11,7 @@ use super::download_common::{
 use super::resume::{
     clamp_unknown_size_limit, now_unix_ms, same_download_payload, select_matching_media,
 };
-use super::{FinalizedDownload, KernelDownloadRequest, KernelDownloadResult, TransferKernel};
+use super::{KernelDownloadRequest, StagedDownload, TransferKernel};
 use crate::CancelToken;
 use crate::disk::{BoundedDiskWriter, StagingPaths};
 use crate::error::EngineError;
@@ -56,7 +56,7 @@ impl TransferKernel {
         paths: &StagingPaths,
         initial_refreshes: u32,
         cancel: &CancelToken,
-    ) -> Result<FinalizedDownload, EngineError> {
+    ) -> Result<StagedDownload, EngineError> {
         let mut writer_opt =
             Some(BoundedDiskWriter::open(paths.clone(), 0, false, &self.config.disk).await?);
         let res = self
@@ -75,7 +75,7 @@ impl TransferKernel {
         writer_opt: &mut Option<BoundedDiskWriter>,
         initial_refreshes: u32,
         cancel: &CancelToken,
-    ) -> Result<FinalizedDownload, EngineError> {
+    ) -> Result<StagedDownload, EngineError> {
         let endpoint = ChunkEndpointState::new(req.media.location.clone());
         let policy = ChunkRetryPolicy {
             takeout_id: req.takeout.as_ref().map(|t| t.id()),
@@ -271,7 +271,7 @@ impl TransferKernel {
         task: &mut TransferTask,
         writer_opt: &mut Option<BoundedDiskWriter>,
         state: &StreamState,
-    ) -> Result<FinalizedDownload, EngineError> {
+    ) -> Result<StagedDownload, EngineError> {
         let offset = state.offset;
         self.clear_rate_limit_and_flush(task).await?;
         let header_crc = writer_opt
@@ -292,7 +292,6 @@ impl TransferKernel {
         let writer = writer_opt
             .take()
             .ok_or_else(|| EngineError::Io("disk writer closed".into()))?;
-        let dest = writer.finalize(req.overwrite, state.mtime).await?;
         let final_progress = build_progress_snapshot(ProgressParams {
             task_id: task.id,
             namespace: &req.namespace,
@@ -308,15 +307,11 @@ impl TransferKernel {
             target_workers: 1,
             force: true,
         });
-        Ok(FinalizedDownload {
-            result: KernelDownloadResult {
-                task_id: task.id,
-                destination: dest,
-                total_bytes: offset,
-                resumed_bytes: 0,
-                mtime: state.mtime,
-            },
+        Ok(StagedDownload {
+            writer,
             final_progress,
+            resumed_bytes: 0,
+            mtime: state.mtime,
         })
     }
 }

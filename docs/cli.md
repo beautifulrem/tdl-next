@@ -145,8 +145,8 @@ tdln dl (-u URL | -f FILE)... [OPTIONS]
 | `--mime <MIME>` | | Match MIME type prefixes (for example `image/`, `video/mp4`). |
 | `--min-size <BYTES>` | | Minimum media size in bytes (inclusive). |
 | `--max-size <BYTES>` | | Maximum media size in bytes (inclusive). |
-| `--rewrite-ext` | | Rewrite file extension according to detected MIME type. |
-| `--skip-same` | | Skip files that already exist on disk with matching final name and byte size. |
+| `--rewrite-ext` | | Derive the extension from the detected MIME type. A name conflict preserves the existing file and staged bytes for a known-size retry. Repeat `--rewrite-ext` on CLI retries. The TUI remembers this flag but never overwrites existing files. |
+| `--skip-same` | | Skip files with matching names and byte sizes. With `--rewrite-ext`, also consider possible rewritten names: `file.bin` may become `file.txt` but not `file.log`. This check does not compare file contents. A path this batch already skipped is reserved: `--overwrite` cannot replace it through another item's planned or rewritten destination. |
 | `--desc` | | Process messages in descending ID order. |
 | `--takeout` | | Wrap download calls in a Telegram Takeout session. |
 | `--group` | | Expand grouped media albums automatically. |

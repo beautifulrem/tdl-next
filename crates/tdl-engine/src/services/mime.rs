@@ -103,26 +103,31 @@ pub fn detect_mime_and_ext(
     }
 
     // Textual formats & hint fallback (reject NUL / binary control bytes).
-    if let Some(hint) = file_name_hint
-        && let Some((_, ext)) = hint.rsplit_once('.')
-        && is_likely_plain_text(prefix)
-    {
+    if is_likely_plain_text(prefix) {
+        return text_type(file_name_hint, contains_bytes(prefix, b"<svg"));
+    }
+
+    ("application/octet-stream", "")
+}
+
+/// Maps a text payload's file-name hint to its detected `(mime, dot-ext)` pair; falls back to
+/// generic plain text when the hint names no recognized text format.
+pub(super) fn text_type(
+    file_name_hint: Option<&str>,
+    has_svg: bool,
+) -> (&'static str, &'static str) {
+    if let Some((_, ext)) = file_name_hint.and_then(|h| h.rsplit_once('.')) {
         match ext.to_ascii_lowercase().as_str() {
             "json" => return ("application/json", ".json"),
             "txt" => return ("text/plain", ".txt"),
             "log" => return ("text/plain", ".log"),
             "md" => return ("text/markdown", ".md"),
             "html" | "htm" => return ("text/html", ".html"),
-            "svg" if contains_bytes(prefix, b"<svg") => return ("image/svg+xml", ".svg"),
+            "svg" if has_svg => return ("image/svg+xml", ".svg"),
             _ => {}
         }
     }
-
-    if !prefix.is_empty() && is_likely_plain_text(prefix) {
-        return ("text/plain", ".txt");
-    }
-
-    ("application/octet-stream", "")
+    ("text/plain", ".txt")
 }
 
 /// Extensions that `detect_mime_and_ext` can produce, excluding the leading dot.

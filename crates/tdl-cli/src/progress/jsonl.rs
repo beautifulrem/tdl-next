@@ -32,9 +32,9 @@ fn emit(s: &TaskProgressSnapshot) {
 
 pub(super) fn apply(state: &mut InlineProgressState, event: EngineEvent) {
     let id = match &event {
-        EngineEvent::TaskAdded { task_id, .. } | EngineEvent::TaskStateChanged { task_id, .. } => {
-            *task_id
-        }
+        EngineEvent::TaskAdded { task_id, .. }
+        | EngineEvent::TaskStateChanged { task_id, .. }
+        | EngineEvent::TaskDestinationChanged { task_id, .. } => *task_id,
         EngineEvent::TransferProgress(s) => s.task_id,
         EngineEvent::RateLimitWait {
             task_id,

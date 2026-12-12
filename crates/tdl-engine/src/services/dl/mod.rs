@@ -24,7 +24,7 @@ use crate::services::{
     resolve_tracked_retry_id,
 };
 use crate::takeout::TakeoutLease;
-use rewrite::{DirStemIndex, compute_dl_task_id, matches_existing_post_rewrite};
+use rewrite::{DirStemIndex, compute_dl_task_id, existing_post_rewrite};
 pub use serve::ServeSession;
 pub(crate) use serve::prepare_serve_session;
 use sources::{DialogSourceSpec, collect_message_sources, fetch_dialog_message_groups};
@@ -103,7 +103,7 @@ struct CandidateItem {
     msg_id: i32,
     media: MediaDescriptor,
     rel_path: PathBuf,
-    final_safe: SafePath,
+    final_path: PathBuf,
     det_id: TransferId,
 }
 
@@ -287,15 +287,16 @@ async fn execute_download_plan(
         return Ok(summary);
     }
 
+    let DownloadCandidates { items, skipped } = candidates;
     let (planned, mut first_err) =
-        plan_download_items(engine, plan_ctx.opts, candidates, &mut summary, cancel).await?;
+        plan_download_items(engine, plan_ctx.opts, items, &skipped, &mut summary, cancel).await?;
 
     super::emit_deleted_messages_notice(engine, summary.skipped_deleted, &summary.deleted_ids);
 
     run_download_batch(
         engine,
         plan_ctx.opts,
-        planned,
+        (planned, skipped),
         takeout_lease,
         &mut summary,
         &mut first_err,
@@ -312,6 +313,13 @@ async fn execute_download_plan(
     Ok(summary)
 }
 
+/// Batch candidates plus every existing file counted as skipped by `--skip-same`, so a
+/// later item in the same batch can never plan or rewrite onto an already-skipped target.
+struct DownloadCandidates {
+    items: Vec<CandidateItem>,
+    skipped: HashSet<DestCollisionKey>,
+}
+
 async fn collect_download_candidates(
     engine: &EngineHandle,
     plan_ctx: &DownloadPlanCtx<'_>,
@@ -320,11 +328,12 @@ async fn collect_download_candidates(
     summary: &mut DownloadSummary,
     cancel: &CancelToken,
     preview: bool,
-) -> Result<Vec<CandidateItem>, EngineError> {
+) -> Result<DownloadCandidates, EngineError> {
     let opts = plan_ctx.opts;
     let mut seen_messages: HashSet<(PeerIdKind, i64, i32)> = HashSet::new();
     let mut candidates = Vec::new();
     let mut dir_index = DirStemIndex::default();
+    let mut skipped_paths: HashSet<DestCollisionKey> = HashSet::new();
     let now_secs = now_unix_ms() / 1000;
 
     for spec in dialog_specs {
@@ -387,40 +396,42 @@ async fn collect_download_candidates(
         let peer = spec.peer.clone();
         let skip_same = opts.skip_same;
         let rewrite_ext = opts.rewrite_ext;
-        let (batch_candidates, skipped_existing, next_index) =
+        let (batch_candidates, skipped_existing, next_index, next_skipped) =
             tokio::task::spawn_blocking(move || -> Result<_, EngineError> {
                 let mut resolved = Vec::with_capacity(pending.len());
                 let mut skipped = 0usize;
                 for (msg_id, media_desc, rel_path, mime_hint, size_opt) in pending {
-                    let final_safe = if preview {
-                        preview_destination(&base_dir, &rel_path)?
+                    let final_path = if preview {
+                        SafePath::preview_contained(&base_dir, &rel_path)?
                     } else {
                         SafePath::resolve_contained_or_create_base(&base_dir, &rel_path)?
+                            .as_path()
+                            .to_owned()
                     };
                     if skip_same
-                        && matches_existing_post_rewrite(
-                            &final_safe,
+                        && let Some(existing) = existing_post_rewrite(
+                            &final_path,
                             mime_hint.as_deref(),
                             size_opt,
                             rewrite_ext,
                             &mut dir_index,
                         )
                     {
+                        skipped_paths.insert(dest_collision_key(&existing));
                         skipped += 1;
                         continue;
                     }
-                    let det_id =
-                        compute_dl_task_id(&namespace, &peer, msg_id, final_safe.as_path());
+                    let det_id = compute_dl_task_id(&namespace, &peer, msg_id, &final_path);
                     resolved.push(CandidateItem {
                         peer_id: peer.id,
                         msg_id,
                         media: media_desc,
                         rel_path,
-                        final_safe,
+                        final_path,
                         det_id,
                     });
                 }
-                Ok((resolved, skipped, dir_index))
+                Ok((resolved, skipped, dir_index, skipped_paths))
             })
             .await
             .map_err(|e| {
@@ -428,6 +439,7 @@ async fn collect_download_candidates(
             })??;
 
         dir_index = next_index;
+        skipped_paths = next_skipped;
         summary.skipped_existing += skipped_existing;
         candidates.extend(batch_candidates);
         if cancel.is_cancelled() {
@@ -435,54 +447,28 @@ async fn collect_download_candidates(
         }
     }
 
-    Ok(candidates)
-}
-
-// Use the nearest existing directory as the containment root, without creating the
-// output directory, so a `--dry-run` preview resolves the same absolute destination a
-// real run would write to.
-fn preview_destination(base: &Path, relative: &Path) -> Result<SafePath, EngineError> {
-    if relative.as_os_str().is_empty() {
-        return Err(EngineError::UnsafePath("empty download path".into()));
-    }
-    let absolute = std::path::absolute(base)?;
-    let mut ancestor = absolute.as_path();
-    while !ancestor.try_exists()? {
-        ancestor = ancestor
-            .parent()
-            .ok_or_else(|| EngineError::UnsafePath("no existing output ancestor".into()))?;
-    }
-    if relative.is_absolute()
-        || relative.has_root()
-        || matches!(
-            relative.components().next(),
-            Some(std::path::Component::Prefix(_))
-        )
-    {
-        return Err(EngineError::UnsafePath("absolute download path".into()));
-    }
-    let suffix = absolute
-        .strip_prefix(ancestor)
-        .map_err(|e| EngineError::UnsafePath(e.to_string()))?;
-    Ok(SafePath::resolve_contained(
-        ancestor,
-        &suffix.join(relative),
-    )?)
+    Ok(DownloadCandidates {
+        items: candidates,
+        skipped: skipped_paths,
+    })
 }
 
 fn preview_items(
-    candidates: Vec<CandidateItem>,
+    candidates: DownloadCandidates,
     overwrite: bool,
     cancel: &CancelToken,
     summary: &mut DownloadSummary,
 ) -> Result<Vec<DownloadPreviewItem>, EngineError> {
-    let mut seen: HashSet<DestCollisionKey> = HashSet::new();
+    let DownloadCandidates {
+        items: candidates,
+        skipped: mut seen,
+    } = candidates;
     let mut items = Vec::with_capacity(candidates.len());
     for cand in candidates {
         if cancel.is_cancelled() {
             return Err(EngineError::Canceled);
         }
-        let destination = cand.final_safe.as_path();
+        let destination = cand.final_path.as_path();
         let label = format!("{}/{}", cand.peer_id, cand.msg_id);
         if let Err(err) = check_unique_destination(&mut seen, destination) {
             summary.failed.push((label, err.to_string()));
@@ -504,18 +490,26 @@ fn preview_items(
     Ok(items)
 }
 
-fn check_unique_destination(
+/// Destinations claimed by one `submit_download` batch, consulted under `--rewrite-ext` so a
+/// rewritten name cannot collide with another item's final or rewritten target.
+pub(crate) type BatchDestinations = Arc<std::sync::Mutex<HashSet<DestCollisionKey>>>;
+
+pub(crate) fn check_unique_destination(
     seen: &mut HashSet<DestCollisionKey>,
     path: &Path,
 ) -> Result<(), EngineError> {
     if seen.insert(dest_collision_key(path)) {
         Ok(())
     } else {
-        Err(EngineError::InvalidInput(format!(
-            "duplicate destination '{}' in download batch; include '{{{{ .MessageID }}}}' in template",
-            path.display()
-        )))
+        Err(duplicate_destination_error(path))
     }
+}
+
+fn duplicate_destination_error(path: &Path) -> EngineError {
+    EngineError::InvalidInput(format!(
+        "duplicate destination '{}' in download batch; include '{{{{ .MessageID }}}}' in template",
+        path.display()
+    ))
 }
 
 fn destination_exists_error(path: &Path) -> EngineError {
@@ -541,24 +535,28 @@ async fn resolve_planned_task_id(
             cand.det_id,
             &opts.namespace,
             TransferKind::Download,
-            Some(cand.final_safe.as_path()),
+            Some(cand.final_path.as_path()),
             retry_guard,
         )
         .await?;
         Ok((cand.det_id, true))
     } else if terminal_existing {
-        let dest_path = cand.final_safe.as_path();
+        let dest_path = cand.final_path.as_path();
         let id = resolve_tracked_retry_id(
             engine,
             meta_key,
             &opts.namespace,
             TransferKind::Download,
             |t| {
-                t.destination.as_deref().is_none_or(|d| d == dest_path)
-                    && t.media.as_ref().is_some_and(|m| {
-                        m.origin == cand.media.origin
-                            && same_download_payload(&m.location, &cand.media.location)
-                    })
+                t.destination.as_deref().is_none_or(|d| {
+                    d == dest_path
+                        || (opts.rewrite_ext
+                            && t.bitmap.is_complete()
+                            && rewrite::is_rewritten_destination(dest_path, d))
+                }) && t.media.as_ref().is_some_and(|m| {
+                    m.origin == cand.media.origin
+                        && same_download_payload(&m.location, &cand.media.location)
+                })
             },
             retry_guard,
         )
@@ -573,6 +571,7 @@ async fn plan_download_items(
     engine: &EngineHandle,
     opts: &DownloadOptions,
     candidates: Vec<CandidateItem>,
+    skipped: &HashSet<DestCollisionKey>,
     summary: &mut DownloadSummary,
     cancel: &CancelToken,
 ) -> Result<(Vec<PlannedItem>, Option<EngineError>), EngineError> {
@@ -587,7 +586,18 @@ async fn plan_download_items(
     // concurrent `submit_download` calls cannot observe stale state across the check-then-lock gap.
     for cand in candidates {
         let label = format!("{}/{}", cand.peer_id, cand.msg_id);
-        if let Err(err) = check_unique_destination(&mut seen_dest_paths, cand.final_safe.as_path())
+        // A path already counted as skipped by `--skip-same` belongs to that item;
+        // planning another item onto it would let `--overwrite` clobber a kept file.
+        if skipped.contains(&dest_collision_key(&cand.final_path)) {
+            record_failure(
+                summary,
+                &mut first_err,
+                label,
+                duplicate_destination_error(&cand.final_path),
+            );
+            continue;
+        }
+        if let Err(err) = check_unique_destination(&mut seen_dest_paths, cand.final_path.as_path())
         {
             record_failure(summary, &mut first_err, label, err);
             continue;
@@ -620,7 +630,7 @@ async fn plan_download_items(
                 .get(&cand.det_id)
                 .is_some_and(|existing| existing.state.is_terminal());
         let dest_exists = if (opts.restart || terminal_existing) && !opts.overwrite {
-            let path = cand.final_safe.as_path().to_path_buf();
+            let path = cand.final_path.as_path().to_path_buf();
             tokio::task::spawn_blocking(move || std::fs::symlink_metadata(&path).is_ok())
                 .await
                 .unwrap_or(false)
@@ -628,7 +638,7 @@ async fn plan_download_items(
             false
         };
         if dest_exists {
-            let err = destination_exists_error(cand.final_safe.as_path());
+            let err = destination_exists_error(cand.final_path.as_path());
             record_failure(summary, &mut first_err, label, err);
             continue;
         }
@@ -670,14 +680,14 @@ struct DownloadBatchShared {
     namespace: Namespace,
     base_dir: PathBuf,
     overwrite: bool,
-    rewrite_ext: bool,
+    rewrite: Option<BatchDestinations>,
     takeout: Option<Arc<TakeoutLease>>,
 }
 
 async fn run_download_batch(
     engine: &EngineHandle,
     opts: &DownloadOptions,
-    planned: Vec<PlannedItem>,
+    (planned, skipped): (Vec<PlannedItem>, HashSet<DestCollisionKey>),
     takeout_lease: Option<Arc<TakeoutLease>>,
     summary: &mut DownloadSummary,
     first_err: &mut Option<EngineError>,
@@ -690,7 +700,11 @@ async fn run_download_batch(
         namespace: opts.namespace.clone(),
         base_dir: opts.dir.clone(),
         overwrite: opts.overwrite,
-        rewrite_ext: opts.rewrite_ext,
+        // Seed the publication check with every skipped target so a sniffed rewrite can
+        // never publish onto a file this batch already decided to keep.
+        rewrite: opts
+            .rewrite_ext
+            .then(|| Arc::new(std::sync::Mutex::new(skipped))),
         takeout: takeout_lease,
     });
     let mut join_set: JoinSet<(String, Result<KernelDownloadResult, EngineError>)> = JoinSet::new();
@@ -764,7 +778,7 @@ async fn run_download_item(
     };
     let res = shared
         .engine
-        .run_download_with_rewrite(req, shared.rewrite_ext, item_cancel)
+        .run_download_with_rewrite(req, shared.rewrite.as_ref(), item_cancel)
         .await;
     if res.is_ok() && item.task_id != item.det_id {
         let _ = shared

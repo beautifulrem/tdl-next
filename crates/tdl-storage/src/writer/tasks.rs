@@ -286,6 +286,10 @@ fn apply_task_state_transition_in_tx(
         tx.prepare_cached("DELETE FROM app_metadata WHERE key = ?1;")?
             .execute(params![format!("upload_state:{}", task.id)])?;
     }
+    if task.kind == TransferKind::Download && task.state.is_terminal() {
+        tx.prepare_cached("DELETE FROM app_metadata WHERE key = ?1;")?
+            .execute(params![format!("download_rewrite:{}", task.id)])?;
+    }
     Ok(task)
 }
 

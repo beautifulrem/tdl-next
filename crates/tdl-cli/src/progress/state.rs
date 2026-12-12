@@ -127,6 +127,16 @@ impl InlineProgressState {
                 at_ms,
                 ..
             } => self.on_task_state_changed(task_id, to, reason.as_deref(), at_ms),
+            EngineEvent::TaskDestinationChanged {
+                task_id,
+                destination,
+                ..
+            } => {
+                if let Some(label) = destination_label(destination.as_deref()) {
+                    self.labels.insert(task_id, label);
+                }
+                None
+            }
             EngineEvent::TransferProgress(mut snap) => {
                 normalize_snapshot(&mut snap);
                 if self.tasks.get(&snap.task_id).is_some_and(|existing| {

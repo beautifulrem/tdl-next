@@ -147,8 +147,8 @@ tdln dl (-u URL | -f FILE)... [OPTIONS]
 | `--mime <MIME>` | | 匹配 MIME 类型前缀（例如 `image/`、`video/mp4`）。 |
 | `--min-size <BYTES>` | | 媒体最小字节数（含）。 |
 | `--max-size <BYTES>` | | 媒体最大字节数（含）。 |
-| `--rewrite-ext` | | 按检测到的 MIME 类型改写文件扩展名。 |
-| `--skip-same` | | 跳过磁盘上最终文件名和字节大小都一致的已有文件。 |
+| `--rewrite-ext` | | 按检测到的 MIME 类型改写扩展名。重名时保留已有文件和暂存数据，已知大小的下载可在重试时复用。CLI 重试时请再次指定 `--rewrite-ext`；TUI 恢复时会记住此选项，但不会覆盖已有文件。 |
+| `--skip-same` | | 跳过文件名和字节数都匹配的已有文件。与 `--rewrite-ext` 同用时也检查可能的改写名称，例如 `file.bin` 可能改写为 `file.txt`，但不会改写为 `file.log`。此检查不比较文件内容。本批次已跳过的路径会被保留：`--overwrite` 不能通过其他条目的计划路径或改写目标覆盖它。 |
 | `--desc` | | 按消息 ID 降序处理。 |
 | `--takeout` | | 在 Telegram Takeout 会话中执行下载调用。 |
 | `--group` | | 自动展开分组的媒体相册。 |

@@ -103,6 +103,10 @@ fn is_hard_link_unsupported(err: &std::io::Error) -> bool {
     false
 }
 
+/// Reserved `--rewrite-ext` destination: the resolved target plus the active-path guard and
+/// cross-process destination lock that must stay held until the staged bytes are published.
+pub(crate) type RewriteTarget = (SafePath, crate::engine::ActiveDownloadPathsGuard, File);
+
 /// Contained staging `.part` and final destination paths inside the same parent directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StagingPaths {

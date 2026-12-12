@@ -26,6 +26,7 @@ use crate::engine::{ClaimTracker, EngineHandle, TaskControl};
 use crate::error::EngineError;
 use crate::events::{EngineEvent, TaskProgressSnapshot};
 use crate::pool::{DcPoolCoordinator, TaskSlotPermit};
+use crate::services::dl::BatchDestinations;
 use crate::takeout::TakeoutLease;
 
 /// Kernel download execution request.
@@ -80,6 +81,15 @@ pub struct UploadedFileHandle {
 pub(super) struct FinalizedDownload {
     pub(super) result: KernelDownloadResult,
     pub(super) final_progress: TaskProgressSnapshot,
+}
+
+/// A fully transferred `.part` file not yet published to its destination, so `--rewrite-ext`
+/// can sniff the complete bytes and publish directly at the rewritten name.
+pub(super) struct StagedDownload {
+    writer: crate::disk::BoundedDiskWriter,
+    final_progress: TaskProgressSnapshot,
+    resumed_bytes: u64,
+    mtime: Option<i32>,
 }
 
 pub(super) struct ActiveWorkerGuard<'a>(pub(super) &'a AtomicU64);
@@ -272,7 +282,7 @@ impl TransferKernel {
         req: KernelDownloadRequest,
         task_id: TransferId,
         paths: StagingPaths,
-        rewrite_engine: Option<&EngineHandle>,
+        rewrite_engine: Option<(&EngineHandle, &BatchDestinations)>,
         ctrl: Arc<TaskControl>,
         claim_tracker: Arc<ClaimTracker>,
     ) -> Result<KernelDownloadResult, EngineError> {
@@ -296,9 +306,20 @@ impl TransferKernel {
                 &ctrl,
                 &claim_tracker,
                 || async {
-                    let spec = self
+                    let mut spec = self
                         .prepare_download_claim(&req, task_id, &paths, now_unix_ms())
                         .await?;
+                    // Persist the --rewrite-ext decision with the claim so a later resume
+                    // re-applies it; a retry without rewrite clears the flag in the same
+                    // transaction (skipped entirely for a brand-new non-rewrite task).
+                    if rewrite_engine.is_some()
+                        || !matches!(spec.precondition, TaskClaimPrecondition::Absent)
+                    {
+                        spec.metadata_update = Some((
+                            format!("download_rewrite:{task_id}"),
+                            rewrite_engine.is_some().then(|| "true".to_string()),
+                        ));
+                    }
                     Ok((spec, ()))
                 },
             )
@@ -311,7 +332,7 @@ impl TransferKernel {
                     .run_known_size_download(&req, &mut task, &paths, total_size, cancel)
                     .await
                 {
-                    Ok(download_known::KnownDownloadOutcome::Finalized(fin)) => Ok(fin),
+                    Ok(download_known::KnownDownloadOutcome::Staged(staged)) => Ok(staged),
                     Ok(download_known::KnownDownloadOutcome::SwitchToStream {
                         location,
                         refreshes_used,
@@ -337,28 +358,28 @@ impl TransferKernel {
             }
         };
 
-        let outcome = match (outcome, rewrite_engine) {
-            (Ok(finalized), Some(engine)) => {
-                self.apply_post_download_rewrite(
-                    engine,
-                    &paths,
-                    req.overwrite,
-                    &mut task,
-                    finalized,
-                )
-                .await
+        let outcome = match outcome {
+            Ok(staged) => {
+                // Deliver the complete staging counts even when publication fails below;
+                // only a successful publication may transition the task to Completed.
+                let mut pre_complete = staged.final_progress.clone();
+                pre_complete.state = TransferState::Running;
+                self.pool.bus().emit_progress(pre_complete, true);
+                self.publish_download(staged, rewrite_engine, &paths, req.overwrite, &mut task)
+                    .await
             }
-            (outcome, _) => outcome,
+            Err(err) => Err(err),
         };
 
         match outcome {
             Ok(finalized) => {
-                // Deliver the finalized byte counts (unknown-size EOF or post-refresh size
-                // changes) while the task is still Running so subscribers observe the exact
-                // total before `TaskStateChanged { to: Completed }` arrives.
-                let mut pre_complete = finalized.final_progress.clone();
-                pre_complete.state = TransferState::Running;
-                self.pool.bus().emit_progress(pre_complete, true);
+                if finalized.result.destination != paths.final_path.as_path() {
+                    self.pool.bus().emit(EngineEvent::TaskDestinationChanged {
+                        task_id,
+                        namespace: task.namespace.clone(),
+                        destination: Some(finalized.result.destination.clone()),
+                    });
+                }
                 if let Err(err) = self
                     .persist_transition(
                         task_id,
@@ -396,72 +417,77 @@ impl TransferKernel {
         }
     }
 
-    async fn apply_post_download_rewrite(
+    /// Publishes a completed `.part` file: plans `--rewrite-ext` against the staged bytes and
+    /// renames straight to the rewritten name while its reservation stays held, so a rewrite
+    /// failure never publishes or discards an unrevised destination.
+    async fn publish_download(
         &self,
-        engine: &EngineHandle,
+        staged: StagedDownload,
+        engine: Option<(&EngineHandle, &BatchDestinations)>,
         paths: &StagingPaths,
         overwrite: bool,
         task: &mut TransferTask,
-        mut finalized: FinalizedDownload,
     ) -> Result<FinalizedDownload, EngineError> {
-        let engine_clone = engine.clone();
-        let final_safe = paths.final_path.clone();
-        let dl_dest = finalized.result.destination.clone();
-        let rewrite_res = tokio::task::spawn_blocking(move || {
-            let _guard = engine_clone
-                .rewrite_lock()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            match crate::services::dl::rewrite::maybe_rewrite_ext(
-                &engine_clone,
-                &final_safe,
-                &dl_dest,
-                overwrite,
-            ) {
-                Ok(new_dest) => Ok(new_dest),
+        // Sniff the complete .part, never publish a temporary file at the unrewritten name.
+        let target = if let Some((engine, batch)) = engine {
+            let batch = Arc::clone(batch);
+            let paths = paths.clone();
+            let engine = engine.clone();
+            let planned = tokio::task::spawn_blocking(move || {
+                let target =
+                    crate::services::dl::rewrite::prepare_rewrite(&engine, &paths, overwrite)?;
+                let path = target
+                    .as_ref()
+                    .map_or(paths.final_path.as_path(), |t| t.0.as_path());
+                crate::services::dl::check_unique_destination(
+                    &mut batch.lock().unwrap_or_else(|p| p.into_inner()),
+                    path,
+                )?;
+                Ok::<_, EngineError>(target)
+            })
+            .await
+            .map_err(|e| EngineError::Io(format!("rewrite-ext task panicked: {e}")))
+            .and_then(|r| r);
+            match planned {
+                Ok(target) => target,
                 Err(err) => {
-                    if let Ok(meta) = std::fs::symlink_metadata(&dl_dest)
-                        && !meta.file_type().is_symlink()
-                        && meta.is_file()
-                    {
-                        let _ = std::fs::remove_file(&dl_dest);
-                    }
-                    Err(err)
+                    staged.writer.close().await;
+                    return Err(err);
                 }
             }
+        } else {
+            None
+        };
+        // Hold the reservation and OS lock until the disk writer publishes the new name.
+        let dest = if let Some(target) = target {
+            let dest = target.0.as_path().to_owned();
+            task.updated_at_ms = now_unix_ms();
+            if let Err(err) = self
+                .storage
+                .update_task_destination(task.id, Some(&dest), false, task.updated_at_ms)
+                .await
+            {
+                staged.writer.close().await;
+                return Err(err.into());
+            }
+            task.destination = Some(dest);
+            staged
+                .writer
+                .finalize_to(overwrite, staged.mtime, Some(Box::new(target)))
+                .await?
+        } else {
+            staged.writer.finalize(overwrite, staged.mtime).await?
+        };
+        Ok(FinalizedDownload {
+            result: KernelDownloadResult {
+                task_id: task.id,
+                destination: dest,
+                total_bytes: staged.final_progress.total_bytes,
+                resumed_bytes: staged.resumed_bytes,
+                mtime: staged.mtime,
+            },
+            final_progress: staged.final_progress,
         })
-        .await
-        .map_err(|e| EngineError::Io(format!("rewrite-ext task panicked: {e}")))
-        .and_then(|res| res);
-
-        match rewrite_res {
-            Ok(new_dest) => {
-                if new_dest != finalized.result.destination {
-                    task.destination = Some(new_dest.clone());
-                    task.updated_at_ms = now_unix_ms();
-                    self.storage
-                        .update_task_destination(
-                            task.id,
-                            Some(&new_dest),
-                            false,
-                            task.updated_at_ms,
-                        )
-                        .await?;
-                    finalized.result.destination = new_dest;
-                }
-                Ok(finalized)
-            }
-            Err(err) => {
-                task.destination = None;
-                task.bitmap = ChunkBitmap::new(task.bitmap.total_size());
-                task.updated_at_ms = now_unix_ms();
-                let _ = self
-                    .storage
-                    .update_task_destination(task.id, None, true, task.updated_at_ms)
-                    .await;
-                Err(err)
-            }
-        }
     }
 
     async fn prepare_download_claim(

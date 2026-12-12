@@ -142,7 +142,7 @@ async fn r2_regression_dl_rewrite_ext_orphan_cleanup_and_20_item_group_from_anch
         "failed --rewrite-ext must not record a Completed history entry: {failed_history:?}"
     );
 
-    // Subsequent run with overwrite=true must re-download and replace stale .png!
+    // Subsequent run with overwrite=true must reuse the staged bytes and replace stale .png!
     let ok = engine
         .submit_download(
             DownloadOptions {
@@ -158,6 +158,7 @@ async fn r2_regression_dl_rewrite_ext_orphan_cleanup_and_20_item_group_from_anch
         .await
         .expect("overwrite stale rewritten target");
     assert_eq!(ok.completed.len(), 1);
+    assert_eq!(ok.completed[0].resumed_bytes, ok.completed[0].total_bytes);
     assert_eq!(ok.skipped_existing, 0);
     assert!(!orphan_bin.exists());
     assert_eq!(
@@ -180,6 +181,61 @@ async fn r2_regression_dl_rewrite_ext_orphan_cleanup_and_20_item_group_from_anch
             .and_then(|p| p.file_name()),
         Some(std::ffi::OsStr::new("7201_50_media.png")),
         "transfer_history must record the rewritten .png destination"
+    );
+
+    // A tracked retry whose stored destination is the sniffed rewritten name (persisted
+    // before publication, e.g. by an interrupted attempt) must keep its fully staged
+    // bitmap instead of being superseded: the recovered run resumes the same task id.
+    let retry_opts = DownloadOptions {
+        dir: dl_dir.clone(),
+        sources: vec!["https://t.me/c/7201/50".to_string()],
+        rewrite_ext: true,
+        ..Default::default()
+    };
+    engine
+        .submit_download(retry_opts.clone(), engine.cancel_token())
+        .await
+        .expect_err("existing rewritten target");
+    let retry = engine
+        .storage()
+        .list_tasks(None, None)
+        .await
+        .expect("tasks")
+        .into_iter()
+        .find(|t| {
+            t.state == TransferState::Failed
+                && t.destination.as_deref().and_then(|d| d.file_name())
+                    == Some(std::ffi::OsStr::new("7201_50_media.bin"))
+        })
+        .expect("failed tracked retry");
+    assert!(retry.bitmap.is_complete());
+    let canonical_png = std::fs::canonicalize(&target_png).expect("canonical");
+    engine
+        .storage()
+        .update_task_destination(
+            retry.id,
+            Some(&canonical_png),
+            false,
+            retry.updated_at_ms + 1,
+        )
+        .await
+        .expect("model interrupted post-planning publication");
+    let recovered = engine
+        .submit_download(
+            DownloadOptions {
+                overwrite: true,
+                ..retry_opts
+            },
+            engine.cancel_token(),
+        )
+        .await
+        .expect("tracked recovery");
+    let item = &recovered.completed[0];
+    assert_eq!(item.task_id, retry.id);
+    assert_eq!(item.resumed_bytes, item.total_bytes);
+    assert_eq!(
+        Sha256::digest(std::fs::read(&target_png).expect("read")).to_vec(),
+        png_hash
     );
 
     // 2. 20-item --group from anchor #1 discovers all 20 items and passes takeout_id on get_history

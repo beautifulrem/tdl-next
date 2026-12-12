@@ -19,16 +19,13 @@ use super::download_common::{
     FloodHandler, FloodStateTarget, ProgressParams, build_progress_snapshot, fetch_chunk_resilient,
 };
 use super::resume::{now_unix_ms, plan_gap_in_file};
-use super::{
-    ActiveWorkerGuard, FinalizedDownload, KernelDownloadRequest, KernelDownloadResult,
-    TransferKernel,
-};
+use super::{ActiveWorkerGuard, KernelDownloadRequest, StagedDownload, TransferKernel};
 use crate::CancelToken;
 use crate::disk::{BoundedDiskWriter, StagingOpenMode, StagingPaths};
 use crate::error::EngineError;
 
 pub(super) enum KnownDownloadOutcome {
-    Finalized(FinalizedDownload),
+    Staged(StagedDownload),
     SwitchToStream {
         location: tdl_protocol::FileLocation,
         refreshes_used: u32,
@@ -219,7 +216,6 @@ impl TransferKernel {
                 let raw_writer = Arc::try_unwrap(writer).map_err(|_| {
                     EngineError::Io("disk writer still held after workers finished".into())
                 })?;
-                let dest = raw_writer.finalize(req.overwrite, mtime).await?;
                 let final_progress = if let Some(shared) = shared {
                     let dc_id = shared.endpoint.effective_dc().await;
                     build_progress_snapshot(ProgressParams {
@@ -251,15 +247,11 @@ impl TransferKernel {
                     snap.state = TransferState::Completed;
                     snap
                 };
-                Ok(KnownDownloadOutcome::Finalized(FinalizedDownload {
-                    result: KernelDownloadResult {
-                        task_id: task.id,
-                        destination: dest,
-                        total_bytes: final_total,
-                        resumed_bytes: final_resumed,
-                        mtime,
-                    },
+                Ok(KnownDownloadOutcome::Staged(StagedDownload {
+                    writer: raw_writer,
                     final_progress,
+                    resumed_bytes: final_resumed,
+                    mtime,
                 }))
             }
             Ok(KnownInnerOutcome::SwitchToStream {

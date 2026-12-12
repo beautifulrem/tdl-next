@@ -190,6 +190,13 @@ pub enum EngineEvent {
         reason: Option<String>,
         at_ms: i64,
     },
+    /// The staged file was published under a different name.
+    TaskDestinationChanged {
+        task_id: TransferId,
+        namespace: Namespace,
+        #[serde(serialize_with = "serialize_opt_path_display")]
+        destination: Option<PathBuf>,
+    },
     TransferProgress(TaskProgressSnapshot),
     RateLimitWait {
         task_id: Option<TransferId>,

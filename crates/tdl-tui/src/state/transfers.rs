@@ -94,7 +94,8 @@ impl TuiApp {
         // Task events name their account; the rest are un-namespaced telemetry that may still
         // come from the engine being replaced while a switch is pending.
         let namespace = match &event {
-            EngineEvent::TaskAdded { namespace, .. } => Some(namespace),
+            EngineEvent::TaskAdded { namespace, .. }
+            | EngineEvent::TaskDestinationChanged { namespace, .. } => Some(namespace),
             EngineEvent::TransferProgress(snap) => Some(&snap.namespace),
             _ => None,
         };
@@ -140,6 +141,15 @@ impl TuiApp {
                     task.updated_at_ms = at_ms;
                 }
                 needs_clamp = true;
+            }
+            EngineEvent::TaskDestinationChanged {
+                task_id,
+                destination,
+                ..
+            } => {
+                if let Some(task) = self.persisted_tasks.get_mut(&task_id) {
+                    task.destination = destination;
+                }
             }
             EngineEvent::TransferProgress(mut snap) => {
                 normalize_engine_snapshot(&mut snap);

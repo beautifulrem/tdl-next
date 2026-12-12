@@ -9,7 +9,7 @@ use tdl_core::{ByteRange, ChunkBitmap};
 use tdl_storage::compute_part_header_crc32;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
-use super::StagingPaths;
+use super::{RewriteTarget, StagingPaths};
 use crate::config::DiskIoConfig;
 use crate::error::EngineError;
 
@@ -28,6 +28,7 @@ enum DiskCmd {
     Finalize {
         overwrite: bool,
         mtime_unix: Option<i32>,
+        target: Option<Box<RewriteTarget>>,
         reply: oneshot::Sender<Result<PathBuf, EngineError>>,
     },
 }
@@ -293,11 +294,24 @@ impl BoundedDiskWriter {
         overwrite: bool,
         mtime_unix: Option<i32>,
     ) -> Result<PathBuf, EngineError> {
+        self.finalize_to(overwrite, mtime_unix, None).await
+    }
+
+    /// Like [`Self::finalize`], but publishes the staged bytes under a reserved `target`
+    /// (`--rewrite-ext`): the destination is re-verified and the rename is atomic, while the
+    /// target's reservation guards stay held inside the actor until the rename completes.
+    pub(crate) async fn finalize_to(
+        self,
+        overwrite: bool,
+        mtime_unix: Option<i32>,
+        target: Option<Box<RewriteTarget>>,
+    ) -> Result<PathBuf, EngineError> {
         let Self { tx, join, .. } = self;
         let (reply, rx) = oneshot::channel();
         tx.send(DiskCmd::Finalize {
             overwrite,
             mtime_unix,
+            target,
             reply,
         })
         .await
@@ -378,8 +392,15 @@ fn disk_writer_actor(
             DiskCmd::Finalize {
                 overwrite,
                 mtime_unix,
+                target,
                 reply,
             } => {
+                let mut paths = paths;
+                let _guards = target.map(|t| {
+                    let (dest, guard, lock) = *t;
+                    paths.final_path = dest;
+                    (guard, lock)
+                });
                 let res = finalize_file(file, &paths, overwrite, mtime_unix);
                 let _ = reply.send(res);
                 return;

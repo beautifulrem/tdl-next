@@ -40,7 +40,7 @@ def test_f19_t2_skip_same_post_rewrite_ext_order(
             magic_prefix=png_magic,
         )
 
-        runner.run(
+        first = runner.run(
             ["dl", "-u", "https://t.me/c/2001/11", "--rewrite-ext", "-d", str(out_dir)],
             env=env,
             check=True,
@@ -49,6 +49,7 @@ def test_f19_t2_skip_same_post_rewrite_ext_order(
         assert len(first_files) == 1
         assert first_files[0].suffix.lower() == ".png"
         assert sha256_file(first_files[0]) == expected_sha
+        assert f"done: {first_files[0].name} (" in first.stderr
 
         cluster.state.audit_log.clear()
         runner.run(
@@ -67,7 +68,178 @@ def test_f19_t2_skip_same_post_rewrite_ext_order(
 
         assert not any(
             e.rpc_name == "upload.getFile" for e in cluster.state.audit_log
-        ), "Expected --skip-same to skip already-downloaded post-rewrite .png without upload.getFile"
+        ), (
+            "Expected --skip-same to skip already-downloaded post-rewrite .png without upload.getFile"
+        )
+
+
+def test_rewrite_conflict_reuses_staging(runner: TdlRunner, sandbox: Sandbox) -> None:
+    """A --rewrite-ext name conflict keeps staged bytes; --overwrite reuses them offline."""
+    out_dir = sandbox.workdir / "out"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    png_magic = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+    args = [
+        "dl",
+        "-u",
+        "https://t.me/c/2001/11",
+        "-d",
+        str(out_dir),
+        "--template",
+        "file.bin",
+        "--rewrite-ext",
+        "--json",
+    ]
+
+    with MultiDcMockCluster() as cluster:
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        _, expected_sha = seed_file(
+            cluster,
+            file_id=19101,
+            dc_id=2,
+            size=65_536,
+            seed=140,
+            msg_id=11,
+            file_name="photo.bin",
+            magic_prefix=png_magic,
+        )
+        target = out_dir / "file.png"
+        target.write_bytes(b"old")
+
+        for expected_chunks in (1, 0):
+            cluster.state.audit_log.clear()
+            failed = runner.run([*args, "--progress-jsonl"], env=env)
+            failed.assert_exit(2)
+            terminal = [
+                evt
+                for evt in map(json.loads, failed.stderr.splitlines())
+                if evt.get("type") == "progress" and evt.get("state") == "failed"
+            ]
+            assert terminal and all(
+                e["bytes_done"] == e["total_bytes"] == 65_536
+                and e["active_workers"] == 0
+                and e["chunks_done"] == e["total_chunks"] == expected_chunks
+                for e in terminal
+            ), terminal
+            assert not (out_dir / "file.bin").exists() and target.read_bytes() == b"old"
+            assert len(part_files(out_dir)) == 1
+            if not expected_chunks:
+                assert not any(
+                    e.rpc_name == "upload.getFile" for e in cluster.state.audit_log
+                )
+
+        original = out_dir / "file.bin"
+        original.write_bytes(b"keep this file")
+        cluster.state.audit_log.clear()
+        retry = runner.run(
+            [*args, "--overwrite", "--progress-jsonl"], env=env, check=True
+        )
+        r = retry.json()
+        terminal = [
+            evt
+            for evt in map(json.loads, retry.stderr.splitlines())
+            if evt.get("type") == "progress" and evt.get("state") == "completed"
+        ]
+        assert terminal and all(
+            e["chunks_done"] == e["total_chunks"] == 0
+            and e["bytes_done"] == e["total_bytes"] == 65_536
+            for e in terminal
+        )
+        assert original.read_bytes() == b"keep this file"
+        assert r["completed"][0]["resumed_bytes"] == 65_536
+        assert sha256_file(target) == expected_sha and not part_files(out_dir)
+        assert not any(e.rpc_name == "upload.getFile" for e in cluster.state.audit_log)
+
+
+@pytest.mark.parametrize(
+    "second,second_size",
+    [
+        ("a.dat", 65_536),
+        ("a.png", 65_536),
+        ("a.dat", 131_072),
+        ("a.png", 131_072),
+    ],
+)
+def test_rewrite_batch_collisions(
+    runner: TdlRunner, sandbox: Sandbox, second: str, second_size: int
+) -> None:
+    """Two items rewriting to one target: first wins, second fails; no --overwrite clobber."""
+    out_dir = sandbox.workdir / "out"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    png_magic = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+    args = [
+        "dl",
+        "-u",
+        "https://t.me/c/2001/11",
+        "-u",
+        "https://t.me/c/2001/12",
+        "-d",
+        str(out_dir),
+        "--template",
+        "{{ .FileName }}",
+        "--rewrite-ext",
+        "--overwrite",
+        "-l",
+        "1",
+        "--json",
+    ]
+
+    with MultiDcMockCluster() as cluster:
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        _, first_sha = seed_file(
+            cluster,
+            file_id=19101,
+            dc_id=2,
+            size=65_536,
+            seed=140,
+            msg_id=11,
+            file_name="a.bin",
+            magic_prefix=png_magic,
+        )
+        seed_file(
+            cluster,
+            file_id=19102,
+            dc_id=2,
+            size=second_size,
+            seed=141,
+            msg_id=12,
+            file_name=second,
+            magic_prefix=png_magic,
+        )
+
+        res = runner.run(args, env=env).assert_exit(1)
+        rec = res.json()
+        assert len(rec["completed"]) == 1 and len(rec["failed"]) == 1
+        assert "duplicate destination" in rec["failed"][0]["error"]
+        assert sha256_file(out_dir / "a.png") == first_sha
+        assert len(part_files(out_dir)) == 1
+
+        if second_size != 65_536:
+            # Retry with --skip-same: a.bin is skipped via existing a.png, and the
+            # second item must fail instead of overwriting that skipped target —
+            # whether it plans a.png itself or only reaches it via the staged rewrite.
+            cluster.state.audit_log.clear()
+            retry = runner.run([*args, "--skip-same"], env=env)
+            assert retry.returncode != 0
+            assert "duplicate destination" in retry.stderr
+            assert sha256_file(out_dir / "a.png") == first_sha
+            assert len(part_files(out_dir)) == 1
+            assert not any(
+                e.rpc_name == "upload.getFile" for e in cluster.state.audit_log
+            )
+
+            # Same guarantee without --rewrite-ext, in dry-run and real planning.
+            plain_args = [arg for arg in args if arg != "--rewrite-ext"]
+            plain_args[plain_args.index("{{ .FileName }}")] = "a.png"
+            preview = runner.run(
+                [*plain_args, "--skip-same", "--dry-run"], env=env
+            )
+            assert preview.returncode != 0
+            assert "duplicate destination" in preview.stdout + preview.stderr
+            plain = runner.run([*plain_args, "--skip-same"], env=env)
+            assert plain.returncode != 0
+            assert "duplicate destination" in plain.stdout + plain.stderr
+            assert sha256_file(out_dir / "a.png") == first_sha
+            assert len(part_files(out_dir)) == 1
 
 
 def test_f19_t2_group_exceeding_10_items_no_deadlock(
@@ -117,7 +289,13 @@ def test_f19_t2_deleted_message_summary_and_nonzero_on_failed_transfer(
     with MultiDcMockCluster() as cluster:
         env = bootstrap_authenticated_cluster(runner, cluster)
         _, sha11 = seed_file(
-            cluster, file_id=19130, dc_id=2, size=65_536, seed=170, msg_id=11, file_name="ok11.bin"
+            cluster,
+            file_id=19130,
+            dc_id=2,
+            size=65_536,
+            seed=170,
+            msg_id=11,
+            file_name="ok11.bin",
         )
 
         # 1. Missing/deleted message 999 alongside existing message 11
@@ -333,7 +511,9 @@ def test_f19_t2_mutually_exclusive_flags_corrupt_json_and_unwritable_dir(
 
     with MultiDcMockCluster() as cluster:
         env = bootstrap_authenticated_cluster(runner, cluster)
-        seed_file(cluster, file_id=19160, dc_id=2, size=32_768, seed=195, file_name="x.bin")
+        seed_file(
+            cluster, file_id=19160, dc_id=2, size=32_768, seed=195, file_name="x.bin"
+        )
 
         res_inc_exc = runner.run(
             [

@@ -281,13 +281,13 @@ impl EngineHandle {
         req: KernelDownloadRequest,
         cancel: CancelToken,
     ) -> Result<KernelDownloadResult, EngineError> {
-        self.run_download_with_rewrite(req, false, cancel).await
+        self.run_download_with_rewrite(req, None, cancel).await
     }
 
     pub(crate) async fn run_download_with_rewrite(
         &self,
         req: KernelDownloadRequest,
-        rewrite_ext: bool,
+        rewrite: Option<&crate::services::dl::BatchDestinations>,
         cancel: CancelToken,
     ) -> Result<KernelDownloadResult, EngineError> {
         if cancel.is_cancelled() || self.inner.root_cancel.is_cancelled() {
@@ -320,7 +320,7 @@ impl EngineHandle {
         .map_err(|e| EngineError::Io(format!("resolve download paths task panicked: {e}")))??;
         let paths_for_reg = resolved_paths.clone();
         let pause_on_cancel = req.pause_on_cancel;
-        let rewrite_engine = rewrite_ext.then_some(self);
+        let rewrite_engine = rewrite.map(|batch| (self, batch));
         self.run_tracked_task(
             task_id,
             cancel,
