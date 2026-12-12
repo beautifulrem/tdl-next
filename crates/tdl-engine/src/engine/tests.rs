@@ -294,6 +294,40 @@ async fn resume_rejects_stale_clone_staging() {
 }
 
 #[tokio::test]
+async fn session_checks_wait_for_the_local_login_binding() {
+    let tmp = tempdir().expect("tempdir");
+    let engine = open_in_mem_engine(tmp.path(), AppConfig::default()).await;
+    let ns = Namespace::default();
+    let store = engine.storage();
+    engine.bind_session(None, store.session_revision(&ns).await.expect("signed out"));
+    let cluster = MockTelegramCluster::start().await;
+    let commit = engine.begin_login_commit().await;
+    store
+        .save_session_split_with_proxy(
+            engine.secrets(),
+            &ns,
+            &tdl_core::AppProfile::builtin(),
+            (Some(1001), None),
+            &cluster.build_client_session().export_snapshot(),
+            100,
+        )
+        .await
+        .expect("save local login");
+    let revision = store.session_revision(&ns).await.expect("signed in");
+    let mut check = Box::pin(engine.ensure_current_session());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut check)
+            .await
+            .is_err(),
+        "a check saw the committed login before the backend was bound"
+    );
+    engine.bind_session(Some(1001), revision);
+    drop(commit);
+    check.await.expect("same backend");
+    engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
 async fn transfer_previews_reject_session_replacement_during_peer_resolution() {
     use crate::{DownloadOptions, ForwardOptions, UploadOptions};
     use tdl_protocol::{LinkTarget, PeerIdKind, PeerRefData, ProtocolError, SessionSnapshot};

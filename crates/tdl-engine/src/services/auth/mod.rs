@@ -287,6 +287,7 @@ async fn persist_auth_session(
     let profile = &engine.config().app.app_profile;
     let now_ms = now_unix_ms();
 
+    let _login = engine.begin_login_commit().await;
     let revision =
         persist_snapshot_and_profile(engine, profile, &snapshot, outcome.clone(), now_ms).await?;
     engine.bind_session(Some(outcome.user_id), revision);

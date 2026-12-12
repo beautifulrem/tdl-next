@@ -11,7 +11,7 @@ use tdl_storage::{
     CachedPeerRecord, ReconcileReport, SecretStore, SessionRevision, StorageHandle,
     TaskStateUpdateOutcome,
 };
-use tokio::sync::{Mutex, broadcast, oneshot, watch};
+use tokio::sync::{Mutex, RwLock, RwLockWriteGuard, broadcast, oneshot, watch};
 
 use crate::CancelToken;
 use crate::config::EngineConfig;
@@ -175,6 +175,7 @@ pub(crate) struct EngineInner {
     pub(crate) bus: EngineEventBus,
     pub(crate) root_cancel: CancelToken,
     session_binding: StdMutex<Option<(Option<i64>, SessionRevision)>>,
+    login_commit: RwLock<()>,
     active_tasks: StdMutex<HashMap<TransferId, ActiveTaskEntry>>,
     active_download_paths: StdMutex<HashSet<DestCollisionKey>>,
     active_retry_keys: StdMutex<HashSet<String>>,
@@ -254,6 +255,7 @@ impl EngineHandle {
                 bus,
                 root_cancel: CancelToken::new(),
                 session_binding: StdMutex::new(None),
+                login_commit: RwLock::new(()),
                 active_tasks: StdMutex::new(HashMap::new()),
                 active_download_paths: StdMutex::new(HashSet::new()),
                 active_retry_keys: StdMutex::new(HashSet::new()),
@@ -447,10 +449,16 @@ impl EngineHandle {
             .unwrap_or_else(|p| p.into_inner()) = Some((owner, revision));
     }
 
+    /// A login on this backend updates storage and the in-memory binding together.
+    pub(crate) async fn begin_login_commit(&self) -> RwLockWriteGuard<'_, ()> {
+        self.inner.login_commit.write().await
+    }
+
     pub(crate) async fn checked_revision(
         &self,
         ns: &tdl_core::Namespace,
     ) -> Result<SessionRevision, EngineError> {
+        let _login = self.inner.login_commit.read().await;
         let current = self.storage().session_revision(ns).await?;
         if ns == &self.config().app.namespace
             && self

@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Keep background session checks consistent while a code or QR login saves and binds its new session.
 - Recover fullscreen transfer progress in event order after missed updates without losing work reported by other processes.
 - Remove stale inline progress rows after missed completion events while keeping previously observed outcomes in the summary.
 - Download, upload and forward previews discard their results if another process replaces the account during planning.
