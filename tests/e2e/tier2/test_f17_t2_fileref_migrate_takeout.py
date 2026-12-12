@@ -30,7 +30,12 @@ def test_f17_t2_multiple_consecutive_fileref_expirations_recover(
     with MultiDcMockCluster() as cluster:
         env = bootstrap_authenticated_cluster(runner, cluster)
         _, expected_sha = seed_file(
-            cluster, file_id=17101, dc_id=2, size=1_572_864, seed=120, file_name="multi_ref.bin"
+            cluster,
+            file_id=17101,
+            dc_id=2,
+            size=1_572_864,
+            seed=120,
+            file_name="multi_ref.bin",
         )
         cluster.faults.inject_file_reference_expired(times=2)
 
@@ -114,7 +119,12 @@ def test_f17_t2_permanent_fileref_expiry_fails_cleanly_no_infinite_loop(
     with MultiDcMockCluster() as cluster:
         env = bootstrap_authenticated_cluster(runner, cluster)
         seed_file(
-            cluster, file_id=17102, dc_id=2, size=256 * 1024, seed=121, file_name="perm_ref.bin"
+            cluster,
+            file_id=17102,
+            dc_id=2,
+            size=256 * 1024,
+            seed=121,
+            file_name="perm_ref.bin",
         )
         cluster.faults.add_rule(
             FaultRule(
@@ -146,7 +156,12 @@ def test_f17_t2_file_migrate_invalid_dc_fails_cleanly(
     with MultiDcMockCluster() as cluster:
         env = bootstrap_authenticated_cluster(runner, cluster)
         seed_file(
-            cluster, file_id=17103, dc_id=2, size=128 * 1024, seed=122, file_name="bad_dc.bin"
+            cluster,
+            file_id=17103,
+            dc_id=2,
+            size=128 * 1024,
+            seed=122,
+            file_name="bad_dc.bin",
         )
         cluster.faults.add_rule(
             FaultRule(
@@ -178,9 +193,16 @@ def test_f17_t2_takeout_finish_called_on_cancel(
     with MultiDcMockCluster() as cluster:
         env = bootstrap_authenticated_cluster(runner, cluster)
         seed_file(
-            cluster, file_id=17104, dc_id=2, size=1024 * 1024, seed=123, file_name="cancel_to.bin"
+            cluster,
+            file_id=17104,
+            dc_id=2,
+            size=1024 * 1024,
+            seed=123,
+            file_name="cancel_to.bin",
         )
-        cluster.faults.inject_stall("upload.getFile", stall_seconds=10.0, dc_id=2, times=4)
+        cluster.faults.inject_stall(
+            "upload.getFile", stall_seconds=10.0, dc_id=2, times=4
+        )
         cluster.state.audit_log.clear()
 
         proc = runner.spawn(
@@ -206,8 +228,11 @@ def test_f17_t2_takeout_finish_called_on_cancel(
             f"Expected SIGINT exit 130, got {res.returncode}:\n{res.stderr}"
         )
         assert any(
-            e.rpc_name == "account.finishTakeoutSession" for e in cluster.state.audit_log
-        ), f"Expected finishTakeoutSession on cancel, audit_log={cluster.state.audit_log}"
+            e.rpc_name == "account.finishTakeoutSession"
+            for e in cluster.state.audit_log
+        ), (
+            f"Expected finishTakeoutSession on cancel, audit_log={cluster.state.audit_log}"
+        )
 
 
 def test_f17_t2_auth_export_failure_on_migrate_fails_cleanly(
@@ -220,7 +245,12 @@ def test_f17_t2_auth_export_failure_on_migrate_fails_cleanly(
     with MultiDcMockCluster() as cluster:
         env = bootstrap_authenticated_cluster(runner, cluster)
         seed_file(
-            cluster, file_id=17105, dc_id=4, size=128 * 1024, seed=124, file_name="exp_err.bin"
+            cluster,
+            file_id=17105,
+            dc_id=4,
+            size=128 * 1024,
+            seed=124,
+            file_name="exp_err.bin",
         )
         cluster.faults.add_rule(
             FaultRule(

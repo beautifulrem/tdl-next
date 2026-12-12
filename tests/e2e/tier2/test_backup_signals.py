@@ -96,7 +96,9 @@ def test_backup_encrypt_pty_sigint_exits_130_and_restores_termios(
 ) -> None:
     out_file = sandbox.workdir / "sigint_backup.tdln.enc"
     argv = [str(tdl_bin), "backup", "--encrypt", "-d", str(out_file)]
-    with PtySession(argv, env=sandbox.env(), cwd=sandbox.workdir, cols=100, rows=28) as pty_sess:
+    with PtySession(
+        argv, env=sandbox.env(), cwd=sandbox.workdir, cols=100, rows=28
+    ) as pty_sess:
         pty_sess.read_until(re.compile(r"passphrase", re.IGNORECASE), timeout=10.0)
         pty_sess.drain(idle_ms=40.0, max_s=0.2)
         pty_sess.signal(signal.SIGINT)

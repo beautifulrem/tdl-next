@@ -229,9 +229,7 @@ def test_f21_t1_protected_chat_auto_fallback_to_clone(
         assert sha256_bytes(reassemble_uploaded_parts(cluster, fid)) == expected_sha
 
 
-def test_f21_t1_to_topic_silent_and_single(
-    runner: TdlRunner, sandbox: Sandbox
-) -> None:
+def test_f21_t1_to_topic_silent_and_single(runner: TdlRunner, sandbox: Sandbox) -> None:
     """`--to targetchan --topic 42 --silent --single` routes to topic and splits albums."""
     with MultiDcMockCluster() as cluster:
         cluster.state.channels[2002] = MockChannel(

@@ -70,7 +70,9 @@ def test_f10_t1_sigkill_mid_download_leaves_part_and_resumes_only_remaining_chun
             seed=22,
             msg_id=11,
         )
-        seed_mock_media(cluster, file_id=7199, file_name="notes.txt", size=4096, msg_id=12)
+        seed_mock_media(
+            cluster, file_id=7199, file_name="notes.txt", size=4096, msg_id=12
+        )
         # Allow 1st upload.getFile to succeed, then stall on 2nd so SIGKILL hits mid-transfer
         cluster.faults.inject_stall("upload.getFile", stall_seconds=0.0, times=1)
         cluster.faults.inject_stall("upload.getFile", stall_seconds=4.0, times=1)
@@ -95,7 +97,9 @@ def test_f10_t1_sigkill_mid_download_leaves_part_and_resumes_only_remaining_chun
         runner.kill_and_collect(proc, signal.SIGKILL)
         committed = wait_chunks_committed(sandbox, out_dir)
 
-        assert list(out_dir.rglob("*.part")), "Expected .part file after SIGKILL mid-download"
+        assert list(out_dir.rglob("*.part")), (
+            "Expected .part file after SIGKILL mid-download"
+        )
         cluster.faults.clear()
         pre_resume_calls = sum(
             1 for e in cluster.state.audit_log if e.rpc_name == "upload.getFile"
@@ -251,7 +255,9 @@ def test_f10_t1_concurrent_read_while_active_transfer_writes_wal(
         # The read must not queue behind the writer: it has to finish while the
         # download is still parked in its 1.5s stall, not after the download exits.
         runner.run(["account", "ls", "--json"], timeout=5.0).assert_ok()
-        assert proc.poll() is None, "account ls only returned after the download finished"
+        assert proc.poll() is None, (
+            "account ls only returned after the download finished"
+        )
 
         stdout_b, stderr_b = proc.communicate(timeout=20.0)
         assert proc.returncode == 0, (

@@ -129,7 +129,9 @@ class MultiDcMockCluster:
         self._host = host
         self._binary_path = binary_path
         self._reuse = (
-            (binary_path is None and host == "127.0.0.1") if reuse is None else bool(reuse)
+            (binary_path is None and host == "127.0.0.1")
+            if reuse is None
+            else bool(reuse)
         )
         self._leased_daemon: _PooledMockDaemon | None = None
         self._proc: subprocess.Popen[bytes] | None = None
@@ -227,7 +229,12 @@ class MultiDcMockCluster:
         )
         with tempfile.TemporaryFile() as stderr_file:
             proc = subprocess.Popen(
-                [str(bin_path), "--control-addr", f"{control_host}:0", "--exit-on-stdin-eof"],
+                [
+                    str(bin_path),
+                    "--control-addr",
+                    f"{control_host}:0",
+                    "--exit-on-stdin-eof",
+                ],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=stderr_file,

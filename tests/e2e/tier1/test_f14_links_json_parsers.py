@@ -22,7 +22,9 @@ pytestmark = pytest.mark.tier1
 
 
 def _assert_downloaded_hashes(dl_dir: Path, expected_hashes: set[str]) -> None:
-    files = [p for p in dl_dir.rglob("*") if p.is_file() and not p.name.endswith(".part")]
+    files = [
+        p for p in dl_dir.rglob("*") if p.is_file() and not p.name.endswith(".part")
+    ]
     actual = {hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
     assert actual == expected_hashes, f"Expected hashes {expected_hashes}, got {actual}"
 
@@ -37,7 +39,12 @@ def test_f14_t1_parses_public_username_and_preview_urls(
             cluster, file_id=14101, file_name="pub11.bin", size=4096, seed=41, msg_id=11
         )
         _, _, h12 = seed_mock_media(
-            cluster, file_id=14102, file_name="prev12.bin", size=4096, seed=42, msg_id=12
+            cluster,
+            file_id=14102,
+            file_name="prev12.bin",
+            size=4096,
+            seed=42,
+            msg_id=12,
         )
 
         dl_dir = sandbox.workdir / "dl_pub"
@@ -64,19 +71,44 @@ def test_f14_t1_parses_private_channel_c_url_and_schemeless_telegram_domains(
     with MultiDcMockCluster() as cluster:
         env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
         _, _, h11 = seed_mock_media(
-            cluster, file_id=14103, file_name="priv11.bin", size=4096, seed=43, msg_id=11
+            cluster,
+            file_id=14103,
+            file_name="priv11.bin",
+            size=4096,
+            seed=43,
+            msg_id=11,
         )
         _, _, h12 = seed_mock_media(
-            cluster, file_id=14104, file_name="priv12.bin", size=4096, seed=44, msg_id=12
+            cluster,
+            file_id=14104,
+            file_name="priv12.bin",
+            size=4096,
+            seed=44,
+            msg_id=12,
         )
         _, _, h13 = seed_mock_media(
-            cluster, file_id=14105, file_name="tgme13.bin", size=4096, seed=45, msg_id=13
+            cluster,
+            file_id=14105,
+            file_name="tgme13.bin",
+            size=4096,
+            seed=45,
+            msg_id=13,
         )
         _, _, h14 = seed_mock_media(
-            cluster, file_id=14106, file_name="tgdog14.bin", size=4096, seed=46, msg_id=14
+            cluster,
+            file_id=14106,
+            file_name="tgdog14.bin",
+            size=4096,
+            seed=46,
+            msg_id=14,
         )
         _, _, h15 = seed_mock_media(
-            cluster, file_id=14107, file_name="tguri15.bin", size=4096, seed=47, msg_id=15
+            cluster,
+            file_id=14107,
+            file_name="tguri15.bin",
+            size=4096,
+            seed=47,
+            msg_id=15,
         )
 
         dl_dir = sandbox.workdir / "dl_domains"
@@ -109,13 +141,28 @@ def test_f14_t1_parses_topic_thread_and_comment_urls(
     with MultiDcMockCluster() as cluster:
         env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
         _, _, h11 = seed_mock_media(
-            cluster, file_id=14108, file_name="topic_pub.bin", size=4096, seed=48, msg_id=11
+            cluster,
+            file_id=14108,
+            file_name="topic_pub.bin",
+            size=4096,
+            seed=48,
+            msg_id=11,
         )
         _, _, h12 = seed_mock_media(
-            cluster, file_id=14109, file_name="topic_priv.bin", size=4096, seed=49, msg_id=12
+            cluster,
+            file_id=14109,
+            file_name="topic_priv.bin",
+            size=4096,
+            seed=49,
+            msg_id=12,
         )
         _, _, h13 = seed_mock_media(
-            cluster, file_id=14110, file_name="thread_q.bin", size=4096, seed=50, msg_id=13
+            cluster,
+            file_id=14110,
+            file_name="thread_q.bin",
+            size=4096,
+            seed=50,
+            msg_id=13,
         )
         cluster.state.messages[2001].append(
             MockMessage(
@@ -185,7 +232,12 @@ def test_f14_t1_downloads_from_tdl_chat_export_json(
             cluster, file_id=14112, file_name="a.bin", size=4096, seed=52, msg_id=11
         )
         seed_mock_media(
-            cluster, file_id=14113, file_name="unused.bin", size=4096, seed=53, msg_id=12
+            cluster,
+            file_id=14113,
+            file_name="unused.bin",
+            size=4096,
+            seed=53,
+            msg_id=12,
         )
 
         export_json = write_chat_export_json(
@@ -200,7 +252,9 @@ def test_f14_t1_downloads_from_tdl_chat_export_json(
 
         dl_dir = sandbox.workdir / "dl_export"
         dl_dir.mkdir(parents=True, exist_ok=True)
-        runner.run(["dl", "-f", str(export_json), "-d", str(dl_dir)], env=env).assert_ok()
+        runner.run(
+            ["dl", "-f", str(export_json), "-d", str(dl_dir)], env=env
+        ).assert_ok()
         _assert_downloaded_hashes(dl_dir, {h11})
 
         # An explicit -f path whose name looks like an @peer must still be a file.
@@ -244,7 +298,12 @@ def test_f14_t1_downloads_from_desktop_result_json(
             chat_id=2001,
             desktop_format=True,
             messages=[
-                {"id": 10, "type": "service", "actor": "Admin", "action": "create_channel"},
+                {
+                    "id": 10,
+                    "type": "service",
+                    "actor": "Admin",
+                    "action": "create_channel",
+                },
                 {"id": 11, "type": "message", "photo": "photos/p.jpg", "text": ""},
                 {"id": 12, "type": "message", "file": "files/f.bin", "text": "doc"},
                 {"id": 13, "type": "message", "text": "text only without media"},
@@ -253,7 +312,9 @@ def test_f14_t1_downloads_from_desktop_result_json(
 
         dl_dir = sandbox.workdir / "dl_desktop"
         dl_dir.mkdir(parents=True, exist_ok=True)
-        runner.run(["dl", "-f", str(desktop_json), "-d", str(dl_dir)], env=env).assert_ok()
+        runner.run(
+            ["dl", "-f", str(desktop_json), "-d", str(dl_dir)], env=env
+        ).assert_ok()
         _assert_downloaded_hashes(dl_dir, {h_photo, h_doc})
 
 

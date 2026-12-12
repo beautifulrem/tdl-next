@@ -178,18 +178,12 @@ class VirtualScreen:
         if row[self._cursor_col].cont and self._cursor_col > 0:
             row[self._cursor_col - 1] = _Cell(" ", False)
         # If overwriting head of a wide char, clear its continuation
-        if (
-            self._cursor_col + 1 < self.cols
-            and row[self._cursor_col + 1].cont
-        ):
+        if self._cursor_col + 1 < self.cols and row[self._cursor_col + 1].cont:
             row[self._cursor_col + 1] = _Cell(" ", False)
 
         row[self._cursor_col] = _Cell(ch, False)
         if w == 2 and self._cursor_col + 1 < self.cols:
-            if (
-                self._cursor_col + 2 < self.cols
-                and row[self._cursor_col + 2].cont
-            ):
+            if self._cursor_col + 2 < self.cols and row[self._cursor_col + 2].cont:
                 row[self._cursor_col + 2] = _Cell(" ", False)
             row[self._cursor_col + 1] = _Cell("", True)
 
@@ -384,7 +378,9 @@ class VirtualScreen:
                 for c in range(min(self.cols, self._cursor_col + 1)):
                     row[c] = _Cell(" ", False)
             elif mode == 2:
-                self._grid[self._cursor_row] = [_Cell(" ", False) for _ in range(self.cols)]
+                self._grid[self._cursor_row] = [
+                    _Cell(" ", False) for _ in range(self.cols)
+                ]
         elif final == "L":
             n = max(1, self._parse_params(clean_body, 1)[0])
             for _ in range(n):
@@ -408,7 +404,9 @@ class VirtualScreen:
         elif final == "n":
             code = self._parse_params(clean_body, 0)[0]
             if code == 6:
-                reply = f"\x1b[{self._cursor_row + 1};{self._cursor_col + 1}R".encode("ascii")
+                reply = f"\x1b[{self._cursor_row + 1};{self._cursor_col + 1}R".encode(
+                    "ascii"
+                )
                 self._pending_replies.append(reply)
             elif code == 5:
                 self._pending_replies.append(b"\x1b[0n")
@@ -519,7 +517,11 @@ class PtySession:
         os.close(slave_fd)
         if proc.stdout is not None:
             out_fd = proc.stdout.fileno()
-            fcntl.fcntl(out_fd, fcntl.F_SETFL, fcntl.fcntl(out_fd, fcntl.F_GETFL) | os.O_NONBLOCK)
+            fcntl.fcntl(
+                out_fd,
+                fcntl.F_SETFL,
+                fcntl.fcntl(out_fd, fcntl.F_GETFL) | os.O_NONBLOCK,
+            )
         # Set master_fd non-blocking for responsive select/read
         flags = fcntl.fcntl(master_fd, fcntl.F_GETFL)
         fcntl.fcntl(master_fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
@@ -738,7 +740,9 @@ class PtySession:
             if time.monotonic() >= deadline:
                 self.signal(signal.SIGKILL)
                 self._proc.wait(timeout=3.0)
-                raise TimeoutError(f"Process {self.argv!r} did not exit within {timeout}s")
+                raise TimeoutError(
+                    f"Process {self.argv!r} did not exit within {timeout}s"
+                )
         # Drain residual PTY bytes
         self.drain(idle_ms=50.0, max_s=0.5)
         self._capture_termios()
@@ -756,7 +760,9 @@ class PtySession:
         self._capture_termios()
         if self._saved_termios is None:
             if self._master_fd is None:
-                raise RuntimeError("PTY master_fd already closed before termios inspection")
+                raise RuntimeError(
+                    "PTY master_fd already closed before termios inspection"
+                )
             self._saved_termios = termios.tcgetattr(self._master_fd)
 
         iflag, oflag, _cflag, lflag = self._saved_termios[:4]

@@ -278,9 +278,7 @@ def test_rewrite_batch_collisions(
             # Same guarantee without --rewrite-ext, in dry-run and real planning.
             plain_args = [arg for arg in args if arg != "--rewrite-ext"]
             plain_args[plain_args.index("{{ .FileName }}")] = "a.png"
-            preview = runner.run(
-                [*plain_args, "--skip-same", "--dry-run"], env=env
-            )
+            preview = runner.run([*plain_args, "--skip-same", "--dry-run"], env=env)
             assert preview.returncode != 0
             assert "duplicate destination" in preview.stdout + preview.stderr
             plain = runner.run([*plain_args, "--skip-same"], env=env)

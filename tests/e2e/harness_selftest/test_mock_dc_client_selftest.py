@@ -41,7 +41,9 @@ from harness.mock_dc_client import (
 pytestmark = pytest.mark.selftest
 
 
-def test_mock_dc_client_dto_and_helpers_unit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_mock_dc_client_dto_and_helpers_unit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     ports = _parse_dc_ports(
         {
             "1": 10001,
@@ -127,7 +129,9 @@ def test_mock_dc_cluster_lifecycle_health_env_and_reset(tdl_mock_dc_bin: Path) -
         assert (2, False) in cluster.state.dc_ports
         assert (2, True) in cluster.state.dc_ports
         assert (203, False) in cluster.state.dc_ports
-        assert all(isinstance(p, int) and p > 0 for p in cluster.state.dc_ports.values())
+        assert all(
+            isinstance(p, int) and p > 0 for p in cluster.state.dc_ports.values()
+        )
 
         # /v1/health check
         host_port = cluster.control_url.removeprefix("http://")
@@ -160,7 +164,9 @@ def test_mock_dc_cluster_lifecycle_health_env_and_reset(tdl_mock_dc_bin: Path) -
         assert c1._proc is not None
         pid1 = c1._proc.pid
         c1.state.expected_phone_code = "99999"
-        c1.state.channels[2999] = MockChannel(id=2999, access_hash=2999111, title="Ephemeral")
+        c1.state.channels[2999] = MockChannel(
+            id=2999, access_hash=2999111, title="Ephemeral"
+        )
     with MultiDcMockCluster() as c2:
         assert c2._proc is not None
         assert c2._proc.pid == pid1
@@ -252,7 +258,9 @@ def test_mock_dc_cluster_seeding_reactive_mutations_faults_and_inspection(
         )
         cluster.faults.inject_flood_wait("messages.getHistory", seconds=1, times=1)
         cluster.faults.inject_flood_premium_wait("upload.getFile", seconds=1, times=1)
-        cluster.faults.inject_stall("upload.getFile", stall_seconds=0.5, dc_id=2, times=1)
+        cluster.faults.inject_stall(
+            "upload.getFile", stall_seconds=0.5, dc_id=2, times=1
+        )
         cluster.faults.inject_tcp_reset("upload.getFile", dc_id=2, times=1)
         cluster.faults.inject_file_reference_expired(times=1)
         cluster.faults.inject_cdn_reupload_needed(times=1)
@@ -332,14 +340,18 @@ def test_net_proxy_socks5_http_and_https_tls_pinning() -> None:
             assert ("localhost", echo_port) in socks.accepted_targets
 
         with MockHttpProxyServer(auth_credentials=("u1", "p1")) as http_proxy:
-            with socket.create_connection(("127.0.0.1", http_proxy.port), timeout=5) as s:
+            with socket.create_connection(
+                ("127.0.0.1", http_proxy.port), timeout=5
+            ) as s:
                 s.sendall(
                     f"CONNECT 127.0.0.1:{echo_port} HTTP/1.1\r\n"
                     f"Host: 127.0.0.1:{echo_port}\r\n\r\n".encode()
                 )
                 assert b"407 Proxy Authentication Required" in s.recv(1024)
             tok = base64.b64encode(b"u1:p1").decode("ascii")
-            with socket.create_connection(("127.0.0.1", http_proxy.port), timeout=5) as s:
+            with socket.create_connection(
+                ("127.0.0.1", http_proxy.port), timeout=5
+            ) as s:
                 s.sendall(
                     f"CONNECT 127.0.0.1:{echo_port} HTTP/1.1\r\n"
                     f"Host: 127.0.0.1:{echo_port}\r\n"
@@ -351,8 +363,12 @@ def test_net_proxy_socks5_http_and_https_tls_pinning() -> None:
 
         with MockHttpProxyServer(use_tls=True) as https_proxy:
             assert https_proxy.cert_path is not None
-            assert https_proxy.proxy_ca_env() == {"TDLN_PROXY_CA": str(https_proxy.cert_path)}
-            cert = x509.load_pem_x509_certificate(https_proxy.ca_cert_pem.encode("ascii"))
+            assert https_proxy.proxy_ca_env() == {
+                "TDLN_PROXY_CA": str(https_proxy.cert_path)
+            }
+            cert = x509.load_pem_x509_certificate(
+                https_proxy.ca_cert_pem.encode("ascii")
+            )
             bc_ext = cert.extensions.get_extension_for_class(x509.BasicConstraints)
             assert bc_ext.critical is True and bc_ext.value.ca is True
             ku_ext = cert.extensions.get_extension_for_class(x509.KeyUsage)
@@ -361,13 +377,17 @@ def test_net_proxy_socks5_http_and_https_tls_pinning() -> None:
             strict_ctx = ssl.create_default_context()
             with (
                 pytest.raises(ssl.SSLCertVerificationError),
-                socket.create_connection(("127.0.0.1", https_proxy.port), timeout=5) as raw,
+                socket.create_connection(
+                    ("127.0.0.1", https_proxy.port), timeout=5
+                ) as raw,
             ):
                 strict_ctx.wrap_socket(raw, server_hostname="localhost")
 
             pinned_ctx = ssl.create_default_context(cafile=str(https_proxy.cert_path))
             with (
-                socket.create_connection(("127.0.0.1", https_proxy.port), timeout=5) as raw,
+                socket.create_connection(
+                    ("127.0.0.1", https_proxy.port), timeout=5
+                ) as raw,
                 pinned_ctx.wrap_socket(raw, server_hostname="localhost") as tls_sock,
             ):
                 tls_sock.sendall(
@@ -399,7 +419,9 @@ def test_net_ntp_and_update_ed25519_endpoints() -> None:
     payload = b"#!/bin/sh\necho tdln-v9.9.9\n"
     with MockUpdateServer(tag_name="v9.9.9", payload_bytes=payload) as plain_srv:
         with pytest.raises(urllib.error.HTTPError) as exc_info:
-            opener.open(f"{plain_srv.base_url}/downloads/tdln_checksums.txt.sig", timeout=5)
+            opener.open(
+                f"{plain_srv.base_url}/downloads/tdln_checksums.txt.sig", timeout=5
+            )
         assert exc_info.value.code == 404
 
     with MockUpdateServer(
@@ -427,9 +449,14 @@ def test_net_ntp_and_update_ed25519_endpoints() -> None:
             extracted = tf.extractfile("tdln")
             assert extracted is not None and extracted.read() == payload
 
-        pub = ed25519.Ed25519PublicKey.from_public_bytes(sig_srv.signature_public_key_bytes)
+        pub = ed25519.Ed25519PublicKey.from_public_bytes(
+            sig_srv.signature_public_key_bytes
+        )
         pub.verify(sig_bytes, cs_bytes)
-        assert ("GET", "/repos/beautifulrem/tdl-next/releases/latest") in sig_srv.requests
+        assert (
+            "GET",
+            "/repos/beautifulrem/tdl-next/releases/latest",
+        ) in sig_srv.requests
 
     with MockUpdateServer(
         tag_name="v9.9.9", include_signature=True, tamper_signature=True
@@ -442,6 +469,8 @@ def test_net_ntp_and_update_ed25519_endpoints() -> None:
             f"{bad_srv.base_url}/downloads/tdln_checksums.txt.sig", timeout=5
         ) as r_sig:
             bad_sig = r_sig.read()
-        pub = ed25519.Ed25519PublicKey.from_public_bytes(bad_srv.signature_public_key_bytes)
+        pub = ed25519.Ed25519PublicKey.from_public_bytes(
+            bad_srv.signature_public_key_bytes
+        )
         with pytest.raises(InvalidSignature):
             pub.verify(bad_sig, cs_bytes)

@@ -26,7 +26,9 @@ def test_f13_t2_rejects_dotdot_traversal_in_template(
 ) -> None:
     with MultiDcMockCluster() as cluster:
         env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
-        seed_mock_media(cluster, file_id=13201, file_name="doc.bin", size=4096, msg_id=11)
+        seed_mock_media(
+            cluster, file_id=13201, file_name="doc.bin", size=4096, msg_id=11
+        )
 
         dl_dir = sandbox.workdir / "contained"
         dl_dir.mkdir(parents=True, exist_ok=True)
@@ -46,7 +48,9 @@ def test_f13_t2_rejects_dotdot_traversal_in_template(
                 ],
                 env=env,
             )
-            assert res.returncode != 0, f"Expected traversal template {tmpl!r} to be rejected"
+            assert res.returncode != 0, (
+                f"Expected traversal template {tmpl!r} to be rejected"
+            )
             assert "panicked at" not in res.stderr.lower()
             assert outside_secret.read_bytes() == b"KEEP"
             assert not (sandbox.workdir / "outside").exists()
@@ -94,7 +98,9 @@ def test_f13_t2_rejects_absolute_path_in_template_output(
 ) -> None:
     with MultiDcMockCluster() as cluster:
         env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
-        seed_mock_media(cluster, file_id=13203, file_name="abs.bin", size=4096, msg_id=11)
+        seed_mock_media(
+            cluster, file_id=13203, file_name="abs.bin", size=4096, msg_id=11
+        )
 
         dl_dir = sandbox.workdir / "abs_contained"
         dl_dir.mkdir(parents=True, exist_ok=True)
@@ -124,7 +130,9 @@ def test_f13_t2_rejects_symlink_escape_directory_and_file(
 ) -> None:
     with MultiDcMockCluster() as cluster:
         env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
-        seed_mock_media(cluster, file_id=13204, file_name="evil.bin", size=4096, msg_id=11)
+        seed_mock_media(
+            cluster, file_id=13204, file_name="evil.bin", size=4096, msg_id=11
+        )
 
         dl_dir = sandbox.workdir / "sym_dl"
         secret_file, escape_link = create_symlink_escape_fixture(dl_dir)
@@ -153,7 +161,14 @@ def test_f13_t2_rejects_symlink_escape_directory_and_file(
         os.symlink(secret_file, file_link)
         # Pass --overwrite so rejection must come from symlink validation, not existing-file refusal.
         res_file = runner.run(
-            ["dl", "-u", "https://t.me/testchannel/11", "-d", str(dl_dir), "--overwrite"],
+            [
+                "dl",
+                "-u",
+                "https://t.me/testchannel/11",
+                "-d",
+                str(dl_dir),
+                "--overwrite",
+            ],
             env=env,
         )
         res_file.assert_exit(5)
@@ -264,9 +279,13 @@ def test_f13_t2_handles_null_bytes_trailing_dots_and_overlong_filenames(
             res.assert_ok()
 
             downloaded = [
-                p for p in dl_dir.rglob("*") if p.is_file() and not p.name.endswith(".part")
+                p
+                for p in dl_dir.rglob("*")
+                if p.is_file() and not p.name.endswith(".part")
             ]
-            assert len(downloaded) == 1, f"Expected 1 downloaded file for msg {mid}, got {downloaded}"
+            assert len(downloaded) == 1, (
+                f"Expected 1 downloaded file for msg {mid}, got {downloaded}"
+            )
             assert downloaded[0].resolve().is_relative_to(dl_dir.resolve())
             fname = downloaded[0].name
             assert "\x00" not in fname
@@ -275,7 +294,10 @@ def test_f13_t2_handles_null_bytes_trailing_dots_and_overlong_filenames(
             if mid == 14:
                 # The default template's numeric prefix must survive the 255-byte clamp.
                 assert fname.startswith("2001_14_") and fname.endswith(".bin")
-            assert hashlib.sha256(downloaded[0].read_bytes()).hexdigest() == expected_hashes[mid]
+            assert (
+                hashlib.sha256(downloaded[0].read_bytes()).hexdigest()
+                == expected_hashes[mid]
+            )
 
         raw_dir = sandbox.workdir / "edge_fn_raw_nul"
         raw_dir.mkdir(parents=True, exist_ok=True)
@@ -302,7 +324,9 @@ def test_f13_t2_rejects_malformed_template_syntax(
 ) -> None:
     with MultiDcMockCluster() as cluster:
         env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
-        seed_mock_media(cluster, file_id=12201, file_name="bad_tmpl.bin", size=4096, msg_id=11)
+        seed_mock_media(
+            cluster, file_id=12201, file_name="bad_tmpl.bin", size=4096, msg_id=11
+        )
 
         out_dir = sandbox.workdir / "bad_tmpl_out"
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -325,7 +349,9 @@ def test_f13_t2_rejects_malformed_template_syntax(
             )
             assert res.returncode != 0, f"Expected template failure for {tmpl!r}"
             assert "panicked at" not in (res.stdout + res.stderr).lower()
-            assert list(out_dir.iterdir()) == [], f"Unexpected leftover files for {tmpl!r}"
+            assert list(out_dir.iterdir()) == [], (
+                f"Unexpected leftover files for {tmpl!r}"
+            )
 
 
 def test_f13_t2_template_filenamify_edge_cases(

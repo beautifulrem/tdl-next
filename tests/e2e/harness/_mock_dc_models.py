@@ -154,7 +154,9 @@ class _ControlHttpClient:
         *,
         timeout: float = 15.0,
     ) -> dict[str, Any]:
-        return self.request("POST", path, payload if payload is not None else {}, timeout=timeout)
+        return self.request(
+            "POST", path, payload if payload is not None else {}, timeout=timeout
+        )
 
 
 class _TrackedList(list[Any]):
@@ -299,7 +301,9 @@ class MockChannel:
     banned: list[MockUser] | None = None
     bots: list[MockUser] | None = None
     topics: list[MockForumTopic] = field(default_factory=list)
-    _state: _MockClusterState | None = field(default=None, init=False, repr=False, compare=False)
+    _state: _MockClusterState | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
     _sync_suspended: bool = field(default=False, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -385,7 +389,9 @@ class MockFile:
     cdn_file_token: bytes = field(default_factory=lambda: secrets.token_bytes(16))
     cdn_corrupt_hash: bool = False
     media_kind: str = "document"
-    _state: _MockClusterState | None = field(default=None, init=False, repr=False, compare=False)
+    _state: _MockClusterState | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def __setattr__(self, name: str, value: Any) -> None:
         object.__setattr__(self, name, value)
@@ -427,7 +433,9 @@ class MockMessage:
     noforwards: bool = False
     reply_to_top_id: int | None = None
     forum_topic: bool = False
-    _state: _MockClusterState | None = field(default=None, init=False, repr=False, compare=False)
+    _state: _MockClusterState | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def __setattr__(self, name: str, value: Any) -> None:
         object.__setattr__(self, name, value)
@@ -543,7 +551,9 @@ class FaultInjector:
         raw = state.get("triggered_history", [])
         return [str(x) for x in raw]
 
-    def inject_flood_wait(self, rpc_name: str, seconds: int = 1, times: int = 1) -> None:
+    def inject_flood_wait(
+        self, rpc_name: str, seconds: int = 1, times: int = 1
+    ) -> None:
         self.add_rule(
             FaultRule(
                 rpc_name=rpc_name,

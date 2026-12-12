@@ -33,7 +33,9 @@ class _AuditLogProxy(list[_AuditEntry]):
 
 
 class _SentMediaProxy(list[dict[str, Any]]):
-    def __init__(self, state: _MockClusterState, items: Iterable[dict[str, Any]]) -> None:
+    def __init__(
+        self, state: _MockClusterState, items: Iterable[dict[str, Any]]
+    ) -> None:
         super().__init__(items)
         self._state = state
 
@@ -43,7 +45,9 @@ class _SentMediaProxy(list[dict[str, Any]]):
 
 
 class _ForwardedMessagesProxy(list[dict[str, Any]]):
-    def __init__(self, state: _MockClusterState, items: Iterable[dict[str, Any]]) -> None:
+    def __init__(
+        self, state: _MockClusterState, items: Iterable[dict[str, Any]]
+    ) -> None:
         super().__init__(items)
         self._state = state
 
@@ -165,7 +169,9 @@ def _normalize_sent_record(rec: Mapping[str, Any]) -> dict[str, Any]:
     if "entities" not in out:
         out["entities"] = []
     if "media_kind" not in out:
-        out["media_kind"] = "text" if out.get("rpc") == "messages.sendMessage" else "document"
+        out["media_kind"] = (
+            "text" if out.get("rpc") == "messages.sendMessage" else "document"
+        )
     return out
 
 
@@ -270,7 +276,9 @@ class _MockClusterState:
     def _sync_messages_for_file(self, f: MockFile) -> None:
         for msgs in self.messages.values():
             for msg in msgs:
-                if msg.file is f or (msg.file is not None and msg.file.file_id == f.file_id):
+                if msg.file is f or (
+                    msg.file is not None and msg.file.file_id == f.file_id
+                ):
                     self._sync_message(msg)
 
     def _sync_message(self, msg: MockMessage) -> None:
@@ -320,7 +328,9 @@ class _MockClusterState:
     @expected_phone_code.setter
     def expected_phone_code(self, code: str) -> None:
         self._expected_phone_code = str(code)
-        self._http.post("/v1/auth_config", {"expected_phone_code": self._expected_phone_code})
+        self._http.post(
+            "/v1/auth_config", {"expected_phone_code": self._expected_phone_code}
+        )
 
     @property
     def require_2fa(self) -> bool:
