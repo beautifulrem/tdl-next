@@ -187,6 +187,10 @@ pub struct GlobalArgs {
     #[arg(long = "jsonl", global = true, conflicts_with = "json")]
     pub jsonl: bool,
 
+    /// Write a final JSON error record to stderr on failure, preserving stdout and exit status.
+    #[arg(long, global = true)]
+    pub json_errors: bool,
+
     /// Disable ANSI color output (also honors NO_COLOR and TERM=dumb)
     #[arg(long = "no-color", global = true)]
     pub no_color: bool,
@@ -211,6 +215,7 @@ impl fmt::Debug for GlobalArgs {
             .field("disable_progress_ps", &self.disable_progress_ps)
             .field("json", &self.json)
             .field("jsonl", &self.jsonl)
+            .field("json_errors", &self.json_errors)
             .field("no_color", &self.no_color)
             .finish()
     }
@@ -265,6 +270,10 @@ pub enum Commands {
     /// Generate shell completion scripts
     Completion(CompletionArgs),
 
+    /// Describe compiled commands and flags as versioned JSON, without connecting.
+    #[command(alias = "schema")]
+    Capabilities,
+
     /// Launch the fullscreen terminal UI
     #[cfg(feature = "tui")]
     Tui(TuiArgs),
@@ -275,6 +284,18 @@ pub enum Commands {
     /// Fallback for unknown subcommands (including blocked legacy extensions)
     #[command(external_subcommand)]
     External(Vec<OsString>),
+}
+
+impl Commands {
+    /// True when the command asked for JSON Lines progress on stderr (`--progress-jsonl`).
+    pub(crate) fn progress_jsonl(&self) -> bool {
+        match self {
+            Self::Download(args) => args.progress_jsonl,
+            Self::Upload(args) => args.progress_jsonl,
+            Self::Forward(args) => args.progress_jsonl,
+            _ => false,
+        }
+    }
 }
 
 /// Parses a boolean flag value or its `TDLN_*` variable with the spellings `docs/cli.md`

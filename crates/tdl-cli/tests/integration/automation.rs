@@ -1,0 +1,243 @@
+use std::path::Path;
+use std::process::Output;
+
+use serde_json::Value;
+
+use crate::common::tdln_cmd;
+
+/// Runs `tdln` fully isolated: HOME and `TDLN_DATA_DIR` inside `tmp`, an unreachable
+/// MTProto endpoint, and no system proxy so nothing can escape to the network.
+fn run_isolated(tmp: &tempfile::TempDir, data_dir: &Path, args: &[&str]) -> Output {
+    tdln_cmd()
+        .args(args)
+        .env("HOME", tmp.path())
+        .env("TDLN_DATA_DIR", data_dir)
+        .env("TDLN_NO_SYSTEM_PROXY", "1")
+        .env("TDLN_MTPROTO_ENDPOINT", "127.0.0.1:9")
+        .output()
+        .expect("run tdln")
+}
+
+/// Parses the last stderr line as the structured error record `--json-errors` promises.
+fn last_error_record(stderr: &[u8]) -> Value {
+    let text = String::from_utf8_lossy(stderr);
+    let last = text
+        .lines()
+        .last()
+        .unwrap_or_else(|| panic!("empty stderr"));
+    serde_json::from_str(last)
+        .unwrap_or_else(|e| panic!("last stderr line is not JSON: {last} ({e})"))
+}
+
+#[test]
+fn capabilities_describes_the_real_cli_without_connecting_or_creating_state() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data_dir = tmp.path().join("missing-data-dir");
+
+    let mut cmd = tdln_cmd();
+    let out = cmd
+        .args(["capabilities", "--json"])
+        .env("HOME", tmp.path())
+        .env("TDLN_DATA_DIR", &data_dir)
+        .env("TDLN_NO_SYSTEM_PROXY", "1")
+        .env("TDLN_MTPROTO_ENDPOINT", "127.0.0.1:9")
+        .env("TDLN_PROXY", "socks5://user:sentinel@localhost:1234")
+        .env("TDLN_BACKUP_PASSPHRASE", "sentinel")
+        .env("TDLN_DOWNLOAD_DIR", "sentinel")
+        .output()
+        .expect("run capabilities");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "capabilities failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !data_dir.exists(),
+        "capabilities must not create the data dir"
+    );
+    let stdout = String::from_utf8(out.stdout).expect("utf8 stdout");
+    assert!(
+        !stdout.contains("sentinel"),
+        "schema must not leak env values: {stdout}"
+    );
+    let doc: Value = serde_json::from_str(&stdout).expect("capabilities JSON");
+    assert_eq!(doc["schema_version"], 1);
+    assert_eq!(doc["cli"]["name"], "tdln");
+    assert!(
+        doc["exit_codes"]
+            .as_array()
+            .expect("exits")
+            .iter()
+            .any(|e| e["exit_code"] == 130 && e["category"] == "signal")
+    );
+    assert_eq!(doc["output_modes"]["progress"], "--progress-jsonl");
+
+    let subs = doc["cli"]["subcommands"]
+        .as_array()
+        .expect("subcommands array");
+    let find_sub = |name: &str| -> &Value {
+        subs.iter()
+            .find(|s| s["name"] == name)
+            .unwrap_or_else(|| panic!("missing subcommand {name}"))
+    };
+    let download = find_sub("download");
+    assert!(
+        download["aliases"]
+            .as_array()
+            .expect("aliases")
+            .contains(&Value::from("dl")),
+        "download must list the dl alias"
+    );
+    let dargs = download["args"].as_array().expect("download args");
+    assert_eq!(
+        dargs.iter().find(|a| a["long"] == "dir").expect("dir")["defaults"][0],
+        "downloads",
+        "--dir must expose the declared default, not TDLN_DOWNLOAD_DIR"
+    );
+    assert_eq!(find_sub("login")["interaction"], "may_prompt");
+    let url = dargs
+        .iter()
+        .find(|a| a["long"] == "url")
+        .expect("--url arg");
+    assert_eq!(url["short"], "u");
+    assert_eq!(url["repeatable"], true);
+    let cont = dargs
+        .iter()
+        .find(|a| a["long"] == "continue")
+        .expect("--continue arg");
+    assert!(
+        cont["conflicts"]
+            .as_array()
+            .expect("conflicts")
+            .contains(&Value::from("restart")),
+        "--continue must conflict with --restart"
+    );
+    assert_eq!(
+        dargs.iter().any(|a| a["long"] == "serve"),
+        cfg!(feature = "serve"),
+        "--serve presence must match the serve feature"
+    );
+    assert_eq!(
+        subs.iter().any(|s| s["name"] == "tui"),
+        cfg!(feature = "tui"),
+        "tui subcommand presence must match the tui feature"
+    );
+    let chat = find_sub("chat");
+    assert!(
+        chat["subcommands"]
+            .as_array()
+            .expect("chat subcommands")
+            .iter()
+            .any(|s| s["name"] == "export"),
+        "chat must nest the export subcommand"
+    );
+
+    // `schema` is an alias and --jsonl prints the same document on one line.
+    let line = run_isolated(&tmp, &data_dir, &["schema", "--jsonl"]);
+    assert_eq!(line.status.code(), Some(0));
+    let stdout_l = String::from_utf8(line.stdout).expect("utf8 schema stdout");
+    assert_eq!(
+        stdout_l.lines().count(),
+        1,
+        "schema --jsonl must be one line"
+    );
+    let doc_l: Value = serde_json::from_str(stdout_l.trim()).expect("schema JSONL");
+    assert_eq!(doc_l, doc);
+}
+
+#[test]
+fn json_errors_wrap_process_level_failures_without_leaking_argv() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data_dir = tmp.path().join("missing-data-dir");
+
+    for (args, want_exit, want_code) in [
+        (
+            vec!["--json-errors", "up", "--not-a-flag=sentinel"],
+            2,
+            "usage",
+        ),
+        (vec!["dl", "--jsonl", "--json-errors"], 2, "usage"),
+        (
+            vec![
+                "--json-errors",
+                "dl",
+                "-u",
+                "https://t.me/c/2001/11",
+                "--json",
+            ],
+            3,
+            "auth",
+        ),
+    ] {
+        let out = run_isolated(&tmp, &data_dir, &args);
+        assert_eq!(
+            out.status.code(),
+            Some(want_exit),
+            "args={args:?} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stderr.contains("sentinel"),
+            "argv must not leak into the error record: {stderr}"
+        );
+        let record = last_error_record(&out.stderr);
+        assert_eq!(record["type"], "error", "args={args:?}");
+        assert_eq!(record["schema_version"], 1, "args={args:?}");
+        assert_eq!(record["exit_code"], want_exit, "args={args:?}");
+        assert_eq!(record["code"], want_code, "args={args:?}");
+        assert!(
+            record["message"].as_str().is_some_and(|m| !m.is_empty()),
+            "message must be nonempty: {record}"
+        );
+    }
+
+    // Usage failure must not write anything to stdout.
+    let out = run_isolated(&tmp, &data_dir, &["dl", "--jsonl", "--json-errors"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        out.stdout.is_empty(),
+        "stdout must stay empty on usage failure: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    // --help keeps its normal DisplayHelp behavior under --json-errors.
+    let help = run_isolated(&tmp, &data_dir, &["--json-errors", "--help"]);
+    assert_eq!(help.status.code(), Some(0));
+    assert!(
+        !help.stdout.is_empty(),
+        "--help must still print help text to stdout"
+    );
+
+    // Flags after a literal `--` never opt in to structured errors.
+    let plain = run_isolated(&tmp, &data_dir, &["version", "--", "--json-errors"]);
+    assert_eq!(plain.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&plain.stderr).contains("error:"));
+}
+
+#[test]
+fn doctor_strict_unhealthy_still_prints_report_then_a_json_error() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data_dir = tmp.path().join("missing-data-dir");
+    let out = run_isolated(
+        &tmp,
+        &data_dir,
+        &["doctor", "--strict", "--json", "--json-errors"],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !out.stdout.is_empty(),
+        "the doctor report must still reach stdout"
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).expect("doctor --json report parses");
+    assert_eq!(report["healthy"], false);
+    let record = last_error_record(&out.stderr);
+    assert_eq!(record["code"], "unhealthy");
+    assert_eq!(record["exit_code"], 1);
+}

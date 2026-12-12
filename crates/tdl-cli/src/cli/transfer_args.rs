@@ -86,6 +86,14 @@ pub struct DownloadArgs {
     #[arg(long = "overwrite")]
     pub overwrite: bool,
 
+    /// Preview resolved destinations and conflicts without downloading anything
+    #[arg(long, conflicts_with = "takeout")]
+    pub dry_run: bool,
+
+    /// Stream JSON Lines progress and errors on stderr (defaults stdout to --jsonl)
+    #[arg(long, conflicts_with = "dry_run")]
+    pub progress_jsonl: bool,
+
     /// Serve resolved media over authenticated localhost HTTP byte-range server
     #[cfg(feature = "serve")]
     #[arg(
@@ -103,6 +111,8 @@ pub struct DownloadArgs {
             "continue_resume",
             "restart",
             "overwrite",
+            "dry_run",
+            "progress_jsonl",
         ]
     )]
     pub serve: bool,
@@ -173,6 +183,14 @@ pub struct UploadArgs {
     /// Caption text (supports Telegram HTML formatting)
     #[arg(long = "caption", value_name = "TEXT")]
     pub caption: Option<String>,
+
+    /// Preview planned batches without uploading or sending anything
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Stream JSON Lines progress and errors on stderr (defaults stdout to --jsonl)
+    #[arg(long, conflicts_with = "dry_run")]
+    pub progress_jsonl: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
@@ -233,6 +251,10 @@ pub struct ForwardArgs {
     /// Drop original media captions when forwarding
     #[arg(long = "drop-captions")]
     pub drop_captions: bool,
+
+    /// Stream JSON Lines progress and errors on stderr (defaults stdout to --jsonl)
+    #[arg(long, conflicts_with = "dry_run")]
+    pub progress_jsonl: bool,
 }
 
 #[derive(Debug, Args)]

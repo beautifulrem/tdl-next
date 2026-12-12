@@ -60,6 +60,13 @@ where
         return CliExit::Ok;
     }
     system_proxy::clear();
+    // `--json-errors` must be honored even when argument parsing fails, so detect it on the
+    // raw argv (before a `--` boundary) rather than on the parsed globals.
+    let parse_json_errors = raw_args
+        .iter()
+        .skip(1)
+        .take_while(|a| a.as_os_str() != "--")
+        .any(|a| a.as_os_str() == "--json-errors" || a.as_os_str() == "--progress-jsonl");
     let cli_no_color = has_cli_no_color_flag(&raw_args);
     let out_cfg = OutputConfig::detect(false, false, cli_no_color);
     let color_choice = if out_cfg.no_color || out_cfg.term_dumb {
@@ -89,12 +96,17 @@ where
         .before_help(wordmark);
     let matches = match cmd.try_get_matches_from(raw_args) {
         Ok(m) => m,
-        Err(err) => return handle_clap_error(&err, &out_cfg),
+        Err(err) => return handle_clap_error(&err, &out_cfg, parse_json_errors),
     };
-    let cli = match <Cli as clap::FromArgMatches>::from_arg_matches(&matches) {
+    let mut cli = match <Cli as clap::FromArgMatches>::from_arg_matches(&matches) {
         Ok(c) => c,
-        Err(err) => return handle_clap_error(&err, &out_cfg),
+        Err(err) => return handle_clap_error(&err, &out_cfg, parse_json_errors),
     };
+    // --progress-jsonl implies --json-errors and defaults stdout to --jsonl receipts.
+    if cli.command.progress_jsonl() {
+        cli.global.json_errors = true;
+        cli.global.jsonl = !cli.global.json;
+    }
 
     // Keep only the credential-free endpoint for connection error hints.
     let proxy_endpoint = cli
@@ -102,10 +114,28 @@ where
         .proxy
         .as_deref()
         .and_then(system_proxy::redact_endpoint);
+    let json_errors = cli.global.json_errors;
+    let failure = match &cli.command {
+        cli::Commands::Download(_) => ("batch_failed", "One or more downloads failed"),
+        cli::Commands::Doctor(_) => ("unhealthy", "One or more diagnostic checks failed"),
+        cli::Commands::Extension(_) => ("blocked", "Extension execution blocked"),
+        _ => ("general", "Command failed"),
+    };
     let sig_num = Arc::new(AtomicI32::new(0));
     let mut notice = None;
     let code = match Box::pin(commands::dispatch(cli, Arc::clone(&sig_num), &mut notice)).await {
-        Ok(code) => code,
+        Ok(code) => {
+            if json_errors && code != CliExit::Ok {
+                let (err_code, msg) = match code {
+                    CliExit::SigHup | CliExit::SigInt | CliExit::SigTerm => {
+                        ("signal", "interrupted by signal")
+                    }
+                    _ => failure,
+                };
+                code.report_json(err_code, msg);
+            }
+            code
+        }
         Err(err) => {
             let sig = commands::interrupted_signal(&sig_num);
             let err = match (err, sig) {
@@ -116,22 +146,26 @@ where
             };
             let code = err.exit_code(sig);
             if !err.is_silent() {
-                let mut stderr = io::stderr().lock();
-                let detected = system_proxy::active();
-                let hint = if err.is_connection_failure() {
-                    connecting::connection_hint(proxy_endpoint.as_deref(), detected.as_ref())
+                if json_errors {
+                    code.report_json(err.machine_code(code), &err.to_string());
                 } else {
-                    String::new()
-                };
-                let paint = style::Paint::stderr(&out_cfg);
-                let msg = tdl_core::text::sanitize_single_line(&err.to_string());
-                let _ = writeln!(
-                    stderr,
-                    "{} {msg}{}",
-                    paint.ink("error:", style::Ink::Err),
-                    paint.ink(&hint, style::Ink::Dim)
-                );
-                let _ = stderr.flush();
+                    let mut stderr = io::stderr().lock();
+                    let detected = system_proxy::active();
+                    let hint = if err.is_connection_failure() {
+                        connecting::connection_hint(proxy_endpoint.as_deref(), detected.as_ref())
+                    } else {
+                        String::new()
+                    };
+                    let paint = style::Paint::stderr(&out_cfg);
+                    let msg = tdl_core::text::sanitize_single_line(&err.to_string());
+                    let _ = writeln!(
+                        stderr,
+                        "{} {msg}{}",
+                        paint.ink("error:", style::Ink::Err),
+                        paint.ink(&hint, style::Ink::Dim)
+                    );
+                    let _ = stderr.flush();
+                }
             }
             code
         }
@@ -164,7 +198,7 @@ fn help_styles() -> clap::builder::Styles {
         )
 }
 
-fn handle_clap_error(err: &clap::Error, out_cfg: &OutputConfig) -> CliExit {
+fn handle_clap_error(err: &clap::Error, out_cfg: &OutputConfig, json_errors: bool) -> CliExit {
     let render = |color: bool| {
         let styled = err.render();
         if color && style::vt_supported() {
@@ -188,6 +222,12 @@ fn handle_clap_error(err: &clap::Error, out_cfg: &OutputConfig) -> CliExit {
                     CliExit::Storage
                 }
             }
+        }
+        // A clap render echoes the offending argv back; under --json-errors emit a fixed
+        // message instead so a secret passed as a flag value can never leak.
+        _ if json_errors => {
+            CliExit::Usage.report_json("usage", "Invalid arguments; see --help for usage");
+            CliExit::Usage
         }
         _ => {
             let rendered = render(out_cfg.color_stderr());

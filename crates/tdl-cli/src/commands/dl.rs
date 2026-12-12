@@ -15,15 +15,16 @@ use tdl_engine::{DownloadOptions, DownloadSummary};
 use tdl_serve::{ServeConfig, ServeTimeouts, start_serve_session};
 
 use crate::cli::DownloadArgs;
-use crate::commands::run_with_inline_progress;
 #[cfg(feature = "serve")]
 use crate::commands::{cancel_error, interrupted_signal, run_cancellable_graceful, run_session};
+use crate::commands::{run_bootstrapped, run_with_inline_progress};
+use crate::config::BootstrapPreset;
 #[cfg(feature = "serve")]
-use crate::config::{BootstrapPreset, SIGNAL_SHUTDOWN_TIMEOUT};
+use crate::config::SIGNAL_SHUTDOWN_TIMEOUT;
 use crate::exit_code::{CliError, CliExit};
-#[cfg(feature = "serve")]
-use crate::output::write_stdout_line;
-use crate::output::{OutputConfig, write_diag_line, write_json_to, write_line};
+use crate::output::{
+    OutputConfig, write_diag_line, write_json, write_json_to, write_line, write_stdout_line,
+};
 use crate::style::{Ink, Outcome, Paint, count, nonzero};
 
 #[derive(Debug, Serialize)]
@@ -77,29 +78,104 @@ pub async fn run(
         return run_serve(args, sources, app, output, sig_num).await;
     }
 
-    let summary = run_with_inline_progress(app, output, sig_num, |engine, boot_app, cancel| {
-        let opts = DownloadOptions {
-            namespace: boot_app.namespace,
-            dir: args.dir,
-            template: boot_app.dl_template,
-            sources,
-            include_exts: args.ext_filter.include,
-            exclude_exts: args.ext_filter.exclude,
-            mime_filters: args.mime,
-            min_size: args.min_size,
-            max_size: args.max_size,
-            rewrite_ext: args.rewrite_ext,
-            skip_same: args.skip_same,
-            desc: args.desc,
-            takeout: args.takeout,
-            group: args.group,
-            continue_resume: args.continue_resume,
-            restart: args.restart,
-            overwrite: args.overwrite,
-        };
-        async move { Box::pin(engine.submit_download(opts, cancel)).await }
-    })
-    .await?;
+    let opts = DownloadOptions {
+        namespace: app.namespace.clone(),
+        dir: args.dir,
+        template: app.dl_template.clone(),
+        sources,
+        include_exts: args.ext_filter.include,
+        exclude_exts: args.ext_filter.exclude,
+        mime_filters: args.mime,
+        min_size: args.min_size,
+        max_size: args.max_size,
+        rewrite_ext: args.rewrite_ext,
+        skip_same: args.skip_same,
+        desc: args.desc,
+        takeout: args.takeout,
+        group: args.group,
+        continue_resume: args.continue_resume,
+        restart: args.restart,
+        overwrite: args.overwrite,
+    };
+
+    if args.dry_run {
+        let (items, summary) = run_bootstrapped(
+            app,
+            BootstrapPreset::Preview,
+            sig_num,
+            |engine, _, cancel| async move {
+                Box::pin(engine.preview_download(opts, cancel)).await
+            },
+        )
+        .await?;
+        if output.json || output.jsonl {
+            write_json(
+                &output,
+                &serde_json::json!({
+                    "dry_run": true,
+                    "dry_run_count": items.len(),
+                    "dry_run_items": items,
+                    "skipped_existing": summary.skipped_existing,
+                    "skipped_filtered": summary.skipped_filtered,
+                    "skipped_deleted": summary.skipped_deleted,
+                    "deleted_ids": summary.deleted_ids,
+                    "failed": summary
+                        .failed
+                        .iter()
+                        .map(|(source, error)| {
+                            serde_json::json!({"source": source, "error": error})
+                        })
+                        .collect::<Vec<_>>(),
+                    "rewrite_ext": args.rewrite_ext,
+                    "overwrite": args.overwrite,
+                    "restart": args.restart,
+                }),
+            )?;
+        } else {
+            for item in &items {
+                let size = item
+                    .total_bytes
+                    .map(format_binary_bytes)
+                    .unwrap_or_else(|| "unknown size".to_string());
+                write_stdout_line(&tdl_core::text::sanitize_single_line(&format!(
+                    "dry-run: {}/{} -> {} ({size})",
+                    item.peer_id,
+                    item.message_id,
+                    item.destination.display()
+                )))?;
+            }
+            write_stdout_line(&format!(
+                "dry-run: {} to download, {} existing, {} filtered out, {} deleted, {} failed",
+                items.len(),
+                summary.skipped_existing,
+                summary.skipped_filtered,
+                summary.skipped_deleted,
+                summary.failed.len()
+            ))?;
+            for (source, error) in &summary.failed {
+                write_stdout_line(&tdl_core::text::sanitize_single_line(&format!(
+                    "dry-run failed: {source}: {error}"
+                )))?;
+            }
+        }
+        return Ok(if summary.failed.is_empty() {
+            CliExit::Ok
+        } else {
+            CliExit::General
+        });
+    }
+
+    let summary =
+        run_with_inline_progress(
+            app,
+            output,
+            sig_num,
+            args.progress_jsonl,
+            |engine, _boot_app, cancel| async move {
+                Box::pin(engine.submit_download(opts, cancel)).await
+            },
+        )
+        .await?;
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
     render_dl_summary_to(summary, output, &mut stdout, &mut stderr)

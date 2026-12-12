@@ -42,6 +42,33 @@ impl CliExit {
             _ => Self::General,
         }
     }
+
+    pub(crate) const fn category(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::General => "general",
+            Self::Usage => "usage",
+            Self::Auth => "auth",
+            Self::Network => "network",
+            Self::Storage => "storage",
+            Self::Integrity => "integrity",
+            Self::SigHup | Self::SigInt | Self::SigTerm => "signal",
+        }
+    }
+
+    /// Emits the structured `--json-errors` record on stderr; the write is best-effort so a
+    /// closed reader never changes the exit status.
+    pub(crate) fn report_json(self, code: &str, message: &str) {
+        let record = serde_json::json!({
+            "type": "error",
+            "schema_version": 1,
+            "code": code,
+            "category": self.category(),
+            "exit_code": self.as_u8(),
+            "message": tdl_core::text::sanitize_single_line(message),
+        });
+        let _ = crate::output::write_stderr_line(&record.to_string());
+    }
 }
 
 /// Top-level CLI error type preserving deterministic exit-code mapping.
@@ -128,6 +155,23 @@ impl CliError {
     pub fn is_silent(&self) -> bool {
         matches!(self, Self::BrokenPipe)
             || matches!(self, Self::Io(e) if e.kind() == std::io::ErrorKind::BrokenPipe)
+    }
+
+    /// A stable machine-readable code for `--json-errors`, finer than the exit category
+    /// when the error kind is known.
+    pub(crate) fn machine_code(&self, exit: CliExit) -> &'static str {
+        match self {
+            Self::Engine(EngineError::RateLimited { .. }) => "rate_limited",
+            Self::Engine(EngineError::NotFound(_)) => "not_found",
+            Self::Engine(EngineError::DiskFull { .. }) => "disk_full",
+            Self::Engine(EngineError::InvalidState(..)) => "invalid_state",
+            Self::Engine(EngineError::UnsafePath(_)) | Self::Core(CoreError::UnsafePath(_)) => {
+                "unsafe_path"
+            }
+            Self::Engine(EngineError::PermissionDenied(_)) => "permission_denied",
+            Self::Engine(EngineError::Canceled) => "canceled",
+            _ => exit.category(),
+        }
     }
 }
 

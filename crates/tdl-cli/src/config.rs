@@ -28,19 +28,22 @@ pub enum BootstrapPreset {
     /// Read-only views (`account ls`, `doctor`, `tui`): works without a session, skips NTP,
     /// and leaves interrupted transfers alone.
     Inspect,
+    /// `dl`/`up --dry-run`: requires a stored session and the NTP-synced clock like a real
+    /// transfer, but never reconciles or mutates transfer state.
+    Preview,
 }
 
 impl BootstrapPreset {
     fn require_auth(self) -> bool {
-        self == Self::Transfer
+        matches!(self, Self::Transfer | Self::Preview)
     }
 
     fn sync_ntp(self) -> bool {
-        self == Self::Transfer
+        matches!(self, Self::Transfer | Self::Preview)
     }
 
     fn reconcile(self) -> bool {
-        self != Self::Inspect
+        matches!(self, Self::Transfer | Self::Session)
     }
 }
 
@@ -314,7 +317,7 @@ async fn open_engine(
             if preset.reconcile() {
                 let _ = engine.reconcile_on_startup().await;
             }
-            if preset.require_auth() {
+            if preset == BootstrapPreset::Transfer {
                 let _ = engine.backfill_profile().await;
             }
         };

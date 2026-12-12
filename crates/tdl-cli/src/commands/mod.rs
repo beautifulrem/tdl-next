@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod backup;
+mod capabilities;
 pub mod chat;
 pub mod completion;
 pub mod dl;
@@ -262,6 +263,7 @@ pub async fn run_with_inline_progress<F, Fut, T>(
     app: AppConfig,
     output: OutputConfig,
     sig_num: Arc<AtomicI32>,
+    progress_jsonl: bool,
     op: F,
 ) -> Result<T, CliError>
 where
@@ -281,6 +283,7 @@ where
                     debug: boot_app.debug,
                     disable_progress_ps: boot_app.disable_progress_ps,
                 },
+                progress_jsonl,
             );
             let res =
                 run_cancellable_graceful(&cancel, &sig, op(engine, boot_app, cancel.clone())).await;
@@ -299,6 +302,7 @@ pub async fn dispatch(
     notice: &mut Option<NoticeRun>,
 ) -> Result<CliExit, CliError> {
     let output = OutputConfig::detect(cli.global.json, cli.global.jsonl, cli.global.no_color);
+    let progress_jsonl = cli.command.progress_jsonl();
     // Local-only commands never talk to Telegram or GitHub, so skip system proxy detection.
     let local_app = || build_app_config_with(&cli.global, |k| std::env::var(k).ok());
 
@@ -311,6 +315,10 @@ pub async fn dispatch(
             completion::run(args)?;
             Ok(CliExit::Ok)
         }
+        Commands::Capabilities => {
+            capabilities::run(output)?;
+            Ok(CliExit::Ok)
+        }
         Commands::Extension(args) => extension::run(args, &local_app()?, output).await,
         Commands::External(ext_args) => {
             Err(extension::handle_external_subcommand(&ext_args, &local_app()?).await)
@@ -320,17 +328,36 @@ pub async fn dispatch(
         }
         other => {
             let app = build_app_config(&cli.global, matches!(other, Commands::Update(_))).await?;
-            *notice = NoticeRun::start(&other, &output, &app).await;
+            // A structured error must be the last stderr line when --json-errors is set.
+            *notice = if cli.global.json_errors {
+                None
+            } else {
+                NoticeRun::start(&other, &output, &app).await
+            };
             if let Some(warning) = storage_path_warning(&app) {
-                let paint = Paint::stderr(&output);
-                write_stderr_line(&format!("{} {warning}", paint.ink("warning:", Ink::Warn)))?;
+                if progress_jsonl {
+                    write_stderr_line(
+                        &serde_json::json!({
+                            "schema_version": 1,
+                            "type": "warning",
+                            "message": warning,
+                        })
+                        .to_string(),
+                    )?;
+                } else {
+                    let paint = Paint::stderr(&output);
+                    write_stderr_line(&format!("{} {warning}", paint.ink("warning:", Ink::Warn)))?;
+                }
             }
             #[cfg(feature = "tui")]
             let fullscreen = matches!(other, Commands::Tui(_));
             #[cfg(not(feature = "tui"))]
             let fullscreen = false;
-            // Log lines would tear the fullscreen UI when it shares the terminal with stderr.
-            if !(fullscreen && std::io::IsTerminal::is_terminal(&std::io::stderr())) {
+            // Log lines would tear the fullscreen UI when it shares the terminal with stderr,
+            // and would corrupt the JSONL progress stream.
+            if !progress_jsonl
+                && !(fullscreen && std::io::IsTerminal::is_terminal(&std::io::stderr()))
+            {
                 init_logging(app.debug, output.color_stderr());
             }
             let detected = crate::system_proxy::active();
@@ -343,12 +370,18 @@ pub async fn dispatch(
                         command: AccountCommands::Ls(_)
                     })
             );
-            let indicator = (!(fullscreen || app.debug || skips_telegram_connect)).then(|| {
-                ConnectIndicator::spawn(
-                    &output,
-                    crate::connecting::route_label(cli.global.proxy.as_deref(), detected.as_ref()),
-                )
-            });
+            let indicator =
+                (!(fullscreen || app.debug || skips_telegram_connect || progress_jsonl)).then(
+                    || {
+                        ConnectIndicator::spawn(
+                            &output,
+                            crate::connecting::route_label(
+                                cli.global.proxy.as_deref(),
+                                detected.as_ref(),
+                            ),
+                        )
+                    },
+                );
 
             let res = match other {
                 Commands::Login(args) => {
@@ -376,6 +409,7 @@ pub async fn dispatch(
                 Commands::Tui(args) => Box::pin(tui::run(args, app, output, sig_num)).await,
                 Commands::Version(_)
                 | Commands::Completion(_)
+                | Commands::Capabilities
                 | Commands::Extension(_)
                 | Commands::External(_) => unreachable!(),
             };

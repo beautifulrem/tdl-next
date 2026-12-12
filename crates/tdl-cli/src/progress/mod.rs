@@ -2,6 +2,7 @@
 //! offscreen rendering in `render`, platform probes in `sys`, and the live draw loop
 //! here.
 
+mod jsonl;
 mod render;
 mod state;
 mod sys;
@@ -83,10 +84,17 @@ pub struct InlineProgressTask {
 }
 
 impl InlineProgressTask {
-    pub fn spawn(engine: EngineHandle, output: OutputConfig, opts: InlineRenderOptions) -> Self {
+    pub fn spawn(
+        engine: EngineHandle,
+        output: OutputConfig,
+        opts: InlineRenderOptions,
+        jsonl: bool,
+    ) -> Self {
         let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
-        let tty_inline =
-            io::stderr().is_terminal() && !output.term_dumb && crate::style::vt_supported();
+        let tty_inline = !jsonl
+            && io::stderr().is_terminal()
+            && !output.term_dumb
+            && crate::style::vt_supported();
         let rx = engine.subscribe();
 
         let join = tokio::spawn(async move {
@@ -109,7 +117,9 @@ impl InlineProgressTask {
                         loop {
                             match rx.try_recv() {
                                 Ok(ev) => {
-                                    if let Some(line) = state.apply_event(ev, opts.debug) {
+                                    if jsonl {
+                                        jsonl::apply(&mut state, ev);
+                                    } else if let Some(line) = state.apply_event(ev, opts.debug) {
                                         emit(line, tty_inline, &mut log);
                                     }
                                 }
@@ -125,6 +135,9 @@ impl InlineProgressTask {
                         if lagged {
                             let snap = engine.snapshot().await;
                             state.reconcile_snapshot(snap.tasks, snap.pool);
+                            if jsonl {
+                                jsonl::resync(&state);
+                            }
                         }
                         state.settled = true;
                         if tty_inline {
@@ -136,7 +149,9 @@ impl InlineProgressTask {
                     recv = rx.recv() => {
                         match recv {
                             Ok(ev) => {
-                                if let Some(line) = state.apply_event(ev, opts.debug) {
+                                if jsonl {
+                                    jsonl::apply(&mut state, ev);
+                                } else if let Some(line) = state.apply_event(ev, opts.debug) {
                                     emit(line, tty_inline, &mut log);
                                 }
                                 dirty = true;
@@ -151,6 +166,9 @@ impl InlineProgressTask {
                             Err(RecvError::Lagged(_)) => {
                                 let snap = engine.snapshot().await;
                                 state.reconcile_snapshot(snap.tasks, snap.pool);
+                                if jsonl {
+                                    jsonl::resync(&state);
+                                }
                                 dirty = true;
                             }
                             Err(RecvError::Closed) => {

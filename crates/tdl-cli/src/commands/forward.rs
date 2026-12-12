@@ -25,23 +25,29 @@ pub async fn run(
         ForwardModeArg::Clone => ForwardMode::Clone,
     };
 
-    let summary = run_with_inline_progress(app, output, sig_num, |engine, boot_app, cancel| {
-        let opts = ForwardOptions {
-            namespace: boot_app.namespace,
-            from: args.from,
-            to: args.to,
-            topic_id: args.topic,
-            edit: args.edit,
-            mode,
-            silent: args.silent,
-            dry_run: args.dry_run,
-            single: args.single,
-            desc: args.desc,
-            drop_author: args.drop_author,
-            drop_captions: args.drop_captions,
-        };
-        async move { Box::pin(engine.submit_forward(opts, cancel)).await }
-    })
+    let summary = run_with_inline_progress(
+        app,
+        output,
+        sig_num,
+        args.progress_jsonl,
+        |engine, boot_app, cancel| {
+            let opts = ForwardOptions {
+                namespace: boot_app.namespace,
+                from: args.from,
+                to: args.to,
+                topic_id: args.topic,
+                edit: args.edit,
+                mode,
+                silent: args.silent,
+                dry_run: args.dry_run,
+                single: args.single,
+                desc: args.desc,
+                drop_author: args.drop_author,
+                drop_captions: args.drop_captions,
+            };
+            async move { Box::pin(engine.submit_forward(opts, cancel)).await }
+        },
+    )
     .await?;
 
     if output.json || output.jsonl {

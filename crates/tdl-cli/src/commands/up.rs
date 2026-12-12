@@ -6,7 +6,8 @@ use tdl_core::AppConfig;
 use tdl_engine::UploadOptions;
 
 use crate::cli::UploadArgs;
-use crate::commands::run_with_inline_progress;
+use crate::commands::{run_bootstrapped, run_with_inline_progress};
+use crate::config::BootstrapPreset;
 use crate::exit_code::{CliError, CliExit};
 use crate::output::{OutputConfig, write_json, write_stdout_line};
 use crate::style::{Outcome, Paint, count, nonzero};
@@ -38,23 +39,74 @@ pub async fn run(
         ));
     }
 
-    let summary = run_with_inline_progress(app, output, sig_num, |engine, boot_app, cancel| {
-        let opts = UploadOptions {
-            namespace: boot_app.namespace,
-            paths: args.paths,
-            include_exts: args.ext_filter.include,
-            exclude_exts: args.ext_filter.exclude,
-            chat: args.chat,
-            topic_id: args.topic,
-            caption: args.caption,
-            photo: args.photo,
-            group: args.group,
-            remove: args.rm,
-            restart: args.restart,
-        };
-        async move { Box::pin(engine.submit_upload(opts, cancel)).await }
-    })
-    .await?;
+    let opts = UploadOptions {
+        namespace: app.namespace.clone(),
+        paths: args.paths,
+        include_exts: args.ext_filter.include,
+        exclude_exts: args.ext_filter.exclude,
+        chat: args.chat,
+        topic_id: args.topic,
+        caption: args.caption,
+        photo: args.photo,
+        group: args.group,
+        remove: args.rm,
+        restart: args.restart,
+    };
+
+    if args.dry_run {
+        let (items, summary) = run_bootstrapped(
+            app,
+            BootstrapPreset::Preview,
+            sig_num,
+            |engine, _, cancel| async move { Box::pin(engine.preview_upload(opts, cancel)).await },
+        )
+        .await?;
+        if output.json || output.jsonl {
+            write_json(
+                &output,
+                &serde_json::json!({
+                    "dry_run": true,
+                    "dry_run_count": items.len(),
+                    "dry_run_items": items,
+                    "skipped_idempotent": summary.skipped_idempotent,
+                    "remove_requested": args.rm,
+                    "restart": args.restart,
+                }),
+            )?;
+        } else {
+            for item in &items {
+                write_stdout_line(&tdl_core::text::sanitize_single_line(&format!(
+                    "dry-run: {} -> {} (batch {})",
+                    item.source_path.display(),
+                    item.target_peer_id,
+                    item.batch
+                )))?;
+            }
+            write_stdout_line(&format!(
+                "dry-run: {} to upload, {} already uploaded{}",
+                items.len(),
+                summary.skipped_idempotent,
+                if args.rm {
+                    "; source removal requested"
+                } else {
+                    ""
+                }
+            ))?;
+        }
+        return Ok(CliExit::Ok);
+    }
+
+    let summary =
+        run_with_inline_progress(
+            app,
+            output,
+            sig_num,
+            args.progress_jsonl,
+            |engine, _boot_app, cancel| async move {
+                Box::pin(engine.submit_upload(opts, cancel)).await
+            },
+        )
+        .await?;
 
     if output.json || output.jsonl {
         let json_summary = UpSummaryJson {

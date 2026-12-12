@@ -60,19 +60,20 @@ pub(crate) fn command_allows_notice(cmd: &Commands) -> bool {
         Commands::Login(_)
         | Commands::Account(_)
         | Commands::Logout(_)
-        | Commands::Upload(_)
         | Commands::Forward(_)
         | Commands::Chat(_)
         | Commands::Backup(_)
         | Commands::Recover(_)
         | Commands::Doctor(_) => true,
+        Commands::Upload(args) => !args.dry_run,
         #[cfg(feature = "serve")]
-        Commands::Download(args) => !args.serve,
+        Commands::Download(args) => !args.serve && !args.dry_run,
         #[cfg(not(feature = "serve"))]
-        Commands::Download(_) => true,
+        Commands::Download(args) => !args.dry_run,
         Commands::Update(_)
         | Commands::Version(_)
         | Commands::Completion(_)
+        | Commands::Capabilities
         | Commands::Extension(_)
         | Commands::External(_) => false,
         #[cfg(feature = "tui")]

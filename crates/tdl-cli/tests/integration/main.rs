@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod automation;
 mod cli_binary_tests;
 mod cli_parse_tests;
 mod common;
