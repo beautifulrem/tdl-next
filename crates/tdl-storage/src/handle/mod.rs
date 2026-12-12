@@ -478,6 +478,19 @@ impl StorageHandle {
         reconcile_storage(self, now_ms).await
     }
 
+    /// Release one owner's handle and drain storage only if no other owner
+    /// remains. Concurrent owners cannot both win the final shutdown.
+    pub async fn shutdown_if_last(self) -> Result<(), StorageError> {
+        let Some(inner) = Arc::into_inner(self.inner) else {
+            return Ok(());
+        };
+        Self {
+            inner: Arc::new(inner),
+        }
+        .shutdown()
+        .await
+    }
+
     /// Gracefully drains pooled WAL readers, flushes pending writes, checkpoints WAL (`TRUNCATE`),
     /// closes the writer SQLite handle, and awaits writer thread termination.
     /// Once started, shutdown continues even if its caller stops waiting.

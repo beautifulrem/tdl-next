@@ -567,8 +567,12 @@ impl EngineHandle {
             let _ = mgr.finish(false).await;
         }
         self.inner.storage.flush().await?;
-        if let Ok(inner) = Arc::try_unwrap(self.inner) {
-            inner.storage.shutdown().await?;
+        if let Some(inner) = Arc::into_inner(self.inner) {
+            // Drop the kernel's own storage clone before checking whether an
+            // independent engine or its caller still owns the shared store.
+            let storage = inner.storage.clone();
+            drop(inner);
+            storage.shutdown_if_last().await?;
         }
         Ok(())
     }

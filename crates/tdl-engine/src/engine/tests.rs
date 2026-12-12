@@ -74,6 +74,27 @@ async fn wait_until(mut cond: impl FnMut() -> bool, what: &str) {
 }
 
 #[tokio::test]
+async fn engine_shutdown_keeps_independent_storage_handles_usable() {
+    let tmp = tempdir().expect("tempdir");
+    let engine = open_in_mem_engine(tmp.path(), AppConfig::default()).await;
+    let storage = engine.storage().clone();
+    engine.shutdown().await.expect("engine shutdown");
+    storage
+        .save_app_metadata("owned-by-caller", "ok", 42)
+        .await
+        .expect("writer still available");
+    assert_eq!(
+        storage
+            .get_app_metadata("owned-by-caller")
+            .await
+            .expect("reader still available")
+            .as_deref(),
+        Some("ok")
+    );
+    storage.shutdown().await.expect("explicit storage shutdown");
+}
+
+#[tokio::test]
 async fn canceled_upload_stops_waiting_for_removal_recovery() {
     let tmp = tempdir().expect("tempdir");
     let engine = open_in_mem_engine(tmp.path(), AppConfig::default()).await;
