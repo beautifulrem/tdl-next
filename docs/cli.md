@@ -246,7 +246,7 @@ tdln update [--dry-run] [-y] [-v TAG] [-f]
 tdln update --notify on|off
 ```
 
-Checks or installs verified releases from `beautifulrem/tdl-next` (`--dry-run`, `-y`/`--yes`, `-v`/`--version <TAG>`, `-f`/`--force`). A copy installed by npm, pnpm, Bun, Yarn, Cargo, Homebrew, or Docker uses its own update procedure. `tdln update` prints the command unless you use `--force` to replace the binary. An explicit `-v` selects the matching Docker tag. For a pinned Homebrew version or an npm prerelease, use the release archive. `--notify off` turns [release notices](#release-notices) off for the data directory and `--notify on` turns them back on (`--json` prints `{"notify": true|false}`).
+Checks or installs verified releases from `beautifulrem/tdl-next` (`--dry-run`, `-y`/`--yes`, `-v`/`--version <TAG>`, `-f`/`--force`). A copy installed by npm, pnpm, Bun, Yarn, Cargo, Homebrew, or Docker uses its own update procedure. `tdln update` prints the command unless you use `--force` to replace the binary. An explicit `-v` selects the matching Docker tag. For a pinned Homebrew version or an npm prerelease, use the release archive. `--notify off` turns [release notices](#release-notices) off for the data directory and `--notify on` turns them back on (`--json` prints `{"notify": true|false}`). The earliest supported `tdln` tag is `v0.1.1`. See the [installation guide](installation.md#install-script) for legacy `tdl` releases.
 
 The updater rejects draft releases and verifies that the returned tag matches the version you selected before downloading any assets. A leading `v` is optional. Prereleases are not published to npm. Container users can pull the exact `v`-prefixed prerelease tag.
 

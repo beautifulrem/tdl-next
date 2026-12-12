@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- The installers and updater identify the three legacy `tdl` releases before downloading and explain how to run them separately.
 - The last flood or slowmode wait still protects other requests when one task runs out of retries. Sends also recheck DC limits after waiting for a chat.
 - SNTP offset measurements now use both server timestamps so time spent processing the request does not inflate the reported clock skew.
 - HTTP serve sessions now reject an engine or stored-token namespace that differs from the account that prepared the session.

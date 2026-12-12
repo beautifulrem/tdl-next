@@ -16,6 +16,8 @@
 
 Both installers verify the archive SHA-256 digest against `tdln_checksums.txt` before extracting and work without root or Administrator privileges.
 
+The first `tdln` release is `v0.1.1`. The current installers and `tdln update` cannot install [v0.1.0](https://github.com/beautifulrem/tdl-next/releases/tag/v0.1.0), [rc.1](https://github.com/beautifulrem/tdl-next/releases/tag/v0.1.0-rc.1) or [rc.2](https://github.com/beautifulrem/tdl-next/releases/tag/v0.1.0-rc.2). Those builds ship `tdl` and default to `~/.tdl`. To use one separately, download its `tdl_*` archive, verify it against `tdl_checksums.txt` and extract it outside your usual binary directories. Set `TDL_DATA_DIR` to a dedicated directory before running the legacy executable.
+
 ### macOS and Linux
 
 ```sh

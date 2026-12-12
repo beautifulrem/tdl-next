@@ -123,6 +123,15 @@ pub(super) fn strip_v_prefix(raw: &str) -> &str {
     trimmed.strip_prefix('v').unwrap_or(trimmed)
 }
 
+fn require_tdln_release(tag: &str) -> Result<(), EngineError> {
+    if matches!(strip_v_prefix(tag), "0.1.0" | "0.1.0-rc.1" | "0.1.0-rc.2") {
+        return Err(EngineError::InvalidInput(format!(
+            "{tag} ships the legacy tdl binary. tdln starts at v0.1.1. Download tdl separately and set TDL_DATA_DIR to an isolated directory before running it"
+        )));
+    }
+    Ok(())
+}
+
 /// Picks the highest-semver non-draft release (pre-releases included); tags that are not
 /// valid semver are ignored.
 pub(super) fn select_newest_release(releases: Vec<GithubRelease>) -> Option<GithubRelease> {
@@ -161,6 +170,9 @@ async fn check_update_with_client(
         return Err(EngineError::Canceled);
     }
 
+    if let Some(tag) = &opts.target_version {
+        require_tdln_release(tag)?;
+    }
     let (asset_name, _) = asset_name_for(std::env::consts::OS, std::env::consts::ARCH)?;
     let release_url = build_release_url(
         app,
@@ -211,6 +223,7 @@ async fn check_update_with_client(
             "release tag does not match the requested version".into(),
         ));
     }
+    require_tdln_release(&release.tag_name)?;
     let current_version = opts
         .current_version
         .clone()

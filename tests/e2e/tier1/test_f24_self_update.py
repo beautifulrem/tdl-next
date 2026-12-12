@@ -114,6 +114,57 @@ def test_f24_t1_upgrade_alias_updates_user_writable_binary_without_root(
         local_runner.cleanup()
 
 
+@pytest.mark.parametrize("tag", ["v0.1.0", "v0.1.0-rc.1", "v0.1.0-rc.2"])
+def test_pre_rename_releases_are_identified_before_download(
+    runner: TdlRunner, sandbox: Sandbox, tag: str
+) -> None:
+    install_dir = sandbox.root / "legacy-version"
+    install_dir.mkdir()
+    target = install_dir / "tdln"
+    target.write_bytes(b"existing installation")
+    with MockUpdateServer(tag_name=tag) as server:
+        env = {
+            "TDLN_UPDATE_BASE_URL": server.base_url,
+            "TDLN_DOWNLOAD_BASE_URL": server.base_url,
+            "TDLN_API_BASE_URL": server.base_url,
+        }
+        result = runner.run(["update", "--version", tag, "--dry-run"], env=env)
+        result.assert_exit(2)
+        assert "v0.1.1" in result.stderr and "TDL_DATA_DIR" in result.stderr
+
+        commands = [
+            ["sh", "scripts/install.sh", "--version", tag, "--dir", str(install_dir)],
+        ]
+        if pwsh := shutil.which("pwsh"):
+            commands.append(
+                [
+                    pwsh,
+                    "-NoProfile",
+                    "-File",
+                    "scripts/install.ps1",
+                    "-Version",
+                    tag,
+                    "-InstallDir",
+                    str(install_dir),
+                ]
+            )
+        for command in commands:
+            proc = subprocess.run(
+                command,
+                cwd=_REPO_ROOT,
+                env={**sandbox.env(), **env},
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            assert proc.returncode != 0
+            message = proc.stdout + proc.stderr
+            assert "v0.1.1" in message and "TDL_DATA_DIR" in message, message
+        assert not request_paths(server)
+    assert target.read_bytes() == b"existing installation"
+
+
 def test_f24_t1_version_flag_fetches_specific_tag(
     runner: TdlRunner, sandbox: Sandbox
 ) -> None:

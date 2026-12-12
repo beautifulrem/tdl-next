@@ -7,6 +7,15 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+function Assert-TdlnRelease([string]$Tag) {
+    if ($Tag -match '^v?0\.1\.0(-rc\.[12])?$') {
+        Write-Host "$Tag ships the legacy tdl binary. tdln starts at v0.1.1." -ForegroundColor Red
+        Write-Host "Download tdl separately and set TDL_DATA_DIR to an isolated directory before running it." -ForegroundColor Red
+        exit 1
+    }
+}
+Assert-TdlnRelease $Version
+
 # Enable TLS 1.2 for Windows PowerShell 5.1 (desktop CLR)
 if ($PSVersionTable.PSVersion.Major -lt 6) {
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -122,6 +131,7 @@ if ($Version -match '[/\\\s]' -or $Version.Contains('..')) {
     Write-Host "Invalid release version tag: '$Version'." -ForegroundColor Red
     exit 1
 }
+Assert-TdlnRelease $Version
 Write-Host "Target version: $Version" -ForegroundColor Blue
 
 $ArchiveName = "${BinName}_Windows_${Arch}.zip"

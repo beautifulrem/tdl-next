@@ -50,7 +50,7 @@ Usage:
   install.sh [--version <TAG>] [--dir <PATH>] [--proxy [URL]] [--help]
 
 Options:
-  --version <TAG>   Install a specific release tag (default: latest stable release,
+  --version <TAG>   Install a tdln release (v0.1.1 or later, default: latest stable,
                     or the newest pre-release if no stable release exists)
   --dir <PATH>      Target installation directory (default: /usr/local/bin if writable/root,
                     otherwise $XDG_BIN_HOME or $HOME/.local/bin)
@@ -111,6 +111,17 @@ while [ $# -gt 0 ]; do
             ;;
     esac
 done
+
+require_tdln_release() {
+    case "${1#v}" in
+        0.1.0|0.1.0-rc.1|0.1.0-rc.2)
+            echo_red "$1 ships the legacy tdl binary. tdln starts at v0.1.1."
+            echo_red "Download tdl separately and set TDL_DATA_DIR to an isolated directory before running it."
+            exit 1
+            ;;
+    esac
+}
+require_tdln_release "$VERSION"
 
 if [ -n "$PROXY" ]; then
     case "$PROXY" in
@@ -292,6 +303,7 @@ case "$VERSION" in
         exit 1
         ;;
 esac
+require_tdln_release "$VERSION"
 echo_blue "Target version: $VERSION"
 
 ARCHIVE_NAME="${BIN_NAME}_${OS}_${ARCH}.tar.gz"

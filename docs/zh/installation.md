@@ -18,6 +18,8 @@
 
 两个安装脚本都会在解压前用 `tdln_checksums.txt` 核对压缩包的 SHA-256 摘要，且无需 root 或管理员权限。
 
+`tdln` 从 `v0.1.1` 开始发布。当前安装脚本和 `tdln update` 不支持 [v0.1.0](https://github.com/beautifulrem/tdl-next/releases/tag/v0.1.0)、[rc.1](https://github.com/beautifulrem/tdl-next/releases/tag/v0.1.0-rc.1) 和 [rc.2](https://github.com/beautifulrem/tdl-next/releases/tag/v0.1.0-rc.2)。这三个版本提供的程序名为 `tdl`，默认使用 `~/.tdl`。如需单独使用，请下载对应的 `tdl_*` 压缩包，根据 `tdl_checksums.txt` 校验后解压到独立目录。运行前将 `TDL_DATA_DIR` 设为专用的数据目录。
+
 ### macOS 与 Linux
 
 ```sh

@@ -248,7 +248,7 @@ tdln update [--dry-run] [-y] [-v TAG] [-f]
 tdln update --notify on|off
 ```
 
-检查或安装来自 `beautifulrem/tdl-next` 的已验证版本（`--dry-run`、`-y`/`--yes`、`-v`/`--version <TAG>`、`-f`/`--force`）。通过 npm、pnpm、Bun、Yarn、Cargo、Homebrew 或 Docker 安装时，`tdln update` 默认给出相应的更新方法。加 `--force` 会直接替换二进制。指定 `-v` 时，Docker 提示会使用对应的镜像标签。Homebrew 用户需要指定版本或 npm 用户需要预发布版时，请使用对应的发布归档。`--notify off` 为当前数据目录关闭[新版本提示](#新版本提示)，`--notify on` 重新打开（配合 `--json` 输出 `{"notify": true|false}`）。
+检查或安装来自 `beautifulrem/tdl-next` 的已验证版本（`--dry-run`、`-y`/`--yes`、`-v`/`--version <TAG>`、`-f`/`--force`）。通过 npm、pnpm、Bun、Yarn、Cargo、Homebrew 或 Docker 安装时，`tdln update` 默认给出相应的更新方法。加 `--force` 会直接替换二进制。指定 `-v` 时，Docker 提示会使用对应的镜像标签。Homebrew 用户需要指定版本或 npm 用户需要预发布版时，请使用对应的发布归档。`--notify off` 为当前数据目录关闭[新版本提示](#新版本提示)，`--notify on` 重新打开（配合 `--json` 输出 `{"notify": true|false}`）。 支持的最早 `tdln` 版本为 `v0.1.1`。旧版 `tdl` 的使用方式见[安装指南](installation.md#安装脚本)。
 
 更新程序会拒绝草稿版本，并在下载任何文件前核对返回的标签是否与选定版本一致。版本号开头的 `v` 可以省略。预发布版不发布到 npm。容器安装可拉取带 `v` 前缀的对应预发布标签。
 
