@@ -815,6 +815,37 @@ async fn switch_namespace_clears_stale_dialogs_and_rebinds_worker_engine() {
 }
 
 #[tokio::test]
+async fn network_refreshes_include_external_transfer_progress() {
+    let (_tmp, engine, storage) = setup_test_engine(None).await;
+    let cancel = CancelToken::new();
+    let mut worker = spawn_worker(engine, storage, TuiConfig::default(), cancel.clone());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        // Accounts are sent after the initial snapshot and task list.
+        while !matches!(
+            worker.update_rx.recv().await.expect("startup"),
+            WorkerUpdate::AccountsLoaded { .. }
+        ) {}
+        for command in [
+            UiCommand::RefreshNetworkMetrics,
+            UiCommand::RefreshNetworkDiagnostics,
+        ] {
+            worker.cmd_tx.send(command).await.expect("refresh network");
+            loop {
+                match worker.update_rx.recv().await.expect("refresh update") {
+                    WorkerUpdate::TasksLoaded { .. } => break,
+                    WorkerUpdate::AccountsLoaded { .. } => panic!("unexpected account refresh"),
+                    _ => {}
+                }
+            }
+        }
+    })
+    .await
+    .expect("network polls and manual refresh must load persisted task progress");
+    cancel.cancel();
+    let _ = worker.join_handle.await;
+}
+
+#[tokio::test]
 async fn refresh_tasks_updates_tasks_without_reloading_accounts() {
     let (_tmp, engine, storage) = setup_test_engine(None).await;
     let cancel = CancelToken::new();

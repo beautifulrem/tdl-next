@@ -252,11 +252,14 @@ impl Worker {
                 });
             }
             UiCommand::RefreshNetworkMetrics => {
+                // Transfers in other processes only report progress through storage.
+                self.request_refresh();
                 self.spawn(|c| async move {
                     refresh_network_metrics(&c).await;
                 });
             }
             UiCommand::RefreshNetworkDiagnostics => {
+                self.request_refresh();
                 let ntp = self.ntp.clone();
                 self.spawn(move |c| async move {
                     refresh_network(&c, ntp.as_deref()).await;
