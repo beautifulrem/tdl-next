@@ -463,6 +463,28 @@ impl EngineHandle {
         Ok(current)
     }
 
+    /// An injected backend can serve several namespaces until a stored
+    /// session or login binds it to the configured one.
+    pub(crate) fn validate_transfer_namespace(
+        &self,
+        namespace: &tdl_core::Namespace,
+    ) -> Result<(), EngineError> {
+        let active = &self.config().app.namespace;
+        if namespace != active
+            && self
+                .inner
+                .session_binding
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_some()
+        {
+            return Err(EngineError::InvalidInput(format!(
+                "transfer namespace '{namespace}' does not match the open session '{active}'"
+            )));
+        }
+        Ok(())
+    }
+
     pub(crate) async fn ensure_current_session(&self) -> Result<(), EngineError> {
         if self
             .inner

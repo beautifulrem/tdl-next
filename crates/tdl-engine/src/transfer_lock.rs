@@ -51,6 +51,7 @@ impl crate::EngineHandle {
         namespace: &tdl_core::Namespace,
         cancel: &CancelToken,
     ) -> Result<TransferLocks, EngineError> {
+        self.validate_transfer_namespace(namespace)?;
         let locks = TransferLocks {
             _global: acquire_shared_transfer_lock(
                 transfer_lock_path(self.storage(), self.config()),

@@ -135,6 +135,74 @@ async fn resume_rejects_stale_clone_staging() {
 }
 
 #[tokio::test]
+async fn bound_session_cannot_use_another_namespaces_upload_receipt() {
+    use crate::{DownloadOptions, ForwardOptions, UploadOptions};
+
+    let tmp = tempdir().expect("tempdir");
+    let work = Namespace::new("work").expect("namespace");
+    let engine = open_in_mem_engine(
+        &tmp.path().join("state"),
+        AppConfig {
+            namespace: work.clone(),
+            ..Default::default()
+        },
+    )
+    .await;
+    let source = tmp.path().join("source.bin");
+    std::fs::write(&source, b"selected account").expect("source");
+    let mut opts = UploadOptions {
+        paths: vec![source.clone()],
+        chat: Some("target".into()),
+        ..Default::default()
+    };
+    // Injected engines can serve multiple namespaces until bound to a login.
+    let prior = engine
+        .submit_upload(opts.clone(), engine.cancel_token())
+        .await
+        .expect("default receipt");
+    assert_eq!(prior.uploaded.len(), 1);
+    let revision = engine
+        .storage()
+        .session_revision(&work)
+        .await
+        .expect("revision");
+    engine.bind_session(Some(1234), revision);
+    opts.remove = true;
+    let result = engine
+        .submit_upload(opts.clone(), engine.cancel_token())
+        .await;
+    assert!(
+        matches!(&result, Err(EngineError::InvalidInput(reason)) if reason.contains("namespace")),
+        "{result:?}"
+    );
+    assert!(source.is_file());
+    assert!(
+        engine
+            .preview_upload(opts, engine.cancel_token())
+            .await
+            .is_err()
+    );
+    let download = DownloadOptions::default();
+    assert!(matches!(
+        engine.preview_download(download, engine.cancel_token()).await,
+        Err(EngineError::InvalidInput(reason)) if reason.contains("namespace")
+    ));
+    assert!(matches!(
+        engine.submit_forward(ForwardOptions { dry_run: true, ..Default::default() }, engine.cancel_token()).await,
+        Err(EngineError::InvalidInput(reason)) if reason.contains("namespace")
+    ));
+    assert!(
+        engine
+            .storage()
+            .list_tasks(Some(&work), None)
+            .await
+            .expect("tasks")
+            .is_empty()
+    );
+    engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
 async fn unclaimed_transfer_cancel_does_not_mutate_foreign_or_active_tasks() {
     let tmp = tempdir().expect("tempdir");
     let data_dir = tmp.path().join("state");

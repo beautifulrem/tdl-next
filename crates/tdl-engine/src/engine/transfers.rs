@@ -307,6 +307,7 @@ impl EngineHandle {
         mut req: KernelDownloadRequest,
         cancel: CancelToken,
     ) -> Result<KernelDownloadResult, EngineError> {
+        self.validate_transfer_namespace(&req.namespace)?;
         // Clone forwards stage into data_dir/staging/clone_* temp dirs (also true for tasks
         // written by older versions); such rows must never be resurrected as downloads.
         let staging_root = self.config().app.data_dir.join("staging");
@@ -349,6 +350,7 @@ impl EngineHandle {
         if cancel.is_cancelled() || self.inner.root_cancel.is_cancelled() {
             return Err(EngineError::Canceled);
         }
+        self.validate_transfer_namespace(&req.namespace)?;
         let task_id = req.task_id.unwrap_or_default();
 
         let base_dir = req.base_dir.clone();
@@ -434,6 +436,7 @@ impl EngineHandle {
         checks: Option<crate::scheduler::UploadChecks>,
         cancel: CancelToken,
     ) -> Result<UploadedFileHandle, EngineError> {
+        self.validate_transfer_namespace(&req.namespace)?;
         let task_id = req.task_id.unwrap_or_default();
         req.task_id = Some(task_id);
         let pause_on_cancel = req.pause_on_cancel;

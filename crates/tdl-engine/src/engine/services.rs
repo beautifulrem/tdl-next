@@ -42,6 +42,7 @@ impl EngineHandle {
         opts: DownloadOptions,
         cancel: CancelToken,
     ) -> Result<(Vec<DownloadPreviewItem>, DownloadSummary), EngineError> {
+        self.validate_transfer_namespace(&opts.namespace)?;
         self.ensure_current_session().await?;
         let mut items = Vec::new();
         let summary =
@@ -80,6 +81,7 @@ impl EngineHandle {
         opts: UploadOptions,
         cancel: CancelToken,
     ) -> Result<(Vec<UploadPreviewItem>, UploadSummary), EngineError> {
+        self.validate_transfer_namespace(&opts.namespace)?;
         self.ensure_current_session().await?;
         let mut items = Vec::new();
         let summary =
@@ -95,6 +97,7 @@ impl EngineHandle {
         cancel: CancelToken,
     ) -> Result<ForwardSummary, EngineError> {
         if opts.dry_run {
+            self.validate_transfer_namespace(&opts.namespace)?;
             self.ensure_current_session().await?;
             return crate::services::forward::submit_forward(self, opts, cancel).await;
         }
