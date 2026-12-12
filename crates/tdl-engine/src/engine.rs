@@ -156,6 +156,7 @@ pub(crate) struct EngineInner {
     pub(crate) kernel: TransferKernel,
     pub(crate) bus: EngineEventBus,
     pub(crate) root_cancel: CancelToken,
+    peer_owner: StdMutex<Option<i64>>,
     active_tasks: StdMutex<HashMap<TransferId, ActiveTaskEntry>>,
     active_download_paths: StdMutex<HashSet<DestCollisionKey>>,
     active_retry_keys: StdMutex<HashSet<String>>,
@@ -230,6 +231,7 @@ impl EngineHandle {
                 kernel,
                 bus,
                 root_cancel: CancelToken::new(),
+                peer_owner: StdMutex::new(None),
                 active_tasks: StdMutex::new(HashMap::new()),
                 active_download_paths: StdMutex::new(HashSet::new()),
                 active_retry_keys: StdMutex::new(HashSet::new()),
@@ -256,6 +258,7 @@ impl EngineHandle {
             () = cancel.cancelled() => return Err(EngineError::Canceled),
             res = storage.load_session_rehydrated(&secrets, &config.app.namespace) => res?,
         };
+        let peer_owner = loaded.as_ref().and_then(|(_, creds)| creds.user_id);
         let session = match loaded {
             Some((snapshot, creds)) => {
                 if matches!(config.app.app_profile, AppProfile::Builtin { .. })
@@ -324,7 +327,10 @@ impl EngineHandle {
             res = open_fut => res,
         };
         match res {
-            Ok(engine) => Ok((engine, backend)),
+            Ok(engine) => {
+                engine.bind_peer_owner(peer_owner);
+                Ok((engine, backend))
+            }
             Err(err) => {
                 backend.shutdown().await;
                 Err(err)
@@ -409,23 +415,29 @@ impl EngineHandle {
         self.inner.pool.telemetry().await
     }
 
+    // Only a loaded session or a successful login on this backend can establish ownership.
+    pub(crate) fn bind_peer_owner(&self, owner: Option<i64>) {
+        *self
+            .inner
+            .peer_owner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = owner;
+    }
+
     /// Best-effort persistence of peers resolved into the backend session during this process.
     ///
     /// This never fails the caller: errors are logged and swallowed. It is intentionally skipped
     /// for namespaces without an authorized account record.
     pub async fn persist_resolved_peers(&self) {
         let ns = &self.inner.config.app.namespace;
-        let authorized = match self.inner.storage.get_namespace(ns).await {
-            Ok(Some(record)) => record.user_id.is_some(),
-            Ok(None) => false,
-            Err(err) => {
-                tracing::debug!(error = %err, "failed to inspect namespace before peer persistence");
-                false
-            }
-        };
-        if !authorized {
+        let owner = *self
+            .inner
+            .peer_owner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let Some(owner) = owner else {
             return;
-        }
+        };
         let snapshot = match self.inner.backend.snapshot_session().await {
             Ok(snapshot) => snapshot,
             Err(err) => {
@@ -440,7 +452,7 @@ impl EngineHandle {
         if let Err(err) = self
             .inner
             .storage
-            .upsert_peers(ns, peers, now_unix_ms())
+            .upsert_peers_for_account(ns, owner, peers, now_unix_ms())
             .await
         {
             tracing::debug!(error = %err, "failed to persist resolved peers");

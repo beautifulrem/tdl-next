@@ -301,6 +301,7 @@ async fn persist_auth_session(
     )
     .await?;
 
+    engine.bind_peer_owner(Some(outcome.user_id));
     Ok(AuthSessionInfo {
         namespace: ns.clone(),
         user_id: outcome.user_id,

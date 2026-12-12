@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Closing a session after `recover` no longer merges the previous account's cached peers into the restored namespace.
 - Known-size downloads verify each recorded chunk before reuse. A damaged middle chunk is fetched again even when the staging file's length and first 4 KiB still match. Recovery also verifies a renamed file before marking the download complete.
 - `tdln dl --rewrite-ext` sniffs the completed staging file and publishes directly at the rewritten name: a conflicting target is left intact, no intermediate unrevised file is published or deleted, and the staged bytes are kept so a known-size retry completes without re-downloading.
 - `tdln dl --rewrite-ext` inside one batch no longer lets a later item overwrite an earlier item's rewritten (or same-named) destination; the colliding item fails with a duplicate-destination error and keeps its staged bytes.

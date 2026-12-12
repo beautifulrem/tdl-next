@@ -116,6 +116,14 @@ pub(crate) async fn recover(
     })
     .await
     .map_err(|e| EngineError::Io(format!("backup read task panicked: {e}")))??;
+    // The backend predates the import. Do not merge its cached peers into a restored
+    // snapshot at shutdown, even if it belongs to the same user.
+    if bundle
+        .namespaces
+        .contains_key(engine.config().app.namespace.as_str())
+    {
+        engine.bind_peer_owner(None);
+    }
     Ok(
         BackupManager::import_bundle(engine.storage(), engine.secrets(), &bundle, now_unix_ms())
             .await?,

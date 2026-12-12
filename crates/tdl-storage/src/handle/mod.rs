@@ -309,8 +309,23 @@ impl StorageHandle {
         now_ms: i64,
     ) -> Result<(), StorageError> {
         let namespace = namespace.clone();
-        self.run_write(move |conn, _| upsert_peers_tx(conn, &namespace, &peers, now_ms))
+        self.run_write(move |conn, _| upsert_peers_tx(conn, &namespace, None, &peers, now_ms))
             .await
+    }
+
+    /// Writes a backend's peer cache only if the namespace still belongs to that account.
+    pub async fn upsert_peers_for_account(
+        &self,
+        namespace: &Namespace,
+        owner: i64,
+        peers: Vec<CachedPeerRecord>,
+        now_ms: i64,
+    ) -> Result<(), StorageError> {
+        let namespace = namespace.clone();
+        self.run_write(move |conn, _| {
+            upsert_peers_tx(conn, &namespace, Some(owner), &peers, now_ms)
+        })
+        .await
     }
 
     /// Saves non-secret DC endpoint mappings for a namespace (ZERO `auth_key` columns).

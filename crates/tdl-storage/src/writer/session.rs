@@ -197,11 +197,18 @@ fn upsert_peers_in_tx(
 pub(crate) fn upsert_peers_tx(
     conn: &mut Connection,
     ns: &Namespace,
+    owner: Option<i64>,
     peers: &[CachedPeerRecord],
     now_ms: i64,
 ) -> Result<(), StorageError> {
     with_immediate_tx(conn, |tx| {
-        ensure_namespace_in_tx(tx, ns, "builtin", None, 2, now_ms)?;
+        if let Some(owner) = owner {
+            if query_namespace(tx, ns.as_str())?.and_then(|rec| rec.user_id) != Some(owner) {
+                return Ok(());
+            }
+        } else {
+            ensure_namespace_in_tx(tx, ns, "builtin", None, 2, now_ms)?;
+        }
         upsert_peers_in_tx(tx, ns, peers, now_ms)
     })
 }

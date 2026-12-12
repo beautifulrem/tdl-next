@@ -4,19 +4,17 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 import pytest
 import zstandard as zstd
 
 from conftest import Sandbox
-from harness.mock_dc_client import MultiDcMockCluster
-from helpers_cluster import bootstrap_authenticated_cluster
+from harness.cli import TdlRunner
+from harness.mock_dc_client import MockUser, MultiDcMockCluster
+from helpers_cluster import bootstrap_authenticated_cluster, seed_file
 from helpers_state import assert_mode_secure, find_sqlite_dbs
-
-if TYPE_CHECKING:
-    from harness.cli import TdlRunner
 
 pytestmark = pytest.mark.tier1
 
@@ -57,9 +55,34 @@ def test_f11_t1_backup_default_filename_in_workdir(
 
     backups = list(sandbox.workdir.glob("*.backup.tdln"))
     assert len(backups) == 1, f"Expected 1 default backup file, found {backups}"
-    assert re.match(r"^\d{4}-\d{2}-\d{2}-\d{2}_\d{2}_\d{2}\.backup\.tdln$", backups[0].name)
+    assert re.match(
+        r"^\d{4}-\d{2}-\d{2}-\d{2}_\d{2}_\d{2}\.backup\.tdln$", backups[0].name
+    )
     decoded = _decode_backup(backups[0])
     assert "default" in json.dumps(decoded)
+
+
+def test_recover_replaces_the_owner_of_an_existing_namespace(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    with MultiDcMockCluster() as cluster:
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        seed_file(cluster, file_id=12001, dc_id=2, size=4096, seed=94, msg_id=11)
+        runner.run(
+            ["dl", "-u", "https://t.me/c/2001/11", "-d", str(sandbox.workdir / "out")],
+            env=env,
+            check=True,
+        )
+        other = Sandbox.create(sandbox.root / "other")
+        second = TdlRunner(runner.bin_path, other)
+        cluster.state.self_user = MockUser(id=2002, username="other", access_hash=321)
+        other_env = bootstrap_authenticated_cluster(second, cluster)
+        archive = other.workdir / "other.backup.tdln"
+        second.run(["backup", "-d", str(archive)], env=other_env, check=True)
+        runner.run(["recover", "-f", str(archive)], env=env, check=True)
+        with sqlite3.connect(find_sqlite_dbs(sandbox)[0]) as db:
+            assert db.execute("SELECT user_id FROM namespaces").fetchall() == [(2002,)]
+            assert db.execute("SELECT peer_id FROM peer_cache").fetchall() == [(2002,)]
 
 
 def test_f11_t1_recover_restores_multiple_namespaces_from_backup(

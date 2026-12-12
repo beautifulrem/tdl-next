@@ -457,6 +457,15 @@ async fn user_switch_and_secretless_recover_purge_stale_peers_secrets_and_update
         )
         .await
         .expect("save user 2002");
+    storage
+        .upsert_peers_for_account(
+            &ns,
+            1001,
+            snap_u1.peers.iter().map(CachedPeerRecord::from).collect(),
+            201,
+        )
+        .await
+        .expect("stale backend shutdown");
     let peers_switched = query_peer_rows(storage.db_path(), &ns);
     assert_eq!(peers_switched.len(), 1);
     assert_eq!(peers_switched[0].0, 2002);
