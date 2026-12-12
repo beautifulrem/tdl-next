@@ -153,6 +153,30 @@ fn try_lock_item_file(path: &Path, file: std::fs::File) -> Result<Option<ItemLoc
 }
 
 pub(crate) fn try_item_lock(path: &Path) -> Result<Option<ItemLock>, EngineError> {
+    #[cfg(windows)]
+    return retry_pending_delete(|| try_item_lock_once(path));
+    #[cfg(not(windows))]
+    try_item_lock_once(path)
+}
+
+// Windows can refuse a new open until the last handle to the previous lock
+// closes. Retry the entire operation so we release our own handles first.
+#[cfg(any(windows, test))]
+fn retry_pending_delete<T>(
+    mut attempt: impl FnMut() -> Result<T, EngineError>,
+) -> Result<T, EngineError> {
+    for delay in [1, 2, 4, 8, 16, 32, 64] {
+        match attempt() {
+            Err(EngineError::Io(_) | EngineError::PermissionDenied(_)) => {
+                std::thread::sleep(Duration::from_millis(delay));
+            }
+            result => return result,
+        }
+    }
+    attempt()
+}
+
+fn try_item_lock_once(path: &Path) -> Result<Option<ItemLock>, EngineError> {
     // A previous owner can unlink between open and path verification.
     let Some(file) = tdl_storage::try_open_secure_rw(path)? else {
         return Ok(None);
@@ -251,6 +275,27 @@ pub(crate) async fn try_exclusive_transfer_lock(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_deletion_retries_are_bounded_and_preserve_real_errors() {
+        let mut attempts = 0;
+        let result = retry_pending_delete(|| {
+            attempts += 1;
+            match attempts {
+                1 => Err(EngineError::Io("pending delete".into())),
+                2 => Err(EngineError::PermissionDenied("pending delete".into())),
+                _ => Ok(42),
+            }
+        });
+        assert_eq!(result.expect("lock reopened"), 42);
+        let mut attempts = 0;
+        let result = retry_pending_delete(|| {
+            attempts += 1;
+            Err::<(), _>(EngineError::PermissionDenied("denied".into()))
+        });
+        assert!(matches!(result, Err(EngineError::PermissionDenied(_))));
+        assert_eq!(attempts, 8);
+    }
 
     #[cfg(unix)]
     #[test]
