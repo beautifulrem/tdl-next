@@ -1,6 +1,7 @@
 """Exercise report calculations with deterministic subprocess measurements."""
 
 import json
+import subprocess
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -10,7 +11,7 @@ from unittest.mock import patch
 import run_benchmarks as runner
 
 
-def measure(scenario, *outputs):
+def measure(scenario, *outputs, metrics=None):
     spec = next(s for s in runner.SCENARIOS if s.id == scenario)
     spec = replace(spec, warmup=1, runs=len(outputs) - 1)
     records = [
@@ -27,6 +28,9 @@ def measure(scenario, *outputs):
         }
         for size, extra in outputs
     ]
+    if metrics is not None:
+        for record, overrides in zip(records, metrics, strict=True):
+            record.update(overrides)
     with (
         TemporaryDirectory() as tmp,
         patch.object(runner, "run_timed_subprocess", side_effect=records),
@@ -36,6 +40,65 @@ def measure(scenario, *outputs):
 
 
 class ReportTests(unittest.TestCase):
+    def test_unavailable_metrics_do_not_appear_as_zero(self):
+        with (
+            patch.object(Path, "is_file", return_value=False),
+            patch.object(runner, "resource", None),
+            patch.object(
+                runner.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess([], 0, "", ""),
+            ),
+        ):
+            sample = runner.run_timed_subprocess(["bench"], {}, Path("."))
+        keys = (
+            "cpu_total_s",
+            "peak_rss_mib",
+            "footprint_mib",
+            "instructions",
+            "cycles",
+        )
+        missing = {key: sample[key] for key in keys}
+        self.assertTrue(all(value is None for value in missing.values()))
+        output = 1 << 20, {}
+        result = measure("S4_dl_1mib", output, output, metrics=[{}, missing])
+        for key in ("peak_rss_mib", "footprint_mib", "cpu_per_op_ms", "cpu_per_gib_s"):
+            self.assertIsNone(result[key])
+        self.assertIsNone(result["instructions_median"])
+        self.assertIn(
+            " | - | - | - | ", runner.format_markdown_table([result], "synthetic")
+        )
+
+    def test_missing_rss_is_excluded_from_summary(self):
+        result = measure(
+            "S4_dl_1mib",
+            *((1 << 20, {}),) * 4,
+            metrics=[
+                {},
+                {"peak_rss_mib": 4},
+                {"peak_rss_mib": None},
+                {"peak_rss_mib": 6},
+            ],
+        )
+        self.assertEqual(result["peak_rss_mib"]["median"], 5)
+
+    def test_incomplete_time_output_preserves_available_measurements(self):
+        bsd = runner.parse_bsd_time("1.0 real 0.2 user 0.3 sys")
+        if bsd is None:
+            self.fail("missing BSD timing data")
+        self.assertEqual(bsd["cpu_total_s"], 0.5)
+        self.assertIsNone(bsd["peak_rss_mib"])
+        gnu = runner.parse_gnu_time(
+            "User time (seconds): 0\nSystem time (seconds): 0\n"
+            "Maximum resident set size (kbytes): 2048",
+            1,
+        )
+        if gnu is None:
+            self.fail("missing GNU timing data")
+        self.assertEqual(gnu["cpu_total_s"], 0)
+        self.assertEqual(gnu["peak_rss_mib"], 2)
+        self.assertIsNone(gnu["footprint_mib"])
+
     def test_batch_cpu_uses_operations_for_latency_and_full_payload_for_cost(self):
         output = 200 * 512 * 2, {}
         result = measure("S9_sqlite_wal_200ops", output, output)

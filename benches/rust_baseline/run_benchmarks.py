@@ -96,10 +96,10 @@ def stats_summary(values: list[float]) -> dict[str, float]:
     }
 
 
-def parse_bsd_time(stderr_text: str) -> dict[str, float] | None:
+def parse_bsd_time(stderr_text: str) -> dict[str, float | None] | None:
     m_time = TIME_BSD_REAL_USER_SYS_RE.search(stderr_text)
     m_rss = TIME_BSD_MAX_RSS_RE.search(stderr_text)
-    if not m_time or not m_rss:
+    if not m_time:
         return None
     m_fp = TIME_BSD_FOOTPRINT_RE.search(stderr_text)
     m_ins = TIME_BSD_INSTR_RE.search(stderr_text)
@@ -112,18 +112,18 @@ def parse_bsd_time(stderr_text: str) -> dict[str, float] | None:
         "cpu_user_s": user_s,
         "cpu_sys_s": sys_s,
         "cpu_total_s": user_s + sys_s,
-        "peak_rss_mib": int(m_rss.group(1)) / (1024.0 * 1024.0),
-        "footprint_mib": int(m_fp.group(1)) / (1024.0 * 1024.0) if m_fp else 0.0,
-        "instructions": float(int(m_ins.group(1))) if m_ins else 0.0,
-        "cycles": float(int(m_cyc.group(1))) if m_cyc else 0.0,
+        "peak_rss_mib": int(m_rss.group(1)) / 1024**2 if m_rss else None,
+        "footprint_mib": int(m_fp.group(1)) / 1024**2 if m_fp else None,
+        "instructions": float(m_ins.group(1)) if m_ins else None,
+        "cycles": float(m_cyc.group(1)) if m_cyc else None,
     }
 
 
-def parse_gnu_time(stderr_text: str, wall_s: float) -> dict[str, float] | None:
+def parse_gnu_time(stderr_text: str, wall_s: float) -> dict[str, float | None] | None:
     m_user = TIME_GNU_USER_RE.search(stderr_text)
     m_sys = TIME_GNU_SYS_RE.search(stderr_text)
     m_rss = TIME_GNU_MAX_RSS_KIB_RE.search(stderr_text)
-    if not m_user or not m_sys or not m_rss:
+    if not m_user or not m_sys:
         return None
     user_s = float(m_user.group(1))
     sys_s = float(m_sys.group(1))
@@ -132,10 +132,10 @@ def parse_gnu_time(stderr_text: str, wall_s: float) -> dict[str, float] | None:
         "cpu_user_s": user_s,
         "cpu_sys_s": sys_s,
         "cpu_total_s": user_s + sys_s,
-        "peak_rss_mib": int(m_rss.group(1)) / 1024.0,
-        "footprint_mib": 0.0,
-        "instructions": 0.0,
-        "cycles": 0.0,
+        "peak_rss_mib": int(m_rss.group(1)) / 1024.0 if m_rss else None,
+        "footprint_mib": None,
+        "instructions": None,
+        "cycles": None,
     }
 
 
@@ -185,23 +185,22 @@ def run_timed_subprocess(
         parsed = parse_gnu_time(proc.stderr, wall_s)
 
     if parsed is None:
+        user_s = sys_s = cpu_s = None
         if ru_before is not None and ru_after is not None:
             user_s = max(0.0, ru_after.ru_utime - ru_before.ru_utime)
             sys_s = max(0.0, ru_after.ru_stime - ru_before.ru_stime)
-        else:
-            user_s = 0.0
-            sys_s = 0.0
-        # RUSAGE_CHILDREN.ru_maxrss is cumulative across the process lifetime,
-        # not per-command, so report 0.0 when external `time` is unavailable.
+            cpu_s = user_s + sys_s
+        # RUSAGE_CHILDREN.ru_maxrss includes earlier children. It cannot
+        # provide a separate high-water mark for this particular command.
         parsed = {
             "real_s": wall_s,
             "cpu_user_s": user_s,
             "cpu_sys_s": sys_s,
-            "cpu_total_s": user_s + sys_s,
-            "peak_rss_mib": 0.0,
-            "footprint_mib": 0.0,
-            "instructions": 0.0,
-            "cycles": 0.0,
+            "cpu_total_s": cpu_s,
+            "peak_rss_mib": None,
+            "footprint_mib": None,
+            "instructions": None,
+            "cycles": None,
         }
 
     return {**parsed, "wall_ms": wall_s * 1000.0, "stdout": proc.stdout}
@@ -219,6 +218,7 @@ def make_clean_env(home_dir: Path) -> dict[str, str]:
             env.pop(k, None)
     env["HOME"] = str(home_dir)
     env["TMPDIR"] = str(home_dir)
+    env["LC_ALL"] = "C"
     env["TDLN_NO_SYSTEM_PROXY"] = "1"
     env["TDLN_DISABLE_KEYRING"] = "1"
     env["TDLN_NO_UPDATE_CHECK"] = "1"
@@ -244,7 +244,7 @@ def run_rust_scenario(
         )
 
     total_runs = spec.warmup + spec.runs
-    samples: list[dict[str, float]] = []
+    samples: list[dict[str, float | None]] = []
     last_extra: dict[str, Any] = {}
     resumed_samples: list[int] = []
     frame_samples_ms: list[float] = []
@@ -266,9 +266,10 @@ def run_rust_scenario(
             sec_per_op = op_ms / 1000.0
             tp_mib_s = 0.0
             ops_s = 1.0 / sec_per_op if sec_per_op > 0 else 0.0
-            cpu_per_op_ms = res["cpu_total_s"] * 1000.0
-            cpu_per_gib_s = 0.0
+            payload_bytes = 0
+            iterations = 1
         else:
+            iterations = spec.iters
             cmd = [
                 str(bench_bin),
                 "--scenario",
@@ -305,13 +306,12 @@ def run_rust_scenario(
                 else 0.0
             )
             ops_s = (spec.ops_per_iter / sec_per_op) if sec_per_op > 0 else 0.0
-            cpu_per_iter_s = res["cpu_total_s"] / spec.iters
+        cpu_per_op_ms = cpu_per_gib_s = None
+        if res["cpu_total_s"] is not None:
+            cpu_per_iter_s = res["cpu_total_s"] / iterations
             cpu_per_op_ms = cpu_per_iter_s * 1000.0 / spec.ops_per_iter
-            cpu_per_gib_s = (
-                cpu_per_iter_s / (payload_bytes / (1024.0**3))
-                if payload_bytes > 0
-                else 0.0
-            )
+            if payload_bytes > 0:
+                cpu_per_gib_s = cpu_per_iter_s / (payload_bytes / (1024.0**3))
 
         if run_home is not None:
             shutil.rmtree(run_home, ignore_errors=True)
@@ -346,22 +346,18 @@ def run_rust_scenario(
             frame_max_ms=frames["max"],
         )
 
-    return {
+    result: dict[str, Any] = {
         "spec": asdict(spec),
         "runs": len(samples),
-        "op_ms": stats_summary([s["op_ms"] for s in samples]),
-        "subproc_wall_ms": stats_summary([s["subproc_wall_ms"] for s in samples]),
-        "throughput_mib_s": stats_summary([s["throughput_mib_s"] for s in samples]),
-        "ops_per_s": stats_summary([s["ops_per_s"] for s in samples]),
-        "cpu_total_s": stats_summary([s["cpu_total_s"] for s in samples]),
-        "cpu_per_op_ms": stats_summary([s["cpu_per_op_ms"] for s in samples]),
-        "cpu_per_gib_s": stats_summary([s["cpu_per_gib_s"] for s in samples]),
-        "peak_rss_mib": stats_summary([s["peak_rss_mib"] for s in samples]),
-        "footprint_mib": stats_summary([s["footprint_mib"] for s in samples]),
-        "instructions_median": statistics.median([s["instructions"] for s in samples]),
-        "cycles_median": statistics.median([s["cycles"] for s in samples]),
         "extra": last_extra,
     }
+    for key in samples[0]:
+        values = [v for sample in samples if (v := sample[key]) is not None]
+        if key in ("instructions", "cycles"):
+            result[f"{key}_median"] = statistics.median(values) if values else None
+        else:
+            result[key] = stats_summary(values) if values else None
+    return result
 
 
 def run_hyperfine_cli_check(
@@ -504,6 +500,10 @@ def collect_metadata(repo_root: Path) -> dict[str, str]:
     }
 
 
+def format_median(stats: dict[str, float] | None, decimals: int, unit: str = "") -> str:
+    return "-" if stats is None else f"{stats['median']:.{decimals}f}{unit}"
+
+
 def format_markdown_table(rust_results: list[dict[str, Any]], tier: str) -> str:
     rows = [r for r in rust_results if r["spec"]["tier"] == tier]
     if not rows:
@@ -521,9 +521,7 @@ def format_markdown_table(rust_results: list[dict[str, Any]], tier: str) -> str:
             if tp_mib > 0
             else (f"{ops_s:.0f} ops/s" if ops_s > 0 else "-")
         )
-        cpu_gib = (
-            f"{r['cpu_per_gib_s']['median']:.3f}" if spec["payload_bytes"] > 0 else "-"
-        )
+        cpu_gib = format_median(r["cpu_per_gib_s"], 3)
         extra = r.get("extra", {})
         note_bits = []
         if "frame_median_ms" in extra:
@@ -539,8 +537,8 @@ def format_markdown_table(rust_results: list[dict[str, Any]], tier: str) -> str:
         lines.append(
             f"| `{spec['id']}` | {r['runs']} | {r['op_ms']['median']:.2f} | "
             f"{r['op_ms']['p95']:.2f} | {r['op_ms']['stddev']:.2f} | {tp_str} | "
-            f"{r['cpu_per_op_ms']['median']:.3f} | {cpu_gib} | "
-            f"{r['peak_rss_mib']['median']:.2f} | {notes} |"
+            f"{format_median(r['cpu_per_op_ms'], 3)} | {cpu_gib} | "
+            f"{format_median(r['peak_rss_mib'], 2)} | {notes} |"
         )
     return "\n".join(lines)
 
@@ -664,8 +662,8 @@ def main() -> int:
             print(
                 f"    rust median={r_res['op_ms']['median']:.2f}ms "
                 f"p95={r_res['op_ms']['p95']:.2f}ms "
-                f"cpu/op={r_res['cpu_per_op_ms']['median']:.3f}ms "
-                f"rss={r_res['peak_rss_mib']['median']:.2f}MiB",
+                f"cpu/op={format_median(r_res['cpu_per_op_ms'], 3, 'ms')} "
+                f"rss={format_median(r_res['peak_rss_mib'], 2, 'MiB')}",
                 file=sys.stderr,
                 flush=True,
             )
