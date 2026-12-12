@@ -80,7 +80,7 @@ pub struct ServeConfig {
     pub bind_addr: SocketAddr,
     /// Explicit opt-in required before binding any non-loopback IP address (`false` by default).
     pub allow_non_loopback: bool,
-    /// Account namespace used when `auth_mode` is [`ServeAuthMode::StoreOrGenerate`].
+    /// Stored tokens must use the serving engine's namespace. Ignored for ephemeral tokens.
     pub namespace: Namespace,
     /// Bearer token provisioning mode.
     pub auth_mode: ServeAuthMode,

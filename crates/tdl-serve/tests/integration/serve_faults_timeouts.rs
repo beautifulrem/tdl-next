@@ -17,6 +17,73 @@ use crate::common::{
 };
 
 #[tokio::test]
+async fn serving_requires_the_engine_that_locked_the_session() {
+    use tdl_core::Namespace;
+    use tdl_engine::{EngineHandle, ServeSession};
+    use tdl_serve::ServeError;
+
+    let cluster = MockTelegramCluster::start().await;
+    let (_tmp, owner, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let mut cfg = owner.config().clone();
+    cfg.app.namespace = Namespace::new("other").expect("namespace");
+    let other = EngineHandle::open(
+        cfg,
+        owner.storage().clone(),
+        owner.secrets().clone(),
+        backend.clone(),
+        backend.clone(),
+    )
+    .await
+    .expect("shared store");
+    let session = || ServeSession::from_allowlist(&owner, ServeAllowlist::new([]));
+    let other_config = ServeConfig {
+        namespace: other.config().app.namespace.clone(),
+        auth_mode: ServeAuthMode::StoreOrGenerate,
+        ..test_serve_config()
+    };
+    let wrong_engine = start_serve_session(
+        other.clone(),
+        session().await.expect("session"),
+        other_config.clone(),
+    )
+    .await;
+    assert!(matches!(wrong_engine, Err(ServeError::InvalidConfig(_))));
+    let wrong_token = start_serve_session(
+        owner.clone(),
+        session().await.expect("session"),
+        other_config,
+    )
+    .await;
+    assert!(matches!(wrong_token, Err(ServeError::InvalidConfig(_))));
+    assert!(
+        owner
+            .secrets()
+            .load_serve_token(&other.config().app.namespace)
+            .is_err()
+    );
+
+    let handle = start_serve_session(
+        owner.clone(),
+        session().await.expect("session"),
+        test_serve_config(),
+    )
+    .await
+    .expect("matching engine clone");
+    assert!(matches!(
+        owner.logout(None).await,
+        Err(tdl_engine::EngineError::InvalidInput(_))
+    ));
+    handle.shutdown().await.expect("server shutdown");
+    assert!(matches!(
+        owner.logout(None).await,
+        Err(tdl_engine::EngineError::NotFound(_))
+    ));
+    other.shutdown().await.expect("other shutdown");
+    owner.shutdown().await.expect("owner shutdown");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
 async fn serve_fault_injection_refresh_migrate_flood_cdn_and_midstream_abort() {
     let cluster = MockTelegramCluster::start().await;
     let payload = MockTelegramCluster::deterministic_bytes(600_000, 0x7E);

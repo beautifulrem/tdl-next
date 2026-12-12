@@ -159,6 +159,10 @@ impl std::fmt::Debug for TakeoutLease {
 }
 
 impl TakeoutLease {
+    pub(crate) fn uses_backend(&self, backend: &Arc<dyn MtprotoBackend>) -> bool {
+        Arc::ptr_eq(&self.backend, backend)
+    }
+
     /// Returns the active [`TakeoutSessionId`].
     pub fn id(&self) -> TakeoutSessionId {
         self.id

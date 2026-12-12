@@ -22,7 +22,7 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use crate::auth::{authorize_request, resolve_serve_token, token_digest};
 use crate::cache::{ReaderRegistry, ServerChunkCache};
-use crate::config::ServeConfig;
+use crate::config::{ServeAuthMode, ServeConfig};
 use crate::error::ServeError;
 use crate::headers::{content_disposition_attachment, escape_html, sanitize_content_type};
 use crate::idle_io::{ActiveRequestGuard, ConnActivity, IdleTimeoutStream};
@@ -119,11 +119,24 @@ pub async fn start_serve(
 
 /// Starts the authenticated HTTP byte-range server for a [`ServeSession`], retaining any active
 /// [`TakeoutLease`] for `upload.getFile` calls and finishing it cleanly on [`ServeHandle::shutdown`].
+/// Pass the engine that prepared the session or a clone of that handle.
 pub async fn start_serve_session(
     engine: EngineHandle,
     mut session: ServeSession,
     config: ServeConfig,
 ) -> Result<ServeHandle, ServeError> {
+    if !session.belongs_to(&engine) {
+        return Err(ServeError::InvalidConfig(
+            "serve session belongs to a different engine".into(),
+        ));
+    }
+    if matches!(config.auth_mode, ServeAuthMode::StoreOrGenerate)
+        && config.namespace != engine.config().app.namespace
+    {
+        return Err(ServeError::InvalidConfig(
+            "stored token namespace must match the serving account".into(),
+        ));
+    }
     let takeout_lease = session.takeout_lease.take();
     start_serve_internal(engine, Arc::new(session), takeout_lease, config).await
 }

@@ -17,10 +17,21 @@ use crate::takeout::TakeoutLease;
 pub struct ServeSession {
     pub allowlist: ServeAllowlist,
     pub takeout_lease: Option<TakeoutLease>,
+    owner: std::sync::Weak<crate::engine::EngineInner>,
     _locks: crate::transfer_lock::TransferLocks,
 }
 
 impl ServeSession {
+    /// Only clones of the preparing engine share the protected account and
+    /// the backend that issued any active Takeout lease.
+    pub fn belongs_to(&self, engine: &EngineHandle) -> bool {
+        self.owner.ptr_eq(&engine.weak_inner())
+            && self
+                .takeout_lease
+                .as_ref()
+                .is_none_or(|lease| lease.uses_backend(engine.backend()))
+    }
+
     /// Pin the account for a server that already has a resolved allowlist.
     pub async fn from_allowlist(
         engine: &EngineHandle,
@@ -29,6 +40,7 @@ impl ServeSession {
         Ok(Self {
             allowlist,
             takeout_lease: None,
+            owner: engine.weak_inner(),
             _locks: engine
                 .acquire_transfer_locks(&engine.config().app.namespace, &engine.cancel_token())
                 .await?,
@@ -76,6 +88,7 @@ pub(crate) async fn prepare_serve_session(
     Ok(ServeSession {
         allowlist: ServeAllowlist::new(entries),
         takeout_lease,
+        owner: engine.weak_inner(),
         _locks: locks,
     })
 }

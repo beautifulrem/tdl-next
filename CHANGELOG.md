@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- HTTP serve sessions now reject an engine or stored-token namespace that differs from the account that prepared the session.
 - Shutting down one engine now leaves SQLite available to other engines and callers that still hold the shared storage handle.
 - Desktop import verifies the inspected directory and account before saving a session. If the selected Desktop session changes before cleanup, its local files are preserved.
 - TUI logout confirmation now targets the exact session shown in the account list. If it was replaced, refresh the list and confirm the new session separately.

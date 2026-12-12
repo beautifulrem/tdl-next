@@ -20,6 +20,10 @@ use crate::services::forward::{ForwardOptions, ForwardSummary};
 use crate::services::up::{UploadOptions, UploadPreviewItem, UploadSummary};
 
 impl EngineHandle {
+    pub(crate) fn weak_inner(&self) -> std::sync::Weak<super::EngineInner> {
+        std::sync::Arc::downgrade(&self.inner)
+    }
+
     /// Executes the headless `dl` pipeline (URLs, JSON exports, `--group`, filters, templates,
     /// `--rewrite-ext`, post-rewrite `--skip-same`, `--continue`/`--restart`, takeout).
     pub async fn submit_download(
