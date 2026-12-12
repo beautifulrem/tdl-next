@@ -65,9 +65,11 @@ Filter subsets when iterating on a specific subsystem:
 | 30 mixed files (`32 KiB` to `64 MiB`) | 245.3 ms | 254.1 ms | 655.8 MiB/s | 0.70 s | 22.2 MiB |
 | 16 MiB over SOCKS5 / HTTP `CONNECT` / HTTPS TLS proxy | 80.3–95.3 ms | 88.8–349.3 ms | 167.9–199.3 MiB/s | 10.2–19.8 s | 45.3–53.7 MiB |
 | 16 MiB CDN AES-256-CTR + `FileHash` + `reuploadCdnFile` | 152.5 ms | 155.6 ms | 104.9 MiB/s | 12.16 s | 42.3 MiB |
-| Mid-transfer cancel & SQLite WAL gap resume (`4.5 MiB`) | 36.9 ms | 42.2 ms | 434.2 MiB/s | 5.76 s | 43.9 MiB |
+| SQLite WAL resume (4.5 MiB reused, historical whole-file rate) | 36.9 ms | 42.2 ms | 434.2 MiB/s | 5.76 s | 43.9 MiB |
 | `tdln dl --serve` `16 × 256 KiB` HTTP `206` Range reads | 24.6 ms | 25.9 ms | 163.0 MiB/s | 33.28 s | 48.4 MiB |
 | TUI 100-task render burst (`0.15 ms` median / `0.37 ms` p95 frame) | 190.7 ms | 219.5 ms | 53,494 ops/s | — | 13.9 MiB |
+
+The historical resume row used the full 16 MiB file size. The current benchmark requests cancellation at 25% and times reopening the engine, reconciling state and fetching the remaining bytes. Throughput and CPU/GiB use the bytes fetched during resume. CPU time includes the entire subprocess. The report shows the median reused bytes across measured runs.
 
 ## Key architectural optimizations
 

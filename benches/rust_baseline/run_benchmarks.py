@@ -204,9 +204,7 @@ def run_timed_subprocess(
             "cycles": 0.0,
         }
 
-    parsed["wall_ms"] = wall_s * 1000.0
-    parsed["stdout"] = proc.stdout
-    return parsed
+    return {**parsed, "wall_ms": wall_s * 1000.0, "stdout": proc.stdout}
 
 
 def make_clean_env(home_dir: Path) -> dict[str, str]:
@@ -248,6 +246,7 @@ def run_rust_scenario(
     total_runs = spec.warmup + spec.runs
     samples: list[dict[str, float]] = []
     last_extra: dict[str, Any] = {}
+    resumed_samples: list[int] = []
 
     for idx in range(total_runs):
         run_home: Path | None = None
@@ -278,19 +277,26 @@ def run_rust_scenario(
             res = run_timed_subprocess(cmd, env, repo_root)
             data = json.loads(res["stdout"].strip().splitlines()[-1])
             last_extra = data.get("extra", {})
+            payload_bytes = spec.payload_bytes
+            if "resumed_bytes" in last_extra:
+                payload_bytes = int(data["bytes_per_op"])
+                if payload_bytes + last_extra["resumed_bytes"] != spec.payload_bytes:
+                    raise ValueError("Resume byte counts disagree with the file size")
+                if idx >= spec.warmup:
+                    resumed_samples.append(last_extra["resumed_bytes"])
             op_ms = float(data["ns_per_op"]) / 1e6
             sec_per_op = float(data["ns_per_op"]) / 1e9
             tp_mib_s = (
-                (spec.payload_bytes / (1024.0 * 1024.0)) / sec_per_op
-                if (spec.payload_bytes > 0 and sec_per_op > 0)
+                (payload_bytes / (1024.0 * 1024.0)) / sec_per_op
+                if (payload_bytes > 0 and sec_per_op > 0)
                 else 0.0
             )
             ops_s = (spec.ops_per_iter / sec_per_op) if sec_per_op > 0 else 0.0
             cpu_per_op_s = res["cpu_total_s"] / float(spec.iters)
             cpu_per_op_ms = cpu_per_op_s * 1000.0
             cpu_per_gib_s = (
-                cpu_per_op_s / (spec.payload_bytes / (1024.0**3))
-                if spec.payload_bytes > 0
+                cpu_per_op_s / (payload_bytes / (1024.0**3))
+                if payload_bytes > 0
                 else 0.0
             )
 
@@ -315,6 +321,8 @@ def run_rust_scenario(
             )
 
     shutil.rmtree(warm_home, ignore_errors=True)
+    if resumed_samples:
+        last_extra["resumed_bytes"] = statistics.median(resumed_samples)
 
     return {
         "spec": asdict(spec),

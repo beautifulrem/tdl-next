@@ -31,7 +31,7 @@ pub(super) async fn run_fault_crash_resume(
     let loc = cluster.seed_file(53_005, payload).await;
 
     let mut total_ns = 0u128;
-    let mut last_resumed = 0u64;
+    let mut total_resumed = 0u128;
     for i in 0..iters {
         let tmp = tempdir()?;
         let state_dir = tmp.path().join("state");
@@ -108,7 +108,7 @@ pub(super) async fn run_fault_crash_resume(
                 .run_download(make_resume_req(), engine.cancel_token())
                 .await?;
             total_ns += t0.elapsed().as_nanos();
-            last_resumed = res.resumed_bytes;
+            total_resumed += u128::from(res.resumed_bytes);
             assert!(res.resumed_bytes > 0, "expected resumed_bytes > 0");
             assert_eq!(sha256_file_stream(&res.destination)?, expected_hash);
             engine.shutdown().await?;
@@ -116,13 +116,14 @@ pub(super) async fn run_fault_crash_resume(
         }
     }
 
+    let resumed_bytes = (total_resumed / iters as u128) as u64;
     Ok(BenchOutput {
         scenario: scenario.to_string(),
         iters,
         ns_per_op: total_ns as f64 / iters as f64,
-        bytes_per_op: SIZE,
+        bytes_per_op: SIZE - resumed_bytes,
         ops_per_iter: 1,
-        extra: serde_json::json!({ "resumed_bytes": last_resumed }),
+        extra: serde_json::json!({ "resumed_bytes": resumed_bytes }),
     })
 }
 

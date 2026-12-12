@@ -67,9 +67,11 @@ cargo build --release --locked --manifest-path benches/rust_baseline/Cargo.toml 
 | 30 个混合文件（`32 KiB` 至 `64 MiB`） | 245.3 ms | 254.1 ms | 655.8 MiB/s | 0.70 s | 22.2 MiB |
 | 16 MiB 经 SOCKS5 / HTTP `CONNECT` / HTTPS TLS 代理 | 80.3–95.3 ms | 88.8–349.3 ms | 167.9–199.3 MiB/s | 10.2–19.8 s | 45.3–53.7 MiB |
 | 16 MiB CDN AES-256-CTR + `FileHash` + `reuploadCdnFile` | 152.5 ms | 155.6 ms | 104.9 MiB/s | 12.16 s | 42.3 MiB |
-| 传输中途取消与 SQLite WAL 缺口续传（`4.5 MiB`） | 36.9 ms | 42.2 ms | 434.2 MiB/s | 5.76 s | 43.9 MiB |
+| SQLite WAL 续传（复用 4.5 MiB，历史整文件折算速率） | 36.9 ms | 42.2 ms | 434.2 MiB/s | 5.76 s | 43.9 MiB |
 | `tdln dl --serve` `16 × 256 KiB` HTTP `206` Range 读取 | 24.6 ms | 25.9 ms | 163.0 MiB/s | 33.28 s | 48.4 MiB |
 | TUI 100 个任务的突发渲染（帧耗时中位数 `0.15 ms` / p95 `0.37 ms`） | 190.7 ms | 219.5 ms | 53,494 ops/s | — | 13.9 MiB |
+
+上表历史续传数据按完整的 16 MiB 文件折算。当前基准会在进度达到 25% 时请求取消，计时范围包括重开引擎、核对状态和下载剩余字节。吞吐量与 CPU/GiB 按续传阶段新取回的字节数计算。CPU 时间包含整个子进程，报告列出各次正式测量中复用字节数的中位数。
 
 ## 关键架构优化
 

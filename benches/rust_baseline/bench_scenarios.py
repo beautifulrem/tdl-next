@@ -554,7 +554,7 @@ SCENARIOS: list[BenchSpec] = [
         warmup=1,
         runs=7,
         payload_bytes=16 << 20,
-        description="Fault injection: ~50% cancel/pause + fresh EngineHandle bitmap resume",
+        description="Cancel at 25%, then reopen and resume; throughput counts newly fetched bytes",
     ),
     BenchSpec(
         id="R5_7_tui_render_burst",
