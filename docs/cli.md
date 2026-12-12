@@ -170,7 +170,7 @@ tdln up -p PATH... [OPTIONS]
 
 | Option | Description |
 |---|---|
-| `-p`, `--path <PATH>` | Local file or directory path(s), comma-separated or repeated. |
+| `-p`, `--path <PATH>` | Local file or directory path(s), comma-separated or repeated. Recursive traversal skips internal staging artifacts (`.tdln.<id>.part`, `.tdln-rm-<id>.tmp`); naming them explicitly still uploads them. |
 | `-c`, `--chat <CHAT>` | Target peer (`me`/`self`, `@username`, numeric ID, or URL; defaults to Saved Messages). |
 | `--topic <ID>` | Destination forum topic / thread ID (`>= 0`; requires `--chat`). |
 | `-i`, `--include <EXT>` | Upload only matching extensions (conflicts with `--exclude`). |

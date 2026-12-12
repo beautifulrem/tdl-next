@@ -213,6 +213,22 @@ fn walk_upload_path_depth(
         )));
     }
     if meta.is_file() {
+        // Internal staging artifacts (`.tdln.<id>.part`, `.tdln-rm-<id>.tmp`) are skipped
+        // only during recursive traversal — an explicitly listed path is still uploaded.
+        if depth > 0
+            && let Some(name) = path.file_name().and_then(|n| n.to_str())
+            && let Some(id) = name
+                .strip_prefix(".tdln.")
+                .and_then(|n| n.strip_suffix(".part"))
+                .or_else(|| {
+                    name.strip_prefix(".tdln-rm-")
+                        .and_then(|n| n.strip_suffix(".tmp"))
+                })
+            && id.len() == 32
+            && id.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Ok(());
+        }
         out.push(path.to_path_buf());
         return Ok(());
     }
@@ -509,6 +525,29 @@ mod tests {
         let k1 = compute_upload_idem_key(&ns, &target, None, "cap", &direct_items);
         let k2 = compute_upload_idem_key(&ns, &target, None, "cap", &dotted_items);
         assert_eq!(k1, k2);
+    }
+
+    #[test]
+    fn recursive_upload_excludes_internal_staging() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        for name in [
+            ".tdln.0123456789abcdef0123456789abcdef.part",
+            ".tdln-rm-0123456789abcdef0123456789abcdef.tmp",
+            "movie.part",
+        ] {
+            std::fs::write(tmp.path().join(name), b"data").expect("write");
+        }
+        let collected =
+            collect_upload_files(&[tmp.path().to_path_buf()], &[], &[]).expect("collect dir");
+        assert_eq!(collected.len(), 1);
+        assert_eq!(
+            collected[0].path.file_name().and_then(|n| n.to_str()),
+            Some("movie.part")
+        );
+        // An explicitly named .part file is still uploaded.
+        let explicit = collect_upload_files(&[tmp.path().join("movie.part")], &[], &[])
+            .expect("collect explicit");
+        assert_eq!(explicit.len(), 1);
     }
 
     #[cfg(unix)]

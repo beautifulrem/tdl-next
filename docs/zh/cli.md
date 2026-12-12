@@ -172,7 +172,7 @@ tdln up -p PATH... [OPTIONS]
 
 | 选项 | 说明 |
 |---|---|
-| `-p`, `--path <PATH>` | 本地文件或目录路径，可用逗号分隔或重复指定。 |
+| `-p`, `--path <PATH>` | 本地文件或目录路径，可用逗号分隔或重复指定。递归遍历会跳过内部暂存产物（`.tdln.<id>.part`、`.tdln-rm-<id>.tmp`）；显式指定这些文件名仍会上传。 |
 | `-c`, `--chat <CHAT>` | 目标对象（`me`/`self`、`@username`、数字 ID 或 URL；默认为 Saved Messages）。 |
 | `--topic <ID>` | 目标论坛话题 / 帖子 ID（`>= 0`；需要同时指定 `--chat`）。 |
 | `-i`, `--include <EXT>` | 只上传匹配的扩展名（与 `--exclude` 互斥）。 |
