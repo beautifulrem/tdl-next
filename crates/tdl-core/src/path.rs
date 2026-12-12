@@ -247,6 +247,52 @@ impl SafePath {
         Self::resolve_contained_segments(base_dir, &segments, false)
     }
 
+    /// Preview a contained file without creating missing base directories. The result is
+    /// advisory only; writers must still resolve a SafePath at execution time.
+    pub fn preview_contained(base: &Path, relative: &Path) -> Result<PathBuf, CoreError> {
+        let segments = parse_and_validate_relative(relative)?;
+        let absolute = std::path::absolute(base)?;
+        let mut ancestor = absolute.as_path();
+        while !ancestor.try_exists()? {
+            ancestor = ancestor
+                .parent()
+                .ok_or_else(|| CoreError::UnsafePath("no existing output ancestor".into()))?;
+        }
+        let mut root = std::fs::canonicalize(ancestor)?;
+        let check_dir = |root: &Path| -> Result<(), CoreError> {
+            if !root.is_dir() {
+                return Err(CoreError::UnsafePath(format!(
+                    "base path '{}' is not a directory",
+                    root.display()
+                )));
+            }
+            Ok(())
+        };
+        check_dir(&root)?;
+        // Preserve native components in -d, including Unix backslashes and non-UTF-8 names.
+        for component in absolute
+            .strip_prefix(ancestor)
+            .map_err(|e| CoreError::UnsafePath(e.to_string()))?
+            .components()
+        {
+            match component {
+                std::path::Component::ParentDir => {
+                    root.pop();
+                }
+                std::path::Component::Normal(name) => {
+                    root.push(name);
+                    if root.try_exists()? {
+                        root = std::fs::canonicalize(&root)?;
+                        check_dir(&root)?;
+                    }
+                }
+                std::path::Component::CurDir => {}
+                _ => return Err(CoreError::UnsafePath("unexpected root component".into())),
+            }
+        }
+        walk_and_verify_contained(&root, &segments, false)
+    }
+
     fn resolve_contained_segments(
         base_dir: &Path,
         segments: &[String],
@@ -1247,6 +1293,54 @@ mod tests {
         let err = SafePath::resolve_contained_or_create_base(&file_base, Path::new("../escape"))
             .expect_err("traversal against file base must fail with UnsafePath");
         assert!(matches!(err, CoreError::UnsafePath(_)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preview_contained_matches_real_resolution_for_missing_bases() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let tmp = tempdir().expect("tempdir");
+        for base_rel in [
+            PathBuf::from("series:2026"),
+            PathBuf::from("Season\\One"),
+            Path::new("missing").join("..").join("normal"),
+        ] {
+            let base = tmp.path().join(&base_rel);
+            let preview = SafePath::preview_contained(&base, Path::new("clip.bin"))
+                .unwrap_or_else(|e| panic!("preview for {base:?}: {e}"));
+            assert!(
+                std::fs::canonicalize(&base).is_err(),
+                "preview must not create {base:?}"
+            );
+            let real = SafePath::resolve_contained_or_create_base(&base, Path::new("clip.bin"))
+                .unwrap_or_else(|e| panic!("real resolve for {base:?}: {e}"));
+            assert_eq!(preview, real.as_path(), "preview diverges for {base:?}");
+        }
+
+        // Non-UTF-8 base components survive verbatim; filesystems that reject such names fail
+        // only at the real create step.
+        let raw = OsStr::from_bytes(b"new-\xff");
+        let base = tmp.path().join(raw);
+        let preview = SafePath::preview_contained(&base, Path::new("clip.bin")).expect("preview");
+        assert!(std::fs::canonicalize(&base).is_err());
+        match SafePath::resolve_contained_or_create_base(&base, Path::new("clip.bin")) {
+            Ok(real) => assert_eq!(preview, real.as_path()),
+            Err(_) => {
+                let canon_tmp = std::fs::canonicalize(tmp.path()).expect("canon tmp");
+                assert_eq!(preview, canon_tmp.join(raw).join("clip.bin"));
+            }
+        }
+
+        let missing = tmp.path().join("never-there");
+        for bad in ["../escape", "/abs"] {
+            assert!(
+                SafePath::preview_contained(&missing, Path::new(bad)).is_err(),
+                "preview must reject {bad}"
+            );
+        }
+        assert!(!missing.exists());
     }
 
     proptest! {
