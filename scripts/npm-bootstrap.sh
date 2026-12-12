@@ -6,9 +6,9 @@
 #   1. publishes any staged package from ./npm_stage that is not on the registry yet;
 #   2. trusts .github/workflows/npm-publish.yml in beautifulrem/tdl-next for every package.
 # Already-published versions and already-trusted packages are skipped, so it is safe to
-# re-run. Stage packages first, e.g.:
-#   gh release download v0.1.0 --dir dist --pattern 'tdln_*'
-#   python3 scripts/stage-npm.py --version v0.1.0 --artifacts-dir dist --out-dir npm_stage
+# re-run. Stage packages from a checkout of the matching release tag first, e.g.:
+#   gh release download v0.1.6 --dir dist --pattern 'tdln_*'
+#   python3 scripts/stage-npm.py --version v0.1.6 --artifacts-dir dist --out-dir npm_stage
 #
 # NOTE: a new trusted-publisher config expires unless a publish through it succeeds
 # within 2 days, so publish the next release via CI soon after running step 2.
