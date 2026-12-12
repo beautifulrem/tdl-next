@@ -363,14 +363,24 @@ impl EngineHandle {
                 .await?
                 .and_then(|task| task.staging_path)
         };
-        let resolved_paths = tokio::task::spawn_blocking(move || {
-            crate::disk::resolve_download_paths_for_resume(
+        let (mut resolved_paths, has_part) = tokio::task::spawn_blocking(move || {
+            let paths = crate::disk::resolve_download_paths_for_resume(
                 &base_dir,
                 &relative_path,
                 task_id,
                 create_base_dir,
                 stored_staging.as_deref(),
-            )
+            )?;
+            let exists = paths.part_path.as_path().try_exists()?;
+            // A missing legacy partial has no bytes to resume. Avoid creating
+            // a new partial under the old user-visible name.
+            if !exists && stored_staging.as_deref() == Some(paths.part_path.as_path()) {
+                let fresh =
+                    crate::disk::resolve_download_paths(&base_dir, &relative_path, task_id, false)?;
+                let present = fresh.part_path.as_path().try_exists()?;
+                return Ok::<_, EngineError>((fresh, present));
+            }
+            Ok((paths, exists))
         })
         .await
         .map_err(|e| EngineError::Io(format!("resolve download paths task panicked: {e}")))??;
@@ -383,15 +393,27 @@ impl EngineHandle {
             cancel,
             Some(&paths_for_reg),
             pause_on_cancel,
-            |ctrl, claim_tracker| {
-                self.inner.kernel.execute_download(
-                    req,
-                    task_id,
-                    resolved_paths,
-                    rewrite_engine,
-                    ctrl,
-                    claim_tracker,
-                )
+            |ctrl, claim_tracker| async move {
+                // Register first so an idle cancellation cannot race a staging lock.
+                let _reservation = if has_part {
+                    Some(
+                        self.reserve_existing_partial(task_id, &mut resolved_paths)
+                            .await?,
+                    )
+                } else {
+                    None
+                };
+                self.inner
+                    .kernel
+                    .execute_download(
+                        req,
+                        task_id,
+                        resolved_paths,
+                        rewrite_engine,
+                        ctrl,
+                        claim_tracker,
+                    )
+                    .await
             },
         )
         .await
@@ -607,6 +629,65 @@ impl EngineHandle {
 }
 
 impl EngineHandle {
+    async fn reserve_existing_partial(
+        &self,
+        id: TransferId,
+        paths: &mut StagingPaths,
+    ) -> Result<
+        (
+            crate::transfer_lock::ItemLock,
+            Option<ActiveDownloadPathsGuard>,
+        ),
+        EngineError,
+    > {
+        let part = paths.part_path.as_path().to_owned();
+        let lock = tokio::task::spawn_blocking(move || {
+            crate::disk::try_acquire_destination_lock(&part)?.ok_or_else(|| {
+                EngineError::InvalidInput(format!(
+                    "staging path '{}' is already in use",
+                    part.display()
+                ))
+            })
+        })
+        .await
+        .map_err(|e| EngineError::Io(e.to_string()))??;
+        if !self
+            .is_another_output(id, paths.part_path.as_path())
+            .await?
+        {
+            return Ok((lock, None));
+        }
+
+        // Another transfer published the old <filename>.part. Start under
+        // this task's private name and keep the published output intact.
+        let base = paths.final_path.base_dir().to_owned();
+        let relative = paths.final_path.relative_path().to_owned();
+        let fresh = tokio::task::spawn_blocking(move || {
+            let fresh = crate::disk::resolve_download_paths(&base, &relative, id, false)?;
+            if fresh.part_path.as_path().try_exists()? {
+                return Err(EngineError::UnsafePath(
+                    "staging path is another download's destination".into(),
+                ));
+            }
+            Ok(fresh)
+        })
+        .await
+        .map_err(|e| EngineError::Io(e.to_string()))??;
+        let guard = self.try_reserve_download_path(fresh.part_path.as_path())?;
+        *paths = fresh;
+        Ok((lock, Some(guard)))
+    }
+
+    async fn is_another_output(&self, id: TransferId, path: &Path) -> Result<bool, EngineError> {
+        let key = dest_collision_key(path);
+        Ok(self
+            .storage()
+            .other_part_destinations(id)
+            .await?
+            .iter()
+            .any(|dest| dest_collision_key(dest) == key))
+    }
+
     /// Deletes a canceled download's `.part`: a terminal task can never resume it, and startup
     /// reconciliation skips terminal tasks, so the (possibly preallocated) file would stay forever.
     /// Kept when another unfinished task or active in-process download stages into it.
@@ -632,6 +713,30 @@ impl EngineHandle {
             };
             Some(guard)
         };
+        // A previously paused transfer can have lost its partial file to a
+        // later download with that exact final name. Check under its path lock.
+        let path = part.to_path_buf();
+        let Ok(Some((safe, lock))) = tokio::task::spawn_blocking(move || {
+            let parent = path.parent()?;
+            let safe =
+                tdl_core::SafePath::resolve_contained(parent, Path::new(path.file_name()?)).ok()?;
+            if !staging_parent_matches(parent, safe.base_dir()) {
+                return None;
+            }
+            let lock = crate::disk::try_acquire_destination_lock(safe.as_path()).ok()??;
+            Some((safe, lock))
+        })
+        .await
+        else {
+            return;
+        };
+        if self
+            .is_another_output(task.id, safe.as_path())
+            .await
+            .unwrap_or(true)
+        {
+            return;
+        }
         let shared = self
             .inner
             .storage
@@ -645,14 +750,9 @@ impl EngineHandle {
                 })
             });
         if !shared {
-            let part_owned = part.to_path_buf();
             let _ = tokio::task::spawn_blocking(move || {
-                if let (Some(parent), Some(name)) = (part_owned.parent(), part_owned.file_name())
-                    && let Ok(safe) = tdl_core::SafePath::resolve_contained(parent, Path::new(name))
-                    && staging_parent_matches(parent, safe.base_dir())
-                {
-                    let _ = safe.remove_existing_file_checked();
-                }
+                let _guard = lock;
+                safe.remove_existing_file_checked()
             })
             .await;
         }

@@ -1578,6 +1578,75 @@ async fn paused_download_does_not_reuse_progress_for_replaced_attachment() {
 }
 
 #[tokio::test]
+async fn a_legacy_staging_name_cannot_consume_another_downloads_output() {
+    let cluster = MockTelegramCluster::start().await;
+    let original = cluster.seed_file(5105, vec![5; 8192]).await;
+    let replacement = cluster.seed_file(5106, vec![6; 4096]).await;
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let dir = std::fs::canonicalize(tmp.path()).expect("canonical path");
+    for action in ["resume", "cancel"] {
+        let mut old = TransferTask::new(Namespace::default(), TransferKind::Download, 8192, 100);
+        let name = format!("{action}.bin");
+        let part = format!("{name}.part");
+        let req = download_request_for_file(
+            Some(old.id),
+            dir.clone(),
+            &name,
+            8192,
+            original.clone(),
+            true,
+            true,
+        );
+        old.destination = Some(dir.join(&name));
+        old.staging_path = Some(dir.join(&part));
+        old.media = Some(req.media.clone());
+        old.state = TransferState::Paused;
+        old.bitmap.mark_range_done(0, 4096);
+        engine
+            .storage()
+            .upsert_task_with_crc(
+                &old,
+                Some(tdl_storage::compute_part_header_crc32(&[5; 4096])),
+            )
+            .await
+            .expect("old download without its partial file");
+
+        let other = download_request_for_file(
+            None,
+            dir.clone(),
+            &part,
+            4096,
+            replacement.clone(),
+            false,
+            true,
+        );
+        engine
+            .run_download(other, engine.cancel_token())
+            .await
+            .expect("publish .part as a final file");
+        if action == "cancel" {
+            engine.cancel_task(old.id).await.expect("cancel old task");
+        } else {
+            let done = engine
+                .run_download(req, engine.cancel_token())
+                .await
+                .expect("resume separately");
+            assert_eq!(done.resumed_bytes, 0);
+            assert_eq!(
+                std::fs::read(done.destination).expect("old output"),
+                vec![5; 8192]
+            );
+        }
+        assert_eq!(
+            std::fs::read(dir.join(&part)).expect("keep other output"),
+            vec![6; 4096]
+        );
+    }
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
 async fn paused_download_resumes_the_legacy_staging_name() {
     let cluster = MockTelegramCluster::start().await;
     let payload = MockTelegramCluster::deterministic_bytes(2 * 1024 * 1024, 0x5C);

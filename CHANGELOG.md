@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Canceling or resuming an older download preserves a later file published to its former `.part` name. A conflicting retry starts with a task-specific staging file.
 - Session loading and backup export reject credentials from another store or account. Restoring profile metadata alone cannot reactivate an older session.
 - On Windows, item locks retry briefly when a recently released file is still pending deletion. Persistent permission failures still reach the caller.
 - Interrupting a transfer while the database commits its claim no longer leaves an orphaned running task. Cleanup waits for confirmation of ownership.

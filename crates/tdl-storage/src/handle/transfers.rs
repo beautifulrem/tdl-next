@@ -85,6 +85,34 @@ impl StorageHandle {
         .await
     }
 
+    /// Download outputs that could be mistaken for staging files. Include
+    /// completed history and losslessly encoded paths, without decoding tasks.
+    pub async fn other_part_destinations(
+        &self,
+        id: TransferId,
+    ) -> Result<Vec<std::path::PathBuf>, StorageError> {
+        self.inner
+            .read_pool
+            .query(move |conn| {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT destination FROM tasks
+                 WHERE kind = 'download' AND id != ?1
+                   AND (destination LIKE '%.part' OR instr(destination, char(0)) = 1)
+                 UNION
+                 SELECT destination FROM transfer_history
+                 WHERE kind = 'download' AND final_state = 'completed' AND task_id != ?1
+                   AND (destination LIKE '%.part' OR instr(destination, char(0)) = 1)",
+                )?;
+                let mut rows = stmt.query([id.to_string()])?;
+                let mut paths = Vec::new();
+                while let Some(row) = rows.next()? {
+                    paths.push(crate::decode_path(&row.get::<_, String>(0)?)?);
+                }
+                Ok(paths)
+            })
+            .await
+    }
+
     /// Loads multiple [`TransferTask`]s by ID in batched queries, merging uncommitted overlay bitmaps.
     pub async fn get_tasks_by_ids(
         &self,
