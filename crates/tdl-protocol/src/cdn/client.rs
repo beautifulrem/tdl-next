@@ -21,8 +21,9 @@ use crate::error::ProtocolError;
 use crate::fileref::to_input_file_location;
 use crate::grammers_backend::{MainHandle, invoke_dc_with_timeout, tag_flood_dc};
 use crate::lanes::MediaLanePool;
+use crate::takeout::wrap_with_takeout;
 use crate::timeout::with_timeout;
-use crate::types::{CdnRedirectInfo, DownloadChunk, FileHashEntry, FileLocation};
+use crate::types::{CdnRedirectInfo, DownloadChunk, FileHashEntry, FileLocation, TakeoutSessionId};
 
 type CdnSenderPoolKey = (i32, SocketAddr);
 type CdnSender = Sender<transport::Full, mtp::Encrypted>;
@@ -303,8 +304,16 @@ impl CdnClient {
                 offset,
                 "no CDN endpoint for redirected DC; falling back to master DC"
             );
-            return fetch_from_master_dc(lane_pool, master_dc_id, loc, offset, limit, precise)
-                .await;
+            return fetch_from_master_dc(
+                lane_pool,
+                master_dc_id,
+                loc,
+                offset,
+                limit,
+                precise,
+                redirect.takeout_id,
+            )
+            .await;
         };
         let ctx = CdnFetchCtx {
             client: self,
@@ -334,7 +343,16 @@ impl CdnClient {
                     error = %err,
                     "CDN verification/token failed; falling back to master DC"
                 );
-                fetch_from_master_dc(lane_pool, master_dc_id, loc, offset, limit, precise).await
+                fetch_from_master_dc(
+                    lane_pool,
+                    master_dc_id,
+                    loc,
+                    offset,
+                    limit,
+                    precise,
+                    redirect.takeout_id,
+                )
+                .await
             }
             (Err(err), _) => Err(err),
         }
@@ -763,6 +781,7 @@ async fn fetch_from_master_dc(
     offset: u64,
     limit: i32,
     precise: bool,
+    takeout_id: Option<TakeoutSessionId>,
 ) -> Result<DownloadChunk, ProtocolError> {
     let offset_i64 = i64::try_from(offset).map_err(|_| {
         ProtocolError::InvalidChunkSpec(format!("offset {offset} exceeds i64::MAX"))
@@ -774,7 +793,15 @@ async fn fetch_from_master_dc(
         offset: offset_i64,
         limit,
     };
-    match lane_pool.invoke_primary_dc(master_dc_id, &req).await? {
+    let response = match takeout_id {
+        Some(id) => {
+            lane_pool
+                .invoke_primary_dc(master_dc_id, &wrap_with_takeout(id, req))
+                .await?
+        }
+        None => lane_pool.invoke_primary_dc(master_dc_id, &req).await?,
+    };
+    match response {
         tl::enums::upload::File::File(f) => Ok(DownloadChunk {
             offset,
             bytes: f.bytes,

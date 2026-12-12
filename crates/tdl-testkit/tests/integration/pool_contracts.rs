@@ -456,6 +456,7 @@ async fn concurrent_config_refresh_coalesces_across_lanes_and_missing_cdn_dcs() 
             encryption_iv: [0x22; 16],
             file_hashes: Vec::new(),
             location: Some(loc.clone()),
+            takeout_id: None,
         })
     };
     let missing_cdn_98 = make_missing_cdn(98);

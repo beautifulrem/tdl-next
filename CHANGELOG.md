@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Downloads and HTTP streams keep their Takeout session when a CDN read falls back to the master data center.
 - A disconnected HTTP client no longer cancels another request waiting on the same content block. The remaining reader retries the block within its original deadline.
 - Nightly releases finish publishing before the next run starts. An older set of workflow files now stops a stale build from moving the tag ahead of its release assets.
 - Backfilling an older npm release uses a separate `backfill` dist-tag for each affected package and preserves `latest`.

@@ -98,6 +98,7 @@ impl MediaPool for GrammersBackend {
                     encryption_iv: iv,
                     file_hashes: convert_tl_hashes(r.file_hashes),
                     location: Some(location.clone()),
+                    takeout_id,
                 })))
             }
         }

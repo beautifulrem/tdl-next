@@ -5,7 +5,14 @@ from typing import TYPE_CHECKING
 import pytest
 
 from harness.mock_dc_client import FaultRule, MultiDcMockCluster
-from helpers_cluster import bootstrap_authenticated_cluster, seed_file, sha256_file
+from helpers_cluster import (
+    ServeHandle,
+    bootstrap_authenticated_cluster,
+    http_request,
+    seed_file,
+    sha256_bytes,
+    sha256_file,
+)
 from helpers_media import non_part_files
 
 if TYPE_CHECKING:
@@ -15,8 +22,11 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.tier2
 
 
+@pytest.mark.parametrize(
+    ("takeout", "serve"), [(False, False), (True, False), (True, True)]
+)
 def test_f18_t2_corrupted_file_hash_triggers_master_dc_fallback(
-    runner: TdlRunner, sandbox: Sandbox
+    runner: TdlRunner, sandbox: Sandbox, takeout: bool, serve: bool
 ) -> None:
     """Corrupted CDN FileHash digests are rejected and fall back to master DC upload.getFile."""
     out_dir = sandbox.workdir / "out"
@@ -36,15 +46,21 @@ def test_f18_t2_corrupted_file_hash_triggers_master_dc_fallback(
         )
         cluster.state.audit_log.clear()
 
-        runner.run(
-            ["dl", "-u", "https://t.me/c/2001/11", "-d", str(out_dir)],
-            env=env,
-            check=True,
-        )
-
-        files = non_part_files(out_dir, recursive=False)
-        assert len(files) == 1
-        assert sha256_file(files[0]) == expected_sha
+        args = ["-u", "https://t.me/c/2001/11"]
+        if takeout:
+            args.append("--takeout")
+        if serve:
+            with ServeHandle(runner, args, env=env) as srv:
+                status, _, body = http_request(
+                    f"{srv.base_url}/2001/11", headers=srv.auth_headers()
+                )
+                assert status == 200
+                assert sha256_bytes(body) == expected_sha
+        else:
+            runner.run(["dl", *args, "-d", str(out_dir)], env=env, check=True)
+            files = non_part_files(out_dir, recursive=False)
+            assert len(files) == 1
+            assert sha256_file(files[0]) == expected_sha
 
         rpc_names = [e.rpc_name for e in cluster.state.audit_log]
         assert "upload.getCdnFile" in rpc_names
@@ -53,6 +69,13 @@ def test_f18_t2_corrupted_file_hash_triggers_master_dc_fallback(
             e.rpc_name == "upload.getFile" and e.dc_id == 2
             for e in cluster.state.audit_log[first_cdn_idx + 1 :]
         ), "Expected fallback upload.getFile on master DC2 after CDN FileHash mismatch"
+        ids = {
+            e.takeout_id
+            for e in cluster.state.audit_log
+            if e.rpc_name == "upload.getFile"
+        }
+        assert len(ids) == 1
+        assert (None not in ids) == takeout
 
 
 def test_f18_t2_repeated_cdn_reupload_needed_recovers(

@@ -192,6 +192,8 @@ pub struct CdnRedirectInfo {
     pub encryption_iv: [u8; 16],
     pub file_hashes: Vec<FileHashEntry>,
     pub location: Option<FileLocation>,
+    /// The original getFile session, reused only for fallback reads on the master DC.
+    pub takeout_id: Option<TakeoutSessionId>,
 }
 
 impl fmt::Debug for CdnRedirectInfo {
@@ -581,11 +583,13 @@ mod tests {
             encryption_iv: [0xCD; 16],
             file_hashes: Vec::new(),
             location: None,
+            takeout_id: Some(TakeoutSessionId(123456)),
         };
         let dbg = format!("{redirect:?}");
         assert!(dbg.contains("[REDACTED]"));
         assert!(!dbg.contains("171")); // 0xAB
         assert!(!dbg.contains("205")); // 0xCD
+        assert!(!dbg.contains("123456"));
 
         let exported = ExportedAuth {
             id: 7,

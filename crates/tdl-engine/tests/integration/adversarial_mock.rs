@@ -341,7 +341,7 @@ impl InMemHooks for AdversarialMock {
         limit: i32,
         _precise: bool,
         cdn_supported: bool,
-        _takeout_id: Option<TakeoutSessionId>,
+        takeout_id: Option<TakeoutSessionId>,
     ) -> Option<Result<DownloadChunk, ProtocolError>> {
         if let Some(err) = AdversarialMock::pop_error(&self.get_file_errors).await {
             return Some(Err(err));
@@ -354,6 +354,7 @@ impl InMemHooks for AdversarialMock {
                 encryption_iv: [0x22; 16],
                 file_hashes: Vec::new(),
                 location: Some(location.clone()),
+                takeout_id,
             }))));
         }
         let start = offset as usize;
