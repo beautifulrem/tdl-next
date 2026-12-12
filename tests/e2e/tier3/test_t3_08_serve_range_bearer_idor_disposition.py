@@ -65,5 +65,6 @@ def test_t3_serve_sanitizes_content_disposition_with_takeout_stream(
             for e in cluster.state.audit_log
         )
         assert any(
-            e.rpc_name == "account.finishTakeoutSession" for e in cluster.state.audit_log
+            e.rpc_name == "account.finishTakeoutSession"
+            for e in cluster.state.audit_log
         )

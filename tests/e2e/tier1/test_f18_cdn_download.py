@@ -152,7 +152,9 @@ def test_f18_t1_cdn_reupload_needed_recovers_via_master_dc(
         files = non_part_files(out_dir, recursive=False)
         assert len(files) == 1
         assert sha256_file(files[0]) == expected_sha
-        assert any(e.rpc_name == "upload.reuploadCdnFile" for e in cluster.state.audit_log)
+        assert any(
+            e.rpc_name == "upload.reuploadCdnFile" for e in cluster.state.audit_log
+        )
 
 
 def test_f18_t1_cdn_multi_megabyte_fetches_hashes_and_mixed_batch(
@@ -201,7 +203,10 @@ def test_f18_t1_cdn_multi_megabyte_fetches_hashes_and_mixed_batch(
             check=True,
         )
 
-        assert {sha256_file(p) for p in non_part_files(out_dir, recursive=False)} == {sha_cdn, sha_direct}
+        assert {sha256_file(p) for p in non_part_files(out_dir, recursive=False)} == {
+            sha_cdn,
+            sha_direct,
+        }
         rpc_names = {e.rpc_name for e in cluster.state.audit_log}
         assert "upload.getCdnFile" in rpc_names
         assert "upload.getCdnFileHashes" in rpc_names

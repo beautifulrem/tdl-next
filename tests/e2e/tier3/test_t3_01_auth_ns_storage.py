@@ -35,27 +35,41 @@ def test_t3_code_login_two_namespaces_0600_headless_isolation(
     secret_2fa = "work-2fa-secret-1"
     with MultiDcMockCluster() as cluster:
         cluster.state.require_2fa = True
-        cluster.state.self_user = MockUser(id=1001, username="work_u", phone="8613800000001")
-        out1 = login(
-            runner,
-            cluster,
-            ns="work",
-            phone="+8613800000001",
-            password=secret_2fa,
-            pty=True,
-        ).assert_ok().stdout
+        cluster.state.self_user = MockUser(
+            id=1001, username="work_u", phone="8613800000001"
+        )
+        out1 = (
+            login(
+                runner,
+                cluster,
+                ns="work",
+                phone="+8613800000001",
+                password=secret_2fa,
+                pty=True,
+            )
+            .assert_ok()
+            .stdout
+        )
 
         cluster.state.require_2fa = False
-        cluster.state.self_user = MockUser(id=2002, username="pers_u", phone="8613800000002")
-        out2 = login(
-            runner,
-            cluster,
-            ns="personal",
-            phone="+8613800000002",
-            pty=True,
-        ).assert_ok().stdout
+        cluster.state.self_user = MockUser(
+            id=2002, username="pers_u", phone="8613800000002"
+        )
+        out2 = (
+            login(
+                runner,
+                cluster,
+                ns="personal",
+                phone="+8613800000002",
+                pty=True,
+            )
+            .assert_ok()
+            .stdout
+        )
 
-        acct_res = runner.run(["account", "ls", "--json"], env=sandbox.env()).assert_ok()
+        acct_res = runner.run(
+            ["account", "ls", "--json"], env=sandbox.env()
+        ).assert_ok()
         assert "work" in acct_res.stdout and "personal" in acct_res.stdout
 
         dbs = find_sqlite_dbs(sandbox)
@@ -69,10 +83,16 @@ def test_t3_code_login_two_namespaces_0600_headless_isolation(
             if not root.exists():
                 continue
             for p in root.rglob("*"):
-                if p.is_file() and not p.is_symlink() and not p.name.endswith(("-wal", "-shm", "-journal")):
+                if (
+                    p.is_file()
+                    and not p.is_symlink()
+                    and not p.name.endswith(("-wal", "-shm", "-journal"))
+                ):
                     storage_files.append(p)
 
-        assert dbs or storage_files, "Expected headless credential/session storage files"
+        assert dbs or storage_files, (
+            "Expected headless credential/session storage files"
+        )
         for db in dbs:
             assert_mode_secure(db, expected_file_mode=0o600, expected_dir_mode=0o700)
         for fpath in storage_files:
@@ -104,7 +124,14 @@ def test_t3_code_login_two_namespaces_0600_headless_isolation(
         work_err = (work_chat.stdout + work_chat.stderr).lower()
         assert any(
             tok in work_err
-            for tok in ("auth", "login", "session", "account", "unauthorized", "not logged")
+            for tok in (
+                "auth",
+                "login",
+                "session",
+                "account",
+                "unauthorized",
+                "not logged",
+            )
         ), f"Expected auth failure for logged-out namespace, got:\n{work_err}"
 
 
@@ -173,9 +200,7 @@ def test_t3_qr_and_tdata_login_into_distinct_namespaces_sqlite_wal(
 
         assert passcode not in tdata_out
 
-    acct_res = runner.run(
-        ["account", "ls", "--jsonl"], env=sandbox.env()
-    ).assert_ok()
+    acct_res = runner.run(["account", "ls", "--jsonl"], env=sandbox.env()).assert_ok()
     rows = acct_res.jsonl()
     assert len(rows) >= 2
     assert "qrns" in acct_res.stdout and "tdatans" in acct_res.stdout
@@ -209,7 +234,9 @@ def test_t3_cli_ns_flag_overrides_tdl_ns_env_across_auth_and_dl(
             msg_id=11,
             file_name="ns_override.bin",
         )
-        login(runner, cluster, ns="flag_ns", env={"TDLN_NS": "env_ns"}, pty=True).assert_ok()
+        login(
+            runner, cluster, ns="flag_ns", env={"TDLN_NS": "env_ns"}, pty=True
+        ).assert_ok()
 
         dl_env = sandbox.env({**cluster.dc_map_env(), "TDLN_NS": "env_ns"})
         runner.run(
@@ -221,7 +248,9 @@ def test_t3_cli_ns_flag_overrides_tdl_ns_env_across_auth_and_dl(
         assert len(files) == 1
         assert sha256_file(files[0]) == expected_sha
 
-        acct_res = runner.run(["account", "ls", "--json"], env=sandbox.env()).assert_ok()
+        acct_res = runner.run(
+            ["account", "ls", "--json"], env=sandbox.env()
+        ).assert_ok()
         assert "flag_ns" in acct_res.stdout
         assert "env_ns" not in acct_res.stdout
 

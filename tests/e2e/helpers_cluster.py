@@ -119,7 +119,11 @@ def login(
     argv = [str(runner.bin_path), *args]
     started = time.monotonic()
     with PtySession(
-        argv, env=runner.sandbox.env(run_env), cwd=runner.sandbox.workdir, cols=100, rows=30
+        argv,
+        env=runner.sandbox.env(run_env),
+        cwd=runner.sandbox.workdir,
+        cols=100,
+        rows=30,
     ) as sess:
         for prompt, answer in zip((r"phone", r"code", r"(password|2fa)"), answers):
             sess.read_until(re.compile(prompt, re.IGNORECASE), timeout=prompt_timeout)
@@ -354,7 +358,10 @@ class ServeHandle:
                         if not chunk:
                             fds.remove(fd)
                             continue
-                        if self.proc.stdout is not None and fd == self.proc.stdout.fileno():
+                        if (
+                            self.proc.stdout is not None
+                            and fd == self.proc.stdout.fileno()
+                        ):
                             stdout_buf.extend(chunk)
                         else:
                             stderr_buf.extend(chunk)
@@ -374,7 +381,9 @@ class ServeHandle:
 
                 if not port_open:
                     try:
-                        with socket.create_connection(("127.0.0.1", self.port), timeout=0.15):
+                        with socket.create_connection(
+                            ("127.0.0.1", self.port), timeout=0.15
+                        ):
                             port_open = True
                     except OSError:
                         port_open = False

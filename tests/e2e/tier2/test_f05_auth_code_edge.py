@@ -83,7 +83,9 @@ def test_f05_t2_wrong_2fa_password_rejected_no_secret_leak(
 
             rc = pty_sess.wait(timeout=15.0)
             output = pty_sess.raw_output.decode("utf-8", errors="replace")
-            assert rc == 3, f"Expected Auth exit code 3 for wrong 2FA password, got {rc}:\n{output}"
+            assert rc == 3, (
+                f"Expected Auth exit code 3 for wrong 2FA password, got {rc}:\n{output}"
+            )
             assert "invalid 2fa password" in output.lower(), (
                 f"Expected invalid 2FA password diagnostic, got:\n{output}"
             )
@@ -127,8 +129,12 @@ def test_f05_t2_expired_phone_code_error_surfaced(
             pty_sess.send("12345\r")
 
             rc = pty_sess.wait(timeout=15.0)
-            post_submit = pty_sess.raw_output[prompt_end:].decode("utf-8", errors="replace")
-            assert rc == 3, f"Expected Auth exit 3 on PHONE_CODE_EXPIRED, got {rc}:\n{post_submit}"
+            post_submit = pty_sess.raw_output[prompt_end:].decode(
+                "utf-8", errors="replace"
+            )
+            assert rc == 3, (
+                f"Expected Auth exit 3 on PHONE_CODE_EXPIRED, got {rc}:\n{post_submit}"
+            )
             assert "invalid verification code" in post_submit.lower(), (
                 f"Expected verification code error after submit, got:\n{post_submit}"
             )

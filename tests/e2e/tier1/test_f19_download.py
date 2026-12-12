@@ -29,7 +29,12 @@ def test_f19_t1_dl_and_download_alias_from_url_and_template(
     with MultiDcMockCluster() as cluster:
         env = bootstrap_authenticated_cluster(runner, cluster)
         _, expected_sha = seed_file(
-            cluster, file_id=19001, dc_id=2, size=128 * 1024, seed=60, file_name="sample.bin"
+            cluster,
+            file_id=19001,
+            dc_id=2,
+            size=128 * 1024,
+            seed=60,
+            file_name="sample.bin",
         )
 
         runner.run(
@@ -70,10 +75,22 @@ def test_f19_t1_download_from_exported_json_file(
     with MultiDcMockCluster() as cluster:
         env = bootstrap_authenticated_cluster(runner, cluster)
         _, sha1 = seed_file(
-            cluster, file_id=19002, dc_id=2, size=65_536, seed=61, msg_id=11, file_name="a.bin"
+            cluster,
+            file_id=19002,
+            dc_id=2,
+            size=65_536,
+            seed=61,
+            msg_id=11,
+            file_name="a.bin",
         )
         _, sha2 = seed_file(
-            cluster, file_id=19003, dc_id=2, size=98_304, seed=62, msg_id=12, file_name="b.bin"
+            cluster,
+            file_id=19003,
+            dc_id=2,
+            size=98_304,
+            seed=62,
+            msg_id=12,
+            file_name="b.bin",
         )
 
         export_path = write_chat_export_json(
@@ -91,7 +108,10 @@ def test_f19_t1_download_from_exported_json_file(
             check=True,
         )
 
-        assert {sha256_file(p) for p in non_part_files(out_dir, recursive=False)} == {sha1, sha2}
+        assert {sha256_file(p) for p in non_part_files(out_dir, recursive=False)} == {
+            sha1,
+            sha2,
+        }
 
 
 def test_f19_t1_include_and_exclude_ext_filters(
@@ -197,12 +217,12 @@ def test_f19_t1_group_album_auto_detects_all_items(
             check=True,
         )
 
-        assert {sha256_file(p) for p in non_part_files(out_dir, recursive=False)} == expected_shas
+        assert {
+            sha256_file(p) for p in non_part_files(out_dir, recursive=False)
+        } == expected_shas
 
 
-def test_f19_t1_rewrite_ext_and_desc_order(
-    runner: TdlRunner, sandbox: Sandbox
-) -> None:
+def test_f19_t1_rewrite_ext_and_desc_order(runner: TdlRunner, sandbox: Sandbox) -> None:
     """--rewrite-ext corrects mismatched extensions alongside multi-message --desc download."""
     out_dir = sandbox.workdir / "out"
     out_dir.mkdir(parents=True, exist_ok=True)

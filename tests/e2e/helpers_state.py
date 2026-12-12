@@ -51,9 +51,7 @@ def assert_no_secrets_in_tree(root: Path, secrets: Sequence[str]) -> None:
             continue
         for secret_str, secret_bytes in encoded_secrets:
             if secret_bytes in raw:
-                raise AssertionError(
-                    f"Secret {secret_str!r} leaked in file {path}"
-                )
+                raise AssertionError(f"Secret {secret_str!r} leaked in file {path}")
 
 
 def assert_mode_secure(
@@ -206,7 +204,9 @@ def write_corrupted_tdata(root_dir: Path, mode: str) -> Path:
     """
     valid_modes = {"bad_magic", "bad_checksum", "missing_key_data", "truncated"}
     if mode not in valid_modes:
-        raise ValueError(f"Unsupported corruption mode {mode!r}; expected one of {sorted(valid_modes)}")
+        raise ValueError(
+            f"Unsupported corruption mode {mode!r}; expected one of {sorted(valid_modes)}"
+        )
 
     write_tdata(
         root_dir,
@@ -248,7 +248,9 @@ def write_zstd_bomb_backup_tdl(
     prefix = b'{"version":1,"namespaces":{"default":{"app_kind":"builtin","home_dc":1,"first_name":"'
     suffix = b'"}}}'
     if uncompressed_bytes < len(prefix) + len(suffix) + 1:
-        raise ValueError(f"uncompressed_bytes must be >= {len(prefix) + len(suffix) + 1}")
+        raise ValueError(
+            f"uncompressed_bytes must be >= {len(prefix) + len(suffix) + 1}"
+        )
     path.parent.mkdir(parents=True, exist_ok=True)
     body_len = uncompressed_bytes - len(prefix) - len(suffix)
     chunk = b"A" * min(1024 * 1024, body_len)

@@ -39,13 +39,19 @@ def test_f26_t2_invalid_cli_usage_deterministic_exit_code(runner) -> None:
         assert res.returncode != 0, f"Expected non-zero exit for invalid args {args!r}"
         assert res.stdout == "", f"Expected empty stdout on usage error for {args!r}"
         assert res.stderr.strip() != "", f"Expected diagnostic stderr for {args!r}"
-        assert not has_ansi_csi(res.stderr), f"Unexpected ANSI in piped stderr for {args!r}"
+        assert not has_ansi_csi(res.stderr), (
+            f"Unexpected ANSI in piped stderr for {args!r}"
+        )
         assert "panicked at" not in res.stderr
         codes.add(res.returncode)
-    assert len(codes) == 1, f"Expected single deterministic usage exit code, got {codes!r}"
+    assert len(codes) == 1, (
+        f"Expected single deterministic usage exit code, got {codes!r}"
+    )
 
 
-def test_f26_t2_unauthenticated_and_unreachable_endpoint_exit_codes(runner, sandbox) -> None:
+def test_f26_t2_unauthenticated_and_unreachable_endpoint_exit_codes(
+    runner, sandbox
+) -> None:
     usage_res = runner.run(["dl", "--nonexistent-flag"])
     usage_code = usage_res.returncode
     assert usage_code != 0
@@ -136,10 +142,14 @@ def test_f26_t2_invalid_completion_shell_and_broken_pipe(
             with contextlib.suppress(subprocess.TimeoutExpired):
                 proc.wait(timeout=5.0)
     assert rc == 0, f"expected BrokenPipe to exit 0, got {rc}; stderr={stderr_text!r}"
-    assert stderr_text == "", f"expected silent BrokenPipe handling, got stderr={stderr_text!r}"
+    assert stderr_text == "", (
+        f"expected silent BrokenPipe handling, got stderr={stderr_text!r}"
+    )
 
 
-def test_f26_t2_doctor_redacts_proxy_secrets_and_reports_degraded_endpoint(runner) -> None:
+def test_f26_t2_doctor_redacts_proxy_secrets_and_reports_degraded_endpoint(
+    runner,
+) -> None:
     closed_port = free_tcp_port()
     res = runner.run(
         ["doctor", "--json"],
@@ -158,10 +168,19 @@ def test_f26_t2_doctor_redacts_proxy_secrets_and_reports_degraded_endpoint(runne
     doc_lower = json.dumps(doc).lower()
     assert any(
         tok in doc_lower
-        for tok in ("degraded", "error", "fail", "unhealthy", "unreachable", "warn", "false")
+        for tok in (
+            "degraded",
+            "error",
+            "fail",
+            "unhealthy",
+            "unreachable",
+            "warn",
+            "false",
+        )
     ), f"Expected degraded/error status in `doctor --json`, got: {doc!r}"
     assert any(
-        tok in doc_lower for tok in ("proxy", "endpoint", "mtproto", "network", "connectivity")
+        tok in doc_lower
+        for tok in ("proxy", "endpoint", "mtproto", "network", "connectivity")
     ), f"Expected proxy/endpoint diagnostics in `doctor --json`, got: {doc!r}"
 
 

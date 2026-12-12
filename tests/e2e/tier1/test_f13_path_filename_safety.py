@@ -26,7 +26,12 @@ def test_f13_t1_allows_normal_file_within_dir(
     with MultiDcMockCluster() as cluster:
         env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
         _msg, _data, sha_expected = seed_mock_media(
-            cluster, file_id=13101, file_name="normal_doc.bin", size=4096, seed=31, msg_id=11
+            cluster,
+            file_id=13101,
+            file_name="normal_doc.bin",
+            size=4096,
+            seed=31,
+            msg_id=11,
         )
         dl_dir = sandbox.workdir / "safe_dl"
         dl_dir.mkdir(parents=True, exist_ok=True)
@@ -48,7 +53,12 @@ def test_f13_t1_allows_nested_subdir_template_within_dir(
     with MultiDcMockCluster() as cluster:
         env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
         _msg, _data, sha_expected = seed_mock_media(
-            cluster, file_id=13102, file_name="nested.bin", size=4096, seed=32, msg_id=11
+            cluster,
+            file_id=13102,
+            file_name="nested.bin",
+            size=4096,
+            seed=32,
+            msg_id=11,
         )
         dl_dir = sandbox.workdir / "nested_dl"
         dl_dir.mkdir(parents=True, exist_ok=True)
@@ -78,7 +88,12 @@ def test_f13_t1_creates_missing_output_dir_automatically(
     with MultiDcMockCluster() as cluster:
         env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
         _msg, _data, sha_expected = seed_mock_media(
-            cluster, file_id=13103, file_name="auto_dir.bin", size=4096, seed=33, msg_id=11
+            cluster,
+            file_id=13103,
+            file_name="auto_dir.bin",
+            size=4096,
+            seed=33,
+            msg_id=11,
         )
         dl_dir = sandbox.workdir / "a" / "b" / "downloads"
         assert not dl_dir.exists()
@@ -144,7 +159,14 @@ def test_f13_t1_skip_same_respects_rewrite_ext_and_containment(
         dl_dir = sandbox.workdir / "rewrite_dl"
         dl_dir.mkdir(parents=True, exist_ok=True)
         runner.run(
-            ["dl", "-u", "https://t.me/testchannel/11", "-d", str(dl_dir), "--rewrite-ext"],
+            [
+                "dl",
+                "-u",
+                "https://t.me/testchannel/11",
+                "-d",
+                str(dl_dir),
+                "--rewrite-ext",
+            ],
             env=env,
         ).assert_ok()
 

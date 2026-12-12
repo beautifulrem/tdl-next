@@ -51,26 +51,36 @@ def test_f05_t1_login_type_code_happy_path(tdl_bin: Path, sandbox: Sandbox) -> N
         assert any(e.rpc_name == "auth.signIn" for e in cluster.state.audit_log)
 
 
-def test_f05_t1_login_deprecated_code_flag_alias(runner: TdlRunner, sandbox: Sandbox) -> None:
+def test_f05_t1_login_deprecated_code_flag_alias(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
     with MultiDcMockCluster() as cluster:
         cluster.state.require_2fa = False
-        login(runner, cluster, phone="+8613858528382", extra_args=["--code"], pty=True).assert_ok()
+        login(
+            runner, cluster, phone="+8613858528382", extra_args=["--code"], pty=True
+        ).assert_ok()
         assert len(cluster.state.authorized_keys) >= 1
         assert any(e.rpc_name == "auth.signIn" for e in cluster.state.audit_log)
 
 
-def test_f05_t1_login_code_with_2fa_srp_password(runner: TdlRunner, sandbox: Sandbox) -> None:
+def test_f05_t1_login_code_with_2fa_srp_password(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
     secret_2fa = "super-secret-2fa"
     with MultiDcMockCluster() as cluster:
         cluster.state.require_2fa = True
         cluster.state.expected_password = secret_2fa
-        output = login(
-            runner,
-            cluster,
-            phone="+8613858528382",
-            password=secret_2fa,
-            pty=True,
-        ).assert_ok().stdout
+        output = (
+            login(
+                runner,
+                cluster,
+                phone="+8613858528382",
+                password=secret_2fa,
+                pty=True,
+            )
+            .assert_ok()
+            .stdout
+        )
         rpcs = [e.rpc_name for e in cluster.state.audit_log]
         assert "auth.signIn" in rpcs
         assert "account.getPassword" in rpcs

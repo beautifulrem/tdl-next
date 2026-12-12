@@ -53,8 +53,12 @@ def test_f08_t2_logout_when_server_unreachable_clears_local_session(
     offline_env = {**env, "TDLN_MTPROTO_ENDPOINT": f"127.0.0.1:{free_tcp_port()}"}
     res = runner.run(["-n", "offline_ns", "logout"], env=offline_env, timeout=10.0)
     res.assert_ok()
-    assert res.duration_s < 5.0, f"logout against a refused port took {res.duration_s:.1f}s"
-    assert "local only" in res.stdout, f"Expected a local-only logout, got:\n{res.stdout}"
+    assert res.duration_s < 5.0, (
+        f"logout against a refused port took {res.duration_s:.1f}s"
+    )
+    assert "local only" in res.stdout, (
+        f"Expected a local-only logout, got:\n{res.stdout}"
+    )
     assert "Telegram session ended" not in res.stdout
     assert "local data removed" in res.stdout
     assert "panicked at" not in res.stderr.lower()
@@ -70,10 +74,14 @@ def test_f08_t2_namespace_relogin_rejected_while_signed_in(
     sandbox: Sandbox,
 ) -> None:
     with MultiDcMockCluster() as cluster:
-        cluster.state.self_user = MockUser(id=1001, username="user1", phone="8613800000011")
+        cluster.state.self_user = MockUser(
+            id=1001, username="user1", phone="8613800000011"
+        )
         login(runner, cluster, ns="reuse", phone="+8613800000011", pty=True).assert_ok()
 
-        cluster.state.self_user = MockUser(id=2002, username="user2", phone="8613800000022")
+        cluster.state.self_user = MockUser(
+            id=2002, username="user2", phone="8613800000022"
+        )
         relogin = runner.run(
             ["-n", "reuse", "login", "-T", "code"],
             input_text="+8613800000022\n",
@@ -93,7 +101,8 @@ def test_f08_t2_namespace_relogin_rejected_while_signed_in(
                 row
                 for row in parsed
                 if isinstance(row, dict)
-                and (row.get("namespace") or row.get("ns") or row.get("name")) == "reuse"
+                and (row.get("namespace") or row.get("ns") or row.get("name"))
+                == "reuse"
             ]
             assert len(reuse_rows) == 1
 
@@ -105,8 +114,12 @@ def test_f08_t2_concurrent_operations_across_distinct_namespaces(
     with MultiDcMockCluster() as cluster:
         bootstrap_authenticated_cluster(runner, cluster, ns="ns1", pty=True)
         env = cluster.dc_map_env()
-        cluster.state.self_user = MockUser(id=2002, username="user_ns2", phone="8613800000002")
-        bootstrap_authenticated_cluster(runner, cluster, ns="ns2", phone="+8613800000002", pty=True)
+        cluster.state.self_user = MockUser(
+            id=2002, username="user_ns2", phone="8613800000002"
+        )
+        bootstrap_authenticated_cluster(
+            runner, cluster, ns="ns2", phone="+8613800000002", pty=True
+        )
 
         p1 = runner.spawn(["-n", "ns1", "chat", "ls", "-o", "json"], env=env)
         p2 = runner.spawn(["-n", "ns2", "chat", "ls", "-o", "json"], env=env)

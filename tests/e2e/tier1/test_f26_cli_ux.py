@@ -36,7 +36,9 @@ def test_f26_t1_help_version_and_command_discovery(runner) -> None:
 
     dl_help = runner.run(["help", "download"]).assert_ok()
     assert dl_help.stderr == ""
-    assert "--url" in dl_help.stdout and ("--dir" in dl_help.stdout or "-d" in dl_help.stdout)
+    assert "--url" in dl_help.stdout and (
+        "--dir" in dl_help.stdout or "-d" in dl_help.stdout
+    )
 
     ver = runner.run(["version"]).assert_ok()
     assert ver.stderr == ""
@@ -66,12 +68,25 @@ def test_f26_t1_go_command_and_flag_aliases(runner) -> None:
 
     up_help = runner.run(["up", "--help"]).assert_ok()
     assert up_help.stderr == ""
-    for flag in ("-p", "--path", "-c", "--chat", "--topic", "--caption", "--group", "--photo", "--rm"):
+    for flag in (
+        "-p",
+        "--path",
+        "-c",
+        "--chat",
+        "--topic",
+        "--caption",
+        "--group",
+        "--photo",
+        "--rm",
+    ):
         assert flag in up_help.stdout, f"Expected {flag!r} in `up --help`"
 
     upgrade_help = runner.run(["upgrade", "--help"]).assert_ok()
     assert upgrade_help.stderr == ""
-    assert "update" in upgrade_help.stdout.lower() or "upgrade" in upgrade_help.stdout.lower()
+    assert (
+        "update" in upgrade_help.stdout.lower()
+        or "upgrade" in upgrade_help.stdout.lower()
+    )
 
     login_help = runner.run(["login", "--help"]).assert_ok()
     assert login_help.stderr == ""
@@ -143,7 +158,9 @@ def test_f26_t1_doctor_human_and_json_diagnostics(runner, sandbox) -> None:
         assert not has_ansi_csi(res_human.stdout)
         assert not any(t in res_human.stdout for t in key_texts)
 
-        res_json = runner.run(["doctor", "--json"], env=cluster.dc_map_env()).assert_ok()
+        res_json = runner.run(
+            ["doctor", "--json"], env=cluster.dc_map_env()
+        ).assert_ok()
         assert not has_ansi_csi(res_json.stdout)
         doc = res_json.json()
         assert isinstance(doc, dict)
@@ -156,8 +173,12 @@ def test_f26_t1_no_color_and_non_tty_stdout_stderr_separation(runner) -> None:
     pipe_env = {"NO_COLOR": "1", "TERM": "dumb", "TDLN_MTPROTO_ENDPOINT": "127.0.0.1:9"}
     for args in (["--help"], ["version"], ["doctor", "--json"]):
         res = runner.run(args, input_text="", env=pipe_env).assert_ok()
-        assert not has_ansi_csi(res.stdout), f"Unexpected ANSI CSI in stdout for {args!r}"
-        assert not has_ansi_csi(res.stderr), f"Unexpected ANSI CSI in stderr for {args!r}"
+        assert not has_ansi_csi(res.stdout), (
+            f"Unexpected ANSI CSI in stdout for {args!r}"
+        )
+        assert not has_ansi_csi(res.stderr), (
+            f"Unexpected ANSI CSI in stderr for {args!r}"
+        )
         if args == ["doctor", "--json"]:
             parsed = res.json()
             assert isinstance(parsed, dict)

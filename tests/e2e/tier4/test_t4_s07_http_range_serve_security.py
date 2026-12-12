@@ -89,7 +89,9 @@ def test_t4_s07_http_range_serve_auth_idor_sanitized_disposition_and_sigterm(
                     f"{srv.base_url}{idor_route}",
                     headers=srv.auth_headers(),
                 )
-                assert st_idor in (403, 404), f"Expected IDOR block for {idor_route}, got {st_idor}"
+                assert st_idor in (403, 404), (
+                    f"Expected IDOR block for {idor_route}, got {st_idor}"
+                )
 
             # Full 200 GET verifies Accept-Ranges, SHA-256, and sanitized Content-Disposition.
             st_full, hdr_full, body_full = http_request(
@@ -110,7 +112,10 @@ def test_t4_s07_http_range_serve_auth_idor_sanitized_disposition_and_sigterm(
                     headers=srv.auth_headers({"Range": f"bytes={start}-{end}"}),
                 )
                 assert st_r == 206
-                assert hdr_r.get("content-range") == f"bytes {start}-{end}/{len(mock_file.data)}"
+                assert (
+                    hdr_r.get("content-range")
+                    == f"bytes {start}-{end}/{len(mock_file.data)}"
+                )
                 assert body_r == mock_file.data[start : end + 1]
 
             for out_of_range in ("bytes=9999999-10000000", "bytes=99999999-"):

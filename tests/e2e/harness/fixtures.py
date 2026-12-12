@@ -169,6 +169,7 @@ def write_backup_tdl(
 
 # Telegram Desktop tdata builder (verified against gotd/td/session/tdesktop)
 
+
 @dataclass
 class TdataAccount:
     user_id: int
@@ -290,10 +291,7 @@ def write_tdata(
             + struct.pack(">I", len(acc.dc_keys))
             + auth_items
         )
-        mtp_body = (
-            struct.pack(">II", 0x4B, len(main_body))
-            + main_body
-        )
+        mtp_body = struct.pack(">II", 0x4B, len(main_body)) + main_body
         mtp_inner = _pad16_with_len_prefix(mtp_body)
         mtp_encrypted = _tdesktop_encrypt_local(mtp_inner, local_key)
         _write_tdf_file(root_dir / f"{file_key}{suffix}", _qbytearray_be(mtp_encrypted))

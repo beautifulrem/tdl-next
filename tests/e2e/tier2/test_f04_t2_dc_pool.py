@@ -17,14 +17,23 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.tier2
 
 
-def test_f04_t2_takeout_init_error_no_deadlock(runner: TdlRunner, sandbox: Sandbox) -> None:
+def test_f04_t2_takeout_init_error_no_deadlock(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
     """Takeout RPC failure must not self-deadlock the DC pool (Go dcpool.go regression)."""
     out_dir = sandbox.workdir / "out"
     out_dir.mkdir(parents=True, exist_ok=True)
 
     with MultiDcMockCluster() as cluster:
         env = bootstrap_authenticated_cluster(runner, cluster)
-        seed_file(cluster, file_id=4101, dc_id=2, size=65_536, seed=101, file_name="to_err.bin")
+        seed_file(
+            cluster,
+            file_id=4101,
+            dc_id=2,
+            size=65_536,
+            seed=101,
+            file_name="to_err.bin",
+        )
         cluster.faults.add_rule(
             FaultRule(
                 rpc_name="account.initTakeoutSession",
@@ -55,12 +64,27 @@ def test_f04_t2_pool_1_still_isolates_rpc_from_media(
     with MultiDcMockCluster() as cluster:
         env = bootstrap_authenticated_cluster(runner, cluster)
         _, expected_sha = seed_file(
-            cluster, file_id=4102, dc_id=2, size=1024 * 1024, seed=102, file_name="pool1.bin"
+            cluster,
+            file_id=4102,
+            dc_id=2,
+            size=1024 * 1024,
+            seed=102,
+            file_name="pool1.bin",
         )
         cluster.state.audit_log.clear()
 
         runner.run(
-            ["dl", "-u", "https://t.me/c/2001/11", "-d", str(out_dir), "--pool", "1", "-t", "1"],
+            [
+                "dl",
+                "-u",
+                "https://t.me/c/2001/11",
+                "-d",
+                str(out_dir),
+                "--pool",
+                "1",
+                "-t",
+                "1",
+            ],
             env=env,
             check=True,
         )
@@ -99,12 +123,27 @@ def test_f04_t2_mid_transfer_tcp_reset_recovers_lane(
     with MultiDcMockCluster() as cluster:
         env = bootstrap_authenticated_cluster(runner, cluster)
         _, expected_sha = seed_file(
-            cluster, file_id=4104, dc_id=2, size=2 * 1024 * 1024, seed=104, file_name="rst.bin"
+            cluster,
+            file_id=4104,
+            dc_id=2,
+            size=2 * 1024 * 1024,
+            seed=104,
+            file_name="rst.bin",
         )
         cluster.faults.inject_tcp_reset("upload.getFile", dc_id=2, times=1)
 
         runner.run(
-            ["dl", "-u", "https://t.me/c/2001/11", "-d", str(out_dir), "--pool", "2", "-t", "2"],
+            [
+                "dl",
+                "-u",
+                "https://t.me/c/2001/11",
+                "-d",
+                str(out_dir),
+                "--pool",
+                "2",
+                "-t",
+                "2",
+            ],
             env=env,
             check=True,
         )
@@ -125,9 +164,16 @@ def test_f04_t2_cancellation_via_sigint_leaves_no_orphan_or_deadlock(
     with MultiDcMockCluster() as cluster:
         env = bootstrap_authenticated_cluster(runner, cluster)
         seed_file(
-            cluster, file_id=4105, dc_id=2, size=2 * 1024 * 1024, seed=105, file_name="cancel.bin"
+            cluster,
+            file_id=4105,
+            dc_id=2,
+            size=2 * 1024 * 1024,
+            seed=105,
+            file_name="cancel.bin",
         )
-        cluster.faults.inject_stall("upload.getFile", stall_seconds=10.0, dc_id=2, times=4)
+        cluster.faults.inject_stall(
+            "upload.getFile", stall_seconds=10.0, dc_id=2, times=4
+        )
         cluster.state.audit_log.clear()
 
         proc = runner.spawn(

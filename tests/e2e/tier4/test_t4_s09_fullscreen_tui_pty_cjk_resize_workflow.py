@@ -116,19 +116,29 @@ def test_t4_s09_fullscreen_tui_pty_6_views_cjk_media_live_resize_and_clean_exit(
                 f"Expected interrupted resumable task in TUI views:\n{combined_lower}"
             )
             for view_name in _VIEW_KEYWORDS:
-                assert view_name in combined_lower, f"Missing view {view_name!r} during Tab cycle"
-            assert len(set(frames)) >= 6, f"Expected 6 distinct view frames, got {len(set(frames))}"
+                assert view_name in combined_lower, (
+                    f"Missing view {view_name!r} during Tab cycle"
+                )
+            assert len(set(frames)) >= 6, (
+                f"Expected 6 distinct view frames, got {len(set(frames))}"
+            )
 
             # Navigate to Chats view and verify CJK channel & media titles render cleanly.
             found_chats = False
             for _ in range(6):
                 txt = pty_sess.screen.text()
-                if "日本語テスト" in txt or "cjkchannel" in txt or "Test Channel" in txt:
+                if (
+                    "日本語テスト" in txt
+                    or "cjkchannel" in txt
+                    or "Test Channel" in txt
+                ):
                     found_chats = True
                     break
                 pty_sess.send_key("Tab")
                 pty_sess.drain(idle_ms=180.0, max_s=1.0)
-            assert found_chats, f"Chats view missing seeded CJK channels:\n{pty_sess.screen.text()}"
+            assert found_chats, (
+                f"Chats view missing seeded CJK channels:\n{pty_sess.screen.text()}"
+            )
 
             for _ in range(5):
                 if "中文媒體_テスト.bin" in pty_sess.screen.text():

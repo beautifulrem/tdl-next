@@ -51,7 +51,9 @@ def test_t4_s05_backup_recover_and_resumed_dl(
         cluster.state.self_user = MockUser(
             id=1002, username="work_user", phone="8613800001002"
         )
-        bootstrap_authenticated_cluster(runner, cluster, ns="work", phone="+8613800001002")
+        bootstrap_authenticated_cluster(
+            runner, cluster, ns="work", phone="+8613800001002"
+        )
 
         # 2. Export backup from primary sandbox and verify strict 0600 permissions.
         backup_out = sandbox.workdir / "native.backup.tdln"
@@ -79,7 +81,9 @@ def test_t4_s05_backup_recover_and_resumed_dl(
             dbs = find_sqlite_dbs(clean_sb)
             assert dbs
             for db in dbs:
-                assert_mode_secure(db, expected_file_mode=0o600, expected_dir_mode=0o700)
+                assert_mode_secure(
+                    db, expected_file_mode=0o600, expected_dir_mode=0o700
+                )
                 journal, integrity = inspect_sqlite_wal_and_integrity(db)
                 assert journal == "wal"
                 assert integrity == "ok"
@@ -90,7 +94,17 @@ def test_t4_s05_backup_recover_and_resumed_dl(
             cluster.faults.inject_stall("upload.getFile", stall_seconds=6.0, times=4)
 
             proc = clean_runner.spawn(
-                ["-n", "work", "dl", "-u", "https://t.me/c/2001/11", "-t", "1", "-d", str(dl_dir)],
+                [
+                    "-n",
+                    "work",
+                    "dl",
+                    "-u",
+                    "https://t.me/c/2001/11",
+                    "-t",
+                    "1",
+                    "-d",
+                    str(dl_dir),
+                ],
                 env=clean_env,
             )
             wait_chunks_committed(clean_sb, dl_dir, timeout=15.0)
@@ -124,11 +138,15 @@ def test_t4_s05_backup_recover_and_resumed_dl(
             # and the recovered databases kept their permissions, WAL mode and integrity.
             rebackup = clean_sb.workdir / "after_resume.backup.tdln"
             clean_runner.run(["backup", "-d", str(rebackup)], env=clean_env, check=True)
-            assert_mode_secure(rebackup, expected_file_mode=0o600, expected_dir_mode=None)
+            assert_mode_secure(
+                rebackup, expected_file_mode=0o600, expected_dir_mode=None
+            )
             raw_rebackup = zstd.ZstdDecompressor().decompress(rebackup.read_bytes())
             assert b"default" in raw_rebackup and b"work" in raw_rebackup
             for db in find_sqlite_dbs(clean_sb):
-                assert_mode_secure(db, expected_file_mode=0o600, expected_dir_mode=0o700)
+                assert_mode_secure(
+                    db, expected_file_mode=0o600, expected_dir_mode=0o700
+                )
                 journal, integrity = inspect_sqlite_wal_and_integrity(db)
                 assert journal == "wal"
                 assert integrity == "ok"

@@ -15,7 +15,9 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.tier1
 
 
-def test_f16_t1_small_file_below_chunk_size(runner: TdlRunner, sandbox: Sandbox) -> None:
+def test_f16_t1_small_file_below_chunk_size(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
     """Files smaller than one 512 KiB chunk download in a single aligned request."""
     out_dir = sandbox.workdir / "out"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -37,7 +39,9 @@ def test_f16_t1_small_file_below_chunk_size(runner: TdlRunner, sandbox: Sandbox)
         assert len(files) == 1
         assert files[0].stat().st_size == 10_240
         assert sha256_file(files[0]) == expected_sha
-        get_calls = [e for e in cluster.state.audit_log if e.rpc_name == "upload.getFile"]
+        get_calls = [
+            e for e in cluster.state.audit_log if e.rpc_name == "upload.getFile"
+        ]
         assert len(get_calls) == 1
 
 
@@ -51,7 +55,13 @@ def test_f16_t1_exact_512kib_and_1mib_boundaries(
     with MultiDcMockCluster() as cluster:
         env = bootstrap_authenticated_cluster(runner, cluster)
         _, sha_512k = seed_file(
-            cluster, file_id=16002, dc_id=2, size=524_288, seed=11, msg_id=11, file_name="512k.bin"
+            cluster,
+            file_id=16002,
+            dc_id=2,
+            size=524_288,
+            seed=11,
+            msg_id=11,
+            file_name="512k.bin",
         )
         _, sha_1m = seed_file(
             cluster,
@@ -77,7 +87,10 @@ def test_f16_t1_exact_512kib_and_1mib_boundaries(
             check=True,
         )
 
-        by_size = {p.stat().st_size: sha256_file(p) for p in non_part_files(out_dir, recursive=False)}
+        by_size = {
+            p.stat().st_size: sha256_file(p)
+            for p in non_part_files(out_dir, recursive=False)
+        }
         assert by_size == {524_288: sha_512k, 1_048_576: sha_1m}
 
 
@@ -111,7 +124,9 @@ def test_f16_t1_multi_mib_unaligned_tail_file(
         assert len(files) == 1
         assert files[0].stat().st_size == target_size
         assert sha256_file(files[0]) == expected_sha
-        get_calls = [e for e in cluster.state.audit_log if e.rpc_name == "upload.getFile"]
+        get_calls = [
+            e for e in cluster.state.audit_log if e.rpc_name == "upload.getFile"
+        ]
         assert len(get_calls) >= 5
 
 
@@ -160,10 +175,22 @@ def test_f16_t1_delay_flag_enforces_pacing(runner: TdlRunner, sandbox: Sandbox) 
     with MultiDcMockCluster() as cluster:
         env = bootstrap_authenticated_cluster(runner, cluster)
         _, sha1 = seed_file(
-            cluster, file_id=16020, dc_id=2, size=65_536, seed=30, msg_id=11, file_name="d1.bin"
+            cluster,
+            file_id=16020,
+            dc_id=2,
+            size=65_536,
+            seed=30,
+            msg_id=11,
+            file_name="d1.bin",
         )
         _, sha2 = seed_file(
-            cluster, file_id=16021, dc_id=2, size=65_536, seed=31, msg_id=12, file_name="d2.bin"
+            cluster,
+            file_id=16021,
+            dc_id=2,
+            size=65_536,
+            seed=31,
+            msg_id=12,
+            file_name="d2.bin",
         )
 
         res = runner.run(

@@ -118,7 +118,9 @@ class TdlRunner:
         try:
             try:
                 stdout_b, stderr_b = proc.communicate(
-                    input=input_text.encode("utf-8") if input_text is not None else None,
+                    input=input_text.encode("utf-8")
+                    if input_text is not None
+                    else None,
                     timeout=timeout,
                 )
             except subprocess.TimeoutExpired as exc:
@@ -196,7 +198,11 @@ class TdlRunner:
                 f"stdout:\n{stdout_b.decode('utf-8', errors='replace')}\n"
                 f"stderr:\n{stderr_b.decode('utf-8', errors='replace')}"
             )
-        args = list(proc.args) if isinstance(proc.args, (list, tuple)) else [str(proc.args)]
+        args = (
+            list(proc.args)
+            if isinstance(proc.args, (list, tuple))
+            else [str(proc.args)]
+        )
         return CliResult(
             args=[str(a) for a in args],
             returncode=proc.returncode if proc.returncode is not None else -1,

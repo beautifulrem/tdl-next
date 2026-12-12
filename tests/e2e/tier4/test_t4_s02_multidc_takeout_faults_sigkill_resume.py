@@ -68,8 +68,12 @@ def test_t4_s02_multidc_takeout_faults_sigkill_and_atomic_continue(
                 remaining=1,
             )
         )
-        cluster.faults.inject_stall("upload.getFile", stall_seconds=0.0, dc_id=4, times=1)
-        cluster.faults.inject_stall("upload.getFile", stall_seconds=8.0, dc_id=4, times=8)
+        cluster.faults.inject_stall(
+            "upload.getFile", stall_seconds=0.0, dc_id=4, times=1
+        )
+        cluster.faults.inject_stall(
+            "upload.getFile", stall_seconds=8.0, dc_id=4, times=8
+        )
 
         cluster.state.audit_log.clear()
         proc = runner.spawn(
@@ -92,7 +96,9 @@ def test_t4_s02_multidc_takeout_faults_sigkill_and_atomic_continue(
         cluster.faults.clear()
 
         assert part_files(out_dir), "Expected .part staging file after SIGKILL"
-        assert not non_part_files(out_dir), "Incomplete download must not finalize before completion"
+        assert not non_part_files(out_dir), (
+            "Incomplete download must not finalize before completion"
+        )
 
         dbs = find_sqlite_dbs(sandbox)
         assert dbs
@@ -118,7 +124,9 @@ def test_t4_s02_multidc_takeout_faults_sigkill_and_atomic_continue(
             check=True,
         )
 
-        assert not part_files(out_dir), "Expected .part removed after atomic finalization"
+        assert not part_files(out_dir), (
+            "Expected .part removed after atomic finalization"
+        )
         final_files = non_part_files(out_dir)
         assert len(final_files) == 1
         assert sha256_file(final_files[0]) == expected_sha
@@ -134,9 +142,11 @@ def test_t4_s02_multidc_takeout_faults_sigkill_and_atomic_continue(
         assert "account.finishTakeoutSession" in rpcs
         assert "messages.getMessages" in rpcs or "channels.getMessages" in rpcs
 
-        get_entries = [e for e in cluster.state.audit_log if e.rpc_name == "upload.getFile"]
+        get_entries = [
+            e for e in cluster.state.audit_log if e.rpc_name == "upload.getFile"
+        ]
         assert get_entries and all(e.takeout_id is not None for e in get_entries)
         assert cluster.state.has_isolated_media_sessions()
-        assert all(
-            e.is_media_only for e in get_entries if e.dc_id in (2, 4)
-        ), f"Expected dedicated media_only DC connections for upload.getFile: {get_entries}"
+        assert all(e.is_media_only for e in get_entries if e.dc_id in (2, 4)), (
+            f"Expected dedicated media_only DC connections for upload.getFile: {get_entries}"
+        )

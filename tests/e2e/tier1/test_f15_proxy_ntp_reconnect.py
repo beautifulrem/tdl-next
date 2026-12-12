@@ -30,7 +30,12 @@ def test_f15_t1_socks5_no_auth_proxy_tunnels_mtproto_download(
     with MultiDcMockCluster() as cluster, MockSocks5Server() as socks:
         env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
         _msg, _data, sha_expected = seed_mock_media(
-            cluster, file_id=15101, file_name="socks_noauth.bin", size=8192, seed=71, msg_id=11
+            cluster,
+            file_id=15101,
+            file_name="socks_noauth.bin",
+            size=8192,
+            seed=71,
+            msg_id=11,
         )
 
         dl_dir = sandbox.workdir / "dl_socks_noauth"
@@ -64,7 +69,12 @@ def test_f15_t1_socks5_authenticated_proxy_tunnels_mtproto_download(
     ):
         env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
         _msg, _data, sha_expected = seed_mock_media(
-            cluster, file_id=15102, file_name="socks_auth.bin", size=8192, seed=72, msg_id=11
+            cluster,
+            file_id=15102,
+            file_name="socks_auth.bin",
+            size=8192,
+            seed=72,
+            msg_id=11,
         )
 
         dl_dir = sandbox.workdir / "dl_socks_auth"
@@ -99,7 +109,12 @@ def test_f15_t1_http_connect_proxy_with_basic_auth_and_env_var(
     ):
         env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
         _msg, _data, sha_expected = seed_mock_media(
-            cluster, file_id=15103, file_name="http_proxy.bin", size=8192, seed=73, msg_id=11
+            cluster,
+            file_id=15103,
+            file_name="http_proxy.bin",
+            size=8192,
+            seed=73,
+            msg_id=11,
         )
 
         dl_dir_flag = sandbox.workdir / "dl_http_flag"
@@ -142,7 +157,12 @@ def test_f15_t1_ntp_clock_sync_queries_server_and_succeeds(
     with MultiDcMockCluster() as cluster, MockNtpServer(clock_skew_seconds=5.0) as ntp:
         env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
         _msg, _data, sha_expected = seed_mock_media(
-            cluster, file_id=15104, file_name="ntp_sync.bin", size=4096, seed=74, msg_id=11
+            cluster,
+            file_id=15104,
+            file_name="ntp_sync.bin",
+            size=4096,
+            seed=74,
+            msg_id=11,
         )
 
         dl_dir = sandbox.workdir / "dl_ntp"

@@ -46,8 +46,12 @@ def test_t3_cdn_encrypted_sigkill_mid_transfer_wal_bitmap_continue_resume(
             cdn_iv=explicit_iv,
         )
         # Allow 1st CDN chunk cleanly, then stall on 2nd so SIGKILL lands mid-transfer.
-        cluster.faults.inject_stall("upload.getCdnFile", stall_seconds=0.0, dc_id=203, times=1)
-        cluster.faults.inject_stall("upload.getCdnFile", stall_seconds=5.0, dc_id=203, times=2)
+        cluster.faults.inject_stall(
+            "upload.getCdnFile", stall_seconds=0.0, dc_id=203, times=1
+        )
+        cluster.faults.inject_stall(
+            "upload.getCdnFile", stall_seconds=5.0, dc_id=203, times=2
+        )
 
         proc = runner.spawn(
             ["dl", "-u", "https://t.me/c/2001/11", "-t", "1", "-d", str(out_dir)],
@@ -72,7 +76,16 @@ def test_t3_cdn_encrypted_sigkill_mid_transfer_wal_bitmap_continue_resume(
         )
 
         runner.run(
-            ["dl", "-u", "https://t.me/c/2001/11", "-t", "1", "-d", str(out_dir), "--continue"],
+            [
+                "dl",
+                "-u",
+                "https://t.me/c/2001/11",
+                "-t",
+                "1",
+                "-d",
+                str(out_dir),
+                "--continue",
+            ],
             env=env,
             timeout=25.0,
             check=True,
@@ -135,7 +148,9 @@ def test_t3_cdn_reupload_needed_and_corrupted_hash_master_fallback(
         reup_files = non_part_files(out_reup)
         assert len(reup_files) == 1
         assert sha256_file(reup_files[0]) == sha_reup
-        assert any(e.rpc_name == "upload.reuploadCdnFile" for e in cluster.state.audit_log)
+        assert any(
+            e.rpc_name == "upload.reuploadCdnFile" for e in cluster.state.audit_log
+        )
 
         cluster.state.audit_log.clear()
         runner.run(

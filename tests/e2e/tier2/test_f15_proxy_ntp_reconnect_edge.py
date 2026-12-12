@@ -35,10 +35,14 @@ def test_f15_t2_https_proxy_strict_tls_rejects_self_signed_cert(
 ) -> None:
     with (
         MultiDcMockCluster() as cluster,
-        MockHttpProxyServer(auth_credentials=("pxu", "pxsecret99"), use_tls=True) as https_proxy,
+        MockHttpProxyServer(
+            auth_credentials=("pxu", "pxsecret99"), use_tls=True
+        ) as https_proxy,
     ):
         env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
-        seed_mock_media(cluster, file_id=15201, file_name="tls_reject.bin", size=4096, msg_id=11)
+        seed_mock_media(
+            cluster, file_id=15201, file_name="tls_reject.bin", size=4096, msg_id=11
+        )
 
         dl_dir = sandbox.workdir / "dl_tls_reject"
         dl_dir.mkdir(parents=True, exist_ok=True)
@@ -76,7 +80,9 @@ def test_f15_t2_socks5_auth_failure_rejected_cleanly(
         MockSocks5Server(auth_credentials=("alice", "correct")) as socks,
     ):
         env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
-        seed_mock_media(cluster, file_id=15202, file_name="socks_bad_auth.bin", size=4096, msg_id=11)
+        seed_mock_media(
+            cluster, file_id=15202, file_name="socks_bad_auth.bin", size=4096, msg_id=11
+        )
 
         bad_url = f"socks5://alice:wrong@127.0.0.1:{socks.port}"
         res = runner.run(
@@ -105,10 +111,14 @@ def test_f15_t2_http_connect_proxy_407_auth_failure_rejected(
 ) -> None:
     with (
         MultiDcMockCluster() as cluster,
-        MockHttpProxyServer(auth_credentials=("u1", "secret"), use_tls=False) as http_proxy,
+        MockHttpProxyServer(
+            auth_credentials=("u1", "secret"), use_tls=False
+        ) as http_proxy,
     ):
         env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
-        seed_mock_media(cluster, file_id=15203, file_name="http_407.bin", size=4096, msg_id=11)
+        seed_mock_media(
+            cluster, file_id=15203, file_name="http_407.bin", size=4096, msg_id=11
+        )
 
         bad_url = f"http://u1:badpass@127.0.0.1:{http_proxy.port}"
         res = runner.run(
@@ -137,7 +147,9 @@ def test_f15_t2_unreachable_proxy_and_unsupported_scheme_fail_fast(
     closed_port = free_tcp_port()
     with MultiDcMockCluster() as cluster:
         env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
-        seed_mock_media(cluster, file_id=15204, file_name="unreach.bin", size=4096, msg_id=11)
+        seed_mock_media(
+            cluster, file_id=15204, file_name="unreach.bin", size=4096, msg_id=11
+        )
 
         for proxy_url in (
             f"socks5://127.0.0.1:{closed_port}",
@@ -170,7 +182,9 @@ def test_f15_t2_unreachable_ntp_server_fails_without_hanging(
     closed_udp = _closed_udp_port()
     with MultiDcMockCluster() as cluster:
         env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
-        seed_mock_media(cluster, file_id=15205, file_name="ntp_unreach.bin", size=4096, msg_id=11)
+        seed_mock_media(
+            cluster, file_id=15205, file_name="ntp_unreach.bin", size=4096, msg_id=11
+        )
 
         res = runner.run(
             [
@@ -230,4 +244,6 @@ def test_f15_t2_reconnect_timeout_expires_on_persistent_stall_or_disconnect(
         assert res.returncode != 0
         assert res.duration_s <= 15.0
         assert "panicked at" not in (res.stdout + res.stderr).lower()
-        assert not [p for p in dl_dir.iterdir() if p.is_file() and not p.name.endswith(".part")]
+        assert not [
+            p for p in dl_dir.iterdir() if p.is_file() and not p.name.endswith(".part")
+        ]

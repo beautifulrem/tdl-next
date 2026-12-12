@@ -139,10 +139,16 @@ def test_t4_s04_multi_ns_concurrent_album_upload_thumb_topic_caption_rm(
         # Source media files and paired `.thumb` sidecars removed only after confirmed upload & send.
         for folder in (work_dir, pers_dir):
             for fname in ("photo_0.jpg", "photo_1.jpg", "clip.mp4", "clip.thumb"):
-                assert not (folder / fname).exists(), f"Expected {folder / fname} removed via --rm"
+                assert not (folder / fname).exists(), (
+                    f"Expected {folder / fname} removed via --rm"
+                )
 
         # Namespace isolation preserved after concurrent runs.
         acct_res = runner.run(["account", "ls", "--json"]).assert_ok()
         assert "work" in acct_res.stdout and "personal" in acct_res.stdout
-        runner.run(["-n", "work", "chat", "ls", "-o", "json"], env=cluster.dc_map_env()).assert_ok()
-        runner.run(["-n", "personal", "chat", "ls", "-o", "json"], env=cluster.dc_map_env()).assert_ok()
+        runner.run(
+            ["-n", "work", "chat", "ls", "-o", "json"], env=cluster.dc_map_env()
+        ).assert_ok()
+        runner.run(
+            ["-n", "personal", "chat", "ls", "-o", "json"], env=cluster.dc_map_env()
+        ).assert_ok()

@@ -101,7 +101,16 @@ def test_t3_update_dry_run_and_ext_deprecation_posture_under_no_color_pipe(
     assert "panicked at" not in inst_combined.lower()
     assert any(
         kw in inst_combined.lower()
-        for kw in ("deprecat", "migrat", "unsupported", "blocked", "security", "extension")
-    ), f"Expected security/deprecation guidance from `ext install`, got:\n{inst_combined}"
+        for kw in (
+            "deprecat",
+            "migrat",
+            "unsupported",
+            "blocked",
+            "security",
+            "extension",
+        )
+    ), (
+        f"Expected security/deprecation guidance from `ext install`, got:\n{inst_combined}"
+    )
     assert not (sandbox.home / ".tdl-next" / "extensions" / "tdl-evil").exists()
     assert list(isolated_tmp.iterdir()) == []

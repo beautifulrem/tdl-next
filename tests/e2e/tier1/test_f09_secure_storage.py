@@ -29,14 +29,21 @@ def test_f09_t1_headless_fallback_creates_0700_dir_and_0600_files(
 
         dbs = find_sqlite_dbs(sandbox)
         created_files: list[Path] = []
-        for root in (sandbox.xdg_data, sandbox.xdg_config, sandbox.xdg_state, sandbox.home / ".tdl-next"):
+        for root in (
+            sandbox.xdg_data,
+            sandbox.xdg_config,
+            sandbox.xdg_state,
+            sandbox.home / ".tdl-next",
+        ):
             if not root.exists():
                 continue
             for p in root.rglob("*"):
                 if p.is_file() and not p.is_symlink():
                     created_files.append(p)
 
-        assert dbs or created_files, "Expected storage/credential files to be created in sandbox"
+        assert dbs or created_files, (
+            "Expected storage/credential files to be created in sandbox"
+        )
         for db in dbs:
             assert_mode_secure(db, expected_file_mode=0o600, expected_dir_mode=0o700)
         for fpath in created_files:
@@ -68,13 +75,17 @@ def test_f09_t1_zero_secrets_in_stdout_stderr_and_debug_logs(
 
     with MultiDcMockCluster() as cluster:
         cluster.state.require_2fa = True
-        code_out = login(
-            runner,
-            cluster,
-            password=secret_2fa,
-            extra_args=["--debug"],
-            pty=True,
-        ).assert_ok().stdout
+        code_out = (
+            login(
+                runner,
+                cluster,
+                password=secret_2fa,
+                extra_args=["--debug"],
+                pty=True,
+            )
+            .assert_ok()
+            .stdout
+        )
         auth_key_hexes = [ak.hex() for ak in cluster.state.auth_keys.values()]
 
     tg_root = sandbox.workdir / "tg_secret"
@@ -134,11 +145,25 @@ def test_f09_t1_logout_purges_stored_credentials(
         after_res = runner.run(["-n", "purge_ns", "chat", "ls", "-o", "json"], env=env)
         assert after_res.returncode != 0
         after_err = (after_res.stdout + after_res.stderr).lower()
-        for parse_err in ("unknown flag", "unexpected argument", "unrecognized", "usage:"):
-            assert parse_err not in after_err, f"Unexpected CLI parse failure: {after_err}"
+        for parse_err in (
+            "unknown flag",
+            "unexpected argument",
+            "unrecognized",
+            "usage:",
+        ):
+            assert parse_err not in after_err, (
+                f"Unexpected CLI parse failure: {after_err}"
+            )
         assert any(
             w in after_err
-            for w in ("auth", "login", "session", "account", "unauthorized", "not logged")
+            for w in (
+                "auth",
+                "login",
+                "session",
+                "account",
+                "unauthorized",
+                "not logged",
+            )
         ), f"Expected auth/session error after credential purge, got:\n{after_err}"
 
         auth_key_hexes = [ak.hex() for ak in cluster.state.auth_keys.values()]

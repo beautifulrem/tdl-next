@@ -55,12 +55,19 @@ def test_f09_t2_loose_umask_does_not_leak_world_readable_secrets(
         assert dbs
         for db in dbs:
             assert_mode_secure(db, expected_file_mode=0o600, expected_dir_mode=0o700)
-        for root in (sandbox.xdg_data, sandbox.xdg_config, sandbox.xdg_state, sandbox.home / ".tdl-next"):
+        for root in (
+            sandbox.xdg_data,
+            sandbox.xdg_config,
+            sandbox.xdg_state,
+            sandbox.home / ".tdl-next",
+        ):
             if not root.exists():
                 continue
             for p in root.rglob("*"):
                 if p.is_file() and not p.is_symlink():
-                    assert (p.stat().st_mode & 0o077) == 0, f"World/group readable file: {p}"
+                    assert (p.stat().st_mode & 0o077) == 0, (
+                        f"World/group readable file: {p}"
+                    )
 
 
 def _find_vault_files(sandbox: Sandbox, names: frozenset[str]) -> list[Path]:
@@ -73,7 +80,12 @@ def _find_vault_files(sandbox: Sandbox, names: frozenset[str]) -> list[Path]:
     ):
         if root.exists():
             for p in root.rglob("*"):
-                if p.name in names and p.is_file() and not p.is_symlink() and p not in found:
+                if (
+                    p.name in names
+                    and p.is_file()
+                    and not p.is_symlink()
+                    and p not in found
+                ):
                     found.append(p)
     return found
 
@@ -95,7 +107,9 @@ def test_f09_t2_rejects_or_warns_symlink_credential_file(
             env=sandbox.env(),
         ).assert_ok()
 
-    vault_targets = _find_vault_files(sandbox, frozenset({"vault.enc", "vault.key", "vault.lock"}))
+    vault_targets = _find_vault_files(
+        sandbox, frozenset({"vault.enc", "vault.key", "vault.lock"})
+    )
     assert vault_targets, "Expected encrypted vault files under sandbox data directory"
     vault_backups = [(path, path.read_bytes()) for path in vault_targets]
 
@@ -151,9 +165,9 @@ def test_f09_t2_rejects_or_warns_symlink_credential_file(
     db_combined = (db_acc_res.stdout + db_acc_res.stderr).lower()
     db_acc_res.assert_exit(5)
     assert "panicked at" not in db_combined
-    assert "symlink" in db_combined and any(p.name.lower() in db_combined for p in db_targets), (
-        f"Expected explicit SQLite symlink rejection diagnostic, got:\n{db_combined}"
-    )
+    assert "symlink" in db_combined and any(
+        p.name.lower() in db_combined for p in db_targets
+    ), f"Expected explicit SQLite symlink rejection diagnostic, got:\n{db_combined}"
     assert outside_target.read_bytes() == b"DO_NOT_OVERWRITE_SECRET"
 
 
@@ -180,8 +194,15 @@ def test_f09_t2_corrupted_credential_fallback_file_fails_closed(
         assert res.returncode != 0
         combined = (res.stdout + res.stderr).lower()
         assert "panicked at" not in combined
-        for parse_err in ("unknown flag", "unexpected argument", "unrecognized", "usage:"):
-            assert parse_err not in combined, f"Unexpected CLI parse failure: {combined}"
+        for parse_err in (
+            "unknown flag",
+            "unexpected argument",
+            "unrecognized",
+            "usage:",
+        ):
+            assert parse_err not in combined, (
+                f"Unexpected CLI parse failure: {combined}"
+            )
         assert any(
             w in combined
             for w in (
@@ -229,7 +250,8 @@ def test_f09_t2_read_only_storage_dir_returns_explicit_error(
         combined = (res.stdout + res.stderr).lower()
         assert "panicked at" not in combined
         assert any(
-            w in combined for w in ("permission denied", "read-only", "cannot prepare", "i/o error")
+            w in combined
+            for w in ("permission denied", "read-only", "cannot prepare", "i/o error")
         ), f"Expected explicit read-only storage error diagnostic, got:\n{combined}"
     finally:
         for d in ro_dirs:
@@ -256,20 +278,26 @@ def test_f09_t2_concurrent_secret_writes_no_lost_updates(
                     cols=100,
                     rows=30,
                 ) as pty_sess:
-                    pty_sess.read_until(re.compile(r"phone", re.IGNORECASE), timeout=15.0)
+                    pty_sess.read_until(
+                        re.compile(r"phone", re.IGNORECASE), timeout=15.0
+                    )
                     pty_sess.drain(idle_ms=30.0, max_s=0.2)
                     pty_sess.send(f"+861380000000{index}\r")
-                    pty_sess.read_until(re.compile(r"code", re.IGNORECASE), timeout=15.0)
+                    pty_sess.read_until(
+                        re.compile(r"code", re.IGNORECASE), timeout=15.0
+                    )
                     pty_sess.drain(idle_ms=30.0, max_s=0.2)
                     pty_sess.send("12345\r")
                     rc = pty_sess.wait(timeout=15.0)
-                    results[ns_name] = (rc, pty_sess.raw_output.decode("utf-8", errors="replace"))
+                    results[ns_name] = (
+                        rc,
+                        pty_sess.raw_output.decode("utf-8", errors="replace"),
+                    )
             except BaseException as exc:  # noqa: BLE001
                 errors.append(exc)
 
         threads = [
-            threading.Thread(target=_worker, args=(f"ns_{i}", i))
-            for i in range(5)
+            threading.Thread(target=_worker, args=(f"ns_{i}", i)) for i in range(5)
         ]
         for t in threads:
             t.start()

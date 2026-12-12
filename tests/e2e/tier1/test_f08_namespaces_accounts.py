@@ -21,10 +21,14 @@ def test_f08_t1_namespace_flag_and_tdl_ns_env_isolation(
     sandbox: Sandbox,
 ) -> None:
     with MultiDcMockCluster() as cluster:
-        cluster.state.self_user = MockUser(id=1001, username="work_u", phone="8613800000001")
+        cluster.state.self_user = MockUser(
+            id=1001, username="work_u", phone="8613800000001"
+        )
         login(runner, cluster, ns="work", phone="+8613800000001", pty=True).assert_ok()
 
-        cluster.state.self_user = MockUser(id=2002, username="pers_u", phone="8613800000002")
+        cluster.state.self_user = MockUser(
+            id=2002, username="pers_u", phone="8613800000002"
+        )
         login(
             runner,
             cluster,
@@ -55,7 +59,9 @@ def test_f08_t1_account_ls_table_json_and_jsonl_formats(
 ) -> None:
     with MultiDcMockCluster() as cluster:
         bootstrap_authenticated_cluster(runner, cluster, pty=True)
-        cluster.state.self_user = MockUser(id=2002, username="alpha_u", phone="8613800000002")
+        cluster.state.self_user = MockUser(
+            id=2002, username="alpha_u", phone="8613800000002"
+        )
         bootstrap_authenticated_cluster(
             runner,
             cluster,
@@ -86,7 +92,9 @@ def test_f08_t1_logout_single_namespace_preserves_siblings(
 ) -> None:
     with MultiDcMockCluster() as cluster:
         bootstrap_authenticated_cluster(runner, cluster, ns="work", pty=True)
-        cluster.state.self_user = MockUser(id=2002, username="pers_u", phone="8613800000002")
+        cluster.state.self_user = MockUser(
+            id=2002, username="pers_u", phone="8613800000002"
+        )
         bootstrap_authenticated_cluster(
             runner,
             cluster,
@@ -112,11 +120,25 @@ def test_f08_t1_logout_single_namespace_preserves_siblings(
         )
         assert unauth_res.returncode != 0
         unauth_err = (unauth_res.stdout + unauth_res.stderr).lower()
-        for parse_err in ("unknown flag", "unexpected argument", "unrecognized", "usage:"):
-            assert parse_err not in unauth_err, f"Unexpected CLI parse failure: {unauth_err}"
+        for parse_err in (
+            "unknown flag",
+            "unexpected argument",
+            "unrecognized",
+            "usage:",
+        ):
+            assert parse_err not in unauth_err, (
+                f"Unexpected CLI parse failure: {unauth_err}"
+            )
         assert any(
             w in unauth_err
-            for w in ("auth", "login", "session", "account", "unauthorized", "not logged")
+            for w in (
+                "auth",
+                "login",
+                "session",
+                "account",
+                "unauthorized",
+                "not logged",
+            )
         ), f"Expected auth/session failure after logout, got:\n{unauth_err}"
 
 
@@ -126,7 +148,9 @@ def test_f08_t1_positional_logout_non_active_namespace_revokes_remote(
 ) -> None:
     with MultiDcMockCluster() as cluster:
         bootstrap_authenticated_cluster(runner, cluster, ns="work", pty=True)
-        cluster.state.self_user = MockUser(id=2002, username="pers_u", phone="8613800000002")
+        cluster.state.self_user = MockUser(
+            id=2002, username="pers_u", phone="8613800000002"
+        )
         bootstrap_authenticated_cluster(
             runner,
             cluster,
@@ -145,9 +169,9 @@ def test_f08_t1_positional_logout_non_active_namespace_revokes_remote(
         assert payload is not None
         assert payload.get("remote_logged_out") is True, payload
         assert payload.get("local_purged") is True, payload
-        assert any(
-            e.rpc_name == "auth.logOut" for e in cluster.state.audit_log
-        ), "mock DC must record auth.logOut for positional non-active logout"
+        assert any(e.rpc_name == "auth.logOut" for e in cluster.state.audit_log), (
+            "mock DC must record auth.logOut for positional non-active logout"
+        )
 
         acct_res = runner.run(["account", "ls", "--json"]).assert_ok()
         assert "personal" not in acct_res.stdout
@@ -159,7 +183,9 @@ def test_f08_t1_cli_ns_flag_overrides_tdl_ns_env(
     sandbox: Sandbox,
 ) -> None:
     with MultiDcMockCluster() as cluster:
-        login(runner, cluster, ns="flag_ns", env={"TDLN_NS": "env_ns"}, pty=True).assert_ok()
+        login(
+            runner, cluster, ns="flag_ns", env={"TDLN_NS": "env_ns"}, pty=True
+        ).assert_ok()
 
         res = runner.run(["account", "ls", "--json"]).assert_ok()
         assert "flag_ns" in res.stdout

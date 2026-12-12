@@ -86,10 +86,14 @@ def test_f06_t1_qr_login_dc_migration_import_token(
             assert rc == 0, f"login -T qr DC migration failed ({rc}):\n{output}"
 
         export_dcs = [
-            e.dc_id for e in cluster.state.audit_log if e.rpc_name == "auth.exportLoginToken"
+            e.dc_id
+            for e in cluster.state.audit_log
+            if e.rpc_name == "auth.exportLoginToken"
         ]
         import_dcs = [
-            e.dc_id for e in cluster.state.audit_log if e.rpc_name == "auth.importLoginToken"
+            e.dc_id
+            for e in cluster.state.audit_log
+            if e.rpc_name == "auth.importLoginToken"
         ]
         assert 1 in export_dcs
         assert 2 in import_dcs
@@ -164,4 +168,6 @@ def test_f06_t1_qr_login_clears_qr_area_without_terminal_corruption(
 
         assert any(ch in output for ch in ("▄", "▀", "█"))
         assert len(cluster.state.authorized_keys) >= 1
-        assert any(e.rpc_name == "auth.exportLoginToken" for e in cluster.state.audit_log)
+        assert any(
+            e.rpc_name == "auth.exportLoginToken" for e in cluster.state.audit_log
+        )

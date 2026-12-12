@@ -206,7 +206,9 @@ def test_f20_t1_caption_html_and_rm_post_confirm(
         assert len(cluster.state.sent_media) == 1
         sent = cluster.state.sent_media[0]
         assert sent["caption"] == "report.txt"
-        assert {"kind": "bold", "offset": 0, "length": len("report.txt")} in sent["entities"]
+        assert {"kind": "bold", "offset": 0, "length": len("report.txt")} in sent[
+            "entities"
+        ]
         assert len(cluster.state.uploaded_parts) == 1
         fid = next(iter(cluster.state.uploaded_parts))
         assert sha256_bytes(reassemble_uploaded_parts(cluster, fid)) == expected_sha

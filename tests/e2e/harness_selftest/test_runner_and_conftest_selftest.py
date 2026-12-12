@@ -24,18 +24,34 @@ from helpers_media import (
 pytestmark = pytest.mark.selftest
 
 
-def test_sandbox_strips_ambient_tdl_env_and_isolates_paths(sandbox, monkeypatch) -> None:
+def test_sandbox_strips_ambient_tdl_env_and_isolates_paths(
+    sandbox, monkeypatch
+) -> None:
     monkeypatch.setenv("TDLN_NS", "leaked_prod_ns")
     monkeypatch.setenv("TDL_NS", "leaked_legacy_ns")
     monkeypatch.setenv("TDLN_PROXY", "socks5://leaked:1080")
     monkeypatch.setenv("TDLN_DISABLE_KEYRING", "0")
-    for host_var in ("HTTPS_PROXY", "all_proxy", "NO_PROXY", "COLORTERM", "CI", "RUST_LOG"):
+    for host_var in (
+        "HTTPS_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "COLORTERM",
+        "CI",
+        "RUST_LOG",
+    ):
         monkeypatch.setenv(host_var, "leaked")
     env = sandbox.env({"TDLN_MTPROTO_ENDPOINT": "127.0.0.1:9999"})
     assert "TDLN_NS" not in env
     assert "TDL_NS" not in env
     assert "TDLN_PROXY" not in env
-    for host_var in ("HTTPS_PROXY", "all_proxy", "NO_PROXY", "COLORTERM", "CI", "RUST_LOG"):
+    for host_var in (
+        "HTTPS_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "COLORTERM",
+        "CI",
+        "RUST_LOG",
+    ):
         assert host_var not in env
     assert env["TDLN_DISABLE_KEYRING"] == "1"
     assert env["TDLN_NO_SYSTEM_PROXY"] == "1"
@@ -78,7 +94,7 @@ def test_sandbox_non_hermetic_env_keeps_host_settings(sandbox, monkeypatch) -> N
 
 def test_binary_resolution_rejects_wrapper_scripts(tmp_path: Path, monkeypatch) -> None:
     wrapper = tmp_path / "tdln"
-    wrapper.write_text("#!/bin/sh\nexec /usr/bin/true \"$@\"\n", encoding="utf-8")
+    wrapper.write_text('#!/bin/sh\nexec /usr/bin/true "$@"\n', encoding="utf-8")
     os.chmod(wrapper, 0o755)
     monkeypatch.setenv("TDLN_BIN", str(wrapper))
     with pytest.raises(pytest.fail.Exception, match="not a compiled executable"):
@@ -199,7 +215,9 @@ def test_live_telegram_marker_reports_not_run_blocked(tmp_path: Path) -> None:
     assert "LIVE_TELEGRAM: Not Run / Blocked (1 test(s))" in proc.stdout
 
 
-def test_helpers_media_generators_part_filters_and_tui_exit(sandbox, tmp_path: Path) -> None:
+def test_helpers_media_generators_part_filters_and_tui_exit(
+    sandbox, tmp_path: Path
+) -> None:
     j1 = make_minimal_jpeg(1)
     j2 = make_minimal_jpeg(2)
     assert j1.startswith(b"\xff\xd8") and j1.endswith(b"\xff\xd9")

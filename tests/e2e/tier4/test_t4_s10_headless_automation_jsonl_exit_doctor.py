@@ -39,7 +39,9 @@ def test_t4_s10_headless_automation_piped_nocolor_jsonl_and_doctor(
         pipe_env = {**cluster.dc_map_env(), **pipe_base}
 
         # 1. doctor --json under piped stdin & NO_COLOR=1.
-        doc_res = runner.run(["doctor", "--json"], input_text="", env=pipe_env, check=True)
+        doc_res = runner.run(
+            ["doctor", "--json"], input_text="", env=pipe_env, check=True
+        )
         assert not has_ansi_csi(doc_res.stdout)
         assert not has_ansi_csi(doc_res.stderr)
         doc_obj = doc_res.json()

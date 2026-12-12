@@ -51,9 +51,7 @@ def test_f28_t1_launch_alt_screen_and_clean_quit(
             assert pty_sess.slave_termios_is_canonical_echo() is True
 
 
-def test_f28_t1_switch_across_all_6_views(
-    runner, tdl_bin: Path, sandbox
-) -> None:
+def test_f28_t1_switch_across_all_6_views(runner, tdl_bin: Path, sandbox) -> None:
     out_dir = sandbox.workdir / "tui_views_dl"
     out_dir.mkdir(parents=True, exist_ok=True)
     with MultiDcMockCluster() as cluster:
@@ -131,9 +129,7 @@ def test_f28_t1_switch_across_all_6_views(
             assert pty_sess.slave_termios_is_canonical_echo() is True
 
 
-def test_f28_t1_vim_and_arrow_key_navigation(
-    runner, tdl_bin: Path, sandbox
-) -> None:
+def test_f28_t1_vim_and_arrow_key_navigation(runner, tdl_bin: Path, sandbox) -> None:
     with MultiDcMockCluster() as cluster:
         seed_m4_channels(cluster)
         seed_download_files(
@@ -168,9 +164,7 @@ def test_f28_t1_vim_and_arrow_key_navigation(
             assert pty_sess.slave_termios_is_canonical_echo() is True
 
 
-def test_f28_t1_help_overlay_open_and_dismiss(
-    runner, tdl_bin: Path, sandbox
-) -> None:
+def test_f28_t1_help_overlay_open_and_dismiss(runner, tdl_bin: Path, sandbox) -> None:
     with MultiDcMockCluster() as cluster:
         bootstrap_authenticated_cluster(runner, cluster)
         env = make_clean_pty_env(sandbox, cluster.dc_map_env())
@@ -205,9 +199,7 @@ def test_f28_t1_help_overlay_open_and_dismiss(
             assert pty_sess.slave_termios_is_canonical_echo() is True
 
 
-def test_f28_t1_mouse_click_and_scroll_support(
-    runner, tdl_bin: Path, sandbox
-) -> None:
+def test_f28_t1_mouse_click_and_scroll_support(runner, tdl_bin: Path, sandbox) -> None:
     with MultiDcMockCluster() as cluster:
         seed_m4_channels(cluster)
         bootstrap_authenticated_cluster(runner, cluster)
@@ -222,7 +214,9 @@ def test_f28_t1_mouse_click_and_scroll_support(
             pty_sess.read_until(_TUI_READY_RE, timeout=10.0, on_screen=True)
             # Row 1 (0-based y=0) is the tab bar; col 18 hits the " 2 Queue " tab at width=100.
             pty_sess.send(sgr_mouse_click(18, 1))
-            pty_sess.read_until(re.compile(r"No unfinished tasks"), timeout=5.0, on_screen=True)
+            pty_sess.read_until(
+                re.compile(r"No unfinished tasks"), timeout=5.0, on_screen=True
+            )
             pty_sess.send(sgr_mouse_scroll(20, 10, down=True))
             pty_sess.drain(idle_ms=120.0, max_s=0.6)
 
@@ -234,14 +228,14 @@ def test_f28_t1_mouse_click_and_scroll_support(
             pty_sess.send_key("q")
             rc = pty_sess.wait(timeout=5.0)
             assert rc == 0
-            assert "panicked at" not in pty_sess.raw_output.decode("utf-8", errors="replace")
+            assert "panicked at" not in pty_sess.raw_output.decode(
+                "utf-8", errors="replace"
+            )
             assert pty_sess.screen.exited_alt_screen_cleanly is True
             assert pty_sess.slave_termios_is_canonical_echo() is True
 
 
-def test_f28_t1_chats_media_browser_lazy_load(
-    runner, tdl_bin: Path, sandbox
-) -> None:
+def test_f28_t1_chats_media_browser_lazy_load(runner, tdl_bin: Path, sandbox) -> None:
     with MultiDcMockCluster() as cluster:
         seed_m4_channels(cluster)
         seed_download_files(
@@ -268,12 +262,18 @@ def test_f28_t1_chats_media_browser_lazy_load(
             found_chats = False
             for _ in range(6):
                 txt = pty_sess.screen.text()
-                if "Test Channel" in txt or "Forum Topic Channel" in txt or "cjkchannel" in txt:
+                if (
+                    "Test Channel" in txt
+                    or "Forum Topic Channel" in txt
+                    or "cjkchannel" in txt
+                ):
                     found_chats = True
                     break
                 pty_sess.send_key("Tab")
                 pty_sess.drain(idle_ms=200.0, max_s=1.2)
-            assert found_chats, f"Chats view did not render seeded channels:\n{pty_sess.screen.text()}"
+            assert found_chats, (
+                f"Chats view did not render seeded channels:\n{pty_sess.screen.text()}"
+            )
 
             # Navigate to channel 2002 and open its media list lazily
             for _ in range(5):
@@ -316,7 +316,9 @@ def test_f28_t1_tui_offers_a_newer_release_and_installs_it(runner, sandbox) -> N
                 rows=30,
             ) as pty_sess:
                 pty_sess.read_until(
-                    re.compile(r"tdln 9\.9\.9 is available · you have \S+ +u update   U dismiss"),
+                    re.compile(
+                        r"tdln 9\.9\.9 is available · you have \S+ +u update   U dismiss"
+                    ),
                     timeout=15.0,
                     on_screen=True,
                 )
@@ -335,7 +337,8 @@ def test_f28_t1_tui_offers_a_newer_release_and_installs_it(runner, sandbox) -> N
                 pty_sess.send_key("q")
                 assert pty_sess.wait(timeout=5.0) == 0
             assert local_bin.read_bytes() == payload
-            assert "/repos/beautifulrem/tdl-next/releases/tags/v9.9.9" in request_paths(srv)
+            assert "/repos/beautifulrem/tdl-next/releases/tags/v9.9.9" in request_paths(
+                srv
+            )
     finally:
         local_runner.cleanup()
-

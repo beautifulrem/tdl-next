@@ -136,7 +136,9 @@ def test_t4_s15_concurrent_chat_users_admin_skip_and_forum_topic_short_batch_pag
             f"{out_t.decode('utf-8', errors='replace')}\n{err_t.decode('utf-8', errors='replace')}"
         )
 
-        assert any("CHAT_ADMIN_REQUIRED" in item for item in cluster.faults.triggered_history)
+        assert any(
+            "CHAT_ADMIN_REQUIRED" in item for item in cluster.faults.triggered_history
+        )
         users_data = json.loads(users_path.read_text(encoding="utf-8"))
         assert users_data["id"] in (2001, -1002001)
         all_user_ids = {

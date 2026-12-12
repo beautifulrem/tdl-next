@@ -87,7 +87,9 @@ def test_live_small_download_and_upload(runner, sandbox) -> None:
     env = _live_env(sandbox)
     common = _common_live_flags()
 
-    up_path, _ = write_media_file(sandbox.workdir / "tdl_live_probe.bin", 4096, seed=777)
+    up_path, _ = write_media_file(
+        sandbox.workdir / "tdl_live_probe.bin", 4096, seed=777
+    )
     upload_chat = os.environ.get("TDLN_LIVE_UPLOAD_CHAT", "me")
     up_res = runner.run(
         ["up", "-p", str(up_path), "-c", upload_chat, "--json", *common],
@@ -116,7 +118,9 @@ def test_live_small_download_and_upload(runner, sandbox) -> None:
             timeout=90.0,
         ).assert_ok()
         assert "panicked at" not in dl_res.stderr
-        files = [p for p in dl_dir.iterdir() if p.is_file() and not p.name.endswith(".part")]
+        files = [
+            p for p in dl_dir.iterdir() if p.is_file() and not p.name.endswith(".part")
+        ]
         assert files and files[0].stat().st_size > 0
         expected_sha = os.environ.get("TDLN_LIVE_DL_SHA256")
         if expected_sha:

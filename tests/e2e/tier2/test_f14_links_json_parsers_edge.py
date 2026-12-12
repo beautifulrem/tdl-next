@@ -73,7 +73,10 @@ def test_f14_t2_rejects_json_with_missing_or_wrong_type_chat_id_without_panic(
     sandbox: Sandbox,
 ) -> None:
     payloads = [
-        ("missing_id.json", b'{"messages": [{"id": 11, "type": "message", "file": "a.bin"}]}'),
+        (
+            "missing_id.json",
+            b'{"messages": [{"id": 11, "type": "message", "file": "a.bin"}]}',
+        ),
         ("zero_id.json", b'{"id": 0, "messages": []}'),
         (
             "string_id.json",
@@ -99,10 +102,20 @@ def test_f14_t2_streams_large_2500_message_desktop_export(
     with MultiDcMockCluster() as cluster:
         env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
         _, _, h_first = seed_mock_media(
-            cluster, file_id=14201, file_name="first.bin", size=2048, seed=121, msg_id=11
+            cluster,
+            file_id=14201,
+            file_name="first.bin",
+            size=2048,
+            seed=121,
+            msg_id=11,
         )
         _, _, h_last = seed_mock_media(
-            cluster, file_id=14202, file_name="last.bin", size=2048, seed=122, msg_id=2500
+            cluster,
+            file_id=14202,
+            file_name="last.bin",
+            size=2048,
+            seed=122,
+            msg_id=2500,
         )
 
         messages: list[dict[str, object]] = [
@@ -150,7 +163,12 @@ def test_f14_t2_skips_negative_message_ids_and_non_message_types_in_json(
             cluster, file_id=14203, file_name="ok.bin", size=2048, seed=123, msg_id=11
         )
         seed_mock_media(
-            cluster, file_id=14204, file_name="service_ignored.bin", size=2048, seed=124, msg_id=99
+            cluster,
+            file_id=14204,
+            file_name="service_ignored.bin",
+            size=2048,
+            seed=124,
+            msg_id=99,
         )
 
         mixed_json = write_chat_export_json(
@@ -166,7 +184,9 @@ def test_f14_t2_skips_negative_message_ids_and_non_message_types_in_json(
 
         dl_dir = sandbox.workdir / "dl_mixed"
         dl_dir.mkdir(parents=True, exist_ok=True)
-        runner.run(["dl", "-f", str(mixed_json), "-d", str(dl_dir)], env=env).assert_ok()
+        runner.run(
+            ["dl", "-f", str(mixed_json), "-d", str(dl_dir)], env=env
+        ).assert_ok()
 
         files = [p for p in dl_dir.rglob("*") if p.is_file()]
         assert len(files) == 1

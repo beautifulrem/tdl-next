@@ -25,7 +25,12 @@ def test_f16_t2_flood_wait_recovers_and_succeeds(
     with MultiDcMockCluster() as cluster:
         env = bootstrap_authenticated_cluster(runner, cluster)
         _, expected_sha = seed_file(
-            cluster, file_id=16101, dc_id=2, size=512 * 1024, seed=110, file_name="fw.bin"
+            cluster,
+            file_id=16101,
+            dc_id=2,
+            size=512 * 1024,
+            seed=110,
+            file_name="fw.bin",
         )
         cluster.faults.inject_flood_wait("upload.getFile", seconds=1, times=1)
 
@@ -42,7 +47,9 @@ def test_f16_t2_flood_wait_recovers_and_succeeds(
         assert any("FLOOD_WAIT_1" in item for item in cluster.faults.triggered_history)
 
 
-def test_f16_t2_flood_premium_wait_recovers(runner: TdlRunner, sandbox: Sandbox) -> None:
+def test_f16_t2_flood_premium_wait_recovers(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
     """FLOOD_PREMIUM_WAIT_1 is honored without bypass and completes with valid SHA-256."""
     out_dir = sandbox.workdir / "out"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -50,7 +57,12 @@ def test_f16_t2_flood_premium_wait_recovers(runner: TdlRunner, sandbox: Sandbox)
     with MultiDcMockCluster() as cluster:
         env = bootstrap_authenticated_cluster(runner, cluster)
         _, expected_sha = seed_file(
-            cluster, file_id=16102, dc_id=2, size=512 * 1024, seed=111, file_name="fpw.bin"
+            cluster,
+            file_id=16102,
+            dc_id=2,
+            size=512 * 1024,
+            seed=111,
+            file_name="fpw.bin",
         )
         cluster.faults.inject_flood_premium_wait("upload.getFile", seconds=1, times=1)
 
@@ -64,7 +76,9 @@ def test_f16_t2_flood_premium_wait_recovers(runner: TdlRunner, sandbox: Sandbox)
         files = non_part_files(out_dir, recursive=False)
         assert len(files) == 1
         assert sha256_file(files[0]) == expected_sha
-        assert any("FLOOD_PREMIUM_WAIT_1" in item for item in cluster.faults.triggered_history)
+        assert any(
+            "FLOOD_PREMIUM_WAIT_1" in item for item in cluster.faults.triggered_history
+        )
 
 
 def test_f16_t2_retry_exhaustion_exits_nonzero(
@@ -77,7 +91,12 @@ def test_f16_t2_retry_exhaustion_exits_nonzero(
     with MultiDcMockCluster() as cluster:
         env = bootstrap_authenticated_cluster(runner, cluster)
         seed_file(
-            cluster, file_id=16105, dc_id=2, size=256 * 1024, seed=114, file_name="exhaust.bin"
+            cluster,
+            file_id=16105,
+            dc_id=2,
+            size=256 * 1024,
+            seed=114,
+            file_name="exhaust.bin",
         )
         cluster.faults.add_rule(
             FaultRule(

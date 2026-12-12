@@ -34,7 +34,9 @@ def test_f07_t1_import_unencrypted_tdata_explicit_dir(
     )
 
     argv = [str(tdl_bin), "login", "-T", "desktop", "-d", str(tg_root)]
-    with PtySession(argv, env=sandbox.env(), cwd=sandbox.workdir, cols=100, rows=28) as pty_sess:
+    with PtySession(
+        argv, env=sandbox.env(), cwd=sandbox.workdir, cols=100, rows=28
+    ) as pty_sess:
         pty_sess.read_until("112233", timeout=10.0)
         pty_sess.drain(idle_ms=80.0, max_s=0.4)
         pty_sess.send_key("Enter")
@@ -66,7 +68,9 @@ def test_f07_t1_import_passcode_protected_tdata(
 
     # Default login type is desktop even when -T is omitted
     argv = [str(tdl_bin), "login", "-d", str(tg_root), "-p", passcode]
-    with PtySession(argv, env=sandbox.env(), cwd=sandbox.workdir, cols=100, rows=28) as pty_sess:
+    with PtySession(
+        argv, env=sandbox.env(), cwd=sandbox.workdir, cols=100, rows=28
+    ) as pty_sess:
         pty_sess.read_until("445566", timeout=10.0)
         pty_sess.drain(idle_ms=80.0, max_s=0.4)
         pty_sess.send_key("Enter")
@@ -123,15 +127,21 @@ def test_f07_t1_import_tdata_multi_account_selection(
     write_tdata(
         tg_root / "tdata",
         accounts=[
-            TdataAccount(user_id=10001, main_dc=1, dc_keys={1: secrets.token_bytes(256)}),
-            TdataAccount(user_id=10002, main_dc=2, dc_keys={2: secrets.token_bytes(256)}),
+            TdataAccount(
+                user_id=10001, main_dc=1, dc_keys={1: secrets.token_bytes(256)}
+            ),
+            TdataAccount(
+                user_id=10002, main_dc=2, dc_keys={2: secrets.token_bytes(256)}
+            ),
         ],
         passcode=b"",
         suffix="s",
     )
 
     argv = [str(tdl_bin), "login", "-T", "desktop", "-d", str(tg_root)]
-    with PtySession(argv, env=sandbox.env(), cwd=sandbox.workdir, cols=100, rows=28) as pty_sess:
+    with PtySession(
+        argv, env=sandbox.env(), cwd=sandbox.workdir, cols=100, rows=28
+    ) as pty_sess:
         pty_sess.read_until("10001", timeout=10.0)
         pty_sess.drain(idle_ms=80.0, max_s=0.4)
         pty_sess.send_key("Down")
@@ -145,8 +155,12 @@ def test_f07_t1_import_tdata_multi_account_selection(
 
     accounts = runner.run(["account", "ls", "--json"]).assert_ok().json()
     assert isinstance(accounts, list) and len(accounts) == 1, f"accounts={accounts!r}"
-    assert accounts[0]["user_id"] == 10002, f"Expected second account 10002, got {accounts[0]!r}"
-    assert accounts[0]["home_dc"] == 2, f"Expected DC 2 for account 10002, got {accounts[0]!r}"
+    assert accounts[0]["user_id"] == 10002, (
+        f"Expected second account 10002, got {accounts[0]!r}"
+    )
+    assert accounts[0]["home_dc"] == 2, (
+        f"Expected DC 2 for account 10002, got {accounts[0]!r}"
+    )
 
 
 def test_f07_t1_import_tdata_with_desktop_logout_removes_key_file(
@@ -167,7 +181,9 @@ def test_f07_t1_import_tdata_with_desktop_logout_removes_key_file(
     assert key_file.is_file()
 
     argv = [str(tdl_bin), "login", "-T", "desktop", "-d", str(tg_root)]
-    with PtySession(argv, env=sandbox.env(), cwd=sandbox.workdir, cols=100, rows=28) as pty_sess:
+    with PtySession(
+        argv, env=sandbox.env(), cwd=sandbox.workdir, cols=100, rows=28
+    ) as pty_sess:
         pty_sess.read_until("998877", timeout=10.0)
         pty_sess.drain(idle_ms=80.0, max_s=0.4)
         pty_sess.send_key("Enter")

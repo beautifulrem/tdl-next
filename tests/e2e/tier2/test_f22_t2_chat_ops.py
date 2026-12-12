@@ -86,7 +86,9 @@ def test_f22_t2_chat_users_partial_skip_on_chat_admin_required(
             check=True,
         )
 
-        assert any("CHAT_ADMIN_REQUIRED" in item for item in cluster.faults.triggered_history)
+        assert any(
+            "CHAT_ADMIN_REQUIRED" in item for item in cluster.faults.triggered_history
+        )
         data = json.loads(users_path.read_text(encoding="utf-8"))
         assert data["id"] in (2001, -1002001)
         all_ids = {
@@ -106,13 +108,37 @@ def test_f22_t2_chat_export_invalid_type_and_input_counts_rejected(
         env = bootstrap_authenticated_cluster(runner, cluster)
 
         bad_invocations = (
-            ["chat", "export", "-c", "testchannel", "-T", "last", "-i", "1,2", "-o", "b1.json"],
-            ["chat", "export", "-c", "testchannel", "-T", "id", "-i", "1,2,3", "-o", "b2.json"],
+            [
+                "chat",
+                "export",
+                "-c",
+                "testchannel",
+                "-T",
+                "last",
+                "-i",
+                "1,2",
+                "-o",
+                "b1.json",
+            ],
+            [
+                "chat",
+                "export",
+                "-c",
+                "testchannel",
+                "-T",
+                "id",
+                "-i",
+                "1,2,3",
+                "-o",
+                "b2.json",
+            ],
             ["chat", "export", "-c", "testchannel", "-T", "bogus", "-o", "b3.json"],
         )
         for args in bad_invocations:
             res = runner.run(args, env=env, cwd=sandbox.workdir)
-            assert res.returncode != 0, f"Expected failure for invalid export args: {args!r}"
+            assert res.returncode != 0, (
+                f"Expected failure for invalid export args: {args!r}"
+            )
             assert "panicked at" not in res.stderr
 
 

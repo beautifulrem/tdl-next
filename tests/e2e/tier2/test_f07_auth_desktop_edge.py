@@ -107,9 +107,7 @@ def test_f07_t2_linux_snap_tilde_path_auto_detection(
         tdata_dir = sandbox.xdg_config / "Telegram Desktop" / "tdata"
         extra_env["APPDATA"] = str(sandbox.xdg_config)
     else:
-        tdata_dir = (
-            sandbox.home / ".local" / "share" / "Telegram Desktop" / "tdata"
-        )
+        tdata_dir = sandbox.home / ".local" / "share" / "Telegram Desktop" / "tdata"
 
     write_tdata(
         tdata_dir,
@@ -187,7 +185,9 @@ def test_f07_t2_symlink_tdata_directory_traversal_or_escape_safety(
     key_datas_file.unlink()
     os.symlink(outside_key_sentinel, key_datas_file)
 
-    res_kd = runner.run(["-n", "sym_kd", "login", "-T", "desktop", "-d", str(tg_root_kd)])
+    res_kd = runner.run(
+        ["-n", "sym_kd", "login", "-T", "desktop", "-d", str(tg_root_kd)]
+    )
     res_kd.assert_exit(5)
     combined_kd = (res_kd.stdout + res_kd.stderr).lower()
     assert "panicked at" not in combined_kd

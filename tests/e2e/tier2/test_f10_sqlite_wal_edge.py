@@ -42,7 +42,13 @@ def test_f10_t2_corrupted_sqlite_db_detected_without_panic(
         assert "panicked at" not in (acct_res.stdout + acct_res.stderr).lower()
 
         dl_res = runner.run(
-            ["dl", "-u", "https://t.me/testchannel/11", "-d", str(sandbox.workdir / "out")],
+            [
+                "dl",
+                "-u",
+                "https://t.me/testchannel/11",
+                "-d",
+                str(sandbox.workdir / "out"),
+            ],
             env=env,
         )
         assert dl_res.returncode != 0

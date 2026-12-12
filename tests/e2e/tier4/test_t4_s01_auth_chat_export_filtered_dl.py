@@ -73,14 +73,18 @@ def test_t4_s01_phone_2fa_login_chat_ls_export_filtered_dl_and_checksum(
             text="album photo two",
         )
 
-        login_out = login(
-            runner,
-            cluster,
-            ns=ns,
-            phone="+8613858528382",
-            password=secret_2fa,
-            pty=True,
-        ).assert_ok().stdout
+        login_out = (
+            login(
+                runner,
+                cluster,
+                ns=ns,
+                phone="+8613858528382",
+                password=secret_2fa,
+                pty=True,
+            )
+            .assert_ok()
+            .stdout
+        )
         assert secret_2fa not in login_out
 
         env = sandbox.env(cluster.dc_map_env())

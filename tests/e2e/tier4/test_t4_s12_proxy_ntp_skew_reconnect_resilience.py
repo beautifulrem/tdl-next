@@ -91,7 +91,10 @@ def test_t4_s12_socks5_auth_ntp_skew_and_tcp_rst_resilience_dl_and_up(
         assert ("proxyu", "proxyp", True) in socks.auth_attempts
         assert len(socks.accepted_targets) >= 1
         assert len(ntp.requests_received) >= 1
-        assert any("upload.getFile" in h and "tcp_reset" in h for h in cluster.faults.triggered_history)
+        assert any(
+            "upload.getFile" in h and "tcp_reset" in h
+            for h in cluster.faults.triggered_history
+        )
 
         # 2. Multi-file upload through SOCKS5 + NTP skew + TCP RST on upload.saveFilePart.
         cluster.faults.inject_tcp_reset("upload.saveFilePart", times=1)

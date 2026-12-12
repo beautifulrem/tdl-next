@@ -44,7 +44,9 @@ def test_f25_t2_no_tmp_raw_session_leak_when_invoking_extension_commands(
     )
     assert "panicked at" not in combined_cmd.lower()
 
-    res_list = runner.run(["ext", "list"], env={"TMPDIR": str(isolated_tmp)}, check=True)
+    res_list = runner.run(
+        ["ext", "list"], env={"TMPDIR": str(isolated_tmp)}, check=True
+    )
     combined_list = res_list.stdout + res_list.stderr
     assert "panicked at" not in combined_list.lower()
     assert "tdl-leak" in res_list.stdout, (
@@ -93,7 +95,9 @@ def test_f25_t2_blocks_unsigned_remote_github_extension_install(
         ["ext", "install", "owner/tdl-evil"], env={"TMPDIR": str(isolated_tmp)}
     )
     assert res_evil.returncode != 0
-    assert not exec_marker.exists(), "Installing over a planted extension must not execute it"
+    assert not exec_marker.exists(), (
+        "Installing over a planted extension must not execute it"
+    )
     assert list(isolated_tmp.iterdir()) == []
 
 
@@ -134,7 +138,9 @@ def test_f25_t2_blocks_extension_upgrade_and_preserves_filesystem(
         res = runner.run(args)
         assert res.returncode != 0
         assert "panicked at" not in (res.stdout + res.stderr).lower()
-        assert sample_bin.is_file(), "Blocked upgrade must NOT delete existing extension dir"
+        assert sample_bin.is_file(), (
+            "Blocked upgrade must NOT delete existing extension dir"
+        )
         assert manifest.is_file()
 
 

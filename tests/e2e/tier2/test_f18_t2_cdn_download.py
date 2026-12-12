@@ -113,7 +113,8 @@ def test_f18_t2_repeated_cdn_reupload_needed_recovers(
             sum("upload.getCdnFile@203:cdn_reupload_needed:" in h for h in history) >= 2
         ), f"Expected >=2 cdn_reupload_needed triggers, got {history}"
         assert (
-            sum(e.rpc_name == "upload.reuploadCdnFile" for e in cluster.state.audit_log) >= 2
+            sum(e.rpc_name == "upload.reuploadCdnFile" for e in cluster.state.audit_log)
+            >= 2
         ), "Expected >=2 upload.reuploadCdnFile calls on master DC"
         cdn_calls = [
             e
@@ -218,9 +219,9 @@ def test_f18_t2_cdn_tcp_reset_and_flood_wait_recover(
         assert len(files) == 1
         assert sha256_file(files[0]) == expected_sha
         history = cluster.faults.triggered_history
-        assert any(
-            "upload.getCdnFile@203:tcp_reset:" in h for h in history
-        ), f"Expected tcp_reset on CDN DC203, got {history}"
+        assert any("upload.getCdnFile@203:tcp_reset:" in h for h in history), (
+            f"Expected tcp_reset on CDN DC203, got {history}"
+        )
         assert any(
             "upload.getCdnFile@203:rpc_error:FLOOD_WAIT_1" in h for h in history
         ), f"Expected FLOOD_WAIT_1 on CDN DC203, got {history}"

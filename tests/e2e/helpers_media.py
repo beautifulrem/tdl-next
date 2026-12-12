@@ -86,10 +86,16 @@ def make_minimal_h264_mp4() -> bytes:
         dinf = _box(b"dinf", dref)
         vmhd = _full_box(b"vmhd", 0, 1, b"\x00" * 8)
         minf = _box(b"minf", vmhd + dinf + stbl)
-        mdhd = _full_box(b"mdhd", 0, 0, struct.pack(">IIIIHH", 0, 0, 1000, 1000, 0x55C4, 0))
-        hdlr = _full_box(b"hdlr", 0, 0, b"\x00" * 4 + b"vide" + b"\x00" * 12 + b"VideoHandler\x00")
+        mdhd = _full_box(
+            b"mdhd", 0, 0, struct.pack(">IIIIHH", 0, 0, 1000, 1000, 0x55C4, 0)
+        )
+        hdlr = _full_box(
+            b"hdlr", 0, 0, b"\x00" * 4 + b"vide" + b"\x00" * 12 + b"VideoHandler\x00"
+        )
         mdia = _box(b"mdia", mdhd + hdlr + minf)
-        identity_matrix = struct.pack(">9I", 0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000)
+        identity_matrix = struct.pack(
+            ">9I", 0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000
+        )
         tkhd = _full_box(
             b"tkhd",
             0,
@@ -133,9 +139,7 @@ def part_files(directory: Path, *, recursive: bool = True) -> list[Path]:
     if not directory.exists():
         return []
     it = directory.rglob("*") if recursive else directory.iterdir()
-    return sorted(
-        p for p in it if p.is_file() and p.name.endswith((".part", ".tmp"))
-    )
+    return sorted(p for p in it if p.is_file() and p.name.endswith((".part", ".tmp")))
 
 
 def assert_tui_clean_exit(

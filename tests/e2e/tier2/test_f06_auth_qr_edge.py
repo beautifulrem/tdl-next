@@ -39,7 +39,9 @@ def test_f06_t2_qr_login_flood_wait_handled_or_retried(
             output = pty_sess.raw_output.decode("utf-8", errors="replace")
             assert pty_sess.slave_termios_is_canonical_echo() is True
             assert "panicked at" not in output.lower()
-            assert rc == 4, f"Expected network/rate-limit exit 4 on QR flood wait, got {rc}:\n{output}"
+            assert rc == 4, (
+                f"Expected network/rate-limit exit 4 on QR flood wait, got {rc}:\n{output}"
+            )
             assert len(cluster.state.authorized_keys) == 0
             assert any(w in output.lower() for w in ("flood", "wait", "rate"))
 
@@ -111,7 +113,9 @@ def test_f06_t2_qr_login_wrong_2fa_password_rejected(
             pty_sess.send(f"{bad_pwd}\r")
             rc = pty_sess.wait(timeout=15.0)
             output = pty_sess.raw_output.decode("utf-8", errors="replace")
-            assert rc == 3, f"Expected Auth exit code 3 for wrong QR 2FA password, got {rc}:\n{output}"
+            assert rc == 3, (
+                f"Expected Auth exit code 3 for wrong QR 2FA password, got {rc}:\n{output}"
+            )
             assert "invalid 2fa password" in output.lower(), (
                 f"Expected invalid 2FA password diagnostic, got:\n{output}"
             )
@@ -141,7 +145,9 @@ def test_f06_t2_qr_login_narrow_terminal_no_panic(
             assert "panicked at" not in output.lower()
             assert "stack backtrace" not in output.lower()
             assert pty_sess.slave_termios_is_canonical_echo() is True
-            assert rc == 0, f"Expected narrow PTY QR login to succeed, got {rc}:\n{output}"
+            assert rc == 0, (
+                f"Expected narrow PTY QR login to succeed, got {rc}:\n{output}"
+            )
             assert len(cluster.state.authorized_keys) >= 1
             assert any(
                 e.rpc_name == "auth.exportLoginToken" for e in cluster.state.audit_log

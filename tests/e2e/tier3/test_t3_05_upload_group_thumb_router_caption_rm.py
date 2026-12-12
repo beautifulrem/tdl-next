@@ -99,13 +99,17 @@ def test_t3_upload_group_album_thumb_mp4_photo_topic_caption_rm(
         )
 
         assert cluster.state.sent_media, "Expected sendMedia/sendMultiMedia RPCs"
-        assert any(m["rpc"] == "messages.sendMultiMedia" for m in cluster.state.sent_media)
+        assert any(
+            m["rpc"] == "messages.sendMultiMedia" for m in cluster.state.sent_media
+        )
         mp4_sends = [
             m
             for m in cluster.state.sent_media
             if m.get("reply_to_top_id") == 7 or m.get("reply_to_msg_id") == 7
         ]
-        assert mp4_sends, f"Expected MP4 routed to Thread 7, got {cluster.state.sent_media}"
+        assert mp4_sends, (
+            f"Expected MP4 routed to Thread 7, got {cluster.state.sent_media}"
+        )
 
         all_captions = " ".join(
             [str(m.get("caption", "")) for m in cluster.state.sent_media]
@@ -120,7 +124,9 @@ def test_t3_upload_group_album_thumb_mp4_photo_topic_caption_rm(
         assert uploaded_shas == expected_shas
 
         for local_file in (img1, img2, mp4, thumb):
-            assert not local_file.exists(), f"Expected {local_file.name} removed after confirmed send"
+            assert not local_file.exists(), (
+                f"Expected {local_file.name} removed after confirmed send"
+            )
 
 
 def test_t3_upload_rm_preserves_files_and_thumbs_on_send_failure(
@@ -234,7 +240,9 @@ def test_t3_upload_thumb_sidecar_not_uploaded_standalone_and_ext_filter_routing(
 
         assert len(cluster.state.sent_media) == 2
         peer_ids = {m["peer_id"] for m in cluster.state.sent_media}
-        assert peer_ids == {2001, 2002}, f"Expected routing to 2001 & 2002, got {cluster.state.sent_media}"
+        assert peer_ids == {2001, 2002}, (
+            f"Expected routing to 2001 & 2002, got {cluster.state.sent_media}"
+        )
 
         uploaded_shas = {
             sha256_bytes(reassemble_uploaded_parts(cluster, fid))

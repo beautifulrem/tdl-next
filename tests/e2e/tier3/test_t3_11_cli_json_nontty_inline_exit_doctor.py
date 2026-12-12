@@ -55,11 +55,20 @@ def test_t3_split_stdout_jsonl_stderr_pty_inline_progress_and_no_color(
             cluster.faults.inject_stall("upload.getFile", stall_seconds=0.06, times=2)
             argv = [str(tdl_bin), "dl", "-u", seeded.url, "-d", str(out_dir), "--jsonl"]
             with PtySession(
-                argv, env=extra_env, cwd=sandbox.workdir, cols=100, rows=24, split_stdout=True
+                argv,
+                env=extra_env,
+                cwd=sandbox.workdir,
+                cols=100,
+                rows=24,
+                split_stdout=True,
             ) as pty_sess:
                 rc = pty_sess.wait(timeout=25.0)
                 termios_ok = pty_sess.slave_termios_is_canonical_echo()
-            stdout_text, stderr_raw, screen = pty_sess.stdout, pty_sess.raw_output, pty_sess.screen
+            stdout_text, stderr_raw, screen = (
+                pty_sess.stdout,
+                pty_sess.raw_output,
+                pty_sess.screen,
+            )
             assert rc == 0
             assert termios_ok is True
             assert screen.showed_cursor_cleanly is True
@@ -70,9 +79,14 @@ def test_t3_split_stdout_jsonl_stderr_pty_inline_progress_and_no_color(
             parsed = [json.loads(ln) for ln in lines]
             assert all(isinstance(obj, dict) for obj in parsed)
 
-            rendered_err = strip_ansi(stderr_raw.decode("utf-8", errors="replace")) + "\n" + screen.text()
+            rendered_err = (
+                strip_ansi(stderr_raw.decode("utf-8", errors="replace"))
+                + "\n"
+                + screen.text()
+            )
             assert any(
-                tok in rendered_err for tok in ("%", "KiB", "MiB", "KB", "MB", "split_jsonl.bin")
+                tok in rendered_err
+                for tok in ("%", "KiB", "MiB", "KB", "MB", "split_jsonl.bin")
             )
             if expect_no_color:
                 assert not has_sgr_color(stderr_raw)

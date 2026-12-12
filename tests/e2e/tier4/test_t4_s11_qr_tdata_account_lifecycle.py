@@ -82,7 +82,9 @@ def test_t4_s11_qr_2fa_and_tdata_passcode_account_lifecycle(
         )
         write_tdata(
             snap_root / "tdata",
-            accounts=[TdataAccount(user_id=2002, main_dc=1, dc_keys={1: desk_auth_key})],
+            accounts=[
+                TdataAccount(user_id=2002, main_dc=1, dc_keys={1: desk_auth_key})
+            ],
             passcode=tdata_passcode.encode("utf-8"),
             suffix="s",
         )
@@ -132,8 +134,12 @@ def test_t4_s11_qr_2fa_and_tdata_passcode_account_lifecycle(
         runner.run(["-n", "qr_acc", "logout"], env=qr_env, check=True)
         assert any(e.rpc_name == "auth.logOut" for e in cluster.state.audit_log)
 
-        runner.run(["-n", "desk_acc", "chat", "ls", "-o", "json"], env=qr_env, check=True)
-        res_revoked = runner.run(["-n", "qr_acc", "chat", "ls", "-o", "json"], env=qr_env)
+        runner.run(
+            ["-n", "desk_acc", "chat", "ls", "-o", "json"], env=qr_env, check=True
+        )
+        res_revoked = runner.run(
+            ["-n", "qr_acc", "chat", "ls", "-o", "json"], env=qr_env
+        )
         assert res_revoked.returncode != 0
 
     assert_no_secrets_in_tree(sandbox.root, [qr_2fa_secret, tdata_passcode])

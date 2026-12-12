@@ -51,7 +51,13 @@ def test_pty_resize_cjk_screen_and_termios_check(sandbox) -> None:
         "sys.stdout.flush()\n"
         "termios.tcsetattr(fd, termios.TCSADRAIN, orig)\n"
     )
-    with PtySession([sys.executable, "-c", script], env=sandbox.env(), cwd=sandbox.workdir, cols=80, rows=24) as pty_sess:
+    with PtySession(
+        [sys.executable, "-c", script],
+        env=sandbox.env(),
+        cwd=sandbox.workdir,
+        cols=80,
+        rows=24,
+    ) as pty_sess:
         pty_sess.read_until("READY", timeout=5.0)
         assert pty_sess.screen.alt_screen_active is True
         assert pty_sess.screen.cursor_visible is False
@@ -74,7 +80,9 @@ def test_pty_resize_cjk_screen_and_termios_check(sandbox) -> None:
         "sys.stdout.flush()\n"
         "sys.exit(1)\n"
     )
-    with PtySession([sys.executable, "-c", leaked_script], env=sandbox.env(), cwd=sandbox.workdir) as pty_bad:
+    with PtySession(
+        [sys.executable, "-c", leaked_script], env=sandbox.env(), cwd=sandbox.workdir
+    ) as pty_bad:
         pty_bad.read_until("RAW_ONLY", timeout=5.0)
         rc = pty_bad.wait(timeout=5.0)
         assert rc == 1
@@ -120,7 +128,9 @@ def _decrypt_tdf_file(path: Path) -> bytes:
     version = struct.unpack("<I", raw[4:8])[0]
     payload = raw[8:-16]
     checksum = raw[-16:]
-    expected = hashlib.md5(payload + struct.pack("<II", len(payload), version) + b"TDF$").digest()
+    expected = hashlib.md5(
+        payload + struct.pack("<II", len(payload), version) + b"TDF$"
+    ).digest()
     assert checksum == expected
     return payload
 
@@ -150,7 +160,9 @@ def test_fixtures_media_json_kv_and_tdata_roundtrip(tmp_path: Path) -> None:
 
     secret_file, escape_link = create_symlink_escape_fixture(tmp_path / "downloads")
     assert escape_link.is_symlink()
-    assert not (escape_link.resolve() / "secret.txt").is_relative_to(tmp_path / "downloads")
+    assert not (escape_link.resolve() / "secret.txt").is_relative_to(
+        tmp_path / "downloads"
+    )
     assert secret_file.exists()
 
     exp_path = write_chat_export_json(
@@ -165,11 +177,16 @@ def test_fixtures_media_json_kv_and_tdata_roundtrip(tmp_path: Path) -> None:
     ige_key = make_deterministic_bytes(32, seed=101)
     ige_iv = make_deterministic_bytes(32, seed=102)
     ige_pt = make_deterministic_bytes(64, seed=103)
-    assert aes_ige_decrypt(aes_ige_encrypt(ige_pt, ige_key, ige_iv), ige_key, ige_iv) == ige_pt
+    assert (
+        aes_ige_decrypt(aes_ige_encrypt(ige_pt, ige_key, ige_iv), ige_key, ige_iv)
+        == ige_pt
+    )
 
     meta = {"default": {"app": b"tdl", "payload": b"native-backup-fixture"}}
     backup_tdl = write_backup_tdl(tmp_path / "test.backup.tdln", meta)
-    decompressed = json.loads(zstd.ZstdDecompressor().decompress(backup_tdl.read_bytes()))
+    decompressed = json.loads(
+        zstd.ZstdDecompressor().decompress(backup_tdl.read_bytes())
+    )
     assert "default" in decompressed and "payload" in decompressed["default"]
 
     # 3. tdata empty passcode & encrypted passcode roundtrip

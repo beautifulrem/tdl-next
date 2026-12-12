@@ -217,7 +217,9 @@ def test_f20_t2_conflicting_flags_rejected(runner: TdlRunner, sandbox: Sandbox) 
         )
         for args in bad_invocations:
             res = runner.run(args, env=env)
-            assert res.returncode != 0, f"Expected failure for conflicting args: {args!r}"
+            assert res.returncode != 0, (
+                f"Expected failure for conflicting args: {args!r}"
+            )
             assert "panicked at" not in res.stderr
 
         assert not cluster.state.sent_media
@@ -248,7 +250,13 @@ def test_f20_t2_invalid_thumb_missing_path_and_zero_byte_file(
 
         # Missing -p target must fail cleanly.
         res_missing = runner.run(
-            ["up", "-p", str(sandbox.workdir / "no_such_file.bin"), "-c", "testchannel"],
+            [
+                "up",
+                "-p",
+                str(sandbox.workdir / "no_such_file.bin"),
+                "-c",
+                "testchannel",
+            ],
             env=env,
         )
         assert res_missing.returncode != 0

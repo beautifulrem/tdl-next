@@ -72,7 +72,9 @@ def test_t3_media_rpc_isolation_under_file_migrate_and_fileref_expired(
         files = non_part_files(out_dir)
         assert len(files) == 1
         assert sha256_file(files[0]) == expected_sha
-        assert any("FILE_REFERENCE_EXPIRED" in h for h in cluster.faults.triggered_history)
+        assert any(
+            "FILE_REFERENCE_EXPIRED" in h for h in cluster.faults.triggered_history
+        )
         assert any(
             "upload.getFile@2:rpc_error:FILE_MIGRATE_4" in h
             for h in cluster.faults.triggered_history
@@ -156,13 +158,17 @@ def test_t3_takeout_init_delay_and_flood_wait_concurrent_dc2_dc4(
         )
 
         assert {sha256_file(p) for p in non_part_files(out_dir)} == {sha_dc2, sha_dc4}
-        assert any("TAKEOUT_INIT_DELAY_1" in h for h in cluster.faults.triggered_history)
+        assert any(
+            "TAKEOUT_INIT_DELAY_1" in h for h in cluster.faults.triggered_history
+        )
         assert any("FLOOD_WAIT_1" in h for h in cluster.faults.triggered_history)
 
         rpcs = [e.rpc_name for e in cluster.state.audit_log]
         assert "account.initTakeoutSession" in rpcs
         assert "account.finishTakeoutSession" in rpcs
-        get_entries = [e for e in cluster.state.audit_log if e.rpc_name == "upload.getFile"]
+        get_entries = [
+            e for e in cluster.state.audit_log if e.rpc_name == "upload.getFile"
+        ]
         assert get_entries and all(e.takeout_id is not None for e in get_entries)
         assert not cluster.state.active_takeouts
 
@@ -205,7 +211,9 @@ def test_t3_flood_premium_wait_throttles_media_without_rpc_lockup(
         dialogs = json.loads(ls_res.stdout)
         assert any(d.get("id") == 2001 for d in dialogs)
         # The listing has to land inside the download's 2s flood wait, not after it.
-        assert proc.poll() is None, "chat ls only returned after the throttled download finished"
+        assert proc.poll() is None, (
+            "chat ls only returned after the throttled download finished"
+        )
 
         stdout_b, stderr_b = proc.communicate(timeout=20.0)
         assert proc.returncode == 0, (
@@ -217,5 +225,7 @@ def test_t3_flood_premium_wait_throttles_media_without_rpc_lockup(
         files = non_part_files(out_dir)
         assert len(files) == 1
         assert sha256_file(files[0]) == expected_sha
-        assert any("FLOOD_PREMIUM_WAIT_2" in h for h in cluster.faults.triggered_history)
+        assert any(
+            "FLOOD_PREMIUM_WAIT_2" in h for h in cluster.faults.triggered_history
+        )
         assert cluster.state.has_isolated_media_sessions()

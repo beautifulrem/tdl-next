@@ -144,15 +144,21 @@ def test_f24_t1_force_flag_reinstalls_verified_release(
     local_bin, local_runner = copy_tdl_to_sandbox(runner, "force_bin")
     orig_bytes = local_bin.read_bytes()
     try:
-        current_version = local_runner.run(["version", "--json"], check=True).json()["version"]
-        with MockUpdateServer(tag_name=f"v{current_version}", payload_bytes=forced_payload) as srv:
+        current_version = local_runner.run(["version", "--json"], check=True).json()[
+            "version"
+        ]
+        with MockUpdateServer(
+            tag_name=f"v{current_version}", payload_bytes=forced_payload
+        ) as srv:
             # Without --force, matching the current version must skip download and keep the binary.
             local_runner.run(
                 ["update", "--yes"],
                 env={"TDLN_UPDATE_BASE_URL": srv.base_url},
                 check=True,
             )
-            assert not any(path.startswith("/downloads/") for _method, path in srv.requests)
+            assert not any(
+                path.startswith("/downloads/") for _method, path in srv.requests
+            )
             assert local_bin.read_bytes() == orig_bytes
 
             # With --force, the current version is downloaded, verified, and swapped in.
@@ -165,7 +171,8 @@ def test_f24_t1_force_flag_reinstalls_verified_release(
             paths = [path for _method, path in srv.requests]
             assert "/downloads/tdln_checksums.txt" in paths
             assert any(
-                p.startswith("/downloads/tdln_") and p != "/downloads/tdln_checksums.txt"
+                p.startswith("/downloads/tdln_")
+                and p != "/downloads/tdln_checksums.txt"
                 for p in paths
             )
             assert local_bin.read_bytes() == forced_payload
@@ -300,7 +307,9 @@ def test_f24_t1_notice_after_a_command_offers_the_release_and_installs_it(
             )
             # The notice follows the command's own output.
             assert out.index("NAMESPACE") < out.index("is available"), out
-            assert "/repos/beautifulrem/tdl-next/releases/tags/v9.9.9" in request_paths(srv)
+            assert "/repos/beautifulrem/tdl-next/releases/tags/v9.9.9" in request_paths(
+                srv
+            )
             assert local_bin.read_bytes() == payload
     finally:
         local_runner.cleanup()
@@ -313,7 +322,9 @@ def test_f24_t1_notice_after_a_command_offers_the_release_and_installs_it(
         pytest.param(["--json", "account", "ls"], {}, True, id="json"),
         pytest.param(["account", "ls", "-o", "jsonl"], {}, True, id="ls-jsonl"),
         pytest.param(["account", "ls"], {"CI": "true"}, True, id="ci"),
-        pytest.param(["account", "ls"], {"TDLN_NO_UPDATE_CHECK": "1"}, True, id="env-off"),
+        pytest.param(
+            ["account", "ls"], {"TDLN_NO_UPDATE_CHECK": "1"}, True, id="env-off"
+        ),
         pytest.param(["version"], {}, True, id="version"),
         pytest.param(["update", "--dry-run"], {}, True, id="update"),
     ],
@@ -357,7 +368,9 @@ def test_f24_t1_package_manager_installs_get_their_own_command(
     seed_notice(data_dir, latest="9.9.9", checked_at=int(time.time()))
     try:
         with MockUpdateServer(tag_name="v9.9.9") as srv:
-            env = notice_env(sandbox, data_dir, srv.base_url, {"TDLN_INSTALL_CHANNEL": "npm"})
+            env = notice_env(
+                sandbox, data_dir, srv.base_url, {"TDLN_INSTALL_CHANNEL": "npm"}
+            )
             rc, out = run_pty([str(local_bin), "account", "ls"], env, sandbox.workdir)
             assert rc == 0, out
             assert "tdln 9.9.9 is available" in out
@@ -370,7 +383,10 @@ def test_f24_t1_package_manager_installs_get_their_own_command(
 
             res = local_runner.run(
                 ["update", "--yes"],
-                env={"TDLN_INSTALL_CHANNEL": "npm", "TDLN_UPDATE_BASE_URL": srv.base_url},
+                env={
+                    "TDLN_INSTALL_CHANNEL": "npm",
+                    "TDLN_UPDATE_BASE_URL": srv.base_url,
+                },
             ).assert_ok()
             assert "tdln 9.9.9 is available" in res.stdout
             assert "npm install tdl-next@9.9.9" in res.stdout
@@ -379,4 +395,3 @@ def test_f24_t1_package_manager_installs_get_their_own_command(
             assert local_bin.read_bytes() == orig
     finally:
         local_runner.cleanup()
-

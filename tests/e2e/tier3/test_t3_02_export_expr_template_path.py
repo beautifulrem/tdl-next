@@ -73,8 +73,18 @@ def test_t3_desktop_result_json_and_chat_export_filtered_to_template_dl(
             chat_id=2001,
             desktop_format=True,
             messages=[
-                {"id": 10, "type": "service", "actor": "Admin", "action": "create_channel"},
-                {"id": 11, "type": "message", "file": "files/keep:report?.bin", "text": "valid report"},
+                {
+                    "id": 10,
+                    "type": "service",
+                    "actor": "Admin",
+                    "action": "create_channel",
+                },
+                {
+                    "id": 11,
+                    "type": "message",
+                    "file": "files/keep:report?.bin",
+                    "text": "valid report",
+                },
             ],
         )
         tmpl = "{{ .MessageDate }}/{{ filenamify .FileName }}"
@@ -176,7 +186,9 @@ def test_t3_malicious_filename_and_symlink_escape_contained_with_template(
 
         assert secret_file.read_bytes() == b"OUTSIDE_SECRET_DO_NOT_OVERWRITE"
         outside_files = [p.name for p in secret_file.parent.iterdir()]
-        assert outside_files == ["secret.txt"], f"Symlink escape wrote outside: {outside_files}"
+        assert outside_files == ["secret.txt"], (
+            f"Symlink escape wrote outside: {outside_files}"
+        )
         assert not (sandbox.workdir / "evil:?.bin").exists()
         assert not (sandbox.workdir / "evil__.bin").exists()
         assert not non_part_files(out_dir, recursive=True)
@@ -197,7 +209,9 @@ def test_t3_malicious_filename_and_symlink_escape_contained_with_template(
             check=True,
         )
         written = non_part_files(out_dir, recursive=True)
-        assert len(written) == 1, f"Expected 1 sanitized file inside out_dir, got {written}"
+        assert len(written) == 1, (
+            f"Expected 1 sanitized file inside out_dir, got {written}"
+        )
         p = written[0]
         assert p.resolve().is_relative_to(out_dir.resolve())
         assert p.parent == out_dir / "2001"
@@ -271,7 +285,9 @@ def test_t3_comment_and_c_urls_with_rewrite_ext_and_skip_same(
             check=True,
         )
 
-        assert any(e.rpc_name == "channels.getFullChannel" for e in cluster.state.audit_log)
+        assert any(
+            e.rpc_name == "channels.getFullChannel" for e in cluster.state.audit_log
+        )
         files = non_part_files(out_dir)
         assert len(files) == 2
         assert all(p.suffix.lower() == ".png" for p in files)

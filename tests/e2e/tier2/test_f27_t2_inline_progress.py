@@ -32,7 +32,15 @@ def test_f27_t2_non_tty_pipe_suppresses_inline_ansi_redraw(runner, sandbox) -> N
         bootstrap_authenticated_cluster(runner, cluster)
 
         res = runner.run(
-            ["dl", "-u", seeded.url, "-d", str(out_dir), "--template", "{{ .FileName }}"],
+            [
+                "dl",
+                "-u",
+                seeded.url,
+                "-d",
+                str(out_dir),
+                "--template",
+                "{{ .FileName }}",
+            ],
             input_text="",
             env=cluster.dc_map_env(),
             timeout=20.0,
@@ -63,7 +71,16 @@ def test_f27_t2_ultra_narrow_terminal_20_and_30_cols_no_underflow_panic(
             out_dir.mkdir(parents=True, exist_ok=True)
             cluster.faults.inject_stall("upload.getFile", stall_seconds=0.05, times=2)
             with PtySession(
-                [str(tdl_bin), "dl", "-u", seeded.url, "-d", str(out_dir), "--template", "{{ .FileName }}"],
+                [
+                    str(tdl_bin),
+                    "dl",
+                    "-u",
+                    seeded.url,
+                    "-d",
+                    str(out_dir),
+                    "--template",
+                    "{{ .FileName }}",
+                ],
                 env=env,
                 cwd=sandbox.workdir,
                 cols=cols,
@@ -103,7 +120,17 @@ def test_f27_t2_high_concurrency_bounded_rendering(
         seeded_files = seed_download_files(cluster, specs)
         bootstrap_authenticated_cluster(runner, cluster)
 
-        args = ["dl", "-l", "8", "-t", "4", "-d", str(out_dir), "--template", "{{ .FileName }}"]
+        args = [
+            "dl",
+            "-l",
+            "8",
+            "-t",
+            "4",
+            "-d",
+            str(out_dir),
+            "--template",
+            "{{ .FileName }}",
+        ]
         for sf in seeded_files:
             args.extend(["-u", sf.url])
 
@@ -152,14 +179,25 @@ def test_f27_t2_live_terminal_resize_mid_transfer(
 
         env = make_clean_pty_env(sandbox, cluster.dc_map_env())
         with PtySession(
-            [str(tdl_bin), "dl", "-u", seeded.url, "-d", str(out_dir), "--template", "{{ .FileName }}"],
+            [
+                str(tdl_bin),
+                "dl",
+                "-u",
+                seeded.url,
+                "-d",
+                str(out_dir),
+                "--template",
+                "{{ .FileName }}",
+            ],
             env=env,
             cwd=sandbox.workdir,
             cols=100,
             rows=24,
         ) as pty_sess:
             pty_sess.read_until(
-                re.compile(r"(\d+%|KiB|MiB|KB|MB|" + re.escape(seeded.file_name) + r")"),
+                re.compile(
+                    r"(\d+%|KiB|MiB|KB|MB|" + re.escape(seeded.file_name) + r")"
+                ),
                 timeout=10.0,
             )
             pty_sess.resize(32, 10)
@@ -208,9 +246,7 @@ def test_f27_t2_sigint_and_error_mid_progress_restore_terminal(
             assert pty_sess.slave_termios_is_canonical_echo() is True
 
 
-def test_f27_t2_cjk_filename_in_inline_progress(
-    runner, tdl_bin: Path, sandbox
-) -> None:
+def test_f27_t2_cjk_filename_in_inline_progress(runner, tdl_bin: Path, sandbox) -> None:
     out_dir = sandbox.workdir / "dl_cjk"
     out_dir.mkdir(parents=True, exist_ok=True)
     cjk_name = "测试文档_日本語_進度條.bin"
@@ -224,7 +260,16 @@ def test_f27_t2_cjk_filename_in_inline_progress(
 
         env = make_clean_pty_env(sandbox, cluster.dc_map_env())
         with PtySession(
-            [str(tdl_bin), "dl", "-u", seeded.url, "-d", str(out_dir), "--template", "{{ .FileName }}"],
+            [
+                str(tdl_bin),
+                "dl",
+                "-u",
+                seeded.url,
+                "-d",
+                str(out_dir),
+                "--template",
+                "{{ .FileName }}",
+            ],
             env=env,
             cwd=sandbox.workdir,
             cols=50,
@@ -242,9 +287,7 @@ def test_f27_t2_cjk_filename_in_inline_progress(
             assert "\ufffd" not in screen_text
             assert 1 <= len(non_empty_lines) <= 6
             rendered = strip_ansi(raw_text) + "\n" + screen_text
-            assert any(
-                tok in rendered for tok in ("%", "KiB", "MiB", "KB", "MB")
-            )
+            assert any(tok in rendered for tok in ("%", "KiB", "MiB", "KB", "MB"))
             assert any(
                 "测试" in line for line in non_empty_lines
             ) or "测试" in strip_ansi(raw_text), (
