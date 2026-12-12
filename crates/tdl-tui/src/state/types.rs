@@ -300,6 +300,7 @@ pub enum UiCommand {
         path: Option<PathBuf>,
         passcode: Redacted<String>,
         account_index: Option<u32>,
+        inspection: Option<TdataInspection>,
     },
     Logout(Option<Namespace>),
     LogoutSession {

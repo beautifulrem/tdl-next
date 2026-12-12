@@ -533,6 +533,34 @@ mod tests {
     }
 
     #[test]
+    fn desktop_import_keeps_the_inspected_directory_and_account() {
+        let mut app = TuiApp::new(
+            TuiConfig::default(),
+            TuiTheme::from_mode(TuiColorMode::Mono),
+        );
+        let inspection = TdataInspection {
+            tdata_dir: PathBuf::from("resolved/tdata"),
+            accounts: vec![TdataAccountSummary {
+                index: 3,
+                user_id: 1003,
+                main_dc: 4,
+                file_key: "key3".into(),
+            }],
+        };
+        app.auth_modal = Some(AuthModal::TdataImport {
+            path: String::new(),
+            passcode: Redacted::new(String::new()),
+            editing_passcode: false,
+            inspection: Some(inspection.clone()),
+            selected_account: 0,
+        });
+        let cmd = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(cmd, Some(UiCommand::ImportTdata {
+            account_index: Some(3), inspection: Some(view), ..
+        }) if view == inspection));
+    }
+
+    #[test]
     fn tdata_import_modal_allows_typing_j_and_k_after_inspection() {
         let mut app = TuiApp::new(
             TuiConfig::default(),
@@ -611,6 +639,7 @@ mod tests {
             path: Some(PathBuf::from("/tmp/tdata")),
             passcode: Redacted::new("super-secret-passcode".to_string()),
             account_index: Some(0),
+            inspection: None,
         };
         let cmd_dbg = format!("{cmd:?}");
         assert!(!cmd_dbg.contains("super-secret-passcode"));

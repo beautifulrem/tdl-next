@@ -225,6 +225,7 @@ fn handle_tdata_modal_key(
                 path: p,
                 passcode: passcode.clone(),
                 account_index: acc_idx,
+                inspection: inspection.cloned(),
             })
         }
         _ => None,

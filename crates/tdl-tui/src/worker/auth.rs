@@ -156,6 +156,7 @@ impl Worker {
         path: Option<PathBuf>,
         passcode: Redacted<String>,
         account_index: Option<u32>,
+        inspection: Option<tdl_engine::TdataInspection>,
     ) -> ControlFlow<()> {
         let opts = TdataImportOptions {
             desktop_path: path,
@@ -167,7 +168,12 @@ impl Worker {
         let import_res = tokio::select! {
             biased;
             () = self.cancel.cancelled() => return ControlFlow::Break(()),
-            res = self.ctx.engine.import_tdata(opts) => res,
+            res = async {
+                match inspection {
+                    Some(view) => self.ctx.engine.import_inspected_tdata(opts, view).await,
+                    None => self.ctx.engine.import_tdata(opts).await,
+                }
+            } => res,
         };
         match import_res {
             Ok(out) => {

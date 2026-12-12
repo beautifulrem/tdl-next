@@ -8,7 +8,7 @@ use crate::error::EngineError;
 use crate::services::account::{AccountSummary, LogoutSummary};
 use crate::services::auth::{
     AuthSessionInfo, LoginStepOutcome, QrStepOutcome, TdataImportOptions, TdataImportOutcome,
-    TwoFactorChallenge,
+    TdataInspection, TwoFactorChallenge,
 };
 use crate::services::backup::{BackupOptions, BackupSummary, RecoverOptions};
 use crate::services::chat::{
@@ -188,7 +188,17 @@ impl EngineHandle {
         &self,
         opts: TdataImportOptions,
     ) -> Result<TdataImportOutcome, EngineError> {
-        crate::services::auth::import_tdata(self, opts).await
+        crate::services::auth::import_tdata(self, opts, None).await
+    }
+
+    /// Import only a Desktop account from the inspected directory with the
+    /// same user, account slot and file key the user was shown.
+    pub async fn import_inspected_tdata(
+        &self,
+        opts: TdataImportOptions,
+        inspection: TdataInspection,
+    ) -> Result<TdataImportOutcome, EngineError> {
+        crate::services::auth::import_tdata(self, opts, Some(inspection)).await
     }
 
     /// Lists authenticated account namespaces (joined with `SecretStore`).

@@ -332,9 +332,10 @@ impl Worker {
                 path,
                 passcode,
                 account_index,
+                inspection,
             } => {
                 return self
-                    .import_tdata(req_id, path, passcode, account_index)
+                    .import_tdata(req_id, path, passcode, account_index, inspection)
                     .await;
             }
             UiCommand::Logout(ns) => return self.logout(ns, None).await,

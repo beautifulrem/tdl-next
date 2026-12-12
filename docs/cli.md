@@ -108,7 +108,7 @@ tdln login [-T desktop|code|qr] [OPTIONS]
 | `-p`, `--passcode <PASSCODE>` | Telegram Desktop local passcode. |
 | `--account-index <INDEX>` | Non-interactive 0-based `tdata` account index. |
 | `--user-id <USER_ID>` | Non-interactive `tdata` user ID selector. |
-| `--logout-desktop` | Delete the selected Telegram Desktop account's local session files after import without prompting. Without this flag, answering yes to the Desktop logout prompt has the same effect. |
+| `--logout-desktop` | Delete the selected Telegram Desktop account's local session files after import without prompting. Without this flag, answering yes to the Desktop logout prompt has the same effect. If the selected slot now belongs to another user, import stops. Cleanup rechecks the selected Desktop session before deleting files. |
 
 All login methods (`desktop`/`tdata` import, `code`, `qr`) refuse to run when the active namespace is already signed in; use `-n <other-namespace>` or `tdln logout` first. If two logins race, the first account saved wins. Completing the older prompt cannot replace it.
 

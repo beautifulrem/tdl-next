@@ -408,13 +408,17 @@ async fn auth_tdata_passcode_multi_account_symlink_rejection_and_logout() {
     assert!(tdata_dir.join(&fk1).exists());
 
     let imported = engine
-        .import_tdata(tdl_engine::TdataImportOptions {
-            desktop_path: Some(tdata_dir.clone()),
-            passcode: "desk-pass".to_string().into(),
-            account_index: Some(1),
-            user_id: None,
-            logout_desktop: true,
-        })
+        .import_inspected_tdata(
+            tdl_engine::TdataImportOptions {
+                // F2 may have resolved the directory through automatic discovery.
+                desktop_path: None,
+                passcode: "desk-pass".to_string().into(),
+                account_index: Some(1),
+                user_id: None,
+                logout_desktop: true,
+            },
+            inspection,
+        )
         .await
         .expect("import account 1");
     assert_eq!(imported.session.user_id, 200_002);

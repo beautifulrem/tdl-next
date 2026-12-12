@@ -45,6 +45,7 @@ pub fn inspect_tdata(
 pub(crate) async fn import_tdata(
     engine: &EngineHandle,
     opts: TdataImportOptions,
+    inspection: Option<TdataInspection>,
 ) -> Result<TdataImportOutcome, EngineError> {
     let selector = match (opts.user_id, opts.account_index) {
         (Some(uid), _) => TdataAccountSelector::ByUserId(uid),
@@ -55,11 +56,26 @@ pub(crate) async fn import_tdata(
     let desktop_path = opts.desktop_path;
     let passcode_owned = Zeroizing::new(opts.passcode.as_bytes().to_vec());
     let logout_desktop = opts.logout_desktop;
-    let (tdata_dir, selected) = tokio::task::spawn_blocking(move || {
-        let dir = resolve_tdata_dir(desktop_path.as_deref())?;
+    let (tdata_dir, selected, passcode) = tokio::task::spawn_blocking(move || {
+        let dir = match &inspection {
+            Some(view) => view.tdata_dir.clone(),
+            None => resolve_tdata_dir(desktop_path.as_deref())?,
+        };
         let accounts = read_tdata_accounts_safe(&dir, &passcode_owned)?;
         let sel = select_tdata_account(accounts, selector)?;
-        Ok::<_, EngineError>((dir, sel))
+        if let Some(view) = inspection
+            && !view.accounts.iter().any(|account| {
+                account.index == sel.index
+                    && account.user_id == sel.authorization.user_id
+                    && account.main_dc == sel.authorization.main_dc
+                    && account.file_key == sel.file_key
+            })
+        {
+            return Err(EngineError::InvalidInput(
+                "Telegram Desktop account changed after inspection. Review the accounts and try again".into(),
+            ));
+        }
+        Ok::<_, EngineError>((dir, sel, passcode_owned))
     })
     .await
     .map_err(|e| EngineError::Io(format!("tdata read task panicked: {e}")))??;
@@ -106,7 +122,20 @@ pub(crate) async fn import_tdata(
     let desktop_logged_out = if logout_desktop {
         let dir_for_rm = tdata_dir.clone();
         let key_for_rm = selected.file_key.clone();
+        let expected = selected.authorization;
+        let index = selected.index;
         tokio::task::spawn_blocking(move || {
+            // Persisting the imported session takes time. Desktop may have
+            // reused this slot even after the initial selection was verified.
+            let current = read_tdata_accounts_safe(&dir_for_rm, &passcode)?;
+            if !current.iter().any(|account| {
+                account.index == index && account.file_key == key_for_rm
+                    && account.authorization == expected
+            }) {
+                return Err(EngineError::InvalidInput(
+                    "account imported, but the Desktop session changed. Local Desktop files were preserved".into()
+                ));
+            }
             remove_tdata_account_files_safe(&dir_for_rm, &key_for_rm)
         })
         .await

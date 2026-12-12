@@ -163,6 +163,43 @@ def test_f07_t1_import_tdata_multi_account_selection(
     )
 
 
+def test_desktop_import_rejects_a_replaced_selection(
+    tdl_bin: Path, runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    tdata = sandbox.workdir / "changing" / "tdata"
+
+    def seed(second_user: int) -> None:
+        write_tdata(
+            tdata,
+            accounts=[
+                TdataAccount(
+                    user_id=uid, main_dc=1, dc_keys={1: secrets.token_bytes(256)}
+                )
+                for uid in (10001, second_user)
+            ],
+            passcode=b"",
+            suffix="s",
+        )
+
+    seed(10002)
+    argv = [str(tdl_bin), "login", "-T", "desktop", "-d", str(tdata)]
+    with PtySession(
+        argv, env=sandbox.env(), cwd=sandbox.workdir, cols=100, rows=28
+    ) as session:
+        session.read_until("10002", timeout=10.0)
+        session.send_key("Down")
+        session.send_key("Enter")
+        session.read_until(re.compile(r"logout", re.IGNORECASE), timeout=10.0)
+        seed(10003)
+        selected = tdata / f"{tdesktop_file_key('data#2')}s"
+        replacement = selected.read_bytes()
+        session.send("y\r")
+        assert session.wait(timeout=10.0) != 0
+        assert b"changed" in session.raw_output
+    assert selected.read_bytes() == replacement
+    assert runner.run(["account", "ls", "--json"]).assert_ok().json() == []
+
+
 def test_f07_t1_import_tdata_with_desktop_logout_removes_key_file(
     tdl_bin: Path,
     runner: TdlRunner,

@@ -166,13 +166,16 @@ async fn run_login_desktop(
     let outcome = run_cancellable(
         cancel,
         local_sig,
-        engine.import_tdata(tdl_engine::TdataImportOptions {
-            desktop_path: Some(inspection.tdata_dir),
-            passcode,
-            account_index,
-            user_id,
-            logout_desktop,
-        }),
+        engine.import_inspected_tdata(
+            tdl_engine::TdataImportOptions {
+                passcode,
+                account_index,
+                user_id,
+                logout_desktop,
+                ..Default::default()
+            },
+            inspection,
+        ),
     )
     .await?;
 

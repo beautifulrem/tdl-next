@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Desktop import verifies the inspected directory and account before saving a session. If the selected Desktop session changes before cleanup, its local files are preserved.
 - TUI logout confirmation now targets the exact session shown in the account list. If it was replaced, refresh the list and confirm the new session separately.
 - Kernel uploads bind resumed parts to a SHA-256 digest of the inspected part hashes. Replacing a source with a file of the same size and modification time now starts a fresh remote upload.
 - `--ntp` help now describes the offset measurement and its startup requirements. Debug logs include the measured offset in milliseconds.
