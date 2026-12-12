@@ -70,7 +70,7 @@ Boolean `TDLN_*` variables accept `1`/`true`/`yes`/`on` and `0`/`false`/`no`/`of
 | `TDLN_BACKUP_PASSPHRASE` | Passphrase for `tdln backup` and `tdln recover` without exposing it in command-line arguments (overridden by `--passphrase`). |
 | `TDLN_UPDATE_BASE_URL` | Override GitHub API base URL for `tdln update`; that command then skips system proxy detection. |
 | `TDLN_NO_UPDATE_CHECK` | Boolean; when true, never check for or mention new releases ([Release notices](#release-notices)). A set `CI` has the same effect. |
-| `TDLN_INSTALL_CHANNEL` | How this copy was installed: `standalone`, `npm`, `pnpm`, `bun`, `yarn`, `cargo`, `homebrew`, `docker`, or `source`. Release notices and `tdln update` use it to name the right update command. The npm launcher and the container images set it; otherwise tdln works it out from the binary's path. |
+| `TDLN_INSTALL_CHANNEL` | How this copy was installed: `standalone`, `npm`, `pnpm`, `bun`, `yarn`, `cargo`, `homebrew`, `docker`, or `source`. Release notices and `tdln update` use it to name the right update command. For a bundled binary the Node launcher respects an explicit `npm`, `pnpm`, `bun` or `yarn` choice and otherwise infers the manager from the path. Container images set `docker`. |
 | `TDLN_BINARY_PATH` | Override native binary path resolved by the `tdl-next` npm launcher. |
 | `GITHUB_TOKEN` | Authenticated GitHub API token for `tdln update` (sent only over HTTPS to `api.github.com`). |
 

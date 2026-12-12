@@ -72,7 +72,7 @@
 | `TDLN_BACKUP_PASSPHRASE` | 为 `tdln backup` 和 `tdln recover` 提供加密/解密口令，避免口令暴露在命令行参数中（`--passphrase` 优先）。 |
 | `TDLN_UPDATE_BASE_URL` | 覆盖 `tdln update` 使用的 GitHub API 基础 URL；此时该命令不识别系统代理。 |
 | `TDLN_NO_UPDATE_CHECK` | 布尔值；为真时不检查、也不提示新版本（见[新版本提示](#新版本提示)）。设置了 `CI` 时效果相同。 |
-| `TDLN_INSTALL_CHANNEL` | 这份 tdln 的安装方式：`standalone`、`npm`、`pnpm`、`bun`、`yarn`、`cargo`、`homebrew`、`docker` 或 `source`。新版本提示和 `tdln update` 据此给出对应的更新命令。npm 启动器和容器镜像会设置它；未设置时 tdln 根据二进制所在路径判断。 |
+| `TDLN_INSTALL_CHANNEL` | 这份 tdln 的安装方式：`standalone`、`npm`、`pnpm`、`bun`、`yarn`、`cargo`、`homebrew`、`docker` 或 `source`。新版本提示和 `tdln update` 据此给出对应的更新命令。运行包内二进制时，Node 启动器会保留显式指定的 `npm`、`pnpm`、`bun` 或 `yarn`，否则根据路径判断包管理器。容器镜像会设置 `docker`。 |
 | `TDLN_BINARY_PATH` | 覆盖 `tdl-next` npm 启动器解析到的原生二进制路径。 |
 | `GITHUB_TOKEN` | `tdln update` 访问 GitHub API 时使用的认证令牌（只通过 HTTPS 发送到 `api.github.com`）。 |
 

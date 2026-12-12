@@ -11,13 +11,13 @@ const PLATFORM_PACKAGES = {
   "darwin-x64": { pkg: "tdl-next-darwin-x64", bin: "tdln" },
   "linux-x64": { pkg: "tdl-next-linux-x64-gnu", bin: "tdln" },
   "linux-arm64": { pkg: "tdl-next-linux-arm64-gnu", bin: "tdln" },
-  "win32-x64": { pkg: "tdl-next-windows-x64", bin: "tdln.exe" }
+  "win32-x64": { pkg: "tdl-next-windows-x64", bin: "tdln.exe" },
 };
 
 function isRegularFile(candidate) {
   try {
     return fs.statSync(candidate).isFile();
-  } catch (_) {
+  } catch {
     return false;
   }
 }
@@ -28,7 +28,7 @@ function resolveBinaryPath() {
   if (override && override.trim() !== "") {
     if (!isRegularFile(override)) {
       process.stderr.write(
-        `error: TDLN_BINARY_PATH '${override}' does not point to an existing file.\n`
+        `error: TDLN_BINARY_PATH '${override}' does not point to an existing file.\n`,
       );
       process.exit(1);
     }
@@ -42,7 +42,7 @@ function resolveBinaryPath() {
   if (!target) {
     process.stderr.write(
       `error: tdl-next does not publish a prebuilt npm binary for ${key}.\n` +
-        `Build from source instead: cargo install --git https://github.com/beautifulrem/tdl-next.git tdl-cli --locked\n`
+        `Build from source instead: cargo install --git https://github.com/beautifulrem/tdl-next.git tdl-cli --locked\n`,
     );
     process.exit(1);
   }
@@ -53,25 +53,27 @@ function resolveBinaryPath() {
     if (isRegularFile(candidate)) {
       return { binPath: candidate, fromPackage: true };
     }
-  } catch (_) {
+  } catch {
     // Fall through to actionable error below.
   }
 
   process.stderr.write(
     `error: optional platform package '${target.pkg}' is not installed.\n` +
-      `Ensure optional dependencies are enabled (do not pass --omit=optional) and reinstall 'tdl-next'.\n`
+      `Ensure optional dependencies are enabled (do not pass --omit=optional) and reinstall 'tdl-next'.\n`,
   );
   process.exit(1);
 }
 
 const { binPath, fromPackage } = resolveBinaryPath();
-// Tells tdln it was installed through npm, so its update notice suggests the package
-// manager's command instead of replacing the binary inside node_modules.
-const env = fromPackage ? { ...process.env, TDLN_INSTALL_CHANNEL: "npm" } : process.env;
+// Preserve the selected manager even when the platform package is hoisted.
+// The generic Node marker lets tdln infer the manager from the install path.
+const requested = (process.env.TDLN_INSTALL_CHANNEL || "").trim().toLowerCase();
+const manager = ["npm", "pnpm", "bun", "yarn"].includes(requested) ? requested : "node";
+const env = fromPackage ? { ...process.env, TDLN_INSTALL_CHANNEL: manager } : process.env;
 const child = spawn(binPath, process.argv.slice(2), {
   stdio: "inherit",
   windowsHide: true,
-  env
+  env,
 });
 
 // Terminal Ctrl+C is delivered to the foreground process group; ignore SIGINT in this
@@ -81,7 +83,7 @@ process.on("SIGINT", () => {
   if (!process.stdin.isTTY) {
     try {
       child.kill("SIGINT");
-    } catch (_) {
+    } catch {
       // Child already exited.
     }
   }
@@ -90,7 +92,7 @@ for (const sig of ["SIGTERM", "SIGHUP"]) {
   process.on(sig, () => {
     try {
       child.kill(sig);
-    } catch (_) {
+    } catch {
       // Child already exited.
     }
   });

@@ -341,7 +341,13 @@ def run_self_test() -> None:
         tmp_path = Path(tmp)
         artifacts = tmp_path / "dist"
         artifacts.mkdir()
-        stub_sh = b'#!/usr/bin/env sh\necho \'{"name":"tdln","version":"0.1.0"}\'\n'
+        stub_sh = b"""#!/usr/bin/env sh
+if [ "$1" = "channel" ]; then
+    echo "$TDLN_INSTALL_CHANNEL"
+else
+    echo '{"name":"tdln","version":"0.1.0"}'
+fi
+"""
         stub_exe = b"MZ_STUB"
 
         for spec in PLATFORMS:
@@ -405,6 +411,22 @@ def run_self_test() -> None:
                 )
                 parsed = json.loads(proc.stdout)
                 assert parsed["name"] == "tdln"
+                launcher = out_dir / "tdl-next" / "bin" / "tdln.js"
+                for marker, expected in (
+                    ("", "node"),
+                    ("npm", "npm"),
+                    (" pnPM ", "pnpm"),
+                    ("bun", "bun"),
+                    ("yarn", "yarn"),
+                    ("standalone", "node"),
+                ):
+                    output = subprocess.check_output(
+                        ["node", launcher, "channel"],
+                        env={**clean_env, "TDLN_INSTALL_CHANNEL": marker},
+                        text=True,
+                        timeout=10,
+                    )
+                    assert output.strip() == expected, (marker, output)
                 proc = subprocess.run(
                     [
                         "node",
@@ -421,6 +443,17 @@ def run_self_test() -> None:
                 override = tmp_path / "local-tdln-override"
                 override.write_bytes(stub_sh.replace(b'"tdln"', b'"override"'))
                 override.chmod(0o755)
+                override_channel = subprocess.check_output(
+                    ["node", launcher, "channel"],
+                    env={
+                        **clean_env,
+                        "TDLN_BINARY_PATH": str(override),
+                        "TDLN_INSTALL_CHANNEL": "source",
+                    },
+                    text=True,
+                    timeout=10,
+                )
+                assert override_channel.strip() == "source"
                 proc = subprocess.run(
                     [
                         "node",

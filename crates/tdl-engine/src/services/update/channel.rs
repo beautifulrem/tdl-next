@@ -194,7 +194,8 @@ where
     if let Some(marker) = get_env(INSTALL_CHANNEL_ENV) {
         let marker = marker.trim().to_ascii_lowercase();
         let named_manager = match marker.as_str() {
-            "npm" | "node" => Some(None),
+            "node" => Some(None),
+            "npm" => Some(Some(NodeManager::Npm)),
             "pnpm" => Some(Some(NodeManager::Pnpm)),
             "bun" => Some(Some(NodeManager::Bun)),
             "yarn" => Some(Some(NodeManager::Yarn)),
@@ -430,6 +431,16 @@ mod tests {
 
     #[test]
     fn the_launcher_marker_wins_and_the_path_refines_it() {
+        let nested =
+            "/project/node_modules/.pnpm/tdl-next/node_modules/tdl-next-linux-x64-gnu/bin/tdln";
+        assert_eq!(
+            detect(nested, &[(INSTALL_CHANNEL_ENV, "node")]),
+            node(NodeManager::Pnpm, NodeScope::Project)
+        );
+        assert_eq!(
+            detect(nested, &[(INSTALL_CHANNEL_ENV, "npm")]),
+            node(NodeManager::Npm, NodeScope::Project)
+        );
         // The npm launcher sets the marker; the path still says global vs project.
         assert_eq!(
             detect(
