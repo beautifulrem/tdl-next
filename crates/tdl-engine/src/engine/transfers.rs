@@ -290,6 +290,22 @@ impl EngineHandle {
         mut req: KernelDownloadRequest,
         cancel: CancelToken,
     ) -> Result<KernelDownloadResult, EngineError> {
+        // Clone forwards stage into data_dir/staging/clone_* temp dirs (also true for tasks
+        // written by older versions); such rows must never be resurrected as downloads.
+        let staging_root = self.config().app.data_dir.join("staging");
+        if req
+            .base_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("clone_"))
+            && let Some(parent) = req.base_dir.parent()
+            && (parent == staging_root
+                || std::fs::canonicalize(&staging_root).is_ok_and(|p| p == parent))
+        {
+            return Err(EngineError::InvalidInput(
+                "temporary clone downloads cannot be resumed; re-run tdln fwd".into(),
+            ));
+        }
         let id = req
             .task_id
             .ok_or_else(|| EngineError::InvalidInput("missing resume task id".into()))?;

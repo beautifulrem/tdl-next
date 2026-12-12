@@ -74,6 +74,36 @@ async fn wait_until(mut cond: impl FnMut() -> bool, what: &str) {
 }
 
 #[tokio::test]
+async fn resume_rejects_stale_clone_staging() {
+    let tmp = tempdir().expect("tempdir");
+    let data_dir = tmp.path().join("state");
+    let engine = open_in_mem_engine(&data_dir, AppConfig::default()).await;
+
+    // Clone forwards stage under data_dir/staging/clone_*; those temp dirs must never be
+    // resurrected as resumable downloads, and resuming must not even create the dir.
+    let base_dir = data_dir.join("staging").join("clone_123456");
+    let loc = FileLocation::Document {
+        dc_id: 1,
+        id: 9114,
+        access_hash: 1,
+        file_reference: vec![1],
+        thumb_size: None,
+    };
+    let mut req = download_req(TransferId::new(), base_dir.clone(), "clone.bin", 1024, loc);
+    req.create_base_dir = true;
+    let err = engine
+        .resume_download(req, engine.cancel_token())
+        .await
+        .expect_err("clone staging dir must not be resumable");
+    assert!(
+        matches!(&err, EngineError::InvalidInput(msg) if msg.contains("tdln fwd")),
+        "unexpected error: {err:?}"
+    );
+    assert!(!base_dir.exists(), "clone staging dir must not be created");
+    engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
 async fn unclaimed_transfer_cancel_does_not_mutate_foreign_or_active_tasks() {
     let tmp = tempdir().expect("tempdir");
     let data_dir = tmp.path().join("state");

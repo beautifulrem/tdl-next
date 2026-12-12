@@ -2,7 +2,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use serde::Serialize;
-use tdl_core::{MediaDescriptor, Namespace, TransferId, sanitize_filename_component};
+use tdl_core::{
+    MediaDescriptor, Namespace, TransferId, TransferState, sanitize_filename_component,
+};
 use tdl_protocol::{
     ForwardRequest, MessageEntityData, MessageSummary, PeerIdKind, PeerRefData, ProtocolError,
     SendExistingMediaItem, SendExistingMediaRequest, SendMediaRequest, SendTextRequest,
@@ -486,6 +488,16 @@ async fn try_clone_existing_media(
     Ok(None)
 }
 
+/// A failed or paused staging task must not linger as resumable — its temp inputs are gone,
+/// so cancel the idle row to make it terminal while the failure stays in history.
+async fn cancel_failed_staging(engine: &EngineHandle, id: TransferId) {
+    if let Ok(Some(task)) = engine.get_task(id).await
+        && matches!(task.state, TransferState::Failed | TransferState::Paused)
+    {
+        let _ = engine.cancel_idle_task(id).await;
+    }
+}
+
 async fn stage_and_upload_item(
     engine: &EngineHandle,
     opts: &ForwardOptions,
@@ -508,10 +520,11 @@ async fn stage_and_upload_item(
         tdl_protocol::FileLocation::Photo { .. }
     );
 
-    let dl_res = engine
+    let dl_id = TransferId::new();
+    let dl_res = match engine
         .run_download(
             KernelDownloadRequest {
-                task_id: Some(TransferId::new()),
+                task_id: Some(dl_id),
                 namespace: opts.namespace.clone(),
                 media: media_desc,
                 base_dir: run_dir.to_path_buf(),
@@ -524,14 +537,24 @@ async fn stage_and_upload_item(
             },
             cancel.child_token(),
         )
-        .await?;
+        .await
+    {
+        Ok(result) => result,
+        Err(err) => {
+            // A staged clone download that fails or pauses must not linger as a resumable
+            // task (the TUI could resurrect a temp file).
+            cancel_failed_staging(engine, dl_id).await;
+            return Err(err);
+        }
+    };
 
     let (caption, caption_entities) = resolve_cloned_text(msg, edited_caption, opts.drop_captions);
     let staged_path = dl_res.destination;
+    let up_id = TransferId::new();
     let up_res = engine
         .run_upload(
             KernelUploadRequest {
-                task_id: Some(TransferId::new()),
+                task_id: Some(up_id),
                 namespace: opts.namespace.clone(),
                 source_path: staged_path.clone(),
                 upload_name: raw_name,
@@ -544,6 +567,9 @@ async fn stage_and_upload_item(
             cancel.child_token(),
         )
         .await;
+    if up_res.is_err() {
+        cancel_failed_staging(engine, up_id).await;
+    }
     // Release each staging file immediately after its upload completes so multi-item
     // albums do not retain up to 10x file size in the staging directory.
     let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(staged_path)).await;

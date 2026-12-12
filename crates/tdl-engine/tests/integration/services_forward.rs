@@ -10,7 +10,10 @@ use tdl_engine::{
 };
 use tdl_protocol::{GrammersBackend, MtprotoBackend, TdlSession};
 use tdl_storage::{SecretBackendMode, SecretStore, StorageHandle, StorageOptions};
-use tdl_testkit::{MockChannelSpec, MockMessageExtras, MockMessageSpec, MockTelegramCluster};
+use tdl_testkit::{
+    GenericFaultAction, GenericFaultRule, MockChannelSpec, MockMessageExtras, MockMessageSpec,
+    MockTelegramCluster,
+};
 
 #[tokio::test]
 async fn forward_direct_clone_fallback_edit_thread_zero_and_zero_staging_leak() {
@@ -845,6 +848,105 @@ async fn canceling_a_clone_forward_mid_upload_leaves_no_resumable_upload() {
     if staging_dir.exists() {
         assert_eq!(std::fs::read_dir(&staging_dir).expect("read").count(), 0);
     }
+
+    // A clone whose part upload fails (not just is canceled) must also settle its staging
+    // upload: the temp source is deleted, so the row must go terminal, not stay resumable.
+    cluster
+        .faults
+        .update(|f| {
+            f.upload_delay = None;
+            f.generic_rules.push(GenericFaultRule {
+                rpc_name: "upload.saveFilePart".into(),
+                dc_id: None,
+                file_id: None,
+                participant_filter: None,
+                action: GenericFaultAction::RpcError,
+                remaining: None,
+                code: 403,
+                message: "CHAT_WRITE_FORBIDDEN".into(),
+                stall_ms: 0,
+                then_rules: Vec::new(),
+            });
+        })
+        .await;
+    engine
+        .submit_forward(
+            ForwardOptions {
+                from: vec!["https://t.me/c/4101/1".into()],
+                to: Some("dest4102".into()),
+                mode: ForwardMode::Clone,
+                ..Default::default()
+            },
+            engine.cancel_token(),
+        )
+        .await
+        .expect_err("clone part upload failed");
+    let failed = engine
+        .storage()
+        .list_tasks(None, None)
+        .await
+        .expect("tasks")
+        .into_iter()
+        .find(|t| t.kind == TransferKind::Upload && t.id != uploads[0].id)
+        .expect("failed upload");
+    assert_eq!(failed.state, TransferState::Canceled);
+    assert!(
+        engine
+            .storage()
+            .get_app_metadata(&format!("upload_state:{}", failed.id))
+            .await
+            .expect("metadata")
+            .is_none()
+    );
+
+    // Same for a failed staging download: terminal row, failure preserved in history.
+    cluster
+        .faults
+        .update(|f| {
+            f.generic_rules.clear();
+            f.generic_rules.push(GenericFaultRule {
+                rpc_name: "upload.getFile".into(),
+                dc_id: None,
+                file_id: None,
+                participant_filter: None,
+                action: GenericFaultAction::RpcError,
+                remaining: None,
+                code: 500,
+                message: "RPC_CALL_FAIL".into(),
+                stall_ms: 0,
+                then_rules: Vec::new(),
+            });
+        })
+        .await;
+    engine
+        .submit_forward(
+            ForwardOptions {
+                from: vec!["https://t.me/c/4101/1".into()],
+                to: Some("dest4102".into()),
+                mode: ForwardMode::Clone,
+                ..Default::default()
+            },
+            engine.cancel_token(),
+        )
+        .await
+        .expect_err("clone staging download failed");
+    let downloads = engine
+        .storage()
+        .list_tasks(None, None)
+        .await
+        .expect("tasks")
+        .into_iter()
+        .filter(|t| t.kind == TransferKind::Download)
+        .collect::<Vec<_>>();
+    assert!(
+        !downloads.is_empty() && downloads.iter().all(|t| t.state.is_terminal()),
+        "{downloads:?}"
+    );
+    let interrupted = downloads
+        .iter()
+        .find(|t| t.state == TransferState::Canceled)
+        .expect("interrupted staging download");
+    assert!(interrupted.last_error.is_some(), "{interrupted:?}");
 
     engine.shutdown().await.expect("shutdown");
     backend.shutdown().await;

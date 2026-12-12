@@ -197,7 +197,7 @@ tdln fwd --from SOURCE... [OPTIONS]
 | `--to <PEER>` | Saved Messages | 目标对象（`me`/`self`、`@username`、数字 ID 或 URL）。 |
 | `--topic <ID>` | | 目标论坛话题 / 回复帖子 ID（`>= 0`）。 |
 | `--edit <TEXT>` | | 以 Telegram HTML 覆盖说明文字或消息正文（强制 `--mode clone`）。 |
-| `--mode <MODE>` | `direct` | `direct`（服务端转发；受限时自动改为克隆）或 `clone`（不带转发来源的副本）。 |
+| `--mode <MODE>` | `direct` | `direct`（服务端转发；受限时自动改为克隆）或 `clone`（不带转发来源的副本）。克隆暂存位于 `data_dir/staging/clone_*` 临时目录，无法后续恢复；失败的暂存下载/上传会被取消，不留可恢复的临时任务——克隆失败时请重新运行 `tdln fwd`。 |
 | `--silent` | | 静默发送，不发出通知提示音。 |
 | `--dry-run` | | 预览计划执行的转发操作，不实际发送。 |
 | `--single` | | 将媒体相册拆成单独的消息。 |
