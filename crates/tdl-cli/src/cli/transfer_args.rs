@@ -225,7 +225,7 @@ pub struct ForwardArgs {
     )]
     pub topic: Option<i32>,
 
-    /// Override message/media caption text (supports Telegram HTML; forces clone mode)
+    /// Replace text with Telegram HTML and clone. Blank edits keep the original text and mode
     #[arg(long = "edit", value_name = "TEXT")]
     pub edit: Option<String>,
 

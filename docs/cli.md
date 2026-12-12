@@ -202,7 +202,7 @@ tdln fwd --from SOURCE... [OPTIONS]
 | `--from <SOURCE>` | | Source message URL(s) or exported JSON file(s), comma-separated or repeated. Non-link values are literal file paths — name whitespace is preserved; prefix a path that resembles a link with `./` so it reads as a file. |
 | `--to <PEER>` | Saved Messages | Destination peer (`me`/`self`, `@username`, numeric ID, or URL). |
 | `--topic <ID>` | | Destination forum topic / reply thread ID (`>= 0`). |
-| `--edit <TEXT>` | | Override caption/message text as Telegram HTML (forces `--mode clone`). |
+| `--edit <TEXT>` | | Replace the caption or message with Telegram HTML and use `clone`. If the parsed text is blank (including empty tags), the original text and selected mode stay in effect. |
 | `--mode <MODE>` | `direct` | `direct` (server forward; auto-clones if restricted) or `clone` (headerless copy). Clone files in `data_dir/staging/clone_*` cannot be resumed. After an interruption, startup cancels the recorded staging tasks and removes identifiable temporary files. Re-run `tdln fwd` to retry. |
 | `--silent` | | Deliver silently without notification sound. |
 | `--dry-run` | | Preview planned forward actions without sending. |

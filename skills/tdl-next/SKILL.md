@@ -133,7 +133,7 @@ tdln fwd --from out.json --to '@archive' --mode clone --drop-author --dry-run --
 tdln fwd --from out.json --to '@archive' --mode clone --drop-author --json
 ```
 
-- `direct` forwards server-side and automatically falls back to `clone` when the source restricts forwarding (`--edit` also forces `clone`).
+- `direct` forwards server-side and automatically falls back to `clone` when the source restricts forwarding. A nonblank `--edit` also selects `clone`. Blank or empty-tag edits can forward the original text in the selected mode.
 - Done when `dry_run_count` matches the planned scope, and after execution `forwarded_count + cloned_count` matches expectations.
 
 ## 7. Stream without downloading (`dl --serve`)

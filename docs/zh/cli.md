@@ -204,7 +204,7 @@ tdln fwd --from SOURCE... [OPTIONS]
 | `--from <SOURCE>` | | 源消息 URL 或导出的 JSON 文件，可用逗号分隔或重复指定。非链接的值按字面量文件路径处理——文件名中的空白会被保留；若路径形似链接请加 `./` 前缀以便按文件读取。 |
 | `--to <PEER>` | Saved Messages | 目标对象（`me`/`self`、`@username`、数字 ID 或 URL）。 |
 | `--topic <ID>` | | 目标论坛话题 / 回复帖子 ID（`>= 0`）。 |
-| `--edit <TEXT>` | | 以 Telegram HTML 覆盖说明文字或消息正文（强制 `--mode clone`）。 |
+| `--edit <TEXT>` | | 用 Telegram HTML 替换说明文字或消息正文并切换为 `clone`。如果解析后的文本为空或只有空白（包括空标签），保留原文和所选模式。 |
 | `--mode <MODE>` | `direct` | `direct`（服务端转发；受限时自动改为克隆）或 `clone`（不带转发来源的副本）。`data_dir/staging/clone_*` 中的暂存文件不能续传。中断后，启动恢复会取消已记录的暂存任务，清理身份匹配的临时文件。如需重试，请重新运行 `tdln fwd`。 |
 | `--silent` | | 静默发送，不发出通知提示音。 |
 | `--dry-run` | | 预览计划执行的转发操作，不实际发送。 |
