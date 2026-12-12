@@ -343,7 +343,16 @@ impl EngineHandle {
     /// Executes a kernel chunked upload with streaming bounded disk reads and persistent progress.
     pub async fn run_upload(
         &self,
+        req: KernelUploadRequest,
+        cancel: CancelToken,
+    ) -> Result<UploadedFileHandle, EngineError> {
+        self.run_checked_upload(req, None, cancel).await
+    }
+
+    pub(crate) async fn run_checked_upload(
+        &self,
         mut req: KernelUploadRequest,
+        checks: Option<crate::scheduler::UploadChecks>,
         cancel: CancelToken,
     ) -> Result<UploadedFileHandle, EngineError> {
         let task_id = req.task_id.unwrap_or_default();
@@ -354,7 +363,11 @@ impl EngineHandle {
             cancel,
             None,
             pause_on_cancel,
-            |ctrl, claim_tracker| self.inner.kernel.execute_upload(req, ctrl, claim_tracker),
+            |ctrl, claim_tracker| {
+                self.inner
+                    .kernel
+                    .execute_upload(req, checks, ctrl, claim_tracker)
+            },
         )
         .await
     }

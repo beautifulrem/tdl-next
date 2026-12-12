@@ -206,6 +206,8 @@ def test_agent_upload_preview(runner: TdlRunner, sandbox: Sandbox) -> None:
             "a.bin",
             "b.bin",
         }
+        assert plan["would_remove_count"] == 2
+        assert {Path(p).name for p in plan["would_remove_files"]} == {"a.bin", "b.bin"}
         assert {it["batch"] for it in plan["dry_run_items"]} == {1}
         assert not any(
             e.rpc_name.startswith(("upload.", "messages.send", "messages.upload"))
@@ -229,6 +231,14 @@ def test_agent_upload_preview(runner: TdlRunner, sandbox: Sandbox) -> None:
             for e in cluster.state.audit_log
         )
         assert (videos / "a.bin").exists() and (videos / "b.bin").exists()
+        assert plain["would_remove_files"] == [] and plain["would_remove_count"] == 0
+        assert again["would_remove_count"] == 2
+        real = runner.run([*base, "--rm"], env=env, check=True).json()
+        assert (
+            real["removed_files"] == again["would_remove_files"]
+            and real["skipped_idempotent"] == 2
+        )
+        assert (videos / "c.txt").exists()
 
 
 def test_agent_progress_while_running(runner: TdlRunner, sandbox: Sandbox) -> None:

@@ -329,10 +329,14 @@ mod tests {
     use super::*;
 
     fn discover(path: &Path) -> DiscoveredFile {
-        collect_upload_files(&[path.to_path_buf()], &[], &[])
+        let mut file = collect_upload_files(&[path.to_path_buf()], &[], &[])
             .expect("discover")
             .pop()
-            .expect("file")
+            .expect("file");
+        file.identity
+            .fingerprint(&file.canon_path, None, None)
+            .expect("fingerprint");
+        file
     }
 
     #[test]
@@ -366,6 +370,34 @@ mod tests {
     }
 
     #[test]
+    fn removal_restores_same_length_edit_with_restored_mtime() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("source.bin");
+        let quarantine = dir.path().join("quarantine.tmp");
+        std::fs::write(&source, b"first").expect("write first");
+        let file = discover(&source);
+        let saved = std::fs::FileTimes::new().set_modified(
+            std::fs::metadata(&source)
+                .expect("meta")
+                .modified()
+                .expect("mtime"),
+        );
+        std::fs::write(&source, b"other").expect("rewrite in place");
+        std::fs::File::options()
+            .write(true)
+            .open(&source)
+            .expect("open")
+            .set_times(saved)
+            .expect("restore mtime");
+        assert_eq!(
+            execute_removal(&source, &quarantine, &file.identity).expect("restore"),
+            RemovalOutcome::Restored
+        );
+        assert_eq!(std::fs::read(&source).expect("read source"), b"other");
+        assert!(!quarantine.exists());
+    }
+
+    #[test]
     fn recovery_completes_a_journal_written_before_rename() {
         let dir = tempfile::tempdir().expect("tempdir");
         let source = dir.path().join("source.bin");
@@ -386,6 +418,25 @@ mod tests {
         let file = discover(&source);
         recover_entry(&source, &quarantine, &file.identity).expect("recover");
         assert!(!source.exists() && !quarantine.exists());
+    }
+
+    #[test]
+    fn recovery_legacy_journal_preserves_bytes() {
+        for moved in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let source = dir.path().join("source.bin");
+            let q = dir.path().join("q");
+            std::fs::write(&source, b"unsent").expect("write");
+            let mut legacy = discover(&source).identity;
+            // Journals persisted before content digests existed carry no fingerprint.
+            legacy.sha256 = None;
+            if moved {
+                std::fs::rename(&source, &q).expect("simulate interrupted rename");
+            }
+            recover_entry(&source, &q, &legacy).expect("recover");
+            assert_eq!(std::fs::read(&source).expect("source kept"), b"unsent");
+            assert!(!q.exists());
+        }
     }
 
     #[test]

@@ -121,7 +121,7 @@ tdln up -p ./backup -c -1001234567890 --topic 12 --caption '<b>Nightly</b>' --js
 ```
 
 - Omitting `-c` targets Saved Messages. `--group` batches up to 10 compatible items per album. `--caption` accepts Telegram HTML.
-- **Destructive flag guardrail:** `--rm` deletes local source files after Telegram confirms the send. Only pass `--rm` when the user explicitly asks to delete local sources.
+- **Destructive flag guardrail:** Only pass `--rm` when the user explicitly asks to delete local sources after confirmed delivery. Uploads hash sources with SHA-256, verify each part before sending, and recheck the file before deletion. Older receipts still prevent duplicate sends, but neither receipts nor recovery journals without digests authorize deletion. Uploads interrupted before upgrading or changing part size may restart from zero.
 - Done when exit code is `0` and `(uploaded | length) + skipped_idempotent` matches the intended files (for new uploads, each `uploaded` entry carries non-empty `sent_message_ids`).
 
 ## 6. Forward or clone (`fwd`)

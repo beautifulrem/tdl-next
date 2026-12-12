@@ -70,6 +70,8 @@ pub async fn run(
                     "dry_run_items": items,
                     "skipped_idempotent": summary.skipped_idempotent,
                     "remove_requested": args.rm,
+                    "would_remove_count": summary.would_remove_files.len(),
+                    "would_remove_files": summary.would_remove_files.iter().map(|p|p.display().to_string()).collect::<Vec<_>>(),
                     "restart": args.restart,
                 }),
             )?;
@@ -80,6 +82,12 @@ pub async fn run(
                     item.source_path.display(),
                     item.target_peer_id,
                     item.batch
+                )))?;
+            }
+            for path in &summary.would_remove_files {
+                write_stdout_line(&tdl_core::text::sanitize_single_line(&format!(
+                    "dry-run: would remove {}",
+                    path.display()
                 )))?;
             }
             write_stdout_line(&format!(

@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use sha2::{Digest as _, Sha256};
 use tdl_core::{
     ChunkBitmap, Namespace, TransferId, TransferKind, TransferState, TransferTask,
     validate_upload_part,
@@ -64,6 +65,8 @@ struct UploadSharedState {
     resumed_bytes: u64,
     task_state: Mutex<TransferState>,
     max_chunk_retries: u32,
+    /// Planned per-part digests from the preflight read; `None` for unchecked callers.
+    checks: Option<UploadChecks>,
 }
 
 struct OpenedUploadSource {
@@ -81,7 +84,17 @@ struct UploadPlan {
     total_parts_u64: u64,
 }
 
-fn select_upload_part_size(configured: i32, total_size: u64) -> i32 {
+/// Per-part digests computed during the preflight read; each wire payload is verified
+/// against the matching hash before every send so a replaced source can never ship bytes
+/// that were never inspected.
+#[derive(Debug, Clone)]
+pub(crate) struct UploadChecks {
+    pub size: u64,
+    pub part_size: i32,
+    pub hashes: Vec<[u8; 32]>,
+}
+
+pub(crate) fn select_upload_part_size(configured: i32, total_size: u64) -> i32 {
     const TELEGRAM_MAX_UPLOAD_PARTS: u64 = 4000;
     let mut part_size = configured.clamp(1024, MAX_UPLOAD_PART_SIZE);
     if validate_upload_part(part_size, false).is_err() {
@@ -370,6 +383,7 @@ impl TransferKernel {
     pub(crate) async fn execute_upload(
         &self,
         req: KernelUploadRequest,
+        checks: Option<UploadChecks>,
         ctrl: Arc<TaskControl>,
         claim_tracker: Arc<ClaimTracker>,
     ) -> Result<UploadedFileHandle, EngineError> {
@@ -383,6 +397,14 @@ impl TransferKernel {
             mtime,
             total_size,
         } = Self::open_upload_source(&req).await?;
+        if checks.as_ref().is_some_and(|c| {
+            c.size != total_size
+                || c.part_size != select_upload_part_size(self.config.app.part_size, total_size)
+        }) {
+            return Err(EngineError::Integrity(
+                "upload input changed after inspection".into(),
+            ));
+        }
 
         let initial_id = req.task_id.unwrap_or_default();
         let (_slot, mut task, plan) = self
@@ -431,6 +453,7 @@ impl TransferKernel {
             resumed_bytes: task.bitmap.completed_bytes(),
             task_state: Mutex::new(task.state),
             max_chunk_retries: self.config.max_chunk_retries,
+            checks,
         });
 
         let home_dc = self.pool.backend().home_dc();
@@ -612,6 +635,15 @@ impl TransferKernel {
                 len,
             )
             .await?;
+            if let Some(checks) = &shared.checks
+                && checks.hashes.get(part_index as usize)
+                    != Some(&<[u8; 32]>::from(Sha256::digest(&payload)))
+            {
+                return Err(EngineError::Integrity(format!(
+                    "upload source '{}' changed after inspection",
+                    shared.source_path.display()
+                )));
+            }
             match self
                 .send_upload_part(&shared, dc_id, part_index, payload, &cancel)
                 .await?

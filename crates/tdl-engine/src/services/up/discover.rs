@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -6,8 +7,10 @@ use sha2::{Digest as _, Sha256};
 use tdl_core::Namespace;
 use tdl_protocol::{AudioMeta, PeerRefData, VideoMeta, encode_hex_lower};
 
+use crate::CancelToken;
 use crate::error::EngineError;
 use crate::mp4;
+use crate::scheduler::UploadChecks;
 use crate::services::{matches_ext_filters, mime, peer_kind_tag};
 
 const MAX_GROUP_SIZE: usize = 10;
@@ -42,6 +45,7 @@ pub(super) struct ValidatedThumb {
     pub(super) path: PathBuf,
     pub(super) canon_path: PathBuf,
     pub(super) identity: FileIdentity,
+    pub(super) checks: Option<UploadChecks>,
     pub(super) meta: (u64, i64, u32),
     pub(super) mime: &'static str,
 }
@@ -59,6 +63,8 @@ pub(super) struct FileIdentity {
     pub(super) size: u64,
     pub(super) mtime_secs: i64,
     pub(super) mtime_subsec_nanos: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) sha256: Option<[u8; 32]>,
 }
 
 impl FileIdentity {
@@ -83,12 +89,71 @@ impl FileIdentity {
             size: meta.len(),
             mtime_secs,
             mtime_subsec_nanos,
+            sha256: None,
         }
     }
 
+    /// Hashes the file's current contents into `sha256`, failing if the metadata captured in
+    /// `self` no longer describes the file when the read finishes. When `part_size` is given,
+    /// the same single pass also records a per-part digest so wire payloads can be verified
+    /// before every send without a second read.
+    pub(super) fn fingerprint(
+        &mut self,
+        path: &Path,
+        cancel: Option<&CancelToken>,
+        part_size: Option<i32>,
+    ) -> Result<Option<UploadChecks>, EngineError> {
+        let mut checks = part_size.map(|part_size| UploadChecks {
+            size: self.size,
+            part_size,
+            hashes: Vec::new(),
+        });
+        let mut f = crate::disk::open_regular_file(path, "upload input")?;
+        let mut h = Sha256::new();
+        let mut buf = vec![0_u8; part_size.unwrap_or(128 * 1024) as usize];
+        let mut remaining = self.size;
+        while remaining > 0 {
+            if cancel.is_some_and(CancelToken::is_cancelled) {
+                return Err(EngineError::Canceled);
+            }
+            let n = remaining.min(buf.len() as u64) as usize;
+            f.read_exact(&mut buf[..n])
+                .map_err(|e| EngineError::from_io_with_path(path.display().to_string(), e))?;
+            h.update(&buf[..n]);
+            if let Some(c) = checks.as_mut() {
+                c.hashes.push(Sha256::digest(&buf[..n]).into());
+            }
+            remaining -= n as u64;
+        }
+        let meta = f.metadata()?;
+        if Self::from_path(path, &meta)
+            != (Self {
+                sha256: None,
+                ..*self
+            })
+        {
+            return Err(EngineError::Integrity(format!(
+                "upload input '{}' changed during inspection",
+                path.display()
+            )));
+        }
+        self.sha256 = Some(h.finalize().into());
+        Ok(checks)
+    }
+
     pub(super) fn matches(&self, path: &Path, meta: &std::fs::Metadata) -> bool {
-        let current = Self::from_path(path, meta);
-        self == &current
+        let mut current = Self::from_path(path, meta);
+        if current
+            != (Self {
+                sha256: None,
+                ..*self
+            })
+        {
+            return false;
+        }
+        // Fail closed: only a recorded digest can prove the bytes were inspected; legacy
+        // identities never authorize removal.
+        self.sha256.is_some() && current.fingerprint(path, None, None).is_ok() && self == &current
     }
 }
 
@@ -109,6 +174,7 @@ pub(super) struct DiscoveredFile {
     pub(super) mtime_secs: i64,
     pub(super) mtime_subsec_nanos: u32,
     pub(super) identity: FileIdentity,
+    pub(super) checks: Option<UploadChecks>,
 }
 
 #[derive(Debug, Clone)]
@@ -172,6 +238,7 @@ pub(super) fn collect_upload_files(
             mtime_secs,
             mtime_subsec_nanos,
             identity,
+            checks: None,
         });
     }
 
@@ -301,6 +368,7 @@ fn find_and_validate_thumb(file_path: &Path) -> Result<Option<ValidatedThumb>, E
     );
     Ok(Some(ValidatedThumb {
         identity: FileIdentity::from_path(&thumb_path, &meta),
+        checks: None,
         path: thumb_path,
         canon_path: thumb_canon_path,
         meta: thumb_meta,

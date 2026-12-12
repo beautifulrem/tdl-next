@@ -177,7 +177,7 @@ tdln up -p PATH... [OPTIONS]
 | `-e`, `--exclude <EXT>` | Skip matching extensions (conflicts with `--include`). |
 | `--photo` | Upload images as compressed photos rather than documents. |
 | `--group` | Batch uploads into albums of up to 10 items. |
-| `--rm` | Delete local source files only after Telegram confirms delivery. |
+| `--rm` | Delete local sources only after confirmed delivery. Uploads hash sources with SHA-256, verify each part before sending, and recheck the file before deletion. A `.thumb` sidecar shared by several batches is deleted only when this run confirmed sending the same bytes. Older receipts still prevent duplicate sends, but neither receipts nor recovery journals without digests authorize deletion. Uploads interrupted before upgrading or changing part size may restart from zero. |
 | `--restart` | Ignore cached upload resume state and re-upload from scratch. |
 | `--caption <TEXT>` | Literal caption string parsed as Telegram HTML. |
 | `--dry-run` | Preview planned upload batches without uploading, sending, or removing files. |

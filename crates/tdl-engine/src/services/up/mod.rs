@@ -1,7 +1,7 @@
 mod discover;
 mod remove;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -12,7 +12,7 @@ use tdl_protocol::{MessageEntityData, PeerRefData, SendMediaRequest, encode_hex_
 use crate::CancelToken;
 use crate::engine::EngineHandle;
 use crate::error::EngineError;
-use crate::scheduler::{KernelUploadRequest, now_unix_ms};
+use crate::scheduler::{KernelUploadRequest, UploadChecks, now_unix_ms, select_upload_part_size};
 use crate::services::{
     deterministic_transfer_id, ext_filters, html, resolve_peer_str, retry_on_flood_and_slowmode,
 };
@@ -56,6 +56,8 @@ pub struct UploadSummary {
     pub uploaded: Vec<UploadedItemResult>,
     pub skipped_idempotent: usize,
     pub removed_files: Vec<PathBuf>,
+    /// Files the requested batches would remove on success (preview only).
+    pub would_remove_files: Vec<PathBuf>,
 }
 
 /// One planned upload as `EngineHandle::preview_upload` reports it, resolved without
@@ -78,6 +80,27 @@ struct UploadIdemRecord {
     sent_message_ids: Vec<i32>,
     #[serde(default)]
     source_identities: Vec<FileIdentity>,
+    #[serde(default)]
+    thumb_digests: Vec<Option<[u8; 32]>>,
+}
+
+impl UploadIdemRecord {
+    /// Whether this confirmed receipt describes `batch`'s current bytes. Old confirmations
+    /// suppress duplicate sends, but cannot authorize deleting unverified files.
+    fn matches_content(&self, batch: &[PreparedUploadItem]) -> bool {
+        if self.source_identities.iter().all(|id| id.sha256.is_none()) {
+            return true;
+        }
+        self.source_identities.len() == batch.len()
+            && self
+                .source_identities
+                .iter()
+                .zip(batch)
+                .all(|(id, i)| id.sha256.is_some() && id.sha256 == i.file.identity.sha256)
+            && self.thumb_digests.iter().copied().eq(batch
+                .iter()
+                .map(|i| i.thumb.as_ref().and_then(|t| t.identity.sha256)))
+    }
 }
 
 pub(crate) async fn submit_upload(
@@ -141,7 +164,7 @@ pub(crate) async fn submit_upload(
     .map_err(|e| EngineError::Io(format!("upload item preparation task panicked: {e}")))??;
 
     let batches = group_upload_batches(prepared, opts.group);
-    let mut thumbs = if opts.remove && preview.is_none() {
+    let mut thumbs = if opts.remove {
         ThumbRefs::from_batches(&batches)
     } else {
         ThumbRefs::default()
@@ -168,21 +191,70 @@ pub(crate) async fn submit_upload(
         } else {
             None
         };
-        if !opts.restart
-            && let Some(raw) = engine.storage().get_app_metadata(&idem_key).await?
-            && let Ok(rec) = serde_json::from_str::<UploadIdemRecord>(&raw)
-            && rec.completed
+        let prior = if opts.restart {
+            None
+        } else {
+            engine
+                .storage()
+                .get_app_metadata(&idem_key)
+                .await?
+                .and_then(|raw| serde_json::from_str::<UploadIdemRecord>(&raw).ok())
+                .filter(|rec| rec.completed)
+        };
+        // Hash sources once per batch so idempotent skips, post-send removals, and wire
+        // payloads all bind the inspected bytes, not just metadata. Real runs also record
+        // per-part digests in the same pass; fresh previews stay hash-free.
+        let configured = engine.config().app.part_size;
+        let verifying = preview.is_none();
+        let mut batch = if preview.is_none() || prior.is_some() {
+            let cancel = cancel.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut batch = batch;
+                let part_size =
+                    |size: u64| verifying.then(|| select_upload_part_size(configured, size));
+                for item in &mut batch {
+                    item.file.checks = item.file.identity.fingerprint(
+                        &item.file.canon_path,
+                        Some(&cancel),
+                        part_size(item.file.size),
+                    )?;
+                    if let Some(t) = &mut item.thumb {
+                        t.checks = t.identity.fingerprint(
+                            &t.canon_path,
+                            Some(&cancel),
+                            part_size(t.identity.size),
+                        )?;
+                    }
+                }
+                Ok::<_, EngineError>(batch)
+            })
+            .await
+            .map_err(|e| EngineError::Io(format!("upload fingerprint task failed: {e}")))??
+        } else {
+            batch
+        };
+        if let Some(rec) = prior
+            && rec.matches_content(&batch)
         {
-            if opts.remove && preview.is_none() {
-                release_skipped_batch_sources(engine, &batch, &rec, &mut summary.removed_files)
+            if opts.remove {
+                if preview.is_some() {
+                    preview_removals(
+                        &batch,
+                        Some(&rec),
+                        &mut thumbs,
+                        &mut summary.would_remove_files,
+                    );
+                } else {
+                    release_skipped_batch_sources(engine, &batch, &rec, &mut summary.removed_files)
+                        .await?;
+                    release_skipped_batch_thumbs(
+                        engine,
+                        &batch,
+                        &mut thumbs,
+                        &mut summary.removed_files,
+                    )
                     .await?;
-                release_skipped_batch_thumbs(
-                    engine,
-                    &batch,
-                    &mut thumbs,
-                    &mut summary.removed_files,
-                )
-                .await?;
+                }
             }
             summary.skipped_idempotent += batch.len();
             continue;
@@ -190,6 +262,9 @@ pub(crate) async fn submit_upload(
 
         // Dry-run previews report the planned batch without uploading or sending.
         if let Some(items) = preview.as_mut() {
+            if opts.remove {
+                preview_removals(&batch, None, &mut thumbs, &mut summary.would_remove_files);
+            }
             items.extend(batch.into_iter().map(|item| UploadPreviewItem {
                 source_path: item.file.path,
                 total_bytes: item.file.size,
@@ -208,7 +283,7 @@ pub(crate) async fn submit_upload(
         }
 
         let sent_ids =
-            upload_and_send_batch(engine, &batch_ctx, &idem_key, &batch, &cancel).await?;
+            upload_and_send_batch(engine, &batch_ctx, &idem_key, &mut batch, &cancel).await?;
         record_confirmed_batch(
             engine,
             &batch,
@@ -257,6 +332,38 @@ struct UploadBatchCtx<'a> {
     restart: bool,
 }
 
+/// Mirrors the real `--rm` decisions for a previewed batch: sources list when the prior
+/// run's identity snapshot matches the file on disk now, thumbs through the same shared
+/// refcount release. A fresh batch is assumed sent (`prior.is_none()`); a skipped batch
+/// releases thumbs with `sent == false` like the real path.
+fn preview_removals(
+    batch: &[PreparedUploadItem],
+    prior: Option<&UploadIdemRecord>,
+    thumbs: &mut ThumbRefs,
+    files: &mut Vec<PathBuf>,
+) {
+    for (i, item) in batch.iter().enumerate() {
+        if prior.is_none_or(|rec| {
+            rec.source_identities.len() == batch.len()
+                && rec.source_identities[i].sha256.is_some()
+                && rec.source_identities[i] == item.file.identity
+        }) {
+            files.push(item.file.path.clone());
+        }
+    }
+    for thumb in batch.iter().filter_map(|item| item.thumb.as_ref()) {
+        // Fresh previews have no digest. Model all references by discovery identity; actual
+        // removal also requires a confirmed digest.
+        let modeled = FileIdentity {
+            sha256: None,
+            ..thumb.identity
+        };
+        if thumbs.release(&thumb.canon_path, modeled, prior.is_none()) {
+            files.push(thumb.path.clone());
+        }
+    }
+}
+
 async fn release_skipped_batch_sources(
     engine: &EngineHandle,
     batch: &[PreparedUploadItem],
@@ -267,7 +374,10 @@ async fn release_skipped_batch_sources(
         return Ok(());
     }
     for (item, identity) in batch.iter().zip(&rec.source_identities) {
-        if remove_source(engine, &item.file, Some(identity)).await? {
+        if identity.sha256.is_some()
+            && *identity == item.file.identity
+            && remove_source(engine, &item.file, Some(identity)).await?
+        {
             removed_files.push(item.file.path.clone());
         }
     }
@@ -284,7 +394,9 @@ async fn release_skipped_batch_thumbs(
         .iter()
         .filter_map(|item| {
             let thumb = item.thumb.as_ref()?;
-            thumbs.release(&thumb.canon_path, false).then_some(thumb)
+            thumbs
+                .release(&thumb.canon_path, thumb.identity, false)
+                .then_some(thumb)
         })
         .collect();
     remove_thumb_files(engine, to_delete, removed_files).await
@@ -331,7 +443,7 @@ async fn record_confirmed_batch(
             summary.removed_files.push(item.file.path.clone());
         }
         if let Some(thumb) = item.thumb.as_ref()
-            && thumbs.release(&thumb.canon_path, true)
+            && thumbs.release(&thumb.canon_path, thumb.identity, true)
         {
             thumbs_to_remove.push(thumb);
         }
@@ -342,16 +454,22 @@ async fn record_confirmed_batch(
 async fn upload_single_file(
     engine: &EngineHandle,
     seed: &str,
+    checks: Option<UploadChecks>,
     restart_flag: bool,
     mut req: KernelUploadRequest,
     cancel: &CancelToken,
 ) -> Result<tdl_protocol::UploadedFileDescriptor, EngineError> {
-    let det_id = deterministic_transfer_id(seed.as_bytes());
+    let checks = checks.ok_or_else(|| EngineError::Integrity("missing upload checks".into()))?;
+    // The chunk size participates in the deterministic id so a different part layout never
+    // collides with stale resume state, while an unchanged file keeps reusing it.
+    let det_id = deterministic_transfer_id(format!("{seed}|{}", checks.part_size).as_bytes());
     let (task_id, restart, _retry_guard) =
         resolve_upload_task_id(engine, &req.namespace, det_id, restart_flag).await?;
     req.task_id = Some(task_id);
     req.restart = restart;
-    let res = engine.run_upload(req, cancel.child_token()).await?;
+    let res = engine
+        .run_checked_upload(req, Some(checks), cancel.child_token())
+        .await?;
     if task_id != det_id {
         let _ = engine
             .storage()
@@ -365,16 +483,24 @@ async fn upload_and_send_batch(
     engine: &EngineHandle,
     ctx: &UploadBatchCtx<'_>,
     idem_key: &str,
-    batch: &[PreparedUploadItem],
+    batch: &mut [PreparedUploadItem],
     cancel: &CancelToken,
 ) -> Result<Vec<i32>, EngineError> {
     let in_album = batch.len() > 1;
     let mut descriptors = Vec::with_capacity(batch.len());
 
-    for (idx, item) in batch.iter().enumerate() {
+    for (idx, item) in batch.iter_mut().enumerate() {
+        // Bind the upload-task seed to the actual digest so stale interrupted tasks cannot
+        // be resumed for same-sized changed bytes.
+        let main_digest = item
+            .file
+            .identity
+            .sha256
+            .ok_or_else(|| EngineError::Integrity("missing upload fingerprint".into()))?;
         let mut descriptor = upload_single_file(
             engine,
-            &format!("{idem_key}|main|{idx}"),
+            &format!("{idem_key}|main|{idx}|{}", encode_hex_lower(&main_digest)),
+            item.file.checks.take(),
             ctx.restart,
             KernelUploadRequest {
                 task_id: None,
@@ -395,16 +521,21 @@ async fn upload_and_send_batch(
         )
         .await?;
 
-        if let Some(ref thumb) = item.thumb {
+        if let Some(ref mut thumb) = item.thumb {
             let thumb_name = thumb
                 .path
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("thumb.jpg")
                 .to_string();
+            let thumb_digest = thumb
+                .identity
+                .sha256
+                .ok_or_else(|| EngineError::Integrity("missing upload fingerprint".into()))?;
             let thumb_desc = upload_single_file(
                 engine,
-                &format!("{idem_key}|thumb|{idx}"),
+                &format!("{idem_key}|thumb|{idx}|{}", encode_hex_lower(&thumb_digest)),
+                thumb.checks.take(),
                 ctx.restart,
                 KernelUploadRequest {
                     task_id: None,
@@ -457,6 +588,10 @@ async fn upload_and_send_batch(
         completed: true,
         sent_message_ids: sent_ids.clone(),
         source_identities: batch.iter().map(|item| item.file.identity).collect(),
+        thumb_digests: batch
+            .iter()
+            .map(|i| i.thumb.as_ref().and_then(|t| t.identity.sha256))
+            .collect(),
     })
     .map_err(|e| EngineError::Io(e.to_string()))?;
     engine
@@ -472,8 +607,8 @@ async fn upload_and_send_batch(
 struct ThumbRefs {
     /// Batches of the run still to release each canonical thumb path.
     counts: HashMap<PathBuf, usize>,
-    /// Canonical thumb paths a batch of this run sent.
-    sent_this_run: HashSet<PathBuf>,
+    /// Canonical thumb path to the file identity of this run's last confirmed send.
+    sent_this_run: HashMap<PathBuf, FileIdentity>,
 }
 
 impl ThumbRefs {
@@ -490,19 +625,19 @@ impl ThumbRefs {
     }
 
     /// Drops one batch's reference to `canon` and reports whether the thumb file should be
-    /// deleted now. A batch skipped because an earlier run sent it (`sent == false`) deletes
-    /// it only if a batch of this run sent it, so a thumb nothing re-sent stays.
-    fn release(&mut self, canon: &Path, sent: bool) -> bool {
-        let remaining = self.counts.get_mut(canon).map(|rem| {
-            *rem = rem.saturating_sub(1);
-            *rem
-        });
+    /// deleted now. The last reference deletes it only when a batch of this run confirmed a
+    /// send of *these exact bytes*: a batch skipped because an earlier run sent it
+    /// (`sent == false`) compares its own fingerprint against the confirmed one, so a file
+    /// replaced since that send is never removed unsent.
+    fn release(&mut self, canon: &Path, identity: FileIdentity, sent: bool) -> bool {
+        let Some(remaining) = self.counts.get_mut(canon) else {
+            return false;
+        };
+        *remaining = remaining.saturating_sub(1);
         if sent {
-            self.sent_this_run.insert(canon.to_path_buf());
-            remaining.is_none_or(|rem| rem == 0)
-        } else {
-            remaining == Some(0) && self.sent_this_run.contains(canon)
+            self.sent_this_run.insert(canon.to_path_buf(), identity);
         }
+        *remaining == 0 && self.sent_this_run.remove(canon) == Some(identity)
     }
 }
 
@@ -547,4 +682,126 @@ async fn resolve_upload_task_id(
         return Ok((retry_id, false, guard));
     }
     Ok((det_id, false, guard))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Receipts written before content fingerprints existed keep suppressing duplicate sends
+    /// but must never authorize `--rm` on bytes that were never hashed.
+    #[test]
+    fn legacy_receipts_never_authorize_removal() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let file_path = tmp.path().join("clip.bin");
+        std::fs::write(&file_path, b"payload").expect("write");
+        let mut item = prepare_upload_item(
+            collect_upload_files(&[file_path], &[], &[])
+                .expect("collect")
+                .pop()
+                .expect("file"),
+            false,
+        )
+        .expect("prepare");
+        let prior: UploadIdemRecord = serde_json::from_value(serde_json::json!({
+            "completed": true,
+            "sent_message_ids": [1],
+            "source_identities": [item.file.identity],
+        }))
+        .expect("legacy record");
+        assert!(prior.source_identities[0].sha256.is_none());
+        item.file
+            .identity
+            .fingerprint(&item.file.canon_path, None, None)
+            .expect("fingerprint");
+        let batch = vec![item];
+        assert!(prior.matches_content(&batch));
+        let mut thumbs = ThumbRefs::default();
+        let mut would_remove = Vec::new();
+        preview_removals(&batch, Some(&prior), &mut thumbs, &mut would_remove);
+        assert!(would_remove.is_empty());
+    }
+
+    /// Two batches share one `.thumb` sidecar: batch one sends it, batch two is skipped by a
+    /// legacy receipt. When the thumb file was replaced in place between discovery and the
+    /// skipped batch's fingerprint, the last release must not authorize deleting bytes that
+    /// were never sent.
+    #[test]
+    fn shared_thumb_skip_cannot_remove_unsent_replacement() {
+        use std::io::Write as _;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(tmp.path().join("d.bin"), b"data").expect("write");
+        std::fs::write(tmp.path().join("d.dat"), b"data").expect("write");
+        let thumb_path = tmp.path().join("d.thumb");
+        let original_thumb = [0xff, 0xd8, 0xff, 0xe0, 0, 16, 0xff, 0xd9];
+        std::fs::write(&thumb_path, original_thumb).expect("write thumb");
+        let mut batches: Vec<Vec<_>> = collect_upload_files(&[tmp.path().into()], &[], &[])
+            .expect("discover")
+            .into_iter()
+            .map(|f| vec![prepare_upload_item(f, false).expect("prepare")])
+            .collect();
+        assert_eq!(batches.len(), 2);
+        let mut refs = ThumbRefs::from_batches(&batches);
+
+        let first = batches[0][0].thumb.as_mut().expect("thumb");
+        first
+            .identity
+            .fingerprint(&first.canon_path, None, None)
+            .expect("fingerprint first thumb");
+        let original_mtime = std::fs::metadata(&thumb_path)
+            .expect("meta")
+            .modified()
+            .expect("mtime");
+        // The first batch sent the thumb; its reference stays while the second batch holds one.
+        assert!(!refs.release(&first.canon_path, first.identity, true));
+
+        // Same-length in-place replacement with the original mtime restored.
+        let replacement_thumb = [0xff, 0xd8, 0xff, 0xe0, 0, 17, 0xff, 0xd9];
+        let mut file = std::fs::File::options()
+            .write(true)
+            .open(&thumb_path)
+            .expect("open thumb");
+        file.write_all(&replacement_thumb).expect("replace");
+        file.set_modified(original_mtime).expect("restore mtime");
+        drop(file);
+
+        let (second_canon, second_identity) = {
+            let second = batches[1][0].thumb.as_mut().expect("thumb");
+            second
+                .identity
+                .fingerprint(&second.canon_path, None, None)
+                .expect("fingerprint second thumb");
+            (second.canon_path.clone(), second.identity)
+        };
+        let legacy: UploadIdemRecord = serde_json::from_value(serde_json::json!({
+            "completed": true,
+            "sent_message_ids": [42],
+        }))
+        .expect("legacy record");
+        assert!(legacy.matches_content(&batches[1]));
+        assert!(
+            !refs.release(&second_canon, second_identity, false),
+            "skipped batch must not authorize a changed thumb"
+        );
+
+        // For an unchanged thumb, only the batch with a prior receipt is hashed in preview.
+        let original_digest = batches[0][0].thumb.as_ref().expect("thumb").identity.sha256;
+        batches[1][0].thumb.as_mut().expect("thumb").identity.sha256 = original_digest;
+        batches[0][0].thumb.as_mut().expect("thumb").identity.sha256 = None;
+        let mut preview_refs = ThumbRefs::from_batches(&batches);
+        let mut would_remove = Vec::new();
+        preview_removals(&batches[0], None, &mut preview_refs, &mut would_remove);
+        preview_removals(
+            &batches[1],
+            Some(&legacy),
+            &mut preview_refs,
+            &mut would_remove,
+        );
+        assert_eq!(
+            would_remove.iter().filter(|p| **p == thumb_path).count(),
+            1,
+            "shared thumb should be listed exactly once: {would_remove:?}"
+        );
+    }
 }

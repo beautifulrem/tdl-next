@@ -139,6 +139,31 @@ async fn up_resends_same_length_file_edited_within_a_second() {
     assert_eq!(third.skipped_idempotent, 1);
     assert_eq!(cluster.sent_records().await.len(), 2);
 
+    // Same length AND same mtime but different bytes is a NEW upload: metadata alone must
+    // neither skip the send nor authorize --rm to delete bytes that were never uploaded.
+    write_at(900, b"third");
+    assert_eq!(modified(), second_mtime);
+    let with_rm = || UploadOptions {
+        remove: true,
+        ..opts()
+    };
+    let (plan, summary) = engine
+        .preview_upload(with_rm(), engine.cancel_token())
+        .await
+        .expect("preview edit");
+    assert_eq!(plan.len(), 1);
+    assert_eq!(summary.skipped_idempotent, 0);
+    assert_eq!(std::fs::read(&path).expect("not removed"), b"third");
+
+    let fourth = engine
+        .submit_upload(with_rm(), engine.cancel_token())
+        .await
+        .expect("resend edit");
+    assert_eq!(fourth.uploaded.len(), 1);
+    assert_eq!(cluster.sent_records().await.len(), 3);
+    assert_eq!(fourth.removed_files, vec![path.clone()]);
+    assert!(!path.exists());
+
     engine.shutdown().await.expect("shutdown");
     backend.shutdown().await;
 }
@@ -469,6 +494,33 @@ async fn r2_regression_up_shared_thumb_refcount_remove_and_preserve_on_batch2_fa
     std::fs::write(&b_bin, b"binary payload 2").expect("write bin");
     std::fs::write(&b_mp4, synthetic_mp4_bytes(640, 360, 1000, 2000)).expect("write mp4");
     std::fs::write(&b_thumb, minimal_jpeg_bytes()).expect("write thumb");
+
+    let (preview_items, preview_summary) = engine
+        .preview_upload(
+            UploadOptions {
+                paths: vec![dir2.clone()],
+                chat: Some("upok7401".to_string()),
+                remove: true,
+                ..Default::default()
+            },
+            engine.cancel_token(),
+        )
+        .await
+        .expect("preview ok");
+    assert_eq!(preview_items.len(), 2);
+    assert_eq!(
+        preview_summary
+            .would_remove_files
+            .iter()
+            .filter(|p| p.extension().is_some_and(|e| e == "thumb"))
+            .count(),
+        1,
+        "shared .thumb must appear exactly once in preview removals"
+    );
+    assert!(
+        b_bin.exists() && b_mp4.exists() && b_thumb.exists(),
+        "preview must not remove sources"
+    );
 
     let ok_res = engine
         .submit_upload(
@@ -1087,6 +1139,72 @@ async fn upload_resumes_chunk_progress_across_equivalent_path_spellings() {
         "resumed upload must complete remaining parts of the original file_id"
     );
     assert!(cluster.sent_records().await[0].has_thumb);
+
+    engine.shutdown().await.expect("shutdown engine");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
+async fn upload_rejects_changed_second_group_member_before_send() {
+    let cluster = MockTelegramCluster::start().await;
+    cluster.seed_default_e2e().await;
+    let app = AppConfig {
+        threads: 1,
+        ..AppConfig::default()
+    };
+    let (tmp, engine, backend) = setup_engine(&cluster, app).await;
+
+    // First file is large enough that the second is still pending when it gets replaced.
+    let first = tmp.path().join("a.bin");
+    let second = tmp.path().join("b.bin");
+    std::fs::write(&first, vec![b'A'; 3 * 1024 * 1024]).expect("write first");
+    std::fs::write(&second, b"first").expect("write second");
+
+    cluster
+        .faults
+        .update(|f| f.upload_delay = Some(Duration::from_millis(80)))
+        .await;
+
+    let mut rx = engine.subscribe();
+    let res = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            engine.submit_upload(
+                UploadOptions {
+                    paths: vec![first.clone(), second.clone()],
+                    chat: Some("testchannel".into()),
+                    group: true,
+                    remove: true,
+                    ..Default::default()
+                },
+                engine.cancel_token()
+            ),
+            async {
+                while let Ok(ev) = rx.recv().await {
+                    if let EngineEvent::TransferProgress(p) = ev
+                        && p.bytes_done > 0
+                    {
+                        std::fs::write(&second, b"other").expect("edit");
+                        return;
+                    }
+                }
+                panic!("missing progress");
+            }
+        )
+    })
+    .await
+    .expect("upload timed out")
+    .0;
+
+    assert!(
+        matches!(res, Err(EngineError::Integrity(_))),
+        "expected Integrity failure for replaced mid-batch source, got {res:?}"
+    );
+    assert!(
+        cluster.sent_records().await.is_empty(),
+        "changed batch member must abort before send_media"
+    );
+    assert!(first.exists());
+    assert_eq!(std::fs::read(&second).expect("read second"), b"other");
 
     engine.shutdown().await.expect("shutdown engine");
     backend.shutdown().await;
