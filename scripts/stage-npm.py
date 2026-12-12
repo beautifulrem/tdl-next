@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -86,6 +87,14 @@ def normalize_version(raw: str) -> str:
     if not SEMVER_RE.match(ver):
         raise ValueError(f"invalid semver version: {raw!r}")
     return ver
+
+
+def check_release_tag(tag: str, version: str) -> None:
+    """The binary, release archive and container must identify the same version."""
+    if tag != f"v{version}" or normalize_version(tag) != version:
+        raise ValueError(f"expected release tag v{version}, got {tag!r}")
+    if not re.fullmatch(r"v[A-Za-z0-9._-]{1,127}", tag):
+        raise ValueError(f"release tag cannot be used as a container tag: {tag!r}")
 
 
 MAX_BINARY_BYTES = 128 * 1024 * 1024
@@ -287,6 +296,15 @@ def check_platform_tables() -> None:
 
 def run_self_test() -> None:
     check_platform_tables()
+    for version in ("1.2.3", "1.2.3-rc.1"):
+        check_release_tag(f"v{version}", version)
+    for tag in ("vtest", "v1.2", "1.2.3", "v1.2.4", "v1.2.3-rc.1"):
+        try:
+            check_release_tag(tag, "1.2.3")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"accepted unexpected release tag {tag!r}")
     with tempfile.TemporaryDirectory(prefix="tdln_npm_selftest_") as tmp:
         tmp_path = Path(tmp)
         artifacts = tmp_path / "dist"
@@ -418,6 +436,7 @@ def run_self_test() -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", help="Release version or tag (e.g. v0.1.0-rc.1)")
+    parser.add_argument("--check-release-tag", help="Check a pushed tag against Cargo.toml and exit")
     parser.add_argument("--artifacts-dir", type=Path, help="Directory holding release archives")
     parser.add_argument("--out-dir", type=Path, default=REPO_ROOT / "npm_stage", help="New staging directory (must not already exist)")
     parser.add_argument("--self-test", action="store_true", help="Run synthetic staging & Node launcher self-test")
@@ -425,6 +444,15 @@ def main() -> int:
 
     if args.self_test:
         run_self_test()
+        return 0
+
+    if args.check_release_tag is not None:
+        with (REPO_ROOT / "Cargo.toml").open("rb") as manifest:
+            version = tomllib.load(manifest)["workspace"]["package"]["version"]
+        try:
+            check_release_tag(args.check_release_tag, version)
+        except ValueError as exc:
+            parser.error(str(exc))
         return 0
 
     if not args.version or not args.artifacts_dir:

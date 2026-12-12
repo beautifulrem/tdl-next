@@ -210,6 +210,7 @@ jobs:
 
           if [[ "$EVENT_NAME" == "push" && "${GITHUB_REF:-}" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF#refs/tags/}"
+            python3 scripts/stage-npm.py --check-release-tag "$TAG"
             TARGET_SHA="$EVENT_SHA"
             if [[ "$TAG" == *-* ]]; then
               MODE="prerelease-tag"
