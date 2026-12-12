@@ -636,11 +636,9 @@ impl EngineHandle {
         if !shared {
             let part_owned = part.to_path_buf();
             let _ = tokio::task::spawn_blocking(move || {
-                // Staging paths are canonical when recorded. A different canonical
-                // parent means a directory was redirected after the task stopped.
                 if let (Some(parent), Some(name)) = (part_owned.parent(), part_owned.file_name())
                     && let Ok(safe) = tdl_core::SafePath::resolve_contained(parent, Path::new(name))
-                    && safe.as_path() == part_owned
+                    && staging_parent_matches(parent, safe.base_dir())
                 {
                     let _ = safe.remove_existing_file_checked();
                 }
@@ -648,4 +646,35 @@ impl EngineHandle {
             .await;
         }
     }
+}
+
+/// New tasks store canonical paths. Legacy paths may use the system temp directory's
+/// spelling, but must never follow a redirected download subdirectory.
+fn staging_parent_matches(recorded: &Path, resolved: &Path) -> bool {
+    if recorded == resolved {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    if ["/var", "/tmp", "/etc"]
+        .iter()
+        .any(|root| recorded.starts_with(root))
+    {
+        return resolved.strip_prefix("/private").ok() == recorded.strip_prefix("/").ok();
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        // canonicalize may expand short names and add the verbatim path prefix.
+        // Check every component for reparse points before accepting that spelling.
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        return recorded.is_absolute()
+            && recorded.ancestors().all(|component| {
+                std::fs::symlink_metadata(component).is_ok_and(|meta| {
+                    meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+                })
+            })
+            && std::fs::canonicalize(recorded).is_ok_and(|p| p == resolved);
+    }
+    #[cfg(not(windows))]
+    false
 }
