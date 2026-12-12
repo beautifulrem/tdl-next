@@ -108,12 +108,12 @@ impl InlineProgressTask {
             let tick_dur = Duration::from_millis(100);
             let mut interval = tokio::time::interval(tick_dur);
             let mut dirty = false;
+            let mut lagged = false;
 
             loop {
                 tokio::select! {
                     biased;
                     _ = &mut stop_rx => {
-                        let mut lagged = false;
                         loop {
                             match rx.try_recv() {
                                 Ok(ev) => {
@@ -156,6 +156,13 @@ impl InlineProgressTask {
                                 } else if let Some(line) = state.apply_event(ev, opts.debug) {
                                     emit(line, tty_inline, &mut log);
                                 }
+                                // Drain retained notices and completion logs before
+                                // reconciling, so an old event cannot revive an evicted row.
+                                if lagged && rx.is_empty() {
+                                    let snap = engine.snapshot().await;
+                                    state.reconcile_snapshot(snap.tasks, snap.pool);
+                                    lagged = false;
+                                }
                                 dirty = true;
                                 if tty_inline
                                     && last_draw.is_none_or(|d| d.elapsed() >= tick_dur)
@@ -168,13 +175,11 @@ impl InlineProgressTask {
                             Err(RecvError::Lagged(_)) => {
                                 if jsonl {
                                     rx = rx.resubscribe();
-                                }
-                                let snap = engine.snapshot().await;
-                                if jsonl {
+                                    let snap = engine.snapshot().await;
                                     state.replace_snapshot(snap.tasks, snap.pool);
                                     jsonl::resync(&state);
                                 } else {
-                                    state.reconcile_snapshot(snap.tasks, snap.pool);
+                                    lagged = true;
                                 }
                                 dirty = true;
                             }

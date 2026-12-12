@@ -197,7 +197,10 @@ impl InlineProgressState {
         total_bytes: u64,
         namespace: tdl_core::Namespace,
     ) -> Option<LogLine> {
-        self.total_added += 1;
+        // A task can already be present after recovering a snapshot.
+        if !self.tasks.contains_key(&task_id) {
+            self.total_added += 1;
+        }
         let label = destination_label(destination)
             .unwrap_or_else(|| format!("{kind:?} {}", &task_id.to_string()[..8]));
         self.labels.insert(task_id, label);
@@ -284,6 +287,30 @@ impl InlineProgressState {
     }
 
     pub fn reconcile_snapshot(&mut self, tasks: Vec<TaskProgressSnapshot>, pool: DcPoolTelemetry) {
+        self.apply_snapshot(tasks, pool, true);
+    }
+
+    pub(super) fn replace_snapshot(
+        &mut self,
+        tasks: Vec<TaskProgressSnapshot>,
+        pool: DcPoolTelemetry,
+    ) {
+        self.apply_snapshot(tasks, pool, false);
+    }
+
+    fn apply_snapshot(
+        &mut self,
+        tasks: Vec<TaskProgressSnapshot>,
+        pool: DcPoolTelemetry,
+        keep_idle: bool,
+    ) {
+        // The engine never evicts in-flight tasks. A missing live row lost its
+        // final update. Only the inline summary keeps previously observed outcomes.
+        let ids: HashSet<_> = tasks.iter().map(|s| s.task_id).collect();
+        self.tasks.retain(|id, t| {
+            ids.contains(id)
+                || (keep_idle && !t.state.is_active() && t.state != TransferState::Queued)
+        });
         for mut snap in tasks {
             normalize_snapshot(&mut snap);
             if self.tasks.get(&snap.task_id).is_some_and(|existing| {
@@ -299,20 +326,9 @@ impl InlineProgressState {
             }
             self.tasks.insert(snap.task_id, snap);
         }
+        self.labels.retain(|id, _| self.tasks.contains_key(id));
+        self.total_added = self.tasks.len();
         self.pool = pool;
-    }
-
-    pub(super) fn replace_snapshot(
-        &mut self,
-        tasks: Vec<TaskProgressSnapshot>,
-        pool: DcPoolTelemetry,
-    ) {
-        // Complete engine snapshot, unlike incremental TTY reconciliation. Evicted tasks may
-        // have finished during lag.
-        let ids: HashSet<_> = tasks.iter().map(|s| s.task_id).collect();
-        self.tasks.retain(|id, _| ids.contains(id));
-        self.labels.retain(|id, _| ids.contains(id));
-        self.reconcile_snapshot(tasks, pool);
     }
 }
 
@@ -645,6 +661,39 @@ mod tests {
             state.reconcile_snapshot(vec![snap], DcPoolTelemetry::default());
             assert_eq!(state.tasks[&id].state, after_snapshot);
         }
+    }
+
+    #[test]
+    fn inline_resync_drops_evicted_live_rows_but_keeps_logged_totals() {
+        let mut state = InlineProgressState::default();
+        let mut done = TaskProgressSnapshot::queued(
+            TransferId::new(),
+            tdl_core::Namespace::default(),
+            tdl_core::TransferKind::Download,
+            1024,
+            1,
+        );
+        done.state = TransferState::Completed;
+        let mut evicted = done.clone();
+        evicted.task_id = TransferId::new();
+        evicted.state = TransferState::Running;
+        evicted.bytes_per_sec = 512;
+        let mut queued = evicted.clone();
+        queued.state = TransferState::Queued;
+        queued.task_id = TransferId::new();
+        state.labels.insert(evicted.task_id, "gone".into());
+        state.total_added = 3;
+        state.reconcile_snapshot(
+            vec![done.clone(), evicted, queued],
+            DcPoolTelemetry::default(),
+        );
+        state.reconcile_snapshot(Vec::new(), DcPoolTelemetry::default());
+        assert_eq!(state.tasks.len(), 1);
+        assert_eq!(state.total_added, 1);
+        assert_eq!(state.tasks[&done.task_id].bytes_done, 1024);
+        assert!(state.labels.is_empty());
+        state.replace_snapshot(Vec::new(), DcPoolTelemetry::default());
+        assert!(state.tasks.is_empty());
     }
 
     #[test]
