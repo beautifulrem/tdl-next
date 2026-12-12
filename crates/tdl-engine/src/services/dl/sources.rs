@@ -73,9 +73,9 @@ async fn resolve_export_source(
     export_media_only: bool,
     cancel: &CancelToken,
 ) -> Result<Option<(PeerRefData, Vec<i32>)>, EngineError> {
-    let (chat_id, ids) = tokio::task::spawn_blocking(move || {
+    let (chat_id, kind, ids) = tokio::task::spawn_blocking(move || {
         let file = crate::disk::open_regular_file(&path, "export file")?;
-        Ok::<_, EngineError>(ExportStreamParser::collect_message_ids(
+        Ok::<_, EngineError>(ExportStreamParser::collect_typed_message_ids(
             BufReader::new(file),
             export_media_only,
         )?)
@@ -84,6 +84,39 @@ async fn resolve_export_source(
     .map_err(|e| EngineError::Io(format!("export parser task panicked: {e}")))??;
     if ids.is_empty() {
         return Ok(None);
+    }
+    if let Some(kind) = kind {
+        // Typed exports declare the chat kind: peer-id sequences overlap between
+        // kinds, so a same-numbered peer of another kind must never match.
+        let id = match kind {
+            PeerIdKind::Channel if chat_id < -1_000_000_000_000 => {
+                chat_id.checked_neg().map(|id| id - 1_000_000_000_000)
+            }
+            PeerIdKind::Chat => chat_id.checked_abs(),
+            _ => Some(chat_id),
+        }
+        .filter(|id| *id > 0)
+        .ok_or_else(|| EngineError::InvalidInput("invalid typed export chat id".into()))?;
+        let target = match kind {
+            PeerIdKind::Channel => LinkTarget::ChannelId(id),
+            PeerIdKind::Chat => LinkTarget::NumericId(-id),
+            PeerIdKind::User => LinkTarget::NumericId(id),
+        };
+        let mut peer =
+            retry_on_flood(engine, cancel, || engine.backend().resolve_peer(&target)).await?;
+        if peer.id != id || peer.kind != kind {
+            peer = retry_on_flood(engine, cancel, || engine.backend().list_dialogs())
+                .await?
+                .into_iter()
+                .map(|d| d.peer)
+                .find(|p| p.id == id && p.kind == kind)
+                .ok_or_else(|| {
+                    EngineError::NotFound(format!(
+                        "no matching {kind:?} dialog for export {chat_id}"
+                    ))
+                })?;
+        }
+        return Ok(Some((peer, ids)));
     }
     let channel_target = LinkTarget::ChannelId(chat_id);
     let peer = match retry_on_flood(engine, cancel, || {

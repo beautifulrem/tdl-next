@@ -136,7 +136,7 @@ tdln dl (-u URL | -f FILE)... [OPTIONS]
 | Option | Default | Description |
 |---|---|---|
 | `-u`, `--url <URL>` | | Telegram message URL(s), comma-separated or repeated. |
-| `-f`, `--file <FILE>` | | Exported chat JSON file(s), comma-separated or repeated. |
+| `-f`, `--file <FILE>` | | Exported chat JSON file(s), comma-separated or repeated. Exports with a root `"type"` resolve by chat kind — supported Telegram Desktop chat types map to `user`/`chat`/`channel` — so a same-numbered peer of another kind never matches; older untyped exports keep the previous lookup. |
 | `-d`, `--dir <DIR>` | `downloads` | Destination directory, relative to the current directory unless absolute (env `TDLN_DOWNLOAD_DIR`). |
 | `-i`, `--include <EXT>` | | Include only these extensions (conflicts with `--exclude`). |
 | `-e`, `--exclude <EXT>` | | Exclude these extensions (conflicts with `--include`). |
@@ -213,7 +213,7 @@ tdln chat users -c CHAT [OPTIONS]
 - **`chat ls`**: Lists accessible dialogs and forum topics (`-o table|json|jsonl`).
 - **`chat export`**: Exports message history atomically for `tdln dl -f` and `tdln fwd --from`:
   - `-c, --chat <CHAT>` (default Saved Messages), `-T, --type <time|id|last>` (default `time`), `-i, --input <INT>` (`start,end` for `time`/`id`, in either order; `count` for `last`), `--topic <ID>` (alias `--reply <ID>`), `-o, --output <FILE>` (default `tdln-export.json`), `--with-content`, `--raw`, `--all`, `--takeout`.
-  - Each exported message record always contains `id`, `type`, and `file`; `--with-content` adds `date` (unix timestamp) and `text`; `--raw` adds the full `raw` message JSON.
+  - Each exported message record always contains `id`, `type`, and `file`; `--with-content` adds `date` (unix timestamp) and `text`; `--raw` adds selected message metadata (IDs, timestamps, text, counters and flags), not the full Telegram object, media descriptors or formatting entities. The root object carries `"id"` plus a `"type"` of `user`, `chat`, or `channel` (the linked discussion group's kind for `--topic`), which `tdln dl -f`/`fwd --from` honor on re-import.
 - **`chat users`**: Exports participant buckets (`users`, `admins`, `kicked`, `banned`, `bots`) to `-o, --output <FILE>` (default `tdln-users.json`), with optional `--raw`.
 
 ### tdln backup and tdln recover

@@ -80,6 +80,29 @@ async fn r2_regression_dl_rewrite_ext_orphan_cleanup_and_20_item_group_from_anch
     let dl_dir = tmp.path().join("dl_reg");
     std::fs::create_dir_all(&dl_dir).expect("mkdir");
 
+    // 0. Typed export for a *user* must not fall back to the same-numbered channel 7201
+    //    (peer-id sequences overlap between peer kinds).
+    let user_export = tmp.path().join("user.json");
+    std::fs::write(
+        &user_export,
+        r#"{"id":7201,"type":"personal_chat","messages":[{"id":50,"type":"message","file":"media.bin"}]}"#,
+    )
+    .expect("write user export");
+    let wrong = engine
+        .preview_download(
+            DownloadOptions {
+                dir: dl_dir.clone(),
+                sources: vec![user_export.display().to_string()],
+                ..Default::default()
+            },
+            engine.cancel_token(),
+        )
+        .await;
+    assert!(
+        matches!(wrong, Err(EngineError::NotFound(_))),
+        "typed user export must not resolve the same-numbered channel: {wrong:?}"
+    );
+
     // 1. Pre-populate mismatched 7-byte rewritten target 7201_50_media.png
     let target_png = dl_dir.join("7201_50_media.png");
     let orphan_bin = dl_dir.join("7201_50_media.bin");

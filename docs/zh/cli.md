@@ -138,7 +138,7 @@ tdln dl (-u URL | -f FILE)... [OPTIONS]
 | 选项 | 默认值 | 说明 |
 |---|---|---|
 | `-u`, `--url <URL>` | | Telegram 消息 URL，可用逗号分隔或重复指定。 |
-| `-f`, `--file <FILE>` | | 导出的聊天 JSON 文件，可用逗号分隔或重复指定。 |
+| `-f`, `--file <FILE>` | | 导出的聊天 JSON 文件，可用逗号分隔或重复指定。带根级 `"type"` 的导出按聊天类型解析——支持的 Telegram Desktop 聊天类型映射为 `user`/`chat`/`channel`——因此同号的其他类型对等方永远不会被误匹配；较旧的无类型导出沿用之前的查找方式。 |
 | `-d`, `--dir <DIR>` | `downloads` | 目标目录，非绝对路径时相对于当前目录（环境变量 `TDLN_DOWNLOAD_DIR`）。 |
 | `-i`, `--include <EXT>` | | 只包含这些扩展名（与 `--exclude` 互斥）。 |
 | `-e`, `--exclude <EXT>` | | 排除这些扩展名（与 `--include` 互斥）。 |
@@ -215,7 +215,7 @@ tdln chat users -c CHAT [OPTIONS]
 - **`chat ls`**：列出可访问的对话和论坛话题（`-o table|json|jsonl`）。
 - **`chat export`**：以原子方式导出消息记录，供 `tdln dl -f` 和 `tdln fwd --from` 使用：
   - `-c, --chat <CHAT>`（默认 Saved Messages）、`-T, --type <time|id|last>`（默认 `time`）、`-i, --input <INT>`（`time`/`id` 为 `start,end`，顺序不限；`last` 为 `count`）、`--topic <ID>`（别名 `--reply <ID>`）、`-o, --output <FILE>`（默认 `tdln-export.json`）、`--with-content`、`--raw`、`--all`、`--takeout`。
-  - 每条导出的消息记录总是包含 `id`、`type` 和 `file`；`--with-content` 会加上 `date`（Unix 时间戳）和 `text`；`--raw` 会加上完整的 `raw` 消息 JSON。
+  - 每条导出的消息记录总是包含 `id`、`type` 和 `file`；`--with-content` 会加上 `date`（Unix 时间戳）和 `text`；`--raw` 会加上部分消息元数据（ID、时间戳、文本、计数器和标志），而非完整的 Telegram 对象、媒体描述符或格式实体。根对象带有 `"id"` 以及 `"type"`（`user`、`chat` 或 `channel`；`--topic` 时为链接讨论组的类型），`tdln dl -f`/`fwd --from` 重新导入时会按类型解析。
 - **`chat users`**：将成员分组（`users`、`admins`、`kicked`、`banned`、`bots`）导出到 `-o, --output <FILE>`（默认 `tdln-users.json`），可选 `--raw`。
 
 ### tdln backup and tdln recover

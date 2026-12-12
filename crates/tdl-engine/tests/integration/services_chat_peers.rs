@@ -275,6 +275,7 @@ async fn chat_ls_export_short_batch_replies_and_users_admin_skip() {
         serde_json::from_str(&std::fs::read_to_string(&export_all_path).expect("test"))
             .expect("test");
     assert_eq!(parsed["id"], 5001);
+    assert_eq!(parsed["type"], "channel");
     assert_eq!(parsed["messages"].as_array().expect("test").len(), 8);
     assert!(parsed["messages"][0]["raw"].is_object());
     assert!(parsed["messages"][0]["text"].is_string());
@@ -296,6 +297,10 @@ async fn chat_ls_export_short_batch_replies_and_users_admin_skip() {
         .expect("export topic");
     assert_eq!(exp_topic.chat_id, 5002); // linked_chat_id!
     assert_eq!(exp_topic.exported_count, 2);
+    let parsed_topic: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&export_topic_path).expect("test"))
+            .expect("test");
+    assert_eq!(parsed_topic["type"], "channel"); // linked megagroup exports as channel kind
 
     // 3. chat users: partial-skip on CHAT_ADMIN_REQUIRED for admins/kicked/banned
     cluster

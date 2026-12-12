@@ -257,7 +257,12 @@ pub(crate) async fn export_chat(
     let peer = resolve_peer_str(engine, opts.chat.as_deref().unwrap_or(""), cancel).await?;
 
     let thread_id = opts.thread.filter(|&t| t > 0);
-    let mut json_chat_id = peer.id;
+    let kind_str = |kind: PeerIdKind| match kind {
+        PeerIdKind::Channel => "channel",
+        PeerIdKind::Chat => "chat",
+        PeerIdKind::User => "user",
+    };
+    let mut json_chat = (peer.id, kind_str(peer.kind));
 
     if thread_id.is_some() && peer.kind == PeerIdKind::Channel {
         let is_broadcast = retry_on_flood(engine, cancel, || {
@@ -271,7 +276,7 @@ pub(crate) async fn export_chat(
                 .ok_or_else(|| {
                     EngineError::NotFound("channel has no linked discussion group".to_string())
                 })?;
-            json_chat_id = linked.id;
+            json_chat = (linked.id, kind_str(linked.kind));
         }
     }
 
@@ -282,7 +287,7 @@ pub(crate) async fn export_chat(
     let res = stream_export_chat_to_file(
         engine,
         &peer,
-        json_chat_id,
+        json_chat,
         export_type,
         thread_id,
         &opts,
@@ -305,7 +310,7 @@ pub(crate) async fn export_chat(
 async fn stream_export_chat_to_file(
     engine: &EngineHandle,
     peer: &tdl_protocol::PeerRefData,
-    json_chat_id: i64,
+    json_chat: (i64, &'static str),
     export_type: ChatExportType,
     thread_id: Option<i32>,
     opts: &ChatExportOptions,
@@ -320,7 +325,8 @@ async fn stream_export_chat_to_file(
     let mut std_file = opened_file;
     let out_str = opts.output.display().to_string();
 
-    let header = format!("{{\"id\":{json_chat_id},\"messages\":[");
+    let (json_chat_id, json_chat_kind) = json_chat;
+    let header = format!("{{\"id\":{json_chat_id},\"type\":\"{json_chat_kind}\",\"messages\":[");
     std_file = write_export_chunk(std_file, header.into_bytes(), &out_str).await?;
 
     let (mut offset_id, mut offset_date) = match export_type {

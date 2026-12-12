@@ -2,6 +2,7 @@ use std::fmt;
 use std::io::{BufReader, Read};
 
 use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use tdl_protocol::PeerIdKind;
 
 use crate::error::CoreError;
 
@@ -18,9 +19,23 @@ impl ExportStreamParser {
         reader: R,
         only_media: bool,
     ) -> Result<(i64, Vec<i32>), CoreError> {
+        let (id, _, ids) = Self::collect_typed_message_ids(reader, only_media)?;
+        Ok((id, ids))
+    }
+
+    /// Like [`Self::collect_message_ids`] but also maps a recognized root `"type"`
+    /// (Telegram Desktop `saved_messages`/`personal_chat`/`private_group`/`private_channel`/
+    /// ... and `tdln chat export` `user`/`chat`/`channel`) to its [`PeerIdKind`].
+    /// Untyped exports and unrecognized kinds return `None`, keeping the legacy resolution.
+    /// A typed chat kind must be honored because peer-id sequences overlap between kinds.
+    pub fn collect_typed_message_ids<R: Read>(
+        reader: R,
+        only_media: bool,
+    ) -> Result<(i64, Option<PeerIdKind>, Vec<i32>), CoreError> {
         let mut de = serde_json::Deserializer::from_reader(BufReader::new(reader));
         let mut state = StreamState {
             chat_id: None,
+            kind: None,
             saw_messages: false,
             only_media,
             ids: Vec::new(),
@@ -44,12 +59,13 @@ impl ExportStreamParser {
             ));
         }
 
-        Ok((chat_id, state.ids))
+        Ok((chat_id, state.kind, state.ids))
     }
 }
 
 struct StreamState {
     chat_id: Option<i64>,
+    kind: Option<PeerIdKind>,
     saw_messages: bool,
     only_media: bool,
     ids: Vec<i32>,
@@ -117,9 +133,22 @@ impl<'de> Visitor<'de> for RootVisitor<'_> {
                         self.state.chat_id = Some(v);
                     }
                 }
-                // Read but unused: a chat name or type that is not a string still rejects the export.
-                RootFieldKey::Name | RootFieldKey::Type => {
+                // Read but unused: a chat name that is not a string still rejects the export.
+                RootFieldKey::Name => {
                     map.next_value::<Option<StrCheck<false>>>()?;
+                }
+                RootFieldKey::Type => {
+                    self.state.kind = match map.next_value::<Option<String>>()?.as_deref() {
+                        Some(
+                            "saved_messages" | "replies" | "personal_chat" | "bot_chat" | "user",
+                        ) => Some(PeerIdKind::User),
+                        Some("private_group" | "chat") => Some(PeerIdKind::Chat),
+                        Some(
+                            "private_supergroup" | "public_supergroup" | "private_channel"
+                            | "public_channel" | "channel",
+                        ) => Some(PeerIdKind::Channel),
+                        _ => None,
+                    };
                 }
                 RootFieldKey::Messages => {
                     self.state.saw_messages = true;
@@ -397,6 +426,38 @@ mod tests {
             ExportStreamParser::collect_message_ids(tdl_export.as_bytes(), true).expect("tdl");
         assert_eq!(cid, 987_654_321);
         assert_eq!(ids, vec![10]);
+    }
+
+    #[test]
+    fn typed_exports_map_root_type_to_peer_kind() {
+        for (ty, want) in [
+            ("saved_messages", PeerIdKind::User),
+            ("private_group", PeerIdKind::Chat),
+            ("public_supergroup", PeerIdKind::Channel),
+            ("channel", PeerIdKind::Channel),
+        ] {
+            // Root "type" intentionally appears after "messages".
+            let payload = format!(
+                r#"{{"id":5,"messages":[{{"id":1,"type":"message","file":"f.bin"}}],"type":"{ty}"}}"#
+            );
+            let (cid, kind, ids) =
+                ExportStreamParser::collect_typed_message_ids(payload.as_bytes(), true)
+                    .expect("parse");
+            assert_eq!(cid, 5);
+            assert_eq!(kind, Some(want), "type {ty}");
+            assert_eq!(ids, vec![1]);
+        }
+
+        // Untyped and unrecognized exports keep the legacy untyped resolution.
+        for payload in [
+            r#"{"id":5,"messages":[{"id":1,"type":"message","file":"f.bin"}]}"#,
+            r#"{"id":5,"type":"unknown_future_kind","messages":[{"id":1,"type":"message","file":"f.bin"}]}"#,
+        ] {
+            let (_, kind, _) =
+                ExportStreamParser::collect_typed_message_ids(payload.as_bytes(), true)
+                    .expect("parse");
+            assert_eq!(kind, None, "{payload}");
+        }
     }
 
     #[test]
