@@ -139,6 +139,7 @@ enum TemplateSegment {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompiledTemplate {
     segments: Vec<TemplateSegment>,
+    default_download: bool,
 }
 
 impl CompiledTemplate {
@@ -149,7 +150,14 @@ impl CompiledTemplate {
             match seg {
                 TemplateSegment::Literal(text) => out.push_str(text),
                 TemplateSegment::Placeholder { field, transform } => {
-                    out.push_str(&transform.apply(field.resolve(ctx)));
+                    // The default template budgets the filename against the whole rendered
+                    // path so its numeric ID prefix always survives. Custom paths still go
+                    // through normal per-component validation.
+                    if self.default_download && *field == TemplateField::FileName {
+                        append_default_filename(&mut out, &ctx.file_name);
+                    } else {
+                        out.push_str(&transform.apply(field.resolve(ctx)));
+                    }
                 }
             }
         }
@@ -228,7 +236,10 @@ impl TemplateRenderer {
             i = close + 2;
         }
 
-        Ok(CompiledTemplate { segments })
+        Ok(CompiledTemplate {
+            segments,
+            default_download: source == crate::DEFAULT_DL_TEMPLATE,
+        })
     }
 }
 
@@ -261,14 +272,42 @@ fn parse_action(body: &str) -> Result<TemplateSegment, CoreError> {
     }
 }
 
-/// Hardened `filenamify` implementation guaranteeing every output satisfies
-/// [`crate::path::validate_path_segment`].
-pub fn tpl_filenamify(input: &str, max_length: Option<i64>) -> String {
-    let max_len: usize = match max_length {
-        Some(n) if n > 0 => usize::try_from(n).unwrap_or(255).min(255),
-        _ => 100,
-    };
+/// Prefix length fitting `s` into both `chars` Unicode scalars and `bytes` UTF-8 bytes.
+fn prefix_len(s: &str, chars: usize, bytes: usize) -> usize {
+    s.char_indices()
+        .nth(chars)
+        .map_or(s.len(), |(pos, _)| pos)
+        .min(s.floor_char_boundary(bytes))
+}
 
+/// Renders the default template's `filenamify .FileName` segment: the sanitized name is
+/// budgeted against the rendered prefix (≤100 scalars, ≤255 bytes total) keeping the
+/// extension when it fits both limits, so the numeric IDs are never truncated.
+fn append_default_filename(out: &mut String, input: &str) {
+    let name = clean_filename(input);
+    let limit = 255 - out.len();
+    let end = prefix_len(&name, 100, limit);
+    if end < name.len()
+        && let Some(dot) = name.rfind('.')
+    {
+        let ext = &name[dot..];
+        let extension_chars = ext.chars().count();
+        if extension_chars < 100 && ext.len() < limit {
+            let stem = &name[..dot];
+            let keep = prefix_len(stem, 100 - extension_chars, limit - ext.len());
+            if keep > 0 {
+                out.push_str(&stem[..keep]);
+                out.push_str(ext);
+                return;
+            }
+        }
+    }
+    out.push_str(name[..end].trim_end_matches(['.', ' ']));
+}
+
+/// The sanitizing portion of [`tpl_filenamify`] before length truncation: bidi-control
+/// stripping, reserved-char folding, and Windows reserved-name mangling.
+fn clean_filename(input: &str) -> String {
     // Single pass: strip Unicode bidi controls, replace reserved/control chars with '!',
     // fold leading dots (`^\.+`) to '!', and collapse consecutive '!' runs.
     let mut collapsed = String::with_capacity(input.len());
@@ -315,6 +354,18 @@ pub fn tpl_filenamify(input: &str, max_length: Option<i64>) -> String {
     if is_windows_reserved_name(&s) {
         mangle_windows_reserved(&mut s);
     }
+    s
+}
+
+/// Hardened `filenamify` implementation guaranteeing every output satisfies
+/// [`crate::path::validate_path_segment`].
+pub fn tpl_filenamify(input: &str, max_length: Option<i64>) -> String {
+    let max_len: usize = match max_length {
+        Some(n) if n > 0 => usize::try_from(n).unwrap_or(255).min(255),
+        _ => 100,
+    };
+
+    let s = clean_filename(input);
 
     // Step 7: truncate to max_len Unicode scalar values and <= 255 UTF-8 bytes
     let mut res: String = s.chars().take(max_len).collect();
@@ -411,6 +462,47 @@ mod tests {
             "invalid-filename"
         );
         assert_eq!(render("plain_literal.bin", &empty_ctx), "plain_literal.bin");
+    }
+
+    #[test]
+    fn default_template_never_truncates_numeric_prefix() {
+        let mut ctx = sample_ctx();
+        ctx.file_name = format!("a.{}", "界".repeat(84));
+        let out = render(DEFAULT_DL_TEMPLATE, &ctx);
+        assert!(out.starts_with("123456_789_a."), "{out}");
+        assert!(
+            crate::path::validate_path_segment(&out).is_ok(),
+            "{out:?} fails path validation: {:?}",
+            crate::path::validate_path_segment(&out)
+        );
+
+        // A normal short extension must survive the clamp (F13 `中×82+.bin` case).
+        ctx.file_name = format!("{}.bin", "中".repeat(82));
+        let out = render(DEFAULT_DL_TEMPLATE, &ctx);
+        assert!(out.starts_with("123456_789_"), "{out}");
+        assert!(out.ends_with(".bin"), "{out}");
+        assert!(crate::path::validate_path_segment(&out).is_ok());
+
+        // The 100-scalar filename limit must not eat a short extension either.
+        ctx.file_name = format!("{}{}.mp4", "中".repeat(75), "a".repeat(25));
+        let out = render(DEFAULT_DL_TEMPLATE, &ctx);
+        assert!(out.ends_with(".mp4"), "{out}");
+        assert!(out.len() <= 255, "{out}");
+        assert!(
+            out.strip_prefix("123456_789_")
+                .expect("IDs")
+                .chars()
+                .count()
+                <= 100,
+            "{out}"
+        );
+        assert!(crate::path::validate_path_segment(&out).is_ok());
+
+        // ASCII variant: stem truncated at the scalar budget, suffix retained.
+        ctx.file_name = format!("{}.bin", "a".repeat(120));
+        let out = render(DEFAULT_DL_TEMPLATE, &ctx);
+        assert!(out.ends_with(".bin"), "{out}");
+        assert!(out.len() <= 255, "{out}");
     }
 
     #[test]

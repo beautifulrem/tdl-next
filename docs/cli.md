@@ -52,6 +52,8 @@ An empty `--template` falls back to the default. Default `--template`:
 {{ .DialogID }}_{{ .MessageID }}_{{ filenamify .FileName }}
 ```
 
+The default template clamps the file-name portion to 100 characters while keeping the rendered path within 255 bytes total after prepending the numeric IDs (extension preserved on a best-effort basis — an overlong extension may itself be too long to keep); custom templates are validated per component instead.
+
 Boolean `TDLN_*` variables accept `1`/`true`/`yes`/`on` and `0`/`false`/`no`/`off`.
 
 ## Additional environment variables

@@ -7,7 +7,6 @@ import os
 from typing import TYPE_CHECKING
 
 import pytest
-
 from harness.fixtures import create_symlink_escape_fixture
 from harness.mock_dc_client import MultiDcMockCluster
 from helpers_cluster import bootstrap_authenticated_cluster
@@ -225,6 +224,7 @@ def test_f13_t2_handles_null_bytes_trailing_dots_and_overlong_filenames(
         (11, 13208, "bad\x00name.bin", 111),
         (12, 13209, "trailing... ", 112),
         (13, 13210, ("x" * 320) + ".bin", 113),
+        (14, 13211, ("中" * 82) + ".bin", 114),
     ]
     with MultiDcMockCluster() as cluster:
         env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
@@ -234,6 +234,22 @@ def test_f13_t2_handles_null_bytes_trailing_dots_and_overlong_filenames(
                 cluster, file_id=fid, file_name=fname, size=2048, seed=seed, msg_id=mid
             )
             expected_hashes[mid] = sha
+
+        # A mixed batch where only one item overruns must still plan both.
+        preview = runner.run(
+            [
+                "dl",
+                "-u",
+                "https://t.me/testchannel/13,https://t.me/testchannel/14",
+                "-d",
+                str(sandbox.workdir / "preview"),
+                "--dry-run",
+                "--json",
+            ],
+            env=env,
+            check=True,
+        ).json()
+        assert preview["dry_run_count"] == 2
 
         for mid, _, _, _ in cases:
             dl_dir = sandbox.workdir / f"edge_fn_{mid}"
@@ -255,6 +271,9 @@ def test_f13_t2_handles_null_bytes_trailing_dots_and_overlong_filenames(
             assert "\x00" not in fname
             assert len(fname.encode("utf-8")) <= 255
             assert not fname.endswith((".", " "))
+            if mid == 14:
+                # The default template's numeric prefix must survive the 255-byte clamp.
+                assert fname.startswith("2001_14_") and fname.endswith(".bin")
             assert hashlib.sha256(downloaded[0].read_bytes()).hexdigest() == expected_hashes[mid]
 
         raw_dir = sandbox.workdir / "edge_fn_raw_nul"
