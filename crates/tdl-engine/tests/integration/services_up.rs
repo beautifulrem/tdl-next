@@ -685,7 +685,7 @@ async fn r2_regression_up_shared_thumb_refcount_remove_and_preserve_on_batch2_fa
         .seed_message_rich(
             MockMessageSpec {
                 id: 5,
-                peer_id: 7501,
+                peer_id: 7502,
                 grouped_id: None,
                 text: "reply".into(),
                 file_id: 0,
