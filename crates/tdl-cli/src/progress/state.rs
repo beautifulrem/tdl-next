@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use tdl_core::text::{format_rate, sanitize_single_line};
@@ -187,11 +187,7 @@ impl InlineProgressState {
         namespace: tdl_core::Namespace,
     ) -> Option<LogLine> {
         self.total_added += 1;
-        let label = destination
-            .and_then(|p| p.file_name())
-            .and_then(|s| s.to_str())
-            .map(sanitize_single_line)
-            .filter(|s| !s.is_empty())
+        let label = destination_label(destination)
             .unwrap_or_else(|| format!("{kind:?} {}", &task_id.to_string()[..8]));
         self.labels.insert(task_id, label);
         self.tasks.entry(task_id).or_insert_with(|| {
@@ -293,6 +289,26 @@ impl InlineProgressState {
         }
         self.pool = pool;
     }
+
+    pub(super) fn replace_snapshot(
+        &mut self,
+        tasks: Vec<TaskProgressSnapshot>,
+        pool: DcPoolTelemetry,
+    ) {
+        // Complete engine snapshot, unlike incremental TTY reconciliation. Evicted tasks may
+        // have finished during lag.
+        let ids: HashSet<_> = tasks.iter().map(|s| s.task_id).collect();
+        self.tasks.retain(|id, _| ids.contains(id));
+        self.labels.retain(|id, _| ids.contains(id));
+        self.reconcile_snapshot(tasks, pool);
+    }
+}
+
+fn destination_label(path: Option<&std::path::Path>) -> Option<String> {
+    path.and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .map(sanitize_single_line)
+        .filter(|s| !s.is_empty())
 }
 
 fn normalize_snapshot(snap: &mut TaskProgressSnapshot) {
@@ -598,5 +614,34 @@ mod tests {
             state.reconcile_snapshot(vec![snap], DcPoolTelemetry::default());
             assert_eq!(state.tasks[&id].state, after_snapshot);
         }
+    }
+
+    #[test]
+    fn resync_drops_evicted_tasks_and_preserves_newer_state() {
+        let mut state = InlineProgressState::default();
+        let mut old = TaskProgressSnapshot::queued(
+            TransferId::new(),
+            tdl_core::Namespace::default(),
+            tdl_core::TransferKind::Download,
+            10,
+            1,
+        );
+        old.state = TransferState::Running;
+        let mut active = old.clone();
+        active.task_id = TransferId::new();
+        active.updated_at_ms = 5;
+        active.bytes_done = 6;
+        state.labels.insert(old.task_id, "old".into());
+        state.reconcile_snapshot(
+            vec![old.clone(), active.clone()],
+            DcPoolTelemetry::default(),
+        );
+        let mut stale = active.clone();
+        stale.updated_at_ms = 4;
+        stale.bytes_done = 1;
+        state.replace_snapshot(vec![stale], DcPoolTelemetry::default());
+        assert_eq!(state.tasks.len(), 1);
+        assert!(!state.labels.contains_key(&old.task_id));
+        assert_eq!(state.tasks[&active.task_id].bytes_done, 6);
     }
 }

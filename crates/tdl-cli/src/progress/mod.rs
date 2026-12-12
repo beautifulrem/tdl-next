@@ -134,9 +134,11 @@ impl InlineProgressTask {
                         }
                         if lagged {
                             let snap = engine.snapshot().await;
-                            state.reconcile_snapshot(snap.tasks, snap.pool);
                             if jsonl {
+                                state.replace_snapshot(snap.tasks, snap.pool);
                                 jsonl::resync(&state);
+                            } else {
+                                state.reconcile_snapshot(snap.tasks, snap.pool);
                             }
                         }
                         state.settled = true;
@@ -164,10 +166,15 @@ impl InlineProgressTask {
                                 }
                             }
                             Err(RecvError::Lagged(_)) => {
-                                let snap = engine.snapshot().await;
-                                state.reconcile_snapshot(snap.tasks, snap.pool);
                                 if jsonl {
+                                    rx = rx.resubscribe();
+                                }
+                                let snap = engine.snapshot().await;
+                                if jsonl {
+                                    state.replace_snapshot(snap.tasks, snap.pool);
                                     jsonl::resync(&state);
+                                } else {
+                                    state.reconcile_snapshot(snap.tasks, snap.pool);
                                 }
                                 dirty = true;
                             }
