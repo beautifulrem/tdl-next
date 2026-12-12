@@ -545,3 +545,84 @@ async fn serve_rfc9110_ranges_multi_chunk_multipart_if_range_and_zero_byte_file(
     engine.shutdown().await.expect("engine shutdown");
     backend.shutdown().await;
 }
+
+#[tokio::test]
+async fn if_range_invalidates_replaced_media_of_equal_length() {
+    let cluster = MockTelegramCluster::start().await;
+    let loc_original = cluster.seed_file(23003, b"original".to_vec()).await;
+    let loc_replaced = cluster.seed_file(23004, b"replaced".to_vec()).await;
+
+    let (_tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let client = crate::common::http_client();
+    let allowlist_for = |loc: tdl_protocol::FileLocation| {
+        ServeAllowlist::new(vec![make_entry(
+            2001,
+            11,
+            "movie.bin",
+            "application/octet-stream",
+            8,
+            loc,
+        )])
+    };
+
+    // First server: capture validators of the original equal-length payload.
+    let first = start_serve(
+        engine.clone(),
+        allowlist_for(loc_original),
+        test_serve_config(),
+    )
+    .await
+    .expect("serve original");
+    let head = client
+        .head(format!("{}/2001/11", first.base_url()))
+        .bearer_auth(first.token().as_str())
+        .send()
+        .await
+        .expect("head");
+    assert_eq!(head.status(), 200);
+    let old_etag = head.headers()["etag"].to_str().expect("etag").to_string();
+    let old_last_modified = head.headers()["last-modified"]
+        .to_str()
+        .expect("last-modified")
+        .to_string();
+    first.shutdown().await.expect("shutdown first");
+
+    // Same message identity with replaced payload must produce a different ETag, and neither
+    // old validator may satisfy If-Range (the date survives Telegram media edits).
+    let second = start_serve(
+        engine.clone(),
+        allowlist_for(loc_replaced),
+        test_serve_config(),
+    )
+    .await
+    .expect("serve replaced");
+    let base2 = second.base_url();
+    let token2 = second.token().as_str().to_string();
+    for (name, validator) in [
+        ("etag", old_etag.as_str()),
+        ("last-modified", old_last_modified.as_str()),
+    ] {
+        let r = client
+            .get(format!("{base2}/2001/11"))
+            .bearer_auth(&token2)
+            .header("Range", "bytes=2-")
+            .header("If-Range", validator)
+            .send()
+            .await
+            .expect("if-range");
+        assert_eq!(r.status(), 200, "stale {name} must not satisfy If-Range");
+        assert_eq!(r.bytes().await.expect("body").as_ref(), b"replaced");
+    }
+    let fresh = client
+        .get(format!("{base2}/2001/11"))
+        .bearer_auth(&token2)
+        .send()
+        .await
+        .expect("fresh");
+    assert_ne!(fresh.headers()["etag"], old_etag.as_str());
+    assert_eq!(fresh.bytes().await.expect("body").as_ref(), b"replaced");
+
+    second.shutdown().await.expect("shutdown second");
+    engine.shutdown().await.expect("engine shutdown");
+    backend.shutdown().await;
+}

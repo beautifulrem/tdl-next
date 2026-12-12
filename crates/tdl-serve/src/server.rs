@@ -14,7 +14,7 @@ use sha2::{Digest as _, Sha256};
 use tdl_engine::{
     CancelToken, EngineHandle, ServeAllowlist, ServeMediaEntry, ServeSession, TakeoutLease,
 };
-use tdl_protocol::{TakeoutSessionId, encode_hex_lower};
+use tdl_protocol::{FileLocation, PeerIdKind, TakeoutSessionId, encode_hex_lower};
 use tdl_storage::ServeAuthToken;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
@@ -533,6 +533,42 @@ fn plan_media_response(
     )
 }
 
+fn media_etag(entry: &ServeMediaEntry) -> String {
+    let mut h = Sha256::new();
+    h.update(entry.dialog_id.to_le_bytes());
+    h.update(entry.message_id.to_le_bytes());
+    h.update(entry.total_size.to_le_bytes());
+    // Identify the payload, not a temporary file reference or its hosting DC.
+    match &entry.media.location {
+        FileLocation::Document { id, thumb_size, .. } => {
+            h.update([0]);
+            h.update(id.to_le_bytes());
+            h.update(thumb_size.as_deref().unwrap_or_default().as_bytes());
+        }
+        FileLocation::Photo { id, thumb_size, .. } => {
+            h.update([1]);
+            h.update(id.to_le_bytes());
+            h.update(thumb_size.as_bytes());
+        }
+        FileLocation::PeerPhoto {
+            peer,
+            photo_id,
+            big,
+            ..
+        } => {
+            let kind = match peer.kind {
+                PeerIdKind::User => 0,
+                PeerIdKind::Chat => 1,
+                PeerIdKind::Channel => 2,
+            };
+            h.update([2, kind, u8::from(*big)]);
+            h.update(peer.id.to_le_bytes());
+            h.update(photo_id.to_le_bytes());
+        }
+    }
+    format!("\"tdln-{}\"", encode_hex_lower(&h.finalize()))
+}
+
 fn handle_media_request(
     headers: &HeaderMap,
     entry: ServeMediaEntry,
@@ -542,19 +578,12 @@ fn handle_media_request(
     request_guard: ActiveRequestGuard,
 ) -> Response<ServeBody> {
     let total_size = entry.total_size;
-    let etag = format!(
-        "\"tdln-{}-{}-{}-{}\"",
-        entry.dialog_id,
-        entry.message_id,
-        total_size,
-        entry.mtime.unwrap_or(0)
-    );
+    let etag = media_etag(&entry);
     let last_modified = entry.mtime.and_then(format_last_modified);
     let content_type = sanitize_content_type(&entry.mime_type);
     let content_disposition = content_disposition_attachment(&entry.file_name);
 
-    let Ok(effective_range) = select_effective_range(headers, &etag, last_modified.as_deref())
-    else {
+    let Ok(effective_range) = select_effective_range(headers, &etag) else {
         return unsatisfiable_response(total_size);
     };
     let Some(plan) = plan_media_response(state, effective_range, content_type, total_size) else {
@@ -586,11 +615,7 @@ fn handle_media_request(
     resp
 }
 
-fn select_effective_range<'a>(
-    headers: &'a HeaderMap,
-    etag: &str,
-    last_modified: Option<&str>,
-) -> Result<Option<&'a str>, ()> {
+fn select_effective_range<'a>(headers: &'a HeaderMap, etag: &str) -> Result<Option<&'a str>, ()> {
     let mut range_headers = headers.get_all(header::RANGE).iter();
     let range_header_val = match (range_headers.next(), range_headers.next()) {
         (None, _) => None,
@@ -606,9 +631,7 @@ fn select_effective_range<'a>(
             if_range_headers.next(),
         ) {
             (Some(_), Some(_), Some(_)) => None,
-            (Some(r), Some(if_range), None) => {
-                if_range_matches(if_range, etag, last_modified).then_some(r)
-            }
+            (Some(r), Some(if_range), None) => if_range_matches(if_range, etag).then_some(r),
             (other, _, _) => other,
         },
     )

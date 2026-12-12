@@ -134,30 +134,10 @@ pub(super) fn format_last_modified(secs: i64) -> Option<String> {
         .map(httpdate::fmt_http_date)
 }
 
-pub(super) fn if_range_matches(
-    if_range: &http::HeaderValue,
-    etag: &str,
-    last_modified: Option<&str>,
-) -> bool {
-    let Ok(raw) = if_range.to_str() else {
-        return false;
-    };
-    let trimmed = raw.trim();
-    if trimmed.starts_with('"') {
-        return trimmed == etag;
-    }
-    if trimmed.starts_with("W/") {
-        return false;
-    }
-    if let Some(lm) = last_modified
-        && let (Ok(req_dt), Ok(cur_dt)) = (
-            httpdate::parse_http_date(trimmed),
-            httpdate::parse_http_date(lm),
-        )
-    {
-        return req_dt == cur_dt;
-    }
-    false
+pub(super) fn if_range_matches(if_range: &http::HeaderValue, etag: &str) -> bool {
+    // A Telegram message date survives media edits and is not a strong If-Range validator
+    // (RFC 9110 section 13.1.5).
+    if_range.to_str().is_ok_and(|raw| raw.trim() == etag)
 }
 
 #[cfg(test)]
