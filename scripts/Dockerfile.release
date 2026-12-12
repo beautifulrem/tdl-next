@@ -2,7 +2,7 @@
 FROM --platform=$BUILDPLATFORM debian:bookworm-slim AS prep
 
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends ca-certificates && \
+    apt-get install -y --no-install-recommends 'ca-certificates=20250419~deb12u*' && \
     rm -rf /var/lib/apt/lists/* && \
     groupadd -g 10001 tdln && \
     useradd -u 10001 -g 10001 -M -d /home/tdln -s /usr/sbin/nologin tdln && \

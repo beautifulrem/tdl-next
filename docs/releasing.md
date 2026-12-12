@@ -51,6 +51,8 @@ How **tdl-next** (`tdln`) releases are versioned, built, attested, and published
 4. **Multi-arch GHCR container:** Builds `linux/amd64` and `linux/arm64` images from [`scripts/Dockerfile.release`](../scripts/Dockerfile.release) (using native `$BUILDPLATFORM` rootfs preparation without QEMU emulation and single-layer `COPY --chmod=0755`), runs `docker run --rm <image>:smoke version` to verify binary and glibc ABI compatibility on `debian:bookworm-slim`, and pushes to GHCR.
 5. **npm dispatch (stable releases only):** For stable `vX.Y.Z` tags, triggers `npm-publish.yml` via `gh workflow run` so `npm-publish.yml` runs as the top-level workflow required by npm OIDC trusted publishing.
 
+The [source image](../Dockerfile) and [release image](../scripts/Dockerfile.release) use the same Bookworm `ca-certificates` series. The wildcard admits Debian revision updates. When Debian replaces that series, update both Dockerfiles together and check the container smoke tests.
+
 | Release asset | Target |
 |---|---|
 | `tdln_MacOS_arm64.tar.gz` | `aarch64-apple-darwin` |

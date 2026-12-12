@@ -14,7 +14,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 FROM debian:bookworm-slim
 
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends ca-certificates && \
+    apt-get install -y --no-install-recommends 'ca-certificates=20250419~deb12u*' && \
     rm -rf /var/lib/apt/lists/* && \
     groupadd -g 10001 tdln && \
     useradd -u 10001 -g 10001 -m -d /home/tdln -s /usr/sbin/nologin tdln && \

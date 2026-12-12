@@ -53,6 +53,8 @@
 4. **多架构 GHCR 容器**：用 [`scripts/Dockerfile.release`](../../scripts/Dockerfile.release) 构建 `linux/amd64` 和 `linux/arm64` 镜像（在原生 `$BUILDPLATFORM` 上准备 rootfs，不借助 QEMU 模拟，并用单层 `COPY --chmod=0755` 复制），运行 `docker run --rm <image>:smoke version`，在 `debian:bookworm-slim` 上验证二进制和 glibc ABI 的兼容性，然后推送到 GHCR。
 5. **触发 npm 发布（仅限稳定版）**：对于稳定版 `vX.Y.Z` 标签，通过 `gh workflow run` 触发 `npm-publish.yml`，使 `npm-publish.yml` 作为 npm OIDC 可信发布所要求的顶层工作流运行。
 
+[源码构建镜像](../../Dockerfile)和[发布镜像](../../scripts/Dockerfile.release)使用同一系列的 Bookworm `ca-certificates`，通配符允许安装 Debian 发布的后续修订版。当 Debian 更换该系列时，同步更新两份 Dockerfile，并检查容器冒烟测试结果。
+
 | 发布文件 | 目标平台 |
 |---|---|
 | `tdln_MacOS_arm64.tar.gz` | `aarch64-apple-darwin` |
