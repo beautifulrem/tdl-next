@@ -325,7 +325,7 @@ fn scoped_capabilities_resolve_paths_and_aliases_without_siblings() {
 fn schema_dependencies_match_the_parser() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let dir = tmp.path().join("missing");
-    for (cmd, arg, value, dependency, extra) in [
+    let cases: &[(&str, &str, &str, &str, &[&str])] = &[
         ("up", "topic", "42", "chat", &["-p", "sample.bin"][..]),
         #[cfg(feature = "serve")]
         (
@@ -335,7 +335,8 @@ fn schema_dependencies_match_the_parser() {
             "serve",
             &["-u", "https://t.me/testchannel/11"][..],
         ),
-    ] {
+    ];
+    for &(cmd, arg, value, dependency, extra) in cases {
         let out = run_isolated(&tmp, &dir, &["schema", cmd]);
         let doc: Value = serde_json::from_slice(&out.stdout).expect("schema");
         let args = doc["cli"]["args"].as_array().expect("args");
