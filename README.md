@@ -117,15 +117,15 @@ It follows your terminal's light or dark theme, uses the blue-to-orange brand gr
 
 ## Performance
 
-Loopback benchmarks on an Apple M4 with byte-exact SHA-256 checks. Methodology and raw numbers are in [docs/benchmarks.md](docs/benchmarks.md).
+Representative loopback results on an Apple M4. The suite verifies the full 1 GiB download with SHA-256 and samples the first and last 4 KiB of the 4 GiB file. See [benchmark methods and results](docs/benchmarks.md).
 
 | Workload | `tdln` (Rust) | Go `tdl` | Peak RSS (`tdln`) |
 |---|---:|---:|---:|
 | 50 × 64 KiB small-file batch | 309.5 ms | 5,057.7 ms | 13.9 MiB |
-| 100 MiB multi-connection download | 89.0 ms | 247.1 ms | 120.0 MiB |
+| 100 MiB + 512 KiB multi-connection download | 89.0 ms | 247.1 ms | 120.0 MiB |
 | 200 state/progress writes | 26.2 ms | 1,636.1 ms | 10.4 MiB |
-| 4 GiB streaming download (8,192 chunks) | 3,056.2 ms (1.34 GiB/s) | — | 23.5 MiB |
-| Cold `--help` startup (`hyperfine`) | 4.6–12.0 ms | 19.7–34.6 ms | 8.9 MiB |
+| 4 GiB streaming download (8,192 chunks) | 3,056.2 ms (1.31 GiB/s) | — | 23.5 MiB |
+| Warm `--help` / `version` startup (`hyperfine`) | 4.6–12.0 ms | 19.7–34.6 ms | 8.9 MiB |
 
 ## Coming from Go `tdl`
 

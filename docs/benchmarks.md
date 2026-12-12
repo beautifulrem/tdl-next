@@ -46,9 +46,9 @@ Filter subsets when iterating on a specific subsystem:
 
 | Workload | `tdln` Median | Legacy Go `tdl` | Wall Δ | `tdln` Peak RSS | Go Peak RSS |
 |---|---:|---:|---:|---:|---:|
-| CLI `--help` / `version` (`hyperfine`) | 4.6–12.0 ms | 19.7–34.6 ms | -65% to -77% | 8.9 MiB | 25.0 MiB |
+| Warm CLI `--help` / `version` (`hyperfine`) | 4.6–12.0 ms | 19.7–34.6 ms | -65% to -77% | 8.9 MiB | 25.0 MiB |
 | 50 × 64 KiB small-file batch | 309.5 ms | 5,057.7 ms | -93.9% | 13.9 MiB | 23.7 MiB |
-| 100 MiB + tail multi-lane download | 89.0 ms | 247.1 ms | -64.0% | 120.0 MiB | 244.3 MiB |
+| 100 MiB + 512 KiB multi-lane download | 89.0 ms | 247.1 ms | -64.0% | 120.0 MiB | 244.3 MiB |
 | 200 state & progress writes (SQLite WAL vs Bolt) | 26.2 ms | 1,636.1 ms | -98.4% | 10.4 MiB | 26.0 MiB |
 | 500-key metadata updates (WAL overlay vs KV file) | 0.01 ms | 1.52 ms | -99.2% | 10.4 MiB | 28.9 MiB |
 | 10,000 exported messages JSON parse | 17.1 ms | 35.8 ms | -52.3% | 8.0 MiB | 39.7 MiB |

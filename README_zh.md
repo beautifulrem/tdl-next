@@ -117,15 +117,15 @@ tdln tui
 
 ## 性能
 
-在 Apple M4 上的本地回环基准测试，所有结果都逐字节核对 SHA-256。测试方法与原始数据见[基准测试](docs/zh/benchmarks.md)。
+以下是 Apple M4 上的本地回环测试结果。基准套件对 1 GiB 下载文件校验完整的 SHA-256，对 4 GiB 文件抽查首尾各 4 KiB。详见[测试方法与结果](docs/zh/benchmarks.md)。
 
 | 场景 | `tdln`（Rust） | Go `tdl` | 峰值内存（`tdln`） |
 |---|---:|---:|---:|
 | 50 × 64 KiB 小文件批量下载 | 309.5 ms | 5,057.7 ms | 13.9 MiB |
-| 100 MiB 多连接下载 | 89.0 ms | 247.1 ms | 120.0 MiB |
+| 100 MiB + 512 KiB 多连接下载 | 89.0 ms | 247.1 ms | 120.0 MiB |
 | 200 次状态与进度写入 | 26.2 ms | 1,636.1 ms | 10.4 MiB |
-| 4 GiB 流式下载（8,192 个分块） | 3,056.2 ms（1.34 GiB/s） | — | 23.5 MiB |
-| 冷启动 `--help`（`hyperfine`） | 4.6–12.0 ms | 19.7–34.6 ms | 8.9 MiB |
+| 4 GiB 流式下载（8,192 个分块） | 3,056.2 ms（1.31 GiB/s） | — | 23.5 MiB |
+| 热启动 `--help` / `version`（`hyperfine`） | 4.6–12.0 ms | 19.7–34.6 ms | 8.9 MiB |
 
 ## 从 Go 版 `tdl` 迁移
 
