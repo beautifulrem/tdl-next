@@ -1,7 +1,7 @@
 use clap::{ArgAction, Command, CommandFactory};
 use serde_json::{Value, json};
 
-use crate::cli::Cli;
+use crate::cli::{self, Cli};
 use crate::exit_code::{CliError, CliExit};
 use crate::output::{OutputConfig, write_json};
 
@@ -99,6 +99,15 @@ fn effects_by_flag(cmd: &Command) -> Value {
     flags
 }
 
+fn requires(command: &str, arg: &str) -> &'static [&'static str] {
+    match (command, arg) {
+        ("upload", "topic") => &cli::UPLOAD_TOPIC_REQUIRES,
+        #[cfg(feature = "serve")]
+        ("download", "port") => &cli::PORT_REQUIRES,
+        _ => &[],
+    }
+}
+
 fn describe(cmd: &Command, parent: Option<&Command>) -> Value {
     // List inherited globals only once — on the node where they are declared — and never
     // render environment values or command debug output. A scoped subtree's root keeps
@@ -131,6 +140,7 @@ fn describe(cmd: &Command, parent: Option<&Command>) -> Value {
                 "defaults": a.get_default_values().iter().map(|v| v.to_string_lossy()).collect::<Vec<_>>(),
                 "choices": choices.iter().filter(|v| !v.is_hide_set()).map(|v| v.get_name()).collect::<Vec<_>>(),
                 "conflicts": cmd.get_arg_conflicts_with(a).iter().map(|v| v.get_id().as_str()).collect::<Vec<_>>(),
+                "requires": requires(cmd.get_name(), a.get_id().as_str()),
             })
         })
         .collect();

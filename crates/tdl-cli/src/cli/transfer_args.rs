@@ -6,6 +6,11 @@ use clap::{Args, Subcommand, ValueEnum, ValueHint};
 
 use super::args::{ExtFilterArgs, TableOutputArgs};
 
+// Clap validates these relations but does not expose them through its reflection API.
+#[cfg(feature = "serve")]
+pub(crate) const PORT_REQUIRES: [&str; 1] = ["serve"];
+pub(crate) const UPLOAD_TOPIC_REQUIRES: [&str; 1] = ["chat"];
+
 #[derive(Debug, Args)]
 pub struct DownloadArgs {
     /// Telegram message URL(s)
@@ -121,7 +126,7 @@ pub struct DownloadArgs {
     #[cfg(feature = "serve")]
     #[arg(
         long = "port",
-        requires = "serve",
+        requires_all = PORT_REQUIRES,
         default_value_t = 8080,
         value_name = "PORT",
         allow_negative_numbers = true,
@@ -155,7 +160,7 @@ pub struct UploadArgs {
     /// Forum topic / reply thread ID (requires --chat)
     #[arg(
         long = "topic",
-        requires = "chat",
+        requires_all = UPLOAD_TOPIC_REQUIRES,
         value_name = "ID",
         value_parser = clap::value_parser!(i32).range(0..)
     )]

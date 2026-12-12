@@ -1,7 +1,9 @@
 use std::path::Path;
 use std::process::Output;
 
+use clap::Parser;
 use serde_json::Value;
+use tdl_cli::cli::Cli;
 
 use crate::common::tdln_cmd;
 
@@ -316,4 +318,54 @@ fn scoped_capabilities_resolve_paths_and_aliases_without_siblings() {
         assert_eq!(last_error_record(&out.stderr)["code"], "usage");
     }
     assert!(!dir.exists());
+}
+
+#[test]
+fn schema_dependencies_match_the_parser() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path().join("missing");
+    for (cmd, arg, value, dependency, extra) in [
+        ("up", "topic", "42", "chat", &["-p", "sample.bin"][..]),
+        #[cfg(feature = "serve")]
+        (
+            "dl",
+            "port",
+            "9999",
+            "serve",
+            &["-u", "https://t.me/testchannel/11"][..],
+        ),
+    ] {
+        let out = run_isolated(&tmp, &dir, &["schema", cmd]);
+        let doc: Value = serde_json::from_slice(&out.stdout).expect("schema");
+        let args = doc["cli"]["args"].as_array().expect("args");
+        let option = args.iter().find(|a| a["long"] == arg).expect("option");
+        assert_eq!(option["requires"], serde_json::json!([dependency]));
+        let required = args
+            .iter()
+            .find(|a| a["id"] == dependency)
+            .expect("required id");
+        let arg_flag = format!("--{arg}");
+        let dep_flag = format!("--{}", required["long"].as_str().expect("long"));
+        let mut argv = [&["tdln", cmd, &arg_flag, value][..], extra].concat();
+        assert_eq!(
+            Cli::try_parse_from(&argv)
+                .expect_err("missing dependency")
+                .kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+        argv.push(&dep_flag);
+        if required["takes_value"] == true {
+            argv.push("me");
+        }
+        Cli::try_parse_from(&argv).expect("valid with dependency");
+    }
+    for cmd in [&["fwd"][..], &["chat", "export"]] {
+        let out = run_isolated(&tmp, &dir, &[&["schema"][..], cmd].concat());
+        let doc: Value = serde_json::from_slice(&out.stdout).expect("schema");
+        let args = doc["cli"]["args"].as_array().expect("args");
+        assert_eq!(
+            args.iter().find(|a| a["long"] == "topic").expect("topic")["requires"],
+            serde_json::json!([])
+        );
+    }
 }
