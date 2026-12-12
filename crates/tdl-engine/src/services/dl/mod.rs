@@ -3,7 +3,7 @@ mod serve;
 pub(super) mod sources;
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tdl_core::{
@@ -75,6 +75,17 @@ impl Default for DownloadOptions {
     }
 }
 
+/// One planned download as `EngineHandle::preview_download` reports it, resolved without
+/// creating directories, touching transfer storage, or fetching media chunks.
+#[derive(Debug, serde::Serialize)]
+pub struct DownloadPreviewItem {
+    pub peer_id: i64,
+    pub message_id: i32,
+    #[serde(serialize_with = "crate::services::serialize_path_display")]
+    pub destination: PathBuf,
+    pub total_bytes: Option<u64>,
+}
+
 /// Summary returned by `EngineHandle::submit_download`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DownloadSummary {
@@ -116,10 +127,16 @@ pub(crate) async fn submit_download(
     engine: &EngineHandle,
     opts: DownloadOptions,
     cancel: CancelToken,
+    preview: Option<&mut Vec<DownloadPreviewItem>>,
 ) -> Result<DownloadSummary, EngineError> {
     if opts.sources.is_empty() {
         return Err(EngineError::InvalidInput(
             "no urls or files provided".to_string(),
+        ));
+    }
+    if preview.is_some() && opts.takeout {
+        return Err(EngineError::InvalidInput(
+            "--takeout cannot be combined with --dry-run".to_string(),
         ));
     }
     let (include_exts, exclude_exts) = ext_filters(&opts.include_exts, &opts.exclude_exts)?;
@@ -175,6 +192,7 @@ pub(crate) async fn submit_download(
         initial_failed,
         takeout_lease.clone(),
         &cancel,
+        preview,
     )
     .await;
 
@@ -235,6 +253,7 @@ async fn execute_download_plan(
     initial_failed: Vec<(String, String)>,
     takeout_lease: Option<Arc<TakeoutLease>>,
     cancel: &CancelToken,
+    preview: Option<&mut Vec<DownloadPreviewItem>>,
 ) -> Result<DownloadSummary, EngineError> {
     let mut summary = DownloadSummary {
         failed: initial_failed,
@@ -248,8 +267,25 @@ async fn execute_download_plan(
         takeout_lease.as_deref().map(TakeoutLease::id),
         &mut summary,
         cancel,
+        preview.is_some(),
     )
     .await?;
+
+    // Dry-run previews stop after destination resolution: no retry keys, task rows,
+    // restart bookkeeping, or downloads — destinations and conflicts are advisory only.
+    // The existence checks touch the filesystem, so they run off the async executor.
+    if let Some(items) = preview {
+        let overwrite = plan_ctx.opts.overwrite;
+        let cancel = cancel.clone();
+        let (planned, summary) = tokio::task::spawn_blocking(move || {
+            let planned = preview_items(candidates, overwrite, &cancel, &mut summary)?;
+            Ok::<_, EngineError>((planned, summary))
+        })
+        .await
+        .map_err(|e| EngineError::Io(format!("preview task panicked: {e}")))??;
+        *items = planned;
+        return Ok(summary);
+    }
 
     let (planned, mut first_err) =
         plan_download_items(engine, plan_ctx.opts, candidates, &mut summary, cancel).await?;
@@ -283,6 +319,7 @@ async fn collect_download_candidates(
     takeout_id: Option<tdl_protocol::TakeoutSessionId>,
     summary: &mut DownloadSummary,
     cancel: &CancelToken,
+    preview: bool,
 ) -> Result<Vec<CandidateItem>, EngineError> {
     let opts = plan_ctx.opts;
     let mut seen_messages: HashSet<(PeerIdKind, i64, i32)> = HashSet::new();
@@ -355,8 +392,11 @@ async fn collect_download_candidates(
                 let mut resolved = Vec::with_capacity(pending.len());
                 let mut skipped = 0usize;
                 for (msg_id, media_desc, rel_path, mime_hint, size_opt) in pending {
-                    let final_safe =
-                        SafePath::resolve_contained_or_create_base(&base_dir, &rel_path)?;
+                    let final_safe = if preview {
+                        preview_destination(&base_dir, &rel_path)?
+                    } else {
+                        SafePath::resolve_contained_or_create_base(&base_dir, &rel_path)?
+                    };
                     if skip_same
                         && matches_existing_post_rewrite(
                             &final_safe,
@@ -396,6 +436,94 @@ async fn collect_download_candidates(
     }
 
     Ok(candidates)
+}
+
+// Use the nearest existing directory as the containment root, without creating the
+// output directory, so a `--dry-run` preview resolves the same absolute destination a
+// real run would write to.
+fn preview_destination(base: &Path, relative: &Path) -> Result<SafePath, EngineError> {
+    if relative.as_os_str().is_empty() {
+        return Err(EngineError::UnsafePath("empty download path".into()));
+    }
+    let absolute = std::path::absolute(base)?;
+    let mut ancestor = absolute.as_path();
+    while !ancestor.try_exists()? {
+        ancestor = ancestor
+            .parent()
+            .ok_or_else(|| EngineError::UnsafePath("no existing output ancestor".into()))?;
+    }
+    if relative.is_absolute()
+        || relative.has_root()
+        || matches!(
+            relative.components().next(),
+            Some(std::path::Component::Prefix(_))
+        )
+    {
+        return Err(EngineError::UnsafePath("absolute download path".into()));
+    }
+    let suffix = absolute
+        .strip_prefix(ancestor)
+        .map_err(|e| EngineError::UnsafePath(e.to_string()))?;
+    Ok(SafePath::resolve_contained(
+        ancestor,
+        &suffix.join(relative),
+    )?)
+}
+
+fn preview_items(
+    candidates: Vec<CandidateItem>,
+    overwrite: bool,
+    cancel: &CancelToken,
+    summary: &mut DownloadSummary,
+) -> Result<Vec<DownloadPreviewItem>, EngineError> {
+    let mut seen: HashSet<DestCollisionKey> = HashSet::new();
+    let mut items = Vec::with_capacity(candidates.len());
+    for cand in candidates {
+        if cancel.is_cancelled() {
+            return Err(EngineError::Canceled);
+        }
+        let destination = cand.final_safe.as_path();
+        let label = format!("{}/{}", cand.peer_id, cand.msg_id);
+        if let Err(err) = check_unique_destination(&mut seen, destination) {
+            summary.failed.push((label, err.to_string()));
+            continue;
+        }
+        if !overwrite && destination.try_exists()? {
+            summary
+                .failed
+                .push((label, destination_exists_error(destination).to_string()));
+            continue;
+        }
+        items.push(DownloadPreviewItem {
+            peer_id: cand.peer_id,
+            message_id: cand.msg_id,
+            destination: destination.to_path_buf(),
+            total_bytes: cand.media.size,
+        });
+    }
+    Ok(items)
+}
+
+fn check_unique_destination(
+    seen: &mut HashSet<DestCollisionKey>,
+    path: &Path,
+) -> Result<(), EngineError> {
+    if seen.insert(dest_collision_key(path)) {
+        Ok(())
+    } else {
+        Err(EngineError::InvalidInput(format!(
+            "duplicate destination '{}' in download batch; include '{{{{ .MessageID }}}}' in template",
+            path.display()
+        )))
+    }
+}
+
+fn destination_exists_error(path: &Path) -> EngineError {
+    EngineError::InvalidInput(format!(
+        "destination '{}' already exists; pass --skip-same to skip matching files or \
+         --overwrite to replace it",
+        path.display()
+    ))
 }
 
 async fn resolve_planned_task_id(
@@ -459,11 +587,8 @@ async fn plan_download_items(
     // concurrent `submit_download` calls cannot observe stale state across the check-then-lock gap.
     for cand in candidates {
         let label = format!("{}/{}", cand.peer_id, cand.msg_id);
-        if !seen_dest_paths.insert(dest_collision_key(cand.final_safe.as_path())) {
-            let err = EngineError::InvalidInput(format!(
-                "duplicate destination '{}' in download batch; include '{{{{ .MessageID }}}}' in template",
-                cand.final_safe.as_path().display()
-            ));
+        if let Err(err) = check_unique_destination(&mut seen_dest_paths, cand.final_safe.as_path())
+        {
             record_failure(summary, &mut first_err, label, err);
             continue;
         }
@@ -503,11 +628,7 @@ async fn plan_download_items(
             false
         };
         if dest_exists {
-            let err = EngineError::InvalidInput(format!(
-                "destination '{}' already exists; pass --skip-same to skip matching files or \
-                 --overwrite to replace it",
-                cand.final_safe.as_path().display()
-            ));
+            let err = destination_exists_error(cand.final_safe.as_path());
             record_failure(summary, &mut first_err, label, err);
             continue;
         }

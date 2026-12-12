@@ -49,14 +49,14 @@ pub use services::chat::{
     ChatDialogRecord, ChatExportOptions, ChatExportSummary, ChatExportType, ChatTopicRecord,
     ChatUsersOptions, ChatUsersSummary, format_chats_json, format_chats_jsonl, format_chats_table,
 };
-pub use services::dl::{DownloadOptions, DownloadSummary, ServeSession};
+pub use services::dl::{DownloadOptions, DownloadPreviewItem, DownloadSummary, ServeSession};
 pub use services::doctor::{
     ConnectivityDiagnostics, DoctorReport, NtpDiagnostics, RedactedConfigReport,
     RedactedProxyReport, SecretDiagnostics, StorageDiagnostics, format_doctor_table,
 };
 pub use services::forward::{ForwardDryRunItem, ForwardMode, ForwardOptions, ForwardSummary};
 pub use services::mime::ext_for_mime;
-pub use services::up::{UploadOptions, UploadSummary, UploadedItemResult};
+pub use services::up::{UploadOptions, UploadPreviewItem, UploadSummary, UploadedItemResult};
 pub use services::update::{
     InstallChannel, NOTICE_STATE_FILE, NodeManager, NodeScope, NoticeState, UpdateApplyResult,
     UpdateCheckResult, UpdateNotice, UpdateNotifier, UpdateOptions, UpdatePublicKey, UpdateRoute,

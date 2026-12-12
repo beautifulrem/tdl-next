@@ -58,6 +58,20 @@ pub struct UploadSummary {
     pub removed_files: Vec<PathBuf>,
 }
 
+/// One planned upload as `EngineHandle::preview_upload` reports it, resolved without
+/// sending media, writing task state, or removing sources.
+#[derive(Debug, Serialize)]
+pub struct UploadPreviewItem {
+    #[serde(serialize_with = "crate::services::serialize_path_display")]
+    pub source_path: PathBuf,
+    pub total_bytes: u64,
+    pub target_peer_id: i64,
+    pub topic_id: Option<i32>,
+    pub batch: usize,
+    pub kind: &'static str,
+    pub thumb_path: Option<String>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct UploadIdemRecord {
     completed: bool,
@@ -70,6 +84,7 @@ pub(crate) async fn submit_upload(
     engine: &EngineHandle,
     opts: UploadOptions,
     cancel: CancelToken,
+    mut preview: Option<&mut Vec<UploadPreviewItem>>,
 ) -> Result<UploadSummary, EngineError> {
     if opts.paths.is_empty() {
         return Err(EngineError::InvalidInput(
@@ -88,7 +103,9 @@ pub(crate) async fn submit_upload(
         ));
     }
     let (include_exts, exclude_exts) = ext_filters(&opts.include_exts, &opts.exclude_exts)?;
-    recover_pending(engine).await?;
+    if preview.is_none() {
+        recover_pending(engine).await?;
+    }
 
     let paths_for_scan = opts.paths;
     let discovered = tokio::task::spawn_blocking(move || {
@@ -124,7 +141,7 @@ pub(crate) async fn submit_upload(
     .map_err(|e| EngineError::Io(format!("upload item preparation task panicked: {e}")))??;
 
     let batches = group_upload_batches(prepared, opts.group);
-    let mut thumbs = if opts.remove {
+    let mut thumbs = if opts.remove && preview.is_none() {
         ThumbRefs::from_batches(&batches)
     } else {
         ThumbRefs::default()
@@ -140,19 +157,23 @@ pub(crate) async fn submit_upload(
         restart: opts.restart,
     };
 
-    for batch in batches {
+    for (batch_index, batch) in batches.into_iter().enumerate() {
         if cancel.is_cancelled() {
             return Err(EngineError::Canceled);
         }
         let idem_key =
             compute_upload_idem_key(&opts.namespace, &target_peer, topic_id, raw_caption, &batch);
-        let _idem_lock = acquire_upload_idem_lock(engine, &idem_key, &cancel).await?;
+        let _idem_lock = if preview.is_none() {
+            acquire_upload_idem_lock(engine, &idem_key, &cancel).await?
+        } else {
+            None
+        };
         if !opts.restart
             && let Some(raw) = engine.storage().get_app_metadata(&idem_key).await?
             && let Ok(rec) = serde_json::from_str::<UploadIdemRecord>(&raw)
             && rec.completed
         {
-            if opts.remove {
+            if opts.remove && preview.is_none() {
                 release_skipped_batch_sources(engine, &batch, &rec, &mut summary.removed_files)
                     .await?;
                 release_skipped_batch_thumbs(
@@ -164,6 +185,25 @@ pub(crate) async fn submit_upload(
                 .await?;
             }
             summary.skipped_idempotent += batch.len();
+            continue;
+        }
+
+        // Dry-run previews report the planned batch without uploading or sending.
+        if let Some(items) = preview.as_mut() {
+            items.extend(batch.into_iter().map(|item| UploadPreviewItem {
+                source_path: item.file.path,
+                total_bytes: item.file.size,
+                target_peer_id: target_peer.id,
+                topic_id,
+                batch: batch_index + 1,
+                kind: match item.kind {
+                    UploadKind::Photo => "photo",
+                    UploadKind::Video(_) => "video",
+                    UploadKind::Audio => "audio",
+                    UploadKind::Document => "document",
+                },
+                thumb_path: item.thumb.map(|t| t.path.display().to_string()),
+            }));
             continue;
         }
 

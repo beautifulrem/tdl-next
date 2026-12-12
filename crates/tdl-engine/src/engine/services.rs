@@ -14,10 +14,10 @@ use crate::services::backup::{BackupOptions, BackupSummary, RecoverOptions};
 use crate::services::chat::{
     ChatDialogRecord, ChatExportOptions, ChatExportSummary, ChatUsersOptions, ChatUsersSummary,
 };
-use crate::services::dl::{DownloadOptions, DownloadSummary, ServeSession};
+use crate::services::dl::{DownloadOptions, DownloadPreviewItem, DownloadSummary, ServeSession};
 use crate::services::doctor::DoctorReport;
 use crate::services::forward::{ForwardOptions, ForwardSummary};
-use crate::services::up::{UploadOptions, UploadSummary};
+use crate::services::up::{UploadOptions, UploadPreviewItem, UploadSummary};
 use crate::transfer_lock::{acquire_shared_transfer_lock, transfer_lock_path};
 
 impl EngineHandle {
@@ -33,7 +33,22 @@ impl EngineHandle {
             &cancel,
         )
         .await?;
-        crate::services::dl::submit_download(self, opts, cancel).await
+        crate::services::dl::submit_download(self, opts, cancel, None).await
+    }
+
+    /// Resolves messages and checks destinations without starting or resetting transfers.
+    /// Runs the same planning pipeline as [`Self::submit_download`] but holds no transfer
+    /// lock and never starts transfers, resets retries, or creates destination files
+    /// (metadata reads may affect caches).
+    pub async fn preview_download(
+        &self,
+        opts: DownloadOptions,
+        cancel: CancelToken,
+    ) -> Result<(Vec<DownloadPreviewItem>, DownloadSummary), EngineError> {
+        let mut items = Vec::new();
+        let summary =
+            crate::services::dl::submit_download(self, opts, cancel, Some(&mut items)).await?;
+        Ok((items, summary))
     }
 
     /// Resolves `dl` sources into a [`ServeSession`], retaining any active [`crate::TakeoutLease`] for `tdl-serve`.
@@ -58,7 +73,21 @@ impl EngineHandle {
             &cancel,
         )
         .await?;
-        crate::services::up::submit_upload(self, opts, cancel).await
+        crate::services::up::submit_upload(self, opts, cancel, None).await
+    }
+
+    /// Resolves batches and checks idempotency without uploading, sending, or removing
+    /// files. Runs the same planning pipeline as [`Self::submit_upload`] but holds no
+    /// transfer or idempotency locks and performs no recovery or removal work.
+    pub async fn preview_upload(
+        &self,
+        opts: UploadOptions,
+        cancel: CancelToken,
+    ) -> Result<(Vec<UploadPreviewItem>, UploadSummary), EngineError> {
+        let mut items = Vec::new();
+        let summary =
+            crate::services::up::submit_upload(self, opts, cancel, Some(&mut items)).await?;
+        Ok((items, summary))
     }
 
     /// Executes the headless `forward` pipeline (`direct` -> `clone` fallback, `--edit`, `--dry-run`,
