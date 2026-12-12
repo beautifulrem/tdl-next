@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Basic group exports now include administrators and bots in the corresponding `chat users` lists.
 - A delayed logout leaves newer session data and transfers intact when a namespace is restored or signed in again while the remote request is pending.
 - An incoming message in the target chat no longer counts as confirmation of an upload or forward.
 - Concurrent logins cannot overwrite the account that finished first. A delayed profile lookup also leaves a restored or logged-out namespace alone.

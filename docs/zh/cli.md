@@ -222,7 +222,7 @@ tdln chat users -c CHAT [OPTIONS]
 - **`chat export`**：以原子方式导出消息记录，供 `tdln dl -f` 和 `tdln fwd --from` 使用：
   - `-c, --chat <CHAT>`（默认 Saved Messages）、`-T, --type <time|id|last>`（默认 `time`）、`-i, --input <INT>`（`time`/`id` 为 `start,end`，顺序不限；`last` 为 `count`）、`--topic <ID>`（别名 `--reply <ID>`）、`-o, --output <FILE>`（默认 `tdln-export.json`）、`--with-content`、`--raw`、`--all`、`--takeout`。
   - 每条导出的消息记录总是包含 `id`、`type` 和 `file`；`--with-content` 会加上 `date`（Unix 时间戳）和 `text`；`--raw` 会加上部分消息元数据（ID、时间戳、文本、计数器和标志），而非完整的 Telegram 对象、媒体描述符或格式实体。根对象带有 `"id"` 以及 `"type"`（`user`、`chat` 或 `channel`；`--topic` 时为链接讨论组的类型），`tdln dl -f`/`fwd --from` 重新导入时会按类型解析。
-- **`chat users`**：将成员分组（`users`、`admins`、`kicked`、`banned`、`bots`）导出到 `-o, --output <FILE>`（默认 `tdln-users.json`），可选 `--raw`。
+- **`chat users`**：将成员分组（`users`、`admins`、`kicked`、`banned`、`bots`）导出到 `-o, --output <FILE>`（默认 `tdln-users.json`），可选 `--raw`。普通群会导出成员、管理员（含群主）和机器人。普通群没有可导出的被踢及被封禁成员列表。
 
 ### tdln backup and tdln recover
 

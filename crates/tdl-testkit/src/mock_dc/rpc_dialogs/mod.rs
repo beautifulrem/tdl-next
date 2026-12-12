@@ -395,14 +395,19 @@ async fn handle_get_full_chat(
     let mut users = Vec::new();
     for uid in uids {
         if let Some(u) = users_map.get(&uid) {
-            participants.push(tl::enums::ChatParticipant::Participant(
-                tl::types::ChatParticipant {
+            participants.push(if uid == self_uid {
+                tl::enums::ChatParticipant::Creator(tl::types::ChatParticipantCreator {
+                    user_id: uid,
+                    rank: None,
+                })
+            } else {
+                tl::enums::ChatParticipant::Participant(tl::types::ChatParticipant {
                     user_id: uid,
                     inviter_id: self_uid,
                     date: 1_700_000_000,
                     rank: None,
-                },
-            ));
+                })
+            });
             users.push(build_tl_user_with(
                 u,
                 self_ids.contains(&uid),

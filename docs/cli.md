@@ -220,7 +220,7 @@ tdln chat users -c CHAT [OPTIONS]
 - **`chat export`**: Exports message history atomically for `tdln dl -f` and `tdln fwd --from`:
   - `-c, --chat <CHAT>` (default Saved Messages), `-T, --type <time|id|last>` (default `time`), `-i, --input <INT>` (`start,end` for `time`/`id`, in either order; `count` for `last`), `--topic <ID>` (alias `--reply <ID>`), `-o, --output <FILE>` (default `tdln-export.json`), `--with-content`, `--raw`, `--all`, `--takeout`.
   - Each exported message record always contains `id`, `type`, and `file`; `--with-content` adds `date` (unix timestamp) and `text`; `--raw` adds selected message metadata (IDs, timestamps, text, counters and flags), not the full Telegram object, media descriptors or formatting entities. The root object carries `"id"` plus a `"type"` of `user`, `chat`, or `channel` (the linked discussion group's kind for `--topic`), which `tdln dl -f`/`fwd --from` honor on re-import.
-- **`chat users`**: Exports participant buckets (`users`, `admins`, `kicked`, `banned`, `bots`) to `-o, --output <FILE>` (default `tdln-users.json`), with optional `--raw`.
+- **`chat users`**: Exports participant buckets (`users`, `admins`, `kicked`, `banned`, `bots`) to `-o, --output <FILE>` (default `tdln-users.json`), with optional `--raw`. For basic groups, the export lists members, administrators (including the creator) and bots. Telegram does not provide kicked or banned lists for these groups.
 
 ### tdln backup and tdln recover
 

@@ -91,7 +91,12 @@ async fn fetch_participant_buckets(
         if cancel.is_cancelled() {
             return Err(EngineError::Canceled);
         }
-        if peer.kind == PeerIdKind::Chat && *bucket_name != "users" {
+        if peer.kind == PeerIdKind::Chat
+            && matches!(
+                filter,
+                ParticipantFilter::Kicked { .. } | ParticipantFilter::Banned { .. }
+            )
+        {
             continue;
         }
         match retry_on_flood_raw(engine, cancel, || {

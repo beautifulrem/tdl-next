@@ -11,6 +11,58 @@ use tdl_testkit::{
 };
 
 #[tokio::test]
+async fn basic_group_exports_creator_and_bot_buckets() {
+    let cluster = MockTelegramCluster::start().await;
+    cluster.seed_default_e2e().await;
+    cluster
+        .seed_chat(MockChatSpec {
+            id: 3101,
+            title: "Basic group".into(),
+            noforwards: false,
+            photo_id: None,
+        })
+        .await;
+    cluster
+        .seed_user_with_flags(
+            MockUserSpec {
+                id: 4201,
+                access_hash: 420_111,
+                username: Some("helperbot".into()),
+                first_name: Some("Helper".into()),
+                last_name: None,
+                phone: None,
+                photo_id: None,
+            },
+            true,
+            false,
+        )
+        .await;
+    cluster.seed_chat_participants(3101, vec![1001, 4201]).await;
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let output = tmp.path().join("group.json");
+    let summary = engine
+        .export_users(
+            ChatUsersOptions {
+                chat: "-3101".into(),
+                output: output.clone(),
+                raw: false,
+            },
+            engine.cancel_token(),
+        )
+        .await
+        .expect("export");
+    assert_eq!(summary.users_count, 2);
+    assert_eq!(summary.bots_count, 1);
+    assert_eq!(summary.admins_count, 1);
+    let json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(output).expect("read")).expect("json");
+    assert_eq!(json["bots"][0]["id"], 4201);
+    assert_eq!(json["admins"][0]["id"], 1001);
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
 async fn protocol_numeric_peer_resolution_bot_api_and_caching() {
     let cluster = MockTelegramCluster::start().await;
     cluster
