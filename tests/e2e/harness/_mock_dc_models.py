@@ -7,7 +7,7 @@ import secrets
 import threading
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Any, Self, SupportsIndex
 from urllib.parse import urlsplit
 
 if TYPE_CHECKING:
@@ -193,13 +193,13 @@ class _TrackedList(list[Any]):
         super().extend(items)
         self._notify()
 
-    def insert(self, index: int, item: Any) -> None:
+    def insert(self, index: SupportsIndex, item: Any) -> None:
         if self._on_item is not None:
             self._on_item(item)
         super().insert(index, item)
         self._notify()
 
-    def pop(self, index: int = -1) -> Any:
+    def pop(self, index: SupportsIndex = -1) -> Any:
         val = super().pop(index)
         self._notify()
         return val

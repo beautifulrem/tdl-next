@@ -196,7 +196,7 @@ class MultiDcMockCluster:
         self._state = _MockClusterState(daemon.http, daemon.dc_ports)
         self._state._populate_local_defaults()
 
-    def start(self, *, startup_timeout: float = 10.0) -> MultiDcMockCluster:
+    def start(self, *, startup_timeout: float = 10.0) -> Self:
         if self._proc is not None:
             return self
 

@@ -87,9 +87,9 @@ class _AuthKeysProxy(UserDict[int, bytes]):
         super().__init__()
         self.data.update(items)
 
-    def __setitem__(self, key_id: int, auth_key: bytes) -> None:
-        kid = int(key_id)
-        raw = bytes(auth_key)
+    def __setitem__(self, key: int, item: bytes) -> None:
+        kid = int(key)
+        raw = bytes(item)
         self.data[kid] = raw
         self._state._local_auth_keys[kid] = raw
         self._state._seed_auth_key_remote(raw, auth_key_id=kid, authorized=True)
@@ -104,21 +104,20 @@ class _ChannelDictProxy(UserDict[int, MockChannel]):
         ch._state = self._state
         self.data[int(cid)] = ch
 
-    def __setitem__(self, key: int, value: MockChannel) -> None:
+    def __setitem__(self, key: int, item: MockChannel) -> None:
         cid = int(key)
-        value._state = self._state
-        self.data[cid] = value
-        self._state._sync_channel(value)
+        self.set_local(cid, item)
+        self._state._sync_channel(item)
         if (
-            value.participants
-            or value.admins is not None
-            or value.kicked is not None
-            or value.banned is not None
-            or value.bots is not None
+            item.participants
+            or item.admins is not None
+            or item.kicked is not None
+            or item.banned is not None
+            or item.bots is not None
         ):
-            self._state._sync_channel_participants(value)
-        if value.topics:
-            self._state._sync_channel_topics(value)
+            self._state._sync_channel_participants(item)
+        if item.topics:
+            self._state._sync_channel_topics(item)
 
 
 class _MessageDictProxy(UserDict[int, _TrackedList]):
@@ -142,9 +141,9 @@ class _MessageDictProxy(UserDict[int, _TrackedList]):
         cid = int(chat_id)
         self.data[cid] = self._wrap_messages(cid, msgs)
 
-    def __setitem__(self, key: int, value: Iterable[MockMessage] | None) -> None:
+    def __setitem__(self, key: int, item: Iterable[MockMessage] | None) -> None:
         cid = int(key)
-        wrapped = self._wrap_messages(cid, value or ())
+        wrapped = self._wrap_messages(cid, item or ())
         self.data[cid] = wrapped
         if wrapped:
             self._state._sync_messages_for_chat(cid)
