@@ -57,7 +57,7 @@ Filter subsets when iterating on a specific subsystem:
 
 | Workload | Median | P95 | Throughput | CPU / GiB | Peak RSS |
 |---|---:|---:|---:|---:|---:|
-| 4 GiB download (`8,192 × 512 KiB`, SHA-256 verified) | 3,056.2 ms | 4,000.7 ms | 1,340.2 MiB/s | 0.67 s | 23.5 MiB |
+| 4 GiB download (`8,192 × 512 KiB`, first and last 4 KiB sampled) | 3,056.2 ms | 4,000.7 ms | 1,340.2 MiB/s | 0.67 s | 23.5 MiB |
 | 1 GiB download (`BoundedDiskWriter` + SHA-256) | 1,778.6 ms | 2,514.1 ms | 575.7 MiB/s | 1.66 s | 16.2 MiB |
 | 1 GiB upload (`BoundedDiskReader` + `saveBigFilePart`) | 55.5 ms | 61.6 ms | 18,466.1 MiB/s | 0.41 s | 15.9 MiB |
 | 64 MiB encrypted MTProto 2.0 loopback | 155.9 ms | 189.2 ms | 410.7 MiB/s | 7.04 s | 93.2 MiB |

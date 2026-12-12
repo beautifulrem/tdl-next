@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use sha2::{Digest as _, Sha256};
 use tdl_core::{AppConfig, ExportStreamParser, FileTemplateContext, TemplateRenderer};
+use tdl_core::{Namespace, TransferKind, TransferTask};
 use tdl_protocol::ProxyConfig;
 use tdl_storage::StorageHandle;
 use tdl_testkit::MockTelegramCluster;
@@ -118,6 +119,12 @@ pub async fn run_sanity() -> Result<(), Box<dyn std::error::Error>> {
     {
         let dir = tmp.path().join("sqlite_sanity");
         let st = StorageHandle::open_in_dir(&dir).await?;
+        let task = TransferTask::new(Namespace::default(), TransferKind::Download, 12_288, 100);
+        st.upsert_task(&task).await?;
+        for offset in [8192, 0] {
+            st.mark_chunk_done(task.id, 12_288, offset, 4096, None, 101)
+                .await?;
+        }
         let val = "x".repeat(512);
         for i in 0..200 {
             st.save_app_metadata(&format!("resume_key_{i:03}"), &val, 1_700_000_000_000)
@@ -131,6 +138,16 @@ pub async fn run_sanity() -> Result<(), Box<dyn std::error::Error>> {
             assert_eq!(got.len(), 512);
         }
         st.shutdown().await?;
+        let reopened = StorageHandle::open_in_dir(&dir).await?;
+        let bitmap = reopened
+            .get_resume_bitmap(task.id)
+            .await?
+            .ok_or("missing persisted bitmap")?;
+        assert_eq!(bitmap.completed_bytes(), 8192);
+        assert!(bitmap.contains_range(0, 4096));
+        assert!(!bitmap.contains_range(4096, 4096));
+        assert!(bitmap.contains_range(8192, 4096));
+        reopened.shutdown().await?;
     }
 
     // 5. ExportStreamParser S10 sanity
