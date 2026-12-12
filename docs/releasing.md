@@ -10,8 +10,8 @@ How **tdl-next** (`tdln`) releases are versioned, built, attested, and published
 
 | Channel | Stable tag (`vX.Y.Z`) | Rolling nightly (`main` after CI) | Pre-release tag (`vX.Y.Z-rc.N`) |
 |---|---|---|---|
-| GitHub Release | Marked as `latest` | Rolling `nightly` (`prerelease`, overwrites assets) | Flagged as `prerelease` |
-| GHCR (`ghcr.io/beautifulrem/tdl-next`) | `:vX.Y.Z` and `:latest` | `:edge` | `:vX.Y.Z-rc.N` only |
+| GitHub Release | `latest` for the newest stable version | Rolling `nightly` (`prerelease`, overwrites assets) | Flagged as `prerelease` |
+| GHCR (`ghcr.io/beautifulrem/tdl-next`) | `:vX.Y.Z` and `:latest` for the newest stable version | `:edge` | `:vX.Y.Z-rc.N` only |
 | npm (`tdl-next`) | Published (`latest` for new versions, `backfill` for older versions) | Not published | Not published |
 | `install.{sh,ps1}` | Default target | Opt-in via `--version nightly` / `-Version nightly` | Opt-in via `--version` / `-Version` |
 | `tdln update` | Default target | Not targeted automatically | Opt-in via `--version` (or fallback if no stable release exists) |
@@ -38,7 +38,7 @@ How **tdl-next** (`tdln`) releases are versioned, built, attested, and published
 
 `release.yml` runs on three triggers:
 - **Push to `main` (after `ci` succeeds via `workflow_run`):** Builds the exact tested commit, force-updates the rolling `nightly` tag and GitHub Pre-release with fresh 5-platform archives, `tdln_checksums.txt`, and SLSA provenance, and pushes `ghcr.io/beautifulrem/tdl-next:edge`. Never dispatches `npm-publish.yml`. An in-progress publication finishes before another one starts. If the tested commit predates the current nightly or its workflows differ from `main` at checkout, the tag and assets stay unchanged.
-- **Push of a `v*` tag:** Publishes a tagged GitHub Release (`prerelease` if the tag contains `-`, otherwise `latest`), SLSA provenance, and GHCR images (`:vX.Y.Z` plus `:latest` for stable tags). Dispatches `npm-publish.yml` **only** for stable `vX.Y.Z` tags.
+- **Push of a `v*` tag:** Publishes a GitHub Release, SLSA provenance and a versioned GHCR image. Tags containing `-` produce prereleases. The newest published stable version gets both GitHub `latest` and GHCR `:latest`. Older stable versions keep their versioned tags. Only stable `vX.Y.Z` releases trigger `npm-publish.yml`.
 - **Manual `workflow_dispatch`:** Executes build, checksum, and container smoke checks as a dry run without publishing.
 
 1. **Cross-platform builds (`[profile.release]`: `lto = "thin"`, `strip = "symbols"`, `codegen-units = 1`):**

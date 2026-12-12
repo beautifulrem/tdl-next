@@ -196,6 +196,7 @@ jobs:
       - name: Compute release metadata
         id: meta
         env:
+          GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
           INPUT_TAG: ${{ inputs.tag }}
           REPO_NAME: ${{ github.repository }}
@@ -205,6 +206,7 @@ jobs:
           set -euo pipefail
           REPO_LC="$(printf '%s' "$REPO_NAME" | tr '[:upper:]' '[:lower:]')"
           IMAGE_REPO="ghcr.io/${REPO_LC}"
+          MAKE_LATEST=false
 
           if [[ "$EVENT_NAME" == "push" && "${GITHUB_REF:-}" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF#refs/tags/}"
@@ -217,7 +219,18 @@ jobs:
             else
               MODE="stable"
               PRERELEASE="false"
-              GHCR_TAGS="$(printf '%s:%s\n%s:latest' "$IMAGE_REPO" "$TAG" "$IMAGE_REPO")"
+              GHCR_TAGS="${IMAGE_REPO}:${TAG}"
+              # A retry or a backfill must not move either latest pointer backwards.
+              PUBLISHED="$(gh api --paginate "repos/$REPO_NAME/releases?per_page=100" \
+                --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name')"
+              NEWEST="$(printf '%s\n' "$PUBLISHED" "$TAG" \
+                | awk '/^v[0-9]+\.[0-9]+\.[0-9]+$/' | sort -V | tail -n 1)"
+              if [[ "$TAG" == "$NEWEST" ]]; then
+                MAKE_LATEST=true
+                GHCR_TAGS="$(printf '%s\n%s:latest' "$GHCR_TAGS" "$IMAGE_REPO")"
+              else
+                echo "::notice::Publishing $TAG without replacing $NEWEST as latest"
+              fi
             fi
             SHOULD_PUBLISH="true"
             OCI_VERSION="$TAG"
@@ -264,6 +277,7 @@ jobs:
             echo "mode=$MODE"
             echo "version_tag=$TAG"
             echo "is_prerelease=$PRERELEASE"
+            echo "make_latest=$MAKE_LATEST"
             echo "should_publish=$SHOULD_PUBLISH"
             echo "target_sha=$TARGET_SHA"
             echo "short_sha=$SHORT_SHA"
@@ -347,7 +361,7 @@ jobs:
         with:
           generate_release_notes: true
           prerelease: ${{ steps.meta.outputs.is_prerelease == 'true' }}
-          make_latest: ${{ steps.meta.outputs.is_prerelease == 'false' && 'true' || 'false' }}
+          make_latest: ${{ steps.meta.outputs.make_latest }}
           fail_on_unmatched_files: true
           files: dist/tdln_*
 

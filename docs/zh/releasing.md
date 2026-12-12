@@ -12,8 +12,8 @@
 
 | 渠道 | 稳定版标签（`vX.Y.Z`） | 滚动 nightly（CI 通过后的 `main`） | 预发布标签（`vX.Y.Z-rc.N`） |
 |---|---|---|---|
-| GitHub Release | 标记为 `latest` | 滚动更新的 `nightly`（`prerelease`，覆盖原有文件） | 标记为 `prerelease` |
-| GHCR（`ghcr.io/beautifulrem/tdl-next`） | `:vX.Y.Z` 和 `:latest` | `:edge` | 仅 `:vX.Y.Z-rc.N` |
+| GitHub Release | 仅最新稳定版标记为 `latest` | 滚动更新的 `nightly`（`prerelease`，覆盖原有文件） | 标记为 `prerelease` |
+| GHCR（`ghcr.io/beautifulrem/tdl-next`） | `:vX.Y.Z`，最新稳定版另加 `:latest` | `:edge` | 仅 `:vX.Y.Z-rc.N` |
 | npm（`tdl-next`） | 发布（新版使用 `latest`，补发旧版使用 `backfill`） | 不发布 | 不发布 |
 | `install.{sh,ps1}` | 默认目标 | 通过 `--version nightly` / `-Version nightly` 主动选用 | 通过 `--version` / `-Version` 主动选用 |
 | `tdln update` | 默认目标 | 不会自动选为目标 | 通过 `--version` 主动选用（没有稳定版时也会作为回退） |
@@ -40,7 +40,7 @@
 
 `release.yml` 有三种触发方式：
 - **推送到 `main`（`ci` 成功后经由 `workflow_run` 触发）**：构建经过测试的那个确切提交，用新构建的 5 个平台的压缩包、`tdln_checksums.txt` 和 SLSA 来源证明强制更新滚动的 `nightly` 标签和 GitHub 预发布版本，并推送 `ghcr.io/beautifulrem/tdl-next:edge`。从不触发 `npm-publish.yml`。 正在发布的任务会先运行完毕。若通过 CI 的提交早于现有的 `nightly`，或其工作流与检出时的 `main` 不同，将保留现有标签与发布文件。
-- **推送 `v*` 标签**：发布对应标签的 GitHub Release（标签含 `-` 时为 `prerelease`，否则为 `latest`）、SLSA 来源证明和 GHCR 镜像（`:vX.Y.Z`，稳定版标签另加 `:latest`）。**仅**在推送稳定版 `vX.Y.Z` 标签时触发 `npm-publish.yml`。
+- **推送 `v*` 标签**：发布 GitHub Release、SLSA 来源证明和带版本标签的 GHCR 镜像。包含 `-` 的标签为预发布版。GitHub 的 `latest` 和 GHCR 的 `:latest` 均指向最新稳定版，补发旧版只保留版本标签。仅稳定版 `vX.Y.Z` 触发 `npm-publish.yml`。
 - **手动 `workflow_dispatch`**：以试运行方式执行构建、校验和核对与容器冒烟检查，不发布任何内容。
 
 1. **跨平台构建（`[profile.release]`：`lto = "thin"`、`strip = "symbols"`、`codegen-units = 1`）**：
