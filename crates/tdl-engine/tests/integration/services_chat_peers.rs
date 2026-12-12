@@ -62,9 +62,7 @@ async fn basic_group_exports_creator_and_bot_buckets() {
     backend.shutdown().await;
 }
 
-#[tokio::test]
-async fn ambiguous_positive_ids_never_pick_a_recipient_by_probe_order() {
-    let cluster = MockTelegramCluster::start().await;
+async fn seed_overlapping_recipients(cluster: &MockTelegramCluster) {
     cluster
         .seed_channel(MockChannelSpec {
             id: 7201,
@@ -89,6 +87,70 @@ async fn ambiguous_positive_ids_never_pick_a_recipient_by_probe_order() {
             photo_id: None,
         })
         .await;
+}
+
+#[tokio::test]
+async fn slowmode_does_not_delay_a_user_with_the_same_id_as_a_channel() {
+    let cluster = MockTelegramCluster::start().await;
+    seed_overlapping_recipients(&cluster).await;
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let upload = |name: &str, recipient: &str| {
+        let file = tmp.path().join(name);
+        std::fs::write(&file, name).expect("payload");
+        UploadOptions {
+            paths: vec![file],
+            chat: Some(recipient.into()),
+            ..Default::default()
+        }
+    };
+    cluster
+        .faults
+        .update(|f| f.next_slowmode_wait = Some(60))
+        .await;
+    let mut rx = engine.subscribe();
+    let stop = engine.cancel_token();
+    let mut channel =
+        Box::pin(engine.submit_upload(upload("channel.bin", "-1000000007201"), stop.clone()));
+    let channel_wait = async {
+        loop {
+            if matches!(
+                rx.recv().await.expect("event"),
+                tdl_engine::EngineEvent::RateLimitWait {
+                    kind: tdl_engine::RateLimitKind::SlowmodeWait,
+                    peer_id: Some(7201),
+                    ..
+                }
+            ) {
+                break;
+            }
+        }
+    };
+    tokio::select! {
+        result = &mut channel => panic!("expected channel slowmode, got {result:?}"),
+        result = tokio::time::timeout(std::time::Duration::from_secs(10), channel_wait) => {
+            result.expect("missing slowmode event");
+        }
+    }
+    let user = engine.submit_upload(upload("user.bin", "user:7201"), engine.cancel_token());
+    let sent = tokio::time::timeout(std::time::Duration::from_secs(5), user)
+        .await
+        .expect("user blocked by channel slowmode")
+        .expect("user upload");
+    assert_eq!(sent.uploaded[0].target.kind, PeerIdKind::User);
+    stop.cancel();
+    let stopped = tokio::time::timeout(std::time::Duration::from_secs(5), channel)
+        .await
+        .expect("slowmode wait ignored cancellation");
+    assert!(matches!(stopped, Err(EngineError::Canceled)));
+    assert_eq!(cluster.sent_records().await.len(), 1);
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
+async fn ambiguous_positive_ids_never_pick_a_recipient_by_probe_order() {
+    let cluster = MockTelegramCluster::start().await;
+    seed_overlapping_recipients(&cluster).await;
     let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
     let path = tmp.path().join("sample.bin");
     std::fs::write(&path, b"test file").expect("source");

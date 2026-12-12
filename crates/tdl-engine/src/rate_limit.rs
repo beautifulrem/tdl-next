@@ -4,6 +4,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use tdl_core::TransferId;
+use tdl_protocol::{PeerIdKind, PeerRefData};
 
 use crate::CancelToken;
 use crate::error::EngineError;
@@ -26,7 +27,7 @@ struct CooldownEntry {
 #[derive(Debug, Default)]
 pub struct CooldownRegistry {
     dc_cooldowns: Mutex<HashMap<i32, CooldownEntry>>,
-    peer_cooldowns: Mutex<HashMap<i64, CooldownEntry>>,
+    peer_cooldowns: Mutex<HashMap<(PeerIdKind, i64), CooldownEntry>>,
 }
 
 impl CooldownRegistry {
@@ -51,12 +52,17 @@ impl CooldownRegistry {
     }
 
     /// Records a per-peer `SLOWMODE_WAIT_X` cooldown.
-    pub fn record_slowmode(&self, peer_id: i64, seconds: u32) -> i64 {
+    pub fn record_slowmode(&self, peer: &PeerRefData, seconds: u32) -> i64 {
         let mut guard = self
             .peer_cooldowns
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        insert_monotonic(&mut guard, peer_id, seconds, RateLimitKind::SlowmodeWait)
+        insert_monotonic(
+            &mut guard,
+            (peer.kind, peer.id),
+            seconds,
+            RateLimitKind::SlowmodeWait,
+        )
     }
 
     async fn wait_cooldown_ready<K: Eq + Hash + Copy>(
@@ -125,23 +131,23 @@ impl CooldownRegistry {
         .await
     }
 
-    /// Waits cooperatively until `peer_id` has no active slowmode cooldown, or returns `Canceled`.
+    /// Waits for this peer's cooldown, independent of its current access hash.
     pub async fn wait_slowmode_ready(
         &self,
-        peer_id: i64,
+        peer: &PeerRefData,
         task_id: Option<TransferId>,
         cancel: &CancelToken,
         bus: &EngineEventBus,
     ) -> Result<(), EngineError> {
         Self::wait_cooldown_ready(
             &self.peer_cooldowns,
-            peer_id,
+            (peer.kind, peer.id),
             cancel,
             bus,
             |entry, wait_seconds| EngineEvent::RateLimitWait {
                 task_id,
                 dc_id: None,
-                peer_id: Some(peer_id),
+                peer_id: Some(peer.id),
                 wait_seconds,
                 premium: false,
                 kind: RateLimitKind::SlowmodeWait,
@@ -158,7 +164,7 @@ impl CooldownRegistry {
         collect_active_cooldowns(&self.dc_cooldowns, now, &mut out, |dc_id| {
             (Some(dc_id), None)
         });
-        collect_active_cooldowns(&self.peer_cooldowns, now, &mut out, |peer_id| {
+        collect_active_cooldowns(&self.peer_cooldowns, now, &mut out, |(_, peer_id)| {
             (None, Some(peer_id))
         });
         out
@@ -320,8 +326,15 @@ mod tests {
         let d3 = reg.record_dc_flood(2, 10, true);
         assert!(d3 >= d1);
 
-        let sm = reg.record_slowmode(999, 4);
+        let mut peer = PeerRefData {
+            kind: PeerIdKind::Channel,
+            id: 999,
+            access_hash: Some(10),
+        };
+        let sm = reg.record_slowmode(&peer, 4);
         assert!(sm > 0);
+        peer.access_hash = Some(20);
+        assert_eq!(reg.record_slowmode(&peer, 1), sm);
         let active = reg.active_cooldowns();
         assert_eq!(active.len(), 2);
 

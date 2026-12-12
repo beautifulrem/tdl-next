@@ -246,7 +246,7 @@ pub(crate) async fn submit_forward(
                 silent: opts.silent,
                 reply_to_topic_id: topic_id,
             };
-            match retry_on_flood_and_slowmode_raw(engine, target_peer.id, &cancel, || {
+            match retry_on_flood_and_slowmode_raw(engine, &target_peer, &cancel, || {
                 engine.backend().forward_messages(req.clone())
             })
             .await?
@@ -453,7 +453,7 @@ async fn clone_text_messages(
             reply_to_topic_id: target.topic_id,
             silent: opts.silent,
         };
-        let ids = retry_on_flood_and_slowmode(engine, target.peer.id, cancel, || {
+        let ids = retry_on_flood_and_slowmode(engine, target.peer, cancel, || {
             engine.backend().send_text_message(req.clone())
         })
         .await?;
@@ -499,7 +499,7 @@ async fn try_clone_existing_media(
             silent: opts.silent,
             items,
         };
-        match retry_on_flood_and_slowmode_raw(engine, target.peer.id, cancel, || {
+        match retry_on_flood_and_slowmode_raw(engine, target.peer, cancel, || {
             engine.backend().send_existing_media(req.clone())
         })
         .await?
@@ -687,7 +687,7 @@ async fn clone_media_via_staging(
                 silent: opts.silent,
                 items: descriptors,
             };
-            let batch_ids = retry_on_flood_and_slowmode(engine, target.peer.id, cancel, || {
+            let batch_ids = retry_on_flood_and_slowmode(engine, target.peer, cancel, || {
                 engine.backend().send_media(req.clone())
             })
             .await?;

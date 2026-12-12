@@ -546,7 +546,7 @@ async fn upload_and_send_batch(
         .await?;
 
     let uncertain = AtomicBool::new(false);
-    let send = retry_on_flood_and_slowmode(engine, ctx.target_peer.id, cancel, || async {
+    let send = retry_on_flood_and_slowmode(engine, ctx.target_peer, cancel, || async {
         uncertain.store(true, Ordering::Relaxed);
         let result = engine.backend().send_media(send_req.clone()).await;
         if matches!(

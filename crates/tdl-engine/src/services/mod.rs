@@ -224,7 +224,7 @@ pub(crate) fn deleted_messages_notice(skipped: usize, ids: &[String]) -> String 
 
 async fn retry_rpc_raw<F, Fut, T>(
     engine: &EngineHandle,
-    slowmode_peer_id: Option<i64>,
+    slowmode_peer: Option<&PeerRefData>,
     cancel: &CancelToken,
     mut op: F,
 ) -> Result<Result<T, ProtocolError>, EngineError>
@@ -246,11 +246,11 @@ where
             .cooldowns()
             .wait_dc_ready(home_dc, None, cancel, engine.pool().bus())
             .await?;
-        if let Some(peer_id) = slowmode_peer_id {
+        if let Some(peer) = slowmode_peer {
             engine
                 .pool()
                 .cooldowns()
-                .wait_slowmode_ready(peer_id, None, cancel, engine.pool().bus())
+                .wait_slowmode_ready(peer, None, cancel, engine.pool().bus())
                 .await?;
         }
         let outcome = tokio::select! {
@@ -261,16 +261,16 @@ where
             Ok(val) => return Ok(Ok(val)),
             Err(err) => err,
         };
-        if let (Some(peer_id), ProtocolError::SlowmodeWait { seconds }) = (slowmode_peer_id, &err) {
+        if let (Some(peer), ProtocolError::SlowmodeWait { seconds }) = (slowmode_peer, &err) {
             slowmode_attempts += 1;
             if slowmode_attempts > max_retries {
                 return Ok(Err(err));
             }
-            engine.pool().cooldowns().record_slowmode(peer_id, *seconds);
+            engine.pool().cooldowns().record_slowmode(peer, *seconds);
             engine
                 .pool()
                 .cooldowns()
-                .wait_slowmode_ready(peer_id, None, cancel, engine.pool().bus())
+                .wait_slowmode_ready(peer, None, cancel, engine.pool().bus())
                 .await?;
             continue;
         }
@@ -318,7 +318,7 @@ where
 /// Retries a peer-targeted send/forward RPC on both DC `FloodWait` and per-peer `SlowmodeWait`.
 pub(crate) async fn retry_on_flood_and_slowmode_raw<F, Fut, T>(
     engine: &EngineHandle,
-    peer_id: i64,
+    peer: &PeerRefData,
     cancel: &CancelToken,
     op: F,
 ) -> Result<Result<T, ProtocolError>, EngineError>
@@ -326,14 +326,14 @@ where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<T, ProtocolError>>,
 {
-    retry_rpc_raw(engine, Some(peer_id), cancel, op).await
+    retry_rpc_raw(engine, Some(peer), cancel, op).await
 }
 
 /// Retries a peer-targeted send/forward RPC on DC `FloodWait` and per-peer `SlowmodeWait`,
 /// converting remaining protocol errors into [`EngineError`].
 pub(crate) async fn retry_on_flood_and_slowmode<F, Fut, T>(
     engine: &EngineHandle,
-    peer_id: i64,
+    peer: &PeerRefData,
     cancel: &CancelToken,
     op: F,
 ) -> Result<T, EngineError>
@@ -341,7 +341,7 @@ where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<T, ProtocolError>>,
 {
-    match retry_on_flood_and_slowmode_raw(engine, peer_id, cancel, op).await? {
+    match retry_on_flood_and_slowmode_raw(engine, peer, cancel, op).await? {
         Ok(val) => Ok(val),
         Err(err) => Err(EngineError::from(err)),
     }
