@@ -174,7 +174,7 @@ pub struct InMemBackend {
     default_file_size: u64,
     file_sizes: HashMap<i64, u64>,
     payload_override: Option<Arc<Vec<u8>>>,
-    messages: HashMap<(i64, i32), MessageSummary>,
+    messages: HashMap<(PeerIdKind, i64, i32), MessageSummary>,
     faults: InMemFaultConfig,
     in_flight: Arc<AtomicUsize>,
     get_file_calls: AtomicU64,
@@ -294,7 +294,7 @@ impl InMemBackend {
             noforwards: false,
             entities: Vec::new(),
         };
-        self.messages.insert((peer.id, msg_id), msg);
+        self.messages.insert((peer.kind, peer.id, msg_id), msg);
     }
 
     pub fn uploaded_parts(&self) -> u64 {
@@ -367,7 +367,7 @@ impl MtprotoBackend for InMemBackend {
         }
         let mut out = Vec::with_capacity(ids.len());
         for &id in ids {
-            if let Some(msg) = self.messages.get(&(peer.id, id)) {
+            if let Some(msg) = self.messages.get(&(peer.kind, peer.id, id)) {
                 out.push(msg.clone());
             }
         }
@@ -760,6 +760,37 @@ impl MediaPool for InMemBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn seeded_messages_use_the_peer_kind_and_id() {
+        let mut backend = InMemBackend::new(1024);
+        let user = PeerRefData {
+            id: 42,
+            kind: PeerIdKind::User,
+            access_hash: Some(10),
+        };
+        let channel = PeerRefData {
+            kind: PeerIdKind::Channel,
+            access_hash: Some(20),
+            ..user.clone()
+        };
+        backend.seed_message(user.clone(), 7, 101, 1024, "user.bin");
+        assert!(
+            backend
+                .get_messages(&channel, &[7])
+                .await
+                .expect("unseeded channel")
+                .is_empty()
+        );
+        backend.seed_message(channel.clone(), 7, 102, 1024, "channel.bin");
+        for (peer, expected) in [(user, 101), (channel, 102)] {
+            let messages = backend.get_messages(&peer, &[7]).await.expect("messages");
+            assert_eq!(messages[0].peer, peer);
+            assert!(
+                matches!(messages[0].media.as_ref().expect("media").location, FileLocation::Document { id, .. } if id == expected)
+            );
+        }
+    }
 
     #[tokio::test]
     async fn get_file_chunk_rejects_chunk_specs_the_real_backend_rejects() {
