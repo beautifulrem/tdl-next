@@ -18,8 +18,9 @@ use crate::models::{CachedPeerRecord, DcEndpointRecord, NamespaceRecord};
 
 pub(crate) use actor::{enforce_sidecar_permissions_or_warn, run_writer_actor};
 pub(crate) use session::{
-    delete_app_metadata_tx, delete_namespace_tx, import_prepared_tx, save_app_metadata_tx,
-    save_dc_endpoints_tx, save_session_split_tx, upsert_namespace_profile_tx, upsert_peers_tx,
+    backfill_profile_tx, delete_app_metadata_tx, delete_namespace_tx, import_prepared_tx,
+    save_app_metadata_tx, save_dc_endpoints_tx, save_session_split_tx, upsert_namespace_profile_tx,
+    upsert_peers_tx,
 };
 pub(crate) use tasks::{
     claim_task_running_tx, reset_bitmap_tx, update_task_destination_tx, update_task_media_tx,

@@ -130,24 +130,19 @@ pub fn format_accounts_jsonl(accounts: &[AccountSummary]) -> Result<String, Engi
 /// never recorded (as after a Telegram Desktop `tdata` import).
 pub(crate) async fn backfill_profile(engine: &EngineHandle) -> Result<(), EngineError> {
     let ns = &engine.config().app.namespace;
-    let Some(mut rec) = engine.storage().get_namespace(ns).await? else {
+    let Some(rec) = engine.storage().get_namespace(ns).await? else {
         return Ok(());
     };
-    if rec.username.is_some() || rec.first_name.is_some() {
+    if rec.user_id.is_none() || rec.username.is_some() || rec.first_name.is_some() {
         return Ok(());
     }
     let Some(user) = engine.backend().get_self_user().await? else {
         return Ok(());
     };
-    if rec.user_id.is_some_and(|id| id != user.id) {
-        return Ok(());
-    }
-    rec.username = user.username;
-    rec.first_name = user.first_name;
-    rec.last_name = user.last_name;
-    rec.is_bot = user.is_bot;
-    rec.updated_at_ms = crate::scheduler::now_unix_ms();
-    engine.storage().upsert_namespace_profile(rec).await?;
+    engine
+        .storage()
+        .backfill_profile(ns, user, crate::scheduler::now_unix_ms())
+        .await?;
     Ok(())
 }
 

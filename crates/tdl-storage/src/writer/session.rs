@@ -57,6 +57,30 @@ pub(crate) fn upsert_namespace_profile_tx(
     with_immediate_tx(conn, |tx| upsert_namespace_profile_in_tx(tx, rec))
 }
 
+pub(crate) fn backfill_profile_tx(
+    conn: &mut Connection,
+    namespace: &Namespace,
+    user: &tdl_protocol::UserSummary,
+    now_ms: i64,
+) -> Result<(), StorageError> {
+    // The RPC that supplied this profile may have raced a logout or a restore.
+    conn.prepare_cached(
+        "UPDATE namespaces
+         SET username = ?1, first_name = ?2, last_name = ?3, is_bot = ?4, updated_at_ms = ?5
+         WHERE namespace = ?6 AND user_id = ?7 AND username IS NULL AND first_name IS NULL;",
+    )?
+    .execute(params![
+        user.username,
+        user.first_name,
+        user.last_name,
+        user.is_bot,
+        now_ms,
+        namespace.as_str(),
+        user.id,
+    ])?;
+    Ok(())
+}
+
 fn delete_namespace_upload_idem_in_tx(tx: &Connection, ns: &Namespace) -> Result<(), StorageError> {
     let lower = format!("upload_idem:{}:", ns.as_str());
     let upper = format!("upload_idem:{};", ns.as_str());

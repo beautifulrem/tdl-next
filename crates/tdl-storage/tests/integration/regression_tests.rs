@@ -342,6 +342,55 @@ async fn contacts_hash_does_not_inject_zero_id_peer_and_roundtrips_via_export() 
 }
 
 #[tokio::test]
+async fn profile_backfill_cannot_recreate_or_overwrite_an_account() {
+    let tmp = tempdir().expect("tempdir");
+    let storage = StorageHandle::open_in_dir(tmp.path()).await.expect("open");
+    let ns = Namespace::default();
+    let fill = |id, name: &str| {
+        storage.backfill_profile(
+            &ns,
+            tdl_protocol::UserSummary {
+                id,
+                access_hash: None,
+                phone: None,
+                username: Some(name.into()),
+                first_name: None,
+                last_name: None,
+                is_bot: false,
+            },
+            200,
+        )
+    };
+    fill(1001, "stale")
+        .await
+        .expect("late response after logout");
+    assert!(storage.get_namespace(&ns).await.expect("query").is_none());
+    let mut current = tdl_storage::NamespaceRecord::new(ns.clone(), "builtin", None, 4, 100);
+    current.user_id = Some(2002);
+    storage
+        .upsert_namespace_profile(current.clone())
+        .await
+        .expect("seed");
+    fill(1001, "stale")
+        .await
+        .expect("late response after restore");
+    assert_eq!(
+        storage.get_namespace(&ns).await.expect("query").as_ref(),
+        Some(&current)
+    );
+    fill(2002, "current").await.expect("same account");
+    fill(2002, "old").await.expect("out-of-order response");
+    let record = storage
+        .get_namespace(&ns)
+        .await
+        .expect("query")
+        .expect("present");
+    assert_eq!(record.username.as_deref(), Some("current"));
+    assert_eq!(record.home_dc, 4);
+    storage.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
 async fn user_switch_and_secretless_recover_purge_stale_peers_secrets_and_updates() {
     let tmp = tempdir().expect("tempdir");
     let dir = tmp.path().join("store");

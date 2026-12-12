@@ -278,6 +278,20 @@ impl StorageHandle {
             .await
     }
 
+    /// Fills missing names only for the current owner, without recreating a deleted namespace.
+    pub async fn backfill_profile(
+        &self,
+        namespace: &Namespace,
+        user: tdl_protocol::UserSummary,
+        now_ms: i64,
+    ) -> Result<(), StorageError> {
+        let namespace = namespace.clone();
+        self.run_write(move |conn, _| {
+            crate::writer::backfill_profile_tx(conn, &namespace, &user, now_ms)
+        })
+        .await
+    }
+
     /// Lists all persisted namespaces sorted lexicographically.
     pub async fn list_namespaces(&self) -> Result<Vec<NamespaceRecord>, StorageError> {
         self.inner.read_pool.query(query_all_namespaces).await
