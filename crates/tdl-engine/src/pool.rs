@@ -219,13 +219,7 @@ impl DcPoolCoordinator {
         &self.bus
     }
 
-    /// Acquires a size-classified `appConfig` queue slot and then a global task slot (`limit`),
-    /// so saturation of one queue class never holds global slots and starves the other.
-    pub async fn acquire_task_slot(
-        &self,
-        total_bytes: Option<u64>,
-        cancel: &CancelToken,
-    ) -> Result<TaskSlotPermit, EngineError> {
+    pub(crate) async fn ensure_queue_hints(&self, cancel: &CancelToken) -> Result<(), EngineError> {
         tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(EngineError::Canceled),
@@ -238,6 +232,17 @@ impl DcPoolCoordinator {
             }
         }
 
+        Ok(())
+    }
+
+    /// Acquires a size-classified `appConfig` queue slot and then a global task slot (`limit`),
+    /// so saturation of one queue class never holds global slots and starves the other.
+    pub async fn acquire_task_slot(
+        &self,
+        total_bytes: Option<u64>,
+        cancel: &CancelToken,
+    ) -> Result<TaskSlotPermit, EngineError> {
+        self.ensure_queue_hints(cancel).await?;
         let is_large = total_bytes.is_some_and(|sz| sz > BIG_FILE_THRESHOLD);
         let gate = if is_large {
             &self.large_queue_gate

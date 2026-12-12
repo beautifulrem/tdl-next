@@ -2,7 +2,7 @@ pub(crate) mod rewrite;
 mod serve;
 pub(super) mod sources;
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -620,6 +620,8 @@ struct DownloadBatchShared {
     takeout: Option<Arc<TakeoutLease>>,
 }
 
+type BatchResult = (usize, String, Result<KernelDownloadResult, EngineError>);
+
 async fn run_download_batch(
     engine: &EngineHandle,
     opts: &DownloadOptions,
@@ -644,16 +646,44 @@ async fn run_download_batch(
             .then(|| Arc::new(std::sync::Mutex::new(skipped))),
         takeout: takeout_lease,
     });
-    let mut join_set: JoinSet<(String, Result<KernelDownloadResult, EngineError>)> = JoinSet::new();
-    let mut planned = planned.into_iter().enumerate();
+    let mut join_set: JoinSet<BatchResult> = JoinSet::new();
+    // Keep FIFO order within each class. Prefer the earliest item unless its
+    // class already fills its quota and the other class has room to run.
+    let mut queues = [VecDeque::new(), VecDeque::new()];
+    let mut dispatched = [0usize; 2];
+    for (index, item) in planned.into_iter().enumerate() {
+        let large = concurrency > 1
+            && !opts.desc
+            && item
+                .media
+                .size
+                .is_some_and(|size| size > tdl_core::BIG_FILE_THRESHOLD);
+        queues[usize::from(large)].push_back((index, item));
+    }
+    if queues.iter().all(|q| !q.is_empty()) {
+        engine.pool().ensure_queue_hints(cancel).await?;
+    }
     // Stops the items still running when the batch is canceled, without canceling the caller.
     let batch_cancel = cancel.child_token();
 
     loop {
         while join_set.len() < concurrency {
-            let Some((idx, item)) = planned.next() else {
+            let (small, large) = engine.pool().queue_limits();
+            let limits = [small, large];
+            let next = queues
+                .iter()
+                .enumerate()
+                .filter_map(|(class, queue)| {
+                    let (index, _) = queue.front()?;
+                    Some((dispatched[class] >= limits[class], *index, class))
+                })
+                .min();
+            let Some((_, idx, class)) = next else {
                 break;
             };
+            let (_, item) = queues[class]
+                .pop_front()
+                .expect("selected a nonempty queue");
             if cancel.is_cancelled() {
                 return Err(cancel_batch(&batch_cancel, &mut join_set).await);
             }
@@ -669,21 +699,25 @@ async fn run_download_batch(
             let batch_shared = Arc::clone(&shared);
             let item_cancel = batch_cancel.clone();
             let item_key = format!("{}/{}", item.peer_id, item.msg_id);
+            dispatched[class] += 1;
             join_set.spawn(async move {
                 let res = run_download_item(batch_shared, item, item_cancel).await;
-                (item_key, res)
+                (class, item_key, res)
             });
         }
 
         let Some(joined) = join_set.join_next().await else {
             break;
         };
+        if let Ok((class, ..)) = &joined {
+            dispatched[*class] -= 1;
+        }
         match joined {
-            Ok((_, Ok(res))) => summary.completed.push(res),
-            Ok((_, Err(EngineError::Canceled))) => {
+            Ok((_, _, Ok(res))) => summary.completed.push(res),
+            Ok((_, _, Err(EngineError::Canceled))) => {
                 return Err(cancel_batch(&batch_cancel, &mut join_set).await);
             }
-            Ok((key, Err(err))) => record_failure(summary, first_err, key, err),
+            Ok((_, key, Err(err))) => record_failure(summary, first_err, key, err),
             Err(join_err) => record_failure(
                 summary,
                 first_err,
@@ -754,12 +788,12 @@ async fn run_download_item(
 /// aborting them mid-transfer.
 async fn cancel_batch(
     batch_cancel: &CancelToken,
-    join_set: &mut JoinSet<(String, Result<KernelDownloadResult, EngineError>)>,
+    join_set: &mut JoinSet<BatchResult>,
 ) -> EngineError {
     batch_cancel.cancel();
     let mut result = EngineError::Canceled;
     while let Some(joined) = join_set.join_next().await {
-        if let Ok((_, Err(err @ EngineError::Storage(_)))) = joined {
+        if let Ok((_, _, Err(err @ EngineError::Storage(_)))) = joined {
             result = err;
         }
     }

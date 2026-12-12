@@ -372,6 +372,95 @@ async fn dl_mixed_partial_batch_returns_summary_while_total_failure_errors() {
 }
 
 #[tokio::test]
+async fn saturated_large_queue_does_not_block_a_later_small_download() {
+    use std::sync::Arc;
+    use tdl_core::{BIG_FILE_THRESHOLD, PeerIdKind, PeerRefData};
+    use tdl_engine::EngineConfig;
+    use tdl_testkit::InMemBackend;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let state = tmp.path().join("state");
+    let mut backend = InMemBackend::new(4096);
+    let peer = PeerRefData {
+        id: 7401,
+        kind: PeerIdKind::Channel,
+        access_hash: Some(555),
+    };
+    let large = BIG_FILE_THRESHOLD + 4096;
+    for id in 1..=4 {
+        let size = if id == 4 { 4096 } else { large };
+        backend.seed_message(
+            peer.clone(),
+            id,
+            i64::from(id),
+            size,
+            &format!("item-{id}.bin"),
+        );
+    }
+    let config = EngineConfig::from_app_config(AppConfig {
+        data_dir: state.clone(),
+        limit: 3,
+        threads: 1,
+        ..Default::default()
+    })
+    .expect("config");
+    let engine = crate::common::open_engine(&state, config, &Arc::new(backend)).await;
+    let token = engine.cancel_token();
+    let first = engine
+        .pool()
+        .acquire_task_slot(Some(large), &token)
+        .await
+        .expect("first large");
+    let second = engine
+        .pool()
+        .acquire_task_slot(Some(large), &token)
+        .await
+        .expect("second large");
+    let out = tmp.path().join("batch");
+    let opts = DownloadOptions {
+        dir: out.clone(),
+        template: "{{ .FileName }}".into(),
+        sources: (1..=4)
+            .map(|id| format!("https://t.me/c/7401/{id}"))
+            .collect(),
+        ..Default::default()
+    };
+    let mut rx = engine.subscribe();
+    let stop = token.child_token();
+    let batch = tokio::spawn({
+        let engine = engine.clone();
+        let cancel = stop.clone();
+        async move { engine.submit_download(opts, cancel).await }
+    });
+    let completed = tokio::time::timeout(Duration::from_secs(4), async {
+        while let Ok(event) = rx.recv().await {
+            if matches!(
+                event,
+                EngineEvent::TaskStateChanged {
+                    to: TransferState::Completed,
+                    ..
+                }
+            ) {
+                return;
+            }
+        }
+    })
+    .await;
+    stop.cancel();
+    let result = batch.await.expect("join");
+    drop((first, second));
+    completed.expect("the free slot must be used before either large transfer finishes");
+    assert_eq!(
+        std::fs::metadata(out.join("item-4.bin"))
+            .expect("small file")
+            .len(),
+        4096
+    );
+    assert!(matches!(result, Err(EngineError::Canceled)));
+    engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
 async fn stopping_a_batch_pauses_every_running_item() {
     let cluster = MockTelegramCluster::start().await;
     cluster
