@@ -178,6 +178,28 @@ def test_rewrite_conflict_reuses_staging(runner: TdlRunner, sandbox: Sandbox) ->
                     e.rpc_name == "upload.getFile" for e in cluster.state.audit_log
                 )
 
+        if os.name == "posix" and os.geteuid() != 0:
+            # The new process can verify the staged bytes, but cannot open
+            # them for writing. The failure still reports the verified count.
+            (staging,) = part_files(out_dir)
+            staging.chmod(0o444)
+            try:
+                read_only = runner.run(
+                    [*args, "--overwrite", "--progress-jsonl"], env=env
+                )
+            finally:
+                staging.chmod(0o600)
+            assert read_only.returncode != 0
+            failed_events = [
+                event
+                for event in map(json.loads, read_only.stderr.splitlines())
+                if event.get("type") == "progress" and event.get("state") == "failed"
+            ]
+            assert failed_events and all(
+                e["bytes_done"] == e["total_bytes"] == 65_536 for e in failed_events
+            ), failed_events
+            assert target.read_bytes() == b"old"
+
         original = out_dir / "file.bin"
         original.write_bytes(b"keep this file")
         cluster.state.audit_log.clear()

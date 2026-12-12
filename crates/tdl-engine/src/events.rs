@@ -298,10 +298,10 @@ impl EngineEventBus {
             reason: None,
             at_ms: task.updated_at_ms,
         });
-        if previous.is_some_and(|old| {
-            old.snapshot.bytes_done != snapshot.bytes_done
-                || old.snapshot.total_bytes != total_bytes
-        }) {
+        // A fresh subscriber has only seen TaskAdded's zero counters. Publish
+        // verified bytes before opening the writer, even if the previous
+        // attempt had the same counts. A new attempt also clears stale rates.
+        if snapshot.bytes_done > 0 || previous.is_some() {
             let _ = self.tx.send(EngineEvent::TransferProgress(snapshot));
         }
     }
@@ -452,6 +452,43 @@ mod tests {
             active_workers: 2,
             target_workers: 4,
             updated_at_ms: bytes_done as i64,
+        }
+    }
+
+    #[test]
+    fn resumed_claim_announces_verified_bytes_before_the_first_worker_update() {
+        let bus = EngineEventBus::new(16, Duration::from_secs(60));
+        let mut task = TransferTask::new(Namespace::default(), TransferKind::Download, 8192, 100);
+        task.state = TransferState::Running;
+        task.bitmap.mark_range_done(0, 4096);
+        for previous in [TransferState::Paused, TransferState::Failed] {
+            let mut rx = bus.subscribe();
+            bus.begin_attempt(&task, previous, 8192, None);
+            bus.emit(EngineEvent::TaskStateChanged {
+                task_id: task.id,
+                from: Some(TransferState::Running),
+                to: TransferState::Failed,
+                reason: None,
+                at_ms: task.updated_at_ms + 1,
+            });
+            assert!(matches!(rx.try_recv(), Ok(EngineEvent::TaskAdded { .. })));
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(EngineEvent::TaskStateChanged {
+                    to: TransferState::Running,
+                    ..
+                })
+            ));
+            assert!(matches!(rx.try_recv(), Ok(EngineEvent::TransferProgress(p))
+                if p.bytes_done == 4096 && p.total_bytes == 8192 && p.active_workers == 0));
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(EngineEvent::TaskStateChanged {
+                    to: TransferState::Failed,
+                    ..
+                })
+            ));
+            task.updated_at_ms += 2;
         }
     }
 

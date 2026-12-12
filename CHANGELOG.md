@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Resumed transfers report verified bytes to fresh progress listeners even if the first write or worker setup fails.
 - The CLI and TUI now share a single daily reminder for each new release, even when another terminal is waiting for an answer.
 - Album downloads and forwards now include adjacent messages when history arrives in short descending pages, including the highest valid message ID.
 - `dl --skip-same --rewrite-ext` now checks the rewritten name using the destination filesystem’s case and Unicode rules, preserving matching files even with `--overwrite`.
