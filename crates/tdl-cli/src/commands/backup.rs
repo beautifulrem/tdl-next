@@ -5,15 +5,15 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicI32;
 
 use tdl_core::{AppConfig, Namespace, format_binary_bytes};
-use tdl_engine::{BackupOptions, CancelToken, RecoverOptions};
+use tdl_engine::{BackupOptions, CancelToken, EngineConfig, RecoverOptions, recover_backup};
 use tdl_storage::has_encrypted_backup_magic;
 use zeroize::Zeroizing;
 
 use crate::cli::{BackupArgs, RecoverArgs};
 use crate::commands::{
-    interrupted_signal, run_cancellable, shutdown_after_run, spawn_cancel_watcher,
+    finish_command, interrupted_signal, run_cancellable, shutdown_after_run, spawn_cancel_watcher,
 };
-use crate::config::{BootstrapPreset, bootstrap};
+use crate::config::{BootstrapPreset, bootstrap, open_local_stores};
 use crate::exit_code::{CliError, CliExit};
 use crate::output::{OutputConfig, write_json, write_stdout_line};
 use crate::prompt::prompt_password_cancellable;
@@ -168,17 +168,22 @@ pub async fn run_recover(
         return Err(CliError::Signal(sig));
     }
 
-    let boot = bootstrap(app, BootstrapPreset::Session, &cancel, &local_sig).await?;
-
+    let config = EngineConfig::from_app_config(app)?;
+    let (storage, secrets) = open_local_stores(&config.app, &cancel).await?;
     let res: Result<CliExit, CliError> = async {
         let report = run_cancellable(
             &cancel,
             &local_sig,
-            boot.engine.recover(RecoverOptions {
-                file: args.file,
-                passphrase,
-                max_uncompressed_bytes: None,
-            }),
+            recover_backup(
+                &config,
+                &storage,
+                &secrets,
+                RecoverOptions {
+                    file: args.file,
+                    passphrase,
+                    max_uncompressed_bytes: None,
+                },
+            ),
         )
         .await?;
 
@@ -200,5 +205,5 @@ pub async fn run_recover(
     }
     .await;
 
-    shutdown_after_run(boot, &local_sig, res).await
+    finish_command(async { Ok(storage.shutdown().await?) }, &local_sig, res).await
 }

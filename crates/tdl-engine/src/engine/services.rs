@@ -205,7 +205,7 @@ impl EngineHandle {
 
     /// Restores a `.backup.tdln` or encrypted `.backup.tdln.enc` archive into SQLite + `SecretStore`.
     pub async fn recover(&self, opts: RecoverOptions) -> Result<RecoverReport, EngineError> {
-        crate::services::backup::recover(self, opts).await
+        crate::recover_backup(self.config(), self.storage(), self.secrets(), opts).await
     }
 
     /// Collects secret-free diagnostics across config, SQLite, secrets, pool, NTP, and DCs.

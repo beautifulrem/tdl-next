@@ -162,15 +162,23 @@ pub async fn shutdown_after_run<T>(
     local_sig: &AtomicI32,
     res: Result<T, CliError>,
 ) -> Result<T, CliError> {
+    finish_command(boot.shutdown(), local_sig, res).await
+}
+
+async fn finish_command<T>(
+    shutdown: impl Future<Output = Result<(), CliError>>,
+    local_sig: &AtomicI32,
+    res: Result<T, CliError>,
+) -> Result<T, CliError> {
     if let Some(sig) = interrupted_signal(local_sig) {
-        let _ = boot.shutdown_bounded(SIGNAL_SHUTDOWN_TIMEOUT).await;
+        let _ = tokio::time::timeout(SIGNAL_SHUTDOWN_TIMEOUT, shutdown).await;
         return match res {
             Err(CliError::Signal(s)) => Err(CliError::Signal(s)),
             Err(CliError::Engine(EngineError::Canceled)) | Ok(_) => Err(CliError::Signal(sig)),
             Err(other) => Err(other),
         };
     }
-    let shutdown_res = boot.shutdown().await;
+    let shutdown_res = shutdown.await;
     let val = res?;
     shutdown_res?;
     Ok(val)

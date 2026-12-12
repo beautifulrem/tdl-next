@@ -238,6 +238,7 @@ impl BootstrappedEngine {
         Ok(())
     }
 
+    #[cfg(feature = "tui")]
     pub async fn shutdown_bounded(self, timeout: Duration) -> Result<(), CliError> {
         match tokio::time::timeout(timeout, self.shutdown()).await {
             Ok(res) => res,
@@ -262,19 +263,17 @@ pub async fn bootstrap(
         })
 }
 
-/// Opens `StorageHandle` and `SecretStore`, rehydrates any stored session for
-/// `app.namespace`, opens `EngineHandle`, and runs the startup work `preset` asks for.
-async fn open_engine(
-    app: AppConfig,
-    preset: BootstrapPreset,
+/// Open the local database and secret store without reading the current session.
+pub(crate) async fn open_local_stores(
+    app: &AppConfig,
     cancel: &CancelToken,
-) -> Result<BootstrappedEngine, CliError> {
+) -> Result<(StorageHandle, SecretStore), CliError> {
     let storage = tokio::select! {
         biased;
         () = cancel.cancelled() => return Err(CliError::Engine(EngineError::Canceled)),
         res = StorageHandle::open(StorageOptions::in_data_dir(&app.data_dir)) => res?,
     };
-    let res: Result<BootstrappedEngine, CliError> = async {
+    let result: Result<SecretStore, CliError> = async {
         let data_dir_secrets = app.data_dir.clone();
         let secrets_fut =
             tokio::task::spawn_blocking(move || -> Result<SecretStore, StorageError> {
@@ -290,14 +289,32 @@ async fn open_engine(
                     Ok(auto)
                 }
             });
-        let secrets = tokio::select! {
+        tokio::select! {
             biased;
-            () = cancel.cancelled() => return Err(CliError::Engine(EngineError::Canceled)),
-            res = secrets_fut => res.map_err(|e| {
+            () = cancel.cancelled() => Err(CliError::Engine(EngineError::Canceled)),
+            res = secrets_fut => Ok(res.map_err(|e| {
                 CliError::Engine(EngineError::Io(format!("secret store init panicked: {e}")))
-            })??,
-        };
+            })??),
+        }
+    }
+    .await;
+    match result {
+        Ok(secrets) => Ok((storage, secrets)),
+        Err(err) => {
+            let _ = storage.shutdown().await;
+            Err(err)
+        }
+    }
+}
 
+/// Rehydrate the selected session and run the command's startup work.
+async fn open_engine(
+    app: AppConfig,
+    preset: BootstrapPreset,
+    cancel: &CancelToken,
+) -> Result<BootstrappedEngine, CliError> {
+    let (storage, secrets) = open_local_stores(&app, cancel).await?;
+    let res: Result<BootstrappedEngine, CliError> = async {
         let mut cfg = EngineConfig::from_app_config(app)?;
         if !preset.sync_ntp() {
             cfg.app.ntp_server = None;

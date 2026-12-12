@@ -4,10 +4,11 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use tdl_storage::{
     BackupManager, BackupOptions as StorageBackupOptions, MAX_BACKUP_UNCOMPRESSED_BYTES,
-    RecoverReport, reject_symlink_entry, validate_file_target_path,
+    RecoverReport, SecretStore, StorageHandle, reject_symlink_entry, validate_file_target_path,
 };
 use zeroize::Zeroizing;
 
+use crate::config::EngineConfig;
 use crate::engine::EngineHandle;
 use crate::error::EngineError;
 use crate::scheduler::now_unix_ms;
@@ -103,8 +104,11 @@ pub(crate) async fn backup(
     })
 }
 
-pub(crate) async fn recover(
-    engine: &EngineHandle,
+/// Import a backup without first rehydrating the session being repaired.
+pub async fn recover_backup(
+    config: &EngineConfig,
+    storage: &StorageHandle,
+    secrets: &SecretStore,
     opts: RecoverOptions,
 ) -> Result<RecoverReport, EngineError> {
     let cap_bytes = opts
@@ -119,18 +123,18 @@ pub(crate) async fn recover(
     })
     .await
     .map_err(|e| EngineError::Io(format!("backup read task panicked: {e}")))??;
-    let path = transfer_lock_path(engine.storage(), engine.config());
+    let path = transfer_lock_path(storage, config);
     let ExclusiveTransferLock::Acquired(guard) = try_exclusive_transfer_lock(path).await? else {
         return Err(EngineError::InvalidInput(
             "cannot recover accounts while transfers or another recovery are active".into(),
         ));
     };
     // The import can outlive a cancelled CLI request. Keep its lock through commit or rollback.
-    let engine = engine.clone();
+    let storage = storage.clone();
+    let secrets = secrets.clone();
     tokio::spawn(async move {
         let _guard = guard;
-        BackupManager::import_bundle(engine.storage(), engine.secrets(), &bundle, now_unix_ms())
-            .await
+        BackupManager::import_bundle(&storage, &secrets, &bundle, now_unix_ms()).await
     })
     .await
     .map_err(|e| EngineError::Io(format!("backup import task panicked: {e}")))?

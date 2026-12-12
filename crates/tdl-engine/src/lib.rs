@@ -44,7 +44,7 @@ pub use services::auth::{
     AuthSessionInfo, LoginStepOutcome, QrStepOutcome, TdataAccountSelector, TdataAccountSummary,
     TdataImportOptions, TdataImportOutcome, TdataInspection, TwoFactorChallenge, inspect_tdata,
 };
-pub use services::backup::{BackupOptions, BackupSummary, RecoverOptions};
+pub use services::backup::{BackupOptions, BackupSummary, RecoverOptions, recover_backup};
 pub use services::chat::{
     ChatDialogRecord, ChatExportOptions, ChatExportSummary, ChatExportType, ChatTopicRecord,
     ChatUsersOptions, ChatUsersSummary, format_chats_json, format_chats_jsonl, format_chats_table,

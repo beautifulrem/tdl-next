@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -60,6 +61,26 @@ def test_f11_t1_backup_default_filename_in_workdir(
     )
     decoded = _decode_backup(backups[0])
     assert "default" in json.dumps(decoded)
+
+
+def test_recover_replaces_an_unreadable_session(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    with MultiDcMockCluster() as cluster:
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        archive = sandbox.workdir / "before.backup.tdln"
+        runner.run(["backup", "-d", str(archive)], env=env, check=True)
+        (database,) = [p for p in find_sqlite_dbs(sandbox) if p.name == "tdln.sqlite"]
+        with closing(sqlite3.connect(database)) as db:
+            db.execute(
+                "INSERT INTO dc_endpoints (namespace, dc_id, ipv4, ipv6, updated_at_ms) "
+                "SELECT namespace, 0, '0.0.0.0:0', '[::]:0', 42 FROM namespaces"
+            )
+            db.commit()
+            assert db.execute("SELECT 1 FROM dc_endpoints WHERE dc_id=0").fetchone()
+            runner.run(["recover", "-f", str(archive)], env=env, check=True)
+            assert not db.execute("SELECT 1 FROM dc_endpoints WHERE dc_id=0").fetchone()
+        runner.run(["chat", "ls", "--json"], env=env, check=True)
 
 
 def test_recover_replaces_the_owner_of_an_existing_namespace(
