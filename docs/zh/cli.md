@@ -292,7 +292,7 @@ tdln extension remove NAME... [--dry-run]
 
 ### tdln capabilities
 
-`tdln capabilities --json`（别名 `schema`）在本地读取当前构建的命令树。`schema_version: 1` 提供 `features`、`output_modes`、`exit_codes` 和 `cli`。继承的全局参数只在 `cli.args` 列出一次。默认值来自参数声明，不包含当前环境或配置值。运行时仍会校验参数。
+`tdln capabilities --json`（别名 `schema`）在本地读取当前构建的命令树。`schema_version: 1` 提供 `features`、`output_modes`、`exit_codes` 和 `cli`。使用 `tdln schema up` 或 `tdln capabilities chat export --json` 可只在 `cli` 中返回所选子树，子树根节点包含继承的参数。别名会解析为正式名称。未知路径退出 `2`。完整树的全局参数只在声明它的节点列出一次。默认值来自参数声明，不包含当前环境或配置值。运行时仍会校验参数。
 
 ```sh
 tdln dl -f out.json -d ./media --continue --skip-same --dry-run --json --json-errors

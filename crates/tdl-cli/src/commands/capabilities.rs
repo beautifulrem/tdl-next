@@ -5,7 +5,7 @@ use crate::cli::Cli;
 use crate::exit_code::{CliError, CliExit};
 use crate::output::{OutputConfig, write_json};
 
-pub(super) fn run(output: OutputConfig) -> Result<(), CliError> {
+pub(super) fn run(output: OutputConfig, path: &[String]) -> Result<(), CliError> {
     let exits = [
         CliExit::Ok,
         CliExit::General,
@@ -20,6 +20,13 @@ pub(super) fn run(output: OutputConfig) -> Result<(), CliError> {
     ];
     let mut cli = Cli::command();
     cli.build();
+    let mut selected = &cli;
+    for name in path {
+        selected = selected
+            .find_subcommand(name)
+            .filter(|c| visible(c))
+            .ok_or_else(|| CliError::Usage(format!("unknown command path: {}", path.join(" "))))?;
+    }
     write_json(
         &output,
         &json!({
@@ -39,16 +46,28 @@ pub(super) fn run(output: OutputConfig) -> Result<(), CliError> {
                 "errors": "--json-errors",
                 "progress": "--progress-jsonl",
             },
-            "cli": describe(&cli, true),
+            "cli": describe(selected, None),
         }),
     )
 }
 
-fn describe(cmd: &Command, root: bool) -> Value {
-    // List inherited globals only once; never render environment values or command debug output.
+fn visible(cmd: &Command) -> bool {
+    !cmd.is_hide_set() && cmd.get_name() != "help"
+}
+
+fn describe(cmd: &Command, parent: Option<&Command>) -> Value {
+    // List inherited globals only once — on the node where they are declared — and never
+    // render environment values or command debug output. A scoped subtree's root keeps
+    // inherited globals so it stays self-contained.
     let args: Vec<_> = cmd
         .get_arguments()
-        .filter(|a| !a.is_hide_set() && (root || !a.is_global_set()))
+        .filter(|a| {
+            let inherited = a.is_global_set()
+                && parent.is_some_and(|p| {
+                    p.get_arguments().any(|i| i.is_global_set() && i.get_id() == a.get_id())
+                });
+            !a.is_hide_set() && !inherited
+        })
         .map(|a| {
             let choices = a.get_possible_values();
             json!({
@@ -73,8 +92,8 @@ fn describe(cmd: &Command, root: bool) -> Value {
         .collect();
     let children: Vec<_> = cmd
         .get_subcommands()
-        .filter(|c| !c.is_hide_set() && c.get_name() != "help")
-        .map(|c| describe(c, false))
+        .filter(|c| visible(c))
+        .map(|c| describe(c, Some(cmd)))
         .collect();
     json!({
         "name": cmd.get_name(),

@@ -91,6 +91,7 @@ Check support with the local capabilities command first. If unavailable, consult
 
 ```sh
 tdln capabilities --json
+tdln schema chat export --json
 tdln dl --dry-run -f out.json -d ./preview --include mp4 --json --json-errors
 tdln dl --progress-jsonl -u https://t.me/telegram/458 -d ./events -t 1 --jsonl
 tdln up --dry-run -p ./videos -c me --group --include bin --json

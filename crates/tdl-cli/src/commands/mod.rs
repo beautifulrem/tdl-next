@@ -315,8 +315,8 @@ pub async fn dispatch(
             completion::run(args)?;
             Ok(CliExit::Ok)
         }
-        Commands::Capabilities => {
-            capabilities::run(output)?;
+        Commands::Capabilities { path } => {
+            capabilities::run(output, &path)?;
             Ok(CliExit::Ok)
         }
         Commands::Extension(args) => extension::run(args, &local_app()?, output).await,
@@ -409,7 +409,7 @@ pub async fn dispatch(
                 Commands::Tui(args) => Box::pin(tui::run(args, app, output, sig_num)).await,
                 Commands::Version(_)
                 | Commands::Completion(_)
-                | Commands::Capabilities
+                | Commands::Capabilities { .. }
                 | Commands::Extension(_)
                 | Commands::External(_) => unreachable!(),
             };

@@ -73,7 +73,7 @@ pub(crate) fn command_allows_notice(cmd: &Commands) -> bool {
         Commands::Update(_)
         | Commands::Version(_)
         | Commands::Completion(_)
-        | Commands::Capabilities
+        | Commands::Capabilities { .. }
         | Commands::Extension(_)
         | Commands::External(_) => false,
         #[cfg(feature = "tui")]

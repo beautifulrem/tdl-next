@@ -272,7 +272,11 @@ pub enum Commands {
 
     /// Describe compiled commands and flags as versioned JSON, without connecting.
     #[command(alias = "schema")]
-    Capabilities,
+    Capabilities {
+        /// Limit discovery to a command path, e.g. `chat export`
+        #[arg(value_name = "COMMAND")]
+        path: Vec<String>,
+    },
 
     /// Launch the fullscreen terminal UI
     #[cfg(feature = "tui")]

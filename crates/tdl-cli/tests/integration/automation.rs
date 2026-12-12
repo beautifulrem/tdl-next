@@ -245,3 +245,47 @@ fn doctor_strict_unhealthy_still_prints_report_then_a_json_error() {
     assert_eq!(record["retryable"], false);
     assert!(record.get("retry_after").is_none());
 }
+
+#[test]
+fn scoped_capabilities_resolve_paths_and_aliases_without_siblings() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path().join("missing");
+    let schema = |path: &[&str]| {
+        let out = run_isolated(&tmp, &dir, &[&["schema", "--jsonl"][..], path].concat());
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice::<Value>(&out.stdout).expect("schema JSON")
+    };
+    let up = schema(&["up"]);
+    assert_eq!(up, schema(&["upload"]));
+    assert_eq!(up["cli"]["name"], "upload");
+    assert_eq!(up["cli"]["subcommands"], serde_json::json!([]));
+    let has = |doc: &Value, name: &str| {
+        doc["cli"]["args"]
+            .as_array()
+            .expect("args")
+            .iter()
+            .any(|a| a["long"] == name)
+    };
+    assert!(has(&up, "path") && has(&up, "json-errors") && !has(&up, "url"));
+    assert_eq!(schema(&["chat", "export"])["cli"]["name"], "export");
+    assert_eq!(schema(&["account", "list"]), schema(&["account", "ls"]));
+    assert!(has(&schema(&["ext", "remove"]), "dry-run"));
+    assert!(
+        schema(&["chat"])["cli"]["subcommands"]
+            .as_array()
+            .expect("children")
+            .iter()
+            .any(|c| c["name"] == "users")
+    );
+    for path in [&["chat", "bad"][..], &["help"], &["dl", "up"]] {
+        let out = run_isolated(
+            &tmp,
+            &dir,
+            &[&["capabilities", "--json-errors"][..], path].concat(),
+        );
+        assert_eq!(out.status.code(), Some(2));
+        assert!(out.stdout.is_empty());
+        assert_eq!(last_error_record(&out.stderr)["code"], "usage");
+    }
+    assert!(!dir.exists());
+}
