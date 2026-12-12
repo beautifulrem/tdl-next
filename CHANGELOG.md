@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Slowmode notices identify the chat and suppress repeats only for that chat. DC-wide waits retain their own notices.
 - Cooldown telemetry and progress events round remaining wait time up to the next whole second.
 - Automatic backup names gain a sequence number on collision. Concurrent backups preserve prior archives and report their actual destinations.
 - Progress snapshots start a new attempt when the engine claims a task again. A first-chunk failure no longer shows a previous upload's byte count.

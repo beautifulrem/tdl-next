@@ -101,7 +101,7 @@ pub struct InlineProgressState {
     /// Set by the draw loop once the command is done, so a pause between batches of
     /// transfers never reads as finished.
     pub settled: bool,
-    rate_limit_last: HashMap<(Option<i32>, tdl_engine::RateLimitKind), Instant>,
+    rate_limit_last: HashMap<(Option<i32>, Option<i64>, tdl_engine::RateLimitKind), Instant>,
 }
 
 impl InlineProgressState {
@@ -165,10 +165,11 @@ impl InlineProgressState {
             }
             EngineEvent::RateLimitWait {
                 dc_id,
+                peer_id,
                 wait_seconds,
                 kind,
                 ..
-            } => self.on_rate_limit_wait(dc_id, wait_seconds, kind, debug),
+            } => self.on_rate_limit_wait(dc_id, peer_id, wait_seconds, kind, debug),
             EngineEvent::LogNotice { level, message, .. } => {
                 let clean = sanitize_single_line(&message);
                 if matches!(level, NoticeLevel::Warn) {
@@ -209,20 +210,21 @@ impl InlineProgressState {
     fn on_rate_limit_wait(
         &mut self,
         dc_id: Option<i32>,
+        peer_id: Option<i64>,
         wait_seconds: u32,
         kind: tdl_engine::RateLimitKind,
         debug: bool,
     ) -> Option<LogLine> {
-        let msg = format!(
-            "rate-limit {:?} on DC {} ({}s)",
-            kind,
-            dc_id.unwrap_or(0),
-            wait_seconds
-        );
+        let scope = match (dc_id, peer_id) {
+            (_, Some(id)) => format!(" on chat {id}"),
+            (Some(id), None) => format!(" on DC {id}"),
+            (None, None) => String::new(),
+        };
+        let msg = format!("rate-limit {kind:?}{scope} ({wait_seconds}s)");
         if debug {
             self.last_diag = Some(format!("debug: {msg}"));
         }
-        let key = (dc_id, kind);
+        let key = (dc_id, peer_id, kind);
         let now = Instant::now();
         let recent = self
             .rate_limit_last
@@ -353,6 +355,25 @@ mod tests {
             kind: tdl_engine::RateLimitKind::FloodWait,
             until_ms: 0,
         }
+    }
+
+    #[test]
+    fn slowmode_notices_identify_and_deduplicate_each_peer() {
+        let mut state = InlineProgressState::default();
+        let notice = |id| EngineEvent::RateLimitWait {
+            task_id: None,
+            dc_id: None,
+            peer_id: Some(id),
+            wait_seconds: 5,
+            premium: false,
+            kind: tdl_engine::RateLimitKind::SlowmodeWait,
+            until_ms: 5000,
+        };
+        let first = state.apply_event(notice(7201), false).expect("first chat");
+        assert!(first.text.contains("chat 7201"), "{}", first.text);
+        assert!(state.apply_event(notice(7201), false).is_none());
+        let next = state.apply_event(notice(7202), false).expect("second chat");
+        assert!(next.text.contains("chat 7202"));
     }
 
     #[test]
