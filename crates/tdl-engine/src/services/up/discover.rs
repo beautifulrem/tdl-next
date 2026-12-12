@@ -58,7 +58,7 @@ pub(super) enum OsIdentity {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(super) struct FileIdentity {
+pub(in crate::services) struct FileIdentity {
     pub(super) os: Option<OsIdentity>,
     pub(super) size: u64,
     pub(super) mtime_secs: i64,
@@ -68,7 +68,7 @@ pub(super) struct FileIdentity {
 }
 
 impl FileIdentity {
-    fn from_path(_path: &Path, meta: &std::fs::Metadata) -> Self {
+    pub(in crate::services) fn from_path(_path: &Path, meta: &std::fs::Metadata) -> Self {
         #[cfg(unix)]
         let os = {
             use std::os::unix::fs::MetadataExt;

@@ -394,6 +394,7 @@ impl EngineHandle {
             .storage
             .reconcile_on_startup(now_unix_ms())
             .await?;
+        crate::services::forward::recover_interrupted_clones(self).await?;
         Ok(report)
     }
 

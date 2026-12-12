@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import signal
+import sqlite3
+import time
+from contextlib import closing
 from typing import TYPE_CHECKING
 
 import pytest
 
 from harness.mock_dc_client import FaultRule, MockChannel, MultiDcMockCluster
 from helpers_cluster import bootstrap_authenticated_cluster, seed_file
+from helpers_state import find_sqlite_dbs
 
 if TYPE_CHECKING:
     from conftest import Sandbox
@@ -82,7 +87,86 @@ def test_f21_t2_thread_zero_does_not_crash_or_send_invalid_reply_to(
             assert rec["has_reply_to"] is False
 
 
-def test_f21_t2_clone_failure_exits_nonzero(runner: TdlRunner, sandbox: Sandbox) -> None:
+@pytest.mark.parametrize(
+    ("kind", "replace"), [("download", False), ("upload", False), ("upload", True)]
+)
+def test_interrupted_clone_retires_its_staging_task(
+    runner: TdlRunner, sandbox: Sandbox, kind: str, replace: bool
+) -> None:
+    with MultiDcMockCluster() as cluster:
+        cluster.state.channels[2001].noforwards = True
+        cluster.state.channels[2002] = MockChannel(
+            id=2002, access_hash=333344445555, title="Target", username="targetchan"
+        )
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        seed_file(cluster, file_id=21200, msg_id=11, size=65536, noforwards=True)
+        rpc = "upload.getFile" if kind == "download" else "upload.saveFilePart"
+        cluster.faults.inject_stall(rpc, stall_seconds=15, times=1)
+        proc = runner.spawn(
+            [
+                "fwd",
+                "--from",
+                "https://t.me/c/2001/11",
+                "--to",
+                "targetchan",
+                "--mode",
+                "clone",
+            ],
+            env=env,
+        )
+        (db,) = [p for p in find_sqlite_dbs(sandbox) if p.name == "tdln.sqlite"]
+        root = db.parent / "staging"
+        deadline = time.monotonic() + 10
+        with closing(sqlite3.connect(db)) as conn:
+            while not conn.execute(
+                "SELECT 1 FROM tasks WHERE kind=? AND state='running'", (kind,)
+            ).fetchone() or not any(root.glob("clone_*/*")):
+                assert proc.poll() is None and time.monotonic() < deadline
+                time.sleep(0.02)
+            runner.kill_and_collect(proc, sig=signal.SIGKILL, timeout=5)
+            (staged,) = [p for p in root.glob("clone_*/*") if p.is_file()]
+            if kind == "upload":
+                assert staged.stat().st_size == 65536
+            if replace:
+                replacement = root / "replacement.bin"
+                replacement.write_bytes(b"x" * 65536)
+                replacement.replace(staged)
+            unrelated = root / "clone_unrelated"
+            unrelated.mkdir()
+            (unrelated / "user.bin").write_bytes(b"keep")
+            cluster.faults.clear()
+            runner.run(
+                [
+                    "chat",
+                    "export",
+                    "-c",
+                    "testchannel",
+                    "-T",
+                    "last",
+                    "-i",
+                    "1",
+                    "-o",
+                    "out.json",
+                ],
+                env=env,
+                check=True,
+            )
+            if replace:
+                assert staged.read_bytes() == b"x" * 65536
+            else:
+                assert not staged.parent.exists()
+            assert conn.execute(
+                "SELECT count(*) FROM app_metadata WHERE key GLOB 'clone_staging:*'"
+            ).fetchone() == (int(replace),)
+            assert (unrelated / "user.bin").read_bytes() == b"keep"
+            assert conn.execute(
+                "SELECT state FROM tasks WHERE kind=?", (kind,)
+            ).fetchall() == [("canceled",)]
+
+
+def test_f21_t2_clone_failure_exits_nonzero(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
     """CHAT_WRITE_FORBIDDEN during `forward --mode clone` exits non-zero (fixing swallowed Go error)."""
     with MultiDcMockCluster() as cluster:
         cluster.state.channels[2002] = MockChannel(
@@ -183,7 +267,13 @@ def test_f21_t2_private_c_url_and_comment_link_parsing(
         # without triggering Go tutil.go:44 bug ("c" as username).
         cluster.state.audit_log.clear()
         res_comment = runner.run(
-            ["forward", "--from", "https://t.me/c/2001/11?comment=12", "--to", "targetchan"],
+            [
+                "forward",
+                "--from",
+                "https://t.me/c/2001/11?comment=12",
+                "--to",
+                "targetchan",
+            ],
             env=env,
             check=True,
         )
@@ -194,9 +284,13 @@ def test_f21_t2_private_c_url_and_comment_link_parsing(
         assert cluster.state.forwarded_messages[1]["from_peer_id"] == 2003
         # Only `--to targetchan` resolves a username; `/c/2001/11?comment=12` must never resolve "c".
         resolve_count = sum(
-            1 for entry in cluster.state.audit_log if entry.rpc_name == "contacts.resolveUsername"
+            1
+            for entry in cluster.state.audit_log
+            if entry.rpc_name == "contacts.resolveUsername"
         )
-        assert resolve_count == 1, f"Expected only --to username lookup, got {resolve_count}"
+        assert resolve_count == 1, (
+            f"Expected only --to username lookup, got {resolve_count}"
+        )
 
 
 def test_f21_t2_invalid_mode_and_bad_to_rejected(
@@ -222,7 +316,9 @@ def test_f21_t2_invalid_mode_and_bad_to_rejected(
         )
         for args in bad_invocations:
             res = runner.run(args, env=env)
-            assert res.returncode != 0, f"Expected failure for invalid forward args: {args!r}"
+            assert res.returncode != 0, (
+                f"Expected failure for invalid forward args: {args!r}"
+            )
             assert "panicked at" not in res.stderr
 
         assert not cluster.state.forwarded_messages
@@ -295,6 +391,7 @@ def test_f21_t2_flood_wait_retry_and_no_temp_file_leak_on_clone_error(
         leaked_parts = [
             p
             for p in sandbox.workdir.rglob("*")
-            if p.is_file() and (p.name.startswith("tdl_") or p.name.endswith((".part", ".tmp")))
+            if p.is_file()
+            and (p.name.startswith("tdl_") or p.name.endswith((".part", ".tmp")))
         ]
         assert leaked_parts == []

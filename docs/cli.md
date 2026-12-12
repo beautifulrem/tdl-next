@@ -201,7 +201,7 @@ tdln fwd --from SOURCE... [OPTIONS]
 | `--to <PEER>` | Saved Messages | Destination peer (`me`/`self`, `@username`, numeric ID, or URL). |
 | `--topic <ID>` | | Destination forum topic / reply thread ID (`>= 0`). |
 | `--edit <TEXT>` | | Override caption/message text as Telegram HTML (forces `--mode clone`). |
-| `--mode <MODE>` | `direct` | `direct` (server forward; auto-clones if restricted) or `clone` (headerless copy). Clone staging lives in `data_dir/staging/clone_*` temp dirs that cannot be resumed later; failed staging downloads/uploads are canceled so no temporary task stays resumable — retry a failed clone by re-running `tdln fwd`. |
+| `--mode <MODE>` | `direct` | `direct` (server forward; auto-clones if restricted) or `clone` (headerless copy). Clone files in `data_dir/staging/clone_*` cannot be resumed. After an interruption, startup cancels the recorded staging tasks and removes identifiable temporary files. Re-run `tdln fwd` to retry. |
 | `--silent` | | Deliver silently without notification sound. |
 | `--dry-run` | | Preview planned forward actions without sending. |
 | `--single` | | Unpack media albums into individual messages. |

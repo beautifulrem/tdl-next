@@ -1,6 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
+mod staging;
+pub(crate) use staging::recover_interrupted_clones;
+
 use serde::Serialize;
 use tdl_core::{
     MediaDescriptor, Namespace, TransferId, TransferState, sanitize_filename_component,
@@ -526,6 +529,9 @@ async fn stage_and_upload_item(
     );
 
     let dl_id = TransferId::new();
+    let up_id = TransferId::new();
+    let name = format!("{idx}_{safe_name}");
+    let mut stage = staging::CloneStage::new(engine, run_dir, &name, dl_id, up_id).await?;
     let dl_res = match engine
         .run_download(
             KernelDownloadRequest {
@@ -533,7 +539,7 @@ async fn stage_and_upload_item(
                 namespace: opts.namespace.clone(),
                 media: media_desc,
                 base_dir: run_dir.to_path_buf(),
-                relative_path: PathBuf::from(format!("{idx}_{safe_name}")),
+                relative_path: PathBuf::from(name),
                 create_base_dir: false,
                 overwrite: true,
                 restart: false,
@@ -555,7 +561,7 @@ async fn stage_and_upload_item(
 
     let (caption, caption_entities) = resolve_cloned_text(msg, edited_caption, opts.drop_captions);
     let staged_path = dl_res.destination;
-    let up_id = TransferId::new();
+    stage.record_file(engine, &staged_path).await?;
     let up_res = engine
         .run_upload(
             KernelUploadRequest {
@@ -577,7 +583,12 @@ async fn stage_and_upload_item(
     }
     // Release each staging file immediately after its upload completes so multi-item
     // albums do not retain up to 10x file size in the staging directory.
-    let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(staged_path)).await;
+    if matches!(
+        tokio::task::spawn_blocking(move || std::fs::remove_file(staged_path)).await,
+        Ok(Ok(()))
+    ) {
+        stage.forget(engine).await?;
+    }
     let mut up_handle = up_res?;
 
     up_handle.descriptor.caption_entities = caption_entities;

@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- After an interrupted clone, startup cancels orphaned staging transfers and removes the recorded temporary media only if its file identity still matches.
 - Streaming a download keeps the account in use until the HTTP server stops. Logout and recovery can no longer replace a live streaming session.
 - Logout refuses to purge the selected namespace while a transfer is active. Transfers in another namespace do not prevent logout.
 - A terminal holding an older session refuses transfers and logout after another process replaces that session, even for the same account.

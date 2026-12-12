@@ -19,9 +19,10 @@ use crate::services::{
 use crate::transfer_lock::{
     ExclusiveTransferLock, TransferLockGuard, transfer_lock_path, try_exclusive_transfer_lock,
 };
+pub(super) use discover::FileIdentity;
 use discover::{
-    FileIdentity, PreparedUploadItem, UploadKind, ValidatedThumb, collect_upload_files,
-    compute_upload_idem_key, group_upload_batches, prepare_upload_item,
+    PreparedUploadItem, UploadKind, ValidatedThumb, collect_upload_files, compute_upload_idem_key,
+    group_upload_batches, prepare_upload_item,
 };
 use remove::{recover_pending, remove_source, remove_thumbnail};
 
