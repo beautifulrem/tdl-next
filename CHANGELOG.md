@@ -12,7 +12,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `tdln --version` and `-V` print `tdln <version>` while keeping `tdln version` and `tdln update -v/--version <TAG>`.
 - `tdln doctor --strict` exits with code `1` when checks are unhealthy while still writing the full text or JSON report.
 - `TDLN_BACKUP_PASSPHRASE` passes a backup or recovery passphrase without putting it in command-line arguments (its value stays hidden in `--help`, and an empty value exits with code `2`).
-- Agent CLI: `tdln capabilities` (`schema`), `--json-errors`, download/upload `--dry-run` previews, and opt-in `--progress-jsonl` on transfers. The offline suite executes Skill examples against the mock DC.
+- Agent CLI: query `tdln capabilities [COMMAND...]` (`schema`) for flags, dependencies and side effects. `--json-errors` reports `retryable` and rate-limit `retry_after` seconds. Download and upload support `--dry-run`, and `--progress-jsonl` streams transfer events separately from receipts. The offline suite executes Skill examples against the mock DC.
 
 ### Fixed
 
