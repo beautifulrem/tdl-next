@@ -163,13 +163,17 @@ impl NoticeState {
         state
     }
 
-    fn update_result(path: &Path, change: impl FnOnce(&mut Self)) -> std::io::Result<Self> {
+    /// Test eligibility and commit the change in one critical section. A false
+    /// result leaves the cache untouched.
+    fn update_if(path: &Path, change: impl FnOnce(&mut Self) -> bool) -> std::io::Result<bool> {
         let lock = lock_notice(path)?;
         lock.lock()?;
         let mut state = Self::load(path);
-        change(&mut state);
+        if !change(&mut state) {
+            return Ok(false);
+        }
         state.save(path)?;
-        Ok(state)
+        Ok(true)
     }
 
     /// Whether GitHub should be asked again at `now` (Unix seconds).
@@ -428,6 +432,23 @@ impl UpdateNotifier {
         self.state().pending(&self.current, unix_now())
     }
 
+    /// Claim this release's daily reminder immediately before displaying it.
+    /// Concurrent commands and newer cached versions can invalidate an earlier
+    /// `pending` result. No lock is held while the user considers the offer.
+    pub fn claim_notice(&self, expected: &UpdateNotice) -> bool {
+        self.applies()
+            && NoticeState::update_if(&self.state_path, |state| {
+                let now = unix_now();
+                if state.pending(&self.current, now).as_ref() != Some(expected) {
+                    return false;
+                }
+                state.reminded = Some(expected.latest.clone());
+                state.reminded_at = now;
+                true
+            })
+            .unwrap_or(false)
+    }
+
     /// How to update to `notice`'s release on this install.
     pub fn route(&self, notice: &UpdateNotice) -> UpdateRoute {
         self.channel.route(&notice.latest)
@@ -454,9 +475,12 @@ impl UpdateNotifier {
     pub fn set_enabled(&self, enabled: bool) -> Result<(), EngineError> {
         tdl_storage::ensure_secure_dir(&self.app.data_dir)?;
         tdl_storage::validate_file_target_path(&self.state_path)?;
-        NoticeState::update_result(&self.state_path, |state| state.disabled = !enabled)
-            .map(|_| ())
-            .map_err(|e| EngineError::from_io_with_path(self.state_path.display().to_string(), e))
+        NoticeState::update_if(&self.state_path, |state| {
+            state.disabled = !enabled;
+            true
+        })
+        .map(|_| ())
+        .map_err(|e| EngineError::from_io_with_path(self.state_path.display().to_string(), e))
     }
 }
 
@@ -669,6 +693,26 @@ mod tests {
     }
 
     #[test]
+    fn stale_offers_cannot_claim_a_newer_reminder() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let app = AppConfig {
+            data_dir: tmp.path().to_owned(),
+            ..Default::default()
+        };
+        let notifier = UpdateNotifier::new(app, "0.1.6", InstallChannel::Standalone);
+        cached("0.1.7").save(notifier.state_path()).expect("seed");
+        let old = notifier.pending().expect("pending");
+        cached("0.1.8")
+            .save(notifier.state_path())
+            .expect("refresh");
+        assert!(!notifier.claim_notice(&old));
+        let new = notifier.pending().expect("newer version");
+        assert!(notifier.claim_notice(&new));
+        assert!(!notifier.claim_notice(&new));
+        assert_eq!(notifier.state().reminded.as_deref(), Some("0.1.8"));
+    }
+
+    #[test]
     fn concurrent_notice_updates_preserve_all_fields() {
         const CHILD_ENV: &str = "TDLN_NOTICE_LOCK_TEST_CHILD";
         const PATH_ENV: &str = "TDLN_NOTICE_LOCK_TEST_PATH";
@@ -685,12 +729,13 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(1));
             }
             for _ in 0..10 {
-                NoticeState::update_result(&path, |state| {
+                NoticeState::update_if(&path, |state| {
                     if mode == "disable" {
                         state.disabled = true;
                     } else {
                         state.skipped = Some("0.1.7".to_string());
                     }
+                    true
                 })
                 .expect("child notice update");
             }

@@ -191,17 +191,17 @@ impl NoticeRun {
         if matches!(code, CliExit::SigHup | CliExit::SigInt | CliExit::SigTerm) {
             return;
         }
-        let Some(pending_at_start) = &self.pending_at_start else {
+        let Some(notice) = self.pending_at_start.take() else {
             return;
         };
         let notifier = self.notifier.clone();
-        let current_pending = tokio::task::spawn_blocking(move || notifier.pending())
+        let expected = notice.clone();
+        if !tokio::task::spawn_blocking(move || notifier.claim_notice(&expected))
             .await
-            .ok()
-            .flatten();
-        let Some(notice) = current_pending.filter(|notice| notice == pending_at_start) else {
+            .unwrap_or(false)
+        {
             return;
-        };
+        }
         let paint = Paint::stderr(&self.output);
         match self.notifier.route(&notice) {
             UpdateRoute::SelfUpdate => self.ask(&paint, &notice).await,
@@ -209,15 +209,9 @@ impl NoticeRun {
                 for line in notice_lines(&paint, &notice, Some(&cmd)) {
                     let _ = write_stderr_line(&line);
                 }
-                self.remind_later(notice.latest).await;
             }
             UpdateRoute::Silent => {}
         }
-    }
-
-    async fn remind_later(self, latest: String) {
-        let notifier = self.notifier;
-        let _ = tokio::task::spawn_blocking(move || notifier.remind_later(&latest)).await;
     }
 
     async fn ask(self, paint: &Paint, notice: &UpdateNotice) {
@@ -245,14 +239,13 @@ impl NoticeRun {
             // Enter, or a line typed ahead for the shell: only an explicit `n` skips a
             // release for good, so anything else asks again tomorrow.
             Ok(_) => {
-                self.remind_later(notice.latest.clone()).await;
                 let _ = write_stderr_line(&paint.ink(
                     "  Asking again tomorrow · tdln update installs it any time",
                     Ink::Dim,
                 ));
             }
             // End of input or Ctrl-C: no answer, so ask again tomorrow.
-            Err(_) => self.remind_later(notice.latest.clone()).await,
+            Err(_) => {}
         }
     }
 
@@ -267,7 +260,6 @@ impl NoticeRun {
         };
         let sig_num = Arc::new(AtomicI32::new(0));
         if let Err(err) = crate::commands::update::run(args, app, self.output, sig_num).await {
-            self.remind_later(notice.latest.clone()).await;
             let msg = tdl_core::text::sanitize_single_line(&err.to_string());
             let _ = write_stderr_line(&format!(
                 "{} {msg}{}",

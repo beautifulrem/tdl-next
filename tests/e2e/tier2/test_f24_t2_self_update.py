@@ -3,6 +3,7 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -16,9 +17,11 @@ import pytest
 
 from harness.cli import CliResult, TdlRunner
 from harness.mock_dc_client import MockUpdateServer
+from harness.pty_driver import PtySession
 from helpers_cluster import copy_tdl_to_sandbox, sha256_file
 from helpers_update import (
     LATEST_PATH,
+    PROMPT,
     notice_env,
     read_notice,
     request_paths,
@@ -229,6 +232,28 @@ def test_f24_t2_self_signed_tls_server_rejected_strict_tls(
             w in stderr_lower
             for w in ("certificate", "tls", "unknown issuer", "error sending request")
         ), f"Expected TLS rejection diagnostic, got:\n{res.stderr}"
+
+
+def test_update_offer_is_claimed_before_waiting_for_an_answer(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    data_dir = sandbox.root / "shared_notice"
+    seed_notice(data_dir, latest="9.9.9", checked_at=int(time.time()))
+    env = notice_env(
+        sandbox,
+        data_dir,
+        "http://127.0.0.1:9",
+        {"TDLN_INSTALL_CHANNEL": "standalone"},
+    )
+    argv = [str(runner.bin_path), "account", "ls"]
+    with PtySession(argv, env=env, cwd=sandbox.workdir, cols=120, rows=30) as first:
+        first.read_until(re.escape(PROMPT), timeout=15)
+        assert read_notice(data_dir).get("reminded") == "9.9.9"
+        rc, out = run_pty(argv, env, sandbox.workdir, timeout=15)
+        assert rc == 0 and "is available" not in out, out
+        first.send("n\r")
+        assert first.wait(timeout=15) == 0
+    assert read_notice(data_dir)["skipped"] == "9.9.9"
 
 
 def test_f24_t2_only_n_skips_a_release_and_notify_off_silences_notices(

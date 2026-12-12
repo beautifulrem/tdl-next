@@ -66,9 +66,13 @@ async fn send_offer(
         installed_with: notifier.channel().label(),
         command,
     };
-    if tx.send(WorkerUpdate::UpdateAvailable(offer)).await.is_ok() {
-        let latest = notice.latest.clone();
-        let _ = run_blocking_notifier(notifier, move |n| n.remind_later(&latest)).await;
+    // A closed or full UI queue must not consume the daily reminder.
+    let Ok(permit) = tx.reserve().await else {
+        return;
+    };
+    let expected = notice.clone();
+    if run_blocking_notifier(notifier, move |n| n.claim_notice(&expected)).await == Some(true) {
+        permit.send(WorkerUpdate::UpdateAvailable(offer));
     }
 }
 
@@ -179,6 +183,36 @@ mod tests {
             ["/repos/beautifulrem/tdl-next/releases/latest"],
             "one check a day, and only the latest stable release"
         );
+    }
+
+    #[tokio::test]
+    async fn concurrent_offers_share_one_reminder_and_a_closed_receiver_leaves_it_pending() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let app = AppConfig {
+            data_dir: tmp.path().to_owned(),
+            ..Default::default()
+        };
+        let notifier = UpdateNotifier::new(app, "0.1.6", InstallChannel::Standalone);
+        NoticeState {
+            checked_at: now(),
+            latest: Some("0.1.7".into()),
+            ..Default::default()
+        }
+        .save(notifier.state_path())
+        .expect("seed cache");
+        let notice = notifier.pending().expect("pending");
+        let (closed, rx) = mpsc::channel(1);
+        drop(rx);
+        send_offer(&notifier, &notice, &closed).await;
+        assert!(notifier.pending().is_some());
+
+        let (tx, mut rx) = mpsc::channel(2);
+        tokio::join!(
+            send_offer(&notifier, &notice, &tx),
+            send_offer(&notifier, &notice, &tx)
+        );
+        assert_eq!(offers(&mut rx).len(), 1);
+        assert!(notifier.pending().is_none());
     }
 
     /// A copy that replaces itself is offered the install, not a command.
