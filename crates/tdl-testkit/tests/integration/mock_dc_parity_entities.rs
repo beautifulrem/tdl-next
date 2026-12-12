@@ -53,6 +53,17 @@ async fn message_ids_in_private_dialogs_do_not_match_channel_messages() {
             })
             .await;
     }
+    cluster
+        .seed_user(MockUserSpec {
+            id: 100,
+            access_hash: 1001,
+            username: None,
+            first_name: Some("Same ID".into()),
+            last_name: None,
+            phone: None,
+            photo_id: None,
+        })
+        .await;
     let backend =
         GrammersBackend::connect(cluster.build_client_session(), BackendConfig::default())
             .await
@@ -72,7 +83,26 @@ async fn message_ids_in_private_dialogs_do_not_match_channel_messages() {
             .expect("get messages");
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].text, text);
+        let history = backend
+            .get_history(&peer, HistoryQuery::default())
+            .await
+            .expect("history");
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].text, text);
     }
+    let private = PeerRefData {
+        id: 100,
+        kind: PeerIdKind::User,
+        access_hash: Some(1001),
+    };
+    let history = backend
+        .get_history(&private, HistoryQuery::default())
+        .await
+        .expect("user history");
+    assert!(
+        history.is_empty(),
+        "channel posts leaked into a same-numbered user dialog"
+    );
     backend.shutdown().await;
 }
 

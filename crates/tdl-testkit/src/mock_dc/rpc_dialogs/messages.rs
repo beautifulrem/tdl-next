@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use grammers_tl_types::{self as tl, Serializable};
+use tdl_protocol::PeerIdKind;
 
 use crate::crypto_server::encode_rpc_result;
 use crate::mock_dc::rpc_media::refresh_expired_file_refs;
@@ -13,6 +14,22 @@ use super::tl_builders::{
     build_forbidden_channel, build_tl_channel, build_tl_chat, build_tl_message, build_tl_user_with,
     extract_input_peer_id_with_self,
 };
+
+// Seeded messages carry a raw ID. Resolve its type with the same precedence
+// used when rendering the message, including unregistered channel fixtures.
+async fn message_peer_kind(shared: &MockClusterShared, id: i64, self_uid: i64) -> PeerIdKind {
+    if shared.channels.read().await.contains_key(&id)
+        || shared.forbidden_channels.read().await.contains_key(&id)
+    {
+        PeerIdKind::Channel
+    } else if shared.chats.read().await.contains_key(&id) {
+        PeerIdKind::Chat
+    } else if id == self_uid || shared.users.read().await.contains_key(&id) {
+        PeerIdKind::User
+    } else {
+        PeerIdKind::Channel
+    }
+}
 
 #[expect(
     clippy::too_many_arguments,
@@ -32,13 +49,17 @@ pub(super) async fn handle_history_or_replies(
 ) -> RpcDispatchOutcome {
     refresh_expired_file_refs(shared).await;
     let self_uid = shared.auth_cfg.read().await.user_id;
-    let target_peer = extract_input_peer_id_with_self(peer, self_uid);
-    let is_channel_peer = match target_peer {
-        Some(pid) => {
-            matches!(peer, tl::enums::InputPeer::Channel(_))
-                || shared.channels.read().await.contains_key(&pid)
+    let kind = match peer {
+        tl::enums::InputPeer::Channel(_) | tl::enums::InputPeer::ChannelFromMessage(_) => {
+            PeerIdKind::Channel
         }
-        None => false,
+        tl::enums::InputPeer::Chat(_) => PeerIdKind::Chat,
+        _ => PeerIdKind::User,
+    };
+    let is_channel_peer = kind == PeerIdKind::Channel;
+    let target_peer = match extract_input_peer_id_with_self(peer, self_uid) {
+        Some(id) if message_peer_kind(shared, id, self_uid).await == kind => Some(id),
+        _ => None,
     };
     // Replies to a broadcast post live in the linked discussion, while forum
     // topics and ordinary history belong to the requested peer itself.
@@ -109,6 +130,12 @@ pub(super) async fn build_mock_messages(
     // messages.getMessages uses account-wide IDs for users and basic groups.
     // Channel IDs are local to each channel. Match the rendering precedence
     // below, including unknown peers rendered as channels.
+    if let Some(id) = peer_id {
+        let self_uid = shared.auth_cfg.read().await.user_id;
+        if message_peer_kind(shared, id, self_uid).await != PeerIdKind::Channel {
+            return (Vec::new(), Vec::new(), Vec::new());
+        }
+    }
     let mut non_channels = HashSet::new();
     if peer_id.is_none() {
         non_channels.extend(shared.chats.read().await.keys().copied());
@@ -174,9 +201,7 @@ async fn query_mock_history(
     let mut specs: Vec<MockMessageSpec> = map
         .values()
         .filter(|spec| {
-            if let Some(pid) = peer_id
-                && spec.peer_id != pid
-            {
+            if peer_id != Some(spec.peer_id) {
                 return false;
             }
             let ex = extras.get(&(spec.peer_id, spec.id));
