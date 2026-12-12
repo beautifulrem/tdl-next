@@ -231,6 +231,8 @@ tdln recover -f FILE [--passphrase PASSPHRASE]
 
 `backup` 将所有命名空间写入一个 zstd 压缩的 JSON 快照：默认或 `-d` 指向已存在的目录时，文件名为 `YYYY-MM-DD-HH_MM_SS.backup.tdln`；使用 `--passphrase`、`TDLN_BACKUP_PASSPHRASE` 或交互式 `--encrypt` 时，则生成以 `Argon2id` + `ChaCha20-Poly1305` 加密的 `.backup.tdln.enc`。`recover` 以原子方式恢复 `.backup.tdln` 或 `.backup.tdln.enc` 归档（归档已加密且未设置 `--passphrase` / `TDLN_BACKUP_PASSPHRASE` 时，在 TTY 下会交互提示输入口令）。建议优先使用交互式 `--encrypt` 或 `TDLN_BACKUP_PASSPHRASE`，避免在命令行直接传入 `--passphrase`。
 
+运行 `recover` 前请先完成或暂停传输。把另一个账号恢复到同一命名空间时，会清除该空间原有的传输任务、历史和续传记录，磁盘文件保留。恢复同一账号会保留任务和历史。
+
 ### tdln update
 
 ```text

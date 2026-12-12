@@ -79,13 +79,12 @@ fn delete_namespace_upload_state_in_tx(
     Ok(())
 }
 
-pub(crate) fn delete_namespace_tx(
-    conn: &mut Connection,
+// Transfer rows carry account-specific media references, message ids and local paths.
+// Forget them with the old account without touching files in the download directory.
+fn delete_namespace_transfers_in_tx(
+    tx: &Connection,
     ns: &Namespace,
-    overlay: &OverlayMap,
-    flush_seq: &AtomicU64,
-) -> Result<(), StorageError> {
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+) -> Result<Vec<TransferId>, StorageError> {
     let mut task_ids: Vec<TransferId> = Vec::new();
     {
         let mut stmt = tx.prepare_cached("SELECT id FROM tasks WHERE namespace = ?1;")?;
@@ -110,9 +109,25 @@ pub(crate) fn delete_namespace_tx(
         params![ns.as_str()],
     )?;
     for &id in &task_ids {
-        crate::chunk_checks::clear(&tx, id)?;
+        crate::chunk_checks::clear(tx, id)?;
     }
-    delete_namespace_upload_idem_in_tx(&tx, ns)?;
+    delete_namespace_upload_idem_in_tx(tx, ns)?;
+    tx.execute(
+        "DELETE FROM transfer_history WHERE namespace = ?1;",
+        [ns.as_str()],
+    )?;
+    tx.execute("DELETE FROM tasks WHERE namespace = ?1;", [ns.as_str()])?;
+    Ok(task_ids)
+}
+
+pub(crate) fn delete_namespace_tx(
+    conn: &mut Connection,
+    ns: &Namespace,
+    overlay: &OverlayMap,
+    flush_seq: &AtomicU64,
+) -> Result<(), StorageError> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let task_ids = delete_namespace_transfers_in_tx(&tx, ns)?;
     {
         let mut audit_stmt = tx.prepare_cached("DELETE FROM config_audit WHERE namespace = ?1;")?;
         audit_stmt.execute(params![ns.as_str()])?;
@@ -330,7 +345,7 @@ fn save_session_split_in_tx(
 ) -> Result<(), StorageError> {
     let existing = query_namespace(tx, ns.as_str())?;
 
-    let (rec, purge_stale_peers, purge_upload_idem, purge_upload_state) = match existing {
+    let (rec, purge_stale_peers, purge_transfers, purge_upload_state) = match existing {
         Some(prev) => {
             let user_changed = session.user_id.is_some() && prev.user_id != session.user_id;
             let switched_account = prev.user_id.is_some() && user_changed;
@@ -408,10 +423,9 @@ fn save_session_split_in_tx(
     if purge_stale_peers {
         delete_peers_in_tx(tx, ns)?;
     }
-    if purge_upload_idem {
-        delete_namespace_upload_idem_in_tx(tx, ns)?;
-    }
-    if purge_upload_state {
+    if purge_transfers {
+        delete_namespace_transfers_in_tx(tx, ns)?;
+    } else if purge_upload_state {
         delete_namespace_upload_state_in_tx(tx, ns)?;
     }
     upsert_peers_in_tx(tx, ns, peers, now_ms)?;
@@ -456,9 +470,10 @@ pub(crate) fn import_prepared_tx(
                     save_dc_endpoints_in_tx(tx, ns, &dc_endpoints, now_ms)?;
                     delete_peers_in_tx(tx, ns)?;
                     if let Some(prev) = existing {
-                        delete_namespace_upload_state_in_tx(tx, ns)?;
                         if prev.user_id.is_none() || prev.user_id != record.user_id {
-                            delete_namespace_upload_idem_in_tx(tx, ns)?;
+                            delete_namespace_transfers_in_tx(tx, ns)?;
+                        } else {
+                            delete_namespace_upload_state_in_tx(tx, ns)?;
                         }
                     }
                     upsert_peers_in_tx(tx, ns, &peers, now_ms)?;

@@ -106,6 +106,25 @@ async fn backup_and_recover_roundtrip_and_safety() {
         .expect_err("wrong passphrase");
     assert!(matches!(bad_rec, EngineError::Storage(_)));
 
+    let lock = tdl_storage::open_secure_rw(
+        &engine
+            .storage()
+            .db_path()
+            .with_file_name("tdln.transfer.lock"),
+    )
+    .expect("transfer lock");
+    lock.lock_shared().expect("simulate active transfer");
+    let busy = engine
+        .recover(RecoverOptions {
+            file: enc_bak.clone(),
+            passphrase: Some(Zeroizing::new("bak-pass-123".to_string())),
+            max_uncompressed_bytes: None,
+        })
+        .await
+        .expect_err("recovery must not replace an active transfer's account");
+    assert!(matches!(busy, EngineError::InvalidInput(msg) if msg.contains("transfer")));
+    lock.unlock().expect("release transfer lock");
+
     // Purge then recover with right passphrase
     for acc in engine.list_accounts().await.expect("list") {
         let _ = engine.logout(Some(&acc.namespace)).await;

@@ -11,6 +11,9 @@ use zeroize::Zeroizing;
 use crate::engine::EngineHandle;
 use crate::error::EngineError;
 use crate::scheduler::now_unix_ms;
+use crate::transfer_lock::{
+    ExclusiveTransferLock, transfer_lock_path, try_exclusive_transfer_lock,
+};
 
 /// Options for writing a native `.backup.tdln` or encrypted `.backup.tdln.enc` archive.
 #[derive(Clone, Default)]
@@ -116,6 +119,12 @@ pub(crate) async fn recover(
     })
     .await
     .map_err(|e| EngineError::Io(format!("backup read task panicked: {e}")))??;
+    let path = transfer_lock_path(engine.storage(), engine.config());
+    let ExclusiveTransferLock::Acquired(guard) = try_exclusive_transfer_lock(path).await? else {
+        return Err(EngineError::InvalidInput(
+            "cannot recover accounts while transfers or another recovery are active".into(),
+        ));
+    };
     // The backend predates the import. Do not merge its cached peers into a restored
     // snapshot at shutdown, even if it belongs to the same user.
     if bundle
@@ -124,10 +133,16 @@ pub(crate) async fn recover(
     {
         engine.bind_peer_owner(None);
     }
-    Ok(
+    // The import can outlive a cancelled CLI request. Keep its lock through commit or rollback.
+    let engine = engine.clone();
+    tokio::spawn(async move {
+        let _guard = guard;
         BackupManager::import_bundle(engine.storage(), engine.secrets(), &bundle, now_unix_ms())
-            .await?,
-    )
+            .await
+    })
+    .await
+    .map_err(|e| EngineError::Io(format!("backup import task panicked: {e}")))?
+    .map_err(EngineError::from)
 }
 
 fn resolve_and_validate_backup_dst(raw: &Path, encrypted: bool) -> Result<PathBuf, EngineError> {

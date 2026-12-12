@@ -83,6 +83,9 @@ def test_recover_replaces_the_owner_of_an_existing_namespace(
         with sqlite3.connect(find_sqlite_dbs(sandbox)[0]) as db:
             assert db.execute("SELECT user_id FROM namespaces").fetchall() == [(2002,)]
             assert db.execute("SELECT peer_id FROM peer_cache").fetchall() == [(2002,)]
+            assert db.execute("SELECT COUNT(*) FROM tasks").fetchone() == (0,)
+            assert db.execute("SELECT COUNT(*) FROM transfer_history").fetchone() == (0,)
+        assert any((sandbox.workdir / "out").iterdir())
 
 
 def test_f11_t1_recover_restores_multiple_namespaces_from_backup(

@@ -229,6 +229,8 @@ tdln recover -f FILE [--passphrase PASSPHRASE]
 
 `backup` writes all namespaces into a zstd-compressed JSON snapshot (`YYYY-MM-DD-HH_MM_SS.backup.tdln` by default or when `-d` names an existing directory, or `.backup.tdln.enc` encrypted with `Argon2id` + `ChaCha20-Poly1305` when `--passphrase`, `TDLN_BACKUP_PASSPHRASE`, or interactive `--encrypt` is used). `recover` restores a `.backup.tdln` or `.backup.tdln.enc` archive atomically (prompting interactively on a TTY when the archive is encrypted and neither `--passphrase` nor `TDLN_BACKUP_PASSPHRASE` is set). Prefer `--encrypt` / interactive prompting or `TDLN_BACKUP_PASSPHRASE` over passing `--passphrase` on the command line.
 
+Finish or pause transfers before running `recover`. Restoring a different account into a namespace clears that namespace's old transfer records, history and resume metadata. Files on disk stay in place. Restoring the same account keeps its tasks and history.
+
 ### tdln update
 
 ```text

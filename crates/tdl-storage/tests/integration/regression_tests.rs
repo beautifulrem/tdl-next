@@ -409,7 +409,19 @@ async fn user_switch_and_secretless_recover_purge_stale_peers_secrets_and_update
         .await
         .expect("enrich user 1001 peer");
 
-    // Re-saving the same user_id preserves enriched peer columns.
+    let mut download = TransferTask::new(ns.clone(), TransferKind::Download, 8192, 101);
+    download.state = TransferState::Paused;
+    storage.upsert_task(&download).await.expect("paused task");
+    let rewrite = format!("download_rewrite:{}", download.id);
+    storage
+        .save_app_metadata(&rewrite, "true", 101)
+        .await
+        .expect("rewrite");
+    storage
+        .mark_download_chunk_done(download.id, 8192, 4096, &[7; 4096], None, 101)
+        .await
+        .expect("chunk");
+    // Re-saving the same user_id preserves enriched peer columns and download state.
     storage
         .save_session_split_with_proxy(
             &secrets,
@@ -424,6 +436,15 @@ async fn user_switch_and_secretless_recover_purge_stale_peers_secrets_and_update
     let peers_same = query_peer_rows(storage.db_path(), &ns);
     assert_eq!(peers_same.len(), 1);
     assert_eq!(peers_same[0].1.as_deref(), Some("15550001"));
+    assert!(storage.get_task(download.id).await.expect("get").is_some());
+    assert_eq!(
+        storage
+            .get_app_metadata(&rewrite)
+            .await
+            .expect("get")
+            .as_deref(),
+        Some("true")
+    );
 
     // Logging a different user_id (2002) into the same namespace must purge user 1001's peers.
     let key2_hex: String = synthetic_auth_key(0x32)
@@ -469,6 +490,21 @@ async fn user_switch_and_secretless_recover_purge_stale_peers_secrets_and_update
     let peers_switched = query_peer_rows(storage.db_path(), &ns);
     assert_eq!(peers_switched.len(), 1);
     assert_eq!(peers_switched[0].0, 2002);
+    assert!(storage.get_task(download.id).await.expect("get").is_none());
+    assert!(
+        storage
+            .get_app_metadata(&rewrite)
+            .await
+            .expect("get")
+            .is_none()
+    );
+    assert!(
+        storage
+            .list_app_metadata_prefix("download_crc:")
+            .await
+            .expect("get")
+            .is_empty()
+    );
 
     // Importing a metadata-only (has_secrets == false) backup entry for `ns` must purge
     // pre-existing SecretStore credentials, peer_cache, and updates_state.
@@ -861,6 +897,8 @@ async fn purge_namespace_and_user_switch_clean_namespace_app_metadata() {
 
     // Re-seed metadata under user 2002, then import a secretless backup with user_id = None:
     // both upload_idem and upload_state must be purged.
+    assert!(storage.get_task(task_b.id).await.expect("get").is_none());
+    storage.upsert_task(&task_b).await.expect("user 2002 task");
     storage
         .save_app_metadata("upload_idem:work_2:user2002", "{\"completed\":true}", 1002)
         .await
@@ -930,6 +968,8 @@ async fn purge_namespace_and_user_switch_clean_namespace_app_metadata() {
         )
         .await
         .expect("save user 3003 K1");
+    assert!(storage.get_task(task_b.id).await.expect("get").is_none());
+    storage.upsert_task(&task_b).await.expect("user 3003 task");
     storage
         .save_app_metadata("upload_idem:work_2:u3003", "{\"completed\":true}", 1011)
         .await
@@ -1052,6 +1092,8 @@ async fn purge_namespace_and_user_switch_clean_namespace_app_metadata() {
     );
 
     // (d) Replacing anonymous existing key K3 (prev.user_id=None) with user 4004 key K4 clears both.
+    assert!(storage.get_task(task_b.id).await.expect("get").is_none());
+    storage.upsert_task(&task_b).await.expect("anonymous task");
     storage
         .save_app_metadata("upload_idem:work_2:anon", "{\"completed\":true}", 1016)
         .await
@@ -1090,6 +1132,8 @@ async fn purge_namespace_and_user_switch_clean_namespace_app_metadata() {
 
     // (e) Same-session anonymous refresh (user_id=None, unchanged prior auth keys) preserves
     //     existing user_id, peers, upload_idem, and upload_state.
+    assert!(storage.get_task(task_b.id).await.expect("get").is_none());
+    storage.upsert_task(&task_b).await.expect("user 4004 task");
     storage
         .upsert_peers(
             &ns_b,
@@ -1280,6 +1324,7 @@ async fn purge_namespace_and_user_switch_clean_namespace_app_metadata() {
     BackupManager::import_bundle(&storage, &secrets, &secretless_anon_profile, 1025)
         .await
         .expect("import secretless anon profile");
+    storage.upsert_task(&task_b).await.expect("secretless task");
     storage
         .save_app_metadata(
             "upload_idem:work_2:stale_anon",
@@ -1331,6 +1376,10 @@ async fn purge_namespace_and_user_switch_clean_namespace_app_metadata() {
     // (h) Vanished secret entry on prior anonymous session (prev.secret_ref=Some, prev.user_id=None)
     //     followed by known user 6006 must clear both upload_idem and upload_state.
     storage
+        .upsert_task(&task_b)
+        .await
+        .expect("prior anonymous task");
+    storage
         .save_app_metadata("upload_idem:work_2:vanished_anon", "{}", 1028)
         .await
         .expect("seed vanished_anon idem");
@@ -1369,6 +1418,7 @@ async fn purge_namespace_and_user_switch_clean_namespace_app_metadata() {
 
     // (i) Same-user re-login after vanished secret entry (prev.secret_ref=Some, same user_id=6006)
     //     clears auth_key-scoped upload_state while preserving user-scoped upload_idem.
+    storage.upsert_task(&task_b).await.expect("user 6006 task");
     storage
         .save_app_metadata("upload_idem:work_2:u6006", "{}", 1030)
         .await
