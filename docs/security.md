@@ -42,7 +42,7 @@ Code: `crates/tdl-serve/` (`server.rs`, `stream.rs`, `idle_io.rs`, `auth.rs`, `r
 - **Loopback only:** The CLI binds `127.0.0.1:<port>` exclusively.
 - **Constant-time Bearer auth:** Every request must present `Authorization: Bearer <token>` (256-bit random token stored in `SecretStore`). SHA-256 digests of the presented and expected tokens are compared in constant time (`subtle`) before routing.
 - **Allowlist & method gating:** Accepts only `GET` and `HEAD`, and serves only the `(dialog_id, message_id)` pairs resolved from `-u` / `-f` at startup.
-- **Header & Range hardening:** Validates RFC 9110 MIME tokens (falling back to `application/octet-stream`), caps `Content-Disposition` filenames to 255 bytes with RFC 5987 encoding and bidi/CRLF stripping, emits `X-Content-Type-Options: nosniff`, coalesces cold-cache block fetches via singleflight watches, and caps multi-range requests (`<= 16` ranges, `<= 2×` file-size amplification, `16 MiB` total cache, `128` max connections, `10 s` header / `30 s` chunk / `60 s` idle timeouts).
+- **Header & Range hardening:** Validates RFC 9110 MIME tokens (falling back to `application/octet-stream`), caps `Content-Disposition` filenames to 255 bytes with RFC 5987 encoding and bidi/CRLF stripping, emits `X-Content-Type-Options: nosniff`, coalesces cold-cache block fetches via singleflight watches, and limits the sum of requested ranges to `max(2 × file size, 16 MiB)`. Defaults include 16 ranges per request, `16 MiB` total cache, `128` max connections, `10 s` header / `30 s` chunk / `60 s` idle timeouts.
 
 ## Network, proxy, and CDN verification
 

@@ -44,7 +44,7 @@
 - **仅限回环地址**：CLI 只绑定 `127.0.0.1:<port>`。
 - **常量时间 Bearer 认证**：每个请求都必须携带 `Authorization: Bearer <token>`（256 位随机令牌，保存在 `SecretStore` 中）。路由之前，先以常量时间（`subtle`）比较所提供令牌与预期令牌的 SHA-256 摘要。
 - **白名单与方法限制**：只接受 `GET` 和 `HEAD`，并且只提供启动时从 `-u` / `-f` 解析出的 `(dialog_id, message_id)` 组合。
-- **请求头与 Range 加固**：校验 RFC 9110 MIME token（不合法时回退为 `application/octet-stream`）；`Content-Disposition` 文件名限制在 255 字节以内，按 RFC 5987 编码并剔除双向字符和 CRLF；输出 `X-Content-Type-Options: nosniff`；通过 singleflight watch 合并冷缓存下的块请求；并限制多 Range 请求（`<= 16` 个 Range、`<= 2×` 文件大小放大、`16 MiB` 总缓存、最多 `128` 个连接，请求头 `10 s` / 分块 `30 s` / 空闲 `60 s` 超时）。
+- **请求头与 Range 加固**：校验 RFC 9110 MIME token（不合法时回退为 `application/octet-stream`）；`Content-Disposition` 文件名限制在 255 字节以内，按 RFC 5987 编码并剔除双向字符和 CRLF；输出 `X-Content-Type-Options: nosniff`；通过 singleflight watch 合并冷缓存下的块请求；多 Range 请求的总字节数上限为 `max(2 × 文件大小, 16 MiB)`。默认每次最多请求 16 个 Range，`16 MiB` 总缓存、最多 `128` 个连接，请求头 `10 s` / 分块 `30 s` / 空闲 `60 s` 超时。
 
 ## 网络、代理与 CDN 校验
 
