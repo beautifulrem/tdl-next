@@ -514,10 +514,17 @@ impl TransferKernel {
                 let part_path = paths.part_path.as_path().to_path_buf();
                 let bm_check = stored_bm.clone();
                 tokio::task::spawn_blocking(move || {
-                    tdl_storage::validate_part_for_resume(&part_path, &bm_check, stored_crc)
+                    tdl_storage::try_validate_part_for_resume(&part_path, &bm_check, stored_crc)
+                        .map_err(|e| {
+                            if e.kind() == std::io::ErrorKind::InvalidInput {
+                                EngineError::UnsafePath(part_path.display().to_string())
+                            } else {
+                                EngineError::from_io_with_path(part_path.display().to_string(), e)
+                            }
+                        })
                 })
                 .await
-                .map_err(|e| EngineError::Io(format!("validate part task panicked: {e}")))?
+                .map_err(|e| EngineError::Io(format!("validate part task panicked: {e}")))??
             } else {
                 false
             };

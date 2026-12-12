@@ -157,7 +157,7 @@ enum HeaderCheck {
     Match,
     Mismatch,
     UnsafePath,
-    TransientIo,
+    TransientIo(std::io::Error),
 }
 
 fn inspect_download_paths(
@@ -189,7 +189,7 @@ fn inspect_download_paths(
                     Some(crc) => match inspect_header(dest, meta, bitmap.total_size(), crc) {
                         HeaderCheck::Match => return FsInspection::FinalizedComplete,
                         HeaderCheck::UnsafePath => return FsInspection::UnsafePath,
-                        HeaderCheck::TransientIo => return FsInspection::KeepBitmap,
+                        HeaderCheck::TransientIo(_) => return FsInspection::KeepBitmap,
                         HeaderCheck::Mismatch => {}
                     },
                 }
@@ -210,7 +210,7 @@ fn inspect_download_paths(
     match (staging_path, staging_meta) {
         (Some(part), Ok(Some(meta))) => {
             match part_progress_check(part, &meta, bitmap, part_header_crc32) {
-                HeaderCheck::Match | HeaderCheck::TransientIo => FsInspection::KeepBitmap,
+                HeaderCheck::Match | HeaderCheck::TransientIo(_) => FsInspection::KeepBitmap,
                 HeaderCheck::UnsafePath => FsInspection::UnsafePath,
                 HeaderCheck::Mismatch => FsInspection::ResetBitmap,
             }
@@ -253,29 +253,53 @@ fn inspect_header(path: &Path, meta: &Metadata, total_size: u64, expected_crc: u
         Ok(opened) => opened,
         Err(e) if e.kind() == ErrorKind::NotFound => return HeaderCheck::Mismatch,
         Err(e) if e.kind() == ErrorKind::InvalidInput => return HeaderCheck::UnsafePath,
-        Err(_) => return HeaderCheck::TransientIo,
+        Err(e) => return HeaderCheck::TransientIo(e),
     };
 
     match file.read_exact(header) {
         Ok(()) if compute_part_header_crc32(header) == expected_crc => HeaderCheck::Match,
         Ok(()) => HeaderCheck::Mismatch,
         Err(e) if e.kind() == ErrorKind::UnexpectedEof => HeaderCheck::Mismatch,
-        Err(_) => HeaderCheck::TransientIo,
+        Err(e) => HeaderCheck::TransientIo(e),
+    }
+}
+
+/// Checks that the staging file matches its recorded ranges and completed header checksum,
+/// returning `Ok(false)` when it definitively does not match.
+///
+/// Transient I/O failures surface as `Err`, not `false`: callers treat `false` as license to
+/// discard or overwrite the `.part`, so an unreadable file must never be authorized for
+/// replacement on a guess.
+pub fn try_validate_part_for_resume(
+    part: &Path,
+    bitmap: &ChunkBitmap,
+    expected_crc: Option<u32>,
+) -> std::io::Result<bool> {
+    let meta = match symlink_metadata_stable(part) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    match part_progress_check(part, &meta, bitmap, expected_crc) {
+        HeaderCheck::Match => Ok(true),
+        HeaderCheck::Mismatch => Ok(false),
+        HeaderCheck::TransientIo(e) => Err(e),
+        HeaderCheck::UnsafePath => Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "unsafe staging file",
+        )),
     }
 }
 
 /// Checks that the staging file matches its recorded ranges and completed header checksum.
+/// Treats any transient I/O failure as non-matching; use [`try_validate_part_for_resume`]
+/// when the caller decides whether the `.part` may be replaced.
 pub fn validate_part_for_resume(
     part: &Path,
     bitmap: &ChunkBitmap,
     expected_crc: Option<u32>,
 ) -> bool {
-    symlink_metadata_stable(part).is_ok_and(|meta| {
-        matches!(
-            part_progress_check(part, &meta, bitmap, expected_crc),
-            HeaderCheck::Match
-        )
-    })
+    try_validate_part_for_resume(part, bitmap, expected_crc).unwrap_or(false)
 }
 
 #[cfg(test)]

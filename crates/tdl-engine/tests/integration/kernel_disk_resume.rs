@@ -86,6 +86,41 @@ async fn crash_resume_part_header_crc32_mismatch_and_mtime() {
             "expected preserved_for_resume, got {report:?}"
         );
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let before = engine.get_task(task_id).await.expect("task").expect("row");
+            let part = before.staging_path.as_ref().expect("part");
+            let perms = std::fs::metadata(part).expect("meta").permissions();
+            std::fs::set_permissions(part, std::fs::Permissions::from_mode(0o000))
+                .expect("deny read");
+            if std::fs::File::open(part).is_err() {
+                // An unreadable .part must fail the resume instead of being replaced.
+                let result = engine
+                    .run_download(
+                        download_request_for_file(
+                            Some(task_id),
+                            out_dir.clone(),
+                            "resume.bin",
+                            payload.len() as u64,
+                            loc.clone(),
+                            true,
+                            true,
+                        ),
+                        engine.cancel_token(),
+                    )
+                    .await;
+                assert!(
+                    matches!(result, Err(EngineError::PermissionDenied(_))),
+                    "{result:?}"
+                );
+                let after = engine.get_task(task_id).await.expect("task").expect("row");
+                assert_eq!(after.bitmap, before.bitmap);
+                assert_eq!(after.state, before.state);
+            }
+            std::fs::set_permissions(part, perms).expect("restore");
+        }
+
         let res = engine
             .run_download(
                 download_request_for_file(

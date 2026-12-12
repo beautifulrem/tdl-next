@@ -79,7 +79,7 @@ pub struct DownloadArgs {
     #[arg(long = "group")]
     pub group: bool,
 
-    /// Resume incomplete downloads
+    /// Explicitly request the default behavior: resume incomplete downloads
     #[arg(long = "continue", conflicts_with = "restart")]
     pub continue_resume: bool,
 
