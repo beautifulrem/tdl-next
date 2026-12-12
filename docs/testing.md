@@ -36,6 +36,7 @@ sh -n scripts/install.sh
 shellcheck scripts/install.sh scripts/npm-bootstrap.sh tests/e2e/run_e2e.sh benches/rust_baseline/run_benchmarks.sh
 pwsh -NoProfile -Command '$e = $null; [System.Management.Automation.Language.Parser]::ParseFile("scripts/install.ps1", [ref]$null, [ref]$e) > $null; if ($e.Count -gt 0) { $e; exit 1 }'
 python3 scripts/stage-npm.py --self-test
+python3 -m unittest discover -s benches/rust_baseline
 actionlint -color .github/workflows/ci.yml .github/workflows/release.yml .github/workflows/npm-publish.yml
 
 # rust-test: workspace tests (Linux, macOS, Windows), then the tdl-cli feature subsets (Linux only)
@@ -119,7 +120,7 @@ Full live environment variable reference: [`tests/e2e/live/README.md`](../tests/
 
 | Job | Runner(s) | Checks |
 |---|---|---|
-| `lint-and-policy` | `ubuntu-24.04` | `cargo fmt --check`, `cargo clippy --locked -D warnings` (workspace, CLI feature subsets, `benches/rust_baseline`), `cargo doc` with `-D warnings`, `cargo-deny`, `bash -n`/`sh -n`, `shellcheck`, PowerShell AST parse, `stage-npm.py --self-test`, `actionlint`. |
+| `lint-and-policy` | `ubuntu-24.04` | `cargo fmt --check`, `cargo clippy --locked -D warnings` (workspace, CLI feature subsets, `benches/rust_baseline`), `cargo doc` with `-D warnings`, `cargo-deny`, `bash -n`/`sh -n`, `shellcheck`, PowerShell AST parse, benchmark report tests, `stage-npm.py --self-test`, `actionlint`. |
 | `rust-test` | `ubuntu-24.04`, `macos-latest`, `windows-latest` | `cargo test --workspace --locked`, plus `tdl-cli` feature-subset tests on Linux. |
 | `cross-check` | `macos-latest`, `ubuntu-24.04` | `cargo check --workspace --all-targets --locked` for cross targets `x86_64-apple-darwin` and `aarch64-unknown-linux-gnu`. |
 | `e2e-offline` | `ubuntu-24.04` | Parallel build of `tdln` + `tdl-mock-dc`, followed by locked `uv` pytest runs of `selftest` and offline Tiers 1–4. |

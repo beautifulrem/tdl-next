@@ -80,6 +80,9 @@ jobs:
           rm -f "/tmp/${ARCHIVE}"
           actionlint -version
 
+      - name: Test benchmark reports
+        run: python3 -m unittest discover -s benches/rust_baseline
+
       - name: Validate install scripts, npm stager, and GitHub workflows
         shell: bash
         run: |

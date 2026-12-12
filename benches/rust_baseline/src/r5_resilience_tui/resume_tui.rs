@@ -227,9 +227,13 @@ pub(super) async fn run_tui_burst(
     }
 
     frame_ns_samples.sort_by(|a, b| a.total_cmp(b));
-    let median_frame_ms = frame_ns_samples[frame_ns_samples.len() / 2] / 1e6;
-    let p95_idx = ((frame_ns_samples.len() - 1) * 95) / 100;
-    let p95_frame_ms = frame_ns_samples[p95_idx] / 1e6;
+    // Interpolate the same way as the report across all measured runs.
+    let percentile_ms = |quantile: f64| {
+        let index = (frame_ns_samples.len() - 1) as f64 * quantile;
+        let lower = frame_ns_samples[index.floor() as usize];
+        let upper = frame_ns_samples[index.ceil() as usize];
+        (lower + index.fract() * (upper - lower)) / 1e6
+    };
     let max_frame_ms = frame_ns_samples.last().copied().unwrap_or(0.0) / 1e6;
 
     Ok(BenchOutput {
@@ -242,8 +246,9 @@ pub(super) async fn run_tui_burst(
             "tasks": NUM_TASKS,
             "events_delivered": events_delivered,
             "frames": frame_ns_samples.len(),
-            "frame_median_ms": median_frame_ms,
-            "frame_p95_ms": p95_frame_ms,
+            "frame_ns_samples": frame_ns_samples,
+            "frame_median_ms": percentile_ms(0.5),
+            "frame_p95_ms": percentile_ms(0.95),
             "frame_max_ms": max_frame_ms,
         }),
     })

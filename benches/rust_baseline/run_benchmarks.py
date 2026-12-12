@@ -247,6 +247,8 @@ def run_rust_scenario(
     samples: list[dict[str, float]] = []
     last_extra: dict[str, Any] = {}
     resumed_samples: list[int] = []
+    frame_samples_ms: list[float] = []
+    events_delivered = 0
 
     for idx in range(total_runs):
         run_home: Path | None = None
@@ -277,6 +279,13 @@ def run_rust_scenario(
             res = run_timed_subprocess(cmd, env, repo_root)
             data = json.loads(res["stdout"].strip().splitlines()[-1])
             last_extra = data.get("extra", {})
+            if "frames" in last_extra:
+                frame_ns = last_extra.pop("frame_ns_samples", [])
+                if not frame_ns or len(frame_ns) != last_extra["frames"]:
+                    raise ValueError("Incomplete TUI frame samples. Rebuild tdl-bench.")
+                if idx >= spec.warmup:
+                    frame_samples_ms.extend(ns / 1e6 for ns in frame_ns)
+                    events_delivered += last_extra["events_delivered"]
             payload_bytes = spec.payload_bytes
             if "attempted_bytes" in last_extra:
                 payload_bytes = int(data["bytes_per_op"])
@@ -327,6 +336,15 @@ def run_rust_scenario(
     shutil.rmtree(warm_home, ignore_errors=True)
     if resumed_samples:
         last_extra["resumed_bytes"] = statistics.median(resumed_samples)
+    if frame_samples_ms:
+        frames = stats_summary(frame_samples_ms)
+        last_extra.update(
+            frames=len(frame_samples_ms),
+            events_delivered=events_delivered,
+            frame_median_ms=frames["median"],
+            frame_p95_ms=frames["p95"],
+            frame_max_ms=frames["max"],
+        )
 
     return {
         "spec": asdict(spec),
@@ -510,7 +528,7 @@ def format_markdown_table(rust_results: list[dict[str, Any]], tier: str) -> str:
         note_bits = []
         if "frame_median_ms" in extra:
             note_bits.append(
-                f"frame med={extra['frame_median_ms']:.3f}ms "
+                f"{extra['frames']} frames, med={extra['frame_median_ms']:.3f}ms "
                 f"p95={extra['frame_p95_ms']:.3f}ms max={extra['frame_max_ms']:.3f}ms"
             )
         if "tunneled_connections" in extra:

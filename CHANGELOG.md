@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- The TUI benchmark reports frame timing across all measured runs and excludes warmup frames. Stale benchmark binaries without frame samples now prompt a rebuild.
 - Managed updates keep the requested version in Docker and forced-update commands. For an exact release on Homebrew, the updater points to the matching release archive.
 - Upload capabilities include deletion because a later upload can finish a pending `--rm` cleanup. A dry run leaves all sources untouched.
 - After an interrupted clone, startup cancels orphaned staging transfers and removes the recorded temporary media only if its file identity still matches.

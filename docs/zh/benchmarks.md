@@ -14,6 +14,7 @@
 - **进程隔离**：[`run_benchmarks.py`](../../benches/rust_baseline/run_benchmarks.py) 在全新的子进程中运行每个场景，为其提供隔离的临时 `HOME` 和 `TMPDIR` 目录，并记录挂钟延迟的中位数、p95 和标准差、每次操作/每 GiB 的 CPU 时间，以及峰值内存（RSS，macOS 上通过 BSD `time -l`，Linux 上通过 GNU `time -v`，否则回退到 `resource`）。
 - **正确性门禁**：开始计时之前，`tdl-bench --sanity` 会校验端到端 SHA-256 摘要、HTTP `206` 字节范围响应、SQLite WAL 位图持久化、流式导出解析、安全模板渲染，以及加密的 MTProto 2.0 本地回环分帧。
 - **CLI 启动检查** — 安装了 [`hyperfine`](https://github.com/sharkdp/hyperfine) 时，仅对筛选出的热启动场景做交叉验证。冷启动由 Python 脚本每次使用全新的临时主目录测量。F1 部分失败场景尝试传输 10 MiB，吞吐量按成功完成的 9 MiB 计算。
+- **TUI 帧耗时** — 报告合并所有正式测量轮次的单帧样本，排除预热轮次。默认 7 轮共 1,400 帧，事件数也按所有正式轮次合计。
 
 ## 运行基准测试套件
 
@@ -69,7 +70,7 @@ cargo build --release --locked --manifest-path benches/rust_baseline/Cargo.toml 
 | 16 MiB CDN AES-256-CTR + `FileHash` + `reuploadCdnFile` | 152.5 ms | 155.6 ms | 104.9 MiB/s | 12.16 s | 42.3 MiB |
 | SQLite WAL 续传（复用 4.5 MiB，历史整文件折算速率） | 36.9 ms | 42.2 ms | 434.2 MiB/s | 5.76 s | 43.9 MiB |
 | `tdln dl --serve` `16 × 256 KiB` HTTP `206` Range 读取 | 24.6 ms | 25.9 ms | 163.0 MiB/s | 33.28 s | 48.4 MiB |
-| TUI 100 个任务的突发渲染（帧耗时中位数 `0.15 ms` / p95 `0.37 ms`） | 190.7 ms | 219.5 ms | 53,494 ops/s | — | 13.9 MiB |
+| TUI 100 个任务的突发渲染（仅最后一轮的帧耗时中位数 `0.15 ms` / p95 `0.37 ms`） | 190.7 ms | 219.5 ms | 53,494 ops/s | — | 13.9 MiB |
 
 上表历史续传数据按完整的 16 MiB 文件折算。当前基准会在进度达到 25% 时请求取消，计时范围包括重开引擎、核对状态和下载剩余字节。吞吐量与 CPU/GiB 按续传阶段新取回的字节数计算。CPU 时间包含整个子进程，报告列出各次正式测量中复用字节数的中位数。
 
