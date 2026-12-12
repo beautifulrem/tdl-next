@@ -227,8 +227,8 @@ class MultiDcMockCluster:
         )
         with tempfile.TemporaryFile() as stderr_file:
             proc = subprocess.Popen(
-                [str(bin_path), "--control-addr", f"{control_host}:0"],
-                stdin=subprocess.DEVNULL,
+                [str(bin_path), "--control-addr", f"{control_host}:0", "--exit-on-stdin-eof"],
+                stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=stderr_file,
                 start_new_session=True,

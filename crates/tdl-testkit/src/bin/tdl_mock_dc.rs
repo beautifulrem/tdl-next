@@ -4,8 +4,9 @@ use std::sync::Arc;
 
 use tdl_testkit::{ControlServer, MockTelegramCluster};
 
-fn parse_control_addr() -> Result<SocketAddr, String> {
+fn parse_args() -> Result<(SocketAddr, bool), String> {
     let mut args = std::env::args().skip(1);
+    let mut exit_on_eof = false;
     let mut addr: SocketAddr = "127.0.0.1:0"
         .parse()
         .map_err(|e| format!("invalid default addr: {e}"))?;
@@ -20,8 +21,9 @@ fn parse_control_addr() -> Result<SocketAddr, String> {
                     .parse()
                     .map_err(|e| format!("invalid --control-addr '{raw}': {e}"))?;
             }
+            "--exit-on-stdin-eof" => exit_on_eof = true,
             "--help" | "-h" => {
-                println!("Usage: tdl-mock-dc [--control-addr <IP:PORT>]");
+                println!("Usage: tdl-mock-dc [--control-addr <IP:PORT>] [--exit-on-stdin-eof]");
                 std::process::exit(0);
             }
             other => {
@@ -29,7 +31,17 @@ fn parse_control_addr() -> Result<SocketAddr, String> {
             }
         }
     }
-    Ok(addr)
+    Ok((addr, exit_on_eof))
+}
+
+async fn wait_for_stdin_eof() {
+    // A blocking stdin read on Tokio's pool would delay runtime shutdown on SIGTERM.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+        let _ = tx.send(());
+    });
+    let _ = rx.await;
 }
 
 async fn wait_for_shutdown_signal() {
@@ -64,8 +76,8 @@ async fn wait_for_shutdown_signal() {
 
 #[tokio::main]
 async fn main() {
-    let control_addr = match parse_control_addr() {
-        Ok(addr) => addr,
+    let (control_addr, exit_on_eof) = match parse_args() {
+        Ok(args) => args,
         Err(err) => {
             eprintln!("tdl-mock-dc: {err}");
             std::process::exit(2);
@@ -98,6 +110,9 @@ async fn main() {
     }
     drop(stdout);
 
-    wait_for_shutdown_signal().await;
+    tokio::select! {
+        () = wait_for_shutdown_signal() => {}
+        () = wait_for_stdin_eof(), if exit_on_eof => {}
+    }
     control.shutdown().await;
 }

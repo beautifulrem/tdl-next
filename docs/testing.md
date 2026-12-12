@@ -75,6 +75,7 @@ Target a single crate with `cargo test -p <crate> --locked` (for example `cargo 
 ## Offline end-to-end suite (`tests/e2e`)
 
 `tests/e2e` tests the compiled `tdln` binary as an opaque process inside isolated temporary sandboxes, driving `tdl-mock-dc` over loopback TCP and PTYs while pooling mock clusters across tests via `POST /v1/reset`.
+The harness holds a pipe open to each mock server started with `--exit-on-stdin-eof`. If the runner dies, closing the pipe shuts down the server. Standalone servers still wait for a shutdown signal by default.
 
 `TDLN_BIN` and `TDLN_MOCK_DC_BIN` name the binaries under test; when unset, the harness uses `target/debug`, then `target/release`. Each sandbox gets its own `HOME` and XDG directories and runs `tdln` with `TDLN_DISABLE_KEYRING=1` and `TDLN_NO_SYSTEM_PROXY=1`, with the host's `TDLN_*`, proxy, color and terminal-size variables removed, so a run never touches the OS keychain and does not depend on the host's settings.
 

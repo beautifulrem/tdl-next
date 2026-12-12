@@ -77,6 +77,7 @@ export TDLN_BIN="$PWD/target/debug/tdln" TDLN_MOCK_DC_BIN="$PWD/target/debug/tdl
 ## 离线端到端测试套件（`tests/e2e`）
 
 `tests/e2e` 把编译好的 `tdln` 二进制当作黑盒进程，在隔离的临时沙箱中测试它：通过本地回环 TCP 和 PTY 驱动 `tdl-mock-dc`，并借助 `POST /v1/reset` 在多个测试之间复用模拟集群。
+测试框架为每个模拟服务器传入 `--exit-on-stdin-eof` 并保持标准输入管道打开。测试进程意外退出时，管道关闭，服务器随之退出。单独启动的服务器默认仍等待退出信号。
 
 `TDLN_BIN` 和 `TDLN_MOCK_DC_BIN` 指定被测的二进制；未设置时，测试框架先用 `target/debug`，再用 `target/release`。每个沙箱都有自己的 `HOME` 和 XDG 目录，运行 `tdln` 时设置 `TDLN_DISABLE_KEYRING=1` 和 `TDLN_NO_SYSTEM_PROXY=1`，并移除宿主机的 `TDLN_*`、代理、颜色和终端尺寸相关变量，因此测试运行绝不会触及系统钥匙串，也不依赖宿主机的设置。
 

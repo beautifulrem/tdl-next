@@ -94,6 +94,16 @@ def test_mock_dc_client_dto_and_helpers_unit(tmp_path: Path, monkeypatch: pytest
         resolve_mock_dc_bin()
 
 
+def test_mock_dc_exits_when_the_runner_pipe_closes(tdl_mock_dc_bin: Path) -> None:
+    with MultiDcMockCluster(binary_path=tdl_mock_dc_bin, reuse=False) as cluster:
+        proc = cluster._proc
+        assert proc is not None and proc.stdin is not None
+        assert proc.poll() is None
+        # An abrupt runner exit closes the pipe without running atexit or sending SIGTERM.
+        proc.stdin.close()
+        assert proc.wait(timeout=5) == 0
+
+
 def test_mock_dc_cluster_lifecycle_health_env_and_reset(tdl_mock_dc_bin: Path) -> None:
     with MultiDcMockCluster(binary_path=tdl_mock_dc_bin) as cluster:
         proc = cluster._proc
