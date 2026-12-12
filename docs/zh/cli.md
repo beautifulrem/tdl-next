@@ -191,7 +191,7 @@ tdln fwd --from SOURCE... [OPTIONS]
 
 | 选项 | 默认值 | 说明 |
 |---|---|---|
-| `--from <SOURCE>` | | 源消息 URL 或导出的 JSON 文件，可用逗号分隔或重复指定。 |
+| `--from <SOURCE>` | | 源消息 URL 或导出的 JSON 文件，可用逗号分隔或重复指定。非链接的值按字面量文件路径处理——文件名中的空白会被保留；若路径形似链接请加 `./` 前缀以便按文件读取。 |
 | `--to <PEER>` | Saved Messages | 目标对象（`me`/`self`、`@username`、数字 ID 或 URL）。 |
 | `--topic <ID>` | | 目标论坛话题 / 回复帖子 ID（`>= 0`）。 |
 | `--edit <TEXT>` | | 以 Telegram HTML 覆盖说明文字或消息正文（强制 `--mode clone`）。 |

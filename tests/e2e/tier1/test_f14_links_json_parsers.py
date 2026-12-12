@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
-
 from harness.fixtures import write_chat_export_json
 from harness.mock_dc_client import MockChannel, MockMessage, MultiDcMockCluster
 from helpers_cluster import bootstrap_authenticated_cluster
@@ -202,6 +201,17 @@ def test_f14_t1_downloads_from_tdl_chat_export_json(
         dl_dir.mkdir(parents=True, exist_ok=True)
         runner.run(["dl", "-f", str(export_json), "-d", str(dl_dir)], env=env).assert_ok()
         _assert_downloaded_hashes(dl_dir, {h11})
+
+        # An explicit -f path whose name looks like an @peer must still be a file.
+        special = export_json.with_name("@channel.json")
+        export_json.rename(special)
+        second = sandbox.workdir / "special"
+        runner.run(
+            ["dl", "-f", special.name, "-d", str(second)],
+            env=env,
+            cwd=sandbox.workdir,
+        ).assert_ok()
+        _assert_downloaded_hashes(second, {h11})
 
 
 def test_f14_t1_downloads_from_desktop_result_json(

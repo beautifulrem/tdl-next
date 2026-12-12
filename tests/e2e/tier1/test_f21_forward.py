@@ -1,9 +1,9 @@
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING
 
 import pytest
-
 from harness.fixtures import write_chat_export_json
 from harness.mock_dc_client import FaultRule, MockChannel, MultiDcMockCluster
 from helpers_cluster import (
@@ -82,6 +82,40 @@ def test_f21_t1_forward_direct_from_url_and_export_json(
         )
         assert len(cluster.state.forwarded_messages) == 1
         assert not cluster.state.sent_media
+
+        # 3. A `--from` path with trailing whitespace is a file name, not trimmed link syntax.
+        if os.name == "posix":
+            seed_file(
+                cluster,
+                file_id=21012,
+                dc_id=2,
+                size=8192,
+                seed=223,
+                chat_id=2001,
+                msg_id=12,
+                file_name="other.bin",
+            )
+            spaced = write_chat_export_json(
+                sandbox.workdir / "fwd_export.json ",
+                chat_id=2001,
+                messages=[{"id": 12, "type": "message", "file": "other.bin"}],
+            )
+            preview = runner.run(
+                [
+                    "fwd",
+                    "--from",
+                    f"./{spaced.name}",
+                    "--to",
+                    "targetchan",
+                    "--dry-run",
+                    "--json",
+                ],
+                env=env,
+                cwd=sandbox.workdir,
+                check=True,
+            ).json()
+            assert [item["message_ids"] for item in preview["dry_run_items"]] == [[12]]
+            assert len(cluster.state.forwarded_messages) == 1
 
 
 def test_f21_t1_forward_mode_clone_with_edit_html(

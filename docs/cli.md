@@ -189,7 +189,7 @@ tdln fwd --from SOURCE... [OPTIONS]
 
 | Option | Default | Description |
 |---|---|---|
-| `--from <SOURCE>` | | Source message URL(s) or exported JSON file(s), comma-separated or repeated. |
+| `--from <SOURCE>` | | Source message URL(s) or exported JSON file(s), comma-separated or repeated. Non-link values are literal file paths — name whitespace is preserved; prefix a path that resembles a link with `./` so it reads as a file. |
 | `--to <PEER>` | Saved Messages | Destination peer (`me`/`self`, `@username`, numeric ID, or URL). |
 | `--topic <ID>` | | Destination forum topic / reply thread ID (`>= 0`). |
 | `--edit <TEXT>` | | Override caption/message text as Telegram HTML (forces `--mode clone`). |

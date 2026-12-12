@@ -67,7 +67,14 @@ pub async fn run(
 ) -> Result<CliExit, CliError> {
     let mut sources = args.urls.clone();
     for f in &args.files {
-        sources.push(f.display().to_string());
+        // Absolute so the source parser can never classify an explicit file as a
+        // link/@peer, without requiring the file to exist (canonicalize would).
+        let path = std::path::absolute(f)?;
+        sources.push(
+            path.into_os_string()
+                .into_string()
+                .map_err(|_| CliError::Usage("export file path must be valid UTF-8".into()))?,
+        );
     }
     if sources.is_empty() {
         return Err(CliError::Usage("no urls or files provided".to_string()));

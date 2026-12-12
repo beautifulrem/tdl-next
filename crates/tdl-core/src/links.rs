@@ -52,7 +52,8 @@ pub fn parse_message_source(input: &str) -> Result<MessageSourceInput, CoreError
         return Ok(MessageSourceInput::Peer(after_at.to_string()));
     }
 
-    Ok(MessageSourceInput::ExportFile(PathBuf::from(trimmed)))
+    // Trim link syntax only: whitespace is part of the export file name.
+    Ok(MessageSourceInput::ExportFile(PathBuf::from(input)))
 }
 
 #[cfg(test)]
@@ -104,6 +105,12 @@ mod tests {
             parse_message_source("exports/result.json").expect("file"),
             MessageSourceInput::ExportFile(PathBuf::from("exports/result.json"))
         );
+        for path in ["./a.json ", " a.json", "/tmp/a.json "] {
+            assert_eq!(
+                parse_message_source(path).expect("export path"),
+                MessageSourceInput::ExportFile(PathBuf::from(path))
+            );
+        }
         assert!(parse_message_source("   ").is_err());
         assert!(parse_message_source("@").is_err());
     }
