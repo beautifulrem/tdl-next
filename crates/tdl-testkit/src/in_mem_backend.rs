@@ -174,6 +174,7 @@ pub struct InMemBackend {
     default_file_size: u64,
     file_sizes: HashMap<i64, u64>,
     payload_override: Option<Arc<Vec<u8>>>,
+    peers: HashMap<(PeerIdKind, i64), PeerRefData>,
     messages: HashMap<(PeerIdKind, i64, i32), MessageSummary>,
     faults: InMemFaultConfig,
     in_flight: Arc<AtomicUsize>,
@@ -225,6 +226,7 @@ impl InMemBackend {
             default_file_size: 0,
             file_sizes: HashMap::new(),
             payload_override: None,
+            peers: HashMap::new(),
             messages: HashMap::new(),
             faults: InMemFaultConfig::default(),
             in_flight: Arc::new(AtomicUsize::new(0)),
@@ -295,6 +297,31 @@ impl InMemBackend {
             entities: Vec::new(),
         };
         self.messages.insert((peer.kind, peer.id, msg_id), msg);
+        self.peers.insert((peer.kind, peer.id), peer);
+    }
+
+    fn numeric_peer(&self, raw: i64) -> Result<(PeerIdKind, i64), ProtocolError> {
+        let id = raw
+            .checked_abs()
+            .filter(|id| *id != 0)
+            .ok_or_else(|| ProtocolError::NotFound(format!("peer {raw} not found")))?;
+        if raw < -1_000_000_000_000 {
+            return Ok((PeerIdKind::Channel, id - 1_000_000_000_000));
+        }
+        if raw < 0 {
+            return Ok((PeerIdKind::Chat, id));
+        }
+        let mut kinds = [PeerIdKind::User, PeerIdKind::Chat, PeerIdKind::Channel]
+            .into_iter()
+            .filter(|kind| self.peers.contains_key(&(*kind, id)));
+        // Unseeded benchmark destinations use a synthetic channel.
+        let kind = kinds.next().unwrap_or(PeerIdKind::Channel);
+        if kinds.next().is_some() {
+            return Err(ProtocolError::InvalidInput(format!(
+                "ambiguous peer ID {id}"
+            )));
+        }
+        Ok((kind, id))
     }
 
     pub fn uploaded_parts(&self) -> u64 {
@@ -336,23 +363,23 @@ impl MtprotoBackend for InMemBackend {
         {
             return res;
         }
-        match target {
-            LinkTarget::UserId(id) => Ok(PeerRefData {
-                id: *id,
-                kind: PeerIdKind::User,
-                access_hash: Some(555),
-            }),
-            LinkTarget::ChannelId(id) | LinkTarget::NumericId(id) => Ok(PeerRefData {
-                id: *id,
-                kind: PeerIdKind::Channel,
-                access_hash: Some(555),
-            }),
-            LinkTarget::Username(name) => Ok(PeerRefData {
-                id: if name == "bench" { 1000 } else { 1001 },
-                kind: PeerIdKind::Channel,
-                access_hash: Some(555),
-            }),
+        let (kind, id) = match target {
+            LinkTarget::UserId(id) => (PeerIdKind::User, *id),
+            LinkTarget::ChannelId(id) => (PeerIdKind::Channel, *id),
+            LinkTarget::NumericId(raw) => self.numeric_peer(*raw)?,
+            LinkTarget::Username(name) => (
+                PeerIdKind::Channel,
+                if name == "bench" { 1000 } else { 1001 },
+            ),
+        };
+        if id <= 0 {
+            return Err(ProtocolError::NotFound(format!("peer {id} not found")));
         }
+        Ok(self.peers.get(&(kind, id)).cloned().unwrap_or(PeerRefData {
+            id,
+            kind,
+            access_hash: (kind != PeerIdKind::Chat).then_some(555),
+        }))
     }
 
     async fn get_messages(
@@ -789,6 +816,47 @@ mod tests {
             assert!(
                 matches!(messages[0].media.as_ref().expect("media").location, FileLocation::Document { id, .. } if id == expected)
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_numeric_ids_before_looking_up_seeded_messages() {
+        let mut backend = InMemBackend::new(1024);
+        let group = PeerRefData {
+            kind: PeerIdKind::Chat,
+            id: 42,
+            access_hash: None,
+        };
+        let channel = PeerRefData {
+            kind: PeerIdKind::Channel,
+            id: 42,
+            access_hash: Some(500),
+        };
+        backend.seed_message(group.clone(), 7, 101, 1024, "group.bin");
+        let unambiguous = backend
+            .resolve_peer(&LinkTarget::NumericId(42))
+            .await
+            .expect("group");
+        assert_eq!(unambiguous, group);
+        backend.seed_message(channel.clone(), 7, 102, 1024, "channel.bin");
+        for (id, expected) in [(-42, group), (-1_000_000_000_042, channel)] {
+            let peer = backend
+                .resolve_peer(&LinkTarget::NumericId(id))
+                .await
+                .expect("peer");
+            assert_eq!(peer, expected);
+            let messages = backend.get_messages(&peer, &[7]).await.expect("messages");
+            assert_eq!(messages[0].peer, expected);
+        }
+        assert!(matches!(
+            backend.resolve_peer(&LinkTarget::NumericId(42)).await,
+            Err(ProtocolError::InvalidInput(_))
+        ));
+        for id in [0, i64::MIN] {
+            assert!(matches!(
+                backend.resolve_peer(&LinkTarget::NumericId(id)).await,
+                Err(ProtocolError::NotFound(_))
+            ));
         }
     }
 

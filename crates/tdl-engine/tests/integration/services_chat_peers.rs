@@ -11,6 +11,65 @@ use tdl_testkit::{
 };
 
 #[tokio::test]
+async fn typed_export_previews_find_same_numbered_dialogs_in_memory() {
+    use std::sync::Arc;
+    use tdl_engine::{DownloadOptions, EngineConfig};
+    use tdl_protocol::PeerRefData;
+    use tdl_testkit::InMemBackend;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut backend = InMemBackend::new(1024);
+    let mut sources = Vec::new();
+    for (kind, file_id) in [
+        (PeerIdKind::User, 101),
+        (PeerIdKind::Chat, 102),
+        (PeerIdKind::Channel, 103),
+    ] {
+        let peer = PeerRefData {
+            id: 42,
+            kind,
+            access_hash: (kind != PeerIdKind::Chat).then_some(555),
+        };
+        let name = format!("{}.bin", kind.as_str());
+        backend.seed_message(peer, 7, file_id, 1024, &name);
+        let path = tmp.path().join(format!("{}.json", kind.as_str()));
+        let export = serde_json::json!({
+            "id": 42, "type": kind.as_str(),
+            "messages": [{"type": "message", "id": 7, "file": name}]
+        });
+        std::fs::write(&path, export.to_string()).expect("export");
+        sources.push(path.display().to_string());
+    }
+    let state = tmp.path().join("state");
+    let cfg = EngineConfig::from_app_config(AppConfig {
+        data_dir: state.clone(),
+        ..Default::default()
+    })
+    .expect("config");
+    let engine = crate::common::open_engine(&state, cfg, &Arc::new(backend)).await;
+    let (plan, summary) = engine
+        .preview_download(
+            DownloadOptions {
+                dir: tmp.path().join("out"),
+                template: "{{ .FileName }}".into(),
+                sources,
+                ..Default::default()
+            },
+            engine.cancel_token(),
+        )
+        .await
+        .expect("preview");
+    assert!(summary.failed.is_empty());
+    let mut names: Vec<_> = plan
+        .iter()
+        .map(|item| item.destination.file_name().expect("file"))
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["channel.bin", "chat.bin", "user.bin"]);
+    engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
 async fn basic_group_exports_creator_and_bot_buckets() {
     let cluster = MockTelegramCluster::start().await;
     cluster.seed_default_e2e().await;
