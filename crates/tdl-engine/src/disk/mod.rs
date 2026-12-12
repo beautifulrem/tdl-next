@@ -560,7 +560,6 @@ mod tests {
     async fn destination_lock_serializes_processes() {
         use std::time::Duration;
 
-        const CHILD_ENV: &str = "TDLN_DEST_LOCK_TEST_CHILD";
         const PATH_ENV: &str = "TDLN_DEST_LOCK_TEST_PATH";
         const READY_ENV: &str = "TDLN_DEST_LOCK_TEST_READY";
         const GATE_ENV: &str = "TDLN_DEST_LOCK_TEST_GATE";
@@ -590,7 +589,6 @@ mod tests {
                 "--exact",
                 "disk::tests::destination_lock_serializes_processes",
             ])
-            .env(CHILD_ENV, "1")
             .env(PATH_ENV, &dest)
             .env(READY_ENV, &ready)
             .env(GATE_ENV, &gate)
@@ -603,20 +601,20 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "child lock timeout");
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
-        let cancel = CancelToken::new();
+        // The gate keeps the child inside its critical section. A real lock
+        // attempt distinguishes contention from a delayed blocking worker,
+        // and cannot outlive the gate release.
         assert!(
-            tokio::time::timeout(
-                Duration::from_millis(50),
-                acquire_destination_lock(&dest, &cancel),
-            )
-            .await
-            .is_err(),
+            try_acquire_destination_lock(&dest)
+                .expect("try held lock")
+                .is_none(),
             "second process must not acquire an active destination lock"
         );
         std::fs::write(gate, b"go").expect("release lock holder");
         assert!(child.wait().expect("wait lock holder").success());
+        let cancel = CancelToken::new();
         let _lock = tokio::time::timeout(
-            Duration::from_secs(1),
+            Duration::from_secs(5),
             acquire_destination_lock(&dest, &cancel),
         )
         .await
