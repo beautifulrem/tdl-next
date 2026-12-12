@@ -12,7 +12,7 @@ Reproducible throughput, latency, CPU, and memory benchmarks for **tdl-next** (`
 - **Process isolation:** [`run_benchmarks.py`](../benches/rust_baseline/run_benchmarks.py) runs every scenario in a fresh subprocess with isolated temporary `HOME` and `TMPDIR` directories, recording median, p95, and standard deviation wall-clock latency, CPU time per operation/GiB, and peak RSS (via BSD `time -l` on macOS, GNU `time -v` on Linux, or `resource` fallback).
 - **Correctness gate:** Before timing begins, `tdl-bench --sanity` verifies end-to-end SHA-256 digests, HTTP `206` byte-range responses, SQLite WAL bitmap persistence, streaming export parsing, safe template rendering, and encrypted MTProto 2.0 loopback framing.
 - **CLI startup check** — With [`hyperfine`](https://github.com/sharkdp/hyperfine) installed, only selected warm CLI scenarios get a second measurement. The Python runner measures cold startup in a fresh home directory for every run. The F1 partial-failure scenario reports throughput for the 9 MiB completed out of 10 MiB attempted.
-- **TUI frame times** — The report pools individual frames across measured runs, excluding warmup. The default seven runs contribute 1,400 frames. The event count also covers all measured runs.
+- **TUI frame times** — The report pools individual frames across measured runs, excluding warmup. The default seven runs contribute 1,400 frames. The event count also covers all measured runs. The render burst rotates through Transfers, Queue, History and Network with 100 active tasks and 100 completed entries. Historical results below predate the populated Queue and History views.
 
 ## Running the suite
 

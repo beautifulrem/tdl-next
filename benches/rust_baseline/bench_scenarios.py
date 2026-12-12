@@ -565,6 +565,6 @@ SCENARIOS: list[BenchSpec] = [
         warmup=1,
         runs=7,
         ops_per_iter=10200,
-        description="TUI load: 100 tasks + 10,000 EngineEvent burst + 200 TestBackend frames",
+        description="100 active tasks, 100 history entries, 10,000 progress events and 200 frames",
     ),
 ]

@@ -45,7 +45,7 @@ pub async fn run_r5_resilience_tui_scenario(
             .await?
         }
         "R5_6e_fault_crash_resume" => run_fault_crash_resume(scenario, iters).await?,
-        "R5_7_tui_render_burst" => run_tui_burst(scenario, iters).await?,
+        "R5_7_tui_render_burst" => run_tui_burst(scenario, iters)?,
         _ => return Ok(None),
     };
     Ok(Some(out))

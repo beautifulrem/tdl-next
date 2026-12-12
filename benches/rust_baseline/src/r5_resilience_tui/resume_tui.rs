@@ -1,22 +1,18 @@
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use sha2::{Digest as _, Sha256};
-use tdl_core::{AppConfig, TransferId, TransferKind, TransferState};
-use tdl_engine::{CancelToken, EngineEvent, TaskProgressSnapshot};
+use tdl_core::{AppConfig, TransferId, TransferKind, TransferState, TransferTask};
+use tdl_engine::{EngineEvent, TaskProgressSnapshot};
 use tdl_protocol::ProxyConfig;
+use tdl_storage::TransferHistoryEntry;
 use tdl_testkit::MockTelegramCluster;
-use tdl_tui::{
-    TuiApp, TuiColorMode, TuiConfig, TuiTheme, TuiView, WorkerUpdate, render, spawn_worker,
-};
+use tdl_tui::{TuiApp, TuiColorMode, TuiConfig, TuiTheme, TuiView, WorkerUpdate, render};
 use tempfile::tempdir;
 
-use crate::bench_backend::{
-    BenchInMemBackend, bench_download_request, default_ns, open_bench_engine, sha256_file_stream,
-};
+use crate::bench_backend::{bench_download_request, default_ns, sha256_file_stream};
 use crate::parity_scenarios::BenchOutput;
 use crate::r5_transfer::open_mtproto_engine_in;
 
@@ -127,7 +123,50 @@ pub(super) async fn run_fault_crash_resume(
     })
 }
 
-pub(super) async fn run_tui_burst(
+// The task list supplies file names and queue rows. Seed it directly so a
+// background refresh from an empty database cannot clear the measured views.
+fn populated_tui(count: usize) -> (TuiApp, Vec<TransferId>) {
+    let mut app = TuiApp::new(
+        TuiConfig::default(),
+        TuiTheme::from_mode(TuiColorMode::Mono),
+    );
+    let mut tasks = Vec::with_capacity(count);
+    let mut history = Vec::with_capacity(count);
+    let mut ids = Vec::with_capacity(count);
+    for idx in 0..count {
+        let mut task =
+            TransferTask::new(default_ns(), TransferKind::Download, 64 << 20, idx as i64);
+        task.destination = Some(PathBuf::from(format!(
+            "/downloads/测试_media_{idx:03}_clip.mp4"
+        )));
+        task.state = TransferState::Running;
+        ids.push(task.id);
+        tasks.push(task);
+        history.push(TransferHistoryEntry {
+            id: idx as i64 + 1,
+            task_id: TransferId::new(),
+            namespace: default_ns(),
+            kind: TransferKind::Download,
+            final_state: TransferState::Completed,
+            destination: Some(PathBuf::from(format!("/downloads/测试_saved_{idx:03}.mp4"))),
+            total_bytes: 64 << 20,
+            duration_ms: 1200,
+            completed_at_ms: 1_699_999_999_999 - idx as i64,
+            error_summary: None,
+        });
+    }
+    app.apply_worker_update(WorkerUpdate::TasksLoaded {
+        namespace: default_ns(),
+        tasks,
+    });
+    app.apply_worker_update(WorkerUpdate::HistoryLoaded {
+        namespace: default_ns(),
+        history,
+    });
+    (app, ids)
+}
+
+pub(super) fn run_tui_burst(
     scenario: &str,
     iters: usize,
 ) -> Result<BenchOutput, Box<dyn std::error::Error>> {
@@ -135,22 +174,8 @@ pub(super) async fn run_tui_burst(
     const PROGRESS_EVENTS: usize = 10_000;
     const FRAMES: usize = 200;
 
-    let tmp = tempdir()?;
-    let backend = Arc::new(BenchInMemBackend::new(1024));
-    let engine = Arc::new(open_bench_engine(tmp.path(), AppConfig::default(), backend).await?);
-    let storage = engine.storage().clone();
-
-    let cfg = TuiConfig {
-        tick_rate: Duration::from_millis(16),
-        metrics_poll_rate: Duration::from_millis(200),
-        ..TuiConfig::default()
-    };
-    let cancel = CancelToken::new();
-    let mut worker = spawn_worker(Arc::clone(&engine), storage, cfg.clone(), cancel.clone());
-
-    let mut app = TuiApp::new(cfg, TuiTheme::from_mode(TuiColorMode::Mono));
+    let (mut app, task_ids) = populated_tui(NUM_TASKS);
     let mut terminal = Terminal::new(TestBackend::new(160, 48))?;
-    let task_ids: Vec<TransferId> = (0..NUM_TASKS).map(|_| TransferId::new()).collect();
 
     let mut frame_ns_samples: Vec<f64> = Vec::with_capacity(FRAMES * iters);
     let mut events_delivered = 0usize;
@@ -158,24 +183,6 @@ pub(super) async fn run_tui_burst(
     let start = Instant::now();
     for iter_idx in 0..iters {
         let iter_base_ms = 1_700_000_000_000 + (iter_idx as i64) * (PROGRESS_EVENTS as i64 + 1);
-        for (idx, &tid) in task_ids.iter().enumerate() {
-            app.apply_engine_event(EngineEvent::TaskAdded {
-                task_id: tid,
-                namespace: default_ns(),
-                kind: TransferKind::Download,
-                total_bytes: 64 << 20,
-                destination: Some(PathBuf::from(format!(
-                    "/downloads/测试_media_{idx:03}_clip.mp4"
-                ))),
-            });
-            app.apply_engine_event(EngineEvent::TaskStateChanged {
-                task_id: tid,
-                from: Some(TransferState::Queued),
-                to: TransferState::Running,
-                reason: None,
-                at_ms: iter_base_ms,
-            });
-        }
 
         let per_frame = PROGRESS_EVENTS / FRAMES;
         let views = [
@@ -208,9 +215,6 @@ pub(super) async fn run_tui_burst(
                 )));
                 events_delivered += 1;
             }
-            while let Ok(upd) = worker.update_rx.try_recv() {
-                app.apply_worker_update(upd);
-            }
             app.active_view = views[f_idx % views.len()];
             app.on_tick();
             let ft0 = Instant::now();
@@ -219,12 +223,6 @@ pub(super) async fn run_tui_burst(
         }
     }
     let elapsed = start.elapsed();
-
-    cancel.cancel();
-    let _ = worker.join_handle.await;
-    if let Ok(eng) = Arc::try_unwrap(engine) {
-        eng.shutdown().await?;
-    }
 
     frame_ns_samples.sort_by(|a, b| a.total_cmp(b));
     // Interpolate the same way as the report across all measured runs.
@@ -244,6 +242,7 @@ pub(super) async fn run_tui_burst(
         ops_per_iter: (PROGRESS_EVENTS + FRAMES) as u64,
         extra: serde_json::json!({
             "tasks": NUM_TASKS,
+            "history_entries": app.history.len(),
             "events_delivered": events_delivered,
             "frames": frame_ns_samples.len(),
             "frame_ns_samples": frame_ns_samples,
@@ -252,4 +251,33 @@ pub(super) async fn run_tui_burst(
             "frame_max_ms": max_frame_ms,
         }),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn burst_draws_named_transfers_queue_and_history() {
+        let (mut app, _) = populated_tui(100);
+        assert_eq!(app.filtered_active_transfers().len(), 100);
+        assert_eq!(app.persisted_tasks.len(), 100);
+        assert_eq!(app.history.len(), 100);
+        let mut terminal = Terminal::new(TestBackend::new(160, 48)).expect("test terminal");
+        for view in [TuiView::Transfers, TuiView::Queue, TuiView::History] {
+            app.active_view = view;
+            terminal
+                .draw(|frame| render(frame, &mut app))
+                .expect("draw");
+            assert!(
+                terminal
+                    .backend()
+                    .buffer()
+                    .content
+                    .iter()
+                    .any(|cell| cell.symbol() == "测"),
+                "{view:?} must display a file name",
+            );
+        }
+    }
 }
