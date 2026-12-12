@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Preserve every queued download checksum when rebuilding a damaged SQLite bitmap from in-memory progress.
 - Stop waiting for credential locks on interruption without cutting short a write, commit or rollback already in progress.
 - Return version check fields at the top level of JSON and JSONL for an unchanged `update --yes`, preserving the existing receipt.
 - Recheck the active backend after a Desktop import so a late query against the old session cannot close the new account.

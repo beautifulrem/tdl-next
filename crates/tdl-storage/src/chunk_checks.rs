@@ -11,7 +11,7 @@ use tdl_protocol::{MAX_DOWNLOAD_CHUNK_SIZE, MAX_PLANNED_CHUNKS};
 use crate::writer::ChunkDoneUpdate;
 use crate::{StorageError, StorageHandle, open_regular_file_nofollow};
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ChunkCheck {
     offset: u64,
     len: u64,

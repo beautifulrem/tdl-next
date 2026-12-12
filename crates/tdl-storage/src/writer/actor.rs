@@ -237,10 +237,10 @@ fn next_flush_backoff(base: Duration, consecutive_errors: u32) -> Duration {
 fn decrement_or_remove_overlay(overlay: &OverlayMap, task_id: TransferId, ops: usize) {
     let mut guard = overlay.write().unwrap_or_else(|p| p.into_inner());
     if let Some(slot) = guard.get_mut(&task_id) {
-        if slot.ops <= ops {
+        if slot.checks.len() <= ops {
             guard.remove(&task_id);
         } else {
-            slot.ops -= ops;
+            slot.checks.drain(..ops);
         }
     }
 }
@@ -319,25 +319,37 @@ fn stage_chunk_done_from_overlay(
     upd: ChunkDoneUpdate,
     db_error: StorageError,
 ) -> Result<bool, StorageError> {
-    let Some((mut bitmap, part_header_crc32, ops)) = overlay.read().ok().and_then(|entries| {
-        entries
-            .get(&upd.task_id)
-            .map(|entry| (entry.bitmap.clone(), entry.part_header_crc32, entry.ops))
+    let Some((bitmap, part_header_crc32, checks)) = overlay.read().ok().and_then(|entries| {
+        entries.get(&upd.task_id).map(|entry| {
+            if entry.bitmap.total_size() != upd.total_size {
+                let mut bitmap = ChunkBitmap::new(upd.total_size);
+                bitmap.mark_range_done(upd.offset, upd.len);
+                return (
+                    bitmap,
+                    upd.part_header_crc32,
+                    upd.check().into_iter().collect(),
+                );
+            }
+            // The overlay may already include writes still queued behind
+            // this command. Persist their checks in the same transaction.
+            (
+                entry.bitmap.clone(),
+                entry.part_header_crc32,
+                entry.checks.iter().flatten().copied().collect(),
+            )
+        })
     }) else {
         return Err(db_error);
     };
-    if bitmap.total_size() != upd.total_size {
-        bitmap = ChunkBitmap::new(upd.total_size);
-    }
-    bitmap.mark_range_done(upd.offset, upd.len);
     pending.insert(
         upd.task_id,
         PendingBitmap {
             bitmap,
-            checks: upd.check().into_iter().collect(),
-            part_header_crc32: upd.part_header_crc32.or(part_header_crc32),
+            checks,
+            part_header_crc32,
             updated_at_ms: upd.now_ms,
-            ops: ops.max(1),
+            // Only this command has been consumed from the writer queue.
+            ops: 1,
         },
     );
     Ok(true)
@@ -524,19 +536,27 @@ mod tests {
             )
             .expect("corrupt bitmap");
 
+        let chunk = |offset, byte| ChunkDoneUpdate {
+            task_id: task.id,
+            total_size: 8192,
+            offset,
+            len: 4096,
+            chunk_crc32: Some(crc32fast::hash(&[byte; 4096])),
+            part_header_crc32: None,
+            now_ms: 200,
+        };
+        let first = chunk(0, 1);
+        let second = chunk(4096, 2);
         {
             let mut guard = overlay.write().expect("overlay write lock");
-            let mut bm = ChunkBitmap::new(8192);
-            bm.mark_range_done(0, 4096);
-            bm.mark_range_done(4096, 4096);
-            guard.insert(
-                task.id,
-                crate::writer::OverlayEntry {
-                    ops: 2,
-                    bitmap: bm,
-                    part_header_crc32: None,
-                },
-            );
+            let mut entry = crate::writer::OverlayEntry {
+                checks: Default::default(),
+                bitmap: ChunkBitmap::new(8192),
+                part_header_crc32: None,
+            };
+            entry.mark(&first);
+            entry.mark(&second);
+            guard.insert(task.id, entry);
         }
 
         let (tx, rx) = mpsc::channel(8);
@@ -551,34 +571,46 @@ mod tests {
         };
         let join = tokio::task::spawn_blocking(move || run_writer_actor(rt, writer_conn, rx, cfg));
 
-        tx.send(WriteCommand::MarkChunkDone(ChunkDoneUpdate {
-            task_id: task.id,
-            total_size: 8192,
-            offset: 0,
-            len: 4096,
-            chunk_crc32: None,
-            part_header_crc32: None,
-            now_ms: 200,
-        }))
-        .await
-        .expect("send mark");
+        tx.send(WriteCommand::MarkChunkDone(first))
+            .await
+            .expect("send first mark");
+        let (reply, done_rx) = oneshot::channel();
+        tx.send(WriteCommand::Flush { reply })
+            .await
+            .expect("send flush");
+        done_rx.await.expect("reply").expect("flush first mark");
+        assert_eq!(overlay.read().expect("overlay")[&task.id].checks.len(), 1);
 
+        // A fresh reader has no overlay. Damage the second chunk before its
+        // own writer command has run, leaving the first chunk intact.
+        let part = tmp.path().join("file.part");
+        std::fs::write(&part, [1; 8192]).expect("damaged part");
+        let reopened = crate::StorageHandle::open_in_dir(tmp.path())
+            .await
+            .expect("storage");
+        let bitmap = reopened
+            .get_resume_bitmap(task.id)
+            .await
+            .expect("load bitmap")
+            .expect("bitmap row");
+        assert_eq!(bitmap.completed_bytes(), 8192);
+        let verified = reopened
+            .verify_download_chunks(task.id, part, bitmap)
+            .await
+            .expect("validate recovered bytes");
+        assert_eq!(verified.completed_bytes(), 4096);
+        assert!(verified.contains_range(0, 4096));
+        reopened.shutdown().await.expect("shutdown");
+
+        tx.send(WriteCommand::MarkChunkDone(second))
+            .await
+            .expect("send second mark");
         let (reply, done_rx) = oneshot::channel();
         tx.send(WriteCommand::Shutdown { reply })
             .await
             .expect("send shutdown");
         done_rx.await.expect("reply").expect("shutdown ok");
         join.await.expect("actor join");
-
-        assert!(
-            overlay.read().expect("overlay read lock").is_empty(),
-            "overlay entry must be settled after its progress is persisted"
-        );
-        let reader = crate::migrations::open_reader_connection(&tmp.path().join("tdln.sqlite"))
-            .expect("open reader");
-        let (bitmap, _) = load_bitmap_row(&reader, task.id)
-            .expect("load bitmap")
-            .expect("bitmap row");
-        assert_eq!(bitmap.completed_bytes(), 8192);
+        assert!(overlay.read().expect("overlay read lock").is_empty());
     }
 }

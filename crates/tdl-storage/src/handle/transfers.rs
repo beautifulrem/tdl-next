@@ -340,26 +340,11 @@ impl StorageHandle {
         let ChunkDoneUpdate {
             task_id,
             total_size,
-            offset,
-            len,
-            part_header_crc32,
             ..
         } = update;
         let _ns_guard = self.inner.ns_sync.read().await;
         let _task_guard = self.inner.task_shard_lock(task_id).lock().await;
 
-        // Records the range on an overlay entry, starting over if the size changed.
-        let mark = |entry: &mut OverlayEntry| {
-            if entry.bitmap.total_size() != total_size {
-                entry.bitmap = ChunkBitmap::new(total_size);
-                entry.part_header_crc32 = None;
-            }
-            entry.bitmap.mark_range_done(offset, len);
-            if let Some(crc) = part_header_crc32 {
-                entry.part_header_crc32 = Some(crc);
-            }
-            entry.ops += 1;
-        };
         let lock_overlay = || {
             self.inner
                 .overlay
@@ -395,14 +380,14 @@ impl StorageHandle {
 
             let mut overlay = lock_overlay();
             if let Some(entry) = overlay.get_mut(&task_id) {
-                mark(entry);
+                entry.mark(&update);
             } else if let Some((seeded_bm, seeded_crc)) = seeded.take() {
                 let mut entry = OverlayEntry {
-                    ops: 0,
+                    checks: Default::default(),
                     bitmap: seeded_bm,
                     part_header_crc32: seeded_crc,
                 };
-                mark(&mut entry);
+                entry.mark(&update);
                 overlay.insert(task_id, entry);
             } else {
                 // Entry flushed while awaiting `reserve()`; drop `permit` and seed from SQLite.

@@ -2,7 +2,7 @@ mod actor;
 mod session;
 mod tasks;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -29,9 +29,28 @@ pub(crate) use tasks::{
 
 #[derive(Debug)]
 pub(crate) struct OverlayEntry {
-    pub(crate) ops: usize,
+    // One slot per queued operation, including uploads without a checksum.
+    pub(crate) checks: VecDeque<Option<crate::chunk_checks::ChunkCheck>>,
     pub(crate) bitmap: ChunkBitmap,
     pub(crate) part_header_crc32: Option<u32>,
+}
+
+impl OverlayEntry {
+    pub(crate) fn mark(&mut self, update: &ChunkDoneUpdate) {
+        if self.bitmap.total_size() != update.total_size {
+            self.bitmap = ChunkBitmap::new(update.total_size);
+            self.part_header_crc32 = None;
+            // Older commands still need to be acknowledged in queue order.
+            for check in &mut self.checks {
+                *check = None;
+            }
+        }
+        self.bitmap.mark_range_done(update.offset, update.len);
+        if let Some(crc) = update.part_header_crc32 {
+            self.part_header_crc32 = Some(crc);
+        }
+        self.checks.push_back(update.check());
+    }
 }
 
 pub(crate) type OverlayMap = Arc<RwLock<HashMap<TransferId, OverlayEntry>>>;
