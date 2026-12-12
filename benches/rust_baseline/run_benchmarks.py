@@ -278,6 +278,10 @@ def run_rust_scenario(
             data = json.loads(res["stdout"].strip().splitlines()[-1])
             last_extra = data.get("extra", {})
             payload_bytes = spec.payload_bytes
+            if "attempted_bytes" in last_extra:
+                payload_bytes = int(data["bytes_per_op"])
+                if payload_bytes != spec.payload_bytes:
+                    raise ValueError("Completed bytes disagree with the scenario")
             if "resumed_bytes" in last_extra:
                 payload_bytes = int(data["bytes_per_op"])
                 if payload_bytes + last_extra["resumed_bytes"] != spec.payload_bytes:
@@ -346,6 +350,7 @@ def run_hyperfine_cli_check(
     rust_tdl: Path,
     base_tmp: Path,
     repo_root: Path,
+    scenarios: list[BenchSpec],
 ) -> dict[str, Any]:
     if not shutil.which("hyperfine"):
         return {}
@@ -365,11 +370,8 @@ def run_hyperfine_cli_check(
         if os.name == "nt"
         else shlex.quote(str(rust_tdl))
     )
-    for name, cli_args in [
-        ("S1_cli_version_warm", "version"),
-        ("S3_cli_help_warm", "--help"),
-        ("S3b_cli_dl_help_warm", "dl --help"),
-    ]:
+    for spec in scenarios:
+        name, cli_args = spec.id, spec.rust_target
         json_path = base_tmp / f"hf_{name}.json"
         subprocess.run(
             [
@@ -621,13 +623,14 @@ def main() -> int:
         )
         shutil.rmtree(sanity_home, ignore_errors=True)
 
-        if not args.no_hyperfine and any(
-            s.kind in ("cli_cold", "cli_warm") for s in selected
-        ):
+        warm_cli = [s for s in selected if s.kind == "cli_warm"]
+        if not args.no_hyperfine and warm_cli:
             print(
                 "[hyperfine] Cross-checking CLI startup...", file=sys.stderr, flush=True
             )
-            hyperfine_results = run_hyperfine_cli_check(rust_tdl, tmp_dir, repo_root)
+            hyperfine_results = run_hyperfine_cli_check(
+                rust_tdl, tmp_dir, repo_root, warm_cli
+            )
 
         for idx, s in enumerate(selected, 1):
             if s.id in iters_overrides:

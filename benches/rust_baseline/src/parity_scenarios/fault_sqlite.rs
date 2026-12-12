@@ -141,6 +141,7 @@ pub(super) async fn run_f1_error_propagation(
     )
     .await?;
 
+    let mut completed_bytes = 0u128;
     let start = Instant::now();
     for i in 0..iters {
         let iter_dir = out_dir.join(format!("iter_{i}"));
@@ -162,6 +163,11 @@ pub(super) async fn run_f1_error_propagation(
             summary.failed
         );
         assert_eq!(summary.completed.len(), NUM_FILES - 1);
+        completed_bytes += summary
+            .completed
+            .iter()
+            .map(|file| u128::from(file.total_bytes))
+            .sum::<u128>();
         assert!(
             !iter_dir.join("3_f1_02.bin").exists(),
             "incomplete file #3 must NOT be finalized"
@@ -175,9 +181,9 @@ pub(super) async fn run_f1_error_propagation(
         scenario: scenario.to_string(),
         iters,
         ns_per_op: elapsed.as_nanos() as f64 / iters as f64,
-        bytes_per_op: NUM_FILES as u64 * FILE_SIZE,
+        bytes_per_op: (completed_bytes / iters as u128) as u64,
         ops_per_iter: NUM_FILES as u64,
-        extra: serde_json::json!({ "error_propagated": true }),
+        extra: serde_json::json!({ "error_propagated": true, "attempted_bytes": NUM_FILES as u64 * FILE_SIZE }),
     })
 }
 

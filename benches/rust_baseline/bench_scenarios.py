@@ -191,9 +191,9 @@ SCENARIOS: list[BenchSpec] = [
         iters=1,
         warmup=1,
         runs=7,
-        payload_bytes=10 << 20,
+        payload_bytes=9 << 20,
         ops_per_iter=10,
-        description="10 x 1 MiB where file #3 fails offset 0 (error propagated)",
+        description="10 x 1 MiB attempted, 9 MiB completed; file #3 fails at offset 0",
     ),
     BenchSpec(
         id="F2a_slow_stalled_chunks_threads1",

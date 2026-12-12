@@ -13,7 +13,7 @@
 
 - **进程隔离**：[`run_benchmarks.py`](../../benches/rust_baseline/run_benchmarks.py) 在全新的子进程中运行每个场景，为其提供隔离的临时 `HOME` 和 `TMPDIR` 目录，并记录挂钟延迟的中位数、p95 和标准差、每次操作/每 GiB 的 CPU 时间，以及峰值内存（RSS，macOS 上通过 BSD `time -l`，Linux 上通过 GNU `time -v`，否则回退到 `resource`）。
 - **正确性门禁**：开始计时之前，`tdl-bench --sanity` 会校验端到端 SHA-256 摘要、HTTP `206` 字节范围响应、SQLite WAL 位图持久化、流式导出解析、安全模板渲染，以及加密的 MTProto 2.0 本地回环分帧。
-- **CLI 启动检查**：安装了 [`hyperfine`](https://github.com/sharkdp/hyperfine) 时，会直接交叉验证 CLI 的冷启动和热启动（`tdln version`、`tdln --help`、`tdln dl --help`），不含 `/usr/bin/time` 包装带来的开销。
+- **CLI 启动检查** — 安装了 [`hyperfine`](https://github.com/sharkdp/hyperfine) 时，仅对筛选出的热启动场景做交叉验证。冷启动由 Python 脚本每次使用全新的临时主目录测量。F1 部分失败场景尝试传输 10 MiB，吞吐量按成功完成的 9 MiB 计算。
 
 ## 运行基准测试套件
 
