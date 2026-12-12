@@ -265,7 +265,7 @@ impl InMemBackend {
             reply_to_msg_id: None,
             reply_to_top_id: None,
             grouped_id: None,
-            date: 1_704_110_400 + msg_id,
+            date: 1_704_110_400_i32.saturating_add(msg_id),
             text: format!("bench message {msg_id}"),
             media: Some(MediaSummary {
                 file_name: Some(name.to_string()),
@@ -790,6 +790,23 @@ mod tests {
                 matches!(messages[0].media.as_ref().expect("media").location, FileLocation::Document { id, .. } if id == expected)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn synthetic_dates_stay_valid_for_large_message_ids() {
+        let mut backend = InMemBackend::new(1024);
+        let peer = PeerRefData {
+            id: 42,
+            kind: PeerIdKind::Channel,
+            access_hash: Some(20),
+        };
+        backend.seed_message(peer.clone(), i32::MAX, 103, 1024, "last.bin");
+        let messages = backend
+            .get_messages(&peer, &[i32::MAX])
+            .await
+            .expect("messages");
+        assert_eq!(messages[0].id, i32::MAX);
+        assert_eq!(messages[0].date, i32::MAX);
     }
 
     #[tokio::test]
