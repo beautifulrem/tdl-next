@@ -241,15 +241,18 @@ async fn chat_ls_export_short_batch_replies_and_users_admin_skip() {
         .seed_channel_participants(5002, "bots", vec![9002])
         .await;
 
-    // Seed 12 messages in 5001 (6 media, 6 text-only) and 3 replies in thread 77
-    for i in 1..=12i32 {
+    // The post and its replies have independent message IDs in different peers.
+    for (peer_id, i) in (1..=12i32)
+        .map(|i| (5001, i))
+        .chain((10..=12).map(|i| (5002, i)))
+    {
         let has_media = i % 2 == 0;
-        let reply_top = if i >= 10 { Some(77) } else { None };
+        let reply_top = (peer_id == 5002).then_some(77);
         cluster
             .seed_message_rich(
                 MockMessageSpec {
                     id: i,
-                    peer_id: 5001,
+                    peer_id,
                     grouped_id: None,
                     text: format!("msg {i}"),
                     file_id: 7000 + i64::from(i),

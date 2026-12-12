@@ -155,25 +155,25 @@ def test_t3_chat_users_admin_required_partial_skip_and_reply_export(
             participants=[cluster.state.self_user],
         )
 
-        seed_file(
+        _, hash11 = seed_file(
             cluster,
             file_id=30720,
             dc_id=2,
             size=8192,
             seed=360,
-            chat_id=2001,
+            chat_id=2002,
             msg_id=11,
             file_name="rep11.bin",
             date=1700000110,
             reply_to_msg_id=10,
         )
-        seed_file(
+        _, hash12 = seed_file(
             cluster,
             file_id=30721,
             dc_id=2,
             size=8192,
             seed=361,
-            chat_id=2001,
+            chat_id=2002,
             msg_id=12,
             file_name="rep12.bin",
             date=1700000120,
@@ -232,3 +232,8 @@ def test_t3_chat_users_admin_required_partial_skip_and_reply_export(
         replies_data = json.loads(replies_path.read_text(encoding="utf-8"))
         assert replies_data["id"] == 2002
         assert {m["id"] for m in replies_data["messages"]} == {11, 12}
+        out = sandbox.workdir / "linked"
+        runner.run(["dl", "-f", str(replies_path), "-d", str(out)], env=env, check=True)
+        files = non_part_files(out)
+        assert len(files) == 2
+        assert {sha256_file(f) for f in files} == {hash11, hash12}

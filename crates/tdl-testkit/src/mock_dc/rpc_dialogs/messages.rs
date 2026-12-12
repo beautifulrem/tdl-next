@@ -40,8 +40,31 @@ pub(super) async fn handle_history_or_replies(
         }
         None => false,
     };
+    // Replies to a broadcast post live in the linked discussion, while forum
+    // topics and ordinary history belong to the requested peer itself.
+    let history_peer = if let (Some(id), Some(_)) = (target_peer, reply_thread_id) {
+        let broadcast = shared
+            .channels
+            .read()
+            .await
+            .get(&id)
+            .is_some_and(|ch| ch.broadcast);
+        if broadcast {
+            shared
+                .channel_linked_chats
+                .read()
+                .await
+                .get(&id)
+                .copied()
+                .or(target_peer)
+        } else {
+            target_peer
+        }
+    } else {
+        target_peer
+    };
     let (msgs, total, chats, users) = query_mock_history(
-        target_peer,
+        history_peer,
         reply_thread_id,
         offset_id,
         offset_date,
