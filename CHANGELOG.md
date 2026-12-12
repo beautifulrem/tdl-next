@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- SNTP offset measurements now use both server timestamps so time spent processing the request does not inflate the reported clock skew.
 - HTTP serve sessions now reject an engine or stored-token namespace that differs from the account that prepared the session.
 - Shutting down one engine now leaves SQLite available to other engines and callers that still hold the shared storage handle.
 - Desktop import verifies the inspected directory and account before saving a session. If the selected Desktop session changes before cleanup, its local files are preserved.

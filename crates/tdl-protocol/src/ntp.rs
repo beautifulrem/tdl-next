@@ -121,22 +121,31 @@ async fn query_ntp_addr(
         ));
     }
 
+    let rx_secs = u32::from_be_bytes([resp[32], resp[33], resp[34], resp[35]]);
+    let rx_frac = u32::from_be_bytes([resp[36], resp[37], resp[38], resp[39]]);
     let tx_secs = u32::from_be_bytes([resp[40], resp[41], resp[42], resp[43]]);
     let tx_frac = u32::from_be_bytes([resp[44], resp[45], resp[46], resp[47]]);
-    let server_ms = i128::from(ntp_timestamp_to_unix_ms(tx_secs, tx_frac)?);
-    let local_mid_ms = i128::from(t1_ms.midpoint(t4_ms));
-    let offset = i64::try_from(server_ms - local_mid_ms).map_err(|_| {
-        ProtocolError::ProtocolViolation("NTP clock offset out of i64 range".to_string())
-    })?;
-    Ok(offset)
+    let t2_ms = ntp_timestamp_to_unix_ms(rx_secs, rx_frac)?;
+    let t3_ms = ntp_timestamp_to_unix_ms(tx_secs, tx_frac)?;
+    clock_offset_ms(t1_ms, t2_ms, t3_ms, t4_ms)
 }
 
-/// Converts an NTP 64-bit transmit timestamp (`tx_secs`, `tx_frac`) to Unix milliseconds,
+/// RFC 5905 §8. Widen before subtracting so negative offsets and the sum of
+/// the two differences fit even when the clocks are far apart.
+fn clock_offset_ms(t1: u64, t2: u64, t3: u64, t4: u64) -> Result<i64, ProtocolError> {
+    let forward = i128::from(t2) - i128::from(t1);
+    let reverse = i128::from(t3) - i128::from(t4);
+    i64::try_from((forward + reverse) / 2).map_err(|_| {
+        ProtocolError::ProtocolViolation("NTP clock offset out of i64 range".to_string())
+    })
+}
+
+/// Converts a 64-bit NTP receive or transmit timestamp to Unix milliseconds,
 /// supporting both Era 0 (1970–2036, MSB set) and Era 1 (2036–2104, MSB clear) per RFC 4330 §3.
 fn ntp_timestamp_to_unix_ms(tx_secs: u32, tx_frac: u32) -> Result<u64, ProtocolError> {
     if tx_secs == 0 && tx_frac == 0 {
         return Err(ProtocolError::ProtocolViolation(
-            "invalid zero NTP transmit timestamp".to_string(),
+            "invalid zero NTP timestamp".to_string(),
         ));
     }
     let tx_secs_u64 = u64::from(tx_secs);
@@ -144,9 +153,7 @@ fn ntp_timestamp_to_unix_ms(tx_secs: u32, tx_frac: u32) -> Result<u64, ProtocolE
         tx_secs_u64
             .checked_sub(NTP_TO_UNIX_SECONDS)
             .ok_or_else(|| {
-                ProtocolError::ProtocolViolation(format!(
-                    "pre-epoch NTP transmit timestamp {tx_secs}"
-                ))
+                ProtocolError::ProtocolViolation(format!("pre-epoch NTP timestamp {tx_secs}"))
             })?
     } else {
         (1u64 << 32) + tx_secs_u64 - NTP_TO_UNIX_SECONDS
@@ -239,6 +246,18 @@ fn current_unix_millis() -> Result<u64, ProtocolError> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn offset_excludes_server_processing_time() {
+        // Five milliseconds each way and 400 ms inside the server.
+        assert_eq!(
+            clock_offset_ms(1000, 1005, 1405, 1410).expect("same clock"),
+            0
+        );
+        assert_eq!(clock_offset_ms(1000, 1085, 1485, 1410).expect("ahead"), 80);
+        assert_eq!(clock_offset_ms(1000, 925, 1325, 1410).expect("behind"), -80);
+        assert!(clock_offset_ms(0, u64::MAX, u64::MAX, 0).is_err());
+    }
+
     #[tokio::test]
     async fn queries_local_mock_ntp_server_and_validates_rfc4330_fields() {
         let srv = UdpSocket::bind("127.0.0.1:0").await.expect("bind ntp");
@@ -257,6 +276,7 @@ mod tests {
             reply[0] = 0b00_100_100; // LI=0, VN=4, Mode=4
             reply[1] = 1; // Stratum 1
             reply[24..32].copy_from_slice(&buf[40..48]);
+            reply[32..36].copy_from_slice(&ntp_secs.to_be_bytes());
             reply[40..44].copy_from_slice(&ntp_secs.to_be_bytes());
             srv.send_to(&reply, peer).await.expect("send reply");
         });
@@ -339,6 +359,7 @@ mod tests {
             reply[0] = 0b00_100_100;
             reply[1] = 1;
             reply[24..32].copy_from_slice(&buf[40..48]);
+            reply[32..36].copy_from_slice(&ntp_secs.to_be_bytes());
             reply[40..44].copy_from_slice(&ntp_secs.to_be_bytes());
             srv.send_to(&reply, peer).await.expect("send v6");
         });
@@ -401,6 +422,7 @@ mod tests {
             reply[0] = 0b00_100_100;
             reply[1] = 1;
             reply[24..32].copy_from_slice(&buf[40..48]);
+            reply[32..36].copy_from_slice(&ntp_secs.to_be_bytes());
             reply[40..44].copy_from_slice(&ntp_secs.to_be_bytes());
             srv.send_to(&reply, peer).await.expect("send reply");
         });
@@ -449,6 +471,7 @@ mod tests {
             reply[0] = 0b00_100_100;
             reply[1] = 1;
             reply[24..32].copy_from_slice(&buf[40..48]);
+            reply[32..36].copy_from_slice(&ntp_secs.to_be_bytes());
             reply[40..44].copy_from_slice(&ntp_secs.to_be_bytes());
             valid.send_to(&reply, peer).await.expect("send valid reply");
         });
