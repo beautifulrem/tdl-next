@@ -327,6 +327,11 @@ async fn collect_forward_units(
         }
     }
 
+    if opts.desc {
+        // Album members already descend by ID. Use the highest remaining
+        // member to order the unit across dialogs without splitting it.
+        units.sort_by_key(|unit| std::cmp::Reverse(unit.msgs.first().map(|m| m.id)));
+    }
     Ok(units)
 }
 

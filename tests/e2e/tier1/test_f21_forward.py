@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
@@ -19,6 +20,68 @@ if TYPE_CHECKING:
     from harness.cli import TdlRunner
 
 pytestmark = pytest.mark.tier1
+
+
+@pytest.mark.parametrize("operation", ["dl", "fwd"])
+def test_desc_orders_across_chats_in_preview_and_execution(
+    runner: TdlRunner, sandbox: Sandbox, operation: str
+) -> None:
+    with MultiDcMockCluster() as cluster:
+        cluster.state.channels[2002] = MockChannel(
+            id=2002, access_hash=333344445555, title="Second", username="secondchan"
+        )
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        args = [operation, "--desc", "--json", "--limit", "1"]
+        for chat, msg, group in [
+            (2001, 11, None),
+            (2001, 79, None),
+            (2002, 78, 91),
+            (2002, 80, 91),
+            (2002, 50, None),
+        ]:
+            seed_file(
+                cluster,
+                chat_id=chat,
+                msg_id=msg,
+                grouped_id=group,
+                file_id=21100 + msg,
+                size=4096,
+                file_name=f"{msg}.bin",
+            )
+            if msg != 80:
+                args.extend(
+                    [
+                        "-u" if operation == "dl" else "--from",
+                        f"https://t.me/c/{chat}/{msg}",
+                    ]
+                )
+        if operation == "dl":
+            args.extend(
+                [
+                    "--group",
+                    "--template",
+                    "{{ .FileName }}",
+                    "-d",
+                    str(sandbox.workdir / "desc"),
+                ]
+            )
+        plan = runner.run([*args, "--dry-run"], env=env, check=True).json()[
+            "dry_run_items"
+        ]
+        actual = runner.run(args, env=env, check=True).json()
+        if operation == "dl":
+            expected = [80, 79, 78, 50, 11]
+            assert [item["message_id"] for item in plan] == expected
+            assert [Path(item["destination"]).name for item in actual["completed"]] == [
+                f"{msg}.bin" for msg in expected
+            ]
+        else:
+            # One forward request must keep the whole album together.
+            expected_groups = [[80, 78], [79], [50], [11]]
+            assert [item["message_ids"] for item in plan] == expected_groups
+            assert [
+                m["source_msg_ids"] for m in cluster.state.forwarded_messages
+            ] == expected_groups
 
 
 def test_f21_t1_forward_direct_from_url_and_export_json(

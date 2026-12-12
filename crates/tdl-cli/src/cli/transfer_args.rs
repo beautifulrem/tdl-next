@@ -67,7 +67,7 @@ pub struct DownloadArgs {
     #[arg(long = "skip-same")]
     pub skip_same: bool,
 
-    /// Download in descending message ID order
+    /// Schedule downloads across chats in descending message ID order
     #[arg(long = "desc")]
     pub desc: bool,
 
@@ -245,7 +245,7 @@ pub struct ForwardArgs {
     #[arg(long = "single")]
     pub single: bool,
 
-    /// Forward messages in descending ID order
+    /// Forward across chats in descending message ID order, keeping albums together
     #[arg(long = "desc")]
     pub desc: bool,
 

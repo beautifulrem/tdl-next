@@ -435,6 +435,11 @@ async fn collect_download_candidates(
         }
     }
 
+    // Dialogs are fetched separately. Order the combined plan before
+    // resolving destination conflicts so previews and execution agree.
+    if opts.desc {
+        candidates.sort_by_key(|item| std::cmp::Reverse(item.msg_id));
+    }
     Ok(DownloadCandidates {
         items: candidates,
         skipped: skipped_paths,

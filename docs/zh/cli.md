@@ -151,7 +151,7 @@ tdln dl (-u URL | -f FILE)... [OPTIONS]
 | `--max-size <BYTES>` | | 媒体最大字节数（含）。 |
 | `--rewrite-ext` | | 按检测到的 MIME 类型改写扩展名。重名时保留已有文件和暂存数据，已知大小的下载可在重试时复用。CLI 重试时请再次指定 `--rewrite-ext`；TUI 恢复时会记住此选项，但不会覆盖已有文件。 |
 | `--skip-same` | | 跳过文件名和字节数都匹配的已有文件。与 `--rewrite-ext` 同用时也检查可能的改写名称，例如 `file.bin` 可能改写为 `file.txt`，但不会改写为 `file.log`。此检查不比较文件内容。本批次已跳过的路径会被保留：`--overwrite` 不能通过其他条目的计划路径或改写目标覆盖它。 |
-| `--desc` | | 按消息 ID 降序处理。 |
+| `--desc` | | 将所有聊天的下载任务按消息 ID 降序调度。并发下载的完成顺序可能不同。 |
 | `--takeout` | | 在 Telegram Takeout 会话中执行下载调用。 |
 | `--group` | | 自动展开分组的媒体相册。 |
 | `--continue` | | 续传未完成的 `.part` 下载——默认自动进行（与 `--restart` 互斥）。 |
@@ -209,7 +209,7 @@ tdln fwd --from SOURCE... [OPTIONS]
 | `--silent` | | 静默发送，不发出通知提示音。 |
 | `--dry-run` | | 预览计划执行的转发操作，不实际发送。 |
 | `--single` | | 将媒体相册拆成单独的消息。 |
-| `--desc` | | 按消息 ID 降序转发。 |
+| `--desc` | | 按消息 ID 跨聊天降序转发。相册保持成组，按其中最大的消息 ID 排序。 |
 | `--drop-author` | | 去掉原作者标头。 |
 | `--drop-captions` | | 去掉原媒体说明文字。直接转发时需同时指定 `--drop-author`，也可以使用 `--mode clone` 发送副本。参数组合无效时，整批消息均不会发出。 |
 | `--progress-jsonl` | | 在 `stderr` 输出 JSON Lines 进度和错误（与 `--dry-run` 互斥；`stdout` 默认为 `--jsonl`）。 |

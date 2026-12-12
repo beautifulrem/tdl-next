@@ -149,7 +149,7 @@ tdln dl (-u URL | -f FILE)... [OPTIONS]
 | `--max-size <BYTES>` | | Maximum media size in bytes (inclusive). |
 | `--rewrite-ext` | | Derive the extension from the detected MIME type. A name conflict preserves the existing file and staged bytes for a known-size retry. Repeat `--rewrite-ext` on CLI retries. The TUI remembers this flag but never overwrites existing files. |
 | `--skip-same` | | Skip files with matching names and byte sizes. With `--rewrite-ext`, also consider possible rewritten names: `file.bin` may become `file.txt` but not `file.log`. This check does not compare file contents. A path this batch already skipped is reserved: `--overwrite` cannot replace it through another item's planned or rewritten destination. |
-| `--desc` | | Process messages in descending ID order. |
+| `--desc` | | Schedule downloads in descending message ID order across chats. Concurrent downloads may finish in a different order. |
 | `--takeout` | | Wrap download calls in a Telegram Takeout session. |
 | `--group` | | Expand grouped media albums automatically. |
 | `--continue` | | Resume incomplete `.part` downloads — automatic by default (conflicts with `--restart`). |
@@ -207,7 +207,7 @@ tdln fwd --from SOURCE... [OPTIONS]
 | `--silent` | | Deliver silently without notification sound. |
 | `--dry-run` | | Preview planned forward actions without sending. |
 | `--single` | | Unpack media albums into individual messages. |
-| `--desc` | | Forward in descending message ID order. |
+| `--desc` | | Forward in descending message ID order across chats. Each album stays together and sorts by its highest included ID. |
 | `--drop-author` | | Strip original author header. |
 | `--drop-captions` | | Strip original media captions. Direct forwarding also requires `--drop-author`. Use `--mode clone` to send a copy. When the combination is invalid, the whole batch stops before sending. |
 | `--progress-jsonl` | | Stream JSON Lines progress and errors on `stderr` (conflicts with `--dry-run`; defaults `stdout` to `--jsonl`). |
