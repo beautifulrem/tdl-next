@@ -943,6 +943,61 @@ async fn forward_and_upload_retry_on_flood_wait_and_bound_persistent_flood() {
 }
 
 #[tokio::test]
+async fn later_upload_does_not_erase_an_unresolved_removal_journal() {
+    use sha2::{Digest as _, Sha256};
+    let cluster = MockTelegramCluster::start().await;
+    cluster.seed_default_e2e().await;
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let dir = tmp.path().canonicalize().expect("canonical base");
+    let source = dir.join("same.bin");
+    let quarantine = dir.join(".tdln-rm-0123456789abcdef0123456789abcdef.tmp");
+    std::fs::write(&source, b"new bytes").expect("new source");
+    std::fs::write(&quarantine, b"needs recovery").expect("changed quarantine");
+    let digest = Sha256::digest(source.as_os_str().as_encoded_bytes());
+    let key = format!(
+        "upload_rm_recovery:{}",
+        tdl_protocol::encode_hex_lower(&digest)
+    );
+    let old = serde_json::json!({
+        "source": tdl_storage::encode_path(&source),
+        "quarantine": tdl_storage::encode_path(&quarantine),
+        "identity": {"os": null, "size": 4, "mtime_secs": 1, "mtime_subsec_nanos": 0}
+    })
+    .to_string();
+    engine
+        .storage()
+        .save_app_metadata(&key, &old, 1)
+        .await
+        .expect("seed journal");
+    engine
+        .submit_upload(
+            UploadOptions {
+                paths: vec![source.clone()],
+                remove: true,
+                ..Default::default()
+            },
+            engine.cancel_token(),
+        )
+        .await
+        .expect("send new file");
+    assert_eq!(
+        engine
+            .storage()
+            .get_app_metadata(&key)
+            .await
+            .expect("journal"),
+        Some(old)
+    );
+    assert_eq!(
+        std::fs::read(quarantine).expect("unresolved bytes"),
+        b"needs recovery"
+    );
+    assert!(!source.exists());
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
 async fn up_continues_when_a_removal_journal_needs_manual_recovery() {
     let cluster = MockTelegramCluster::start().await;
     cluster.seed_default_e2e().await;

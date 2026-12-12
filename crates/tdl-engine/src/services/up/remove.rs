@@ -1,9 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
 use tdl_core::TransferId;
-use tdl_protocol::encode_hex_lower;
 use tdl_storage::{decode_path, encode_path};
 
 use super::discover::{DiscoveredFile, FileIdentity, ValidatedThumb};
@@ -85,7 +83,8 @@ async fn remove_verified_path(
     };
     let raw = serde_json::to_string(&journal)
         .map_err(|e| EngineError::Io(format!("serialize upload removal journal: {e}")))?;
-    let key = journal_key(&source);
+    // A later upload of this path must not overwrite a still-unresolved recovery entry.
+    let key = format!("{JOURNAL_PREFIX}{}", TransferId::new());
     if let Err(err) = engine
         .storage()
         .save_app_metadata(&key, &raw, now_unix_ms())
@@ -225,12 +224,14 @@ fn recover_entry(
             .map_err(|e| EngineError::from_io_with_path(quarantine.display().to_string(), e))?;
         return Ok(());
     }
-    if path_entry_exists(source)? {
-        if meta.is_file() && meta.len() == 0 {
-            #[cfg(windows)]
-            clear_windows_readonly(quarantine)?;
-            std::fs::remove_file(quarantine)
-                .map_err(|e| EngineError::from_io_with_path(quarantine.display().to_string(), e))?;
+    if meta.is_file() && meta.len() == 0 && identity.size > 0 {
+        // A reserved placeholder contains no source bytes, even if the user moved
+        // the source elsewhere while the application was stopped.
+        #[cfg(windows)]
+        clear_windows_readonly(quarantine)?;
+        std::fs::remove_file(quarantine)
+            .map_err(|e| EngineError::from_io_with_path(quarantine.display().to_string(), e))?;
+        if path_entry_exists(source)? {
             let source_meta = std::fs::symlink_metadata(source)
                 .map_err(|e| EngineError::from_io_with_path(source.display().to_string(), e))?;
             if !source_meta.file_type().is_symlink()
@@ -239,8 +240,10 @@ fn recover_entry(
             {
                 execute_removal(source, quarantine, identity)?;
             }
-            return Ok(());
         }
+        return Ok(());
+    }
+    if path_entry_exists(source)? {
         return Err(EngineError::UnsafePath(format!(
             "upload source '{}' and changed quarantine '{}' both exist; manual recovery required",
             source.display(),
@@ -315,11 +318,6 @@ fn path_entry_exists(path: &Path) -> Result<bool, EngineError> {
             err,
         )),
     }
-}
-
-fn journal_key(source: &Path) -> String {
-    let hash = Sha256::digest(source.as_os_str().as_encoded_bytes());
-    format!("{JOURNAL_PREFIX}{}", encode_hex_lower(&hash))
 }
 
 #[cfg(test)]
@@ -428,6 +426,19 @@ mod tests {
         std::fs::write(&source, b"original").expect("write");
         std::fs::write(&quarantine, b"").expect("write placeholder");
         let file = discover(&source);
+        recover_entry(&source, &quarantine, &file.identity).expect("recover");
+        assert!(!source.exists() && !quarantine.exists());
+    }
+
+    #[test]
+    fn missing_source_does_not_get_replaced_by_an_empty_placeholder() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("source.bin");
+        let quarantine = dir.path().join("quarantine.tmp");
+        std::fs::write(&source, b"original").expect("write");
+        std::fs::write(&quarantine, b"").expect("placeholder");
+        let file = discover(&source);
+        std::fs::rename(&source, dir.path().join("moved.bin")).expect("move");
         recover_entry(&source, &quarantine, &file.identity).expect("recover");
         assert!(!source.exists() && !quarantine.exists());
     }
