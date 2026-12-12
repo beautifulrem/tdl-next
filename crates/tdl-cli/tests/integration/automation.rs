@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Output;
 
@@ -367,5 +368,189 @@ fn schema_dependencies_match_the_parser() {
             args.iter().find(|a| a["long"] == "topic").expect("topic")["requires"],
             serde_json::json!([])
         );
+    }
+}
+
+// Public v1 surface, independent of the live clap definitions. Each token is an ID
+// with optional :short, /nonstandard-long, @ positional, * repeated or = single
+// value, and ! required. Optional additions and help edits are compatible.
+const V1_COMMANDS: &[(&str, &str, &str)] = &[
+    (
+        "",
+        "",
+        "ns:n= storage= proxy= ntp= reconnect_timeout= threads:t= limit:l= pool= delay= size:s= template= debug verbose disable_progress_ps json jsonl json_errors no_color version:V",
+    ),
+    (
+        "login",
+        "",
+        "login_type:T/type= desktop:d= passcode:p= account_index= user_id= logout_desktop",
+    ),
+    ("account", "", ""),
+    ("account ls", "list", "output:o="),
+    ("account logout", "", "namespace@="),
+    ("logout", "", "namespace@="),
+    (
+        "download",
+        "dl",
+        "urls:u/url* files:f/file* dir:d= include:i* exclude:e* mime* min_size= max_size= rewrite_ext skip_same desc takeout group continue_resume/continue restart overwrite dry_run progress_jsonl",
+    ),
+    (
+        "upload",
+        "up",
+        "paths:p/path*! chat:c= topic= include:i* exclude:e* photo group rm restart caption= dry_run progress_jsonl",
+    ),
+    (
+        "forward",
+        "fwd",
+        "from* to= topic= edit= mode= silent dry_run single desc drop_author drop_captions progress_jsonl",
+    ),
+    ("chat", "", ""),
+    ("chat ls", "", "output:o="),
+    (
+        "chat export",
+        "",
+        "chat:c= export_type:T/type= topic= reply= input:i* output:o= with_content raw all takeout",
+    ),
+    ("chat users", "", "chat:c= output:o= raw"),
+    ("backup", "", "dst:d= passphrase= encrypt"),
+    ("recover", "", "file:f=! passphrase="),
+    (
+        "update",
+        "upgrade",
+        "yes:y dry_run version:v= force:f notify=",
+    ),
+    ("extension", "extensions ext", "dry_run"),
+    ("extension list", "ls", ""),
+    ("extension install", "", "force targets@*!"),
+    ("extension upgrade", "", "names@*"),
+    ("extension remove", "", "names@*!"),
+    ("doctor", "", "ntp_probe= strict"),
+    ("completion", "", "shell@=!"),
+    ("capabilities", "schema", "path@*"),
+    #[cfg(feature = "tui")]
+    ("tui", "", "view= dir:d= no_mouse no_animation color="),
+    ("version", "", "no_animation"),
+];
+
+fn strings<'a>(value: &'a Value, key: &str) -> BTreeSet<&'a str> {
+    value[key]
+        .as_array()
+        .unwrap_or_else(|| panic!("missing array {key}"))
+        .iter()
+        .map(|v| v.as_str().expect("string element"))
+        .collect()
+}
+
+fn v1_signature(arg: &Value) -> String {
+    let id = arg["id"].as_str().expect("id");
+    let mut sig = id.to_owned();
+    for key in [
+        "aliases",
+        "choices",
+        "conflicts",
+        "requires",
+        "defaults",
+        "value_names",
+    ] {
+        let _ = strings(arg, key);
+    }
+    for key in [
+        "global",
+        "required",
+        "positional",
+        "repeatable",
+        "takes_value",
+    ] {
+        assert!(arg[key].is_boolean(), "{id}.{key}");
+    }
+    for key in ["long", "short", "help", "delimiter"] {
+        assert!(
+            arg.get(key).is_some_and(|v| v.is_null() || v.is_string()),
+            "{id}.{key}"
+        );
+    }
+    if let Some(short) = arg["short"].as_str() {
+        sig.push(':');
+        sig.push_str(short);
+    }
+    if arg["positional"] == true {
+        sig.push('@');
+    } else {
+        let long = arg["long"].as_str().expect("long flag");
+        if long != id.replace('_', "-") {
+            sig.push('/');
+            sig.push_str(long);
+        }
+    }
+    if arg["takes_value"] == true {
+        sig.push(if arg["repeatable"] == true { '*' } else { '=' });
+    }
+    if arg["required"] == true {
+        sig.push('!');
+    }
+    sig
+}
+
+#[test]
+fn capabilities_keep_v1_command_and_argument_contract() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let out = run_isolated(
+        &tmp,
+        &tmp.path().join("missing"),
+        &["capabilities", "--json"],
+    );
+    assert!(out.status.success());
+    let doc: Value = serde_json::from_slice(&out.stdout).expect("schema");
+    assert_eq!(doc["schema_version"], 1);
+    assert!(doc["version"].is_string());
+    assert_eq!(doc["features"]["tui"], cfg!(feature = "tui"));
+    assert_eq!(doc["features"]["serve"], cfg!(feature = "serve"));
+    for &(path, aliases, options) in V1_COMMANDS {
+        let mut cmd = &doc["cli"];
+        for name in path.split_whitespace() {
+            cmd = cmd["subcommands"]
+                .as_array()
+                .expect("subcommands")
+                .iter()
+                .find(|c| c["name"] == name)
+                .unwrap_or_else(|| panic!("missing command: {path}"));
+        }
+        assert!(
+            cmd["subcommands"].is_array()
+                && cmd["interaction"].is_string()
+                && cmd["effects_by_flag"].is_object(),
+            "{path}"
+        );
+        let effects = strings(cmd, "side_effects");
+        assert!(!effects.contains("unknown"), "{path}");
+        let actual_aliases = strings(cmd, "aliases");
+        for alias in aliases.split_whitespace() {
+            assert!(
+                actual_aliases.contains(alias),
+                "{path}: missing alias {alias}"
+            );
+        }
+        let actual: BTreeSet<_> = cmd["args"]
+            .as_array()
+            .expect("args")
+            .iter()
+            .map(v1_signature)
+            .collect();
+        let mut expected: BTreeSet<_> = options.split_whitespace().collect();
+        if path == "download" && cfg!(feature = "serve") {
+            expected.extend(["serve", "port="]);
+        }
+        for sig in &expected {
+            assert!(
+                actual.contains(*sig),
+                "{path}: v1 argument removed or changed: {sig}; got {actual:?}"
+            );
+        }
+        for sig in &actual {
+            assert!(
+                !sig.ends_with('!') || expected.contains(sig.as_str()),
+                "{path}: new required argument: {sig}"
+            );
+        }
     }
 }
