@@ -55,7 +55,7 @@ impl EngineError {
     }
 
     /// Returns true if this error represents a transient or rate-limited condition.
-    pub(crate) fn is_retryable(&self) -> bool {
+    pub fn is_retryable(&self) -> bool {
         matches!(self, Self::RateLimited { .. } | Self::Protocol(_))
     }
 

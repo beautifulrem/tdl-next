@@ -330,6 +330,7 @@ def test_agent_progress_while_running(runner: TdlRunner, sandbox: Sandbox) -> No
         assert summary["completed"] == [item] and len(summary["failed"]) == 1
         events = [json.loads(line) for line in partial.stderr.splitlines()]
         assert events[-1]["code"] == "batch_failed" and events[-1]["exit_code"] == 1
+        assert events[-1]["retryable"] is False and "retry_after" not in events[-1]
         assert any(e.get("state") == "failed" for e in events)
         runner.run([*args, "--dry-run"], env=env).assert_exit(2)
 
@@ -361,6 +362,8 @@ def test_agent_signal_then_preview_does_not_restart(
             events[-1]["type"] == "error"
             and events[-1]["category"] == "signal"
             and events[-1]["exit_code"] == 130
+            and events[-1]["retryable"] is False
+            and "retry_after" not in events[-1]
         )
         assert any(e.get("state") == "running" for e in events)
         committed = wait_chunks_committed(sandbox, out)

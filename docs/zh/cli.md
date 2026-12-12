@@ -302,7 +302,7 @@ tdln dl -f out.json -d ./media --continue --skip-same --progress-jsonl > receipt
 ```
 
 - `dl`/`up --dry-run` 需要登录，可能查询 Telegram 元数据并打开本地存储。它不传输媒体、不创建下载目标、不改变传输任务、不发送消息，即使指定 `--rm` 也不删除源文件。两种 JSON 模式都只返回一个计划，包含 `dry_run_count`、`dry_run_items` 和跳过计数。下载条目包含会话和消息 ID、大小（未知时为 `null`）及按内容执行 `--rewrite-ext` 前的路径；检查 `failed` 中的冲突。下载预览不支持 `--takeout` 或 `--serve`。上传条目包含来源、目标、类型和从 1 开始的批次号；`skipped_idempotent` 统计之前已发送的项目。预览不锁定或预留资源，实际执行时仍需检查权限、续传状态和目标。
-- 全局 `--json-errors` 保持 `stdout` 和退出码不变。失败时只解析 `stderr` 最后一行：`{"schema_version":1,"type":"error","category":"usage","code":"usage","exit_code":2,"message":"Invalid arguments; see --help for usage"}`。按 `code`（如 `batch_failed` 或 `unhealthy`）处理，不要依赖 `message` 文本。前面可能有其他诊断信息。
+- 全局 `--json-errors` 保持 `stdout` 和退出码不变。失败时只解析 `stderr` 最后一行：`{"schema_version":1,"type":"error","category":"usage","code":"usage","exit_code":2,"retryable":false,"message":"Invalid arguments; see --help for usage"}`。按 `code`（如 `batch_failed` 或 `unhealthy`）处理，不要依赖 `message` 文本。前面可能有其他诊断信息。引擎协议错误与限流的 `retryable` 为 `true`，批量部分失败则为 `false`。仅 `rate_limited` 提供 `retry_after`（整数秒）。该提示不保证重复执行安全，重新发送或删除前先核对回执。
 - `dl`/`up`/`fwd --progress-jsonl` 向 `stderr` 输出紧凑 JSON 行，自动启用 `--json-errors`，关闭调试日志。除非显式使用 `--json`，否则 `stdout` 默认为 `--jsonl`。该选项与 `--dry-run` 和 `--serve` 互斥。并发读取两个管道。对 `type:progress` 按 `task_id` 跟踪（`kind`、`state`、`bytes_done`、`total_bytes`、`chunks_done`、`total_chunks`、`bytes_per_sec`、`eta_seconds`、`active_workers`、`target_workers`、`updated_at_ms`）。总量 `0` 可能表示未知，排队时时间戳可能为 `0`。快照可能重复或合并。还需处理 `rate_limit`、`resync`（落后时重放快照）、`warning` 和 `error`。跳过的项目和服务器直接转发可能没有进度。单个任务完成不代表消息送达，以最终回执和退出码为准；下载回执的 `resumed_bytes` 表示复用的字节数。
 
 ## JSON 输出

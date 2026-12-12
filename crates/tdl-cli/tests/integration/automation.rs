@@ -187,6 +187,8 @@ fn json_errors_wrap_process_level_failures_without_leaking_argv() {
         assert_eq!(record["schema_version"], 1, "args={args:?}");
         assert_eq!(record["exit_code"], want_exit, "args={args:?}");
         assert_eq!(record["code"], want_code, "args={args:?}");
+        assert_eq!(record["retryable"], false, "args={args:?}");
+        assert!(record.get("retry_after").is_none(), "args={args:?}");
         assert!(
             record["message"].as_str().is_some_and(|m| !m.is_empty()),
             "message must be nonempty: {record}"
@@ -240,4 +242,6 @@ fn doctor_strict_unhealthy_still_prints_report_then_a_json_error() {
     let record = last_error_record(&out.stderr);
     assert_eq!(record["code"], "unhealthy");
     assert_eq!(record["exit_code"], 1);
+    assert_eq!(record["retryable"], false);
+    assert!(record.get("retry_after").is_none());
 }

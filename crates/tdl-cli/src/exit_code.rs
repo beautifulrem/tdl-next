@@ -58,16 +58,32 @@ impl CliExit {
 
     /// Emits the structured `--json-errors` record on stderr; the write is best-effort so a
     /// closed reader never changes the exit status.
-    pub(crate) fn report_json(self, code: &str, message: &str) {
-        let record = serde_json::json!({
+    pub(crate) fn report_json(self, code: &str, message: &str, engine: Option<&EngineError>) {
+        let record = self.error_record(code, message, engine);
+        let _ = crate::output::write_stderr_line(&record.to_string());
+    }
+
+    /// The structured `--json-errors` record. `retryable`/`retry_after` come from the typed
+    /// engine error only, never from the message text or the exit code.
+    fn error_record(
+        self,
+        code: &str,
+        message: &str,
+        engine: Option<&EngineError>,
+    ) -> serde_json::Value {
+        let mut record = serde_json::json!({
             "type": "error",
             "schema_version": 1,
             "code": code,
             "category": self.category(),
             "exit_code": self.as_u8(),
             "message": tdl_core::text::sanitize_single_line(message),
+            "retryable": engine.is_some_and(EngineError::is_retryable),
         });
-        let _ = crate::output::write_stderr_line(&record.to_string());
+        if let Some(EngineError::RateLimited { seconds, .. }) = engine {
+            record["retry_after"] = (*seconds).into();
+        }
+        record
     }
 }
 
@@ -144,11 +160,16 @@ impl CliError {
     /// Returns `true` when Telegram (or the update host) could not be reached, which is
     /// when naming the connection route helps; rate limits and local bind errors do not qualify.
     pub fn is_connection_failure(&self) -> bool {
+        matches!(self.engine_error(), Some(EngineError::Protocol(_)))
+    }
+
+    /// The typed engine error inside this CLI error, unwrapping the serve wrapper too.
+    pub(crate) fn engine_error(&self) -> Option<&EngineError> {
         match self {
-            Self::Engine(EngineError::Protocol(_)) => true,
+            Self::Engine(err) => Some(err),
             #[cfg(feature = "serve")]
-            Self::Serve(ServeError::Engine(EngineError::Protocol(_))) => true,
-            _ => false,
+            Self::Serve(ServeError::Engine(err)) => Some(err),
+            _ => None,
         }
     }
 
@@ -161,7 +182,9 @@ impl CliError {
     /// when the error kind is known.
     pub(crate) fn machine_code(&self, exit: CliExit) -> &'static str {
         match self {
-            Self::Engine(EngineError::RateLimited { .. }) => "rate_limited",
+            _ if matches!(self.engine_error(), Some(EngineError::RateLimited { .. })) => {
+                "rate_limited"
+            }
             Self::Engine(EngineError::NotFound(_)) => "not_found",
             Self::Engine(EngineError::DiskFull { .. }) => "disk_full",
             Self::Engine(EngineError::InvalidState(..)) => "invalid_state",
@@ -396,5 +419,44 @@ mod tests {
         assert_eq!(canceled.exit_code(Some(2)), CliExit::SigInt);
         assert_eq!(canceled.exit_code(Some(15)), CliExit::SigTerm);
         assert_eq!(canceled.exit_code(None), CliExit::General);
+    }
+
+    #[test]
+    fn retry_hints_follow_typed_errors_not_exit_or_message() {
+        let check = |err: CliError, expected: bool, wait: Option<u32>| {
+            let exit = err.exit_code(None);
+            let record =
+                exit.error_record(err.machine_code(exit), &err.to_string(), err.engine_error());
+            assert_eq!(record["retryable"], expected);
+            assert_eq!(
+                record.get("retry_after").cloned(),
+                wait.map(serde_json::Value::from)
+            );
+            if wait.is_some() {
+                assert_eq!(record["code"], "rate_limited");
+                assert_eq!(record["exit_code"], 4);
+            }
+        };
+        check(
+            CliError::Engine(EngineError::Protocol("timeout".into())),
+            true,
+            None,
+        );
+        check(
+            CliError::General("rate limited for 30s".into()),
+            false,
+            None,
+        );
+        check(CliError::Signal(2), false, None);
+        for (seconds, premium) in [(0, false), (37, true)] {
+            let error = EngineError::RateLimited { seconds, premium };
+            check(CliError::Engine(error.clone()), true, Some(seconds));
+            #[cfg(feature = "serve")]
+            check(
+                CliError::Serve(tdl_serve::ServeError::Engine(error)),
+                true,
+                Some(seconds),
+            );
+        }
     }
 }

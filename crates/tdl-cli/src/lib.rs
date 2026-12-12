@@ -132,7 +132,7 @@ where
                     }
                     _ => failure,
                 };
-                code.report_json(err_code, msg);
+                code.report_json(err_code, msg, None);
             }
             code
         }
@@ -147,7 +147,7 @@ where
             let code = err.exit_code(sig);
             if !err.is_silent() {
                 if json_errors {
-                    code.report_json(err.machine_code(code), &err.to_string());
+                    code.report_json(err.machine_code(code), &err.to_string(), err.engine_error());
                 } else {
                     let mut stderr = io::stderr().lock();
                     let detected = system_proxy::active();
@@ -218,7 +218,11 @@ fn handle_clap_error(err: &clap::Error, out_cfg: &OutputConfig, json_errors: boo
                 Ok(()) => CliExit::Ok,
                 Err(io_err) if io_err.kind() == ErrorKind::BrokenPipe => CliExit::Ok,
                 Err(io_err) => {
-                    let _ = writeln!(io::stderr(), "error: {io_err}");
+                    if json_errors {
+                        CliExit::Storage.report_json("storage", &io_err.to_string(), None);
+                    } else {
+                        let _ = writeln!(io::stderr(), "error: {io_err}");
+                    }
                     CliExit::Storage
                 }
             }
@@ -226,7 +230,7 @@ fn handle_clap_error(err: &clap::Error, out_cfg: &OutputConfig, json_errors: boo
         // A clap render echoes the offending argv back; under --json-errors emit a fixed
         // message instead so a secret passed as a flag value can never leak.
         _ if json_errors => {
-            CliExit::Usage.report_json("usage", "Invalid arguments; see --help for usage");
+            CliExit::Usage.report_json("usage", "Invalid arguments; see --help for usage", None);
             CliExit::Usage
         }
         _ => {
