@@ -337,6 +337,11 @@ impl MtprotoBackend for InMemBackend {
             return res;
         }
         match target {
+            LinkTarget::UserId(id) => Ok(PeerRefData {
+                id: *id,
+                kind: PeerIdKind::User,
+                access_hash: Some(555),
+            }),
             LinkTarget::ChannelId(id) | LinkTarget::NumericId(id) => Ok(PeerRefData {
                 id: *id,
                 kind: PeerIdKind::Channel,

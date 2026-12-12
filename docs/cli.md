@@ -172,6 +172,8 @@ Before resuming a known-size download, `tdln` reads back chunks with recorded CR
 tdln up -p PATH... [OPTIONS]
 ```
 
+For `--chat` and `--to`, a positive numeric ID must identify a single peer type. When user, basic group and channel IDs overlap, use a username or an explicit type. For raw ID `7201`, use `user:7201` for the user, `-7201` for the basic group or `-1000000007201` for the channel or supergroup.
+
 | Option | Description |
 |---|---|
 | `-p`, `--path <PATH>` | Local file or directory path(s), comma-separated or repeated. Recursive traversal skips internal staging artifacts (`.tdln.<id>.part`, `.tdln-rm-<id>.tmp`); naming them explicitly still uploads them. |

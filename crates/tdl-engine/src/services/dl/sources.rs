@@ -100,7 +100,7 @@ async fn resolve_export_source(
         let target = match kind {
             PeerIdKind::Channel => LinkTarget::ChannelId(id),
             PeerIdKind::Chat => LinkTarget::NumericId(-id),
-            PeerIdKind::User => LinkTarget::NumericId(id),
+            PeerIdKind::User => LinkTarget::UserId(id),
         };
         let mut peer =
             retry_on_flood(engine, cancel, || engine.backend().resolve_peer(&target)).await?;

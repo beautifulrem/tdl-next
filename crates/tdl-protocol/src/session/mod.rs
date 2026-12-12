@@ -238,18 +238,6 @@ impl TdlSession {
         }
     }
 
-    /// Looks up a cached peer (`Channel`, `Chat`, or `User`) by raw `id` in the session.
-    pub(crate) fn cached_peer_by_id(&self, id: i64) -> Option<PeerRefData> {
-        self.cached_peer(PeerIdKind::Channel, id)
-            .or_else(|| self.cached_peer(PeerIdKind::Chat, id))
-            .or_else(|| self.cached_peer(PeerIdKind::User, id))
-    }
-
-    /// Looks up a cached channel peer with a known `access_hash` in the session.
-    pub(crate) fn cached_channel_peer(&self, channel_id: i64) -> Option<PeerRefData> {
-        self.cached_peer(PeerIdKind::Channel, channel_id)
-    }
-
     /// Returns a [`DcEndpointTable`] built from the session's known primary, `media_only`, and `cdn` endpoints.
     pub(crate) fn dc_endpoint_table(&self) -> DcEndpointTable {
         let guard = self.read_state();

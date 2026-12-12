@@ -367,6 +367,15 @@ pub(crate) async fn resolve_peer_str(
             access_hash: self_user.access_hash,
         });
     }
+    if let Some(raw_id) = trimmed.strip_prefix("user:") {
+        let id = raw_id
+            .parse::<i64>()
+            .ok()
+            .filter(|id| *id > 0)
+            .ok_or_else(|| EngineError::InvalidInput("expected user:<positive ID>".into()))?;
+        let target = LinkTarget::UserId(id);
+        return retry_on_flood(engine, cancel, || engine.backend().resolve_peer(&target)).await;
+    }
     if let Ok(num) = trimmed.parse::<i64>() {
         let target = LinkTarget::NumericId(num);
         return retry_on_flood(engine, cancel, || engine.backend().resolve_peer(&target)).await;

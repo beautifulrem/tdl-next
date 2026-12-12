@@ -10,6 +10,8 @@ pub enum LinkTarget {
     Username(String),
     /// Private supergroup/channel ID (`t.me/c/<id>/...` or `tg://privatepost?channel=<id>`).
     ChannelId(i64),
+    /// A user ID whose peer type is explicitly known.
+    UserId(i64),
     /// Generic numeric peer ID.
     NumericId(i64),
 }

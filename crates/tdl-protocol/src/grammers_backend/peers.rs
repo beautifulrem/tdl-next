@@ -6,22 +6,10 @@ use crate::fileref::{to_input_channel, unwrap_chats};
 use crate::links::LinkTarget;
 use crate::types::{DialogSummary, PeerIdKind, PeerRefData, UserSummary};
 
-macro_rules! try_probe_peer {
-    ($self:expr, $probe:expr) => {
-        match $probe {
-            Ok(Some(peer)) => {
-                $self.session.seed_peer(peer.clone());
-                return Ok(peer);
-            }
-            Ok(None)
-            | Err(
-                ProtocolError::NotFound(_)
-                | ProtocolError::PermissionDenied(_)
-                | ProtocolError::InvalidInput(_),
-            ) => {}
-            Err(err) => return Err(err),
-        }
-    };
+fn ambiguous_peer(id: i64) -> ProtocolError {
+    ProtocolError::InvalidInput(format!(
+        "ambiguous peer ID {id}. Use user:{id}, a negative group or channel ID, or @username"
+    ))
 }
 
 impl GrammersBackend {
@@ -83,6 +71,34 @@ impl GrammersBackend {
         }))
     }
 
+    async fn probe_peer_kind(
+        &self,
+        kind: PeerIdKind,
+        id: i64,
+    ) -> Result<Option<PeerRefData>, ProtocolError> {
+        if let Some(peer) = self.session.cached_peer(kind, id) {
+            return Ok(Some(peer));
+        }
+        let result = match kind {
+            PeerIdKind::Channel => self.probe_channel_peer(id).await,
+            PeerIdKind::Chat => self.probe_chat_peer(id).await,
+            PeerIdKind::User => self.probe_user_peer(id).await,
+        };
+        match result {
+            Ok(Some(peer)) => {
+                self.session.seed_peer(peer.clone());
+                Ok(Some(peer))
+            }
+            Ok(None)
+            | Err(
+                ProtocolError::NotFound(_)
+                | ProtocolError::PermissionDenied(_)
+                | ProtocolError::InvalidInput(_),
+            ) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
     async fn find_dialog_peer(
         &self,
         kind: Option<PeerIdKind>,
@@ -90,11 +106,23 @@ impl GrammersBackend {
         missing_msg: String,
     ) -> Result<PeerRefData, ProtocolError> {
         let dialogs = self.list_dialogs_impl().await?;
-        dialogs
+        let mut matches = dialogs
             .into_iter()
-            .find(|d| d.peer.id == id && kind.is_none_or(|k| d.peer.kind == k))
             .map(|d| d.peer)
-            .ok_or(ProtocolError::NotFound(missing_msg))
+            .filter(|p| p.id == id && kind.is_none_or(|k| p.kind == k));
+        let peer = matches.next().ok_or(ProtocolError::NotFound(missing_msg))?;
+        if matches.any(|other| other.kind != peer.kind) {
+            return Err(ambiguous_peer(id));
+        }
+        Ok(peer)
+    }
+
+    async fn resolve_user_id(&self, id: i64) -> Result<PeerRefData, ProtocolError> {
+        if let Some(user) = self.probe_peer_kind(PeerIdKind::User, id).await? {
+            return Ok(user);
+        }
+        self.find_dialog_peer(Some(PeerIdKind::User), id, format!("user {id} not found"))
+            .await
     }
 
     async fn resolve_channel_id(
@@ -102,10 +130,9 @@ impl GrammersBackend {
         ch_id: i64,
         missing_msg: String,
     ) -> Result<PeerRefData, ProtocolError> {
-        if let Some(cached) = self.session.cached_channel_peer(ch_id) {
-            return Ok(cached);
+        if let Some(peer) = self.probe_peer_kind(PeerIdKind::Channel, ch_id).await? {
+            return Ok(peer);
         }
-        try_probe_peer!(self, self.probe_channel_peer(ch_id).await);
         self.find_dialog_peer(Some(PeerIdKind::Channel), ch_id, missing_msg)
             .await
     }
@@ -124,10 +151,9 @@ impl GrammersBackend {
             let chat_id = raw_id
                 .checked_neg()
                 .ok_or_else(|| ProtocolError::NotFound(format!("chat {raw_id} not found")))?;
-            if let Some(cached) = self.session.cached_peer(PeerIdKind::Chat, chat_id) {
-                return Ok(cached);
+            if let Some(peer) = self.probe_peer_kind(PeerIdKind::Chat, chat_id).await? {
+                return Ok(peer);
             }
-            try_probe_peer!(self, self.probe_chat_peer(chat_id).await);
             return self
                 .find_dialog_peer(
                     Some(PeerIdKind::Chat),
@@ -139,12 +165,19 @@ impl GrammersBackend {
         if raw_id == 0 {
             return Err(ProtocolError::NotFound("peer 0 not found".to_string()));
         }
-        if let Some(cached) = self.session.cached_peer_by_id(raw_id) {
-            return Ok(cached);
+        // The three ID sequences overlap. Neither a cache hit nor the first
+        // successful probe on its own identifies an untyped recipient.
+        let mut found = None;
+        for kind in [PeerIdKind::Channel, PeerIdKind::Chat, PeerIdKind::User] {
+            if let Some(peer) = self.probe_peer_kind(kind, raw_id).await?
+                && found.replace(peer).is_some()
+            {
+                return Err(ambiguous_peer(raw_id));
+            }
         }
-        try_probe_peer!(self, self.probe_channel_peer(raw_id).await);
-        try_probe_peer!(self, self.probe_chat_peer(raw_id).await);
-        try_probe_peer!(self, self.probe_user_peer(raw_id).await);
+        if let Some(peer) = found {
+            return Ok(peer);
+        }
         self.find_dialog_peer(None, raw_id, format!("peer {raw_id} not found"))
             .await
     }
@@ -181,6 +214,7 @@ impl GrammersBackend {
                 self.resolve_channel_id(*ch_id, format!("channel {ch_id} not found"))
                     .await
             }
+            LinkTarget::UserId(id) => self.resolve_user_id(*id).await,
             LinkTarget::NumericId(id) => self.resolve_numeric_id(*id).await,
         }
     }

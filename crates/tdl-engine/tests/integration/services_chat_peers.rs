@@ -63,6 +63,70 @@ async fn basic_group_exports_creator_and_bot_buckets() {
 }
 
 #[tokio::test]
+async fn ambiguous_positive_ids_never_pick_a_recipient_by_probe_order() {
+    let cluster = MockTelegramCluster::start().await;
+    cluster
+        .seed_channel(MockChannelSpec {
+            id: 7201,
+            access_hash: 720_001,
+            title: "Channel".into(),
+            username: Some("channel7201".into()),
+            broadcast: true,
+            megagroup: false,
+            forum: false,
+            noforwards: false,
+            photo_id: None,
+        })
+        .await;
+    cluster
+        .seed_user(MockUserSpec {
+            id: 7201,
+            access_hash: 720_002,
+            username: Some("person7201".into()),
+            first_name: Some("Person".into()),
+            last_name: None,
+            phone: None,
+            photo_id: None,
+        })
+        .await;
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let path = tmp.path().join("sample.bin");
+    std::fs::write(&path, b"test file").expect("source");
+    let upload = |target: &str| UploadOptions {
+        paths: vec![path.clone()],
+        chat: Some(target.into()),
+        ..Default::default()
+    };
+    for cached in [false, true] {
+        if cached {
+            let rows = engine
+                .list_chats(&engine.cancel_token())
+                .await
+                .expect("dialogs");
+            assert_eq!(rows.iter().filter(|row| row.id == 7201).count(), 2);
+        }
+        let res = engine
+            .submit_upload(upload("7201"), engine.cancel_token())
+            .await;
+        assert!(matches!(res, Err(EngineError::InvalidInput(_))), "{res:?}");
+        assert!(cluster.sent_records().await.is_empty());
+    }
+    for (target, kind) in [("user:7201", "user"), ("-1000000007201", "channel")] {
+        engine
+            .submit_upload(upload(target), engine.cancel_token())
+            .await
+            .expect("typed recipient");
+        let records = cluster.sent_records().await;
+        let sent = records.last().expect("receipt");
+        assert_eq!(sent.to_peer_kind.as_deref(), Some(kind));
+        assert_eq!(sent.to_peer_id, Some(7201));
+    }
+    assert_eq!(cluster.sent_records().await.len(), 2);
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
 async fn protocol_numeric_peer_resolution_bot_api_and_caching() {
     let cluster = MockTelegramCluster::start().await;
     cluster

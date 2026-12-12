@@ -148,7 +148,7 @@ pub struct UploadArgs {
     )]
     pub paths: Vec<PathBuf>,
 
-    /// Target chat username, ID, or URL (defaults to Saved Messages)
+    /// Target chat username, ID, user:ID, or URL (defaults to Saved Messages)
     #[arg(
         short = 'c',
         long = "chat",
@@ -213,7 +213,7 @@ pub struct ForwardArgs {
     #[arg(long = "from", value_name = "SOURCE", value_delimiter = ',')]
     pub from: Vec<String>,
 
-    /// Destination peer username, ID, or URL (defaults to Saved Messages)
+    /// Destination peer username, ID, user:ID, or URL (defaults to Saved Messages)
     #[arg(long = "to", allow_negative_numbers = true, value_name = "PEER")]
     pub to: Option<String>,
 
@@ -299,7 +299,7 @@ pub enum ChatExportTypeArg {
 
 #[derive(Debug, Clone, Args)]
 pub struct ChatExportArgs {
-    /// Target chat username, numeric ID, or URL (defaults to Saved Messages)
+    /// Target chat username, numeric ID, user:ID, or URL (defaults to Saved Messages)
     #[arg(
         short = 'c',
         long = "chat",
@@ -369,7 +369,7 @@ pub struct ChatExportArgs {
 
 #[derive(Debug, Args)]
 pub struct ChatUsersArgs {
-    /// Target chat username, numeric ID, or URL
+    /// Target chat username, numeric ID, user:ID, or URL
     #[arg(
         short = 'c',
         long = "chat",
