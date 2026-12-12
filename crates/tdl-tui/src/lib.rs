@@ -305,6 +305,10 @@ where
     )?;
     // The first tick fires at once and paints the first frame inside the loop, so a failing
     // draw returns through the caller's worker shutdown.
+    // Keep key and mouse actions bound to the last frame. Changing selection
+    // indices or update offers between draws can silently retarget a command.
+    const UPDATE_BATCH: usize = 64;
+    let mut pending_updates = Vec::new();
     let mut dirty = true;
     let mut worker_closed = false;
     let mut last_draw = Instant::now();
@@ -317,7 +321,9 @@ where
     let mut last_fx = Instant::now();
 
     loop {
+        let batch_space = UPDATE_BATCH - pending_updates.len();
         let mut draw_now = false;
+        let mut tick = false;
         let was_live = app.fx.is_live();
         let was_splash = app.fx.splash_showing();
 
@@ -341,19 +347,12 @@ where
                     None => return Ok(TuiExit::Clean),
                 }
             }
-            maybe_upd = worker.update_rx.recv(), if !worker_closed => {
-                match maybe_upd {
-                    Some(upd) => {
-                        app.apply_worker_update(upd);
-                        drain_worker_updates(app, worker, &mut worker_closed);
-                        dirty = true;
-                        if last_draw.elapsed() >= tick_dur {
-                            draw_now = true;
-                        }
-                    }
-                    None => {
-                        worker_closed = true;
-                    }
+            count = worker.update_rx.recv_many(&mut pending_updates, batch_space), if !worker_closed => {
+                if count == 0 {
+                    worker_closed = true;
+                } else {
+                    dirty = true;
+                    draw_now = pending_updates.len() == UPDATE_BATCH || last_draw.elapsed() >= tick_dur;
                 }
             }
             _ = frame_interval.tick(), if app.fx.is_live() => {
@@ -362,24 +361,7 @@ where
                 last_fx = now;
                 draw_now = true;
             }
-            _ = tick_interval.tick() => {
-                dirty |= app.on_tick();
-                if !app.fx.is_live() {
-                    last_fx = Instant::now();
-                }
-                if maybe_poll_qr(
-                    app,
-                    worker,
-                    worker_closed,
-                    &mut last_qr_poll,
-                    &mut last_qr_redraw,
-                ) || dirty
-                    || app.active_view == TuiView::Network
-                    || app.is_animating()
-                {
-                    draw_now = true;
-                }
-            }
+            _ = tick_interval.tick() => tick = true,
             _ = metrics_interval.tick(), if !worker_closed => {
                 let cmd = match app.active_view {
                     TuiView::Network => UiCommand::RefreshNetworkMetrics,
@@ -389,6 +371,28 @@ where
             }
         }
 
+        // No input can run between applying these updates and drawing them.
+        // A tick samples the latest transfer and authentication state.
+        if draw_now || tick {
+            for update in pending_updates.drain(..) {
+                app.apply_worker_update(update);
+            }
+        }
+        if tick {
+            dirty |= app.on_tick();
+            if !app.fx.is_live() {
+                last_fx = Instant::now();
+            }
+            draw_now = maybe_poll_qr(
+                app,
+                worker,
+                worker_closed,
+                &mut last_qr_poll,
+                &mut last_qr_redraw,
+            ) || dirty
+                || app.active_view == TuiView::Network
+                || app.is_animating();
+        }
         if !was_live && app.fx.is_live() {
             last_fx = Instant::now();
             frame_interval.reset();
@@ -567,21 +571,6 @@ where
     EventOutcome::Draw
 }
 
-/// Applies up to 64 queued worker updates after the first one, so a burst coalesces into a
-/// single redraw.
-fn drain_worker_updates(app: &mut TuiApp, worker: &mut WorkerHandle, worker_closed: &mut bool) {
-    for _ in 0..64 {
-        match worker.update_rx.try_recv() {
-            Ok(more) => app.apply_worker_update(more),
-            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
-            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
-                *worker_closed = true;
-                break;
-            }
-        }
-    }
-}
-
 async fn dispatch_user_command(
     worker: &WorkerHandle,
     app: &mut TuiApp,
@@ -622,6 +611,116 @@ mod tests {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+
+    /// Deliver a worker update after the first frame, then type before the
+    /// next periodic draw. The single-slot channel synchronizes receipt.
+    async fn command_between_frames(mut app: TuiApp, update: WorkerUpdate, key: char) -> UiCommand {
+        app.config.tick_rate = Duration::from_secs(60);
+        app.config.metrics_poll_rate = Duration::from_millis(200);
+        let mut terminal = Terminal::new(TestBackend::new(120, 36)).expect("terminal");
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel(8);
+        let (update_tx, update_rx) = tokio::sync::mpsc::channel(1);
+        let mut worker = WorkerHandle {
+            cmd_tx,
+            update_rx,
+            join_handle: tokio::spawn(async {}),
+        };
+        let (ev_tx, ev_rx) = tokio::sync::mpsc::channel(1);
+        let cancel = CancelToken::new();
+        let driver = async {
+            assert!(matches!(cmd_rx.recv().await, Some(UiCommand::RefreshTasks)));
+            update_tx.send(update).await.expect("worker update");
+            let _slot = update_tx.reserve().await.expect("update received");
+            let key = KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE);
+            ev_tx.send(Ok(Event::Key(key))).await.expect("key");
+            loop {
+                let command = cmd_rx.recv().await.expect("command");
+                if !matches!(command, UiCommand::RefreshTasks) {
+                    cancel.cancel();
+                    return command;
+                }
+            }
+        };
+        let ui = run_event_loop_with_terminal(
+            &mut terminal,
+            &mut app,
+            &mut worker,
+            &cancel,
+            ev_rx,
+            EventSignals::none(),
+        );
+        let (exit, command) =
+            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(ui, driver) })
+                .await
+                .expect("event loop stalled");
+        assert!(matches!(exit, Ok(TuiExit::Clean)));
+        command
+    }
+
+    #[tokio::test]
+    async fn cancel_between_frames_targets_the_displayed_transfer() {
+        use tdl_core::{Namespace, TransferKind, TransferState, TransferTask};
+
+        let mut app = TuiApp::new(
+            TuiConfig::default(),
+            TuiTheme::from_mode(TuiColorMode::Mono),
+        );
+        let task = |created| {
+            let mut t =
+                TransferTask::new(Namespace::default(), TransferKind::Download, 1024, created);
+            t.state = TransferState::Running;
+            t
+        };
+        let first = task(1);
+        let displayed = first.id;
+        app.apply_worker_update(WorkerUpdate::TasksLoaded {
+            namespace: Namespace::default(),
+            tasks: vec![first, task(2)],
+        });
+        assert_eq!(app.selected_task_id(), Some(displayed));
+        let update =
+            WorkerUpdate::EngineEvent(Box::new(tdl_engine::EngineEvent::TaskStateChanged {
+                task_id: displayed,
+                from: Some(TransferState::Running),
+                to: TransferState::Completed,
+                reason: None,
+                at_ms: 3,
+            }));
+        let cmd = command_between_frames(app, update, 'x').await;
+        assert!(
+            matches!(cmd, UiCommand::CancelTask(id) if id == displayed),
+            "{cmd:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn update_keys_between_frames_apply_to_the_displayed_version() {
+        let offer = |version: &str| {
+            WorkerUpdate::UpdateAvailable(UpdateOffer {
+                current: "0.1.6".into(),
+                latest: version.into(),
+                release_url: String::new(),
+                installed_with: "release binary".into(),
+                command: None,
+            })
+        };
+        for key in ['y', 's'] {
+            let mut app = TuiApp::new(
+                TuiConfig::default(),
+                TuiTheme::from_mode(TuiColorMode::Mono),
+            );
+            app.apply_worker_update(offer("0.1.7"));
+            app.show_update = true;
+            let cmd = command_between_frames(app, offer("0.1.8"), key).await;
+            assert!(
+                matches!((key, &cmd),
+                    ('y', UiCommand::InstallUpdate {version}) | ('s', UiCommand::SkipUpdate {version})
+                    if version == "0.1.7"
+                ),
+                "{cmd:?}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn qr_auto_poll_stops_at_expiry() {

@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- TUI shortcuts and mouse actions now operate on the displayed rows and release version, even when worker updates arrive before the next frame.
 - Canceling an upload now interrupts waits for the source cleanup lock, including recovery before a new upload.
 - Resumed transfers report verified bytes to fresh progress listeners even if the first write or worker setup fails.
 - The CLI and TUI now share a single daily reminder for each new release, even when another terminal is waiting for an answer.
