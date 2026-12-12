@@ -67,16 +67,12 @@ pub(crate) async fn backup(
     opts: BackupOptions,
 ) -> Result<BackupSummary, EngineError> {
     let encrypted = opts.passphrase.is_some();
-    let raw_dst = match opts.dst {
-        Some(p) => p,
-        None => default_backup_filename(encrypted),
-    };
+    let raw_dst = opts.dst.unwrap_or_else(|| PathBuf::from("."));
 
-    let resolved_dst = tokio::task::spawn_blocking(move || -> Result<PathBuf, EngineError> {
-        resolve_and_validate_backup_dst(&raw_dst, encrypted)
-    })
-    .await
-    .map_err(|e| EngineError::Io(format!("resolve backup path task panicked: {e}")))??;
+    let (resolved_dst, automatic) =
+        tokio::task::spawn_blocking(move || resolve_and_validate_backup_dst(&raw_dst, encrypted))
+            .await
+            .map_err(|e| EngineError::Io(format!("resolve backup path task panicked: {e}")))??;
 
     let bundle = BackupManager::export_bundle(engine.storage(), engine.secrets()).await?;
     let namespaces_exported = bundle.namespaces.len();
@@ -85,19 +81,24 @@ pub(crate) async fn backup(
         passphrase: opts.passphrase,
         compression_level: opts.compression_level,
     };
-    let dst_for_write = resolved_dst.clone();
-    let bytes_written = tokio::task::spawn_blocking(move || -> Result<u64, EngineError> {
-        BackupManager::write_backup(&bundle, &dst_for_write, &storage_opts)?;
-        let len = fs::symlink_metadata(&dst_for_write)
-            .map_err(|e| EngineError::from_io_with_path(dst_for_write.display().to_string(), e))?
-            .len();
-        Ok(len)
-    })
-    .await
-    .map_err(|e| EngineError::Io(format!("backup write task panicked: {e}")))??;
+    let (output_path, bytes_written) =
+        tokio::task::spawn_blocking(move || -> Result<_, EngineError> {
+            let path = if automatic {
+                BackupManager::write_backup_unique(&bundle, &resolved_dst, &storage_opts)?
+            } else {
+                BackupManager::write_backup(&bundle, &resolved_dst, &storage_opts)?;
+                resolved_dst
+            };
+            let len = fs::symlink_metadata(&path)
+                .map_err(|e| EngineError::from_io_with_path(path.display().to_string(), e))?
+                .len();
+            Ok((path, len))
+        })
+        .await
+        .map_err(|e| EngineError::Io(format!("backup write task panicked: {e}")))??;
 
     Ok(BackupSummary {
-        output_path: resolved_dst,
+        output_path,
         encrypted,
         namespaces_exported,
         bytes_written,
@@ -141,14 +142,18 @@ pub async fn recover_backup(
     .map_err(EngineError::from)
 }
 
-fn resolve_and_validate_backup_dst(raw: &Path, encrypted: bool) -> Result<PathBuf, EngineError> {
+fn resolve_and_validate_backup_dst(
+    raw: &Path,
+    encrypted: bool,
+) -> Result<(PathBuf, bool), EngineError> {
     let mut dst = resolve_backup_dst(raw)?;
     reject_symlink_entry(&dst)?;
-    if dst.is_dir() {
+    let automatic = dst.is_dir();
+    if automatic {
         dst = dst.join(default_backup_filename(encrypted));
     }
     validate_file_target_path(&dst)?;
-    Ok(dst)
+    Ok((dst, automatic))
 }
 
 fn resolve_backup_dst(raw: &Path) -> Result<PathBuf, EngineError> {
@@ -159,7 +164,11 @@ fn resolve_backup_dst(raw: &Path) -> Result<PathBuf, EngineError> {
     }
     if raw.is_relative() {
         let cwd = std::env::current_dir()?;
-        Ok(cwd.join(raw))
+        Ok(if raw == Path::new(".") {
+            cwd
+        } else {
+            cwd.join(raw)
+        })
     } else {
         Ok(raw.to_path_buf())
     }
@@ -235,8 +244,9 @@ mod tests {
     fn resolve_backup_dst_rejects_trailing_slash_on_missing_path_but_accepts_existing_dir() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let existing_dir_slash = PathBuf::from(format!("{}/", tmp.path().display()));
-        let resolved =
+        let (resolved, automatic) =
             resolve_and_validate_backup_dst(&existing_dir_slash, false).expect("existing dir");
+        assert!(automatic);
         assert_eq!(resolved.parent(), Some(tmp.path()));
 
         let missing_dir_slash = PathBuf::from(format!("{}/", tmp.path().join("absent").display()));

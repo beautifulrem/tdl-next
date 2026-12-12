@@ -450,7 +450,8 @@ async fn native_backup_recover_multi_dc_custom_profile_encrypted_and_rollback() 
     assert!(fcs > 0, "Frame_Content_Size must be > 0");
 
     let enc_bak = tmp.path().join("out.backup.tdln.enc");
-    BackupManager::write_backup(
+    fs::write(&enc_bak, b"previous archive").expect("existing encrypted file");
+    let next_bak = BackupManager::write_backup_unique(
         &exported,
         &enc_bak,
         &BackupOptions {
@@ -459,6 +460,12 @@ async fn native_backup_recover_multi_dc_custom_profile_encrypted_and_rollback() 
         },
     )
     .expect("write encrypted backup");
+    assert_eq!(
+        fs::read(&enc_bak).expect("existing file"),
+        b"previous archive"
+    );
+    assert_eq!(next_bak, tmp.path().join("out-1.backup.tdln.enc"));
+    let enc_bak = next_bak;
 
     #[cfg(unix)]
     {

@@ -63,6 +63,37 @@ def test_f11_t1_backup_default_filename_in_workdir(
     assert "default" in json.dumps(decoded)
 
 
+@pytest.mark.parametrize("use_directory", [False, True])
+def test_concurrent_automatic_backups_get_distinct_names(
+    runner: TdlRunner, sandbox: Sandbox, use_directory: bool
+) -> None:
+    with MultiDcMockCluster() as cluster:
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        out = sandbox.workdir / "backups" if use_directory else sandbox.workdir
+        out.mkdir(exist_ok=True)
+        args = ["backup", "--json"]
+        if use_directory:
+            args.extend(["-d", str(out)])
+        jobs = [runner.spawn(args, env=env) for _ in range(4)]
+        outputs = set()
+        for proc in jobs:
+            stdout, stderr = proc.communicate(timeout=25)
+            assert proc.returncode == 0, stderr
+            path = Path(json.loads(stdout)["output_path"])
+            assert path.parent.resolve() == out.resolve()
+            assert path.name.endswith(".backup.tdln")
+            namespaces = _decode_backup(path)["namespaces"]
+            assert isinstance(namespaces, dict) and "default" in namespaces
+            outputs.add(path)
+        assert len(outputs) == len(jobs)
+
+        explicit = out / "named.backup.tdln"
+        explicit.write_bytes(b"replace me")
+        runner.run(["backup", "-d", str(explicit)], env=env, check=True)
+        namespaces = _decode_backup(explicit)["namespaces"]
+        assert isinstance(namespaces, dict) and "default" in namespaces
+
+
 def test_recover_replaces_an_unreadable_session(
     runner: TdlRunner, sandbox: Sandbox
 ) -> None:

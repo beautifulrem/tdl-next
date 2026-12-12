@@ -504,6 +504,18 @@ pub(crate) fn atomic_write_secure_noclobber(
 /// file permissions without modifying parent directory permissions or rejecting ancestor symlinks
 /// (such as `/tmp` on macOS). Symlinks at `target` itself are still rejected.
 pub(crate) fn atomic_write_user_file(target: &Path, bytes: &[u8]) -> Result<(), StorageError> {
+    write_user_file(target, bytes, false).map(drop)
+}
+
+/// Like [`atomic_write_user_file`], returning false if another writer owns the name.
+pub(crate) fn atomic_write_user_file_noclobber(
+    target: &Path,
+    bytes: &[u8],
+) -> Result<bool, StorageError> {
+    write_user_file(target, bytes, true)
+}
+
+fn write_user_file(target: &Path, bytes: &[u8], noclobber: bool) -> Result<bool, StorageError> {
     validate_file_target_path(target)?;
     let parent = parent_dir_or_dot(target)?;
     std::fs::create_dir_all(parent).map_err(|e| {
@@ -512,7 +524,7 @@ pub(crate) fn atomic_write_user_file(target: &Path, bytes: &[u8]) -> Result<(), 
             parent.display()
         ))
     })?;
-    write_and_persist_atomic(parent, target, bytes, false).map(|_| ())
+    write_and_persist_atomic(parent, target, bytes, noclobber)
 }
 
 fn atomic_write_secure_inner(

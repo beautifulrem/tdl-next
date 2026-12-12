@@ -1,14 +1,14 @@
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use zeroize::Zeroizing;
 
 use super::{BackupManager, BackupOptions, NamespaceBackupBundle};
 use crate::error::StorageError;
 use crate::fs_sec::{
-    atomic_write_user_file, open_regular_file_verified, symlink_metadata_stable,
-    validate_file_target_path,
+    atomic_write_user_file, atomic_write_user_file_noclobber, open_regular_file_verified,
+    symlink_metadata_stable, validate_file_target_path,
 };
 use crate::secrets::{aead_open_chacha20, aead_seal_chacha20, derive_argon2_key, fill_random};
 
@@ -112,6 +112,40 @@ impl BackupManager {
         options: &BackupOptions,
     ) -> Result<(), StorageError> {
         validate_file_target_path(dst)?;
+        atomic_write_user_file(dst, &Self::archive_bytes(bundle, options)?)
+    }
+
+    /// Publishes a timestamped archive without replacing a previous backup.
+    /// A collision adds a sequence number before the full archive suffix.
+    pub fn write_backup_unique(
+        bundle: &NamespaceBackupBundle,
+        dst: &Path,
+        options: &BackupOptions,
+    ) -> Result<PathBuf, StorageError> {
+        validate_file_target_path(dst)?;
+        let (stamp, suffix) = dst
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|name| name.split_once('.'))
+            .ok_or_else(|| StorageError::UnsafePath("expected a timestamped backup name".into()))?;
+        let bytes = Self::archive_bytes(bundle, options)?;
+        let mut candidate = dst.to_owned();
+        let mut sequence = 0u64;
+        loop {
+            // The preliminary check avoids rewriting large archives for occupied
+            // names. The atomic publish also handles writers racing this check.
+            if !candidate.try_exists()? && atomic_write_user_file_noclobber(&candidate, &bytes)? {
+                return Ok(candidate);
+            }
+            sequence += 1;
+            candidate = dst.with_file_name(format!("{stamp}-{sequence}.{suffix}"));
+        }
+    }
+
+    fn archive_bytes(
+        bundle: &NamespaceBackupBundle,
+        options: &BackupOptions,
+    ) -> Result<Zeroizing<Vec<u8>>, StorageError> {
         let json = Zeroizing::new(Self::encode_bundle_json(bundle)?);
         if json.len() > MAX_BACKUP_UNCOMPRESSED_BYTES {
             return Err(StorageError::BackupTooLarge {
@@ -132,10 +166,9 @@ impl BackupManager {
             if pass.trim().is_empty() {
                 return Err(StorageError::BackupAuthFailed);
             }
-            let out = encrypt_compressed_backup(&compressed, pass.as_bytes())?;
-            atomic_write_user_file(dst, &out)
+            encrypt_compressed_backup(&compressed, pass.as_bytes()).map(Zeroizing::new)
         } else {
-            atomic_write_user_file(dst, &compressed)
+            Ok(compressed)
         }
     }
 }
