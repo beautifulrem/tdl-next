@@ -425,15 +425,16 @@ impl TuiApp {
     }
 
     fn trigger_selected_chat_download(&mut self) -> Option<UiCommand> {
-        if self.active_view != TuiView::Chats {
+        if self.active_view != TuiView::Chats || self.chats_focus != ChatsPaneFocus::MediaList {
             return None;
         }
         let dialogs = self.filtered_dialogs();
         let entry = dialogs.get(self.chats_selected)?;
+        if !entry.loaded || entry.loading || entry.error.is_some() {
+            return None;
+        }
         let media_msgs = entry.media_messages();
-        let msg = media_msgs
-            .get(self.media_selected)
-            .or_else(|| media_msgs.first())?;
+        let msg = media_msgs.get(self.media_selected)?;
         Some(UiCommand::StartMediaDownload {
             peer_title: entry.dialog.title.clone(),
             message: Box::new((*msg).clone()),

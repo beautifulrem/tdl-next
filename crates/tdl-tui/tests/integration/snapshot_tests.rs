@@ -489,8 +489,31 @@ fn keybindings_mouse_help_filter_chats_and_accounts_interactions() {
     app.handle_key(key(KeyCode::Char('k')));
     assert_eq!(app.chats_selected, 0);
     app.handle_key(key(KeyCode::Char('l')));
+    assert!(app.dialogs[0].loading);
+    assert!(app.handle_key(key(KeyCode::Char('d'))).is_none());
+    assert!(app.handle_key(key(KeyCode::Enter)).is_none());
+    let mut fresh = app.dialogs[0].messages.clone();
+    fresh[0].id = 456;
+    app.apply_worker_update(WorkerUpdate::ChatMediaLoaded {
+        namespace: app.active_namespace.clone(),
+        peer: app.dialogs[0].dialog.peer.clone(),
+        messages: fresh,
+        topics: Vec::new(),
+        error: None,
+    });
     let dl_cmd = app.handle_key(key(KeyCode::Char('d')));
-    assert!(matches!(dl_cmd, Some(UiCommand::StartMediaDownload { .. })));
+    assert!(
+        matches!(dl_cmd, Some(UiCommand::StartMediaDownload { message, .. }) if message.id == 456)
+    );
+    app.media_selected = 99;
+    assert!(app.handle_key(key(KeyCode::Char('d'))).is_none());
+    app.media_selected = 0;
+    assert!(matches!(
+        app.handle_key(key(KeyCode::Char('R'))),
+        Some(UiCommand::LoadChatMedia { .. })
+    ));
+    assert!(app.handle_key(key(KeyCode::Char('d'))).is_none());
+    assert!(app.handle_key(key(KeyCode::Enter)).is_none());
 
     // Accounts: j + Enter switches active namespace.
     app.handle_key(key(KeyCode::Char('6')));

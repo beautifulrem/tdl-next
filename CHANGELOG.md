@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Chat downloads require a visible media selection. Refreshing a chat no longer lets `d` or Enter download a stale message.
 - Queue refreshes, startup reconciliation and staging cleanup exclude completed and canceled tasks in SQLite before decoding media and progress.
 - The TUI distinguishes saved profiles without credentials from signed-out namespaces. Login explains how to recover or clear the profile.
 - Pressing `L` in an empty filtered Accounts list no longer offers to log out the hidden active account.
