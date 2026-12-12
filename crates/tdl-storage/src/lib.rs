@@ -5,6 +5,7 @@
 //! `libsql`, `openssl`, or `grammers-*` dependencies.
 
 mod backup;
+mod chunk_checks;
 mod error;
 mod fs_sec;
 mod handle;

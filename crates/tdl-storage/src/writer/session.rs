@@ -109,6 +109,9 @@ pub(crate) fn delete_namespace_tx(
          );",
         params![ns.as_str()],
     )?;
+    for &id in &task_ids {
+        crate::chunk_checks::clear(&tx, id)?;
+    }
     delete_namespace_upload_idem_in_tx(&tx, ns)?;
     {
         let mut audit_stmt = tx.prepare_cached("DELETE FROM config_audit WHERE namespace = ?1;")?;

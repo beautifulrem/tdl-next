@@ -106,6 +106,7 @@ pub(crate) struct ChunkDoneUpdate {
     pub(crate) total_size: u64,
     pub(crate) offset: u64,
     pub(crate) len: u64,
+    pub(crate) chunk_crc32: Option<u32>,
     pub(crate) part_header_crc32: Option<u32>,
     pub(crate) now_ms: i64,
 }

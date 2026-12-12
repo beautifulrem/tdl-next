@@ -241,6 +241,49 @@ impl StorageHandle {
         part_header_crc32: Option<u32>,
         now_ms: i64,
     ) -> Result<(), StorageError> {
+        self.queue_chunk(ChunkDoneUpdate {
+            task_id,
+            total_size,
+            offset,
+            len,
+            chunk_crc32: None,
+            part_header_crc32,
+            now_ms,
+        })
+        .await
+    }
+
+    /// Record a successful positional write and its checksum in the same bitmap batch.
+    pub async fn mark_download_chunk_done(
+        &self,
+        task_id: TransferId,
+        total_size: u64,
+        offset: u64,
+        bytes: &[u8],
+        part_header_crc32: Option<u32>,
+        now_ms: i64,
+    ) -> Result<(), StorageError> {
+        self.queue_chunk(ChunkDoneUpdate {
+            task_id,
+            total_size,
+            offset,
+            len: bytes.len() as u64,
+            chunk_crc32: Some(crc32fast::hash(bytes)),
+            part_header_crc32,
+            now_ms,
+        })
+        .await
+    }
+
+    async fn queue_chunk(&self, update: ChunkDoneUpdate) -> Result<(), StorageError> {
+        let ChunkDoneUpdate {
+            task_id,
+            total_size,
+            offset,
+            len,
+            part_header_crc32,
+            ..
+        } = update;
         let _ns_guard = self.inner.ns_sync.read().await;
         let _task_guard = self.inner.task_shard_lock(task_id).lock().await;
 
@@ -308,14 +351,7 @@ impl StorageHandle {
             }
             drop(overlay);
 
-            permit.send(WriteCommand::MarkChunkDone(ChunkDoneUpdate {
-                task_id,
-                total_size,
-                offset,
-                len,
-                part_header_crc32,
-                now_ms,
-            }));
+            permit.send(WriteCommand::MarkChunkDone(update));
             return Ok(());
         }
     }

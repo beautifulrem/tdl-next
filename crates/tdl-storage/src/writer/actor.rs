@@ -68,6 +68,7 @@ fn checkpoint_truncate_impl(
 
 struct PendingBitmap {
     bitmap: ChunkBitmap,
+    checks: Vec<crate::chunk_checks::ChunkCheck>,
     part_header_crc32: Option<u32>,
     updated_at_ms: i64,
     ops: usize,
@@ -264,7 +265,9 @@ fn stage_chunk_done(
         if entry.bitmap.total_size() != upd.total_size {
             entry.bitmap = ChunkBitmap::new(upd.total_size);
             entry.part_header_crc32 = None;
+            entry.checks.clear();
         }
+        entry.checks.extend(upd.check());
         entry.bitmap.mark_range_done(upd.offset, upd.len);
         if let Some(crc) = upd.part_header_crc32 {
             entry.part_header_crc32 = Some(crc);
@@ -301,6 +304,7 @@ fn stage_chunk_done(
         upd.task_id,
         PendingBitmap {
             bitmap,
+            checks: upd.check().into_iter().collect(),
             part_header_crc32: existing_crc,
             updated_at_ms: upd.now_ms,
             ops: 1,
@@ -330,6 +334,7 @@ fn stage_chunk_done_from_overlay(
         upd.task_id,
         PendingBitmap {
             bitmap,
+            checks: upd.check().into_iter().collect(),
             part_header_crc32: upd.part_header_crc32.or(part_header_crc32),
             updated_at_ms: upd.now_ms,
             ops: ops.max(1),
@@ -407,6 +412,7 @@ fn flush_pending_bitmaps(
             });
         match res {
             Ok(_) => {
+                crate::chunk_checks::save(&sp, *task_id, &entry.checks, entry.updated_at_ms)?;
                 sp.commit()?;
                 flushed += 1;
             }
@@ -550,6 +556,7 @@ mod tests {
             total_size: 8192,
             offset: 0,
             len: 4096,
+            chunk_crc32: None,
             part_header_crc32: None,
             now_ms: 200,
         }))

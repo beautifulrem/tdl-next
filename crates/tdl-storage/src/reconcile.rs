@@ -73,6 +73,25 @@ async fn reconcile_download_task(
     .await
     .map_err(|e| StorageError::Io(format!("reconcile inspection panicked: {e}")))?;
 
+    // A crash between rename and the Completed transition leaves only the destination.
+    // Never certify it from its length and header when chunk checksums are available.
+    let inspection = if matches!(inspection, FsInspection::FinalizedComplete)
+        && let Some(dest) = &task.destination
+    {
+        match storage
+            .verify_download_chunks(task.id, dest.clone(), task.bitmap.clone())
+            .await
+        {
+            Ok(verified) if verified.is_complete() => FsInspection::FinalizedComplete,
+            Ok(_) => FsInspection::ResetBitmap,
+            Err(StorageError::UnsafePath(_)) => FsInspection::UnsafePath,
+            Err(StorageError::Io(_)) => FsInspection::KeepBitmap,
+            Err(err) => return Err(err),
+        }
+    } else {
+        inspection
+    };
+
     match inspection {
         FsInspection::UnsafePath => {
             if task.state != TransferState::Failed {

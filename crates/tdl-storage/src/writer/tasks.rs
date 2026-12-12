@@ -44,6 +44,9 @@ fn upsert_task_and_bitmap_in_tx(
     let total_size_i64 = u64_to_i64(task.bitmap.total_size(), "total_size")?;
     let completed_i64 = u64_to_i64(task.bitmap.completed_bytes(), "completed_bytes")?;
     let compact = task.bitmap.to_compact_bytes();
+    if task.kind == TransferKind::Download && (completed_i64 == 0 || task.state.is_terminal()) {
+        crate::chunk_checks::clear(tx, task.id)?;
+    }
 
     ensure_namespace_in_tx(tx, &task.namespace, "builtin", None, 2, task.created_at_ms)?;
 
@@ -287,6 +290,7 @@ fn apply_task_state_transition_in_tx(
             .execute(params![format!("upload_state:{}", task.id)])?;
     }
     if task.kind == TransferKind::Download && task.state.is_terminal() {
+        crate::chunk_checks::clear(tx, task.id)?;
         tx.prepare_cached("DELETE FROM app_metadata WHERE key = ?1;")?
             .execute(params![format!("download_rewrite:{}", task.id)])?;
     }
@@ -389,6 +393,7 @@ pub(crate) fn update_task_media_tx(
             .query_row(params![&id_str], |row| row.get(0))
             .optional()?;
         if existing_size != Some(total_size_i64) {
+            crate::chunk_checks::clear(&tx, id)?;
             tx.prepare_cached(
                 "UPDATE chunk_bitmaps
                  SET total_size = ?1,
@@ -433,6 +438,7 @@ pub(crate) fn reset_bitmap_tx(
     let task_id_str = task_id.to_string();
     let total_i64 = u64_to_i64(total_size, "total_size")?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    crate::chunk_checks::clear(&tx, task_id)?;
     tx.prepare_cached("UPDATE tasks SET total_size = ?1, updated_at_ms = ?2 WHERE id = ?3;")?
         .execute(params![total_i64, now_ms, &task_id_str])?;
     tx.prepare_cached(
@@ -469,6 +475,7 @@ pub(crate) fn update_task_destination_tx(
     tx.prepare_cached("UPDATE tasks SET destination = ?1, updated_at_ms = ?2 WHERE id = ?3;")?
         .execute(params![dest_str, now_ms, &task_id_str])?;
     if reset_bitmap {
+        crate::chunk_checks::clear(&tx, task_id)?;
         tx.prepare_cached(
             "UPDATE chunk_bitmaps
              SET completed_bytes = 0,

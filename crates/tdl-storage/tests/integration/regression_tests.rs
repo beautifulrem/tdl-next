@@ -633,6 +633,65 @@ async fn mark_chunk_done_resize_syncs_tasks_total_size_across_overlay_flush_and_
 }
 
 #[tokio::test]
+async fn reconcile_checks_the_entire_file_after_a_rename_and_releases_checksums() {
+    let tmp = tempdir().expect("tempdir");
+    let storage = StorageHandle::open_in_dir(tmp.path()).await.expect("open");
+    let mut ids = Vec::new();
+    let bytes = vec![7; 8192];
+    for corrupt in [false, true] {
+        let mut task = TransferTask::new(Namespace::default(), TransferKind::Download, 8192, 100);
+        task.state = TransferState::Running;
+        let dest = tmp.path().join(task.id.to_string());
+        task.staging_path = Some(dest.with_extension("part"));
+        task.destination = Some(dest.clone());
+        storage.upsert_task(&task).await.expect("upsert");
+        for offset in [4096, 0] {
+            storage
+                .mark_download_chunk_done(
+                    task.id,
+                    8192,
+                    offset,
+                    &bytes[..4096],
+                    (offset == 0).then(|| tdl_storage::compute_part_header_crc32(&bytes)),
+                    101,
+                )
+                .await
+                .expect("record download");
+        }
+        let mut published = bytes.clone();
+        if corrupt {
+            published[6000] ^= 1;
+        }
+        std::fs::write(dest, published).expect("publish");
+        ids.push(task.id);
+    }
+    storage.flush().await.expect("flush");
+    assert_eq!(
+        storage
+            .list_app_metadata_prefix("download_crc:")
+            .await
+            .expect("checks")
+            .len(),
+        4
+    );
+    storage.shutdown().await.expect("shutdown");
+    let storage = StorageHandle::open_in_dir(tmp.path())
+        .await
+        .expect("reopen");
+    let report = storage.reconcile_on_startup(102).await.expect("reconcile");
+    assert_eq!(report.finalized_completed, [ids[0]]);
+    assert_eq!(report.bitmaps_reset, [ids[1]]);
+    assert!(
+        storage
+            .list_app_metadata_prefix("download_crc:")
+            .await
+            .expect("cleanup")
+            .is_empty()
+    );
+    storage.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
 async fn purge_namespace_and_user_switch_clean_namespace_app_metadata() {
     let tmp = tempdir().expect("tempdir");
     let storage = StorageHandle::open_in_dir(tmp.path())
