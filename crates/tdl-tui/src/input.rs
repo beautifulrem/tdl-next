@@ -229,8 +229,7 @@ impl TuiApp {
                 let ns = self
                     .filtered_accounts()
                     .get(self.accounts_selected)
-                    .map(|a| a.namespace.clone())
-                    .unwrap_or_else(|| self.active_namespace.clone());
+                    .map(|a| a.namespace.clone())?;
                 self.status = None;
                 self.auth_modal = Some(AuthModal::ConfirmLogout { namespace: ns });
                 None
@@ -644,6 +643,23 @@ mod tests {
                 app.auth_modal,
                 Some(AuthModal::TdataImport { .. })
             ));
+        }
+    }
+
+    #[test]
+    fn logout_does_not_target_a_hidden_account() {
+        let mut app = TuiApp::new(
+            TuiConfig::default(),
+            TuiTheme::from_mode(TuiColorMode::Mono),
+        );
+        app.set_view(TuiView::Accounts);
+        app.accounts[0].authenticated = true;
+        app.filter_query = "absent".into();
+        assert!(app.filtered_accounts().is_empty());
+        for c in ['L', 'y'] {
+            let cmd = app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+            assert!(!matches!(cmd, Some(UiCommand::Logout(_))));
+            assert!(app.auth_modal.is_none());
         }
     }
 

@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Pressing `L` in an empty filtered Accounts list no longer offers to log out the hidden active account.
 - Prerelease update hints use the matching container tag and direct npm users to the release archive.
 - Basic group exports now include administrators and bots in the corresponding `chat users` lists.
 - A delayed logout leaves newer session data and transfers intact when a namespace is restored or signed in again while the remote request is pending.
