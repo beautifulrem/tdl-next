@@ -22,7 +22,7 @@
 
 ```sh
 # 1. 构建 release 二进制并运行完整性校验门禁
-cargo build --release --locked --bin tdln
+cargo build --release --locked --target-dir target --bin tdln
 cargo build --release --locked --manifest-path benches/rust_baseline/Cargo.toml --target-dir target --bin tdl-bench
 ./target/release/tdl-bench --sanity
 

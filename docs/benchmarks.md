@@ -20,7 +20,7 @@ Requires Rust 1.96+ (`--release`: `lto = "thin"`, `strip = "symbols"`, `codegen-
 
 ```sh
 # 1. Build release binaries and run the integrity sanity gate
-cargo build --release --locked --bin tdln
+cargo build --release --locked --target-dir target --bin tdln
 cargo build --release --locked --manifest-path benches/rust_baseline/Cargo.toml --target-dir target --bin tdl-bench
 ./target/release/tdl-bench --sanity
 

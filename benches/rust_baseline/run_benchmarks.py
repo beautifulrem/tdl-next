@@ -590,29 +590,29 @@ def main() -> int:
         return 1
 
     exe_ext = ".exe" if os.name == "nt" else ""
-    rust_tdl = repo_root / "target" / "release" / f"tdln{exe_ext}"
-    rust_bench = repo_root / "target" / "release" / f"tdl-bench{exe_ext}"
+    target_dir = repo_root / "target"
+    rust_tdl = target_dir / "release" / f"tdln{exe_ext}"
+    rust_bench = target_dir / "release" / f"tdl-bench{exe_ext}"
     if not args.skip_build:
         print(
             "[build] Building release binaries: tdln + tdl-bench",
             file=sys.stderr,
             flush=True,
         )
-        subprocess.run(
-            ["cargo", "build", "--release", "--locked", "--bin", "tdln"],
-            cwd=repo_root,
-            check=True,
-        )
+        build = [
+            "cargo",
+            "build",
+            "--release",
+            "--locked",
+            "--target-dir",
+            str(target_dir),
+        ]
+        subprocess.run([*build, "--bin", "tdln"], cwd=repo_root, check=True)
         subprocess.run(
             [
-                "cargo",
-                "build",
-                "--release",
-                "--locked",
+                *build,
                 "--manifest-path",
                 "benches/rust_baseline/Cargo.toml",
-                "--target-dir",
-                str(repo_root / "target"),
                 "--bin",
                 "tdl-bench",
             ],
