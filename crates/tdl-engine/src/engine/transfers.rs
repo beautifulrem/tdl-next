@@ -16,7 +16,7 @@ use crate::error::EngineError;
 use crate::scheduler::{
     KernelDownloadRequest, KernelDownloadResult, KernelUploadRequest, UploadedFileHandle,
 };
-use crate::transfer_lock::{TransferLockGuard, acquire_shared_transfer_lock, transfer_lock_path};
+use crate::transfer_lock::TransferLocks;
 
 pub(crate) struct ActiveDownloadPathsGuard {
     inner: Arc<EngineInner>,
@@ -44,7 +44,7 @@ struct ActiveTaskGuard<'a> {
     task_id: TransferId,
     paths_guard: Option<ActiveDownloadPathsGuard>,
     claim: Arc<ClaimTracker>,
-    transfer_lock: Option<TransferLockGuard>,
+    transfer_lock: Option<TransferLocks>,
     pause_on_drop: bool,
     armed: bool,
 }
@@ -369,6 +369,7 @@ impl EngineHandle {
         let rewrite_engine = rewrite.map(|batch| (self, batch));
         self.run_tracked_task(
             task_id,
+            req.namespace.clone(),
             cancel,
             Some(&paths_for_reg),
             pause_on_cancel,
@@ -406,6 +407,7 @@ impl EngineHandle {
         let pause_on_cancel = req.pause_on_cancel;
         self.run_tracked_task(
             task_id,
+            req.namespace.clone(),
             cancel,
             None,
             pause_on_cancel,
@@ -421,6 +423,7 @@ impl EngineHandle {
     async fn run_tracked_task<F, Fut, T>(
         &self,
         task_id: TransferId,
+        namespace: tdl_core::Namespace,
         cancel: CancelToken,
         paths: Option<&StagingPaths>,
         pause_on_cancel: bool,
@@ -443,12 +446,10 @@ impl EngineHandle {
         registration.pause_on_drop = pause_on_cancel;
         let mut res = {
             let mut op = std::pin::pin!(async {
-                registration.transfer_lock = acquire_shared_transfer_lock(
-                    transfer_lock_path(&self.inner.storage, &self.inner.config),
-                    &ctrl.cancel,
-                )
-                .await?;
-                self.ensure_current_session().await?;
+                registration.transfer_lock = Some(
+                    self.acquire_transfer_locks(&namespace, &ctrl.cancel)
+                        .await?,
+                );
                 op(Arc::clone(&ctrl), Arc::clone(&claim_tracker)).await
             });
             tokio::select! {

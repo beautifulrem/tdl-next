@@ -694,6 +694,91 @@ async fn cancel_all_stops_active_transfers_but_not_later_ones() {
 }
 
 #[tokio::test]
+async fn active_transfer_blocks_only_its_own_namespace_logout() {
+    #[derive(Default)]
+    struct Gate {
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+    #[async_trait]
+    impl InMemHooks for Gate {
+        async fn on_acquire_lane(&self, _dc_id: i32) -> Option<Result<LaneLease, ProtocolError>> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            None
+        }
+    }
+    let tmp = tempdir().expect("tempdir");
+    let dir = tmp.path().join("state");
+    let gate = Arc::new(Gate::default());
+    let backend = Arc::new(InMemBackend::with_hooks(1, gate.clone()));
+    let config = EngineConfig::from_app_config(AppConfig {
+        data_dir: dir.clone(),
+        ..Default::default()
+    })
+    .expect("config");
+    let engine = open_engine(&dir, config.clone(), &backend).await;
+    let other = open_engine(&dir, config, &backend).await;
+    let work = Namespace::new("work").expect("work");
+    other
+        .storage()
+        .upsert_namespace_profile(tdl_storage::NamespaceRecord::new(
+            work.clone(),
+            "builtin",
+            None,
+            1,
+            100,
+        ))
+        .await
+        .expect("seed");
+    std::fs::create_dir(tmp.path().join("out")).expect("output directory");
+    let id = TransferId::new();
+    let req = download_request_for_file(
+        Some(id),
+        tmp.path().join("out"),
+        "file.bin",
+        4096,
+        FileLocation::Document {
+            dc_id: 1,
+            id: 15,
+            access_hash: 1,
+            file_reference: vec![1],
+            thumb_size: None,
+        },
+        true,
+        true,
+    );
+    let cancel = engine.cancel_token();
+    let worker = tokio::spawn({
+        let engine = engine.clone();
+        let cancel = cancel.clone();
+        async move { engine.run_download(req, cancel).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .expect("lane");
+    other
+        .logout(Some(&work))
+        .await
+        .expect("unrelated namespace");
+    let logout = other.logout(None).await;
+    cancel.cancel();
+    gate.release.notify_one();
+    let _ = tokio::time::timeout(Duration::from_secs(5), worker)
+        .await
+        .expect("settle")
+        .expect("join");
+    assert!(
+        matches!(logout, Err(EngineError::InvalidInput(ref msg)) if msg.contains("transfer")),
+        "{logout:?}"
+    );
+    assert!(other.get_task(id).await.expect("query").is_some());
+    other.logout(None).await.expect("idle namespace");
+    other.shutdown().await.expect("shutdown");
+    engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
 async fn dropping_a_running_download_lets_cancel_task_reach_its_row() {
     let cluster = MockTelegramCluster::start().await;
     let payload = MockTelegramCluster::deterministic_bytes(2 * 1024 * 1024, 0x4D);

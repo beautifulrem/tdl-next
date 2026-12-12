@@ -27,6 +27,46 @@ pub(crate) enum ExclusiveTransferLock {
     Contended,
 }
 
+pub(crate) struct TransferLocks {
+    _global: Option<TransferLockGuard>,
+    _account: Option<TransferLockGuard>,
+}
+
+pub(crate) fn account_lock_path(
+    storage: &StorageHandle,
+    config: &EngineConfig,
+    namespace: &tdl_core::Namespace,
+) -> Option<PathBuf> {
+    let base = transfer_lock_path(storage, config)?;
+    // Keep names distinct on case-insensitive filesystems.
+    let id = tdl_protocol::encode_hex_lower(namespace.as_str().as_bytes());
+    Some(base.with_file_name(format!("tdln.transfer.{id}.lock")))
+}
+
+impl crate::EngineHandle {
+    /// Recovery excludes all transfers. Logout only excludes those for its own account.
+    pub(crate) async fn acquire_transfer_locks(
+        &self,
+        namespace: &tdl_core::Namespace,
+        cancel: &CancelToken,
+    ) -> Result<TransferLocks, EngineError> {
+        let locks = TransferLocks {
+            _global: acquire_shared_transfer_lock(
+                transfer_lock_path(self.storage(), self.config()),
+                cancel,
+            )
+            .await?,
+            _account: acquire_shared_transfer_lock(
+                account_lock_path(self.storage(), self.config(), namespace),
+                cancel,
+            )
+            .await?,
+        };
+        self.ensure_current_session().await?;
+        Ok(locks)
+    }
+}
+
 pub(crate) fn transfer_lock_path(
     storage: &StorageHandle,
     config: &EngineConfig,

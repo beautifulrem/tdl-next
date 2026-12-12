@@ -8,6 +8,7 @@ use tdl_storage::NamespaceRecord;
 use crate::engine::EngineHandle;
 use crate::error::EngineError;
 use crate::events::{EngineEvent, NoticeLevel};
+use crate::transfer_lock::{ExclusiveTransferLock, account_lock_path, try_exclusive_transfer_lock};
 
 /// Non-secret persisted account summary for a namespace.
 ///
@@ -158,6 +159,12 @@ pub(crate) async fn logout(
         .cloned()
         .unwrap_or_else(|| engine.config().app.namespace.clone());
 
+    let lock = account_lock_path(engine.storage(), engine.config(), &target_ns);
+    let ExclusiveTransferLock::Acquired(guard) = try_exclusive_transfer_lock(lock).await? else {
+        return Err(EngineError::InvalidInput(format!(
+            "namespace '{target_ns}' has an active transfer or logout; try again once it finishes"
+        )));
+    };
     let revision = engine.checked_revision(&target_ns).await?;
     let in_sqlite = engine.storage().get_namespace(&target_ns).await?.is_some();
     let secrets = engine.secrets().clone();
@@ -218,10 +225,16 @@ pub(crate) async fn logout(
         });
     }
 
-    engine
-        .storage()
-        .purge_session(engine.secrets(), revision)
-        .await?;
+    let engine = engine.clone();
+    tokio::spawn(async move {
+        let _guard = guard;
+        engine
+            .storage()
+            .purge_session(engine.secrets(), revision)
+            .await
+    })
+    .await
+    .map_err(|err| EngineError::Io(format!("logout cleanup task failed: {err}")))??;
 
     Ok(LogoutSummary {
         namespace: target_ns,

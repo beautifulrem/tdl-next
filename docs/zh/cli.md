@@ -131,7 +131,7 @@ tdln logout [NAMESPACE]
 tdln account logout [NAMESPACE]
 ```
 
-退出 `NAMESPACE`（默认取 `-n` / `TDLN_NS`），并删除其会话快照和密钥存储中的凭据。退出时会在 Telegram 端吊销会话（`auth.logOut`）；若远端吊销失败，则给出警告并仅清除本地数据。
+退出 `NAMESPACE`（默认取 `-n` / `TDLN_NS`），并删除其会话快照和密钥存储中的凭据。退出时会在 Telegram 端吊销会话（`auth.logOut`）；若远端吊销失败，则给出警告并仅清除本地数据。请先完成或暂停该命名空间中的传输。如果另一个进程替换了会话，请重新打开账号后再传输或退出。
 
 ### tdln download
 

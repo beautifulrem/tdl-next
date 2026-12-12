@@ -18,7 +18,6 @@ use crate::services::dl::{DownloadOptions, DownloadPreviewItem, DownloadSummary,
 use crate::services::doctor::DoctorReport;
 use crate::services::forward::{ForwardOptions, ForwardSummary};
 use crate::services::up::{UploadOptions, UploadPreviewItem, UploadSummary};
-use crate::transfer_lock::{acquire_shared_transfer_lock, transfer_lock_path};
 
 impl EngineHandle {
     /// Executes the headless `dl` pipeline (URLs, JSON exports, `--group`, filters, templates,
@@ -28,12 +27,9 @@ impl EngineHandle {
         opts: DownloadOptions,
         cancel: CancelToken,
     ) -> Result<DownloadSummary, EngineError> {
-        let _transfer_lock = acquire_shared_transfer_lock(
-            transfer_lock_path(&self.inner.storage, &self.inner.config),
-            &cancel,
-        )
-        .await?;
-        self.ensure_current_session().await?;
+        let _locks = self
+            .acquire_transfer_locks(&opts.namespace, &cancel)
+            .await?;
         crate::services::dl::submit_download(self, opts, cancel, None).await
     }
 
@@ -71,12 +67,9 @@ impl EngineHandle {
         opts: UploadOptions,
         cancel: CancelToken,
     ) -> Result<UploadSummary, EngineError> {
-        let _transfer_lock = acquire_shared_transfer_lock(
-            transfer_lock_path(&self.inner.storage, &self.inner.config),
-            &cancel,
-        )
-        .await?;
-        self.ensure_current_session().await?;
+        let _locks = self
+            .acquire_transfer_locks(&opts.namespace, &cancel)
+            .await?;
         crate::services::up::submit_upload(self, opts, cancel, None).await
     }
 
@@ -106,12 +99,9 @@ impl EngineHandle {
             self.ensure_current_session().await?;
             return crate::services::forward::submit_forward(self, opts, cancel).await;
         }
-        let _transfer_lock = acquire_shared_transfer_lock(
-            transfer_lock_path(&self.inner.storage, &self.inner.config),
-            &cancel,
-        )
-        .await?;
-        self.ensure_current_session().await?;
+        let _locks = self
+            .acquire_transfer_locks(&opts.namespace, &cancel)
+            .await?;
         crate::services::forward::submit_forward(self, opts, cancel).await
     }
 
