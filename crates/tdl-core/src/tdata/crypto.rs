@@ -84,6 +84,7 @@ fn decode_tdf_owned(mut raw: Vec<u8>) -> Result<TdfFile, CoreError> {
 }
 
 pub(super) enum TdfOpenError {
+    Missing(String),
     PathSafety(String),
     Other(CoreError),
 }
@@ -91,6 +92,7 @@ pub(super) enum TdfOpenError {
 impl From<TdfOpenError> for CoreError {
     fn from(err: TdfOpenError) -> Self {
         match err {
+            TdfOpenError::Missing(name) => Self::Io(format!("no account file found for '{name}'")),
             TdfOpenError::PathSafety(msg) => Self::TdataError(msg),
             TdfOpenError::Other(err) => err,
         }
@@ -122,6 +124,7 @@ pub(super) fn open_tdf_file_checked(
         let candidate = dir.join(format!("{logical_name}{suffix}"));
         let meta = match fs::symlink_metadata(&candidate) {
             Ok(m) => m,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
             Err(e) => {
                 record_io(&mut last_err, e);
                 continue;
@@ -184,9 +187,10 @@ pub(super) fn open_tdf_file_checked(
             }
         }
     }
-    Err(TdfOpenError::Other(last_err.unwrap_or_else(|| {
-        CoreError::TdataError(format!("no valid TDF$ file found for '{logical_name}'"))
-    })))
+    Err(match last_err {
+        Some(err) => TdfOpenError::Other(err),
+        None => TdfOpenError::Missing(logical_name.to_owned()),
+    })
 }
 
 /// Modern Telegram Desktop KDF:

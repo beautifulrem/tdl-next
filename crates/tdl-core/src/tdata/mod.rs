@@ -72,7 +72,13 @@ impl TdataReader {
         for &idx in &key_data.account_indices {
             let prefix = account_data_prefix(idx);
             let file_key = tdesktop_file_key(&prefix);
-            let auth_tdf = open_tdf_file(tdata_dir, &file_key)?;
+            // Removing a Desktop account leaves its index in the shared
+            // key_data file. Skip only slots with no remaining file variants.
+            let auth_tdf = match open_tdf_file_checked(tdata_dir, &file_key) {
+                Ok(file) => file,
+                Err(TdfOpenError::Missing(_)) => continue,
+                Err(err) => return Err(err.into()),
+            };
             let authorization = parse_mtp_authorization(&auth_tdf, &key_data.local_key)?;
 
             let config_dir = tdata_dir.join(&file_key);
@@ -88,7 +94,7 @@ impl TdataReader {
                     Err(TdfOpenError::PathSafety(msg)) => {
                         return Err(CoreError::TdataError(msg));
                     }
-                    Err(TdfOpenError::Other(_)) => None,
+                    Err(TdfOpenError::Missing(_) | TdfOpenError::Other(_)) => None,
                 },
                 Ok(_) | Err(_) => None,
             };
@@ -99,6 +105,11 @@ impl TdataReader {
                 authorization,
                 config,
             });
+        }
+        if accounts.is_empty() {
+            return Err(CoreError::TdataError(
+                "no Desktop account files remain".into(),
+            ));
         }
         Ok(accounts)
     }

@@ -423,6 +423,21 @@ async fn auth_tdata_passcode_multi_account_symlink_rejection_and_logout() {
     assert!(!tdata_dir.join(format!("{fk1}s")).exists());
     assert!(!tdata_dir.join(&fk1).exists());
 
+    // The shared index still lists the removed account. Other accounts must
+    // remain selectable, while malformed entries must still be reported.
+    let remaining =
+        tdl_engine::inspect_tdata(Some(&tdata_dir), b"desk-pass").expect("remaining account");
+    assert_eq!(remaining.accounts.len(), 1);
+    assert_eq!(remaining.accounts[0].index, 0);
+    assert_eq!(remaining.accounts[0].user_id, 100_001);
+    let missing = tdata_dir.join(format!("{fk1}s"));
+    fs::write(&missing, b"bad data").expect("corrupt entry");
+    assert!(tdl_engine::inspect_tdata(Some(&tdata_dir), b"desk-pass").is_err());
+    fs::remove_file(missing).expect("remove corrupt fixture");
+    let fk0 = tdesktop_file_key(&account_data_prefix(0));
+    fs::remove_file(tdata_dir.join(format!("{fk0}s"))).expect("remove last fixture");
+    assert!(tdl_engine::inspect_tdata(Some(&tdata_dir), b"desk-pass").is_err());
+
     // Verify stale profile cleared and DC4 key persisted
     let ns_rec = engine
         .storage()
