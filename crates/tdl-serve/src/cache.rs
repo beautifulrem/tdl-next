@@ -8,7 +8,7 @@ use tokio::sync::watch;
 
 use crate::error::ServeError;
 
-type BlockKey = (i64, i32, u64);
+pub(crate) type BlockKey = (i64, i32, u64);
 type InFlightReceiver = watch::Receiver<Option<BlockFetchOutcome>>;
 
 #[derive(Debug, Clone)]

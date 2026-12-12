@@ -11,7 +11,7 @@ use tdl_protocol::MAX_DOWNLOAD_CHUNK_SIZE;
 use tokio::sync::{OwnedSemaphorePermit, mpsc};
 use tokio::time::Instant;
 
-use crate::cache::{BlockFetchOutcome, BlockFetchSlot};
+use crate::cache::{BlockFetchOutcome, BlockFetchSlot, BlockKey, ServerChunkCache};
 use crate::error::ServeError;
 use crate::idle_io::ActiveRequestGuard;
 use crate::range::ByteRange;
@@ -167,21 +167,17 @@ async fn with_block_deadline<T>(
 }
 
 async fn fetch_or_coalesce_block(
-    block_start: u64,
+    (dialog_id, message_id, block_start): BlockKey,
     expected_block_len: usize,
-    reader: &ServeMediaRangeReader,
-    state: &ServerState,
+    cache: &ServerChunkCache,
+    fetch_timeout: Duration,
     tx: &mpsc::Sender<Result<Frame<Bytes>, ServeError>>,
     stream_cancel: &CancelToken,
+    read: impl Future<Output = Result<Bytes, EngineError>>,
 ) -> Result<Option<Bytes>, ServeError> {
-    let (dialog_id, message_id) = (reader.entry().dialog_id, reader.entry().message_id);
-    let fetch_timeout = state.config.timeouts.chunk_fetch_timeout;
     let block_deadline = Instant::now().checked_add(fetch_timeout);
     loop {
-        match state
-            .cache
-            .acquire_block_slot(dialog_id, message_id, block_start, expected_block_len)
-        {
+        match cache.acquire_block_slot(dialog_id, message_id, block_start, expected_block_len) {
             BlockFetchSlot::Cached(cached) => return Ok(Some(cached)),
             BlockFetchSlot::Waiter(mut rx) => {
                 let wait_fut = with_block_deadline(block_deadline, fetch_timeout, async {
@@ -212,11 +208,7 @@ async fn fetch_or_coalesce_block(
                 }
             }
             BlockFetchSlot::Leader(leader) => {
-                let fetch_fut = with_block_deadline(
-                    block_deadline,
-                    fetch_timeout,
-                    reader.read_range(block_start, expected_block_len, stream_cancel),
-                );
+                let fetch_fut = with_block_deadline(block_deadline, fetch_timeout, read);
                 let fetched = tokio::select! {
                     () = tx.closed() => {
                         stream_cancel.cancel();
@@ -224,6 +216,11 @@ async fn fetch_or_coalesce_block(
                     }
                     res = fetch_fut => match res {
                         Ok(Ok(bytes)) => bytes,
+                        // The body can cancel its read before tx.closed() wins.
+                        // Drop the leader so other clients retry this block.
+                        Ok(Err(EngineError::Canceled)) if stream_cancel.is_cancelled() => {
+                            return Ok(None);
+                        }
                         Ok(Err(err)) => {
                             let err = ServeError::Engine(err);
                             leader.fail(err.clone());
@@ -276,12 +273,17 @@ async fn stream_range_slice(
         let expected_block_len = (block_end - block_start) as usize;
 
         let Some(block_bytes) = fetch_or_coalesce_block(
-            block_start,
+            (
+                reader.entry().dialog_id,
+                reader.entry().message_id,
+                block_start,
+            ),
             expected_block_len,
-            reader,
-            state,
+            &state.cache,
+            state.config.timeouts.chunk_fetch_timeout,
             tx,
             stream_cancel,
+            reader.read_range(block_start, expected_block_len, stream_cancel),
         )
         .await?
         else {
@@ -333,5 +335,34 @@ async fn send_frame(
                 true
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn canceled_block_reader_does_not_abort_another_client() {
+        let cache = ServerChunkCache::new(0);
+        let timeout = Duration::from_secs(5);
+        let (tx1, _rx1) = mpsc::channel(1);
+        let (tx2, _rx2) = mpsc::channel(1);
+        let first = CancelToken::new();
+        let second = CancelToken::new();
+        let leader = fetch_or_coalesce_block((1, 2, 0), 2, &cache, timeout, &tx1, &first, async {
+            // Let the other request join this read, then cancel before the body
+            // receiver closes, as can happen while dropping ChannelBodyStream.
+            tokio::task::yield_now().await;
+            first.cancel();
+            Err(EngineError::Canceled)
+        });
+        let waiter = fetch_or_coalesce_block((1, 2, 0), 2, &cache, timeout, &tx2, &second, async {
+            assert!(first.is_cancelled());
+            Ok(Bytes::from_static(b"ok"))
+        });
+        let (abandoned, retried) = tokio::join!(biased; leader, waiter);
+        assert_eq!(retried.expect("retry").as_deref(), Some(&b"ok"[..]));
+        assert!(abandoned.expect("abandoned read").is_none());
     }
 }
