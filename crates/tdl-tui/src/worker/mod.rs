@@ -15,7 +15,7 @@ use tdl_core::{AppProfile, Namespace, TransferId};
 use tdl_engine::{CancelToken, EngineEvent, EngineHandle, UpdateNotifier, UpdateRoute};
 use tdl_protocol::{GrammersBackend, HistoryQuery};
 use tdl_storage::StorageHandle;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{Notify, broadcast, mpsc};
 use tokio::task::JoinSet;
 
 use crate::config::{TuiConfig, TuiView};
@@ -77,6 +77,7 @@ pub fn spawn_worker_with_backend(
             history_limit: config.history_limit,
             task_ops: Arc::new(TaskOpGates::default()),
             task_refresh: Arc::default(),
+            session_recheck: Arc::default(),
         },
         managed_backend: initial_backend,
         download_dir: config.download_dir,
@@ -110,6 +111,7 @@ pub(super) struct Ctx {
     pub(super) history_limit: usize,
     task_ops: Arc<TaskOpGates>,
     task_refresh: Arc<tokio::sync::Mutex<()>>,
+    session_recheck: Arc<Notify>,
 }
 
 impl Ctx {
@@ -136,6 +138,24 @@ impl Ctx {
         let Err(err) = self.engine.ensure_current_session().await else {
             return true;
         };
+        if matches!(err, tdl_engine::EngineError::InvalidInput(_)) {
+            // The query may belong to the backend being retired by a local
+            // Desktop import. Drop its result, then let the worker check the
+            // active backend once any pending reconnect has completed.
+            self.session_recheck.notify_one();
+        } else {
+            self.report_session_error(err).await;
+        }
+        false
+    }
+
+    async fn confirm_session_change(&self) {
+        if let Err(err) = self.engine.ensure_current_session().await {
+            self.report_session_error(err).await;
+        }
+    }
+
+    async fn report_session_error(&self, err: tdl_engine::EngineError) {
         let namespace = self.ns.clone();
         let update = match err {
             tdl_engine::EngineError::InvalidInput(_) => WorkerUpdate::SessionChanged { namespace },
@@ -146,7 +166,6 @@ impl Ctx {
             },
         };
         let _ = self.tx.send(update).await;
-        false
     }
 
     pub(super) async fn banner(&self, is_error: bool, message: String) {
@@ -603,6 +622,9 @@ impl Worker {
                 _ = self.cancel.cancelled() => {
                     break;
                 }
+                _ = self.ctx.session_recheck.notified() => {
+                    self.ctx.confirm_session_change().await;
+                }
                 ev_res = self.events.recv() => {
                     if self.on_event(ev_res).await.is_break() {
                         break;
@@ -674,4 +696,82 @@ async fn quiesce_worker_tasks(
     }
     bg_tasks.shutdown().await;
     let _ = storage.flush().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tdl_core::AppConfig;
+    use tdl_engine::EngineConfig;
+    use tdl_storage::{SecretBackendMode, SecretStore};
+
+    #[tokio::test]
+    async fn late_query_during_desktop_import_does_not_close_the_new_session() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let storage = StorageHandle::open_in_dir(tmp.path())
+            .await
+            .expect("storage");
+        let secrets =
+            SecretStore::open(tmp.path(), SecretBackendMode::EncryptedFileOnly).expect("secrets");
+        let cluster = tdl_testkit::MockTelegramCluster::start().await;
+        let cancel = CancelToken::new();
+        let cfg = EngineConfig::from_app_config(AppConfig {
+            data_dir: tmp.path().to_owned(),
+            mtproto_endpoint: Some(cluster.dc1_primary.addr),
+            ..Default::default()
+        })
+        .expect("config");
+        let open = || {
+            EngineHandle::open_for_namespace(
+                cfg.clone(),
+                storage.clone(),
+                secrets.clone(),
+                Default::default(),
+                &cancel,
+            )
+        };
+        let (old, old_backend) = open().await.expect("signed out");
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut ctx = Ctx {
+            engine: Arc::new(old),
+            storage: storage.clone(),
+            ns: Namespace::default(),
+            tx,
+            history_limit: 10,
+            task_ops: Arc::default(),
+            task_refresh: Arc::default(),
+            session_recheck: Arc::default(),
+        };
+        let query = ctx.clone();
+        // The import persists the session before reconnecting the worker.
+        storage
+            .save_session_split_with_proxy(
+                &secrets,
+                &ctx.ns,
+                &AppProfile::desktop(),
+                (Some(1001), None),
+                &cluster.build_client_session().export_snapshot(),
+                100,
+            )
+            .await
+            .expect("save imported session");
+        query
+            .send(WorkerUpdate::TasksLoaded {
+                namespace: ctx.ns.clone(),
+                tasks: Vec::new(),
+            })
+            .await;
+        assert!(rx.try_recv().is_err(), "obsolete query published an update");
+        let (new, new_backend) = open().await.expect("signed in");
+        ctx.engine = Arc::new(new);
+        tokio::time::timeout(Duration::from_secs(1), ctx.session_recheck.notified())
+            .await
+            .expect("queued revision check");
+        ctx.confirm_session_change().await;
+        assert!(rx.try_recv().is_err(), "the new session is current");
+        assert!(ctx.session_current().await);
+        old_backend.shutdown().await;
+        new_backend.shutdown().await;
+        storage.shutdown().await.expect("storage shutdown");
+    }
 }

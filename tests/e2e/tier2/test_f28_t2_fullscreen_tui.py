@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from harness.fixtures import TdataAccount, make_deterministic_bytes, write_tdata
 from harness.mock_dc_client import MultiDcMockCluster
 from harness.pty_driver import PtySession
 from helpers_cluster import bootstrap_authenticated_cluster, free_tcp_port
@@ -52,6 +53,42 @@ def _assert_tui_frame_layout_intact(
             f"Expected intact view header/tab on a single row:\n{txt}"
         )
     return lines
+
+
+def test_f28_t2_desktop_import_reopens_the_session_in_place(
+    tdl_bin: Path, sandbox
+) -> None:
+    with MultiDcMockCluster() as cluster:
+        seed_m4_channels(cluster)
+        key = make_deterministic_bytes(256, seed=2802)
+        cluster.seed_auth_key(key)
+        write_tdata(
+            sandbox.workdir / "desktop" / "tdata",
+            accounts=[TdataAccount(user_id=2802, main_dc=1, dc_keys={1: key})],
+        )
+        with PtySession(
+            [str(tdl_bin), "tui"],
+            env=make_clean_pty_env(sandbox, cluster.dc_map_env()),
+            cwd=sandbox.workdir,
+            cols=100,
+            rows=30,
+        ) as tui:
+            tui.read_until(_TUI_READY_RE, timeout=10, on_screen=True)
+            tui.send_key("i")
+            tui.read_until("Import Telegram Desktop", timeout=5, on_screen=True)
+            tui.send("desktop")
+            tui.send(b"\x1bOQ")  # F2, inspect
+            tui.read_until("user 2802", timeout=5, on_screen=True)
+            tui.send_key("Enter")
+            signed_in = re.compile(r"signed in\s+2802")
+            tui.read_until(signed_in, timeout=10, on_screen=True)
+            tui.send_key("4")
+            tui.read_until("Forum Topic", timeout=10, on_screen=True)
+            tui.send_key("6")
+            tui.read_until(signed_in, timeout=5, on_screen=True)
+            assert b"Session changed" not in tui.raw_output
+            tui.send_key("q")
+            assert tui.wait(timeout=5) == 0
 
 
 def test_f28_t2_cjk_and_unicode_wide_char_layout_bounds(
