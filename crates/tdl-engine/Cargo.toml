@@ -52,4 +52,5 @@ same-file.workspace = true
 [dev-dependencies]
 async-trait.workspace = true
 proptest.workspace = true
+rusqlite.workspace = true
 tdl-testkit.workspace = true

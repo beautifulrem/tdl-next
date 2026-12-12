@@ -854,16 +854,20 @@ async fn dropping_before_the_claim_reply_retires_the_committed_task() {
     );
     let mut events = engine.subscribe();
     let mut running = Box::pin(engine.run_download(req, engine.cancel_token()));
-    // Drive the caller one poll at a time. Let the writer commit independently
-    // and drop the caller before it can consume the claim response.
+    let mut barrier = rusqlite::Connection::open(engine.storage().db_path()).expect("open barrier");
+    // Prevent a commit inside the poll itself. After releasing the writer,
+    // flush every queued operation before deciding whether to poll again.
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             std::future::poll_fn(|cx| {
+                let _barrier = barrier
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .expect("hold writer");
                 assert!(running.as_mut().poll(cx).is_pending());
                 std::task::Poll::Ready(())
             })
             .await;
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            engine.storage().flush().await.expect("drain writer");
             if let Some(task) = engine.get_task(id).await.expect("read claim") {
                 assert_eq!(task.state, TransferState::Running);
                 break;
@@ -872,6 +876,7 @@ async fn dropping_before_the_claim_reply_retires_the_committed_task() {
     })
     .await
     .expect("claim commit");
+    drop(barrier);
     while let Ok(ev) = events.try_recv() {
         assert!(!matches!(ev, EngineEvent::TaskAdded { task_id, .. } if task_id == id));
     }
