@@ -192,7 +192,7 @@ async fn backup_bare_relative_child_worker() {
 }
 
 #[tokio::test]
-async fn doctor_diagnostics_redacts_secrets_and_ntp_sync_works() {
+async fn doctor_diagnostics_redacts_secrets_and_reports_ntp_offsets() {
     let cluster = MockTelegramCluster::start().await;
     let ntp = MockNtpServer::start(4_200).await;
 
@@ -233,7 +233,7 @@ async fn doctor_diagnostics_redacts_secrets_and_ntp_sync_works() {
         backend.shutdown().await;
     }
 
-    // 2. EngineHandle::open with reachable MockNtpServer syncs offset & doctor redacts all secrets
+    // 2. A reachable server gives the engine a cached offset for diagnostics.
     let (_tmp, engine, backend) = setup_engine_with_session(
         cluster.build_client_session(),
         &cluster,

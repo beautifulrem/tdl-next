@@ -69,7 +69,7 @@ pub struct SecretDiagnostics {
     pub store_error: Option<String>,
 }
 
-/// SNTP clock synchronization diagnostics.
+/// SNTP offset measurements from startup and an optional fresh probe.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NtpDiagnostics {
     pub configured_server: Option<String>,

@@ -72,7 +72,7 @@ pub struct GlobalArgs {
     )]
     pub proxy: Option<String>,
 
-    /// NTP server (host or host:port) for clock offset sync
+    /// Measure clock offset via SNTP (host or host:port) without changing the clock
     #[arg(
         long = "ntp",
         global = true,

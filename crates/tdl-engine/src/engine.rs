@@ -196,7 +196,7 @@ impl std::fmt::Debug for EngineInner {
 pub struct OpenNamespaceOptions {
     /// Return [`EngineError::AuthError`] when the namespace has no persisted session.
     pub require_auth: bool,
-    /// Retry opening without NTP sync if opening fails while `ntp_server` is set.
+    /// Retry opening without the NTP probe if opening fails while `ntp_server` is set.
     pub fallback_without_ntp: bool,
 }
 
@@ -235,7 +235,11 @@ impl EngineHandle {
         ));
         let kernel = TransferKernel::new(config.clone(), storage.clone(), Arc::clone(&pool));
         let ntp_offset_ms = match config.app.ntp_server.as_deref() {
-            Some(server) => Some(backend.ntp_offset(server).await?),
+            Some(server) => {
+                let offset_ms = backend.ntp_offset(server).await?;
+                tracing::debug!(offset_ms, "measured SNTP clock offset");
+                Some(offset_ms)
+            }
             None => None,
         };
 

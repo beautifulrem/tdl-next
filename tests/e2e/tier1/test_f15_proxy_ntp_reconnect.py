@@ -1,8 +1,9 @@
-"""Feature F15 (Tier 1): Proxy tunneling (SOCKS5/HTTP CONNECT), NTP clock sync & reconnect."""
+"""Feature F15 (Tier 1) covers proxy tunneling, NTP offset measurement and reconnects."""
 
 from __future__ import annotations
 
 import hashlib
+import re
 from typing import TYPE_CHECKING
 
 import pytest
@@ -150,7 +151,7 @@ def test_f15_t1_http_connect_proxy_with_basic_auth_and_env_var(
         assert hashlib.sha256(files2[0].read_bytes()).hexdigest() == sha_expected
 
 
-def test_f15_t1_ntp_clock_sync_queries_server_and_succeeds(
+def test_f15_t1_ntp_reports_measured_offset_in_debug_output(
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
@@ -159,7 +160,7 @@ def test_f15_t1_ntp_clock_sync_queries_server_and_succeeds(
         _msg, _data, sha_expected = seed_mock_media(
             cluster,
             file_id=15104,
-            file_name="ntp_sync.bin",
+            file_name="ntp_probe.bin",
             size=4096,
             seed=74,
             msg_id=11,
@@ -167,20 +168,25 @@ def test_f15_t1_ntp_clock_sync_queries_server_and_succeeds(
 
         dl_dir = sandbox.workdir / "dl_ntp"
         dl_dir.mkdir(parents=True, exist_ok=True)
-        runner.run(
+        result = runner.run(
             [
                 "dl",
                 "-u",
                 "https://t.me/testchannel/11",
                 "--ntp",
                 ntp.addr,
+                "--debug",
                 "-d",
                 str(dl_dir),
             ],
-            env=env,
+            env={**env, "RUST_LOG": "tdl_engine=debug"},
         ).assert_ok()
 
         assert len(ntp.requests_received) >= 1
+        measurement = re.search(
+            r"measured SNTP clock offset.*offset_ms=(-?\d+)", result.stderr
+        )
+        assert measurement and int(measurement[1]) > 0, result.stderr
         files = [p for p in dl_dir.iterdir() if p.is_file()]
         assert len(files) == 1
         assert hashlib.sha256(files[0].read_bytes()).hexdigest() == sha_expected

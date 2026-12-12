@@ -20,7 +20,7 @@ use crate::exit_code::CliError;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BootstrapPreset {
     /// Transfers and chat queries: fails fast with `AuthError` when the namespace has no
-    /// stored session, syncs the clock over NTP, and reconciles interrupted transfers.
+    /// stored session, measures the configured NTP offset, and reconciles interrupted transfers.
     Transfer,
     /// Login, logout and backups: works without a session (the backend connects lazily and
     /// sends no RPC on its own), skips NTP, and reconciles interrupted transfers.
@@ -28,9 +28,8 @@ pub enum BootstrapPreset {
     /// Read-only views (`account ls`, `doctor`, `tui`): works without a session, skips NTP,
     /// and leaves interrupted transfers alone.
     Inspect,
-    /// `dl`/`up`/`fwd --dry-run` and `chat ls`: requires a stored session and the NTP-synced
-    /// clock like a real transfer, but never reconciles or mutates transfer state. Used by
-    /// authenticated read-only queries and previews.
+    /// `dl`/`up`/`fwd --dry-run` and `chat ls` require the same stored session and
+    /// optional NTP probe as transfers. They leave interrupted transfers alone.
     Preview,
 }
 
@@ -39,7 +38,7 @@ impl BootstrapPreset {
         matches!(self, Self::Transfer | Self::Preview)
     }
 
-    fn sync_ntp(self) -> bool {
+    fn probe_ntp(self) -> bool {
         matches!(self, Self::Transfer | Self::Preview)
     }
 
@@ -316,7 +315,7 @@ async fn open_engine(
     let (storage, secrets) = open_local_stores(&app, cancel).await?;
     let res: Result<BootstrappedEngine, CliError> = async {
         let mut cfg = EngineConfig::from_app_config(app)?;
-        if !preset.sync_ntp() {
+        if !preset.probe_ntp() {
             cfg.app.ntp_server = None;
         }
         let (engine, backend) = EngineHandle::open_for_namespace(
