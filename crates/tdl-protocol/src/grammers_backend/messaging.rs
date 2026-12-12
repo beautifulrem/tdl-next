@@ -36,20 +36,7 @@ impl GrammersBackend {
         peer: &PeerRefData,
         query: HistoryQuery,
     ) -> Result<Vec<MessageSummary>, ProtocolError> {
-        let req = tl::functions::messages::GetHistory {
-            peer: to_input_peer(peer),
-            offset_id: query.offset_id,
-            offset_date: query.offset_date,
-            add_offset: 0,
-            limit: query.limit,
-            max_id: 0,
-            min_id: query.min_id,
-            hash: 0,
-        };
-        let raw = self
-            .invoke_home_with_optional_takeout(req, query.takeout_id)
-            .await?;
-        Ok(extract_messages_from_tl(raw, peer, &self.session))
+        self.message_page(peer, None, query).await
     }
 
     pub(super) async fn get_replies_impl(
@@ -58,21 +45,78 @@ impl GrammersBackend {
         msg_id: i32,
         query: HistoryQuery,
     ) -> Result<Vec<MessageSummary>, ProtocolError> {
-        let req = tl::functions::messages::GetReplies {
-            peer: to_input_peer(peer),
-            msg_id,
-            offset_id: query.offset_id,
-            offset_date: query.offset_date,
-            add_offset: 0,
-            limit: query.limit,
-            max_id: 0,
-            min_id: query.min_id,
-            hash: 0,
-        };
-        let raw = self
-            .invoke_home_with_optional_takeout(req, query.takeout_id)
-            .await?;
-        Ok(extract_messages_from_tl(raw, peer, &self.session))
+        self.message_page(peer, Some(msg_id), query).await
+    }
+
+    /// Pages `messages.getHistory` (`thread` `None`) or `messages.getReplies` (`Some(msg_id)`)
+    /// until a page yields at least one extracted message or Telegram reports no more raw
+    /// entries. A page that extracts to nothing (all service/empty/filtered) is not EOF:
+    /// the raw cursor is advanced and the next page is fetched.
+    async fn message_page(
+        &self,
+        peer: &PeerRefData,
+        thread: Option<i32>,
+        mut query: HistoryQuery,
+    ) -> Result<Vec<MessageSummary>, ProtocolError> {
+        loop {
+            let raw = match thread {
+                Some(msg_id) => {
+                    let req = tl::functions::messages::GetReplies {
+                        peer: to_input_peer(peer),
+                        msg_id,
+                        offset_id: query.offset_id,
+                        offset_date: query.offset_date,
+                        add_offset: 0,
+                        limit: query.limit,
+                        max_id: 0,
+                        min_id: query.min_id,
+                        hash: 0,
+                    };
+                    self.invoke_home_with_optional_takeout(req, query.takeout_id)
+                        .await?
+                }
+                None => {
+                    let req = tl::functions::messages::GetHistory {
+                        peer: to_input_peer(peer),
+                        offset_id: query.offset_id,
+                        offset_date: query.offset_date,
+                        add_offset: 0,
+                        limit: query.limit,
+                        max_id: 0,
+                        min_id: query.min_id,
+                        hash: 0,
+                    };
+                    self.invoke_home_with_optional_takeout(req, query.takeout_id)
+                        .await?
+                }
+            };
+            let last = match &raw {
+                tl::enums::messages::Messages::Messages(m) => m.messages.last(),
+                tl::enums::messages::Messages::Slice(m) => m.messages.last(),
+                tl::enums::messages::Messages::ChannelMessages(m) => m.messages.last(),
+                tl::enums::messages::Messages::NotModified(_) => None,
+            };
+            let Some(last) = last else {
+                return Ok(Vec::new());
+            };
+            let next = match last {
+                tl::enums::Message::Message(m) => m.id,
+                tl::enums::Message::Service(m) => m.id,
+                tl::enums::Message::Empty(m) => m.id,
+            };
+            let batch = extract_messages_from_tl(raw, peer, &self.session);
+            if !batch.is_empty() {
+                return Ok(batch);
+            }
+            // A page of filtered service/empty messages is not EOF. Advance by the raw cursor.
+            if next <= 0 || (query.offset_id > 0 && next >= query.offset_id) {
+                return Err(ProtocolError::ProtocolViolation(
+                    "message pagination did not advance".into(),
+                ));
+            }
+            query.offset_id = next;
+            query.offset_date = 0;
+        }
     }
 
     async fn invoke_updates<R: tl::RemoteCall<Return = tl::enums::Updates>>(

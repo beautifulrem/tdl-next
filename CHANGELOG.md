@@ -17,6 +17,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Fixed
 
 - `tdln dl --serve` `If-Range` now only accepts the exact strong `ETag`; a stale `Last-Modified` date (which survives Telegram media edits) no longer satisfies range requests on replaced media, and ETags now cover the media payload identity.
+- `tdln chat export` (and reply pagination generally) no longer ends early on a page containing only service or otherwise filtered messages, and docs now describe `--raw` as selected metadata rather than the full Telegram object.
 - `tdln dl --serve` rejects download-only filter, album grouping, and overwrite flags (`--group`, `--mime`, `-i`, `-e`, `--min-size`, `--max-size`, `--desc`, `--rewrite-ext`, `--skip-same`, `--continue`, `--restart`, `--overwrite`), requires `--serve` when `--port` is given, and exits with code `2` when no downloadable media matches.
 - `tdln login` rejects `--account-index` with `--user-id` and desktop-only flags under `-T qr` or `-T code`. Non-interactive `tdln login -T desktop` exits with code `2` on EOF when more than one Desktop account is present instead of importing the first one.
 - `tdln chat export` rejects passing `--topic` and `--reply` together.

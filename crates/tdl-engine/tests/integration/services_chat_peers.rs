@@ -520,3 +520,74 @@ async fn chat_users_hidden_participant_list_marks_buckets_skipped() {
     engine.shutdown().await.expect("shutdown");
     backend.shutdown().await;
 }
+
+#[tokio::test]
+async fn export_skips_service_only_page() {
+    let cluster = MockTelegramCluster::start().await;
+    cluster.seed_default_e2e().await;
+    // Megagroup for the GetReplies path (broadcast channels require a linked group).
+    cluster
+        .seed_channel(MockChannelSpec {
+            id: 2101,
+            access_hash: 210_111,
+            title: "Thread Group".into(),
+            username: Some("thread2101".into()),
+            broadcast: false,
+            megagroup: true,
+            forum: false,
+            noforwards: false,
+            photo_id: None,
+        })
+        .await;
+    // One real message (51) followed by a full page of service-only entries:
+    // a page that filters down to nothing is not EOF.
+    for peer_id in [2001i64, 2101] {
+        for i in 51..=151i32 {
+            cluster
+                .seed_message_rich(
+                    MockMessageSpec {
+                        id: i,
+                        peer_id,
+                        grouped_id: None,
+                        text: format!("m{i}"),
+                        file_id: 0,
+                        file_name: String::new(),
+                        dc_id: 1,
+                    },
+                    MockMessageExtras {
+                        service: i > 51,
+                        has_media: false,
+                        reply_to_top_id: Some(42),
+                        ..Default::default()
+                    },
+                )
+                .await;
+        }
+    }
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    for (chat, thread) in [("testchannel", None), ("thread2101", Some(42))] {
+        let out = tmp
+            .path()
+            .join(format!("export_service_{}.json", thread.unwrap_or(0)));
+        let res = engine
+            .export_chat(
+                ChatExportOptions {
+                    chat: Some(chat.into()),
+                    export_type: ChatExportType::Last { count: 1 },
+                    all: true,
+                    thread,
+                    output: out.clone(),
+                    ..Default::default()
+                },
+                engine.cancel_token(),
+            )
+            .await
+            .expect("export");
+        assert_eq!(res.exported_count, 1, "chat {chat} thread {thread:?}");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&out).expect("read")).expect("json");
+        assert_eq!(parsed["messages"][0]["id"], 51);
+    }
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
