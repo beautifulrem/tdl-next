@@ -103,6 +103,8 @@ pub(crate) fn delete_namespace_tx(
              UNION ALL
              SELECT 'dl_retry:' || id FROM tasks WHERE namespace = ?1
              UNION ALL
+             SELECT 'download_rewrite:' || id FROM tasks WHERE namespace = ?1
+             UNION ALL
              SELECT 'upload_retry:' || id FROM tasks WHERE namespace = ?1
          );",
         params![ns.as_str()],

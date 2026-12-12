@@ -646,8 +646,13 @@ async fn purge_namespace_and_user_switch_clean_namespace_app_metadata() {
 
     let task_a = TransferTask::new(ns_a.clone(), TransferKind::Upload, 4096, 100);
     let task_b = TransferTask::new(ns_b.clone(), TransferKind::Upload, 4096, 101);
+    let download_a = TransferTask::new(ns_a.clone(), TransferKind::Download, 4096, 102);
+    let download_b = TransferTask::new(ns_b.clone(), TransferKind::Download, 4096, 103);
     storage.upsert_task(&task_a).await.expect("upsert a");
     storage.upsert_task(&task_b).await.expect("upsert b");
+    for task in [&download_a, &download_b] {
+        storage.upsert_task(task).await.expect("upsert download");
+    }
 
     for (k, v) in [
         ("upload_idem:work:abc123", "{\"completed\":true}"),
@@ -656,6 +661,8 @@ async fn purge_namespace_and_user_switch_clean_namespace_app_metadata() {
         (&format!("dl_retry:{}", task_a.id), "x"),
         (&format!("upload_retry:{}", task_a.id), "y"),
         (&format!("upload_state:{}", task_b.id), "{}"),
+        (&format!("download_rewrite:{}", download_a.id), "true"),
+        (&format!("download_rewrite:{}", download_b.id), "true"),
         ("global_unrelated", "keep"),
     ] {
         storage
@@ -683,6 +690,16 @@ async fn purge_namespace_and_user_switch_clean_namespace_app_metadata() {
                 .await
                 .expect("get"),
             None
+        );
+    }
+    for (task, expected) in [(&download_a, None), (&download_b, Some("true"))] {
+        assert_eq!(
+            storage
+                .get_app_metadata(&format!("download_rewrite:{}", task.id))
+                .await
+                .expect("get rewrite policy")
+                .as_deref(),
+            expected
         );
     }
     assert_eq!(
