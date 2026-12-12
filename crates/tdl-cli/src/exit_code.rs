@@ -80,8 +80,15 @@ impl CliExit {
             "message": tdl_core::text::sanitize_single_line(message),
             "retryable": engine.is_some_and(EngineError::is_retryable),
         });
-        if let Some(EngineError::RateLimited { seconds, .. }) = engine {
-            record["retry_after"] = (*seconds).into();
+        let wait = match engine {
+            Some(EngineError::RateLimited { seconds, .. }) => Some(u64::from(*seconds)),
+            Some(err @ EngineError::HttpStatus { retry_after, .. }) if err.is_retryable() => {
+                *retry_after
+            }
+            _ => None,
+        };
+        if let Some(seconds) = wait {
+            record["retry_after"] = seconds.into();
         }
         record
     }
@@ -182,7 +189,17 @@ impl CliError {
     /// when the error kind is known.
     pub(crate) fn machine_code(&self, exit: CliExit) -> &'static str {
         match self {
-            _ if matches!(self.engine_error(), Some(EngineError::RateLimited { .. })) => {
+            _ if matches!(
+                self.engine_error(),
+                Some(EngineError::RateLimited { .. })
+                    | Some(EngineError::HttpStatus { status: 429, .. })
+                    | Some(EngineError::HttpStatus {
+                        status: 403,
+                        retry_after: Some(_),
+                        ..
+                    })
+            ) =>
+            {
                 "rate_limited"
             }
             Self::Engine(EngineError::NotFound(_)) => "not_found",
@@ -206,7 +223,10 @@ fn engine_error_exit(err: &EngineError, interrupted_signal: Option<i32>) -> CliE
         },
         EngineError::InvalidInput(_) => CliExit::Usage,
         EngineError::AuthError(_) | EngineError::InvalidPassword { .. } => CliExit::Auth,
-        EngineError::Protocol(_) | EngineError::RateLimited { .. } => CliExit::Network,
+        EngineError::Protocol(_)
+        | EngineError::HttpStatus { .. }
+        | EngineError::InvalidResponse(_)
+        | EngineError::RateLimited { .. } => CliExit::Network,
         EngineError::Storage(_)
         | EngineError::DiskFull { .. }
         | EngineError::Io(_)
@@ -338,6 +358,15 @@ mod tests {
                 Network,
             ),
             (EngineError::Protocol(s()), Network),
+            (
+                EngineError::HttpStatus {
+                    status: 503,
+                    retry_after: Some(3),
+                    detail: s(),
+                },
+                Network,
+            ),
+            (EngineError::InvalidResponse(s()), Network),
             (EngineError::Storage(s()), Storage),
             (
                 EngineError::DiskFull {

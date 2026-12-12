@@ -89,7 +89,7 @@ pub fn asset_name_for(os: &str, arch: &str) -> Result<(&'static str, &'static st
 pub fn compare_update_versions(current: &str, target: &str) -> Result<VersionCompare, EngineError> {
     let target_clean = super::strip_v_prefix(target);
     let target_ver = semver::Version::parse(target_clean).map_err(|e| {
-        EngineError::Protocol(format!("invalid release tag semver '{target}': {e}"))
+        EngineError::InvalidResponse(format!("invalid release tag semver '{target}': {e}"))
     })?;
 
     let cur_clean = super::strip_v_prefix(current);

@@ -1,7 +1,7 @@
 use std::fs::File;
 use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use reqwest::Url;
 use sha2::{Digest as _, Sha256};
@@ -63,7 +63,7 @@ pub(super) fn parse_and_validate_asset_url(
 ) -> Result<Url, EngineError> {
     let safe_raw = redact_url_credentials(raw);
     let url = Url::parse(raw).map_err(|e| {
-        EngineError::Protocol(format!("invalid release asset URL '{safe_raw}': {e}"))
+        EngineError::InvalidResponse(format!("invalid release asset URL '{safe_raw}': {e}"))
     })?;
     if !allow_custom_base {
         let safe = redact_url_credentials(url.as_str());
@@ -344,11 +344,32 @@ async fn send_update_get(
         )));
     }
     if !status.is_success() {
-        return Err(EngineError::Protocol(format!(
-            "{kind} request '{safe_url}' returned HTTP {status}"
-        )));
+        let retry_after = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| retry_after_seconds(s, SystemTime::now()));
+        return Err(EngineError::HttpStatus {
+            status: status.as_u16(),
+            retry_after,
+            detail: format!("{kind} request '{safe_url}' returned HTTP {status}"),
+        });
     }
     Ok(resp)
+}
+
+/// Seconds from a `Retry-After` header value (delta-seconds or HTTP-date), rounding partial
+/// seconds up; unparseable values give `None`.
+fn retry_after_seconds(raw: &str, now: SystemTime) -> Option<u64> {
+    let value = raw.trim();
+    if value.bytes().all(|b| b.is_ascii_digit()) {
+        return value.parse().ok();
+    }
+    let delta = httpdate::parse_http_date(value)
+        .ok()?
+        .duration_since(now)
+        .unwrap_or_default();
+    Some(delta.as_secs() + u64::from(delta.subsec_nanos() != 0))
 }
 
 pub(super) async fn fetch_release_metadata<T: serde::de::DeserializeOwned>(
@@ -371,7 +392,7 @@ pub(super) async fn fetch_release_metadata<T: serde::de::DeserializeOwned>(
     let resp = send_update_get(req, url, "update metadata", cancel).await?;
     let body = read_bounded_response(resp, MAX_RELEASE_JSON_BYTES, cancel).await?;
     serde_json::from_slice::<T>(&body)
-        .map_err(|e| EngineError::Protocol(format!("invalid release metadata JSON: {e}")))
+        .map_err(|e| EngineError::InvalidResponse(format!("invalid release metadata JSON: {e}")))
 }
 
 pub(super) async fn download_bounded_bytes(
@@ -512,5 +533,27 @@ mod tests {
                 .path(),
             "/repos/beautifulrem/tdl-next/releases/tags/v1.2.3"
         );
+    }
+
+    #[test]
+    fn retry_after_seconds_accepts_integers_and_http_dates() {
+        let when = httpdate::parse_http_date("Wed, 21 Oct 2015 07:28:00 GMT").expect("date");
+        assert_eq!(retry_after_seconds("37", when), Some(37));
+        // An already-elapsed HTTP date yields zero, not a parse failure.
+        assert_eq!(
+            retry_after_seconds("Wed, 21 Oct 2015 07:28:00 GMT", when),
+            Some(0)
+        );
+        // Sub-second remainders round up.
+        assert_eq!(
+            retry_after_seconds(
+                "Wed, 21 Oct 2015 07:28:00 GMT",
+                when - Duration::from_millis(1500)
+            ),
+            Some(2)
+        );
+        for bad in ["+30", "1.5", "99999999999999999999999999", "garbage"] {
+            assert_eq!(retry_after_seconds(bad, when), None, "{bad}");
+        }
     }
 }

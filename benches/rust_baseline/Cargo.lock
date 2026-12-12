@@ -3170,6 +3170,7 @@ dependencies = [
  "cap-primitives",
  "cap-std",
  "flate2",
+ "httpdate",
  "io-lifetimes 3.0.2",
  "md5",
  "reqwest",

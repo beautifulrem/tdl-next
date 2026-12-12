@@ -32,6 +32,16 @@ pub enum EngineError {
     #[error("network/protocol error: {0}")]
     Protocol(String),
 
+    #[error("network/protocol error: {detail}")]
+    HttpStatus {
+        status: u16,
+        retry_after: Option<u64>,
+        detail: String,
+    },
+
+    #[error("network/protocol error: {0}")]
+    InvalidResponse(String),
+
     #[error("storage error: {0}")]
     Storage(String),
 
@@ -56,7 +66,18 @@ impl EngineError {
 
     /// Returns true if this error represents a transient or rate-limited condition.
     pub fn is_retryable(&self) -> bool {
-        matches!(self, Self::RateLimited { .. } | Self::Protocol(_))
+        match self {
+            Self::RateLimited { .. } | Self::Protocol(_) => true,
+            Self::HttpStatus {
+                status,
+                retry_after,
+                ..
+            } => {
+                matches!(status, 408 | 425 | 429 | 500 | 502 | 503 | 504)
+                    || (*status == 403 && retry_after.is_some())
+            }
+            _ => false,
+        }
     }
 
     /// Maps an `std::io::Error` with explicit path context, preserving `DiskFull` (`ENOSPC`).

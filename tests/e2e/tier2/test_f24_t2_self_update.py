@@ -6,12 +6,13 @@ import os
 import stat
 import subprocess
 import sys
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
-
 from harness.cli import CliResult, TdlRunner
 from harness.mock_dc_client import MockUpdateServer
 from helpers_cluster import copy_tdl_to_sandbox, sha256_file
@@ -280,13 +281,16 @@ def test_f24_t2_only_n_skips_a_release_and_notify_off_silences_notices(
             assert state["disabled"] is True
             # Off holds even with a newer release cached and a check overdue.
             state.update(latest="9.9.11", checked_at=0, reminded=None)
-            (data_dir / "update-check.json").write_text(json.dumps(state), encoding="utf-8")
+            (data_dir / "update-check.json").write_text(
+                json.dumps(state), encoding="utf-8"
+            )
             rc, out = run_pty(account_ls, env, sandbox.workdir)
             assert rc == 0 and "is available" not in out, out
             assert LATEST_PATH not in request_paths(srv)
 
             res = local_runner.run(
-                ["--json", "update", "--notify", "on"], env={"TDLN_DATA_DIR": str(data_dir)}
+                ["--json", "update", "--notify", "on"],
+                env={"TDLN_DATA_DIR": str(data_dir)},
             ).assert_ok()
             assert json.loads(res.stdout) == {"notify": True}
             rc, out = run_pty(account_ls, env, sandbox.workdir, answer="\r")
@@ -295,3 +299,61 @@ def test_f24_t2_only_n_skips_a_release_and_notify_off_silences_notices(
     finally:
         local_runner.cleanup()
 
+
+@pytest.mark.parametrize(
+    ("status", "header", "retryable", "wait"),
+    [
+        (401, None, False, None),
+        (429, "37", True, 37),
+        (429, "bad", True, None),
+        (503, "3", True, 3),
+        (403, "10", True, 10),
+    ],
+)
+def test_http_retry_hints(
+    status: int,
+    header: str | None,
+    retryable: bool,
+    wait: int | None,
+    runner: TdlRunner,
+) -> None:
+    seen: list[int] = []
+
+    class Reply(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            seen.append(status)
+            self.send_response(status)
+            if header is not None:
+                self.send_header("Retry-After", header)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    with HTTPServer(("127.0.0.1", 0), Reply) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            res = runner.run(
+                ["update", "--dry-run", "--json", "--json-errors"],
+                env={
+                    "TDLN_UPDATE_BASE_URL": f"http://127.0.0.1:{server.server_port}",
+                    "TDLN_NO_SYSTEM_PROXY": "1",
+                },
+                timeout=10,
+            )
+            assert seen
+            assert res.returncode == 4
+            rec = json.loads(res.stderr.splitlines()[-1])
+            assert rec["category"] == "network"
+            assert rec["retryable"] is retryable
+            if wait is None:
+                assert "retry_after" not in rec
+            else:
+                assert rec["retry_after"] == wait
+            if status == 429 or (status == 403 and wait is not None):
+                assert rec["code"] == "rate_limited"
+        finally:
+            server.shutdown()
+            thread.join(timeout=3)

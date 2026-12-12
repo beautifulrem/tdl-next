@@ -21,6 +21,7 @@ bytes.workspace = true
 cap-fs-ext.workspace = true
 cap-std.workspace = true
 flate2.workspace = true
+httpdate.workspace = true
 md5.workspace = true
 reqwest.workspace = true
 ring.workspace = true
