@@ -292,8 +292,36 @@ def test_f21_t1_protected_chat_auto_fallback_to_clone(
         assert sha256_bytes(reassemble_uploaded_parts(cluster, fid)) == expected_sha
 
 
+@pytest.mark.parametrize("single", [False, True])
+def test_f21_t1_album_link_scope_in_preview_and_delivery(
+    runner: TdlRunner, single: bool
+) -> None:
+    with MultiDcMockCluster() as cluster:
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        for msg_id in (21, 22, 23):
+            seed_file(
+                cluster,
+                chat_id=2001,
+                msg_id=msg_id,
+                grouped_id=9200,
+                file_id=9200 + msg_id,
+                size=4096,
+                file_name=f"{msg_id}.bin",
+            )
+        args = ["fwd", "--from", "https://t.me/c/2001/22", "--json"]
+        if single:
+            args.append("--single")
+        expected = [[22]] if single else [[21, 22, 23]]
+        plan = runner.run([*args, "--dry-run"], env=env, check=True).json()
+        assert [item["message_ids"] for item in plan["dry_run_items"]] == expected
+        assert not cluster.state.forwarded_messages
+        runner.run(args, env=env, check=True)
+        sent = cluster.state.forwarded_messages
+        assert [m["source_msg_ids"] for m in sent] == expected
+
+
 def test_f21_t1_to_topic_silent_and_single(runner: TdlRunner, sandbox: Sandbox) -> None:
-    """`--to targetchan --topic 42 --silent --single` routes to topic and splits albums."""
+    """`--single` routes both explicitly selected messages to a topic separately."""
     with MultiDcMockCluster() as cluster:
         cluster.state.channels[2002] = MockChannel(
             id=2002,

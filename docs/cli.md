@@ -206,8 +206,8 @@ tdln fwd --from SOURCE... [OPTIONS]
 | `--mode <MODE>` | `direct` | `direct` (server forward; auto-clones if restricted) or `clone` (headerless copy). Clone files in `data_dir/staging/clone_*` cannot be resumed. After an interruption, startup cancels the recorded staging tasks and removes identifiable temporary files. Re-run `tdln fwd` to retry. |
 | `--silent` | | Deliver silently without notification sound. |
 | `--dry-run` | | Preview planned forward actions without sending. |
-| `--single` | | Unpack media albums into individual messages. |
-| `--desc` | | Forward in descending message ID order across chats. Each album stays together and sorts by its highest included ID. |
+| `--single` | | Send only the messages specified by the sources, each separately. One link to an album sends just that item. To send every item separately, supply each link. |
+| `--desc` | | Forward in descending message ID order across chats. Unless `--single` is set, each album stays together and sorts by its highest included ID. |
 | `--drop-author` | | Strip original author header. |
 | `--drop-captions` | | Strip original media captions. Direct forwarding also requires `--drop-author`. Use `--mode clone` to send a copy. When the combination is invalid, the whole batch stops before sending. |
 | `--progress-jsonl` | | Stream JSON Lines progress and errors on `stderr` (conflicts with `--dry-run`; defaults `stdout` to `--jsonl`). |

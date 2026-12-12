@@ -208,8 +208,8 @@ tdln fwd --from SOURCE... [OPTIONS]
 | `--mode <MODE>` | `direct` | `direct`（服务端转发；受限时自动改为克隆）或 `clone`（不带转发来源的副本）。`data_dir/staging/clone_*` 中的暂存文件不能续传。中断后，启动恢复会取消已记录的暂存任务，清理身份匹配的临时文件。如需重试，请重新运行 `tdln fwd`。 |
 | `--silent` | | 静默发送，不发出通知提示音。 |
 | `--dry-run` | | 预览计划执行的转发操作，不实际发送。 |
-| `--single` | | 将媒体相册拆成单独的消息。 |
-| `--desc` | | 按消息 ID 跨聊天降序转发。相册保持成组，按其中最大的消息 ID 排序。 |
+| `--single` | | 只逐条发送来源中指定的消息。提供一条相册链接时只发送对应的一项。要逐项发送整本相册，请分别提供每一项的链接。 |
+| `--desc` | | 按消息 ID 跨聊天降序转发。未指定 `--single` 时，相册保持成组，按其中最大的消息 ID 排序。 |
 | `--drop-author` | | 去掉原作者标头。 |
 | `--drop-captions` | | 去掉原媒体说明文字。直接转发时需同时指定 `--drop-author`，也可以使用 `--mode clone` 发送副本。参数组合无效时，整批消息均不会发出。 |
 | `--progress-jsonl` | | 在 `stderr` 输出 JSON Lines 进度和错误（与 `--dry-run` 互斥；`stdout` 默认为 `--jsonl`）。 |

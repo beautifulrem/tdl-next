@@ -241,11 +241,11 @@ pub struct ForwardArgs {
     #[arg(long = "dry-run")]
     pub dry_run: bool,
 
-    /// Split media albums and forward items individually
+    /// Forward only the specified messages, sending each separately without expanding albums
     #[arg(long = "single")]
     pub single: bool,
 
-    /// Forward across chats in descending message ID order, keeping albums together
+    /// Forward across chats by descending message ID, grouping albums unless --single is set
     #[arg(long = "desc")]
     pub desc: bool,
 

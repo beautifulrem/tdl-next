@@ -56,6 +56,7 @@ pub struct ForwardOptions {
     pub mode: ForwardMode,
     pub silent: bool,
     pub dry_run: bool,
+    /// Send each requested message separately without fetching its album siblings.
     pub single: bool,
     pub desc: bool,
     pub drop_author: bool,
