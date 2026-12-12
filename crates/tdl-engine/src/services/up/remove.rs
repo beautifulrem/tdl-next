@@ -2,7 +2,6 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 use tdl_core::TransferId;
 use tdl_protocol::encode_hex_lower;
 use tdl_storage::{decode_path, encode_path};
@@ -275,18 +274,18 @@ fn quarantine_path(source: &Path) -> std::io::Result<PathBuf> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        Ok(parent.join(format!(
-            ".tdln-rm-{}.tmp",
-            TransferId::new().as_uuid().simple()
-        )))
-    }
+    let path = parent.join(format!(
+        ".tdln-rm-{}.tmp",
+        TransferId::new().as_uuid().simple()
+    ));
+    // Reserve a placeholder where rename_noreplace is unavailable. Use the same
+    // task-specific naming convention on every platform so discovery skips it.
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let temp = tempfile::NamedTempFile::new_in(parent)?;
-        Ok(temp.into_temp_path().keep()?)
-    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
+    Ok(path)
 }
 
 fn rename_source(source: &Path, quarantine: &Path) -> std::io::Result<()> {
@@ -337,6 +336,19 @@ mod tests {
             .fingerprint(&file.canon_path, None, None)
             .expect("fingerprint");
         file
+    }
+
+    #[test]
+    fn recursive_upload_ignores_the_actual_quarantine_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let quarantine = quarantine_path(&dir.path().join("source.bin")).expect("quarantine");
+        std::fs::write(&quarantine, b"pending removal").expect("write");
+        let ordinary = dir.path().join("regular.tmp");
+        std::fs::write(&ordinary, b"ordinary").expect("write");
+        let files = collect_upload_files(&[dir.path().to_owned()], &[], &[]).expect("discover");
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, ordinary);
+        assert_eq!(discover(&quarantine).path, quarantine);
     }
 
     #[test]
