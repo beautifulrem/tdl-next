@@ -94,6 +94,17 @@ fn fixed_id(n: u8) -> TransferId {
         .expect("transfer id")
 }
 
+fn clear_active_profile(app: &mut TuiApp) {
+    let account = app
+        .accounts
+        .iter_mut()
+        .find(|entry| entry.namespace == app.active_namespace)
+        .expect("active account");
+    account.authenticated = false;
+    account.user_id = None;
+    account.username = None;
+}
+
 fn seed_rich_app(theme: TuiTheme) -> TuiApp {
     let mut app = TuiApp::new(TuiConfig::default(), theme);
     let ns_default = Namespace::default();
@@ -549,7 +560,7 @@ fn auth_modals_mask_secrets_and_mouse_scroll_row_click_work() {
 
     // Phone login modal (the intentionally signed-in active namespace refuses c/Q,
     // so exercise login entry points as an unauthenticated account).
-    app.accounts[0].authenticated = false;
+    clear_active_profile(&mut app);
     app.handle_key(key(KeyCode::Char('c')));
     for ch in "+15550100".chars() {
         app.handle_key(key(KeyCode::Char(ch)));
@@ -827,7 +838,7 @@ fn tui_audit_regressions_chats_refresh_detail_toggle_overlay_paste_and_tdata_pas
 
     // 5. TdataImport allows typing '?' in passcode; F2 triggers InspectTdata.
     // (the signed-in active namespace refuses import, so exercise as unauthenticated)
-    app.accounts[0].authenticated = false;
+    clear_active_profile(&mut app);
     app.handle_key(key(KeyCode::Char('i')));
     app.handle_key(key(KeyCode::Tab));
     assert!(app.handle_key(key(KeyCode::Char('?'))).is_none());
@@ -1016,7 +1027,7 @@ fn tui_round3_audit_regressions_input_tail_qr_wrap_ns_race_and_cached_dialogs_er
 
     // 1. Long TdataImport path and narrow filter keep trailing text & cursor '_' visible.
     // (the signed-in active namespace refuses import, so exercise as unauthenticated)
-    app.accounts[0].authenticated = false;
+    clear_active_profile(&mut app);
     app.handle_key(key(KeyCode::Char('6')));
     app.apply_engine_event(EngineEvent::Error {
         task_id: None,
@@ -1058,7 +1069,7 @@ fn tui_round3_audit_regressions_input_tail_qr_wrap_ns_race_and_cached_dialogs_er
 
     // 2. QR Login: failed start updates status & surfaces error inside modal even on short terminal (height < 14),
     //    Enter retries LoginQrStart when url is empty, and long tg://login URL wraps completely without truncation.
-    app.accounts[0].authenticated = false;
+    clear_active_profile(&mut app);
     let Some(UiCommand::LoginQrStart { req_id }) = app.handle_key(key(KeyCode::Char('Q'))) else {
         panic!("expected LoginQrStart");
     };
@@ -1270,7 +1281,7 @@ fn tdata_modal_error_banner_wraps_instead_of_truncating() {
     let mut terminal = Terminal::new(backend).expect("terminal");
 
     app.handle_key(key(KeyCode::Char('6')));
-    app.accounts[0].authenticated = false;
+    clear_active_profile(&mut app);
     app.handle_key(key(KeyCode::Char('i')));
     assert!(matches!(
         app.auth_modal,
