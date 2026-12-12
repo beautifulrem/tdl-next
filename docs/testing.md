@@ -41,6 +41,7 @@ actionlint -color .github/workflows/ci.yml .github/workflows/release.yml .github
 
 # rust-test: workspace tests (Linux, macOS, Windows), then the tdl-cli feature subsets (Linux only)
 cargo test --workspace --locked
+cargo test --manifest-path benches/rust_baseline/Cargo.toml --locked --target-dir target
 cargo test -p tdl-cli --no-default-features --locked
 cargo test -p tdl-cli --no-default-features --features tui --locked
 cargo test -p tdl-cli --no-default-features --features serve --locked
@@ -121,6 +122,6 @@ Full live environment variable reference: [`tests/e2e/live/README.md`](../tests/
 | Job | Runner(s) | Checks |
 |---|---|---|
 | `lint-and-policy` | `ubuntu-24.04` | `cargo fmt --check`, `cargo clippy --locked -D warnings` (workspace, CLI feature subsets, `benches/rust_baseline`), `cargo doc` with `-D warnings`, `cargo-deny`, `bash -n`/`sh -n`, `shellcheck`, PowerShell AST parse, benchmark report tests, `stage-npm.py --self-test`, `actionlint`. |
-| `rust-test` | `ubuntu-24.04`, `macos-latest`, `windows-latest` | `cargo test --workspace --locked`, plus `tdl-cli` feature-subset tests on Linux. |
+| `rust-test` | `ubuntu-24.04`, `macos-latest`, `windows-latest` | `cargo test --workspace --locked`, plus benchmark workspace tests and `tdl-cli` feature-subset tests on Linux. |
 | `cross-check` | `macos-latest`, `ubuntu-24.04` | `cargo check --workspace --all-targets --locked` for cross targets `x86_64-apple-darwin` and `aarch64-unknown-linux-gnu`. |
 | `e2e-offline` | `ubuntu-24.04` | Parallel build of `tdln` + `tdl-mock-dc`, followed by locked `uv` pytest runs of `selftest` and offline Tiers 1–4. |

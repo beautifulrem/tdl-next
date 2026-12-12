@@ -43,6 +43,7 @@ actionlint -color .github/workflows/ci.yml .github/workflows/release.yml .github
 
 # rust-test: 工作区测试（Linux、macOS、Windows），然后是 tdl-cli 的 feature 子集（仅 Linux）
 cargo test --workspace --locked
+cargo test --manifest-path benches/rust_baseline/Cargo.toml --locked --target-dir target
 cargo test -p tdl-cli --no-default-features --locked
 cargo test -p tdl-cli --no-default-features --features tui --locked
 cargo test -p tdl-cli --no-default-features --features serve --locked
@@ -123,6 +124,6 @@ TDLN_LIVE_TESTS=1 TDLN_API_ID=<id> TDLN_API_HASH=<hash> \
 | 作业 | 运行器 | 检查项 |
 |---|---|---|
 | `lint-and-policy` | `ubuntu-24.04` | `cargo fmt --check`、`cargo clippy --locked -D warnings`（工作区、CLI feature 子集、`benches/rust_baseline`）、带 `-D warnings` 的 `cargo doc`、`cargo-deny`、`bash -n`/`sh -n`、`shellcheck`、PowerShell AST 解析、基准报告测试、`stage-npm.py --self-test`、`actionlint`。 |
-| `rust-test` | `ubuntu-24.04`、`macos-latest`、`windows-latest` | `cargo test --workspace --locked`，另在 Linux 上运行 `tdl-cli` 的 feature 子集测试。 |
+| `rust-test` | `ubuntu-24.04`、`macos-latest`、`windows-latest` | `cargo test --workspace --locked`，另在 Linux 上运行独立基准工作区测试和 `tdl-cli` 的 feature 子集测试。 |
 | `cross-check` | `macos-latest`、`ubuntu-24.04` | 针对交叉编译目标 `x86_64-apple-darwin` 和 `aarch64-unknown-linux-gnu` 运行 `cargo check --workspace --all-targets --locked`。 |
 | `e2e-offline` | `ubuntu-24.04` | 并行构建 `tdln` + `tdl-mock-dc`，随后通过锁定依赖的 `uv` 以 pytest 运行 `selftest` 和离线 Tier 1–4。 |

@@ -135,6 +135,10 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace --locked
 
+      - name: Run benchmark workspace tests (Linux)
+        if: runner.os == 'Linux'
+        run: cargo test --manifest-path benches/rust_baseline/Cargo.toml --locked --target-dir target
+
       - name: Check Windows installer rejects a directory target
         if: runner.os == 'Windows'
         shell: powershell
