@@ -451,7 +451,8 @@ async fn g07_file_ref_refresh_flood_wait_recovers_without_burning_refresh_budget
 }
 
 /// Downloads a one-chunk file whose `upload.getFile` first answers with `floods` consecutive
-/// `FloodWait { seconds: 1, premium }` errors, under a chunk retry budget of 3.
+/// flood errors under a chunk retry budget of 3. The final ordinary wait is
+/// long enough to inspect its deadline after the task returns.
 async fn download_through_chunk_floods(
     premium: bool,
     floods: usize,
@@ -460,13 +461,14 @@ async fn download_through_chunk_floods(
     let mock = Arc::new(AdversarialMock {
         payload: payload.clone(),
         disable_cdn_redirect: true,
-        get_file_errors: TokioMutex::new(vec![
-            ProtocolError::FloodWait {
-                seconds: 1,
-                premium,
-            };
-            floods
-        ]),
+        get_file_errors: TokioMutex::new(
+            (0..floods)
+                .map(|i| ProtocolError::FloodWait {
+                    seconds: if !premium && i == 3 { 60 } else { 1 },
+                    premium,
+                })
+                .collect(),
+        ),
         ..AdversarialMock::default()
     });
     let tmp = tempdir().expect("tempdir");
@@ -507,6 +509,15 @@ async fn download_through_chunk_floods(
         mock.get_file_errors.lock().await.is_empty(),
         "every injected flood wait must have been answered"
     );
+    if !premium && floods > 3 {
+        let cooldowns = engine.pool_metrics().await.active_cooldowns;
+        assert!(
+            cooldowns
+                .iter()
+                .any(|c| c.dc_id == Some(2) && c.remaining_seconds > 1),
+            "{cooldowns:?}"
+        );
+    }
     let mut seen = Vec::new();
     while let Ok(ev) = events.try_recv() {
         seen.push(ev);
@@ -543,7 +554,7 @@ async fn plain_flood_wait_on_one_chunk_still_exhausts_the_retry_budget() {
         matches!(
             err,
             EngineError::RateLimited {
-                seconds: 1,
+                seconds: 60,
                 premium: false
             }
         ),

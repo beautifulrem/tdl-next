@@ -74,6 +74,100 @@ async fn wait_until(mut cond: impl FnMut() -> bool, what: &str) {
 }
 
 #[tokio::test]
+async fn exhausted_rpc_retries_preserve_the_final_shared_cooldown() {
+    use crate::services::retry_on_flood_and_slowmode_raw;
+    use tdl_protocol::{PeerIdKind, PeerRefData, ProtocolError};
+
+    async fn check(slowmode: bool) {
+        let tmp = tempdir().expect("tempdir");
+        let engine = open_in_mem_engine(tmp.path(), AppConfig::default()).await;
+        let peer = PeerRefData {
+            kind: PeerIdKind::Channel,
+            id: 42,
+            access_hash: Some(10),
+        };
+        let cancel = engine.cancel_token();
+        let mut attempts = 0;
+        let op = || {
+            attempts += 1;
+            let seconds = if attempts > engine.config().max_chunk_retries.max(3) {
+                60
+            } else {
+                1
+            };
+            std::future::ready(Err::<(), _>(if slowmode {
+                ProtocolError::SlowmodeWait { seconds }
+            } else {
+                ProtocolError::FloodWait {
+                    seconds,
+                    premium: false,
+                }
+            }))
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(15),
+            retry_on_flood_and_slowmode_raw(&engine, &peer, &cancel, op),
+        )
+        .await
+        .expect("do not sleep on the last failure")
+        .expect("retry result");
+        assert!(result.is_err());
+        let entries = engine.pool_metrics().await.active_cooldowns;
+        assert!(
+            entries.iter().any(|e| e.remaining_seconds > 1
+                && if slowmode {
+                    e.peer_id == Some(peer.id)
+                } else {
+                    e.dc_id == Some(engine.backend().home_dc())
+                }),
+            "slowmode={slowmode}, cooldowns={entries:?}"
+        );
+        engine.shutdown().await.expect("shutdown");
+    }
+    tokio::join!(check(false), check(true));
+}
+
+#[tokio::test]
+async fn sending_rechecks_dc_limits_after_waiting_for_a_chat() {
+    use crate::{EngineEvent, services::retry_on_flood_and_slowmode};
+    use tdl_protocol::{PeerIdKind, PeerRefData};
+    let tmp = tempdir().expect("tempdir");
+    let engine = open_in_mem_engine(tmp.path(), AppConfig::default()).await;
+    let peer = PeerRefData {
+        kind: PeerIdKind::Channel,
+        id: 42,
+        access_hash: Some(10),
+    };
+    let dc = engine.backend().home_dc();
+    engine.pool().cooldowns().record_slowmode(&peer, 1);
+    let mut events = engine.subscribe();
+    let cancel = engine.cancel_token();
+    let mut send = Box::pin(retry_on_flood_and_slowmode(&engine, &peer, &cancel, || {
+        std::future::ready(Ok(()))
+    }));
+    let waits = async {
+        assert!(matches!(
+            events.recv().await,
+            Ok(EngineEvent::RateLimitWait {
+                peer_id: Some(42),
+                ..
+            })
+        ));
+        engine.pool().cooldowns().record_dc_flood(dc, 60, false);
+        assert!(
+            matches!(events.recv().await, Ok(EngineEvent::RateLimitWait {dc_id: Some(id), ..}) if id == dc)
+        );
+    };
+    tokio::select! {
+        res = &mut send => panic!("request bypassed DC wait: {res:?}"),
+        res = tokio::time::timeout(Duration::from_secs(5), waits) => res.expect("both cooldowns"),
+    }
+    cancel.cancel();
+    assert!(matches!(send.await, Err(EngineError::Canceled)));
+    engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
 async fn engine_shutdown_keeps_independent_storage_handles_usable() {
     let tmp = tempdir().expect("tempdir");
     let engine = open_in_mem_engine(tmp.path(), AppConfig::default()).await;

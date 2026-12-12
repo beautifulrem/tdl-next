@@ -71,7 +71,8 @@ impl CooldownRegistry {
         cancel: &CancelToken,
         bus: &EngineEventBus,
         make_event: impl Fn(&CooldownEntry, u32) -> EngineEvent,
-    ) -> Result<(), EngineError> {
+    ) -> Result<bool, EngineError> {
+        let mut waited = false;
         loop {
             if cancel.is_cancelled() {
                 return Err(EngineError::Canceled);
@@ -90,7 +91,7 @@ impl CooldownRegistry {
             };
 
             let Some(entry) = wait_entry else {
-                return Ok(());
+                return Ok(waited);
             };
             let remaining = entry.deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -98,6 +99,7 @@ impl CooldownRegistry {
             }
             let wait_seconds = remaining_seconds(remaining).min(u64::from(u32::MAX)) as u32;
             bus.emit(make_event(&entry, wait_seconds));
+            waited = true;
             tokio::select! {
                 () = tokio::time::sleep(remaining) => {}
                 () = cancel.cancelled() => return Err(EngineError::Canceled),
@@ -129,16 +131,18 @@ impl CooldownRegistry {
             },
         )
         .await
+        .map(|_| ())
     }
 
     /// Waits for this peer's cooldown, independent of its current access hash.
+    /// Returns true if the caller slept and must recheck its DC before sending.
     pub async fn wait_slowmode_ready(
         &self,
         peer: &PeerRefData,
         task_id: Option<TransferId>,
         cancel: &CancelToken,
         bus: &EngineEventBus,
-    ) -> Result<(), EngineError> {
+    ) -> Result<bool, EngineError> {
         Self::wait_cooldown_ready(
             &self.peer_cooldowns,
             (peer.kind, peer.id),

@@ -23,7 +23,7 @@ use crate::CancelToken;
 use crate::engine::{EngineHandle, RetryKeyGuard};
 use crate::error::EngineError;
 use crate::rate_limit::flood_retry_budget_exhausted;
-use crate::scheduler::download_common::{extract_flood_wait, wait_out_flood};
+use crate::scheduler::download_common::extract_flood_wait;
 use crate::scheduler::now_unix_ms;
 
 /// An accepted RPC may still leave the delivery of individual items unconfirmed.
@@ -236,22 +236,22 @@ where
     let mut flood_attempts: u32 = 0;
     let mut slowmode_attempts: u32 = 0;
     let home_dc = engine.backend().home_dc();
+    let pool = engine.pool();
+    let cooldowns = pool.cooldowns();
 
     loop {
         if cancel.is_cancelled() {
             return Err(EngineError::Canceled);
         }
-        engine
-            .pool()
-            .cooldowns()
-            .wait_dc_ready(home_dc, None, cancel, engine.pool().bus())
+        cooldowns
+            .wait_dc_ready(home_dc, None, cancel, pool.bus())
             .await?;
-        if let Some(peer) = slowmode_peer {
-            engine
-                .pool()
-                .cooldowns()
-                .wait_slowmode_ready(peer, None, cancel, engine.pool().bus())
-                .await?;
+        if let Some(peer) = slowmode_peer
+            && cooldowns
+                .wait_slowmode_ready(peer, None, cancel, pool.bus())
+                .await?
+        {
+            continue;
         }
         let outcome = tokio::select! {
             res = op() => res,
@@ -262,25 +262,23 @@ where
             Err(err) => err,
         };
         if let (Some(peer), ProtocolError::SlowmodeWait { seconds }) = (slowmode_peer, &err) {
+            cooldowns.record_slowmode(peer, *seconds);
             slowmode_attempts += 1;
             if slowmode_attempts > max_retries {
                 return Ok(Err(err));
             }
-            engine.pool().cooldowns().record_slowmode(peer, *seconds);
-            engine
-                .pool()
-                .cooldowns()
-                .wait_slowmode_ready(peer, None, cancel, engine.pool().bus())
-                .await?;
             continue;
         }
         let Some((dc_id, seconds, premium)) = extract_flood_wait(&err, home_dc) else {
             return Ok(Err(err));
         };
+        cooldowns.record_dc_flood(dc_id, seconds, premium);
         if flood_retry_budget_exhausted(&mut flood_attempts, max_retries, premium) {
             return Ok(Err(err));
         }
-        wait_out_flood(engine.pool(), dc_id, seconds, premium, None, cancel).await?;
+        cooldowns
+            .wait_dc_ready(dc_id, None, cancel, pool.bus())
+            .await?;
     }
 }
 

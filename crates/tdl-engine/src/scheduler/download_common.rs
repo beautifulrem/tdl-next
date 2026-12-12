@@ -187,16 +187,15 @@ impl FloodHandler<'_> {
         (flood_dc, seconds, premium): (i32, u32, bool),
         cancel: &CancelToken,
     ) -> Result<(), EngineError> {
-        let record_adaptive = self.record_adaptive();
-        check_flood_retry(
-            pool,
-            attempts,
-            max_retries,
-            flood_dc,
-            record_adaptive,
-            seconds,
-            premium,
-        )?;
+        // The server's deadline applies to other tasks even if this request
+        // has no retries left.
+        let until_ms = pool.cooldowns().record_dc_flood(flood_dc, seconds, premium);
+        if self.record_adaptive() {
+            pool.adaptive().on_rate_limit_or_error(flood_dc);
+        }
+        if flood_retry_budget_exhausted(attempts, max_retries, premium) {
+            return Err(EngineError::RateLimited { seconds, premium });
+        }
         match self {
             Self::Kernel {
                 kernel,
@@ -204,10 +203,20 @@ impl FloodHandler<'_> {
                 target,
             } => {
                 kernel
-                    .handle_flood_wait(*task_id, target, flood_dc, seconds, premium, cancel)
+                    .handle_flood_wait(
+                        *task_id,
+                        target,
+                        (flood_dc, seconds, premium),
+                        until_ms,
+                        cancel,
+                    )
                     .await
             }
-            Self::Serve => wait_out_flood(pool, flood_dc, seconds, premium, None, cancel).await,
+            Self::Serve => {
+                pool.cooldowns()
+                    .wait_dc_ready(flood_dc, None, cancel, pool.bus())
+                    .await
+            }
         }
     }
 }
@@ -297,24 +306,6 @@ pub(super) async fn backoff_transient_disconnect(
     }
 }
 
-fn check_flood_retry(
-    pool: &DcPoolCoordinator,
-    flood_retries: &mut u32,
-    max_flood_retries: u32,
-    flood_dc: i32,
-    record_adaptive: bool,
-    seconds: u32,
-    premium: bool,
-) -> Result<(), EngineError> {
-    if flood_retry_budget_exhausted(flood_retries, max_flood_retries, premium) {
-        return Err(EngineError::RateLimited { seconds, premium });
-    }
-    if record_adaptive {
-        pool.adaptive().on_rate_limit_or_error(flood_dc);
-    }
-    Ok(())
-}
-
 /// Extracts `(flood_dc, seconds, premium)` from either `DcFloodWait` or `FloodWait`.
 pub(crate) fn extract_flood_wait(err: &ProtocolError, default_dc: i32) -> Option<(i32, u32, bool)> {
     match *err {
@@ -326,21 +317,6 @@ pub(crate) fn extract_flood_wait(err: &ProtocolError, default_dc: i32) -> Option
         ProtocolError::FloodWait { seconds, premium } => Some((default_dc, seconds, premium)),
         _ => None,
     }
-}
-
-/// Records a flood wait on `dc_id` and sleeps it out, or until `cancel`.
-pub(crate) async fn wait_out_flood(
-    pool: &DcPoolCoordinator,
-    dc_id: i32,
-    seconds: u32,
-    premium: bool,
-    task_id: Option<TransferId>,
-    cancel: &CancelToken,
-) -> Result<(), EngineError> {
-    pool.cooldowns().record_dc_flood(dc_id, seconds, premium);
-    pool.cooldowns()
-        .wait_dc_ready(dc_id, task_id, cancel, pool.bus())
-        .await
 }
 
 async fn try_refresh_file_reference(
@@ -660,24 +636,19 @@ impl TransferKernel {
         Ok(())
     }
 
-    /// Records a DC flood wait, transitions the task into `WaitingRateLimit`, awaits cooldown
+    /// Transitions the task into `WaitingRateLimit`, awaits the recorded DC cooldown
     /// completion (or cancellation), and transitions the task back to `Running`.
     async fn handle_flood_wait(
         &self,
         task_id: TransferId,
         target: &mut FloodStateTarget<'_>,
-        dc_id: i32,
-        seconds: u32,
-        premium: bool,
+        (dc_id, seconds, premium): (i32, u32, bool),
+        until_ms: i64,
         cancel: &CancelToken,
     ) -> Result<(), EngineError> {
         if cancel.is_cancelled() {
             return Err(EngineError::Canceled);
         }
-        let until_ms = self
-            .pool
-            .cooldowns()
-            .record_dc_flood(dc_id, seconds, premium);
         self.apply_rate_limit_transition(
             task_id,
             target,
