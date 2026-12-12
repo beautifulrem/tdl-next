@@ -100,11 +100,14 @@ def test_f24_t1_upgrade_alias_updates_user_writable_binary_without_root(
     local_bin, local_runner = copy_tdl_to_sandbox(runner, "upgrade_bin")
     try:
         with MockUpdateServer(tag_name="v9.9.9", payload_bytes=new_payload) as srv:
-            local_runner.run(
-                ["upgrade", "--yes"],
+            installed = local_runner.run(
+                ["upgrade", "--yes", "--json"],
                 env={"TDLN_UPDATE_BASE_URL": srv.base_url},
                 check=True,
-            )
+            ).json()
+            assert installed["updated"] is True
+            assert installed["check"]["update_available"] is True
+            assert "update_available" not in installed
 
             paths = [path for _method, path in srv.requests]
             assert "/repos/beautifulrem/tdl-next/releases/latest" in paths
@@ -185,6 +188,32 @@ def test_f24_t1_version_flag_fetches_specific_tag(
             assert local_bin.read_bytes() == tagged_payload
     finally:
         local_runner.cleanup()
+
+
+@pytest.mark.parametrize("fmt", ["--json", "--jsonl"])
+def test_update_already_current_exposes_check_fields_with_yes(
+    runner: TdlRunner, fmt: str
+) -> None:
+    binary, local = copy_tdl_to_sandbox(runner, "up_to_date")
+    try:
+        version = local.run(["version", "--json"], check=True).json()["version"]
+        original = binary.stat()
+        with MockUpdateServer(tag_name=f"v{version}") as srv:
+            env = {"TDLN_UPDATE_BASE_URL": srv.base_url}
+            check = local.run(["update", fmt], env=env, check=True).json()
+            assert check["update_available"] is False
+            result = local.run(["update", "--yes", fmt], env=env, check=True)
+            if fmt == "--jsonl":
+                assert len(result.stdout.splitlines()) == 1
+            receipt = result.json()
+            assert {key: receipt[key] for key in check} == check
+            assert receipt["updated"] is False
+            assert receipt["check"] == check
+            assert not any(p.startswith("/downloads/") for p in request_paths(srv))
+            assert binary.stat().st_ino == original.st_ino
+            assert binary.stat().st_mtime_ns == original.st_mtime_ns
+    finally:
+        local.cleanup()
 
 
 def test_f24_t1_force_flag_reinstalls_verified_release(

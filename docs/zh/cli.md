@@ -341,7 +341,7 @@ tdln dl -f out.json -d ./media --continue --skip-same --progress-jsonl > receipt
 | `chat export` | `chat_id`, `output_path`, `exported_count` |
 | `chat users` | `chat_id`, `output_path`, `users_count`, `admins_count`, `kicked_count`, `banned_count`, `bots_count`, `skipped_buckets` |
 | `backup` / `recover` | `output_path`, `encrypted`, `namespaces_exported`, `bytes_written` / `namespaces_imported`, `sessions_imported`, `peers_imported` |
-| `update` | 仅检查、已是最新、包管理器托管或取消更新时输出 `current_version`, `latest_version`, `asset_name`, `asset_url`, `checksum_url`, `signature_url`, `update_available`, `forced`；实际更新时输出 `check` 以及 `updated`, `binary_path`, `sha256_hex`, `signature_verified`；`--notify` 输出 `notify` |
+| `update` | 仅检查、已是最新、由包管理器托管或取消更新时输出 `current_version`、`latest_version`、`asset_name`、`asset_url`、`checksum_url`、`signature_url`、`update_available` 和 `forced`。安装回执包含 `check`、`updated`、`binary_path`、`sha256_hex` 和 `signature_verified`。独立安装的程序已是最新版本时，`--yes` 同时输出两组字段，`updated` 为 `false`。`--notify` 输出 `notify`。 |
 | `doctor` | `version`, `healthy`, `config`, `storage`, `secrets`, `pool`, `ntp`, `connectivity`, `network_probe` |
 | `extension list` | `deprecated`, `execution_blocked`, `extensions_dir`, `legacy_entries`, `guidance` |
 | `version` | `name`（`"tdln"`）, `version`, `os`, `arch`, `repository` |

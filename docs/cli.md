@@ -339,7 +339,7 @@ tdln dl -f out.json -d ./media --continue --skip-same --progress-jsonl > receipt
 | `chat export` | `chat_id`, `output_path`, `exported_count` |
 | `chat users` | `chat_id`, `output_path`, `users_count`, `admins_count`, `kicked_count`, `banned_count`, `bots_count`, `skipped_buckets` |
 | `backup` / `recover` | `output_path`, `encrypted`, `namespaces_exported`, `bytes_written` / `namespaces_imported`, `sessions_imported`, `peers_imported` |
-| `update` | `current_version`, `latest_version`, `asset_name`, `asset_url`, `checksum_url`, `signature_url`, `update_available`, `forced` when checking, up to date, managed, or declined; `check` plus `updated`, `binary_path`, `sha256_hex`, `signature_verified` when applied; `notify` for `--notify` |
+| `update` | A check, up-to-date result, managed install or declined update returns `current_version`, `latest_version`, `asset_name`, `asset_url`, `checksum_url`, `signature_url`, `update_available` and `forced`. An installation receipt contains `check`, `updated`, `binary_path`, `sha256_hex` and `signature_verified`. If a standalone installation is already current, `--yes` returns both sets of fields with `updated: false`. `--notify` returns `notify`. |
 | `doctor` | `version`, `healthy`, `config`, `storage`, `secrets`, `pool`, `ntp`, `connectivity`, `network_probe` |
 | `extension list` | `deprecated`, `execution_blocked`, `extensions_dir`, `legacy_entries`, `guidance` |
 | `version` | `name` (`"tdln"`), `version`, `os`, `arch`, `repository` |

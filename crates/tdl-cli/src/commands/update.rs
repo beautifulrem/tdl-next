@@ -3,8 +3,8 @@ use std::sync::atomic::AtomicI32;
 
 use tdl_core::AppConfig;
 use tdl_engine::{
-    CancelToken, InstallChannel, UpdateCheckResult, UpdateNotifier, UpdateOptions, apply_update,
-    check_update, update_check_disabled_by_env,
+    CancelToken, InstallChannel, UpdateApplyResult, UpdateCheckResult, UpdateNotifier,
+    UpdateOptions, apply_update, check_update, update_check_disabled_by_env,
 };
 
 use crate::cli::{NotifySwitch, UpdateArgs};
@@ -117,7 +117,22 @@ async fn run_apply(
     let apply =
         run_cancellable_graceful(cancel, local_sig, apply_update(app, opts, cancel)).await?;
     if output.json || output.jsonl {
-        write_json(output, &apply)?;
+        // A no-op with --yes is also a version check. Keep the original
+        // receipt fields for scripts that inspect updated or check directly.
+        #[derive(serde::Serialize)]
+        struct Receipt<'a> {
+            #[serde(flatten)]
+            apply: &'a UpdateApplyResult,
+            #[serde(flatten)]
+            unchanged: Option<&'a UpdateCheckResult>,
+        }
+        write_json(
+            output,
+            &Receipt {
+                apply: &apply,
+                unchanged: (!apply.updated).then_some(&apply.check),
+            },
+        )?;
     } else if apply.updated {
         write_stdout_line(&Paint::stdout(output).receipt(
             Outcome::Ok,

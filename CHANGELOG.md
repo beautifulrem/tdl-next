@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Return version check fields at the top level of JSON and JSONL for an unchanged `update --yes`, preserving the existing receipt.
 - Recheck the active backend after a Desktop import so a late query against the old session cannot close the new account.
 - Keep background session checks consistent while a code or QR login saves and binds its new session.
 - Recover fullscreen transfer progress in event order after missed updates without losing work reported by other processes.
