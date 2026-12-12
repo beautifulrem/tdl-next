@@ -253,7 +253,7 @@ pub struct ForwardArgs {
     #[arg(long = "drop-author")]
     pub drop_author: bool,
 
-    /// Drop original media captions when forwarding
+    /// Drop media captions (direct forwards also require --drop-author)
     #[arg(long = "drop-captions")]
     pub drop_captions: bool,
 

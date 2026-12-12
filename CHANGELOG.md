@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Direct forwarding checks caption removal and author attribution before sending any item in a batch. Use `--drop-author` with `--drop-captions` or choose `--mode clone`.
 - The TUI network view refreshes persisted transfer progress so its rate graph follows downloads started and completed in other processes.
 - Recovery can restore a valid backup over an unreadable session. It opens only the local database and secret store before importing under the transfer lock.
 - Downloads and HTTP streams keep their Takeout session when a CDN read falls back to the master data center.

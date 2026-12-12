@@ -207,7 +207,7 @@ tdln fwd --from SOURCE... [OPTIONS]
 | `--single` | | Unpack media albums into individual messages. |
 | `--desc` | | Forward in descending message ID order. |
 | `--drop-author` | | Strip original author header. |
-| `--drop-captions` | | Strip original media captions. |
+| `--drop-captions` | | Strip original media captions. Direct forwarding also requires `--drop-author`. Use `--mode clone` to send a copy. When the combination is invalid, the whole batch stops before sending. |
 | `--progress-jsonl` | | Stream JSON Lines progress and errors on `stderr` (conflicts with `--dry-run`; defaults `stdout` to `--jsonl`). |
 
 ### tdln chat

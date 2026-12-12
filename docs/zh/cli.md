@@ -209,7 +209,7 @@ tdln fwd --from SOURCE... [OPTIONS]
 | `--single` | | 将媒体相册拆成单独的消息。 |
 | `--desc` | | 按消息 ID 降序转发。 |
 | `--drop-author` | | 去掉原作者标头。 |
-| `--drop-captions` | | 去掉原媒体说明文字。 |
+| `--drop-captions` | | 去掉原媒体说明文字。直接转发时需同时指定 `--drop-author`，也可以使用 `--mode clone` 发送副本。参数组合无效时，整批消息均不会发出。 |
 | `--progress-jsonl` | | 在 `stderr` 输出 JSON Lines 进度和错误（与 `--dry-run` 互斥；`stdout` 默认为 `--jsonl`）。 |
 
 ### tdln chat

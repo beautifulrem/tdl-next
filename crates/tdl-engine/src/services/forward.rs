@@ -95,6 +95,12 @@ struct ForwardUnit {
     msgs: Vec<MessageSummary>,
 }
 
+impl ForwardUnit {
+    fn has_protected_content(&self) -> bool {
+        self.from_noforwards || self.msgs.iter().any(|m| m.noforwards)
+    }
+}
+
 fn record_dry_run_unit(
     engine: &EngineHandle,
     summary: &mut ForwardSummary,
@@ -182,6 +188,17 @@ pub(crate) async fn submit_forward(
     } else {
         opts.mode
     };
+    // Check the whole batch before sending any earlier clone. Direct caption
+    // removal requires a copy, which also removes the original attribution.
+    if opts.drop_captions
+        && !opts.drop_author
+        && base_mode == ForwardMode::Direct
+        && units.iter().any(|unit| !unit.has_protected_content())
+    {
+        return Err(EngineError::InvalidInput(
+            "--drop-captions requires --drop-author for direct forwards or --mode clone".into(),
+        ));
+    }
     let target = ForwardTarget {
         peer: &target_peer,
         topic_id,
@@ -193,7 +210,7 @@ pub(crate) async fn submit_forward(
             return Err(EngineError::Canceled);
         }
 
-        let has_protected = unit.from_noforwards || unit.msgs.iter().any(|m| m.noforwards);
+        let has_protected = unit.has_protected_content();
         let can_direct = base_mode == ForwardMode::Direct && !has_protected;
 
         if opts.dry_run {

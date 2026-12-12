@@ -19,6 +19,30 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.tier2
 
 
+def test_direct_caption_removal_requires_explicit_author_choice(
+    runner: TdlRunner,
+) -> None:
+    with MultiDcMockCluster() as cluster:
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        seed_file(cluster, file_id=21110, msg_id=10, noforwards=True)
+        seed_file(cluster, file_id=21111, msg_id=11, text="keep private")
+        first = ["fwd", "--drop-captions", "--from", "https://t.me/c/2001/10"]
+        batch = [*first, "--from", "https://t.me/c/2001/11"]
+        for extra in (["--dry-run"], []):
+            result = runner.run([*batch, *extra], env=env)
+            assert result.returncode == 2
+            assert "--drop-author" in result.stderr and "--mode clone" in result.stderr
+            assert not cluster.state.forwarded_messages
+            assert not cluster.state.sent_media
+
+        runner.run([*batch, "--drop-author"], env=env, check=True)
+        records = cluster.state.forwarded_messages
+        assert len(records) == 1
+        assert records[0]["source_msg_ids"] == [11]
+        assert cluster.state.sent_media
+        assert all(r["drop_author"] and r["drop_media_captions"] for r in records)
+
+
 def test_f21_t2_thread_zero_does_not_crash_or_send_invalid_reply_to(
     runner: TdlRunner, sandbox: Sandbox
 ) -> None:
