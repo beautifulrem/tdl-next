@@ -26,8 +26,9 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.tier2
 
 
+@pytest.mark.parametrize("limited_probe", [False, True])
 def test_same_numbered_recipients_require_a_typed_target(
-    runner: TdlRunner, sandbox: Sandbox
+    runner: TdlRunner, sandbox: Sandbox, limited_probe: bool
 ) -> None:
     source, _ = write_media_file(sandbox.workdir / "peer.bin", 2048, seed=19)
     with MultiDcMockCluster() as cluster:
@@ -39,9 +40,20 @@ def test_same_numbered_recipients_require_a_typed_target(
         up = ["up", "-p", str(source), "-c"]
         forward = ["fwd", "--from", "https://t.me/c/2001/11", "--to"]
         for command in [up, forward]:
+            if limited_probe:
+                cluster.faults.add_rule(
+                    FaultRule(
+                        rpc_name="channels.getChannels",
+                        action="rpc_error",
+                        error_code=400,
+                        error_message="CHANNEL_INVALID",
+                        remaining=1,
+                    )
+                )
             result = runner.run([*command, "2001"], env=env)
             assert result.returncode == 2 and "ambiguous" in result.stderr
             assert not cluster.state.sent_media and not cluster.state.forwarded_messages
+            cluster.faults.clear()
         args = [*up, "user:2001", "--json"]
         plan = runner.run([*args, "--dry-run"], env=env, check=True).json()
         assert plan["dry_run_items"][0]["target_peer_kind"] == "user"

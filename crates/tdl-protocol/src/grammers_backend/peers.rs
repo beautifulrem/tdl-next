@@ -12,8 +12,26 @@ fn ambiguous_peer(id: i64) -> ProtocolError {
     ))
 }
 
+enum PeerProbe {
+    Found(PeerRefData),
+    Empty,
+    Inconclusive,
+}
+
+impl PeerProbe {
+    fn from_rows<T>(rows: Vec<T>, parse: impl FnMut(T) -> Option<PeerRefData>) -> Self {
+        if rows.is_empty() {
+            Self::Empty
+        } else {
+            rows.into_iter()
+                .find_map(parse)
+                .map_or(Self::Inconclusive, Self::Found)
+        }
+    }
+}
+
 impl GrammersBackend {
-    async fn probe_channel_peer(&self, ch_id: i64) -> Result<Option<PeerRefData>, ProtocolError> {
+    async fn probe_channel_peer(&self, ch_id: i64) -> Result<PeerProbe, ProtocolError> {
         let res = self
             .invoke_home(&tl::functions::channels::GetChannels {
                 id: vec![tl::enums::InputChannel::Channel(tl::types::InputChannel {
@@ -22,7 +40,7 @@ impl GrammersBackend {
                 })],
             })
             .await?;
-        Ok(unwrap_chats(res).into_iter().find_map(|chat| match chat {
+        Ok(PeerProbe::from_rows(unwrap_chats(res), |chat| match chat {
             tl::enums::Chat::Channel(ch)
                 if ch.id == ch_id && !ch.min && ch.access_hash.is_some() =>
             {
@@ -36,11 +54,11 @@ impl GrammersBackend {
         }))
     }
 
-    async fn probe_chat_peer(&self, chat_id: i64) -> Result<Option<PeerRefData>, ProtocolError> {
+    async fn probe_chat_peer(&self, chat_id: i64) -> Result<PeerProbe, ProtocolError> {
         let res = self
             .invoke_home(&tl::functions::messages::GetChats { id: vec![chat_id] })
             .await?;
-        Ok(unwrap_chats(res).into_iter().find_map(|chat| match chat {
+        Ok(PeerProbe::from_rows(unwrap_chats(res), |chat| match chat {
             tl::enums::Chat::Chat(ch) if ch.id == chat_id => Some(PeerRefData {
                 id: ch.id,
                 kind: PeerIdKind::Chat,
@@ -50,7 +68,7 @@ impl GrammersBackend {
         }))
     }
 
-    async fn probe_user_peer(&self, user_id: i64) -> Result<Option<PeerRefData>, ProtocolError> {
+    async fn probe_user_peer(&self, user_id: i64) -> Result<PeerProbe, ProtocolError> {
         let users = self
             .invoke_home(&tl::functions::users::GetUsers {
                 id: vec![tl::enums::InputUser::User(tl::types::InputUser {
@@ -59,7 +77,7 @@ impl GrammersBackend {
                 })],
             })
             .await?;
-        Ok(users.into_iter().find_map(|entry| match entry {
+        Ok(PeerProbe::from_rows(users, |entry| match entry {
             tl::enums::User::User(u) if u.id == user_id && !u.min && u.access_hash.is_some() => {
                 Some(PeerRefData {
                     id: u.id,
@@ -71,13 +89,9 @@ impl GrammersBackend {
         }))
     }
 
-    async fn probe_peer_kind(
-        &self,
-        kind: PeerIdKind,
-        id: i64,
-    ) -> Result<Option<PeerRefData>, ProtocolError> {
+    async fn probe_peer_kind(&self, kind: PeerIdKind, id: i64) -> Result<PeerProbe, ProtocolError> {
         if let Some(peer) = self.session.cached_peer(kind, id) {
-            return Ok(Some(peer));
+            return Ok(PeerProbe::Found(peer));
         }
         let result = match kind {
             PeerIdKind::Channel => self.probe_channel_peer(id).await,
@@ -85,17 +99,16 @@ impl GrammersBackend {
             PeerIdKind::User => self.probe_user_peer(id).await,
         };
         match result {
-            Ok(Some(peer)) => {
+            Ok(PeerProbe::Found(peer)) => {
                 self.session.seed_peer(peer.clone());
-                Ok(Some(peer))
+                Ok(PeerProbe::Found(peer))
             }
-            Ok(None)
-            | Err(
+            Err(
                 ProtocolError::NotFound(_)
                 | ProtocolError::PermissionDenied(_)
                 | ProtocolError::InvalidInput(_),
-            ) => Ok(None),
-            Err(err) => Err(err),
+            ) => Ok(PeerProbe::Inconclusive),
+            other => other,
         }
     }
 
@@ -118,7 +131,7 @@ impl GrammersBackend {
     }
 
     async fn resolve_user_id(&self, id: i64) -> Result<PeerRefData, ProtocolError> {
-        if let Some(user) = self.probe_peer_kind(PeerIdKind::User, id).await? {
+        if let PeerProbe::Found(user) = self.probe_peer_kind(PeerIdKind::User, id).await? {
             return Ok(user);
         }
         self.find_dialog_peer(Some(PeerIdKind::User), id, format!("user {id} not found"))
@@ -130,7 +143,7 @@ impl GrammersBackend {
         ch_id: i64,
         missing_msg: String,
     ) -> Result<PeerRefData, ProtocolError> {
-        if let Some(peer) = self.probe_peer_kind(PeerIdKind::Channel, ch_id).await? {
+        if let PeerProbe::Found(peer) = self.probe_peer_kind(PeerIdKind::Channel, ch_id).await? {
             return Ok(peer);
         }
         self.find_dialog_peer(Some(PeerIdKind::Channel), ch_id, missing_msg)
@@ -151,7 +164,7 @@ impl GrammersBackend {
             let chat_id = raw_id
                 .checked_neg()
                 .ok_or_else(|| ProtocolError::NotFound(format!("chat {raw_id} not found")))?;
-            if let Some(peer) = self.probe_peer_kind(PeerIdKind::Chat, chat_id).await? {
+            if let PeerProbe::Found(peer) = self.probe_peer_kind(PeerIdKind::Chat, chat_id).await? {
                 return Ok(peer);
             }
             return self
@@ -168,18 +181,28 @@ impl GrammersBackend {
         // The three ID sequences overlap. Neither a cache hit nor the first
         // successful probe on its own identifies an untyped recipient.
         let mut found = None;
+        let mut inconclusive = false;
         for kind in [PeerIdKind::Channel, PeerIdKind::Chat, PeerIdKind::User] {
-            if let Some(peer) = self.probe_peer_kind(kind, raw_id).await?
-                && found.replace(peer).is_some()
-            {
-                return Err(ambiguous_peer(raw_id));
+            match self.probe_peer_kind(kind, raw_id).await? {
+                PeerProbe::Found(_) if found.is_some() => return Err(ambiguous_peer(raw_id)),
+                PeerProbe::Found(peer) => found = Some(peer),
+                PeerProbe::Empty => {}
+                PeerProbe::Inconclusive => inconclusive = true,
             }
         }
-        if let Some(peer) = found {
+        if !inconclusive && let Some(peer) = found {
             return Ok(peer);
         }
-        self.find_dialog_peer(None, raw_id, format!("peer {raw_id} not found"))
-            .await
+        // A zero-hash probe can be rejected for a peer still visible in the
+        // dialog list. Check both sources before accepting a bare numeric ID.
+        let listed = self
+            .find_dialog_peer(None, raw_id, format!("peer {raw_id} not found"))
+            .await;
+        match (found, listed) {
+            (Some(probe), Ok(dialog)) if probe.kind != dialog.kind => Err(ambiguous_peer(raw_id)),
+            (Some(probe), Ok(_) | Err(ProtocolError::NotFound(_))) => Ok(probe),
+            (_, result) => result,
+        }
     }
 
     pub(super) async fn resolve_peer_impl(
