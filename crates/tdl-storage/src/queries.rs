@@ -84,10 +84,17 @@ pub(crate) fn query_tasks_by_ids(
     Ok(map)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum TaskFilter {
+    All,
+    State(&'static str),
+    Unfinished,
+}
+
 pub(crate) fn query_list_tasks(
     conn: &Connection,
     ns_q: Option<&str>,
-    st_q: Option<&str>,
+    filter: TaskFilter,
 ) -> Result<Vec<TransferTask>, StorageError> {
     const SQL_ALL: &str = concat!(task_select!(), " ORDER BY t.created_at_ms ASC, t.id ASC;");
     const SQL_BY_NS: &str = concat!(
@@ -103,18 +110,30 @@ pub(crate) fn query_list_tasks(
         " WHERE t.namespace = ?1 AND t.state = ?2 ORDER BY t.created_at_ms ASC, t.id ASC;"
     );
 
-    let sql = match (ns_q, st_q) {
-        (None, None) => SQL_ALL,
-        (Some(_), None) => SQL_BY_NS,
-        (None, Some(_)) => SQL_BY_STATE,
-        (Some(_), Some(_)) => SQL_BY_NS_STATE,
+    const SQL_UNFINISHED: &str = concat!(
+        task_select!(),
+        " WHERE t.state NOT IN ('completed', 'canceled') ORDER BY t.created_at_ms ASC, t.id ASC;"
+    );
+    const SQL_NS_UNFINISHED: &str = concat!(
+        task_select!(),
+        " WHERE t.namespace = ?1 AND t.state NOT IN ('completed', 'canceled') ORDER BY t.created_at_ms ASC, t.id ASC;"
+    );
+    let sql = match (ns_q, filter) {
+        (None, TaskFilter::All) => SQL_ALL,
+        (Some(_), TaskFilter::All) => SQL_BY_NS,
+        (None, TaskFilter::State(_)) => SQL_BY_STATE,
+        (Some(_), TaskFilter::State(_)) => SQL_BY_NS_STATE,
+        (None, TaskFilter::Unfinished) => SQL_UNFINISHED,
+        (Some(_), TaskFilter::Unfinished) => SQL_NS_UNFINISHED,
     };
     let mut stmt = conn.prepare_cached(sql)?;
-    match (ns_q, st_q) {
-        (None, None) => collect_rows(&mut stmt, [], parse_task_row),
-        (Some(ns), None) => collect_rows(&mut stmt, params![ns], parse_task_row),
-        (None, Some(st)) => collect_rows(&mut stmt, params![st], parse_task_row),
-        (Some(ns), Some(st)) => collect_rows(&mut stmt, params![ns, st], parse_task_row),
+    match (ns_q, filter) {
+        (None, TaskFilter::State(st)) => collect_rows(&mut stmt, params![st], parse_task_row),
+        (Some(ns), TaskFilter::State(st)) => {
+            collect_rows(&mut stmt, params![ns, st], parse_task_row)
+        }
+        (None, _) => collect_rows(&mut stmt, [], parse_task_row),
+        (Some(ns), _) => collect_rows(&mut stmt, params![ns], parse_task_row),
     }
 }
 

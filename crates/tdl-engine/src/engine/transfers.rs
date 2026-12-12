@@ -623,14 +623,13 @@ impl EngineHandle {
         let shared = self
             .inner
             .storage
-            .list_tasks(None, None)
+            .list_unfinished_tasks(None)
             .await
             .map_or(true, |tasks| {
                 tasks.iter().any(|t| {
-                    !t.state.is_terminal()
-                        && t.staging_path
-                            .as_deref()
-                            .is_some_and(|p| dest_collision_key(p) == part_key)
+                    t.staging_path
+                        .as_deref()
+                        .is_some_and(|p| dest_collision_key(p) == part_key)
                 })
             });
         if !shared {

@@ -24,14 +24,10 @@ pub(crate) async fn reconcile_storage(
     // Batched marks carry the `.part` header CRC, which is only read back from SQLite.
     storage.flush().await?;
 
-    let all_tasks = storage.list_tasks(None, None).await?;
+    let tasks = storage.list_unfinished_tasks(None).await?;
     let mut report = ReconcileReport::default();
 
-    for task in all_tasks {
-        if task.state.is_terminal() {
-            continue;
-        }
-
+    for task in tasks {
         if task.kind == TransferKind::Download
             && reconcile_download_task(storage, &task, &mut report, now_ms).await?
         {

@@ -83,7 +83,7 @@ impl RefreshGate {
 }
 
 pub(super) async fn refresh_tasks_and_history(c: &Ctx) {
-    match c.storage.list_tasks(Some(&c.ns), None).await {
+    match c.storage.list_unfinished_tasks(Some(&c.ns)).await {
         Ok(tasks) => {
             let namespace = c.ns.clone();
             c.send(WorkerUpdate::TasksLoaded { namespace, tasks }).await;

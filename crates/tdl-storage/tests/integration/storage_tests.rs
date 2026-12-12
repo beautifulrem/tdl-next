@@ -8,6 +8,65 @@ use tdl_storage::{
 };
 use tempfile::tempdir;
 
+#[tokio::test]
+async fn unfinished_query_matches_domain_states_and_preserves_overlay_progress() {
+    let tmp = tempdir().expect("tempdir");
+    let storage = StorageHandle::open_in_dir(tmp.path()).await.expect("open");
+    let ns = Namespace::default();
+    let other = Namespace::new("other").expect("namespace");
+    let mut expected = Vec::new();
+    for (i, state) in [
+        TransferState::Completed,
+        TransferState::Paused,
+        TransferState::Failed,
+        TransferState::Canceled,
+        TransferState::Queued,
+        TransferState::Resolving,
+        TransferState::WaitingRateLimit,
+        TransferState::Running,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut task = TransferTask::new(ns.clone(), TransferKind::Download, 8192, i as i64);
+        task.state = state;
+        storage.upsert_task(&task).await.expect("task");
+        if !state.is_terminal() {
+            expected.push(task.id);
+        }
+    }
+    let foreign = TransferTask::new(other, TransferKind::Upload, 8192, 100);
+    storage.upsert_task(&foreign).await.expect("foreign");
+    let active = *expected.last().expect("active");
+    storage
+        .mark_chunk_done(active, 8192, 4096, 4096, None, 200)
+        .await
+        .expect("chunk");
+    let rows = storage
+        .list_unfinished_tasks(Some(&ns))
+        .await
+        .expect("queue");
+    assert_eq!(rows.iter().map(|t| t.id).collect::<Vec<_>>(), expected);
+    assert_eq!(rows.last().expect("active").bitmap.completed_bytes(), 4096);
+    assert_eq!(
+        storage
+            .list_unfinished_tasks(None)
+            .await
+            .expect("all queues")
+            .len(),
+        expected.len() + 1
+    );
+    assert_eq!(
+        storage
+            .list_tasks(None, None)
+            .await
+            .expect("all tasks")
+            .len(),
+        9
+    );
+    storage.shutdown().await.expect("shutdown");
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn task_paths_roundtrip_non_utf8_and_history() {

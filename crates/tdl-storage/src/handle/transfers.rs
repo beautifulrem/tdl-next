@@ -10,7 +10,8 @@ use crate::models::{
     TaskClaimOutcome, TaskClaimSpec, TaskStateUpdateOutcome, TransferHistoryEntry,
 };
 use crate::queries::{
-    load_bitmap_row, load_task_row, query_list_tasks, query_tasks_by_ids, query_transfer_history,
+    TaskFilter, load_bitmap_row, load_task_row, query_list_tasks, query_tasks_by_ids,
+    query_transfer_history,
 };
 use crate::writer::{
     ChunkDoneUpdate, OverlayEntry, WriteCommand, claim_task_running_tx, reset_bitmap_tx,
@@ -106,12 +107,28 @@ impl StorageHandle {
         namespace: Option<&Namespace>,
         state: Option<TransferState>,
     ) -> Result<Vec<TransferTask>, StorageError> {
+        let filter = state.map_or(TaskFilter::All, |st| TaskFilter::State(st.as_str()));
+        self.filtered_tasks(namespace, filter).await
+    }
+
+    /// Load the live queue without fetching or decoding completed and canceled rows.
+    pub async fn list_unfinished_tasks(
+        &self,
+        namespace: Option<&Namespace>,
+    ) -> Result<Vec<TransferTask>, StorageError> {
+        self.filtered_tasks(namespace, TaskFilter::Unfinished).await
+    }
+
+    async fn filtered_tasks(
+        &self,
+        namespace: Option<&Namespace>,
+        filter: TaskFilter,
+    ) -> Result<Vec<TransferTask>, StorageError> {
         let ns_filter = namespace.map(|n| n.as_str().to_string());
-        let state_filter = state.map(TransferState::as_str);
         self.read_consistent(
             || {
                 let ns_q = ns_filter.clone();
-                move |conn| query_list_tasks(conn, ns_q.as_deref(), state_filter)
+                move |conn| query_list_tasks(conn, ns_q.as_deref(), filter)
             },
             |mut tasks, overlay| {
                 for t in &mut tasks {
