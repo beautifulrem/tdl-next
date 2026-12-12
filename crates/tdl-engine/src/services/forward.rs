@@ -228,6 +228,7 @@ pub(crate) async fn submit_forward(
             .await?
             {
                 Ok(ids) => {
+                    super::verify_delivery(&ids, unit.msgs.len())?;
                     summary.forwarded_count += unit.msgs.len();
                     summary.sent_message_ids.extend(ids);
                     continue;
@@ -432,6 +433,7 @@ async fn clone_text_messages(
             engine.backend().send_text_message(req.clone())
         })
         .await?;
+        super::verify_delivery(&ids, 1)?;
         cloned_count += 1;
         sent_ids.extend(ids);
     }
@@ -478,7 +480,10 @@ async fn try_clone_existing_media(
         })
         .await?
         {
-            Ok(ids) => sent_ids.extend(ids),
+            Ok(ids) => {
+                super::verify_delivery(&ids, req.items.len())?;
+                sent_ids.extend(ids);
+            }
             Err(ProtocolError::ForwardsRestricted) => {
                 return Ok(Some(chunk_idx * MAX_GROUP_SIZE));
             }
@@ -654,6 +659,7 @@ async fn clone_media_via_staging(
                 engine.backend().send_media(req.clone())
             })
             .await?;
+            super::verify_delivery(&batch_ids, req.items.len())?;
             sent_ids.extend(batch_ids);
         }
         Ok(())

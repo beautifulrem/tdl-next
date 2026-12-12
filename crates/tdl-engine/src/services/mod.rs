@@ -27,6 +27,30 @@ use crate::rate_limit::flood_retry_budget_exhausted;
 use crate::scheduler::download_common::{extract_flood_wait, wait_out_flood};
 use crate::scheduler::now_unix_ms;
 
+/// An accepted RPC may still leave the delivery of individual items unconfirmed.
+fn verify_delivery(ids: &[i32], expected: usize) -> Result<(), EngineError> {
+    if expected == 0
+        || ids.len() != expected
+        || ids
+            .iter()
+            .enumerate()
+            .any(|(i, &id)| id <= 0 || ids[..i].contains(&id))
+    {
+        return Err(EngineError::InvalidResponse(format!(
+            "incomplete delivery confirmation for {expected} messages; check the destination before retrying"
+        )));
+    }
+    Ok(())
+}
+
+#[test]
+fn delivery_requires_one_distinct_positive_id_per_message() {
+    for invalid in [&[][..], &[1], &[0, 2], &[-1, 2], &[1, 1], &[1, 2, 3]] {
+        assert!(verify_delivery(invalid, 2).is_err());
+    }
+    assert!(verify_delivery(&[3, 2], 2).is_ok());
+}
+
 /// Serializes a filesystem path via [`Path::display`] so non-UTF-8 paths never fail JSON output.
 pub(crate) fn serialize_path_display<S: serde::Serializer>(
     path: &Path,

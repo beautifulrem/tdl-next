@@ -199,7 +199,6 @@ pub(crate) async fn submit_upload(
                 .get_app_metadata(&idem_key)
                 .await?
                 .and_then(|raw| serde_json::from_str::<UploadIdemRecord>(&raw).ok())
-                .filter(|rec| rec.completed)
         };
         // Hash sources once per batch so idempotent skips, post-send removals, and wire
         // payloads all bind the inspected bytes, not just metadata. Real runs also record
@@ -236,6 +235,12 @@ pub(crate) async fn submit_upload(
         if let Some(rec) = prior
             && rec.matches_content(&batch)
         {
+            if !rec.completed || super::verify_delivery(&rec.sent_message_ids, batch.len()).is_err()
+            {
+                return Err(EngineError::InvalidResponse(
+                    "previous upload has incomplete delivery confirmation; check the destination before using --restart".into(),
+                ));
+            }
             if opts.remove {
                 if preview.is_some() {
                     preview_removals(
@@ -583,9 +588,11 @@ async fn upload_and_send_batch(
     })
     .await?;
 
-    // Persist idempotency completion ONLY after send_media succeeds.
+    // Remember ambiguous delivery too: a normal retry must not duplicate a partial
+    // album or authorize removal of an unconfirmed source.
+    let delivery = super::verify_delivery(&sent_ids, batch.len());
     let rec_json = serde_json::to_string(&UploadIdemRecord {
-        completed: true,
+        completed: delivery.is_ok(),
         sent_message_ids: sent_ids.clone(),
         source_identities: batch.iter().map(|item| item.file.identity).collect(),
         thumb_digests: batch
@@ -599,6 +606,7 @@ async fn upload_and_send_batch(
         .save_app_metadata(idem_key, &rec_json, now_unix_ms())
         .await?;
 
+    delivery?;
     Ok(sent_ids)
 }
 

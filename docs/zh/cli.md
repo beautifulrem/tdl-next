@@ -187,6 +187,8 @@ tdln up -p PATH... [OPTIONS]
 | `--dry-run` | 预览计划的上传批次，不上传、不发送消息、不删除文件。 |
 | `--progress-jsonl` | 在 `stderr` 输出 JSON Lines 进度和错误（与 `--dry-run` 互斥；`stdout` 默认为 `--jsonl`）。 |
 
+上传和转发需要为批次中的每一项收到互不重复的正数消息 ID。确认不完整时，请先检查目标聊天。上传会保留本地文件，也不会自动重复发送同一批次。仅在确定需要重发整批文件时使用 `--restart`。
+
 ### tdln forward
 
 ```text

@@ -169,6 +169,116 @@ async fn up_resends_same_length_file_edited_within_a_second() {
 }
 
 #[tokio::test]
+async fn partial_album_receipt_never_removes_files_or_resends_automatically() {
+    let cluster = MockTelegramCluster::start().await;
+    cluster.seed_default_e2e().await;
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let paths = [tmp.path().join("a.mp4"), tmp.path().join("b.mp4")];
+    for path in &paths {
+        std::fs::write(path, synthetic_mp4_bytes(1280, 720, 1000, 4000)).expect("video");
+        std::fs::write(path.with_extension("thumb"), minimal_jpeg_bytes()).expect("thumb");
+    }
+    let opts = UploadOptions {
+        paths: paths.to_vec(),
+        chat: Some("testchannel".into()),
+        group: true,
+        remove: true,
+        ..Default::default()
+    };
+    cluster
+        .faults
+        .update(|f| f.next_receipt_len = Some(1))
+        .await;
+    for _ in 0..2 {
+        let result = engine
+            .submit_upload(opts.clone(), engine.cancel_token())
+            .await;
+        assert!(
+            matches!(&result, Err(EngineError::InvalidResponse(_))),
+            "{result:?}"
+        );
+        assert_eq!(cluster.sent_records().await.len(), 1);
+        for path in &paths {
+            assert!(path.exists() && path.with_extension("thumb").exists());
+        }
+    }
+    let records = engine
+        .storage()
+        .list_app_metadata_prefix("upload_idem:")
+        .await
+        .expect("receipts");
+    assert_eq!(records.len(), 1);
+    let mut record: serde_json::Value = serde_json::from_str(&records[0].1).expect("receipt");
+    assert_eq!(record["completed"], false);
+    // Older versions could save an incomplete response as completed.
+    record["completed"] = true.into();
+    engine
+        .storage()
+        .save_app_metadata(&records[0].0, &record.to_string(), 101)
+        .await
+        .expect("legacy receipt");
+    assert!(matches!(
+        engine
+            .preview_upload(opts.clone(), engine.cancel_token())
+            .await,
+        Err(EngineError::InvalidResponse(_))
+    ));
+    assert!(matches!(
+        engine
+            .submit_upload(opts.clone(), engine.cancel_token())
+            .await,
+        Err(EngineError::InvalidResponse(_))
+    ));
+    assert_eq!(cluster.sent_records().await.len(), 1);
+    let retry = engine
+        .submit_upload(
+            UploadOptions {
+                restart: true,
+                ..opts
+            },
+            engine.cancel_token(),
+        )
+        .await
+        .expect("explicit restart");
+    assert_eq!(retry.uploaded.len(), 2);
+    assert_eq!(cluster.sent_records().await.len(), 2);
+    for path in &paths {
+        assert!(!path.exists() && !path.with_extension("thumb").exists());
+    }
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
+async fn empty_forward_receipt_is_not_a_success() {
+    let cluster = MockTelegramCluster::start().await;
+    cluster.seed_default_e2e().await;
+    let (_tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    cluster
+        .faults
+        .update(|f| f.next_receipt_len = Some(0))
+        .await;
+    let result = engine
+        .submit_forward(
+            ForwardOptions {
+                from: vec!["https://t.me/c/2001/10".to_string()],
+                to: Some("testchannel".into()),
+                mode: ForwardMode::Direct,
+                ..Default::default()
+            },
+            engine.cancel_token(),
+        )
+        .await;
+    assert!(
+        matches!(&result, Err(EngineError::InvalidResponse(_))),
+        "{result:?}"
+    );
+    assert_eq!(cluster.sent_records().await.len(), 1);
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
 async fn up_concurrent_identical_submissions_send_once() {
     let cluster = MockTelegramCluster::start().await;
     cluster
