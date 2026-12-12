@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import signal
+import sqlite3
+import time
+from contextlib import closing
 from typing import TYPE_CHECKING
 
 import pytest
@@ -12,12 +16,77 @@ from helpers_cluster import (
     sha256_bytes,
     sha256_file,
 )
+from helpers_state import find_sqlite_dbs
 
 if TYPE_CHECKING:
     from conftest import Sandbox
     from harness.cli import TdlRunner
 
 pytestmark = pytest.mark.tier2
+
+
+@pytest.mark.parametrize("block_first_write", [True, False])
+def test_upload_receipt_write_failure_does_not_repeat_delivery(
+    runner: TdlRunner, sandbox: Sandbox, block_first_write: bool
+) -> None:
+    source, _ = write_media_file(sandbox.workdir / "receipt.bin", 65536, seed=255)
+    args = ["up", "-p", str(source), "-c", "testchannel", "--rm"]
+    with MultiDcMockCluster() as cluster:
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        (db,) = [p for p in find_sqlite_dbs(sandbox) if p.name == "tdln.sqlite"]
+        with closing(sqlite3.connect(db)) as conn:
+            condition = (
+                "1"
+                if block_first_write
+                else "json_extract(NEW.value_json, '$.completed') = 1"
+            )
+            conn.execute(
+                "CREATE TRIGGER reject_receipt BEFORE INSERT ON app_metadata "
+                f"WHEN NEW.key GLOB 'upload_idem:*' AND {condition} "
+                "BEGIN SELECT RAISE(FAIL, 'simulated receipt write failure'); END"
+            )
+            failed = runner.run(args, env=env)
+            assert failed.returncode != 0
+            assert source.is_file()
+            assert len(cluster.state.sent_media) == (0 if block_first_write else 1)
+            conn.execute("DROP TRIGGER reject_receipt")
+
+        retry = runner.run(args, env=env)
+        if block_first_write:
+            retry.assert_ok()
+            assert not source.exists()
+        else:
+            assert retry.returncode != 0 and "--restart" in retry.stderr
+            assert source.exists()
+        assert len(cluster.state.sent_media) == 1
+
+
+def test_interrupted_send_requires_a_deliberate_restart(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    source, _ = write_media_file(sandbox.workdir / "pending.bin", 65536, seed=256)
+    args = ["up", "-p", str(source), "-c", "testchannel", "--rm"]
+    with MultiDcMockCluster() as cluster:
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        (db,) = [p for p in find_sqlite_dbs(sandbox) if p.name == "tdln.sqlite"]
+        cluster.faults.inject_stall("messages.sendMedia", stall_seconds=15, times=1)
+        proc = runner.spawn(args, env=env)
+        deadline = time.monotonic() + 10
+        with closing(sqlite3.connect(db)) as conn:
+            while not conn.execute(
+                "SELECT 1 FROM app_metadata WHERE key GLOB 'upload_idem:*' "
+                "AND json_extract(value_json, '$.completed') = 0"
+            ).fetchone():
+                assert proc.poll() is None and time.monotonic() < deadline
+                time.sleep(0.02)
+        runner.kill_and_collect(proc, sig=signal.SIGKILL)
+        cluster.faults.clear()
+        retry = runner.run(args, env=env)
+        assert retry.returncode != 0 and "--restart" in retry.stderr
+        assert source.is_file() and not cluster.state.sent_media
+        runner.run([*args, "--restart"], env=env, check=True)
+        assert not source.exists()
+        assert len(cluster.state.sent_media) == 1
 
 
 def test_f20_t2_rm_preserves_local_files_when_send_fails_single_and_group(
@@ -70,6 +139,16 @@ def test_f20_t2_rm_preserves_local_files_when_send_fails_single_and_group(
         assert res_group.returncode != 0
         assert grp_a.exists() and sha256_file(grp_a) == sha_a
         assert grp_b.exists() and sha256_file(grp_b) == sha_b
+
+        # A definite RPC rejection leaves delivery safe to retry without --restart.
+        cluster.faults.clear()
+        runner.run(
+            ["up", "-p", str(single_file), "-c", "testchannel", "--rm"],
+            env=env,
+            check=True,
+        )
+        assert not single_file.exists()
+        assert len(cluster.state.sent_media) == 1
 
 
 def test_f20_t2_flood_wait_on_save_file_part_retries_and_succeeds(

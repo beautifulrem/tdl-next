@@ -3,11 +3,14 @@ mod remove;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tdl_core::{Namespace, TransferId};
-use tdl_protocol::{MessageEntityData, PeerRefData, SendMediaRequest, encode_hex_lower};
+use tdl_protocol::{
+    MessageEntityData, PeerRefData, ProtocolError, SendMediaRequest, encode_hex_lower,
+};
 
 use crate::CancelToken;
 use crate::engine::EngineHandle;
@@ -571,28 +574,81 @@ async fn upload_and_send_batch(
         silent: false,
         items: descriptors,
     };
-    let sent_ids = retry_on_flood_and_slowmode(engine, ctx.target_peer.id, cancel, || {
-        engine.backend().send_media(send_req.clone())
-    })
-    .await?;
-
-    // Remember ambiguous delivery too: a normal retry must not duplicate a partial
-    // album or authorize removal of an unconfirmed source.
-    let delivery = super::verify_delivery(&sent_ids, batch.len());
-    let rec_json = serde_json::to_string(&UploadIdemRecord {
-        completed: delivery.is_ok(),
-        sent_message_ids: sent_ids.clone(),
+    // Make an interrupted send visible even if the process never gets to
+    // persist Telegram's reply. The batch lock covers both receipt writes.
+    let mut record = UploadIdemRecord {
+        completed: false,
+        sent_message_ids: Vec::new(),
         source_identities: batch.iter().map(|item| item.file.identity).collect(),
         thumb_digests: batch
             .iter()
             .map(|i| i.thumb.as_ref().and_then(|t| t.identity.sha256))
             .collect(),
+    };
+    let previous = engine.storage().get_app_metadata(idem_key).await?;
+    let pending = serde_json::to_string(&record).map_err(|e| EngineError::Io(e.to_string()))?;
+    engine
+        .storage()
+        .save_app_metadata(idem_key, &pending, now_unix_ms())
+        .await?;
+
+    let uncertain = AtomicBool::new(false);
+    let send = retry_on_flood_and_slowmode(engine, ctx.target_peer.id, cancel, || async {
+        uncertain.store(true, Ordering::Relaxed);
+        let result = engine.backend().send_media(send_req.clone()).await;
+        if matches!(
+            &result,
+            Err(ProtocolError::PermissionDenied(_)
+                | ProtocolError::InvalidInput(_)
+                | ProtocolError::NotFound(_)
+                | ProtocolError::FloodWait { .. }
+                | ProtocolError::DcFloodWait { .. }
+                | ProtocolError::SlowmodeWait { .. }
+                | ProtocolError::FileReferenceExpired
+                | ProtocolError::ForwardsRestricted
+                | ProtocolError::DropAuthorForbidden)
+        ) {
+            uncertain.store(false, Ordering::Relaxed);
+        }
+        result
     })
-    .map_err(|e| EngineError::Io(e.to_string()))?;
+    .await;
+    let sent_ids = match send {
+        Ok(ids) => ids,
+        Err(err) if !uncertain.load(Ordering::Relaxed) => {
+            // No send started or the server explicitly rejected it. A failed
+            // --restart must not erase the previous attempt's receipt.
+            if let Some(raw) = previous {
+                engine
+                    .storage()
+                    .save_app_metadata(idem_key, &raw, now_unix_ms())
+                    .await?;
+            } else {
+                engine
+                    .storage()
+                    .delete_app_metadata_if(idem_key, &pending)
+                    .await?;
+            }
+            return Err(err);
+        }
+        Err(EngineError::Canceled) => return Err(EngineError::Canceled),
+        Err(err) => {
+            return Err(EngineError::InvalidResponse(format!(
+                "delivery uncertain ({err}). Check the destination before using --restart"
+            )));
+        }
+    };
+    let delivery = super::verify_delivery(&sent_ids, batch.len());
+    record.completed = delivery.is_ok();
+    record.sent_message_ids.clone_from(&sent_ids);
+    let rec_json = serde_json::to_string(&record).map_err(|e| EngineError::Io(e.to_string()))?;
     engine
         .storage()
         .save_app_metadata(idem_key, &rec_json, now_unix_ms())
-        .await?;
+        .await
+        .map_err(|err| EngineError::Storage(format!(
+            "could not save the delivery receipt ({err}). Check the destination before using --restart"
+        )))?;
 
     delivery?;
     Ok(sent_ids)
