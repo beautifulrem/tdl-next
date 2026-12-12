@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use tdl_core::{TransferId, TransferState, TransferTask};
@@ -61,6 +61,33 @@ impl TuiApp {
                 progress_only,
             )
         })
+    }
+
+    /// The event stream has a gap. The engine retains every live task, even
+    /// when enough transfers have finished to evict older terminal updates.
+    pub(super) fn resync_progress(&mut self, snap: EngineSnapshot) {
+        let ids: HashSet<_> = snap.tasks.iter().map(|t| t.task_id).collect();
+        self.live_snapshots.retain(|id, row| {
+            if ids.contains(id)
+                || (!row.state.is_active() && row.state != TransferState::Queued)
+                || (row.active_workers == 0
+                    && row.target_workers == 0
+                    && self.external_transfer_samples.contains_key(id))
+            {
+                return true;
+            }
+            // Don't fall back to a stale running row before the storage poll.
+            if self
+                .persisted_tasks
+                .get(id)
+                .is_some_and(|t| t.state.is_active())
+            {
+                self.persisted_tasks.remove(id);
+            }
+            self.external_transfer_samples.remove(id);
+            false
+        });
+        self.apply_engine_snapshot(snap);
     }
 
     /// Merges an out-of-band engine snapshot without regressing newer live/persisted state.

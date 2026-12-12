@@ -455,6 +455,7 @@ impl TuiApp {
                 self.apply_tdata_imported(req_id, outcome)
             }
             WorkerUpdate::EngineSnapshot(snap) => self.apply_engine_snapshot(*snap),
+            WorkerUpdate::ProgressResync { snapshot, .. } => self.resync_progress(*snapshot),
             WorkerUpdate::TasksLoaded { tasks, .. } => {
                 self.apply_tasks_loaded_at(tasks, Instant::now());
             }
@@ -1743,6 +1744,54 @@ mod tests {
             },
         });
         assert!(!app.dialogs[0].loading);
+    }
+
+    #[test]
+    fn lag_recovery_removes_evicted_local_work_but_preserves_other_processes() {
+        let mut app = TuiApp::new(
+            TuiConfig::default(),
+            TuiTheme::from_mode(TuiColorMode::Mono),
+        );
+        let namespace = Namespace::default();
+        let mut local = TransferTask::new(namespace.clone(), TransferKind::Download, 4096, 1);
+        local.state = TransferState::Running;
+        let mut external = local.clone();
+        external.id = TransferId::new();
+        app.apply_tasks_loaded_at(vec![local.clone(), external.clone()], Instant::now());
+        let mut running = TaskProgressSnapshot {
+            state: TransferState::Running,
+            target_workers: 2,
+            bytes_per_sec: 1000,
+            ..TaskProgressSnapshot::queued(
+                local.id,
+                namespace.clone(),
+                TransferKind::Download,
+                4096,
+                2,
+            )
+        };
+        app.apply_engine_event(EngineEvent::TransferProgress(running.clone()));
+        let snapshot = Box::new(tdl_engine::EngineSnapshot {
+            tasks: Vec::new(),
+            pool: DcPoolTelemetry::default(),
+        });
+        // An ordinary refresh may have been taken before the progress event.
+        app.apply_worker_update(WorkerUpdate::EngineSnapshot(snapshot.clone()));
+        assert_eq!(app.total_speed(), 1000);
+        app.apply_worker_update(WorkerUpdate::ProgressResync {
+            namespace,
+            snapshot,
+        });
+        assert_eq!(app.total_speed(), 0);
+        let rows = app.filtered_active_transfers();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].task_id, external.id);
+        running.task_id = TransferId::new();
+        app.apply_engine_event(EngineEvent::TransferProgress(running));
+        app.apply_tasks_loaded_at(vec![external], Instant::now());
+        assert_eq!(app.filtered_active_transfers().len(), 2);
+        assert_eq!(app.total_speed(), 1000);
+        assert!(!app.live_snapshots.contains_key(&local.id));
     }
 
     #[test]

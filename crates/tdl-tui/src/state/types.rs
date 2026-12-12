@@ -346,6 +346,11 @@ pub enum WorkerUpdate {
     },
     EngineEvent(Box<EngineEvent>),
     EngineSnapshot(Box<EngineSnapshot>),
+    /// First full snapshot after the worker skips a gap in the event stream.
+    ProgressResync {
+        namespace: Namespace,
+        snapshot: Box<EngineSnapshot>,
+    },
     TasksLoaded {
         namespace: Namespace,
         tasks: Vec<TransferTask>,
@@ -454,6 +459,7 @@ impl WorkerUpdate {
         match self {
             Self::SessionChanged { namespace }
             | Self::SessionOpened { namespace }
+            | Self::ProgressResync { namespace, .. }
             | Self::TasksLoaded { namespace, .. }
             | Self::HistoryLoaded { namespace, .. }
             | Self::DialogsLoaded { namespace, .. }

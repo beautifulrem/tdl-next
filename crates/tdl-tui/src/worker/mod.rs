@@ -160,9 +160,23 @@ impl Ctx {
 
     /// Sends the engine's live task progress and pool telemetry.
     pub(super) async fn send_snapshot(&self) {
+        let _order = self.task_refresh.lock().await;
         let snap = self.engine.snapshot().await;
         self.send(WorkerUpdate::EngineSnapshot(Box::new(snap)))
             .await;
+    }
+
+    async fn resync_progress(&self, events: &mut broadcast::Receiver<EngineEvent>) {
+        // Finish older polls before publishing the recovery snapshot. Subscribe
+        // first so events arriving during capture are delivered after it.
+        let _order = self.task_refresh.lock().await;
+        *events = events.resubscribe();
+        let snapshot = Box::new(self.engine.snapshot().await);
+        self.send(WorkerUpdate::ProgressResync {
+            namespace: self.ns.clone(),
+            snapshot,
+        })
+        .await;
     }
 }
 
@@ -232,7 +246,13 @@ impl Worker {
                     self.request_refresh();
                 }
             }
-            Err(broadcast::error::RecvError::Lagged(_)) => self.request_refresh(),
+            Err(broadcast::error::RecvError::Lagged(_)) => {
+                tokio::select! {
+                    _ = self.cancel.cancelled() => return ControlFlow::Break(()),
+                    _ = self.ctx.resync_progress(&mut self.events) => {}
+                }
+                self.request_refresh();
+            }
             Err(broadcast::error::RecvError::Closed) => {
                 return ControlFlow::Break(());
             }

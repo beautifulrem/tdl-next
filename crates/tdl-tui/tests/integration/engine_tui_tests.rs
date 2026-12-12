@@ -560,9 +560,12 @@ async fn offline_closed_endpoint_degrades_gracefully_across_all_views() {
             .expect("draw offline");
     }
 
-    // Simulate RecvError::Lagged recovery via WorkerUpdate::EngineSnapshot.
+    // Simulate RecvError::Lagged recovery.
     let snap = engine.snapshot().await;
-    app.apply_worker_update(WorkerUpdate::EngineSnapshot(Box::new(snap)));
+    app.apply_worker_update(WorkerUpdate::ProgressResync {
+        namespace: Namespace::default(),
+        snapshot: Box::new(snap),
+    });
     app.apply_engine_event(EngineEvent::Error {
         task_id: None,
         message: "simulated offline error".to_string(),
