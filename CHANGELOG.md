@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Downloads now fail before publication if the staging file was replaced or truncated while the writer was open.
 - Switching accounts in a namespace clears the prior owner's transfer history, tasks and resume metadata without removing local files. `recover` refuses to replace account state during an active transfer.
 - Closing a session after `recover` no longer merges the previous account's cached peers into the restored namespace.
 - Known-size downloads verify each recorded chunk before reuse. A damaged middle chunk is fetched again even when the staging file's length and first 4 KiB still match. Recovery also verifies a renamed file before marking the download complete.

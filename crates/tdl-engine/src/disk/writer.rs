@@ -345,6 +345,7 @@ fn disk_writer_actor(
     };
 
     let part_display = paths.part_path.as_path().display().to_string();
+    let mut expected_len = total_size;
     while let Some(cmd) = rx.blocking_recv() {
         match cmd {
             DiskCmd::Write {
@@ -368,6 +369,7 @@ fn disk_writer_actor(
                         file.write_all(&data)
                             .map_err(|e| EngineError::from_io_with_path(&part_display, e))?;
                     }
+                    expected_len = expected_len.max(offset.saturating_add(data.len() as u64));
                     Ok(header.observe_write(offset, &data))
                 })();
                 let _ = reply.send(res);
@@ -380,6 +382,7 @@ fn disk_writer_actor(
                 let res = (|| -> Result<Option<u32>, EngineError> {
                     file.set_len(total_size)
                         .map_err(|e| EngineError::from_io_with_path(&part_display, e))?;
+                    expected_len = total_size;
                     if reset_header {
                         header = HeaderTracker::new(total_size);
                         Ok(None)
@@ -401,7 +404,7 @@ fn disk_writer_actor(
                     paths.final_path = dest;
                     (guard, lock)
                 });
-                let res = finalize_file(file, &paths, overwrite, mtime_unix);
+                let res = finalize_file(file, &paths, expected_len, overwrite, mtime_unix);
                 let _ = reply.send(res);
                 return;
             }
@@ -529,6 +532,7 @@ fn map_core_open_err(path: &str, err: tdl_core::CoreError) -> EngineError {
 fn finalize_file(
     file: File,
     paths: &StagingPaths,
+    expected_len: u64,
     overwrite: bool,
     mtime_unix: Option<i32>,
 ) -> Result<PathBuf, EngineError> {
@@ -545,12 +549,35 @@ fn finalize_file(
     }
     file.sync_all()
         .map_err(|e| EngineError::from_io_with_path(&part_str, e))?;
-    // Close file descriptor explicitly before rename (mandatory on Windows).
-    drop(file);
-
-    paths.part_path.reverify()?;
     paths.final_path.create_parent_dirs_checked()?;
     paths.final_path.reverify()?;
+    paths.part_path.reverify()?;
+
+    // The name we publish must still refer to the file we synced, including after
+    // extension detection. Check identity while the original descriptor is live.
+    let opened = file.metadata()?;
+    let named = std::fs::symlink_metadata(part_p)?;
+    ensure_regular_staging_file(&named, part_p)?;
+    #[cfg(unix)]
+    let same = {
+        use std::os::unix::fs::MetadataExt as _;
+        (opened.dev(), opened.ino()) == (named.dev(), named.ino())
+    };
+    #[cfg(windows)]
+    let same =
+        same_file::Handle::from_file(file.try_clone()?)? == same_file::Handle::from_path(part_p)?;
+    #[cfg(any(unix, windows))]
+    if !same {
+        return Err(EngineError::UnsafePath(format!(
+            "staging file '{part_str}' was replaced"
+        )));
+    }
+    if opened.len() != expected_len || named.len() != expected_len {
+        return Err(EngineError::Integrity(format!(
+            "staging file '{part_str}' changed length before publication (expected {expected_len})"
+        )));
+    }
+    drop(file);
 
     crate::disk::move_file_checked(part_p, final_p, overwrite, || {
         format!(
@@ -602,6 +629,52 @@ mod tests {
             assert!(matches!(err, EngineError::InvalidInput(message) if message.contains(name)));
             assert!(!paths.part_path.as_path().exists());
         }
+    }
+
+    #[tokio::test]
+    async fn finalize_refuses_a_truncated_staging_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths =
+            resolve_download_paths(dir.path(), Path::new("out.bin"), TransferId::new(), false)
+                .expect("paths");
+        let writer = BoundedDiskWriter::open(paths.clone(), 4096, false, &DiskIoConfig::default())
+            .await
+            .expect("open");
+        writer
+            .write_chunk(0, Bytes::from(vec![7; 4096]))
+            .await
+            .expect("write");
+        std::fs::write(paths.part_path.as_path(), b"short").expect("truncate");
+        assert!(matches!(
+            writer.finalize(false, None).await,
+            Err(EngineError::Integrity(_))
+        ));
+        assert!(!paths.final_path.as_path().exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn finalize_refuses_a_replaced_staging_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths =
+            resolve_download_paths(dir.path(), Path::new("out.bin"), TransferId::new(), false)
+                .expect("paths");
+        let writer = BoundedDiskWriter::open(paths.clone(), 4096, false, &DiskIoConfig::default())
+            .await
+            .expect("open");
+        writer
+            .write_chunk(0, Bytes::from(vec![7; 4096]))
+            .await
+            .expect("write");
+        let part = paths.part_path.as_path();
+        std::fs::rename(part, dir.path().join("moved")).expect("move");
+        std::fs::write(part, [4; 4096]).expect("replace");
+        assert!(matches!(
+            writer.finalize(true, None).await,
+            Err(EngineError::UnsafePath(_))
+        ));
+        assert!(!paths.final_path.as_path().exists());
+        assert_eq!(std::fs::read(part).expect("replacement"), [4; 4096]);
     }
 
     #[tokio::test]
