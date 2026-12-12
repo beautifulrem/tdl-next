@@ -508,7 +508,7 @@ class PtySession:
                 "preexec_fn": _setup_ctty,  # TIOCSCTTY on slave_fd requires preexec_fn after setsid
             }
         try:
-            proc = subprocess.Popen(
+            proc = subprocess.Popen[bytes](
                 self.argv, cwd=self.cwd, env=self.env, close_fds=True, **stdio
             )
         except Exception:

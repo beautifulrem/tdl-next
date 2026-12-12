@@ -22,22 +22,25 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.tier2
 
 
-def _read_stderr_until(proc: object, needle: bytes, timeout: float = 10.0) -> bytes:
+def _read_stderr_until(
+    proc: subprocess.Popen[bytes], needle: bytes, timeout: float = 10.0
+) -> bytes:
     import select
 
-    stderr_fd = proc.stderr.fileno()  # type: ignore[attr-defined]
+    assert proc.stderr is not None
+    stderr_fd = proc.stderr.fileno()
     buf = bytearray()
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         rlist, _, _ = select.select([stderr_fd], [], [], 0.05)
         if rlist:
-            chunk = proc.stderr.read1(4096)  # type: ignore[attr-defined]
+            chunk = os.read(stderr_fd, 4096)
             if not chunk:
                 break
             buf.extend(chunk)
             if needle in buf:
                 return bytes(buf)
-        if proc.poll() is not None:  # type: ignore[attr-defined]
+        if proc.poll() is not None:
             break
     raise AssertionError(
         f"Timed out waiting for {needle!r} on stderr; got {bytes(buf)!r}"
