@@ -9,6 +9,12 @@ use crate::CancelToken;
 use crate::error::EngineError;
 use crate::events::{DcCooldownInfo, EngineEvent, EngineEventBus, RateLimitKind};
 
+fn remaining_seconds(duration: Duration) -> u64 {
+    duration
+        .as_secs()
+        .saturating_add(u64::from(duration.subsec_nanos() != 0))
+}
+
 #[derive(Debug, Clone)]
 struct CooldownEntry {
     deadline: Instant,
@@ -84,7 +90,7 @@ impl CooldownRegistry {
             if remaining.is_zero() {
                 continue;
             }
-            let wait_seconds = remaining.as_secs().min(u64::from(u32::MAX)).max(1) as u32;
+            let wait_seconds = remaining_seconds(remaining).min(u64::from(u32::MAX)) as u32;
             bus.emit(make_event(&entry, wait_seconds));
             tokio::select! {
                 () = tokio::time::sleep(remaining) => {}
@@ -174,11 +180,7 @@ fn collect_active_cooldowns<K: Copy>(
                 peer_id,
                 kind: entry.kind,
                 until_ms: entry.until_ms,
-                remaining_seconds: entry
-                    .deadline
-                    .saturating_duration_since(now)
-                    .as_secs()
-                    .max(1),
+                remaining_seconds: remaining_seconds(entry.deadline.saturating_duration_since(now)),
             });
             true
         } else {
@@ -258,6 +260,22 @@ pub(crate) fn flood_retry_budget_exhausted(attempts: &mut u32, max: u32, premium
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remaining_cooldowns_count_partial_seconds() {
+        let now = Instant::now();
+        for (millis, expected) in [(1, 1), (1000, 1), (1001, 2), (4999, 5), (5000, 5)] {
+            let entry = CooldownEntry {
+                deadline: now + Duration::from_millis(millis),
+                until_ms: millis as i64,
+                kind: RateLimitKind::SlowmodeWait,
+            };
+            let map = Mutex::new(HashMap::from([(7201, entry)]));
+            let mut active = Vec::new();
+            collect_active_cooldowns(&map, now, &mut active, |id| (None, Some(id)));
+            assert_eq!(active[0].remaining_seconds, expected);
+        }
+    }
 
     #[test]
     fn premium_flood_waits_never_spend_the_retry_budget() {
