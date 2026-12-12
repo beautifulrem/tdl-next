@@ -360,7 +360,7 @@ impl StorageHandle {
         StorageError,
     > {
         let storage = self.clone();
-        let secrets_load = secrets.clone();
+        let (secrets_load, _cancel_wait) = secrets.for_async_read();
         let ns_load = namespace.clone();
         run_secret_blocking(move || {
             let sec = secrets_load.lock_shared()?;
@@ -396,7 +396,7 @@ impl StorageHandle {
         secrets: &SecretStore,
     ) -> Result<Vec<NamespaceRecord>, StorageError> {
         let storage = self.clone();
-        let secrets = secrets.clone();
+        let (secrets, _cancel_wait) = secrets.for_async_read();
         run_secret_blocking(move || {
             let sec = secrets.lock_shared()?;
             let mut records = storage.read_snapshot_blocking(query_all_namespaces)?;

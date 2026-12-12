@@ -2,9 +2,11 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::time::Duration;
 
 use tdl_core::Namespace;
+use tokio_util::sync::{CancellationToken, DropGuard};
 use zeroize::Zeroizing;
 
 use super::vault::{compute_dir_hash16, resolve_backend};
@@ -190,6 +192,7 @@ pub struct SecretStore {
     pub(super) vault_key_path: PathBuf,
     pub(super) vault_lock_path: PathBuf,
     pub(super) lock: Arc<Mutex<()>>,
+    lock_cancel: Option<CancellationToken>,
     pub(super) status: SecretBackendStatus,
 }
 
@@ -237,20 +240,71 @@ impl SecretStore {
             vault_key_path,
             vault_lock_path,
             lock,
+            lock_cancel: None,
             status,
         })
     }
 
-    fn lock_file_exclusive(&self) -> Result<VaultFileLock, StorageError> {
-        let file = open_secure_rw(&self.vault_lock_path)?;
-        file.lock()?;
-        Ok(VaultFileLock(file))
+    /// Interrupt lock acquisition on shutdown. Once both locks are held, a
+    /// credential write and its SQLite commit or rollback run to completion.
+    #[must_use]
+    pub fn with_lock_cancellation(mut self, cancel: CancellationToken) -> Self {
+        self.lock_cancel = Some(cancel);
+        self
     }
 
-    fn lock_file_shared(&self) -> Result<VaultFileLock, StorageError> {
-        let file = open_secure_rw(&self.vault_lock_path)?;
-        file.lock_shared()?;
-        Ok(VaultFileLock(file))
+    /// A dropped read future can leave a blocking job behind. Only that
+    /// reader should stop waiting, without canceling sibling operations.
+    pub(crate) fn for_async_read(&self) -> (Self, DropGuard) {
+        let cancel = self
+            .lock_cancel
+            .as_ref()
+            .map(CancellationToken::child_token)
+            .unwrap_or_default();
+        (
+            self.clone().with_lock_cancellation(cancel.clone()),
+            cancel.drop_guard(),
+        )
+    }
+
+    fn lock_vault(
+        &self,
+        shared: bool,
+    ) -> Result<(VaultFileLock, MutexGuard<'_, ()>), StorageError> {
+        let Some(cancel) = &self.lock_cancel else {
+            let mutex = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+            let file = open_secure_rw(&self.vault_lock_path)?;
+            if shared {
+                file.lock_shared()?;
+            } else {
+                file.lock()?;
+            }
+            return Ok((VaultFileLock(file), mutex));
+        };
+        // These calls run on a blocking thread. A blocking OS lock would
+        // prevent the runtime from stopping even after the future is gone.
+        while !cancel.is_cancelled() {
+            let mutex = match self.lock.try_lock() {
+                Ok(guard) => Some(guard),
+                Err(TryLockError::Poisoned(err)) => Some(err.into_inner()),
+                Err(TryLockError::WouldBlock) => None,
+            };
+            if let Some(mutex) = mutex {
+                let file = open_secure_rw(&self.vault_lock_path)?;
+                let result = if shared {
+                    file.try_lock_shared()
+                } else {
+                    file.try_lock()
+                };
+                match result {
+                    Ok(()) => return Ok((VaultFileLock(file), mutex)),
+                    Err(std::fs::TryLockError::WouldBlock) => {}
+                    Err(std::fs::TryLockError::Error(err)) => return Err(err.into()),
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        Err(StorageError::Io("credential lock wait canceled".into()))
     }
 
     /// Returns diagnostic backend selection status for `doctor --json` and telemetry.
@@ -288,8 +342,7 @@ impl SecretStore {
     /// Acquires `SecretStore`'s exclusive in-process and cross-process locks for a paired
     /// `SecretStore` + SQLite transaction.
     pub(crate) fn lock_exclusive(&self) -> Result<ExclusiveSecretGuard<'_>, StorageError> {
-        let mutex = self.lock.lock().unwrap_or_else(|p| p.into_inner());
-        let flock = self.lock_file_exclusive()?;
+        let (flock, mutex) = self.lock_vault(false)?;
         Ok(ExclusiveSecretGuard {
             store: self,
             _flock: flock,
@@ -300,8 +353,7 @@ impl SecretStore {
     /// Acquires `SecretStore`'s in-process mutex and shared cross-process lock for a consistent
     /// SQLite snapshot + `SecretStore` read.
     pub(crate) fn lock_shared(&self) -> Result<SharedSecretGuard<'_>, StorageError> {
-        let mutex = self.lock.lock().unwrap_or_else(|p| p.into_inner());
-        let flock = self.lock_file_shared()?;
+        let (flock, mutex) = self.lock_vault(true)?;
         Ok(SharedSecretGuard {
             store: self,
             _flock: flock,
@@ -766,6 +818,42 @@ mod tests {
     use std::sync::Barrier;
 
     use super::*;
+
+    #[test]
+    fn canceled_vault_waits_leave_the_holder_and_other_readers_alone() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cancel = CancellationToken::new();
+        let store = SecretStore::open(dir.path(), SecretBackendMode::EncryptedFileOnly)
+            .expect("open")
+            .with_lock_cancellation(cancel.clone());
+        let held = open_secure_rw(&store.vault_lock_path).expect("open lock");
+        held.lock().expect("hold lock");
+        let (reader, guard) = store.for_async_read();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let writer = store.clone();
+        let done = tx.clone();
+        let read = std::thread::spawn(move || {
+            done.send(reader.lock_shared().is_err())
+                .expect("report read");
+        });
+        let write = std::thread::spawn(move || {
+            tx.send(writer.lock_exclusive().is_err())
+                .expect("report write");
+        });
+        drop(guard);
+        let stopped = rx.recv_timeout(Duration::from_secs(3));
+        assert!(!cancel.is_cancelled());
+        cancel.cancel();
+        let canceled = rx.recv_timeout(Duration::from_secs(3));
+        held.unlock().expect("unlock");
+        read.join().expect("read");
+        write.join().expect("write");
+        assert_eq!(stopped, Ok(true));
+        assert_eq!(canceled, Ok(true));
+        let other =
+            SecretStore::open(dir.path(), SecretBackendMode::EncryptedFileOnly).expect("reopen");
+        let _lock = other.lock_exclusive().expect("reuse lock");
+    }
 
     #[test]
     fn concurrent_load_or_create_serve_token_is_atomic() {

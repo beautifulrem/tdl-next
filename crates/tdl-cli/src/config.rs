@@ -246,8 +246,8 @@ impl BootstrappedEngine {
     }
 }
 
-/// Opens the engine for a command as `preset` describes. `cancel` aborts the startup only;
-/// once the engine is open, commands pass `cancel` to each operation themselves.
+/// Opens the engine for a command as `preset` describes. `cancel` stops startup
+/// and credential lock waits. Commands also pass it to individual operations.
 pub async fn bootstrap(
     app: AppConfig,
     preset: BootstrapPreset,
@@ -274,9 +274,11 @@ pub(crate) async fn open_local_stores(
     };
     let result: Result<SecretStore, CliError> = async {
         let data_dir_secrets = app.data_dir.clone();
+        let lock_cancel = cancel.clone();
         let secrets_fut =
             tokio::task::spawn_blocking(move || -> Result<SecretStore, StorageError> {
-                let auto = SecretStore::open_auto(&data_dir_secrets)?;
+                let auto = SecretStore::open_auto(&data_dir_secrets)?
+                    .with_lock_cancellation(lock_cancel.clone());
                 if auto.status().active_backend == SecretBackendKind::OsKeyring
                     && matches!(
                         auto.list_account_namespaces(),
@@ -284,6 +286,7 @@ pub(crate) async fn open_local_stores(
                     )
                 {
                     SecretStore::open(&data_dir_secrets, SecretBackendMode::EncryptedFileOnly)
+                        .map(|store| store.with_lock_cancellation(lock_cancel))
                 } else {
                     Ok(auto)
                 }

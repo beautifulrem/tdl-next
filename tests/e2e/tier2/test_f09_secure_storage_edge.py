@@ -5,7 +5,10 @@ from __future__ import annotations
 import os
 import re
 import shlex
+import signal
+import subprocess
 import threading
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -25,6 +28,41 @@ if TYPE_CHECKING:
     from harness.cli import TdlRunner
 
 pytestmark = pytest.mark.tier2
+
+
+@pytest.mark.parametrize("name", ["SIGINT", "SIGTERM", "SIGHUP"])
+def test_f09_signal_interrupts_vault_lock_wait(
+    tdl_bin: Path, sandbox: Sandbox, name: str
+) -> None:
+    fcntl = pytest.importorskip("fcntl")
+    sig = getattr(signal, name)
+    data = sandbox.root / "locked"
+    data.mkdir(mode=0o700)
+    path = data / "vault.lock"
+    path.touch(mode=0o600)
+    with path.open("r+b") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        proc = subprocess.Popen(
+            [str(tdl_bin), "account", "ls"],
+            cwd=sandbox.workdir,
+            env=sandbox.env({"TDLN_DATA_DIR": str(data)}),
+            stdin=subprocess.DEVNULL,
+        )
+        try:
+            # The signal handler is installed before SQLite opens.
+            deadline = time.monotonic() + 10
+            while not (data / "tdln.sqlite-wal").exists():
+                assert proc.poll() is None and time.monotonic() < deadline
+                time.sleep(0.01)
+            with pytest.raises(subprocess.TimeoutExpired):
+                proc.wait(timeout=0.15)
+            proc.send_signal(sig)
+            assert proc.wait(timeout=3) == 128 + sig
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
 
 
 def test_f09_t2_loose_umask_does_not_leak_world_readable_secrets(

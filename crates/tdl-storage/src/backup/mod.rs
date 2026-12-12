@@ -136,7 +136,7 @@ impl BackupManager {
         secrets: &SecretStore,
     ) -> Result<NamespaceBackupBundle, StorageError> {
         let storage = storage.clone();
-        let secrets_export = secrets.clone();
+        let (secrets_export, _cancel_wait) = secrets.for_async_read();
         let (namespaces, mut creds_by_ns) = run_secret_blocking(move || {
             let sec = secrets_export.lock_shared()?;
             let namespaces = storage.read_snapshot_blocking(|conn| {
