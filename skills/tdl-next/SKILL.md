@@ -97,6 +97,8 @@ tdln dl --progress-jsonl -u https://t.me/telegram/458 -d ./events -t 1 --jsonl
 tdln up --dry-run -p ./videos -c me --group --include bin --json
 ```
 
+Inspect `side_effects` and `effects_by_flag` before acting; `--dry-run` takes precedence over `--rm`. Never treat discovery as authorization.
+
 Read both pipes concurrently. With `--progress-jsonl`, parse stderr by type (`progress`, `rate_limit`, `resync`, `warning`, `error`); stdout keeps final receipts. With `--json-errors` alone, only the last stderr line on failure is a JSON error. Branch on `exit_code`/`category`/`code`, not `message`. `retryable` is `true` for engine protocol failures and rate limits, not for partial batches; only `rate_limited` carries `retry_after` (integer seconds) — a hint about the failure, not permission to replay a send or deletion; check receipts first. Preview `dry_run_items` are advisory; inspect `failed` and skip counts as well. The final receipt and exit status, not an individual `completed` event, determine success.
 
 ## 4. Export a chat, then batch-download (`chat`)

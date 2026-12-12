@@ -89,6 +89,14 @@ fn capabilities_describes_the_real_cli_without_connecting_or_creating_state() {
             .contains(&Value::from("dl")),
         "download must list the dl alias"
     );
+    assert_eq!(
+        download["side_effects"],
+        serde_json::json!(["download", "write_file"])
+    );
+    assert_eq!(
+        download["effects_by_flag"].get("serve").is_some(),
+        cfg!(feature = "serve")
+    );
     let dargs = download["args"].as_array().expect("download args");
     assert_eq!(
         dargs.iter().find(|a| a["long"] == "dir").expect("dir")["defaults"][0],
@@ -267,6 +275,26 @@ fn scoped_capabilities_resolve_paths_and_aliases_without_siblings() {
             .any(|a| a["long"] == name)
     };
     assert!(has(&up, "path") && has(&up, "json-errors") && !has(&up, "url"));
+    assert_eq!(
+        up["cli"]["side_effects"],
+        serde_json::json!(["upload", "send"])
+    );
+    assert_eq!(
+        up["cli"]["effects_by_flag"]["rm"],
+        serde_json::json!(["upload", "send", "delete"])
+    );
+    assert_eq!(
+        up["cli"]["effects_by_flag"]["dry-run"],
+        serde_json::json!(["read_only"])
+    );
+    assert_eq!(
+        schema(&["ext", "remove"])["cli"]["side_effects"],
+        serde_json::json!(["delete"])
+    );
+    assert_eq!(
+        schema(&["account", "list"])["cli"]["side_effects"],
+        serde_json::json!(["read_only"])
+    );
     assert_eq!(schema(&["chat", "export"])["cli"]["name"], "export");
     assert_eq!(schema(&["account", "list"]), schema(&["account", "ls"]));
     assert!(has(&schema(&["ext", "remove"]), "dry-run"));

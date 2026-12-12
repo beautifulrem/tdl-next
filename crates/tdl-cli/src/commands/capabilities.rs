@@ -55,6 +55,50 @@ fn visible(cmd: &Command) -> bool {
     !cmd.is_hide_set() && cmd.get_name() != "help"
 }
 
+// Describe user-visible operations, not incidental cache or session maintenance.
+fn side_effects(cmd: &Command) -> &'static [&'static str] {
+    match cmd.get_name() {
+        "tdln" | "account" | "chat" | "extension" => &[],
+        "version" | "completion" | "doctor" | "capabilities" | "ls" | "list" => &["read_only"],
+        "download" => &["download", "write_file"],
+        "upload" => &["upload", "send"],
+        "forward" => &["send", "download", "upload"], // clone fallback
+        "export" | "users" | "backup" => &["write_file"],
+        "recover" => &["write_state"],
+        "login" => &["login", "write_state"],
+        "logout" => &["logout", "delete"],
+        "update" => &["download", "replace_binary"],
+        "remove" => &["delete"],
+        "install" | "upgrade" => &["blocked"],
+        "tui" => &[
+            "download",
+            "write_file",
+            "write_state",
+            "logout",
+            "delete",
+            "replace_binary",
+        ],
+        _ => &["unknown"],
+    }
+}
+
+fn effects_by_flag(cmd: &Command) -> Value {
+    let mut flags = json!({});
+    if cmd.get_arguments().any(|a| a.get_long() == Some("dry-run"))
+        && !matches!(cmd.get_name(), "extension" | "install" | "upgrade")
+    {
+        flags["dry-run"] = json!(["read_only"]);
+    }
+    match cmd.get_name() {
+        "upload" => flags["rm"] = json!(["upload", "send", "delete"]),
+        "login" => flags["logout-desktop"] = json!(["login", "write_state", "logout"]),
+        "update" => flags["notify"] = json!(["write_state"]),
+        "download" if cfg!(feature = "serve") => flags["serve"] = json!(["serve"]),
+        _ => {}
+    }
+    flags
+}
+
 fn describe(cmd: &Command, parent: Option<&Command>) -> Value {
     // List inherited globals only once — on the node where they are declared — and never
     // render environment values or command debug output. A scoped subtree's root keeps
@@ -104,6 +148,8 @@ fn describe(cmd: &Command, parent: Option<&Command>) -> Value {
             "login" | "backup" | "recover" | "update" => "may_prompt",
             _ => "none",
         },
+        "side_effects": side_effects(cmd),
+        "effects_by_flag": effects_by_flag(cmd),
         "args": args,
         "subcommands": children,
     })

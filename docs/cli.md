@@ -290,7 +290,7 @@ Unsigned binary extensions are blocked for security. `list` (`ls`) inspects `~/.
 
 ### tdln capabilities
 
-`tdln capabilities --json` (alias `schema`) inspects the compiled command tree locally. `schema_version: 1` includes `features`, `output_modes`, `exit_codes`, and `cli`. Use `tdln schema up` or `tdln capabilities chat export --json` to return just one subtree in `cli`, including inherited flags on its root. Aliases resolve to canonical names. Unknown paths exit `2`. In the full tree global flags appear once where declared. Defaults are declared values, not current environment or configuration. Runtime checks still apply.
+`tdln capabilities --json` (alias `schema`) inspects the compiled command tree locally. `schema_version: 1` includes `features`, `output_modes`, `exit_codes`, and `cli`. Use `tdln schema up` or `tdln capabilities chat export --json` to return just one subtree in `cli`, including inherited flags on its root. Aliases resolve to canonical names. Unknown paths exit `2`. In the full tree global flags appear once where declared. Defaults are declared values, not current environment or configuration. Runtime checks still apply. `side_effects` lists possible user-visible actions, including forwarding's clone fallback. An empty list means select a subcommand. `effects_by_flag` replaces the list by long option name: `up --rm` adds `delete`; `--dry-run` takes precedence and means `read_only`. These labels exclude incidental cache/session maintenance and are not authorization.
 
 ```sh
 tdln dl -f out.json -d ./media --continue --skip-same --dry-run --json --json-errors
