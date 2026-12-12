@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Progress snapshots start a new attempt when the engine claims a task again. A first-chunk failure no longer shows a previous upload's byte count.
 - Desktop import skips missing account files left in the shared index after another account was removed. Unreadable and corrupt accounts still report errors.
 - An unresolved album cleanup blocks automatic resending of a remaining source with the same identity and digest. A replacement at the same path can still be uploaded.
 - Manual npm backfills now use the release tag's own launcher, packaging script, archive naming and checksums, including the original `tdl` binary name.

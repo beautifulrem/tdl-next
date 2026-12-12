@@ -691,20 +691,12 @@ impl TransferKernel {
             TaskClaimOutcome::Claimed { prev_state, task } => {
                 let task = *task;
                 claim_tracker.mark_active();
-                self.pool.bus().emit(EngineEvent::TaskAdded {
-                    task_id: task.id,
-                    namespace: task.namespace.clone(),
-                    kind: task.kind,
-                    total_bytes: total_bytes.unwrap_or(0),
+                self.pool.bus().begin_attempt(
+                    &task,
+                    prev_state,
+                    total_bytes.unwrap_or(0),
                     destination,
-                });
-                self.pool.bus().emit(EngineEvent::TaskStateChanged {
-                    task_id: task.id,
-                    from: Some(prev_state),
-                    to: TransferState::Running,
-                    reason: None,
-                    at_ms: task.updated_at_ms,
-                });
+                );
                 Ok(Some(task))
             }
             TaskClaimOutcome::WrongOwner => Err(EngineError::InvalidInput(format!(

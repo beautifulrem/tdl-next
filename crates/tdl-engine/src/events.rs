@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tdl_core::{Namespace, TransferId, TransferKind, TransferState};
+use tdl_core::{Namespace, TransferId, TransferKind, TransferState, TransferTask};
 use tdl_protocol::AppConfigHints;
 use tokio::sync::broadcast;
 
@@ -251,6 +251,59 @@ impl EngineEventBus {
     /// Subscribes a consumer to the bounded `EngineEvent` broadcast channel.
     pub fn subscribe(&self) -> broadcast::Receiver<EngineEvent> {
         self.tx.subscribe()
+    }
+
+    /// A committed claim starts a new attempt, even for an ID already cached.
+    /// An ordinary duplicate TaskAdded notification carries no such guarantee.
+    pub(crate) fn begin_attempt(
+        &self,
+        task: &TransferTask,
+        previous_state: TransferState,
+        total_bytes: u64,
+        destination: Option<PathBuf>,
+    ) {
+        let mut snapshot = TaskProgressSnapshot::queued(
+            task.id,
+            task.namespace.clone(),
+            task.kind,
+            total_bytes,
+            task.updated_at_ms,
+        );
+        snapshot.state = TransferState::Running;
+        snapshot.bytes_done = task.bitmap.completed_bytes();
+        let mut cache = self.lock_tasks();
+        let previous = cache.entries.insert(
+            task.id,
+            CachedTask {
+                snapshot: snapshot.clone(),
+                last_sent: None,
+                pending: false,
+            },
+        );
+        if previous.is_some() {
+            cache.clear_idle(task.id);
+        }
+        drop(cache);
+        let _ = self.tx.send(EngineEvent::TaskAdded {
+            task_id: task.id,
+            namespace: task.namespace.clone(),
+            kind: task.kind,
+            total_bytes,
+            destination,
+        });
+        let _ = self.tx.send(EngineEvent::TaskStateChanged {
+            task_id: task.id,
+            from: Some(previous_state),
+            to: TransferState::Running,
+            reason: None,
+            at_ms: task.updated_at_ms,
+        });
+        if previous.is_some_and(|old| {
+            old.snapshot.bytes_done != snapshot.bytes_done
+                || old.snapshot.total_bytes != total_bytes
+        }) {
+            let _ = self.tx.send(EngineEvent::TransferProgress(snapshot));
+        }
     }
 
     /// Emits a non-progress event immediately (updating cached task state if applicable).

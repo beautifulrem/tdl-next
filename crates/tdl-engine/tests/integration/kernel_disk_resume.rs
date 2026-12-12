@@ -272,6 +272,65 @@ async fn resuming_upload_with_a_different_path_sends_every_part() {
 }
 
 #[tokio::test]
+async fn restarted_upload_failed_on_first_part_has_fresh_progress() {
+    let cluster = MockTelegramCluster::start().await;
+    let tmp = tempdir().expect("tempdir");
+    let data_dir = tmp.path().join("state");
+    let cfg = EngineConfig {
+        app: AppConfig {
+            data_dir: data_dir.clone(),
+            threads: 1,
+            ..AppConfig::default()
+        },
+        max_chunk_retries: 0,
+        ..EngineConfig::default()
+    };
+    let (engine, backend) = open_engine_with_config_in_dir(&cluster, &data_dir, cfg).await;
+    let path = tmp.path().join("restart.bin");
+    let id = TransferId::new();
+    let mut req = KernelUploadRequest {
+        task_id: Some(id),
+        namespace: Namespace::default(),
+        source_path: path.clone(),
+        upload_name: "restart.bin".into(),
+        mime_type: "application/octet-stream".into(),
+        is_photo: false,
+        caption: String::new(),
+        restart: false,
+        pause_on_cancel: true,
+    };
+    std::fs::write(&path, [1; 4096]).expect("first upload");
+    engine
+        .run_upload(req.clone(), engine.cancel_token())
+        .await
+        .expect("complete first attempt");
+    std::fs::write(&path, [2; 8192]).expect("replacement source");
+    cluster
+        .faults
+        .update(|f| f.drop_tcp_after_save_part_requests = Some(0))
+        .await;
+    req.restart = true;
+    engine
+        .run_upload(req, engine.cancel_token())
+        .await
+        .expect_err("first chunk must fail");
+    let task = engine.get_task(id).await.expect("read").expect("task");
+    assert_eq!(task.state, TransferState::Failed);
+    let live = engine
+        .snapshot()
+        .await
+        .tasks
+        .into_iter()
+        .find(|s| s.task_id == id)
+        .expect("snapshot");
+    assert_eq!(live.state, task.state);
+    assert_eq!((live.bytes_done, live.total_bytes), (0, 8192));
+    assert_eq!(live.chunks_done, 0);
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
 async fn resuming_upload_restarts_after_same_second_source_change() {
     let cluster = MockTelegramCluster::start().await;
     let tmp = tempdir().expect("tempdir");
