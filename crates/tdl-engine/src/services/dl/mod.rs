@@ -24,6 +24,7 @@ use crate::services::{
     resolve_tracked_retry_id,
 };
 use crate::takeout::TakeoutLease;
+use crate::transfer_lock::{transfer_lock_path, try_item_lock};
 use rewrite::{DirStemIndex, compute_dl_task_id, existing_post_rewrite};
 pub use serve::ServeSession;
 pub(crate) use serve::prepare_serve_session;
@@ -105,18 +106,6 @@ struct CandidateItem {
     rel_path: PathBuf,
     final_path: PathBuf,
     det_id: TransferId,
-}
-
-#[derive(Debug)]
-struct PlannedItem {
-    peer_id: i64,
-    msg_id: i32,
-    media: MediaDescriptor,
-    rel_path: PathBuf,
-    det_id: TransferId,
-    task_id: TransferId,
-    restart: bool,
-    _retry_guard: RetryKeyGuard,
 }
 
 fn dl_retry_key(det_id: TransferId) -> String {
@@ -288,8 +277,7 @@ async fn execute_download_plan(
     }
 
     let DownloadCandidates { items, skipped } = candidates;
-    let (planned, mut first_err) =
-        plan_download_items(engine, plan_ctx.opts, items, &skipped, &mut summary, cancel).await?;
+    let (planned, mut first_err) = plan_download_items(items, &skipped, &mut summary, cancel)?;
 
     super::emit_deleted_messages_notice(engine, summary.skipped_deleted, &summary.deleted_ids);
 
@@ -521,19 +509,35 @@ fn destination_exists_error(path: &Path) -> EngineError {
 }
 
 async fn resolve_planned_task_id(
-    engine: &EngineHandle,
-    opts: &DownloadOptions,
+    shared: &DownloadBatchShared,
     cand: &CandidateItem,
     meta_key: &str,
-    terminal_existing: bool,
-    retry_guard: &crate::engine::RetryKeyGuard,
+    retry_guard: &RetryKeyGuard,
 ) -> Result<(TransferId, bool), EngineError> {
-    if opts.restart {
+    let engine = &shared.engine;
+    let terminal_existing = !shared.restart
+        && engine
+            .storage()
+            .get_task(cand.det_id)
+            .await?
+            .is_some_and(|task| task.state.is_terminal());
+    if (shared.restart || terminal_existing) && !shared.overwrite {
+        let path = cand.final_path.clone();
+        let exists = tokio::task::spawn_blocking(move || std::fs::symlink_metadata(path))
+            .await
+            .map_err(|e| EngineError::Io(e.to_string()))?;
+        match exists {
+            Ok(_) => return Err(destination_exists_error(&cand.final_path)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    if shared.restart {
         prepare_restart_for_det_id(
             engine,
             meta_key,
             cand.det_id,
-            &opts.namespace,
+            &shared.namespace,
             TransferKind::Download,
             Some(cand.final_path.as_path()),
             retry_guard,
@@ -545,12 +549,12 @@ async fn resolve_planned_task_id(
         let id = resolve_tracked_retry_id(
             engine,
             meta_key,
-            &opts.namespace,
+            &shared.namespace,
             TransferKind::Download,
             |t| {
                 t.destination.as_deref().is_none_or(|d| {
                     d == dest_path
-                        || (opts.rewrite_ext
+                        || (shared.rewrite.is_some()
                             && t.bitmap.is_complete()
                             && rewrite::is_rewritten_destination(dest_path, d))
                 }) && t.media.as_ref().is_some_and(|m| {
@@ -567,24 +571,23 @@ async fn resolve_planned_task_id(
     }
 }
 
-async fn plan_download_items(
-    engine: &EngineHandle,
-    opts: &DownloadOptions,
+fn plan_download_items(
     candidates: Vec<CandidateItem>,
     skipped: &HashSet<DestCollisionKey>,
     summary: &mut DownloadSummary,
     cancel: &CancelToken,
-) -> Result<(Vec<PlannedItem>, Option<EngineError>), EngineError> {
+) -> Result<(Vec<CandidateItem>, Option<EngineError>), EngineError> {
     if cancel.is_cancelled() {
         return Err(EngineError::Canceled);
     }
     let mut first_err: Option<EngineError> = None;
     let mut seen_dest_paths: HashSet<DestCollisionKey> = HashSet::new();
-    let mut guarded = Vec::with_capacity(candidates.len());
+    let mut planned = Vec::with_capacity(candidates.len());
 
-    // Acquire per-`det_id` RetryKeyGuards BEFORE reading persisted task/destination state so
-    // concurrent `submit_download` calls cannot observe stale state across the check-then-lock gap.
     for cand in candidates {
+        if cancel.is_cancelled() {
+            return Err(EngineError::Canceled);
+        }
         let label = format!("{}/{}", cand.peer_id, cand.msg_id);
         // A path already counted as skipped by `--skip-same` belongs to that item;
         // planning another item onto it would let `--overwrite` clobber a kept file.
@@ -602,76 +605,8 @@ async fn plan_download_items(
             record_failure(summary, &mut first_err, label, err);
             continue;
         }
-        let meta_key = dl_retry_key(cand.det_id);
-        match engine.acquire_retry_key(meta_key.clone(), cand.det_id) {
-            Ok(guard) => guarded.push((cand, meta_key, guard)),
-            Err(err) => record_failure(summary, &mut first_err, label, err),
-        }
+        planned.push(cand);
     }
-
-    if cancel.is_cancelled() {
-        return Err(EngineError::Canceled);
-    }
-    let existing_map = if opts.restart || guarded.is_empty() {
-        std::collections::HashMap::new()
-    } else {
-        let ids: Vec<TransferId> = guarded.iter().map(|(c, _, _)| c.det_id).collect();
-        engine.storage().get_tasks_by_ids(&ids).await?
-    };
-
-    let mut planned = Vec::with_capacity(guarded.len());
-    for (cand, meta_key, retry_guard) in guarded {
-        if cancel.is_cancelled() {
-            return Err(EngineError::Canceled);
-        }
-        let label = format!("{}/{}", cand.peer_id, cand.msg_id);
-        let terminal_existing = !opts.restart
-            && existing_map
-                .get(&cand.det_id)
-                .is_some_and(|existing| existing.state.is_terminal());
-        let dest_exists = if (opts.restart || terminal_existing) && !opts.overwrite {
-            let path = cand.final_path.as_path().to_path_buf();
-            tokio::task::spawn_blocking(move || std::fs::symlink_metadata(&path).is_ok())
-                .await
-                .unwrap_or(false)
-        } else {
-            false
-        };
-        if dest_exists {
-            let err = destination_exists_error(cand.final_path.as_path());
-            record_failure(summary, &mut first_err, label, err);
-            continue;
-        }
-
-        let (task_id, restart) = match resolve_planned_task_id(
-            engine,
-            opts,
-            &cand,
-            &meta_key,
-            terminal_existing,
-            &retry_guard,
-        )
-        .await
-        {
-            Ok(resolved) => resolved,
-            Err(err) => {
-                record_failure(summary, &mut first_err, label, err);
-                continue;
-            }
-        };
-
-        planned.push(PlannedItem {
-            peer_id: cand.peer_id,
-            msg_id: cand.msg_id,
-            media: cand.media,
-            rel_path: cand.rel_path,
-            det_id: cand.det_id,
-            task_id,
-            restart,
-            _retry_guard: retry_guard,
-        });
-    }
-
     Ok((planned, first_err))
 }
 
@@ -680,6 +615,7 @@ struct DownloadBatchShared {
     namespace: Namespace,
     base_dir: PathBuf,
     overwrite: bool,
+    restart: bool,
     rewrite: Option<BatchDestinations>,
     takeout: Option<Arc<TakeoutLease>>,
 }
@@ -687,7 +623,7 @@ struct DownloadBatchShared {
 async fn run_download_batch(
     engine: &EngineHandle,
     opts: &DownloadOptions,
-    (planned, skipped): (Vec<PlannedItem>, HashSet<DestCollisionKey>),
+    (planned, skipped): (Vec<CandidateItem>, HashSet<DestCollisionKey>),
     takeout_lease: Option<Arc<TakeoutLease>>,
     summary: &mut DownloadSummary,
     first_err: &mut Option<EngineError>,
@@ -700,6 +636,7 @@ async fn run_download_batch(
         namespace: opts.namespace.clone(),
         base_dir: opts.dir.clone(),
         overwrite: opts.overwrite,
+        restart: opts.restart,
         // Seed the publication check with every skipped target so a sniffed rewrite can
         // never publish onto a file this batch already decided to keep.
         rewrite: opts
@@ -761,18 +698,41 @@ async fn run_download_batch(
 
 async fn run_download_item(
     shared: Arc<DownloadBatchShared>,
-    item: PlannedItem,
+    item: CandidateItem,
     item_cancel: CancelToken,
 ) -> Result<KernelDownloadResult, EngineError> {
+    // Another process may have started or paused this retry while the item
+    // was queued. Resolve it only now and hold one key through cleanup.
+    let engine = &shared.engine;
+    let meta_key = dl_retry_key(item.det_id);
+    let guard = engine.acquire_retry_key(meta_key.clone(), item.det_id)?;
+    let _lock = if let Some(base) = transfer_lock_path(engine.storage(), engine.config()) {
+        let path = base.with_file_name(format!("tdln.retry.{}.lock", item.det_id));
+        let lock = tokio::task::spawn_blocking(move || try_item_lock(&path))
+            .await
+            .map_err(|e| EngineError::Io(e.to_string()))??;
+        Some(lock.ok_or_else(|| {
+            EngineError::InvalidInput(format!(
+                "task {} already has an active transfer in progress",
+                item.det_id
+            ))
+        })?)
+    } else {
+        None
+    };
+    if item_cancel.is_cancelled() {
+        return Err(EngineError::Canceled);
+    }
+    let (task_id, restart) = resolve_planned_task_id(&shared, &item, &meta_key, &guard).await?;
     let req = KernelDownloadRequest {
-        task_id: Some(item.task_id),
+        task_id: Some(task_id),
         namespace: shared.namespace.clone(),
         media: item.media,
         base_dir: shared.base_dir.clone(),
         relative_path: item.rel_path,
         create_base_dir: true,
         overwrite: shared.overwrite,
-        restart: item.restart,
+        restart,
         pause_on_cancel: true,
         takeout: shared.takeout.clone(),
     };
@@ -780,11 +740,11 @@ async fn run_download_item(
         .engine
         .run_download_with_rewrite(req, shared.rewrite.as_ref(), item_cancel)
         .await;
-    if res.is_ok() && item.task_id != item.det_id {
+    if res.is_ok() && task_id != item.det_id {
         let _ = shared
             .engine
             .storage()
-            .delete_app_metadata_if(&dl_retry_key(item.det_id), &item.task_id.to_string())
+            .delete_app_metadata_if(&meta_key, &task_id.to_string())
             .await;
     }
     res

@@ -3,6 +3,9 @@ from __future__ import annotations
 import json
 import os
 import signal
+import sqlite3
+import time
+from contextlib import closing
 from typing import TYPE_CHECKING
 
 import pytest
@@ -11,7 +14,7 @@ from harness.fixtures import create_symlink_escape_fixture, write_corrupted_file
 from harness.mock_dc_client import FaultRule, MultiDcMockCluster
 from helpers_cluster import bootstrap_authenticated_cluster, seed_file, sha256_file
 from helpers_media import non_part_files, part_files
-from helpers_state import wait_chunks_committed
+from helpers_state import find_sqlite_dbs, wait_chunks_committed
 
 if TYPE_CHECKING:
     from conftest import Sandbox
@@ -433,6 +436,65 @@ def test_f19_t2_template_path_traversal_and_symlink_escape_blocked(
         assert not (secret_file.parent / "pwned.bin").exists()
         assert not (secret_file.parent / "evil.bin").exists()
         assert not non_part_files(out_dir, recursive=True)
+
+
+def test_queued_download_reuses_a_retry_paused_by_another_process(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    out = sandbox.workdir / "queued"
+    with MultiDcMockCluster() as cluster:
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        seed_file(cluster, file_id=19601, msg_id=11, file_name="first.bin")
+        _, expected = seed_file(
+            cluster, file_id=19602, msg_id=12, file_name="retry.bin", size=2 << 20
+        )
+        first = "https://t.me/c/2001/11"
+        retry = "https://t.me/c/2001/12"
+        args = ["dl", "-d", str(out), "-t", "1", "--template", "{{ .FileName }}"]
+        runner.run([*args, "-u", retry], env=env, check=True)
+        (out / "retry.bin").unlink()
+        (database,) = [p for p in find_sqlite_dbs(sandbox) if p.name == "tdln.sqlite"]
+
+        with closing(sqlite3.connect(database)) as db:
+            batch = runner.spawn(
+                [*args, "-u", first, "-u", retry, "-l", "1", "--delay", "2s", "--json"],
+                env=env,
+            )
+            deadline = time.monotonic() + 10
+            while db.execute(
+                "SELECT count(*) FROM tasks WHERE state='completed'"
+            ).fetchone() != (2,):
+                assert batch.poll() is None and time.monotonic() < deadline
+                time.sleep(0.02)
+            # Hold the batch between items until the independent retry is paused.
+            batch.send_signal(signal.SIGSTOP)
+            try:
+                cluster.faults.inject_stall("upload.getFile", stall_seconds=0, times=1)
+                cluster.faults.inject_stall("upload.getFile", stall_seconds=10, times=1)
+                other = runner.spawn([*args, "-u", retry], env=env)
+                wait_chunks_committed(sandbox, out)
+                runner.kill_and_collect(
+                    other, sig=signal.SIGINT, timeout=15
+                ).assert_exit(130)
+                (paused,) = db.execute(
+                    "SELECT id FROM tasks WHERE state='paused'"
+                ).fetchall()
+                committed = wait_chunks_committed(sandbox, out)
+                cluster.faults.clear()
+            finally:
+                batch.send_signal(signal.SIGCONT)
+            stdout, stderr = batch.communicate(timeout=20)
+            assert batch.returncode == 0, stderr
+            completed = json.loads(stdout)["completed"]
+            assert [item["resumed_bytes"] for item in completed] == [0, committed]
+            assert sha256_file(out / "retry.bin") == expected
+            assert db.execute(
+                "SELECT state FROM tasks WHERE id=?", paused
+            ).fetchone() == ("completed",)
+            assert not part_files(out)
+            assert not db.execute(
+                "SELECT 1 FROM app_metadata WHERE key GLOB 'dl_retry:*'"
+            ).fetchone()
 
 
 def test_f19_t2_sigkill_continue_and_restart_resume(
