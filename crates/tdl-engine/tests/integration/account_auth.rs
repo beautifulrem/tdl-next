@@ -590,6 +590,75 @@ async fn auth_tdata_import_refused_when_namespace_already_signed_in() {
 }
 
 #[tokio::test]
+async fn stale_logged_in_engine_cannot_send_or_log_out_a_replacement() {
+    let cluster = MockTelegramCluster::start().await;
+    cluster.seed_default_e2e().await;
+    let (tmp, engine, backend) = setup_engine_with_session(
+        cluster.build_unauthed_client_session(),
+        &cluster,
+        AppConfig::default(),
+    )
+    .await;
+    let token = engine.login_code_start("+15550001001").await.expect("code");
+    let LoginStepOutcome::Success(info) = engine
+        .login_code_complete(&token, "12345")
+        .await
+        .expect("login")
+    else {
+        panic!("expected login");
+    };
+    let ns = Namespace::default();
+    let other = tdl_storage::StorageHandle::open_in_dir(&tmp.path().join("state"))
+        .await
+        .expect("second process");
+    other
+        .save_session_split_with_proxy(
+            engine.secrets(),
+            &ns,
+            &AppProfile::desktop(),
+            (Some(info.user_id), None),
+            &cluster.build_client_session().export_snapshot(),
+            101,
+        )
+        .await
+        .expect("replace even with the same owner");
+    let source = tmp.path().join("keep.bin");
+    fs::write(&source, b"original").expect("source");
+    let upload = engine
+        .submit_upload(
+            tdl_engine::UploadOptions {
+                paths: vec![source.clone()],
+                remove: true,
+                ..Default::default()
+            },
+            engine.cancel_token(),
+        )
+        .await;
+    let logout = engine.logout(None).await;
+    assert!(upload.is_err_and(|e| e.to_string().contains("changed")));
+    assert!(logout.is_err_and(|e| e.to_string().contains("changed")));
+    assert!(source.exists() && cluster.sent_records().await.is_empty());
+    assert!(
+        other
+            .list_tasks(Some(&ns), None)
+            .await
+            .expect("tasks")
+            .is_empty()
+    );
+    assert_eq!(
+        engine
+            .secrets()
+            .load_account(&ns)
+            .expect("still signed in")
+            .user_id,
+        Some(info.user_id)
+    );
+    other.shutdown().await.expect("shutdown peer");
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
 async fn delayed_logout_cannot_purge_a_new_session_in_the_same_namespace() {
     use tokio::sync::Notify;
     #[derive(Default)]

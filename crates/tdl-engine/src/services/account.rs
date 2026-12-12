@@ -158,7 +158,7 @@ pub(crate) async fn logout(
         .cloned()
         .unwrap_or_else(|| engine.config().app.namespace.clone());
 
-    let revision = engine.storage().session_revision(&target_ns).await?;
+    let revision = engine.checked_revision(&target_ns).await?;
     let in_sqlite = engine.storage().get_namespace(&target_ns).await?.is_some();
     let secrets = engine.secrets().clone();
     let ns_probe = target_ns.clone();

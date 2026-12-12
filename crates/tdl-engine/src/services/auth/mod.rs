@@ -287,9 +287,9 @@ async fn persist_auth_session(
     let profile = &engine.config().app.app_profile;
     let now_ms = now_unix_ms();
 
-    persist_snapshot_and_profile(engine, profile, &snapshot, outcome.clone(), now_ms).await?;
-
-    engine.bind_peer_owner(Some(outcome.user_id));
+    let revision =
+        persist_snapshot_and_profile(engine, profile, &snapshot, outcome.clone(), now_ms).await?;
+    engine.bind_session(Some(outcome.user_id), revision);
     Ok(AuthSessionInfo {
         namespace: ns.clone(),
         user_id: outcome.user_id,
@@ -307,7 +307,7 @@ pub(super) async fn persist_snapshot_and_profile(
     snapshot: &SessionSnapshot,
     profile: AuthOutcome,
     now_ms: i64,
-) -> Result<(), EngineError> {
+) -> Result<tdl_storage::SessionRevision, EngineError> {
     let proxy_password = extract_proxy_password(&engine.config().app.proxy);
     engine
         .storage()
@@ -319,8 +319,8 @@ pub(super) async fn persist_snapshot_and_profile(
             snapshot,
             now_ms,
         )
-        .await?;
-    Ok(())
+        .await
+        .map_err(EngineError::from)
 }
 
 pub(crate) fn extract_proxy_password(proxy: &ProxyConfig) -> Option<Zeroizing<String>> {

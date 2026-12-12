@@ -33,6 +33,7 @@ impl EngineHandle {
             &cancel,
         )
         .await?;
+        self.ensure_current_session().await?;
         crate::services::dl::submit_download(self, opts, cancel, None).await
     }
 
@@ -45,6 +46,7 @@ impl EngineHandle {
         opts: DownloadOptions,
         cancel: CancelToken,
     ) -> Result<(Vec<DownloadPreviewItem>, DownloadSummary), EngineError> {
+        self.ensure_current_session().await?;
         let mut items = Vec::new();
         let summary =
             crate::services::dl::submit_download(self, opts, cancel, Some(&mut items)).await?;
@@ -58,6 +60,7 @@ impl EngineHandle {
         takeout: bool,
         cancel: &CancelToken,
     ) -> Result<ServeSession, EngineError> {
+        self.ensure_current_session().await?;
         crate::services::dl::prepare_serve_session(self, sources, takeout, cancel).await
     }
 
@@ -73,6 +76,7 @@ impl EngineHandle {
             &cancel,
         )
         .await?;
+        self.ensure_current_session().await?;
         crate::services::up::submit_upload(self, opts, cancel, None).await
     }
 
@@ -84,6 +88,7 @@ impl EngineHandle {
         opts: UploadOptions,
         cancel: CancelToken,
     ) -> Result<(Vec<UploadPreviewItem>, UploadSummary), EngineError> {
+        self.ensure_current_session().await?;
         let mut items = Vec::new();
         let summary =
             crate::services::up::submit_upload(self, opts, cancel, Some(&mut items)).await?;
@@ -98,6 +103,7 @@ impl EngineHandle {
         cancel: CancelToken,
     ) -> Result<ForwardSummary, EngineError> {
         if opts.dry_run {
+            self.ensure_current_session().await?;
             return crate::services::forward::submit_forward(self, opts, cancel).await;
         }
         let _transfer_lock = acquire_shared_transfer_lock(
@@ -105,6 +111,7 @@ impl EngineHandle {
             &cancel,
         )
         .await?;
+        self.ensure_current_session().await?;
         crate::services::forward::submit_forward(self, opts, cancel).await
     }
 

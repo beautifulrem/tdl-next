@@ -8,7 +8,8 @@ use tdl_protocol::{
     GrammersBackend, MediaPool, MtprotoBackend, TakeoutConfig, TakeoutSessionId, TdlSession,
 };
 use tdl_storage::{
-    CachedPeerRecord, ReconcileReport, SecretStore, StorageHandle, TaskStateUpdateOutcome,
+    CachedPeerRecord, ReconcileReport, SecretStore, SessionRevision, StorageHandle,
+    TaskStateUpdateOutcome,
 };
 use tokio::sync::{Mutex, broadcast, watch};
 
@@ -156,7 +157,7 @@ pub(crate) struct EngineInner {
     pub(crate) kernel: TransferKernel,
     pub(crate) bus: EngineEventBus,
     pub(crate) root_cancel: CancelToken,
-    peer_owner: StdMutex<Option<i64>>,
+    session_binding: StdMutex<Option<(Option<i64>, SessionRevision)>>,
     active_tasks: StdMutex<HashMap<TransferId, ActiveTaskEntry>>,
     active_download_paths: StdMutex<HashSet<DestCollisionKey>>,
     active_retry_keys: StdMutex<HashSet<String>>,
@@ -231,7 +232,7 @@ impl EngineHandle {
                 kernel,
                 bus,
                 root_cancel: CancelToken::new(),
-                peer_owner: StdMutex::new(None),
+                session_binding: StdMutex::new(None),
                 active_tasks: StdMutex::new(HashMap::new()),
                 active_download_paths: StdMutex::new(HashSet::new()),
                 active_retry_keys: StdMutex::new(HashSet::new()),
@@ -253,10 +254,10 @@ impl EngineHandle {
         opts: OpenNamespaceOptions,
         cancel: &CancelToken,
     ) -> Result<(Self, Arc<GrammersBackend>), EngineError> {
-        let loaded = tokio::select! {
+        let (loaded, revision) = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(EngineError::Canceled),
-            res = storage.load_session_rehydrated(&secrets, &config.app.namespace) => res?,
+            res = storage.load_session_with_revision(&secrets, &config.app.namespace) => res?,
         };
         let peer_owner = loaded.as_ref().and_then(|(_, creds)| creds.user_id);
         let session = match loaded {
@@ -328,7 +329,7 @@ impl EngineHandle {
         };
         match res {
             Ok(engine) => {
-                engine.bind_peer_owner(peer_owner);
+                engine.bind_session(peer_owner, revision);
                 Ok((engine, backend))
             }
             Err(err) => {
@@ -416,12 +417,46 @@ impl EngineHandle {
     }
 
     // Only a loaded session or a successful login on this backend can establish ownership.
-    pub(crate) fn bind_peer_owner(&self, owner: Option<i64>) {
+    pub(crate) fn bind_session(&self, owner: Option<i64>, revision: SessionRevision) {
         *self
             .inner
-            .peer_owner
+            .session_binding
             .lock()
-            .unwrap_or_else(|p| p.into_inner()) = owner;
+            .unwrap_or_else(|p| p.into_inner()) = Some((owner, revision));
+    }
+
+    pub(crate) async fn checked_revision(
+        &self,
+        ns: &tdl_core::Namespace,
+    ) -> Result<SessionRevision, EngineError> {
+        let current = self.storage().session_revision(ns).await?;
+        if ns == &self.config().app.namespace
+            && self
+                .inner
+                .session_binding
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+                .is_some_and(|(_, loaded)| loaded != &current)
+        {
+            return Err(EngineError::InvalidInput(format!(
+                "session for namespace '{ns}' changed; reopen the account before continuing"
+            )));
+        }
+        Ok(current)
+    }
+
+    pub(crate) async fn ensure_current_session(&self) -> Result<(), EngineError> {
+        if self
+            .inner
+            .session_binding
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some()
+        {
+            self.checked_revision(&self.config().app.namespace).await?;
+        }
+        Ok(())
     }
 
     /// Best-effort persistence of peers resolved into the backend session during this process.
@@ -430,11 +465,13 @@ impl EngineHandle {
     /// for namespaces without an authorized account record.
     pub async fn persist_resolved_peers(&self) {
         let ns = &self.inner.config.app.namespace;
-        let owner = *self
+        let owner = self
             .inner
-            .peer_owner
+            .session_binding
             .lock()
-            .unwrap_or_else(|p| p.into_inner());
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(|(owner, _)| *owner);
         let Some(owner) = owner else {
             return;
         };
@@ -445,7 +482,7 @@ impl EngineHandle {
                 return;
             }
         };
-        if snapshot.peers.is_empty() {
+        if snapshot.peers.is_empty() || self.ensure_current_session().await.is_err() {
             return;
         }
         let peers = snapshot.peers.iter().map(CachedPeerRecord::from).collect();

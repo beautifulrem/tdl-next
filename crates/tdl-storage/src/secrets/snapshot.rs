@@ -11,7 +11,8 @@ use zeroize::Zeroizing;
 use super::{AccountCredentials, SecretStore, run_secret_blocking};
 use crate::error::StorageError;
 use crate::handle::StorageHandle;
-use crate::models::{CachedPeerRecord, DcEndpointRecord, SessionRevision, revision_key};
+use crate::models::{CachedPeerRecord, DcEndpointRecord, SessionRevision};
+use crate::queries::query_session_revision;
 use crate::queries::{query_dc_endpoints, query_namespace, query_peers, query_updates_state};
 use crate::writer::{PreparedSessionMeta, SessionWrite};
 
@@ -238,6 +239,7 @@ impl StorageHandle {
 
         self.persist_session(secrets, namespace, creds, meta, None, now_ms)
             .await
+            .map(drop)
     }
 
     /// Writes the profile and credentials for a newly authorized session. A login
@@ -250,7 +252,7 @@ impl StorageHandle {
         account_ctx: (tdl_protocol::AuthOutcome, Option<Zeroizing<String>>),
         snapshot: &SessionSnapshot,
         now_ms: i64,
-    ) -> Result<(), StorageError> {
+    ) -> Result<SessionRevision, StorageError> {
         let (profile, proxy_password) = account_ctx;
         let (creds, meta) = split_session_snapshot(
             namespace.clone(),
@@ -271,7 +273,7 @@ impl StorageHandle {
         meta: SessionNonSecretMetadata,
         login: Option<tdl_protocol::AuthOutcome>,
         now_ms: i64,
-    ) -> Result<(), StorageError> {
+    ) -> Result<SessionRevision, StorageError> {
         let mut prepared = PreparedSessionMeta {
             app_kind: creds.app_kind.clone(),
             api_id: Some(creds.app_id),
@@ -329,7 +331,7 @@ impl StorageHandle {
                 }
                 return Err(err);
             }
-            Ok(())
+            storage.read_snapshot_blocking(|conn| query_session_revision(conn, &namespace))
         })
         .await
     }
@@ -340,33 +342,52 @@ impl StorageHandle {
         secrets: &SecretStore,
         namespace: &Namespace,
     ) -> Result<Option<(SessionSnapshot, AccountCredentials)>, StorageError> {
+        Ok(self.load_session_with_revision(secrets, namespace).await?.0)
+    }
+
+    /// Read the revision and session together while the shared credential lock is held.
+    pub async fn load_session_with_revision(
+        &self,
+        secrets: &SecretStore,
+        namespace: &Namespace,
+    ) -> Result<
+        (
+            Option<(SessionSnapshot, AccountCredentials)>,
+            SessionRevision,
+        ),
+        StorageError,
+    > {
         let storage = self.clone();
         let secrets_load = secrets.clone();
         let ns_load = namespace.clone();
         run_secret_blocking(move || {
             let sec = secrets_load.lock_shared()?;
             let ns_str = ns_load.to_string();
-            let meta = storage.read_snapshot_blocking(|conn| {
+            let (meta, revision) = storage.read_snapshot_blocking(|conn| {
+                let revision = query_session_revision(conn, &ns_load)?;
                 let Some(ns_rec) = query_namespace(conn, &ns_str)? else {
-                    return Ok(None);
+                    return Ok((None, revision));
                 };
-                Ok(Some(SessionNonSecretMetadata {
-                    home_dc: ns_rec.home_dc,
-                    dc_endpoints: query_dc_endpoints(conn, &ns_str)?,
-                    updates_state: query_updates_state(conn, &ns_str)?.unwrap_or_default(),
-                    peers: query_peers(conn, &ns_str)?,
-                }))
+                Ok((
+                    Some(SessionNonSecretMetadata {
+                        home_dc: ns_rec.home_dc,
+                        dc_endpoints: query_dc_endpoints(conn, &ns_str)?,
+                        updates_state: query_updates_state(conn, &ns_str)?.unwrap_or_default(),
+                        peers: query_peers(conn, &ns_str)?,
+                    }),
+                    revision,
+                ))
             })?;
             let Some(meta) = meta else {
-                return Ok(None);
+                return Ok((None, revision));
             };
             let creds = match sec.load_account(&ns_load) {
                 Ok(c) => c,
-                Err(StorageError::SecretNotFound(_)) => return Ok(None),
+                Err(StorageError::SecretNotFound(_)) => return Ok((None, revision)),
                 Err(e) => return Err(e),
             };
             let snapshot = rehydrate_session_snapshot(&creds, meta)?;
-            Ok(Some((snapshot, creds)))
+            Ok((Some((snapshot, creds)), revision))
         })
         .await
     }
@@ -376,10 +397,11 @@ impl StorageHandle {
         &self,
         namespace: &Namespace,
     ) -> Result<SessionRevision, StorageError> {
-        Ok(SessionRevision {
-            namespace: namespace.clone(),
-            value: self.get_app_metadata(&revision_key(namespace)).await?,
-        })
+        let namespace = namespace.clone();
+        self.inner
+            .read_pool
+            .query(move |conn| query_session_revision(conn, &namespace))
+            .await
     }
 
     /// Remove the original session only if no login or restore has replaced it.
@@ -421,9 +443,9 @@ impl StorageHandle {
                 let sec = secrets.lock_exclusive()?;
                 if let Some(expected) = expected {
                     let actual = storage_inner.read_snapshot_blocking(|conn| {
-                        crate::queries::query_app_metadata(conn, &revision_key(&namespace))
+                        query_session_revision(conn, &namespace)
                     })?;
-                    if expected.value != actual {
+                    if expected != actual {
                         return Err(tdl_core::CoreError::InvalidConfig(format!(
                             "session for namespace '{namespace}' changed during logout; local state was preserved"
                         )).into());

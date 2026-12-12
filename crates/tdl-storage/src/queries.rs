@@ -254,6 +254,24 @@ pub(crate) fn query_updates_state(
     }
 }
 
+pub(crate) fn query_session_revision(
+    conn: &Connection,
+    namespace: &Namespace,
+) -> Result<crate::SessionRevision, StorageError> {
+    let mut value = query_app_metadata(conn, &crate::models::revision_key(namespace))?;
+    // Older databases lack revision markers. Distinguish a loaded legacy account
+    // from a namespace that has since been purged.
+    if value.is_none()
+        && let Some(user) = query_namespace(conn, namespace.as_str())?.and_then(|r| r.user_id)
+    {
+        value = Some(format!("legacy:{user}"));
+    }
+    Ok(crate::SessionRevision {
+        namespace: namespace.clone(),
+        value,
+    })
+}
+
 pub(crate) fn query_app_metadata(
     conn: &Connection,
     key: &str,

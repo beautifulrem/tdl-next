@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- A terminal holding an older session refuses transfers and logout after another process replaces that session, even for the same account.
 - CLI discovery reports possible Desktop session file deletion during login, transfer cleanup during recovery, and login support in the TUI.
 - Chat downloads require a visible media selection. Refreshing a chat no longer lets `d` or Enter download a stale message.
 - Queue refreshes, startup reconciliation and staging cleanup exclude completed and canceled tasks in SQLite before decoding media and progress.

@@ -125,14 +125,6 @@ pub(crate) async fn recover(
             "cannot recover accounts while transfers or another recovery are active".into(),
         ));
     };
-    // The backend predates the import. Do not merge its cached peers into a restored
-    // snapshot at shutdown, even if it belongs to the same user.
-    if bundle
-        .namespaces
-        .contains_key(engine.config().app.namespace.as_str())
-    {
-        engine.bind_peer_owner(None);
-    }
     // The import can outlive a cancelled CLI request. Keep its lock through commit or rollback.
     let engine = engine.clone();
     tokio::spawn(async move {

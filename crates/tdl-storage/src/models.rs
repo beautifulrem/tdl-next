@@ -41,8 +41,8 @@ pub struct StorageMetrics {
     pub wal_checkpoint_count: u64,
 }
 
-/// Identifies the session observed before a potentially slow remote logout.
-#[derive(Debug)]
+/// Identifies the session loaded by an engine or observed before a remote logout.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionRevision {
     pub(crate) namespace: Namespace,
     pub(crate) value: Option<String>,

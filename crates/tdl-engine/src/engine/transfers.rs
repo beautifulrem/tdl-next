@@ -448,6 +448,7 @@ impl EngineHandle {
                     &ctrl.cancel,
                 )
                 .await?;
+                self.ensure_current_session().await?;
                 op(Arc::clone(&ctrl), Arc::clone(&claim_tracker)).await
             });
             tokio::select! {
