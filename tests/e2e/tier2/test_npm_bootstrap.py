@@ -11,7 +11,9 @@ pytestmark = pytest.mark.tier2
 SCRIPT = Path(__file__).resolve().parents[3] / "scripts" / "npm-bootstrap.sh"
 
 
-def bootstrap(tmp_path: Path, name: str, version: str) -> tuple[int, list[str]]:
+def bootstrap(
+    tmp_path: Path, name: str, version: str, trust: str = "configured"
+) -> tuple[int, list[str]]:
     tools = tmp_path / "bin"
     tools.mkdir()
     for tool in ("jq", "sort", "grep"):
@@ -26,11 +28,21 @@ case "$1" in
   --version) echo 11.21.3 ;;
   whoami) echo owner ;;
   view)
-    if [[ "$2" == tdl-next ]]; then echo E404 >&2; exit 1; fi
+    if [[ "$2" == tdl-next && "$TRUST" == configured ]]; then echo E404 >&2; exit 1; fi
     echo "$2" ;;
   publish) echo "publish $2" >> changes ;;
   trust)
     if [[ "$2" == list ]]; then
+      case "$TRUST" in
+        offline) exit 1 ;;
+        malformed) echo invalid; exit 0 ;;
+        mismatched)
+          echo '{"type":"github","repository":"wrong/repo","file":"npm-publish.yml","permissions":["createPackage"]}'
+          exit 0 ;;
+        staging)
+          echo '{"type":"github","repository":"beautifulrem/tdl-next","file":"npm-publish.yml","permissions":["createStagedPackage"]}'
+          exit 0 ;;
+      esac
       if [[ "$3" == tdl-next ]]; then exit 0; fi
       echo '{"type":"github","repository":"beautifulrem/tdl-next","file":"npm-publish.yml","permissions":["createPackage"]}'
     else
@@ -51,7 +63,7 @@ esac
     result = subprocess.run(
         ["/bin/bash", str(SCRIPT)],
         cwd=tmp_path,
-        env={"PATH": str(tools), "STAGE_DIR": str(package.parent)},
+        env={"PATH": str(tools), "STAGE_DIR": str(package.parent), "TRUST": trust},
         timeout=10,
         check=False,
     )
@@ -73,3 +85,10 @@ def test_first_publish_only_creates_missing_packages(tmp_path: Path):
         0,
         [f"publish {tmp_path}/stage/tdl-next", "trust tdl-next"],
     )
+
+
+@pytest.mark.parametrize("trust", ["offline", "malformed", "mismatched", "staging"])
+def test_unverified_publisher_prevents_changes(tmp_path: Path, trust: str):
+    status, changes = bootstrap(tmp_path, "tdl-next", "1.2.0", trust)
+    assert status != 0
+    assert changes == []

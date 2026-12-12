@@ -45,13 +45,36 @@ if ! user="$(npm whoami 2>/dev/null)"; then
 fi
 echo "npm user: $user"
 
-echo "== 1/2 First publish of packages missing from the registry"
+# npm prints one JSON object per configured publisher, or nothing for a new one.
+publisher_status() {
+  npm trust list "$1" --json | jq -sr --arg repo "$REPO" --arg file "$WORKFLOW" '
+    flatten |
+    if length == 0 then "missing"
+    elif any(.type == "github" and .repository == $repo and .file == $file
+             and (.environment // "") == ""
+             and (.permissions | arrays | index("createPackage") != null))
+    then "configured"
+    else "conflict"
+    end'
+}
+
+echo "== Check staged packages and existing publishers"
 missing=()
+unconfigured=()
 version=""
 for pkg in "${PACKAGES[@]}"; do
   dir="$STAGE_DIR/$pkg"
   if view_out="$(npm view "$pkg" name 2>&1)"; then
     echo "$pkg already exists on npm; skipping publish."
+    publisher="$(publisher_status "$pkg")"
+    case "$publisher" in
+      configured) echo "$pkg already trusts $REPO / $WORKFLOW." ;;
+      missing) unconfigured+=("$pkg") ;;
+      *)
+        echo "Check the existing publisher with npm trust list $pkg before retrying." >&2
+        exit 1
+        ;;
+    esac
     continue
   elif ! grep -Fq "E404" <<< "$view_out"; then
     echo "Failed to query npm registry for $pkg:" >&2
@@ -73,9 +96,10 @@ for pkg in "${PACKAGES[@]}"; do
   fi
   version="$staged"
   missing+=("$pkg")
+  unconfigured+=("$pkg")
 done
 
-# Validate every missing package before the first registry write.
+echo "== 1/2 First publish of packages missing from the registry"
 if (( ${#missing[@]} )); then
   for pkg in "${missing[@]}"; do
     echo "Publishing $pkg@$version..."
@@ -84,13 +108,10 @@ if (( ${#missing[@]} )); then
 fi
 
 echo "== 2/2 Trust $REPO / $WORKFLOW as the publisher"
-for pkg in "${PACKAGES[@]}"; do
-  trust_out="$(npm trust list "$pkg" 2>/dev/null || true)"
-  if grep -Fq -- "$WORKFLOW" <<< "$trust_out"; then
-    echo "$pkg already trusts $WORKFLOW; skipping."
-    continue
-  fi
-  npm trust github "$pkg" --file "$WORKFLOW" --repository "$REPO" --allow-publish --yes
-done
+if (( ${#unconfigured[@]} )); then
+  for pkg in "${unconfigured[@]}"; do
+    npm trust github "$pkg" --file "$WORKFLOW" --repository "$REPO" --allow-publish --yes
+  done
+fi
 
 echo "Done. Verify with: npm view tdl-next dist-tags"
