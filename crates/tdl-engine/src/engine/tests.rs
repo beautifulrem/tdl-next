@@ -227,6 +227,19 @@ async fn bound_session_cannot_use_another_namespaces_upload_receipt() {
         engine.submit_forward(ForwardOptions { dry_run: true, ..Default::default() }, engine.cancel_token()).await,
         Err(EngineError::InvalidInput(reason)) if reason.contains("namespace")
     ));
+    let mut foreign = TransferTask::new(Namespace::default(), TransferKind::Download, 4096, 10);
+    foreign.state = TransferState::Paused;
+    engine
+        .storage()
+        .upsert_task(&foreign)
+        .await
+        .expect("foreign task");
+    assert!(engine.get_task(foreign.id).await.is_err());
+    assert!(engine.cancel_task(foreign.id).await.is_err());
+    assert_eq!(
+        engine.storage().get_task(foreign.id).await.expect("read"),
+        Some(foreign)
+    );
     assert!(
         engine
             .storage()

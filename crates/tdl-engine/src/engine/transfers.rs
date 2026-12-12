@@ -133,6 +133,7 @@ impl<'a> ActiveTaskGuard<'a> {
                     inner: Arc::clone(self.inner),
                     task_id: self.task_id,
                     done: Some(done_tx),
+                    _locks: self.transfer_lock.take(),
                 },
             ))
         } else {
@@ -186,6 +187,7 @@ impl Drop for ActiveTaskGuard<'_> {
                 inner: Arc::clone(self.inner),
                 task_id,
                 done: Some(tx),
+                _locks: None,
             };
             let engine = EngineHandle {
                 inner: Arc::clone(self.inner),
@@ -500,7 +502,7 @@ impl EngineHandle {
         if phase == ClaimPhase::Unclaimed {
             if let Some((to, reason, transition_guard)) = registration.release_unclaimed(&ctrl) {
                 match self
-                    .set_idle_task_state(task_id, to, reason, transition_guard)
+                    .set_idle_task_state(task_id, to, reason, transition_guard, Some(&namespace))
                     .await
                 {
                     // The runner never claimed a row. Another process may own it or

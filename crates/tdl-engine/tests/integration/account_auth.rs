@@ -614,6 +614,8 @@ async fn auth_tdata_import_refused_when_namespace_already_signed_in() {
 
 #[tokio::test]
 async fn stale_logged_in_engine_cannot_send_or_log_out_a_replacement() {
+    use tdl_core::{TransferKind, TransferState, TransferTask};
+
     let cluster = MockTelegramCluster::start().await;
     cluster.seed_default_e2e().await;
     let (tmp, engine, backend) = setup_engine_with_session(
@@ -698,6 +700,31 @@ async fn stale_logged_in_engine_cannot_send_or_log_out_a_replacement() {
             .await
             .expect("tasks")
             .is_empty()
+    );
+    let mut task = TransferTask::new(ns.clone(), TransferKind::Download, 4096, 100);
+    task.state = TransferState::Paused;
+    let paths =
+        tdl_engine::resolve_download_paths(tmp.path(), Path::new("replacement.bin"), task.id, true)
+            .expect("staging");
+    task.destination = Some(paths.final_path.as_path().to_owned());
+    task.staging_path = Some(paths.part_path.as_path().to_owned());
+    fs::write(paths.part_path.as_path(), b"replacement").expect("staged data");
+    other.upsert_task(&task).await.expect("replacement task");
+    for result in [
+        engine.pause_task(task.id).await,
+        engine.resume_task(task.id).await,
+        engine.cancel_task(task.id).await,
+        engine.get_task(task.id).await.map(drop),
+    ] {
+        assert!(
+            matches!(result, Err(EngineError::InvalidInput(ref message)) if message.contains("changed")),
+            "{result:?}"
+        );
+    }
+    assert_eq!(other.get_task(task.id).await.expect("row"), Some(task));
+    assert_eq!(
+        fs::read(paths.part_path.as_path()).expect("read staged data"),
+        b"replacement"
     );
     assert_eq!(
         engine

@@ -87,7 +87,9 @@ impl CloneStage {
             (self.download, TransferKind::Download),
             (self.upload, TransferKind::Upload),
         ] {
-            if let Some(task) = engine.get_task(id).await? {
+            // Startup reconciliation holds the global exclusive lock and
+            // processes recorded clone files for every namespace.
+            if let Some(task) = engine.storage().get_task(id).await? {
                 if task.kind != kind || task.destination.as_deref() != Some(&path) {
                     return Err(EngineError::UnsafePath(self.path.clone()));
                 }

@@ -127,6 +127,7 @@ struct TaskTransitionGuard {
     inner: Arc<EngineInner>,
     task_id: TransferId,
     done: Option<watch::Sender<()>>,
+    _locks: Option<crate::transfer_lock::TransferLocks>,
 }
 
 impl Drop for TaskTransitionGuard {
@@ -566,45 +567,63 @@ impl EngineHandle {
         Ok(())
     }
 
-    /// Loads a persisted task by ID.
+    /// Loads a persisted task belonging to the open account.
     pub async fn get_task(&self, id: TransferId) -> Result<Option<TransferTask>, EngineError> {
-        Ok(self.inner.storage.get_task(id).await?)
+        let task = self.inner.storage.get_task(id).await?;
+        self.ensure_current_session().await?;
+        if let Some(task) = &task {
+            self.validate_transfer_namespace(&task.namespace)?;
+        }
+        Ok(task)
     }
 
     /// Pauses an active or queued task so it can be resumed later.
     pub async fn pause_task(&self, id: TransferId) -> Result<(), EngineError> {
-        let Some(guard) = self.lock_task_for_control(id, Some(false)).await? else {
-            return Ok(());
-        };
-        self.set_idle_task_state(id, TransferState::Paused, "paused", guard)
+        self.control_task(id, Some(false), TransferState::Paused, "paused")
             .await
     }
 
     /// Marks a `Paused` or `Failed` task back to `Queued` so it is eligible for resumption.
     pub async fn resume_task(&self, id: TransferId) -> Result<(), EngineError> {
-        let Some(guard) = self.lock_task_for_control(id, None).await? else {
-            return Ok(());
-        };
-        self.set_idle_task_state(id, TransferState::Queued, "resumed", guard)
+        self.control_task(id, None, TransferState::Queued, "resumed")
             .await
     }
 
     /// Permanently cancels a task (transitioning to `Canceled`).
     pub async fn cancel_task(&self, id: TransferId) -> Result<(), EngineError> {
-        let Some(guard) = self.lock_task_for_control(id, Some(true)).await? else {
+        self.control_task(id, Some(true), TransferState::Canceled, "canceled")
+            .await
+    }
+
+    async fn control_task(
+        &self,
+        id: TransferId,
+        stop_if_running: Option<bool>,
+        to: TransferState,
+        reason: &str,
+    ) -> Result<(), EngineError> {
+        // A registered runner may not have created a row yet.
+        let namespace = self.get_task(id).await?.map_or_else(
+            || self.config().app.namespace.clone(),
+            |task| task.namespace,
+        );
+        let Some(guard) = self
+            .lock_task_for_control(id, stop_if_running, Some(&namespace))
+            .await?
+        else {
             return Ok(());
         };
-        self.set_idle_task_state(id, TransferState::Canceled, "canceled", guard)
+        self.set_idle_task_state(id, to, reason, guard, Some(&namespace))
             .await
     }
 
     /// Permanently cancels a task only if it is idle (neither active in-process nor persisted
     /// in an active state), returning [`EngineError::InvalidState`] if active or completed.
     pub(crate) async fn cancel_idle_task(&self, id: TransferId) -> Result<(), EngineError> {
-        let Some(guard) = self.lock_task_for_control(id, None).await? else {
+        let Some(guard) = self.lock_task_for_control(id, None, None).await? else {
             return Ok(());
         };
-        self.set_idle_task_state(id, TransferState::Canceled, "canceled", guard)
+        self.set_idle_task_state(id, TransferState::Canceled, "canceled", guard, None)
             .await
     }
 
@@ -620,13 +639,16 @@ impl EngineHandle {
         &self,
         id: TransferId,
         stop_if_running: Option<bool>,
+        namespace: Option<&tdl_core::Namespace>,
     ) -> Result<Option<TaskTransitionGuard>, EngineError> {
-        enum Step {
+        enum Step<'a> {
+            LockAccount(&'a tdl_core::Namespace),
             Guard(TaskTransitionGuard),
             Stop(Arc<TaskControl>),
             RejectActive,
             Wait(watch::Receiver<()>),
         }
+        let mut locks = None;
         loop {
             let step = {
                 let mut tasks = self
@@ -634,17 +656,19 @@ impl EngineHandle {
                     .active_tasks
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                match tasks.entry(id) {
-                    Entry::Vacant(entry) => {
+                match (tasks.entry(id), namespace) {
+                    (Entry::Vacant(_), Some(ns)) if locks.is_none() => Step::LockAccount(ns),
+                    (Entry::Vacant(entry), _) => {
                         let (done_tx, done_rx) = watch::channel(());
                         entry.insert(ActiveTaskEntry::Transitioning(done_rx));
                         Step::Guard(TaskTransitionGuard {
                             inner: Arc::clone(&self.inner),
                             task_id: id,
                             done: Some(done_tx),
+                            _locks: locks.take(),
                         })
                     }
-                    Entry::Occupied(entry) => match entry.get() {
+                    (Entry::Occupied(entry), _) => match entry.get() {
                         ActiveTaskEntry::Running(ctrl) => {
                             if let Some(terminal) = stop_if_running {
                                 let req = if terminal { CTRL_CANCEL } else { CTRL_PAUSE };
@@ -659,6 +683,15 @@ impl EngineHandle {
                 }
             };
             match step {
+                Step::LockAccount(ns) => {
+                    // Never queue a stop signal behind the same lock the runner
+                    // is waiting for. Lock idle rows in recovery's order, then
+                    // recheck registration before taking the transition guard.
+                    locks = Some(
+                        self.acquire_transfer_locks(ns, &self.cancel_token())
+                            .await?,
+                    );
+                }
                 Step::Guard(guard) => return Ok(Some(guard)),
                 Step::Stop(ctrl) => {
                     ctrl.cancel.cancel();
@@ -693,6 +726,7 @@ impl EngineHandle {
         to: TransferState,
         reason: &str,
         guard: TaskTransitionGuard,
+        expected_namespace: Option<&tdl_core::Namespace>,
     ) -> Result<(), EngineError> {
         const MAX_STATE_RETRIES: usize = 8;
         for _ in 0..MAX_STATE_RETRIES {
@@ -702,6 +736,14 @@ impl EngineHandle {
                 .get_task(id)
                 .await?
                 .ok_or_else(|| EngineError::NotFound(format!("task {id} not found")))?;
+            if let Some(expected) = expected_namespace {
+                if &task.namespace != expected {
+                    return Err(EngineError::InvalidInput(format!(
+                        "task {id} changed namespace"
+                    )));
+                }
+                self.ensure_current_session().await?;
+            }
             if task.state == to {
                 return Ok(());
             }
