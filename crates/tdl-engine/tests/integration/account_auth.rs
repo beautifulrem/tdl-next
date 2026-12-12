@@ -661,6 +661,37 @@ async fn stale_logged_in_engine_cannot_send_or_log_out_a_replacement() {
     assert!(upload.is_err_and(|e| e.to_string().contains("changed")));
     assert!(logout.is_err_and(|e| e.to_string().contains("changed")));
     assert!(source.exists() && cluster.sent_records().await.is_empty());
+    let output = tmp.path().join("existing.json");
+    fs::write(&output, b"preserve").expect("existing export");
+    let chats = engine.list_chats(&engine.cancel_token()).await;
+    let messages = engine
+        .export_chat(
+            tdl_engine::ChatExportOptions {
+                chat: Some("testchannel".into()),
+                output: output.clone(),
+                all: true,
+                ..Default::default()
+            },
+            engine.cancel_token(),
+        )
+        .await;
+    let users = engine
+        .export_users(
+            tdl_engine::ChatUsersOptions {
+                chat: "testchannel".into(),
+                output: output.clone(),
+                raw: false,
+            },
+            engine.cancel_token(),
+        )
+        .await;
+    for result in [chats.map(drop), messages.map(drop), users.map(drop)] {
+        assert!(
+            matches!(result, Err(EngineError::InvalidInput(ref message)) if message.contains("changed")),
+            "{result:?}"
+        );
+    }
+    assert_eq!(fs::read(output).expect("existing export"), b"preserve");
     assert!(
         other
             .list_tasks(Some(&ns), None)

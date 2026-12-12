@@ -112,7 +112,10 @@ impl EngineHandle {
         &self,
         cancel: &CancelToken,
     ) -> Result<Vec<ChatDialogRecord>, EngineError> {
-        crate::services::chat::list_chats(self, cancel).await
+        self.ensure_current_session().await?;
+        let chats = crate::services::chat::list_chats(self, cancel).await?;
+        self.ensure_current_session().await?;
+        Ok(chats)
     }
 
     /// Streams chat history/replies to an atomic JSON export (`time`/`id`/`last`, `--topic`/`--reply`,
@@ -122,6 +125,9 @@ impl EngineHandle {
         opts: ChatExportOptions,
         cancel: CancelToken,
     ) -> Result<ChatExportSummary, EngineError> {
+        let _locks = self
+            .acquire_transfer_locks(&self.config().app.namespace, &cancel)
+            .await?;
         crate::services::chat::export_chat(self, opts, &cancel).await
     }
 
@@ -132,6 +138,9 @@ impl EngineHandle {
         opts: ChatUsersOptions,
         cancel: CancelToken,
     ) -> Result<ChatUsersSummary, EngineError> {
+        let _locks = self
+            .acquire_transfer_locks(&self.config().app.namespace, &cancel)
+            .await?;
         crate::services::chat::export_users(self, opts, &cancel).await
     }
 

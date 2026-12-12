@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Chat lists and exports now reject a session that another process has replaced. Recovery and logout cannot change the source account during an export.
 - Numeric peer lookup validates the ID range for each peer type before querying or caching it. Large user IDs can no longer select an unrelated cached channel.
 - A slowmode wait for a channel no longer delays uploads or forwards to a user or basic group with the same numeric ID.
 - TUI shortcuts and mouse actions now operate on the displayed rows and release version, even when worker updates arrive before the next frame.
