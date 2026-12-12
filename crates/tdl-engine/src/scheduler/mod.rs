@@ -26,7 +26,6 @@ use crate::error::EngineError;
 use crate::events::{EngineEvent, TaskProgressSnapshot};
 use crate::pool::{DcPoolCoordinator, TaskSlotPermit};
 use crate::takeout::TakeoutLease;
-use crate::transfer_lock::{acquire_shared_transfer_lock, transfer_lock_path};
 
 /// Kernel download execution request.
 #[derive(Debug, Clone)]
@@ -277,9 +276,6 @@ impl TransferKernel {
         claim_tracker: Arc<ClaimTracker>,
     ) -> Result<KernelDownloadResult, EngineError> {
         let cancel = &ctrl.cancel;
-        let _transfer_lock =
-            acquire_shared_transfer_lock(transfer_lock_path(&self.storage, &self.config), cancel)
-                .await?;
         let _destination_lock =
             crate::disk::acquire_destination_lock(paths.final_path.as_path(), cancel).await?;
         verify_download_paths(&paths, req.overwrite).await?;

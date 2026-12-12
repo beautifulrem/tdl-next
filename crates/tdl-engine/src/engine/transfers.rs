@@ -16,6 +16,7 @@ use crate::error::EngineError;
 use crate::scheduler::{
     KernelDownloadRequest, KernelDownloadResult, KernelUploadRequest, UploadedFileHandle,
 };
+use crate::transfer_lock::{TransferLockGuard, acquire_shared_transfer_lock, transfer_lock_path};
 
 pub(crate) struct ActiveDownloadPathsGuard {
     inner: Arc<EngineInner>,
@@ -39,9 +40,12 @@ impl Drop for ActiveDownloadPathsGuard {
 /// the transfer ends or its future is dropped, so pause/cancel never reach a control nothing
 /// listens to and release stays atomic with `active_download_paths`.
 struct ActiveTaskGuard<'a> {
-    inner: &'a EngineInner,
+    inner: &'a Arc<EngineInner>,
     task_id: TransferId,
     paths_guard: Option<ActiveDownloadPathsGuard>,
+    claim: Arc<ClaimTracker>,
+    transfer_lock: Option<TransferLockGuard>,
+    pause_on_drop: bool,
     armed: bool,
 }
 
@@ -69,6 +73,9 @@ impl<'a> ActiveTaskGuard<'a> {
                             inner,
                             task_id,
                             paths_guard,
+                            claim: Arc::default(),
+                            transfer_lock: None,
+                            pause_on_drop: true,
                             armed: true,
                         });
                     }
@@ -103,7 +110,7 @@ impl<'a> ActiveTaskGuard<'a> {
     fn release_unclaimed(
         mut self,
         ctrl: &TaskControl,
-    ) -> Option<(TransferState, &'static str, TaskTransitionGuard<'a>)> {
+    ) -> Option<(TransferState, &'static str, TaskTransitionGuard)> {
         let mut tasks = self
             .inner
             .active_tasks
@@ -123,7 +130,7 @@ impl<'a> ActiveTaskGuard<'a> {
                 to,
                 reason,
                 TaskTransitionGuard {
-                    inner: self.inner,
+                    inner: Arc::clone(self.inner),
                     task_id: self.task_id,
                     done: Some(done_tx),
                 },
@@ -154,13 +161,55 @@ impl<'a> ActiveTaskGuard<'a> {
 
 impl Drop for ActiveTaskGuard<'_> {
     fn drop(&mut self) {
-        if self.armed {
-            let mut tasks = self
-                .inner
-                .active_tasks
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            tasks.remove(&self.task_id);
+        if !self.armed {
+            return;
+        }
+        let mut tasks = self
+            .inner
+            .active_tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = tasks.remove(&self.task_id);
+        if self.claim.phase() == ClaimPhase::Active
+            && let Some(ActiveTaskEntry::Running(ctrl)) = entry
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            // The runner was dropped after claiming its row. Keep local controls and startup
+            // reconciliation out until the interrupted attempt has settled.
+            ctrl.cancel.cancel();
+            let (tx, rx) = tokio::sync::watch::channel(());
+            let task_id = self.task_id;
+            tasks.insert(task_id, ActiveTaskEntry::Transitioning(rx));
+            drop(tasks);
+            let guard = TaskTransitionGuard {
+                inner: Arc::clone(self.inner),
+                task_id,
+                done: Some(tx),
+            };
+            let engine = EngineHandle {
+                inner: Arc::clone(self.inner),
+            };
+            let pause_on_drop = self.pause_on_drop;
+            let paths = self.paths_guard.take();
+            let transfer_lock = self.transfer_lock.take();
+            runtime.spawn(async move {
+                let forced = ctrl.requested_control.load(Ordering::Acquire) == CTRL_CANCEL;
+                let keys = paths.as_ref().map_or(&[][..], |g| g.keys.as_slice());
+                engine
+                    .finalize_canceled_task(
+                        task_id,
+                        ClaimPhase::Active,
+                        forced,
+                        true,
+                        ctrl.effective_pause_on_cancel(pause_on_drop),
+                        keys,
+                    )
+                    .await;
+                drop(paths);
+                drop(transfer_lock);
+                drop(guard);
+            });
+        } else {
             drop(self.paths_guard.take());
         }
     }
@@ -331,21 +380,31 @@ impl EngineHandle {
             ActiveTaskGuard::register(&self.inner, task_id, Arc::clone(&ctrl), paths, &cancel)
                 .await?;
 
-        let claim_tracker = Arc::new(ClaimTracker::default());
-        let mut op = std::pin::pin!(op(Arc::clone(&ctrl), Arc::clone(&claim_tracker)));
-        let res = tokio::select! {
-            res = op.as_mut() => res,
-            () = cancel.cancelled() => {
-                // Let the transfer persist its paused or canceled state before returning.
-                task_cancel.cancel();
-                op.await
+        let claim_tracker = Arc::clone(&registration.claim);
+        registration.pause_on_drop = pause_on_cancel;
+        let res = {
+            let mut op = std::pin::pin!(async {
+                registration.transfer_lock = acquire_shared_transfer_lock(
+                    transfer_lock_path(&self.inner.storage, &self.inner.config),
+                    &ctrl.cancel,
+                )
+                .await?;
+                op(Arc::clone(&ctrl), Arc::clone(&claim_tracker)).await
+            });
+            tokio::select! {
+                res = op.as_mut() => res,
+                () = cancel.cancelled() => {
+                    // Let the transfer persist its paused or canceled state before returning.
+                    task_cancel.cancel();
+                    op.await
+                }
             }
         };
         let mut phase = claim_tracker.phase();
         if phase == ClaimPhase::Unclaimed {
             if let Some((to, reason, transition_guard)) = registration.release_unclaimed(&ctrl) {
                 let _ = self
-                    .set_idle_task_state(task_id, to, reason, true, transition_guard)
+                    .set_idle_task_state(task_id, to, reason, transition_guard)
                     .await;
             }
             return res;

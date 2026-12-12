@@ -1627,6 +1627,16 @@ async fn resume_task_rejects_active_tasks_and_preserves_completion() {
             matches!(err, EngineError::InvalidState(tid, state) if tid == foreign.id && state == active_state),
             "unexpected error for {active_state:?}: {err:?}"
         );
+        // Pause/cancel must also never mutate a persisted active row owned by another process.
+        for result in [
+            engine.pause_task(foreign.id).await,
+            engine.cancel_task(foreign.id).await,
+        ] {
+            assert!(
+                matches!(result, Err(EngineError::InvalidState(tid, state)) if tid == foreign.id && state == active_state),
+                "foreign task control: {result:?}"
+            );
+        }
         assert_eq!(
             engine
                 .get_task(foreign.id)

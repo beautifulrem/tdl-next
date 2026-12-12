@@ -28,7 +28,6 @@ use crate::CancelToken;
 use crate::disk::{open_regular_file, read_part_at_file, stream_md5_hex};
 use crate::engine::{ClaimTracker, TaskControl};
 use crate::error::EngineError;
-use crate::transfer_lock::{acquire_shared_transfer_lock, transfer_lock_path};
 
 /// The `app_metadata` key of an upload's [`UploadResumeState`].
 fn upload_state_key(id: TransferId) -> String {
@@ -375,9 +374,6 @@ impl TransferKernel {
         claim_tracker: Arc<ClaimTracker>,
     ) -> Result<UploadedFileHandle, EngineError> {
         let cancel = &ctrl.cancel;
-        let _transfer_lock =
-            acquire_shared_transfer_lock(transfer_lock_path(&self.storage, &self.config), cancel)
-                .await?;
         if cancel.is_cancelled() {
             return Err(EngineError::Canceled);
         }

@@ -105,13 +105,13 @@ enum ActiveTaskEntry {
     Transitioning(watch::Receiver<()>),
 }
 
-struct TaskTransitionGuard<'a> {
-    inner: &'a EngineInner,
+struct TaskTransitionGuard {
+    inner: Arc<EngineInner>,
     task_id: TransferId,
     done: Option<watch::Sender<()>>,
 }
 
-impl Drop for TaskTransitionGuard<'_> {
+impl Drop for TaskTransitionGuard {
     fn drop(&mut self) {
         self.inner
             .active_tasks
@@ -487,7 +487,7 @@ impl EngineHandle {
         let Some(guard) = self.lock_task_for_control(id, Some(false)).await? else {
             return Ok(());
         };
-        self.set_idle_task_state(id, TransferState::Paused, "paused", false, guard)
+        self.set_idle_task_state(id, TransferState::Paused, "paused", guard)
             .await
     }
 
@@ -496,7 +496,7 @@ impl EngineHandle {
         let Some(guard) = self.lock_task_for_control(id, None).await? else {
             return Ok(());
         };
-        self.set_idle_task_state(id, TransferState::Queued, "resumed", true, guard)
+        self.set_idle_task_state(id, TransferState::Queued, "resumed", guard)
             .await
     }
 
@@ -505,7 +505,7 @@ impl EngineHandle {
         let Some(guard) = self.lock_task_for_control(id, Some(true)).await? else {
             return Ok(());
         };
-        self.set_idle_task_state(id, TransferState::Canceled, "canceled", false, guard)
+        self.set_idle_task_state(id, TransferState::Canceled, "canceled", guard)
             .await
     }
 
@@ -515,7 +515,7 @@ impl EngineHandle {
         let Some(guard) = self.lock_task_for_control(id, None).await? else {
             return Ok(());
         };
-        self.set_idle_task_state(id, TransferState::Canceled, "canceled", true, guard)
+        self.set_idle_task_state(id, TransferState::Canceled, "canceled", guard)
             .await
     }
 
@@ -531,9 +531,9 @@ impl EngineHandle {
         &self,
         id: TransferId,
         stop_if_running: Option<bool>,
-    ) -> Result<Option<TaskTransitionGuard<'_>>, EngineError> {
-        enum Step<'a> {
-            Guard(TaskTransitionGuard<'a>),
+    ) -> Result<Option<TaskTransitionGuard>, EngineError> {
+        enum Step {
+            Guard(TaskTransitionGuard),
             Stop(Arc<TaskControl>),
             RejectActive,
             Wait(watch::Receiver<()>),
@@ -550,7 +550,7 @@ impl EngineHandle {
                         let (done_tx, done_rx) = watch::channel(());
                         entry.insert(ActiveTaskEntry::Transitioning(done_rx));
                         Step::Guard(TaskTransitionGuard {
-                            inner: &self.inner,
+                            inner: Arc::clone(&self.inner),
                             task_id: id,
                             done: Some(done_tx),
                         })
@@ -594,15 +594,16 @@ impl EngineHandle {
     }
 
     /// Moves a task that no transfer in this process is running to `to`, unless it is there.
-    /// When `reject_active` is `true`, persisted active states (`Running` / `WaitingRateLimit`)
-    /// are rejected with [`EngineError::InvalidState`] rather than mutated.
+    /// A persisted active state (`Resolving` / `Running` / `WaitingRateLimit`) is always rejected
+    /// with [`EngineError::InvalidState`]: an in-process task is signaled via
+    /// `lock_task_for_control`, and a persisted active row with no local runner may belong to
+    /// another process — never write it.
     async fn set_idle_task_state(
         &self,
         id: TransferId,
         to: TransferState,
         reason: &str,
-        reject_active: bool,
-        guard: TaskTransitionGuard<'_>,
+        guard: TaskTransitionGuard,
     ) -> Result<(), EngineError> {
         const MAX_STATE_RETRIES: usize = 8;
         for _ in 0..MAX_STATE_RETRIES {
@@ -615,7 +616,7 @@ impl EngineHandle {
             if task.state == to {
                 return Ok(());
             }
-            if (reject_active || to == TransferState::Queued) && task.state.is_active() {
+            if task.state.is_active() {
                 return Err(EngineError::InvalidState(id, task.state));
             }
             let via: &[TransferState] =
@@ -635,10 +636,9 @@ impl EngineHandle {
                 TaskStateUpdateOutcome::Updated(_) => {
                     // Hold `guard` across `discard_staging` so concurrent restarts, cancellations,
                     // and `shutdown()` wait until `.part` removal and path reservation finish.
-                    // An active row with no in-process control may belong to another live process;
-                    // only unlink after atomically transitioning from a non-active state to terminal
-                    // Canceled and confirming no download currently holds the staging path.
-                    if to == TransferState::Canceled && !task.state.is_active() {
+                    // The CAS above only ever transitions a non-active row to terminal Canceled,
+                    // so it is safe to release staging here.
+                    if to == TransferState::Canceled {
                         self.discard_staging(&task, &[]).await;
                     }
                     drop(guard);
@@ -648,7 +648,7 @@ impl EngineHandle {
                     if actual == to {
                         return Ok(());
                     }
-                    if (reject_active || to == TransferState::Queued) && actual.is_active() {
+                    if actual.is_active() {
                         return Err(EngineError::InvalidState(id, actual));
                     }
                 }
