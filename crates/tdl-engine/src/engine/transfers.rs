@@ -610,8 +610,13 @@ impl EngineHandle {
         if !shared {
             let part_owned = part.to_path_buf();
             let _ = tokio::task::spawn_blocking(move || {
-                if std::fs::symlink_metadata(&part_owned).is_ok_and(|m| m.is_file()) {
-                    let _ = std::fs::remove_file(&part_owned);
+                // Staging paths are canonical when recorded. A different canonical
+                // parent means a directory was redirected after the task stopped.
+                if let (Some(parent), Some(name)) = (part_owned.parent(), part_owned.file_name())
+                    && let Ok(safe) = tdl_core::SafePath::resolve_contained(parent, Path::new(name))
+                    && safe.as_path() == part_owned
+                {
+                    let _ = safe.remove_existing_file_checked();
                 }
             })
             .await;

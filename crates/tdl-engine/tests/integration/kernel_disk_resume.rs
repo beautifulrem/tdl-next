@@ -1494,6 +1494,51 @@ async fn paused_download_resumes_the_legacy_staging_name() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
+async fn cancel_preserves_staging_under_a_replaced_parent() {
+    let tmp = tempdir().expect("tempdir");
+    let data_dir = tmp.path().join("state");
+    let backend = Arc::new(tdl_testkit::InMemBackend::new(1));
+    let engine = open_engine(
+        &data_dir,
+        EngineConfig::from_app_config(AppConfig {
+            data_dir: data_dir.clone(),
+            ..AppConfig::default()
+        })
+        .expect("cfg"),
+        &backend,
+    )
+    .await;
+    let mut task = TransferTask::new(Namespace::default(), TransferKind::Download, 4096, 100);
+    let paths = tdl_engine::resolve_download_paths(
+        tmp.path(),
+        std::path::Path::new("sub/out.bin"),
+        task.id,
+        false,
+    )
+    .expect("paths");
+    paths
+        .part_path
+        .create_parent_dirs_checked()
+        .expect("parents");
+    let part = paths.part_path.as_path();
+    std::fs::write(part, b"paused").expect("stage");
+    task.destination = Some(paths.final_path.as_path().to_owned());
+    task.staging_path = Some(part.to_owned());
+    task.state = TransferState::Paused;
+    engine.storage().upsert_task(&task).await.expect("seed");
+    let other = tmp.path().join("other");
+    std::fs::create_dir(&other).expect("other");
+    let victim = other.join(part.file_name().expect("name"));
+    std::fs::write(&victim, b"keep").expect("write");
+    std::fs::rename(tmp.path().join("sub"), tmp.path().join("moved")).expect("move");
+    std::os::unix::fs::symlink(other, tmp.path().join("sub")).expect("replace parent");
+    engine.cancel_task(task.id).await.expect("cancel");
+    assert_eq!(std::fs::read(victim).expect("other file remains"), b"keep");
+    engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
 async fn cancel_task_cancels_idle_failed_task_and_cleans_staging() {
     let tmp = tempdir().expect("tempdir");
     let data_dir = tmp.path().join("state");
