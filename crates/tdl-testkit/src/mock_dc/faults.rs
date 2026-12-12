@@ -80,6 +80,8 @@ pub struct FaultRule {
     pub next_flood_wait: Option<(u32, bool)>,
     pub next_forward_flood_waits: Vec<(u32, bool)>,
     pub next_send_media_flood_waits: Vec<(u32, bool)>,
+    /// Return only the first N message IDs for the next album or forward.
+    pub next_receipt_len: Option<usize>,
     pub constructor_flood_waits: HashMap<u32, Vec<(u32, bool)>>,
     pub next_takeout_init_delay: Option<u32>,
     pub next_slowmode_wait: Option<u32>,

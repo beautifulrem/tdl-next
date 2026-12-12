@@ -466,19 +466,19 @@ impl MtprotoBackend for InMemBackend {
         Ok(vec![1])
     }
 
-    async fn send_media(&self, _req: SendMediaRequest) -> Result<Vec<i32>, ProtocolError> {
-        Ok(vec![1])
+    async fn send_media(&self, req: SendMediaRequest) -> Result<Vec<i32>, ProtocolError> {
+        Ok((1..=req.items.len() as i32).collect())
     }
 
     async fn send_existing_media(
         &self,
-        _req: SendExistingMediaRequest,
+        req: SendExistingMediaRequest,
     ) -> Result<Vec<i32>, ProtocolError> {
-        Ok(vec![1])
+        Ok((1..=req.items.len() as i32).collect())
     }
 
-    async fn forward_messages(&self, _req: ForwardRequest) -> Result<Vec<i32>, ProtocolError> {
-        Ok(vec![1])
+    async fn forward_messages(&self, req: ForwardRequest) -> Result<Vec<i32>, ProtocolError> {
+        Ok((1..=req.message_ids.len() as i32).collect())
     }
 
     async fn init_takeout(

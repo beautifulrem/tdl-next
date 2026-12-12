@@ -269,7 +269,16 @@ async fn handle_send_multi_media(
     });
     RpcDispatchOutcome::Reply(encode_rpc_result(
         req_msg_id,
-        &mock_multi_sent_updates(&new_ids).to_bytes(),
+        &mock_multi_sent_updates(
+            shared,
+            &new_ids,
+            req.multi_media.iter().map(|item| {
+                let tl::enums::InputSingleMedia::Media(m) = item;
+                m.random_id
+            }),
+        )
+        .await
+        .to_bytes(),
     ))
 }
 
@@ -335,7 +344,9 @@ async fn handle_forward_messages(
     });
     RpcDispatchOutcome::Reply(encode_rpc_result(
         req_msg_id,
-        &mock_multi_sent_updates(&new_ids).to_bytes(),
+        &mock_multi_sent_updates(shared, &new_ids, req.random_id.into_iter())
+            .await
+            .to_bytes(),
     ))
 }
 
@@ -557,10 +568,26 @@ fn mock_short_sent_updates(id: i32) -> tl::enums::Updates {
     })
 }
 
-fn mock_multi_sent_updates(ids: &[i32]) -> tl::enums::Updates {
+async fn mock_multi_sent_updates(
+    shared: &MockClusterShared,
+    ids: &[i32],
+    random_ids: impl Iterator<Item = i64>,
+) -> tl::enums::Updates {
+    let count = shared
+        .faults
+        .inner
+        .lock()
+        .await
+        .next_receipt_len
+        .take()
+        .unwrap_or(ids.len());
     let updates = ids
         .iter()
-        .map(|&id| tl::enums::Update::MessageId(tl::types::UpdateMessageId { id, random_id: 0 }))
+        .zip(random_ids)
+        .take(count)
+        .map(|(&id, random_id)| {
+            tl::enums::Update::MessageId(tl::types::UpdateMessageId { id, random_id })
+        })
         .collect();
     tl::enums::Updates::Updates(tl::types::Updates {
         updates,

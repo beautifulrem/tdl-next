@@ -548,17 +548,20 @@ fn collect_update_list_msg_ids(
     target: &PeerRefData,
     random_ids: &[i64],
 ) -> Vec<i32> {
-    let mut by_random_id = Vec::new();
+    let mut by_random_id = vec![None; random_ids.len()];
     let mut by_target_peer = Vec::new();
-    let mut zero_random_ids = Vec::new();
+    let mut has_mappings = false;
 
     for upd in updates {
         match upd {
             tl::enums::Update::MessageId(m) => {
-                if random_ids.contains(&m.random_id) {
-                    push_unique_id(&mut by_random_id, m.id);
-                } else if m.random_id == 0 {
-                    push_unique_id(&mut zero_random_ids, m.id);
+                has_mappings = true;
+                if let Some(index) = random_ids.iter().position(|&id| id == m.random_id)
+                    && let Some(previous) = by_random_id[index].replace(m.id)
+                    && previous != m.id
+                {
+                    // Two assignments for one request cannot confirm two distinct items.
+                    return Vec::new();
                 }
             }
             tl::enums::Update::NewMessage(m) => {
@@ -579,12 +582,11 @@ fn collect_update_list_msg_ids(
         }
     }
 
-    if !by_random_id.is_empty() {
-        by_random_id
-    } else if !by_target_peer.is_empty() {
-        by_target_peer
+    if has_mappings {
+        // Never fill missing acknowledgements with unrelated bundled updates.
+        by_random_id.into_iter().flatten().collect()
     } else {
-        zero_random_ids
+        by_target_peer
     }
 }
 
@@ -600,8 +602,16 @@ fn collect_update_msg_ids(
         tl::enums::Updates::Combined(u) => {
             collect_update_list_msg_ids(u.updates, target, random_ids)
         }
-        tl::enums::Updates::UpdateShortMessage(m) => vec![m.id],
-        tl::enums::Updates::UpdateShortChatMessage(m) => vec![m.id],
+        tl::enums::Updates::UpdateShortMessage(m)
+            if m.out && target.kind == crate::PeerIdKind::User && m.user_id == target.id =>
+        {
+            vec![m.id]
+        }
+        tl::enums::Updates::UpdateShortChatMessage(m)
+            if m.out && target.kind == crate::PeerIdKind::Chat && m.chat_id == target.id =>
+        {
+            vec![m.id]
+        }
         tl::enums::Updates::UpdateShortSentMessage(m) => vec![m.id],
         _ => Vec::new(),
     }
@@ -671,6 +681,22 @@ mod tests {
             guestchat_via_from: None,
             rich_message: None,
         })
+    }
+
+    #[test]
+    fn album_receipts_bind_each_request_id_to_one_message() {
+        let target = PeerRefData {
+            id: 42,
+            kind: PeerIdKind::Channel,
+            access_hash: None,
+        };
+        let mapping = |random_id, id| {
+            tl::enums::Update::MessageId(tl::types::UpdateMessageId { random_id, id })
+        };
+        let collect = |updates| collect_update_list_msg_ids(updates, &target, &[3, 4]);
+        assert_eq!(collect(vec![mapping(4, 42), mapping(3, 41)]), vec![41, 42]);
+        assert!(collect(vec![mapping(3, 41), mapping(3, 42)]).is_empty());
+        assert!(collect(vec![mapping(0, 41), mapping(0, 42)]).is_empty());
     }
 
     #[test]
