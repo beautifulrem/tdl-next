@@ -106,6 +106,19 @@ pub(super) async fn build_mock_messages(
     Vec<tl::enums::Chat>,
     Vec<tl::enums::User>,
 ) {
+    // messages.getMessages uses account-wide IDs for users and basic groups.
+    // Channel IDs are local to each channel. Match the rendering precedence
+    // below, including unknown peers rendered as channels.
+    let mut non_channels = HashSet::new();
+    if peer_id.is_none() {
+        non_channels.extend(shared.chats.read().await.keys().copied());
+        non_channels.extend(shared.users.read().await.keys().copied());
+        non_channels.insert(shared.auth_cfg.read().await.user_id);
+        let channels = shared.channels.read().await;
+        let forbidden = shared.forbidden_channels.read().await;
+        non_channels.retain(|id| !channels.contains_key(id) && !forbidden.contains_key(id));
+    }
+    let matches_peer = |id| peer_id.map_or_else(|| non_channels.contains(&id), |pid| id == pid);
     let map = shared.messages.read().await;
     let extras = shared.message_extras.read().await;
     let specs: Vec<MockMessageSpec> = input_ids
@@ -113,14 +126,14 @@ pub(super) async fn build_mock_messages(
         .filter_map(|im| {
             let lookup_by_id = |id: i32| match peer_id {
                 Some(pid) => map.get(&(pid, id)),
-                None => map.values().find(|s| s.id == id),
+                None => map.values().find(|s| s.id == id && matches_peer(s.peer_id)),
             };
             match im {
                 tl::enums::InputMessage::Id(m) => lookup_by_id(m.id).cloned(),
                 tl::enums::InputMessage::ReplyTo(m) => map
                     .values()
                     .find(|s| {
-                        peer_id.is_none_or(|pid| s.peer_id == pid)
+                        matches_peer(s.peer_id)
                             && extras
                                 .get(&(s.peer_id, s.id))
                                 .is_some_and(|e| e.reply_to_msg_id == Some(m.id))

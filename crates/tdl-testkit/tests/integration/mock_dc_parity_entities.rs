@@ -14,6 +14,69 @@ use tdl_testkit::{
 };
 
 #[tokio::test]
+async fn message_ids_in_private_dialogs_do_not_match_channel_messages() {
+    let cluster = MockTelegramCluster::start().await;
+    cluster
+        .seed_channel(MockChannelSpec {
+            id: 100,
+            access_hash: 1000,
+            title: "News".into(),
+            username: None,
+            broadcast: true,
+            megagroup: false,
+            forum: false,
+            noforwards: false,
+            photo_id: None,
+        })
+        .await;
+    cluster
+        .seed_user(MockUserSpec {
+            id: 200,
+            access_hash: 2000,
+            username: None,
+            first_name: Some("Contact".into()),
+            last_name: None,
+            phone: None,
+            photo_id: None,
+        })
+        .await;
+    for (peer_id, text) in [(100, "channel"), (200, "private")] {
+        cluster
+            .seed_message(MockMessageSpec {
+                id: 7,
+                peer_id,
+                grouped_id: None,
+                text: text.into(),
+                file_id: 0,
+                file_name: String::new(),
+                dc_id: 1,
+            })
+            .await;
+    }
+    let backend =
+        GrammersBackend::connect(cluster.build_client_session(), BackendConfig::default())
+            .await
+            .expect("connect");
+    for (kind, id, text) in [
+        (PeerIdKind::User, 200, "private"),
+        (PeerIdKind::Channel, 100, "channel"),
+    ] {
+        let peer = PeerRefData {
+            id,
+            kind,
+            access_hash: Some(id * 10),
+        };
+        let messages = backend
+            .get_messages(&peer, &[7])
+            .await
+            .expect("get messages");
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].text, text);
+    }
+    backend.shutdown().await;
+}
+
+#[tokio::test]
 async fn peers_participants_q_filter_forum_topics_and_sent_entities() {
     let cluster = MockTelegramCluster::start().await;
 
