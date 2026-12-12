@@ -155,15 +155,7 @@ impl Session for GrammersSessionAdapter {
 
     fn cache_peer(&self, peer: PeerInfo) -> BoxFuture<'_, Result<(), Self::Error>> {
         Box::pin(async move {
-            let mut guard = write_state(&self.inner)?;
-            guard
-                .data
-                .peer_infos
-                .entry(peer.id())
-                .and_modify(|existing| {
-                    existing.extend_info(&peer);
-                })
-                .or_insert(peer);
+            write_state(&self.inner)?.cache_peer(peer);
             Ok(())
         })
     }
@@ -320,6 +312,55 @@ impl Session for MediaLaneSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::{PeerIdKind, PeerRefData};
+
+    #[tokio::test]
+    async fn invalid_peer_ids_cannot_alias_valid_session_entries() {
+        let session = TdlSession::new(2);
+        let channel = PeerRefData {
+            id: 7201,
+            kind: PeerIdKind::Channel,
+            access_hash: Some(721),
+        };
+        session.seed_peer(channel.clone());
+        let alias = 1_000_000_007_201;
+        assert_eq!(session.cached_peer(PeerIdKind::Chat, alias), None);
+        for (kind, id) in [
+            (PeerIdKind::User, -1_000_000_007_201),
+            (PeerIdKind::Chat, alias),
+            (PeerIdKind::Chat, i64::MIN),
+            (PeerIdKind::Channel, i64::MAX),
+            (PeerIdKind::Channel, 0),
+        ] {
+            session.seed_peer(PeerRefData {
+                kind,
+                id,
+                access_hash: Some(5),
+            });
+            assert!(session.cached_peer(kind, id).is_none());
+        }
+        session
+            .adapter()
+            .cache_peer(PeerInfo::Chat { id: alias })
+            .await
+            .expect("ignore bad ID");
+        let mut snapshot = session.export_snapshot();
+        assert_eq!(snapshot.peers.len(), 1);
+        snapshot.peers.push(crate::session::SnapshotPeer {
+            id: alias,
+            kind: PeerIdKind::Chat,
+            access_hash: None,
+            bot: None,
+            is_self: None,
+        });
+        let restored = TdlSession::from_snapshot(snapshot);
+        assert_eq!(
+            restored.cached_peer(PeerIdKind::Channel, 7201),
+            Some(channel)
+        );
+        assert_eq!(restored.cached_peer(PeerIdKind::Chat, alias), None);
+        assert_eq!(restored.export_snapshot().peers.len(), 1);
+    }
 
     #[test]
     fn snapshot_roundtrip_preserves_keys_and_media_endpoints() {

@@ -372,7 +372,7 @@ impl MtprotoBackend for InMemBackend {
                 if name == "bench" { 1000 } else { 1001 },
             ),
         };
-        if id <= 0 {
+        if !kind.accepts_id(id) {
             return Err(ProtocolError::NotFound(format!("peer {id} not found")));
         }
         Ok(self.peers.get(&(kind, id)).cloned().unwrap_or(PeerRefData {

@@ -239,6 +239,9 @@ impl TdlSession {
             apply_snapshot_dc_option(&mut data.dc_options, &mut seen_addr_dcs, dc);
         }
         for p in snapshot.peers {
+            let Some(key) = p.kind.session_key(p.id) else {
+                continue;
+            };
             let info = match p.kind {
                 PeerIdKind::User => PeerInfo::User {
                     id: p.id,
@@ -253,7 +256,7 @@ impl TdlSession {
                     kind: None,
                 },
             };
-            data.peer_infos.insert(info.id(), info);
+            data.peer_infos.insert(key, info);
         }
 
         let (media_only_v4, media_only_v6) =

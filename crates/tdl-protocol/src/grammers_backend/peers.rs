@@ -90,6 +90,9 @@ impl GrammersBackend {
     }
 
     async fn probe_peer_kind(&self, kind: PeerIdKind, id: i64) -> Result<PeerProbe, ProtocolError> {
+        if !kind.accepts_id(id) {
+            return Ok(PeerProbe::Empty);
+        }
         if let Some(peer) = self.session.cached_peer(kind, id) {
             return Ok(PeerProbe::Found(peer));
         }
@@ -118,11 +121,17 @@ impl GrammersBackend {
         id: i64,
         missing_msg: String,
     ) -> Result<PeerRefData, ProtocolError> {
+        if ![PeerIdKind::Channel, PeerIdKind::Chat, PeerIdKind::User]
+            .into_iter()
+            .any(|k| kind.is_none_or(|only| only == k) && k.accepts_id(id))
+        {
+            return Err(ProtocolError::NotFound(missing_msg));
+        }
         let dialogs = self.list_dialogs_impl().await?;
         let mut matches = dialogs
             .into_iter()
             .map(|d| d.peer)
-            .filter(|p| p.id == id && kind.is_none_or(|k| p.kind == k));
+            .filter(|p| p.id == id && p.kind.accepts_id(id) && kind.is_none_or(|k| p.kind == k));
         let peer = matches.next().ok_or(ProtocolError::NotFound(missing_msg))?;
         if matches.any(|other| other.kind != peer.kind) {
             return Err(ambiguous_peer(id));

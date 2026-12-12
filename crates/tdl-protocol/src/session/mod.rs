@@ -12,11 +12,42 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use grammers_session::SessionData;
-use grammers_session::types::{ChannelKind, DcOption, PeerAuth, PeerInfo};
+use grammers_session::types::{ChannelKind, DcOption, PeerAuth, PeerId, PeerInfo};
 use grammers_tl_types as tl;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::types::{DcEndpointTable, DcOptionInfo, PeerIdKind, PeerRefData};
+
+impl PeerIdKind {
+    /// Whether this raw MTProto ID is valid for this peer type.
+    pub fn accepts_id(self, id: i64) -> bool {
+        self.session_key(id).is_some()
+    }
+
+    fn session_key(self, id: i64) -> Option<PeerId> {
+        if id <= 0 {
+            return None;
+        }
+        match self {
+            Self::User => PeerId::user(id),
+            Self::Chat => PeerId::chat(id),
+            Self::Channel => {
+                // grammers 0.12 evaluates the channel offset even when the ID
+                // is outside the supported range.
+                id.checked_add(1_000_000_000_000)?;
+                PeerId::channel(id)
+            }
+        }
+    }
+}
+
+fn peer_identity(info: &PeerInfo) -> (PeerIdKind, i64) {
+    match info {
+        PeerInfo::User { id, .. } => (PeerIdKind::User, *id),
+        PeerInfo::Chat { id } => (PeerIdKind::Chat, *id),
+        PeerInfo::Channel { id, .. } => (PeerIdKind::Channel, *id),
+    }
+}
 
 pub(crate) struct TdlSessionInner {
     pub(crate) data: SessionData,
@@ -35,6 +66,22 @@ impl fmt::Debug for TdlSessionInner {
             .field("home_dc", &self.data.home_dc)
             .field("dc_options_count", &self.data.dc_options.len())
             .finish()
+    }
+}
+
+impl TdlSessionInner {
+    fn cache_peer(&mut self, info: PeerInfo) {
+        let (kind, id) = peer_identity(&info);
+        let Some(key) = kind.session_key(id) else {
+            return;
+        };
+        self.data
+            .peer_infos
+            .entry(key)
+            .and_modify(|existing| {
+                existing.extend_info(&info);
+            })
+            .or_insert(info);
     }
 }
 
@@ -166,7 +213,6 @@ impl TdlSession {
 
     /// Seeds a cached peer into the session so `resolve_peer` can build `InputPeer`s offline.
     pub fn seed_peer(&self, peer: PeerRefData) {
-        let mut guard = self.write_state();
         let info = match peer.kind {
             PeerIdKind::User => PeerInfo::User {
                 id: peer.id,
@@ -181,61 +227,28 @@ impl TdlSession {
                 kind: Some(ChannelKind::Broadcast),
             },
         };
-        guard
-            .data
-            .peer_infos
-            .entry(info.id())
-            .and_modify(|existing| {
-                existing.extend_info(&info);
-            })
-            .or_insert(info);
+        self.write_state().cache_peer(info);
     }
 
     /// Looks up a cached peer by explicit kind and raw ID in the session.
     pub(crate) fn cached_peer(&self, kind: PeerIdKind, id: i64) -> Option<PeerRefData> {
+        let key = kind.session_key(id)?;
         let guard = self.read_state();
-        let key = match kind {
-            PeerIdKind::User => PeerInfo::User {
-                id,
-                auth: None,
-                bot: None,
-                is_self: None,
-            }
-            .id(),
-            PeerIdKind::Chat => PeerInfo::Chat { id }.id(),
-            PeerIdKind::Channel => PeerInfo::Channel {
-                id,
-                auth: None,
-                kind: None,
-            }
-            .id(),
-        };
-        match guard.data.peer_infos.get(&key) {
-            Some(PeerInfo::Channel {
-                id,
-                auth: Some(auth),
-                ..
-            }) => Some(PeerRefData {
-                id: *id,
-                kind: PeerIdKind::Channel,
-                access_hash: Some(auth.hash()),
-            }),
-            Some(PeerInfo::Chat { id }) => Some(PeerRefData {
-                id: *id,
-                kind: PeerIdKind::Chat,
-                access_hash: None,
-            }),
-            Some(PeerInfo::User {
-                id,
-                auth: Some(auth),
-                ..
-            }) => Some(PeerRefData {
-                id: *id,
-                kind: PeerIdKind::User,
-                access_hash: Some(auth.hash()),
-            }),
-            _ => None,
+        let info = guard.data.peer_infos.get(&key)?;
+        if peer_identity(info) != (kind, id) {
+            return None;
         }
+        let access_hash = match info {
+            PeerInfo::Chat { .. } => None,
+            PeerInfo::Channel { auth, .. } | PeerInfo::User { auth, .. } => {
+                Some(auth.as_ref()?.hash())
+            }
+        };
+        Some(PeerRefData {
+            kind,
+            id,
+            access_hash,
+        })
     }
 
     /// Returns a [`DcEndpointTable`] built from the session's known primary, `media_only`, and `cdn` endpoints.

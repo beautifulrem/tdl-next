@@ -397,6 +397,30 @@ async fn protocol_numeric_peer_resolution_bot_api_and_caching() {
         .expect("pos channel");
     assert_eq!(ch_pos, ch);
 
+    // A valid, large user ID is outside the basic group and ordinary channel
+    // ranges. It must never resolve to the cached channel with ID 2001.
+    let large = 1_000_000_002_001;
+    assert!(matches!(
+        backend.resolve_peer(&LinkTarget::NumericId(large)).await,
+        Err(tdl_protocol::ProtocolError::NotFound(_))
+    ));
+    cluster
+        .seed_user(MockUserSpec {
+            id: large,
+            access_hash: 891,
+            username: None,
+            first_name: Some("Large ID".into()),
+            last_name: None,
+            phone: None,
+            photo_id: None,
+        })
+        .await;
+    let user = backend
+        .resolve_peer(&LinkTarget::NumericId(large))
+        .await
+        .expect("large user ID");
+    assert_eq!((user.kind, user.id), (PeerIdKind::User, large));
+
     // Negative legacy chat -3001 -> Chat 3001
     let chat = backend
         .resolve_peer(&LinkTarget::NumericId(-3001))
