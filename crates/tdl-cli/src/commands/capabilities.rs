@@ -61,7 +61,8 @@ fn side_effects(cmd: &Command) -> &'static [&'static str] {
         "tdln" | "account" | "chat" | "extension" => &[],
         "version" | "completion" | "doctor" | "capabilities" | "ls" | "list" => &["read_only"],
         "download" => &["download", "write_file"],
-        "upload" => &["upload", "send"],
+        // A real upload can finish a previously confirmed --rm journal.
+        "upload" => &["upload", "send", "delete"],
         "forward" => &["send", "download", "upload"], // clone fallback
         "export" | "users" | "backup" => &["write_file"],
         "recover" => &["write_state", "delete"],

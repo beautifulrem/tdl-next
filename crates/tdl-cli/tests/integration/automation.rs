@@ -323,7 +323,7 @@ fn scoped_capabilities_resolve_paths_and_aliases_without_siblings() {
     assert!(has(&up, "path") && has(&up, "json-errors") && !has(&up, "url"));
     assert_eq!(
         up["cli"]["side_effects"],
-        serde_json::json!(["upload", "send"])
+        serde_json::json!(["upload", "send", "delete"])
     );
     assert_eq!(
         up["cli"]["effects_by_flag"]["rm"],
