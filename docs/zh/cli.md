@@ -222,7 +222,7 @@ tdln chat export [-c CHAT] [OPTIONS]
 tdln chat users -c CHAT [OPTIONS]
 ```
 
-- **`chat ls`**：列出可访问的对话和论坛话题（`-o table|json|jsonl`）。
+- **`chat ls`**：列出可访问的对话和论坛话题（`-o table|json|jsonl`）。 将 `Target` 列的值用于 `--chat` 或 `--to`，即可区分原始 ID 相同的对话。JSON 和 JSONL 中对应的字段为 `target`。
 - **`chat export`**：以原子方式导出消息记录，供 `tdln dl -f` 和 `tdln fwd --from` 使用：
   - `-c, --chat <CHAT>`（默认 Saved Messages）、`-T, --type <time|id|last>`（默认 `time`）、`-i, --input <INT>`（`time`/`id` 为 `start,end`，顺序不限；`last` 为 `count`）、`--topic <ID>`（别名 `--reply <ID>`）、`-o, --output <FILE>`（默认 `tdln-export.json`）、`--with-content`、`--raw`、`--all`、`--takeout`。
   - 每条导出的消息记录总是包含 `id`、`type` 和 `file`；`--with-content` 会加上 `date`（Unix 时间戳）和 `text`；`--raw` 会加上部分消息元数据（ID、时间戳、文本、计数器和标志），而非完整的 Telegram 对象、媒体描述符或格式实体。根对象带有 `"id"` 以及 `"type"`（`user`、`chat` 或 `channel`；`--topic` 时为链接讨论组的类型），`tdln dl -f`/`fwd --from` 重新导入时会按类型解析。
@@ -337,7 +337,7 @@ tdln dl -f out.json -d ./media --continue --skip-same --progress-jsonl > receipt
 | `dl --serve` | 启动时输出一行：`url`, `token`, `allowlist_count` |
 | `up` | `uploaded`（`source_path`, `thumb_path`, `target_peer_id`, `target_peer_kind`, `sent_message_ids`）, `skipped_idempotent`, `removed_files` |
 | `fwd` | `forwarded_count`, `cloned_count`, `dry_run_count`, `skipped_deleted`, `deleted_ids`, `sent_message_ids`，可选 `dry_run_items` |
-| `chat ls` | 数组，元素含 `id`, `type`, `visible_name`，可选 `username` 和 `topics` |
+| `chat ls` | 数组，元素含 `id`, `target`, `type`, `visible_name`，可选 `username` 和 `topics` |
 | `chat export` | `chat_id`, `output_path`, `exported_count` |
 | `chat users` | `chat_id`, `output_path`, `users_count`, `admins_count`, `kicked_count`, `banned_count`, `bots_count`, `skipped_buckets` |
 | `backup` / `recover` | `output_path`, `encrypted`, `namespaces_exported`, `bytes_written` / `namespaces_imported`, `sessions_imported`, `peers_imported` |

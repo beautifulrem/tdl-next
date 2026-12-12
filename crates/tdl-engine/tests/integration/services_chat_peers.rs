@@ -127,6 +127,99 @@ async fn ambiguous_positive_ids_never_pick_a_recipient_by_probe_order() {
 }
 
 #[tokio::test]
+async fn chat_list_identifies_same_numbered_basic_groups_and_supergroups() {
+    let cluster = MockTelegramCluster::start().await;
+    cluster
+        .seed_chat(MockChatSpec {
+            id: 7301,
+            title: "Basic".into(),
+            noforwards: false,
+            photo_id: None,
+        })
+        .await;
+    cluster
+        .seed_channel(MockChannelSpec {
+            id: 7301,
+            access_hash: 73001,
+            title: "Super".into(),
+            username: None,
+            broadcast: false,
+            megagroup: true,
+            forum: false,
+            noforwards: false,
+            photo_id: None,
+        })
+        .await;
+    cluster
+        .seed_message(MockMessageSpec {
+            id: 11,
+            peer_id: 7301,
+            grouped_id: None,
+            text: "source".into(),
+            file_id: 0,
+            file_name: String::new(),
+            dc_id: 1,
+        })
+        .await;
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let source = tmp.path().join("sample.bin");
+    std::fs::write(&source, b"source").expect("upload input");
+    let dialogs = engine
+        .list_chats(&engine.cancel_token())
+        .await
+        .expect("dialogs");
+    let table = format_chats_table(&dialogs);
+    let json = serde_json::to_value(&dialogs).expect("json");
+    for (title, target, expected) in [
+        ("Basic", "-7301", "chat"),
+        ("Super", "-1000000007301", "channel"),
+    ] {
+        let row = json
+            .as_array()
+            .expect("array")
+            .iter()
+            .find(|row| row["visible_name"] == title)
+            .expect("group");
+        assert_eq!(row["id"], 7301);
+        assert_eq!(row["type"], "group");
+        assert_eq!(row["target"], target);
+        let input = row["target"].as_str().expect("copyable target");
+        let (items, _) = engine
+            .preview_upload(
+                UploadOptions {
+                    paths: vec![source.clone()],
+                    chat: Some(input.into()),
+                    ..Default::default()
+                },
+                engine.cancel_token(),
+            )
+            .await
+            .expect("upload preview");
+        assert_eq!(items[0].target_peer_kind, expected);
+        let plan = engine
+            .submit_forward(
+                ForwardOptions {
+                    from: vec!["https://t.me/c/7301/11".into()],
+                    to: Some(input.into()),
+                    dry_run: true,
+                    ..Default::default()
+                },
+                engine.cancel_token(),
+            )
+            .await
+            .expect("forward preview");
+        assert_eq!(plan.dry_run_items[0].to_peer_kind, expected);
+        let line = table.lines().find(|s| s.contains(title)).expect("row");
+        assert!(
+            line.split_whitespace().any(|field| field == target),
+            "{line}"
+        );
+    }
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
 async fn protocol_numeric_peer_resolution_bot_api_and_caching() {
     let cluster = MockTelegramCluster::start().await;
     cluster
@@ -354,6 +447,7 @@ async fn chat_ls_export_short_batch_replies_and_users_admin_skip() {
     assert!(tbl.contains("Topic 77"));
     let wide = format_chats_table(&[tdl_engine::ChatDialogRecord {
         id: 1,
+        target: "-1".into(),
         dialog_type: "group".into(),
         visible_name: "中文群组\n名称".into(),
         username: String::new(),
@@ -362,7 +456,7 @@ async fn chat_ls_export_short_batch_replies_and_users_admin_skip() {
     let row = wide.lines().nth(1).expect("row");
     assert_eq!(
         tdl_core::text::display_width(row),
-        12 + 1 + 8 + 1 + 20 + 1 + 20 + 1 + 1
+        12 + 1 + 8 + 1 + 20 + 1 + 20 + 1 + 20 + 1 + 1
     );
     assert!(row.contains("中文群组 名称"));
     assert!(format_chats_json(&all_chats).is_ok());

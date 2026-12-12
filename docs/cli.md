@@ -220,7 +220,7 @@ tdln chat export [-c CHAT] [OPTIONS]
 tdln chat users -c CHAT [OPTIONS]
 ```
 
-- **`chat ls`**: Lists accessible dialogs and forum topics (`-o table|json|jsonl`).
+- **`chat ls`**: Lists accessible dialogs and forum topics (`-o table|json|jsonl`). Copy `Target` into `--chat` or `--to` to select the right dialog even when raw IDs overlap. The same value is `target` in JSON and JSONL.
 - **`chat export`**: Exports message history atomically for `tdln dl -f` and `tdln fwd --from`:
   - `-c, --chat <CHAT>` (default Saved Messages), `-T, --type <time|id|last>` (default `time`), `-i, --input <INT>` (`start,end` for `time`/`id`, in either order; `count` for `last`), `--topic <ID>` (alias `--reply <ID>`), `-o, --output <FILE>` (default `tdln-export.json`), `--with-content`, `--raw`, `--all`, `--takeout`.
   - Each exported message record always contains `id`, `type`, and `file`; `--with-content` adds `date` (unix timestamp) and `text`; `--raw` adds selected message metadata (IDs, timestamps, text, counters and flags), not the full Telegram object, media descriptors or formatting entities. The root object carries `"id"` plus a `"type"` of `user`, `chat`, or `channel` (the linked discussion group's kind for `--topic`), which `tdln dl -f`/`fwd --from` honor on re-import.
@@ -335,7 +335,7 @@ tdln dl -f out.json -d ./media --continue --skip-same --progress-jsonl > receipt
 | `dl --serve` | Single startup line: `url`, `token`, `allowlist_count` |
 | `up` | `uploaded` (`source_path`, `thumb_path`, `target_peer_id`, `target_peer_kind`, `sent_message_ids`), `skipped_idempotent`, `removed_files` |
 | `fwd` | `forwarded_count`, `cloned_count`, `dry_run_count`, `skipped_deleted`, `deleted_ids`, `sent_message_ids`, optional `dry_run_items` |
-| `chat ls` | Array of `id`, `type`, `visible_name`, optional `username` and `topics` |
+| `chat ls` | Array of `id`, `target`, `type`, `visible_name`, optional `username` and `topics` |
 | `chat export` | `chat_id`, `output_path`, `exported_count` |
 | `chat users` | `chat_id`, `output_path`, `users_count`, `admins_count`, `kicked_count`, `banned_count`, `bots_count`, `skipped_buckets` |
 | `backup` / `recover` | `output_path`, `encrypted`, `namespaces_exported`, `bytes_written` / `namespaces_imported`, `sessions_imported`, `peers_imported` |

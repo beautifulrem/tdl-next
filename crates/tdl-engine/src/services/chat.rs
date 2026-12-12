@@ -25,10 +25,13 @@ pub struct ChatTopicRecord {
     pub title: String,
 }
 
-/// Dialog descriptor returned by `EngineHandle::list_chats` (matching Go `app/chat/ls.go` JSON).
+/// Dialog descriptor returned by `EngineHandle::list_chats`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatDialogRecord {
     pub id: i64,
+    /// An unambiguous value accepted by `--chat` and `--to`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub target: String,
     #[serde(rename = "type")]
     pub dialog_type: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -172,6 +175,13 @@ pub(crate) async fn list_chats(
 
         let record = ChatDialogRecord {
             id: d.peer.id,
+            target: match d.peer.kind {
+                PeerIdKind::User => format!("user:{}", d.peer.id),
+                PeerIdKind::Chat => format!("-{}", d.peer.id),
+                PeerIdKind::Channel => {
+                    format!("-{}", 1_000_000_000_000i128 + i128::from(d.peer.id))
+                }
+            },
             dialog_type,
             visible_name: d.title,
             username,
@@ -184,7 +194,7 @@ pub(crate) async fn list_chats(
     Ok(out)
 }
 
-/// Formats dialogs as a fixed-width table matching Go `app/chat/ls.go`.
+/// Formats dialogs as a fixed-width table with a copyable target column.
 ///
 /// Columns are padded by terminal display width, so CJK and emoji titles stay aligned,
 /// and untrusted titles are sanitized for single-line display.
@@ -202,8 +212,8 @@ pub fn format_chats_table(dialogs: &[ChatDialogRecord]) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "{:<12} {:<8} {:<20} {:<20} Topics",
-        "ID", "Type", "VisibleName", "Username"
+        "{:<12} {:<8} {:<20} {:<20} {:<20} Topics",
+        "ID", "Type", "VisibleName", "Username", "Target"
     );
     for d in dialogs {
         let topics_str = if d.topics.is_empty() {
@@ -217,11 +227,12 @@ pub fn format_chats_table(dialogs: &[ChatDialogRecord]) -> String {
         };
         let _ = writeln!(
             out,
-            "{:<12} {:<8} {} {} {}",
+            "{:<12} {:<8} {} {} {:<20} {}",
             d.id,
             d.dialog_type,
             pad_to_width(&or_dash(&d.visible_name), 20),
             pad_to_width(&or_dash(&d.username), 20),
+            sanitize_single_line(&or_dash(&d.target)),
             topics_str
         );
     }

@@ -38,6 +38,7 @@ def test_f22_t1_chat_ls_table_json_and_jsonl(
         res_table = runner.run(["chat", "ls", "-o", "table"], env=env, check=True)
         assert "2001" in res_table.stdout
         assert "Test Channel" in res_table.stdout
+        assert "-1000000002001" in res_table.stdout
 
         res_json = runner.run(["chat", "ls", "-o", "json"], env=env, check=True)
         dialogs_json = res_json.json()
@@ -45,12 +46,14 @@ def test_f22_t1_chat_ls_table_json_and_jsonl(
         by_id = {d["id"]: d for d in dialogs_json}
         assert {2001, 2002}.issubset(by_id.keys())
         assert by_id[2001]["type"] == "channel"
+        assert by_id[2001]["target"] == "-1000000002001"
         assert by_id[2001]["username"] == "testchannel"
         assert by_id[2002]["type"] == "group"
 
         res_jsonl = runner.run(["chat", "ls", "-o", "jsonl"], env=env, check=True)
         dialogs_jsonl = res_jsonl.jsonl()
         assert {d["id"] for d in dialogs_jsonl} >= {2001, 2002}
+        assert any(d["target"] == "-1000000002002" for d in dialogs_jsonl)
 
 
 def test_f22_t1_chat_ls_json_channel_group_and_forum_fields(
