@@ -125,6 +125,34 @@ pub fn detect_mime_and_ext(
     ("application/octet-stream", "")
 }
 
+/// Extensions that `detect_mime_and_ext` can produce, excluding the leading dot.
+pub(super) fn is_rewrite_extension(ext: &str) -> bool {
+    matches!(
+        ext,
+        "webp"
+            | "avi"
+            | "wav"
+            | "bmp"
+            | "avif"
+            | "heic"
+            | "mov"
+            | "m4a"
+            | "m4v"
+            | "mp4"
+            | "webm"
+            | "mkv"
+            | "aac"
+            | "json"
+            | "txt"
+            | "log"
+            | "md"
+            | "html"
+            | "svg"
+    ) || MAGIC_PREFIXES
+        .iter()
+        .any(|(_, (_, suffix))| suffix.strip_prefix('.') == Some(ext))
+}
+
 /// Maps a known MIME type to a preferred leading-dot extension.
 pub fn ext_for_mime(mime: &str) -> &'static str {
     let base = mime.split(';').next().unwrap_or(mime).trim();

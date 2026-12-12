@@ -31,12 +31,24 @@ tdln recover -f accounts.backup.tdln.enc --passphrase "$TDLN_BACKUP_PASS"
 |---|---|---|
 | 存储参数 | `--storage` JSON / `bbolt` / `file` | `--storage sqlite`（`TDLN_STORAGE`）；数据库位于数据目录，用 `TDLN_DATA_DIR` 指定（规格中的 `path=` 会被忽略并给出警告） |
 | 分块与连接池上限 | `-s` 最大 `1048576`；`--pool 0` 表示不限 | `-s` 最大 `524288`（512 KiB，[ADR 0001](adr/0001-protocol-backend.md)）；`--pool` 取值 `1..=64` |
-| 下载过滤 | `--filter <EXPR>`（`expr` 虚拟机） | `--include`、`--exclude`、`--mime`、`--min-size`、`--max-size`（或对导出文件用 `jq`） |
+| 下载过滤 | `dl -i/--include` 或 `-e/--exclude` 按文件扩展名筛选；`-f` 读取导出文件 | 保留这些参数，另支持 `--mime`、`--min-size`、`--max-size` |
+| 聊天过滤 | `chat ls` 和 `chat export` 接受 `-f/--filter <EXPR>` | 不执行表达式。可限定导出范围、按媒体条件下载，或在外部筛选导出的 JSON。 |
 | 上传与转发目标 | `up --to <EXPR>`，`fwd --to/--edit <EXPR>` | `up -c/--chat <PEER> [--topic <ID>] [--caption <HTML>]`；`fwd --to <PEER> [--topic <ID>] [--edit <HTML>]` |
 | 文件名 `--template` | Go `text/template` + `tplfunc` 管道 | 安全占位符（`.DialogID`、`.MessageID`、`.MessageDate`、`.FileName`、`.FileCaption`、`.FileSize`、`.DownloadDate`）+ 单个辅助函数（`filenamify`/`lower`/`upper`） |
 | `dl --serve` HTTP 服务 | 无认证，可访问任意 ID | 仅监听回环地址 `127.0.0.1`，要求 `Authorization: Bearer <token>`，只提供白名单内的 `/<dialog_id>/<message_id>` |
 | 扩展 | 未签名的二进制，通过 `/tmp` 传递会话参数 | 禁止执行/`install`/`upgrade`；保留 `tdln ext ls` 和 `tdln ext remove` 用于清理（请改用 `--json`/`--jsonl` 或 `tdln tui`） |
 | 收藏夹（Saved Messages）与 `--skip-same` | 把 `me` 当用户名查找；检查改写前的扩展名 | `-c me`/`self` 和 `--to me` 直接解析为收藏夹；`--skip-same` 检查 `--rewrite-ext` 改写后的文件名 |
+
+### 按条件下载媒体
+
+例如，从收藏夹导出最近的消息，再只下载不小于 1 MiB 的 MP4 文件：
+
+```sh
+tdln chat export -c me -T last -i 100 -o recent.json
+tdln dl -f recent.json --include mp4 --min-size 1048576 -d ./media --continue --skip-same --jsonl
+```
+
+在 `chat export -T last` 中，`-i` 指定消息数量，不是扩展名。下载阶段的媒体过滤不能替代旧版针对聊天或消息的任意表达式。中断后保留原导出文件和目标目录，只需重跑第二条命令。`--continue` 续传未完成的文件。`--skip-same` 按文件名和大小跳过已有文件，不校验内容哈希；需要逐个检查同名冲突时，请去掉该选项。
 
 ### 更新 `dl --serve` 客户端
 

@@ -1947,4 +1947,31 @@ mod tests {
         assert_eq!(app.live_snapshots[&id_paused].bytes_done, 500);
         assert_eq!(app.persisted_tasks[&id_paused].state, TransferState::Paused);
     }
+
+    #[test]
+    fn stale_storage_poll_keeps_settled_queue_details_and_rate_baseline() {
+        let mut app = TuiApp::new(
+            TuiConfig::default(),
+            TuiTheme::from_mode(TuiColorMode::Mono),
+        );
+        let now = Instant::now();
+        let mut old = TransferTask::new(Namespace::default(), TransferKind::Download, 1000, 100);
+        old.state = TransferState::Running;
+        old.bitmap.mark_range_done(0, 100);
+        let id = old.id;
+        let mut newer = old.clone();
+        newer.bitmap.mark_range_done(100, 400);
+        newer.updated_at_ms = 200;
+        app.apply_tasks_loaded_at(vec![newer.clone()], now);
+        app.apply_tasks_loaded_at(vec![old.clone()], now + std::time::Duration::from_secs(1));
+        assert_eq!(app.external_transfer_samples[&id], (500, now));
+        newer.state = TransferState::Failed;
+        newer.last_error = Some("write failed".into());
+        newer.updated_at_ms = 300;
+        app.apply_tasks_loaded_at(vec![newer], now + std::time::Duration::from_secs(2));
+        app.apply_tasks_loaded_at(vec![old], now + std::time::Duration::from_secs(3));
+        let row = &app.persisted_tasks[&id];
+        assert_eq!(app.task_progress(row), (500, 1000));
+        assert_eq!(row.last_error.as_deref(), Some("write failed"));
+    }
 }

@@ -20,6 +20,23 @@ const fn is_idle_task_state(state: TransferState) -> bool {
     is_finished_task_state(state) || matches!(state, TransferState::Paused)
 }
 
+/// Rejects out-of-order transfer updates when reconciling progress and snapshots.
+/// At equal timestamps, a full snapshot or state change can resume a paused or
+/// failed task, but a delayed progress event cannot. Terminal states win either way.
+pub fn is_stale_transfer_update(
+    existing_ms: i64,
+    existing_state: TransferState,
+    incoming_ms: i64,
+    incoming_state: TransferState,
+    progress_only: bool,
+) -> bool {
+    if existing_ms != incoming_ms {
+        return existing_ms > incoming_ms;
+    }
+    (existing_state.is_terminal() && !incoming_state.is_terminal())
+        || (progress_only && is_idle_task_state(existing_state) && incoming_state.is_active())
+}
+
 /// The latest snapshot of a task and when its progress was last broadcast.
 #[derive(Debug)]
 struct CachedTask {

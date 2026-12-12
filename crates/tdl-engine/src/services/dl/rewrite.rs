@@ -16,15 +16,16 @@ pub(super) fn compute_dl_task_id(
     msg_id: i32,
     abs_path: &Path,
 ) -> TransferId {
-    let seed = format!(
-        "dl|{}|{}|{}|{}|{}",
+    let mut seed = format!(
+        "dl|{}|{}|{}|{}|",
         ns.as_str(),
         peer_kind_tag(peer.kind),
         peer.id,
-        msg_id,
-        abs_path.display()
-    );
-    deterministic_transfer_id(seed.as_bytes())
+        msg_id
+    )
+    .into_bytes();
+    seed.extend_from_slice(abs_path.as_os_str().as_encoded_bytes());
+    deterministic_transfer_id(&seed)
 }
 
 struct DirStemCache {
@@ -41,21 +42,23 @@ pub(super) struct DirStemIndex {
 }
 
 impl DirStemIndex {
-    fn lookup(&mut self, parent: &Path, stem: &str, expected_size: Option<u64>) -> bool {
+    fn lookup(&mut self, parent: &Path, stem: &str, expected_size: u64) -> bool {
         let cache = self
             .dirs
             .entry(parent.to_path_buf())
             .or_insert_with(|| scan_dir_stems(parent));
-        if cache.by_stem.get(stem).is_some_and(|sizes| {
-            expected_size.map_or(!sizes.is_empty(), |want| sizes.contains(&want))
-        }) {
+        if cache
+            .by_stem
+            .get(stem)
+            .is_some_and(|sizes| sizes.contains(&expected_size))
+        {
             return true;
         }
         if stem.ends_with([' ', '.'])
             || stem.len().saturating_add(cache.max_ext_len) > MAX_REWRITE_FILENAME_BYTES
         {
             return cache.with_ext.iter().any(|(name, dot_ext, size)| {
-                expected_size.is_none_or(|want| *size == want)
+                *size == expected_size
                     && clamped_rewrite_name(stem, dot_ext).as_deref() == Some(name.as_str())
             });
         }
@@ -77,9 +80,13 @@ fn scan_dir_stems(parent: &Path) -> DirStemCache {
         let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        if name.ends_with(".part") || name.ends_with(".tmp") {
+        let Some(ext) = p
+            .extension()
+            .and_then(|s| s.to_str())
+            .filter(|ext| mime::is_rewrite_extension(ext))
+        else {
             continue;
-        }
+        };
         let Ok(meta) = std::fs::symlink_metadata(&p) else {
             continue;
         };
@@ -87,22 +94,18 @@ fn scan_dir_stems(parent: &Path) -> DirStemCache {
             continue;
         }
         let size = meta.len();
-        if let Some(ext) = p.extension().and_then(|s| s.to_str())
-            && !ext.is_empty()
+        if let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+            && stem != name
         {
-            if let Some(stem) = p.file_stem().and_then(|s| s.to_str())
-                && stem != name
-            {
-                cache
-                    .by_stem
-                    .entry(stem.to_string())
-                    .or_default()
-                    .push(size);
-            }
-            let dot_ext = format!(".{ext}");
-            cache.max_ext_len = cache.max_ext_len.max(dot_ext.len());
-            cache.with_ext.push((name.to_string(), dot_ext, size));
+            cache
+                .by_stem
+                .entry(stem.to_string())
+                .or_default()
+                .push(size);
         }
+        let dot_ext = format!(".{ext}");
+        cache.max_ext_len = cache.max_ext_len.max(dot_ext.len());
+        cache.with_ext.push((name.to_string(), dot_ext, size));
     }
     cache
 }
@@ -131,6 +134,9 @@ pub(super) fn matches_existing_post_rewrite(
     rewrite_ext: bool,
     dir_index: &mut DirStemIndex,
 ) -> bool {
+    let Some(expected_size) = expected_size else {
+        return false;
+    };
     let exact_path = final_safe.as_path();
     if !rewrite_ext {
         return file_matches_size(exact_path, expected_size);
@@ -170,10 +176,8 @@ pub(super) fn matches_existing_post_rewrite(
     dir_index.lookup(parent, stem, expected_size)
 }
 
-fn file_matches_size(path: &Path, expected_size: Option<u64>) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|meta| {
-        meta.is_file() && expected_size.is_none_or(|expected| meta.len() == expected)
-    })
+fn file_matches_size(path: &Path, expected_size: u64) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() == expected_size)
 }
 
 pub(crate) fn maybe_rewrite_ext(
@@ -328,6 +332,7 @@ mod tests {
 
         std::fs::write(base.join("photo"), vec![0u8; 64]).expect("write extensionless photo");
         std::fs::write(base.join("archive.tar"), vec![0u8; 64]).expect("write archive.tar");
+        std::fs::write(base.join("backup.bak"), [0u8; 64]).expect("write backup");
 
         let mut idx = DirStemIndex::default();
         let photo_jpg = SafePath::resolve_contained(base, Path::new("photo.jpg")).expect("safe");
@@ -356,6 +361,12 @@ mod tests {
             &mut idx
         ));
 
+        let original = SafePath::resolve_contained(base, Path::new("backup.bin")).expect("safe");
+        assert!(
+            !matches_existing_post_rewrite(&original, None, Some(64), true, &mut idx),
+            ".bak is never a rewritten extension"
+        );
+
         #[cfg(unix)]
         {
             std::fs::write(base.join("foo."), vec![0u8; 64]).expect("write trailing dot");
@@ -366,5 +377,57 @@ mod tests {
                 "trailing-dot 'foo.' must not falsely skip 'foo.jpg'"
             );
         }
+    }
+
+    #[test]
+    fn skip_same_requires_a_known_size_even_after_rewriting() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("image.png"), b"abc").expect("write existing image");
+        let mut index = DirStemIndex::default();
+        for (name, rewrite, mime) in [
+            ("image.png", false, None),
+            ("image.bin", true, Some("image/png")),
+            ("image.bin", true, None),
+        ] {
+            let path =
+                SafePath::resolve_contained(dir.path(), Path::new(name)).expect("safe destination");
+            assert!(!matches_existing_post_rewrite(
+                &path, mime, None, rewrite, &mut index
+            ));
+            assert!(matches_existing_post_rewrite(
+                &path,
+                mime,
+                Some(3),
+                rewrite,
+                &mut index
+            ));
+            assert!(!matches_existing_post_rewrite(
+                &path,
+                mime,
+                Some(4),
+                rewrite,
+                &mut index
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn download_task_ids_distinguish_non_utf8_paths_without_changing_utf8_ids() {
+        use std::os::unix::ffi::OsStrExt;
+        let ns = Namespace::default();
+        let peer = PeerRefData {
+            kind: tdl_protocol::PeerIdKind::Channel,
+            id: 123,
+            access_hash: Some(7),
+        };
+        let id = |path: &[u8]| {
+            compute_dl_task_id(&ns, &peer, 11, Path::new(std::ffi::OsStr::from_bytes(path)))
+        };
+        assert_ne!(id(b"/dir_\xff/file"), id(b"/dir_\xfe/file"));
+        assert_eq!(
+            id(b"/dir/file"),
+            deterministic_transfer_id(format!("dl|{}|3|123|11|/dir/file", ns.as_str()).as_bytes())
+        );
     }
 }

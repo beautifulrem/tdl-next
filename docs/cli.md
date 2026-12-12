@@ -152,6 +152,10 @@ tdln dl (-u URL | -f FILE)... [OPTIONS]
 | `--serve` | | Serve allowlisted media over HTTP on `127.0.0.1` instead of saving (`serve` feature; conflicts with download-only filter, grouping, and overwrite flags). |
 | `--port <PORT>` | `8080` | Loopback TCP port for `--serve` (`serve` feature). |
 
+If the remote size is unknown, `--min-size` and `--max-size` exclude the file, and `--skip-same` alone never skips it by name.
+
+For a known-size file, `resumed_bytes` counts previously completed bytes accepted for reuse, not bytes received this run. `--restart` reports zero. Standard downloads split interior gaps to avoid fetching whole completed 4 KiB blocks again; unaligned edges may overlap. When a file reference refresh supplies a size for a stream, the final length must match before publication. If SQLite cannot save a refreshed file reference, a DC migration, or a rate-limit state change, the download fails before publication (exit `5` for a single file). With `--jsonl`, read completed items and the final summary from stdout and diagnostics from stderr; check the exit code even when no summary is printed.
+
 ### tdln upload
 
 ```text

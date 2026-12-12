@@ -45,6 +45,8 @@ enum ChunkFaultMode {
     Migrate {
         dc_id: i32,
     },
+    /// Answers an empty chunk at a displaced offset (not real EOF).
+    WrongEmptyOffset,
 }
 
 struct FaultChunkHook {
@@ -108,6 +110,11 @@ impl InMemHooks for FaultChunkHook {
                 mtime: 0,
             }),
             ChunkFaultMode::Migrate { dc_id } => Err(ProtocolError::FileMigrate { dc_id: *dc_id }),
+            ChunkFaultMode::WrongEmptyOffset => Ok(DownloadChunk {
+                offset: offset + 4096,
+                bytes: Vec::new(),
+                mtime: 0,
+            }),
         };
         Some(res)
     }
@@ -152,6 +159,131 @@ fn dummy_media(size: Option<u64>, name: &str) -> MediaDescriptor {
             },
             message_id: 1,
         },
+    }
+}
+
+struct RecordingDownload {
+    payload: Vec<u8>,
+    short_first: bool,
+    requests: Arc<std::sync::Mutex<Vec<(u64, i32)>>>,
+}
+
+#[async_trait]
+impl InMemHooks for RecordingDownload {
+    async fn on_get_file_chunk(
+        &self,
+        _lease: &LaneLease,
+        _location: &FileLocation,
+        offset: u64,
+        limit: i32,
+        precise: bool,
+        _cdn_supported: bool,
+        _takeout_id: Option<TakeoutSessionId>,
+    ) -> Option<Result<DownloadChunk, ProtocolError>> {
+        assert!(!precise);
+        self.requests
+            .lock()
+            .expect("requests")
+            .push((offset, limit));
+        let start = offset as usize;
+        let len = if self.short_first && offset == 0 {
+            131_072
+        } else {
+            limit as usize
+        };
+        let end = (start + len).min(self.payload.len());
+        Some(Ok(DownloadChunk {
+            offset,
+            bytes: self.payload[start..end].to_vec(),
+            mtime: 0,
+        }))
+    }
+}
+
+#[tokio::test]
+async fn sparse_resume_requests_only_gaps_and_restart_reads_every_block() {
+    const BLOCK: usize = 131_072;
+    let payload = MockTelegramCluster::deterministic_bytes(8 * BLOCK, 0x5C);
+    for (restart, short_first) in [(false, false), (true, false), (false, true)] {
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (tmp, engine) = setup_hooked_engine(RecordingDownload {
+            payload: payload.clone(),
+            short_first,
+            requests: Arc::clone(&requests),
+        })
+        .await;
+        let mut task = tdl_core::TransferTask::new(
+            Namespace::default(),
+            TransferKind::Download,
+            payload.len() as u64,
+            100,
+        );
+        let req = KernelDownloadRequest {
+            task_id: Some(task.id),
+            restart,
+            ..download_request(
+                tmp.path().to_path_buf(),
+                dummy_media(Some(payload.len() as u64), "sparse.bin"),
+            )
+        };
+        let paths =
+            tdl_engine::resolve_download_paths(&req.base_dir, &req.relative_path, task.id, false)
+                .expect("paths");
+        task.media = Some(req.media.clone());
+        task.destination = Some(paths.final_path.as_path().to_path_buf());
+        task.staging_path = Some(paths.part_path.as_path().to_path_buf());
+        task.state = TransferState::Paused;
+        let mut staged = vec![0; payload.len()];
+        // Resume with larger chunks than the original 128 KiB requests.
+        let completed = if short_first {
+            [4, 5, 6, 7]
+        } else {
+            [7, 4, 0, 5]
+        };
+        for i in completed {
+            let range = i * BLOCK..(i + 1) * BLOCK;
+            staged[range.clone()].copy_from_slice(&payload[range]);
+            task.bitmap
+                .mark_range_done((i * BLOCK) as u64, BLOCK as u64);
+        }
+        std::fs::write(paths.part_path.as_path(), &staged).expect("stage");
+        engine
+            .storage()
+            .upsert_task_with_crc(
+                &task,
+                (!short_first).then(|| tdl_storage::compute_part_header_crc32(&staged[..4096])),
+            )
+            .await
+            .expect("seed");
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            engine.run_download(req, engine.cancel_token()),
+        )
+        .await
+        .expect("must finish")
+        .expect("download");
+        engine.shutdown().await.expect("shutdown");
+        assert_eq!(result.task_id, task.id);
+        assert_eq!(result.total_bytes, 1_048_576);
+        assert_eq!(result.resumed_bytes, if restart { 0 } else { 524_288 });
+        assert_eq!(
+            Sha256::digest(std::fs::read(&result.destination).expect("read")),
+            Sha256::digest(&payload)
+        );
+        assert!(!paths.part_path.as_path().exists());
+        let mut actual = requests.lock().expect("requests").clone();
+        actual.sort_unstable();
+        let expected = if restart {
+            vec![(0, 524_288), (524_288, 524_288)]
+        } else if short_first {
+            vec![(0, 524_288), (131_072, 262_144), (393_216, 131_072)]
+        } else {
+            vec![(131_072, 262_144), (393_216, 131_072), (786_432, 131_072)]
+        };
+        assert_eq!(
+            actual, expected,
+            "restart={restart} short_first={short_first}"
+        );
     }
 }
 
@@ -255,6 +387,19 @@ async fn known_and_stream_downloads_clamp_padded_chunks_and_reject_wrong_offsets
     drop(tmp_srv);
 
     eng_bad.shutdown().await.expect("shutdown");
+
+    let (tmp, engine) = setup_fault_engine(ChunkFaultMode::WrongEmptyOffset).await;
+    let out = tmp.path().join("out");
+    let err = engine
+        .run_download(
+            download_request(out.clone(), dummy_media(None, "empty.bin")),
+            engine.cancel_token(),
+        )
+        .await
+        .expect_err("a misplaced empty chunk is not EOF");
+    assert!(matches!(err, EngineError::Protocol(_)));
+    assert!(!out.join("empty.bin").exists());
+    engine.shutdown().await.expect("shutdown");
 }
 
 #[tokio::test]
@@ -572,6 +717,7 @@ async fn concurrent_active_destination_guard_and_case_folded_batch_collision() {
 /// reference refreshes fail with `FLOOD_WAIT_0`.
 struct RefreshFloodHook {
     payload: Vec<u8>,
+    reported_size: u64,
     expired_once: AtomicBool,
     floods: AtomicU32,
     refreshes: AtomicU32,
@@ -616,7 +762,7 @@ impl InMemHooks for RefreshFloodHook {
                 premium: false,
             }));
         }
-        let media = dummy_media(Some(self.payload.len() as u64), "serve.bin");
+        let media = dummy_media(Some(self.reported_size), "serve.bin");
         Some(Ok(vec![MediaSummary {
             file_name: media.file_name,
             mime_type: media.mime_type,
@@ -637,6 +783,7 @@ async fn serve_read_through_refresh_floods(
 ) -> (Result<bytes::Bytes, EngineError>, u32) {
     let hook = Arc::new(RefreshFloodHook {
         payload: payload.to_vec(),
+        reported_size: payload.len() as u64,
         expired_once: AtomicBool::new(false),
         floods: AtomicU32::new(floods),
         refreshes: AtomicU32::new(0),
@@ -1831,4 +1978,54 @@ async fn persistent_slowmode_wait_on_download_chunk_is_bounded() {
     let expected_attempts = (engine.config().max_chunk_retries + 1) as usize;
     assert_eq!(attempts.load(Ordering::Acquire), expected_attempts);
     engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn stream_checks_size_learned_on_reference_refresh_before_publication() {
+    for length in [4096, 12288, 524_288, 8192] {
+        let (tmp, engine) = setup_hooked_engine(RefreshFloodHook {
+            payload: vec![42; length],
+            reported_size: 8192,
+            expired_once: AtomicBool::new(false),
+            floods: AtomicU32::new(0),
+            refreshes: AtomicU32::new(0),
+        })
+        .await;
+        let id = tdl_core::TransferId::new();
+        let out = tmp.path().join("out");
+        let req = KernelDownloadRequest {
+            task_id: Some(id),
+            ..download_request(out.clone(), dummy_media(None, "stream.bin"))
+        };
+        let result = engine.run_download(req, engine.cancel_token()).await;
+        let stored = engine
+            .get_task(id)
+            .await
+            .expect("load stream task")
+            .expect("stream task exists");
+        engine.shutdown().await.expect("shutdown");
+        if length == 8192 {
+            let done = result.expect("complete stream");
+            assert_eq!(
+                std::fs::read(done.destination).expect("read completed stream"),
+                vec![42; length]
+            );
+            assert_eq!(stored.state, TransferState::Completed);
+        } else {
+            assert!(
+                matches!(result, Err(EngineError::Integrity(_))),
+                "{result:?}"
+            );
+            assert_eq!(stored.state, TransferState::Failed);
+            assert!(!out.join("stream.bin").exists());
+            if length > 8192 {
+                let part = stored.staging_path.as_ref().expect("staging path");
+                assert_eq!(
+                    std::fs::metadata(part).expect("inspect staging file").len(),
+                    0,
+                    "oversized chunk must not reach disk"
+                );
+            }
+        }
+    }
 }

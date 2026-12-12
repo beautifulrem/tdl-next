@@ -28,7 +28,7 @@ pub use engine::{EngineHandle, OpenNamespaceOptions};
 pub use error::EngineError;
 pub use events::{
     DcCooldownInfo, DcPoolTelemetry, EngineEvent, EngineEventBus, EngineSnapshot, NoticeLevel,
-    RateLimitKind, TaskProgressSnapshot,
+    RateLimitKind, TaskProgressSnapshot, is_stale_transfer_update,
 };
 pub use pool::DcPoolCoordinator;
 pub use scheduler::{

@@ -639,12 +639,9 @@ impl TransferKernel {
                 if cancel.is_cancelled() {
                     return Err(EngineError::Canceled);
                 }
-                if *state_guard == from
-                    && self
-                        .persist_transition(task_id, from, &[], to, reason, retry_after_ms)
-                        .await
-                        .is_ok()
-                {
+                if *state_guard == from {
+                    self.persist_transition(task_id, from, &[], to, reason, retry_after_ms)
+                        .await?;
                     *state_guard = to;
                 }
             }
@@ -652,11 +649,10 @@ impl TransferKernel {
                 if cancel.is_cancelled() {
                     return Err(EngineError::Canceled);
                 }
-                if task.state == from
-                    && let Ok(updated) = self
+                if task.state == from {
+                    let updated = self
                         .persist_transition(task_id, from, &[], to, reason, retry_after_ms)
-                        .await
-                {
+                        .await?;
                     super::sync_task_state_fields(task, &updated);
                 }
             }

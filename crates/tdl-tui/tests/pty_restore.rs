@@ -378,6 +378,13 @@ fn main() -> ExitCode {
     if let Ok(mode) = std::env::var("TDLN_TUI_PTY_CHILD") {
         return run_child(&mode);
     }
+    // Expose the whole PTY driver as one test for nextest's libtest discovery.
+    if std::env::args_os().any(|arg| arg == "--list") {
+        if cfg!(unix) && !std::env::args_os().any(|arg| arg == "--ignored") {
+            println!("pty_restore: test");
+        }
+        return ExitCode::SUCCESS;
+    }
     #[cfg(unix)]
     {
         run_unix_pty_suite()

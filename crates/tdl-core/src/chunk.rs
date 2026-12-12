@@ -197,6 +197,11 @@ impl ChunkBitmap {
                 let remaining = (gap.end - offset).min(cap);
                 let limit = if precise {
                     remaining.div_ceil(align_bytes) * align_bytes
+                } else if gap.end < self.total_size {
+                    // Split interior gaps into legal powers of two without reading whole
+                    // completed blocks. At EOF a larger limit costs no extra payload.
+                    let aligned = remaining.next_multiple_of(align_bytes);
+                    1u64 << aligned.ilog2()
                 } else {
                     remaining
                         .next_power_of_two()

@@ -10,13 +10,23 @@ pub fn plan_gap_chunks(
     part_size: i32,
     align: ChunkAlign,
 ) -> Result<Vec<ChunkSpec>, EngineError> {
+    plan_gap_in_file(gap_start, gap_end, gap_end, part_size, align)
+}
+
+pub(super) fn plan_gap_in_file(
+    gap_start: u64,
+    gap_end: u64,
+    total_size: u64,
+    part_size: i32,
+    align: ChunkAlign,
+) -> Result<Vec<ChunkSpec>, EngineError> {
     if gap_start >= gap_end {
         return Ok(Vec::new());
     }
-    let mut tmp = ChunkBitmap::new(gap_end);
-    if gap_start > 0 {
-        tmp.mark_range_done(0, gap_start);
-    }
+    // A short response does not make the end of its request the end of the file.
+    let mut tmp = ChunkBitmap::new(total_size);
+    tmp.mark_range_done(0, gap_start);
+    tmp.mark_range_done(gap_end, total_size - gap_end);
     Ok(tmp.missing_aligned_chunks(part_size, align)?)
 }
 

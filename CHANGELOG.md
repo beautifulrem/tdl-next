@@ -22,6 +22,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `tdln update` without `--yes` exits with code `2` on confirmation EOF instead of silently exiting `0` with empty stdout, and writes a clear result when declined.
 - `tdln login -T qr` skips reprinting unchanged QR token URLs on every 500 ms poll.
 - `FLOOD_PREMIUM_WAIT`, Telegram's speed limit for accounts without Premium, no longer counts toward the flood-wait retry limit. Downloads, uploads, and `dl --serve` reads wait it out and carry on, as Telegram's API docs require, instead of failing with a rate-limit error after a few waits on one chunk. Plain `FLOOD_WAIT` keeps its limit.
+- `tdln dl` no longer rounds interior resume gaps — including gaps left by a short chunk response — up into completed blocks when the download chunk size changes.
+- Downloads now report SQLite errors while saving a refreshed file reference, a DC migration, or a rate-limit state change instead of publishing the file and reporting success.
+- Downloads now reject incomplete or oversized streams when a file reference refresh reveals the expected length.
+- `tdln dl` no longer treats unknown sizes as a match for size filters or `--skip-same`.
+- `tdln dl` task IDs now hash the raw destination path bytes, so distinct non-UTF-8 directories no longer collide on one transfer ID.
+- `--skip-same --rewrite-ext` no longer counts unrelated same-stem backups (e.g. `file.bak`) as previously rewritten files.
+- The TUI queue no longer lets a lagging task-list poll rewind a settled row's progress, error, or cross-process rate baseline.
 
 ## [0.1.6] - 2026-12-01
 

@@ -7,7 +7,6 @@ import signal
 from typing import TYPE_CHECKING
 
 import pytest
-
 from harness.mock_dc_client import MultiDcMockCluster
 from helpers_cluster import bootstrap_authenticated_cluster
 from helpers_state import (
@@ -70,18 +69,30 @@ def test_f10_t1_sigkill_mid_download_leaves_part_and_resumes_only_remaining_chun
             seed=22,
             msg_id=11,
         )
+        seed_mock_media(cluster, file_id=7199, file_name="notes.txt", size=4096, msg_id=12)
         # Allow 1st upload.getFile to succeed, then stall on 2nd so SIGKILL hits mid-transfer
         cluster.faults.inject_stall("upload.getFile", stall_seconds=0.0, times=1)
         cluster.faults.inject_stall("upload.getFile", stall_seconds=4.0, times=1)
 
         out_dir = sandbox.workdir / "out_resume"
         out_dir.mkdir(parents=True, exist_ok=True)
-        proc = runner.spawn(
-            ["dl", "-u", "https://t.me/testchannel/11", "-t", "1", "-d", str(out_dir)],
-            env=env,
-        )
+        args = [
+            "dl",
+            "-u",
+            "https://t.me/testchannel/11",
+            "-u",
+            "https://t.me/testchannel/12",
+            "--include",
+            "bin",
+            "-t",
+            "1",
+            "-d",
+            str(out_dir),
+        ]
+        proc = runner.spawn(args, env=env)
         wait_chunks_committed(sandbox, out_dir)
         runner.kill_and_collect(proc, signal.SIGKILL)
+        committed = wait_chunks_committed(sandbox, out_dir)
 
         assert list(out_dir.rglob("*.part")), "Expected .part file after SIGKILL mid-download"
         cluster.faults.clear()
@@ -89,17 +100,8 @@ def test_f10_t1_sigkill_mid_download_leaves_part_and_resumes_only_remaining_chun
             1 for e in cluster.state.audit_log if e.rpc_name == "upload.getFile"
         )
 
-        runner.run(
-            [
-                "dl",
-                "-u",
-                "https://t.me/testchannel/11",
-                "-t",
-                "1",
-                "-d",
-                str(out_dir),
-                "--continue",
-            ],
+        result = runner.run(
+            [*args, "--continue", "--jsonl"],
             env=env,
         ).assert_ok()
 
@@ -114,6 +116,14 @@ def test_f10_t1_sigkill_mid_download_leaves_part_and_resumes_only_remaining_chun
         final_files = [p for p in out_dir.rglob("*") if p.is_file()]
         assert len(final_files) == 1
         assert hashlib.sha256(final_files[0].read_bytes()).hexdigest() == sha_expected
+
+        item, summary = result.jsonl()
+        assert item["resumed_bytes"] == committed
+        assert 0 < committed < item["total_bytes"] == 2 * 1024 * 1024
+        assert summary["completed"] == [item]
+        assert summary["skipped_filtered"] == 1
+        assert summary["failed"] == []
+        assert "done: " in result.stderr and "resume_2mb.bin" in result.stderr
 
 
 def test_f10_t1_restart_flag_discards_partial_bitmap_and_redownloads(
@@ -147,7 +157,7 @@ def test_f10_t1_restart_flag_discards_partial_bitmap_and_redownloads(
             1 for e in cluster.state.audit_log if e.rpc_name == "upload.getFile"
         )
 
-        runner.run(
+        result = runner.run(
             [
                 "dl",
                 "-u",
@@ -157,6 +167,7 @@ def test_f10_t1_restart_flag_discards_partial_bitmap_and_redownloads(
                 "-d",
                 str(out_dir),
                 "--restart",
+                "--jsonl",
             ],
             env=env,
         ).assert_ok()
@@ -168,6 +179,14 @@ def test_f10_t1_restart_flag_discards_partial_bitmap_and_redownloads(
         final_files = [p for p in out_dir.rglob("*") if p.is_file()]
         assert len(final_files) == 1
         assert hashlib.sha256(final_files[0].read_bytes()).hexdigest() == sha_expected
+
+        item, summary = result.jsonl()
+        assert item["resumed_bytes"] == 0
+        assert item["total_bytes"] == 2 * 1024 * 1024
+        assert summary["completed"] == [item]
+        assert summary["failed"] == []
+        assert "done: " in result.stderr and "restart_2mb.bin" in result.stderr
+        assert not list(out_dir.rglob("*.part"))
 
 
 def test_f10_t1_completed_download_leaves_zero_stale_part_files_and_marks_task_completed(

@@ -18,7 +18,7 @@ use super::download_common::{
     ChunkEndpointState, ChunkRequest, ChunkRetryCounters, ChunkRetryPolicy, FetchAttempt,
     FloodHandler, FloodStateTarget, ProgressParams, build_progress_snapshot, fetch_chunk_resilient,
 };
-use super::resume::{now_unix_ms, plan_gap_chunks};
+use super::resume::{now_unix_ms, plan_gap_in_file};
 use super::{
     ActiveWorkerGuard, FinalizedDownload, KernelDownloadRequest, KernelDownloadResult,
     TransferKernel,
@@ -60,6 +60,16 @@ struct WorkerError {
     /// Epoch of the fetch when `err` came from `fetch_chunk_resilient`; `None` for refresh/commit
     /// errors so real storage/IO failures still abort the transfer immediately.
     stale_fetch_epoch: Option<u64>,
+}
+
+// Only fetch errors can be superseded by a new payload epoch.
+impl From<EngineError> for WorkerError {
+    fn from(err: EngineError) -> Self {
+        Self {
+            err,
+            stale_fetch_epoch: None,
+        }
+    }
 }
 
 /// Shared concurrent state for a multi-worker known-size download.
@@ -511,6 +521,9 @@ impl TransferKernel {
             .await
             {
                 Ok(attempt) => attempt,
+                Err(err @ (EngineError::Storage(_) | EngineError::Io(_))) => {
+                    return Err(err.into());
+                }
                 Err(err) => {
                     if !outer_cancel.is_cancelled()
                         && shared.reset_epoch.load(Ordering::Acquire) != initial_reset_epoch
@@ -529,10 +542,7 @@ impl TransferKernel {
                     return self
                         .commit_known_chunk(&shared, &writer, qchunk, chunk)
                         .await
-                        .map_err(|err| WorkerError {
-                            err,
-                            stale_fetch_epoch: None,
-                        });
+                        .map_err(WorkerError::from);
                 }
                 FetchAttempt::FileMigrated => {
                     // Serializes with a file reference refresh persisting its own location.
@@ -540,7 +550,7 @@ impl TransferKernel {
                     if shared.reset_epoch.load(Ordering::Acquire) != initial_reset_epoch {
                         return Ok(());
                     }
-                    let _ = self.persist_download_media(&shared).await;
+                    self.persist_download_media(&shared).await?;
                 }
                 FetchAttempt::FileReferenceExpired { attempt_epoch } => {
                     if shared.reset_epoch.load(Ordering::Acquire) != initial_reset_epoch {
@@ -562,10 +572,7 @@ impl TransferKernel {
                         {
                             return Ok(());
                         }
-                        return Err(WorkerError {
-                            err,
-                            stale_fetch_epoch: None,
-                        });
+                        return Err(err.into());
                     }
                 }
             }
@@ -657,8 +664,13 @@ impl TransferKernel {
                         spec.offset
                     )));
                 }
-                let rem_specs =
-                    plan_gap_chunks(covered_end, spec_end, shared.part_size, shared.align)?;
+                let rem_specs = plan_gap_in_file(
+                    covered_end,
+                    spec_end,
+                    total_size,
+                    shared.part_size,
+                    shared.align,
+                )?;
                 if !rem_specs.is_empty() {
                     shared
                         .total_chunks

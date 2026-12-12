@@ -85,7 +85,7 @@ impl TransferKernel {
                 .endpoint
                 .apply_refreshed_location(chosen.location)
                 .await;
-            let _ = self.persist_download_media(shared).await;
+            self.persist_download_media(shared).await?;
         }
 
         self.pool.bus().emit(EngineEvent::LogNotice {
@@ -165,7 +165,8 @@ impl TransferKernel {
         if new_size.is_some() {
             // Reconcile while `q_guard` is still held so replacement-epoch workers cannot
             // spawn and enter `WaitingRateLimit` before superseded rate-limit state is cleared.
-            self.reconcile_shared_rate_limit(shared, outer_cancel).await;
+            self.reconcile_shared_rate_limit(shared, outer_cancel)
+                .await?;
         }
         Ok(())
     }
@@ -176,12 +177,12 @@ impl TransferKernel {
         &self,
         shared: &DownloadSharedState,
         outer_cancel: &CancelToken,
-    ) {
+    ) -> Result<(), EngineError> {
         let mut state_guard = shared.task_state.lock().await;
         if outer_cancel.is_cancelled() {
-            return;
+            return Ok(());
         }
-        if let Ok(outcome) = self
+        let outcome = self
             .persist_transition_if(
                 shared.task_id,
                 TransferState::WaitingRateLimit,
@@ -190,13 +191,12 @@ impl TransferKernel {
                 None,
                 None,
             )
-            .await
-        {
-            match outcome {
-                TaskStateUpdateOutcome::Updated(updated) => *state_guard = updated.state,
-                TaskStateUpdateOutcome::StateMismatch(actual) => *state_guard = actual,
-            }
-        }
+            .await?;
+        *state_guard = match outcome {
+            TaskStateUpdateOutcome::Updated(updated) => updated.state,
+            TaskStateUpdateOutcome::StateMismatch(actual) => actual,
+        };
+        Ok(())
     }
 
     /// Stores the live location and size of the media in the task row. Leaves the state alone:

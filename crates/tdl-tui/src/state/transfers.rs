@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use tdl_core::{TransferId, TransferState, TransferTask};
-use tdl_engine::{EngineEvent, EngineSnapshot, TaskProgressSnapshot};
+use tdl_engine::{EngineEvent, EngineSnapshot, TaskProgressSnapshot, is_stale_transfer_update};
 
 use super::types::{RateLimitRecord, stored_progress};
 use super::{MAX_RATE_LIMIT_EVENTS, TuiApp};
@@ -16,34 +16,6 @@ fn normalize_engine_snapshot(snap: &mut TaskProgressSnapshot) {
     if !snap.state.is_active() {
         snap.target_workers = 0;
     }
-}
-
-/// Returns `true` when an incoming state/timestamp cannot supersede an existing entry:
-/// strictly older timestamp, same-ms non-terminal attempting to regress a terminal state, or
-/// (for `TransferProgress`) same-ms active state attempting to regress a settled non-queued state.
-fn is_stale_update(
-    existing_ms: i64,
-    existing_state: TransferState,
-    incoming_ms: i64,
-    incoming_state: TransferState,
-    progress_only: bool,
-) -> bool {
-    if existing_ms > incoming_ms {
-        return true;
-    }
-    if existing_ms == incoming_ms {
-        if existing_state.is_terminal() && !incoming_state.is_terminal() {
-            return true;
-        }
-        if progress_only
-            && !existing_state.is_active()
-            && existing_state != TransferState::Queued
-            && incoming_state.is_active()
-        {
-            return true;
-        }
-    }
-    false
 }
 
 impl TuiApp {
@@ -73,7 +45,7 @@ impl TuiApp {
         progress_only: bool,
     ) -> bool {
         self.live_snapshots.get(&task_id).is_some_and(|existing| {
-            is_stale_update(
+            is_stale_transfer_update(
                 existing.updated_at_ms,
                 existing.state,
                 updated_at_ms,
@@ -81,7 +53,7 @@ impl TuiApp {
                 progress_only,
             )
         }) || self.persisted_tasks.get(&task_id).is_some_and(|persisted| {
-            is_stale_update(
+            is_stale_transfer_update(
                 persisted.updated_at_ms,
                 persisted.state,
                 updated_at_ms,
@@ -227,15 +199,15 @@ impl TuiApp {
 
     /// Applies a persisted-task refresh using local receipt time for cross-process rate sampling.
     pub(super) fn apply_tasks_loaded_at(&mut self, tasks: Vec<TransferTask>, now: Instant) {
-        let prev_persisted = std::mem::take(&mut self.persisted_tasks);
+        let mut prev_persisted = std::mem::take(&mut self.persisted_tasks);
         let mut raw_storage_meta = HashMap::with_capacity(tasks.len());
         for mut task in tasks {
             let raw_ms = task.updated_at_ms;
             let raw_state = task.state;
             raw_storage_meta.insert(task.id, (raw_ms, raw_state));
             // Preserve newer in-memory state when a lagging SQLite poll arrives out of order.
-            if let Some(prev) = prev_persisted.get(&task.id)
-                && is_stale_update(
+            if let Some(prev) = prev_persisted.remove(&task.id)
+                && is_stale_transfer_update(
                     prev.updated_at_ms,
                     prev.state,
                     task.updated_at_ms,
@@ -243,11 +215,10 @@ impl TuiApp {
                     false,
                 )
             {
-                task.state = prev.state;
-                task.updated_at_ms = prev.updated_at_ms;
+                task = prev;
             }
             if let Some(live) = self.live_snapshots.get(&task.id)
-                && is_stale_update(
+                && is_stale_transfer_update(
                     live.updated_at_ms,
                     live.state,
                     task.updated_at_ms,
@@ -276,6 +247,14 @@ impl TuiApp {
                 .get(&task.id)
                 .copied()
                 .unwrap_or((task.updated_at_ms, task.state));
+            if is_stale_transfer_update(task.updated_at_ms, task.state, raw_ms, raw_state, false) {
+                if task.state.is_active()
+                    && let Some(&sample) = self.external_transfer_samples.get(&task.id)
+                {
+                    next_samples.insert(task.id, sample);
+                }
+                continue;
+            }
             let bytes = task.bitmap.completed_bytes();
             let mut rate = None;
             let mut reset = false;
@@ -300,8 +279,13 @@ impl TuiApp {
             }
 
             if let Some(snap) = self.live_snapshots.get_mut(&task.id) {
-                let fresh =
-                    !is_stale_update(snap.updated_at_ms, snap.state, raw_ms, raw_state, false);
+                let fresh = !is_stale_transfer_update(
+                    snap.updated_at_ms,
+                    snap.state,
+                    raw_ms,
+                    raw_state,
+                    false,
+                );
                 if fresh {
                     snap.state = raw_state;
                     snap.updated_at_ms = raw_ms;

@@ -122,23 +122,32 @@ impl TransferKernel {
                             "stream chunk length {got_len} exceeds requested limit {req_limit}"
                         )));
                     }
+                    if chunk.offset != state.offset {
+                        return Err(EngineError::Protocol(format!(
+                            "unexpected stream chunk offset {} (expected {})",
+                            chunk.offset, state.offset
+                        )));
+                    }
+                    let next_offset = state.offset.saturating_add(got_len as u64);
+                    if got_len > 0
+                        && used_cdn
+                        && got_len < req_limit as usize
+                        && !next_offset.is_multiple_of(4096)
+                    {
+                        // A short unaligned CDN chunk may be mid-file truncation rather than
+                        // EOF; re-fetch this aligned offset from the master DC to verify.
+                        state.force_master = true;
+                        continue;
+                    }
+                    let eof = got_len == 0 || (got_len < req_limit as usize && !used_cdn);
+                    if let Some(expected) = task.media.as_ref().and_then(|media| media.size)
+                        && (next_offset > expected || (eof && next_offset != expected))
+                    {
+                        return Err(EngineError::Integrity(format!(
+                            "stream reached {next_offset} bytes, expected {expected} after file reference refresh"
+                        )));
+                    }
                     if got_len > 0 {
-                        if chunk.offset != state.offset {
-                            return Err(EngineError::Protocol(format!(
-                                "unexpected stream chunk offset {} (expected {})",
-                                chunk.offset, state.offset
-                            )));
-                        }
-                        let next_offset = state.offset.saturating_add(got_len as u64);
-                        if used_cdn
-                            && got_len < req_limit as usize
-                            && !next_offset.is_multiple_of(4096)
-                        {
-                            // A short unaligned CDN chunk may be mid-file truncation rather than
-                            // EOF; re-fetch this aligned offset from the master DC to verify.
-                            state.force_master = true;
-                            continue;
-                        }
                         let writer = writer_opt
                             .as_ref()
                             .ok_or_else(|| EngineError::Io("disk writer closed".into()))?;
@@ -164,7 +173,7 @@ impl TransferKernel {
                             force: false,
                         });
                     }
-                    if got_len == 0 || (got_len < req_limit as usize && !used_cdn) {
+                    if eof {
                         return self
                             .finalize_unknown_size_download(req, task, writer_opt, &state)
                             .await;
@@ -173,10 +182,9 @@ impl TransferKernel {
                 FetchAttempt::FileMigrated => {
                     if let Some(media) = task.media.as_mut() {
                         media.location = endpoint.location.read().await.clone();
-                        let _ = self
-                            .storage
+                        self.storage
                             .update_task_media(task.id, media, 0, None, now_unix_ms())
-                            .await;
+                            .await?;
                     }
                 }
                 FetchAttempt::FileReferenceExpired { .. } => {
@@ -230,11 +238,14 @@ impl TransferKernel {
         })?;
         let payload_changed = !same_download_payload(&cur_loc, &chosen.location);
         if let Some(media) = task.media.as_mut() {
+            // A later refresh can omit the size; retain it only for the same payload.
+            if payload_changed || chosen.size.is_some() {
+                media.size = chosen.size;
+            }
             media.location = chosen.location.clone();
-            let _ = self
-                .storage
+            self.storage
                 .update_task_media(task.id, media, 0, None, now_unix_ms())
-                .await;
+                .await?;
         }
         endpoint.apply_refreshed_location(chosen.location).await;
         if payload_changed {

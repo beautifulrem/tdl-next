@@ -29,12 +29,24 @@ On headless Linux servers or containers without a D-Bus keyring, set `TDLN_DISAB
 |---|---|---|
 | Storage flag | `--storage` JSON / `bbolt` / `file` | `--storage sqlite` (`TDLN_STORAGE`); the database lives in the data directory, chosen with `TDLN_DATA_DIR` (a `path=` in the spec is ignored with a warning) |
 | Chunk & pool bounds | `-s` up to `1048576`; `--pool 0` unlimited | `-s` max `524288` (512 KiB, [ADR 0001](adr/0001-protocol-backend.md)); `--pool` `1..=64` |
-| Download filters | `--filter <EXPR>` (`expr` VM) | `--include`, `--exclude`, `--mime`, `--min-size`, `--max-size` (or `jq` on exports) |
+| Download filters | `dl -i/--include` or `-e/--exclude` (filename extensions); `-f` reads exports | Same flags, plus `--mime`, `--min-size`, `--max-size` |
+| Chat filters | `chat ls` and `chat export` accept `-f/--filter <EXPR>` | No expression evaluator. Use export ranges and download filters, or filter the exported JSON externally. |
 | Upload & forward routing | `up --to <EXPR>`, `fwd --to/--edit <EXPR>` | `up -c/--chat <PEER> [--topic <ID>] [--caption <HTML>]`; `fwd --to <PEER> [--topic <ID>] [--edit <HTML>]` |
 | Filename `--template` | Go `text/template` + `tplfunc` pipes | Safe placeholders (`.DialogID`, `.MessageID`, `.MessageDate`, `.FileName`, `.FileCaption`, `.FileSize`, `.DownloadDate`) + single helper (`filenamify`/`lower`/`upper`) |
 | `dl --serve` HTTP server | Unauthenticated, served arbitrary IDs | Loopback `127.0.0.1`, requires `Authorization: Bearer <token>`, serves allowlisted `/<dialog_id>/<message_id>` only |
 | Extensions | Unsigned binaries with `/tmp` session args | Execution/`install`/`upgrade` blocked; `tdln ext ls` and `tdln ext remove` kept for cleanup (use `--json`/`--jsonl` or `tdln tui` instead) |
 | Saved Messages & `--skip-same` | Looked up `me` as username; checked pre-rewrite ext | `-c me`/`self` and `--to me` resolve directly to Saved Messages; `--skip-same` checks post-`--rewrite-ext` filename |
+
+### Downloading selected media
+
+For example, export recent messages from Saved Messages, then download only MP4 files of at least 1 MiB:
+
+```sh
+tdln chat export -c me -T last -i 100 -o recent.json
+tdln dl -f recent.json --include mp4 --min-size 1048576 -d ./media --continue --skip-same --jsonl
+```
+
+Here `-i` is a count for `chat export -T last`, not an extension. The filters apply at download time and do not reproduce arbitrary Go expressions over chats or messages. After an interruption, rerun just the second command with the same export and destination. `--continue` resumes partial files. `--skip-same` skips existing files by name and size, not by content hash; omit it if you need to review name collisions.
 
 ### Updating `dl --serve` clients
 

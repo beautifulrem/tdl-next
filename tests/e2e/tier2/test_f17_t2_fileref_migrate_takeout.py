@@ -1,14 +1,16 @@
 from __future__ import annotations
 
 import signal
+import sqlite3
 import time
+from contextlib import closing
 from typing import TYPE_CHECKING
 
 import pytest
-
 from harness.mock_dc_client import FaultRule, MultiDcMockCluster
 from helpers_cluster import bootstrap_authenticated_cluster, seed_file, sha256_file
-from helpers_media import non_part_files
+from helpers_media import non_part_files, part_files
+from helpers_state import find_sqlite_dbs
 
 if TYPE_CHECKING:
     from conftest import Sandbox
@@ -44,6 +46,61 @@ def test_f17_t2_multiple_consecutive_fileref_expirations_recover(
             h for h in cluster.faults.triggered_history if "FILE_REFERENCE_EXPIRED" in h
         ]
         assert len(expirations) == 2
+
+
+@pytest.mark.parametrize(
+    "fault", ["FILE_REFERENCE_EXPIRED", "FILE_MIGRATE_4", "FLOOD_WAIT_1"]
+)
+def test_f17_t2_transfer_update_failure_prevents_publication(
+    runner: TdlRunner, sandbox: Sandbox, fault: str
+) -> None:
+    """Reject a transfer update without interfering with task creation or failure recording."""
+    out_dir = sandbox.workdir / "out"
+    with MultiDcMockCluster() as cluster:
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        seed_file(
+            cluster,
+            file_id=17109,
+            dc_id=2,
+            size=256 * 1024,
+            seed=129,
+            file_name="refresh.bin",
+        )
+        (db,) = [p for p in find_sqlite_dbs(sandbox) if p.name == "tdln.sqlite"]
+        # Reject only the post-claim metadata write, not task creation or failure recording.
+        with closing(sqlite3.connect(db)) as conn:
+            if fault == "FLOOD_WAIT_1":
+                conn.execute(
+                    "CREATE TRIGGER reject_wait BEFORE UPDATE OF state ON tasks "
+                    "WHEN NEW.state = 'waiting_rate_limit' "
+                    "BEGIN SELECT RAISE(ABORT, 'transfer update rejected'); END"
+                )
+            else:
+                conn.execute(
+                    "CREATE TRIGGER reject_media BEFORE UPDATE OF media_json ON tasks "
+                    "WHEN OLD.state = 'running' "
+                    "BEGIN SELECT RAISE(ABORT, 'transfer update rejected'); END"
+                )
+            conn.commit()
+        if fault == "FLOOD_WAIT_1":
+            cluster.faults.inject_flood_wait("upload.getFile", seconds=1, times=1)
+        elif fault == "FILE_REFERENCE_EXPIRED":
+            cluster.faults.inject_file_reference_expired()
+        else:
+            cluster.faults.inject_file_migrate(target_dc=4, file_id=17109)
+        result = runner.run(
+            ["dl", "-u", "https://t.me/c/2001/11", "-d", str(out_dir), "--jsonl"],
+            env=env,
+            timeout=15.0,
+        )
+        assert any(fault in item for item in cluster.faults.triggered_history)
+        result.assert_exit(5)
+        assert not result.stdout.strip()
+        assert "transfer update rejected" in result.stderr
+        assert not non_part_files(out_dir, recursive=False)
+        assert len(part_files(out_dir, recursive=False)) == 1
+        with closing(sqlite3.connect(db)) as conn:
+            assert conn.execute("SELECT state FROM tasks").fetchall() == [("failed",)]
 
 
 def test_f17_t2_permanent_fileref_expiry_fails_cleanly_no_infinite_loop(

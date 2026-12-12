@@ -208,11 +208,11 @@ impl DownloadPlanCtx<'_> {
             && self
                 .opts
                 .min_size
-                .is_none_or(|min_sz| size_opt.is_none_or(|s| s >= min_sz))
+                .is_none_or(|min_sz| size_opt.is_some_and(|s| s >= min_sz))
             && self
                 .opts
                 .max_size
-                .is_none_or(|max_sz| size_opt.is_none_or(|s| s <= max_sz))
+                .is_none_or(|max_sz| size_opt.is_some_and(|s| s <= max_sz))
     }
 }
 
@@ -664,4 +664,34 @@ async fn cancel_batch<T: 'static>(
     batch_cancel.cancel();
     while join_set.join_next().await.is_some() {}
     EngineError::Canceled
+}
+
+#[cfg(test)]
+#[test]
+fn size_filters_require_a_known_size_and_include_the_boundary() {
+    let template = TemplateRenderer::compile("file.bin").expect("literal template");
+    for (min_size, max_size) in [
+        (None, None),
+        (Some(8), None),
+        (None, Some(8)),
+        (Some(8), Some(8)),
+    ] {
+        let opts = DownloadOptions {
+            min_size,
+            max_size,
+            ..Default::default()
+        };
+        let ctx = DownloadPlanCtx {
+            opts: &opts,
+            include_exts: &[],
+            exclude_exts: &[],
+            mime_filters: Vec::new(),
+            compiled_template: &template,
+        };
+        let matches = |size| ctx.matches_media("file.bin", "application/octet-stream", size);
+        assert_eq!(matches(None), min_size.is_none() && max_size.is_none());
+        assert!(matches(Some(8)));
+        assert_eq!(matches(Some(7)), min_size.is_none());
+        assert_eq!(matches(Some(9)), max_size.is_none());
+    }
 }
