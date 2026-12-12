@@ -70,6 +70,7 @@ pub struct UploadPreviewItem {
     pub source_path: PathBuf,
     pub total_bytes: u64,
     pub target_peer_id: i64,
+    pub target_peer_kind: &'static str,
     pub topic_id: Option<i32>,
     pub batch: usize,
     pub kind: &'static str,
@@ -276,6 +277,7 @@ pub(crate) async fn submit_upload(
                 source_path: item.file.path,
                 total_bytes: item.file.size,
                 target_peer_id: target_peer.id,
+                target_peer_kind: target_peer.kind.as_str(),
                 topic_id,
                 batch: batch_index + 1,
                 kind: match item.kind {

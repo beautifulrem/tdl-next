@@ -15,6 +15,17 @@ pub enum PeerIdKind {
     Channel,
 }
 
+impl PeerIdKind {
+    /// Stable peer type for command output, paired with the raw numeric ID.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Chat => "chat",
+            Self::Channel => "channel",
+        }
+    }
+}
+
 /// Pure-domain peer identity + access hash.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PeerRefData {

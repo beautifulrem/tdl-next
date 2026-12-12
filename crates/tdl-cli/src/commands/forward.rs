@@ -90,9 +90,10 @@ fn render_forward_text(summary: &ForwardSummary, output: &OutputConfig) -> Resul
             paint.ink(&item.to_peer_label, Ink::Key),
             paint.ink(
                 &format!(
-                    "(peer={}{}, mode={}, silent={})",
+                    "(peer={}{}, kind={}, mode={}, silent={})",
                     item.to_peer_id,
                     thread_part,
+                    item.to_peer_kind,
                     item.mode.as_str(),
                     item.silent
                 ),

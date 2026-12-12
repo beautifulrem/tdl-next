@@ -66,8 +66,10 @@ pub struct ForwardOptions {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ForwardDryRunItem {
     pub from_peer_id: i64,
+    pub from_peer_kind: &'static str,
     pub message_ids: Vec<i32>,
     pub to_peer_id: i64,
+    pub to_peer_kind: &'static str,
     pub to_peer_label: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub topic_id: Option<i32>,
@@ -131,8 +133,10 @@ fn record_dry_run_unit(
     summary.dry_run_count += message_ids.len();
     summary.dry_run_items.push(ForwardDryRunItem {
         from_peer_id: unit.from_peer.id,
+        from_peer_kind: unit.from_peer.kind.as_str(),
         message_ids,
         to_peer_id: target.peer.id,
+        to_peer_kind: target.peer.kind.as_str(),
         to_peer_label: to_peer_label.to_string(),
         topic_id: target.topic_id,
         mode,

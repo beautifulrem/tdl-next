@@ -9,10 +9,11 @@ from typing import TYPE_CHECKING
 import pytest
 
 from harness.fixtures import write_media_file
-from harness.mock_dc_client import FaultRule, MultiDcMockCluster
+from harness.mock_dc_client import FaultRule, MockUser, MultiDcMockCluster
 from helpers_cluster import (
     bootstrap_authenticated_cluster,
     reassemble_uploaded_parts,
+    seed_file,
     sha256_bytes,
     sha256_file,
 )
@@ -23,6 +24,33 @@ if TYPE_CHECKING:
     from harness.cli import TdlRunner
 
 pytestmark = pytest.mark.tier2
+
+
+def test_same_numbered_recipients_require_a_typed_target(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    source, _ = write_media_file(sandbox.workdir / "peer.bin", 2048, seed=19)
+    with MultiDcMockCluster() as cluster:
+        cluster.state.channels[2001].participants.append(
+            MockUser(id=2001, access_hash=555123, username="recipient")
+        )
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        seed_file(cluster, file_id=20201, msg_id=11)
+        up = ["up", "-p", str(source), "-c"]
+        forward = ["fwd", "--from", "https://t.me/c/2001/11", "--to"]
+        for command in [up, forward]:
+            result = runner.run([*command, "2001"], env=env)
+            assert result.returncode == 2 and "ambiguous" in result.stderr
+            assert not cluster.state.sent_media and not cluster.state.forwarded_messages
+        args = [*up, "user:2001", "--json"]
+        plan = runner.run([*args, "--dry-run"], env=env, check=True).json()
+        assert plan["dry_run_items"][0]["target_peer_kind"] == "user"
+        sent = runner.run(args, env=env, check=True).json()["uploaded"][0]
+        assert sent["target_peer_kind"] == "user" and sent["target_peer_id"] == 2001
+        plan = runner.run(
+            [*forward, "-1000000002001", "--dry-run", "--json"], env=env, check=True
+        ).json()
+        assert plan["dry_run_items"][0]["to_peer_kind"] == "channel"
 
 
 @pytest.mark.parametrize("block_first_write", [True, False])

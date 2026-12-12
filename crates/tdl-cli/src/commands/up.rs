@@ -17,6 +17,7 @@ struct UpItemJson {
     source_path: String,
     thumb_path: Option<String>,
     target_peer_id: i64,
+    target_peer_kind: &'static str,
     sent_message_ids: Vec<i32>,
 }
 
@@ -78,8 +79,9 @@ pub async fn run(
         } else {
             for item in &items {
                 write_stdout_line(&tdl_core::text::sanitize_single_line(&format!(
-                    "dry-run: {} -> {} (batch {})",
+                    "dry-run: {} -> {} {} (batch {})",
                     item.source_path.display(),
+                    item.target_peer_kind,
                     item.target_peer_id,
                     item.batch
                 )))?;
@@ -125,6 +127,7 @@ pub async fn run(
                     source_path: u.source_path.display().to_string(),
                     thumb_path: u.thumb_path.as_ref().map(|p| p.display().to_string()),
                     target_peer_id: u.target.id,
+                    target_peer_kind: u.target.kind.as_str(),
                     sent_message_ids: u.sent_message_ids,
                 })
                 .collect(),
