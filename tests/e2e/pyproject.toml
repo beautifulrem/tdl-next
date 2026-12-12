@@ -9,6 +9,9 @@ dependencies = [
     "zstandard>=0.25",
 ]
 
+[tool.ruff]
+src = ["."]
+
 [tool.pytest.ini_options]
 strict_xfail = true
 pythonpath = ["."]
