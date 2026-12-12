@@ -37,6 +37,86 @@ fn sqlite_file_bytes(db_path: &std::path::Path) -> Vec<u8> {
 }
 
 #[tokio::test]
+async fn profiles_do_not_reuse_credentials_from_another_store_or_owner() {
+    let dir = tempdir().expect("tempdir");
+    let db = StorageHandle::open_in_dir(dir.path()).await.expect("open");
+    let vault = |name| {
+        SecretStore::open(&dir.path().join(name), SecretBackendMode::EncryptedFileOnly)
+            .expect("vault")
+    };
+    let first = vault("first");
+    let second = vault("second");
+    let ns = Namespace::default();
+    let creds = |user_id| AccountCredentials {
+        namespace: ns.clone(),
+        user_id: Some(user_id),
+        app_id: 2040,
+        app_hash: Zeroizing::new(AppProfile::desktop().api_hash().to_string()),
+        app_kind: "desktop".to_owned(),
+        dc_auth_keys: BTreeMap::from([(2, synthetic_auth_key(user_id as u8))]),
+        proxy_password: None,
+    };
+    first.store_account(&creds(101)).expect("first session");
+    second.store_account(&creds(202)).expect("second session");
+    let mut record = NamespaceRecord::new(ns.clone(), "desktop", Some(2040), 2, 100);
+    record.secret_ref = Some(second.secret_ref_for(&ns));
+    record.user_id = Some(202);
+    db.upsert_namespace_profile(record.clone())
+        .await
+        .expect("profile");
+    let (_, valid) = db
+        .load_session_rehydrated(&second, &ns)
+        .await
+        .expect("load")
+        .expect("session");
+    assert_eq!(valid.user_id, Some(202));
+    assert_eq!(
+        db.list_session_profiles(&second).await.expect("list")[0].user_id,
+        Some(202)
+    );
+    assert!(
+        db.list_session_profiles(&first)
+            .await
+            .expect("other store")
+            .is_empty()
+    );
+    let revision = db.session_revision(&ns).await.expect("revision");
+    assert!(db.purge_session(&first, revision).await.is_err());
+    for user in [101, 202] {
+        first.store_account(&creds(user)).expect("other store");
+        assert!(db.load_session_with_revision(&first, &ns).await.is_err());
+        assert!(BackupManager::export_bundle(&db, &first).await.is_err());
+    }
+    second.store_account(&creds(101)).expect("stale account");
+    assert!(db.list_session_profiles(&second).await.is_err());
+    assert!(db.load_session_rehydrated(&second, &ns).await.is_err());
+    assert!(BackupManager::export_bundle(&db, &second).await.is_err());
+    record.secret_ref = None;
+    db.upsert_namespace_profile(record)
+        .await
+        .expect("metadata only");
+    assert!(
+        db.load_session_rehydrated(&second, &ns)
+            .await
+            .expect("profile only")
+            .is_none()
+    );
+    let backup = BackupManager::export_bundle(&db, &second)
+        .await
+        .expect("metadata backup");
+    let entry = &backup.namespaces[ns.as_str()];
+    assert_eq!(entry.user_id, Some(202));
+    assert!(entry.dc_auth_keys_b64.is_empty());
+    assert!(
+        db.list_session_profiles(&second)
+            .await
+            .expect("profiles")
+            .is_empty()
+    );
+    db.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
 async fn secret_store_encrypted_vault_and_session_split_rehydrate_zero_key_in_sqlite() {
     let tmp = tempdir().expect("tempdir");
     let data_dir = tmp.path().join("vault_dir");

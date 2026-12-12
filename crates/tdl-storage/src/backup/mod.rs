@@ -150,16 +150,7 @@ impl BackupManager {
                 }
                 Ok(rows)
             })?;
-            let mut loaded = BTreeMap::new();
-            for (record, ..) in &namespaces {
-                match sec.load_account(&record.namespace) {
-                    Ok(c) => {
-                        loaded.insert(record.namespace.clone(), c);
-                    }
-                    Err(StorageError::SecretNotFound(_)) => {}
-                    Err(e) => return Err(e),
-                }
-            }
+            let loaded = sec.bound_accounts(namespaces.iter().map(|(record, ..)| record))?;
             Ok((namespaces, loaded))
         })
         .await?;

@@ -11,9 +11,11 @@ use zeroize::Zeroizing;
 use super::{AccountCredentials, SecretStore, run_secret_blocking};
 use crate::error::StorageError;
 use crate::handle::StorageHandle;
-use crate::models::{CachedPeerRecord, DcEndpointRecord, SessionRevision};
+use crate::models::{CachedPeerRecord, DcEndpointRecord, NamespaceRecord, SessionRevision};
 use crate::queries::query_session_revision;
-use crate::queries::{query_dc_endpoints, query_namespace, query_peers, query_updates_state};
+use crate::queries::{
+    query_all_namespaces, query_dc_endpoints, query_namespace, query_peers, query_updates_state,
+};
 use crate::writer::{PreparedSessionMeta, SessionWrite};
 
 /// Non-secret session metadata split out of [`SessionSnapshot`] for SQLite persistence.
@@ -368,26 +370,42 @@ impl StorageHandle {
                 let Some(ns_rec) = query_namespace(conn, &ns_str)? else {
                     return Ok((None, revision));
                 };
-                Ok((
-                    Some(SessionNonSecretMetadata {
-                        home_dc: ns_rec.home_dc,
-                        dc_endpoints: query_dc_endpoints(conn, &ns_str)?,
-                        updates_state: query_updates_state(conn, &ns_str)?.unwrap_or_default(),
-                        peers: query_peers(conn, &ns_str)?,
-                    }),
-                    revision,
-                ))
+                let metadata = SessionNonSecretMetadata {
+                    home_dc: ns_rec.home_dc,
+                    dc_endpoints: query_dc_endpoints(conn, &ns_str)?,
+                    updates_state: query_updates_state(conn, &ns_str)?.unwrap_or_default(),
+                    peers: query_peers(conn, &ns_str)?,
+                };
+                Ok((Some((ns_rec, metadata)), revision))
             })?;
-            let Some(meta) = meta else {
+            let Some((record, meta)) = meta else {
                 return Ok((None, revision));
             };
-            let creds = match sec.load_account(&ns_load) {
-                Ok(c) => c,
-                Err(StorageError::SecretNotFound(_)) => return Ok((None, revision)),
-                Err(e) => return Err(e),
+            let Some(creds) = sec.bound_accounts([&record])?.remove(&ns_load) else {
+                return Ok((None, revision));
             };
             let snapshot = rehydrate_session_snapshot(&creds, meta)?;
             Ok((Some((snapshot, creds)), revision))
+        })
+        .await
+    }
+
+    /// Lists the profiles backed by matching credentials in the active store.
+    pub async fn list_session_profiles(
+        &self,
+        secrets: &SecretStore,
+    ) -> Result<Vec<NamespaceRecord>, StorageError> {
+        let storage = self.clone();
+        let secrets = secrets.clone();
+        run_secret_blocking(move || {
+            let sec = secrets.lock_shared()?;
+            let mut records = storage.read_snapshot_blocking(query_all_namespaces)?;
+            records.retain(|rec| {
+                rec.secret_ref.as_ref() == Some(&secrets.secret_ref_for(&rec.namespace))
+            });
+            let accounts = sec.bound_accounts(&records)?;
+            records.retain(|rec| accounts.contains_key(&rec.namespace));
+            Ok(records)
         })
         .await
     }
@@ -443,6 +461,9 @@ impl StorageHandle {
                 let sec = secrets.lock_exclusive()?;
                 if let Some(expected) = expected {
                     let actual = storage_inner.read_snapshot_blocking(|conn| {
+                        if let Some(record) = query_namespace(conn, namespace.as_str())? {
+                            secrets.check_store_reference(&record)?;
+                        }
                         query_session_revision(conn, &namespace)
                     })?;
                     if expected != actual {

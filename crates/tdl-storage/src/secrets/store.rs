@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -16,6 +17,7 @@ use crate::error::StorageError;
 use crate::fs_sec::{
     ensure_secure_dir, open_secure_rw, path_exists_non_symlink, verify_strict_existing_file,
 };
+use crate::models::NamespaceRecord;
 
 struct VaultFileLock(File);
 
@@ -126,6 +128,56 @@ impl SharedSecretGuard<'_> {
     ) -> Result<AccountCredentials, StorageError> {
         self.store.load_account_inner(namespace)
     }
+
+    /// Join only credentials bound to this store and profile. A metadata-only
+    /// restore deliberately leaves no reference, even if an older vault exists.
+    pub(crate) fn bound_accounts<'a>(
+        &self,
+        records: impl IntoIterator<Item = &'a NamespaceRecord>,
+    ) -> Result<BTreeMap<Namespace, AccountCredentials>, StorageError> {
+        let mut loaded = BTreeMap::new();
+        let mut vault = None;
+        for record in records {
+            let ns = &record.namespace;
+            if record.secret_ref.is_none() {
+                continue;
+            }
+            self.store.check_store_reference(record)?;
+            let creds = match self.store.status.active_backend {
+                SecretBackendKind::OsKeyring => match self.load_account(ns) {
+                    Ok(c) => c,
+                    Err(StorageError::SecretNotFound(_)) => continue,
+                    Err(e) => return Err(e),
+                },
+                SecretBackendKind::EncryptedFile => {
+                    // Decrypt the vault only once for a list or backup.
+                    if vault.is_none() {
+                        vault = Some(match self.store.read_existing_vault_or_not_found(ns) {
+                            Ok(payload) => payload.accounts,
+                            Err(StorageError::SecretNotFound(_)) => BTreeMap::new(),
+                            Err(e) => return Err(e),
+                        });
+                    }
+                    let Some(dto) = vault.as_mut().and_then(|v| v.remove(ns.as_str())) else {
+                        continue;
+                    };
+                    dto.into_domain()?
+                }
+            };
+            if creds.namespace != *ns
+                || record
+                    .user_id
+                    .zip(creds.user_id)
+                    .is_some_and(|(a, b)| a != b)
+            {
+                return Err(StorageError::SecretStoreUnavailable(format!(
+                    "credentials do not match the saved profile for namespace '{ns}'"
+                )));
+            }
+            loaded.insert(ns.clone(), creds);
+        }
+        Ok(loaded)
+    }
 }
 
 /// Namespace-scoped secret store backed by OS keychain (`keyring 4.2` `v1`) with an explicit
@@ -216,6 +268,21 @@ impl SecretStore {
                 format!("vault:{}:{}", self.dir_hash16, namespace)
             }
         }
+    }
+
+    pub(super) fn check_store_reference(
+        &self,
+        record: &NamespaceRecord,
+    ) -> Result<(), StorageError> {
+        let ns = &record.namespace;
+        if let Some(reference) = &record.secret_ref
+            && reference != &self.secret_ref_for(ns)
+        {
+            return Err(StorageError::SecretStoreUnavailable(format!(
+                "namespace '{ns}' belongs to a different credential store. Select the original store or recover a backup"
+            )));
+        }
+        Ok(())
     }
 
     /// Acquires `SecretStore`'s exclusive in-process and cross-process locks for a paired

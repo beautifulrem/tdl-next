@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Session loading and backup export reject credentials from another store or account. Restoring profile metadata alone cannot reactivate an older session.
 - On Windows, item locks retry briefly when a recently released file is still pending deletion. Persistent permission failures still reach the caller.
 - Interrupting a transfer while the database commits its claim no longer leaves an orphaned running task. Cleanup waits for confirmation of ownership.
 - A queued download now resolves its retry when it starts. Progress saved by another process while it was waiting stays resumable.

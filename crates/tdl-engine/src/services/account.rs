@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -72,18 +71,11 @@ pub struct LogoutSummary {
 pub(crate) async fn list_accounts(
     engine: &EngineHandle,
 ) -> Result<Vec<AccountSummary>, EngineError> {
-    let records = engine.storage().list_namespaces().await?;
-    let secrets = engine.secrets().clone();
-    let secret_namespaces: HashSet<Namespace> =
-        tokio::task::spawn_blocking(move || secrets.list_account_namespaces())
-            .await
-            .map_err(|e| EngineError::Io(format!("secret store task panicked: {e}")))??
-            .into_iter()
-            .collect();
-
-    Ok(records
+    Ok(engine
+        .storage()
+        .list_session_profiles(engine.secrets())
+        .await?
         .into_iter()
-        .filter(|rec| secret_namespaces.contains(&rec.namespace))
         .map(AccountSummary::from)
         .collect())
 }

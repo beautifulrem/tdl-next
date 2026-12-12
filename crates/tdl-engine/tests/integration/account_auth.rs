@@ -436,6 +436,15 @@ async fn auth_tdata_passcode_multi_account_symlink_rejection_and_logout() {
     assert!(!ns_rec.is_bot);
 
     // Profile backfill only trusts a signed-in user that matches the stored record.
+    let (snap, creds) = engine
+        .storage()
+        .load_session_rehydrated(engine.secrets(), &Namespace::default())
+        .await
+        .expect("rehydrate")
+        .expect("present");
+    assert_eq!(snap.home_dc, 4);
+    assert_eq!(creds.dc_auth_keys.get(&4).expect("dc4 key").as_ref(), &key1);
+
     engine
         .backfill_profile()
         .await
@@ -467,15 +476,14 @@ async fn auth_tdata_passcode_multi_account_symlink_rejection_and_logout() {
     assert_eq!(filled.username, me.username);
     assert!(filled.first_name.is_some() || filled.username.is_some());
 
-    let (snap, creds) = engine
-        .storage()
-        .load_session_rehydrated(engine.secrets(), &Namespace::default())
-        .await
-        .expect("rehydrate")
-        .expect("present");
-    assert_eq!(snap.home_dc, 4);
-    assert_eq!(creds.dc_auth_keys.get(&4).expect("dc4 key").as_ref(), &key1);
-
+    // The profile-only edit above did not replace the imported credentials.
+    assert!(
+        engine
+            .storage()
+            .load_session_rehydrated(engine.secrets(), &Namespace::default())
+            .await
+            .is_err()
+    );
     engine.shutdown().await.expect("shutdown");
     backend.shutdown().await;
 }

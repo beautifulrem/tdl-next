@@ -17,6 +17,8 @@ Secrets are stored in `SecretStore` using one of two backends:
 | **OS keychain** (`keyring`, service `tdl-next`: macOS Keychain, Windows Credential Manager, Linux Secret Service) | Default whenever an OS keychain is reachable and functional. |
 | **Encrypted vault** (`~/.tdl-next/vault.enc`) | Used automatically on headless systems/containers without a keychain, or when `TDLN_DISABLE_KEYRING=1` is set. |
 
+Each stored session references its credential backend and data directory. Loading a session or exporting a backup rejects mismatched stores and conflicting user IDs. Use the original store or restore a backup with `tdln recover` when moving a session. A profile restored without credentials stays signed out even if another store contains an older session under the same name.
+
 ### Encrypted vault (`vault.enc`)
 
 - **Cipher:** Authenticated `ChaCha20-Poly1305` with atomic writes coordinated via `vault.lock`.
