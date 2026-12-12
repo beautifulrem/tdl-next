@@ -61,7 +61,7 @@ Filter subsets when iterating on a specific subsystem:
 |---|---:|---:|---:|---:|---:|
 | 4 GiB download (`8,192 × 512 KiB`, first and last 4 KiB sampled) | 3,056.2 ms | 4,000.7 ms | 1,340.2 MiB/s | 0.67 s | 23.5 MiB |
 | 1 GiB download (`BoundedDiskWriter` + SHA-256) | 1,778.6 ms | 2,514.1 ms | 575.7 MiB/s | 1.66 s | 16.2 MiB |
-| 1 GiB upload (positional reads + `saveBigFilePart`) | 55.5 ms | 61.6 ms | 18,466.1 MiB/s | 0.41 s | 15.9 MiB |
+| 1 GiB upload (positional reads + `saveBigFilePart`, before kernel digest checks) | 55.5 ms | 61.6 ms | 18,466.1 MiB/s | 0.41 s | 15.9 MiB |
 | 64 MiB encrypted MTProto 2.0 loopback | 155.9 ms | 189.2 ms | 410.7 MiB/s | 7.04 s | 93.2 MiB |
 | Multi-DC concurrent download (`DC1` + `DC2 media_only`) | 85.5 ms | 103.0 ms | 374.1 MiB/s | 7.04 s | 69.4 MiB |
 | 30 mixed files (`32 KiB` to `64 MiB`) | 245.3 ms | 254.1 ms | 655.8 MiB/s | 0.70 s | 22.2 MiB |

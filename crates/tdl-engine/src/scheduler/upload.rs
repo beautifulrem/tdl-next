@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -39,6 +39,8 @@ fn upload_state_key(id: TransferId) -> String {
 struct UploadResumeState {
     file_id: i64,
     part_size: i32,
+    // Old records without a content digest cannot safely reuse remote parts.
+    parts_sha256: [u8; 32],
     #[serde(default)]
     mtime_secs: Option<i64>,
     #[serde(default)]
@@ -65,8 +67,7 @@ struct UploadSharedState {
     resumed_bytes: u64,
     task_state: Mutex<TransferState>,
     max_chunk_retries: u32,
-    /// Planned per-part digests from the preflight read; `None` for unchecked callers.
-    checks: Option<UploadChecks>,
+    checks: UploadChecks,
 }
 
 struct OpenedUploadSource {
@@ -94,6 +95,64 @@ pub(crate) struct UploadChecks {
     pub hashes: Vec<[u8; 32]>,
 }
 
+impl UploadChecks {
+    /// Bind the resume state to the ordered, fixed-width digests of all wire parts.
+    /// Service uploads already computed them while inspecting the source.
+    fn parts_digest(&self) -> [u8; 32] {
+        Sha256::digest(self.hashes.as_flattened()).into()
+    }
+
+    /// Kernel callers may supply only a path. Validate their opened file in
+    /// bounded parallel ranges without buffering the whole upload.
+    async fn inspect(
+        file: &Arc<std::fs::File>,
+        path: &Path,
+        size: u64,
+        part_size: i32,
+        threads: usize,
+        cancel: &CancelToken,
+    ) -> Result<Self, EngineError> {
+        validate_upload_part(part_size, false)?;
+        let count = i32::try_from(size.div_ceil(part_size as u64))
+            .map_err(|_| EngineError::InvalidInput("upload exceeds maximum part count".into()))?
+            as usize;
+        let width = count.div_ceil(threads.max(1)).max(1);
+        let mut workers = JoinSet::new();
+        for start in (0..count).step_by(width) {
+            let file = Arc::clone(file);
+            let path = path.to_owned();
+            let cancel = cancel.clone();
+            workers.spawn(async move {
+                let mut hashes = Vec::new();
+                for index in start..(start + width).min(count) {
+                    if cancel.is_cancelled() {
+                        return Err(EngineError::Canceled);
+                    }
+                    let offset = index as u64 * part_size as u64;
+                    let len = (size - offset).min(part_size as u64) as usize;
+                    let part =
+                        read_part_at_file(Arc::clone(&file), path.clone(), offset, len).await?;
+                    hashes.push(<[u8; 32]>::from(Sha256::digest(part)));
+                }
+                Ok((start, hashes))
+            });
+        }
+        let mut ranges = Vec::new();
+        while let Some(result) = workers.join_next().await {
+            ranges
+                .push(result.map_err(|e| {
+                    EngineError::Io(format!("inspect upload source failed: {e}"))
+                })??);
+        }
+        ranges.sort_unstable_by_key(|(start, _)| *start);
+        Ok(Self {
+            size,
+            part_size,
+            hashes: ranges.into_iter().flat_map(|(_, hashes)| hashes).collect(),
+        })
+    }
+}
+
 pub(crate) fn select_upload_part_size(configured: i32, total_size: u64) -> i32 {
     const TELEGRAM_MAX_UPLOAD_PARTS: u64 = 4000;
     let mut part_size = configured.clamp(1024, MAX_UPLOAD_PART_SIZE);
@@ -114,7 +173,7 @@ impl TransferKernel {
         existing: Option<&TransferTask>,
         meta_key: &str,
         req: &KernelUploadRequest,
-        total_size: u64,
+        checks: &UploadChecks,
         mtime: (Option<i64>, Option<u32>),
     ) -> Result<Option<UploadResumeState>, EngineError> {
         let Some(task) = existing else {
@@ -130,7 +189,9 @@ impl TransferKernel {
             .and_then(|raw| serde_json::from_str::<UploadResumeState>(&raw).ok())
             .filter(|state| {
                 task.destination.as_deref() == Some(req.source_path.as_path())
-                    && task.bitmap.total_size() == total_size
+                    && task.bitmap.total_size() == checks.size
+                    && state.part_size == checks.part_size
+                    && state.parts_sha256 == checks.parts_digest()
                     && state.mtime_secs.is_none_or(|m| Some(m) == mtime.0)
                     && state
                         .mtime_subsec_nanos
@@ -177,11 +238,11 @@ impl TransferKernel {
         &self,
         req: &KernelUploadRequest,
         initial_id: TransferId,
-        total_size: u64,
+        checks: &UploadChecks,
         mtime: (Option<i64>, Option<u32>),
     ) -> Result<(TaskClaimSpec, UploadPlan), EngineError> {
         let now_ms = now_unix_ms();
-        let part_size = select_upload_part_size(self.config.app.part_size, total_size);
+        let total_size = checks.size;
         let meta_key = upload_state_key(initial_id);
 
         let existing = self.storage.get_task(initial_id).await?;
@@ -205,7 +266,7 @@ impl TransferKernel {
             }
         };
         let saved = self
-            .load_upload_resume_state(existing.as_ref(), &meta_key, req, total_size, mtime)
+            .load_upload_resume_state(existing.as_ref(), &meta_key, req, checks, mtime)
             .await?;
 
         let mut task = existing.unwrap_or_else(|| {
@@ -224,7 +285,8 @@ impl TransferKernel {
                 let state = UploadResumeState {
                     // The v4 version nibble keeps the low 63 bits of the LE value nonzero.
                     file_id: TransferId::new().as_uuid().to_u128_le() as i64 & i64::MAX,
-                    part_size,
+                    part_size: checks.part_size,
+                    parts_sha256: checks.parts_digest(),
                     mtime_secs: mtime.0,
                     mtime_subsec_nanos: mtime.1,
                 };
@@ -397,14 +459,26 @@ impl TransferKernel {
             mtime,
             total_size,
         } = Self::open_upload_source(&req).await?;
-        if checks.as_ref().is_some_and(|c| {
-            c.size != total_size
-                || c.part_size != select_upload_part_size(self.config.app.part_size, total_size)
-        }) {
-            return Err(EngineError::Integrity(
-                "upload input changed after inspection".into(),
-            ));
-        }
+        let part_size = select_upload_part_size(self.config.app.part_size, total_size);
+        let checks = match checks {
+            Some(c) if c.size == total_size && c.part_size == part_size => c,
+            Some(_) => {
+                return Err(EngineError::Integrity(
+                    "upload input changed after inspection".into(),
+                ));
+            }
+            None => {
+                UploadChecks::inspect(
+                    &source_file,
+                    &req.source_path,
+                    total_size,
+                    part_size,
+                    self.config.app.threads,
+                    cancel,
+                )
+                .await?
+            }
+        };
 
         let initial_id = req.task_id.unwrap_or_default();
         let (_slot, mut task, plan) = self
@@ -420,7 +494,7 @@ impl TransferKernel {
                 },
                 &ctrl,
                 &claim_tracker,
-                || self.prepare_upload_claim(&req, initial_id, total_size, mtime),
+                || self.prepare_upload_claim(&req, initial_id, &checks, mtime),
             )
             .await?;
         let task_id = task.id;
@@ -635,9 +709,8 @@ impl TransferKernel {
                 len,
             )
             .await?;
-            if let Some(checks) = &shared.checks
-                && checks.hashes.get(part_index as usize)
-                    != Some(&<[u8; 32]>::from(Sha256::digest(&payload)))
+            if shared.checks.hashes.get(part_index as usize)
+                != Some(&<[u8; 32]>::from(Sha256::digest(&payload)))
             {
                 return Err(EngineError::Integrity(format!(
                     "upload source '{}' changed after inspection",

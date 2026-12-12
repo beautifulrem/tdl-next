@@ -197,6 +197,15 @@ async fn crash_resume_part_header_crc32_mismatch_and_mtime() {
 
 #[tokio::test]
 async fn resuming_upload_with_a_different_path_sends_every_part() {
+    check_discarded_upload_state("original.bin", true).await;
+}
+
+#[tokio::test]
+async fn resuming_a_legacy_upload_without_a_source_digest_sends_every_part() {
+    check_discarded_upload_state("replacement.bin", false).await;
+}
+
+async fn check_discarded_upload_state(saved_name: &str, has_digest: bool) {
     use tdl_core::{TransferKind, TransferTask};
 
     let cluster = MockTelegramCluster::start().await;
@@ -210,7 +219,7 @@ async fn resuming_upload_with_a_different_path_sends_every_part() {
         payload.len() as u64,
         100,
     );
-    task.destination = Some(tmp.path().join("original.bin"));
+    task.destination = Some(tmp.path().join(saved_name));
     task.bitmap.mark_range_done(0, 524_288);
     engine
         .storage()
@@ -224,8 +233,15 @@ async fn resuming_upload_with_a_different_path_sends_every_part() {
         .duration_since(UNIX_EPOCH)
         .expect("after epoch")
         .as_secs();
-    let resume_state =
+    let mut resume_state =
         serde_json::json!({ "file_id": 42, "part_size": 524_288, "mtime_secs": mtime_secs });
+    if has_digest {
+        let mut digest = Sha256::new();
+        for part in payload.chunks(524_288) {
+            digest.update(Sha256::digest(part));
+        }
+        resume_state["parts_sha256"] = serde_json::json!(digest.finalize().to_vec());
+    }
     engine
         .storage()
         .save_app_metadata(
@@ -332,6 +348,16 @@ async fn restarted_upload_failed_on_first_part_has_fresh_progress() {
 
 #[tokio::test]
 async fn resuming_upload_restarts_after_same_second_source_change() {
+    check_upload_source_replacement(900, 2 * 524_288).await;
+}
+
+#[tokio::test]
+async fn resuming_upload_restarts_when_replacement_preserves_the_exact_timestamp() {
+    check_upload_source_replacement(100, 2 * 524_288).await;
+    check_upload_source_replacement(100, 11 * 1024 * 1024).await;
+}
+
+async fn check_upload_source_replacement(new_millis: u64, size: usize) {
     let cluster = MockTelegramCluster::start().await;
     let tmp = tempdir().expect("tempdir");
     let data_dir = tmp.path().join("state");
@@ -359,7 +385,7 @@ async fn resuming_upload_restarts_after_same_second_source_change() {
             .duration_since(UNIX_EPOCH)
             .expect("after epoch")
     };
-    let old = vec![0x21; 2 * 524_288];
+    let old = vec![0x21; size];
     let new = vec![0x79; old.len()];
     let old_time = write_source(&old, 100);
     let task_id = TransferId::new();
@@ -389,12 +415,9 @@ async fn resuming_upload_restarts_after_same_second_source_change() {
         .expect("load task")
         .expect("persisted task");
     assert_eq!(task.bitmap.completed_bytes(), 524_288);
-    let new_time = write_source(&new, 900);
+    let new_time = write_source(&new, new_millis);
     assert_eq!(old_time.as_secs(), new_time.as_secs());
-    assert_ne!(
-        old_time, new_time,
-        "fixture requires subsecond filesystem timestamps"
-    );
+    assert_eq!(old_time == new_time, new_millis == 100);
     let uploaded = engine
         .run_upload(req, engine.cancel_token())
         .await
