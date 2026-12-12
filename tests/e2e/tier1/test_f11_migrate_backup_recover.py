@@ -13,7 +13,7 @@ import zstandard as zstd
 from conftest import Sandbox
 from harness.cli import TdlRunner
 from harness.mock_dc_client import MockUser, MultiDcMockCluster
-from helpers_cluster import bootstrap_authenticated_cluster, seed_file
+from helpers_cluster import bootstrap_authenticated_cluster, seed_file, sha256_file
 from helpers_state import assert_mode_secure, find_sqlite_dbs
 
 pytestmark = pytest.mark.tier1
@@ -67,12 +67,19 @@ def test_recover_replaces_the_owner_of_an_existing_namespace(
 ) -> None:
     with MultiDcMockCluster() as cluster:
         env = bootstrap_authenticated_cluster(runner, cluster)
-        seed_file(cluster, file_id=12001, dc_id=2, size=4096, seed=94, msg_id=11)
+        _, expected = seed_file(cluster, file_id=12001, size=4096, seed=94, msg_id=11)
         runner.run(
             ["dl", "-u", "https://t.me/c/2001/11", "-d", str(sandbox.workdir / "out")],
             env=env,
             check=True,
         )
+        own = sandbox.workdir / "own.backup.tdln"
+        runner.run(["backup", "-d", str(own)], env=env, check=True)
+        runner.run(["recover", "-f", str(own)], env=env, check=True)
+        with sqlite3.connect(find_sqlite_dbs(sandbox)[0]) as db:
+            assert db.execute("SELECT state FROM tasks").fetchall() == [("completed",)]
+            assert db.execute("SELECT 1 FROM transfer_history").fetchall() == [(1,)]
+
         other = Sandbox.create(sandbox.root / "other")
         second = TdlRunner(runner.bin_path, other)
         cluster.state.self_user = MockUser(id=2002, username="other", access_hash=321)
@@ -83,9 +90,10 @@ def test_recover_replaces_the_owner_of_an_existing_namespace(
         with sqlite3.connect(find_sqlite_dbs(sandbox)[0]) as db:
             assert db.execute("SELECT user_id FROM namespaces").fetchall() == [(2002,)]
             assert db.execute("SELECT peer_id FROM peer_cache").fetchall() == [(2002,)]
-            assert db.execute("SELECT COUNT(*) FROM tasks").fetchone() == (0,)
-            assert db.execute("SELECT COUNT(*) FROM transfer_history").fetchone() == (0,)
-        assert any((sandbox.workdir / "out").iterdir())
+            assert db.execute("SELECT 1 FROM tasks").fetchone() is None
+            assert db.execute("SELECT 1 FROM transfer_history").fetchone() is None
+        (download,) = (sandbox.workdir / "out").iterdir()
+        assert sha256_file(download) == expected
 
 
 def test_f11_t1_recover_restores_multiple_namespaces_from_backup(
