@@ -74,6 +74,37 @@ async fn wait_until(mut cond: impl FnMut() -> bool, what: &str) {
 }
 
 #[tokio::test]
+async fn canceled_runner_reports_a_failed_state_write() {
+    let tmp = tempdir().expect("tempdir");
+    let engine = open_in_mem_engine(tmp.path(), AppConfig::default()).await;
+    let mut task = TransferTask::new(Namespace::default(), TransferKind::Download, 8192, 100);
+    task.state = TransferState::Running;
+    engine.storage().upsert_task(&task).await.expect("seed");
+    let mut events = engine.subscribe();
+    let claim = super::ClaimTracker::default();
+    claim.mark_active();
+    engine
+        .storage()
+        .clone()
+        .shutdown()
+        .await
+        .expect("stop writer");
+    for pause in [true, false] {
+        let err = engine
+            .inner
+            .kernel
+            .handle_transfer_cancel::<()>(&mut task, pause, &claim)
+            .await
+            .expect_err("writer unavailable");
+        assert!(matches!(err, EngineError::Storage(_)), "{err:?}");
+        assert_eq!(claim.phase(), super::ClaimPhase::Active);
+        assert!(matches!(events.try_recv(), Ok(crate::EngineEvent::Error {
+            task_id: Some(id), retryable: false, ..
+        }) if id == task.id));
+    }
+}
+
+#[tokio::test]
 async fn resume_rejects_stale_clone_staging() {
     let tmp = tempdir().expect("tempdir");
     let data_dir = tmp.path().join("state");

@@ -475,9 +475,9 @@ impl TransferKernel {
                     )
                     .await;
             }
-            self.fail_task_and_emit(&mut task, &err, &claim_tracker)
-                .await;
-            return Err(err);
+            return Err(self
+                .fail_task_and_emit(&mut task, err, &claim_tracker)
+                .await);
         }
 
         let md5_checksum = match self
@@ -492,9 +492,9 @@ impl TransferKernel {
         {
             Ok(checksum) => checksum,
             Err(err) => {
-                self.fail_task_and_emit(&mut task, &err, &claim_tracker)
-                    .await;
-                return Err(err);
+                return Err(self
+                    .fail_task_and_emit(&mut task, err, &claim_tracker)
+                    .await);
             }
         };
 

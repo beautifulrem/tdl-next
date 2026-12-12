@@ -109,6 +109,38 @@ def test_f17_t2_transfer_update_failure_prevents_publication(
             assert conn.execute("SELECT state FROM tasks").fetchall() == [("failed",)]
 
 
+def test_failed_transition_keeps_both_transfer_and_storage_errors(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    with MultiDcMockCluster() as cluster:
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        seed_file(cluster, file_id=17120, msg_id=11, seed=120)
+        (db,) = [p for p in find_sqlite_dbs(sandbox) if p.name == "tdln.sqlite"]
+        with closing(sqlite3.connect(db)) as conn:
+            conn.execute(
+                "CREATE TRIGGER reject_failure BEFORE UPDATE OF state ON tasks "
+                "WHEN NEW.state = 'failed' "
+                "BEGIN SELECT RAISE(ABORT, 'rejected task failure'); END"
+            )
+            conn.commit()
+        cluster.faults.add_rule(
+            FaultRule(
+                rpc_name="upload.getFile",
+                action="rpc_error",
+                error_code=400,
+                error_message="MEDIA_INVALID",
+                remaining=None,
+            )
+        )
+        result = runner.run(
+            ["dl", "-u", "https://t.me/c/2001/11", "-d", str(sandbox.workdir / "out")],
+            env=env,
+        )
+        assert "MEDIA_INVALID" in result.stderr
+        assert "rejected task failure" in result.stderr
+        result.assert_exit(5)
+
+
 def test_f17_t2_permanent_fileref_expiry_fails_cleanly_no_infinite_loop(
     runner: TdlRunner, sandbox: Sandbox
 ) -> None:

@@ -391,9 +391,9 @@ impl TransferKernel {
                     )
                     .await
                 {
-                    self.fail_task_and_emit(&mut task, &err, &claim_tracker)
-                        .await;
-                    return Err(err);
+                    return Err(self
+                        .fail_task_and_emit(&mut task, err, &claim_tracker)
+                        .await);
                 }
                 claim_tracker.mark_settled(TransferState::Completed);
                 self.pool
@@ -409,11 +409,9 @@ impl TransferKernel {
                 )
                 .await
             }
-            Err(err) => {
-                self.fail_task_and_emit(&mut task, &err, &claim_tracker)
-                    .await;
-                Err(err)
-            }
+            Err(err) => Err(self
+                .fail_task_and_emit(&mut task, err, &claim_tracker)
+                .await),
         }
     }
 
@@ -743,16 +741,25 @@ impl TransferKernel {
     pub(super) async fn fail_task_and_emit(
         &self,
         task: &mut TransferTask,
-        err: &EngineError,
+        err: EngineError,
         claim_tracker: &ClaimTracker,
-    ) {
-        let _ = self.mark_task_failed(task, &err.to_string()).await;
-        claim_tracker.mark_settled(task.state);
+    ) -> EngineError {
+        let err = match self.mark_task_failed(task, &err.to_string()).await {
+            Ok(()) => {
+                claim_tracker.mark_settled(task.state);
+                err
+            }
+            Err(write_err) => EngineError::Storage(format!(
+                "{err}; could not record failure for task {}: {write_err}",
+                task.id
+            )),
+        };
         self.pool.bus().emit(EngineEvent::Error {
             task_id: Some(task.id),
             message: err.to_string(),
             retryable: err.is_retryable(),
         });
+        err
     }
 
     pub(super) async fn handle_transfer_cancel<T>(
@@ -772,13 +779,20 @@ impl TransferKernel {
         } else {
             &[]
         };
-        if !prev.is_terminal()
-            && prev != target
-            && let Ok(updated) = self
+        if !prev.is_terminal() && prev != target {
+            match self
                 .persist_transition(task.id, prev, via, target, Some(reason.to_string()), None)
                 .await
-        {
-            *task = updated;
+            {
+                Ok(updated) => *task = updated,
+                Err(write_err) => {
+                    let err = EngineError::Storage(format!(
+                        "could not record {target} for task {}: {write_err}",
+                        task.id
+                    ));
+                    return Err(self.fail_task_and_emit(task, err, claim_tracker).await);
+                }
+            }
         }
         claim_tracker.mark_settled(task.state);
         Err(EngineError::Canceled)

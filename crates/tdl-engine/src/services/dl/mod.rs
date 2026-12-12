@@ -792,13 +792,18 @@ async fn run_download_item(
 
 /// Cancels the items still running and waits for each to persist its paused state, instead of
 /// aborting them mid-transfer.
-async fn cancel_batch<T: 'static>(
+async fn cancel_batch(
     batch_cancel: &CancelToken,
-    join_set: &mut JoinSet<T>,
+    join_set: &mut JoinSet<(String, Result<KernelDownloadResult, EngineError>)>,
 ) -> EngineError {
     batch_cancel.cancel();
-    while join_set.join_next().await.is_some() {}
-    EngineError::Canceled
+    let mut result = EngineError::Canceled;
+    while let Some(joined) = join_set.join_next().await {
+        if let Ok((_, Err(err @ EngineError::Storage(_)))) = joined {
+            result = err;
+        }
+    }
+    result
 }
 
 #[cfg(test)]

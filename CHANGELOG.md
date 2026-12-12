@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Transfers report errors while recording paused, canceled or failed states. If both the transfer and the state update fail, the error includes both causes.
 - Windows upload cleanup uses the same reserved quarantine names as other platforms so recursive uploads skip pending removals.
 - The updater rejects drafts and mismatched release tags before fetching assets, including when an installation was confirmed for a specific version.
 - Canceling a download leaves the staging file alone if its parent directory was redirected.

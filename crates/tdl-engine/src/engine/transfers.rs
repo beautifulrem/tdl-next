@@ -195,7 +195,7 @@ impl Drop for ActiveTaskGuard<'_> {
             runtime.spawn(async move {
                 let forced = ctrl.requested_control.load(Ordering::Acquire) == CTRL_CANCEL;
                 let keys = paths.as_ref().map_or(&[][..], |g| g.keys.as_slice());
-                engine
+                if let Err(err) = engine
                     .finalize_canceled_task(
                         task_id,
                         ClaimPhase::Active,
@@ -204,7 +204,14 @@ impl Drop for ActiveTaskGuard<'_> {
                         ctrl.effective_pause_on_cancel(pause_on_drop),
                         keys,
                     )
-                    .await;
+                    .await
+                {
+                    engine.bus().emit(crate::EngineEvent::Error {
+                        task_id: Some(task_id),
+                        message: err.to_string(),
+                        retryable: err.is_retryable(),
+                    });
+                }
                 drop(paths);
                 drop(transfer_lock);
                 drop(guard);
@@ -434,7 +441,7 @@ impl EngineHandle {
 
         let claim_tracker = Arc::clone(&registration.claim);
         registration.pause_on_drop = pause_on_cancel;
-        let res = {
+        let mut res = {
             let mut op = std::pin::pin!(async {
                 registration.transfer_lock = acquire_shared_transfer_lock(
                     transfer_lock_path(&self.inner.storage, &self.inner.config),
@@ -455,9 +462,15 @@ impl EngineHandle {
         let mut phase = claim_tracker.phase();
         if phase == ClaimPhase::Unclaimed {
             if let Some((to, reason, transition_guard)) = registration.release_unclaimed(&ctrl) {
-                let _ = self
+                match self
                     .set_idle_task_state(task_id, to, reason, transition_guard)
-                    .await;
+                    .await
+                {
+                    // The runner never claimed a row. Another process may own it or
+                    // the preflight may have failed before one was created.
+                    Ok(()) | Err(EngineError::NotFound(_) | EngineError::InvalidState(..)) => {}
+                    Err(err) => return Err(err),
+                }
             }
             return res;
         }
@@ -467,7 +480,7 @@ impl EngineHandle {
         loop {
             let forced = ctrl.requested_control.load(Ordering::Acquire) == CTRL_CANCEL;
             if (forced && !finalized_forced) || check_err {
-                phase = self
+                match self
                     .finalize_canceled_task(
                         task_id,
                         phase,
@@ -476,7 +489,20 @@ impl EngineHandle {
                         ctrl.effective_pause_on_cancel(pause_on_cancel),
                         registration.held_keys(),
                     )
-                    .await;
+                    .await
+                {
+                    Ok(next) => phase = next,
+                    Err(err) => {
+                        self.bus().emit(crate::EngineEvent::Error {
+                            task_id: Some(task_id),
+                            message: err.to_string(),
+                            retryable: err.is_retryable(),
+                        });
+                        if !matches!(res, Err(EngineError::Storage(_))) {
+                            res = Err(err);
+                        }
+                    }
+                }
                 check_err = false;
                 finalized_forced |= forced;
             }
@@ -495,27 +521,27 @@ impl EngineHandle {
         is_canceled_err: bool,
         pause_on_cancel: bool,
         held_keys: &[DestCollisionKey],
-    ) -> ClaimPhase {
+    ) -> Result<ClaimPhase, EngineError> {
         match phase {
-            ClaimPhase::Unclaimed | ClaimPhase::Settled(TransferState::Completed) => phase,
+            ClaimPhase::Unclaimed | ClaimPhase::Settled(TransferState::Completed) => Ok(phase),
             ClaimPhase::Settled(TransferState::Canceled) => {
-                if let Ok(Some(t)) = self.inner.storage.get_task(task_id).await
+                if let Some(t) = self.inner.storage.get_task(task_id).await?
                     && t.state == TransferState::Canceled
                 {
                     self.discard_staging(&t, held_keys).await;
                 }
-                phase
+                Ok(phase)
             }
             ClaimPhase::Settled(settled) => {
                 if !forced {
-                    return phase;
+                    return Ok(phase);
                 }
                 let via: &[TransferState] = if settled == TransferState::Failed {
                     &[TransferState::Queued]
                 } else {
                     &[]
                 };
-                if let Ok(TaskStateUpdateOutcome::Updated(updated)) = self
+                if let TaskStateUpdateOutcome::Updated(updated) = self
                     .inner
                     .kernel
                     .persist_transition_if(
@@ -526,19 +552,19 @@ impl EngineHandle {
                         Some("canceled".into()),
                         None,
                     )
-                    .await
+                    .await?
                 {
                     self.discard_staging(&updated, held_keys).await;
-                    return ClaimPhase::Settled(TransferState::Canceled);
+                    return Ok(ClaimPhase::Settled(TransferState::Canceled));
                 }
-                phase
+                Ok(phase)
             }
             ClaimPhase::Active => {
-                let Ok(Some(t)) = self.inner.storage.get_task(task_id).await else {
-                    return phase;
+                let Some(t) = self.inner.storage.get_task(task_id).await? else {
+                    return Ok(phase);
                 };
                 if !t.state.is_active() {
-                    return phase;
+                    return Ok(phase);
                 }
                 let (target, reason) = if forced {
                     (TransferState::Canceled, "canceled")
@@ -549,20 +575,20 @@ impl EngineHandle {
                         (TransferState::Canceled, "canceled")
                     }
                 } else {
-                    return phase;
+                    return Ok(phase);
                 };
-                if let Ok(TaskStateUpdateOutcome::Updated(updated)) = self
+                if let TaskStateUpdateOutcome::Updated(updated) = self
                     .inner
                     .kernel
                     .persist_transition_if(task_id, t.state, &[], target, Some(reason.into()), None)
-                    .await
+                    .await?
                 {
                     if target == TransferState::Canceled {
                         self.discard_staging(&updated, held_keys).await;
                     }
-                    return ClaimPhase::Settled(target);
+                    return Ok(ClaimPhase::Settled(target));
                 }
-                phase
+                Ok(phase)
             }
         }
     }
