@@ -664,6 +664,22 @@ mod tests {
     }
 
     #[test]
+    fn metadata_only_account_explains_why_login_is_blocked() {
+        let mut app = TuiApp::new(
+            TuiConfig::default(),
+            TuiTheme::from_mode(TuiColorMode::Mono),
+        );
+        app.set_view(TuiView::Accounts);
+        app.accounts[0].user_id = Some(42);
+        for c in ['c', 'Q', 'i'] {
+            app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+            assert!(app.auth_modal.is_none());
+            let banner = &app.status.as_ref().expect("guidance").message;
+            assert!(banner.contains("credentials") && banner.contains("logout"));
+        }
+    }
+
+    #[test]
     fn logout_requires_y_confirmation() {
         let mut app = TuiApp::new(
             TuiConfig::default(),

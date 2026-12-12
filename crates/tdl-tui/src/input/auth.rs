@@ -38,6 +38,14 @@ impl TuiApp {
             );
             return refresh;
         }
+        if self
+            .accounts
+            .iter()
+            .any(|a| a.namespace == self.active_namespace && a.user_id.is_some())
+        {
+            self.set_status(true, "Saved profile without credentials. Use another namespace or run `tdln logout` first.");
+            return refresh;
+        }
         self.status = None;
         self.auth_modal = Some(modal);
         if start_qr {

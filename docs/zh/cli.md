@@ -120,7 +120,9 @@ tdln login [-T desktop|code|qr] [OPTIONS]
 tdln account ls [-o table|json|jsonl]
 ```
 
-列出已保存的命名空间（`-o` / `--output` 默认为 `table`；全局 `--json` / `--jsonl` 会覆盖它）。
+列出已保存凭据的命名空间（`-o` / `--output` 默认为 `table`；全局 `--json` / `--jsonl` 会覆盖它）。
+
+只恢复了账号资料、没有凭据的命名空间不会出现在 `account ls` 中，在 TUI 会标为 `profile`。原命名空间仍受保护。可以恢复完整会话、使用其他命名空间，或先用 `tdln logout <namespace>` 清理原资料后再登录。
 
 ### tdln logout
 

@@ -80,6 +80,8 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<R
                     );
                     let (status, status_style) = if acc.authenticated {
                         ("signed in", theme.ok)
+                    } else if acc.user_id.is_some() {
+                        ("profile", theme.muted)
                     } else {
                         ("signed out", theme.muted)
                     };

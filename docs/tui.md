@@ -55,7 +55,7 @@ Press `1`–`6` or `Tab` / `Shift+Tab` (or click the header tabs) to switch view
 | `3` | **History** | Up to 200 recent completed, failed, or canceled transfers. |
 | `4` | **Chats** | Split pane: accessible dialogs on the left (`h`/`Left`) and forum topics/media messages on the right (`l`/`Right`). |
 | `5` | **Network** | Throughput trace (one dot per 100 ms sample) with current and peak speed, connection pool, clock offset, proxy, storage, per-DC lanes, and flood-wait cooldowns. |
-| `6` | **Accounts** | Stored namespaces (`●` marks active), account switching (`Enter`), login modals (`c`, `Q`, `i`), and logout (`L`). |
+| `6` | **Accounts** | Stored namespaces (`profile` means saved details without credentials, `●` marks active), account switching (`Enter`), login modals (`c`, `Q`, `i`), and logout (`L`). |
 
 ![Transfers view with two running downloads and the Details panel](assets/demo/transfers.png)
 

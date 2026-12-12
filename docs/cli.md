@@ -118,7 +118,9 @@ All login methods (`desktop`/`tdata` import, `code`, `qr`) refuse to run when th
 tdln account ls [-o table|json|jsonl]
 ```
 
-Lists stored namespaces (`-o` / `--output` defaults to `table`; global `--json` / `--jsonl` override it).
+Lists namespaces with stored credentials (`-o` / `--output` defaults to `table`; global `--json` / `--jsonl` override it).
+
+A profile restored without credentials is omitted from `account ls` and marked `profile` in the TUI. Its namespace stays reserved. Restore the full session, use another namespace, or explicitly clear the profile with `tdln logout <namespace>` before signing in again.
 
 ### tdln logout
 

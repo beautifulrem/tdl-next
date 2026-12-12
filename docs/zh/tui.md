@@ -57,7 +57,7 @@ tdln -n work tui --view chats --color mono
 | `3` | **History** | 最近最多 200 条已完成、失败或已取消的传输。 |
 | `4` | **Chats** | 左右分栏：左侧是可访问的会话（`h`/`Left`），右侧是论坛话题和媒体消息（`l`/`Right`）。 |
 | `5` | **Network** | 吞吐量轨迹（每 100 ms 一个采样点）及当前与峰值速度、连接池、时钟偏移、代理、存储、各数据中心通道和 flood-wait 冷却。 |
-| `6` | **Accounts** | 已保存的命名空间（`●` 标记当前命名空间）、切换账号（`Enter`）、登录弹窗（`c`、`Q`、`i`）和登出（`L`）。 |
+| `6` | **Accounts** | 已保存的命名空间（`●` 标记当前命名空间，`profile` 表示仅有账号资料，缺少凭据）、切换账号（`Enter`）、登录弹窗（`c`、`Q`、`i`）和登出（`L`）。 |
 
 ![Transfers 视图：两个正在运行的下载与 Details 面板](../assets/demo/transfers.png)
 

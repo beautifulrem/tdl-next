@@ -551,9 +551,10 @@ async fn auth_tdata_import_refused_when_namespace_already_signed_in() {
             ..Default::default()
         })
         .await
-        .expect_err("import over signed-in namespace must fail");
+        .expect_err("import over a saved profile must fail");
     assert!(matches!(err, EngineError::InvalidInput(_)));
-    assert!(err.to_string().contains("already signed in"));
+    assert!(err.to_string().contains("without credentials"));
+    assert!(err.to_string().contains("tdln logout"));
 
     let err2 = engine
         .import_tdata(tdl_engine::TdataImportOptions {
