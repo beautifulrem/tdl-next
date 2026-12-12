@@ -27,6 +27,7 @@ pub(crate) enum ExclusiveTransferLock {
     Contended,
 }
 
+#[derive(Debug)]
 pub(crate) struct TransferLocks {
     _global: Option<TransferLockGuard>,
     _account: Option<TransferLockGuard>,

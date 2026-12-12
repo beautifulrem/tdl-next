@@ -20,6 +20,27 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.tier1
 
 
+def test_serve_holds_the_account_until_shutdown(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    with MultiDcMockCluster() as cluster:
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        media, _ = seed_file(cluster, file_id=23000, msg_id=11)
+        backup = sandbox.workdir / "serve.backup.tdln"
+        runner.run(["backup", "-d", str(backup)], env=env, check=True)
+        with ServeHandle(runner, ["-u", "https://t.me/c/2001/11"], env=env) as srv:
+            for args in [["recover", "-f", str(backup)], ["logout"]]:
+                result = runner.run(args, env=env)
+                result.assert_exit(2)
+                assert "transfer" in result.stderr
+            status, _, body = http_request(
+                f"{srv.base_url}/2001/11", headers=srv.auth_headers()
+            )
+            assert status == 200 and body == media.data
+        runner.run(["recover", "-f", str(backup)], env=env, check=True)
+        runner.run(["logout"], env=env, check=True)
+
+
 def test_f23_t1_serve_binds_localhost_and_authenticates_root(
     runner: TdlRunner, sandbox: Sandbox
 ) -> None:
@@ -152,7 +173,9 @@ def test_f23_t1_serve_with_takeout_clean_sigterm_and_audit_takeout_id(
         )
         cluster.state.audit_log.clear()
 
-        with ServeHandle(runner, ["-u", "https://t.me/c/2001/11", "--takeout"], env=env) as srv:
+        with ServeHandle(
+            runner, ["-u", "https://t.me/c/2001/11", "--takeout"], env=env
+        ) as srv:
             status, _headers, body = http_request(
                 f"{srv.base_url}/2001/11",
                 headers=srv.auth_headers(),
@@ -170,7 +193,8 @@ def test_f23_t1_serve_with_takeout_clean_sigterm_and_audit_takeout_id(
             for e in cluster.state.audit_log
         )
         assert any(
-            e.rpc_name == "account.finishTakeoutSession" for e in cluster.state.audit_log
+            e.rpc_name == "account.finishTakeoutSession"
+            for e in cluster.state.audit_log
         )
 
 

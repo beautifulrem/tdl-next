@@ -43,7 +43,7 @@ use responses::{
 pub struct ServeHandle {
     local_addr: SocketAddr,
     token: ServeAuthToken,
-    allowlist: ServeAllowlist,
+    session: Arc<ServeSession>,
     stop_tx: watch::Sender<bool>,
     accept_task: JoinHandle<()>,
     request_cancel: CancelToken,
@@ -80,7 +80,7 @@ impl ServeHandle {
 
     /// Returns the strict `(dialog_id, message_id)` allowlist enforced by this server.
     pub fn allowlist(&self) -> &ServeAllowlist {
-        &self.allowlist
+        &self.session.allowlist
     }
 
     /// Gracefully stops accepting connections, drains in-flight requests up to
@@ -113,22 +113,24 @@ pub async fn start_serve(
     allowlist: ServeAllowlist,
     config: ServeConfig,
 ) -> Result<ServeHandle, ServeError> {
-    start_serve_internal(engine, allowlist, None, config).await
+    let session = ServeSession::from_allowlist(&engine, allowlist).await?;
+    start_serve_session(engine, session, config).await
 }
 
 /// Starts the authenticated HTTP byte-range server for a [`ServeSession`], retaining any active
 /// [`TakeoutLease`] for `upload.getFile` calls and finishing it cleanly on [`ServeHandle::shutdown`].
 pub async fn start_serve_session(
     engine: EngineHandle,
-    session: ServeSession,
+    mut session: ServeSession,
     config: ServeConfig,
 ) -> Result<ServeHandle, ServeError> {
-    start_serve_internal(engine, session.allowlist, session.takeout_lease, config).await
+    let takeout_lease = session.takeout_lease.take();
+    start_serve_internal(engine, Arc::new(session), takeout_lease, config).await
 }
 
 pub(crate) struct ServerState {
     pub(crate) engine: EngineHandle,
-    pub(crate) allowlist: ServeAllowlist,
+    session: Arc<ServeSession>,
     pub(crate) token_digest: [u8; 32],
     pub(crate) boundary_key: [u8; 32],
     pub(crate) boundary_seq: AtomicU64,
@@ -153,7 +155,7 @@ impl ServerState {
 
 async fn start_serve_internal(
     engine: EngineHandle,
-    allowlist: ServeAllowlist,
+    session: Arc<ServeSession>,
     takeout_lease: Option<TakeoutLease>,
     config: ServeConfig,
 ) -> Result<ServeHandle, ServeError> {
@@ -191,7 +193,7 @@ async fn start_serve_internal(
     let in_flight_sem = Arc::new(Semaphore::new(config.limits.max_in_flight_requests));
     let state = Arc::new(ServerState {
         engine,
-        allowlist: allowlist.clone(),
+        session: Arc::clone(&session),
         token_digest: expected_token_digest,
         boundary_key,
         boundary_seq: AtomicU64::new(1),
@@ -214,7 +216,7 @@ async fn start_serve_internal(
     Ok(ServeHandle {
         local_addr,
         token,
-        allowlist,
+        session,
         stop_tx,
         accept_task,
         request_cancel,
@@ -407,14 +409,14 @@ async fn handle_request_inner(
     let is_head = method == Method::HEAD;
     let path = req.uri().path();
     if path == "/" {
-        return handle_index(&state.allowlist, is_head);
+        return handle_index(&state.session.allowlist, is_head);
     }
 
     let Some((dialog_id, message_id)) = parse_media_route(path) else {
         return plain_error_response(StatusCode::NOT_FOUND, "not found\n");
     };
 
-    let Some(entry) = state.allowlist.get(dialog_id, message_id) else {
+    let Some(entry) = state.session.allowlist.get(dialog_id, message_id) else {
         return plain_error_response(StatusCode::FORBIDDEN, "forbidden\n");
     };
 

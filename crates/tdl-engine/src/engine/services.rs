@@ -56,7 +56,6 @@ impl EngineHandle {
         takeout: bool,
         cancel: &CancelToken,
     ) -> Result<ServeSession, EngineError> {
-        self.ensure_current_session().await?;
         crate::services::dl::prepare_serve_session(self, sources, takeout, cancel).await
     }
 

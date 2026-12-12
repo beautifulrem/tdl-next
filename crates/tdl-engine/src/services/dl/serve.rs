@@ -17,6 +17,23 @@ use crate::takeout::TakeoutLease;
 pub struct ServeSession {
     pub allowlist: ServeAllowlist,
     pub takeout_lease: Option<TakeoutLease>,
+    _locks: crate::transfer_lock::TransferLocks,
+}
+
+impl ServeSession {
+    /// Pin the account for a server that already has a resolved allowlist.
+    pub async fn from_allowlist(
+        engine: &EngineHandle,
+        allowlist: ServeAllowlist,
+    ) -> Result<Self, EngineError> {
+        Ok(Self {
+            allowlist,
+            takeout_lease: None,
+            _locks: engine
+                .acquire_transfer_locks(&engine.config().app.namespace, &engine.cancel_token())
+                .await?,
+        })
+    }
 }
 
 /// Resolves `dl` sources into a [`ServeSession`] (retaining any active [`TakeoutLease`]).
@@ -32,6 +49,9 @@ pub(crate) async fn prepare_serve_session(
         ));
     }
 
+    let locks = engine
+        .acquire_transfer_locks(&engine.config().app.namespace, cancel)
+        .await?;
     let (dialog_specs, _) =
         collect_message_sources(engine, sources, false, true, "downloaded", cancel).await?;
     if dialog_specs.is_empty() {
@@ -56,6 +76,7 @@ pub(crate) async fn prepare_serve_session(
     Ok(ServeSession {
         allowlist: ServeAllowlist::new(entries),
         takeout_lease,
+        _locks: locks,
     })
 }
 
