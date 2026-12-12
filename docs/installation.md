@@ -186,9 +186,11 @@ Other installs update through the tool that installed them. `tdln update` prints
 
 | Installed with | Update with |
 |---|---|
-| npm | `npm install -g tdl-next@latest` |
-| pnpm / Bun / Yarn | `pnpm add -g tdl-next@latest` / `bun add -g tdl-next@latest` / `yarn global add tdl-next@latest` |
+| npm | `npm install -g tdl-next@X.Y.Z` |
+| pnpm / Bun / Yarn | `pnpm add -g tdl-next@X.Y.Z` / `bun add -g tdl-next@X.Y.Z` / `yarn global add tdl-next@X.Y.Z` |
 | Cargo | `cargo install --locked --git https://github.com/beautifulrem/tdl-next.git --tag vX.Y.Z tdl-cli` |
 | Docker | `docker pull ghcr.io/beautifulrem/tdl-next:latest` |
+
+Replace `X.Y.Z` with the version shown by `tdln update`. With an explicit `--version`, Docker uses the matching `:vX.Y.Z` image tag. Use the release archive for exact Homebrew versions or npm prereleases.
 
 On a terminal, tdln also mentions a newer stable release after a command and in the TUI, at most once a day, with the right one of these commands (release-archive installs are asked whether to update now). See [Release notices](cli.md#release-notices); `tdln update --notify off` or `TDLN_NO_UPDATE_CHECK=1` turns them off.

@@ -57,6 +57,7 @@ async fn run_dry_run(
     cancel: &CancelToken,
     local_sig: &AtomicI32,
 ) -> Result<CliExit, CliError> {
+    let pinned = opts.target_version.is_some();
     let check =
         run_cancellable_graceful(cancel, local_sig, check_update(app, opts, cancel)).await?;
     if output.json || output.jsonl {
@@ -83,7 +84,7 @@ async fn run_dry_run(
         check.current_version, check.latest_version, check.asset_name
     );
     if check.update_available
-        && let Some(hint) = managed_guidance(channel, &check.latest_version)
+        && let Some(hint) = managed_guidance(channel, &check.latest_version, pinned)
     {
         fields.push_str(&format!("\n{hint}"));
     }
@@ -104,9 +105,10 @@ async fn run_apply(
     if !opts.force && !channel.self_updates() {
         // A package manager or image owns this binary: replacing it here would leave
         // the manager's records stale, so point at the manager's own command.
+        let pinned = opts.target_version.is_some();
         let check =
             run_cancellable_graceful(cancel, local_sig, check_update(app, opts, cancel)).await?;
-        report_managed(output, &check, channel)?;
+        report_managed(output, &check, channel, pinned)?;
         return Ok(CliExit::Ok);
     }
     if !yes && !confirm_update(app, &mut opts, output, cancel, local_sig).await? {
@@ -195,20 +197,28 @@ fn report_up_to_date(output: &OutputConfig, check: &UpdateCheckResult) -> Result
 }
 
 /// Reports a release for a binary `tdln update` leaves to its package manager or image.
-fn managed_guidance(channel: &InstallChannel, version: &str) -> Option<String> {
-    channel.managed_update_hint(version).map(|cmd| format!("Update with: {cmd}")).or_else(|| {
-        matches!(channel, InstallChannel::Node { .. }).then(|| format!(
+fn managed_guidance(channel: &InstallChannel, version: &str, pinned: bool) -> Option<String> {
+    if let Some(cmd) = channel.managed_update_hint_for(version, pinned) {
+        return Some(format!("Update with: {cmd}"));
+    }
+    match channel {
+        InstallChannel::Node { .. } => Some(format!(
             "Prerelease {version} is not published on npm. Use the release archive for this version."
-        ))
-    })
+        )),
+        InstallChannel::Homebrew { .. } => Some(format!(
+            "For an exact version, use the release archive for {version}."
+        )),
+        _ => None,
+    }
 }
 
 fn report_managed(
     output: &OutputConfig,
     check: &UpdateCheckResult,
     channel: &InstallChannel,
+    pinned: bool,
 ) -> Result<(), CliError> {
-    let hint = managed_guidance(channel, &check.latest_version);
+    let hint = managed_guidance(channel, &check.latest_version, pinned);
     let Some(hint) = hint.filter(|_| check.update_available) else {
         return report_up_to_date(output, check);
     };
@@ -221,8 +231,13 @@ fn report_managed(
         &format!("tdln {} is available", check.latest_version),
         &[format!("installed with {}", channel.label())],
     ))?;
+    let version = if pinned {
+        format!(" -v {}", check.latest_version)
+    } else {
+        String::new()
+    };
     write_stdout_line(&paint.fields(&format!(
-        "{hint}\nOr: tdln update --force replaces this binary anyway"
+        "{hint}\nOr: tdln update{version} --force replaces this binary anyway"
     )))
 }
 

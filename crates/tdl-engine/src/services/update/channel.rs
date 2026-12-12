@@ -136,9 +136,15 @@ impl InstallChannel {
     /// The command that updates this channel, for channels `tdln update` must not touch:
     /// a package manager's install or a container image. `None` where `tdln update` works.
     pub fn managed_update_hint(&self, version: &str) -> Option<String> {
+        self.managed_update_hint_for(version, false)
+    }
+
+    /// With an explicit version, only suggest commands that select that release.
+    pub fn managed_update_hint_for(&self, version: &str, pinned: bool) -> Option<String> {
         match self {
             Self::Standalone | Self::Source => None,
-            Self::Container if is_prerelease(version) => Some(format!(
+            Self::Homebrew { .. } if pinned => None,
+            Self::Container if pinned || is_prerelease(version) => Some(format!(
                 "docker pull {CONTAINER_IMAGE}:v{}",
                 super::strip_v_prefix(version)
             )),

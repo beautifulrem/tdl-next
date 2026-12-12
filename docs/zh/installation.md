@@ -188,9 +188,11 @@ tdln update --version v0.1.0 --force  # 固定或重新安装指定标签
 
 | 安装方式 | 更新命令 |
 |---|---|
-| npm | `npm install -g tdl-next@latest` |
-| pnpm / Bun / Yarn | `pnpm add -g tdl-next@latest` / `bun add -g tdl-next@latest` / `yarn global add tdl-next@latest` |
+| npm | `npm install -g tdl-next@X.Y.Z` |
+| pnpm / Bun / Yarn | `pnpm add -g tdl-next@X.Y.Z` / `bun add -g tdl-next@X.Y.Z` / `yarn global add tdl-next@X.Y.Z` |
 | Cargo | `cargo install --locked --git https://github.com/beautifulrem/tdl-next.git --tag vX.Y.Z tdl-cli` |
 | Docker | `docker pull ghcr.io/beautifulrem/tdl-next:latest` |
+
+将 `X.Y.Z` 替换为 `tdln update` 提示的版本号。显式指定 `--version` 时，Docker 使用对应的 `:vX.Y.Z` 镜像标签。Homebrew 用户需要指定版本或 npm 用户需要预发布版时，请使用对应的发布归档。
 
 在终端中，tdln 还会在命令结束后和 TUI 里提示更新的稳定版，每天最多一次，并给出上表中对应的命令（发布归档安装的会直接询问是否立即更新）。详见[新版本提示](cli.md#新版本提示)；`tdln update --notify off` 或 `TDLN_NO_UPDATE_CHECK=1` 可关闭提示。

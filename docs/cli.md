@@ -242,7 +242,7 @@ tdln update [--dry-run] [-y] [-v TAG] [-f]
 tdln update --notify on|off
 ```
 
-Checks or installs verified releases from `beautifulrem/tdl-next` (`--dry-run`, `-y`/`--yes`, `-v`/`--version <TAG>`, `-f`/`--force`). A copy installed by npm, pnpm, Bun, Yarn, Cargo, or Homebrew belongs to that tool: `tdln update` prints the tool's command instead of replacing the binary, and `--force` replaces it anyway. `--notify off` turns [release notices](#release-notices) off for the data directory and `--notify on` turns them back on (`--json` prints `{"notify": true|false}`).
+Checks or installs verified releases from `beautifulrem/tdl-next` (`--dry-run`, `-y`/`--yes`, `-v`/`--version <TAG>`, `-f`/`--force`). A copy installed by npm, pnpm, Bun, Yarn, Cargo, Homebrew, or Docker uses its own update procedure. `tdln update` prints the command unless you use `--force` to replace the binary. An explicit `-v` selects the matching Docker tag. For a pinned Homebrew version or an npm prerelease, use the release archive. `--notify off` turns [release notices](#release-notices) off for the data directory and `--notify on` turns them back on (`--json` prints `{"notify": true|false}`).
 
 The updater rejects draft releases and verifies that the returned tag matches the version you selected before downloading any assets. A leading `v` is optional. Prereleases are not published to npm. Container users can pull the exact `v`-prefixed prerelease tag.
 
@@ -253,7 +253,7 @@ After a command that leaves a result to read (`login`, `account`, `logout`, `dl`
 | Installed with | Notice |
 |---|---|
 | Release archive or install script | Asks `Update now? [y/N]`. `y` installs that release with the same checks as `tdln update`, `n` stops asking about that release, and anything else asks again the next day. |
-| npm, pnpm, Bun, Yarn | Prints the tool's command, for example `npm install -g tdl-next@latest`. |
+| npm, pnpm, Bun, Yarn | Prints the tool's command, for example `npm install -g tdl-next@X.Y.Z`. |
 | Cargo | Prints `cargo install --locked --git https://github.com/beautifulrem/tdl-next.git --tag vX.Y.Z tdl-cli`. |
 | Homebrew | Prints `brew upgrade <formula>`. |
 | Source build (`target/release`) | Prints `git pull && cargo build --release --locked --bin tdln`. |

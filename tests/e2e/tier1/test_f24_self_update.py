@@ -59,6 +59,39 @@ def test_f24_t1_update_dry_run_targets_beautifulrem_latest(
         assert not any(p.startswith("/downloads/") for p in paths)
 
 
+@pytest.mark.parametrize("action", ["--dry-run", "--yes"])
+def test_managed_updates_keep_the_requested_stable_tag(
+    runner: TdlRunner, action: str
+) -> None:
+    local_bin, local_runner = copy_tdl_to_sandbox(runner, "container_bin")
+    try:
+        original = local_bin.stat()
+        with MockUpdateServer(tag_name="v9.9.9") as srv:
+            env = {
+                "TDLN_UPDATE_BASE_URL": srv.base_url,
+                "TDLN_INSTALL_CHANNEL": "docker",
+            }
+            pinned = local_runner.run(
+                ["update", action, "-v", "9.9.9"], env=env, check=True
+            )
+            assert "docker pull ghcr.io/beautifulrem/tdl-next:v9.9.9" in pinned.stdout
+            if action == "--yes":
+                assert "tdln update -v 9.9.9 --force" in pinned.stdout
+            default = local_runner.run(["update", action], env=env, check=True)
+            assert "docker pull ghcr.io/beautifulrem/tdl-next:latest" in default.stdout
+            env["TDLN_INSTALL_CHANNEL"] = "homebrew"
+            brew = local_runner.run(
+                ["update", action, "-v", "v9.9.9"], env=env, check=True
+            )
+            assert "brew upgrade" not in brew.stdout
+            assert "release archive for 9.9.9" in brew.stdout
+            assert not any(p.startswith("/downloads/") for _, p in srv.requests)
+            assert local_bin.stat().st_ino == original.st_ino
+            assert local_bin.stat().st_mtime_ns == original.st_mtime_ns
+    finally:
+        local_runner.cleanup()
+
+
 def test_f24_t1_upgrade_alias_updates_user_writable_binary_without_root(
     runner: TdlRunner, sandbox: Sandbox
 ) -> None:

@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Managed updates keep the requested version in Docker and forced-update commands. For an exact release on Homebrew, the updater points to the matching release archive.
 - Upload capabilities include deletion because a later upload can finish a pending `--rm` cleanup. A dry run leaves all sources untouched.
 - After an interrupted clone, startup cancels orphaned staging transfers and removes the recorded temporary media only if its file identity still matches.
 - Streaming a download keeps the account in use until the HTTP server stops. Logout and recovery can no longer replace a live streaming session.
