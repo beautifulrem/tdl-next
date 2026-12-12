@@ -637,15 +637,14 @@ impl TransferKernel {
             }
 
             let written_len = payload.len() as u64;
-            let crc_opt = writer
-                .write_chunk(spec.offset, Bytes::from(payload))
-                .await?;
+            let payload = Bytes::from(payload);
+            let crc_opt = writer.write_chunk(spec.offset, payload.clone()).await?;
             self.storage
-                .mark_chunk_done(
+                .mark_download_chunk_done(
                     shared.task_id,
                     total_size,
                     spec.offset,
-                    written_len,
+                    &payload,
                     crc_opt,
                     now_unix_ms(),
                 )

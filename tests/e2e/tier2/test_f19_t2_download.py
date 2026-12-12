@@ -74,6 +74,53 @@ def test_f19_t2_skip_same_post_rewrite_ext_order(
         )
 
 
+def test_resume_refetches_only_the_corrupt_middle_chunk(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    block = 128 * 1024
+    out_dir = sandbox.workdir / "out"
+    out_dir.mkdir()
+    target = out_dir / "photo.png"
+    target.write_bytes(b"occupied")
+    args = [
+        "dl",
+        "-u",
+        "https://t.me/c/2001/11",
+        "-d",
+        str(out_dir),
+        "--template",
+        "photo.bin",
+        "--rewrite-ext",
+        "--size",
+        str(block),
+        "--json",
+    ]
+    with MultiDcMockCluster() as cluster:
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        _, expected_sha = seed_file(
+            cluster,
+            file_id=19102,
+            dc_id=2,
+            size=3 * block,
+            seed=141,
+            msg_id=11,
+            file_name="photo.bin",
+            magic_prefix=b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR",
+        )
+        runner.run(args, env=env).assert_exit(2)
+        (staged,) = part_files(out_dir)
+        # Keep the length, the first 4 KiB and the tail intact.
+        with staged.open("r+b") as f:
+            f.seek(block)
+            f.write(bytes(block))
+        cluster.state.audit_log.clear()
+        receipt = runner.run([*args, "--overwrite"], env=env, check=True).json()
+        assert sha256_file(target) == expected_sha
+        assert receipt["completed"][0]["resumed_bytes"] == 2 * block
+        assert sum(e.rpc_name == "upload.getFile" for e in cluster.state.audit_log) == 1
+        assert not staged.exists()
+
+
 def test_rewrite_conflict_reuses_staging(runner: TdlRunner, sandbox: Sandbox) -> None:
     """A --rewrite-ext name conflict keeps staged bytes; --overwrite reuses them offline."""
     out_dir = sandbox.workdir / "out"

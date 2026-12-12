@@ -162,6 +162,8 @@ If the remote size is unknown, `--min-size` and `--max-size` exclude the file, a
 
 For a known-size file, `resumed_bytes` counts previously completed bytes accepted for reuse, not bytes received this run. `--restart` reports zero. Standard downloads split interior gaps to avoid fetching whole completed 4 KiB blocks again; unaligned edges may overlap. When a file reference refresh supplies a size for a stream, the final length must match before publication. If SQLite cannot save a refreshed file reference, a DC migration, or a rate-limit state change, the download fails before publication (exit `5` for a single file). If a `.part` staging file cannot be read (permissions or an I/O error), the resume fails and keeps the recorded progress instead of discarding it — fix the file and retry. With `--jsonl`, read completed items and the final summary from stdout and diagnostics from stderr; check the exit code even when no summary is printed.
 
+Before resuming a known-size download, `tdln` reads back chunks with recorded CRC32 checksums. Damaged chunks are downloaded again and excluded from `resumed_bytes`. This adds local reads for large partial files. Older partial files without chunk checksums retain their length and header checks.
+
 ### tdln upload
 
 ```text

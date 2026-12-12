@@ -553,7 +553,10 @@ impl TransferKernel {
             };
 
             let part_header_crc32 = if resume_valid {
-                existing.bitmap = stored_bm;
+                existing.bitmap = self
+                    .storage
+                    .verify_download_chunks(id, paths.part_path.as_path().to_owned(), stored_bm)
+                    .await?;
                 stored_crc
             } else {
                 existing.bitmap = ChunkBitmap::new(known_size);
