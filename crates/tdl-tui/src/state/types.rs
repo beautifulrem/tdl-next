@@ -330,6 +330,14 @@ impl UiCommand {
 /// Updates delivered asynchronously from the background worker to [`crate::TuiApp`].
 #[derive(Debug, Clone)]
 pub enum WorkerUpdate {
+    /// A different process replaced or removed the active session.
+    SessionChanged {
+        namespace: Namespace,
+    },
+    /// A requested switch or reopen has installed its new backend.
+    SessionOpened {
+        namespace: Namespace,
+    },
     EngineEvent(Box<EngineEvent>),
     EngineSnapshot(Box<EngineSnapshot>),
     TasksLoaded {
@@ -437,7 +445,9 @@ impl WorkerUpdate {
     /// switched away since; a match confirms a pending switch.
     pub(crate) fn namespace(&self) -> Option<&Namespace> {
         match self {
-            Self::TasksLoaded { namespace, .. }
+            Self::SessionChanged { namespace }
+            | Self::SessionOpened { namespace }
+            | Self::TasksLoaded { namespace, .. }
             | Self::HistoryLoaded { namespace, .. }
             | Self::DialogsLoaded { namespace, .. }
             | Self::ChatMediaLoaded { namespace, .. }

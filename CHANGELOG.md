@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- The TUI clears private account data when another process replaces or removes the open session. Press Enter to reload the namespace before continuing.
 - An engine bound to an outdated session can no longer inspect, pause, resume or cancel a replacement account's tasks or delete its staged bytes.
 - Chat lists and exports now reject a session that another process has replaced. Recovery and logout cannot change the source account during an export.
 - Numeric peer lookup validates the ID range for each peer type before querying or caching it. Large user IDs can no longer select an unrelated cached channel.

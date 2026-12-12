@@ -109,6 +109,8 @@ pub struct TuiApp {
     /// un-namespaced telemetry from the previous engine is suppressed and further switches
     /// wait; a switch command that never reached the worker restores it.
     pub(crate) switching_from: Option<Namespace>,
+    /// Ignore responses from an obsolete backend until an explicit reopen succeeds.
+    pub(crate) session_changed: bool,
 }
 
 impl TuiApp {
@@ -165,6 +167,7 @@ impl TuiApp {
             accounts_selected: 0,
             hitboxes: RenderHitboxes::default(),
             switching_from: None,
+            session_changed: false,
         }
     }
 
@@ -389,6 +392,18 @@ impl TuiApp {
 
     /// Applies an asynchronous [`WorkerUpdate`] to the UI state.
     pub fn apply_worker_update(&mut self, upd: WorkerUpdate) {
+        if self.session_changed
+            && !matches!(
+                &upd,
+                WorkerUpdate::SessionOpened { .. }
+                    | WorkerUpdate::NamespaceSwitchFailed { .. }
+                    | WorkerUpdate::UpdateAvailable(_)
+                    | WorkerUpdate::UpdateInstalled { .. }
+                    | WorkerUpdate::UpdateFailed { .. }
+            )
+        {
+            return;
+        }
         if let Some(namespace) = upd.namespace() {
             if *namespace != self.active_namespace {
                 return;
@@ -396,6 +411,26 @@ impl TuiApp {
             self.switching_from = None;
         }
         match upd {
+            WorkerUpdate::SessionChanged { .. } => {
+                self.session_changed = true;
+                self.clear_active_account_data(false);
+                self.live_snapshots.clear();
+                self.accounts.clear();
+                self.accounts_selected = 0;
+                self.show_transfer_detail = false;
+                self.show_help = false;
+                self.show_update = false;
+                self.filter_query.clear();
+                self.filter_active = false;
+                self.status = None;
+                self.toast = None;
+            }
+            WorkerUpdate::SessionOpened { .. } => {
+                if self.session_changed {
+                    self.session_changed = false;
+                    self.set_status(false, "Account reopened");
+                }
+            }
             WorkerUpdate::EngineEvent(ev) => return self.apply_engine_event(*ev),
             WorkerUpdate::AuthFailed {
                 req_id, message, ..

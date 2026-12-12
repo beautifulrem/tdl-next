@@ -486,7 +486,9 @@ impl EngineHandle {
         Ok(())
     }
 
-    pub(crate) async fn ensure_current_session(&self) -> Result<(), EngineError> {
+    /// Checks that the open backend still belongs to the stored session.
+    /// Call this before direct backend reads and before displaying their results.
+    pub async fn ensure_current_session(&self) -> Result<(), EngineError> {
         if self
             .inner
             .session_binding

@@ -27,6 +27,22 @@ use crate::text::{
 
 /// Pure synchronous frame renderer for [`TuiApp`].
 pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp) {
+    if app.session_changed {
+        app.hitboxes = RenderHitboxes::default();
+        let mut lines = vec![Line::styled("Session changed", app.theme.accent)];
+        if app.switching_from.is_some() {
+            lines.push(Line::from("Reopening account…"));
+        } else {
+            lines.push(Line::from("Enter  Reopen account"));
+            lines.push(Line::from("q      Quit"));
+            if let Some(status) = &app.status {
+                lines.push(Line::from(status.message.as_str()));
+            }
+        }
+        frame.render_widget(Paragraph::new(lines), frame.area());
+        app.fx.end_frame();
+        return;
+    }
     app.observe_for_effects();
     render_ui(frame, app);
     crate::fx::rim_light(frame.buffer_mut(), &app.theme);

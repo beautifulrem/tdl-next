@@ -109,6 +109,9 @@ pub(super) async fn refresh_tasks_and_history(c: &Ctx) {
 }
 
 pub(super) async fn load_dialogs(c: &Ctx) {
+    if !c.session_current().await {
+        return;
+    }
     let (dialogs, error) = match c.engine.backend().list_dialogs().await {
         Ok(dialogs) => (dialogs, None),
         Err(err) => (Vec::new(), Some(err.to_string())),

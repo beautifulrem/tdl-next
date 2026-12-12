@@ -205,7 +205,6 @@ pub(super) async fn resume_task(
     id: TransferId,
 ) {
     let eng = &c.engine;
-    let st = &c.storage;
     let op_guard = ticket.acquire().await;
     if dl_cancel.is_cancelled() {
         return;
@@ -214,7 +213,7 @@ pub(super) async fn resume_task(
     let Some(resume_slot) = op_guard.try_arm_resume(item_cancel.clone()) else {
         return;
     };
-    let task = match st.get_task(id).await {
+    let task = match eng.get_task(id).await {
         Ok(Some(task)) => task,
         Ok(None) => {
             drop(resume_slot);

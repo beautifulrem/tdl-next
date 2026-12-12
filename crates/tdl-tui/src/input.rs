@@ -31,6 +31,16 @@ impl TuiApp {
             return Some(UiCommand::Quit);
         }
 
+        if self.session_changed {
+            return match key.code {
+                KeyCode::Char('q') => Some(UiCommand::Quit),
+                KeyCode::Enter if self.switching_from.is_none() => {
+                    Some(self.switch_namespace(self.active_namespace.clone()))
+                }
+                _ => None,
+            };
+        }
+
         // 1. Auth modal captures input first when active.
         if self.auth_modal.is_some() {
             return self.handle_auth_modal_key(key);
@@ -280,6 +290,9 @@ impl TuiApp {
     ///
     /// Returns `true` when UI state changed and a redraw is needed.
     pub fn handle_paste(&mut self, text: &str) -> bool {
+        if self.session_changed {
+            return false;
+        }
         self.fx.skip_splash();
         let clean = Zeroizing::new(sanitize_single_line(text.trim_end_matches(['\r', '\n'])));
         if clean.is_empty() {
@@ -309,6 +322,9 @@ impl TuiApp {
 
     /// Processes a synchronous terminal [`MouseEvent`] using layout hitboxes recorded by [`crate::render`].
     pub fn handle_mouse(&mut self, mouse: MouseEvent) -> Option<UiCommand> {
+        if self.session_changed {
+            return None;
+        }
         if !matches!(mouse.kind, MouseEventKind::Moved) {
             self.fx.skip_splash();
         }

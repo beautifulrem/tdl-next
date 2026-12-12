@@ -72,6 +72,8 @@ Press `1`–`6` or `Tab` / `Shift+Tab` (or click the header tabs) to switch view
 
 Pressing `Enter` on a namespace rebinds the background transfer engine to that account and refreshes all views cleanly without leaking dialogs from the previous namespace.
 
+If another process replaces or removes the open session, the TUI clears the account view and shows **Session changed**. Press `Enter` to reopen the current namespace from storage, or `q` to quit. Pending responses from the old account are discarded.
+
 | Key | Action |
 |---|---|
 | `Enter` | Switch active namespace. |

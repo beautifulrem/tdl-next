@@ -116,7 +116,37 @@ impl Ctx {
     /// Sends `upd` to the UI. A closed channel means the UI is gone, which the worker loop
     /// notices on its own next send, so tasks ignore the result.
     pub(super) async fn send(&self, upd: WorkerUpdate) {
+        // A recovery in another process can replace the account while a
+        // request is in flight. Check again before publishing private data.
+        if matches!(
+            &upd,
+            WorkerUpdate::AccountsLoaded { .. }
+                | WorkerUpdate::TasksLoaded { .. }
+                | WorkerUpdate::HistoryLoaded { .. }
+                | WorkerUpdate::DialogsLoaded { .. }
+                | WorkerUpdate::ChatMediaLoaded { .. }
+        ) && !self.session_current().await
+        {
+            return;
+        }
         let _ = self.tx.send(upd).await;
+    }
+
+    async fn session_current(&self) -> bool {
+        let Err(err) = self.engine.ensure_current_session().await else {
+            return true;
+        };
+        let namespace = self.ns.clone();
+        let update = match err {
+            tdl_engine::EngineError::InvalidInput(_) => WorkerUpdate::SessionChanged { namespace },
+            err => WorkerUpdate::StatusBanner {
+                namespace,
+                is_error: true,
+                message: format!("Could not verify the active session: {err}"),
+            },
+        };
+        let _ = self.tx.send(update).await;
+        false
     }
 
     pub(super) async fn banner(&self, is_error: bool, message: String) {
@@ -358,7 +388,7 @@ impl Worker {
         let ticket = self.ctx.task_ops.enqueue(id);
         self.spawn(move |c| async move {
             let op_guard = ticket.acquire().await;
-            let name = match c.storage.get_task(id).await {
+            let name = match c.engine.get_task(id).await {
                 Ok(Some(task)) => task_name(&task),
                 _ => id.to_string(),
             };
@@ -385,6 +415,9 @@ impl Worker {
 
     fn load_chat_media(&mut self, peer: tdl_protocol::PeerRefData, is_forum: bool) {
         self.spawn(move |c| async move {
+            if !c.session_current().await {
+                return;
+            }
             let (topics, topic_error) = if is_forum {
                 match c.engine.backend().list_forum_topics(&peer).await {
                     Ok(topics) => (topics, None),
@@ -397,6 +430,9 @@ impl Worker {
                 limit: 50,
                 ..HistoryQuery::default()
             };
+            if is_forum && !c.session_current().await {
+                return;
+            }
             let (messages, error) = match c.engine.backend().get_history(&peer, query).await {
                 Ok(messages) => (messages, None),
                 Err(err) => (Vec::new(), Some(err.to_string())),
@@ -472,6 +508,11 @@ impl Worker {
             ControlFlow::Break(()) => return ControlFlow::Break(()),
             ControlFlow::Continue(Ok(())) => {
                 self.ctx.ns = ns;
+                self.ctx
+                    .send(WorkerUpdate::SessionOpened {
+                        namespace: self.ctx.ns.clone(),
+                    })
+                    .await;
                 self.spawn_namespace_refresh();
             }
             ControlFlow::Continue(Err(err)) => {

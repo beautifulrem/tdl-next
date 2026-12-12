@@ -575,6 +575,179 @@ async fn offline_closed_endpoint_degrades_gracefully_across_all_views() {
 }
 
 #[tokio::test]
+async fn external_session_replacement_requires_reopening_before_more_chat_queries() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let first = MockTelegramCluster::start().await;
+    first.seed_default_e2e().await;
+    let second = MockTelegramCluster::start().await;
+    second
+        .seed_channel(MockChannelSpec {
+            id: 3100,
+            access_hash: 3101,
+            title: "Replacement".into(),
+            username: None,
+            broadcast: true,
+            megagroup: false,
+            forum: false,
+            noforwards: false,
+            photo_id: None,
+        })
+        .await;
+    let tmp = tempdir().expect("tempdir");
+    let dir = tmp.path().join("state");
+    let storage = StorageHandle::open_in_dir(&dir).await.expect("storage");
+    let secrets = SecretStore::open(&dir, SecretBackendMode::EncryptedFileOnly).expect("secrets");
+    let ns = Namespace::default();
+    storage
+        .save_session_split_with_proxy(
+            &secrets,
+            &ns,
+            &tdl_core::AppProfile::builtin(),
+            (Some(1001), None),
+            &first.build_client_session().export_snapshot(),
+            100,
+        )
+        .await
+        .expect("initial account");
+    let cancel = CancelToken::new();
+    let config = EngineConfig::from_app_config(AppConfig {
+        data_dir: dir.clone(),
+        ..Default::default()
+    })
+    .expect("config");
+    let (engine, backend) = EngineHandle::open_for_namespace(
+        config,
+        storage.clone(),
+        secrets.clone(),
+        Default::default(),
+        &cancel,
+    )
+    .await
+    .expect("open account");
+    let cfg = TuiConfig {
+        initial_view: TuiView::Chats,
+        ..Default::default()
+    };
+    let mut worker = spawn_worker_with_backend(
+        Arc::new(engine),
+        Some(backend),
+        None,
+        storage,
+        cfg.clone(),
+        cancel.clone(),
+    );
+    let mut app = TuiApp::new(cfg, TuiTheme::from_mode(TuiColorMode::Mono));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while app.dialogs.is_empty() {
+            app.apply_worker_update(worker.update_rx.recv().await.expect("initial dialogs"));
+        }
+    })
+    .await
+    .expect("load original dialogs");
+    let old = app.dialogs[0].dialog.clone();
+    let replacement = StorageHandle::open_in_dir(&dir)
+        .await
+        .expect("second process");
+    replacement
+        .save_session_split_with_proxy(
+            &secrets,
+            &ns,
+            &tdl_core::AppProfile::builtin(),
+            (Some(9002), None),
+            &second.build_client_session().export_snapshot(),
+            101,
+        )
+        .await
+        .expect("replace account");
+    first.clear_audit_log().await;
+    worker
+        .cmd_tx
+        .send(UiCommand::LoadChatMedia {
+            peer: old.peer.clone(),
+            is_forum: false,
+        })
+        .await
+        .expect("request stale history");
+    let update = tokio::time::timeout(Duration::from_secs(5), worker.update_rx.recv())
+        .await
+        .expect("detect replacement")
+        .expect("worker response");
+    app.apply_worker_update(update);
+    assert!(app.dialogs.is_empty(), "stale chat still visible");
+    assert!(
+        first.audit_log().await.is_empty(),
+        "queried the old account"
+    );
+    app.apply_worker_update(WorkerUpdate::DialogsLoaded {
+        namespace: ns.clone(),
+        dialogs: vec![old],
+        error: None,
+    });
+    assert!(app.dialogs.is_empty(), "late reply restored stale dialogs");
+    let mut terminal = Terminal::new(TestBackend::new(80, 20)).expect("terminal");
+    terminal
+        .draw(|f| render(f, &mut app))
+        .expect("reopen prompt");
+    let screen: String = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(
+        screen.contains("Session changed") && screen.contains("Enter"),
+        "{screen}"
+    );
+    assert!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE))
+            .is_none()
+    );
+    let reopen = app
+        .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        .expect("reopen");
+    worker.cmd_tx.send(reopen).await.expect("reopen command");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while app.dialogs.is_empty() {
+            app.apply_worker_update(worker.update_rx.recv().await.expect("replacement dialogs"));
+        }
+    })
+    .await
+    .expect("reload replacement");
+    assert_eq!(app.dialogs[0].dialog.title, "Replacement");
+    // Periodic task refreshes must detect a replacement even when the user
+    // never opens Chats again and the same owner signs in.
+    replacement
+        .save_session_split_with_proxy(
+            &secrets,
+            &ns,
+            &tdl_core::AppProfile::builtin(),
+            (Some(9002), None),
+            &second.build_client_session().export_snapshot(),
+            102,
+        )
+        .await
+        .expect("refresh session");
+    worker
+        .cmd_tx
+        .send(UiCommand::RefreshTasks)
+        .await
+        .expect("refresh");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !app.dialogs.is_empty() {
+            app.apply_worker_update(worker.update_rx.recv().await.expect("detect stale session"));
+        }
+    })
+    .await
+    .expect("periodic refresh must clear the old account");
+    assert!(app.accounts.is_empty());
+    cancel.cancel();
+    worker.join_handle.await.expect("worker exit");
+    replacement.shutdown().await.expect("second process exit");
+}
+
+#[tokio::test]
 async fn switch_namespace_clears_stale_dialogs_and_rebinds_worker_engine() {
     let cluster_a = MockTelegramCluster::start().await;
     cluster_a
