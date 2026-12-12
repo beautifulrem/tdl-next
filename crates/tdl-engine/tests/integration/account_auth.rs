@@ -589,6 +589,84 @@ async fn auth_tdata_import_refused_when_namespace_already_signed_in() {
 }
 
 #[tokio::test]
+async fn delayed_logout_cannot_purge_a_new_session_in_the_same_namespace() {
+    use tokio::sync::Notify;
+    #[derive(Default)]
+    struct LogoutGate {
+        entered: Notify,
+        release: Notify,
+    }
+    #[async_trait::async_trait]
+    impl tdl_testkit::InMemHooks for LogoutGate {
+        async fn on_log_out(&self) -> Option<Result<(), tdl_protocol::ProtocolError>> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            Some(Ok(()))
+        }
+    }
+    let cluster = MockTelegramCluster::start().await;
+    let snapshot = cluster.build_client_session().export_snapshot();
+    for next_user in [1001, 2002] {
+        let tmp = tempdir().expect("tempdir");
+        let gate = Arc::new(LogoutGate::default());
+        let backend = Arc::new(InMemBackend::with_hooks(1, gate.clone()));
+        let engine = open_engine(
+            tmp.path(),
+            EngineConfig::from_app_config(AppConfig {
+                data_dir: tmp.path().to_owned(),
+                ..AppConfig::default()
+            })
+            .expect("config"),
+            &backend,
+        )
+        .await;
+        let ns = Namespace::default();
+        let app = AppProfile::desktop();
+        let save = |id| {
+            engine.storage().save_session_split_with_proxy(
+                engine.secrets(),
+                &ns,
+                &app,
+                (Some(id), None),
+                &snapshot,
+                100,
+            )
+        };
+        save(1001).await.expect("first session");
+        let old = engine.clone();
+        let logout = tokio::spawn(async move { old.logout(None).await });
+        tokio::time::timeout(std::time::Duration::from_secs(5), gate.entered.notified())
+            .await
+            .expect("logout entered");
+        save(next_user)
+            .await
+            .expect("new session at the same timestamp");
+        let task =
+            tdl_core::TransferTask::new(ns.clone(), tdl_core::TransferKind::Download, 2048, 101);
+        engine.storage().upsert_task(&task).await.expect("new task");
+        gate.release.notify_one();
+        let err = logout.await.expect("join").expect_err("stale logout");
+        assert!(err.to_string().contains("changed"), "{err}");
+        assert_eq!(
+            engine.secrets().load_account(&ns).expect("secrets").user_id,
+            Some(next_user)
+        );
+        assert_eq!(
+            engine
+                .storage()
+                .get_namespace(&ns)
+                .await
+                .expect("query")
+                .expect("namespace")
+                .user_id,
+            Some(next_user)
+        );
+        assert!(engine.get_task(task.id).await.expect("query").is_some());
+        engine.shutdown().await.expect("shutdown");
+    }
+}
+
+#[tokio::test]
 async fn account_list_namespaces_and_logout_isolation_and_unreachable_graceful() {
     let cluster = MockTelegramCluster::start().await;
     cluster

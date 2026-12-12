@@ -9,7 +9,9 @@ use super::{
     OverlayMap, PreparedNamespaceImport, PreparedSessionMeta, SeqGuard, with_immediate_tx,
 };
 use crate::error::StorageError;
-use crate::models::{CachedPeerRecord, DcEndpointRecord, NamespaceRecord, peer_kind_to_str};
+use crate::models::{
+    CachedPeerRecord, DcEndpointRecord, NamespaceRecord, peer_kind_to_str, revision_key,
+};
 use crate::queries::query_namespace;
 
 fn upsert_namespace_profile_in_tx(
@@ -152,6 +154,10 @@ pub(crate) fn delete_namespace_tx(
 ) -> Result<(), StorageError> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let task_ids = delete_namespace_transfers_in_tx(&tx, ns)?;
+    tx.execute(
+        "DELETE FROM app_metadata WHERE key = ?1",
+        [revision_key(ns)],
+    )?;
     {
         let mut audit_stmt = tx.prepare_cached("DELETE FROM config_audit WHERE namespace = ?1;")?;
         audit_stmt.execute(params![ns.as_str()])?;
@@ -360,6 +366,20 @@ pub(crate) fn delete_app_metadata_tx(conn: &mut Connection, key: &str) -> Result
     Ok(())
 }
 
+fn advance_revision(tx: &Connection, ns: &Namespace, now_ms: i64) -> Result<(), StorageError> {
+    // Timestamps can coincide, and restoring the same user can still replace their session.
+    tx.prepare_cached(
+        "INSERT OR REPLACE INTO app_metadata (key, value_json, updated_at_ms)
+         VALUES (?1, ?2, ?3)",
+    )?
+    .execute(params![
+        revision_key(ns),
+        format!("\"{}\"", TransferId::new()),
+        now_ms
+    ])?;
+    Ok(())
+}
+
 fn save_session_split_in_tx(
     tx: &Connection,
     ns: &Namespace,
@@ -444,6 +464,7 @@ fn save_session_split_in_tx(
     };
 
     upsert_namespace_profile_in_tx(tx, &rec)?;
+    advance_revision(tx, ns, now_ms)?;
     save_dc_endpoints_in_tx(tx, ns, &session.dc_endpoints, now_ms)?;
     save_updates_state_in_tx(tx, ns, &session.updates_state, now_ms)?;
     if purge_stale_peers {
@@ -493,6 +514,7 @@ pub(crate) fn import_prepared_tx(
                     let existing = query_namespace(tx, ns.as_str())?;
                     record.created_at_ms = existing.as_ref().map_or(now_ms, |p| p.created_at_ms);
                     upsert_namespace_profile_in_tx(tx, &record)?;
+                    advance_revision(tx, ns, now_ms)?;
                     save_dc_endpoints_in_tx(tx, ns, &dc_endpoints, now_ms)?;
                     delete_peers_in_tx(tx, ns)?;
                     if let Some(prev) = existing {

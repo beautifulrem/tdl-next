@@ -42,6 +42,10 @@ pub struct InMemFaultConfig {
 /// Any hook returning `None` falls through to [`InMemBackend`]'s default in-memory behavior.
 #[async_trait]
 pub trait InMemHooks: Send + Sync {
+    async fn on_log_out(&self) -> Option<Result<(), ProtocolError>> {
+        None
+    }
+
     async fn on_resolve_peer(
         &self,
         _target: &LinkTarget,
@@ -511,6 +515,11 @@ impl MtprotoBackend for InMemBackend {
     }
 
     async fn log_out(&self) -> Result<(), ProtocolError> {
+        if let Some(hooks) = &self.hooks
+            && let Some(result) = hooks.on_log_out().await
+        {
+            return result;
+        }
         Ok(())
     }
 

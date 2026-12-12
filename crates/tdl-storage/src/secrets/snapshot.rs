@@ -11,7 +11,7 @@ use zeroize::Zeroizing;
 use super::{AccountCredentials, SecretStore, run_secret_blocking};
 use crate::error::StorageError;
 use crate::handle::StorageHandle;
-use crate::models::{CachedPeerRecord, DcEndpointRecord};
+use crate::models::{CachedPeerRecord, DcEndpointRecord, SessionRevision, revision_key};
 use crate::queries::{query_dc_endpoints, query_namespace, query_peers, query_updates_state};
 use crate::writer::{PreparedSessionMeta, SessionWrite};
 
@@ -371,6 +371,27 @@ impl StorageHandle {
         .await
     }
 
+    /// Capture a namespace's revision before contacting the remote service.
+    pub async fn session_revision(
+        &self,
+        namespace: &Namespace,
+    ) -> Result<SessionRevision, StorageError> {
+        Ok(SessionRevision {
+            namespace: namespace.clone(),
+            value: self.get_app_metadata(&revision_key(namespace)).await?,
+        })
+    }
+
+    /// Remove the original session only if no login or restore has replaced it.
+    pub async fn purge_session(
+        &self,
+        secrets: &SecretStore,
+        revision: SessionRevision,
+    ) -> Result<(), StorageError> {
+        self.purge_namespace(secrets, revision.namespace.clone(), Some(revision))
+            .await
+    }
+
     /// Purges a namespace's credentials from [`SecretStore`] and cascades its SQLite metadata.
     /// Once started, the storage changes continue even if the caller stops waiting.
     pub async fn purge_namespace_all(
@@ -378,9 +399,17 @@ impl StorageHandle {
         secrets: &SecretStore,
         namespace: &Namespace,
     ) -> Result<(), StorageError> {
+        self.purge_namespace(secrets, namespace.clone(), None).await
+    }
+
+    async fn purge_namespace(
+        &self,
+        secrets: &SecretStore,
+        namespace: Namespace,
+        expected: Option<SessionRevision>,
+    ) -> Result<(), StorageError> {
         let storage = self.clone();
         let secrets = secrets.clone();
-        let namespace = namespace.clone();
         let rt = tokio::runtime::Handle::current();
         tokio::spawn(async move {
             // Acquire `ns_sync` before claiming a blocking thread so `mark_chunk_done`
@@ -390,6 +419,16 @@ impl StorageHandle {
             let storage_inner = storage.clone();
             run_secret_blocking(move || {
                 let sec = secrets.lock_exclusive()?;
+                if let Some(expected) = expected {
+                    let actual = storage_inner.read_snapshot_blocking(|conn| {
+                        crate::queries::query_app_metadata(conn, &revision_key(&namespace))
+                    })?;
+                    if expected.value != actual {
+                        return Err(tdl_core::CoreError::InvalidConfig(format!(
+                            "session for namespace '{namespace}' changed during logout; local state was preserved"
+                        )).into());
+                    }
+                }
                 let prev = sec.purge_namespace_returning_previous(&namespace)?;
                 if let Err(err) = rt.block_on(storage_inner.delete_namespace_unlocked(&namespace)) {
                     if let Err(rb_err) = sec.restore_namespace_secrets(&namespace, prev) {

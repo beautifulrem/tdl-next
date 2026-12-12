@@ -149,7 +149,7 @@ pub(crate) async fn backfill_profile(engine: &EngineHandle) -> Result<(), Engine
 /// Logs out `namespace` (defaulting to `engine.config().app.namespace`):
 /// calls `backend.log_out()` under a bounded `<= 5s` timeout when `target_ns` matches the
 /// active engine namespace, emits `EngineEvent::LogNotice` on remote failure/timeout rather than
-/// failing, and always purges local SQLite + `SecretStore` state.
+/// failing, and purges local state unless the session changed in the meantime.
 pub(crate) async fn logout(
     engine: &EngineHandle,
     namespace: Option<&Namespace>,
@@ -158,6 +158,7 @@ pub(crate) async fn logout(
         .cloned()
         .unwrap_or_else(|| engine.config().app.namespace.clone());
 
+    let revision = engine.storage().session_revision(&target_ns).await?;
     let in_sqlite = engine.storage().get_namespace(&target_ns).await?.is_some();
     let secrets = engine.secrets().clone();
     let ns_probe = target_ns.clone();
@@ -219,7 +220,7 @@ pub(crate) async fn logout(
 
     engine
         .storage()
-        .purge_namespace_all(engine.secrets(), &target_ns)
+        .purge_session(engine.secrets(), revision)
         .await?;
 
     Ok(LogoutSummary {

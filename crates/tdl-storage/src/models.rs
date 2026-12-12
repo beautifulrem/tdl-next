@@ -41,6 +41,17 @@ pub struct StorageMetrics {
     pub wal_checkpoint_count: u64,
 }
 
+/// Identifies the session observed before a potentially slow remote logout.
+#[derive(Debug)]
+pub struct SessionRevision {
+    pub(crate) namespace: Namespace,
+    pub(crate) value: Option<String>,
+}
+
+pub(crate) fn revision_key(namespace: &Namespace) -> String {
+    format!("session_revision:{namespace}")
+}
+
 /// Stored metadata for an account namespace (contains ZERO secrets).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NamespaceRecord {

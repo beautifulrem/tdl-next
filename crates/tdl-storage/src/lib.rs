@@ -31,9 +31,9 @@ pub use fs_sec::{
 pub use handle::StorageHandle;
 pub use migrations::LATEST_SCHEMA_VERSION;
 pub use models::{
-    CachedPeerRecord, DcEndpointRecord, NamespaceRecord, ReconcileReport, StorageMetrics,
-    StorageOptions, TaskClaimOutcome, TaskClaimPrecondition, TaskClaimSpec, TaskStateUpdateOutcome,
-    TransferHistoryEntry, compute_part_header_crc32,
+    CachedPeerRecord, DcEndpointRecord, NamespaceRecord, ReconcileReport, SessionRevision,
+    StorageMetrics, StorageOptions, TaskClaimOutcome, TaskClaimPrecondition, TaskClaimSpec,
+    TaskStateUpdateOutcome, TransferHistoryEntry, compute_part_header_crc32,
 };
 pub use path_codec::{decode_path, encode_path};
 pub use reconcile::{try_validate_part_for_resume, validate_part_for_resume};
