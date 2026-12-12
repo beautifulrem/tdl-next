@@ -36,7 +36,7 @@ Ready when:
 Ask the user to run one of these in their terminal:
 
 ```sh
-tdln login -T desktop   # import local Telegram Desktop session (read-only unless --logout-desktop)
+tdln login -T desktop   # decline Desktop logout to keep the selected local account files
 tdln login -T qr        # scan in Telegram mobile: Settings -> Devices -> Link Desktop Device
 tdln login -T code      # phone number + login code + optional 2FA password
 ```

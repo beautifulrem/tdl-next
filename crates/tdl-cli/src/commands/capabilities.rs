@@ -64,13 +64,15 @@ fn side_effects(cmd: &Command) -> &'static [&'static str] {
         "upload" => &["upload", "send"],
         "forward" => &["send", "download", "upload"], // clone fallback
         "export" | "users" | "backup" => &["write_file"],
-        "recover" => &["write_state"],
-        "login" => &["login", "write_state"],
+        "recover" => &["write_state", "delete"],
+        // Desktop import can also remove the selected local session after a prompt.
+        "login" => &["login", "write_state", "logout", "delete"],
         "logout" => &["logout", "delete"],
         "update" => &["download", "replace_binary"],
         "remove" => &["delete"],
         "install" | "upgrade" => &["blocked"],
         "tui" => &[
+            "login",
             "download",
             "write_file",
             "write_state",
@@ -91,7 +93,7 @@ fn effects_by_flag(cmd: &Command) -> Value {
     }
     match cmd.get_name() {
         "upload" => flags["rm"] = json!(["upload", "send", "delete"]),
-        "login" => flags["logout-desktop"] = json!(["login", "write_state", "logout"]),
+        "login" => flags["logout-desktop"] = json!(side_effects(cmd)),
         "update" => flags["notify"] = json!(["write_state"]),
         "download" if cfg!(feature = "serve") => flags["serve"] = json!(["serve"]),
         _ => {}

@@ -341,6 +341,25 @@ fn scoped_capabilities_resolve_paths_and_aliases_without_siblings() {
         schema(&["account", "list"])["cli"]["side_effects"],
         serde_json::json!(["read_only"])
     );
+    let login = schema(&["login"]);
+    assert_eq!(
+        schema(&["recover"])["cli"]["side_effects"],
+        serde_json::json!(["write_state", "delete"])
+    );
+    let may_remove_desktop = serde_json::json!(["login", "write_state", "logout", "delete"]);
+    assert_eq!(login["cli"]["side_effects"], may_remove_desktop);
+    assert_eq!(
+        login["cli"]["effects_by_flag"]["logout-desktop"],
+        may_remove_desktop
+    );
+    #[cfg(feature = "tui")]
+    assert!(
+        schema(&["tui"])["cli"]["side_effects"]
+            .as_array()
+            .expect("effects")
+            .iter()
+            .any(|effect| effect == "login")
+    );
     assert_eq!(schema(&["chat", "export"])["cli"]["name"], "export");
     assert_eq!(schema(&["account", "list"]), schema(&["account", "ls"]));
     assert!(has(&schema(&["ext", "remove"]), "dry-run"));

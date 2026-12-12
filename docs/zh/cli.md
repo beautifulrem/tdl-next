@@ -110,7 +110,7 @@ tdln login [-T desktop|code|qr] [OPTIONS]
 | `-p`, `--passcode <PASSCODE>` | Telegram Desktop 本地密码。 |
 | `--account-index <INDEX>` | 非交互模式下的 `tdata` 账号索引（从 0 开始）。 |
 | `--user-id <USER_ID>` | 非交互模式下按用户 ID 选择 `tdata` 账号。 |
-| `--logout-desktop` | 导入后直接退出 Telegram Desktop 登录，不再交互确认。 |
+| `--logout-desktop` | 导入后直接删除所选 Telegram Desktop 账号的本地会话文件。省略此参数时，在退出 Desktop 的提示中确认也会删除这些文件。 |
 
 当前命名空间已登录时，所有登录方式（`desktop`/`tdata` 导入、`code`、`qr`）都会拒绝执行；请改用 `-n <other-namespace>`，或先运行 `tdln logout`。同一命名空间并发登录时，以先保存成功的账号为准。稍后完成的登录不会覆盖已有账号。
 
