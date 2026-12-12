@@ -25,7 +25,7 @@ Secrets are stored in `SecretStore` using one of two backends:
 
 ## Contained filesystem writes (`SafePath`)
 
-Code: `crates/tdl-core/src/path.rs`, `crates/tdl-core/src/text.rs`, `crates/tdl-engine/src/disk.rs`, `crates/tdl-engine/src/scheduler/`.
+Code: `crates/tdl-core/src/path.rs`, `crates/tdl-core/src/text.rs`, `crates/tdl-engine/src/disk/mod.rs`, `crates/tdl-engine/src/scheduler/`.
 
 Every output path — including rendered `--template` paths and staging `.part` files — passes through `SafePath::resolve_contained(base_dir, relative_path)`:
 
@@ -54,7 +54,7 @@ Code: `crates/tdl-protocol/src/proxy/`, `crates/tdl-protocol/src/cdn/`, `crates/
 
 ## Backups, extensions, updates, and supply chain
 
-- **Backups (`crates/tdl-storage/src/backup.rs`):** `.backup.tdln` and `Argon2id` + `ChaCha20-Poly1305` `.backup.tdln.enc` archives are written `0600`; `tdln recover` enforces a 64 MiB decompressed cap and rolls back `SecretStore` writes if SQLite import fails.
+- **Backups (`crates/tdl-storage/src/backup/mod.rs`):** `.backup.tdln` and `Argon2id` + `ChaCha20-Poly1305` `.backup.tdln.enc` archives are written `0600`; `tdln recover` enforces a 64 MiB decompressed cap and rolls back `SecretStore` writes if SQLite import fails.
 - **Legacy extensions blocked:** `tdln ext install`, `upgrade`, and external binary execution are blocked so unsigned binaries never receive session secrets via `/tmp`.
 - **Verified updates (`crates/tdl-engine/src/services/update/`):** `tdln update` and `scripts/install.{sh,ps1}` verify archive SHA-256 digests against `tdln_checksums.txt` before extraction. The Rust self-updater also rejects archive symlinks, hard links, and path traversal, uses a 30 s read timeout, caps redirects at 10, blocks HTTPS downgrades and (with the default update endpoint) redirects to loopback or private hosts, and sends `GITHUB_TOKEN` only over HTTPS to `api.github.com`.
 - **Supply chain:** Workspace lints forbid `unsafe`; `cargo-deny` (`deny.toml`, `all-features = true`) enforces `AGPL-3.0`-compatible licenses, RustSec advisory checks, `openssl-sys` bans, and crates.io-only sources; GitHub Releases include SLSA provenance attestations (`actions/attest-build-provenance`) and OIDC npm provenance.

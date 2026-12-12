@@ -53,7 +53,7 @@ Design rationale and framing measurements live in [ADR 0001](adr/0001-protocol-b
 ## Domain & storage (`tdl-core`, `tdl-storage`)
 
 - **`tdl-core`:** Defines transfer lifecycle states, `TemplateRenderer` (`template.rs`), UAX #29 display-width truncation (`text.rs`), Telegram link parsing (`links.rs`), message-id collection from Desktop export files (`export.rs`), bounded `tdata/` readers, and symlink-safe path containment (`path.rs`).
-- **`tdl-storage`:** Routes writes through a single background WAL writer actor (`writer/`, `journal_mode = WAL`, `synchronous = NORMAL`, `busy_timeout = 5000`) with cached prepared statements (`queries.rs`) and concurrent readers (`WalReadPool`). `reconcile.rs` validates unfinished `.part` files and 4 KiB header CRC32s against stored `ChunkBitmap`s on startup. `secrets/` isolates auth keys in the OS keychain or `vault.enc`, and `backup.rs` manages `.backup.tdln` / `.backup.tdln.enc` snapshots.
+- **`tdl-storage`:** Routes writes through a single background WAL writer actor (`writer/`, `journal_mode = WAL`, `synchronous = NORMAL`, `busy_timeout = 5000`) with cached prepared statements (`queries.rs`) and concurrent readers (`WalReadPool`). `reconcile.rs` validates unfinished `.part` files and 4 KiB header CRC32s against stored `ChunkBitmap`s on startup. `secrets/` isolates auth keys in the OS keychain or `vault.enc`, and `backup/mod.rs` manages `.backup.tdln` / `.backup.tdln.enc` snapshots.
 
 ## Transfer engine & front ends (`tdl-engine`, `tdl-serve`, `tdl-tui`, `tdl-cli`)
 

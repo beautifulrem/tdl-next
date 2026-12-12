@@ -55,7 +55,7 @@
 ## 领域与存储（`tdl-core`、`tdl-storage`）
 
 - **`tdl-core`**：定义传输生命周期状态、`TemplateRenderer`（`template.rs`）、基于 UAX #29 的显示宽度截断（`text.rs`）、Telegram 链接解析（`links.rs`）、从 Desktop 导出文件中收集消息 ID（`export.rs`）、有界的 `tdata/` 读取器，以及对符号链接安全的路径约束（`path.rs`）。
-- **`tdl-storage`**：所有写入都经由单个后台 WAL 写入 actor（`writer/`、`journal_mode = WAL`、`synchronous = NORMAL`、`busy_timeout = 5000`），配合缓存的预编译语句（`queries.rs`）和并发读取器（`WalReadPool`）。`reconcile.rs` 在启动时对照已存储的 `ChunkBitmap` 校验未完成的 `.part` 文件及其 4 KiB 文件头的 CRC32。`secrets/` 把授权密钥隔离存放在系统钥匙串或 `vault.enc` 中，`backup.rs` 负责管理 `.backup.tdln` / `.backup.tdln.enc` 快照。
+- **`tdl-storage`**：所有写入都经由单个后台 WAL 写入 actor（`writer/`、`journal_mode = WAL`、`synchronous = NORMAL`、`busy_timeout = 5000`），配合缓存的预编译语句（`queries.rs`）和并发读取器（`WalReadPool`）。`reconcile.rs` 在启动时对照已存储的 `ChunkBitmap` 校验未完成的 `.part` 文件及其 4 KiB 文件头的 CRC32。`secrets/` 把授权密钥隔离存放在系统钥匙串或 `vault.enc` 中，`backup/mod.rs` 负责管理 `.backup.tdln` / `.backup.tdln.enc` 快照。
 
 ## 传输引擎与前端（`tdl-engine`、`tdl-serve`、`tdl-tui`、`tdl-cli`）
 
