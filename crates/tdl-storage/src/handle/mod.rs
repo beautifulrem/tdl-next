@@ -375,6 +375,22 @@ impl StorageHandle {
             .await
     }
 
+    /// Removes a mapping only if it still belongs to the expected operation.
+    pub async fn delete_app_metadata_if(
+        &self,
+        key: &str,
+        expected: &str,
+    ) -> Result<bool, StorageError> {
+        let args = [key.to_owned(), expected.to_owned()];
+        self.run_write(move |conn, _| {
+            let removed = conn
+                .prepare_cached("DELETE FROM app_metadata WHERE key = ?1 AND value_json = ?2")?
+                .execute(args)?;
+            Ok(removed != 0)
+        })
+        .await
+    }
+
     /// Loads an `app_metadata` entry by key.
     pub async fn get_app_metadata(&self, key: &str) -> Result<Option<String>, StorageError> {
         let key_str = key.to_string();

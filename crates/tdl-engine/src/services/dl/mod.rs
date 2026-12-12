@@ -784,7 +784,7 @@ async fn run_download_item(
         let _ = shared
             .engine
             .storage()
-            .delete_app_metadata(&dl_retry_key(item.det_id))
+            .delete_app_metadata_if(&dl_retry_key(item.det_id), &item.task_id.to_string())
             .await;
     }
     res

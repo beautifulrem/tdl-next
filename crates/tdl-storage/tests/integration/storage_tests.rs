@@ -553,7 +553,29 @@ async fn delete_app_metadata_removes_only_its_key() {
         .save_app_metadata("drop", "2", 100)
         .await
         .expect("save drop");
+    storage
+        .save_app_metadata("retry", "new", 200)
+        .await
+        .expect("save retry");
 
+    assert!(
+        !storage
+            .delete_app_metadata_if("keep", "old")
+            .await
+            .expect("stale mapping")
+    );
+    assert!(
+        storage
+            .delete_app_metadata_if("retry", "new")
+            .await
+            .expect("current mapping")
+    );
+    assert!(
+        !storage
+            .delete_app_metadata_if("retry", "new")
+            .await
+            .expect("removed mapping")
+    );
     storage.delete_app_metadata("drop").await.expect("delete");
     storage
         .delete_app_metadata("missing")

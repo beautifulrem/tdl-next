@@ -466,7 +466,7 @@ async fn upload_single_file(
     if task_id != det_id {
         let _ = engine
             .storage()
-            .delete_app_metadata(&upload_retry_key(det_id))
+            .delete_app_metadata_if(&upload_retry_key(det_id), &task_id.to_string())
             .await;
     }
     Ok(res.descriptor)
