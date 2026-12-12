@@ -109,16 +109,19 @@ cargo build --release --locked --bin tdln
 
 ## Docker
 
-多架构镜像（`linux/amd64`、`linux/arm64`）发布在 `ghcr.io/beautifulrem/tdl-next`（标签有 `:latest`、`:vX.Y.Z`，以及对应 `main` 自动预发布的 `:edge`）。容器以非 root 用户 UID `10001`（`tdln`）运行，并设置了 `TDLN_DATA_DIR=/data` 和 `TDLN_DISABLE_KEYRING=1`。传入 `TDLN_VAULT_PASSPHRASE` 后，`/data/vault.enc` 会用 Argon2id 派生的密钥加密保护：
+多架构镜像（`linux/amd64`、`linux/arm64`）发布在 `ghcr.io/beautifulrem/tdl-next`（标签有 `:latest`、`:vX.Y.Z`，以及对应 `main` 自动预发布的 `:edge`）。容器以非 root 用户 UID `10001`（`tdln`）运行，并设置了 `TDLN_DATA_DIR=/data` 和 `TDLN_DISABLE_KEYRING=1`。传入 `TDLN_VAULT_PASSPHRASE` 后，`/data/vault.enc` 会用 Argon2id 派生的密钥加密保护。
+
+使用标准 Linux 绑定挂载时，请预先创建目录并用宿主用户的 UID 和 GID 运行容器。使用独立于宿主安装的数据目录。若使用口令，请在宿主环境导出 `TDLN_VAULT_PASSPHRASE`，每次运行都使用同一口令。
 
 ```sh
-docker run --rm -it \
-  -e TDLN_VAULT_PASSPHRASE="your-strong-passphrase" \
+mkdir -p "$HOME/.tdl-next-docker" "$PWD/downloads"
+docker run --rm -it --user "$(id -u):$(id -g)" \
+  -e HOME=/data -e TDLN_VAULT_PASSPHRASE \
   -v "$HOME/.tdl-next-docker:/data" \
   ghcr.io/beautifulrem/tdl-next:latest login -T qr
 
-docker run --rm -it \
-  -e TDLN_VAULT_PASSPHRASE="your-strong-passphrase" \
+docker run --rm -it --user "$(id -u):$(id -g)" \
+  -e HOME=/data -e TDLN_VAULT_PASSPHRASE \
   -v "$HOME/.tdl-next-docker:/data" \
   -v "$PWD/downloads:/downloads" \
   ghcr.io/beautifulrem/tdl-next:latest dl -u https://t.me/telegram/458 -d /downloads

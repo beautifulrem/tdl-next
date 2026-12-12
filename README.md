@@ -56,10 +56,13 @@ cargo install --git https://github.com/beautifulrem/tdl-next.git tdl-cli --locke
 <details>
 <summary><b>Docker</b></summary>
 
+For standard Linux bind mounts, run the container as the host user with a separate data directory. To use a vault passphrase, export `TDLN_VAULT_PASSPHRASE` in your shell.
+
 ```sh
-docker run --rm -it \
-  -e TDLN_VAULT_PASSPHRASE="change-me" \
-  -v "$HOME/.tdl-next:/data" \
+mkdir -p "$HOME/.tdl-next-docker" "$PWD/downloads"
+docker run --rm -it --user "$(id -u):$(id -g)" \
+  -e HOME=/data -e TDLN_VAULT_PASSPHRASE \
+  -v "$HOME/.tdl-next-docker:/data" \
   -v "$PWD/downloads:/downloads" \
   ghcr.io/beautifulrem/tdl-next:latest doctor
 ```

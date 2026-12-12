@@ -56,10 +56,13 @@ cargo install --git https://github.com/beautifulrem/tdl-next.git tdl-cli --locke
 <details>
 <summary><b>Docker</b></summary>
 
+在使用标准 Docker 绑定挂载的 Linux 主机上，以当前用户运行容器。请使用独立的数据目录。可通过宿主环境设置 `TDLN_VAULT_PASSPHRASE`。
+
 ```sh
-docker run --rm -it \
-  -e TDLN_VAULT_PASSPHRASE="change-me" \
-  -v "$HOME/.tdl-next:/data" \
+mkdir -p "$HOME/.tdl-next-docker" "$PWD/downloads"
+docker run --rm -it --user "$(id -u):$(id -g)" \
+  -e HOME=/data -e TDLN_VAULT_PASSPHRASE \
+  -v "$HOME/.tdl-next-docker:/data" \
   -v "$PWD/downloads:/downloads" \
   ghcr.io/beautifulrem/tdl-next:latest doctor
 ```

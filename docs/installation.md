@@ -107,16 +107,19 @@ cargo build --release --locked --bin tdln
 
 ## Docker
 
-Multi-arch images (`linux/amd64`, `linux/arm64`) are published to `ghcr.io/beautifulrem/tdl-next` (`:latest`, `:vX.Y.Z`, and `:edge` for automated `main` pre-releases). The container runs as non-root UID `10001` (`tdln`) with `TDLN_DATA_DIR=/data` and `TDLN_DISABLE_KEYRING=1`. Pass `TDLN_VAULT_PASSPHRASE` to protect `/data/vault.enc` with an Argon2id-derived key:
+Multi-arch images (`linux/amd64`, `linux/arm64`) are published to `ghcr.io/beautifulrem/tdl-next` (`:latest`, `:vX.Y.Z`, and `:edge` for automated `main` pre-releases). The container runs as non-root UID `10001` (`tdln`) with `TDLN_DATA_DIR=/data` and `TDLN_DISABLE_KEYRING=1`. Pass `TDLN_VAULT_PASSPHRASE` to protect `/data/vault.enc` with an Argon2id-derived key.
+
+For standard Linux bind mounts, create both directories as the host user and run Docker with that UID and GID. Keep container data separate from any host installation. If using a passphrase, export `TDLN_VAULT_PASSPHRASE` in your shell and use the same value on each run.
 
 ```sh
-docker run --rm -it \
-  -e TDLN_VAULT_PASSPHRASE="your-strong-passphrase" \
+mkdir -p "$HOME/.tdl-next-docker" "$PWD/downloads"
+docker run --rm -it --user "$(id -u):$(id -g)" \
+  -e HOME=/data -e TDLN_VAULT_PASSPHRASE \
   -v "$HOME/.tdl-next-docker:/data" \
   ghcr.io/beautifulrem/tdl-next:latest login -T qr
 
-docker run --rm -it \
-  -e TDLN_VAULT_PASSPHRASE="your-strong-passphrase" \
+docker run --rm -it --user "$(id -u):$(id -g)" \
+  -e HOME=/data -e TDLN_VAULT_PASSPHRASE \
   -v "$HOME/.tdl-next-docker:/data" \
   -v "$PWD/downloads:/downloads" \
   ghcr.io/beautifulrem/tdl-next:latest dl -u https://t.me/telegram/458 -d /downloads

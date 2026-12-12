@@ -402,6 +402,20 @@ jobs:
       - name: Smoke-test GHCR container binary and glibc ABI
         run: docker run --rm "${{ steps.meta.outputs.image_repo }}:smoke" version
 
+      - name: Check container storage with host-owned bind mounts
+        env:
+          IMAGE: ${{ steps.meta.outputs.image_repo }}:smoke
+        run: |
+          set -euo pipefail
+          root="$(mktemp -d "$RUNNER_TEMP/tdln-mount.XXXXXXXX")"
+          mkdir -p "$root/data" "$root/downloads"
+          docker run --rm --network none --user "$(id -u):$(id -g)" \
+            -e HOME=/data -e TDLN_NO_UPDATE_CHECK=1 \
+            -v "$root/data:/data" -v "$root/downloads:/downloads" \
+            "$IMAGE" account ls --json
+          test -f "$root/data/tdln.sqlite"
+          test "$(stat -c %u "$root/data/tdln.sqlite")" = "$(id -u)"
+
       - name: Log in to GitHub Container Registry
         if: steps.meta.outputs.should_publish == 'true'
         uses: docker/login-action@v4
