@@ -112,9 +112,13 @@ def extract_binary(
         with zipfile.ZipFile(archive_path, "r") as zf:
             info = zf.getinfo(bin_name)
             if info.is_dir():
-                raise ValueError(f"archive entry {bin_name} in {archive_path} is a directory")
+                raise ValueError(
+                    f"archive entry {bin_name} in {archive_path} is a directory"
+                )
             if stat.S_ISLNK(info.external_attr >> 16):
-                raise ValueError(f"archive entry {bin_name} in {archive_path} is a symlink")
+                raise ValueError(
+                    f"archive entry {bin_name} in {archive_path} is a symlink"
+                )
             if info.file_size > max_bytes:
                 raise ValueError(
                     f"archive entry {bin_name} ({info.file_size} bytes) exceeds limit ({max_bytes} bytes)"
@@ -125,7 +129,9 @@ def extract_binary(
         with tarfile.open(archive_path, "r:gz") as tf:
             member = tf.getmember(bin_name)
             if not member.isfile():
-                raise ValueError(f"archive entry {bin_name} in {archive_path} is not a regular file")
+                raise ValueError(
+                    f"archive entry {bin_name} in {archive_path} is not a regular file"
+                )
             if member.size > max_bytes:
                 raise ValueError(
                     f"archive entry {bin_name} ({member.size} bytes) exceeds limit ({max_bytes} bytes)"
@@ -150,13 +156,19 @@ def extract_binary(
 def stage_packages(version: str, artifacts_dir: Path, out_dir: Path) -> list[Path]:
     ver = normalize_version(version)
     if out_dir.exists():
-        raise ValueError(f"output directory already exists; choose a new --out-dir: {out_dir}")
+        raise ValueError(
+            f"output directory already exists; choose a new --out-dir: {out_dir}"
+        )
     out_dir.parent.mkdir(parents=True, exist_ok=True)
-    tmp_stage = Path(tempfile.mkdtemp(prefix=f".{out_dir.name}.staging.", dir=out_dir.parent))
+    tmp_stage = Path(
+        tempfile.mkdtemp(prefix=f".{out_dir.name}.staging.", dir=out_dir.parent)
+    )
     try:
         _populate_stage_dir(ver, artifacts_dir, tmp_stage)
         if out_dir.exists():
-            raise ValueError(f"output directory already exists; choose a new --out-dir: {out_dir}")
+            raise ValueError(
+                f"output directory already exists; choose a new --out-dir: {out_dir}"
+            )
         tmp_stage.rename(out_dir)
     except Exception:
         shutil.rmtree(tmp_stage, ignore_errors=True)
@@ -258,22 +270,34 @@ def check_platform_tables() -> None:
     released = release_workflow_assets()
     assert released, "no asset/bin pairs found in release.yml"
     staged = {(spec.archive_name, spec.bin_name) for spec in PLATFORMS}
-    assert staged == released, f"PLATFORMS {sorted(staged)} != release.yml {sorted(released)}"
+    assert staged == released, (
+        f"PLATFORMS {sorted(staged)} != release.yml {sorted(released)}"
+    )
     pkg_bins = {(spec.pkg_name, spec.bin_name) for spec in PLATFORMS}
 
-    launcher = (REPO_ROOT / "npm" / "tdl-next" / "bin" / "tdln.js").read_text(encoding="utf-8")
+    launcher = (REPO_ROOT / "npm" / "tdl-next" / "bin" / "tdln.js").read_text(
+        encoding="utf-8"
+    )
     table = launcher.split("const PLATFORM_PACKAGES = {", 1)[1].split("};", 1)[0]
     launcher_pkgs = set(re.findall(r'pkg:\s*"([^"]+)",\s*bin:\s*"([^"]+)"', table))
-    assert launcher_pkgs == pkg_bins, f"tdln.js PLATFORM_PACKAGES {sorted(launcher_pkgs)} != {sorted(pkg_bins)}"
+    assert launcher_pkgs == pkg_bins, (
+        f"tdln.js PLATFORM_PACKAGES {sorted(launcher_pkgs)} != {sorted(pkg_bins)}"
+    )
 
     bootstrap = (REPO_ROOT / "scripts" / "npm-bootstrap.sh").read_text(encoding="utf-8")
     listed = bootstrap.split("PACKAGES=(", 1)[1].split(")", 1)[0].split()
     expected_pkgs = {spec.pkg_name for spec in PLATFORMS} | {"tdl-next"}
-    assert set(listed) == expected_pkgs, f"npm-bootstrap.sh PACKAGES {sorted(listed)} != {sorted(expected_pkgs)}"
+    assert set(listed) == expected_pkgs, (
+        f"npm-bootstrap.sh PACKAGES {sorted(listed)} != {sorted(expected_pkgs)}"
+    )
 
-    committed = json.loads((REPO_ROOT / "npm" / "tdl-next" / "package.json").read_text(encoding="utf-8"))
+    committed = json.loads(
+        (REPO_ROOT / "npm" / "tdl-next" / "package.json").read_text(encoding="utf-8")
+    )
     optional = set(committed.get("optionalDependencies", {}))
-    assert optional == expected_pkgs - {"tdl-next"}, f"package.json optionalDependencies {sorted(optional)}"
+    assert optional == expected_pkgs - {"tdl-next"}, (
+        f"package.json optionalDependencies {sorted(optional)}"
+    )
 
     # install.sh builds `tdln_${OS}_${ARCH}.tar.gz` from two case statements.
     install_sh = (REPO_ROOT / "scripts" / "install.sh").read_text(encoding="utf-8")
@@ -283,15 +307,23 @@ def check_platform_tables() -> None:
         for arch in re.findall(r'^\s*ARCH="([^"]+)"', install_sh, re.MULTILINE)
     }
     released_tars = {archive for archive, _ in released if archive.endswith(".tar.gz")}
-    assert unix_names == released_tars, f"install.sh can fetch {sorted(unix_names)}, release.yml has {sorted(released_tars)}"
+    assert unix_names == released_tars, (
+        f"install.sh can fetch {sorted(unix_names)}, release.yml has {sorted(released_tars)}"
+    )
 
     # install.ps1 builds `${BinName}_Windows_${Arch}.zip`.
     install_ps1 = (REPO_ROOT / "scripts" / "install.ps1").read_text(encoding="utf-8")
     bin_name = re.search(r'^\$BinName = "([^"]+)"', install_ps1, re.MULTILINE)
     assert bin_name, "install.ps1 no longer sets $BinName"
-    win_names = {f"{bin_name.group(1)}_Windows_{arch}.zip" for arch in re.findall(r'\$Arch = "([^"]+)"', install_ps1) if arch}
+    win_names = {
+        f"{bin_name.group(1)}_Windows_{arch}.zip"
+        for arch in re.findall(r'\$Arch = "([^"]+)"', install_ps1)
+        if arch
+    }
     released_zips = {archive for archive, _ in released if archive.endswith(".zip")}
-    assert win_names == released_zips, f"install.ps1 can fetch {sorted(win_names)}, release.yml has {sorted(released_zips)}"
+    assert win_names == released_zips, (
+        f"install.ps1 can fetch {sorted(win_names)}, release.yml has {sorted(released_zips)}"
+    )
 
 
 def run_self_test() -> None:
@@ -309,7 +341,7 @@ def run_self_test() -> None:
         tmp_path = Path(tmp)
         artifacts = tmp_path / "dist"
         artifacts.mkdir()
-        stub_sh = b"#!/usr/bin/env sh\necho '{\"name\":\"tdln\",\"version\":\"0.1.0\"}'\n"
+        stub_sh = b'#!/usr/bin/env sh\necho \'{"name":"tdln","version":"0.1.0"}\'\n'
         stub_exe = b"MZ_STUB"
 
         for spec in PLATFORMS:
@@ -320,16 +352,19 @@ def run_self_test() -> None:
         staged = stage_packages("v0.1.0", artifacts, out_dir)
         assert len(staged) == 6
 
-        root_pkg = json.loads((out_dir / "tdl-next" / "package.json").read_text(encoding="utf-8"))
+        root_pkg = json.loads(
+            (out_dir / "tdl-next" / "package.json").read_text(encoding="utf-8")
+        )
         assert root_pkg["version"] == "0.1.0"
         assert "tdl" not in root_pkg["bin"]
         assert root_pkg["bin"]["tdln"] == "bin/tdln.js"
         assert "skills/" in root_pkg["files"]
         staged_skill = out_dir / "tdl-next" / "skills" / "tdl-next" / "SKILL.md"
         assert staged_skill.is_file(), "expected staged SKILL.md inside npm package"
-        assert staged_skill.read_bytes() == (
-            REPO_ROOT / "skills" / "tdl-next" / "SKILL.md"
-        ).read_bytes()
+        assert (
+            staged_skill.read_bytes()
+            == (REPO_ROOT / "skills" / "tdl-next" / "SKILL.md").read_bytes()
+        )
         assert len(root_pkg["optionalDependencies"]) == 5
 
         sentinel = out_dir / "keep.txt"
@@ -339,7 +374,9 @@ def run_self_test() -> None:
         except ValueError as exc:
             assert "choose a new --out-dir" in str(exc)
         else:
-            raise AssertionError("expected staging to refuse an existing output directory")
+            raise AssertionError(
+                "expected staging to refuse an existing output directory"
+            )
         assert sentinel.read_text(encoding="utf-8") == "keep me"
 
         if os.name != "nt" and shutil.which("node"):
@@ -350,9 +387,16 @@ def run_self_test() -> None:
                 shutil.copytree(out_dir / spec.pkg_name, nm / spec.pkg_name)
             sys_os = platform.system().lower()
             if sys_os in ("darwin", "linux"):
-                clean_env = {k: v for k, v in os.environ.items() if k != "TDLN_BINARY_PATH"}
+                clean_env = {
+                    k: v for k, v in os.environ.items() if k != "TDLN_BINARY_PATH"
+                }
                 proc = subprocess.run(
-                    ["node", str(out_dir / "tdl-next" / "bin" / "tdln.js"), "version", "--json"],
+                    [
+                        "node",
+                        str(out_dir / "tdl-next" / "bin" / "tdln.js"),
+                        "version",
+                        "--json",
+                    ],
                     env=clean_env,
                     capture_output=True,
                     text=True,
@@ -362,7 +406,12 @@ def run_self_test() -> None:
                 parsed = json.loads(proc.stdout)
                 assert parsed["name"] == "tdln"
                 proc = subprocess.run(
-                    ["node", str(out_dir / "tdl-next" / "bin" / "tdln.js"), "-c", "kill -HUP $$"],
+                    [
+                        "node",
+                        str(out_dir / "tdl-next" / "bin" / "tdln.js"),
+                        "-c",
+                        "kill -HUP $$",
+                    ],
                     env={**os.environ, "TDLN_BINARY_PATH": "/bin/sh"},
                     capture_output=True,
                     timeout=10,
@@ -373,7 +422,12 @@ def run_self_test() -> None:
                 override.write_bytes(stub_sh.replace(b'"tdln"', b'"override"'))
                 override.chmod(0o755)
                 proc = subprocess.run(
-                    ["node", str(out_dir / "tdl-next" / "bin" / "tdln.js"), "version", "--json"],
+                    [
+                        "node",
+                        str(out_dir / "tdl-next" / "bin" / "tdln.js"),
+                        "version",
+                        "--json",
+                    ],
                     cwd=tmp_path,
                     env={**os.environ, "TDLN_BINARY_PATH": override.name},
                     capture_output=True,
@@ -385,13 +439,19 @@ def run_self_test() -> None:
                 assert json.loads(proc.stdout)["name"] == "override"
                 proc = subprocess.run(
                     ["node", str(out_dir / "tdl-next" / "bin" / "tdln.js"), "version"],
-                    env={**os.environ, "TDLN_BINARY_PATH": str(tmp_path / "does-not-exist")},
+                    env={
+                        **os.environ,
+                        "TDLN_BINARY_PATH": str(tmp_path / "does-not-exist"),
+                    },
                     capture_output=True,
                     text=True,
                     timeout=10,
                     check=False,
                 )
-                assert proc.returncode != 0 and "does not point to an existing file" in proc.stderr, proc
+                assert (
+                    proc.returncode != 0
+                    and "does not point to an existing file" in proc.stderr
+                ), proc
 
         oversized_tar = tmp_path / "oversized.tar.gz"
         _make_mock_archive(oversized_tar, "tdln", b"x" * 64)
@@ -405,7 +465,9 @@ def run_self_test() -> None:
         oversized_zip = tmp_path / "oversized.zip"
         _make_mock_archive(oversized_zip, "tdln.exe", b"x" * 64)
         try:
-            extract_binary(oversized_zip, "tdln.exe", tmp_path / "out_tdln.exe", max_bytes=32)
+            extract_binary(
+                oversized_zip, "tdln.exe", tmp_path / "out_tdln.exe", max_bytes=32
+            )
         except ValueError as exc:
             assert "exceeds limit" in str(exc)
         else:
@@ -429,17 +491,32 @@ def run_self_test() -> None:
             except ValueError:
                 pass
             else:
-                raise AssertionError(f"expected invalid version to be rejected: {bad_ver!r}")
+                raise AssertionError(
+                    f"expected invalid version to be rejected: {bad_ver!r}"
+                )
     print("stage-npm self-test OK")
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", help="Release version or tag (e.g. v0.1.0-rc.1)")
-    parser.add_argument("--check-release-tag", help="Check a pushed tag against Cargo.toml and exit")
-    parser.add_argument("--artifacts-dir", type=Path, help="Directory holding release archives")
-    parser.add_argument("--out-dir", type=Path, default=REPO_ROOT / "npm_stage", help="New staging directory (must not already exist)")
-    parser.add_argument("--self-test", action="store_true", help="Run synthetic staging & Node launcher self-test")
+    parser.add_argument(
+        "--check-release-tag", help="Check a pushed tag against Cargo.toml and exit"
+    )
+    parser.add_argument(
+        "--artifacts-dir", type=Path, help="Directory holding release archives"
+    )
+    parser.add_argument(
+        "--out-dir",
+        type=Path,
+        default=REPO_ROOT / "npm_stage",
+        help="New staging directory (must not already exist)",
+    )
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run synthetic staging & Node launcher self-test",
+    )
     args = parser.parse_args()
 
     if args.self_test:
@@ -456,7 +533,9 @@ def main() -> int:
         return 0
 
     if not args.version or not args.artifacts_dir:
-        parser.error("--version and --artifacts-dir are required unless --self-test is passed")
+        parser.error(
+            "--version and --artifacts-dir are required unless --self-test is passed"
+        )
 
     try:
         staged = stage_packages(args.version, args.artifacts_dir, args.out_dir)
