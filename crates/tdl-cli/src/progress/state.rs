@@ -306,6 +306,10 @@ fn normalize_snapshot(snap: &mut TaskProgressSnapshot) {
     if snap.state != TransferState::Running {
         snap.bytes_per_sec = 0;
         snap.eta_seconds = None;
+        snap.active_workers = 0;
+    }
+    if !snap.state.is_active() {
+        snap.target_workers = 0;
     }
 }
 

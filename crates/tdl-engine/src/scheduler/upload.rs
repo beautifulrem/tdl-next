@@ -434,6 +434,10 @@ impl TransferKernel {
         });
 
         let home_dc = self.pool.backend().home_dc();
+        if upload_shared.resumed_bytes > 0 {
+            self.emit_upload_progress(&upload_shared, home_dc, true)
+                .await;
+        }
         let first_err = self
             .run_upload_workers(&upload_shared, home_dc, pending_parts, cancel)
             .await;
@@ -553,18 +557,23 @@ impl TransferKernel {
                 now_unix_ms(),
             )
             .await?;
-        let bytes_done = shared.bytes_done.fetch_add(len as u64, Ordering::Relaxed) + len as u64;
-        let done_chunks = shared.chunks_done.fetch_add(1, Ordering::Relaxed) + 1;
+        shared.bytes_done.fetch_add(len as u64, Ordering::Relaxed);
+        shared.chunks_done.fetch_add(1, Ordering::Relaxed);
+        self.emit_upload_progress(shared, dc_id, false).await;
+        Ok(())
+    }
+
+    async fn emit_upload_progress(&self, shared: &UploadSharedState, dc_id: i32, force: bool) {
         let state_guard = shared.task_state.lock().await;
         self.emit_progress(ProgressParams {
             task_id: shared.task_id,
             namespace: &shared.namespace,
             kind: TransferKind::Upload,
             state: *state_guard,
-            bytes_done,
+            bytes_done: shared.bytes_done.load(Ordering::Acquire),
             resumed_bytes: shared.resumed_bytes,
             total_bytes: shared.total_size,
-            chunks_done: done_chunks,
+            chunks_done: shared.chunks_done.load(Ordering::Acquire),
             total_chunks: shared.total_chunks,
             started_at: shared.started_at,
             active_workers: shared.active_workers.load(Ordering::Acquire) as usize,
@@ -572,9 +581,8 @@ impl TransferKernel {
                 .pool
                 .adaptive()
                 .target_workers(dc_id, self.config.app.threads),
-            force: false,
+            force,
         });
-        Ok(())
     }
 
     async fn process_upload_part(

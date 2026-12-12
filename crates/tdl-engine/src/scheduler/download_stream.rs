@@ -157,21 +157,7 @@ impl TransferKernel {
                         state.offset = next_offset;
                         state.counters = ChunkRetryCounters::default();
                         state.chunks_done += 1;
-                        self.emit_progress(ProgressParams {
-                            task_id: task.id,
-                            namespace: &req.namespace,
-                            kind: TransferKind::Download,
-                            state: TransferState::Running,
-                            bytes_done: state.offset,
-                            resumed_bytes: 0,
-                            total_bytes: 0,
-                            chunks_done: state.chunks_done,
-                            total_chunks: state.chunks_done,
-                            started_at: state.started_at,
-                            active_workers: 1,
-                            target_workers: 1,
-                            force: false,
-                        });
+                        self.emit_stream_progress(task, &state, false);
                     }
                     if eof {
                         return self
@@ -237,6 +223,7 @@ impl TransferKernel {
             EngineError::NotFound("refreshed origin returned no matching media".into())
         })?;
         let payload_changed = !same_download_payload(&cur_loc, &chosen.location);
+        let previous_size = task.media.as_ref().and_then(|m| m.size);
         if let Some(media) = task.media.as_mut() {
             // A later refresh can omit the size; retain it only for the same payload.
             if payload_changed || chosen.size.is_some() {
@@ -254,7 +241,28 @@ impl TransferKernel {
             }
             state.reset_payload();
         }
+        if payload_changed || previous_size != task.media.as_ref().and_then(|m| m.size) {
+            self.emit_stream_progress(task, state, true);
+        }
         Ok(())
+    }
+
+    fn emit_stream_progress(&self, task: &TransferTask, state: &StreamState, force: bool) {
+        self.emit_progress(ProgressParams {
+            task_id: task.id,
+            namespace: &task.namespace,
+            kind: TransferKind::Download,
+            state: task.state,
+            bytes_done: state.offset,
+            resumed_bytes: 0,
+            total_bytes: task.media.as_ref().and_then(|m| m.size).unwrap_or_default(),
+            chunks_done: state.chunks_done,
+            total_chunks: state.chunks_done,
+            started_at: state.started_at,
+            active_workers: 1,
+            target_workers: 1,
+            force,
+        });
     }
 
     async fn finalize_unknown_size_download(
@@ -294,7 +302,7 @@ impl TransferKernel {
             resumed_bytes: 0,
             total_bytes: offset,
             chunks_done: state.chunks_done,
-            total_chunks: state.chunks_done.max(1),
+            total_chunks: state.chunks_done,
             started_at: state.started_at,
             active_workers: 0,
             target_workers: 1,

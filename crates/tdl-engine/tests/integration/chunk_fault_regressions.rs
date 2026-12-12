@@ -9,7 +9,8 @@ use tdl_core::{
     TransferState,
 };
 use tdl_engine::{
-    CancelToken, EngineConfig, EngineError, EngineHandle, KernelDownloadRequest, ServeMediaEntry,
+    CancelToken, EngineConfig, EngineError, EngineEvent, EngineHandle, KernelDownloadRequest,
+    ServeMediaEntry,
 };
 use tdl_protocol::{
     DownloadChunk, FileLocation, LaneLease, MediaSummary, ProtocolError, TakeoutSessionId,
@@ -912,6 +913,15 @@ impl InMemHooks for SameSizePayloadSwapHook {
 
 #[tokio::test]
 async fn same_size_payload_change_refresh_replaces_all_chunks_cleanly() {
+    check_payload_swap(Some(16_384)).await;
+}
+
+#[tokio::test]
+async fn stream_reset_reports_refreshed_size() {
+    check_payload_swap(None).await;
+}
+
+async fn check_payload_swap(initial_size: Option<u64>) {
     let old_payload = vec![0xAAu8; 16_384];
     let new_payload = vec![0x55u8; 16_384];
     let hook = Arc::new(SameSizePayloadSwapHook {
@@ -929,6 +939,7 @@ async fn same_size_payload_change_refresh_replaces_all_chunks_cleanly() {
     };
     let mut engine_cfg = EngineConfig::from_app_config(app).expect("cfg");
     engine_cfg.adaptive.enabled = false;
+    engine_cfg.disk.progress_emit_interval = Duration::ZERO;
     let backend = Arc::new(InMemBackend::with_hooks(1, hook));
     let engine = open_engine(&data_dir, engine_cfg, &backend).await;
 
@@ -937,13 +948,14 @@ async fn same_size_payload_change_refresh_replaces_all_chunks_cleanly() {
         kind: tdl_core::PeerIdKind::User,
         access_hash: Some(99),
     };
-    let mut media = dummy_media(Some(new_payload.len() as u64), "swap.bin");
+    let mut media = dummy_media(initial_size, "swap.bin");
     media.location = FileLocation::PeerPhoto {
         peer,
         photo_id: 1001,
         big: true,
         dc_id: 1,
     };
+    let mut events = engine.subscribe();
     let res = engine
         .run_download(
             KernelDownloadRequest {
@@ -977,6 +989,44 @@ async fn same_size_payload_change_refresh_replaces_all_chunks_cleanly() {
         .expect("unix epoch")
         .as_secs();
     assert_eq!(disk_mtime, 1_700_000_222);
+    let mut reset = false;
+    let mut post_reset: Vec<(u64, u64)> = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let EngineEvent::TransferProgress(p) = event
+            && p.task_id == res.task_id
+            && p.state == TransferState::Running
+        {
+            if p.bytes_done == 0 && p.total_bytes == 16_384 {
+                reset = true;
+                continue;
+            }
+            if reset {
+                post_reset.push((p.bytes_done, p.chunks_done));
+            }
+        }
+    }
+    assert!(reset, "missing reset progress with replacement size");
+    if initial_size.is_some() {
+        // Within one epoch, committed counters must be nondecreasing and consistent —
+        // an emit interleaved before a sibling's bitmap mark would break both.
+        let mut prev = 0;
+        for (bytes, chunks) in &post_reset {
+            assert!(
+                *bytes >= prev,
+                "progress moved backwards after reset: {post_reset:?}"
+            );
+            assert_eq!(
+                *bytes,
+                chunks * 4096,
+                "bytes/chunks mismatch in {bytes}/{chunks}: {post_reset:?}"
+            );
+            prev = *bytes;
+        }
+        assert!(
+            post_reset.iter().filter(|(b, _)| *b > 0).count() >= 2,
+            "expected >=2 committed samples after reset: {post_reset:?}"
+        );
+    }
     engine.shutdown().await.expect("shutdown");
 }
 

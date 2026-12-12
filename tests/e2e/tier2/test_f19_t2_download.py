@@ -1,11 +1,11 @@
 from __future__ import annotations
 
+import json
 import os
 import signal
 from typing import TYPE_CHECKING
 
 import pytest
-
 from harness.fixtures import create_symlink_escape_fixture, write_corrupted_file
 from harness.mock_dc_client import FaultRule, MultiDcMockCluster
 from helpers_cluster import bootstrap_authenticated_cluster, seed_file, sha256_file
@@ -229,7 +229,9 @@ def test_f19_t2_sigkill_continue_and_restart_resume(
             msg_id=11,
             file_name="resume.bin",
         )
-        cluster.faults.inject_stall("upload.getFile", stall_seconds=0.5, dc_id=2, times=8)
+        cluster.faults.inject_stall(
+            "upload.getFile", stall_seconds=0.5, dc_id=2, times=8
+        )
 
         proc1 = runner.spawn(
             ["dl", "-u", "https://t.me/c/2001/11", "-d", str(out_dir), "-t", "1"],
@@ -238,6 +240,51 @@ def test_f19_t2_sigkill_continue_and_restart_resume(
         wait_chunks_committed(sandbox, out_dir)
         runner.kill_and_collect(proc1, sig=signal.SIGKILL, timeout=5.0)
         assert not non_part_files(out_dir, recursive=False)
+
+        # A --continue whose first missing chunk never succeeds must still report the
+        # validated resumed bytes instead of starting at zero progress.
+        committed = wait_chunks_committed(sandbox, out_dir)
+        cluster.faults.clear()
+        cluster.faults.add_rule(
+            FaultRule(
+                rpc_name="upload.getFile",
+                action="rpc_error",
+                error_code=500,
+                error_message="RPC_CALL_FAIL",
+                remaining=None,
+            )
+        )
+        failed = runner.run(
+            [
+                "dl",
+                "-u",
+                "https://t.me/c/2001/11",
+                "-d",
+                str(out_dir),
+                "--continue",
+                "-t",
+                "1",
+                "--progress-jsonl",
+                "--reconnect-timeout",
+                "2s",
+            ],
+            env=env,
+            timeout=20.0,
+        )
+        assert failed.returncode != 0
+        terminal = [
+            evt
+            for evt in map(json.loads, failed.stderr.splitlines())
+            if evt.get("type") == "progress" and evt.get("state") == "failed"
+        ]
+        assert terminal and all(
+            e["bytes_done"] == committed
+            and committed > 0
+            and e["chunks_done"] == 0
+            and e["total_chunks"] > 0
+            and e["active_workers"] == 0
+            for e in terminal
+        ), terminal
 
         cluster.faults.clear()
         runner.run(
@@ -252,7 +299,9 @@ def test_f19_t2_sigkill_continue_and_restart_resume(
 
         # Remove finalized file, kill a second run mid-way, then verify --restart completes cleanly.
         files[0].unlink()
-        cluster.faults.inject_stall("upload.getFile", stall_seconds=0.5, dc_id=2, times=8)
+        cluster.faults.inject_stall(
+            "upload.getFile", stall_seconds=0.5, dc_id=2, times=8
+        )
         proc2 = runner.spawn(
             ["dl", "-u", "https://t.me/c/2001/11", "-d", str(out_dir), "-t", "1"],
             env=env,

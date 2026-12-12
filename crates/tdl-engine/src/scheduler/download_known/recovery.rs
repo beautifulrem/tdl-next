@@ -153,10 +153,10 @@ impl TransferKernel {
                 force_master: false,
                 epoch: new_epoch,
             }));
-            shared
-                .total_chunks
-                .store((q_guard.len() as u64).max(1), Ordering::Release);
         }
+        shared
+            .total_chunks
+            .store(q_guard.len() as u64, Ordering::Release);
         let old_tok = {
             let mut cancel_guard = shared.epoch_cancel.lock().await;
             std::mem::replace(&mut *cancel_guard, (new_epoch, outer_cancel.child_token())).1
@@ -168,6 +168,9 @@ impl TransferKernel {
             self.reconcile_shared_rate_limit(shared, outer_cancel)
                 .await?;
         }
+        // Publish the reset under the same locks so subscribers observe the
+        // replacement epoch's zeroed counters before any new commits.
+        self.emit_progress_snapshot(shared, 0, true).await;
         Ok(())
     }
 

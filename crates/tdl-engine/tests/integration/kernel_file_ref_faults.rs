@@ -421,6 +421,7 @@ async fn file_reference_expired_total_size_shrink_and_grow() {
     let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
     let out_dir = tmp.path().join("size_change");
 
+    let mut shrink_events = engine.subscribe();
     let res_shrink = engine
         .run_download(
             download_request(
@@ -452,6 +453,24 @@ async fn file_reference_expired_total_size_shrink_and_grow() {
     assert_eq!(
         Sha256::digest(&shrink_disk),
         Sha256::digest(&shrink_payload)
+    );
+    let mut saw_reset = false;
+    while let Ok(ev) = shrink_events.try_recv() {
+        if let EngineEvent::TransferProgress(p) = ev
+            && p.task_id == res_shrink.task_id
+            && p.state == TransferState::Running
+            && p.bytes_done == 0
+            && p.total_bytes == 524_288
+            && p.chunks_done == 0
+            && p.total_chunks > 0
+        {
+            saw_reset = true;
+            break;
+        }
+    }
+    assert!(
+        saw_reset,
+        "must publish the replacement size before receiving any replacement bytes"
     );
 
     // 2. Grow: 1000 -> 1_048_576 with mid-transfer cancel & resume (verifying crc_4096!)

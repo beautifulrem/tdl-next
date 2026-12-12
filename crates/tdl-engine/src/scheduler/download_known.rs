@@ -121,7 +121,7 @@ impl DownloadSharedState {
         initial_chunks: Vec<ChunkSpec>,
         cancel: &CancelToken,
     ) -> Self {
-        let total_chunks = (initial_chunks.len() as u64).max(1);
+        let total_chunks = initial_chunks.len() as u64;
         Self {
             task_id: task.id,
             namespace: req.namespace.clone(),
@@ -313,6 +313,10 @@ impl TransferKernel {
             initial_chunks,
             cancel,
         ));
+        if resumed_bytes > 0 {
+            self.emit_progress_snapshot(&shared, resumed_bytes, true)
+                .await;
+        }
 
         let mut workers = JoinSet::new();
         let mut first_err: Option<EngineError> = None;
@@ -446,8 +450,17 @@ impl TransferKernel {
         if let Some(err) = first_err {
             workers.shutdown().await;
             let _ = self.storage.flush().await;
-            task.bitmap = shared.bitmap.lock().await.clone();
+            // Prefer the persisted bitmap so chunks committed during the final flush are
+            // not dropped from the row if a worker was cut off mid-commit.
+            task.bitmap = match self.storage.get_resume_bitmap(task.id).await {
+                Ok(Some(bitmap)) => bitmap,
+                _ => shared.bitmap.lock().await.clone(),
+            };
             task.state = *shared.task_state.lock().await;
+            // Publish the final committed bitmap before the failure transition so no
+            // stale throttled counts can outlive the error.
+            self.emit_progress_snapshot(&shared, task.bitmap.completed_bytes(), true)
+                .await;
             return Err(err);
         }
 
@@ -587,7 +600,7 @@ impl TransferKernel {
         chunk: DownloadChunk,
     ) -> Result<(), EngineError> {
         let spec = qchunk.spec;
-        let bytes_done = {
+        {
             let _size_guard = shared.size_epoch_lock.read().await;
             if shared.reset_epoch.load(Ordering::Acquire) != qchunk.epoch {
                 return Ok(());
@@ -635,11 +648,6 @@ impl TransferKernel {
             let crc_opt = writer
                 .write_chunk(spec.offset, Bytes::from(payload))
                 .await?;
-            let bytes_done = {
-                let mut bm = shared.bitmap.lock().await;
-                bm.mark_range_done(spec.offset, written_len);
-                bm.completed_bytes()
-            };
             self.storage
                 .mark_chunk_done(
                     shared.task_id,
@@ -685,11 +693,14 @@ impl TransferKernel {
                     }
                 }
             }
-            bytes_done
-        };
-
-        shared.chunks_done.fetch_add(1, Ordering::Relaxed);
-        self.emit_progress_snapshot(shared, bytes_done, false).await;
+            // Mark + count + emit under one bitmap guard so coalesced progress can never
+            // publish an older committed byte total after a newer one within this epoch.
+            let mut bm = shared.bitmap.lock().await;
+            bm.mark_range_done(spec.offset, written_len);
+            shared.chunks_done.fetch_add(1, Ordering::Relaxed);
+            self.emit_progress_snapshot(shared, bm.completed_bytes(), false)
+                .await;
+        }
         Ok(())
     }
 }

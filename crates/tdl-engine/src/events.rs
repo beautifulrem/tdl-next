@@ -43,6 +43,8 @@ struct CachedTask {
     snapshot: TaskProgressSnapshot,
     /// `None` once the task finishes, so its next progress (after a restart) is sent at once.
     last_sent: Option<Instant>,
+    /// Whether a progress update was coalesced since the last broadcast for this task.
+    pending: bool,
 }
 
 #[derive(Debug, Default)]
@@ -246,6 +248,7 @@ impl EngineEventBus {
 
     /// Emits a non-progress event immediately (updating cached task state if applicable).
     pub fn emit(&self, event: EngineEvent) {
+        let mut pending = None;
         match &event {
             EngineEvent::TaskAdded {
                 task_id,
@@ -267,6 +270,7 @@ impl EngineEventBus {
                             crate::scheduler::now_unix_ms(),
                         ),
                         last_sent: None,
+                        pending: false,
                     });
                 }
             }
@@ -276,8 +280,19 @@ impl EngineEventBus {
                 let mut cache = self.lock_tasks();
                 if let Some(cached) = cache.entries.get_mut(task_id) {
                     let was_idle = is_idle_task_state(cached.snapshot.state);
+                    // Flush the latest coalesced progress before the state change so a
+                    // failure or pause never hides committed byte/chunk counts.
+                    if std::mem::take(&mut cached.pending) {
+                        pending = Some(cached.snapshot.clone());
+                    }
                     cached.snapshot.state = *to;
                     cached.snapshot.updated_at_ms = *at_ms;
+                    if is_idle_task_state(*to) {
+                        cached.snapshot.active_workers = 0;
+                        cached.snapshot.target_workers = 0;
+                        cached.snapshot.bytes_per_sec = 0;
+                        cached.snapshot.eta_seconds = None;
+                    }
                     if is_finished_task_state(*to) {
                         cached.last_sent = None;
                     }
@@ -289,6 +304,9 @@ impl EngineEventBus {
                 }
             }
             _ => {}
+        }
+        if let Some(snapshot) = pending {
+            let _ = self.tx.send(EngineEvent::TransferProgress(snapshot));
         }
         let _ = self.tx.send(event);
     }
@@ -321,6 +339,7 @@ impl EngineEventBus {
             CachedTask {
                 snapshot,
                 last_sent,
+                pending: !should_send,
             },
         );
         if idle {
@@ -374,6 +393,36 @@ mod tests {
             target_workers: 4,
             updated_at_ms: bytes_done as i64,
         }
+    }
+
+    #[test]
+    fn flushes_coalesced_progress_before_failure() {
+        let bus = EngineEventBus::new(16, Duration::from_secs(60));
+        let mut rx = bus.subscribe();
+        let id = TransferId::new();
+        bus.emit_progress(sample_progress(id, 100), true);
+        let _ = rx.try_recv().expect("resume");
+        bus.emit_progress(sample_progress(id, 200), false);
+        assert!(rx.try_recv().is_err());
+        bus.emit(EngineEvent::TaskStateChanged {
+            task_id: id,
+            from: Some(TransferState::Running),
+            to: TransferState::Failed,
+            at_ms: 201,
+            reason: None,
+        });
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(EngineEvent::TransferProgress(p)) if p.bytes_done == 200 && p.chunks_done == 2
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(EngineEvent::TaskStateChanged {
+                to: TransferState::Failed,
+                ..
+            })
+        ));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
