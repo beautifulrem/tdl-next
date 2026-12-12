@@ -6,6 +6,7 @@ use tdl_core::TransferId;
 use tdl_storage::{decode_path, encode_path};
 
 use super::discover::FileIdentity;
+use crate::CancelToken;
 use crate::disk::{move_file_checked, rename_noreplace};
 use crate::engine::EngineHandle;
 use crate::error::EngineError;
@@ -25,9 +26,10 @@ struct Journal {
 pub(super) async fn pending_sources(
     engine: &EngineHandle,
     recover: bool,
+    cancel: &CancelToken,
 ) -> Result<HashMap<PathBuf, Vec<FileIdentity>>, EngineError> {
     let _lock = if recover {
-        Some(acquire_lock(engine).await?)
+        Some(acquire_lock(engine, cancel).await?)
     } else {
         None
     };
@@ -37,6 +39,9 @@ pub(super) async fn pending_sources(
         .list_app_metadata_prefix(JOURNAL_PREFIX)
         .await?;
     for (key, raw) in entries {
+        if cancel.is_cancelled() {
+            return Err(EngineError::Canceled);
+        }
         let mut candidate = None;
         let recovered = async {
             let journal: Journal = serde_json::from_str(&raw).map_err(|e| {
@@ -84,11 +89,14 @@ pub(super) async fn remove_batch(
     engine: &EngineHandle,
     files: Vec<Removal<'_>>,
     removed: &mut Vec<PathBuf>,
+    cancel: &CancelToken,
 ) -> Result<(), EngineError> {
     if files.is_empty() {
         return Ok(());
     }
-    let _lock = acquire_lock(engine).await?;
+    // Delivery is already recorded. Honor cancellation while waiting, then
+    // finish journaling the whole batch before removing any of its members.
+    let _lock = acquire_lock(engine, cancel).await?;
     let mut entries = Vec::with_capacity(files.len());
     let mut pending = Vec::with_capacity(files.len());
     for file in files {
@@ -134,16 +142,25 @@ pub(super) async fn remove_batch(
     Ok(())
 }
 
-async fn acquire_lock(engine: &EngineHandle) -> Result<std::fs::File, EngineError> {
+async fn acquire_lock(
+    engine: &EngineHandle,
+    cancel: &CancelToken,
+) -> Result<std::fs::File, EngineError> {
     let dir = &engine.config().app.data_dir;
     tdl_storage::ensure_secure_dir(dir)?;
     let path = dir.join("upload-rm.lock");
     let file = tdl_storage::open_secure_rw(&path)?;
     loop {
+        if cancel.is_cancelled() {
+            return Err(EngineError::Canceled);
+        }
         match file.try_lock() {
             Ok(()) => return Ok(file),
             Err(std::fs::TryLockError::WouldBlock) => {
-                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                tokio::select! {
+                    () = cancel.cancelled() => return Err(EngineError::Canceled),
+                    () = tokio::time::sleep(std::time::Duration::from_millis(25)) => {}
+                }
             }
             Err(std::fs::TryLockError::Error(err)) => {
                 return Err(EngineError::from_io_with_path(

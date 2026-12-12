@@ -74,6 +74,42 @@ async fn wait_until(mut cond: impl FnMut() -> bool, what: &str) {
 }
 
 #[tokio::test]
+async fn canceled_upload_stops_waiting_for_removal_recovery() {
+    let tmp = tempdir().expect("tempdir");
+    let engine = open_in_mem_engine(tmp.path(), AppConfig::default()).await;
+    let lock = tdl_storage::open_secure_rw(&tmp.path().join("upload-rm.lock")).expect("lock file");
+    lock.try_lock().expect("hold recovery lock");
+    let source = tmp.path().join("source.bin");
+    std::fs::write(&source, b"test").expect("source");
+    let opts = crate::UploadOptions {
+        paths: vec![source.clone()],
+        chat: Some("bench".into()),
+        ..Default::default()
+    };
+    let cancel = engine.cancel_token();
+    // Poll the service through its first lock attempt before canceling.
+    let mut upload = Box::pin(crate::services::up::submit_upload(
+        &engine,
+        opts,
+        cancel.clone(),
+        None,
+    ));
+    tokio::select! {
+        biased;
+        result = &mut upload => panic!("upload bypassed recovery lock: {result:?}"),
+        () = std::future::ready(()) => {}
+    }
+    cancel.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(2), upload)
+        .await
+        .expect("cancel must wake the waiter while the lock is held");
+    assert!(matches!(result, Err(EngineError::Canceled)), "{result:?}");
+    assert_eq!(std::fs::read(source).expect("source"), b"test");
+    drop(lock);
+    engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
 async fn canceled_runner_reports_a_failed_state_write() {
     let tmp = tempdir().expect("tempdir");
     let engine = open_in_mem_engine(tmp.path(), AppConfig::default()).await;

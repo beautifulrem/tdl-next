@@ -129,7 +129,7 @@ pub(crate) async fn submit_upload(
         ));
     }
     let (include_exts, exclude_exts) = ext_filters(&opts.include_exts, &opts.exclude_exts)?;
-    let pending = pending_sources(engine, preview.is_none()).await?;
+    let pending = pending_sources(engine, preview.is_none(), &cancel).await?;
 
     let paths_for_scan = opts.paths;
     let discovered = tokio::task::spawn_blocking(move || {
@@ -271,6 +271,7 @@ pub(crate) async fn submit_upload(
                         engine,
                         batch_removals(&batch, Some(&rec), &mut thumbs, false),
                         &mut summary.removed_files,
+                        &cancel,
                     )
                     .await?;
                 }
@@ -304,16 +305,23 @@ pub(crate) async fn submit_upload(
 
         let sent_ids =
             upload_and_send_batch(engine, &batch_ctx, &idem_key, &mut batch, &cancel).await?;
-        record_confirmed_batch(
-            engine,
-            &batch,
-            &target_peer,
-            &sent_ids,
-            opts.remove,
-            &mut thumbs,
-            &mut summary,
-        )
-        .await?;
+        summary
+            .uploaded
+            .extend(batch.iter().map(|item| UploadedItemResult {
+                source_path: item.file.path.clone(),
+                thumb_path: item.thumb.as_ref().map(|t| t.path.clone()),
+                target: target_peer.clone(),
+                sent_message_ids: sent_ids.clone(),
+            }));
+        if opts.remove {
+            remove_batch(
+                engine,
+                batch_removals(&batch, None, &mut thumbs, false),
+                &mut summary.removed_files,
+                &cancel,
+            )
+            .await?;
+        }
     }
 
     Ok(summary)
@@ -390,34 +398,6 @@ fn preview_removals(
             .into_iter()
             .map(|item| item.display_path.to_owned()),
     );
-}
-
-async fn record_confirmed_batch(
-    engine: &EngineHandle,
-    batch: &[PreparedUploadItem],
-    target_peer: &PeerRefData,
-    sent_ids: &[i32],
-    remove: bool,
-    thumbs: &mut ThumbRefs,
-    summary: &mut UploadSummary,
-) -> Result<(), EngineError> {
-    for item in batch {
-        summary.uploaded.push(UploadedItemResult {
-            source_path: item.file.path.clone(),
-            thumb_path: item.thumb.as_ref().map(|t| t.path.clone()),
-            target: target_peer.clone(),
-            sent_message_ids: sent_ids.to_vec(),
-        });
-    }
-    if !remove {
-        return Ok(());
-    }
-    remove_batch(
-        engine,
-        batch_removals(batch, None, thumbs, false),
-        &mut summary.removed_files,
-    )
-    .await
 }
 
 async fn upload_single_file(
