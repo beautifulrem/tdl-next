@@ -127,7 +127,7 @@ pub struct GlobalArgs {
     )]
     pub pool: Option<usize>,
 
-    /// Delay between tasks, e.g. 500ms, 1s
+    /// Delay between download starts in a batch, e.g. 500ms, 1s
     #[arg(
         long = "delay",
         global = true,

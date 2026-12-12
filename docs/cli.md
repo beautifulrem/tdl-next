@@ -36,7 +36,7 @@ Global flags may appear before or after the subcommand name.
 | `-t`, `--threads <N>` | `TDLN_THREADS` | `4` | Concurrent chunk workers per transfer (`1..=64`). |
 | `-l`, `--limit <N>` | `TDLN_LIMIT` | `2` | Concurrent transfer tasks (`1..=64`). |
 | `--pool <N>` | `TDLN_POOL` | `8` | Media TCP connections per data center (`1..=64`). |
-| `--delay <DURATION>` | `TDLN_DELAY` | `0` | Delay between tasks (`500ms`, `2s`, etc.). |
+| `--delay <DURATION>` | `TDLN_DELAY` | `0` | Delay between download starts in a batch (`500ms`, `2s`, etc.). |
 | `-s`, `--size <BYTES>` | `TDLN_SIZE` | `524288` | Transfer chunk size (`4096` multiple dividing `1048576`, max `524288`). |
 | `--template <TEMPLATE>` | `TDLN_TEMPLATE` | see below | Download filename template ([Filtering and templates](filtering-and-templates.md#filename-templates)). |
 | `--debug` / `--verbose` | `TDLN_DEBUG` | off | Emit diagnostic logs and verbose progress stats on `stderr`. |

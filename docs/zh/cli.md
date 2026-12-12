@@ -38,7 +38,7 @@
 | `-t`, `--threads <N>` | `TDLN_THREADS` | `4` | 每个传输任务的并发分块 worker 数（`1..=64`）。 |
 | `-l`, `--limit <N>` | `TDLN_LIMIT` | `2` | 并发传输任务数（`1..=64`）。 |
 | `--pool <N>` | `TDLN_POOL` | `8` | 每个数据中心的媒体 TCP 连接数（`1..=64`）。 |
-| `--delay <DURATION>` | `TDLN_DELAY` | `0` | 任务之间的间隔（`500ms`、`2s` 等）。 |
+| `--delay <DURATION>` | `TDLN_DELAY` | `0` | 同一批次中相邻下载任务的启动间隔（`500ms`、`2s` 等）。 |
 | `-s`, `--size <BYTES>` | `TDLN_SIZE` | `524288` | 传输分块大小（须为 `4096` 的倍数且能整除 `1048576`，最大 `524288`）。 |
 | `--template <TEMPLATE>` | `TDLN_TEMPLATE` | 见下文 | 下载文件名模板（[过滤与模板](filtering-and-templates.md#文件名模板)）。 |
 | `--debug` / `--verbose` | `TDLN_DEBUG` | 关闭 | 在 `stderr` 输出诊断日志和详细进度统计。 |
