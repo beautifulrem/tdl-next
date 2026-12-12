@@ -97,6 +97,9 @@ impl EngineHandle {
         opts: ForwardOptions,
         cancel: CancelToken,
     ) -> Result<ForwardSummary, EngineError> {
+        if opts.dry_run {
+            return crate::services::forward::submit_forward(self, opts, cancel).await;
+        }
         let _transfer_lock = acquire_shared_transfer_lock(
             transfer_lock_path(&self.inner.storage, &self.inner.config),
             &cancel,

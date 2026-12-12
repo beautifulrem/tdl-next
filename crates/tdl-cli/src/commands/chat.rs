@@ -38,7 +38,7 @@ async fn run_ls(
 ) -> Result<CliExit, CliError> {
     let chats = run_bootstrapped_graceful(
         app,
-        BootstrapPreset::Transfer,
+        BootstrapPreset::Preview,
         sig_num,
         |engine, _, cancel| async move { engine.list_chats(&cancel).await },
     )

@@ -28,8 +28,9 @@ pub enum BootstrapPreset {
     /// Read-only views (`account ls`, `doctor`, `tui`): works without a session, skips NTP,
     /// and leaves interrupted transfers alone.
     Inspect,
-    /// `dl`/`up --dry-run`: requires a stored session and the NTP-synced clock like a real
-    /// transfer, but never reconciles or mutates transfer state.
+    /// `dl`/`up`/`fwd --dry-run` and `chat ls`: requires a stored session and the NTP-synced
+    /// clock like a real transfer, but never reconciles or mutates transfer state. Used by
+    /// authenticated read-only queries and previews.
     Preview,
 }
 

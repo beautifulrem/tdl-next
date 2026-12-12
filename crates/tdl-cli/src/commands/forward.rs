@@ -5,7 +5,8 @@ use tdl_core::AppConfig;
 use tdl_engine::{ForwardMode, ForwardOptions, ForwardSummary};
 
 use crate::cli::{ForwardArgs, ForwardModeArg};
-use crate::commands::run_with_inline_progress;
+use crate::commands::{run_bootstrapped_graceful, run_with_inline_progress};
+use crate::config::BootstrapPreset;
 use crate::exit_code::{CliError, CliExit};
 use crate::output::{OutputConfig, write_json, write_stdout_line};
 use crate::style::{Ink, Outcome, Paint, count, nonzero};
@@ -25,30 +26,39 @@ pub async fn run(
         ForwardModeArg::Clone => ForwardMode::Clone,
     };
 
-    let summary = run_with_inline_progress(
-        app,
-        output,
-        sig_num,
-        args.progress_jsonl,
-        |engine, boot_app, cancel| {
-            let opts = ForwardOptions {
-                namespace: boot_app.namespace,
-                from: args.from,
-                to: args.to,
-                topic_id: args.topic,
-                edit: args.edit,
-                mode,
-                silent: args.silent,
-                dry_run: args.dry_run,
-                single: args.single,
-                desc: args.desc,
-                drop_author: args.drop_author,
-                drop_captions: args.drop_captions,
-            };
-            async move { Box::pin(engine.submit_forward(opts, cancel)).await }
-        },
-    )
-    .await?;
+    let opts = ForwardOptions {
+        namespace: app.namespace.clone(),
+        from: args.from,
+        to: args.to,
+        topic_id: args.topic,
+        edit: args.edit,
+        mode,
+        silent: args.silent,
+        dry_run: args.dry_run,
+        single: args.single,
+        desc: args.desc,
+        drop_author: args.drop_author,
+        drop_captions: args.drop_captions,
+    };
+
+    let summary = if args.dry_run {
+        run_bootstrapped_graceful(
+            app,
+            BootstrapPreset::Preview,
+            sig_num,
+            |engine, _, cancel| async move { Box::pin(engine.submit_forward(opts, cancel)).await },
+        )
+        .await?
+    } else {
+        run_with_inline_progress(
+            app,
+            output,
+            sig_num,
+            args.progress_jsonl,
+            |engine, _, cancel| async move { Box::pin(engine.submit_forward(opts, cancel)).await },
+        )
+        .await?
+    };
 
     if output.json || output.jsonl {
         write_json(&output, &summary)?;

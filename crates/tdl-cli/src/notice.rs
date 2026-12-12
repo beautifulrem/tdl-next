@@ -60,11 +60,11 @@ pub(crate) fn command_allows_notice(cmd: &Commands) -> bool {
         Commands::Login(_)
         | Commands::Account(_)
         | Commands::Logout(_)
-        | Commands::Forward(_)
         | Commands::Chat(_)
         | Commands::Backup(_)
         | Commands::Recover(_)
         | Commands::Doctor(_) => true,
+        Commands::Forward(args) => !args.dry_run,
         Commands::Upload(args) => !args.dry_run,
         #[cfg(feature = "serve")]
         Commands::Download(args) => !args.serve && !args.dry_run,

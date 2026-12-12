@@ -378,3 +378,48 @@ def test_agent_signal_then_preview_does_not_restart(
             [*args, "--continue", "--json"], env=env, check=True
         ).json()["completed"][0]
         assert finished["resumed_bytes"] == committed > 0
+
+
+def test_agent_read_only_commands_do_not_reconcile(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    """chat ls and dl/fwd --dry-run leave an interrupted task's state untouched."""
+    with MultiDcMockCluster() as cluster:
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        seed_file(
+            cluster,
+            file_id=48699,
+            msg_id=11,
+            file_name="cut.bin",
+            size=2 * 1024 * 1024,
+        )
+        out = sandbox.workdir / "cut"
+        out.mkdir()
+        cluster.faults.inject_stall("upload.getFile", stall_seconds=0.0, times=1)
+        cluster.faults.inject_stall("upload.getFile", stall_seconds=4.0, times=1)
+        proc = runner.spawn(
+            ["dl", "-u", "https://t.me/testchannel/11", "-d", str(out), "-t", "1"],
+            env=env,
+        )
+        wait_chunks_committed(sandbox, out)
+        runner.kill_and_collect(proc, sig=signal.SIGKILL, timeout=15)
+        cluster.faults.clear()
+
+        def states() -> list[tuple[str, str | None]]:
+            with contextlib.closing(
+                sqlite3.connect(
+                    find_sqlite_dbs(sandbox)[0].resolve().as_uri() + "?mode=ro",
+                    uri=True,
+                )
+            ) as db:
+                return db.execute("SELECT state,last_error FROM tasks").fetchall()
+
+        for command in (
+            ["chat", "ls"],
+            ["fwd", "--from", "https://t.me/testchannel/11", "--dry-run"],
+            ["dl", "-u", "https://t.me/testchannel/11", "--dry-run"],
+        ):
+            before = states()
+            assert before == [("running", None)]
+            runner.run([*command, "--json"], env=env, check=True)
+            assert states() == before
