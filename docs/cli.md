@@ -43,6 +43,7 @@ Global flags may appear before or after the subcommand name.
 | `--disable-progress-ps` | `TDLN_DISABLE_PROGRESS_PS` | off | Hide the process RSS/CPU line in inline progress. |
 | `--json` | | off | Emit pretty-printed JSON on `stdout` (conflicts with `--jsonl`). |
 | `--jsonl` | | off | Emit compact JSON Lines on `stdout` (conflicts with `--json`). |
+| `--json-errors` | | off | On failure, append one structured JSON error record as the last `stderr` line while `stdout` and the exit code stay unchanged. |
 | `--no-color` | `NO_COLOR` | off | Disable ANSI color (also disabled when `NO_COLOR` is non-empty or `TERM=dumb`). |
 
 An empty `--template` falls back to the default. Default `--template`:
@@ -85,6 +86,7 @@ Boolean `TDLN_*` variables accept `1`/`true`/`yes`/`on` and `0`/`false`/`no`/`of
 | [`backup`, `recover`](#tdln-backup-and-tdln-recover) | | Export or restore `.backup.tdln` / `.backup.tdln.enc` archives. |
 | [`update`](#tdln-update) | `upgrade` | Verify and apply binary updates from GitHub Releases. |
 | [`doctor`](#tdln-doctor) | | Run secret-free configuration, storage, and DC diagnostics. |
+| [`capabilities`](#tdln-capabilities) | `schema` | Describe the compiled command tree as versioned JSON without connecting. |
 | [`completion`](#tdln-completion) | | Generate shell completion scripts. |
 | [`tui`](#tdln-tui) | | Launch the fullscreen terminal UI (`tui` feature, enabled by default). |
 | [`extension`](#tdln-extension) | `extensions`, `ext` | Inspect or remove legacy extension directories (execution blocked). |
@@ -149,6 +151,8 @@ tdln dl (-u URL | -f FILE)... [OPTIONS]
 | `--continue` | | Resume incomplete `.part` downloads (conflicts with `--restart`). |
 | `--restart` | | Discard saved progress and restart from byte 0 (conflicts with `--continue`). An already-completed destination remains overwrite-protected; use `--overwrite` to replace it. |
 | `--overwrite` | | Overwrite existing destination files. |
+| `--dry-run` | | Preview resolved destinations and conflicts without downloading anything (conflicts with `--takeout` and `--serve`). |
+| `--progress-jsonl` | | Stream JSON Lines progress and errors on `stderr` (conflicts with `--dry-run` and `--serve`; defaults `stdout` to `--jsonl`). |
 | `--serve` | | Serve allowlisted media over HTTP on `127.0.0.1` instead of saving (`serve` feature; conflicts with download-only filter, grouping, and overwrite flags). |
 | `--port <PORT>` | `8080` | Loopback TCP port for `--serve` (`serve` feature). |
 
@@ -174,6 +178,8 @@ tdln up -p PATH... [OPTIONS]
 | `--rm` | Delete local source files only after Telegram confirms delivery. |
 | `--restart` | Ignore cached upload resume state and re-upload from scratch. |
 | `--caption <TEXT>` | Literal caption string parsed as Telegram HTML. |
+| `--dry-run` | Preview planned upload batches without uploading, sending, or removing files. |
+| `--progress-jsonl` | Stream JSON Lines progress and errors on `stderr` (conflicts with `--dry-run`; defaults `stdout` to `--jsonl`). |
 
 ### tdln forward
 
@@ -194,6 +200,7 @@ tdln fwd --from SOURCE... [OPTIONS]
 | `--desc` | | Forward in descending message ID order. |
 | `--drop-author` | | Strip original author header. |
 | `--drop-captions` | | Strip original media captions. |
+| `--progress-jsonl` | | Stream JSON Lines progress and errors on `stderr` (conflicts with `--dry-run`; defaults `stdout` to `--jsonl`). |
 
 ### tdln chat
 
@@ -280,6 +287,21 @@ tdln extension remove NAME... [--dry-run]
 ```
 
 Unsigned binary extensions are blocked for security. `list` (`ls`) inspects `~/.tdl-next/extensions` without executing binaries, and `remove` deletes entries (`--dry-run` previews). `install` and `upgrade` exit with code `1`; unknown external subcommands exit with code `2`. See [Migrating from Go `tdl`](migration.md).
+
+### tdln capabilities
+
+`tdln capabilities --json` (alias `schema`) inspects the compiled command tree locally. `schema_version: 1` includes `features`, `output_modes`, `exit_codes`, and `cli`. Inherited flags appear once under `cli.args`. Defaults are declared values, not current environment or configuration. Runtime checks still apply.
+
+```sh
+tdln dl -f out.json -d ./media --continue --skip-same --dry-run --json --json-errors
+tdln up -p ./videos -c me --group --dry-run --json
+# After reviewing the plan, this starts the real download:
+tdln dl -f out.json -d ./media --continue --skip-same --progress-jsonl > receipts.jsonl 2> events.jsonl
+```
+
+- `dl`/`up --dry-run` requires login and may query Telegram metadata and open local storage. It neither transfers media nor creates download destinations, changes transfer tasks, sends messages, or removes sources (even with `--rm`). It returns one plan with `dry_run_count`, `dry_run_items`, and skip counts in either JSON mode. Download items show peer/message, size (`null` if unknown), and destination before content-based `--rewrite-ext`. Check `failed` for collisions. No `--takeout` or `--serve`. Upload items show source, target, `kind`, and 1-based `batch`; `skipped_idempotent` counts prior sends. The plan takes no locks or reservations; permissions, resume state, and targets are rechecked during actual execution.
+- Global `--json-errors` preserves `stdout` and exit status. On failure, parse only the final `stderr` line: `{"schema_version":1,"type":"error","category":"usage","code":"usage","exit_code":2,"message":"Invalid arguments; see --help for usage"}`. Use `code`, not `message` (for example `batch_failed` or `unhealthy`). Other diagnostics may precede it.
+- `dl`/`up`/`fwd --progress-jsonl` streams compact JSON on `stderr`, implies `--json-errors`, suppresses debug logging, and defaults `stdout` to `--jsonl` unless `--json` is explicit. Incompatible with `--dry-run` and `--serve`. Drain both pipes concurrently. Use `type:progress` keyed by `task_id` (`kind`, `state`, `bytes_done`, `total_bytes`, `chunks_done`, `total_chunks`, `bytes_per_sec`, `eta_seconds`, `active_workers`, `target_workers`, `updated_at_ms`). Total `0` may mean unknown; timestamps may be `0` while queued. Snapshots can repeat or coalesce. Handle `rate_limit`, `resync` (snapshot replay after lag), `warning`, and `error`. A skipped item or server-side forward may emit no progress. Task completion does not confirm delivery: rely on the final receipt and exit status, including `resumed_bytes` in download receipts.
 
 ## JSON output
 

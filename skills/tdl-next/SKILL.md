@@ -62,7 +62,7 @@ tdln dl -u "https://t.me/channel/100?comment=255" -d ./downloads --json
 tdln dl -f out.json -d ./media --mime video/ --max-size 524288000 --continue --skip-same -t 8 -l 4 --pool 8 --delay 500ms --json
 ```
 
-Useful filters and naming: `-i mp4,mkv` allowlist, `-e` denylist (mutually exclusive with `-i`), `--mime`, `--min-size`, `--max-size` (media with unknown byte size bypasses size filters), `--desc`, `--skip-same`, `--overwrite`, `--restart`, `--template '{{ .DialogID }}_{{ .MessageID }}_{{ filenamify .FileName }}'` (cannot escape `-d`).
+Useful filters and naming: `-i mp4,mkv` allowlist, `-e` denylist (mutually exclusive with `-i`), `--mime`, `--min-size`, `--max-size` (unknown sizes are excluded when either size bound is set; `--skip-same` requires a known matching size and name, not a content hash), `--desc`, `--skip-same`, `--overwrite`, `--restart`, `--template '{{ .DialogID }}_{{ .MessageID }}_{{ filenamify .FileName }}'` (cannot escape `-d`).
 
 ### Safe batch automation with `--jsonl`
 
@@ -70,7 +70,7 @@ Useful filters and naming: `-i mp4,mkv` allowlist, `-e` denylist (mutually exclu
 
 ```sh
 status=0
-tdln dl -f out.json -d ./out --jsonl > dl.jsonl || status=$?
+tdln dl -f out.json -d ./out --continue --skip-same --jsonl > dl.jsonl || status=$?
 if [ -s dl.jsonl ]; then
   jq_status=0
   tail -n 1 dl.jsonl | jq '{completed: (.completed | length), failed}' || jq_status=$?
@@ -81,9 +81,22 @@ fi
 exit "$status"
 ```
 
-- Exit `0`: every requested item succeeded or was skipped cleanly; verify destination files and byte counts in the summary.
+- Exit `0`: every requested item succeeded or was skipped cleanly; verify destination files and byte counts in the summary. `--skip-same` in the example keeps reruns idempotent — already-published items are skipped by name and size; `--continue` alone resumes `.part` files but does not bypass overwrite protection, so a rerun without `--skip-same` still fails on finished destinations.
 - Exit `1` (partial failure): inspect `.failed` in the final JSONL line and rerun without `--restart` to resume unfinished items.
-- Other non-zero exit (total failure): `stdout` is empty; diagnose from `stderr` and the exit code.
+- Other non-zero exit (total failure): `stdout` is empty; diagnose from `stderr` and the exit code. Exit `1` without a summary line can also be a total failure — check the status, `stderr`, and whether a final summary exists before treating it as partial.
+
+### Discovery, previews and live progress
+
+Check support with the local capabilities command first. If unavailable, consult the installed binary's help; never substitute a real transfer for an unsupported preview. The previews below require login and read metadata without transferring media or removing files. The progress example is a separate **real download**; only run it for an authorized URL.
+
+```sh
+tdln capabilities --json
+tdln dl --dry-run -f out.json -d ./preview --include mp4 --json --json-errors
+tdln dl --progress-jsonl -u https://t.me/telegram/458 -d ./events -t 1 --jsonl
+tdln up --dry-run -p ./videos -c me --group --include bin --json
+```
+
+Read both pipes concurrently. With `--progress-jsonl`, parse stderr by type (`progress`, `rate_limit`, `resync`, `warning`, `error`); stdout keeps final receipts. With `--json-errors` alone, only the last stderr line on failure is a JSON error. Branch on `exit_code`/`category`/`code`, not `message`. Preview `dry_run_items` are advisory; inspect `failed` and skip counts as well. The final receipt and exit status, not an individual `completed` event, determine success.
 
 ## 4. Export a chat, then batch-download (`chat`)
 
@@ -164,7 +177,8 @@ Credentials live in the OS keychain or local vault, so migrating machines requir
 | Clock-skew error | Pass `--ntp pool.ntp.org` (or set `TDLN_NTP`). |
 | `FLOOD_PREMIUM_WAIT` vs `FLOOD_WAIT` | `FLOOD_PREMIUM_WAIT` is Telegram's non-Premium speed cap; `tdln` waits it out automatically without burning retries, and higher `-t`/`-l` will not speed it up. For ordinary `FLOOD_WAIT`, add `--delay 1s` and lower `-l` and `--pool`. |
 | Download interrupted halfway | Rerun the same command (resume is automatic; `--continue` is explicit). Never pass `--restart` unless you want to discard `.part` progress. |
-| `tdln --version` rejected on an older binary | Binaries `<= 0.1.6` disabled `--version`; use `tdln version --json`. |
+| `dl` rerun fails with `destination ... already exists` | `--continue` only resumes `.part` files; finished destinations need `--skip-same` (name + size match) or `--overwrite`. |
+| `tdln --version`, `doctor --strict`, or `TDLN_BACKUP_PASSPHRASE` rejected on an older binary | These are newer than `0.1.6`: use `tdln version --json`, `tdln doctor --json`, and an interactive passphrase prompt instead. |
 | `tdln update` hangs or fails on restricted network | Upgrade via the package manager that installed `tdln`, or configure `--proxy`. |
 
 Full CLI reference: https://github.com/beautifulrem/tdl-next/blob/main/docs/cli.md

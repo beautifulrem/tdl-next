@@ -45,6 +45,7 @@
 | `--disable-progress-ps` | `TDLN_DISABLE_PROGRESS_PS` | 关闭 | 隐藏行内进度中的进程 RSS/CPU 行。 |
 | `--json` | | 关闭 | 在 `stdout` 输出格式化的 JSON（与 `--jsonl` 互斥）。 |
 | `--jsonl` | | 关闭 | 在 `stdout` 输出紧凑的 JSON Lines（与 `--json` 互斥）。 |
+| `--json-errors` | | 关闭 | 失败时在 `stderr` 末尾追加一条结构化 JSON 错误记录，`stdout` 和退出码保持不变。 |
 | `--no-color` | `NO_COLOR` | 关闭 | 禁用 ANSI 颜色（`NO_COLOR` 非空或 `TERM=dumb` 时也会禁用）。 |
 
 `--template` 为空时回退到默认值。`--template` 的默认值：
@@ -87,6 +88,7 @@
 | [`backup`, `recover`](#tdln-backup-and-tdln-recover) | | 导出或恢复 `.backup.tdln` / `.backup.tdln.enc` 归档。 |
 | [`update`](#tdln-update) | `upgrade` | 校验并应用来自 GitHub Releases 的二进制更新。 |
 | [`doctor`](#tdln-doctor) | | 对配置、存储和数据中心（DC）做不涉及密钥的诊断。 |
+| [`capabilities`](#tdln-capabilities) | `schema` | 不连接网络，以带版本的 JSON 描述当前构建的命令树。 |
 | [`completion`](#tdln-completion) | | 生成 shell 补全脚本。 |
 | [`tui`](#tdln-tui) | | 启动全屏终端界面（`tui` feature，默认启用）。 |
 | [`extension`](#tdln-extension) | `extensions`, `ext` | 查看或删除旧版扩展目录（禁止执行）。 |
@@ -151,6 +153,8 @@ tdln dl (-u URL | -f FILE)... [OPTIONS]
 | `--continue` | | 续传未完成的 `.part` 下载（与 `--restart` 互斥）。 |
 | `--restart` | | 丢弃已保存的进度，从第 0 字节重新开始（与 `--continue` 互斥）。已完成的目标文件仍受覆盖保护，如需替换请使用 `--overwrite`。 |
 | `--overwrite` | | 覆盖已存在的目标文件。 |
+| `--dry-run` | | 预览解析后的目标路径与冲突，不下载任何内容（与 `--takeout` 和 `--serve` 互斥）。 |
+| `--progress-jsonl` | | 在 `stderr` 输出 JSON Lines 进度和错误（与 `--dry-run` 和 `--serve` 互斥；`stdout` 默认为 `--jsonl`）。 |
 | `--serve` | | 不保存文件，改为在 `127.0.0.1` 上通过 HTTP 提供白名单内的媒体（`serve` feature；与仅用于落盘下载的过滤、相册分组和覆盖参数互斥）。 |
 | `--port <PORT>` | `8080` | `--serve` 使用的本地回环 TCP 端口（`serve` feature）。 |
 
@@ -176,6 +180,8 @@ tdln up -p PATH... [OPTIONS]
 | `--rm` | Telegram 确认送达后才删除本地源文件。 |
 | `--restart` | 忽略缓存的上传续传状态，从头重新上传。 |
 | `--caption <TEXT>` | 按 Telegram HTML 解析的说明文字字面量。 |
+| `--dry-run` | 预览计划的上传批次，不上传、不发送消息、不删除文件。 |
+| `--progress-jsonl` | 在 `stderr` 输出 JSON Lines 进度和错误（与 `--dry-run` 互斥；`stdout` 默认为 `--jsonl`）。 |
 
 ### tdln forward
 
@@ -196,6 +202,7 @@ tdln fwd --from SOURCE... [OPTIONS]
 | `--desc` | | 按消息 ID 降序转发。 |
 | `--drop-author` | | 去掉原作者标头。 |
 | `--drop-captions` | | 去掉原媒体说明文字。 |
+| `--progress-jsonl` | | 在 `stderr` 输出 JSON Lines 进度和错误（与 `--dry-run` 互斥；`stdout` 默认为 `--jsonl`）。 |
 
 ### tdln chat
 
@@ -282,6 +289,21 @@ tdln extension remove NAME... [--dry-run]
 ```
 
 出于安全考虑，未签名的二进制扩展一律禁止执行。`list`（`ls`）只检查 `~/.tdl-next/extensions`，不会执行其中的二进制；`remove` 删除条目（`--dry-run` 可预览）。`install` 和 `upgrade` 以退出码 `1` 退出；未知的外部子命令以退出码 `2` 退出。参见[从 Go 版 `tdl` 迁移](migration.md)。
+
+### tdln capabilities
+
+`tdln capabilities --json`（别名 `schema`）在本地读取当前构建的命令树。`schema_version: 1` 提供 `features`、`output_modes`、`exit_codes` 和 `cli`。继承的全局参数只在 `cli.args` 列出一次。默认值来自参数声明，不包含当前环境或配置值。运行时仍会校验参数。
+
+```sh
+tdln dl -f out.json -d ./media --continue --skip-same --dry-run --json --json-errors
+tdln up -p ./videos -c me --group --dry-run --json
+# 检查计划无误后，下面的命令会开始真实下载：
+tdln dl -f out.json -d ./media --continue --skip-same --progress-jsonl > receipts.jsonl 2> events.jsonl
+```
+
+- `dl`/`up --dry-run` 需要登录，可能查询 Telegram 元数据并打开本地存储。它不传输媒体、不创建下载目标、不改变传输任务、不发送消息，即使指定 `--rm` 也不删除源文件。两种 JSON 模式都只返回一个计划，包含 `dry_run_count`、`dry_run_items` 和跳过计数。下载条目包含会话和消息 ID、大小（未知时为 `null`）及按内容执行 `--rewrite-ext` 前的路径；检查 `failed` 中的冲突。下载预览不支持 `--takeout` 或 `--serve`。上传条目包含来源、目标、类型和从 1 开始的批次号；`skipped_idempotent` 统计之前已发送的项目。预览不锁定或预留资源，实际执行时仍需检查权限、续传状态和目标。
+- 全局 `--json-errors` 保持 `stdout` 和退出码不变。失败时只解析 `stderr` 最后一行：`{"schema_version":1,"type":"error","category":"usage","code":"usage","exit_code":2,"message":"Invalid arguments; see --help for usage"}`。按 `code`（如 `batch_failed` 或 `unhealthy`）处理，不要依赖 `message` 文本。前面可能有其他诊断信息。
+- `dl`/`up`/`fwd --progress-jsonl` 向 `stderr` 输出紧凑 JSON 行，自动启用 `--json-errors`，关闭调试日志。除非显式使用 `--json`，否则 `stdout` 默认为 `--jsonl`。该选项与 `--dry-run` 和 `--serve` 互斥。并发读取两个管道。对 `type:progress` 按 `task_id` 跟踪（`kind`、`state`、`bytes_done`、`total_bytes`、`chunks_done`、`total_chunks`、`bytes_per_sec`、`eta_seconds`、`active_workers`、`target_workers`、`updated_at_ms`）。总量 `0` 可能表示未知，排队时时间戳可能为 `0`。快照可能重复或合并。还需处理 `rate_limit`、`resync`（落后时重放快照）、`warning` 和 `error`。跳过的项目和服务器直接转发可能没有进度。单个任务完成不代表消息送达，以最终回执和退出码为准；下载回执的 `resumed_bytes` 表示复用的字节数。
 
 ## JSON 输出
 

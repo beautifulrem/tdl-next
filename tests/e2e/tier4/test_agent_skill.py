@@ -1,0 +1,377 @@
+"""Tier 4: SKILL.md example-driven agent workflow checks."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import select
+import shlex
+import signal
+import sqlite3
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+import pytest
+from harness.mock_dc_client import FaultRule, MultiDcMockCluster
+from helpers_cluster import bootstrap_authenticated_cluster, seed_file
+from helpers_state import find_sqlite_dbs, wait_chunks_committed
+
+if TYPE_CHECKING:
+    from conftest import Sandbox
+    from harness.cli import TdlRunner
+
+pytestmark = pytest.mark.tier4
+
+_SKILL = Path(__file__).resolve().parents[3] / "skills/tdl-next/SKILL.md"
+
+
+def example(prefix: str) -> list[str]:
+    lines = [
+        line
+        for line in _SKILL.read_text(encoding="utf-8").splitlines()
+        if line.startswith("tdln " + prefix)
+    ]
+    assert len(lines) == 1, lines
+    return shlex.split(lines[0].split(" > ", 1)[0])[1:]
+
+
+def test_agent_skill_export_filter_and_resume(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    """The documented account/export/filtered-dl/rerun examples work verbatim on a mock DC."""
+    with MultiDcMockCluster() as cluster:
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        assert any(
+            a["namespace"] == "default"
+            for a in runner.run(example("account ls "), env=env, check=True).json()
+        )
+        for mid in (11, 12):
+            seed_file(
+                cluster,
+                file_id=48000 + mid,
+                msg_id=mid,
+                file_name=f"{mid}.mp4",
+                mime_type="video/mp4",
+                seed=mid,
+            )
+        seed_file(
+            cluster,
+            file_id=48013,
+            msg_id=13,
+            file_name="other.txt",
+            mime_type="text/plain",
+        )
+        export = example("chat export ")
+        export[export.index("@telegram")] = "@testchannel"
+        assert runner.run(export, env=env, check=True).json()["exported_count"] >= 3
+        cap = runner.run(example("capabilities "), env=env, check=True).json()
+        assert cap["schema_version"] == 1
+        plan = runner.run(example("dl --dry-run "), env=env, check=True).json()
+        assert plan["dry_run_count"] == 2 and not (sandbox.workdir / "preview").exists()
+        filtered = example("dl -f out.json -d ./media --mime ")
+        data = runner.run(filtered, env=env, check=True).json()
+        assert (
+            len(data["completed"]) == 2
+            and data["skipped_filtered"] >= 1
+            and not data["failed"]
+        )
+        for row in data["completed"]:
+            dest = Path(row["destination"])
+            if not dest.is_absolute():
+                dest = sandbox.workdir / dest
+            assert dest.stat().st_size == row["total_bytes"] == 65536
+        args = example("dl -f out.json -d ./out ")
+        *items, summary = runner.run(args, env=env, check=True).jsonl()
+        assert summary["completed"] == items and len(items) >= 3
+        cluster.state.audit_log.clear()
+        (again,) = runner.run(args, env=env, check=True).jsonl()
+        assert again["skipped_existing"] == len(items) and not again["failed"]
+        assert not any(e.rpc_name == "upload.getFile" for e in cluster.state.audit_log)
+
+
+def _assert_no_transfer_rows(sandbox: Sandbox) -> None:
+    dbs = find_sqlite_dbs(sandbox)
+    assert len(dbs) == 1, dbs
+    db = dbs[0]
+    with contextlib.closing(
+        sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)
+    ) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM tasks").fetchone() == (0,)
+        assert conn.execute("SELECT COUNT(*) FROM transfer_history").fetchone() == (0,)
+
+
+def test_agent_download_preview(runner: TdlRunner, sandbox: Sandbox) -> None:
+    """dl --dry-run resolves destinations without creating dirs, tasks, or chunk RPCs."""
+    with MultiDcMockCluster() as cluster:
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        for fid, mid, name in (
+            (48111, 11, "one.bin"),
+            (48112, 12, "other.txt"),
+            (48113, 13, "two.bin"),
+        ):
+            seed_file(
+                cluster, file_id=fid, msg_id=mid, file_name=name, size=8192, seed=mid
+            )
+        base = [
+            "dl",
+            "-u",
+            "https://t.me/testchannel/11",
+            "-u",
+            "https://t.me/testchannel/12",
+            "--include",
+            "bin",
+            "-d",
+            "./missing/deep",
+            "--restart",
+        ]
+        cluster.state.audit_log.clear()
+        (plan,) = runner.run(
+            [*base, "--dry-run", "--jsonl"], env=env, check=True
+        ).jsonl()
+        assert (
+            plan["dry_run"]
+            and plan["dry_run_count"] == 1
+            and plan["skipped_filtered"] == 1
+        )
+        assert plan["dry_run_items"][0]["total_bytes"] == 8192 and plan[
+            "dry_run_items"
+        ][0]["destination"].endswith("one.bin")
+        assert not (sandbox.workdir / "missing").exists()
+        assert not any(e.rpc_name == "upload.getFile" for e in cluster.state.audit_log)
+        _assert_no_transfer_rows(sandbox)
+
+        bad = runner.run(
+            [*base, "--template", "../escape", "--dry-run", "--jsonl"], env=env
+        )
+        assert bad.returncode != 0 and not (sandbox.workdir / "missing").exists()
+        runner.run([*base, "--serve", "--dry-run"], env=env).assert_exit(2)
+        runner.run([*base, "--takeout", "--dry-run"], env=env).assert_exit(2)
+
+        conflict = runner.run(
+            [
+                *base,
+                "-u",
+                "https://t.me/testchannel/13",
+                "--template",
+                "same.bin",
+                "--dry-run",
+                "--json",
+                "--json-errors",
+            ],
+            env=env,
+        ).assert_exit(1)
+        assert (
+            conflict.json()["dry_run_count"] == 1
+            and len(conflict.json()["failed"]) == 1
+        )
+        assert json.loads(conflict.stderr.splitlines()[-1])["code"] == "batch_failed"
+
+        real = runner.run([*base, "--json"], env=env, check=True).json()["completed"][0]
+        assert real["destination"] == plan["dry_run_items"][0]["destination"]
+        again = runner.run(
+            [*base, "--skip-same", "--dry-run", "--json"], env=env, check=True
+        ).json()
+        assert again["skipped_existing"] == 1 and again["dry_run_count"] == 0
+
+
+def test_agent_upload_preview(runner: TdlRunner, sandbox: Sandbox) -> None:
+    """up --dry-run plans batches without sending media or writing task state."""
+    videos = sandbox.workdir / "videos"
+    videos.mkdir()
+    for name in ("a.bin", "b.bin", "c.txt"):
+        payload = b"\x5a" * 8192 if name.endswith(".bin") else b"text"
+        (videos / name).write_bytes(payload)
+    with MultiDcMockCluster() as cluster:
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        base = [
+            "up",
+            "-p",
+            "./videos",
+            "-c",
+            "me",
+            "--group",
+            "--include",
+            "bin",
+            "--json",
+        ]
+        cluster.state.audit_log.clear()
+        plan = runner.run(
+            [*example("up --dry-run "), "--rm"], env=env, check=True
+        ).json()
+        assert (
+            plan["dry_run"] and plan["dry_run_count"] == 2 and plan["remove_requested"]
+        )
+        assert {Path(it["source_path"]).name for it in plan["dry_run_items"]} == {
+            "a.bin",
+            "b.bin",
+        }
+        assert {it["batch"] for it in plan["dry_run_items"]} == {1}
+        assert not any(
+            e.rpc_name.startswith(("upload.", "messages.send", "messages.upload"))
+            for e in cluster.state.audit_log
+        )
+        _assert_no_transfer_rows(sandbox)
+        assert (videos / "a.bin").exists() and (videos / "b.bin").exists()
+
+        runner.run(base, env=env, check=True)
+        cluster.state.audit_log.clear()
+        again = runner.run([*base, "--rm", "--dry-run"], env=env, check=True).json()
+        assert again["skipped_idempotent"] == 2 and again["dry_run_count"] == 0
+        restart = runner.run(
+            [*base, "--rm", "--restart", "--dry-run"], env=env, check=True
+        ).json()
+        assert restart["dry_run_count"] == 2
+        plain = runner.run([*base, "--dry-run"], env=env, check=True).json()
+        assert plain["skipped_idempotent"] == 2 and plain["dry_run_count"] == 0
+        assert not any(
+            e.rpc_name.startswith(("upload.", "messages.send", "messages.upload"))
+            for e in cluster.state.audit_log
+        )
+        assert (videos / "a.bin").exists() and (videos / "b.bin").exists()
+
+
+def test_agent_progress_while_running(runner: TdlRunner, sandbox: Sandbox) -> None:
+    """--progress-jsonl streams JSONL progress on stderr while --jsonl stays on stdout."""
+    with MultiDcMockCluster() as cluster:
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        size = 2 * 1024 * 1024
+        seed_file(cluster, file_id=48601, msg_id=11, file_name="live.bin", size=size)
+        cluster.faults.inject_stall("upload.getFile", stall_seconds=0.0, times=1)
+        cluster.faults.inject_stall("upload.getFile", stall_seconds=3.0, times=1)
+        args = example("dl --progress-jsonl ")
+        args[args.index("https://t.me/telegram/458")] = "https://t.me/testchannel/11"
+        proc = runner.spawn(args, env=env)
+        assert proc.stderr is not None
+        # Deterministic barrier: first chunk committed but second fetch held. Bounded
+        # read before process completion.
+        wait_chunks_committed(sandbox, sandbox.workdir / "events")
+        data = b""
+        for _ in range(8):
+            assert select.select([proc.stderr], [], [], 5.0)[0]
+            part = os.read(proc.stderr.fileno(), 16384)
+            assert part
+            data += part
+            if any(
+                0 < json.loads(line).get("bytes_done", 0) < size
+                for line in data.split(b"\n")[:-1]
+            ):
+                break
+        assert proc.poll() is None
+        assert any(
+            0 < json.loads(line).get("bytes_done", 0) < size
+            for line in data.split(b"\n")[:-1]
+        )
+        stdout, rest = proc.communicate(timeout=25)
+        assert proc.returncode == 0
+        item, summary = map(json.loads, stdout.splitlines())
+        assert summary["completed"] == [item]
+        events = [json.loads(line) for line in (data + rest).splitlines()]
+        assert all(e["schema_version"] == 1 for e in events)
+        last = events[-1]
+        assert (
+            last["type"] == "progress"
+            and last["kind"] == "download"
+            and last["task_id"] == item["task_id"]
+        )
+        assert (
+            last["state"] == "completed"
+            and last["bytes_done"] == last["total_bytes"] == size
+        )
+        sent = runner.run(
+            ["up", "-p", item["destination"], "-c", "me", "--progress-jsonl", "--json"],
+            env=env,
+            check=True,
+        )
+        assert len(sent.json()["uploaded"]) == 1
+        up_events = [json.loads(line) for line in sent.stderr.splitlines()]
+        assert (
+            up_events[-1]["kind"] == "upload" and up_events[-1]["state"] == "completed"
+        )
+        err = runner.run(["dl", "--progress-jsonl"], env=env).assert_exit(2)
+        assert json.loads(err.stderr)["code"] == "usage" and not err.stdout
+
+        # One item fails (DC-scoped RPC fault) while another succeeds: partial failure
+        # keeps the JSONL summary on stdout and ends stderr with a type:error record.
+        seed_file(
+            cluster,
+            file_id=48612,
+            msg_id=12,
+            file_name="doomed.bin",
+            size=8192,
+            dc_id=4,
+        )
+        cluster.faults.add_rule(
+            FaultRule(
+                rpc_name="upload.getFile",
+                action="rpc_error",
+                error_code=500,
+                error_message="RPC_CALL_FAIL",
+                dc_id=4,
+                remaining=None,
+            )
+        )
+        partial = runner.run(
+            [
+                "dl",
+                "-u",
+                "https://t.me/testchannel/11",
+                "-u",
+                "https://t.me/testchannel/12",
+                "-d",
+                "./partial",
+                "--progress-jsonl",
+            ],
+            env=env,
+        )
+        assert partial.returncode == 1 and partial.stdout.strip()
+        assert json.loads(partial.stderr.splitlines()[-1])["type"] == "error"
+        item, summary = partial.jsonl()
+        assert summary["completed"] == [item] and len(summary["failed"]) == 1
+        events = [json.loads(line) for line in partial.stderr.splitlines()]
+        assert events[-1]["code"] == "batch_failed" and events[-1]["exit_code"] == 1
+        assert any(e.get("state") == "failed" for e in events)
+        runner.run([*args, "--dry-run"], env=env).assert_exit(2)
+
+
+def test_agent_signal_then_preview_does_not_restart(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    """SIGINT mid-download commits a resumable .part; --dry-run plans without side effects."""
+    with MultiDcMockCluster() as cluster:
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        seed_file(
+            cluster,
+            file_id=48688,
+            msg_id=11,
+            file_name="pause.bin",
+            size=2 * 1024 * 1024,
+        )
+        args = ["dl", "-u", "https://t.me/testchannel/11", "-d", "./paused", "-t", "1"]
+        cluster.faults.inject_stall("upload.getFile", stall_seconds=0.0, times=1)
+        cluster.faults.inject_stall("upload.getFile", stall_seconds=4.0, times=1)
+        proc = runner.spawn([*args, "--progress-jsonl"], env=env)
+        out = sandbox.workdir / "paused"
+        wait_chunks_committed(sandbox, out)
+        result = runner.kill_and_collect(
+            proc, sig=signal.SIGINT, timeout=15
+        ).assert_exit(130)
+        events = [json.loads(line) for line in result.stderr.splitlines()]
+        assert (
+            events[-1]["type"] == "error"
+            and events[-1]["category"] == "signal"
+            and events[-1]["exit_code"] == 130
+        )
+        assert any(e.get("state") == "running" for e in events)
+        committed = wait_chunks_committed(sandbox, out)
+        cluster.faults.clear()
+        cluster.state.audit_log.clear()
+        plan = runner.run(
+            [*args, "--restart", "--dry-run", "--json"], env=env, check=True
+        ).json()
+        assert plan["dry_run_count"] == 1
+        assert not any(e.rpc_name == "upload.getFile" for e in cluster.state.audit_log)
+        finished = runner.run(
+            [*args, "--continue", "--json"], env=env, check=True
+        ).json()["completed"][0]
+        assert finished["resumed_bytes"] == committed > 0
