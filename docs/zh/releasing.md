@@ -73,7 +73,7 @@
 | `tdl-next-linux-arm64-gnu` | `linux` / `arm64` / `glibc` | `bin/tdln` |
 | `tdl-next-windows-x64` | `win32` / `x64` | `bin/tdln.exe` |
 
-`npm-publish.yml` 会严格校验 `tag` 是否为稳定版 `vX.Y.Z` 的 GitHub Release（既不是草稿，也不是预发布），然后下载 `tdln_*`，校验 `tdln_checksums.txt`，用 `scripts/stage-npm.py` 暂存各个包，在 Linux x64 上对 `bin/tdln.js` 做冒烟测试，先发布尚未发布的平台包、再发布 `tdl-next`，最后等待 registry 同步完成。发布任务串行执行。对每个包单独检查当前 `latest` 版本，旧版本使用 `backfill` 标签补发，保留原有的 `latest`。查询版本失败时会停止发布。重新运行 `gh workflow run npm-publish.yml -f tag=v0.1.0`（或 `-f dry_run=true`）会安全地跳过已经发布的版本。以后如果新增平台包，需要由已通过 2FA 认证的所有者运行一次 `scripts/npm-bootstrap.sh`，创建该包并注册 `npm trust github`。
+`npm-publish.yml` 会严格校验 `tag` 是否为稳定版 `vX.Y.Z` 的 GitHub Release（既不是草稿，也不是预发布），然后下载 `tdln_*`，校验 `tdln_checksums.txt`，用 `scripts/stage-npm.py` 暂存各个包，在 Linux x64 上对 `bin/tdln.js` 做冒烟测试，先发布尚未发布的平台包、再发布 `tdl-next`，最后等待 registry 同步完成。发布任务串行执行。对每个包单独检查当前 `latest` 版本，旧版本使用 `backfill` 标签补发，保留原有的 `latest`。查询版本失败时会停止发布。重新运行 `gh workflow run npm-publish.yml -f tag=v0.1.0`（或 `-f dry_run=true`）会安全地跳过已经发布的版本。新增平台包时，先暂存稳定版，再由已通过 2FA 认证的所有者使用 npm 11.15+ 和 `jq` 运行 `scripts/npm-bootstrap.sh`。脚本会先校验所有待发布包的名称和稳定版本号，确认版本一致后再发布并注册 `npm trust github`。
 
 ## 发布后验证
 

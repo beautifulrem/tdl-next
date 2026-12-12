@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One-time npm trusted-publishing bootstrap for tdl-next (run by a package owner).
+# One-time npm trusted-publishing bootstrap for tdl-next (requires npm and jq).
 #
 # npm only lets you attach a trusted publisher to a package that already exists, and
 # `npm trust` needs an interactive login with 2FA. This script therefore:
@@ -34,6 +34,10 @@ if ! printf '11.15.0\n%s\n' "$npm_ver" | sort -V -C; then
   echo "npm >= 11.15.0 is required for 'npm trust' (found $npm_ver)." >&2
   exit 1
 fi
+if ! command -v jq >/dev/null; then
+  echo "jq is required to validate the staged packages." >&2
+  exit 1
+fi
 
 if ! user="$(npm whoami 2>/dev/null)"; then
   echo "Not logged in to npm. Run 'npm login' first (an account with 2FA enabled)." >&2
@@ -42,6 +46,8 @@ fi
 echo "npm user: $user"
 
 echo "== 1/2 First publish of packages missing from the registry"
+missing=()
+version=""
 for pkg in "${PACKAGES[@]}"; do
   dir="$STAGE_DIR/$pkg"
   if view_out="$(npm view "$pkg" name 2>&1)"; then
@@ -56,11 +62,26 @@ for pkg in "${PACKAGES[@]}"; do
     echo "$dir/package.json not found; stage packages first (see header)." >&2
     exit 1
   fi
-  # A first publish always becomes `latest`. npm >= 11 refuses pre-release versions
-  # without an explicit --tag, so pass it explicitly.
-  echo "Publishing $pkg (dist-tag: latest)..."
-  npm publish "$dir" --access public --tag latest
+  if ! staged="$(jq -er --arg pkg "$pkg" 'select(.name == $pkg) | .version | strings' "$dir/package.json")" ||
+    [[ ! "$staged" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+    echo "Expected a stable version of $pkg in $dir/package.json." >&2
+    exit 1
+  fi
+  if [[ -n "$version" && "$version" != "$staged" ]]; then
+    echo "All packages being published must use the same version." >&2
+    exit 1
+  fi
+  version="$staged"
+  missing+=("$pkg")
 done
+
+# Validate every missing package before the first registry write.
+if (( ${#missing[@]} )); then
+  for pkg in "${missing[@]}"; do
+    echo "Publishing $pkg@$version..."
+    npm publish "$STAGE_DIR/$pkg" --access public
+  done
+fi
 
 echo "== 2/2 Trust $REPO / $WORKFLOW as the publisher"
 for pkg in "${PACKAGES[@]}"; do
