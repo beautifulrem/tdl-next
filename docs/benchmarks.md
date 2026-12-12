@@ -60,7 +60,7 @@ Filter subsets when iterating on a specific subsystem:
 |---|---:|---:|---:|---:|---:|
 | 4 GiB download (`8,192 × 512 KiB`, first and last 4 KiB sampled) | 3,056.2 ms | 4,000.7 ms | 1,340.2 MiB/s | 0.67 s | 23.5 MiB |
 | 1 GiB download (`BoundedDiskWriter` + SHA-256) | 1,778.6 ms | 2,514.1 ms | 575.7 MiB/s | 1.66 s | 16.2 MiB |
-| 1 GiB upload (`BoundedDiskReader` + `saveBigFilePart`) | 55.5 ms | 61.6 ms | 18,466.1 MiB/s | 0.41 s | 15.9 MiB |
+| 1 GiB upload (positional reads + `saveBigFilePart`) | 55.5 ms | 61.6 ms | 18,466.1 MiB/s | 0.41 s | 15.9 MiB |
 | 64 MiB encrypted MTProto 2.0 loopback | 155.9 ms | 189.2 ms | 410.7 MiB/s | 7.04 s | 93.2 MiB |
 | Multi-DC concurrent download (`DC1` + `DC2 media_only`) | 85.5 ms | 103.0 ms | 374.1 MiB/s | 7.04 s | 69.4 MiB |
 | 30 mixed files (`32 KiB` to `64 MiB`) | 245.3 ms | 254.1 ms | 655.8 MiB/s | 0.70 s | 22.2 MiB |
@@ -74,7 +74,7 @@ The historical resume row used the full 16 MiB file size. The current benchmark 
 
 ## Key architectural optimizations
 
-- **Positional disk I/O & zero-copy upload buffers:** `BoundedDiskWriter` uses `pwrite` (`write_all_at`) without seek locks, `BoundedDiskReader` reuses a single file handle with `read_at` / `seek_read`, and first-attempt upload parts move 512 KiB buffers without cloning.
+- **Positional disk I/O & zero-copy upload buffers:** On Unix, `BoundedDiskWriter` uses `write_all_at` without seek locks. Uploads use `disk::read_part_at_file` with a shared file handle and positional reads on Unix and Windows. The first attempt moves each 512 KiB buffer without cloning.
 - **Batched SQLite WAL & cached statements:** `StorageHandle` caches prepared SQL statements, coalesces chunk-bitmap updates in memory between WAL flushes, caches sidecar permission checks, and batches multi-task resume lookups.
 - **Pooled CDN sessions & hash cache:** `CdnClient` pools encrypted CDN connections per `(dc_id, addr, proxy)`, decrypts AES-256-CTR in place, and caches `FileHash` ranges across 512 KiB chunks.
 - **Linear-time CJK/emoji truncation & event coalescing:** `tdl-core::text` accumulates grapheme widths in a single pass and `tdl-tui` drains batched worker updates per frame, keeping 100-task redraws well within a 16.67 ms (60 fps) budget.

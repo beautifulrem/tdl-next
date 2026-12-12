@@ -60,7 +60,7 @@
 ## 传输引擎与前端（`tdl-engine`、`tdl-serve`、`tdl-tui`、`tdl-cli`）
 
 - **自适应调度（`scheduler/`、`adaptive.rs`、`rate_limit.rs`）**：同时执行 `--limit`、`--threads`、`--pool` 和 Telegram `appConfig` 的上限。AIMD 控制器借助 EWMA RTT 跟踪调整每个 DC 的并发数，`CooldownRegistry` 分别按 DC 和 peer 记录 `FLOOD_WAIT` 窗口（单个分块遇到几次 `FLOOD_WAIT` 后放弃，而针对非会员的限速 `FLOOD_PREMIUM_WAIT` 总是等待后继续），`plan_gap_chunks` 在续传时只拉取缺失的字节范围。
-- **有界磁盘 I/O（`disk/`、`transfer_lock.rs`）**：协调单实例传输锁（`tdln.transfer.lock`），按偏移位置（Unix 上用 `pwrite`，Windows 上先 `seek` 再 `write_all`）把分块写入 `<filename>.part`（文件名接近 255 字节时改用 `.tdln.<uuid>.part`），防止多次批量运行之间出现重复的目标路径冲突，执行 `fsync`，再次校验 `SafePath`、文件身份和长度，最后原子地重命名到目标位置。已知大小的下载会在同一个 SQLite 事务中保存分块 CRC32 和进度位图。续传前会重新读取有校验值的区间，损坏的分块重新下载。如果文件已改名但任务尚未标记完成，启动恢复时也会核对这些分块。旧版没有分块校验值的区间仍按文件长度和文件头校验。只有写完文件才会同步到磁盘，断电仍可能丢失进度。
+- **有界磁盘 I/O（`disk/`、`transfer_lock.rs`）**：协调单实例传输锁（`tdln.transfer.lock`），按偏移位置（Unix 上用 `pwrite`，Windows 上先 `seek` 再 `write_all`）把分块写入 每个任务专用的 `.tdln.<32 位十六进制任务 ID>.part`（恢复旧任务时也支持 `<filename>.part`），防止多次批量运行之间出现重复的目标路径冲突，执行 `fsync`，再次校验 `SafePath`、文件身份和长度，最后原子地重命名到目标位置。已知大小的下载会在同一个 SQLite 事务中保存分块 CRC32 和进度位图。续传前会重新读取有校验值的区间，损坏的分块重新下载。如果文件已改名但任务尚未标记完成，启动恢复时也会核对这些分块。旧版没有分块校验值的区间仍按文件长度和文件头校验。只有写完文件才会同步到磁盘，断电仍可能丢失进度。
 - **事件总线与界面（`events.rs`）**：把合并后的 `EngineEvent` 更新广播给 `tdl-cli` 的行内进度和 `tdl-tui`（`state/`、`worker/`）；`tdl-serve`（`server.rs`、`stream.rs`、`cache.rs`）则以按块的 singleflight 合并方式串流白名单内的媒体。
 
 ## 另请参阅

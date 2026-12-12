@@ -62,7 +62,7 @@ cargo build --release --locked --manifest-path benches/rust_baseline/Cargo.toml 
 |---|---:|---:|---:|---:|---:|
 | 4 GiB 下载（`8,192 × 512 KiB`，抽查首尾各 4 KiB） | 3,056.2 ms | 4,000.7 ms | 1,340.2 MiB/s | 0.67 s | 23.5 MiB |
 | 1 GiB 下载（`BoundedDiskWriter` + SHA-256） | 1,778.6 ms | 2,514.1 ms | 575.7 MiB/s | 1.66 s | 16.2 MiB |
-| 1 GiB 上传（`BoundedDiskReader` + `saveBigFilePart`） | 55.5 ms | 61.6 ms | 18,466.1 MiB/s | 0.41 s | 15.9 MiB |
+| 1 GiB 上传（按偏移读取 + `saveBigFilePart`） | 55.5 ms | 61.6 ms | 18,466.1 MiB/s | 0.41 s | 15.9 MiB |
 | 64 MiB 加密 MTProto 2.0 本地回环 | 155.9 ms | 189.2 ms | 410.7 MiB/s | 7.04 s | 93.2 MiB |
 | 多 DC 并发下载（`DC1` + `DC2 media_only`） | 85.5 ms | 103.0 ms | 374.1 MiB/s | 7.04 s | 69.4 MiB |
 | 30 个混合文件（`32 KiB` 至 `64 MiB`） | 245.3 ms | 254.1 ms | 655.8 MiB/s | 0.70 s | 22.2 MiB |
@@ -76,7 +76,7 @@ cargo build --release --locked --manifest-path benches/rust_baseline/Cargo.toml 
 
 ## 关键架构优化
 
-- **按偏移读写的磁盘 I/O 与零拷贝上传缓冲区**：`BoundedDiskWriter` 使用 `pwrite`（`write_all_at`），无需 seek 锁；`BoundedDiskReader` 通过 `read_at` / `seek_read` 复用同一个文件句柄；首次尝试上传的分片直接移动 512 KiB 缓冲区，不做克隆。
+- **按偏移读写的磁盘 I/O 与零拷贝上传缓冲区**：Unix 上的 `BoundedDiskWriter` 使用 `write_all_at`，无需 seek 锁。上传时，`disk::read_part_at_file` 在 Unix 和 Windows 上复用同一个文件句柄，按偏移读取分片。首次尝试上传的分片直接移动 512 KiB 缓冲区，不做克隆。
 - **批量化 SQLite WAL 与语句缓存**：`StorageHandle` 缓存预编译的 SQL 语句，在两次 WAL 刷写之间于内存中合并分块位图更新，缓存 sidecar 文件的权限检查结果，并批量执行多任务的续传查询。
 - **CDN 会话池与哈希缓存**：`CdnClient` 按 `(dc_id, addr, proxy)` 池化加密的 CDN 连接，原地解密 AES-256-CTR，并跨 512 KiB 分块缓存 `FileHash` 范围。
 - **线性时间的 CJK/emoji 截断与事件合并**：`tdl-core::text` 单次遍历累加字素宽度，`tdl-tui` 每帧批量取出 worker 的更新，让 100 个任务的重绘耗时稳稳控制在 16.67 ms（60 fps）的预算之内。
