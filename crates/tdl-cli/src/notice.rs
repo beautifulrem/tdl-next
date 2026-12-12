@@ -164,7 +164,7 @@ impl NoticeRun {
                 .map_or(0, |d| d.as_secs());
             let pending_at_start = state.pending(notifier.current(), now);
             let check_child = if state.check_due(now) {
-                spawn_check(&app_owned, &notifier)
+                spawn_check(&app_owned)
             } else {
                 None
             };
@@ -326,7 +326,7 @@ pub(crate) fn app_for_update(app: &AppConfig) -> AppConfig {
 /// Starts the daily check in a detached copy of this binary with no terminal attached: in
 /// its own process group, so `Ctrl-C` at the shell never reaches it, and with null stdio, so
 /// nothing waits on it.
-fn spawn_check(app: &AppConfig, notifier: &UpdateNotifier) -> Option<Child> {
+fn spawn_check(app: &AppConfig) -> Option<Child> {
     let exe = std::env::current_exe().ok()?;
     let check_app = app_for_update(app);
     let request = Zeroizing::new(serde_json::to_vec(&CheckRequest::from_app(&check_app)).ok()?);
@@ -355,9 +355,6 @@ fn spawn_check(app: &AppConfig, notifier: &UpdateNotifier) -> Option<Child> {
         let _ = child.wait();
         return None;
     }
-    // Mark only after the request is fully written and stdin is closed, so a failed IPC
-    // attempt cannot suppress the next daily check.
-    notifier.mark_check_started();
     Some(child)
 }
 
@@ -386,7 +383,9 @@ pub(crate) async fn run_check_child() {
         env!("CARGO_PKG_VERSION"),
         InstallChannel::Standalone,
     );
-    notifier.refresh(&CancelToken::new()).await;
+    // Only a child that received the entire request may claim the daily check.
+    // Concurrent commands may have read the same stale cache before spawning.
+    notifier.refresh_if_due(&CancelToken::new()).await;
 }
 
 /// The notice block: a headline, then the channel's update command (when `tdln` cannot

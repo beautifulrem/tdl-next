@@ -74,6 +74,33 @@ async fn release_notices_read_only_the_latest_stable_release() {
 }
 
 #[tokio::test]
+async fn concurrent_release_checks_share_one_request() {
+    let srv = MockUpdateServer::start(false).await;
+    srv.set_tag("v0.2.0").await;
+    let tmp = tempdir().expect("tempdir");
+    let app = AppConfig {
+        data_dir: tmp.path().to_owned(),
+        update_base_url: Some(srv.base_url().to_string()),
+        ..AppConfig::default()
+    };
+    let cli = UpdateNotifier::new(app.clone(), "0.1.6", InstallChannel::Standalone);
+    let tui = UpdateNotifier::new(app, "0.1.6", InstallChannel::Cargo);
+    let canceled = CancelToken::new();
+    canceled.cancel();
+    assert!(!cli.refresh_if_due(&canceled).await);
+    assert!(cli.check_due() && tui.check_due());
+    let cancel = CancelToken::new();
+    let (first, second) = tokio::join!(cli.refresh_if_due(&cancel), tui.refresh_if_due(&cancel));
+    assert_ne!(first, second, "exactly one process should claim the check");
+    assert_eq!(cli.state().latest.as_deref(), Some("0.2.0"));
+    assert!(!tui.refresh_if_due(&cancel).await);
+    assert_eq!(
+        srv.requested_paths().await,
+        ["/repos/beautifulrem/tdl-next/releases/latest"]
+    );
+}
+
+#[tokio::test]
 async fn update_check_falls_back_to_newest_prerelease_when_latest_404s() {
     let app = AppConfig::default();
     let cancel = CancelToken::new();

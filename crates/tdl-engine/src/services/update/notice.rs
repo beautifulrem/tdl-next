@@ -382,15 +382,40 @@ impl UpdateNotifier {
         NoticeState::load(&self.state_path)
     }
 
-    /// Whether a check should run now.
+    /// Whether a check is currently due. Use [`Self::refresh_if_due`] to run it.
     pub fn check_due(&self) -> bool {
         self.applies() && self.state().check_due(unix_now())
     }
 
-    /// Notes that a check is starting, so other processes wait for its result.
+    /// Records the start of an externally coordinated check.
     pub fn mark_check_started(&self) {
         let now = unix_now();
         NoticeState::update(&self.state_path, |s| s.started_at = now);
+    }
+
+    /// Run the daily check only if this process claims it. The lock protects
+    /// the deadline check and the start timestamp, never the HTTP request.
+    pub async fn refresh_if_due(&self, cancel: &CancelToken) -> bool {
+        if !self.applies() || cancel.is_cancelled() {
+            return false;
+        }
+        let path = self.state_path.clone();
+        let claimed = tokio::task::spawn_blocking(move || {
+            NoticeState::update_if(&path, |state| {
+                let now = unix_now();
+                if !state.check_due(now) {
+                    return false;
+                }
+                state.started_at = now;
+                true
+            })
+        })
+        .await;
+        if !matches!(claimed, Ok(Ok(true))) {
+            return false;
+        }
+        self.refresh(cancel).await;
+        true
     }
 
     /// Runs one check and records its outcome; a canceled check records nothing.

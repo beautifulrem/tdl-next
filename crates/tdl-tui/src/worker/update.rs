@@ -28,19 +28,9 @@ pub(super) async fn offer_update(
     {
         send_offer(&notifier, &notice, &tx).await;
     }
-    let check_due = run_blocking_notifier(&notifier, |n| {
-        if !n.check_due() {
-            return false;
-        }
-        n.mark_check_started();
-        true
-    })
-    .await
-    .unwrap_or(false);
-    if !check_due {
+    if !notifier.refresh_if_due(&cancel).await {
         return;
     }
-    notifier.refresh(&cancel).await;
     if let Some(notice) = run_blocking_notifier(&notifier, |n| n.pending())
         .await
         .flatten()
