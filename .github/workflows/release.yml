@@ -30,12 +30,8 @@ concurrency:
     github.event.workflow_run.head_branch == 'main' &&
     github.event.workflow_run.head_repository.full_name == github.repository &&
     'nightly' || format('ignored-{0}', github.run_id)) }}
-  cancel-in-progress: >-
-    ${{ github.event_name == 'workflow_run' &&
-    github.event.workflow_run.event == 'push' &&
-    github.event.workflow_run.conclusion == 'success' &&
-    github.event.workflow_run.head_branch == 'main' &&
-    github.event.workflow_run.head_repository.full_name == github.repository }}
+  # Let a running publish finish replacing the rolling assets.
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -229,7 +225,15 @@ jobs:
             PRERELEASE="true"
             GHCR_TAGS="${IMAGE_REPO}:edge"
             OCI_VERSION="nightly-${TARGET_SHA:0:7}"
-            if git rev-parse -q --verify refs/tags/nightly >/dev/null 2>&1 \
+            # The release token cannot publish a different set of workflows.
+            # Check before moving the tag so it stays paired with its assets.
+            TESTED_WORKFLOWS="$(git rev-parse --verify "${TARGET_SHA}:.github/workflows")"
+            MAIN_WORKFLOWS="$(git rev-parse --verify refs/remotes/origin/main:.github/workflows)"
+            if [[ "$TESTED_WORKFLOWS" != "$MAIN_WORKFLOWS" ]]; then
+              echo "::notice::Skipping nightly publish: workflows on main have changed since ${TARGET_SHA}"
+              MODE="stale-nightly"
+              SHOULD_PUBLISH="false"
+            elif git rev-parse -q --verify refs/tags/nightly >/dev/null 2>&1 \
               && git merge-base --is-ancestor "$TARGET_SHA" refs/tags/nightly \
               && [[ "$(git rev-parse 'refs/tags/nightly^{commit}')" != "$TARGET_SHA" ]]; then
               echo "::notice::Skipping nightly publish: ${TARGET_SHA} is older than existing nightly tag"

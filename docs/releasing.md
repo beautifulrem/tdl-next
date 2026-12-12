@@ -37,7 +37,7 @@ How **tdl-next** (`tdln`) releases are versioned, built, attested, and published
 ## Release pipeline (`release.yml`)
 
 `release.yml` runs on three triggers:
-- **Push to `main` (after `ci` succeeds via `workflow_run`):** Builds the exact tested commit, force-updates the rolling `nightly` tag and GitHub Pre-release with fresh 5-platform archives, `tdln_checksums.txt`, and SLSA provenance, and pushes `ghcr.io/beautifulrem/tdl-next:edge`. Never dispatches `npm-publish.yml`.
+- **Push to `main` (after `ci` succeeds via `workflow_run`):** Builds the exact tested commit, force-updates the rolling `nightly` tag and GitHub Pre-release with fresh 5-platform archives, `tdln_checksums.txt`, and SLSA provenance, and pushes `ghcr.io/beautifulrem/tdl-next:edge`. Never dispatches `npm-publish.yml`. An in-progress publication finishes before another one starts. If the tested commit predates the current nightly or its workflows differ from `main` at checkout, the tag and assets stay unchanged.
 - **Push of a `v*` tag:** Publishes a tagged GitHub Release (`prerelease` if the tag contains `-`, otherwise `latest`), SLSA provenance, and GHCR images (`:vX.Y.Z` plus `:latest` for stable tags). Dispatches `npm-publish.yml` **only** for stable `vX.Y.Z` tags.
 - **Manual `workflow_dispatch`:** Executes build, checksum, and container smoke checks as a dry run without publishing.
 

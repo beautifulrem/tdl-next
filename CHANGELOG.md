@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Nightly releases finish publishing before the next run starts. An older set of workflow files now stops a stale build from moving the tag ahead of its release assets.
 - Backfilling an older npm release uses a separate `backfill` dist-tag for each affected package and preserves `latest`.
 - The TUI benchmark reports frame timing across all measured runs and excludes warmup frames. Stale benchmark binaries without frame samples now prompt a rebuild.
 - Managed updates keep the requested version in Docker and forced-update commands. For an exact release on Homebrew, the updater points to the matching release archive.
