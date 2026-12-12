@@ -154,7 +154,8 @@ pub(super) struct MockClusterShared {
     pub(super) channel_linked_chats: RwLock<HashMap<i64, i64>>,
     pub(super) forum_topics: RwLock<HashMap<i64, Vec<MockForumTopicSpec>>>,
     pub(super) channel_participants: RwLock<HashMap<(i64, String), Vec<i64>>>,
-    pub(super) chat_participants: RwLock<HashMap<i64, Vec<i64>>>,
+    /// An explicit `None` models Telegram withholding a basic group's member list.
+    pub(super) chat_participants: RwLock<HashMap<i64, Option<Vec<i64>>>>,
     pub(super) blocked_peers: RwLock<Vec<(i32, i64)>>,
     pub(super) sent_records: Mutex<Vec<MockSentRecord>>,
     pub(super) uploaded_parts: Mutex<HashMap<i64, HashMap<i32, Vec<u8>>>>,

@@ -380,13 +380,15 @@ async fn handle_get_full_chat(
     };
     let chats = vec![build_tl_chat(chat_spec)];
     drop(chats_map);
-    let uids = shared
+    let roster = shared
         .chat_participants
         .read()
         .await
         .get(&req.chat_id)
         .cloned()
-        .unwrap_or_default();
+        .unwrap_or_else(|| Some(Vec::new()));
+    let hidden = roster.is_none();
+    let uids = roster.unwrap_or_default();
     let users_map = shared.users.read().await;
     let bot_ids = shared.bot_user_ids.read().await;
     let self_ids = shared.user_is_self_ids.read().await;
@@ -423,11 +425,18 @@ async fn handle_get_full_chat(
             has_welcome_messages: false,
             id: req.chat_id,
             about: String::new(),
-            participants: tl::enums::ChatParticipants::Participants(tl::types::ChatParticipants {
-                chat_id: req.chat_id,
-                participants,
-                version: 1,
-            }),
+            participants: if hidden {
+                tl::enums::ChatParticipants::Forbidden(tl::types::ChatParticipantsForbidden {
+                    chat_id: req.chat_id,
+                    self_participant: None,
+                })
+            } else {
+                tl::enums::ChatParticipants::Participants(tl::types::ChatParticipants {
+                    chat_id: req.chat_id,
+                    participants,
+                    version: 1,
+                })
+            },
             chat_photo: None,
             notify_settings: empty_notify_settings(),
             exported_invite: None,

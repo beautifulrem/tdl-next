@@ -357,7 +357,16 @@ impl MockTelegramCluster {
             .chat_participants
             .write()
             .await
-            .insert(chat_id, user_ids);
+            .insert(chat_id, Some(user_ids));
+    }
+
+    /// Returns `chatParticipantsForbidden` until a visible membership is seeded.
+    pub async fn hide_chat_participants(&self, chat_id: i64) {
+        self.shared
+            .chat_participants
+            .write()
+            .await
+            .insert(chat_id, None);
     }
 
     /// Seeds a blocked peer (`kind`: `1` = User, `2` = Chat, `3` = Channel).

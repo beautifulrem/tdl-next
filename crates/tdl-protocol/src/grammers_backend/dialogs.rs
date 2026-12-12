@@ -367,7 +367,7 @@ impl GrammersBackend {
                     self.config.reconnect_timeout,
                 )
                 .await?;
-                filter_chat_users(full, &filter, &mut seen_user_ids, &mut out);
+                filter_chat_users(full, &filter, &mut seen_user_ids, &mut out)?;
             }
             PeerIdKind::User => {}
         }
@@ -550,12 +550,12 @@ fn filter_chat_users(
     filter: &ParticipantFilter,
     seen_user_ids: &mut HashSet<i64>,
     out: &mut Vec<UserSummary>,
-) {
+) -> Result<(), ProtocolError> {
     if matches!(
         filter,
         ParticipantFilter::Kicked { .. } | ParticipantFilter::Banned { .. }
     ) {
-        return;
+        return Ok(());
     }
     let admins_only = matches!(filter, ParticipantFilter::Admins);
     let allowed_ids: HashSet<i64> = match full.full_chat {
@@ -571,12 +571,16 @@ fn filter_chat_users(
                     }
                 })
                 .collect(),
-            tl::enums::ChatParticipants::Forbidden(_) => HashSet::new(),
+            tl::enums::ChatParticipants::Forbidden(_) => {
+                return Err(ProtocolError::PermissionDenied(
+                    "the basic group's participant list is hidden".into(),
+                ));
+            }
         },
         _ => HashSet::new(),
     };
     if allowed_ids.is_empty() {
-        return;
+        return Ok(());
     }
     let mut users = Vec::new();
     push_new_users(
@@ -609,6 +613,7 @@ fn filter_chat_users(
         }
         ParticipantFilter::Kicked { .. } | ParticipantFilter::Banned { .. } => {}
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -967,7 +972,8 @@ mod tests {
             &ParticipantFilter::Default,
             &mut HashSet::new(),
             &mut out,
-        );
+        )
+        .expect("visible members");
         assert_eq!(out.iter().map(|u| u.id).collect::<Vec<_>>(), vec![1, 2]);
 
         let mut bots = Vec::new();
@@ -976,7 +982,8 @@ mod tests {
             &ParticipantFilter::Bots,
             &mut HashSet::new(),
             &mut bots,
-        );
+        )
+        .expect("visible bots");
         assert_eq!(bots.iter().map(|u| u.id).collect::<Vec<_>>(), vec![2]);
 
         let mut admins = Vec::new();
@@ -985,7 +992,8 @@ mod tests {
             &ParticipantFilter::Admins,
             &mut HashSet::new(),
             &mut admins,
-        );
+        )
+        .expect("visible admins");
         assert_eq!(admins.iter().map(|u| u.id).collect::<Vec<_>>(), vec![1]);
 
         let forbidden =
@@ -994,12 +1002,13 @@ mod tests {
                 self_participant: None,
             });
         let mut forbidden_out = Vec::new();
-        filter_chat_users(
+        let result = filter_chat_users(
             test_messages_chat_full(forbidden, users),
             &ParticipantFilter::Default,
             &mut HashSet::new(),
             &mut forbidden_out,
         );
+        assert!(matches!(result, Err(ProtocolError::PermissionDenied(_))));
         assert!(forbidden_out.is_empty());
     }
 

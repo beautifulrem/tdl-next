@@ -117,6 +117,27 @@ async fn basic_group_exports_creator_and_bot_buckets() {
         serde_json::from_slice(&std::fs::read(output).expect("read")).expect("json");
     assert_eq!(json["bots"][0]["id"], 4201);
     assert_eq!(json["admins"][0]["id"], 1001);
+
+    let users = |name: &str| ChatUsersOptions {
+        chat: "-3101".into(),
+        output: tmp.path().join(name),
+        raw: false,
+    };
+    cluster.hide_chat_participants(3101).await;
+    let hidden = engine
+        .export_users(users("hidden.json"), engine.cancel_token())
+        .await
+        .expect("hidden");
+    assert_eq!(hidden.skipped_buckets, ["users", "admins", "bots"]);
+
+    cluster.seed_chat_participants(3101, vec![1001]).await;
+    let visible = engine
+        .export_users(users("visible.json"), engine.cancel_token())
+        .await
+        .expect("visible");
+    assert_eq!(visible.users_count, 1);
+    assert_eq!(visible.bots_count, 0);
+    assert!(visible.skipped_buckets.is_empty());
     engine.shutdown().await.expect("shutdown");
     backend.shutdown().await;
 }
