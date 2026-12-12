@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Album uploads can be retried after preparation fails or is interrupted. Duplicate-send protection begins only when the prepared album is ready for delivery.
 - `dl --desc` and `fwd --desc` order messages across chats in both previews and execution. Forwarded albums stay together at their highest message ID.
 - The Node launcher respects an explicit npm, pnpm, Bun or Yarn choice when suggesting update commands, including in hoisted package layouts.
 - The installers and updater identify the three legacy `tdl` releases before downloading and explain how to run them separately.

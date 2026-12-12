@@ -86,6 +86,15 @@ pub trait MtprotoBackend: Send + Sync {
     /// Sends a text message (`messages.sendMessage`).
     async fn send_text_message(&self, req: SendTextRequest) -> Result<Vec<i32>, ProtocolError>;
 
+    /// Convert uploaded album parts into hosted media without sending messages.
+    /// Backends that can submit the original request directly return `None`.
+    async fn prepare_media_album(
+        &self,
+        _req: &SendMediaRequest,
+    ) -> Result<Option<SendExistingMediaRequest>, ProtocolError> {
+        Ok(None)
+    }
+
     /// Sends uploaded media items or albums to `req.target`.
     async fn send_media(&self, req: SendMediaRequest) -> Result<Vec<i32>, ProtocolError>;
 

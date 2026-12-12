@@ -527,6 +527,16 @@ async fn upload_and_send_batch(
         silent: false,
         items: descriptors,
     };
+    // Preparing the hosted media cannot deliver an album. A failure or
+    // interruption here is safe to retry without a pending delivery record.
+    let album = if in_album {
+        retry_on_flood_and_slowmode(engine, ctx.target_peer, cancel, || {
+            engine.backend().prepare_media_album(&send_req)
+        })
+        .await?
+    } else {
+        None
+    };
     // Make an interrupted send visible even if the process never gets to
     // persist Telegram's reply. The batch lock covers both receipt writes.
     let mut record = UploadIdemRecord {
@@ -548,7 +558,10 @@ async fn upload_and_send_batch(
     let uncertain = AtomicBool::new(false);
     let send = retry_on_flood_and_slowmode(engine, ctx.target_peer, cancel, || async {
         uncertain.store(true, Ordering::Relaxed);
-        let result = engine.backend().send_media(send_req.clone()).await;
+        let result = match &album {
+            Some(req) => engine.backend().send_existing_media(req.clone()).await,
+            None => engine.backend().send_media(send_req.clone()).await,
+        };
         if matches!(
             &result,
             Err(ProtocolError::PermissionDenied(_)

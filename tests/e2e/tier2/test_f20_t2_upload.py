@@ -259,6 +259,64 @@ def test_interrupted_send_requires_a_deliberate_restart(
         assert len(cluster.state.sent_media) == 1
 
 
+@pytest.mark.parametrize("method", ["messages.uploadMedia", "messages.sendMultiMedia"])
+def test_album_retry_distinguishes_preparation_from_uncertain_delivery(
+    runner: TdlRunner, sandbox: Sandbox, method: str
+) -> None:
+    folder = sandbox.workdir / "retry-album"
+    first, _ = write_media_file(folder / "first.bin", 8192, seed=10)
+    second, _ = write_media_file(folder / "second.bin", 8192, seed=11)
+    args = ["up", "-p", str(folder), "-c", "testchannel", "--group", "--rm"]
+    with MultiDcMockCluster() as cluster:
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        cluster.faults.add_rule(
+            FaultRule(rpc_name=method, error_code=500, error_message="INTERNAL")
+        )
+        failed = runner.run(args, env=env)
+        assert failed.returncode != 0
+        assert not cluster.state.sent_media
+        assert first.is_file() and second.is_file()
+        retry = runner.run(args, env=env)
+        if method == "messages.uploadMedia":
+            retry.assert_ok()
+            assert [m["rpc"] for m in cluster.state.sent_media] == [
+                "messages.sendMultiMedia"
+            ]
+            assert not first.exists() and not second.exists()
+        else:
+            assert retry.returncode != 0 and "--restart" in retry.stderr
+            assert not cluster.state.sent_media
+            assert first.is_file() and second.is_file()
+
+
+def test_interrupted_album_preparation_allows_normal_retry(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    folder = sandbox.workdir / "stalled-album"
+    for name in ["a.bin", "b.bin"]:
+        write_media_file(folder / name, 8192, seed=13)
+    args = ["up", "-p", str(folder), "-c", "testchannel", "--group"]
+    with MultiDcMockCluster() as cluster:
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        cluster.faults.inject_stall("messages.uploadMedia", stall_seconds=15, times=1)
+        proc = runner.spawn(args, env=env)
+        try:
+            deadline = time.monotonic() + 10
+            while not any(
+                e.rpc_name == "messages.uploadMedia" for e in cluster.state.audit_log
+            ):
+                assert proc.poll() is None and time.monotonic() < deadline
+                time.sleep(0.02)
+        finally:
+            runner.kill_and_collect(proc, sig=signal.SIGKILL)
+        cluster.faults.clear()
+        assert not cluster.state.sent_media
+        runner.run(args, env=env, check=True)
+        assert [m["rpc"] for m in cluster.state.sent_media] == [
+            "messages.sendMultiMedia"
+        ]
+
+
 def test_f20_t2_rm_preserves_local_files_when_send_fails_single_and_group(
     runner: TdlRunner, sandbox: Sandbox
 ) -> None:

@@ -5,7 +5,7 @@ use crate::error::ProtocolError;
 use crate::fileref::{extract_messages_from_tl, to_input_peer, to_tl_entities};
 use crate::takeout::wrap_with_takeout;
 use crate::types::{
-    FileLocation, ForwardRequest, HistoryQuery, MessageSummary, PeerRefData,
+    FileLocation, ForwardRequest, HistoryQuery, MessageSummary, PeerRefData, SendExistingMediaItem,
     SendExistingMediaRequest, SendMediaRequest, SendTextRequest, TakeoutSessionId,
     UploadedFileDescriptor,
 };
@@ -170,39 +170,35 @@ impl GrammersBackend {
         .await
     }
 
-    async fn prepare_album_items(
+    pub(super) async fn prepare_media_album_impl(
         &self,
-        peer: &tl::enums::InputPeer,
-        items: Vec<PreparedMediaItem>,
-    ) -> Result<Vec<tl::enums::InputSingleMedia>, ProtocolError> {
-        let mut multi = Vec::with_capacity(items.len());
-        for item in items {
-            let media = if matches!(
-                item.media,
-                tl::enums::InputMedia::UploadedPhoto(_)
-                    | tl::enums::InputMedia::UploadedDocument(_)
-            ) {
-                let uploaded = self
-                    .invoke_home(&tl::functions::messages::UploadMedia {
-                        business_connection_id: None,
-                        peer: peer.clone(),
-                        media: item.media,
-                    })
-                    .await?;
-                input_media_from_uploaded_media(uploaded)?
-            } else {
-                item.media
-            };
-            multi.push(tl::enums::InputSingleMedia::Media(
-                tl::types::InputSingleMedia {
-                    media,
-                    random_id: next_random_i64()?,
-                    message: item.caption,
-                    entities: item.entities,
-                },
-            ));
+        req: &SendMediaRequest,
+    ) -> Result<Option<SendExistingMediaRequest>, ProtocolError> {
+        if req.items.len() < 2 {
+            return Ok(None);
         }
-        Ok(multi)
+        let peer = to_input_peer(&req.target);
+        let mut items = Vec::with_capacity(req.items.len());
+        for item in &req.items {
+            let uploaded = self
+                .invoke_home(&tl::functions::messages::UploadMedia {
+                    business_connection_id: None,
+                    peer: peer.clone(),
+                    media: build_input_media(item.clone()),
+                })
+                .await?;
+            items.push(SendExistingMediaItem {
+                location: uploaded_media_location(uploaded)?,
+                caption: item.caption.clone(),
+                caption_entities: item.caption_entities.clone(),
+            });
+        }
+        Ok(Some(SendExistingMediaRequest {
+            target: req.target.clone(),
+            reply_to_topic_id: req.reply_to_topic_id,
+            silent: req.silent,
+            items,
+        }))
     }
 
     async fn send_media_items_impl(
@@ -216,7 +212,17 @@ impl GrammersBackend {
         let reply_to = build_input_reply_to(reply_to_topic_id);
 
         if items.len() > 1 {
-            let multi_media = self.prepare_album_items(&peer, items).await?;
+            let mut multi_media = Vec::with_capacity(items.len());
+            for item in items {
+                multi_media.push(tl::enums::InputSingleMedia::Media(
+                    tl::types::InputSingleMedia {
+                        media: item.media,
+                        random_id: next_random_i64()?,
+                        message: item.caption,
+                        entities: item.entities,
+                    },
+                ));
+            }
             let random_ids: Vec<i64> = multi_media
                 .iter()
                 .map(|tl::enums::InputSingleMedia::Media(m)| m.random_id)
@@ -282,6 +288,9 @@ impl GrammersBackend {
         &self,
         req: SendMediaRequest,
     ) -> Result<Vec<i32>, ProtocolError> {
+        if let Some(album) = self.prepare_media_album_impl(&req).await? {
+            return self.send_existing_media_impl(album).await;
+        }
         let items = req
             .items
             .into_iter()
@@ -452,9 +461,7 @@ fn build_input_media(mut desc: UploadedFileDescriptor) -> tl::enums::InputMedia 
     }
 }
 
-fn input_media_from_uploaded_media(
-    media: tl::enums::MessageMedia,
-) -> Result<tl::enums::InputMedia, ProtocolError> {
+fn uploaded_media_location(media: tl::enums::MessageMedia) -> Result<FileLocation, ProtocolError> {
     match media {
         tl::enums::MessageMedia::Photo(msg_media) => {
             let Some(tl::enums::Photo::Photo(photo)) = msg_media.photo else {
@@ -462,11 +469,13 @@ fn input_media_from_uploaded_media(
                     "messages.uploadMedia returned no photo".to_string(),
                 ));
             };
-            Ok(input_photo(
-                photo.id,
-                photo.access_hash,
-                photo.file_reference,
-            ))
+            Ok(FileLocation::Photo {
+                dc_id: photo.dc_id,
+                id: photo.id,
+                access_hash: photo.access_hash,
+                file_reference: photo.file_reference,
+                thumb_size: String::new(),
+            })
         }
         tl::enums::MessageMedia::Document(msg_media) => {
             let Some(tl::enums::Document::Document(document)) = msg_media.document else {
@@ -474,11 +483,13 @@ fn input_media_from_uploaded_media(
                     "messages.uploadMedia returned no document".to_string(),
                 ));
             };
-            Ok(input_document(
-                document.id,
-                document.access_hash,
-                document.file_reference,
-            ))
+            Ok(FileLocation::Document {
+                dc_id: document.dc_id,
+                id: document.id,
+                access_hash: document.access_hash,
+                file_reference: document.file_reference,
+                thumb_size: None,
+            })
         }
         _ => Err(ProtocolError::ProtocolViolation(
             "messages.uploadMedia returned unsupported media".to_string(),

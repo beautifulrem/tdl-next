@@ -396,6 +396,13 @@ impl MtprotoBackend for GrammersBackend {
         self.send_text_message_impl(req).await
     }
 
+    async fn prepare_media_album(
+        &self,
+        req: &SendMediaRequest,
+    ) -> Result<Option<SendExistingMediaRequest>, ProtocolError> {
+        self.prepare_media_album_impl(req).await
+    }
+
     async fn send_media(&self, req: SendMediaRequest) -> Result<Vec<i32>, ProtocolError> {
         self.send_media_impl(req).await
     }
