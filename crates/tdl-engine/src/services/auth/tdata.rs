@@ -90,14 +90,15 @@ pub(crate) async fn import_tdata(
 
     persist_snapshot_and_profile(
         engine,
-        ns,
         &app_profile,
         &snapshot,
-        Some(user_id),
-        None,
-        None,
-        None,
-        false,
+        tdl_protocol::AuthOutcome {
+            user_id,
+            username: None,
+            first_name: None,
+            last_name: None,
+            is_bot: false,
+        },
         now_ms,
     )
     .await?;

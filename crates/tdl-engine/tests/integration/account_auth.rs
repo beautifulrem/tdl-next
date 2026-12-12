@@ -89,6 +89,61 @@ fn write_synthetic_tdata(dir: &Path, passcode: &[u8], accounts: &[(u32, u64, i32
 }
 
 #[tokio::test]
+async fn login_completion_cannot_overwrite_an_account_saved_after_code_request() {
+    let cluster = MockTelegramCluster::start().await;
+    cluster
+        .configure_auth(|cfg| {
+            cfg.expected_phone_code = "12345".into();
+            cfg.user_id = 1001;
+        })
+        .await;
+    let (_tmp, engine, backend) = setup_engine_with_session(
+        cluster.build_unauthed_client_session(),
+        &cluster,
+        AppConfig::default(),
+    )
+    .await;
+    let token = engine
+        .login_code_start("+15550001001")
+        .await
+        .expect("request code");
+    let ns = Namespace::default();
+    let other = cluster.build_client_session();
+    let snapshot = other.export_snapshot();
+    engine
+        .storage()
+        .save_session_split_with_proxy(
+            engine.secrets(),
+            &ns,
+            &AppProfile::desktop(),
+            (Some(2002), None),
+            &snapshot,
+            100,
+        )
+        .await
+        .expect("other login completed");
+    let result = engine.login_code_complete(&token, "12345").await;
+    assert!(
+        matches!(&result, Err(EngineError::InvalidInput(msg)) if msg.contains("already signed in")),
+        "{result:?}"
+    );
+    let record = engine
+        .storage()
+        .get_namespace(&ns)
+        .await
+        .expect("profile")
+        .expect("present");
+    assert_eq!(record.user_id, Some(2002));
+    let credentials = engine
+        .secrets()
+        .load_account(&ns)
+        .expect("preserved credentials");
+    assert_eq!(credentials.user_id, Some(2002));
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
 async fn auth_phone_code_migrate_2fa_srp_and_relogin_guard() {
     let cluster = MockTelegramCluster::start().await;
     let secret_pwd = b"SuperSecret2FA!Pass";

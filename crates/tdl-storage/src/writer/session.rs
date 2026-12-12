@@ -368,7 +368,10 @@ fn save_session_split_in_tx(
     now_ms: i64,
 ) -> Result<(), StorageError> {
     let existing = query_namespace(tx, ns.as_str())?;
-
+    let replace_profile = session.mode != super::SessionWrite::Refresh;
+    session
+        .mode
+        .check_owner(ns, existing.as_ref().and_then(|rec| rec.user_id))?;
     let (rec, purge_stale_peers, purge_transfers, purge_upload_state) = match existing {
         Some(prev) => {
             let user_changed = session.user_id.is_some() && prev.user_id != session.user_id;
@@ -383,11 +386,10 @@ fn save_session_split_in_tx(
             let replaced_unknown_owner =
                 (auth_keys_changed && unknown_or_switched_owner) || unverified_anonymous_takeover;
             let purge_idem = switched_account
-                || ((session.overwrite_profile_fields || auth_keys_changed)
-                    && unknown_or_switched_owner)
+                || ((replace_profile || auth_keys_changed) && unknown_or_switched_owner)
                 || unverified_anonymous_takeover;
-            let purge_state = purge_idem || session.overwrite_profile_fields || auth_keys_changed;
-            let (username, first_name, last_name, is_bot) = if session.overwrite_profile_fields {
+            let purge_state = purge_idem || replace_profile || auth_keys_changed;
+            let (username, first_name, last_name, is_bot) = if replace_profile {
                 (
                     session.username.clone(),
                     session.first_name.clone(),
@@ -405,7 +407,7 @@ fn save_session_split_in_tx(
                     app_kind: session.app_kind.clone(),
                     api_id: session.api_id,
                     home_dc: session.home_dc,
-                    user_id: if session.overwrite_profile_fields || replaced_unknown_owner {
+                    user_id: if replace_profile || replaced_unknown_owner {
                         session.user_id
                     } else {
                         session.user_id.or(prev.user_id)
@@ -418,7 +420,7 @@ fn save_session_split_in_tx(
                     created_at_ms: prev.created_at_ms,
                     updated_at_ms: now_ms,
                 },
-                user_changed || session.overwrite_profile_fields || replaced_unknown_owner,
+                user_changed || replace_profile || replaced_unknown_owner,
                 purge_idem,
                 purge_state,
             )

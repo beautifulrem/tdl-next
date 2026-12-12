@@ -13,7 +13,7 @@ use crate::error::StorageError;
 use crate::handle::StorageHandle;
 use crate::models::{CachedPeerRecord, DcEndpointRecord};
 use crate::queries::{query_dc_endpoints, query_namespace, query_peers, query_updates_state};
-use crate::writer::PreparedSessionMeta;
+use crate::writer::{PreparedSessionMeta, SessionWrite};
 
 /// Non-secret session metadata split out of [`SessionSnapshot`] for SQLite persistence.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -236,6 +236,42 @@ impl StorageHandle {
             snapshot,
         )?;
 
+        self.persist_session(secrets, namespace, creds, meta, None, now_ms)
+            .await
+    }
+
+    /// Writes the profile and credentials for a newly authorized session. A login
+    /// cannot replace an account that was saved while authorization was pending.
+    pub async fn save_new_login(
+        &self,
+        secrets: &SecretStore,
+        namespace: &Namespace,
+        app_profile: &AppProfile,
+        account_ctx: (tdl_protocol::AuthOutcome, Option<Zeroizing<String>>),
+        snapshot: &SessionSnapshot,
+        now_ms: i64,
+    ) -> Result<(), StorageError> {
+        let (profile, proxy_password) = account_ctx;
+        let (creds, meta) = split_session_snapshot(
+            namespace.clone(),
+            app_profile,
+            Some(profile.user_id),
+            proxy_password,
+            snapshot,
+        )?;
+        self.persist_session(secrets, namespace, creds, meta, Some(profile), now_ms)
+            .await
+    }
+
+    async fn persist_session(
+        &self,
+        secrets: &SecretStore,
+        namespace: &Namespace,
+        creds: AccountCredentials,
+        meta: SessionNonSecretMetadata,
+        login: Option<tdl_protocol::AuthOutcome>,
+        now_ms: i64,
+    ) -> Result<(), StorageError> {
         let mut prepared = PreparedSessionMeta {
             app_kind: creds.app_kind.clone(),
             api_id: Some(creds.app_id),
@@ -245,13 +281,20 @@ impl StorageHandle {
             first_name: None,
             last_name: None,
             is_bot: false,
-            overwrite_profile_fields: false,
+            mode: SessionWrite::Refresh,
             auth_keys_replaced: false,
             preserved_prior_auth_keys: false,
             secret_ref: secrets.secret_ref_for(namespace),
             dc_endpoints: meta.dc_endpoints,
             updates_state: meta.updates_state,
         };
+        if let Some(login) = login {
+            prepared.mode = SessionWrite::Login;
+            prepared.username = login.username;
+            prepared.first_name = login.first_name;
+            prepared.last_name = login.last_name;
+            prepared.is_bot = login.is_bot;
+        }
 
         let storage = self.clone();
         let secrets = secrets.clone();
@@ -259,6 +302,14 @@ impl StorageHandle {
         let rt = tokio::runtime::Handle::current();
         run_secret_blocking(move || {
             let sec = secrets.lock_exclusive()?;
+            // Recheck under the same lock as restore and logout before touching any
+            // existing credentials. The writer checks again in the SQLite transaction.
+            if prepared.mode == SessionWrite::Login {
+                let owner = storage.read_snapshot_blocking(|conn| {
+                    Ok(query_namespace(conn, namespace.as_str())?.and_then(|rec| rec.user_id))
+                })?;
+                prepared.mode.check_owner(&namespace, owner)?;
+            }
             let prev_creds = sec.store_account_returning_previous(&creds)?;
             prepared.auth_keys_replaced = prev_creds
                 .as_ref()

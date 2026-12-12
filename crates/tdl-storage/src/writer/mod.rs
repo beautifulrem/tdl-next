@@ -71,6 +71,29 @@ pub(crate) struct AtomicMetrics {
     pub(crate) wal_checkpoint_count: AtomicU64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionWrite {
+    Refresh,
+    Login,
+    Restore,
+}
+
+impl SessionWrite {
+    pub(crate) fn check_owner(
+        self,
+        ns: &Namespace,
+        owner: Option<i64>,
+    ) -> Result<(), StorageError> {
+        if self == Self::Login && owner.is_some() {
+            return Err(tdl_core::CoreError::InvalidConfig(format!(
+                "namespace '{ns}' is already signed in; use a different namespace or log out first"
+            ))
+            .into());
+        }
+        Ok(())
+    }
+}
+
 pub(crate) struct PreparedSessionMeta {
     pub(crate) app_kind: String,
     pub(crate) api_id: Option<i32>,
@@ -80,7 +103,7 @@ pub(crate) struct PreparedSessionMeta {
     pub(crate) first_name: Option<String>,
     pub(crate) last_name: Option<String>,
     pub(crate) is_bot: bool,
-    pub(crate) overwrite_profile_fields: bool,
+    pub(crate) mode: SessionWrite,
     pub(crate) auth_keys_replaced: bool,
     pub(crate) preserved_prior_auth_keys: bool,
     pub(crate) secret_ref: String,

@@ -278,7 +278,7 @@ impl BackupManager {
                             first_name: item.first_name,
                             last_name: item.last_name,
                             is_bot: item.is_bot,
-                            overwrite_profile_fields: true,
+                            mode: crate::writer::SessionWrite::Restore,
                             auth_keys_replaced,
                             preserved_prior_auth_keys,
                             secret_ref: secrets.secret_ref_for(&namespace),

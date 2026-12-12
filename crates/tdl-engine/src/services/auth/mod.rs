@@ -12,7 +12,6 @@ use tdl_protocol::{
     AuthOutcome, CodeToken, PasswordChallenge, ProtocolError, ProxyConfig, QrLoginStep,
     SessionSnapshot,
 };
-use tdl_storage::NamespaceRecord;
 use zeroize::Zeroizing;
 
 use crate::engine::EngineHandle;
@@ -287,19 +286,7 @@ async fn persist_auth_session(
     let profile = &engine.config().app.app_profile;
     let now_ms = now_unix_ms();
 
-    persist_snapshot_and_profile(
-        engine,
-        ns,
-        profile,
-        &snapshot,
-        Some(outcome.user_id),
-        outcome.username.clone(),
-        outcome.first_name.clone(),
-        outcome.last_name.clone(),
-        outcome.is_bot,
-        now_ms,
-    )
-    .await?;
+    persist_snapshot_and_profile(engine, profile, &snapshot, outcome.clone(), now_ms).await?;
 
     engine.bind_peer_owner(Some(outcome.user_id));
     Ok(AuthSessionInfo {
@@ -313,58 +300,24 @@ async fn persist_auth_session(
     })
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "call shape mirrors the service/protocol layer; a parameter struct would be forwarding boilerplate"
-)]
 pub(super) async fn persist_snapshot_and_profile(
     engine: &EngineHandle,
-    ns: &Namespace,
     app_profile: &AppProfile,
     snapshot: &SessionSnapshot,
-    user_id: Option<i64>,
-    username: Option<String>,
-    first_name: Option<String>,
-    last_name: Option<String>,
-    is_bot: bool,
+    profile: AuthOutcome,
     now_ms: i64,
 ) -> Result<(), EngineError> {
     let proxy_password = extract_proxy_password(&engine.config().app.proxy);
     engine
         .storage()
-        .save_session_split_with_proxy(
+        .save_new_login(
             engine.secrets(),
-            ns,
+            &engine.config().app.namespace,
             app_profile,
-            (user_id, proxy_password),
+            (profile, proxy_password),
             snapshot,
             now_ms,
         )
-        .await?;
-
-    let existing_created = engine
-        .storage()
-        .get_namespace(ns)
-        .await?
-        .map_or(now_ms, |r| r.created_at_ms);
-
-    let profile_rec = NamespaceRecord {
-        namespace: ns.clone(),
-        app_kind: app_profile.kind_label().to_string(),
-        api_id: Some(app_profile.api_id()),
-        home_dc: snapshot.home_dc,
-        user_id,
-        username,
-        first_name,
-        last_name,
-        is_bot,
-        secret_ref: Some(engine.secrets().secret_ref_for(ns)),
-        created_at_ms: existing_created,
-        updated_at_ms: now_ms,
-    };
-    engine
-        .storage()
-        .upsert_namespace_profile(profile_rec)
         .await?;
     Ok(())
 }
