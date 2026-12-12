@@ -83,9 +83,9 @@ async fn run_dry_run(
         check.current_version, check.latest_version, check.asset_name
     );
     if check.update_available
-        && let Some(cmd) = channel.managed_update_hint(&check.latest_version)
+        && let Some(hint) = managed_guidance(channel, &check.latest_version)
     {
-        fields.push_str(&format!("\nUpdate with: {cmd}"));
+        fields.push_str(&format!("\n{hint}"));
     }
     write_stdout_line(&paint.receipt(outcome, &headline, &[]))?;
     write_stdout_line(&paint.fields(&fields))?;
@@ -195,13 +195,21 @@ fn report_up_to_date(output: &OutputConfig, check: &UpdateCheckResult) -> Result
 }
 
 /// Reports a release for a binary `tdln update` leaves to its package manager or image.
+fn managed_guidance(channel: &InstallChannel, version: &str) -> Option<String> {
+    channel.managed_update_hint(version).map(|cmd| format!("Update with: {cmd}")).or_else(|| {
+        matches!(channel, InstallChannel::Node { .. }).then(|| format!(
+            "Prerelease {version} is not published on npm. Use the release archive for this version."
+        ))
+    })
+}
+
 fn report_managed(
     output: &OutputConfig,
     check: &UpdateCheckResult,
     channel: &InstallChannel,
 ) -> Result<(), CliError> {
-    let hint = channel.managed_update_hint(&check.latest_version);
-    let Some(cmd) = hint.filter(|_| check.update_available) else {
+    let hint = managed_guidance(channel, &check.latest_version);
+    let Some(hint) = hint.filter(|_| check.update_available) else {
         return report_up_to_date(output, check);
     };
     if output.json || output.jsonl {
@@ -214,7 +222,7 @@ fn report_managed(
         &[format!("installed with {}", channel.label())],
     ))?;
     write_stdout_line(&paint.fields(&format!(
-        "Update with: {cmd}\nOr: tdln update --force replaces this binary anyway"
+        "{hint}\nOr: tdln update --force replaces this binary anyway"
     )))
 }
 

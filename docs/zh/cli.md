@@ -244,7 +244,7 @@ tdln update --notify on|off
 
 检查或安装来自 `beautifulrem/tdl-next` 的已验证版本（`--dry-run`、`-y`/`--yes`、`-v`/`--version <TAG>`、`-f`/`--force`）。通过 npm、pnpm、Bun、Yarn、Cargo 或 Homebrew 安装的副本归该工具管理：`tdln update` 只打印该工具的更新命令，不替换二进制；加 `--force` 仍会替换。`--notify off` 为当前数据目录关闭[新版本提示](#新版本提示)，`--notify on` 重新打开（配合 `--json` 输出 `{"notify": true|false}`）。
 
-更新程序会拒绝草稿版本，并在下载任何文件前核对返回的标签是否与选定版本一致。版本号开头的 `v` 可以省略。
+更新程序会拒绝草稿版本，并在下载任何文件前核对返回的标签是否与选定版本一致。版本号开头的 `v` 可以省略。预发布版不发布到 npm。容器安装可拉取带 `v` 前缀的对应预发布标签。
 
 #### 新版本提示
 

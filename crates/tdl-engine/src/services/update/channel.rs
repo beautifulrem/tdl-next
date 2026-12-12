@@ -112,6 +112,7 @@ impl InstallChannel {
         let version = super::strip_v_prefix(version);
         match self {
             Self::Standalone => UpdateRoute::SelfUpdate,
+            Self::Node { .. } if is_prerelease(version) => UpdateRoute::Silent,
             Self::Node { manager, scope } => {
                 UpdateRoute::Command(node_command(*manager, *scope, version))
             }
@@ -137,6 +138,10 @@ impl InstallChannel {
     pub fn managed_update_hint(&self, version: &str) -> Option<String> {
         match self {
             Self::Standalone | Self::Source => None,
+            Self::Container if is_prerelease(version) => Some(format!(
+                "docker pull {CONTAINER_IMAGE}:v{}",
+                super::strip_v_prefix(version)
+            )),
             Self::Container => Some(format!("docker pull {CONTAINER_IMAGE}:latest")),
             other => match other.route(version) {
                 UpdateRoute::Command(cmd) => Some(cmd),
@@ -144,6 +149,10 @@ impl InstallChannel {
             },
         }
     }
+}
+
+fn is_prerelease(version: &str) -> bool {
+    semver::Version::parse(super::strip_v_prefix(version)).is_ok_and(|v| !v.pre.is_empty())
 }
 
 fn node_command(manager: NodeManager, scope: NodeScope, version: &str) -> String {
@@ -528,6 +537,26 @@ mod tests {
                 assert!(!command.contains("@latest"), "{command}");
             }
         }
+    }
+
+    #[test]
+    fn managed_prerelease_hints_follow_the_release_channels() {
+        let version = "0.2.0-rc.1";
+        assert_eq!(
+            InstallChannel::Container
+                .managed_update_hint(version)
+                .as_deref(),
+            Some("docker pull ghcr.io/beautifulrem/tdl-next:v0.2.0-rc.1")
+        );
+        assert!(
+            node(NodeManager::Npm, NodeScope::Global)
+                .managed_update_hint(version)
+                .is_none()
+        );
+        assert!(matches!(
+            node(NodeManager::Pnpm, NodeScope::Project).route(version),
+            UpdateRoute::Silent
+        ));
     }
 
     #[test]
