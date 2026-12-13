@@ -32,7 +32,7 @@ curl -fsSL https://raw.githubusercontent.com/beautifulrem/tdl-next/main/scripts/
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/beautifulrem/tdl-next/main/scripts/install.sh | sh -s -- \
-  --version v0.2.0 \
+  --version v0.3.0 \
   --dir "$HOME/.local/bin"
 ```
 
@@ -54,7 +54,7 @@ irm https://raw.githubusercontent.com/beautifulrem/tdl-next/main/scripts/install
 
 ```powershell
 $script = irm https://raw.githubusercontent.com/beautifulrem/tdl-next/main/scripts/install.ps1
-& ([scriptblock]::Create($script)) -Version "v0.2.0" -InstallDir "$Env:LOCALAPPDATA\Programs\tdln"
+& ([scriptblock]::Create($script)) -Version "v0.3.0" -InstallDir "$Env:LOCALAPPDATA\Programs\tdln"
 ```
 
 | 参数 | 说明 |
@@ -188,7 +188,7 @@ npx skills add beautifulrem/tdl-next
 tdln update --dry-run                 # 只检查可用版本，不改动磁盘
 tdln update                           # 确认后更新到最新稳定版
 tdln update --yes                     # 非交互方式直接更新
-tdln update --version v0.2.0 --force  # 固定或重新安装指定标签
+tdln update --version v0.3.0 --force  # 固定或重新安装指定标签
 ```
 
 其他安装方式通过安装它的工具更新。对这些工具管理的二进制，`tdln update` 只打印对应命令而不替换（加 `--force` 仍会替换）：

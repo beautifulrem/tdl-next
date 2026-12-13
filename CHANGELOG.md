@@ -6,9 +6,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-### Added
+## [0.3.0] - 2026-12-13
 
-- Browse older files in Chats by scrolling to the bottom of the media pane. Use `PageUp` and `PageDown` to move one screen at a time. Press `/`, type a filename or message ID and press `Enter` to search older pages. The pane shows loading progress, retries and the end of history.
+### Highlights
+
+- **Browse beyond the latest 50 messages.** Scroll to the bottom of the Chats media pane to load older files. Use `PageUp` and `PageDown` to move one screen at a time in either pane.
+- **Search older media.** Press `/`, type a filename fragment or message ID and press `Enter`. Scroll for more matches or press `Esc` to clear the search.
+- **Track progress.** The media pane shows how many messages have been checked and when the search reaches the end of history. If loading fails, press `↓` at the bottom to retry without losing the current list.
+
+### Fixed
+
+- Chats continues past pages containing only text, so older attachments remain reachable. If two pages overlap, each message appears once.
+
+### Performance
+
+- With a search active, Chats checks only newly loaded messages for matches and renders just the visible rows.
 
 ## [0.2.0] - 2026-12-13
 
