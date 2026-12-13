@@ -137,6 +137,16 @@ pub trait InMemHooks: Send + Sync {
         None
     }
 
+    async fn on_save_file_part(
+        &self,
+        _lease: &LaneLease,
+        _file_id: i64,
+        _part_index: i32,
+        _bytes: &[u8],
+    ) -> Option<Result<(), ProtocolError>> {
+        None
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "call shape mirrors the service/protocol layer; a parameter struct would be forwarding boilerplate"
@@ -746,11 +756,18 @@ impl MediaPool for InMemBackend {
 
     async fn save_file_part(
         &self,
-        _lease: &LaneLease,
-        _file_id: i64,
-        _part_index: i32,
+        lease: &LaneLease,
+        file_id: i64,
+        part_index: i32,
         bytes: Vec<u8>,
     ) -> Result<(), ProtocolError> {
+        if let Some(hooks) = &self.hooks
+            && let Some(res) = hooks
+                .on_save_file_part(lease, file_id, part_index, &bytes)
+                .await
+        {
+            return res;
+        }
         self.uploaded_parts.fetch_add(1, Ordering::AcqRel);
         self.uploaded_bytes
             .fetch_add(bytes.len() as u64, Ordering::AcqRel);

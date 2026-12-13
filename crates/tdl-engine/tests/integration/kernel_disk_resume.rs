@@ -300,6 +300,7 @@ async fn paused_download_reports_a_chunk_queued_during_the_header_flush() {
 async fn check_paused_chunk_progress(kind: TransferKind) {
     struct Lanes {
         ready: tokio::sync::Barrier,
+        uploading: bool,
         flood_first: AtomicBool,
         flood: tokio::sync::Notify,
         succeed: tokio::sync::Notify,
@@ -307,6 +308,22 @@ async fn check_paused_chunk_progress(kind: TransferKind) {
     #[async_trait]
     impl InMemHooks for Lanes {
         async fn on_acquire_lane(&self, _: i32) -> Option<Result<LaneLease, ProtocolError>> {
+            if !self.uploading {
+                self.ready.wait().await;
+                self.succeed.notified().await;
+            }
+            None
+        }
+
+        async fn on_save_file_part(
+            &self,
+            _: &LaneLease,
+            _: i64,
+            _: i32,
+            _: &[u8],
+        ) -> Option<Result<(), ProtocolError>> {
+            // Both requests must be in flight before either responds. A lane
+            // acquired after the flood would wait before sending a new part.
             let should_flood = self.flood_first.swap(false, Ordering::AcqRel);
             self.ready.wait().await;
             if should_flood {
@@ -326,6 +343,7 @@ async fn check_paused_chunk_progress(kind: TransferKind) {
     let threads = if uploading { 2 } else { 1 };
     let lanes = Arc::new(Lanes {
         ready: tokio::sync::Barrier::new(threads + 1),
+        uploading,
         flood_first: AtomicBool::new(uploading),
         flood: tokio::sync::Notify::new(),
         succeed: tokio::sync::Notify::new(),
@@ -406,6 +424,10 @@ async fn check_paused_chunk_progress(kind: TransferKind) {
     let task = engine.get_task(id).await.expect("read").expect("task");
     assert_eq!(task.state, TransferState::Paused);
     assert_eq!(task.bitmap.completed_bytes(), 65_536);
+    if uploading {
+        assert_eq!(backend.uploaded_parts(), 1);
+        assert_eq!(backend.uploaded_bytes(), 65_536);
+    }
     let snap = engine
         .snapshot()
         .await

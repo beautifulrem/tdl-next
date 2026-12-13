@@ -506,6 +506,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lane_acquisition_rechecks_a_flood_received_before_the_part_is_sent() {
+        struct PendingLane(Notify);
+
+        #[tdl_protocol::async_trait]
+        impl tdl_testkit::InMemHooks for PendingLane {
+            async fn on_acquire_lane(&self, _: i32) -> Option<Result<LaneLease, ProtocolError>> {
+                self.0.notified().await;
+                None
+            }
+        }
+
+        let pending = Arc::new(PendingLane(Notify::new()));
+        let backend = Arc::new(tdl_testkit::InMemBackend::with_hooks(1, pending.clone()));
+        let pool = DcPoolCoordinator::new(
+            &EngineConfig::default(),
+            backend.clone(),
+            backend,
+            EngineEventBus::new(16, Duration::ZERO),
+        );
+        let mut events = pool.bus().subscribe();
+        let cancel = CancelToken::new();
+        let mut acquire = Box::pin(pool.acquire_media_lane_proto(2, None, &cancel));
+        assert!(poll_once(acquire.as_mut()).is_pending());
+        pool.cooldowns().record_dc_flood(2, 60, false);
+        pending.0.notify_one();
+        assert!(poll_once(acquire.as_mut()).is_pending());
+        assert!(matches!(
+            events.try_recv(),
+            Ok(crate::EngineEvent::RateLimitWait { dc_id: Some(2), .. })
+        ));
+        cancel.cancel();
+        assert!(matches!(
+            poll_once(acquire.as_mut()),
+            std::task::Poll::Ready(Err(EngineError::Canceled))
+        ));
+    }
+
+    #[tokio::test]
     async fn canceled_task_releases_slot_while_app_config_is_initializing() {
         let backend = Arc::new(tdl_testkit::InMemBackend::new(0));
         let mut config = EngineConfig::default();
