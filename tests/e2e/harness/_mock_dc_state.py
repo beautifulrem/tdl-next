@@ -243,25 +243,21 @@ class _MockClusterState:
         self._http.post("/v1/seed/channel", ch.to_dict())
 
     def _sync_channel_participants(self, ch: MockChannel) -> None:
-        seen_users: dict[int, MockUser] = {}
-        for bucket in (ch.participants, ch.admins, ch.kicked, ch.banned, ch.bots):
-            if bucket:
-                for user in bucket:
-                    seen_users[user.id] = user
-        for user in seen_users.values():
-            self._http.post("/v1/seed/user", user.to_dict())
-        payload: dict[str, Any] = {
-            "channel_id": int(ch.id),
-            "participants": [u.to_dict() for u in ch.participants],
-        }
-        if ch.admins is not None:
-            payload["admins"] = [u.to_dict() for u in ch.admins]
-        if ch.kicked is not None:
-            payload["kicked"] = [u.to_dict() for u in ch.kicked]
-        if ch.banned is not None:
-            payload["banned"] = [u.to_dict() for u in ch.banned]
-        if ch.bots is not None:
-            payload["bots"] = [u.to_dict() for u in ch.bots]
+        # The participants endpoint upserts the users itself. Posting an
+        # old self entry to /seed/user would change the login identity.
+        payload: dict[str, Any] = {"channel_id": int(ch.id)}
+        for name, bucket in (
+            ("participants", ch.participants),
+            ("admins", ch.admins),
+            ("kicked", ch.kicked),
+            ("banned", ch.banned),
+            ("bots", ch.bots),
+        ):
+            if bucket is not None:
+                payload[name] = [
+                    {**u.to_dict(), "is_self": u.id == self._self_user.id}
+                    for u in bucket
+                ]
         self._http.post("/v1/seed/participants", payload)
 
     def _sync_channel_topics(self, ch: MockChannel) -> None:

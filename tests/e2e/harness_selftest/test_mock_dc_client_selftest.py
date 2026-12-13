@@ -206,6 +206,7 @@ def test_mock_dc_cluster_seeding_reactive_mutations_faults_and_inspection(
                 is_self=False,
             )
         )
+        assert cluster.state._fetch_state()["self_user"]["id"] == custom_self.id
         forum_ch = MockChannel(
             id=2003,
             access_hash=444455556666,
