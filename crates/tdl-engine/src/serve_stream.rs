@@ -72,6 +72,7 @@ pub struct ServeMediaRangeReader {
     pool: Arc<DcPoolCoordinator>,
     endpoint: Arc<ChunkEndpointState>,
     takeout_id: Option<TakeoutSessionId>,
+    shutdown: CancelToken,
 }
 
 impl ServeMediaRangeReader {
@@ -80,6 +81,7 @@ impl ServeMediaRangeReader {
         entry: ServeMediaEntry,
         pool: Arc<DcPoolCoordinator>,
         takeout_id: Option<TakeoutSessionId>,
+        shutdown: CancelToken,
     ) -> Self {
         let endpoint = Arc::new(ChunkEndpointState::new(entry.media.location.clone()));
         Self {
@@ -87,6 +89,7 @@ impl ServeMediaRangeReader {
             pool,
             endpoint,
             takeout_id,
+            shutdown,
         }
     }
 
@@ -102,6 +105,19 @@ impl ServeMediaRangeReader {
 
     /// Reads up to `len` bytes starting at `offset` (`[offset, min(offset + len, total_size))`).
     pub async fn read_range(
+        &self,
+        offset: u64,
+        len: usize,
+        cancel: &CancelToken,
+    ) -> Result<Bytes, EngineError> {
+        tokio::select! {
+            biased;
+            () = self.shutdown.cancelled() => Err(EngineError::Canceled),
+            result = self.read_range_inner(offset, len, cancel) => result,
+        }
+    }
+
+    async fn read_range_inner(
         &self,
         offset: u64,
         len: usize,

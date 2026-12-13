@@ -197,6 +197,89 @@ async fn engine_shutdown_keeps_independent_storage_handles_usable() {
 }
 
 #[tokio::test]
+async fn stopped_engine_does_not_reopen_takeout() {
+    let tmp = tempdir().expect("tempdir");
+    let engine = open_in_mem_engine(tmp.path(), AppConfig::default()).await;
+    engine.clone().shutdown().await.expect("shutdown");
+    let result = engine
+        .acquire_takeout(Default::default(), &crate::CancelToken::new())
+        .await;
+    assert!(matches!(result, Err(EngineError::Canceled)), "{result:?}");
+}
+
+#[tokio::test]
+async fn stopped_engine_disables_existing_range_readers() {
+    let tmp = tempdir().expect("tempdir");
+    let backend = InMemBackend::new(4096);
+    let location = backend.doc_location(19);
+    let engine = open_in_mem_engine_with(tmp.path(), AppConfig::default(), backend).await;
+    let reader = engine.open_serve_reader_with_options(
+        crate::ServeMediaEntry {
+            dialog_id: 2001,
+            message_id: 19,
+            file_name: "test.bin".into(),
+            mime_type: "application/octet-stream".into(),
+            total_size: 4096,
+            mtime: None,
+            media: MediaDescriptor {
+                file_name: Some("test.bin".into()),
+                mime_type: None,
+                size: Some(4096),
+                location,
+                origin: OriginRef::Unknown,
+            },
+        },
+        None,
+    );
+    let caller = crate::CancelToken::new();
+    assert_eq!(
+        reader.read_range(0, 4, &caller).await.expect("read").len(),
+        4
+    );
+    engine.shutdown().await.expect("shutdown");
+    let result = reader.read_range(4, 4, &caller).await;
+    assert!(matches!(result, Err(EngineError::Canceled)), "{result:?}");
+    assert!(!caller.is_cancelled());
+}
+
+#[tokio::test]
+async fn stopped_engine_cannot_purge_a_saved_account() {
+    let tmp = tempdir().expect("tempdir");
+    let engine = open_in_mem_engine(tmp.path(), AppConfig::default()).await;
+    let ns = Namespace::default();
+    let cluster = MockTelegramCluster::start().await;
+    let store = engine.storage();
+    store
+        .save_session_split_with_proxy(
+            engine.secrets(),
+            &ns,
+            &tdl_core::AppProfile::builtin(),
+            (Some(1001), None),
+            &cluster.build_client_session().export_snapshot(),
+            100,
+        )
+        .await
+        .expect("save session");
+    let revision = store.session_revision(&ns).await.expect("saved revision");
+    engine.clone().shutdown().await.expect("shutdown");
+    let res = engine.logout_if_current(None, &revision).await;
+    assert!(store.get_namespace(&ns).await.expect("lookup").is_some());
+    assert!(matches!(res, Err(EngineError::Canceled)), "{res:?}");
+    assert!(matches!(
+        engine.logout(None).await,
+        Err(EngineError::Canceled)
+    ));
+    assert_eq!(
+        engine
+            .secrets()
+            .load_account(&ns)
+            .expect("saved account")
+            .user_id,
+        Some(1001)
+    );
+}
+
+#[tokio::test]
 async fn canceled_upload_stops_waiting_for_removal_recovery() {
     let tmp = tempdir().expect("tempdir");
     let engine = open_in_mem_engine(tmp.path(), AppConfig::default()).await;

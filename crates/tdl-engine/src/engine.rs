@@ -402,8 +402,16 @@ impl EngineHandle {
         self.inner.root_cancel.child_token()
     }
 
+    fn ensure_running(&self) -> Result<(), EngineError> {
+        if self.inner.root_cancel.is_cancelled() {
+            return Err(EngineError::Canceled);
+        }
+        Ok(())
+    }
+
     /// Runs startup SQLite/filesystem reconciliation for interrupted tasks and `.part` staging files.
     pub async fn reconcile_on_startup(&self) -> Result<ReconcileReport, EngineError> {
+        self.ensure_running()?;
         let lock_path = transfer_lock_path(&self.inner.storage, &self.inner.config);
         let _lock_guard = match try_exclusive_transfer_lock(lock_path).await? {
             ExclusiveTransferLock::Acquired(guard) => guard,
@@ -552,8 +560,8 @@ impl EngineHandle {
         }
     }
 
-    /// Cancels active transfers, finishes any active takeout session, flushes storage,
-    /// and shuts down storage if this is the last handle.
+    /// Stops new operations and cancels transfers across all clones and range readers.
+    /// Finishes active takeout, flushes storage, and closes it when no owner remains.
     pub async fn shutdown(self) -> Result<(), EngineError> {
         self.inner.root_cancel.cancel();
         self.persist_resolved_peers().await;
@@ -622,6 +630,7 @@ impl EngineHandle {
         to: TransferState,
         reason: &str,
     ) -> Result<(), EngineError> {
+        self.ensure_running()?;
         // A registered runner may not have created a row yet.
         let namespace = self.get_task(id).await?.map_or_else(
             || self.config().app.namespace.clone(),
@@ -880,6 +889,7 @@ impl EngineHandle {
     ) -> Result<TakeoutLease, EngineError> {
         let mgr = {
             let mut guard = self.inner.takeout_managers.lock().await;
+            self.ensure_running()?;
             if let Some((_, existing_mgr)) = guard.iter().find(|(cfg, _)| *cfg == config) {
                 Arc::clone(existing_mgr)
             } else {
@@ -892,7 +902,8 @@ impl EngineHandle {
                 m
             }
         };
-        mgr.acquire(cancel).await
+        self.run_service(cancel, |cancel| async move { mgr.acquire(&cancel).await })
+            .await
     }
 
     /// Acquires a [`TakeoutLease`] using the engine's configured (or default) takeout policy
@@ -916,6 +927,11 @@ impl EngineHandle {
         entry: ServeMediaEntry,
         takeout_id: Option<TakeoutSessionId>,
     ) -> ServeMediaRangeReader {
-        ServeMediaRangeReader::new(entry, Arc::clone(&self.inner.pool), takeout_id)
+        ServeMediaRangeReader::new(
+            entry,
+            Arc::clone(&self.inner.pool),
+            takeout_id,
+            self.cancel_token(),
+        )
     }
 }

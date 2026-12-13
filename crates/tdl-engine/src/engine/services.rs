@@ -264,11 +264,13 @@ impl EngineHandle {
 
     /// Refuses login/import when the active namespace is already signed in.
     pub async fn ensure_namespace_not_signed_in(&self) -> Result<(), EngineError> {
+        self.ensure_running()?;
         crate::services::auth::ensure_namespace_not_signed_in(self).await
     }
 
     /// Starts phone/SMS code login (`auth.sendCode`, handling `PHONE_MIGRATE_X`).
     pub async fn login_code_start(&self, phone: &str) -> Result<CodeToken, EngineError> {
+        self.ensure_running()?;
         crate::services::auth::login_code_start(self, phone).await
     }
 
@@ -279,6 +281,7 @@ impl EngineHandle {
         token: &CodeToken,
         code: &str,
     ) -> Result<LoginStepOutcome, EngineError> {
+        self.ensure_running()?;
         crate::services::auth::login_code_complete(self, token, code).await
     }
 
@@ -288,11 +291,13 @@ impl EngineHandle {
         challenge: &TwoFactorChallenge,
         password: &[u8],
     ) -> Result<AuthSessionInfo, EngineError> {
+        self.ensure_running()?;
         crate::services::auth::login_password(self, challenge, password).await
     }
 
     /// Starts or polls QR login (`auth.exportLoginToken` / `auth.importLoginToken`), persisting on success.
     pub async fn login_qr_step(&self, except_ids: &[i64]) -> Result<QrStepOutcome, EngineError> {
+        self.ensure_running()?;
         crate::services::auth::login_qr_step(self, except_ids).await
     }
 
@@ -301,6 +306,7 @@ impl EngineHandle {
         &self,
         opts: TdataImportOptions,
     ) -> Result<TdataImportOutcome, EngineError> {
+        self.ensure_running()?;
         crate::services::auth::import_tdata(self, opts, None).await
     }
 
@@ -311,6 +317,7 @@ impl EngineHandle {
         opts: TdataImportOptions,
         inspection: TdataInspection,
     ) -> Result<TdataImportOutcome, EngineError> {
+        self.ensure_running()?;
         crate::services::auth::import_tdata(self, opts, Some(inspection)).await
     }
 
@@ -321,6 +328,7 @@ impl EngineHandle {
 
     /// Records the active account's username and name if they are missing (best effort).
     pub async fn backfill_profile(&self) -> Result<(), EngineError> {
+        self.ensure_running()?;
         crate::services::account::backfill_profile(self).await
     }
 
@@ -330,6 +338,7 @@ impl EngineHandle {
         &self,
         namespace: Option<&Namespace>,
     ) -> Result<LogoutSummary, EngineError> {
+        self.ensure_running()?;
         crate::services::account::logout(self, namespace, None).await
     }
 
@@ -340,16 +349,19 @@ impl EngineHandle {
         namespace: Option<&Namespace>,
         expected: &tdl_storage::SessionRevision,
     ) -> Result<LogoutSummary, EngineError> {
+        self.ensure_running()?;
         crate::services::account::logout(self, namespace, Some(expected)).await
     }
 
     /// Exports all namespaces into a native `.backup.tdln` or encrypted `.backup.tdln.enc` archive.
     pub async fn backup(&self, opts: BackupOptions) -> Result<BackupSummary, EngineError> {
+        self.ensure_running()?;
         crate::services::backup::backup(self, opts).await
     }
 
     /// Restores a `.backup.tdln` or encrypted `.backup.tdln.enc` archive into SQLite + `SecretStore`.
     pub async fn recover(&self, opts: RecoverOptions) -> Result<RecoverReport, EngineError> {
+        self.ensure_running()?;
         crate::recover_backup(self.config(), self.storage(), self.secrets(), opts).await
     }
 
@@ -358,6 +370,7 @@ impl EngineHandle {
         &self,
         ntp_probe: Option<&str>,
     ) -> Result<DoctorReport, EngineError> {
+        self.ensure_running()?;
         crate::services::doctor::doctor_diagnostics(self, ntp_probe).await
     }
 }

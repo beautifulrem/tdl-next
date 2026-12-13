@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Keep stopped engine handles from changing account state, reopening takeout or reading further HTTP ranges.
 - Cancel service requests on engine shutdown even when callers supply independent tokens, including pending forward retries and source removals.
 - Allow the terminal to retry chat and media loads after a temporary session storage error.
 - Apply shared flood waits to chat, topic and media browsing in the terminal and recheck the active account before retrying.
