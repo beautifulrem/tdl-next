@@ -90,6 +90,15 @@ fn write_synthetic_tdata(dir: &Path, passcode: &[u8], accounts: &[(u32, u64, i32
 
 #[tokio::test]
 async fn login_completion_cannot_overwrite_an_account_saved_after_code_request() {
+    check_account_saved_after_code_request(Some(2002)).await;
+}
+
+#[tokio::test]
+async fn login_completion_cannot_overwrite_a_restored_session_without_user_id() {
+    check_account_saved_after_code_request(None).await;
+}
+
+async fn check_account_saved_after_code_request(owner: Option<i64>) {
     let cluster = MockTelegramCluster::start().await;
     cluster
         .configure_auth(|cfg| {
@@ -116,12 +125,17 @@ async fn login_completion_cannot_overwrite_an_account_saved_after_code_request()
             engine.secrets(),
             &ns,
             &AppProfile::desktop(),
-            (Some(2002), None),
+            (owner, None),
             &snapshot,
             100,
         )
         .await
         .expect("other login completed");
+    let prior = engine
+        .secrets()
+        .load_account(&ns)
+        .expect("saved credentials");
+    assert!(prior.has_home_dc_key(snapshot.home_dc));
     let result = engine.login_code_complete(&token, "12345").await;
     assert!(
         matches!(&result, Err(EngineError::InvalidInput(msg)) if msg.contains("already signed in")),
@@ -133,12 +147,12 @@ async fn login_completion_cannot_overwrite_an_account_saved_after_code_request()
         .await
         .expect("profile")
         .expect("present");
-    assert_eq!(record.user_id, Some(2002));
+    assert_eq!(record.user_id, owner);
     let credentials = engine
         .secrets()
         .load_account(&ns)
         .expect("preserved credentials");
-    assert_eq!(credentials.user_id, Some(2002));
+    assert_eq!(credentials, prior);
     engine.shutdown().await.expect("shutdown");
     backend.shutdown().await;
 }

@@ -12,8 +12,10 @@ import pytest
 import zstandard as zstd
 
 from harness.fixtures import (
+    TdataAccount,
     write_backup_tdl,
     write_corrupted_file,
+    write_tdata,
 )
 from harness.mock_dc_client import MultiDcMockCluster
 from harness.pty_driver import PtySession
@@ -29,6 +31,51 @@ if TYPE_CHECKING:
     from harness.cli import TdlRunner
 
 pytestmark = pytest.mark.tier2
+
+
+def test_recovered_session_without_user_id_blocks_relogin(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    profile = {
+        "home_dc": 1,
+        "app_kind": "builtin",
+        "dc_auth_keys_b64": {"1": base64.b64encode(bytes([42]) * 256).decode()},
+    }
+    source = write_custom_zstd_backup(
+        sandbox.workdir / "session.backup.tdln",
+        json.dumps({"version": 1, "namespaces": {"default": profile}}).encode(),
+    )
+    desktop = sandbox.workdir / "tg"
+    write_tdata(
+        desktop / "tdata",
+        accounts=[TdataAccount(user_id=112233, main_dc=2)],
+        passcode=b"",
+        suffix="s",
+    )
+    with MultiDcMockCluster() as cluster:
+        env = cluster.dc_map_env()
+        report = runner.run(
+            ["recover", "-f", str(source), "--json"], env=env, check=True
+        ).json()
+        assert report["sessions_imported"] == 1
+        accounts = runner.run(["account", "ls", "--json"], env=env, check=True).json()
+        assert len(accounts) == 1 and accounts[0].get("user_id") is None
+        for args in [
+            ["desktop", "-d", str(desktop), "--account-index", "0"],
+            ["code"],
+            ["qr"],
+        ]:
+            denied = runner.run(
+                ["login", "-T", *args], env=env, input_text="", timeout=8
+            )
+            denied.assert_exit(2)
+            assert "already signed in" in denied.stderr
+        copy = sandbox.workdir / "copy.backup.tdln"
+        runner.run(["backup", "-d", str(copy)], env=env, check=True)
+        data = json.loads(zstd.ZstdDecompressor().decompress(copy.read_bytes()))
+        saved = data["namespaces"]["default"]
+        assert saved.get("user_id") is None
+        assert saved["dc_auth_keys_b64"] == profile["dc_auth_keys_b64"]
 
 
 def test_recovered_session_without_home_dc_address_fails_strict_diagnostics(
@@ -106,6 +153,10 @@ def test_configuration_without_home_dc_key_stays_signed_out(
             tui.drain(idle_ms=100, max_s=0.4)
             tui.send_key("q")
             assert tui.wait(timeout=5) == 0
+
+        bootstrap_authenticated_cluster(runner, cluster)
+        accounts = runner.run(["account", "ls", "--json"], env=env, check=True).json()
+        assert accounts[0]["user_id"] == cluster.state.self_user.id
 
 
 def _seed_good_namespace(runner: TdlRunner, sandbox: Sandbox) -> None:

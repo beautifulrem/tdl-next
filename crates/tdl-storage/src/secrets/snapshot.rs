@@ -219,6 +219,45 @@ fn rehydrate_session_snapshot(
 }
 
 impl StorageHandle {
+    /// Refuses to replace an existing session or a reserved user profile during login.
+    pub async fn ensure_login_available(
+        &self,
+        secrets: &SecretStore,
+        namespace: &Namespace,
+    ) -> Result<(), StorageError> {
+        let storage = self.clone();
+        let (secrets, _cancel_wait) = secrets.for_async_read();
+        let namespace = namespace.clone();
+        run_secret_blocking(move || {
+            let sec = secrets.lock_shared()?;
+            storage.check_login_locked(&sec, &namespace)
+        })
+        .await
+    }
+
+    fn check_login_locked(
+        &self,
+        sec: &super::store::SharedSecretGuard<'_>,
+        ns: &Namespace,
+    ) -> Result<(), StorageError> {
+        let Some(record) =
+            self.read_snapshot_blocking(|conn| query_namespace(conn, ns.as_str()))?
+        else {
+            return Ok(());
+        };
+        // A backup can contain a usable home DC key before the user ID is known.
+        let signed_in = sec
+            .bound_accounts([&record])?
+            .get(ns)
+            .is_some_and(|creds| creds.has_home_dc_key(record.home_dc));
+        if record.user_id.is_some() && !signed_in {
+            return Err(tdl_core::CoreError::InvalidConfig(format!(
+                "namespace '{ns}' has a saved profile without credentials; use a different namespace or run `tdln logout` first"
+            )).into());
+        }
+        SessionWrite::Login.check_occupied(ns, signed_in)
+    }
+
     /// Persists a [`SessionSnapshot`] alongside optional `user_id` and `proxy_password`.
     /// Once started, the storage changes continue even if the caller stops waiting.
     pub async fn save_session_split_with_proxy(
@@ -307,12 +346,9 @@ impl StorageHandle {
         run_secret_blocking(move || {
             let sec = secrets.lock_exclusive()?;
             // Recheck under the same lock as restore and logout before touching any
-            // existing credentials. The writer checks again in the SQLite transaction.
+            // existing credentials. The writer also checks the owner in the transaction.
             if prepared.mode == SessionWrite::Login {
-                let owner = storage.read_snapshot_blocking(|conn| {
-                    Ok(query_namespace(conn, namespace.as_str())?.and_then(|rec| rec.user_id))
-                })?;
-                prepared.mode.check_owner(&namespace, owner)?;
+                storage.check_login_locked(&sec.read, &namespace)?;
             }
             let prev_creds = sec.store_account_returning_previous(&creds)?;
             prepared.auth_keys_replaced = prev_creds

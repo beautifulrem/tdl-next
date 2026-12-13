@@ -67,12 +67,9 @@ pub(crate) struct PurgedNamespaceSecrets {
 
 /// Holds `SecretStore`'s in-process mutex and exclusive `vault.lock` across a paired
 /// `SecretStore` + SQLite critical section (mutation, SQLite commit, and rollback on error).
-///
-/// `_flock` is declared before `_mutex` so drop releases `vault.lock` before `self.lock`.
 pub(crate) struct ExclusiveSecretGuard<'a> {
-    store: &'a SecretStore,
-    _flock: VaultFileLock,
-    _mutex: std::sync::MutexGuard<'a, ()>,
+    // Reuse the read operations without reacquiring either lock.
+    pub(super) read: SharedSecretGuard<'a>,
 }
 
 impl ExclusiveSecretGuard<'_> {
@@ -80,14 +77,14 @@ impl ExclusiveSecretGuard<'_> {
         &self,
         creds: &AccountCredentials,
     ) -> Result<Option<PreviousAccountPayload>, StorageError> {
-        self.store.store_account_inner(creds, true)
+        self.read.store.store_account_inner(creds, true)
     }
 
     pub(crate) fn delete_account_returning_previous(
         &self,
         namespace: &Namespace,
     ) -> Result<Option<PreviousAccountPayload>, StorageError> {
-        self.store.delete_account_inner(namespace, true)
+        self.read.store.delete_account_inner(namespace, true)
     }
 
     pub(crate) fn restore_account(
@@ -95,14 +92,15 @@ impl ExclusiveSecretGuard<'_> {
         namespace: &Namespace,
         prev: Option<PreviousAccountPayload>,
     ) -> Result<(), StorageError> {
-        self.store.restore_account_inner(namespace, prev)
+        self.read.store.restore_account_inner(namespace, prev)
     }
 
     pub(crate) fn purge_namespace_returning_previous(
         &self,
         namespace: &Namespace,
     ) -> Result<PurgedNamespaceSecrets, StorageError> {
-        self.store
+        self.read
+            .store
             .purge_namespace_returning_previous_inner(namespace)
     }
 
@@ -111,12 +109,14 @@ impl ExclusiveSecretGuard<'_> {
         namespace: &Namespace,
         prev: PurgedNamespaceSecrets,
     ) -> Result<(), StorageError> {
-        self.store.restore_namespace_secrets_inner(namespace, prev)
+        self.read
+            .store
+            .restore_namespace_secrets_inner(namespace, prev)
     }
 }
 
-/// Holds `SecretStore`'s in-process mutex and shared `vault.lock` across a paired
-/// SQLite snapshot + `SecretStore` read so readers never observe torn cross-store state.
+/// Reads under a shared or exclusive lock so readers never observe torn cross-store state.
+/// Drop releases `vault.lock` before the in-process mutex.
 pub(crate) struct SharedSecretGuard<'a> {
     store: &'a SecretStore,
     _flock: VaultFileLock,
@@ -344,9 +344,11 @@ impl SecretStore {
     pub(crate) fn lock_exclusive(&self) -> Result<ExclusiveSecretGuard<'_>, StorageError> {
         let (flock, mutex) = self.lock_vault(false)?;
         Ok(ExclusiveSecretGuard {
-            store: self,
-            _flock: flock,
-            _mutex: mutex,
+            read: SharedSecretGuard {
+                store: self,
+                _flock: flock,
+                _mutex: mutex,
+            },
         })
     }
 

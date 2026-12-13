@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Prevent new logins from replacing a restored session with a home data center key and no saved user ID.
 - Report a missing home data center endpoint as unhealthy so `doctor --strict` fails instead of silently skipping the probe.
 - Keep restored app settings separate from signed-in sessions when the home data center key is missing.
 - Warn when a forum topic list is unavailable and mark the affected chat with `topics_error` in JSON and JSONL.

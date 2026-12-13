@@ -392,9 +392,10 @@ fn save_session_split_in_tx(
 ) -> Result<(), StorageError> {
     let existing = query_namespace(tx, ns.as_str())?;
     let replace_profile = session.mode != super::SessionWrite::Refresh;
-    session
-        .mode
-        .check_owner(ns, existing.as_ref().and_then(|rec| rec.user_id))?;
+    session.mode.check_occupied(
+        ns,
+        existing.as_ref().is_some_and(|rec| rec.user_id.is_some()),
+    )?;
     let (rec, purge_stale_peers, purge_transfers, purge_upload_state) = match existing {
         Some(prev) => {
             let user_changed = session.user_id.is_some() && prev.user_id != session.user_id;

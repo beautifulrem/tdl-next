@@ -69,7 +69,7 @@ pub async fn run_login(
         BootstrapPreset::Session,
         sig_num,
         |engine, _, cancel, local_sig| async move {
-            engine.ensure_namespace_not_signed_in().await?;
+            run_cancellable(&cancel, &local_sig, engine.ensure_namespace_not_signed_in()).await?;
             match method {
                 LoginTypeArg::Desktop => {
                     run_login_desktop(&engine, args, passcode, output, &cancel, &local_sig).await

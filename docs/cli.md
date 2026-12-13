@@ -110,7 +110,7 @@ tdln login [-T desktop|code|qr] [OPTIONS]
 | `--user-id <USER_ID>` | Non-interactive `tdata` user ID selector. |
 | `--logout-desktop` | Delete the selected Telegram Desktop account's local session files after import without prompting. Without this flag, answering yes to the Desktop logout prompt has the same effect. If the selected slot now belongs to another user, import stops. Cleanup rechecks the selected Desktop session before deleting files. |
 
-All login methods (`desktop`/`tdata` import, `code`, `qr`) refuse to run when the active namespace is already signed in; use `-n <other-namespace>` or `tdln logout` first. If two logins race, the first account saved wins. Completing the older prompt cannot replace it.
+All login methods (`desktop`/`tdata` import, `code`, `qr`) refuse to run when the active namespace is already signed in. This includes restored sessions with a home data center key and no saved user ID. Use `-n <other-namespace>` or `tdln logout` first. Completing an older prompt cannot replace an account saved or restored while the prompt was open.
 
 ### tdln account
 

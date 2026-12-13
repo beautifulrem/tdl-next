@@ -133,20 +133,11 @@ pub struct TdataImportOutcome {
 pub(crate) async fn ensure_namespace_not_signed_in(
     engine: &EngineHandle,
 ) -> Result<(), EngineError> {
-    let ns = &engine.config().app.namespace;
-    if let Some(record) = engine.storage().get_namespace(ns).await?
-        && record.user_id.is_some()
-    {
-        if record.secret_ref.is_none() {
-            return Err(EngineError::InvalidInput(format!(
-                "namespace '{ns}' has a saved profile without credentials; use a different namespace or run `tdln logout` first"
-            )));
-        }
-        return Err(EngineError::InvalidInput(format!(
-            "namespace '{ns}' is already signed in; use `-n <other-namespace>` to add another account or `tdln logout` first"
-        )));
-    }
-    Ok(())
+    engine
+        .storage()
+        .ensure_login_available(engine.secrets(), &engine.config().app.namespace)
+        .await
+        .map_err(EngineError::from)
 }
 
 pub(crate) async fn login_code_start(

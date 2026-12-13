@@ -112,7 +112,7 @@ tdln login [-T desktop|code|qr] [OPTIONS]
 | `--user-id <USER_ID>` | 非交互模式下按用户 ID 选择 `tdata` 账号。 |
 | `--logout-desktop` | 导入后直接删除所选 Telegram Desktop 账号的本地会话文件。省略此参数时，在退出 Desktop 的提示中确认也会删除这些文件。 如果所选位置已换成另一个用户，导入会停止。删除文件前还会再次核对所选 Desktop 会话。 |
 
-当前命名空间已登录时，所有登录方式（`desktop`/`tdata` 导入、`code`、`qr`）都会拒绝执行；请改用 `-n <other-namespace>`，或先运行 `tdln logout`。同一命名空间并发登录时，以先保存成功的账号为准。稍后完成的登录不会覆盖已有账号。
+当前命名空间已登录时，所有登录方式（`desktop`/`tdata` 导入、`code`、`qr`）都会拒绝执行。恢复的会话只要有主数据中心授权密钥，即使没有保存用户 ID，也受此保护。请改用 `-n <other-namespace>`，或先运行 `tdln logout`。等待登录确认期间，若另一个进程保存或恢复了账号，稍后完成的登录不会覆盖它。
 
 ### tdln account
 

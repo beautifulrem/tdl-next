@@ -98,14 +98,10 @@ pub(crate) enum SessionWrite {
 }
 
 impl SessionWrite {
-    pub(crate) fn check_owner(
-        self,
-        ns: &Namespace,
-        owner: Option<i64>,
-    ) -> Result<(), StorageError> {
-        if self == Self::Login && owner.is_some() {
+    pub(crate) fn check_occupied(self, ns: &Namespace, occupied: bool) -> Result<(), StorageError> {
+        if self == Self::Login && occupied {
             return Err(tdl_core::CoreError::InvalidConfig(format!(
-                "namespace '{ns}' is already signed in; use a different namespace or log out first"
+                "namespace '{ns}' is already signed in; use `-n <other-namespace>` to add another account or `tdln logout` first"
             ))
             .into());
         }
