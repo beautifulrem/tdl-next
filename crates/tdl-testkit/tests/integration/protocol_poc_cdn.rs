@@ -315,6 +315,18 @@ async fn poc_14_resolve_peer_channel_cache_and_upload_part_validation() {
         .expect_err("part_index >= total_parts must fail");
     assert!(matches!(err_big_oob, ProtocolError::InvalidChunkSpec(_)));
 
+    cluster.clear_audit_log().await;
+    let bad_part = backend
+        .save_big_file_part(&lease, 9002, 0, 2, vec![1; 98_304])
+        .await
+        .expect_err("a non-final 96 KiB part cannot divide 512 KiB");
+    assert!(matches!(bad_part, ProtocolError::InvalidChunkSpec(_)));
+    assert!(cluster.audit_log().await.is_empty());
+    backend
+        .save_big_file_part(&lease, 9002, 1, 2, vec![1; 98_304])
+        .await
+        .expect("a final 96 KiB part is allowed");
+
     backend.shutdown().await;
 }
 

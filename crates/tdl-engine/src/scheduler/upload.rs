@@ -775,9 +775,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn upload_part_size_preserves_valid_non_power_of_two_configuration() {
-        assert_eq!(select_upload_part_size(98_304, 1_000_000), 98_304);
-        assert_eq!(select_upload_part_size(98_304, 98_304 * 4001), 196_608);
+    fn upload_part_size_respects_alignment_and_part_count() {
+        assert_eq!(select_upload_part_size(65_536, 1_000_000), 65_536);
+        assert_eq!(select_upload_part_size(65_536, 65_536 * 4001), 131_072);
+        assert_eq!(
+            select_upload_part_size(98_304, 1_000_000),
+            MAX_UPLOAD_PART_SIZE
+        );
         assert_eq!(
             select_upload_part_size(1025, 1_000_000),
             MAX_UPLOAD_PART_SIZE
