@@ -122,9 +122,6 @@ pub(super) async fn refresh_tasks_and_history(c: &Ctx) {
 
 pub(super) async fn load_dialogs(c: &Ctx) {
     let request = c.dialog_refresh.begin().await;
-    if !c.session_current().await {
-        return;
-    }
     let (dialogs, error) = match c.engine.list_dialogs(&c.ns_cancel).await {
         Ok(dialogs) => (dialogs, None),
         Err(err) if err.is_canceled() => return,

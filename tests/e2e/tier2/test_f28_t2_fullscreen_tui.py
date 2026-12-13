@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import re
 import signal
+import sqlite3
 import time
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -18,6 +20,7 @@ from helpers_pty import (
     seed_download_files,
     seed_m4_channels,
 )
+from helpers_state import find_sqlite_dbs
 
 pytestmark = pytest.mark.tier2
 
@@ -53,6 +56,52 @@ def _assert_tui_frame_layout_intact(
             f"Expected intact view header/tab on a single row:\n{txt}"
         )
     return lines
+
+
+@pytest.mark.parametrize("media", [False, True])
+def test_chat_loading_can_retry_after_a_session_read_error(
+    tdl_bin: Path, runner, sandbox, media: bool
+) -> None:
+    with MultiDcMockCluster() as cluster:
+        seed_download_files(cluster, [(11, "retry.bin", 4096, 2822)])
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        database = next(p for p in find_sqlite_dbs(sandbox) if p.name == "tdln.sqlite")
+        with PtySession(
+            [str(tdl_bin), "tui", "--no-animation"],
+            env=make_clean_pty_env(sandbox, env),
+            cwd=sandbox.workdir,
+            cols=130,
+            rows=30,
+        ) as tui:
+            tui.read_until("Transfers", timeout=10, on_screen=True)
+            if media:
+                tui.send_key("4")
+                tui.read_until("Not loaded yet.", timeout=10, on_screen=True)
+
+            # Make the revision lookup temporarily unavailable in the sandbox.
+            with closing(sqlite3.connect(database, isolation_level=None)) as db:
+                db.execute("ALTER TABLE app_metadata RENAME TO hidden_metadata")
+                try:
+                    tui.send_key("Enter" if media else "4")
+                    tui.read_until(
+                        re.compile(
+                            r"Could not verify|Couldn't load this chat|Can't reach Telegram"
+                        ),
+                        timeout=5,
+                        on_screen=True,
+                    )
+                finally:
+                    db.execute("ALTER TABLE hidden_metadata RENAME TO app_metadata")
+
+            if not media:
+                tui.send_key("1")
+                tui.read_until("Transfers", timeout=5, on_screen=True)
+                tui.send_key("4")
+                tui.read_until("Not loaded yet.", timeout=5, on_screen=True)
+            tui.send_key("Enter")
+            tui.read_until("retry.bin", timeout=5, on_screen=True)
+            tui.send_key("q")
+            assert tui.wait(timeout=5) == 0
 
 
 def test_f28_t2_desktop_import_reopens_the_session_in_place(

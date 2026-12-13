@@ -123,7 +123,7 @@ pub(super) struct Ctx {
 impl Ctx {
     /// Sends `upd` to the UI. A closed channel means the UI is gone, which the worker loop
     /// notices on its own next send, so tasks ignore the result.
-    pub(super) async fn send(&self, upd: WorkerUpdate) {
+    pub(super) async fn send(&self, mut upd: WorkerUpdate) {
         // A recovery in another process can replace the account while a
         // request is in flight. Check again before publishing private data.
         if matches!(
@@ -133,26 +133,38 @@ impl Ctx {
                 | WorkerUpdate::HistoryLoaded { .. }
                 | WorkerUpdate::DialogsLoaded { .. }
                 | WorkerUpdate::ChatMediaLoaded { .. }
-        ) && !self.session_current().await
+        ) && let Err(err) = self.engine.ensure_current_session().await
         {
-            return;
+            if matches!(err, tdl_engine::EngineError::InvalidInput(_)) {
+                // A local Desktop import may already be replacing the backend.
+                // Recheck on the worker after any pending reconnect completes.
+                self.session_recheck.notify_one();
+                return;
+            }
+            // Discard unverified results but finish the pending request so the
+            // user can retry once storage becomes available again.
+            match &mut upd {
+                WorkerUpdate::DialogsLoaded { dialogs, error, .. } => {
+                    dialogs.clear();
+                    *error = Some(format!("Could not verify the active session: {err}"));
+                }
+                WorkerUpdate::ChatMediaLoaded {
+                    topics,
+                    messages,
+                    error,
+                    ..
+                } => {
+                    topics.clear();
+                    messages.clear();
+                    *error = Some(format!("Could not verify the active session: {err}"));
+                }
+                _ => {
+                    self.report_session_error(err).await;
+                    return;
+                }
+            }
         }
         let _ = self.tx.send(upd).await;
-    }
-
-    async fn session_current(&self) -> bool {
-        let Err(err) = self.engine.ensure_current_session().await else {
-            return true;
-        };
-        if matches!(err, tdl_engine::EngineError::InvalidInput(_)) {
-            // The query may belong to the backend being retired by a local
-            // Desktop import. Drop its result, then let the worker check the
-            // active backend once any pending reconnect has completed.
-            self.session_recheck.notify_one();
-        } else {
-            self.report_session_error(err).await;
-        }
-        false
     }
 
     async fn confirm_session_change(&self) {
@@ -464,9 +476,6 @@ impl Worker {
 
     fn load_chat_media(&mut self, peer: tdl_protocol::PeerRefData, is_forum: bool) {
         self.spawn(move |c| async move {
-            if !c.session_current().await {
-                return;
-            }
             let (topics, topic_error) = if is_forum {
                 match c.engine.list_forum_topics(&peer, &c.ns_cancel).await {
                     Ok(topics) => (topics, None),
@@ -480,9 +489,6 @@ impl Worker {
                 limit: 50,
                 ..HistoryQuery::default()
             };
-            if is_forum && !c.session_current().await {
-                return;
-            }
             let (messages, error) = match c.engine.get_history(&peer, query, &c.ns_cancel).await {
                 Ok(messages) => (messages, None),
                 Err(err) if err.is_canceled() => return,
@@ -496,7 +502,9 @@ impl Worker {
                 error,
             })
             .await;
-            if let Some(err) = topic_error {
+            if let Some(err) = topic_error
+                && c.engine.ensure_current_session().await.is_ok()
+            {
                 c.banner(true, format!("Failed to load forum topics: {err}"))
                     .await;
             }
@@ -906,7 +914,10 @@ mod tests {
             .expect("queued revision check");
         ctx.confirm_session_change().await;
         assert!(rx.try_recv().is_err(), "the new session is current");
-        assert!(ctx.session_current().await);
+        ctx.engine
+            .ensure_current_session()
+            .await
+            .expect("new session is current");
         old_backend.shutdown().await;
         new_backend.shutdown().await;
         storage.shutdown().await.expect("storage shutdown");
