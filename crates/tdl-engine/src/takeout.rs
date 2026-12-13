@@ -11,11 +11,17 @@ use crate::CancelToken;
 use crate::error::EngineError;
 use crate::events::{EngineEvent, EngineEventBus, RateLimitKind};
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct TakeoutSlot {
     id: Option<TakeoutSessionId>,
-    active_users: Arc<AtomicUsize>,
-    finished: Arc<AtomicBool>,
+    usage: Arc<TakeoutUsage>,
+}
+
+#[derive(Debug, Default)]
+struct TakeoutUsage {
+    active_users: AtomicUsize,
+    finished: AtomicBool,
+    failed: AtomicBool,
 }
 
 /// Cancel-safe drain guard for pending `finish_takeout` tasks: restores any uncompleted handles
@@ -142,8 +148,7 @@ impl Drop for InflightTakeoutInit {
 pub struct TakeoutLease {
     id: TakeoutSessionId,
     backend: Arc<dyn MtprotoBackend>,
-    active_users: Arc<AtomicUsize>,
-    finished: Arc<AtomicBool>,
+    usage: Arc<TakeoutUsage>,
     cleanup_task: Arc<StdMutex<Vec<JoinHandle<()>>>>,
     rt: tokio::runtime::Handle,
     explicitly_finished: bool,
@@ -153,7 +158,10 @@ impl std::fmt::Debug for TakeoutLease {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TakeoutLease")
             .field("id", &self.id)
-            .field("active_users", &self.active_users.load(Ordering::Relaxed))
+            .field(
+                "active_users",
+                &self.usage.active_users.load(Ordering::Relaxed),
+            )
             .finish()
     }
 }
@@ -168,7 +176,8 @@ impl TakeoutLease {
         self.id
     }
 
-    /// Explicitly finishes the takeout session when this is the last active lease.
+    /// The last lease finishes the session. Every lease must finish
+    /// successfully for the shared session to report success.
     pub async fn finish(mut self, success: bool) -> Result<(), EngineError> {
         self.explicitly_finished = true;
         if let Some(rx) = self.release(Some(success)) {
@@ -185,10 +194,13 @@ impl TakeoutLease {
         success: Option<bool>,
     ) -> Option<tokio::sync::oneshot::Receiver<Result<(), ProtocolError>>> {
         let mut guard = self.cleanup_task.lock().unwrap_or_else(|p| p.into_inner());
-        if self.active_users.fetch_sub(1, Ordering::AcqRel) != 1 {
+        if success != Some(true) {
+            self.usage.failed.store(true, Ordering::Release);
+        }
+        if self.usage.active_users.fetch_sub(1, Ordering::AcqRel) != 1 {
             return None;
         }
-        if self.finished.swap(true, Ordering::AcqRel) {
+        if self.usage.finished.swap(true, Ordering::AcqRel) {
             return None;
         }
         let (tx, rx) = if success.is_some() {
@@ -199,8 +211,9 @@ impl TakeoutLease {
         };
         let id = self.id;
         let backend = Arc::clone(&self.backend);
+        let all_succeeded = !self.usage.failed.load(Ordering::Acquire);
         let task = self.rt.spawn(async move {
-            let res = backend.finish_takeout(id, success.unwrap_or(false)).await;
+            let res = backend.finish_takeout(id, all_succeeded).await;
             if let Some(tx) = tx {
                 let _ = tx.send(res);
             } else if let Err(err) = res {
@@ -270,11 +283,7 @@ impl TakeoutManager {
             backend,
             config,
             bus,
-            slot: Mutex::new(TakeoutSlot {
-                id: None,
-                active_users: Arc::new(AtomicUsize::new(0)),
-                finished: Arc::new(AtomicBool::new(false)),
-            }),
+            slot: Mutex::new(TakeoutSlot::default()),
             cleanup_task: Arc::new(StdMutex::new(Vec::new())),
         }
     }
@@ -299,14 +308,13 @@ impl TakeoutManager {
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     if let Some(id) = guard.id
-                        && !guard.finished.load(Ordering::Acquire)
-                        && try_increment_nonzero(&guard.active_users)
+                        && !guard.usage.finished.load(Ordering::Acquire)
+                        && try_increment_nonzero(&guard.usage.active_users)
                     {
                         return Ok(TakeoutLease {
                             id,
                             backend: Arc::clone(&self.backend),
-                            active_users: Arc::clone(&guard.active_users),
-                            finished: Arc::clone(&guard.finished),
+                            usage: Arc::clone(&guard.usage),
                             cleanup_task: Arc::clone(&self.cleanup_task),
                             rt: rt.clone(),
                             explicitly_finished: false,
@@ -343,16 +351,16 @@ impl TakeoutManager {
                                 .push(handle);
                             return Err(EngineError::Canceled);
                         }
-                        let active_users = Arc::new(AtomicUsize::new(1));
-                        let finished = Arc::new(AtomicBool::new(false));
+                        let usage = Arc::new(TakeoutUsage {
+                            active_users: AtomicUsize::new(1),
+                            ..Default::default()
+                        });
                         guard.id = Some(id);
-                        guard.active_users = Arc::clone(&active_users);
-                        guard.finished = Arc::clone(&finished);
+                        guard.usage = Arc::clone(&usage);
                         return Ok(TakeoutLease {
                             id,
                             backend: Arc::clone(&self.backend),
-                            active_users,
-                            finished,
+                            usage,
                             cleanup_task: Arc::clone(&self.cleanup_task),
                             rt: rt.clone(),
                             explicitly_finished: false,
@@ -404,7 +412,8 @@ impl TakeoutManager {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let mut handles = std::mem::take(&mut *tasks);
             let rx = match guard.id.take() {
-                Some(id) if !guard.finished.swap(true, Ordering::AcqRel) => {
+                Some(id) if !guard.usage.finished.swap(true, Ordering::AcqRel) => {
+                    let success = success && !guard.usage.failed.load(Ordering::Acquire);
                     let (tx, rx) = tokio::sync::oneshot::channel();
                     let backend = Arc::clone(&self.backend);
                     let handle = tokio::runtime::Handle::current().spawn(async move {
@@ -438,6 +447,59 @@ impl TakeoutManager {
 mod tests {
     use super::*;
     use tdl_testkit::InMemHooks;
+
+    #[tokio::test]
+    async fn shared_takeout_reports_failure_if_any_lease_failed_or_was_dropped() {
+        #[derive(Default)]
+        struct Outcomes(StdMutex<Vec<bool>>);
+
+        #[async_trait::async_trait]
+        impl InMemHooks for Outcomes {
+            async fn on_finish_takeout(
+                &self,
+                _id: TakeoutSessionId,
+                success: bool,
+            ) -> Option<Result<(), ProtocolError>> {
+                self.0.lock().expect("outcomes").push(success);
+                Some(Ok(()))
+            }
+        }
+
+        let outcomes = Arc::new(Outcomes::default());
+        let manager = TakeoutManager::new(
+            Arc::new(tdl_testkit::InMemBackend::with_hooks(1, outcomes.clone())),
+            TakeoutConfig::default(),
+            EngineEventBus::new(32, Duration::ZERO),
+        );
+        let cancel = CancelToken::new();
+        for (first, last) in [
+            (Some(false), Some(true)),
+            (Some(true), Some(false)),
+            (None, Some(true)),
+            (Some(true), None),
+            (Some(true), Some(true)),
+        ] {
+            let a = manager.acquire(&cancel).await.expect("first");
+            let b = manager.acquire(&cancel).await.expect("second");
+            for (lease, outcome) in [(a, first), (b, last)] {
+                match outcome {
+                    Some(ok) => lease.finish(ok).await.expect("finish lease"),
+                    None => drop(lease),
+                }
+            }
+            manager.finish(true).await.expect("drain cleanup");
+        }
+        let a = manager.acquire(&cancel).await.expect("first");
+        let b = manager.acquire(&cancel).await.expect("second");
+        a.finish(false).await.expect("failed lease");
+        manager.finish(true).await.expect("finish from manager");
+        drop(b);
+        manager.finish(true).await.expect("drain cleanup");
+        assert_eq!(
+            *outcomes.0.lock().expect("outcomes"),
+            [false, false, false, false, true, false]
+        );
+    }
 
     struct CanceledInitHooks {
         started: tokio::sync::Notify,
