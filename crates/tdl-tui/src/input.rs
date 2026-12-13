@@ -137,6 +137,9 @@ impl TuiApp {
             KeyCode::Tab => self.set_view(self.active_view.next()),
             KeyCode::BackTab => self.set_view(self.active_view.prev()),
             KeyCode::Char('j') | KeyCode::Down => self.scroll_rows(1),
+            KeyCode::PageDown | KeyCode::PageUp if self.active_view == TuiView::Chats => {
+                self.page_chats(key.code == KeyCode::PageDown)
+            }
             KeyCode::Char('k') | KeyCode::Up => {
                 self.move_selection(-1);
                 None
@@ -394,6 +397,28 @@ impl TuiApp {
         }
     }
 
+    fn page_chats(&mut self, down: bool) -> Option<UiCommand> {
+        let (area, offset) = if self.media_focused() {
+            (
+                self.hitboxes.secondary_list_area,
+                self.hitboxes.secondary_list_offset,
+            )
+        } else {
+            (
+                self.hitboxes.primary_list_area,
+                self.hitboxes.primary_list_offset,
+            )
+        };
+        let rows = area.map_or(1, |rect| rect.height.max(1) as isize);
+        let delta = if down { rows } else { -rows };
+        if self.media_focused() {
+            self.media_top = offset.saturating_add_signed(delta);
+        } else {
+            self.chats_top = offset.saturating_add_signed(delta);
+        }
+        self.scroll_rows(delta)
+    }
+
     fn scroll_rows(&mut self, delta: isize) -> Option<UiCommand> {
         let target = self.media_selected.saturating_add_signed(delta);
         self.move_selection(delta);
@@ -406,7 +431,11 @@ impl TuiApp {
             };
             let peer = entry.dialog.peer.clone();
             self.dialog_mut(&peer)?.error = None;
-            return self.request_media_rows(target, target.saturating_add(2));
+            let mut wanted = target.saturating_add(2);
+            if delta > 1 {
+                wanted = wanted.max(self.media_top.saturating_add(delta as usize));
+            }
+            return self.request_media_rows(target, wanted);
         }
         None
     }

@@ -187,6 +187,16 @@ pub(crate) struct ListRender<'a, F> {
 impl<F: Fn(usize) -> Line<'static>> ListRender<'_, F> {
     /// Returns the rows area and the first visible index.
     pub(crate) fn render(self, frame: &mut Frame<'_>, inner: Rect) -> (Rect, usize) {
+        self.render_from(frame, inner, 0)
+    }
+
+    /// Keep the preferred first row while the selection still fits onscreen.
+    pub(crate) fn render_from(
+        self,
+        frame: &mut Frame<'_>,
+        inner: Rect,
+        first: usize,
+    ) -> (Rect, usize) {
         let mut area = inner;
         if let Some(header) = self.header
             && inner.height >= 3
@@ -196,7 +206,13 @@ impl<F: Fn(usize) -> Line<'static>> ListRender<'_, F> {
             area.y += 1;
             area.height -= 1;
         }
-        let (start, end) = visible_window(self.selected, self.total, usize::from(area.height));
+        let height = usize::from(area.height);
+        let (minimum, _) = visible_window(self.selected, self.total, height);
+        let start = first
+            .min(self.selected)
+            .min(self.total.saturating_sub(height))
+            .max(minimum);
+        let end = (start + height).min(self.total);
         for (offset, idx) in (start..end).enumerate() {
             let rect = Rect {
                 y: area.y + u16::try_from(offset).unwrap_or(u16::MAX),

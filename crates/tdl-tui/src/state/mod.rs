@@ -76,6 +76,8 @@ pub struct TuiApp {
     pub dialogs_error: Option<String>,
     pub chats_selected: usize,
     pub media_selected: usize,
+    pub(crate) chats_top: usize,
+    pub(crate) media_top: usize,
     media_goal: Option<media::MediaGoal>,
     pub chats_focus: ChatsPaneFocus,
 
@@ -159,6 +161,8 @@ impl TuiApp {
             dialogs_error: None,
             chats_selected: 0,
             media_selected: 0,
+            chats_top: 0,
+            media_top: 0,
             media_goal: None,
             chats_focus: ChatsPaneFocus::ChatsList,
             pool_telemetry: DcPoolTelemetry::default(),
@@ -229,6 +233,8 @@ impl TuiApp {
         self.history_selected = 0;
         self.chats_selected = 0;
         self.media_selected = 0;
+        self.chats_top = 0;
+        self.media_top = 0;
         self.network_selected = 0;
     }
 

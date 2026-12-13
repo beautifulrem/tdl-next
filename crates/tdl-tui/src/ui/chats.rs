@@ -28,11 +28,19 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     };
     let chat_draw = chats_area.map(|a| draw_chats(frame, app, a, &dialogs));
     let media_draw = media_area.map(|b| draw_media(frame, app, b, &dialogs));
+    let pending = dialogs
+        .get(app.chats_selected)
+        .is_some_and(|entry| app.scanning_media(entry));
     if let Some((rows, offset)) = chat_draw {
+        app.chats_top = offset;
         app.hitboxes.primary_list_area = rows;
         app.hitboxes.primary_list_offset = offset;
     }
     if let Some((rows, offset)) = media_draw {
+        // Keep a pending PageDown's destination until the new rows arrive.
+        if !pending {
+            app.media_top = offset;
+        }
         app.hitboxes.secondary_list_area = rows;
         app.hitboxes.secondary_list_offset = offset;
     }
@@ -129,7 +137,7 @@ fn draw_chats(
             Line::from(spans)
         },
     }
-    .render(frame, inner);
+    .render_from(frame, inner, app.chats_top);
     (Some(rows), start)
 }
 
@@ -315,7 +323,7 @@ fn draw_media(
             ])
         },
     }
-    .render(frame, list_area);
+    .render_from(frame, list_area, app.media_top);
     (Some(rows), start)
 }
 

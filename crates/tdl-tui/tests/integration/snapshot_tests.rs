@@ -1286,6 +1286,65 @@ fn qr_modal_renders_scannable_qr_and_countdown() {
 }
 
 #[test]
+fn chats_page_keys_move_one_visible_pane_and_keep_mouse_rows_aligned() {
+    let mut app = seed_rich_app(TuiTheme::from_mode(TuiColorMode::Mono));
+    app.set_view(TuiView::Chats);
+    let template = app.dialogs[0].messages[0].clone();
+    app.dialogs[0].messages = (1..=100)
+        .rev()
+        .map(|id| MessageSummary {
+            id,
+            ..template.clone()
+        })
+        .collect();
+    for i in 1..40 {
+        let mut chat = app.dialogs[1].clone();
+        chat.dialog.peer.id += i;
+        app.dialogs.push(chat);
+    }
+    let mut terminal = Terminal::new(TestBackend::new(100, 18)).expect("terminal");
+    let mut draw = |app: &mut TuiApp| {
+        terminal.draw(|f| render(f, app)).expect("draw");
+    };
+    draw(&mut app);
+    let left = usize::from(app.hitboxes.primary_list_area.expect("chats").height);
+    app.handle_key(key(KeyCode::PageDown));
+    draw(&mut app);
+    assert_eq!(
+        (app.chats_selected, app.hitboxes.primary_list_offset),
+        (left, left)
+    );
+    app.handle_key(key(KeyCode::PageUp));
+    app.handle_key(key(KeyCode::Right));
+    draw(&mut app);
+    let rows = app.hitboxes.secondary_list_area.expect("media");
+    let height = usize::from(rows.height);
+    assert!(height > 2 && height < left);
+    app.handle_key(key(KeyCode::Down));
+    app.handle_key(key(KeyCode::PageDown));
+    draw(&mut app);
+    assert_eq!(
+        (app.media_selected, app.hitboxes.secondary_list_offset),
+        (height + 1, height)
+    );
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: rows.x,
+        row: rows.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(matches!(app.handle_key(key(KeyCode::Char('d'))),
+        Some(UiCommand::StartMediaDownload {message, ..}) if message.id == 100 - i32::from(rows.height)));
+    app.handle_key(key(KeyCode::PageUp));
+    draw(&mut app);
+    assert_eq!(
+        (app.media_selected, app.hitboxes.secondary_list_offset),
+        (0, 0)
+    );
+    assert_eq!(app.chats_selected, 0);
+}
+
+#[test]
 fn scrolling_media_keeps_cached_rows_and_retries_the_same_cursor() {
     let mut app = seed_rich_app(TuiTheme::from_mode(TuiColorMode::Mono));
     app.set_view(TuiView::Chats);
