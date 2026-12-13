@@ -127,6 +127,8 @@ mpv --http-header-fields="Authorization: Bearer <TOKEN>" \
   "http://127.0.0.1:8080/<dialog_id>/459"
 ```
 
+For resumable downloads, save the `ETag` from `HEAD` or `GET`. Send it with `If-Match` and `Range` to get `412` if the media changed, or with `If-Range` to receive the full replacement instead. `HEAD` always ignores ranges. A message date can survive a media edit, so use the tag to identify the file.
+
 ## Automate with JSON
 
 `--json` and `--jsonl` emit structured payloads on `stdout` while keeping progress and diagnostics on `stderr`:

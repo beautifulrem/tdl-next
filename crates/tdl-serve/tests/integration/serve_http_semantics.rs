@@ -252,6 +252,138 @@ async fn serve_auth_idor_methods_index_xss_head_and_cache_isolation() {
 }
 
 #[tokio::test]
+async fn media_preconditions_are_checked_before_ranges_or_reads() {
+    let cluster = MockTelegramCluster::start().await;
+    let loc = cluster.seed_file(2324, b"payload".to_vec()).await;
+    let (_tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let entry = make_entry(2001, 11, "data.bin", "application/octet-stream", 7, loc);
+    let handle = start_serve(
+        engine.clone(),
+        ServeAllowlist::new([entry]),
+        test_serve_config(),
+    )
+    .await
+    .expect("serve");
+    let url = format!("{}/2001/11", handle.base_url());
+    let token = handle.token().as_str();
+    let client = crate::common::http_client();
+    let headers = client
+        .head(&url)
+        .bearer_auth(token)
+        .send()
+        .await
+        .expect("head")
+        .headers()
+        .clone();
+    let etag = headers["etag"].to_str().expect("etag");
+    let date = headers["last-modified"].to_str().expect("timestamp");
+    let earlier = "Thu, 01 Jan 1970 00:00:00 GMT";
+    let weak = format!("W/{etag}");
+    let tags = format!("\"other,tag\", W/{etag}");
+    cluster.clear_audit_log().await;
+
+    for method in [reqwest::Method::GET, reqwest::Method::HEAD] {
+        for (key, value, expected) in [
+            ("If-Match", "\"old\"", 412),
+            ("If-Match", weak.as_str(), 412),
+            ("If-None-Match", etag, 304),
+            ("If-None-Match", tags.as_str(), 304),
+            ("If-None-Match", "*", 304),
+            ("If-Modified-Since", date, 304),
+            ("If-Unmodified-Since", earlier, 412),
+        ] {
+            let r = client
+                .request(method.clone(), &url)
+                .bearer_auth(token)
+                .header(key, value)
+                .header("Range", "bytes=1-")
+                .send()
+                .await
+                .expect("conditional request");
+            assert_eq!(r.status(), expected, "{method} {key} {value}");
+            assert_eq!(r.headers()["etag"], etag);
+            assert!(!r.headers().contains_key("content-range"));
+            if expected == 304 {
+                assert!(!r.headers().contains_key("content-length"));
+            }
+            assert!(r.bytes().await.expect("no body").is_empty());
+        }
+    }
+    let fail = client
+        .get(&url)
+        .bearer_auth(token)
+        .header("If-Match", "\"old\"")
+        .header("If-None-Match", "*")
+        .header("Range", "bytes=999-")
+        .send()
+        .await
+        .expect("precedence");
+    assert_eq!(fail.status(), 412);
+    let unchanged = client
+        .get(&url)
+        .bearer_auth(token)
+        .header("If-None-Match", "\"old\"")
+        .header("If-None-Match", etag)
+        .header("Range", "bytes=999-")
+        .send()
+        .await
+        .expect("tag list");
+    assert_eq!(unchanged.status(), 304);
+    let denied = client
+        .get(&url)
+        .header("If-None-Match", "*")
+        .send()
+        .await
+        .expect("auth");
+    assert_eq!(denied.status(), 401);
+    for (key, value, status) in [
+        ("If-Match", "*", 200),
+        ("If-Match", etag, 412),
+        ("If-None-Match", "*", 304),
+    ] {
+        let res = client
+            .head(handle.base_url())
+            .bearer_auth(token)
+            .header(key, value)
+            .send()
+            .await
+            .expect("conditional index");
+        assert_eq!(res.status(), status);
+    }
+    assert!(cluster.audit_log().await.is_empty());
+
+    let verified = client
+        .get(&url)
+        .bearer_auth(token)
+        .header("If-Match", format!("\"old\", {etag}"))
+        .header("If-Unmodified-Since", earlier)
+        .header("If-None-Match", "\"old\"")
+        .header("If-Modified-Since", date)
+        .header("Range", "bytes=1-3")
+        .send()
+        .await
+        .expect("matching range");
+    assert_eq!(verified.status(), 206);
+    assert_eq!(verified.bytes().await.expect("partial").as_ref(), b"ayl");
+    let stale = client
+        .get(&url)
+        .bearer_auth(token)
+        .header("If-Match", "*")
+        .header("If-Range", "\"old\"")
+        .header("If-Modified-Since", "not a date")
+        .header("Range", "bytes=98-")
+        .header("Range", "bytes=99-")
+        .send()
+        .await
+        .expect("stale If-Range ignores all ranges");
+    assert_eq!(stale.status(), 200);
+    assert_eq!(stale.bytes().await.expect("full").as_ref(), b"payload");
+    handle.shutdown().await.expect("shutdown");
+    engine.shutdown().await.expect("engine shutdown");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
 async fn serve_rfc9110_ranges_multi_chunk_multipart_if_range_and_zero_byte_file() {
     let cluster = MockTelegramCluster::start().await;
     // 1.5 MiB payload crosses 512 KiB and 1 MiB boundaries (directly proving Go EOF bug is fixed).

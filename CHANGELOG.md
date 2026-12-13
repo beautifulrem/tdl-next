@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Evaluate HTTP validators before serving ranges so stale If-Match requests fail with 412 and unchanged media can return 304 without a read.
 - Abort HTTP startup on engine shutdown, including while waiting for the token store, before publishing a listener address.
 - Ignore Range on HEAD requests and report the full media length even for malformed or unsatisfiable ranges.
 - Reject non-final upload parts that do not divide 512 KiB before sending them to Telegram.

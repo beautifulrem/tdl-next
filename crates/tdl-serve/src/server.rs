@@ -33,7 +33,8 @@ mod responses;
 
 use responses::{
     apply_common_media_headers, format_last_modified, if_range_matches, insert_base_headers,
-    parse_media_route, plain_error_response, unauthorized_response, unsatisfiable_response,
+    parse_media_route, plain_error_response, precondition_response, unauthorized_response,
+    unsatisfiable_response,
 };
 
 /// Running HTTP range server handle returned by [`start_serve`] / [`start_serve_session`].
@@ -430,7 +431,8 @@ async fn handle_request_inner(
     let is_head = method == Method::HEAD;
     let path = req.uri().path();
     if path == "/" {
-        return handle_index(&state.session.allowlist, is_head);
+        return precondition_response(req.headers(), None, None)
+            .unwrap_or_else(|| handle_index(&state.session.allowlist, is_head));
     }
 
     let Some((dialog_id, message_id)) = parse_media_route(path) else {
@@ -603,6 +605,9 @@ fn handle_media_request(
     let total_size = entry.total_size;
     let etag = media_etag(&entry);
     let last_modified = entry.mtime.and_then(format_last_modified);
+    if let Some(resp) = precondition_response(headers, Some(&etag), last_modified.as_deref()) {
+        return resp;
+    }
     let content_type = sanitize_content_type(&entry.mime_type);
     let content_disposition = content_disposition_attachment(&entry.file_name);
 
@@ -645,25 +650,18 @@ fn handle_media_request(
 }
 
 fn select_effective_range<'a>(headers: &'a HeaderMap, etag: &str) -> Result<Option<&'a str>, ()> {
+    let mut conditions = headers.get_all(header::IF_RANGE).iter();
+    if let Some(condition) = conditions.next()
+        && (conditions.next().is_some() || !if_range_matches(condition, etag))
+    {
+        return Ok(None);
+    }
     let mut range_headers = headers.get_all(header::RANGE).iter();
-    let range_header_val = match (range_headers.next(), range_headers.next()) {
-        (None, _) => None,
-        (Some(_), Some(_)) => return Err(()),
-        (Some(v), None) => Some(v.to_str().map_err(|_| ())?),
-    };
-
-    let mut if_range_headers = headers.get_all(header::IF_RANGE).iter();
-    Ok(
-        match (
-            range_header_val,
-            if_range_headers.next(),
-            if_range_headers.next(),
-        ) {
-            (Some(_), Some(_), Some(_)) => None,
-            (Some(r), Some(if_range), None) => if_range_matches(if_range, etag).then_some(r),
-            (other, _, _) => other,
-        },
-    )
+    match (range_headers.next(), range_headers.next()) {
+        (None, _) => Ok(None),
+        (Some(_), Some(_)) => Err(()),
+        (Some(v), None) => v.to_str().map(Some).map_err(|_| ()),
+    }
 }
 
 type MultipartParts = Vec<(Bytes, ByteRange)>;

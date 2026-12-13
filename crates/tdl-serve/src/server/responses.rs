@@ -33,7 +33,14 @@ pub(super) fn apply_common_media_headers(
     headers.insert(header::CONTENT_TYPE, content_type.clone());
     headers.insert(header::CONTENT_DISPOSITION, content_disposition.clone());
     insert_base_headers(headers);
-    if let Ok(val) = http::HeaderValue::from_str(etag) {
+    insert_validators(headers, Some(etag), last_modified);
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(content_length));
+}
+
+fn insert_validators(headers: &mut HeaderMap, etag: Option<&str>, last_modified: Option<&str>) {
+    if let Some(etag) = etag
+        && let Ok(val) = HeaderValue::from_str(etag)
+    {
         headers.insert(header::ETAG, val);
     }
     if let Some(lm) = last_modified
@@ -41,7 +48,90 @@ pub(super) fn apply_common_media_headers(
     {
         headers.insert(header::LAST_MODIFIED, val);
     }
-    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(content_length));
+}
+
+/// Compare against the strong ETag of the selected resource. Commas inside
+/// a quoted tag are part of its opaque value, even in a list of validators.
+fn tag_matches(value: &HeaderValue, etag: Option<&str>, allow_weak: bool) -> bool {
+    let mut rest = value.as_bytes().trim_ascii();
+    if rest == b"*" {
+        return true;
+    }
+    let Some(etag) = etag else { return false };
+    while !rest.is_empty() {
+        if let Some(next) = rest.strip_prefix(b",") {
+            rest = next.trim_ascii_start();
+            continue;
+        }
+        let weak = rest.strip_prefix(b"W/");
+        let tag = weak.unwrap_or(rest);
+        let Some(opaque) = tag.strip_prefix(b"\"") else {
+            return false;
+        };
+        let Some(end) = opaque.iter().position(|&byte| byte == b'"') else {
+            return false;
+        };
+        rest = opaque[end + 1..].trim_ascii_start();
+        if !rest.is_empty() && !rest.starts_with(b",") {
+            return false;
+        }
+        if (allow_weak || weak.is_none()) && &tag[..end + 2] == etag.as_bytes() {
+            return true;
+        }
+    }
+    false
+}
+
+fn modified_since(
+    headers: &HeaderMap,
+    name: header::HeaderName,
+    last_modified: Option<&str>,
+) -> Option<bool> {
+    let mut values = headers.get_all(name).iter();
+    let date = values.next()?.to_str().ok()?;
+    if values.next().is_some() {
+        return None;
+    }
+    let since = httpdate::parse_http_date(date).ok()?;
+    Some(httpdate::parse_http_date(last_modified?).ok()? > since)
+}
+
+/// Evaluate GET and HEAD preconditions after route authorization and before
+/// any Range processing, in the order specified by RFC 9110 section 13.2.2.
+pub(super) fn precondition_response(
+    headers: &HeaderMap,
+    etag: Option<&str>,
+    last_modified: Option<&str>,
+) -> Option<Response<ServeBody>> {
+    let failed = if headers.contains_key(header::IF_MATCH) {
+        !headers
+            .get_all(header::IF_MATCH)
+            .iter()
+            .any(|v| tag_matches(v, etag, false))
+    } else {
+        modified_since(headers, header::IF_UNMODIFIED_SINCE, last_modified) == Some(true)
+    };
+    let status = if failed {
+        StatusCode::PRECONDITION_FAILED
+    } else {
+        let unchanged = if headers.contains_key(header::IF_NONE_MATCH) {
+            headers
+                .get_all(header::IF_NONE_MATCH)
+                .iter()
+                .any(|v| tag_matches(v, etag, true))
+        } else {
+            modified_since(headers, header::IF_MODIFIED_SINCE, last_modified) == Some(false)
+        };
+        if !unchanged {
+            return None;
+        }
+        StatusCode::NOT_MODIFIED
+    };
+    let mut resp = Response::new(ServeBody::Empty);
+    *resp.status_mut() = status;
+    insert_base_headers(resp.headers_mut());
+    insert_validators(resp.headers_mut(), etag, last_modified);
+    Some(resp)
 }
 
 pub(super) fn unsatisfiable_response(total_size: u64) -> Response<ServeBody> {
