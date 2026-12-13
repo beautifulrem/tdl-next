@@ -23,6 +23,36 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.tier2
 
 
+@pytest.mark.parametrize("initial", ["absent", "other", "current"])
+def test_batch_file_references_use_the_last_definition(
+    runner: TdlRunner, sandbox: Sandbox, initial: str
+) -> None:
+    with MultiDcMockCluster() as cluster:
+        first = MockFile(file_id=1201, data=b"first", file_name="first.bin")
+        current = MockFile(file_id=1201, data=b"final", file_name="final.bin")
+        if initial == "other":
+            cluster.state.register_file(MockFile(file_id=1201, data=b"older"))
+        elif initial == "current":
+            cluster.state.register_file(current)
+        cluster.state.messages[2001] = [
+            MockMessage(id=11, peer_channel_id=2001, file=first),
+            MockMessage(id=12, peer_channel_id=2001, file=current),
+        ]
+        assert cluster.state.files[1201] is current
+        assert all(m.file is current for m in cluster.state.messages[2001])
+        first.data = b"stale"
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        for mid in (11, 12):
+            directory = sandbox.workdir / str(mid)
+            runner.run(
+                ["dl", "-u", f"https://t.me/c/2001/{mid}", "-d", str(directory)],
+                env=env,
+                check=True,
+            )
+            (downloaded,) = non_part_files(directory, recursive=False)
+            assert downloaded.read_bytes() == b"final"
+
+
 @pytest.mark.parametrize("replace", ["message", "append", "batch", "file", "reset"])
 def test_replaced_file_fixtures_cannot_overwrite_current_downloads(
     runner: TdlRunner, sandbox: Sandbox, replace: str

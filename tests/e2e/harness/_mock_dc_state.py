@@ -310,14 +310,18 @@ class _MockClusterState:
     def _sync_file(self, f: MockFile) -> None:
         self._http.post("/v1/seed/file", f.to_dict())
 
-    def _sync_messages_for_file(self, f: MockFile) -> None:
-        for msgs in self.messages.values():
+    def _sync_messages_for_file(
+        self, f: MockFile, *, batch_chat: int | None = None
+    ) -> None:
+        for chat_id, msgs in self.messages.items():
+            if chat_id == batch_chat:
+                continue
             for msg in msgs:
                 if msg.file is not None and msg.file.file_id == f.file_id:
                     object.__setattr__(msg, "file", f)
                     self._sync_message(msg)
 
-    def _bind_file(self, f: MockFile) -> None:
+    def _bind_file(self, f: MockFile, *, batch_chat: int | None = None) -> None:
         previous = self.files.get(f.file_id)
         if previous is f:
             return
@@ -327,25 +331,32 @@ class _MockClusterState:
         self.files[f.file_id] = f
         self._sync_file(f)
         if previous is not None:
-            self._sync_messages_for_file(f)
-
-    def _ensure_message_file(self, msg: MockMessage) -> None:
-        if msg.file is not None:
-            self._bind_file(msg.file)
+            self._sync_messages_for_file(f, batch_chat=batch_chat)
 
     def _sync_message(self, msg: MockMessage) -> None:
-        self._ensure_message_file(msg)
+        if msg.file is not None:
+            self._bind_file(msg.file)
         self._http.post("/v1/seed/message", msg.to_dict())
 
     def _sync_messages_for_chat(self, chat_id: int) -> None:
         messages = self.messages.get(chat_id, [])
         # The server keeps the last entry for each message in a typed history.
         # Mirror that choice locally without triggering another list callback.
-        by_id = {(m.peer_channel_id, m.peer_user_id, m.id): m for m in messages}
+        by_id = {
+            (m.peer_channel_id, m.peer_user_id, m.id): i for i, m in enumerate(messages)
+        }
         if len(by_id) != len(messages):
-            list.__setitem__(messages, slice(None), by_id.values())
-        for msg in messages:
-            self._ensure_message_file(msg)
+            kept = [messages[i] for i in sorted(by_id.values())]
+            list.__setitem__(messages, slice(None), kept)
+        # Resolve the whole batch before rebinding existing file IDs. Otherwise
+        # an earlier definition can rewrite a later one while it is still pending.
+        files: dict[int, MockFile] = {}
+        for msg in reversed(messages):
+            if msg.file is not None:
+                current = files.setdefault(msg.file.file_id, msg.file)
+                object.__setattr__(msg, "file", current)
+        for f in files.values():
+            self._bind_file(f, batch_chat=chat_id)
         self._http.post(
             "/v1/seed/messages",
             {
