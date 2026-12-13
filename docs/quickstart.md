@@ -135,8 +135,9 @@ mpv --http-header-fields="Authorization: Bearer <TOKEN>" \
 # Stream per-file completion records to jq
 tdln dl -f tdln-export.json -d ./out --jsonl | jq -c 'select(.destination != null)'
 
-# Create an encrypted snapshot of all namespaces in a cron job
-tdln backup --passphrase "$TDLN_BACKUP_PASS" -d ./backups/nightly.backup.tdln.enc --json
+# Export TDLN_BACKUP_PASSPHRASE in the cron job's environment.
+: "${TDLN_BACKUP_PASSPHRASE:?Missing backup passphrase}"
+tdln backup --encrypt -d ./backups/nightly.backup.tdln.enc --json
 ```
 
 See [CLI reference](cli.md) for JSON schemas and deterministic exit codes, or [Fullscreen TUI](tui.md) for interactive use.

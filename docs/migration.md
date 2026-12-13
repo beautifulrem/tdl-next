@@ -17,9 +17,11 @@
 
 ```sh
 tdln login -T desktop   # or: tdln login -T qr / tdln login -T code
-tdln backup --passphrase "$TDLN_BACKUP_PASS" -d accounts.backup.tdln.enc
-tdln recover -f accounts.backup.tdln.enc --passphrase "$TDLN_BACKUP_PASS"
+tdln backup --encrypt -d accounts.backup.tdln.enc
+tdln recover -f accounts.backup.tdln.enc
 ```
+
+Enter the same passphrase at both prompts. For unattended migration, export `TDLN_BACKUP_PASSPHRASE` in the environment of both commands.
 
 On headless Linux servers or containers without a D-Bus keyring, set `TDLN_DISABLE_KEYRING=1` and `TDLN_VAULT_PASSPHRASE` to protect `~/.tdl-next/vault.enc` with Argon2id.
 

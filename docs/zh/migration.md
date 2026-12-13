@@ -19,9 +19,11 @@
 
 ```sh
 tdln login -T desktop   # 或：tdln login -T qr / tdln login -T code
-tdln backup --passphrase "$TDLN_BACKUP_PASS" -d accounts.backup.tdln.enc
-tdln recover -f accounts.backup.tdln.enc --passphrase "$TDLN_BACKUP_PASS"
+tdln backup --encrypt -d accounts.backup.tdln.enc
+tdln recover -f accounts.backup.tdln.enc
 ```
+
+备份和恢复时按提示输入同一口令。无人值守迁移时，请在这两个命令的运行环境中导出 `TDLN_BACKUP_PASSPHRASE`。
 
 在没有 D-Bus 密钥环的无界面 Linux 服务器或容器中，设置 `TDLN_DISABLE_KEYRING=1` 和 `TDLN_VAULT_PASSPHRASE`，即可用 Argon2id 保护 `~/.tdl-next/vault.enc`。
 

@@ -137,8 +137,9 @@ mpv --http-header-fields="Authorization: Bearer <TOKEN>" \
 # 把每个文件的完成记录以流的形式交给 jq
 tdln dl -f tdln-export.json -d ./out --jsonl | jq -c 'select(.destination != null)'
 
-# 在 cron 任务中为所有命名空间创建加密快照
-tdln backup --passphrase "$TDLN_BACKUP_PASS" -d ./backups/nightly.backup.tdln.enc --json
+# 在 cron 任务的环境中导出 TDLN_BACKUP_PASSPHRASE。
+: "${TDLN_BACKUP_PASSPHRASE:?缺少备份口令}"
+tdln backup --encrypt -d ./backups/nightly.backup.tdln.enc --json
 ```
 
 JSON 结构和固定的退出码见 [CLI 参考](cli.md)，交互式使用见[全屏 TUI](tui.md)。
