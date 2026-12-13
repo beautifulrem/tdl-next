@@ -493,6 +493,78 @@ async fn persistent_constraint_rejection_never_wedges_the_writer() {
 }
 
 #[tokio::test]
+async fn checksum_constraint_rolls_back_only_the_rejected_download() {
+    let tmp = tempdir().expect("tempdir");
+    let storage = StorageHandle::open(StorageOptions {
+        bitmap_flush_interval: Duration::from_secs(60),
+        bitmap_flush_batch_size: 64,
+        ..StorageOptions::in_data_dir(tmp.path())
+    })
+    .await
+    .expect("storage");
+    let task = || TransferTask::new(Namespace::default(), TransferKind::Download, 8192, 100);
+    let rejected = task();
+    let healthy = task();
+    storage.upsert_task(&rejected).await.expect("rejected task");
+    storage.upsert_task(&healthy).await.expect("healthy task");
+    // Reject the second checksum after the bitmap and first checksum have been written.
+    rusqlite::Connection::open(storage.db_path())
+        .expect("external writer")
+        .execute_batch(&format!(
+            "CREATE TRIGGER reject_checksum BEFORE INSERT ON app_metadata
+             WHEN NEW.key = 'download_crc:{}:{:016x}'
+             BEGIN SELECT RAISE(ABORT, 'checksum rejected'); END;",
+            rejected.id, 4096
+        ))
+        .expect("install trigger");
+    let data = [7; 4096];
+    for (id, offset) in [(rejected.id, 0), (healthy.id, 0), (rejected.id, 4096)] {
+        storage
+            .mark_download_chunk_done(id, 8192, offset, &data, Some(42), 200)
+            .await
+            .expect("mark");
+    }
+    storage.flush().await.expect("mixed batch");
+    assert_eq!(storage.metrics().pending_overlay_bitmaps, 0);
+    let (bitmap, crc) = storage
+        .get_bitmap_with_crc(rejected.id)
+        .await
+        .expect("read")
+        .expect("row");
+    assert_eq!(bitmap.completed_bytes(), 0);
+    assert_eq!(crc, None);
+    let checks = storage
+        .list_app_metadata_prefix("download_crc:")
+        .await
+        .expect("checks");
+    assert_eq!(checks.len(), 1);
+    assert!(
+        checks[0]
+            .0
+            .starts_with(&format!("download_crc:{}:", healthy.id))
+    );
+    assert_eq!(
+        storage
+            .get_resume_bitmap(healthy.id)
+            .await
+            .expect("read")
+            .expect("progress")
+            .completed_bytes(),
+        4096
+    );
+
+    storage
+        .mark_download_chunk_done(rejected.id, 8192, 4096, &data, None, 201)
+        .await
+        .expect("retry rejected row");
+    tokio::time::timeout(ANTI_HANG_TIMEOUT, storage.upsert_task(&task()))
+        .await
+        .expect("writer available")
+        .expect("subsequent write");
+    storage.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
 async fn unstorable_bitmap_size_is_discarded_instead_of_blocking_later_writes() {
     let tmp = tempdir().expect("tempdir");
     let opts = StorageOptions {

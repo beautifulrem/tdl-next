@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Isolate a rejected download checksum and its bitmap in the same SQLite savepoint so other tasks can still commit.
 - Stop automatic resends and source removal when a stored upload receipt is unreadable or has an incomplete set of content checks.
 - Leave legacy partials untouched when their header is unverified, including after startup reconciliation resets progress.
 - Retire verified legacy .part files on download restart, preserving shared files, other downloads' outputs and replacements that fail header checks.

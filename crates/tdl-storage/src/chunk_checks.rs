@@ -37,7 +37,7 @@ pub(crate) fn save(
     id: TransferId,
     checks: &[ChunkCheck],
     now_ms: i64,
-) -> Result<(), StorageError> {
+) -> rusqlite::Result<()> {
     if checks.is_empty() {
         return Ok(());
     }
@@ -49,8 +49,8 @@ pub(crate) fn save(
     for check in checks {
         // Fixed-width offsets give sequential reads even when workers finished out of order.
         let key = format!("download_crc:{id}:{:016x}", check.offset);
-        let value =
-            serde_json::to_string(check).map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        let value = serde_json::to_string(check)
+            .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?;
         stmt.execute(params![key, value, now_ms])?;
     }
     Ok(())

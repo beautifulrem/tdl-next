@@ -420,16 +420,16 @@ fn flush_pending_bitmaps(
                         &task_id_str
                     ])?;
                 }
-                Ok(())
+                crate::chunk_checks::save(&sp, *task_id, &entry.checks, entry.updated_at_ms)
             });
         match res {
-            Ok(_) => {
-                crate::chunk_checks::save(&sp, *task_id, &entry.checks, entry.updated_at_ms)?;
+            Ok(()) => {
                 sp.commit()?;
                 flushed += 1;
             }
-            // Dropping `sp` rolls this entry back without touching the rest of the batch.
+            // Roll back both the progress and any earlier checksum rows for this task.
             Err(e) if e.sqlite_error_code() == Some(ErrorCode::ConstraintViolation) => {
+                sp.finish()?;
                 discard(e.into());
             }
             Err(e) => return Err(e.into()),
