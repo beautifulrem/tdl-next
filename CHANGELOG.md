@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Include group-wide forwarding restrictions in message summaries so forwarding previews and caption checks agree with execution.
 - Ignore late chat list responses and errors once a newer fullscreen refresh has started.
 - Keep paused and failed download chunk counts aligned with the recorded bytes when the first header flush is interrupted.
 - Publish completed upload parts before a pause or failure even when a concurrent rate-limit transition delays progress reporting.

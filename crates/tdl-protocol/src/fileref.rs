@@ -469,12 +469,22 @@ fn extract_messages_from_tl_filtered(
         tl::enums::messages::Messages::NotModified(_) => (Vec::new(), Vec::new(), Vec::new()),
     };
 
+    // A group-wide restriction can be present on the peer alone. Keep
+    // the peer kind so a same-numbered user or channel stays independent.
+    let protected_peers: HashSet<_> = chats
+        .iter()
+        .filter_map(|chat| match chat {
+            tl::enums::Chat::Chat(c) if c.noforwards => Some((PeerIdKind::Chat, c.id)),
+            tl::enums::Chat::Channel(c) if c.noforwards => Some((PeerIdKind::Channel, c.id)),
+            _ => None,
+        })
+        .collect();
     let extracted: Vec<MessageSummary> = msgs
         .into_iter()
         .filter_map(|msg| match msg {
             tl::enums::Message::Message(m) => {
-                if verify_peer && tl_peer_key(&m.peer_id) != (fallback_peer.kind, fallback_peer.id)
-                {
+                let key = tl_peer_key(&m.peer_id);
+                if verify_peer && key != (fallback_peer.kind, fallback_peer.id) {
                     return None;
                 }
                 let peer =
@@ -512,7 +522,7 @@ fn extract_messages_from_tl_filtered(
                     silent: m.silent,
                     from_scheduled: m.from_scheduled,
                     pinned: m.pinned,
-                    noforwards: m.noforwards,
+                    noforwards: m.noforwards || protected_peers.contains(&key),
                     entities,
                 })
             }

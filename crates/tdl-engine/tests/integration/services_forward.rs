@@ -16,6 +16,80 @@ use tdl_testkit::{
 };
 
 #[tokio::test]
+async fn forward_preview_accounts_for_group_wide_restrictions() {
+    let cluster = MockTelegramCluster::start().await;
+    cluster.seed_default_e2e().await;
+    cluster
+        .seed_chat(tdl_testkit::MockChatSpec {
+            id: 3101,
+            title: "Group".into(),
+            noforwards: true,
+            photo_id: None,
+        })
+        .await;
+    cluster
+        .seed_message_rich(
+            MockMessageSpec {
+                id: 1,
+                peer_id: 3101,
+                text: "hello".into(),
+                grouped_id: None,
+                file_id: 0,
+                file_name: String::new(),
+                dc_id: 1,
+            },
+            MockMessageExtras {
+                has_media: false,
+                noforwards: false,
+                ..Default::default()
+            },
+        )
+        .await;
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let export = tmp.path().join("group.json");
+    std::fs::write(
+        &export,
+        r#"{"type":"chat","id":3101,"messages":[{"type":"message","id":1}]}"#,
+    )
+    .expect("export");
+    let opts = ForwardOptions {
+        from: vec![export.display().to_string()],
+        to: Some("testchannel".into()),
+        mode: ForwardMode::Direct,
+        dry_run: true,
+        ..Default::default()
+    };
+    for drop_captions in [false, true] {
+        let preview = engine
+            .submit_forward(
+                ForwardOptions {
+                    drop_captions,
+                    ..opts.clone()
+                },
+                engine.cancel_token(),
+            )
+            .await
+            .expect("group preview");
+        assert_eq!(preview.dry_run_items.len(), 1);
+        assert_eq!(preview.dry_run_items[0].mode, ForwardMode::Clone);
+    }
+    assert!(cluster.sent_records().await.is_empty());
+    let actual = engine
+        .submit_forward(
+            ForwardOptions {
+                dry_run: false,
+                ..opts
+            },
+            engine.cancel_token(),
+        )
+        .await
+        .expect("forward");
+    assert_eq!((actual.forwarded_count, actual.cloned_count), (0, 1));
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
 async fn forward_direct_clone_fallback_edit_thread_zero_and_zero_staging_leak() {
     let cluster = MockTelegramCluster::start().await;
     cluster

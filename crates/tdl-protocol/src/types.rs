@@ -448,6 +448,7 @@ pub struct MessageSummary {
     pub silent: bool,
     pub from_scheduled: bool,
     pub pinned: bool,
+    /// The message or its enclosing group or channel restricts forwarding.
     pub noforwards: bool,
     pub entities: Vec<MessageEntityData>,
 }
