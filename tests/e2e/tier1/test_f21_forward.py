@@ -292,6 +292,38 @@ def test_f21_t1_protected_chat_auto_fallback_to_clone(
         assert sha256_bytes(reassemble_uploaded_parts(cluster, fid)) == expected_sha
 
 
+@pytest.mark.parametrize("staged", [False, True])
+@pytest.mark.parametrize(
+    ("flags", "captions"),
+    [
+        ([], ["", "two", "three"]),
+        (["--desc"], ["three", "two", ""]),
+        (["--edit", "<b>updated</b>"], ["updated", "", ""]),
+        (["--drop-captions"], ["", "", ""]),
+    ],
+)
+def test_f21_clone_keeps_captions_with_the_original_items(
+    runner: TdlRunner, staged: bool, flags: list[str], captions: list[str]
+) -> None:
+    with MultiDcMockCluster() as cluster:
+        cluster.state.channels[2001].noforwards = staged
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        for mid, text in enumerate(["", "two", "three"], start=31):
+            seed_file(
+                cluster, msg_id=mid, file_id=9110 + mid, grouped_id=654, size=4096
+            )
+            cluster.state.messages[2001][-1].text = text
+        runner.run(
+            ["fwd", "--from", "https://t.me/c/2001/32", "--mode", "clone", *flags],
+            env=env,
+            check=True,
+        )
+        (album,) = cluster.state.sent_media
+        assert album["captions"] == captions
+        if "--edit" in flags:
+            assert [len(e) for e in album["entities"]] == [1, 0, 0]
+
+
 @pytest.mark.parametrize(
     ("links", "flags", "expected"),
     [

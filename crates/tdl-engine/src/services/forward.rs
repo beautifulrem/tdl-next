@@ -345,37 +345,6 @@ struct ForwardTarget<'a> {
     edited_caption: Option<&'a (String, Vec<MessageEntityData>)>,
 }
 
-/// Consolidates album captions onto item 0 (Telegram displays only the first item's caption
-/// for multi-item media groups) and clears captions on trailing items.
-fn consolidate_album_captions<T>(
-    items: &mut [T],
-    mut caption_parts: impl FnMut(&mut T) -> (&mut String, &mut Vec<MessageEntityData>),
-) {
-    if items.len() <= 1 {
-        return;
-    }
-    if caption_parts(&mut items[0]).0.is_empty()
-        && let Some(src_idx) = items
-            .iter_mut()
-            .enumerate()
-            .skip(1)
-            .find_map(|(idx, item)| (!caption_parts(item).0.is_empty()).then_some(idx))
-    {
-        let (cap, ents) = {
-            let (c, e) = caption_parts(&mut items[src_idx]);
-            (std::mem::take(c), std::mem::take(e))
-        };
-        let (first_cap, first_ents) = caption_parts(&mut items[0]);
-        *first_cap = cap;
-        *first_ents = ents;
-    }
-    for item in items.iter_mut().skip(1) {
-        let (c, e) = caption_parts(item);
-        c.clear();
-        e.clear();
-    }
-}
-
 async fn clone_unit(
     engine: &EngineHandle,
     opts: &ForwardOptions,
@@ -451,7 +420,7 @@ async fn clone_text_messages(
             continue;
         }
         // `--drop-captions` only strips media captions, matching MTProto `drop_media_captions`.
-        let (text, entities) = resolve_cloned_text(m, target.edited_caption, false);
+        let (text, entities) = resolve_cloned_text(m, target.edited_caption, false, 0);
         let req = SendTextRequest {
             target: target.peer.clone(),
             text,
@@ -484,12 +453,13 @@ async fn try_clone_existing_media(
         if cancel.is_cancelled() {
             return Err(EngineError::Canceled);
         }
-        let mut items: Vec<SendExistingMediaItem> = chunk
+        let items: Vec<SendExistingMediaItem> = chunk
             .iter()
-            .filter_map(|m| {
+            .enumerate()
+            .filter_map(|(position, m)| {
                 let med = m.media.as_ref()?;
                 let (caption, caption_entities) =
-                    resolve_cloned_text(m, target.edited_caption, opts.drop_captions);
+                    resolve_cloned_text(m, target.edited_caption, opts.drop_captions, position);
                 Some(SendExistingMediaItem {
                     location: med.location.clone(),
                     caption,
@@ -497,7 +467,6 @@ async fn try_clone_existing_media(
                 })
             })
             .collect();
-        consolidate_album_captions(&mut items, |it| (&mut it.caption, &mut it.caption_entities));
 
         let req = SendExistingMediaRequest {
             target: target.peer.clone(),
@@ -539,7 +508,7 @@ async fn stage_and_upload_item(
     msg: &MessageSummary,
     idx: usize,
     run_dir: &std::path::Path,
-    edited_caption: Option<&(String, Vec<MessageEntityData>)>,
+    (caption, caption_entities): (String, Vec<MessageEntityData>),
     cancel: &CancelToken,
 ) -> Result<tdl_protocol::UploadedFileDescriptor, EngineError> {
     let media_desc = MediaDescriptor::try_from(msg.clone())?;
@@ -586,7 +555,6 @@ async fn stage_and_upload_item(
         }
     };
 
-    let (caption, caption_entities) = resolve_cloned_text(msg, edited_caption, opts.drop_captions);
     let staged_path = dl_res.destination;
     stage.record_file(engine, &staged_path).await?;
     let up_res = engine
@@ -670,7 +638,7 @@ async fn clone_media_via_staging(
                     m,
                     idx,
                     staging.path(),
-                    target.edited_caption,
+                    resolve_cloned_text(m, target.edited_caption, opts.drop_captions, local_idx),
                     cancel,
                 )
                 .await?;
@@ -683,9 +651,6 @@ async fn clone_media_via_staging(
                 }
                 descriptors.push(desc);
             }
-            consolidate_album_captions(&mut descriptors, |d| {
-                (&mut d.caption, &mut d.caption_entities)
-            });
 
             let req = SendMediaRequest {
                 target: target.peer.clone(),
@@ -712,9 +677,16 @@ fn resolve_cloned_text(
     msg: &MessageSummary,
     edited: Option<&(String, Vec<MessageEntityData>)>,
     drop_captions: bool,
+    position: usize,
 ) -> (String, Vec<MessageEntityData>) {
-    if let Some((txt, ents)) = edited {
-        return (txt.clone(), ents.clone());
+    // Only an explicit replacement caption is shared by the whole batch.
+    // Original captions and their formatting belong to individual messages.
+    if let Some(replacement) = edited {
+        return if position == 0 {
+            replacement.clone()
+        } else {
+            Default::default()
+        };
     }
     if drop_captions {
         return (String::new(), Vec::new());

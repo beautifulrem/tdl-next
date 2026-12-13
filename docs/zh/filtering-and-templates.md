@@ -52,6 +52,8 @@ tdln up -p ./mixed_dir -c me --include jpg,jpeg,png --photo --group
 - **`tdln up`**：`-c` / `--chat <PEER>`（默认为 Saved Messages）、`--topic <ID>`（需配合 `--chat`）、`--caption <HTML>`
 - **`tdln fwd`** 支持 `--to <PEER>`（默认为 Saved Messages）、`--topic <ID>` 和 `--edit <HTML>`。编辑内容解析后有非空白文字时会切换到 `clone` 模式。如果解析后为空或只有空白，例如 `<b></b>`，则保留原文和所选模式。
 
+克隆相册时，各项保留自己的说明文字和格式，使用 `--desc` 倒序时也一样。用 `--drop-captions` 可移除全部原说明。用非空白的 `--edit` 则会替换原说明，每批只在第一项显示新说明。
+
 ```sh
 tdln up -p ./releases -c -1001234567890 --topic 42 \
   --caption '<b>Release Artifact</b> — <code>v0.1.0</code>'

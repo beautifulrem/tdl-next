@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Preserve each album item's original caption and formatting during cloning, including after staging or reversing the order.
 - Recheck legacy download partials after waiting for a task slot and stop if another file has replaced them.
 - Omit Last-Modified for Telegram media so replacing an attachment on the same message cannot trigger a stale 304.
 - Isolate a rejected download checksum and its bitmap in the same SQLite savepoint so other tasks can still commit.

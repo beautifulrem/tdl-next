@@ -412,9 +412,12 @@ async fn r2_regression_forward_clone_12_album_batches_and_staging_cleanup() {
     assert_eq!(recs.len(), 2);
     assert_eq!(recs[0].album_captions.len(), 10);
     assert_eq!(recs[1].album_captions.len(), 2);
-    assert_eq!(recs[0].album_captions[0], "open item 1");
-    assert!(recs[0].album_captions[1..].iter().all(|c| c.is_empty()));
-    assert!(recs[1].album_captions[1..].iter().all(|c| c.is_empty()));
+    assert!(
+        recs.iter()
+            .flat_map(|r| &r.album_captions)
+            .map(String::as_str)
+            .eq((1..=12).map(|i| format!("open item {i}")))
+    );
     assert!(recs.iter().all(|r| r.existing_media));
 
     // 2. Protected 12-item album in ForwardMode::Clone -> staged 10 + 2 and zero staging leak
@@ -436,8 +439,12 @@ async fn r2_regression_forward_clone_12_album_batches_and_staging_cleanup() {
     assert_eq!(recs.len(), 2);
     assert_eq!(recs[0].album_captions.len(), 10);
     assert_eq!(recs[1].album_captions.len(), 2);
-    assert!(recs[0].album_captions[1..].iter().all(|c| c.is_empty()));
-    assert!(recs[1].album_captions[1..].iter().all(|c| c.is_empty()));
+    assert!(
+        recs.iter()
+            .flat_map(|r| &r.album_captions)
+            .map(String::as_str)
+            .eq((1..=12).map(|i| format!("prot item {i}")))
+    );
     assert!(recs.iter().all(|r| r.existing_media));
 
     let staging_dir = tmp.path().join("state").join("staging");

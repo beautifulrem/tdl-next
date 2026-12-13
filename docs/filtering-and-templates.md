@@ -50,6 +50,8 @@ tdln up -p ./mixed_dir -c me --include jpg,jpeg,png --photo --group
 - **`tdln up`**: `-c` / `--chat <PEER>` (default Saved Messages), `--topic <ID>` (requires `--chat`), `--caption <HTML>`
 - **`tdln fwd`** accepts `--to <PEER>` (default Saved Messages), `--topic <ID>` and `--edit <HTML>`. A nonblank edit selects `clone` mode. If the parsed text is empty or whitespace, including an empty tag such as `<b></b>`, the original text and selected mode stay in effect.
 
+When cloning an album, each item keeps its own caption and formatting, including when `--desc` reverses the order. Use `--drop-captions` to remove all original captions or a nonblank `--edit` to replace them with one caption on the first item of each batch.
+
 ```sh
 tdln up -p ./releases -c -1001234567890 --topic 42 \
   --caption '<b>Release Artifact</b> — <code>v0.1.0</code>'
