@@ -159,26 +159,41 @@ where
 /// Shuts down the bootstrapped engine cleanly on normal exits or boundedly when interrupted by a signal.
 pub async fn shutdown_after_run<T>(
     boot: BootstrappedEngine,
+    cancel: &CancelToken,
     local_sig: &AtomicI32,
     res: Result<T, CliError>,
 ) -> Result<T, CliError> {
-    finish_command(boot.shutdown(), local_sig, res).await
+    finish_command(boot.shutdown(), cancel, local_sig, res).await
 }
 
 async fn finish_command<T>(
     shutdown: impl Future<Output = Result<(), CliError>>,
+    cancel: &CancelToken,
     local_sig: &AtomicI32,
     res: Result<T, CliError>,
 ) -> Result<T, CliError> {
+    // Keep polling the same shutdown future if the signal arrives during
+    // teardown. A completed future must never be polled a second time.
+    let mut shutdown = std::pin::pin!(shutdown);
+    let shutdown_res = tokio::select! {
+        biased;
+        () = cancel.cancelled() => {
+            if interrupted_signal(local_sig).is_some() {
+                let _ = tokio::time::timeout(SIGNAL_SHUTDOWN_TIMEOUT, shutdown).await;
+                Ok(())
+            } else {
+                shutdown.await
+            }
+        }
+        result = shutdown.as_mut() => result,
+    };
     if let Some(sig) = interrupted_signal(local_sig) {
-        let _ = tokio::time::timeout(SIGNAL_SHUTDOWN_TIMEOUT, shutdown).await;
         return match res {
             Err(CliError::Signal(s)) => Err(CliError::Signal(s)),
             Err(CliError::Engine(EngineError::Canceled)) | Ok(_) => Err(CliError::Signal(sig)),
             Err(other) => Err(other),
         };
     }
-    let shutdown_res = shutdown.await;
     let val = res?;
     shutdown_res?;
     Ok(val)
@@ -201,11 +216,11 @@ where
     let res = op(
         boot.engine.clone(),
         boot.app.clone(),
-        cancel,
+        cancel.clone(),
         Arc::clone(&local_sig),
     )
     .await;
-    shutdown_after_run(boot, &local_sig, res).await
+    shutdown_after_run(boot, &cancel, &local_sig, res).await
 }
 
 /// Bootstraps an engine with signal cancellation, runs a cancellable engine op, and shuts down cleanly.
@@ -435,6 +450,60 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+
+    #[tokio::test]
+    async fn finish_command_observes_signals_during_the_final_poll() {
+        for signal in [1, 2, 15] {
+            let sig = AtomicI32::new(0);
+            let close = async {
+                sig.store(signal, Ordering::Release);
+                Ok(())
+            };
+            let result = finish_command(close, &CancelToken::new(), &sig, Ok(())).await;
+            assert!(matches!(result, Err(CliError::Signal(s)) if s == signal));
+        }
+    }
+
+    #[tokio::test]
+    async fn finish_command_bounds_shutdown_when_a_signal_arrives_late() {
+        let sig = AtomicI32::new(0);
+        let cancel = CancelToken::new();
+        let close = async {
+            sig.store(15, Ordering::Release);
+            cancel.cancel();
+            std::future::pending().await
+        };
+        let result = tokio::time::timeout(
+            SIGNAL_SHUTDOWN_TIMEOUT + Duration::from_secs(1),
+            finish_command(close, &cancel, &sig, Ok(())),
+        )
+        .await
+        .expect("shutdown did not stop");
+        assert!(matches!(result, Err(CliError::Signal(15))));
+    }
+
+    #[tokio::test]
+    async fn finish_command_continues_shutdown_without_hiding_a_command_error() {
+        let sig = AtomicI32::new(0);
+        let cancel = CancelToken::new();
+        let mut drained = false;
+        let close = async {
+            sig.store(2, Ordering::Release);
+            cancel.cancel();
+            tokio::task::yield_now().await;
+            drained = true;
+            Ok(())
+        };
+        let result = finish_command::<()>(
+            close,
+            &cancel,
+            &sig,
+            Err(CliError::Usage("invalid input".into())),
+        )
+        .await;
+        assert!(matches!(result, Err(CliError::Usage(_))));
+        assert!(drained);
+    }
 
     #[tokio::test]
     async fn run_cancellable_graceful_waits_for_cooperative_teardown_on_signal() {

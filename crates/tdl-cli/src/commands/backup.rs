@@ -83,7 +83,7 @@ pub async fn run_backup(
     }
     .await;
 
-    shutdown_after_run(boot, &local_sig, res).await
+    shutdown_after_run(boot, &cancel, &local_sig, res).await
 }
 
 fn validate_non_empty_passphrase(
@@ -205,5 +205,11 @@ pub async fn run_recover(
     }
     .await;
 
-    finish_command(async { Ok(storage.shutdown().await?) }, &local_sig, res).await
+    finish_command(
+        async { Ok(storage.shutdown().await?) },
+        &cancel,
+        &local_sig,
+        res,
+    )
+    .await
 }
