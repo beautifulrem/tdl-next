@@ -5,19 +5,47 @@ use http_body_util::Full;
 use hyper::body::Bytes;
 use serde::Deserialize;
 use serde_json::json;
+use tdl_protocol::PeerIdKind;
 
 use crate::control_http::{bad_request, decode_fixed_bytes, json_resp, parse_json};
 use crate::mock_dc::{
-    MockFileSeedOptions, MockMessageExtras, MockMessageSpec, MockTelegramCluster,
+    MockFileSeedOptions, MockMessageExtras, MockMessageSpec, MockTelegramCluster, SeededMessage,
 };
 
 #[derive(Debug, Deserialize)]
-struct SeedMessageRequest {
-    id: i32,
+struct MessagePeer {
     peer_id: Option<i64>,
     peer_channel_id: Option<i64>,
     peer_chat_id: Option<i64>,
     peer_user_id: Option<i64>,
+}
+
+impl MessagePeer {
+    fn resolve(self) -> Result<(Option<PeerIdKind>, i64), String> {
+        let mut typed = [
+            self.peer_channel_id.map(|id| (PeerIdKind::Channel, id)),
+            self.peer_chat_id.map(|id| (PeerIdKind::Chat, id)),
+            self.peer_user_id.map(|id| (PeerIdKind::User, id)),
+        ]
+        .into_iter()
+        .flatten();
+        if let Some((kind, id)) = typed.next() {
+            if typed.next().is_some() || self.peer_id.is_some_and(|raw| raw != id) {
+                return Err("conflicting message peers".into());
+            }
+            return Ok((Some(kind), id));
+        }
+        self.peer_id.map(|id| (None, id)).ok_or_else(|| {
+            "one of peer_id, peer_channel_id, peer_chat_id, or peer_user_id is required".into()
+        })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SeedMessageRequest {
+    id: i32,
+    #[serde(flatten)]
+    peer: MessagePeer,
     grouped_id: Option<i64>,
     text: Option<String>,
     file_id: Option<i64>,
@@ -46,11 +74,11 @@ pub(in crate::control_http) async fn handle_seed_message(
         Ok(r) => r,
         Err(e) => return bad_request(e),
     };
-    let (spec, extras) = match message_parts(req) {
+    let message = match message_parts(req) {
         Ok(parts) => parts,
         Err(err) => return bad_request(err),
     };
-    cluster.seed_message_rich(spec, extras).await;
+    cluster.seed_dialog_message(message).await;
     json_resp(StatusCode::OK, &json!({ "ok": true }))
 }
 
@@ -60,37 +88,39 @@ pub(in crate::control_http) async fn handle_seed_messages(
 ) -> Response<Full<Bytes>> {
     #[derive(Deserialize)]
     struct ChatMessages {
-        peer_id: i64,
+        #[serde(flatten)]
+        peer: MessagePeer,
         messages: Vec<SeedMessageRequest>,
     }
     let req: ChatMessages = match parse_json(bytes) {
         Ok(req) => req,
         Err(err) => return bad_request(err),
     };
+    let (mut kind, peer_id) = match req.peer.resolve() {
+        Ok(peer) => peer,
+        Err(err) => return bad_request(err),
+    };
     let mut messages = Vec::with_capacity(req.messages.len());
     for msg in req.messages {
-        match message_parts(msg) {
-            Ok(parts) if parts.0.peer_id == req.peer_id => messages.push(parts),
-            Ok(_) => return bad_request("message belongs to a different chat".into()),
+        let message = match message_parts(msg) {
+            Ok(message) => message,
             Err(err) => return bad_request(err),
+        };
+        if message.spec.peer_id != peer_id || kind.zip(message.kind).is_some_and(|(a, b)| a != b) {
+            return bad_request("message belongs to a different chat".into());
         }
+        kind = kind.or(message.kind);
+        messages.push(message);
     }
-    cluster.replace_chat_messages(req.peer_id, messages).await;
+    for message in &mut messages {
+        message.kind = kind;
+    }
+    cluster.replace_chat_messages(peer_id, kind, messages).await;
     json_resp(StatusCode::OK, &json!({ "ok": true }))
 }
 
-fn message_parts(req: SeedMessageRequest) -> Result<(MockMessageSpec, MockMessageExtras), String> {
-    let Some(peer_id) = req
-        .peer_id
-        .or(req.peer_channel_id)
-        .or(req.peer_chat_id)
-        .or(req.peer_user_id)
-    else {
-        return Err(
-            "one of peer_id, peer_channel_id, peer_chat_id, or peer_user_id is required"
-                .to_string(),
-        );
-    };
+fn message_parts(req: SeedMessageRequest) -> Result<SeededMessage, String> {
+    let (kind, peer_id) = req.peer.resolve()?;
     let file_id = req.file_id.unwrap_or(0);
     let has_media = req.has_media.unwrap_or(file_id != 0);
     let is_photo = req
@@ -121,7 +151,7 @@ fn message_parts(req: SeedMessageRequest) -> Result<(MockMessageSpec, MockMessag
         views: req.views,
         forwards: req.forwards,
     };
-    Ok((spec, extras))
+    Ok(SeededMessage { kind, spec, extras })
 }
 
 #[derive(Debug, Deserialize)]

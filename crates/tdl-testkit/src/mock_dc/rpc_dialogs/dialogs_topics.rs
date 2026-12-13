@@ -239,8 +239,6 @@ pub(super) async fn handle_get_dialogs(
     req: tl::functions::messages::GetDialogs,
     shared: &Arc<MockClusterShared>,
 ) -> tl::enums::messages::Dialogs {
-    // Acquire `messages` before `channels` to match `messages -> message_extras -> channels`
-    // in `rpc_dialogs::messages` and keep lock acquisition acyclic.
     let msgs_map = shared.messages.read().await;
     let channels = shared.channels.read().await;
     let unjoined = shared.unjoined_channels.read().await;
@@ -316,14 +314,9 @@ pub(super) async fn handle_get_dialogs(
         } else {
             PeerIdKind::User
         };
-        let top_msg = if owner == kind.peer_kind() {
-            msgs_map
-                .range((peer_id, i32::MIN)..=(peer_id, i32::MAX))
-                .next_back()
-                .map_or(1, |(_, msg)| msg.id)
-        } else {
-            1
-        };
+        let top_msg = msgs_map
+            .last_id(kind.peer_kind(), peer_id, owner)
+            .unwrap_or(1);
 
         let tl_peer = match kind {
             EntryKind::Channel(c) => {

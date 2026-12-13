@@ -6,7 +6,7 @@ use tdl_protocol::PeerIdKind;
 
 use crate::crypto_server::encode_rpc_result;
 use crate::mock_dc::rpc_media::refresh_expired_file_refs;
-use crate::mock_dc::state::{MockClusterShared, file_access_hash};
+use crate::mock_dc::state::{MockClusterShared, SeededMessage, file_access_hash};
 use crate::mock_dc::transport::RpcDispatchOutcome;
 use crate::mock_dc::types::{MockFileMeta, MockMessageExtras, MockMessageSpec};
 
@@ -53,35 +53,33 @@ pub(super) async fn handle_history_or_replies(
 ) -> RpcDispatchOutcome {
     refresh_expired_file_refs(shared).await;
     let self_uid = shared.auth_cfg.read().await.user_id;
-    let key = input_peer_key(peer, self_uid);
-    let is_channel_peer = matches!(key, Some((PeerIdKind::Channel, _)));
-    let target_peer = match key {
-        Some((kind, id)) if message_peer_kind(shared, id, self_uid).await == kind => Some(id),
-        _ => None,
-    };
+    let target_peer = input_peer_key(peer, self_uid);
+    let is_channel_peer = matches!(target_peer, Some((PeerIdKind::Channel, _)));
     // Replies to a broadcast post live in the linked discussion, while forum
     // topics and ordinary history belong to the requested peer itself.
-    let history_peer = if let (Some(id), Some(_)) = (target_peer, reply_thread_id) {
-        let broadcast = shared
-            .channels
-            .read()
-            .await
-            .get(&id)
-            .is_some_and(|ch| ch.broadcast);
-        if broadcast {
-            shared
-                .channel_linked_chats
+    let history_peer =
+        if let (Some((PeerIdKind::Channel, id)), Some(_)) = (target_peer, reply_thread_id) {
+            let broadcast = shared
+                .channels
                 .read()
                 .await
                 .get(&id)
-                .copied()
-                .or(target_peer)
+                .is_some_and(|ch| ch.broadcast);
+            if broadcast {
+                shared
+                    .channel_linked_chats
+                    .read()
+                    .await
+                    .get(&id)
+                    .copied()
+                    .map(|linked| (PeerIdKind::Channel, linked))
+                    .or(target_peer)
+            } else {
+                target_peer
+            }
         } else {
             target_peer
-        }
-    } else {
-        target_peer
-    };
+        };
     let (msgs, total, chats, users) = query_mock_history(
         history_peer,
         reply_thread_id,
@@ -128,12 +126,12 @@ pub(super) async fn build_mock_messages(
     // messages.getMessages uses account-wide IDs for users and basic groups.
     // Channel IDs are local to each channel. Match the rendering precedence
     // below, including unknown peers rendered as channels.
-    if let Some(id) = peer_id {
+    let inferred = if let Some(id) = peer_id {
         let self_uid = shared.auth_cfg.read().await.user_id;
-        if message_peer_kind(shared, id, self_uid).await != PeerIdKind::Channel {
-            return (Vec::new(), Vec::new(), Vec::new());
-        }
-    }
+        Some(message_peer_kind(shared, id, self_uid).await)
+    } else {
+        None
+    };
     let mut non_channels = HashSet::new();
     if peer_id.is_none() {
         non_channels.extend(shared.chats.read().await.keys().copied());
@@ -143,33 +141,41 @@ pub(super) async fn build_mock_messages(
         let forbidden = shared.forbidden_channels.read().await;
         non_channels.retain(|id| !channels.contains_key(id) && !forbidden.contains_key(id));
     }
-    let matches_peer = |id| peer_id.map_or_else(|| non_channels.contains(&id), |pid| id == pid);
     let map = shared.messages.read().await;
-    let extras = shared.message_extras.read().await;
-    let specs: Vec<MockMessageSpec> = input_ids
+    let order = |m: &&SeededMessage| {
+        (
+            m.spec.peer_id,
+            m.kind.is_none(),
+            m.kind.map(PeerIdKind::as_str),
+        )
+    };
+    let lookup_by_id = |id: i32| match peer_id.zip(inferred) {
+        Some((pid, owner)) => map.get(PeerIdKind::Channel, pid, owner, id),
+        None => map
+            .account_histories(&non_channels)
+            .filter_map(|rows| rows.get(&id))
+            .min_by_key(order),
+    };
+    let lookup_reply = |id: i32| match peer_id.zip(inferred) {
+        Some((pid, owner)) => map
+            .history(PeerIdKind::Channel, pid, owner)
+            .find(|m| m.extras.reply_to_msg_id == Some(id)),
+        None => map
+            .account_histories(&non_channels)
+            .filter_map(|rows| rows.values().find(|m| m.extras.reply_to_msg_id == Some(id)))
+            .min_by_key(order),
+    };
+    let specs: Vec<_> = input_ids
         .iter()
-        .filter_map(|im| {
-            let lookup_by_id = |id: i32| match peer_id {
-                Some(pid) => map.get(&(pid, id)),
-                None => map.values().find(|s| s.id == id && matches_peer(s.peer_id)),
-            };
-            match im {
-                tl::enums::InputMessage::Id(m) => lookup_by_id(m.id).cloned(),
-                tl::enums::InputMessage::ReplyTo(m) => map
-                    .values()
-                    .find(|s| {
-                        matches_peer(s.peer_id)
-                            && extras
-                                .get(&(s.peer_id, s.id))
-                                .is_some_and(|e| e.reply_to_msg_id == Some(m.id))
-                    })
-                    .or_else(|| lookup_by_id(m.id))
-                    .cloned(),
-                _ => None,
+        .filter_map(|im| match im {
+            tl::enums::InputMessage::Id(m) => lookup_by_id(m.id),
+            tl::enums::InputMessage::ReplyTo(m) => {
+                lookup_reply(m.id).or_else(|| lookup_by_id(m.id))
             }
+            _ => None,
         })
+        .cloned()
         .collect();
-    drop(extras);
     drop(map);
     render_mock_messages_with_peers(&specs, shared).await
 }
@@ -179,7 +185,7 @@ pub(super) async fn build_mock_messages(
     reason = "call shape mirrors the service/protocol layer; a parameter struct would be forwarding boilerplate"
 )]
 async fn query_mock_history(
-    peer_id: Option<i64>,
+    peer: Option<(PeerIdKind, i64)>,
     reply_thread_id: Option<i32>,
     offset_id: i32,
     offset_date: i32,
@@ -194,24 +200,24 @@ async fn query_mock_history(
     Vec<tl::enums::Chat>,
     Vec<tl::enums::User>,
 ) {
+    let Some((kind, peer_id)) = peer else {
+        return (Vec::new(), 0, Vec::new(), Vec::new());
+    };
+    let self_uid = shared.auth_cfg.read().await.user_id;
+    let inferred = message_peer_kind(shared, peer_id, self_uid).await;
     let map = shared.messages.read().await;
-    let extras = shared.message_extras.read().await;
-    let mut specs: Vec<MockMessageSpec> = map
-        .values()
-        .filter(|spec| {
-            if peer_id != Some(spec.peer_id) {
+    let mut specs: Vec<_> = map
+        .history(kind, peer_id, inferred)
+        .filter(|message| {
+            let spec = &message.spec;
+            let ex = &message.extras;
+            if let Some(tid) = reply_thread_id
+                && ex.reply_to_top_id != Some(tid)
+                && ex.reply_to_msg_id != Some(tid)
+            {
                 return false;
             }
-            let ex = extras.get(&(spec.peer_id, spec.id));
-            if let Some(tid) = reply_thread_id {
-                let matches_reply = ex.is_some_and(|e| {
-                    e.reply_to_top_id == Some(tid) || e.reply_to_msg_id == Some(tid)
-                });
-                if !matches_reply {
-                    return false;
-                }
-            }
-            let date = ex.and_then(|e| e.date).unwrap_or(1_700_000_000);
+            let date = ex.date.unwrap_or(1_700_000_000);
             if offset_id > 0 && spec.id >= offset_id {
                 return false;
             }
@@ -226,16 +232,14 @@ async fn query_mock_history(
             }
             true
         })
-        .cloned()
         .collect();
-    drop(extras);
-    drop(map);
 
-    specs.sort_by_key(|b| std::cmp::Reverse(b.id));
+    specs.sort_by_key(|b| std::cmp::Reverse(b.spec.id));
     let total = specs.len();
     let skip = add_offset.max(0) as usize;
     let take = if limit > 0 { limit as usize } else { 100 };
-    let sliced: Vec<MockMessageSpec> = specs.into_iter().skip(skip).take(take).collect();
+    let sliced: Vec<_> = specs.into_iter().skip(skip).take(take).cloned().collect();
+    drop(map);
     let (msgs, chats, users) = render_mock_messages_with_peers(&sliced, shared).await;
     (msgs, total, chats, users)
 }
@@ -346,7 +350,7 @@ fn build_mock_message_media(
 }
 
 async fn render_mock_messages_with_peers(
-    specs: &[MockMessageSpec],
+    specs: &[SeededMessage],
     shared: &Arc<MockClusterShared>,
 ) -> (
     Vec<tl::enums::Message>,
@@ -355,7 +359,6 @@ async fn render_mock_messages_with_peers(
 ) {
     let files = shared.files.read().await;
     let per_file_meta = shared.per_file_meta.read().await;
-    let extras = shared.message_extras.read().await;
     let fresh_ref = shared.fresh_file_ref.read().await.clone();
     let channels = shared.channels.read().await;
     let forbidden_channels = shared.forbidden_channels.read().await;
@@ -383,65 +386,63 @@ async fn render_mock_messages_with_peers(
 
     let messages = specs
         .iter()
-        .map(|spec| {
-            let ex = extras
-                .get(&(spec.peer_id, spec.id))
-                .cloned()
-                .unwrap_or_default();
+        .map(|message| {
+            let spec = &message.spec;
+            let ex = &message.extras;
             let date = ex.date.unwrap_or(1_700_000_000);
             let from_id = ex.from_id.map(|uid| {
                 record_user(uid);
                 tl::enums::Peer::User(tl::types::PeerUser { user_id: uid })
             });
 
-            let (peer_id, is_post) = if let Some(ch) = channels.get(&spec.peer_id) {
-                if seen_chats.insert(ch.id) {
-                    tl_chats.push(build_tl_channel(ch));
+            let id = spec.peer_id;
+            let kind = message.kind.unwrap_or_else(|| {
+                if channels.contains_key(&id) || forbidden_channels.contains_key(&id) {
+                    PeerIdKind::Channel
+                } else if chats_map.contains_key(&id) {
+                    PeerIdKind::Chat
+                } else if users_map.contains_key(&id) || id == self_uid {
+                    PeerIdKind::User
+                } else {
+                    PeerIdKind::Channel
                 }
-                (
-                    tl::enums::Peer::Channel(tl::types::PeerChannel {
-                        channel_id: spec.peer_id,
-                    }),
-                    ch.broadcast,
-                )
-            } else if let Some(title) = forbidden_channels.get(&spec.peer_id) {
-                if seen_chats.insert(spec.peer_id) {
-                    tl_chats.push(build_forbidden_channel(spec.peer_id, title.clone()));
+            });
+            let (peer_id, is_post) = match kind {
+                PeerIdKind::Channel => {
+                    let channel = channels.get(&id);
+                    if seen_chats.insert((kind, id)) {
+                        if let Some(ch) = channel {
+                            tl_chats.push(build_tl_channel(ch));
+                        } else if let Some(title) = forbidden_channels.get(&id) {
+                            tl_chats.push(build_forbidden_channel(id, title.clone()));
+                        }
+                    }
+                    (
+                        tl::enums::Peer::Channel(tl::types::PeerChannel { channel_id: id }),
+                        channel.is_none_or(|ch| ch.broadcast),
+                    )
                 }
-                (
-                    tl::enums::Peer::Channel(tl::types::PeerChannel {
-                        channel_id: spec.peer_id,
-                    }),
-                    true,
-                )
-            } else if let Some(ch) = chats_map.get(&spec.peer_id) {
-                if seen_chats.insert(ch.id) {
-                    tl_chats.push(build_tl_chat(ch));
+                PeerIdKind::Chat => {
+                    if seen_chats.insert((kind, id))
+                        && let Some(chat) = chats_map.get(&id)
+                    {
+                        tl_chats.push(build_tl_chat(chat));
+                    }
+                    (
+                        tl::enums::Peer::Chat(tl::types::PeerChat { chat_id: id }),
+                        false,
+                    )
                 }
-                (
-                    tl::enums::Peer::Chat(tl::types::PeerChat {
-                        chat_id: spec.peer_id,
-                    }),
-                    false,
-                )
-            } else if users_map.contains_key(&spec.peer_id) || spec.peer_id == self_uid {
-                record_user(spec.peer_id);
-                (
-                    tl::enums::Peer::User(tl::types::PeerUser {
-                        user_id: spec.peer_id,
-                    }),
-                    false,
-                )
-            } else {
-                (
-                    tl::enums::Peer::Channel(tl::types::PeerChannel {
-                        channel_id: spec.peer_id,
-                    }),
-                    true,
-                )
+                PeerIdKind::User => {
+                    record_user(id);
+                    (
+                        tl::enums::Peer::User(tl::types::PeerUser { user_id: id }),
+                        false,
+                    )
+                }
             };
 
-            let reply_to = build_mock_reply_header(&ex);
+            let reply_to = build_mock_reply_header(ex);
             if ex.service {
                 return tl::enums::Message::Service(tl::types::MessageService {
                     out: false,
@@ -464,7 +465,7 @@ async fn render_mock_messages_with_peers(
             }
 
             let media =
-                build_mock_message_media(spec, &ex, date, &files, &per_file_meta, &fresh_ref);
+                build_mock_message_media(spec, ex, date, &files, &per_file_meta, &fresh_ref);
 
             build_tl_message(
                 spec.id,

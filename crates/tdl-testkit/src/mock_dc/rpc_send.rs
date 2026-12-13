@@ -315,11 +315,14 @@ async fn handle_forward_messages(
             PeerIdKind::User => false,
         };
         // Message extras belong to the same peer as the seeded history.
-        let message_restricted = message_peer_kind(shared, fid, self_uid).await == kind && {
-            let extras = shared.message_extras.read().await;
-            req.id
-                .iter()
-                .any(|&mid| extras.get(&(fid, mid)).is_some_and(|e| e.noforwards))
+        let inferred = message_peer_kind(shared, fid, self_uid).await;
+        let message_restricted = {
+            let messages = shared.messages.read().await;
+            req.id.iter().any(|&mid| {
+                messages
+                    .get(kind, fid, inferred, mid)
+                    .is_some_and(|m| m.extras.noforwards)
+            })
         };
         if peer_restricted || message_restricted {
             return RpcDispatchOutcome::Reply(encode_rpc_error(

@@ -195,6 +195,25 @@ async fn mock_dc_control_api_seed_fault_and_net_endpoints_contract() {
     .await;
     assert_eq!(st, 400);
 
+    // A private message can share both numeric IDs with a channel post.
+    for (route, payload) in [
+        (
+            "/v1/seed/user",
+            json!({"id": 3001, "access_hash": 300_222, "first_name": "Contact"}),
+        ),
+        (
+            "/v1/seed/message",
+            json!({"id": 50, "peer_user_id": 3001, "text": "same ID", "date": 1_710_000_000}),
+        ),
+        (
+            "/v1/seed/message",
+            json!({"id": 53, "peer_chat_id": 3001, "text": "group"}),
+        ),
+    ] {
+        let (status, _) = http_request(&control_url, "POST", route, Some(&payload)).await;
+        assert_eq!(status, 200);
+    }
+
     // 5. /v1/faults/add validation + PascalCase + remaining:2 then_rules + file_id + FILE_MIGRATE_4
     for bad_rem in [json!(-1), json!(0), json!(1.5), json!("bad")] {
         let (st, _) = http_request(
@@ -338,6 +357,73 @@ async fn mock_dc_control_api_seed_fault_and_net_endpoints_contract() {
     .await
     .expect("connect");
     let _ = backend.refresh_dc_config().await.expect("refresh dc");
+
+    for (kind, id, expected) in [
+        (PeerIdKind::User, 50, "same ID"),
+        (PeerIdKind::Chat, 53, "group"),
+    ] {
+        let peer = PeerRefData {
+            id: 3001,
+            kind,
+            access_hash: (kind == PeerIdKind::User).then_some(300_222),
+        };
+        for messages in [
+            backend
+                .get_history(&peer, HistoryQuery::default())
+                .await
+                .expect("typed history"),
+            backend
+                .get_messages(&peer, &[id])
+                .await
+                .expect("typed lookup"),
+        ] {
+            assert_eq!(messages.len(), 1, "{kind:?}");
+            assert_eq!(messages[0].text, expected);
+            assert!(messages[0].media.is_none());
+        }
+    }
+
+    // Replacing and clearing one typed history must preserve the channel.
+    let private = PeerRefData {
+        id: 3001,
+        kind: PeerIdKind::User,
+        access_hash: Some(300_222),
+    };
+    for (batch, status) in [
+        (
+            json!({"peer_id":3001,"messages":[{"peer_user_id":3001,"id":50,"text":"replacement"}]}),
+            200,
+        ),
+        (
+            json!({"peer_user_id":3001,"messages":[{"peer_channel_id":3001,"id":50,"text":"invalid"}]}),
+            400,
+        ),
+    ] {
+        let (actual, _) =
+            http_request(&control_url, "POST", "/v1/seed/messages", Some(&batch)).await;
+        assert_eq!(actual, status);
+        let rows = backend
+            .get_history(&private, HistoryQuery::default())
+            .await
+            .expect("history");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].text, "replacement");
+    }
+    let (status, _) = http_request(
+        &control_url,
+        "POST",
+        "/v1/seed/messages",
+        Some(&json!({"peer_user_id":3001,"messages":[]})),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(
+        backend
+            .get_history(&private, HistoryQuery::default())
+            .await
+            .expect("cleared history")
+            .is_empty()
+    );
 
     // Verify media_kind: "photo" + ref_expired persistence on initial get_history
     let chan_peer = PeerRefData {

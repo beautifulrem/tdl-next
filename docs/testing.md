@@ -84,6 +84,8 @@ Target a single crate with `cargo test -p <crate> --locked` (for example `cargo 
 `tests/e2e` tests the compiled `tdln` binary as an opaque process inside isolated temporary sandboxes, driving `tdl-mock-dc` over loopback TCP and PTYs while pooling mock clusters across tests via `POST /v1/reset`.
 The harness holds a pipe open to each mock server started with `--exit-on-stdin-eof`. If the runner dies, closing the pipe shuts down the server. Standalone servers still wait for a shutdown signal by default.
 
+When seeding a message through `POST /v1/seed/message`, use `peer_user_id`, `peer_chat_id` or `peer_channel_id` to distinguish peers with the same numeric ID. The legacy `peer_id` uses the registered peer type, preferring a channel over a basic group or user. A batch sent to `POST /v1/seed/messages` replaces one history. To clear just the user history for ID 42, send `{"peer_user_id":42,"messages":[]}`. Conflicting peer fields reject the entire batch.
+
 `TDLN_BIN` and `TDLN_MOCK_DC_BIN` name the binaries under test; when unset, the harness uses `target/debug`, then `target/release`. Each sandbox gets its own `HOME` and XDG directories and runs `tdln` with `TDLN_DISABLE_KEYRING=1` and `TDLN_NO_SYSTEM_PROXY=1`, with the host's `TDLN_*`, proxy, color and terminal-size variables removed, so a run never touches the OS keychain and does not depend on the host's settings.
 
 ```sh

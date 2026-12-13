@@ -28,9 +28,10 @@ use grammers_crypto::AuthKey;
 use grammers_tl_types::{self as tl, Identifiable};
 use tokio::net::TcpListener;
 
-use tdl_protocol::{BackendConfig, FileLocation, TdlSession};
+use tdl_protocol::{BackendConfig, FileLocation, PeerIdKind, TdlSession};
 
 pub use faults::{FaultRule, FaultScript, GenericFaultAction, GenericFaultRule};
+pub(crate) use state::SeededMessage;
 pub use state::{MockAuditEntry, MockRequestRecord, TcpMetricsSnapshot};
 pub use transport::MockDcHandle;
 pub use types::{
@@ -525,35 +526,41 @@ impl MockTelegramCluster {
 
     /// Seeds a mock message (used for `FILE_REFERENCE_EXPIRED` refresh and media groups).
     pub async fn seed_message(&self, spec: MockMessageSpec) {
-        self.shared
-            .messages
-            .write()
-            .await
-            .insert((spec.peer_id, spec.id), spec);
+        self.seed_message_rich(spec, MockMessageExtras::default())
+            .await;
     }
 
     /// Seeds a mock message with rich metadata (date, reply/thread IDs, noforwards, service/text-only, photo/MIME).
     pub async fn seed_message_rich(&self, spec: MockMessageSpec, extras: MockMessageExtras) {
-        let key = (spec.peer_id, spec.id);
-        self.shared.messages.write().await.insert(key, spec);
-        self.shared.message_extras.write().await.insert(key, extras);
+        self.seed_dialog_message(SeededMessage {
+            kind: None,
+            spec,
+            extras,
+        })
+        .await;
+    }
+
+    pub(crate) async fn seed_dialog_message(&self, message: SeededMessage) {
+        let self_uid = self.shared.auth_cfg.read().await.user_id;
+        let inferred =
+            rpc_dialogs::message_peer_kind(&self.shared, message.spec.peer_id, self_uid).await;
+        self.shared.messages.write().await.insert(message, inferred);
     }
 
     pub(crate) async fn replace_chat_messages(
         &self,
         peer_id: i64,
-        batch: Vec<(MockMessageSpec, MockMessageExtras)>,
+        kind: Option<PeerIdKind>,
+        batch: Vec<SeededMessage>,
     ) {
-        // Match the reader lock order so history sees a consistent batch.
-        let mut messages = self.shared.messages.write().await;
-        let mut extras = self.shared.message_extras.write().await;
-        messages.retain(|(peer, _), _| *peer != peer_id);
-        extras.retain(|(peer, _), _| *peer != peer_id);
-        for (spec, meta) in batch {
-            let key = (peer_id, spec.id);
-            messages.insert(key, spec);
-            extras.insert(key, meta);
-        }
+        let self_uid = self.shared.auth_cfg.read().await.user_id;
+        let inferred = rpc_dialogs::message_peer_kind(&self.shared, peer_id, self_uid).await;
+        self.shared.messages.write().await.replace(
+            peer_id,
+            kind.unwrap_or(inferred),
+            inferred,
+            batch,
+        );
     }
 
     /// Updates the fresh `file_reference` returned by `messages.getMessages` / `channels.getMessages`.

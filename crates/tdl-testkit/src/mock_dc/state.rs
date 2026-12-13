@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use grammers_crypto::AuthKey;
 use tokio::sync::{Mutex, RwLock};
 
-use tdl_protocol::FileLocation;
+use tdl_protocol::{FileLocation, PeerIdKind};
 
 use crate::crypto_server::TestRsaKeypair;
 
@@ -129,6 +129,114 @@ pub(super) struct UploadedMediaFlags {
     pub(super) has_audio_meta: bool,
 }
 
+/// Explicit control-plane peers keep separate histories. Legacy fixtures
+/// omit the kind and follow the registered peer type at query time.
+#[derive(Clone)]
+pub(crate) struct SeededMessage {
+    pub kind: Option<PeerIdKind>,
+    pub spec: MockMessageSpec,
+    pub extras: MockMessageExtras,
+}
+
+type History = BTreeMap<i32, SeededMessage>;
+
+#[derive(Default)]
+pub(super) struct MessageStore {
+    histories: HashMap<(Option<PeerIdKind>, i64), History>,
+}
+
+impl MessageStore {
+    pub(super) fn insert(&mut self, message: SeededMessage, inferred: PeerIdKind) {
+        // A generic and a typed seed for the same resolved message both
+        // replace the old record, regardless of their arrival order.
+        if message.kind.unwrap_or(inferred) == inferred {
+            let other = message.kind.is_none().then_some(inferred);
+            if let Some(rows) = self.histories.get_mut(&(other, message.spec.peer_id)) {
+                rows.remove(&message.spec.id);
+            }
+        }
+        self.histories
+            .entry((message.kind, message.spec.peer_id))
+            .or_default()
+            .insert(message.spec.id, message);
+    }
+
+    pub(super) fn replace(
+        &mut self,
+        id: i64,
+        kind: PeerIdKind,
+        inferred: PeerIdKind,
+        batch: Vec<SeededMessage>,
+    ) {
+        self.histories.remove(&(Some(kind), id));
+        if kind == inferred {
+            self.histories.remove(&(None, id));
+        }
+        for message in batch {
+            self.insert(message, inferred);
+        }
+    }
+
+    fn sources(&self, kind: PeerIdKind, id: i64, inferred: PeerIdKind) -> [Option<&History>; 2] {
+        let explicit = self.histories.get(&(Some(kind), id));
+        let legacy = if kind == inferred {
+            self.histories.get(&(None, id))
+        } else {
+            None
+        };
+        [explicit, legacy]
+    }
+
+    pub(super) fn history(
+        &self,
+        kind: PeerIdKind,
+        id: i64,
+        inferred: PeerIdKind,
+    ) -> impl Iterator<Item = &SeededMessage> {
+        let [explicit, legacy] = self.sources(kind, id, inferred);
+        explicit.into_iter().flat_map(History::values).chain(
+            legacy
+                .into_iter()
+                .flat_map(History::values)
+                .filter(move |m| !explicit.is_some_and(|rows| rows.contains_key(&m.spec.id))),
+        )
+    }
+
+    pub(super) fn get(
+        &self,
+        kind: PeerIdKind,
+        id: i64,
+        inferred: PeerIdKind,
+        message_id: i32,
+    ) -> Option<&SeededMessage> {
+        self.sources(kind, id, inferred)
+            .into_iter()
+            .flatten()
+            .find_map(|rows| rows.get(&message_id))
+    }
+
+    pub(super) fn last_id(&self, kind: PeerIdKind, id: i64, inferred: PeerIdKind) -> Option<i32> {
+        self.sources(kind, id, inferred)
+            .into_iter()
+            .flatten()
+            .filter_map(|rows| rows.keys().next_back().copied())
+            .max()
+    }
+
+    pub(super) fn account_histories<'a>(
+        &'a self,
+        non_channels: &'a HashSet<i64>,
+    ) -> impl Iterator<Item = &'a History> {
+        self.histories
+            .iter()
+            .filter_map(move |(&(kind, id), rows)| {
+                let account_wide =
+                    kind.map_or_else(|| non_channels.contains(&id), |k| k != PeerIdKind::Channel);
+                account_wide.then_some(rows)
+            })
+    }
+}
+
 pub(super) struct MockClusterShared {
     pub(super) dc1_addr: SocketAddr,
     pub(super) dc1_media_addr: SocketAddr,
@@ -147,8 +255,7 @@ pub(super) struct MockClusterShared {
     pub(super) per_file_meta: RwLock<HashMap<i64, MockFileMeta>>,
     pub(super) peer_photos: RwLock<HashMap<i64, Vec<u8>>>,
     pub(super) cdn_tokens: RwLock<HashMap<Vec<u8>, CdnMockFile>>,
-    pub(super) messages: RwLock<BTreeMap<(i64, i32), MockMessageSpec>>,
-    pub(super) message_extras: RwLock<HashMap<(i64, i32), MockMessageExtras>>,
+    pub(super) messages: RwLock<MessageStore>,
     pub(super) users: RwLock<HashMap<i64, MockUserSpec>>,
     pub(super) bot_user_ids: RwLock<HashSet<i64>>,
     pub(super) user_is_self_ids: RwLock<HashSet<i64>>,
@@ -216,8 +323,7 @@ impl MockClusterShared {
             per_file_meta: RwLock::new(HashMap::new()),
             peer_photos: RwLock::new(HashMap::new()),
             cdn_tokens: RwLock::new(HashMap::new()),
-            messages: RwLock::new(BTreeMap::new()),
-            message_extras: RwLock::new(HashMap::new()),
+            messages: RwLock::new(MessageStore::default()),
             users: RwLock::new(HashMap::new()),
             bot_user_ids: RwLock::new(HashSet::new()),
             user_is_self_ids: RwLock::new(HashSet::new()),
@@ -444,8 +550,7 @@ impl MockClusterShared {
         self.per_file_meta.write().await.clear();
         self.peer_photos.write().await.clear();
         self.cdn_tokens.write().await.clear();
-        self.messages.write().await.clear();
-        self.message_extras.write().await.clear();
+        *self.messages.write().await = MessageStore::default();
         self.users.write().await.clear();
         self.bot_user_ids.write().await.clear();
         self.user_is_self_ids.write().await.clear();
