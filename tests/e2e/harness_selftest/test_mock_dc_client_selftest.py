@@ -107,6 +107,28 @@ def test_mock_dc_exits_when_the_runner_pipe_closes(tdl_mock_dc_bin: Path) -> Non
         assert proc.wait(timeout=5) == 0
 
 
+def test_bound_channel_and_message_keep_their_peer_keys(tdl_mock_dc_bin: Path) -> None:
+    with MultiDcMockCluster(binary_path=tdl_mock_dc_bin) as cluster:
+        state = cluster.state
+        channel = state.channels[2001]
+        message = state.messages[2001][0]
+        with patch.object(state._http, "post") as post:
+            with pytest.raises(ValueError, match="channel ID"):
+                channel.id = 2002
+            with pytest.raises(ValueError, match="channel ID"):
+                state.channels[2002] = channel
+            with pytest.raises(ValueError, match="peer"):
+                message.peer_channel_id = 2002
+            with pytest.raises(ValueError, match="peer"):
+                message.peer_user_id = 2001
+            post.assert_not_called()
+        assert channel.id == message.peer_channel_id == 2001
+        assert message.peer_user_id is None and 2002 not in state.channels
+        cluster.reset()
+        channel.id = 2002
+        message.peer_channel_id = 2002
+
+
 def test_old_fixtures_stop_writing_after_reset_or_release(
     tdl_mock_dc_bin: Path,
 ) -> None:

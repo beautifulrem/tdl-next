@@ -105,6 +105,8 @@ class _ChannelDictProxy(UserDict[int, MockChannel]):
         super().__init__()
 
     def set_local(self, cid: int, ch: MockChannel) -> None:
+        if int(cid) != ch.id:
+            raise ValueError("channel ID must match the channel index")
         old = self.data.get(int(cid))
         if old is not None and old is not ch:
             old._state = None

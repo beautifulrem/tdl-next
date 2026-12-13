@@ -342,6 +342,9 @@ class MockChannel:
             self._state._sync_channel_topics(self)
 
     def __setattr__(self, name: str, value: Any) -> None:
+        state = getattr(self, "_state", None)
+        if name == "id" and state is not None and value != self.id:
+            raise ValueError("register a new channel to change a bound channel ID")
         if name == "participants":
             value = _TrackedList(value or [], on_change=self._on_participants_change)
         elif name == "topics":
@@ -353,7 +356,6 @@ class MockChannel:
 
         if name in ("_state", "_sync_suspended"):
             return
-        state = getattr(self, "_state", None)
         if state is None or getattr(self, "_sync_suspended", False):
             return
         if name in ("participants", "admins", "kicked", "banned", "bots"):
@@ -444,19 +446,21 @@ class MockMessage:
     )
 
     def __setattr__(self, name: str, value: Any) -> None:
-        object.__setattr__(self, name, value)
-        if name == "_state":
-            return
         state = getattr(self, "_state", None)
-        if state is not None:
-            chat = self.peer_channel_id or self.peer_user_id
-            if chat is not None and any(
-                m is self for m in state.messages.get(chat, ())
-            ):
-                if name == "id":
-                    state._sync_messages_for_chat(chat)
-                else:
-                    state._sync_message(self)
+        if state is None or name == "_state":
+            object.__setattr__(self, name, value)
+            return
+        chat = self.peer_channel_id or self.peer_user_id
+        if chat is None or not any(m is self for m in state.messages.get(chat, ())):
+            object.__setattr__(self, name, value)
+            return
+        if name in ("peer_channel_id", "peer_user_id") and getattr(self, name) != value:
+            raise ValueError("replace the message to change its bound peer")
+        object.__setattr__(self, name, value)
+        if name == "id":
+            state._sync_messages_for_chat(chat)
+        else:
+            state._sync_message(self)
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
