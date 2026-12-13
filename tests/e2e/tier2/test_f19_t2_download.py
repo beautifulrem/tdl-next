@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from harness.fixtures import create_symlink_escape_fixture, write_corrupted_file
-from harness.mock_dc_client import FaultRule, MultiDcMockCluster
+from harness.mock_dc_client import FaultRule, MockFile, MockMessage, MultiDcMockCluster
 from helpers_cluster import bootstrap_authenticated_cluster, seed_file, sha256_file
 from helpers_media import non_part_files, part_files
 from helpers_state import find_sqlite_dbs, wait_chunks_committed
@@ -21,6 +21,47 @@ if TYPE_CHECKING:
     from harness.cli import TdlRunner
 
 pytestmark = pytest.mark.tier2
+
+
+@pytest.mark.parametrize("replace", ["message", "append", "batch", "file", "reset"])
+def test_replaced_file_fixtures_cannot_overwrite_current_downloads(
+    runner: TdlRunner, sandbox: Sandbox, replace: str
+) -> None:
+    with MultiDcMockCluster() as cluster:
+        old = MockFile(file_id=1201, data=b"old data", file_name="old.bin")
+        prior = cluster.state.register_file(old, msg_id=11)
+        if replace == "reset":
+            cluster.reset()
+        current = MockFile(
+            file_id=1201 if replace in ("file", "reset") else 1202,
+            data=b"new data",
+            file_name="new.bin",
+        )
+        msg_id = 12 if replace == "file" else 11
+        if replace in ("append", "batch"):
+            latest = MockMessage(id=msg_id, peer_channel_id=2001, file=current)
+            if replace == "append":
+                cluster.state.messages[2001].append(latest)
+            else:
+                cluster.state.messages[2001] = [prior, latest]
+        else:
+            latest = cluster.state.register_file(current, msg_id=msg_id)
+        if replace in ("message", "append", "batch"):
+            prior.text = "stale edit"
+        else:
+            old.data = b"obsolete"
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        directory = sandbox.workdir / "current"
+        runner.run(
+            ["dl", "-u", f"https://t.me/c/2001/{msg_id}", "-d", str(directory)],
+            env=env,
+            check=True,
+        )
+        (downloaded,) = non_part_files(directory, recursive=False)
+        assert downloaded.read_bytes() == current.data
+        assert [m for m in cluster.state.messages[2001] if m.id == msg_id] == [latest]
+        if replace == "file":
+            assert prior.file is current
 
 
 def test_f19_t2_skip_same_post_rewrite_ext_order(

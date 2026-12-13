@@ -177,6 +177,10 @@ class _TrackedList(list[Any]):
         self._on_change = on_change
         self._on_item = on_item
 
+    def detach(self) -> None:
+        self._on_change = None
+        self._on_item = None
+
     def _notify(self) -> None:
         if self._on_change is not None:
             self._on_change()

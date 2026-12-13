@@ -131,6 +131,8 @@ class _MessageDictProxy(UserDict[int, _TrackedList]):
         super().__init__()
 
     def reset_local(self) -> None:
+        for bucket in self.data.values():
+            bucket.detach()
         self.data.clear()
         self._peer_fields.clear()
 
@@ -155,6 +157,8 @@ class _MessageDictProxy(UserDict[int, _TrackedList]):
 
     def set_local(self, chat_id: int, msgs: Iterable[MockMessage]) -> None:
         cid = int(chat_id)
+        if (old := self.data.get(cid)) is not None:
+            old.detach()
         self.data[cid] = self._wrap_messages(cid, msgs)
 
     def add_channel_message(self, chat_id: int, msg: MockMessage) -> None:
@@ -165,17 +169,22 @@ class _MessageDictProxy(UserDict[int, _TrackedList]):
             self.set_local(chat_id, [msg])
         else:
             self._attach_single(chat_id, msg)
-            list.append(bucket, msg)
+            for index, old in enumerate(bucket):
+                if old.id == msg.id:
+                    old._state = None
+                    list.__setitem__(bucket, index, msg)
+                    break
+            else:
+                list.append(bucket, msg)
         self._state._sync_message(msg)
 
     def __setitem__(self, key: int, item: Iterable[MockMessage] | None) -> None:
         cid = int(key)
-        wrapped = self._wrap_messages(cid, item or ())
-        self.data[cid] = wrapped
+        self.set_local(cid, item or ())
         self._state._sync_messages_for_chat(cid)
 
     def __delitem__(self, key: int) -> None:
-        del self.data[key]
+        self.data.pop(key).detach()
         self._state._sync_messages_for_chat(key)
         self._peer_fields.pop(key, None)
 
@@ -234,10 +243,15 @@ class _MockClusterState:
         self._qr_polls_before_success = 1
         self._qr_migrate_dc = None
         self._local_auth_keys.clear()
+        self._detach_models()
+        self._populate_local_defaults()
+
+    def _detach_models(self) -> None:
+        for f in self.files.values():
+            f._state = None
         self.files.clear()
         self.channels.reset_local()
         self.messages.reset_local()
-        self._populate_local_defaults()
 
     def _populate_local_defaults(self) -> None:
         """Mirror default user 1001, channel 2001, and msg 10 already seeded by `tdl-mock-dc`."""
@@ -299,23 +313,37 @@ class _MockClusterState:
     def _sync_messages_for_file(self, f: MockFile) -> None:
         for msgs in self.messages.values():
             for msg in msgs:
-                if msg.file is f or (
-                    msg.file is not None and msg.file.file_id == f.file_id
-                ):
+                if msg.file is not None and msg.file.file_id == f.file_id:
+                    object.__setattr__(msg, "file", f)
                     self._sync_message(msg)
 
+    def _bind_file(self, f: MockFile) -> None:
+        previous = self.files.get(f.file_id)
+        if previous is f:
+            return
+        if previous is not None:
+            previous._state = None
+        f._state = self
+        self.files[f.file_id] = f
+        self._sync_file(f)
+        if previous is not None:
+            self._sync_messages_for_file(f)
+
     def _ensure_message_file(self, msg: MockMessage) -> None:
-        if msg.file is not None and msg.file.file_id not in self.files:
-            msg.file._state = self
-            self.files[msg.file.file_id] = msg.file
-            self._sync_file(msg.file)
+        if msg.file is not None:
+            self._bind_file(msg.file)
 
     def _sync_message(self, msg: MockMessage) -> None:
         self._ensure_message_file(msg)
         self._http.post("/v1/seed/message", msg.to_dict())
 
     def _sync_messages_for_chat(self, chat_id: int) -> None:
-        messages = self.messages.get(chat_id, ())
+        messages = self.messages.get(chat_id, [])
+        # The server keeps the last entry for each message in a typed history.
+        # Mirror that choice locally without triggering another list callback.
+        by_id = {(m.peer_channel_id, m.peer_user_id, m.id): m for m in messages}
+        if len(by_id) != len(messages):
+            list.__setitem__(messages, slice(None), by_id.values())
         for msg in messages:
             self._ensure_message_file(msg)
         self._http.post(
@@ -408,10 +436,7 @@ class _MockClusterState:
     def register_file(
         self, f: MockFile, *, chat_id: int = 2001, msg_id: int = 11
     ) -> MockMessage:
-        f._state = self
-        self.files[f.file_id] = f
-        self._sync_file(f)
-
+        self._bind_file(f)
         msg = MockMessage(
             id=msg_id,
             peer_channel_id=chat_id,

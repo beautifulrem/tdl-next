@@ -15,6 +15,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from cryptography import x509
@@ -104,6 +105,33 @@ def test_mock_dc_exits_when_the_runner_pipe_closes(tdl_mock_dc_bin: Path) -> Non
         # An abrupt runner exit closes the pipe without running atexit or sending SIGTERM.
         proc.stdin.close()
         assert proc.wait(timeout=5) == 0
+
+
+def test_old_fixtures_stop_writing_after_reset_or_release(
+    tdl_mock_dc_bin: Path,
+) -> None:
+    with MultiDcMockCluster(binary_path=tdl_mock_dc_bin) as cluster:
+        state = cluster.state
+        first = MockFile(file_id=9001, data=b"first")
+        old = state.register_file(first)
+        history = state.messages[2001]
+        cluster.reset()
+        current = MockFile(file_id=9001, data=b"current")
+        state.register_file(current)
+        with patch.object(state._http, "post") as post:
+            old.text = "stale edit"
+            first.data = b"stale bytes"
+            history.clear()
+            post.assert_not_called()
+        channel = state.channels[2001]
+        history = state.messages[2001]
+
+    # A pooled process can already belong to another test by now.
+    with patch.object(state._http, "post") as post:
+        current.data = b"late write"
+        channel.title = "old channel"
+        history.clear()
+        post.assert_not_called()
 
 
 def test_mock_dc_cluster_lifecycle_health_env_and_reset(tdl_mock_dc_bin: Path) -> None:

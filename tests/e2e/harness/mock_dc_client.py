@@ -345,6 +345,8 @@ class MultiDcMockCluster:
         )
 
     def stop(self) -> None:
+        if self._state is not None:
+            self._state._detach_models()
         leased = self._leased_daemon
         self._leased_daemon = None
         proc = self._proc
