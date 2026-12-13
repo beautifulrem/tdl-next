@@ -662,29 +662,24 @@ async fn serve_rfc9110_ranges_multi_chunk_multipart_if_range_and_zero_byte_file(
 async fn if_range_invalidates_replaced_media_of_equal_length() {
     let cluster = MockTelegramCluster::start().await;
     let loc_original = cluster.seed_file(23003, b"original".to_vec()).await;
-    let loc_replaced = cluster.seed_file(23004, b"replaced".to_vec()).await;
+    cluster.seed_file(23004, b"replaced".to_vec()).await;
 
     let (_tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
     let client = crate::common::http_client();
-    let allowlist_for = |loc: tdl_protocol::FileLocation| {
-        ServeAllowlist::new(vec![make_entry(
-            2001,
-            11,
-            "movie.bin",
-            "application/octet-stream",
-            8,
-            loc,
-        )])
-    };
+    // A client may have saved a message date from an earlier server.
+    let original = ServeAllowlist::new(vec![make_entry(
+        2001,
+        11,
+        "movie.bin",
+        "application/octet-stream",
+        8,
+        loc_original,
+    )]);
 
     // First server: capture validators of the original equal-length payload.
-    let first = start_serve(
-        engine.clone(),
-        allowlist_for(loc_original),
-        test_serve_config(),
-    )
-    .await
-    .expect("serve original");
+    let first = start_serve(engine.clone(), original, test_serve_config())
+        .await
+        .expect("serve original");
     let head = client
         .head(format!("{}/2001/11", first.base_url()))
         .bearer_auth(first.token().as_str())
@@ -701,13 +696,35 @@ async fn if_range_invalidates_replaced_media_of_equal_length() {
 
     // Same message identity with replaced payload must produce a different ETag, and neither
     // old validator may satisfy If-Range (the date survives Telegram media edits).
-    let second = start_serve(
-        engine.clone(),
-        allowlist_for(loc_replaced),
-        test_serve_config(),
-    )
-    .await
-    .expect("serve replaced");
+    cluster.seed_default_e2e().await;
+    cluster
+        .seed_message_rich(
+            tdl_testkit::MockMessageSpec {
+                id: 11,
+                peer_id: 2001,
+                grouped_id: None,
+                text: String::new(),
+                file_id: 23004,
+                file_name: "movie.bin".into(),
+                dc_id: 1,
+            },
+            tdl_testkit::MockMessageExtras {
+                date: Some(1_700_000_000),
+                ..Default::default()
+            },
+        )
+        .await;
+    let replacement = engine
+        .prepare_serve_session(
+            &["https://t.me/c/2001/11".into()],
+            false,
+            &engine.cancel_token(),
+        )
+        .await
+        .expect("prepare replacement");
+    let second = tdl_serve::start_serve_session(engine.clone(), replacement, test_serve_config())
+        .await
+        .expect("serve replaced");
     let base2 = second.base_url();
     let token2 = second.token().as_str().to_string();
     for (name, validator) in [
@@ -728,10 +745,13 @@ async fn if_range_invalidates_replaced_media_of_equal_length() {
     let fresh = client
         .get(format!("{base2}/2001/11"))
         .bearer_auth(&token2)
+        .header("If-Modified-Since", old_last_modified)
         .send()
         .await
         .expect("fresh");
+    assert_eq!(fresh.status(), 200);
     assert_ne!(fresh.headers()["etag"], old_etag.as_str());
+    assert!(!fresh.headers().contains_key("last-modified"));
     assert_eq!(fresh.bytes().await.expect("body").as_ref(), b"replaced");
 
     second.shutdown().await.expect("shutdown second");

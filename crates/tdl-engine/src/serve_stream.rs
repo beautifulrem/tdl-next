@@ -27,6 +27,8 @@ pub struct ServeMediaEntry {
     pub file_name: String,
     pub mime_type: String,
     pub total_size: u64,
+    /// Unix modification time of the media itself, if known. An original
+    /// message timestamp is unsuitable for HTTP conditional requests.
     pub mtime: Option<i64>,
     pub media: MediaDescriptor,
 }

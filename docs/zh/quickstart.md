@@ -131,7 +131,7 @@ mpv --http-header-fields="Authorization: Bearer <TOKEN>" \
   "http://127.0.0.1:8080/<dialog_id>/459"
 ```
 
-要续传文件，请保存 `HEAD` 或 `GET` 响应的 `ETag`。将它放入 `If-Match` 并携带 `Range`，媒体变化时会收到 `412`。如果希望变化后直接接收完整新文件，改用 `If-Range`。`HEAD` 始终忽略范围请求。替换媒体后消息日期可能不变，判断文件版本请使用 `ETag`。
+要续传文件，请保存 `HEAD` 或 `GET` 响应的 `ETag`。将它放入 `If-Match` 并携带 `Range`，媒体变化时会收到 `412`。如果希望变化后直接接收完整新文件，改用 `If-Range`。`HEAD` 始终忽略范围请求。替换附件后消息日期可能不变，因此 `tdln dl --serve` 不发送 `Last-Modified`，也会忽略只根据日期判断的条件。
 
 ## 用 JSON 实现自动化
 

@@ -145,7 +145,6 @@ async fn collect_serve_entries(
                     .and_then(|m| m.mime_type.clone())
                     .unwrap_or_else(|| "application/octet-stream".to_string());
                 let msg_id = msg.id;
-                let mtime = Some(i64::from(msg.date));
                 let media = MediaDescriptor::try_from(msg)?;
                 entries.push(ServeMediaEntry {
                     dialog_id: spec.peer.id,
@@ -153,7 +152,9 @@ async fn collect_serve_entries(
                     file_name,
                     mime_type,
                     total_size,
-                    mtime,
+                    // An attachment can change without changing the message date.
+                    // Only the ETag identifies this version of the media.
+                    mtime: None,
                     media,
                 });
             }
