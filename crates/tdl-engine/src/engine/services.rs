@@ -1,5 +1,8 @@
 use tdl_core::Namespace;
-use tdl_protocol::CodeToken;
+use tdl_protocol::{
+    CodeToken, DialogSummary, ForumTopicSummary, HistoryQuery, MessageSummary, PeerRefData,
+    ProtocolError,
+};
 use tdl_storage::RecoverReport;
 
 use super::EngineHandle;
@@ -113,6 +116,54 @@ impl EngineHandle {
             .acquire_transfer_locks(&opts.namespace, &cancel)
             .await?;
         crate::services::forward::submit_forward(self, opts, cancel).await
+    }
+
+    async fn chat_query<T, F: Future<Output = Result<T, ProtocolError>>>(
+        &self,
+        cancel: &CancelToken,
+        op: impl Fn() -> F,
+    ) -> Result<T, EngineError> {
+        // A different process may replace the account during a flood wait.
+        // Check after each wait and only retry errors from the protocol.
+        let result = crate::services::retry_on_flood(self, cancel, || async {
+            if let Err(err) = self.ensure_current_session().await {
+                return Ok(Err(err));
+            }
+            op().await.map(Ok)
+        })
+        .await??;
+        self.ensure_current_session().await?;
+        Ok(result)
+    }
+
+    /// Lists dialogs without eagerly fetching each forum's topics.
+    pub async fn list_dialogs(
+        &self,
+        cancel: &CancelToken,
+    ) -> Result<Vec<DialogSummary>, EngineError> {
+        self.chat_query(cancel, || self.backend().list_dialogs())
+            .await
+    }
+
+    /// Fetches the topics for one open forum.
+    pub async fn list_forum_topics(
+        &self,
+        peer: &PeerRefData,
+        cancel: &CancelToken,
+    ) -> Result<Vec<ForumTopicSummary>, EngineError> {
+        self.chat_query(cancel, || self.backend().list_forum_topics(peer))
+            .await
+    }
+
+    /// Fetches a page of message history with shared DC flood handling.
+    pub async fn get_history(
+        &self,
+        peer: &PeerRefData,
+        query: HistoryQuery,
+        cancel: &CancelToken,
+    ) -> Result<Vec<MessageSummary>, EngineError> {
+        self.chat_query(cancel, || self.backend().get_history(peer, query))
+            .await
     }
 
     /// Lists non-blocked, accessible dialogs and forum topics.

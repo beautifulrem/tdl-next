@@ -538,6 +538,79 @@ async fn worker_exit_during_stalled_download_persists_paused_not_running() {
 }
 
 #[tokio::test]
+async fn chat_queries_wait_for_the_same_home_dc_as_transfers() {
+    let cluster = MockTelegramCluster::start().await;
+    let (_tmp, engine, backend, storage) = setup_test_engine_with_backend(Some(&cluster)).await;
+    cluster
+        .faults
+        .update(|f| {
+            f.constructor_flood_waits
+                .insert(0x61e3_f854, vec![(60, false)]);
+        })
+        .await;
+    engine.pool().refresh_hints().await;
+    assert!(
+        engine
+            .pool_metrics()
+            .await
+            .active_cooldowns
+            .iter()
+            .any(|dc| dc.dc_id == Some(1))
+    );
+    cluster.clear_audit_log().await;
+    let cancel = CancelToken::new();
+    let mut worker = spawn_worker(
+        engine.clone(),
+        storage,
+        TuiConfig::default(),
+        cancel.clone(),
+    );
+    let peer = tdl_protocol::PeerRefData {
+        id: 2001,
+        kind: tdl_protocol::PeerIdKind::Channel,
+        access_hash: Some(555),
+    };
+    for cmd in [
+        UiCommand::LoadDialogs,
+        UiCommand::LoadChatMedia {
+            peer: peer.clone(),
+            is_forum: false,
+        },
+        UiCommand::LoadChatMedia {
+            peer,
+            is_forum: true,
+        },
+    ] {
+        worker.cmd_tx.send(cmd).await.expect("chat request");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match worker.update_rx.recv().await.expect("worker update") {
+                    WorkerUpdate::EngineEvent(ev)
+                        if matches!(*ev, EngineEvent::RateLimitWait { dc_id: Some(1), .. }) =>
+                    {
+                        break;
+                    }
+                    WorkerUpdate::DialogsLoaded { .. } | WorkerUpdate::ChatMediaLoaded { .. } => {
+                        panic!("chat query completed before the cooldown expired")
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("chat query observed the cooldown");
+    }
+    assert!(cluster.audit_log().await.is_empty());
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(5), worker.join_handle)
+        .await
+        .expect("quit during a cooldown")
+        .expect("worker");
+    assert!(cluster.audit_log().await.is_empty());
+    backend.shutdown().await;
+}
+
+#[tokio::test]
 async fn offline_closed_endpoint_degrades_gracefully_across_all_views() {
     let (_tmp, engine, storage) = setup_test_engine(None).await;
     let cfg = TuiConfig::default();

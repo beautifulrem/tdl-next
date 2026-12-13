@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Apply shared flood waits to chat, topic and media browsing in the terminal and recheck the active account before retrying.
 - Respect the destination data center's flood wait during media lane setup, CDN hash requests, reuploads and fallback reads.
 - Prevent new logins from replacing a restored session with a home data center key and no saved user ID.
 - Report a missing home data center endpoint as unhealthy so `doctor --strict` fails instead of silently skipping the probe.

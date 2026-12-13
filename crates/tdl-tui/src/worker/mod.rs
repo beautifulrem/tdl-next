@@ -65,13 +65,13 @@ pub fn spawn_worker_with_backend(
         .unwrap_or_else(|| engine.config().app.app_profile.clone());
     let configured_ntp = ntp_server.or_else(|| engine.config().app.ntp_server.clone());
     let initial_view = config.initial_view;
-    let ns_cancel = cancel.child_token();
     let worker = Worker {
         events: engine.subscribe(),
         ctx: Ctx {
             engine,
             storage,
             ns: config.namespace,
+            ns_cancel: cancel.child_token(),
             tx: update_tx,
             history_limit: config.history_limit,
             task_ops: Arc::new(TaskOpGates::default()),
@@ -90,7 +90,6 @@ pub fn spawn_worker_with_backend(
         qr_step: Arc::default(),
         update_notifier: config.update_notifier,
         update_tasks: JoinSet::new(),
-        ns_cancel,
         cancel,
     };
 
@@ -109,6 +108,8 @@ pub(super) struct Ctx {
     pub(super) engine: Arc<EngineHandle>,
     pub(super) storage: StorageHandle,
     pub(super) ns: Namespace,
+    /// Cancels chat queries and queued transfers before this session is retired.
+    ns_cancel: CancelToken,
     pub(super) tx: mpsc::Sender<WorkerUpdate>,
     pub(super) history_limit: usize,
     task_ops: Arc<TaskOpGates>,
@@ -219,9 +220,6 @@ struct Worker {
     /// The release check and install. Kept apart from `tasks` so switching accounts, which
     /// drains and aborts those, never cuts an install off; dropped (aborted) on exit.
     update_tasks: JoinSet<()>,
-    /// Per-namespace-epoch token (child of `cancel`) swapped and canceled on `quiesce()` so
-    /// pre-registration downloads/resumes abort cleanly before the engine is replaced.
-    ns_cancel: CancelToken,
     cancel: CancelToken,
 }
 
@@ -303,7 +301,7 @@ impl Worker {
             }
             UiCommand::ResumeTask(id) => {
                 let ticket = self.ctx.task_ops.enqueue(id);
-                let dl_cancel = self.ns_cancel.child_token();
+                let dl_cancel = self.ctx.ns_cancel.child_token();
                 self.spawn(move |c| commands::resume_task(c, ticket, dl_cancel, id));
             }
             UiCommand::CancelTask(id) => {
@@ -322,7 +320,7 @@ impl Worker {
                 message,
             } => {
                 let dl_dir = self.download_dir.clone();
-                let dl_cancel = self.ns_cancel.child_token();
+                let dl_cancel = self.ctx.ns_cancel.child_token();
                 self.spawn(move |c| {
                     commands::start_media_download(c, dl_dir, dl_cancel, peer_title, message)
                 });
@@ -470,8 +468,9 @@ impl Worker {
                 return;
             }
             let (topics, topic_error) = if is_forum {
-                match c.engine.backend().list_forum_topics(&peer).await {
+                match c.engine.list_forum_topics(&peer, &c.ns_cancel).await {
                     Ok(topics) => (topics, None),
+                    Err(err) if err.is_canceled() => return,
                     Err(err) => (Vec::new(), Some(err.to_string())),
                 }
             } else {
@@ -484,8 +483,9 @@ impl Worker {
             if is_forum && !c.session_current().await {
                 return;
             }
-            let (messages, error) = match c.engine.backend().get_history(&peer, query).await {
+            let (messages, error) = match c.engine.get_history(&peer, query, &c.ns_cancel).await {
                 Ok(messages) => (messages, None),
+                Err(err) if err.is_canceled() => return,
                 Err(err) => (Vec::new(), Some(err.to_string())),
             };
             c.send(WorkerUpdate::ChatMediaLoaded {
@@ -582,7 +582,7 @@ impl Worker {
 
     /// Winds down this engine's background work before the engine is replaced.
     pub(super) async fn quiesce(&mut self) {
-        std::mem::replace(&mut self.ns_cancel, self.cancel.child_token()).cancel();
+        std::mem::replace(&mut self.ctx.ns_cancel, self.cancel.child_token()).cancel();
         quiesce_worker_tasks(
             &mut self.tasks,
             &self.ctx.engine,
@@ -650,7 +650,7 @@ impl Worker {
             }
         }
 
-        self.ns_cancel.cancel();
+        self.ctx.ns_cancel.cancel();
         quiesce_worker_tasks(
             &mut self.tasks,
             &self.ctx.engine,
@@ -715,6 +715,7 @@ mod tests {
         let ctx = Ctx {
             storage: engine.storage().clone(),
             ns: engine.config().app.namespace.clone(),
+            ns_cancel: CancelToken::new(),
             engine: Arc::new(engine),
             tx,
             history_limit: 10,

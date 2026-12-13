@@ -294,6 +294,60 @@ async fn resume_rejects_stale_clone_staging() {
 }
 
 #[tokio::test]
+async fn waiting_dialog_query_rechecks_the_session_before_retrying() {
+    struct FloodOnce(std::sync::atomic::AtomicUsize);
+
+    #[tdl_protocol::async_trait]
+    impl tdl_testkit::InMemHooks for FloodOnce {
+        async fn on_list_dialogs(
+            &self,
+        ) -> Option<Result<Vec<tdl_protocol::DialogSummary>, tdl_protocol::ProtocolError>> {
+            if self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > 0 {
+                return Some(Ok(Vec::new()));
+            }
+            Some(Err(tdl_protocol::ProtocolError::FloodWait {
+                seconds: 1,
+                premium: false,
+            }))
+        }
+    }
+
+    let tmp = tempdir().expect("tempdir");
+    let calls = Arc::new(FloodOnce(0.into()));
+    let backend = InMemBackend::with_hooks(1, calls.clone());
+    let engine = open_in_mem_engine_with(tmp.path(), AppConfig::default(), backend).await;
+    let ns = Namespace::default();
+    let store = engine.storage();
+    engine.bind_session(
+        None,
+        store.session_revision(&ns).await.expect("original session"),
+    );
+    let cluster = MockTelegramCluster::start().await;
+    let cancel = engine.cancel_token();
+    let mut events = engine.subscribe();
+    let dialogs = engine.list_dialogs(&cancel);
+    tokio::pin!(dialogs);
+    tokio::select! {
+        event = events.recv() => assert!(matches!(event.expect("cooldown"), crate::EngineEvent::RateLimitWait { dc_id: Some(1), .. })),
+        result = &mut dialogs => panic!("expected a flood wait, got {result:?}"),
+    }
+    store
+        .save_session_split_with_proxy(
+            engine.secrets(),
+            &ns,
+            &tdl_core::AppProfile::builtin(),
+            (Some(1001), None),
+            &cluster.build_client_session().export_snapshot(),
+            100,
+        )
+        .await
+        .expect("external login");
+    let err = dialogs.await.expect_err("the session changed");
+    assert!(matches!(err, EngineError::InvalidInput(_)), "{err}");
+    assert_eq!(calls.0.load(std::sync::atomic::Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
 async fn session_checks_wait_for_the_local_login_binding() {
     let tmp = tempdir().expect("tempdir");
     let engine = open_in_mem_engine(tmp.path(), AppConfig::default()).await;

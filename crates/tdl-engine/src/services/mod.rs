@@ -253,10 +253,8 @@ where
         {
             continue;
         }
-        let outcome = tokio::select! {
-            res = op() => res,
-            () = cancel.cancelled() => return Err(EngineError::Canceled),
-        };
+        // A paginated query can cross a cooldown recorded after the first page.
+        let (outcome, _) = pool.run_dc_rpc(None, cancel, op()).await?;
         let err = match outcome {
             Ok(val) => return Ok(Ok(val)),
             Err(err) => err,
