@@ -66,6 +66,10 @@ Press `1`–`6` or `Tab` / `Shift+Tab` (or click the header tabs) to switch view
 1. Select a dialog with `j`/`k` and press `Enter` to load its media list.
 2. Press `l` (or `Right`) to focus the media pane, select a message, and press `d` or `Enter` to start the download. Files land in `downloads/` under the working directory, the same default as `tdln dl`; pick another folder with `--dir` or `TDLN_DOWNLOAD_DIR`.
 
+**Browse older files.** In either pane, `PageUp` and `PageDown` move one screen at a time. In the media pane, scroll down with the wheel, `j` or `↓` to load older messages automatically. Each request reads up to 50 messages. The status line shows how many messages were checked, including those without files. The list stays usable while loading. If a request fails, press `↓` at the bottom to retry. `R` reloads from the newest messages.
+
+**Search across pages.** Press `/` in the media pane and type a filename fragment or message ID such as `#1234`. Typing filters loaded files. Press `Enter` to continue through older history until there are enough matches for a screen or the history ends. Scroll down for more matches. `Esc` clears the search and stops requesting pages. A page already in flight can still arrive.
+
 ### Managing accounts (`6`)
 
 `c`, `Q` and `i` work from every view: they open the Accounts view with the sign-in flow ready.
@@ -104,7 +108,8 @@ Terminals shorter than 14 rows skip the banner row; `u` still opens the dialog. 
 |---|---|
 | `1`–`6`, `Tab` / `Shift+Tab` | Jump or cycle between views. |
 | `j` / `Down`, `k` / `Up` | Move selection (mouse wheel also scrolls). |
-| `g` / `Home`, `G` / `End` | Jump to top / bottom row. |
+| `g` / `Home`, `G` / `End` | Jump to the first or last loaded row. |
+| `PageUp` / `PageDown` | Move one screen in the focused Chats pane. |
 | `/` | Filter the active list as you type. In Chats, the dialog list and media list have separate filters. Search media by filename or message ID. `Enter` keeps the active filter, `Esc` clears it, and switching views clears both. |
 | `p` / `x` | Pause or cancel the selected task in Transfers or Queue. Canceling a download removes its `.part` file. Control a task running in another process from that process. |
 | `r` | Resume a download from Queue. For uploads and forwards, rerun the original `tdln up` or `tdln fwd` command. |

@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- Browse older files in Chats by scrolling to the bottom of the media pane. Use `PageUp` and `PageDown` to move one screen at a time. Press `/`, type a filename or message ID and press `Enter` to search older pages. The pane shows loading progress, retries and the end of history.
+
 ## [0.2.0] - 2026-12-13
 
 ### Highlights

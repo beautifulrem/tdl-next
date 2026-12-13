@@ -300,8 +300,19 @@ fn view_actions(app: &TuiApp) -> Vec<(&'static str, &'static str)> {
         ],
         TuiView::History => vec![("Enter", "details")],
         TuiView::Chats => match app.chats_focus {
-            ChatsPaneFocus::ChatsList => vec![("Enter", "open"), ("l", "media"), ("R", "reload")],
-            ChatsPaneFocus::MediaList => vec![("d", "download"), ("h", "chats"), ("R", "reload")],
+            ChatsPaneFocus::ChatsList => vec![
+                ("Enter", "open"),
+                ("l", "media"),
+                ("PgUp/PgDn", "page"),
+                ("R", "reload"),
+            ],
+            ChatsPaneFocus::MediaList => vec![
+                ("d", "download"),
+                ("/", "search"),
+                ("PgUp/PgDn", "page"),
+                ("h", "chats"),
+                ("R", "reload"),
+            ],
         },
         TuiView::Network => vec![("R", "refresh")],
         TuiView::Accounts => vec![
@@ -315,7 +326,7 @@ fn view_actions(app: &TuiApp) -> Vec<(&'static str, &'static str)> {
     if app.active_view != TuiView::Accounts && !app.active_account_authenticated() {
         actions.insert(0, ("c", "sign in"));
     }
-    if app.active_view != TuiView::Network {
+    if app.active_view != TuiView::Network && !app.media_focused() {
         actions.push(("/", "filter"));
     }
     actions.push(("Tab", "next view"));

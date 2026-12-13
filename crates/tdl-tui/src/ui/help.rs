@@ -41,7 +41,12 @@ const HELP_RIGHT: [HelpSection; 3] = [
     ),
     (
         "Chats",
-        &[("h l ← →", "chats / media pane"), ("d", "download file")],
+        &[
+            ("h l ← →", "chats / media pane"),
+            ("PgUp PgDn", "move one screen"),
+            ("/ Enter", "search older media"),
+            ("d", "download file"),
+        ],
     ),
     (
         "Accounts",
@@ -63,7 +68,7 @@ fn help_lines(app: &TuiApp, sections: &[HelpSection]) -> Vec<Line<'static>> {
         lines.push(Line::styled(*title, app.theme.title));
         for (key, label) in *keys {
             lines.push(Line::from(vec![
-                Span::styled(format!("  {key:<9}"), app.theme.key),
+                Span::styled(format!("  {key:<8} "), app.theme.key),
                 Span::styled(*label, app.theme.base),
             ]));
         }
