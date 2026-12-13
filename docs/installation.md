@@ -30,7 +30,7 @@ Pass flags after `sh -s --` to pin a release or choose a custom directory:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/beautifulrem/tdl-next/main/scripts/install.sh | sh -s -- \
-  --version v0.3.0 \
+  --version v0.2.1 \
   --dir "$HOME/.local/bin"
 ```
 
@@ -52,7 +52,7 @@ To pass parameters:
 
 ```powershell
 $script = irm https://raw.githubusercontent.com/beautifulrem/tdl-next/main/scripts/install.ps1
-& ([scriptblock]::Create($script)) -Version "v0.3.0" -InstallDir "$Env:LOCALAPPDATA\Programs\tdln"
+& ([scriptblock]::Create($script)) -Version "v0.2.1" -InstallDir "$Env:LOCALAPPDATA\Programs\tdln"
 ```
 
 | Parameter | Description |
@@ -186,7 +186,7 @@ For standalone or script-installed binaries, `tdln update` (alias `upgrade`) ver
 tdln update --dry-run                 # Check available version without modifying disk
 tdln update                           # Prompt and apply latest stable release
 tdln update --yes                     # Apply non-interactively
-tdln update --version v0.3.0 --force  # Pin or reinstall a specific tag
+tdln update --version v0.2.1 --force  # Pin or reinstall a specific tag
 ```
 
 Other installs update through the tool that installed them. `tdln update` prints that tool's command instead of replacing a binary the tool manages (`--force` replaces it anyway):

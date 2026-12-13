@@ -3118,7 +3118,7 @@ dependencies = [
 
 [[package]]
 name = "tdl-bench"
-version = "0.3.0"
+version = "0.2.1"
 dependencies = [
  "ratatui",
  "reqwest",
@@ -3139,7 +3139,7 @@ dependencies = [
 
 [[package]]
 name = "tdl-core"
-version = "0.3.0"
+version = "0.2.1"
 dependencies = [
  "cap-fs-ext",
  "cap-primitives",
@@ -3162,7 +3162,7 @@ dependencies = [
 
 [[package]]
 name = "tdl-engine"
-version = "0.3.0"
+version = "0.2.1"
 dependencies = [
  "base64",
  "bytes",
@@ -3197,7 +3197,7 @@ dependencies = [
 
 [[package]]
 name = "tdl-protocol"
-version = "0.3.0"
+version = "0.2.1"
 dependencies = [
  "aes",
  "async-trait",
@@ -3226,7 +3226,7 @@ dependencies = [
 
 [[package]]
 name = "tdl-serve"
-version = "0.3.0"
+version = "0.2.1"
 dependencies = [
  "bytes",
  "http",
@@ -3245,7 +3245,7 @@ dependencies = [
 
 [[package]]
 name = "tdl-storage"
-version = "0.3.0"
+version = "0.2.1"
 dependencies = [
  "argon2",
  "base64",
@@ -3269,7 +3269,7 @@ dependencies = [
 
 [[package]]
 name = "tdl-testkit"
-version = "0.3.0"
+version = "0.2.1"
 dependencies = [
  "aes",
  "base64",
@@ -3297,7 +3297,7 @@ dependencies = [
 
 [[package]]
 name = "tdl-tui"
-version = "0.3.0"
+version = "0.2.1"
 dependencies = [
  "crossterm",
  "qrcode",
