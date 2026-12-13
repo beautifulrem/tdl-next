@@ -1472,8 +1472,15 @@ async fn worker_resume_serializes_with_pause_cancel_and_duplicate_resume() {
             payload.len() as u64,
             1_700_000_020,
         );
-        let dest = tmp.path().join(name);
-        let part = tmp.path().join(format!("{name}.part"));
+        let paths = tdl_engine::resolve_download_paths(
+            tmp.path(),
+            std::path::Path::new(name),
+            task.id,
+            false,
+        )
+        .expect("download paths");
+        let dest = paths.final_path.as_path().to_owned();
+        let part = paths.part_path.as_path().to_owned();
         std::fs::write(&part, b"partial").expect("write .part");
         task.state = TransferState::Paused;
         task.destination = Some(dest.clone());
@@ -1657,6 +1664,8 @@ async fn worker_resume_serializes_with_pause_cancel_and_duplicate_resume() {
     // 3) ResumeTask immediately followed by CancelTask must deterministically settle to Canceled
     //    with `.part` deleted and zero error banners.
     let (cancel_task, _, cancel_part) = seed_paused("resume-cancel.bin");
+    let unrelated = tmp.path().join("resume-cancel.bin.part");
+    std::fs::write(&unrelated, b"unrelated").expect("other file");
     storage
         .upsert_task(&cancel_task)
         .await
@@ -1713,6 +1722,10 @@ async fn worker_resume_serializes_with_pause_cancel_and_duplicate_resume() {
         !cancel_part
             .try_exists()
             .expect("check canceled staging file")
+    );
+    assert_eq!(
+        std::fs::read(unrelated).expect("keep other file"),
+        b"unrelated"
     );
 
     cancel.cancel();

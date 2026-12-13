@@ -1924,20 +1924,25 @@ async fn cancel_only_removes_the_recorded_legacy_partial() {
         &Arc::new(InMemBackend::new(8192)),
     )
     .await;
-    for (replaced, reconcile) in [(true, false), (true, true), (false, true)] {
-        let name = format!("legacy-{replaced}-{reconcile}");
+    for (replaced, reconcile, recorded) in [
+        (true, false, true),
+        (true, true, true),
+        (false, true, true),
+        (false, false, false),
+    ] {
+        let name = format!("legacy-{replaced}-{reconcile}-{recorded}");
         let part = tmp.path().join(format!("{name}.part"));
         let mut task = TransferTask::new(Namespace::default(), TransferKind::Download, 8192, 100);
         task.destination = Some(tmp.path().join(name));
         task.staging_path = Some(part.clone());
         task.state = TransferState::Paused;
-        task.bitmap.mark_range_done(0, 4096);
+        let crc = recorded.then(|| {
+            task.bitmap.mark_range_done(0, 4096);
+            tdl_storage::compute_part_header_crc32(&[5; 4096])
+        });
         engine
             .storage()
-            .upsert_task_with_crc(
-                &task,
-                Some(tdl_storage::compute_part_header_crc32(&[5; 4096])),
-            )
+            .upsert_task_with_crc(&task, crc)
             .await
             .expect("old task");
         std::fs::write(&part, [if replaced { 6 } else { 5 }; 4096]).expect("partial");
@@ -1946,7 +1951,11 @@ async fn cancel_only_removes_the_recorded_legacy_partial() {
             assert_eq!(report.bitmaps_reset.contains(&task.id), replaced);
         }
         engine.cancel_task(task.id).await.expect("cancel");
-        assert_eq!(part.exists(), replaced, "replacement={replaced}");
+        assert_eq!(
+            part.exists(),
+            replaced || !recorded,
+            "replacement={replaced}, recorded={recorded}"
+        );
     }
     engine.shutdown().await.expect("shutdown");
 }
