@@ -337,14 +337,21 @@ async fn probe_ntp_diagnostics(engine: &EngineHandle, ntp_probe: Option<&str>) -
 async fn probe_connectivity_diagnostics(engine: &EngineHandle) -> ConnectivityDiagnostics {
     let home_dc = engine.backend().home_dc();
     match engine.backend().dc_options().await {
-        Ok(table) => ConnectivityDiagnostics {
-            home_dc,
-            primary_dc_count: distinct_dc_count(&table.primary_v4, &table.primary_v6),
-            media_only_dc_count: distinct_dc_count(&table.media_only_v4, &table.media_only_v6),
-            cdn_dc_count: distinct_dc_count(&table.cdn_v4, &table.cdn_v6),
-            dc_options_ok: true,
-            dc_options_error: None,
-        },
+        Ok(table) => {
+            // A key-only restore can leave the home DC without an address
+            // even though the table still contains other data centers.
+            let reachable_target = engine.config().app.mtproto_endpoint.is_some()
+                || table.primary_addr(home_dc, false).is_some();
+            ConnectivityDiagnostics {
+                home_dc,
+                primary_dc_count: distinct_dc_count(&table.primary_v4, &table.primary_v6),
+                media_only_dc_count: distinct_dc_count(&table.media_only_v4, &table.media_only_v6),
+                cdn_dc_count: distinct_dc_count(&table.cdn_v4, &table.cdn_v6),
+                dc_options_ok: reachable_target,
+                dc_options_error: (!reachable_target)
+                    .then(|| format!("no usable primary address for home DC {home_dc}")),
+            }
+        }
         Err(e) => ConnectivityDiagnostics {
             home_dc,
             primary_dc_count: 0,

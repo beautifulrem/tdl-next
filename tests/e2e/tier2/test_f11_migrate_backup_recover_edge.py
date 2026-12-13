@@ -31,6 +31,32 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.tier2
 
 
+def test_recovered_session_without_home_dc_address_fails_strict_diagnostics(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    # DC 99 has no built-in address, so the direct check must stay offline.
+    profile = {
+        "home_dc": 99,
+        "app_kind": "builtin",
+        "dc_auth_keys_b64": {"99": base64.b64encode(bytes([42]) * 256).decode()},
+    }
+    source = write_custom_zstd_backup(
+        sandbox.workdir / "no-endpoint.backup.tdln",
+        json.dumps({"version": 1, "namespaces": {"default": profile}}).encode(),
+    )
+    restored = runner.run(["recover", "-f", str(source), "--json"], check=True).json()
+    assert restored["sessions_imported"] == 1
+    for args, code in [(["--strict"], 1), ([], 0)]:
+        result = runner.run(["--proxy", "direct", "doctor", "--json", *args])
+        doc = result.json()
+        assert doc["connectivity"]["home_dc"] == 99
+        assert doc["network_probe"]["mtproto_endpoint"] is None
+        assert not doc["healthy"]
+        assert not doc["connectivity"]["dc_options_ok"]
+        assert "99" in doc["connectivity"]["dc_options_error"]
+        result.assert_exit(code)
+
+
 @pytest.mark.parametrize("foreign_key", [False, True])
 def test_configuration_without_home_dc_key_stays_signed_out(
     runner: TdlRunner, sandbox: Sandbox, tdl_bin: Path, foreign_key: bool
