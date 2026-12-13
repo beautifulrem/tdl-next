@@ -127,21 +127,29 @@ impl GrammersBackend {
                     saw_unpinned = true;
                 }
                 let summary = dialog_summary_for_peer(&d.peer, &user_map, &chat_map);
-                // Peers missing from the response's users/chats are skipped entirely.
+                // An unavailable chat can still anchor the next page. Use
+                // its identifiers only for pagination, never for the cache.
+                let Some(cursor_peer) = summary
+                    .as_ref()
+                    .map(|s| s.peer.clone())
+                    .or_else(|| unavailable_dialog_cursor(chat_map.get(&key)?))
+                else {
+                    continue;
+                };
+                if let Some(date) = top_message_date(&messages, &cursor_peer, d.top_message)
+                    && date > 0
+                {
+                    if d.pinned {
+                        last_pinned_dated = Some((date, d.top_message, cursor_peer.clone()));
+                    } else {
+                        last_unpinned_dated = Some((date, d.top_message, cursor_peer.clone()));
+                    }
+                }
+                last_any_cursor = Some((d.top_message, cursor_peer));
                 let Some(summary) = summary else {
                     continue;
                 };
                 self.session.seed_peer(summary.peer.clone());
-                if let Some(date) = top_message_date(&messages, &summary.peer, d.top_message)
-                    && date > 0
-                {
-                    if d.pinned {
-                        last_pinned_dated = Some((date, d.top_message, summary.peer.clone()));
-                    } else {
-                        last_unpinned_dated = Some((date, d.top_message, summary.peer.clone()));
-                    }
-                }
-                last_any_cursor = Some((d.top_message, summary.peer.clone()));
                 if blocked_peers.contains(&key) || !seen_dialogs.insert(key) {
                     continue;
                 }
@@ -381,16 +389,31 @@ fn index_chats(chats: Vec<tl::enums::Chat>) -> HashMap<(PeerIdKind, i64), tl::en
     let mut chat_map = HashMap::with_capacity(chats.len());
     for c in chats {
         match &c {
-            tl::enums::Chat::Chat(inner) => {
-                chat_map.insert((PeerIdKind::Chat, inner.id), c);
+            tl::enums::Chat::Chat(_)
+            | tl::enums::Chat::Forbidden(_)
+            | tl::enums::Chat::Empty(_) => {
+                chat_map.insert((PeerIdKind::Chat, c.id()), c);
             }
-            tl::enums::Chat::Channel(inner) => {
-                chat_map.insert((PeerIdKind::Channel, inner.id), c);
+            tl::enums::Chat::Channel(_) | tl::enums::Chat::ChannelForbidden(_) => {
+                chat_map.insert((PeerIdKind::Channel, c.id()), c);
             }
             _ => {}
         }
     }
     chat_map
+}
+
+fn unavailable_dialog_cursor(chat: &tl::enums::Chat) -> Option<PeerRefData> {
+    let (kind, access_hash) = match chat {
+        tl::enums::Chat::ChannelForbidden(ch) => (PeerIdKind::Channel, Some(ch.access_hash)),
+        tl::enums::Chat::Forbidden(_) | tl::enums::Chat::Empty(_) => (PeerIdKind::Chat, None),
+        _ => return None,
+    };
+    Some(PeerRefData {
+        kind,
+        id: chat.id(),
+        access_hash,
+    })
 }
 
 pub(super) fn channel_dialog_summary(ch: &tl::types::Channel) -> DialogSummary {
@@ -639,6 +662,48 @@ mod tests {
             reactions: None,
             ttl_period: None,
         })
+    }
+
+    #[test]
+    fn unavailable_dialog_cursors_keep_type_and_hash_without_a_visible_summary() {
+        let chats = index_chats(vec![
+            tl::enums::Chat::Forbidden(tl::types::ChatForbidden {
+                id: 7,
+                title: "Group".into(),
+            }),
+            tl::enums::Chat::ChannelForbidden(tl::types::ChannelForbidden {
+                broadcast: true,
+                megagroup: false,
+                monoforum: false,
+                id: 7,
+                access_hash: 777,
+                title: "Channel".into(),
+                until_date: None,
+            }),
+        ]);
+        for (kind, access_hash, peer) in [
+            (
+                PeerIdKind::Chat,
+                None,
+                tl::enums::Peer::Chat(tl::types::PeerChat { chat_id: 7 }),
+            ),
+            (
+                PeerIdKind::Channel,
+                Some(777),
+                tl::enums::Peer::Channel(tl::types::PeerChannel { channel_id: 7 }),
+            ),
+        ] {
+            let cursor = unavailable_dialog_cursor(&chats[&(kind, 7)]).expect("cursor");
+            assert_eq!(
+                cursor,
+                PeerRefData {
+                    kind,
+                    id: 7,
+                    access_hash
+                }
+            );
+            assert!(dialog_summary_for_peer(&peer, &HashMap::new(), &chats).is_none());
+        }
     }
 
     #[test]

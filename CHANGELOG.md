@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Continue listing dialogs when a page contains only unavailable groups or channels, keeping them out of the visible list and peer cache.
 - Report a failed shared Takeout session if any operation failed or dropped its lease, regardless of completion order.
 - Prevent Enter from replacing a queued QR sign-in result while the fullscreen UI is waiting for its next frame.
 - Preserve every queued download checksum when rebuilding a damaged SQLite bitmap from in-memory progress.

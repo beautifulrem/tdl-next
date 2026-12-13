@@ -14,6 +14,44 @@ use tdl_testkit::{
 };
 
 #[tokio::test]
+async fn dialog_pagination_continues_past_a_full_page_of_forbidden_channels() {
+    let cluster = MockTelegramCluster::start().await;
+    for id in 1..=100 {
+        cluster.seed_forbidden_channel(id, "Unavailable").await;
+    }
+    cluster
+        .seed_channel(MockChannelSpec {
+            id: 101,
+            access_hash: 1010,
+            title: "Visible".into(),
+            username: None,
+            broadcast: true,
+            megagroup: false,
+            forum: false,
+            noforwards: false,
+            photo_id: None,
+        })
+        .await;
+    let session = cluster.build_client_session();
+    let backend = GrammersBackend::connect(session.clone(), BackendConfig::default())
+        .await
+        .expect("connect");
+    let dialogs = backend.list_dialogs().await.expect("list dialogs");
+    assert_eq!(dialogs.len(), 1);
+    assert_eq!(dialogs[0].peer.id, 101);
+    assert_eq!(dialogs[0].title, "Visible");
+    let cached: Vec<_> = session
+        .export_snapshot()
+        .peers
+        .into_iter()
+        .filter(|p| p.kind == PeerIdKind::Channel)
+        .map(|p| p.id)
+        .collect();
+    assert_eq!(cached, vec![101]);
+    backend.shutdown().await;
+}
+
+#[tokio::test]
 async fn message_ids_in_private_dialogs_do_not_match_channel_messages() {
     let cluster = MockTelegramCluster::start().await;
     cluster
