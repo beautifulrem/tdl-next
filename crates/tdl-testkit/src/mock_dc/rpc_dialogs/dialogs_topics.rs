@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use grammers_tl_types::{self as tl, Serializable};
+use tdl_protocol::PeerIdKind;
 
 use crate::crypto_server::{encode_rpc_error, encode_rpc_result};
 use crate::mock_dc::state::MockClusterShared;
@@ -10,7 +11,7 @@ use crate::mock_dc::types::{MockChannelSpec, MockChatSpec, MockUserSpec};
 
 use super::tl_builders::{
     build_forbidden_channel, build_tl_channel, build_tl_chat, build_tl_message, build_tl_user_with,
-    empty_notify_settings, extract_input_peer_id_with_self,
+    empty_notify_settings, input_peer_key,
 };
 
 pub(super) async fn handle_get_participants(
@@ -251,6 +252,15 @@ pub(super) async fn handle_get_dialogs(
         Chat(MockChatSpec),
         User(MockUserSpec),
     }
+    impl EntryKind {
+        fn peer_kind(&self) -> PeerIdKind {
+            match self {
+                Self::Channel(_) | Self::ForbiddenChannel(..) => PeerIdKind::Channel,
+                Self::Chat(_) => PeerIdKind::Chat,
+                Self::User(_) => PeerIdKind::User,
+            }
+        }
+    }
 
     let mut entries: Vec<(i64, EntryKind)> = Vec::new();
     for (&id, c) in channels.iter() {
@@ -272,11 +282,11 @@ pub(super) async fn handle_get_dialogs(
     entries.sort_by_key(|(id, _)| *id);
 
     let total = entries.len();
-    let offset_peer_id = extract_input_peer_id_with_self(&req.offset_peer, self_uid);
-    let start_idx = offset_peer_id.map_or(0, |pid| {
+    let offset = input_peer_key(&req.offset_peer, self_uid);
+    let start_idx = offset.map_or(0, |key| {
         entries
             .iter()
-            .position(|(id, _)| *id == pid)
+            .position(|(id, kind)| (kind.peer_kind(), *id) == key)
             .map_or(0, |pos| pos + 1)
     });
     let limit = if req.limit > 0 {
@@ -291,12 +301,23 @@ pub(super) async fn handle_get_dialogs(
     let mut tl_messages = Vec::new();
 
     for (peer_id, kind) in entries.into_iter().skip(start_idx).take(limit) {
-        let top_msg = msgs_map
-            .values()
-            .filter(|m| m.peer_id == peer_id)
-            .map(|m| m.id)
-            .max()
-            .unwrap_or(1);
+        // Raw message fixtures resolve to channels, then groups, then users,
+        // just as in getHistory. Use the maps already locked for this page.
+        let owner = if channels.contains_key(&peer_id) || forbidden.contains_key(&peer_id) {
+            PeerIdKind::Channel
+        } else if chats.contains_key(&peer_id) {
+            PeerIdKind::Chat
+        } else {
+            PeerIdKind::User
+        };
+        let top_msg = if owner == kind.peer_kind() {
+            msgs_map
+                .range((peer_id, i32::MIN)..=(peer_id, i32::MAX))
+                .next_back()
+                .map_or(1, |(_, msg)| msg.id)
+        } else {
+            1
+        };
 
         let tl_peer = match kind {
             EntryKind::Channel(c) => {
@@ -367,5 +388,95 @@ pub(super) async fn handle_get_dialogs(
             chats: tl_chats,
             users: tl_users,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{MockMessageSpec, MockTelegramCluster};
+
+    #[tokio::test]
+    async fn dialog_offsets_and_top_messages_distinguish_equal_peer_ids() {
+        let cluster = MockTelegramCluster::start().await;
+        cluster
+            .seed_channel(MockChannelSpec {
+                id: 100,
+                access_hash: 1000,
+                title: "News".into(),
+                username: None,
+                broadcast: true,
+                megagroup: false,
+                forum: false,
+                noforwards: false,
+                photo_id: None,
+            })
+            .await;
+        for id in [100, 101] {
+            cluster
+                .seed_user(MockUserSpec {
+                    id,
+                    access_hash: id * 10 + 1,
+                    username: None,
+                    first_name: Some(id.to_string()),
+                    last_name: None,
+                    phone: None,
+                    photo_id: None,
+                })
+                .await;
+        }
+        cluster
+            .seed_message(MockMessageSpec {
+                id: 7,
+                peer_id: 100,
+                grouped_id: None,
+                text: "Post".into(),
+                file_id: 0,
+                file_name: String::new(),
+                dc_id: 1,
+            })
+            .await;
+
+        let page = |offset_peer| tl::functions::messages::GetDialogs {
+            exclude_pinned: false,
+            folder_id: None,
+            offset_date: 0,
+            offset_id: 0,
+            offset_peer,
+            limit: 1,
+            hash: 0,
+        };
+        let mut anchor = tl::enums::InputPeer::Empty;
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            let reply = handle_get_dialogs(page(anchor), &cluster.shared).await;
+            let tl::enums::messages::Dialogs::Slice(slice) = reply else {
+                panic!("expected paged dialogs");
+            };
+            let [tl::enums::Dialog::Dialog(dialog)] = slice.dialogs.as_slice() else {
+                panic!("expected one dialog per page");
+            };
+            anchor = match &dialog.peer {
+                tl::enums::Peer::Channel(c) => {
+                    seen.push(("channel", c.channel_id, dialog.top_message));
+                    tl::enums::InputPeer::Channel(tl::types::InputPeerChannel {
+                        channel_id: c.channel_id,
+                        access_hash: 1000,
+                    })
+                }
+                tl::enums::Peer::User(u) => {
+                    seen.push(("user", u.user_id, dialog.top_message));
+                    tl::enums::InputPeer::User(tl::types::InputPeerUser {
+                        user_id: u.user_id,
+                        access_hash: u.user_id * 10 + 1,
+                    })
+                }
+                tl::enums::Peer::Chat(_) => panic!("unexpected chat"),
+            };
+        }
+        assert_eq!(
+            seen,
+            [("channel", 100, 7), ("user", 100, 1), ("user", 101, 1)]
+        );
     }
 }
