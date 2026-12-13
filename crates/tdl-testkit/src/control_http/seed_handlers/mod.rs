@@ -251,6 +251,9 @@ enum ParticipantEntryInput {
 struct SeedParticipantsRequest {
     channel_id: Option<i64>,
     chat_id: Option<i64>,
+    // Full channel snapshots also drop omitted buckets, including explicit bot overrides.
+    #[serde(default)]
+    replace: bool,
     bucket: Option<String>,
     user_ids: Option<Vec<ParticipantEntryInput>>,
     participants: Option<Vec<ParticipantEntryInput>>,
@@ -314,12 +317,9 @@ pub(super) async fn handle_seed_participants(
     }
 
     if let Some(ch_id) = req.channel_id {
-        if let Some(entries) = req.user_ids {
-            let bucket = req.bucket.as_deref().unwrap_or("recent");
-            let uids = resolve_participant_entries(entries, cluster).await;
-            cluster.seed_channel_participants(ch_id, bucket, uids).await;
-        }
+        let mut buckets = Vec::new();
         for (bucket_name, opt_entries) in [
+            (req.bucket.as_deref().unwrap_or("recent"), req.user_ids),
             ("recent", req.participants),
             ("recent", req.recent),
             ("admins", req.admins),
@@ -329,11 +329,12 @@ pub(super) async fn handle_seed_participants(
         ] {
             if let Some(entries) = opt_entries {
                 let uids = resolve_participant_entries(entries, cluster).await;
-                cluster
-                    .seed_channel_participants(ch_id, bucket_name, uids)
-                    .await;
+                buckets.push((bucket_name.to_owned(), uids));
             }
         }
+        cluster
+            .update_channel_participants(ch_id, req.replace, buckets)
+            .await;
         return json_resp(StatusCode::OK, &json!({ "ok": true }));
     }
     if let Some(chat_id) = req.chat_id {

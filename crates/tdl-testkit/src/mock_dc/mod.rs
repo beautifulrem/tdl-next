@@ -353,11 +353,23 @@ impl MockTelegramCluster {
         bucket: &str,
         user_ids: Vec<i64>,
     ) {
-        self.shared
-            .channel_participants
-            .write()
-            .await
-            .insert((channel_id, bucket.to_string()), user_ids);
+        self.update_channel_participants(channel_id, false, [(bucket.to_owned(), user_ids)])
+            .await;
+    }
+
+    pub(crate) async fn update_channel_participants(
+        &self,
+        channel_id: i64,
+        replace: bool,
+        buckets: impl IntoIterator<Item = (String, Vec<i64>)>,
+    ) {
+        let mut participants = self.shared.channel_participants.write().await;
+        if replace {
+            participants.retain(|(id, _), _| *id != channel_id);
+        }
+        for (bucket, ids) in buckets {
+            participants.insert((channel_id, bucket), ids);
+        }
     }
 
     /// Seeds participants for a legacy group chat (`messages.getFullChat`).

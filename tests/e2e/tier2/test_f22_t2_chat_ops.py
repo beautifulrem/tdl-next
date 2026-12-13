@@ -22,6 +22,85 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.tier2
 
 
+@pytest.mark.parametrize("replace", [False, True])
+def test_channel_fixture_resets_members_and_topics(
+    runner: TdlRunner, sandbox: Sandbox, replace: bool
+) -> None:
+    with MultiDcMockCluster() as cluster:
+        bot = MockUser(id=2009, username="fixturebot", is_self=False, is_bot=True)
+        member = cluster.state.self_user
+
+        def forum() -> MockChannel:
+            return MockChannel(
+                id=2003,
+                access_hash=444455556666,
+                title="Forum",
+                username="forumchan",
+                megagroup=True,
+                broadcast=False,
+                forum=True,
+            )
+
+        ch = forum()
+        ch.participants = [member, bot]
+        ch.admins = ch.kicked = ch.banned = [member]
+        ch.bots = []
+        ch.topics = [MockForumTopic(id=1, title="General")]
+        cluster.state.channels[2003] = ch
+        env = bootstrap_authenticated_cluster(runner, cluster)
+
+        def members(name: str) -> dict[str, list[int]]:
+            path = sandbox.workdir / name
+            runner.run(
+                ["chat", "users", "-c", "forumchan", "-o", str(path)],
+                env=env,
+                check=True,
+            )
+            data = json.loads(path.read_text())
+            return {
+                key: sorted(u["id"] for u in data[key])
+                for key in ("users", "admins", "kicked", "banned", "bots")
+            }
+
+        def topics() -> list[int]:
+            rows = runner.run(["chat", "ls", "--json"], env=env, check=True).json()
+            row = next(r for r in rows if r["id"] == 2003)
+            assert "topics_error" not in row
+            return [t["id"] for t in row.get("topics", [])]
+
+        # A partial update must leave the other buckets alone.
+        cluster.state._http.post(
+            "/v1/seed/participants", {"channel_id": 2003, "admins": [member.id]}
+        )
+        assert members("before.json") == {
+            "users": [member.id, bot.id],
+            "admins": [member.id],
+            "kicked": [member.id],
+            "banned": [member.id],
+            "bots": [],
+        }
+        assert topics() == [1]
+
+        if replace:
+            cluster.state.channels[2003] = forum()
+            assert topics() == []
+            assert not any(members("empty.json").values())
+            ch.participants.append(member)
+            ch.topics.append(MockForumTopic(id=2, title="Obsolete"))
+            assert topics() == []
+            assert not any(members("detached.json").values())
+        else:
+            ch.admins = ch.kicked = ch.banned = ch.bots = None
+            assert members("reset.json") == {
+                "users": [member.id, bot.id],
+                "admins": [],
+                "kicked": [],
+                "banned": [],
+                "bots": [bot.id],
+            }
+            assert topics() == [1]
+
+
 @pytest.mark.parametrize("remove", ["clear", "delete", "replace", "keep"])
 def test_private_history_and_same_numbered_channel_stay_separate(
     runner: TdlRunner, sandbox: Sandbox, remove: str

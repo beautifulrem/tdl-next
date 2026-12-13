@@ -105,23 +105,23 @@ class _ChannelDictProxy(UserDict[int, MockChannel]):
         super().__init__()
 
     def set_local(self, cid: int, ch: MockChannel) -> None:
+        old = self.data.get(int(cid))
+        if old is not None and old is not ch:
+            old._state = None
         ch._state = self._state
         self.data[int(cid)] = ch
+
+    def reset_local(self) -> None:
+        for ch in self.data.values():
+            ch._state = None
+        self.data.clear()
 
     def __setitem__(self, key: int, item: MockChannel) -> None:
         cid = int(key)
         self.set_local(cid, item)
         self._state._sync_channel(item)
-        if (
-            item.participants
-            or item.admins is not None
-            or item.kicked is not None
-            or item.banned is not None
-            or item.bots is not None
-        ):
-            self._state._sync_channel_participants(item)
-        if item.topics:
-            self._state._sync_channel_topics(item)
+        self._state._sync_channel_participants(item)
+        self._state._sync_channel_topics(item)
 
 
 class _MessageDictProxy(UserDict[int, _TrackedList]):
@@ -235,7 +235,7 @@ class _MockClusterState:
         self._qr_migrate_dc = None
         self._local_auth_keys.clear()
         self.files.clear()
-        self.channels.data.clear()
+        self.channels.reset_local()
         self.messages.reset_local()
         self._populate_local_defaults()
 
@@ -269,7 +269,7 @@ class _MockClusterState:
     def _sync_channel_participants(self, ch: MockChannel) -> None:
         # The participants endpoint upserts the users itself. Posting an
         # old self entry to /seed/user would change the login identity.
-        payload: dict[str, Any] = {"channel_id": int(ch.id)}
+        payload: dict[str, Any] = {"channel_id": int(ch.id), "replace": True}
         for name, bucket in (
             ("participants", ch.participants),
             ("admins", ch.admins),
