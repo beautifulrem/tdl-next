@@ -598,8 +598,14 @@ fn handle_media_request(
     let content_type = sanitize_content_type(&entry.mime_type);
     let content_disposition = content_disposition_attachment(&entry.file_name);
 
-    let Ok(effective_range) = select_effective_range(headers, &etag) else {
-        return unsatisfiable_response(total_size);
+    // RFC 9110 section 14.2 defines Range for GET only.
+    let effective_range = if is_head {
+        None
+    } else {
+        match select_effective_range(headers, &etag) {
+            Ok(range) => range,
+            Err(()) => return unsatisfiable_response(total_size),
+        }
     };
     let Some(plan) = plan_media_response(state, effective_range, content_type, total_size) else {
         return unsatisfiable_response(total_size);

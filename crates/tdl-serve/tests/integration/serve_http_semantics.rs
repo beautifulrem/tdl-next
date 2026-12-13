@@ -378,47 +378,26 @@ async fn serve_rfc9110_ranges_multi_chunk_multipart_if_range_and_zero_byte_file(
         &payload[payload.len() - 64..]
     );
 
-    // 6. Comma-separated multi-range (`multipart/byteranges`) + HEAD parity (single, multi, 416)
-    let head_single = client
-        .head(format!("{base}/2001/11"))
-        .bearer_auth(&token)
-        .header("Range", "bytes=0-3")
-        .send()
-        .await
-        .expect("head single");
-    assert_eq!(head_single.status(), 206);
-    assert_eq!(head_single.headers()["content-length"], "4");
-    assert_eq!(
-        head_single.headers()["content-range"],
-        format!("bytes 0-3/{}", payload.len())
-    );
-    assert!(head_single.bytes().await.expect("empty").is_empty());
-
-    let head_416 = client
-        .head(format!("{base}/2001/11"))
-        .bearer_auth(&token)
-        .header("Range", "bytes=99999999-")
-        .send()
-        .await
-        .expect("head 416");
-    assert_eq!(head_416.status(), 416);
-    assert_eq!(
-        head_416.headers()["content-range"],
-        format!("bytes */{}", payload.len())
-    );
-
-    let head_multi = client
-        .head(format!("{base}/2001/11"))
-        .bearer_auth(&token)
-        .header("Range", "bytes=0-3, 10-13")
-        .send()
-        .await
-        .expect("head multi");
-    assert_eq!(head_multi.status(), 206);
-    let head_multi_len = head_multi.headers()["content-length"]
-        .to_str()
-        .expect("content-length str")
-        .to_string();
+    // Range applies only to GET. HEAD describes the entire representation.
+    for range in [
+        "bytes=0-3",
+        "bytes=99999999-",
+        "bytes=0-3, 10-13",
+        "bytes=bad",
+    ] {
+        let head = client
+            .head(format!("{base}/2001/11"))
+            .bearer_auth(&token)
+            .header("Range", range)
+            .send()
+            .await
+            .expect("head");
+        assert_eq!(head.status(), 200, "{range}");
+        assert_eq!(head.headers()["content-length"], payload.len().to_string());
+        assert_eq!(head.headers()["content-type"], "application/octet-stream");
+        assert!(!head.headers().contains_key("content-range"));
+        assert!(head.bytes().await.expect("empty").is_empty());
+    }
 
     // Excessive multi-range (> 16 default limit) rejected with 416
     let excessive_spec: String = (0..17)
@@ -451,8 +430,9 @@ async fn serve_rfc9110_ranges_multi_chunk_multipart_if_range_and_zero_byte_file(
         "got {ct}"
     );
     let boundary = ct.split("boundary=").nth(1).expect("boundary");
+    let multi_len = r_multi.content_length().expect("multipart length");
     let multi_body = r_multi.bytes().await.expect("multi bytes");
-    assert_eq!(multi_body.len().to_string(), head_multi_len);
+    assert_eq!(multi_body.len() as u64, multi_len);
     let expected_multi = [
         format!("--{boundary}\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes 0-3/{}\r\n\r\n", payload.len()).as_bytes(),
         &payload[0..4],
