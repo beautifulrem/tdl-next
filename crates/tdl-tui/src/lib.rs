@@ -446,7 +446,7 @@ fn validated_intervals(
 }
 
 fn maybe_poll_qr(
-    app: &TuiApp,
+    app: &mut TuiApp,
     worker: &WorkerHandle,
     worker_closed: bool,
     last_qr_poll: &mut Option<Instant>,
@@ -490,6 +490,9 @@ fn maybe_poll_qr(
             })
             .is_ok()
         {
+            // Keep Enter from replacing the token while this reply is
+            // in flight or buffered until the next frame.
+            app.auth_req = Some(app.qr_poll_token);
             *last_qr_poll = Some(now);
         }
         return true;
@@ -723,7 +726,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn qr_auto_poll_stops_at_expiry() {
+    async fn qr_auto_poll_respects_expiry_and_keeps_success_until_the_next_frame() {
         let mut app = TuiApp::new(
             TuiConfig::default(),
             TuiTheme::from_mode(TuiColorMode::Mono),
@@ -745,7 +748,7 @@ mod tests {
         let mut last_redraw = None;
 
         assert!(!maybe_poll_qr(
-            &app,
+            &mut app,
             &worker,
             false,
             &mut last_poll,
@@ -758,8 +761,15 @@ mod tests {
             expires_unix: i32::MAX,
             status: "Waiting for scan".to_string(),
         });
+        worker
+            .cmd_tx
+            .try_send(UiCommand::RefreshTasks)
+            .expect("fill queue");
+        maybe_poll_qr(&mut app, &worker, false, &mut last_poll, &mut last_redraw);
+        assert!(!app.auth_pending(), "unsent poll must be retried");
+        assert!(matches!(cmd_rx.try_recv(), Ok(UiCommand::RefreshTasks)));
         assert!(maybe_poll_qr(
-            &app,
+            &mut app,
             &worker,
             false,
             &mut last_poll,
@@ -772,6 +782,31 @@ mod tests {
                 background: true
             })
         ));
+        // Success may already have been persisted and buffered for drawing.
+        // Enter must not issue another login and invalidate this reply.
+        assert!(
+            app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+                .is_none()
+        );
+        app.apply_worker_update(WorkerUpdate::AuthQrStep {
+            namespace: app.active_namespace.clone(),
+            req_id: 7,
+            step: tdl_engine::QrStepOutcome::Success(tdl_engine::AuthSessionInfo {
+                namespace: app.active_namespace.clone(),
+                user_id: 123,
+                username: None,
+                first_name: None,
+                last_name: None,
+                is_bot: false,
+                home_dc: 1,
+            }),
+        });
+        assert!(app.auth_modal.is_none());
+        assert!(!app.auth_pending());
+        assert!(
+            app.status
+                .is_some_and(|s| !s.is_error && s.message.contains("succeeded"))
+        );
     }
 
     #[tokio::test]

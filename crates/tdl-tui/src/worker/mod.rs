@@ -8,7 +8,6 @@ use std::future::Future;
 use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use tdl_core::{AppProfile, Namespace, TransferId};
@@ -85,7 +84,7 @@ pub fn spawn_worker_with_backend(
         ntp: configured_ntp,
         tasks: JoinSet::new(),
         refresh: Arc::new(RefreshGate::default()),
-        qr_poll_in_flight: Arc::new(AtomicBool::new(false)),
+        qr_step: Arc::default(),
         update_notifier: config.update_notifier,
         update_tasks: JoinSet::new(),
         ns_cancel,
@@ -209,7 +208,7 @@ struct Worker {
     ntp: Option<String>,
     tasks: JoinSet<()>,
     refresh: Arc<RefreshGate>,
-    qr_poll_in_flight: Arc<AtomicBool>,
+    qr_step: Arc<tokio::sync::Mutex<()>>,
     update_notifier: Option<UpdateNotifier>,
     /// The release check and install. Kept apart from `tasks` so switching accounts, which
     /// drains and aborts those, never cuts an install off; dropped (aborted) on exit.
@@ -354,10 +353,10 @@ impl Worker {
                 self.spawn_login_password(req_id, challenge, password);
             }
             UiCommand::LoginQrStart { req_id } => {
-                self.spawn_qr_step(req_id, true, false);
+                self.spawn_qr_step(req_id, true);
             }
-            UiCommand::LoginQrStep { req_id, background } => {
-                self.spawn_qr_step(req_id, false, background);
+            UiCommand::LoginQrStep { req_id, .. } => {
+                self.spawn_qr_step(req_id, false);
             }
             UiCommand::InspectTdata {
                 req_id,

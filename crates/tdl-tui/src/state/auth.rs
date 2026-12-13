@@ -6,7 +6,7 @@ use super::TuiApp;
 use super::types::{AuthModal, Redacted};
 
 impl TuiApp {
-    /// Whether an interactive auth step is currently awaiting a worker reply.
+    /// Whether a sign-in step is currently awaiting a worker reply.
     pub const fn auth_pending(&self) -> bool {
         self.auth_req.is_some()
     }

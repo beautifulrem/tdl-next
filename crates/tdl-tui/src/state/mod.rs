@@ -41,7 +41,7 @@ pub struct TuiApp {
     pub show_help: bool,
     /// Monotonic counter tagging each interactive auth request so stale replies are ignored.
     pub(crate) auth_req_seq: u64,
-    /// Active foreground auth request awaiting a reply; while `Some`, the auth modal ignores input.
+    /// Pending sign-in step, including an automatic QR poll. Esc can still close the modal.
     pub(crate) auth_req: Option<u64>,
     /// Token identifying the currently open QR login session for periodic background polls.
     pub(crate) qr_poll_token: u64,

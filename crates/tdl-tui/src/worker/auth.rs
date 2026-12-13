@@ -1,12 +1,11 @@
 use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use tdl_core::Namespace;
 use tdl_engine::{AuthSessionInfo, TdataImportOptions, inspect_tdata};
 
-use super::queries::{InFlightReset, load_dialogs, refresh_accounts, refresh_tasks_and_history};
+use super::queries::{load_dialogs, refresh_accounts, refresh_tasks_and_history};
 use super::{Ctx, Worker};
 use crate::state::{Redacted, WorkerUpdate};
 
@@ -65,25 +64,15 @@ impl Worker {
         });
     }
 
-    pub(super) fn spawn_qr_step(&mut self, req_id: u64, is_start: bool, background: bool) {
-        let poll_guard = if background {
-            match self.qr_poll_in_flight.compare_exchange(
-                false,
-                true,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => Some(InFlightReset(Arc::clone(&self.qr_poll_in_flight))),
-                Err(_) => return,
-            }
-        } else {
-            None
-        };
+    pub(super) fn spawn_qr_step(&mut self, req_id: u64, is_start: bool) {
+        let gate = Arc::clone(&self.qr_step);
         self.spawn(move |c| async move {
-            let poll_guard = poll_guard;
-            let res = c.engine.login_qr_step(&[]).await;
-            // Release poll gate before follow-up account/dialog refreshes run.
-            drop(poll_guard);
+            // A fresh dialog can open while a dismissed dialog's request
+            // is still running. Each accepted request needs its own reply.
+            let res = {
+                let _step = gate.lock().await;
+                c.engine.login_qr_step(&[]).await
+            };
             match res {
                 Ok(step) => {
                     let succeeded = matches!(step, tdl_engine::QrStepOutcome::Success(_));

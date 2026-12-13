@@ -9,14 +9,6 @@ use crate::state::WorkerUpdate;
 
 use super::Ctx;
 
-pub(super) struct InFlightReset(pub(super) Arc<AtomicBool>);
-
-impl Drop for InFlightReset {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
-}
-
 /// Coalesces view refresh requests: concurrent requests collapse into at most one trailing
 /// rerun, and the last request is never lost even when it lands mid-refresh.
 #[derive(Default)]
