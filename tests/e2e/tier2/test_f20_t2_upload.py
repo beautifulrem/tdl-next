@@ -68,6 +68,55 @@ def test_same_numbered_recipients_require_a_typed_target(
         assert plan["dry_run_items"][0]["to_peer_kind"] == "channel"
 
 
+@pytest.mark.parametrize(
+    "receipt", ["truncated", "missing_fields", "missing_digests", "legacy"]
+)
+def test_existing_upload_receipt_is_not_treated_as_a_new_send(
+    runner: TdlRunner, sandbox: Sandbox, receipt: str
+) -> None:
+    source, _ = write_media_file(sandbox.workdir / "receipt.bin", 8192, seed=20)
+    args = ["up", "-p", str(source), "-c", "testchannel"]
+    with MultiDcMockCluster() as cluster:
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        runner.run(args, env=env, check=True)
+        (db,) = [p for p in find_sqlite_dbs(sandbox) if p.name == "tdln.sqlite"]
+        with closing(sqlite3.connect(db)) as conn:
+            ((key, raw),) = conn.execute(
+                "SELECT key, value_json FROM app_metadata WHERE key GLOB 'upload_idem:*'"
+            )
+            record = json.loads(raw)
+            if receipt == "truncated":
+                raw = raw[:-1]
+            elif receipt == "missing_fields":
+                raw = "{}"
+            else:
+                del record["thumb_digests"]
+                if receipt == "legacy":
+                    del record["source_identities"]
+                raw = json.dumps(record)
+            conn.execute(
+                "UPDATE app_metadata SET value_json = ? WHERE key = ?", (raw, key)
+            )
+            conn.commit()
+            cluster.clear_audit()
+            for more in (["--rm"], ["--dry-run", "--json"]):
+                retry = runner.run([*args, *more], env=env)
+                assert len(cluster.state.sent_media) == 1
+                assert source.exists()
+                if receipt == "legacy":
+                    retry.assert_ok()
+                else:
+                    assert retry.returncode != 0 and "--restart" in retry.stderr
+                assert conn.execute(
+                    "SELECT value_json FROM app_metadata WHERE key = ?", (key,)
+                ).fetchone() == (raw,)
+            assert not any(
+                e.rpc_name.startswith("upload.save") for e in cluster.state.audit_log
+            )
+        runner.run([*args, "--restart"], env=env, check=True)
+        assert len(cluster.state.sent_media) == 2
+
+
 @pytest.mark.parametrize("block_first_write", [True, False])
 def test_upload_receipt_write_failure_does_not_repeat_delivery(
     runner: TdlRunner, sandbox: Sandbox, block_first_write: bool

@@ -191,7 +191,7 @@ For `--chat` and `--to`, a positive numeric ID must identify a single peer type.
 | `--dry-run` | Preview planned upload batches without uploading, sending, or removing files. |
 | `--progress-jsonl` | Stream JSON Lines progress and errors on `stderr` (conflicts with `--dry-run`; defaults `stdout` to `--jsonl`). |
 
-Uploads and forwards require a distinct positive message ID for each item in the batch. If the confirmation is incomplete, check the destination before retrying. An upload records a pending receipt before sending. If interrupted or unable to save the final receipt, it keeps local files and blocks automatic resending of that batch. A confirmed rejection allows an ordinary retry. Use `--restart` only if you intend to resend the whole batch.
+Uploads and forwards require a distinct positive message ID for each item in the batch. If the confirmation is incomplete, check the destination before retrying. An upload records a pending receipt before sending. If delivery is interrupted, the final receipt cannot be saved, or an existing receipt cannot be decoded, `tdln` keeps local files and blocks automatic resending of that batch. A confirmed rejection allows an ordinary retry. Use `--restart` only if you intend to resend the whole batch.
 
 ### tdln forward
 

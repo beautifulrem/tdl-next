@@ -88,6 +88,33 @@ struct UploadIdemRecord {
 }
 
 impl UploadIdemRecord {
+    fn decode(raw: &str, batch: &[PreparedUploadItem]) -> Result<Self, EngineError> {
+        let invalid = || {
+            EngineError::Storage(
+                "invalid saved upload receipt. Check the destination before using --restart".into(),
+            )
+        };
+        let receipt: Self = serde_json::from_str(raw).map_err(|_| invalid())?;
+        let sources = &receipt.source_identities;
+        if !sources.is_empty() && sources.len() != batch.len() {
+            return Err(invalid());
+        }
+        // Older receipts predate both sets of digests. A partial set cannot
+        // tell us whether the content actually changed.
+        if receipt.thumb_digests.is_empty() && sources.iter().all(|id| id.sha256.is_none()) {
+            return Ok(receipt);
+        }
+        let thumbnails_match = receipt
+            .thumb_digests
+            .iter()
+            .map(Option::is_some)
+            .eq(batch.iter().map(|item| item.thumb.is_some()));
+        if sources.is_empty() || sources.iter().any(|id| id.sha256.is_none()) || !thumbnails_match {
+            return Err(invalid());
+        }
+        Ok(receipt)
+    }
+
     /// Whether this confirmed receipt describes `batch`'s current bytes. Old confirmations
     /// suppress duplicate sends, but cannot authorize deleting unverified files.
     fn matches_content(&self, batch: &[PreparedUploadItem]) -> bool {
@@ -199,7 +226,8 @@ pub(crate) async fn submit_upload(
                 .storage()
                 .get_app_metadata(&idem_key)
                 .await?
-                .and_then(|raw| serde_json::from_str::<UploadIdemRecord>(&raw).ok())
+                .map(|raw| UploadIdemRecord::decode(&raw, &batch))
+                .transpose()?
         };
         // Hash sources once per batch so idempotent skips, post-send removals, and wire
         // payloads all bind the inspected bytes, not just metadata. Real runs also record
