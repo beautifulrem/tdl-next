@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Preserve the signal exit code and JSON error category when interrupting `dl --serve` while it waits for the credential store.
 - Allow normal upload retries after Telegram explicitly rejects delivery to a closed or deleted topic or requires payment.
 - Share upload locks and receipts between General and the default destination, including receipts saved with an explicit topic ID of 1.
 - Clamp arbitrarily large byte-range endpoints and suffixes to the file and retain valid ranges alongside out-of-bounds positions.

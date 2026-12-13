@@ -339,7 +339,13 @@ async fn serve_until_cancelled(
         },
         ..ServeConfig::default()
     };
-    let handle = start_serve_session(engine.clone(), session, serve_cfg).await?;
+    // The command token also interrupts the credential lock wait. Preserve
+    // the signal even when that wait returns an I/O error on the same poll.
+    let handle = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(cancel_error(local_sig)),
+        result = start_serve_session(engine.clone(), session, serve_cfg) => result?,
+    };
 
     let res = async {
         if cancel.is_cancelled() {

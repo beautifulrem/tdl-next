@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shlex
@@ -20,7 +21,8 @@ from harness.fixtures import (
 )
 from harness.mock_dc_client import MultiDcMockCluster
 from harness.pty_driver import PtySession
-from helpers_cluster import bootstrap_authenticated_cluster
+from helpers_cluster import bootstrap_authenticated_cluster, seed_file
+from helpers_pty import wait_for_cluster_rpc
 from helpers_state import assert_mode_secure, find_sqlite_dbs
 
 if TYPE_CHECKING:
@@ -63,6 +65,38 @@ def test_f09_signal_interrupts_vault_lock_wait(
             if proc.poll() is None:
                 proc.kill()
                 proc.wait(timeout=5)
+
+
+@pytest.mark.parametrize("name", ["SIGINT", "SIGTERM", "SIGHUP"])
+def test_serve_signal_interrupts_token_lock_wait(
+    runner: TdlRunner, sandbox: Sandbox, name: str
+) -> None:
+    fcntl = pytest.importorskip("fcntl")
+    sig = getattr(signal, name)
+    with MultiDcMockCluster() as cluster:
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        seed_file(cluster, file_id=9091)
+        (path,) = sandbox.root.rglob("vault.lock")
+        with path.open("r+b") as lock:
+            # Allow session reads, but block the exclusive token lookup.
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            args = ["dl", "-u", "https://t.me/c/2001/11", "--serve", "--port", "0"]
+            if name == "SIGTERM":
+                args.append("--takeout")
+            proc = runner.spawn([*args, "--json-errors"], env=env)
+            assert wait_for_cluster_rpc(cluster, "channels.getMessages")
+            with pytest.raises(subprocess.TimeoutExpired):
+                proc.wait(timeout=0.15)
+            res = runner.kill_and_collect(proc, sig=sig, timeout=3)
+            res.assert_exit(128 + sig)
+            assert not res.stdout
+            event = json.loads(res.stderr.splitlines()[-1])
+            assert event["category"] == "signal" and event["exit_code"] == 128 + sig
+            if name == "SIGTERM":
+                assert any(
+                    e.rpc_name == "account.finishTakeoutSession"
+                    for e in cluster.state.audit_log
+                )
 
 
 def test_f09_t2_loose_umask_does_not_leak_world_readable_secrets(
