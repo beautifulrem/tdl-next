@@ -250,6 +250,27 @@ pub(super) async fn run_f2_stalled(
     })
 }
 
+async fn measure_metadata_updates(
+    st: &StorageHandle,
+    existing_keys: usize,
+    iters: usize,
+) -> Result<Duration, Box<dyn std::error::Error>> {
+    let values = ["y".repeat(512), "z".repeat(512)];
+    for k in 0..existing_keys {
+        st.save_app_metadata(&format!("seed_{k:04}"), &values[0], 1_700_000_000_000)
+            .await?;
+    }
+
+    // Include the hot key in the initial count and change its bytes on every
+    // iteration. SQLite can skip a page write for an identical update.
+    let start = Instant::now();
+    for i in 0..iters {
+        st.save_app_metadata("seed_0000", &values[(i + 1) % 2], 1_700_000_000_000)
+            .await?;
+    }
+    Ok(start.elapsed())
+}
+
 pub(super) async fn run_sqlite_overwrite_at_keys(
     scenario: &str,
     existing_keys: usize,
@@ -257,18 +278,7 @@ pub(super) async fn run_sqlite_overwrite_at_keys(
 ) -> Result<BenchOutput, Box<dyn std::error::Error>> {
     let dir = tempdir()?;
     let st = StorageHandle::open_in_dir(dir.path()).await?;
-    let val = "y".repeat(512);
-    for k in 0..existing_keys {
-        st.save_app_metadata(&format!("seed_{k:04}"), &val, 1_700_000_000_000)
-            .await?;
-    }
-
-    let start = Instant::now();
-    for _ in 0..iters {
-        st.save_app_metadata("hot_key", &val, 1_700_000_000_000)
-            .await?;
-    }
-    let elapsed = start.elapsed();
+    let elapsed = measure_metadata_updates(&st, existing_keys, iters).await?;
     st.shutdown().await?;
 
     Ok(BenchOutput {
@@ -277,7 +287,7 @@ pub(super) async fn run_sqlite_overwrite_at_keys(
         ns_per_op: elapsed.as_nanos() as f64 / iters as f64,
         bytes_per_op: 512,
         ops_per_iter: 1,
-        extra: serde_json::json!({ "existing_keys": existing_keys }),
+        extra: serde_json::json!({ "existing_keys": existing_keys, "alternating_values": true }),
     })
 }
 
@@ -324,4 +334,32 @@ pub(super) async fn run_sqlite_concurrent8(
         ops_per_iter: TASKS as u64,
         extra: serde_json::json!({ "zero_lost_updates": true }),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn metadata_updates_always_change_an_existing_value() {
+        let mut previous: Option<Vec<(String, String)>> = None;
+        for iters in 0..=3 {
+            let dir = tempdir().expect("temporary benchmark directory");
+            let st = StorageHandle::open_in_dir(dir.path())
+                .await
+                .expect("storage");
+            measure_metadata_updates(&st, 50, iters)
+                .await
+                .expect("updates");
+            let rows = st.list_app_metadata_prefix("").await.expect("metadata");
+            assert_eq!(rows.len(), 50);
+            assert!(rows.iter().all(|(_, value)| value.len() == 512));
+            if let Some(prior) = previous {
+                let changes = rows.iter().zip(&prior).filter(|(a, b)| a != b).count();
+                assert_eq!(changes, 1, "iteration {iters}");
+            }
+            previous = Some(rows);
+            st.shutdown().await.expect("shutdown");
+        }
+    }
 }

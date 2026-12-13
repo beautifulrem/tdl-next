@@ -261,7 +261,7 @@ SCENARIOS: list[BenchSpec] = [
         iters=1000,
         warmup=1,
         runs=7,
-        description="SQLite WAL upsert latency at 50 existing keys",
+        description="SQLite WAL updates alternating 512-byte values at 50 existing keys",
     ),
     BenchSpec(
         id="F4b_kv_file_rewrite_250keys",
@@ -271,7 +271,7 @@ SCENARIOS: list[BenchSpec] = [
         iters=200,
         warmup=1,
         runs=7,
-        description="SQLite WAL upsert latency at 250 existing keys",
+        description="SQLite WAL updates alternating 512-byte values at 250 existing keys",
     ),
     BenchSpec(
         id="F4c_kv_file_rewrite_500keys",
@@ -281,7 +281,7 @@ SCENARIOS: list[BenchSpec] = [
         iters=100,
         warmup=1,
         runs=7,
-        description="SQLite WAL upsert latency at 500 existing keys",
+        description="SQLite WAL updates alternating 512-byte values at 500 existing keys",
     ),
     BenchSpec(
         id="F4d_kv_concurrent8",

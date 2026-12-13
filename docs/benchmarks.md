@@ -51,10 +51,12 @@ Filter subsets when iterating on a specific subsystem:
 | 50 × 64 KiB small-file batch | 309.5 ms | 5,057.7 ms | -93.9% | 13.9 MiB | 23.7 MiB |
 | 100 MiB + 512 KiB multi-lane download | 89.0 ms | 247.1 ms | -64.0% | 120.0 MiB | 244.3 MiB |
 | 200 state & progress writes (SQLite WAL vs Bolt) | 26.2 ms | 1,636.1 ms | -98.4% | 10.4 MiB | 26.0 MiB |
-| 500-key metadata updates (WAL overlay vs KV file) | 0.01 ms | 1.52 ms | -99.2% | 10.4 MiB | 28.9 MiB |
+| 500-key metadata upserts (historical, repeated identical value) | 0.01 ms | 1.52 ms | — | 10.4 MiB | 28.9 MiB |
 | 10,000 exported messages JSON parse | 17.1 ms | 35.8 ms | -52.3% | 8.0 MiB | 39.7 MiB |
 | 5,000 messages chat export JSON encode | 2.5 ms | 6.1 ms | -59.6% | 10.7 MiB | 36.2 MiB |
 | 1,000 safe filename template renders | 1.5 ms | 2.6 ms | -42.5% | 9.5 MiB | 26.7 MiB |
+
+The historical 500-key run inserted one additional key and then repeated the same value and timestamp. SQLite could skip those writes. Current F4a–c runs alternate two different 512-byte values on a key that is already in the initial set of 50, 250 or 500 keys. The historical times do not measure the cost of this workload.
 
 ### Extended transfer, proxy, fault-recovery & TUI workloads
 
