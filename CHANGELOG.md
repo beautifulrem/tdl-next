@@ -6,6 +6,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-13
+
+### Highlights
+
+- **Preview transfers before committing.** Run `tdln dl --dry-run --json` or `tdln up --dry-run --json` with your usual arguments to check file paths, destinations and skips. Upload previews also show which files `--rm` would remove.
+- **Resume large transfers with confidence.** For known-size downloads, recorded checksums identify damaged chunks so the downloader can fetch them again and keep the verified bytes. Uploads check content even when a replacement file has the same size and modification time.
+- **Separate progress from results.** Use `--progress-jsonl` to follow transfers on stderr while reading receipts from stdout. Scripts can inspect flags with `tdln capabilities dl` and check readiness with `tdln doctor --strict --json`.
+- **Find media faster.** In the terminal interface, filter a chat's media by filename or message ID without losing the selected chat or its search filter.
+
+### Upgrade notes
+
+- Older unfinished uploads without content digests start from the first part. A legacy download fragment without a verifiable header is left in place while a new download starts separately.
+- If a previous upload has an incomplete or unreadable receipt, check the destination before using `--restart`. Restarting can send a second copy.
+- A nonempty entry in `NO_PROXY` or `no_proxy` disables automatic proxy selection for all destinations. Use `--proxy` or `TDLN_PROXY` to select one explicitly.
+- `dl --serve` now rejects download-only filters, grouping and overwrite options. Remove those flags when starting the HTTP server.
+
 ### Added
 
 - `skills/tdl-next/SKILL.md`, an [Agent Skills](https://agentskills.io)-compliant skill for coding agents (Claude Code, Codex, Cursor, Pi, and others) covering JSON-first `tdln` workflows, non-interactive guardrails, and troubleshooting. Installable via `npx skills add beautifulrem/tdl-next` and bundled in the `tdl-next` npm package, indexed from the English and Chinese docs.
