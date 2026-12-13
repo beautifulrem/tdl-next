@@ -524,7 +524,8 @@ async fn up_thumb_mp4_group_11_album_idempotency_and_post_confirm_rm() {
     assert!(recs[0].has_thumb);
     assert!(recs[0].has_video_meta);
     assert!(recs[0].has_entities);
-    assert_eq!(recs[0].reply_to_top_id, Some(7));
+    assert_eq!(recs[0].reply_to_msg_id, Some(7));
+    assert_eq!(recs[0].reply_to_top_id, None);
     assert_eq!(recs[0].message.as_deref(), Some("clip - video/mp4"));
 
     // 5. 11-item --group --photo splits into 10 + 1, clears captions on [1..], and tests idempotency

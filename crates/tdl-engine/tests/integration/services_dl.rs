@@ -574,7 +574,8 @@ async fn dl_continue_restart_comment_link_export_json_and_up_forward_edge_cases(
     assert_eq!(up_fallback.uploaded.len(), 1);
     let recs = cluster.sent_records().await;
     assert!(!recs[0].has_video_meta);
-    assert_eq!(recs[0].reply_to_top_id, Some(9));
+    assert_eq!(recs[0].reply_to_msg_id, Some(9));
+    assert_eq!(recs[0].reply_to_top_id, None);
 
     engine.shutdown().await.expect("shutdown");
     backend.shutdown().await;

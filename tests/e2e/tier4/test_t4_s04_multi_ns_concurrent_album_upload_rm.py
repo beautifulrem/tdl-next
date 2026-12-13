@@ -129,7 +129,8 @@ def test_t4_s04_multi_ns_concurrent_album_upload_thumb_topic_caption_rm(
         for rec in sent:
             assert rec["rpc"] == "messages.sendMultiMedia"
             assert rec["peer_id"] == 2001
-            assert rec["reply_to_top_id"] == 3
+            assert rec["reply_to_msg_id"] == 3
+            assert rec["reply_to_top_id"] is None
             assert "album item" in rec["captions"]
             assert rec["has_thumb"] is True
             assert rec["has_video_meta"] is True

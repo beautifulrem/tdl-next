@@ -210,7 +210,8 @@ async fn forward_direct_clone_fallback_edit_thread_zero_and_zero_staging_leak() 
     let recs = cluster.sent_records().await;
     assert_eq!(recs.len(), 1);
     assert!(recs[0].existing_media);
-    assert_eq!(recs[0].reply_to_top_id, Some(42));
+    assert_eq!(recs[0].reply_to_msg_id, Some(42));
+    assert_eq!(recs[0].reply_to_top_id, None);
     cluster
         .faults
         .update(|f| f.drop_author_forbidden = false)

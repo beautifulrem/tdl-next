@@ -19,6 +19,44 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.tier2
 
 
+@pytest.mark.parametrize("topic", [1, 42])
+def test_sending_to_a_forum_topic_root_uses_the_correct_reply_fields(
+    runner: TdlRunner, topic: int
+) -> None:
+    with MultiDcMockCluster() as cluster:
+        cluster.state.channels[2003] = MockChannel(
+            id=2003,
+            access_hash=444455556666,
+            title="Forum",
+            username="destination",
+            megagroup=True,
+            broadcast=False,
+            forum=True,
+        )
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        seed_file(cluster, file_id=2601, msg_id=11)
+        args = ["fwd", "--to", "destination", "--topic", str(topic)]
+        for mid in [10, 11]:
+            args.extend(["--from", f"https://t.me/c/2001/{mid}"])
+        runner.run([*args, "--mode", "direct"], env=env, check=True)
+        root = None if topic == 1 else topic
+        assert len(cluster.state.forwarded_messages) == 2
+        for rec in cluster.state.forwarded_messages:
+            assert rec["reply_to_top_id"] == root
+            assert rec["reply_to_msg_id"] is None
+        cluster.clear_sent()
+        runner.run([*args, "--mode", "clone"], env=env, check=True)
+        cloned = cluster.state.sent_media
+        assert {rec["rpc"] for rec in cloned} == {
+            "messages.sendMedia",
+            "messages.sendMessage",
+        }
+        for rec in cloned:
+            assert rec["reply_to_msg_id"] == root
+            assert rec["reply_to_top_id"] is None
+            assert rec["has_reply_to"] == (root is not None)
+
+
 def test_direct_caption_removal_requires_explicit_author_choice(
     runner: TdlRunner,
 ) -> None:

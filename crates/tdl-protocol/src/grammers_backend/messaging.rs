@@ -348,7 +348,7 @@ impl GrammersBackend {
                 id: req.message_ids,
                 random_id,
                 to_peer: to_input_peer(&req.to),
-                top_msg_id: req.reply_to_topic_id.filter(|&id| id > 0),
+                top_msg_id: forum_topic_root(req.reply_to_topic_id),
                 reply_to: None,
                 schedule_date: None,
                 send_as: None,
@@ -383,11 +383,17 @@ fn to_input_file(desc: UploadedFileDescriptor) -> tl::enums::InputFile {
     }
 }
 
+fn forum_topic_root(topic_id: Option<i32>) -> Option<i32> {
+    // Posts to General (topic 1) use ordinary group routing.
+    topic_id.filter(|&id| id > 1)
+}
+
 fn build_input_reply_to(topic_id: Option<i32>) -> Option<tl::enums::InputReplyTo> {
-    topic_id.filter(|&id| id > 0).map(|id| {
+    forum_topic_root(topic_id).map(|id| {
         tl::enums::InputReplyTo::Message(tl::types::InputReplyToMessage {
             reply_to_msg_id: id,
-            top_msg_id: Some(id),
+            // top_msg_id is only set for replies to a different message inside the topic.
+            top_msg_id: None,
             reply_to_peer_id: None,
             quote_text: None,
             quote_entities: None,

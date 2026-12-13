@@ -45,6 +45,8 @@ tdln up -p ./mixed_dir -c me --include jpg,jpeg,png --photo --group
 
 ## Forum topics and HTML captions
 
+For uploads and forwards, `--topic 1` selects General and sends an ordinary group post. Larger IDs select the corresponding forum topic. See the [Telegram forum rules](https://core.telegram.org/api/forum).
+
 `tdln up` and `tdln fwd` accept literal peer identifiers (`me`/`self`, `@username`, numeric ID, or link), optional forum `--topic <ID>`, and Telegram HTML strings:
 
 - **`tdln up`**: `-c` / `--chat <PEER>` (default Saved Messages), `--topic <ID>` (requires `--chat`), `--caption <HTML>`
