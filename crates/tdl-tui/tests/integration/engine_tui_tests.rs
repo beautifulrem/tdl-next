@@ -380,6 +380,20 @@ async fn wait_for_part_file(
     }
 }
 
+// A cancellation commits its terminal row before the runner checks path
+// ownership and removes the staging file. A quiet UI is not a cleanup fence.
+async fn wait_for_part_removal(part: &std::path::Path) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !matches!(part.try_exists(), Ok(false)) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "canceled download left {}",
+            part.display()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 #[tokio::test]
 async fn canceling_a_running_download_discards_its_part_file() {
     let cluster = MockTelegramCluster::start().await;
@@ -415,7 +429,7 @@ async fn canceling_a_running_download_discards_its_part_file() {
         TransferState::Canceled,
     )
     .await;
-    assert!(!part.exists(), "canceled download left {}", part.display());
+    wait_for_part_removal(&part).await;
 
     cancel.cancel();
     let _ = worker.join_handle.await;
@@ -483,7 +497,7 @@ async fn pausing_a_running_download_reports_paused_not_failed() {
         TransferState::Canceled,
     )
     .await;
-    assert!(!part.exists(), "canceled download left {}", part.display());
+    wait_for_part_removal(&part).await;
 
     cancel.cancel();
     let _ = worker.join_handle.await;
@@ -1604,7 +1618,7 @@ async fn worker_resume_serializes_with_pause_cancel_and_duplicate_resume() {
             }
             Ok(Some(_)) => {}
             Err(_) | Ok(None) => {
-                if saw_cancel_banner {
+                if saw_cancel_banner && matches!(cancel_part.try_exists(), Ok(false)) {
                     break;
                 }
             }
@@ -1622,7 +1636,11 @@ async fn worker_resume_serializes_with_pause_cancel_and_duplicate_resume() {
         TransferState::Canceled,
         "Resume->Cancel must settle strictly to Canceled"
     );
-    assert!(!cancel_part.exists(), "canceled task must remove .part");
+    assert!(
+        !cancel_part
+            .try_exists()
+            .expect("check canceled staging file")
+    );
 
     cancel.cancel();
     let _ = worker.join_handle.await;
