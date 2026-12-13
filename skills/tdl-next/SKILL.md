@@ -43,7 +43,7 @@ tdln login -T code      # phone number + login code + optional 2FA password
 
 - For `-T desktop`, pass `-d <PATH>` (`--desktop`) for a custom `tdata` location, and `--account-index <N>` or `--user-id <ID>` when multiple Desktop accounts exist (non-TTY EOF with multiple accounts exits `2`).
 - Isolate multiple accounts with `-n <namespace>` (e.g. `tdln -n work login -T qr`, then pass `-n work` on subsequent commands or set `TDLN_NS=work`).
-- System proxies (`ALL_PROXY` / `HTTPS_PROXY` / `HTTP_PROXY` and OS proxy settings whose port is listening) are picked up automatically. Override with `--proxy socks5://127.0.0.1:1080` or bypass with `--proxy direct` (`TDLN_NO_SYSTEM_PROXY=1`).
+- Automatic detection checks `ALL_PROXY`, `HTTPS_PROXY`, `HTTP_PROXY` and OS settings for a listening proxy. Any nonempty entry in `NO_PROXY` or `no_proxy` disables detection globally, as does `TDLN_NO_SYSTEM_PROXY=1`. An explicit `--proxy` or `TDLN_PROXY` still applies. Use `--proxy direct` to connect directly.
 - Done when `tdln account ls --json` includes the selected namespace.
 
 ## 3. Download (`dl`)

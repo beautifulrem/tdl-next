@@ -32,7 +32,7 @@
 |---|---|---|---|
 | `-n`, `--ns <NS>` | `TDLN_NS` | `default` | 账号命名空间（`1..=64` 个 ASCII 字符 `[A-Za-z0-9._-]`，以字母或数字开头，不含 `..`）。 |
 | `--storage <SPEC>` | `TDLN_STORAGE` | `sqlite` | 存储后端：`sqlite`（唯一选项）。仍接受 `type=sqlite,path=<PATH>`，但会忽略 `path` 并给出警告：数据库始终是数据目录（`TDLN_DATA_DIR`）下的 `tdln.sqlite`。 |
-| `--proxy <URL>` | `TDLN_PROXY` | 系统代理 | 上游代理 URL（`socks5://`、`socks5h://`、`http://`、`https://`），`direct` 表示直连。未设置时使用 `ALL_PROXY` / `HTTPS_PROXY` / `HTTP_PROXY` 或系统代理设置（端口在监听时）；`TDLN_NO_SYSTEM_PROXY=1` 关闭自动识别。 |
+| `--proxy <URL>` | `TDLN_PROXY` | 自动检测 | 指定代理（`socks5://`、`socks5h://`、`http://`、`https://`）或用 `direct` 直连。默认依次检查 `ALL_PROXY`、`HTTPS_PROXY`、`HTTP_PROXY` 和系统代理，只使用端口正在监听的代理。`TDLN_NO_SYSTEM_PROXY=1` 或 `NO_PROXY` / `no_proxy` 中的任一非空条目都会完全关闭自动检测。显式指定的代理仍生效。 |
 | `--ntp <HOST>` | `TDLN_NTP` | 无 | 通过 SNTP 服务器（`host[:port]`）测量并缓存时钟偏差。配置后，传输、预览和聊天命令需要探测成功才能继续。用 `--debug` 查看毫秒偏差。测量不会调整系统时钟或 Telegram 协议时钟。 |
 | `--reconnect-timeout <DURATION>` | `TDLN_RECONNECT_TIMEOUT` | `5m` | 重连超时（`30s`、`5m`、`1h30m`；`0` 表示禁用）。 |
 | `-t`, `--threads <N>` | `TDLN_THREADS` | `4` | 每个传输任务的并发分块 worker 数（`1..=64`）。 |

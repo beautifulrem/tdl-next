@@ -31,7 +31,9 @@ tdln login -T qr
 tdln login -T code
 ```
 
-Isolate multiple accounts with `-n` / `--ns` (or `TDLN_NS`). A proxy the machine already uses is picked up automatically (`ALL_PROXY` / `HTTPS_PROXY` / `HTTP_PROXY`, then the Windows, macOS or GNOME system proxy, if its port is listening); set one explicitly with `--proxy` (or `TDLN_PROXY`), or bypass it with `--proxy direct`:
+Isolate multiple accounts with `-n` / `--ns` (or `TDLN_NS`).
+
+By default, `tdln` looks for a listening proxy in `ALL_PROXY`, `HTTPS_PROXY`, `HTTP_PROXY` and then the Windows, macOS or GNOME settings. Any nonempty entry in `NO_PROXY` or `no_proxy`, even just `localhost`, disables automatic detection for all destinations. Use `--proxy` or `TDLN_PROXY` to select a proxy explicitly, or `--proxy direct` to connect directly.
 
 ```sh
 tdln -n work login -T qr
