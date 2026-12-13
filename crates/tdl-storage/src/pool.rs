@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use rusqlite::Connection;
 use tokio::sync::{Notify, Semaphore};
+use tokio_util::sync::CancellationToken;
 
 use crate::error::StorageError;
 use crate::migrations::open_reader_connection;
@@ -36,6 +37,7 @@ impl Drop for ActiveReaderGuard<'_> {
 #[derive(Debug)]
 pub(crate) struct WalReadPool {
     db_path: PathBuf,
+    lock_cancel: Option<CancellationToken>,
     max_conns: usize,
     /// Bounds concurrent async `query()` tasks before `spawn_blocking`. Never acquired by
     /// `query_blocking()` so synchronous blocking-thread callers cannot AB-BA deadlock with
@@ -46,13 +48,18 @@ pub(crate) struct WalReadPool {
 }
 
 impl WalReadPool {
-    pub(crate) fn new(db_path: PathBuf, size: usize) -> Result<Self, StorageError> {
+    pub(crate) fn new(
+        db_path: PathBuf,
+        size: usize,
+        lock_cancel: Option<CancellationToken>,
+    ) -> Result<Self, StorageError> {
         let max_conns = size.clamp(1, 16);
         let mut conns = Vec::with_capacity(max_conns);
         // Eagerly open one reader connection to validate WAL reader PRAGMAs upfront.
-        conns.push(open_reader_connection(&db_path)?);
+        conns.push(open_reader_connection(&db_path, lock_cancel.as_ref())?);
         Ok(Self {
             db_path,
+            lock_cancel,
             max_conns,
             query_semaphore: Arc::new(Semaphore::new(max_conns)),
             state: Arc::new(Mutex::new(PoolState {
@@ -66,6 +73,7 @@ impl WalReadPool {
 
     fn run_reader_sync<F, T>(
         db_path: &Path,
+        lock_cancel: Option<&CancellationToken>,
         state: &Mutex<PoolState>,
         drained: &Notify,
         max_conns: usize,
@@ -85,7 +93,7 @@ impl WalReadPool {
         let _active = ActiveReaderGuard { state, drained };
         let conn = match conn_opt {
             Some(c) => c,
-            None => open_reader_connection(db_path)?,
+            None => open_reader_connection(db_path, lock_cancel)?,
         };
 
         let res = f(&conn);
@@ -124,13 +132,21 @@ impl WalReadPool {
             .await
             .map_err(|_| StorageError::ActorClosed)?;
         let db_path = self.db_path.clone();
+        let lock_cancel = self.lock_cancel.clone();
         let state = Arc::clone(&self.state);
         let drained = Arc::clone(&self.drained);
         let max_conns = self.max_conns;
 
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            Self::run_reader_sync(&db_path, &state, &drained, max_conns, f)
+            Self::run_reader_sync(
+                &db_path,
+                lock_cancel.as_ref(),
+                &state,
+                &drained,
+                max_conns,
+                f,
+            )
         })
         .await
         .map_err(|e| StorageError::Sqlite(format!("read task panicked: {e}")))?
@@ -142,7 +158,14 @@ impl WalReadPool {
     where
         F: FnOnce(&Connection) -> Result<T, StorageError>,
     {
-        Self::run_reader_sync(&self.db_path, &self.state, &self.drained, self.max_conns, f)
+        Self::run_reader_sync(
+            &self.db_path,
+            self.lock_cancel.as_ref(),
+            &self.state,
+            &self.drained,
+            self.max_conns,
+            f,
+        )
     }
 
     /// Drains all in-flight queries and synchronously closes every pooled reader connection so no
@@ -181,8 +204,8 @@ mod tests {
     async fn reader_pool_rolls_back_dangling_transaction_before_reuse() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let db_path = tmp.path().join("tdln.sqlite");
-        let writer = open_writer_connection(&db_path, 100).expect("open writer");
-        let pool = WalReadPool::new(db_path, 1).expect("open pool");
+        let writer = open_writer_connection(&db_path, 100, None).expect("open writer");
+        let pool = WalReadPool::new(db_path, 1, None).expect("open pool");
 
         pool.query(|conn| {
             conn.execute_batch("BEGIN DEFERRED; SELECT COUNT(*) FROM namespaces;")?;

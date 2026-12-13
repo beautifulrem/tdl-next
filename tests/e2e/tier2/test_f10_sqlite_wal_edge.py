@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import signal
+import sqlite3
+import subprocess
+import time
+from contextlib import closing
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -24,6 +29,50 @@ if TYPE_CHECKING:
     from harness.cli import TdlRunner
 
 pytestmark = pytest.mark.tier2
+
+
+def test_signal_during_shutdown_interrupts_a_busy_wal_checkpoint(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    with MultiDcMockCluster() as cluster:
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        (db,) = [p for p in find_sqlite_dbs(sandbox) if p.name == "tdln.sqlite"]
+        target = sandbox.workdir / "history.json"
+        with closing(sqlite3.connect(db)) as reader:
+            # Pin a read snapshot through shutdown. The command can export
+            # and persist its peer cache, but the WAL cannot be truncated.
+            reader.execute("BEGIN")
+            reader.execute("SELECT COUNT(*) FROM sqlite_schema").fetchone()
+            proc = runner.spawn(
+                [
+                    "chat",
+                    "export",
+                    "-c",
+                    "testchannel",
+                    "-T",
+                    "last",
+                    "-i",
+                    "1",
+                    "--all",
+                    "-o",
+                    str(target),
+                    "--json-errors",
+                ],
+                env=env,
+            )
+            deadline = time.monotonic() + 10
+            while not target.exists():
+                assert proc.poll() is None and time.monotonic() < deadline
+                time.sleep(0.01)
+            with pytest.raises(subprocess.TimeoutExpired):
+                proc.wait(timeout=0.15)
+            res = runner.kill_and_collect(proc, sig=signal.SIGTERM, timeout=2)
+            res.assert_exit(143)
+            assert json.loads(res.stderr.splitlines()[-1])["category"] == "signal"
+            assert json.loads(target.read_text())["messages"][0]["id"] == 10
+            reader.rollback()
+            assert reader.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        runner.run(["account", "ls", "--json"], env=env, check=True)
 
 
 def test_f10_t2_corrupted_sqlite_db_detected_without_panic(

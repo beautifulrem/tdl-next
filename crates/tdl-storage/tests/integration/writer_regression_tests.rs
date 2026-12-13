@@ -6,6 +6,66 @@ use tdl_storage::{SecretBackendMode, SecretStore, StorageHandle, StorageOptions}
 use tempfile::tempdir;
 
 #[tokio::test]
+async fn canceling_sqlite_lock_waits_preserves_committed_state_and_uncontended_writes() {
+    let tmp = tempdir().expect("tempdir");
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let storage = StorageHandle::open_with_lock_cancellation(
+        StorageOptions::in_data_dir(tmp.path()),
+        cancel.clone(),
+    )
+    .await
+    .expect("open");
+    storage
+        .save_app_metadata("test", "1", 1)
+        .await
+        .expect("first write");
+    let writer = rusqlite::Connection::open(storage.db_path()).expect("other writer");
+    writer.execute_batch("BEGIN IMMEDIATE").expect("lock");
+    let mut write = Box::pin(storage.save_app_metadata("test", "2", 2));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(60), &mut write)
+            .await
+            .is_err()
+    );
+    cancel.cancel();
+    let err = tokio::time::timeout(Duration::from_secs(2), write)
+        .await
+        .expect("lock wait did not stop")
+        .expect_err("busy");
+    assert!(
+        matches!(err, tdl_storage::StorageError::Sqlite(_)),
+        "{err:?}"
+    );
+    writer.execute_batch("ROLLBACK").expect("unlock");
+    drop(writer);
+    assert_eq!(
+        storage
+            .get_app_metadata("test")
+            .await
+            .expect("read")
+            .as_deref(),
+        Some("1")
+    );
+    storage
+        .save_app_metadata("test", "3", 3)
+        .await
+        .expect("uncontended write");
+    storage.shutdown().await.expect("shutdown");
+    let reopened = StorageHandle::open(StorageOptions::in_data_dir(tmp.path()))
+        .await
+        .expect("reopen");
+    assert_eq!(
+        reopened
+            .get_app_metadata("test")
+            .await
+            .expect("last write")
+            .as_deref(),
+        Some("3")
+    );
+    reopened.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
 async fn oversized_writer_queue_is_rejected_before_opening_sqlite() {
     let tmp = tempdir().expect("tempdir");
     let options = StorageOptions {

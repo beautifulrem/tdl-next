@@ -489,11 +489,13 @@ mod tests {
     fn checkpoint_truncate_skips_success_metrics_when_busy() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let db_path = tmp.path().join("tdln.sqlite");
-        let writer = crate::migrations::open_writer_connection(&db_path, 100).expect("open writer");
+        let writer =
+            crate::migrations::open_writer_connection(&db_path, 100, None).expect("open writer");
         writer
             .execute_batch("CREATE TABLE sample(value INTEGER); INSERT INTO sample VALUES (1);")
             .expect("seed");
-        let reader = crate::migrations::open_reader_connection(&db_path).expect("open reader");
+        let reader =
+            crate::migrations::open_reader_connection(&db_path, None).expect("open reader");
         reader
             .execute_batch("BEGIN; SELECT * FROM sample;")
             .expect("pin read snapshot");
@@ -521,14 +523,15 @@ mod tests {
     async fn writer_actor_stages_overlay_progress_over_corrupt_sqlite_bitmap() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let db_path = tmp.path().join("tdln.sqlite");
-        let conn = crate::migrations::open_writer_connection(&db_path, 100).expect("open");
+        let conn = crate::migrations::open_writer_connection(&db_path, 100, None).expect("open");
         let task = TransferTask::new(Namespace::default(), TransferKind::Download, 8192, 100);
         let overlay: OverlayMap = Arc::new(RwLock::new(HashMap::new()));
         let flush_seq = Arc::new(AtomicU64::new(0));
         let metrics = Arc::new(AtomicMetrics::default());
         upsert_task_tx(&mut { conn }, &task, None, &overlay, &flush_seq).expect("seed task");
 
-        let writer_conn = crate::migrations::open_writer_connection(&db_path, 101).expect("reopen");
+        let writer_conn =
+            crate::migrations::open_writer_connection(&db_path, 101, None).expect("reopen");
         writer_conn
             .execute(
                 "UPDATE chunk_bitmaps SET compact_ranges = X'FF' WHERE task_id = ?1;",

@@ -1,7 +1,8 @@
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, ErrorCode, OpenFlags, params};
+use tokio_util::sync::CancellationToken;
 
 use crate::error::StorageError;
 use crate::fs_sec::{
@@ -86,6 +87,7 @@ fn busy_backoff(attempt: u32) -> Duration {
 pub(crate) fn open_writer_connection(
     db_path: &Path,
     now_ms: i64,
+    cancel: Option<&CancellationToken>,
 ) -> Result<Connection, StorageError> {
     validate_file_target_path(db_path)?;
     ensure_secure_dir(crate::fs_sec::parent_dir_or_dot(db_path)?)?;
@@ -95,7 +97,7 @@ pub(crate) fn open_writer_connection(
         | OpenFlags::SQLITE_OPEN_CREATE
         | OpenFlags::SQLITE_OPEN_NO_MUTEX;
 
-    open_with_busy_retry(db_path, flags, |conn| {
+    open_with_busy_retry(db_path, flags, cancel, |conn| {
         configure_writer_pragmas(conn)?;
         verify_quick_check(conn)?;
         run_migrations(conn, now_ms)?;
@@ -104,16 +106,46 @@ pub(crate) fn open_writer_connection(
     })
 }
 
+/// Keep the normal five-second busy budget. Dropping the async caller does
+/// not stop a blocking SQLite thread, so check for shutdown between retries.
+fn configure_busy_wait(
+    conn: &mut Connection,
+    cancel: Option<&CancellationToken>,
+) -> Result<(), StorageError> {
+    const BUDGET: Duration = Duration::from_secs(5);
+    let Some(cancel) = cancel.cloned() else {
+        return Ok(conn.busy_timeout(BUDGET)?);
+    };
+    let mut start = Instant::now();
+    conn.busy_handler(Some(move |count: i32| {
+        if count == 0 {
+            start = Instant::now();
+        }
+        let remaining = BUDGET.saturating_sub(start.elapsed());
+        if remaining.is_zero() || cancel.is_cancelled() {
+            return false;
+        }
+        let delay = Duration::from_millis(1 << count.clamp(0, 4));
+        std::thread::sleep(remaining.min(delay));
+        !cancel.is_cancelled()
+    }))?;
+    Ok(())
+}
+
 /// Opens a connection with `flags`, retrying both the open and `init` while SQLite
 /// reports busy/locked (WAL checkpoint or schema contention) with jittered backoff.
 fn open_with_busy_retry(
     db_path: &Path,
     flags: OpenFlags,
+    cancel: Option<&CancellationToken>,
     init: impl Fn(&mut Connection) -> Result<(), StorageError>,
 ) -> Result<Connection, StorageError> {
     const MAX_ATTEMPTS: u32 = 40;
     let mut attempt = 0u32;
     loop {
+        if attempt > 0 && cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(StorageError::Io("database lock wait canceled".into()));
+        }
         let mut conn = match Connection::open_with_flags(db_path, flags) {
             Ok(c) => c,
             Err(e) if is_rusqlite_busy(&e) && attempt < MAX_ATTEMPTS => {
@@ -124,6 +156,7 @@ fn open_with_busy_retry(
             Err(e) => return Err(e.into()),
         };
 
+        configure_busy_wait(&mut conn, cancel)?;
         match init(&mut conn) {
             Ok(()) => return Ok(conn),
             Err(e) if is_storage_busy(&e) && attempt < MAX_ATTEMPTS => {
@@ -137,18 +170,22 @@ fn open_with_busy_retry(
 }
 
 /// Opens a read-only WAL SQLite connection (`SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX`).
-pub(crate) fn open_reader_connection(db_path: &Path) -> Result<Connection, StorageError> {
+pub(crate) fn open_reader_connection(
+    db_path: &Path,
+    cancel: Option<&CancellationToken>,
+) -> Result<Connection, StorageError> {
     validate_db_paths(db_path)?;
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
 
-    open_with_busy_retry(db_path, flags, |conn| configure_reader_pragmas(conn))
+    open_with_busy_retry(db_path, flags, cancel, |conn| {
+        configure_reader_pragmas(conn)
+    })
 }
 
-/// Applies required WAL, foreign-key, synchronous, and busy-timeout PRAGMAs to a writer connection.
+/// Applies required WAL, foreign-key and synchronous PRAGMAs to a writer connection.
 fn configure_writer_pragmas(conn: &Connection) -> Result<(), StorageError> {
     conn.execute_batch(
-        "PRAGMA busy_timeout = 5000;
-         PRAGMA journal_mode = WAL;
+        "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
          PRAGMA foreign_keys = ON;
          PRAGMA wal_autocheckpoint = 1000;
@@ -163,11 +200,10 @@ fn configure_writer_pragmas(conn: &Connection) -> Result<(), StorageError> {
     Ok(())
 }
 
-/// Applies required WAL, foreign-key, busy-timeout, and `query_only = ON` PRAGMAs to a reader connection.
+/// Applies required WAL, foreign-key and `query_only = ON` PRAGMAs to a reader connection.
 fn configure_reader_pragmas(conn: &Connection) -> Result<(), StorageError> {
     conn.execute_batch(
-        "PRAGMA busy_timeout = 5000;
-         PRAGMA synchronous = NORMAL;
+        "PRAGMA synchronous = NORMAL;
          PRAGMA foreign_keys = ON;
          PRAGMA query_only = ON;",
     )?;

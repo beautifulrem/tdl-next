@@ -770,7 +770,7 @@ mod tests {
         ));
         let bad_db = PathBuf::from(format!("{}/", missing_parent.join("app.sqlite").display()));
         assert!(matches!(
-            crate::migrations::open_writer_connection(&bad_db, 0),
+            crate::migrations::open_writer_connection(&bad_db, 0, None),
             Err(StorageError::UnsafePath(_))
         ));
         assert!(

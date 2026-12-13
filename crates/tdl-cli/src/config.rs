@@ -270,7 +270,9 @@ pub(crate) async fn open_local_stores(
     let storage = tokio::select! {
         biased;
         () = cancel.cancelled() => return Err(CliError::Engine(EngineError::Canceled)),
-        res = StorageHandle::open(StorageOptions::in_data_dir(&app.data_dir)) => res?,
+        res = StorageHandle::open_with_lock_cancellation(
+            StorageOptions::in_data_dir(&app.data_dir), cancel.clone()
+        ) => res?,
     };
     let result: Result<SecretStore, CliError> = async {
         let data_dir_secrets = app.data_dir.clone();

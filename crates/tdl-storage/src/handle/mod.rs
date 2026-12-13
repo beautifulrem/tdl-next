@@ -10,6 +10,7 @@ use std::sync::{Arc, RwLock};
 
 use tdl_core::{Namespace, TransferId};
 use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
 
 use crate::error::StorageError;
 use crate::migrations::{open_writer_connection, verify_integrity};
@@ -73,6 +74,22 @@ impl StorageHandle {
     /// Opens (or creates) the SQLite WAL database using `options`, runs quick integrity check and
     /// schema migrations, enforces `0o700`/`0o600` permissions, and starts the single-writer actor.
     pub async fn open(options: StorageOptions) -> Result<Self, StorageError> {
+        Self::open_inner(options, None).await
+    }
+
+    /// Open storage with interruptible SQLite lock waits for the lifetime of
+    /// this handle and its clones. Cancellation only stops retries on contention.
+    pub async fn open_with_lock_cancellation(
+        options: StorageOptions,
+        cancel: CancellationToken,
+    ) -> Result<Self, StorageError> {
+        Self::open_inner(options, Some(cancel)).await
+    }
+
+    async fn open_inner(
+        options: StorageOptions,
+        cancel: Option<CancellationToken>,
+    ) -> Result<Self, StorageError> {
         let writer_queue_capacity = options.writer_queue_capacity.max(16);
         if writer_queue_capacity > Semaphore::MAX_PERMITS {
             return Err(tdl_core::CoreError::InvalidConfig(format!(
@@ -87,8 +104,8 @@ impl StorageHandle {
         let read_pool_size = options.read_pool_size;
 
         let (writer_conn, read_pool) = tokio::task::spawn_blocking(move || {
-            let writer = open_writer_connection(&db_path_open, now_ms)?;
-            let pool = WalReadPool::new(db_path_open, read_pool_size)?;
+            let writer = open_writer_connection(&db_path_open, now_ms, cancel.as_ref())?;
+            let pool = WalReadPool::new(db_path_open, read_pool_size, cancel)?;
             Ok::<_, StorageError>((writer, pool))
         })
         .await
