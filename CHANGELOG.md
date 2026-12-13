@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Keep restored app settings separate from signed-in sessions when the home data center key is missing.
 - Warn when a forum topic list is unavailable and mark the affected chat with `topics_error` in JSON and JSONL.
 - Keep newer fullscreen network diagnostics and account lists when older refreshes finish late.
 - Label the Network clock measurement as an SNTP offset and distinguish the last reading after a failed probe.

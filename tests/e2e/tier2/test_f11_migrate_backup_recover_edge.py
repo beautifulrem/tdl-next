@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import subprocess
 from pathlib import Path
@@ -15,6 +16,7 @@ from harness.fixtures import (
     write_corrupted_file,
 )
 from harness.mock_dc_client import MultiDcMockCluster
+from harness.pty_driver import PtySession
 from helpers_cluster import bootstrap_authenticated_cluster
 from helpers_state import (
     assert_mode_secure,
@@ -27,6 +29,57 @@ if TYPE_CHECKING:
     from harness.cli import TdlRunner
 
 pytestmark = pytest.mark.tier2
+
+
+@pytest.mark.parametrize("foreign_key", [False, True])
+def test_configuration_without_home_dc_key_stays_signed_out(
+    runner: TdlRunner, sandbox: Sandbox, tdl_bin: Path, foreign_key: bool
+) -> None:
+    keys = {"2": base64.b64encode(bytes([42]) * 256).decode()} if foreign_key else {}
+    profile = {
+        "app_kind": "custom",
+        "api_id": 123456,
+        "app_hash": "fixture-hash",
+        "home_dc": 1,
+        "dc_auth_keys_b64": keys,
+    }
+    source = write_custom_zstd_backup(
+        sandbox.workdir / "config.backup.tdln",
+        json.dumps({"version": 1, "namespaces": {"default": profile}}).encode(),
+    )
+    with MultiDcMockCluster() as cluster:
+        env = cluster.dc_map_env()
+        report = runner.run(
+            ["recover", "-f", str(source), "--json"], env=env, check=True
+        ).json()
+        assert runner.run(["account", "ls", "--json"], env=env, check=True).json() == []
+        assert report["sessions_imported"] == 0
+        assert report["namespaces_imported"] == ["default"]
+        runner.run(["chat", "ls", "--json"], env=env).assert_exit(3)
+        assert not cluster.state.audit_log
+        copy = sandbox.workdir / "copy.backup.tdln"
+        runner.run(["backup", "-d", str(copy)], env=env, check=True)
+        data = json.loads(zstd.ZstdDecompressor().decompress(copy.read_bytes()))
+        saved = data["namespaces"]["default"]
+        assert saved["app_hash"] == profile["app_hash"]
+        assert saved.get("dc_auth_keys_b64", {}) == keys
+
+        with PtySession(
+            [str(tdl_bin), "tui", "--no-animation"],
+            env=sandbox.env(env),
+            cwd=sandbox.workdir,
+            cols=100,
+            rows=30,
+        ) as tui:
+            tui.read_until("Transfers", timeout=10, on_screen=True)
+            tui.send_key("6")
+            tui.read_until("signed out", timeout=5, on_screen=True)
+            tui.send_key("i")
+            tui.read_until("Import Telegram Desktop", timeout=5, on_screen=True)
+            tui.send_key("Esc")
+            tui.drain(idle_ms=100, max_s=0.4)
+            tui.send_key("q")
+            assert tui.wait(timeout=5) == 0
 
 
 def _seed_good_namespace(runner: TdlRunner, sandbox: Sandbox) -> None:

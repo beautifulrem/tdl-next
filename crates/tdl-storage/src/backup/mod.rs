@@ -258,7 +258,9 @@ impl BackupManager {
                                 return Err(e);
                             }
                         };
-                    report.sessions_imported += 1;
+                    if creds.has_home_dc_key(item.home_dc) {
+                        report.sessions_imported += 1;
+                    }
                     PreparedNamespaceImport::WithSession {
                         session: PreparedSessionMeta {
                             app_kind: item.app_kind,

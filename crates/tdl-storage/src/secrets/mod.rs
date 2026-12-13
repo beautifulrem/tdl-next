@@ -80,6 +80,14 @@ pub struct AccountCredentials {
     pub proxy_password: Option<Zeroizing<String>>,
 }
 
+impl AccountCredentials {
+    /// An app profile, proxy password or secondary DC key alone cannot
+    /// authorize requests on the account's home data center.
+    pub fn has_home_dc_key(&self, home_dc: i32) -> bool {
+        self.dc_auth_keys.contains_key(&home_dc)
+    }
+}
+
 impl fmt::Debug for AccountCredentials {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let dc_ids: Vec<i32> = self.dc_auth_keys.keys().copied().collect();

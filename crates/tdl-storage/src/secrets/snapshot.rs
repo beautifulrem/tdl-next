@@ -390,7 +390,7 @@ impl StorageHandle {
         .await
     }
 
-    /// Lists the profiles backed by matching credentials in the active store.
+    /// Lists the profiles with a matching home DC key in the active store.
     pub async fn list_session_profiles(
         &self,
         secrets: &SecretStore,
@@ -404,7 +404,11 @@ impl StorageHandle {
                 rec.secret_ref.as_ref() == Some(&secrets.secret_ref_for(&rec.namespace))
             });
             let accounts = sec.bound_accounts(&records)?;
-            records.retain(|rec| accounts.contains_key(&rec.namespace));
+            records.retain(|rec| {
+                accounts
+                    .get(&rec.namespace)
+                    .is_some_and(|c| c.has_home_dc_key(rec.home_dc))
+            });
             Ok(records)
         })
         .await

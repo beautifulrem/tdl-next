@@ -120,9 +120,9 @@ tdln login [-T desktop|code|qr] [OPTIONS]
 tdln account ls [-o table|json|jsonl]
 ```
 
-列出已保存凭据的命名空间（`-o` / `--output` 默认为 `table`；全局 `--json` / `--jsonl` 会覆盖它）。
+列出已保存主数据中心授权密钥的命名空间。`-o` / `--output` 默认为 `table`，全局 `--json` / `--jsonl` 会覆盖它。
 
-只恢复了账号资料、没有凭据的命名空间不会出现在 `account ls` 中，在 TUI 会标为 `profile`。原命名空间仍受保护。可以恢复完整会话、使用其他命名空间，或先用 `tdln logout <namespace>` 清理原资料后再登录。
+恢复的应用配置缺少主数据中心授权密钥时，仍可再次备份，但不计入 `sessions_imported`。如果没有保存用户 ID，可以正常登录。已保存用户资料但缺少该密钥的命名空间不会出现在 `account ls` 中，TUI 会标为 `profile`。原命名空间仍受保护。可以恢复完整会话、使用其他命名空间，或先用 `tdln logout <namespace>` 清理原资料后再登录。
 
 ### tdln logout
 

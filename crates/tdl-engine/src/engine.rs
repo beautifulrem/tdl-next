@@ -282,17 +282,19 @@ impl EngineHandle {
             () = cancel.cancelled() => return Err(EngineError::Canceled),
             res = storage.load_session_with_revision(&secrets, &config.app.namespace) => res?,
         };
-        let peer_owner = loaded.as_ref().and_then(|(_, creds)| creds.user_id);
-        let session = match loaded {
-            Some((snapshot, creds)) => {
-                if matches!(config.app.app_profile, AppProfile::Builtin { .. })
-                    && let Some(profile) =
-                        AppProfile::from_stored_credentials(creds.app_id, creds.app_hash.as_str())
-                {
-                    config.app.app_profile = profile;
-                }
-                Arc::new(TdlSession::from_snapshot(snapshot))
-            }
+        if let Some((_, creds)) = &loaded
+            && matches!(config.app.app_profile, AppProfile::Builtin { .. })
+            && let Some(profile) =
+                AppProfile::from_stored_credentials(creds.app_id, creds.app_hash.as_str())
+        {
+            config.app.app_profile = profile;
+        }
+        // Keep the stored application settings for login, but start with
+        // fresh peers and session keys if the home DC key is missing.
+        let authorized = loaded.filter(|(snapshot, creds)| creds.has_home_dc_key(snapshot.home_dc));
+        let peer_owner = authorized.as_ref().and_then(|(_, creds)| creds.user_id);
+        let session = match authorized {
+            Some((snapshot, _)) => Arc::new(TdlSession::from_snapshot(snapshot)),
             None => {
                 if opts.require_auth {
                     return Err(EngineError::AuthError(format!(

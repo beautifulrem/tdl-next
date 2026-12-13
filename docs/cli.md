@@ -118,9 +118,9 @@ All login methods (`desktop`/`tdata` import, `code`, `qr`) refuse to run when th
 tdln account ls [-o table|json|jsonl]
 ```
 
-Lists namespaces with stored credentials (`-o` / `--output` defaults to `table`; global `--json` / `--jsonl` override it).
+Lists namespaces with a stored authorization key for their home data center. `-o` / `--output` defaults to `table`. Global `--json` / `--jsonl` override it.
 
-A profile restored without credentials is omitted from `account ls` and marked `profile` in the TUI. Its namespace stays reserved. Restore the full session, use another namespace, or explicitly clear the profile with `tdln logout <namespace>` before signing in again.
+An application configuration restored without a home data center key stays available for backup and does not count toward `sessions_imported`. If there is no saved user ID, you can sign in normally. A saved user profile without that key is omitted from `account ls` and marked `profile` in the TUI. Its namespace stays reserved. Restore the full session, use another namespace, or explicitly clear the profile with `tdln logout <namespace>` before signing in again.
 
 ### tdln logout
 
