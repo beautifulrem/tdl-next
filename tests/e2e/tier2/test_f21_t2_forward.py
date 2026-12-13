@@ -316,6 +316,24 @@ def test_f21_t2_private_c_url_and_comment_link_parsing(
             f"Expected only --to username lookup, got {resolve_count}"
         )
 
+        # An unrelated partial update keeps the discussion link. An
+        # explicit null removes it, so later previews cannot use it.
+        preview = [
+            "fwd",
+            "--from",
+            "https://t.me/c/2001/11?comment=12",
+            "--dry-run",
+            "--json",
+        ]
+        cluster.state._http.post("/v1/seed/channel", {"id": 2001, "title": "Updated"})
+        linked = runner.run(preview, env=env, check=True).json()
+        assert linked["dry_run_items"][0]["from_peer_id"] == 2003
+        cluster.state.channels[2001].linked_chat_id = None
+        unlinked = runner.run(preview, env=env)
+        assert unlinked.returncode != 0
+        assert "no linked discussion group" in unlinked.stderr
+        assert len(cluster.state.forwarded_messages) == 2
+
 
 def test_f21_t2_invalid_mode_and_bad_to_rejected(
     runner: TdlRunner, sandbox: Sandbox

@@ -329,6 +329,14 @@ impl MockTelegramCluster {
             .insert(channel_id, linked_chat_id);
     }
 
+    pub(crate) async fn clear_channel_linked_chat(&self, channel_id: i64) {
+        self.shared
+            .channel_linked_chats
+            .write()
+            .await
+            .remove(&channel_id);
+    }
+
     /// Seeds forum topics for a forum channel (`messages.getForumTopics`).
     pub async fn seed_forum_topics(&self, channel_id: i64, topics: Vec<MockForumTopicSpec>) {
         self.shared

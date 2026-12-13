@@ -119,7 +119,15 @@ struct SeedChannelRequest {
     photo_id: Option<PhotoIdInput>,
     unjoined: Option<bool>,
     forbidden: Option<bool>,
-    linked_chat_id: Option<i64>,
+    // Omitted fields preserve the link. Explicit null unlinks the discussion.
+    #[serde(default, deserialize_with = "linked_chat_update")]
+    linked_chat_id: Option<Option<i64>>,
+}
+
+fn linked_chat_update<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<i64>>, D::Error> {
+    Option::<i64>::deserialize(deserializer).map(Some)
 }
 
 pub(super) async fn handle_seed_channel(
@@ -132,6 +140,11 @@ pub(super) async fn handle_seed_channel(
     };
     let snap = cluster.state_snapshot().await;
     let existing = snap.channels.get(&req.id);
+    match req.linked_chat_id {
+        Some(Some(id)) => cluster.set_channel_linked_chat(req.id, id).await,
+        Some(None) => cluster.clear_channel_linked_chat(req.id).await,
+        None => {}
+    }
     if req.forbidden.unwrap_or(false) {
         let title = req
             .title
@@ -181,9 +194,6 @@ pub(super) async fn handle_seed_channel(
     cluster.seed_channel(spec).await;
     if let Some(unjoined) = req.unjoined {
         cluster.set_channel_unjoined(req.id, unjoined).await;
-    }
-    if let Some(linked_id) = req.linked_chat_id {
-        cluster.set_channel_linked_chat(req.id, linked_id).await;
     }
     json_resp(StatusCode::OK, &json!({ "ok": true }))
 }
