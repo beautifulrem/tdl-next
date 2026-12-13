@@ -337,7 +337,7 @@ tdln dl -f out.json -d ./media --continue --skip-same --progress-jsonl > receipt
 | `dl --serve` | 启动时输出一行：`url`, `token`, `allowlist_count` |
 | `up` | `uploaded`（`source_path`, `thumb_path`, `target_peer_id`, `target_peer_kind`, `sent_message_ids`）, `skipped_idempotent`, `removed_files` |
 | `fwd` | `forwarded_count`, `cloned_count`, `dry_run_count`, `skipped_deleted`, `deleted_ids`, `sent_message_ids`，可选 `dry_run_items` |
-| `chat ls` | 数组，元素含 `id`, `target`, `type`, `visible_name`，可选 `username` 和 `topics` |
+| `chat ls` | 数组，元素含 `id`、`target`、`type`、`visible_name`，可选 `username` 和 `topics`。论坛话题不可访问时，仍保留该会话，在 `topics_error` 中说明原因，并向标准错误输出警告。 |
 | `chat export` | `chat_id`, `output_path`, `exported_count` |
 | `chat users` | `chat_id`, `output_path`, `users_count`, `admins_count`, `kicked_count`, `banned_count`, `bots_count`, `skipped_buckets` |
 | `backup` / `recover` | `output_path`, `encrypted`, `namespaces_exported`, `bytes_written` / `namespaces_imported`, `sessions_imported`, `peers_imported` |

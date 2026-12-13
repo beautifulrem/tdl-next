@@ -40,6 +40,9 @@ pub struct ChatDialogRecord {
     pub username: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub topics: Vec<ChatTopicRecord>,
+    /// Set only when Telegram could not return this forum's topics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topics_error: Option<String>,
 }
 
 /// Export range mode for `EngineHandle::export_chat`.
@@ -143,6 +146,7 @@ pub(crate) async fn list_chats(
             }
         };
 
+        let mut topics_error = None;
         let topics = if d.is_forum {
             match retry_on_flood_raw(engine, cancel, || {
                 engine.backend().list_forum_topics(&d.peer)
@@ -157,14 +161,16 @@ pub(crate) async fn list_chats(
                     })
                     .collect(),
                 Err(ProtocolError::NotFound(msg) | ProtocolError::PermissionDenied(msg)) => {
+                    let warning = tdl_core::text::sanitize_single_line(&format!(
+                        "unable to list forum topics for dialog {} ('{}'): {msg}",
+                        d.peer.id, d.title
+                    ));
                     engine.bus().emit(EngineEvent::LogNotice {
                         level: NoticeLevel::Warn,
                         task_id: None,
-                        message: format!(
-                            "unable to list forum topics for dialog {} ('{}'): {msg}",
-                            d.peer.id, d.title
-                        ),
+                        message: warning.clone(),
                     });
+                    topics_error = Some(warning);
                     Vec::new()
                 }
                 Err(err) => return Err(EngineError::from(err)),
@@ -186,6 +192,7 @@ pub(crate) async fn list_chats(
             visible_name: d.title,
             username,
             topics,
+            topics_error,
         };
 
         out.push(record);

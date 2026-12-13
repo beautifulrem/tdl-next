@@ -618,6 +618,7 @@ async fn chat_ls_export_short_batch_replies_and_users_admin_skip() {
         visible_name: "中文群组\n名称".into(),
         username: String::new(),
         topics: Vec::new(),
+        topics_error: None,
     }]);
     let row = wide.lines().nth(1).expect("row");
     assert_eq!(

@@ -5,7 +5,13 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from harness.mock_dc_client import MockUser, MultiDcMockCluster
+from harness.mock_dc_client import (
+    FaultRule,
+    MockChannel,
+    MockForumTopic,
+    MockUser,
+    MultiDcMockCluster,
+)
 from helpers_cluster import bootstrap_authenticated_cluster, seed_file
 
 if TYPE_CHECKING:
@@ -13,6 +19,49 @@ if TYPE_CHECKING:
     from harness.cli import TdlRunner
 
 pytestmark = pytest.mark.tier2
+
+
+@pytest.mark.parametrize("fmt", ["table", "json", "jsonl"])
+def test_f22_t2_chat_list_reports_unavailable_forum_topics(
+    runner: TdlRunner, fmt: str
+) -> None:
+    with MultiDcMockCluster() as cluster:
+        cluster.state.channels[2003] = MockChannel(
+            id=2003,
+            access_hash=444455556666,
+            title="Forum",
+            username="forumchan",
+            megagroup=True,
+            broadcast=False,
+            forum=True,
+            topics=[MockForumTopic(id=1, title="General")],
+        )
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        cluster.faults.add_rule(
+            FaultRule(
+                rpc_name="messages.getForumTopics",
+                action="rpc_error",
+                error_code=403,
+                error_message="CHAT_ADMIN_REQUIRED",
+                remaining=1,
+            )
+        )
+        result = runner.run(["chat", "ls", "-o", fmt], env=env, check=True)
+        assert "unable to list forum topics" in result.stderr
+        assert "2003" in result.stderr
+        if fmt == "table":
+            assert "Forum" in result.stdout and "General" not in result.stdout
+        else:
+            rows = result.json() if fmt == "json" else result.jsonl()
+            by_id = {row["id"]: row for row in rows}
+            assert by_id[2003]["topics_error"]
+            assert not by_id[2003].get("topics")
+            assert "topics_error" not in by_id[2001]
+        recovered = runner.run(["chat", "ls", "--json"], env=env, check=True)
+        forum = next(row for row in recovered.json() if row["id"] == 2003)
+        assert forum["topics"][0]["title"] == "General"
+        assert "topics_error" not in forum
+        assert "unable to list forum topics" not in recovered.stderr
 
 
 def test_f22_t2_chat_export_short_batch_pagination_completes_without_drop_or_hang(

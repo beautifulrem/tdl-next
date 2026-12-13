@@ -14,7 +14,7 @@ use crate::cli::{
 use crate::commands::{run_bootstrapped_graceful, write_rendered_output};
 use crate::config::BootstrapPreset;
 use crate::exit_code::{CliError, CliExit};
-use crate::output::{OutputConfig, write_json, write_stdout_line};
+use crate::output::{OutputConfig, write_json, write_stderr_line, write_stdout_line};
 use crate::style::{Ink, Outcome, Paint, count};
 
 pub async fn run(
@@ -44,6 +44,10 @@ async fn run_ls(
     )
     .await?;
 
+    let paint = Paint::stderr(&output);
+    for warning in chats.iter().filter_map(|chat| chat.topics_error.as_deref()) {
+        write_stderr_line(&format!("{} {warning}", paint.ink("warning:", Ink::Warn)))?;
+    }
     let rendered = match ls_args.format.resolve(output) {
         TableOutputFormat::Table => {
             // Dim the header row on a color terminal; pipes keep the plain table.

@@ -335,7 +335,7 @@ tdln dl -f out.json -d ./media --continue --skip-same --progress-jsonl > receipt
 | `dl --serve` | Single startup line: `url`, `token`, `allowlist_count` |
 | `up` | `uploaded` (`source_path`, `thumb_path`, `target_peer_id`, `target_peer_kind`, `sent_message_ids`), `skipped_idempotent`, `removed_files` |
 | `fwd` | `forwarded_count`, `cloned_count`, `dry_run_count`, `skipped_deleted`, `deleted_ids`, `sent_message_ids`, optional `dry_run_items` |
-| `chat ls` | Array of `id`, `target`, `type`, `visible_name`, optional `username` and `topics` |
+| `chat ls` | Array of `id`, `target`, `type`, `visible_name`, optional `username` and `topics`. If a forum's topics are inaccessible, the dialog stays in the list with `topics_error` and the CLI prints a warning to stderr. |
 | `chat export` | `chat_id`, `output_path`, `exported_count` |
 | `chat users` | `chat_id`, `output_path`, `users_count`, `admins_count`, `kicked_count`, `banned_count`, `bots_count`, `skipped_buckets` |
 | `backup` / `recover` | `output_path`, `encrypted`, `namespaces_exported`, `bytes_written` / `namespaces_imported`, `sessions_imported`, `peers_imported` |
