@@ -21,8 +21,8 @@ use crate::config::{TuiConfig, TuiView};
 use crate::state::{UiCommand, WorkerUpdate, task_name};
 use commands::TaskOpGates;
 use queries::{
-    RefreshGate, load_dialogs, refresh_accounts, refresh_network, refresh_network_metrics,
-    refresh_tasks_and_history,
+    RefreshGate, RefreshOrder, load_dialogs, refresh_accounts, refresh_network,
+    refresh_network_metrics, refresh_tasks_and_history,
 };
 
 const CMD_CHANNEL_CAP: usize = 128;
@@ -77,6 +77,8 @@ pub fn spawn_worker_with_backend(
             task_ops: Arc::new(TaskOpGates::default()),
             task_refresh: Arc::default(),
             dialog_refresh: Arc::default(),
+            diagnostic_refresh: Arc::default(),
+            account_refresh: Arc::default(),
             session_recheck: Arc::default(),
         },
         managed_backend: initial_backend,
@@ -111,7 +113,9 @@ pub(super) struct Ctx {
     pub(super) history_limit: usize,
     task_ops: Arc<TaskOpGates>,
     task_refresh: Arc<tokio::sync::Mutex<()>>,
-    dialog_refresh: Arc<tokio::sync::Mutex<u64>>,
+    dialog_refresh: Arc<RefreshOrder>,
+    diagnostic_refresh: Arc<RefreshOrder>,
+    account_refresh: Arc<RefreshOrder>,
     session_recheck: Arc<Notify>,
 }
 
@@ -717,6 +721,8 @@ mod tests {
             task_ops: Arc::default(),
             task_refresh: Arc::default(),
             dialog_refresh: Arc::default(),
+            diagnostic_refresh: Arc::default(),
+            account_refresh: Arc::default(),
             session_recheck: Arc::default(),
         };
         (ctx, rx)
@@ -781,6 +787,67 @@ mod tests {
             rx.try_recv().is_err(),
             "stale error replaced the newer list"
         );
+        storage.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn delayed_clock_probe_cannot_replace_a_newer_diagnostic_report() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let storage = StorageHandle::open_in_dir(tmp.path())
+            .await
+            .expect("storage");
+        let secrets =
+            SecretStore::open(tmp.path(), SecretBackendMode::EncryptedFileOnly).expect("secrets");
+        let cluster = tdl_testkit::MockTelegramCluster::start().await;
+        let cfg = EngineConfig::from_app_config(AppConfig {
+            data_dir: tmp.path().to_owned(),
+            mtproto_endpoint: Some(cluster.dc1_primary.addr),
+            ..Default::default()
+        })
+        .expect("config");
+        let (engine, backend) = EngineHandle::open_for_namespace(
+            cfg,
+            storage.clone(),
+            secrets,
+            Default::default(),
+            &CancelToken::new(),
+        )
+        .await
+        .expect("engine");
+        let (ctx, mut rx) = test_context(engine);
+        let delayed = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = delayed.local_addr().expect("address").to_string();
+        let mut older = Box::pin(refresh_network(&ctx, Some(&addr)));
+        let mut packet = [0; 64];
+        let client = tokio::select! {
+            received = delayed.recv_from(&mut packet) => received.expect("first probe").1,
+            () = older.as_mut() => panic!("first probe did not wait"),
+        };
+        let fresh = tdl_testkit::MockNtpServer::start(500).await;
+        refresh_network(&ctx, Some(&fresh.addr().to_string())).await;
+        let Ok(WorkerUpdate::NetworkDiagnosticsLoaded {
+            doctor: Some(report),
+            ..
+        }) = rx.try_recv()
+        else {
+            panic!("missing diagnostics");
+        };
+        assert!(report.ntp.probe_offset_ms.is_some());
+        assert!(report.ntp.probe_error.is_none());
+        delayed
+            .send_to(&[0], client)
+            .await
+            .expect("late invalid response");
+        tokio::time::timeout(Duration::from_secs(5), older)
+            .await
+            .expect("old probe returned");
+        assert!(
+            rx.try_recv().is_err(),
+            "old probe error replaced the latest report"
+        );
+        backend.shutdown().await;
         storage.shutdown().await.expect("shutdown");
     }
 

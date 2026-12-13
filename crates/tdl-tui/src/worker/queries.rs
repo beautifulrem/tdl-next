@@ -9,6 +9,26 @@ use crate::state::WorkerUpdate;
 
 use super::Ctx;
 
+/// A late request must not overwrite a newer refresh of the same view.
+/// Lock registration and publication, leaving network requests concurrent.
+#[derive(Default)]
+pub(super) struct RefreshOrder(tokio::sync::Mutex<u64>);
+
+impl RefreshOrder {
+    async fn begin(&self) -> u64 {
+        let mut latest = self.0.lock().await;
+        *latest = latest.wrapping_add(1);
+        *latest
+    }
+
+    async fn publish(&self, request: u64, c: &Ctx, update: WorkerUpdate) {
+        let latest = self.0.lock().await;
+        if request == *latest {
+            c.send(update).await;
+        }
+    }
+}
+
 /// Coalesces view refresh requests: concurrent requests collapse into at most one trailing
 /// rerun, and the last request is never lost even when it lands mid-refresh.
 #[derive(Default)]
@@ -101,11 +121,7 @@ pub(super) async fn refresh_tasks_and_history(c: &Ctx) {
 }
 
 pub(super) async fn load_dialogs(c: &Ctx) {
-    let request = {
-        let mut latest = c.dialog_refresh.lock().await;
-        *latest = latest.wrapping_add(1);
-        *latest
-    };
+    let request = c.dialog_refresh.begin().await;
     if !c.session_current().await {
         return;
     }
@@ -113,17 +129,17 @@ pub(super) async fn load_dialogs(c: &Ctx) {
         Ok(dialogs) => (dialogs, None),
         Err(err) => (Vec::new(), Some(err.to_string())),
     };
-    // A refresh can finish before an older paginated query. Order the
-    // check and publication together without locking during Telegram calls.
-    let latest = c.dialog_refresh.lock().await;
-    if *latest == request {
-        c.send(WorkerUpdate::DialogsLoaded {
-            namespace: c.ns.clone(),
-            dialogs,
-            error,
-        })
+    c.dialog_refresh
+        .publish(
+            request,
+            c,
+            WorkerUpdate::DialogsLoaded {
+                namespace: c.ns.clone(),
+                dialogs,
+                error,
+            },
+        )
         .await;
-    }
 }
 
 pub(super) async fn refresh_network_metrics(c: &Ctx) {
@@ -138,7 +154,7 @@ pub(super) async fn refresh_network_metrics(c: &Ctx) {
 }
 
 pub(super) async fn refresh_network(c: &Ctx, ntp_probe: Option<&str>) {
-    let pool = c.engine.pool_metrics().await;
+    let request = c.diagnostic_refresh.begin().await;
     let effective_probe = ntp_probe.or(c.engine.config().app.ntp_server.as_deref());
     let (doctor, error) = match c.engine.doctor_diagnostics(effective_probe).await {
         Ok(mut report) => {
@@ -156,17 +172,24 @@ pub(super) async fn refresh_network(c: &Ctx, ntp_probe: Option<&str>) {
         .as_ref()
         .and_then(|d| d.ntp.probe_offset_ms)
         .or_else(|| c.engine.ntp_offset_ms());
-    c.send(WorkerUpdate::NetworkDiagnosticsLoaded {
-        namespace: c.ns.clone(),
-        pool,
-        ntp_offset_ms,
-        doctor,
-        error,
-    })
-    .await;
+    let pool = c.engine.pool_metrics().await;
+    c.diagnostic_refresh
+        .publish(
+            request,
+            c,
+            WorkerUpdate::NetworkDiagnosticsLoaded {
+                namespace: c.ns.clone(),
+                pool,
+                ntp_offset_ms,
+                doctor,
+                error,
+            },
+        )
+        .await;
 }
 
 pub(super) async fn refresh_accounts(c: &Ctx) {
+    let request = c.account_refresh.begin().await;
     let (accounts_res, namespaces_res) = tokio::join!(
         c.engine.list_accounts(),
         c.storage.list_namespaces_with_revisions()
@@ -198,13 +221,18 @@ pub(super) async fn refresh_accounts(c: &Ctx) {
             row
         })
         .collect();
-    c.send(WorkerUpdate::AccountsLoaded {
-        accounts,
-        namespaces,
-        revisions,
-        error,
-    })
-    .await;
+    c.account_refresh
+        .publish(
+            request,
+            c,
+            WorkerUpdate::AccountsLoaded {
+                accounts,
+                namespaces,
+                revisions,
+                error,
+            },
+        )
+        .await;
 }
 
 #[cfg(test)]
