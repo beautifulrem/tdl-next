@@ -524,6 +524,7 @@ pub(crate) async fn expand_grouped_messages(
             let query = tdl_protocol::HistoryQuery {
                 offset_id,
                 offset_date: 0,
+                add_offset: 0,
                 limit: STEP,
                 min_id,
                 takeout_id,

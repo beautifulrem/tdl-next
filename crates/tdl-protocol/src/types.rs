@@ -385,6 +385,10 @@ pub struct ForumTopicSummary {
 pub struct HistoryQuery {
     pub offset_id: i32,
     pub offset_date: i32,
+    /// Shift the page by this many history entries relative to the cursor.
+    /// Negative values select newer entries, even when message IDs have gaps.
+    #[serde(default)]
+    pub add_offset: i32,
     pub limit: i32,
     pub min_id: i32,
     pub takeout_id: Option<TakeoutSessionId>,

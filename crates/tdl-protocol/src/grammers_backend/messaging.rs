@@ -59,6 +59,9 @@ impl GrammersBackend {
         mut query: HistoryQuery,
     ) -> Result<Vec<MessageSummary>, ProtocolError> {
         loop {
+            // Apply a relative offset once. If extraction drops the entire
+            // page, continue strictly before its last raw entry.
+            let add_offset = std::mem::take(&mut query.add_offset);
             let raw = match thread {
                 Some(msg_id) => {
                     let req = tl::functions::messages::GetReplies {
@@ -66,7 +69,7 @@ impl GrammersBackend {
                         msg_id,
                         offset_id: query.offset_id,
                         offset_date: query.offset_date,
-                        add_offset: 0,
+                        add_offset,
                         limit: query.limit,
                         max_id: 0,
                         min_id: query.min_id,
@@ -80,7 +83,7 @@ impl GrammersBackend {
                         peer: to_input_peer(peer),
                         offset_id: query.offset_id,
                         offset_date: query.offset_date,
-                        add_offset: 0,
+                        add_offset,
                         limit: query.limit,
                         max_id: 0,
                         min_id: query.min_id,
@@ -109,7 +112,7 @@ impl GrammersBackend {
                 return Ok(batch);
             }
             // A page of filtered service/empty messages is not EOF. Advance by the raw cursor.
-            if next <= 0 || (query.offset_id > 0 && next >= query.offset_id) {
+            if next <= 0 || (add_offset >= 0 && query.offset_id > 0 && next >= query.offset_id) {
                 return Err(ProtocolError::ProtocolViolation(
                     "message pagination did not advance".into(),
                 ));

@@ -209,7 +209,6 @@ async fn query_mock_history(
     let mut specs: Vec<_> = map
         .history(kind, peer_id, inferred)
         .filter(|message| {
-            let spec = &message.spec;
             let ex = &message.extras;
             if let Some(tid) = reply_thread_id
                 && ex.reply_to_top_id != Some(tid)
@@ -218,27 +217,24 @@ async fn query_mock_history(
                 return false;
             }
             let date = ex.date.unwrap_or(1_700_000_000);
-            if offset_id > 0 && spec.id >= offset_id {
-                return false;
-            }
-            if offset_date > 0 && date >= offset_date {
-                return false;
-            }
-            if max_id > 0 && spec.id >= max_id {
-                return false;
-            }
-            if min_id > 0 && spec.id <= min_id {
-                return false;
-            }
-            true
+            offset_date <= 0 || date < offset_date
         })
         .collect();
 
     specs.sort_by_key(|b| std::cmp::Reverse(b.spec.id));
     let total = specs.len();
-    let skip = add_offset.max(0) as usize;
+    // Telegram applies relative offsets to positions in the unfiltered
+    // history, then filters the selected page by its exclusive ID bounds.
+    let cursor = specs.partition_point(|m| offset_id > 0 && m.spec.id >= offset_id);
+    let skip = cursor.saturating_add_signed(add_offset as isize);
     let take = if limit > 0 { limit as usize } else { 100 };
-    let sliced: Vec<_> = specs.into_iter().skip(skip).take(take).cloned().collect();
+    let sliced: Vec<_> = specs
+        .into_iter()
+        .skip(skip)
+        .take(take)
+        .filter(|m| (max_id <= 0 || m.spec.id < max_id) && (min_id <= 0 || m.spec.id > min_id))
+        .cloned()
+        .collect();
     drop(map);
     let (msgs, chats, users) = render_mock_messages_with_peers(&sliced, shared).await;
     (msgs, total, chats, users)

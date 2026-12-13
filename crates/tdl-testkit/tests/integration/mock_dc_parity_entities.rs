@@ -14,6 +14,82 @@ use tdl_testkit::{
 };
 
 #[tokio::test]
+async fn history_offsets_count_entries_before_filtering_by_id() {
+    let cluster = MockTelegramCluster::start().await;
+    cluster.seed_default_e2e().await;
+    let peer = PeerRefData {
+        id: 2001,
+        kind: PeerIdKind::Channel,
+        access_hash: Some(222_233_334_444),
+    };
+    for id in [11, 42, 43, 500, 800, 900] {
+        cluster
+            .seed_message_rich(
+                MockMessageSpec {
+                    id,
+                    peer_id: peer.id,
+                    grouped_id: None,
+                    text: id.to_string(),
+                    file_id: 0,
+                    file_name: String::new(),
+                    dc_id: 1,
+                },
+                MockMessageExtras {
+                    reply_to_msg_id: Some(10),
+                    has_media: false,
+                    service: id == 900,
+                    ..Default::default()
+                },
+            )
+            .await;
+    }
+    let backend =
+        GrammersBackend::connect(cluster.build_client_session(), BackendConfig::default())
+            .await
+            .expect("connect");
+    for (offset_id, add_offset, limit, min_id, expected) in [
+        (11, -3, 3, 11, vec![43, 42]),
+        (42, -3, 3, 0, vec![500, 43, 42]),
+        (43, 1, 2, 0, vec![11, 10]),
+        (42, 0, 2, 10, vec![11]),
+        (900, -10, 10, 900, vec![]),
+        // Begin with only a service message, then advance without shifting again.
+        (500, -3, 1, 0, vec![800]),
+    ] {
+        let rows = backend
+            .get_history(
+                &peer,
+                HistoryQuery {
+                    offset_id,
+                    add_offset,
+                    limit,
+                    min_id,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("history");
+        assert_eq!(rows.iter().map(|m| m.id).collect::<Vec<_>>(), expected);
+    }
+    let replies = backend
+        .get_replies(
+            &peer,
+            10,
+            HistoryQuery {
+                offset_id: 11,
+                add_offset: -3,
+                limit: 3,
+                min_id: 11,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("relative replies");
+    assert_eq!(replies.iter().map(|m| m.id).collect::<Vec<_>>(), [43, 42]);
+    backend.shutdown().await;
+}
+
+#[tokio::test]
 async fn dialog_pagination_continues_past_a_full_page_of_forbidden_channels() {
     let cluster = MockTelegramCluster::start().await;
     for id in 1..=100 {
