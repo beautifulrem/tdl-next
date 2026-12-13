@@ -20,6 +20,8 @@
 
 `tdln` 从 `v0.1.1` 开始发布。当前安装脚本和 `tdln update` 不支持 [v0.1.0](https://github.com/beautifulrem/tdl-next/releases/tag/v0.1.0)、[rc.1](https://github.com/beautifulrem/tdl-next/releases/tag/v0.1.0-rc.1) 和 [rc.2](https://github.com/beautifulrem/tdl-next/releases/tag/v0.1.0-rc.2)。这三个版本提供的程序名为 `tdl`，默认使用 `~/.tdl`。如需单独使用，请下载对应的 `tdl_*` 压缩包，根据 `tdl_checksums.txt` 校验后解压到独立目录。运行前将 `TDL_DATA_DIR` 设为专用的数据目录。
 
+两个安装脚本只给压缩包和校验文件的下载地址加镜像前缀。查询版本时会单独访问 GitHub API。如果无法访问该 API，可用 `--version` 或 `-Version` 指定版本以跳过查询，或将 `TDLN_API_BASE_URL` 设为兼容的 API 地址。
+
 ### macOS 与 Linux
 
 ```sh
@@ -38,7 +40,7 @@ curl -fsSL https://raw.githubusercontent.com/beautifulrem/tdl-next/main/scripts/
 |---|---|
 | `--version <TAG>` | 安装指定的发布标签（默认为最新稳定版）。 |
 | `--dir <PATH>` / `TDLN_INSTALL_DIR` | 目标目录（`/usr/local/bin` 可写时用它，否则用 `$XDG_BIN_HOME` 或 `$HOME/.local/bin`）。 |
-| `--proxy [URL]` / `TDLN_GITHUB_PROXY` | 给 GitHub URL 加上镜像前缀（`--proxy` 不带值时默认为 `https://mirror.ghproxy.com/`）。 |
+| `--proxy [URL]` / `TDLN_GITHUB_PROXY` | 给压缩包和校验文件的下载地址加镜像前缀。单独传入 `--proxy` 时使用 `https://mirror.ghproxy.com/`。 |
 | `TDLN_DOWNLOAD_BASE_URL` | 覆盖 GitHub 下载基础 URL（默认 `https://github.com`）。 |
 | `TDLN_API_BASE_URL` | 覆盖 GitHub API 基础 URL（默认 `https://api.github.com`）。 |
 
@@ -60,7 +62,7 @@ $script = irm https://raw.githubusercontent.com/beautifulrem/tdl-next/main/scrip
 | `-Version <TAG>` | 安装指定的发布标签。 |
 | `-InstallDir <PATH>` | 安装目录（默认 `%LOCALAPPDATA%\Programs\tdln`，以管理员身份运行时为 `%ProgramFiles%\tdln`）。 |
 | `-Proxy $true` | 使用 `TDLN_GITHUB_PROXY`，未设置时回退到 `https://mirror.ghproxy.com/`。 |
-| `-ProxyUrl <URL>` | 给 GitHub URL 加上 `<URL>` 前缀。 |
+| `-ProxyUrl <URL>` | 给压缩包和校验文件的下载地址加上 `<URL>` 前缀，优先于 `TDLN_GITHUB_PROXY`。 |
 
 脚本会把安装目录加入用户 `PATH`（安装到 `%ProgramFiles%\tdln` 时加入系统 `PATH`），安装完成后请新开一个终端会话。
 

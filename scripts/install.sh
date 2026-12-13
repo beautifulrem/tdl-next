@@ -54,12 +54,13 @@ Options:
                     or the newest pre-release if no stable release exists)
   --dir <PATH>      Target installation directory (default: /usr/local/bin if writable/root,
                     otherwise $XDG_BIN_HOME or $HOME/.local/bin)
-  --proxy [URL]     Prefix GitHub URLs with a proxy URL (default: https://mirror.ghproxy.com/)
+  --proxy [URL]     Mirror archive and checksum downloads (default: https://mirror.ghproxy.com/)
+                    Version lookup uses the GitHub API separately. Pass --version to skip it.
   -h, --help        Show this help message
 
 Environment:
   TDLN_INSTALL_DIR        Default target installation directory
-  TDLN_GITHUB_PROXY       Default GitHub proxy prefix URL
+  TDLN_GITHUB_PROXY       Default archive and checksum mirror prefix
   TDLN_DOWNLOAD_BASE_URL  Override download base URL (default: https://github.com)
   TDLN_API_BASE_URL       Override GitHub API base URL (default: https://api.github.com)
 EOF
@@ -128,7 +129,7 @@ if [ -n "$PROXY" ]; then
         */) ;;
         *) PROXY="${PROXY}/" ;;
     esac
-    echo_blue "Using GitHub proxy: $PROXY"
+    echo_blue "Using $PROXY for archive and checksum downloads"
 fi
 
 # Detect available downloader: prefer curl, fall back to wget

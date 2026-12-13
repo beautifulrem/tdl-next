@@ -49,7 +49,7 @@ if ($ProxyPrefix -and -not $ProxyPrefix.EndsWith("/")) {
     $ProxyPrefix = "$ProxyPrefix/"
 }
 if ($ProxyPrefix) {
-    Write-Host "Using GitHub proxy: $ProxyPrefix" -ForegroundColor Blue
+    Write-Host "Using $ProxyPrefix for archive and checksum downloads" -ForegroundColor Blue
 }
 
 # Resolve target install directory without forcing Administrator

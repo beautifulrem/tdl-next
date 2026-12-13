@@ -18,6 +18,8 @@ Both installers verify the archive SHA-256 digest against `tdln_checksums.txt` b
 
 The first `tdln` release is `v0.1.1`. The current installers and `tdln update` cannot install [v0.1.0](https://github.com/beautifulrem/tdl-next/releases/tag/v0.1.0), [rc.1](https://github.com/beautifulrem/tdl-next/releases/tag/v0.1.0-rc.1) or [rc.2](https://github.com/beautifulrem/tdl-next/releases/tag/v0.1.0-rc.2). Those builds ship `tdl` and default to `~/.tdl`. To use one separately, download its `tdl_*` archive, verify it against `tdl_checksums.txt` and extract it outside your usual binary directories. Set `TDL_DATA_DIR` to a dedicated directory before running the legacy executable.
 
+Both installers apply the mirror prefix only to the archive and checksum downloads. They query the GitHub API separately to select a version. If the API is unreachable, pass `--version` or `-Version` to skip that query, or set `TDLN_API_BASE_URL` to a compatible API endpoint.
+
 ### macOS and Linux
 
 ```sh
@@ -36,7 +38,7 @@ curl -fsSL https://raw.githubusercontent.com/beautifulrem/tdl-next/main/scripts/
 |---|---|
 | `--version <TAG>` | Install a specific release tag (default: latest stable release). |
 | `--dir <PATH>` / `TDLN_INSTALL_DIR` | Target directory (`/usr/local/bin` if writable, else `$XDG_BIN_HOME` or `$HOME/.local/bin`). |
-| `--proxy [URL]` / `TDLN_GITHUB_PROXY` | Prefix GitHub URLs with a mirror (defaults to `https://mirror.ghproxy.com/` when `--proxy` has no value). |
+| `--proxy [URL]` / `TDLN_GITHUB_PROXY` | Prefix archive and checksum URLs with a mirror. Passing `--proxy` without a URL selects `https://mirror.ghproxy.com/`. |
 | `TDLN_DOWNLOAD_BASE_URL` | Override GitHub download base URL (default `https://github.com`). |
 | `TDLN_API_BASE_URL` | Override GitHub API base URL (default `https://api.github.com`). |
 
@@ -58,7 +60,7 @@ $script = irm https://raw.githubusercontent.com/beautifulrem/tdl-next/main/scrip
 | `-Version <TAG>` | Install a specific release tag. |
 | `-InstallDir <PATH>` | Install directory (default `%LOCALAPPDATA%\Programs\tdln`, or `%ProgramFiles%\tdln` when elevated). |
 | `-Proxy $true` | Use `TDLN_GITHUB_PROXY`, falling back to `https://mirror.ghproxy.com/`. |
-| `-ProxyUrl <URL>` | Prefix GitHub URLs with `<URL>`. |
+| `-ProxyUrl <URL>` | Prefix archive and checksum URLs with `<URL>`, overriding `TDLN_GITHUB_PROXY`. |
 
 The script adds the install directory to your user `PATH` (or machine `PATH` for `%ProgramFiles%\tdln`); open a new terminal session afterwards.
 
