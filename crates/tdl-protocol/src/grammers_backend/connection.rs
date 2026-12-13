@@ -48,6 +48,7 @@ pub(crate) async fn invoke_dc_raw_with_timeout<R: tl::RemoteCall>(
     request: &R,
     timeout: Option<Duration>,
 ) -> Result<R::Return, InvocationError> {
+    crate::cooldown::wait_for_dc(dc_id).await;
     let (sender, generation) = handle.snapshot().await;
     let (res, timed_out) = invoke_sender_raw_with_timeout(&sender, dc_id, request, timeout).await;
     if timed_out {

@@ -11,7 +11,7 @@ use tdl_storage::{SecretBackendMode, SecretStore, StorageHandle, StorageOptions}
 use tdl_testkit::{InMemBackend, MockTelegramCluster};
 use tokio::task::JoinSet;
 
-use crate::common::{download_request, setup_engine};
+use crate::common::{download_request, setup_engine, setup_engine_with_session};
 
 /// Waits until DC 1 has recorded `account.finishTakeoutSession` for takeout session `id`.
 async fn wait_for_takeout_finish(cluster: &MockTelegramCluster, id: i64) {
@@ -619,6 +619,99 @@ async fn takeout_manager_concurrent_reuse_no_resurrection_and_cancel_regression(
         (3, 2)
     );
 
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
+async fn home_dc_cooldown_defers_foreign_lane_discovery() {
+    check_foreign_lane_during_home_wait(false, false).await;
+}
+
+#[tokio::test]
+async fn home_dc_cooldown_defers_foreign_lane_authorization() {
+    check_foreign_lane_during_home_wait(true, false).await;
+}
+
+#[tokio::test]
+async fn home_dc_cooldown_allows_an_authorized_foreign_lane() {
+    check_foreign_lane_during_home_wait(true, true).await;
+}
+
+async fn check_foreign_lane_during_home_wait(configured: bool, authorized: bool) {
+    let cluster = MockTelegramCluster::start().await;
+    let (tmp, engine, backend) = setup_engine_with_session(
+        cluster.build_client_session(),
+        &cluster,
+        AppConfig::default(),
+    )
+    .await;
+    if configured {
+        backend.refresh_dc_config().await.expect("cached routes");
+    }
+    if authorized {
+        drop(backend.acquire_lane(2).await.expect("ready lane"));
+    }
+    cluster
+        .faults
+        .update(|f| {
+            f.constructor_flood_waits
+                .insert(0x61e3_f854, vec![(60, false)]);
+        })
+        .await;
+    engine.pool().refresh_hints().await;
+    assert!(
+        engine
+            .pool_metrics()
+            .await
+            .active_cooldowns
+            .iter()
+            .any(|c| c.dc_id == Some(1))
+    );
+    cluster.clear_audit_log().await;
+    let location = cluster
+        .seed_file_on_dc(2721, vec![0x42; 4096], 2, None)
+        .await;
+    let req = download_request(
+        tmp.path().join("data"),
+        MediaDescriptor {
+            file_name: Some("foreign.bin".into()),
+            mime_type: None,
+            size: Some(4096),
+            location,
+            origin: OriginRef::Unknown,
+        },
+    );
+    let mut events = engine.subscribe();
+    let cancel = CancelToken::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let download = engine.run_download(req, cancel.clone());
+        tokio::pin!(download);
+        if authorized {
+            download.await.expect("independent DC download");
+            let file = std::fs::read(tmp.path().join("data/foreign.bin")).expect("foreign file");
+            assert_eq!(file, vec![0x42; 4096]);
+        } else {
+            loop {
+                tokio::select! {
+                    biased;
+                    ev = events.recv() => if matches!(ev.expect("event"), EngineEvent::RateLimitWait {
+                        dc_id: Some(1), task_id: Some(_), ..
+                    }) {
+                        break;
+                    },
+                    res = &mut download => panic!("download finished during home DC cooldown: {res:?}"),
+                }
+            }
+            cancel.cancel();
+            let _ = download.await;
+        }
+    }).await.expect("download or cancellation completed");
+    let log = cluster.audit_log().await;
+    assert!(
+        log.iter().all(|e| e.dc_id != 1),
+        "unexpected home DC traffic: {log:?}"
+    );
     engine.shutdown().await.expect("shutdown");
     backend.shutdown().await;
 }

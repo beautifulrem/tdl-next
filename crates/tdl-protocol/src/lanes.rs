@@ -771,6 +771,7 @@ impl MediaLanePool {
         is_primary: bool,
         request: &R,
     ) -> Result<R::Return, ProtocolError> {
+        crate::cooldown::wait_for_dc(dc_id).await;
         let separate_key = self.uses_live_media_keyspace(lane.pinned_addr, lane.is_media_only);
         let key_before = self.lane_key_snapshot(dc_id, separate_key);
         let (res, timed_out) = invoke_sender_raw_with_timeout(

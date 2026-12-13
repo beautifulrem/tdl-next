@@ -8,6 +8,7 @@
 mod auth;
 mod cdn;
 mod chunk;
+mod cooldown;
 mod dc_locks;
 mod error;
 mod fileref;
@@ -32,6 +33,7 @@ pub use chunk::{
     MAX_UPLOAD_PART_SIZE, ONE_MIB, should_use_big_file, validate_download_chunk,
     validate_upload_part,
 };
+pub use cooldown::with_dc_cooldowns;
 pub use error::ProtocolError;
 pub use grammers_backend::{BackendConfig, GrammersBackend};
 pub use links::{LinkTarget, ParsedLink, parse_link, parse_peer_url};

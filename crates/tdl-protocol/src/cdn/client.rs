@@ -521,6 +521,7 @@ impl CdnFetchCtx<'_> {
         sub_offset: u64,
         sub_limit: i32,
     ) -> Result<Result<tl::enums::upload::CdnFile, CdnInvokeFailure>, ProtocolError> {
+        crate::cooldown::wait_for_dc(self.redirect.dc_id).await;
         let sub_offset_i64 = i64::try_from(sub_offset).map_err(|_| {
             ProtocolError::InvalidChunkSpec(format!("offset {sub_offset} exceeds i64::MAX"))
         })?;

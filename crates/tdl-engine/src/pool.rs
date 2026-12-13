@@ -280,6 +280,23 @@ impl DcPoolCoordinator {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// Also guard RPCs to other DCs made during discovery, authorization and CDN fallback.
+    pub(crate) async fn run_dc_rpc<F: Future>(
+        &self,
+        task_id: Option<TransferId>,
+        cancel: &CancelToken,
+        rpc: F,
+    ) -> Result<(F::Output, std::time::Duration), EngineError> {
+        let cooldowns = Arc::clone(&self.cooldowns);
+        let bus = self.bus.clone();
+        let delay = move |dc| cooldowns.dc_delay(dc, task_id, &bus);
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(EngineError::Canceled),
+            result = tdl_protocol::with_dc_cooldowns(delay, rpc) => Ok(result),
+        }
+    }
+
     /// Waits for any active DC flood cooldown and acquires an isolated [`LaneLease`],
     /// preserving raw [`ProtocolError`]s from `MediaPool::acquire_lane` (such as
     /// `DcFloodWait` from `auth.exportAuthorization` / `auth.importAuthorization`).
@@ -292,13 +309,15 @@ impl DcPoolCoordinator {
         self.cooldowns
             .wait_dc_ready(dc_id, task_id, cancel, &self.bus)
             .await?;
-        if cancel.is_cancelled() {
-            return Err(EngineError::Canceled);
+        let (res, _) = self
+            .run_dc_rpc(task_id, cancel, self.media_pool.acquire_lane(dc_id))
+            .await?;
+        if res.is_ok() {
+            // The target may have cooled down while a foreign authorization was pending.
+            self.cooldowns
+                .wait_dc_ready(dc_id, task_id, cancel, &self.bus)
+                .await?;
         }
-        let res = tokio::select! {
-            res = self.media_pool.acquire_lane(dc_id) => res,
-            () = cancel.cancelled() => return Err(EngineError::Canceled),
-        };
         Ok(res)
     }
 

@@ -661,6 +661,7 @@ pub(crate) async fn import_authorization_on_sender(
     auth: ExportedAuth,
     timeout: Option<Duration>,
 ) -> ImportAuthOutcome {
+    crate::cooldown::wait_for_dc(dc_id).await;
     let req = build_import_auth(auth);
     let (res, timed_out) =
         invoke_sender_raw_with_timeout::<tl::functions::auth::ImportAuthorization>(
