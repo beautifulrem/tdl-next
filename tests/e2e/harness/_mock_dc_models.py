@@ -167,43 +167,40 @@ class _TrackedList(list[Any]):
         iterable: Iterable[Any] = (),
         *,
         on_change: Callable[[], None] | None = None,
-        on_item: Callable[[Any], None] | None = None,
+        on_items: Callable[[list[Any]], None] | None = None,
     ) -> None:
         items = list(iterable)
-        if on_item is not None:
-            for item in items:
-                on_item(item)
+        if on_items is not None:
+            on_items(items)
         super().__init__(items)
         self._on_change = on_change
-        self._on_item = on_item
+        self._on_items = on_items
 
     def detach(self) -> None:
         self._on_change = None
-        self._on_item = None
+        self._on_items = None
 
     def _notify(self) -> None:
         if self._on_change is not None:
             self._on_change()
 
-    def append(self, item: Any) -> None:
-        if self._on_item is not None:
-            self._on_item(item)
-        super().append(item)
+    def _replace(self, items: list[Any]) -> None:
+        # Validate the complete proposed list before changing the live one.
+        if self._on_items is not None:
+            self._on_items(items)
+        super().__setitem__(slice(None), items)
         self._notify()
+
+    def append(self, item: Any) -> None:
+        self._replace([*self, item])
 
     def extend(self, iterable: Iterable[Any]) -> None:
-        items = list(iterable)
-        if self._on_item is not None:
-            for item in items:
-                self._on_item(item)
-        super().extend(items)
-        self._notify()
+        self._replace([*self, *iterable])
 
     def insert(self, index: SupportsIndex, item: Any) -> None:
-        if self._on_item is not None:
-            self._on_item(item)
-        super().insert(index, item)
-        self._notify()
+        items = self.copy()
+        items.insert(index, item)
+        self._replace(items)
 
     def pop(self, index: SupportsIndex = -1) -> Any:
         val = super().pop(index)
@@ -219,28 +216,16 @@ class _TrackedList(list[Any]):
         self._notify()
 
     def __setitem__(self, index: Any, value: Any) -> None:
-        if self._on_item is not None:
-            if isinstance(index, slice):
-                vals = list(value)
-                for item in vals:
-                    self._on_item(item)
-                value = vals
-            else:
-                self._on_item(value)
-        super().__setitem__(index, value)
-        self._notify()
+        items = self.copy()
+        items[index] = value
+        self._replace(items)
 
     def __delitem__(self, index: Any) -> None:
         super().__delitem__(index)
         self._notify()
 
     def __iadd__(self, values: Iterable[Any]) -> Self:
-        items = list(values)
-        if self._on_item is not None:
-            for item in items:
-                self._on_item(item)
-        super().__iadd__(items)
-        self._notify()
+        self.extend(values)
         return self
 
 

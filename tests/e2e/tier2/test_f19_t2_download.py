@@ -51,6 +51,28 @@ def test_registered_file_keeps_its_id_until_replaced(
         assert 9002 not in cluster.state.files
 
 
+def test_rejected_history_replacement_preserves_downloaded_bytes(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    with MultiDcMockCluster() as cluster:
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        original = MockFile(file_id=9001, data=b"original")
+        cluster.state.register_file(original)
+        bad = MockMessage(
+            id=11, peer_channel_id=2002, file=MockFile(file_id=9001, data=b"replaced")
+        )
+        with pytest.raises(ValueError, match="peer"):
+            cluster.state.messages[2001] = [bad]
+        directory = sandbox.workdir / "preserved"
+        runner.run(
+            ["dl", "-u", "https://t.me/c/2001/11", "-d", str(directory)],
+            env=env,
+            check=True,
+        )
+        (downloaded,) = non_part_files(directory, recursive=False)
+        assert downloaded.read_bytes() == original.data
+
+
 @pytest.mark.parametrize("initial", ["absent", "other", "current"])
 def test_batch_file_references_use_the_last_definition(
     runner: TdlRunner, sandbox: Sandbox, initial: str

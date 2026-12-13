@@ -29,6 +29,7 @@ from harness.mock_dc_client import (
     MockFile,
     MockForumTopic,
     MockHttpProxyServer,
+    MockMessage,
     MockNtpServer,
     MockSocks5Server,
     MockUpdateServer,
@@ -105,6 +106,50 @@ def test_mock_dc_exits_when_the_runner_pipe_closes(tdl_mock_dc_bin: Path) -> Non
         # An abrupt runner exit closes the pipe without running atexit or sending SIGTERM.
         proc.stdin.close()
         assert proc.wait(timeout=5) == 0
+
+
+def test_invalid_history_edits_leave_all_bindings_untouched(
+    tdl_mock_dc_bin: Path,
+) -> None:
+    with MultiDcMockCluster(binary_path=tdl_mock_dc_bin) as cluster:
+        state = cluster.state
+        original = MockFile(file_id=9001, data=b"old")
+        message = state.register_file(original)
+        history = state.messages[2001]
+        replacement = MockFile(file_id=9001, data=b"new")
+        wrong = MockMessage(id=11, peer_channel_id=2002, file=replacement)
+        mixed = MockMessage(id=12, peer_user_id=2001)
+        both = MockMessage(id=13, peer_channel_id=2001, peer_user_id=2001)
+        unbound = MockMessage(id=14)
+        with patch.object(state._http, "post") as post:
+            with pytest.raises(ValueError, match="peer"):
+                state.messages[2001] = [wrong]
+            with pytest.raises(ValueError, match="peer"):
+                history.append(mixed)
+            with pytest.raises(ValueError, match="peer"):
+                history[0] = both
+            with pytest.raises(ValueError, match="peer"):
+                history.extend([unbound, wrong])
+            with pytest.raises(ValueError, match="peer"):
+                history[1:] = [unbound, mixed]
+            with pytest.raises(ValueError, match="peer"):
+                history += [unbound, mixed]
+            post.assert_not_called()
+            assert state.messages[2001] is history and [m.id for m in history] == [
+                10,
+                11,
+            ]
+            assert state.messages.peer_field(2001) == "peer_channel_id"
+            assert original is state.files[9001] is message.file
+            assert unbound.peer_channel_id is None and unbound._state is None
+            assert replacement._state is None
+            original.data = b"still bound"
+            post.assert_called_once()
+            post.reset_mock()
+            history.clear()
+            post.assert_called_once_with(
+                "/v1/seed/messages", {"peer_channel_id": 2001, "messages": []}
+            )
 
 
 def test_bound_channel_and_message_keep_their_peer_keys(tdl_mock_dc_bin: Path) -> None:

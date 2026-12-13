@@ -142,26 +142,40 @@ class _MessageDictProxy(UserDict[int, _TrackedList]):
         # An empty replacement has no message from which to infer its peer.
         return self._peer_fields.get(chat_id, "peer_id")
 
-    def _attach_single(self, chat_id: int, msg: MockMessage) -> None:
-        msg._state = self._state
-        if msg.peer_channel_id is None and msg.peer_user_id is None:
-            object.__setattr__(msg, "peer_channel_id", chat_id)
-        self._peer_fields[chat_id] = (
-            "peer_user_id" if msg.peer_user_id is not None else "peer_channel_id"
-        )
+    def _attach_messages(self, chat_id: int, messages: list[MockMessage]) -> None:
+        if not messages:
+            return
+        # Validate before binding any message, changing the empty-history
+        # target, or registering a replacement for a file in another chat.
+        private = messages[0].peer_user_id is not None
+        for msg in messages:
+            peer = (msg.peer_channel_id, msg.peer_user_id)
+            valid = (
+                peer == (None, chat_id)
+                if private
+                else peer in ((chat_id, None), (None, None))
+            )
+            if not valid:
+                raise ValueError("message peer does not match the history")
+        self._peer_fields[chat_id] = "peer_user_id" if private else "peer_channel_id"
+        for msg in messages:
+            if not private and msg.peer_channel_id is None:
+                object.__setattr__(msg, "peer_channel_id", chat_id)
+            msg._state = self._state
 
     def _wrap_messages(self, chat_id: int, msgs: Iterable[MockMessage]) -> _TrackedList:
         return _TrackedList(
             msgs,
             on_change=lambda c=chat_id: self._state._sync_messages_for_chat(c),
-            on_item=lambda m, c=chat_id: self._attach_single(c, m),
+            on_items=lambda items, c=chat_id: self._attach_messages(c, items),
         )
 
     def set_local(self, chat_id: int, msgs: Iterable[MockMessage]) -> None:
         cid = int(chat_id)
+        replacement = self._wrap_messages(cid, msgs)
         if (old := self.data.get(cid)) is not None:
             old.detach()
-        self.data[cid] = self._wrap_messages(cid, msgs)
+        self.data[cid] = replacement
 
     def add_channel_message(self, chat_id: int, msg: MockMessage) -> None:
         # Registration sends a single message. Never replay a same-numbered
@@ -170,7 +184,7 @@ class _MessageDictProxy(UserDict[int, _TrackedList]):
         if bucket is None or self.peer_field(chat_id) != "peer_channel_id":
             self.set_local(chat_id, [msg])
         else:
-            self._attach_single(chat_id, msg)
+            self._attach_messages(chat_id, [msg])
             for index, old in enumerate(bucket):
                 if old.id == msg.id:
                     old._state = None
