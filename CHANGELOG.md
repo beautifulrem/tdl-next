@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Report explicit authentication rejections during upload as authentication failures and let a later retry proceed after sign-in.
 - Accept a bounded number of empty HTTP byte-range list elements without counting them as ranges.
 - Preserve each album item's original caption and formatting during cloning, including after staging or reversing the order.
 - Recheck legacy download partials after waiting for a task slot and stop if another file has replaced them.

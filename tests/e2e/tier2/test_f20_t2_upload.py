@@ -366,8 +366,16 @@ def test_interrupted_album_preparation_allows_normal_retry(
         ]
 
 
+@pytest.mark.parametrize(
+    ("code", "message", "exit_code"),
+    [
+        (403, "CHAT_WRITE_FORBIDDEN", 5),
+        (406, "AUTH_KEY_DUPLICATED", 3),
+        (401, "SESSION_PASSWORD_NEEDED", 3),
+    ],
+)
 def test_f20_t2_rm_preserves_local_files_when_send_fails_single_and_group(
-    runner: TdlRunner, sandbox: Sandbox
+    runner: TdlRunner, sandbox: Sandbox, code: int, message: str, exit_code: int
 ) -> None:
     """`--rm` must NOT delete local files when sendMedia or sendMultiMedia fails (Go uploader.go:71 fix)."""
     single_file, single_sha = write_media_file(
@@ -385,8 +393,8 @@ def test_f20_t2_rm_preserves_local_files_when_send_fails_single_and_group(
             FaultRule(
                 rpc_name="messages.sendMedia",
                 action="rpc_error",
-                error_code=403,
-                error_message="CHAT_WRITE_FORBIDDEN",
+                error_code=code,
+                error_message=message,
                 remaining=None,
             )
         )
@@ -394,7 +402,7 @@ def test_f20_t2_rm_preserves_local_files_when_send_fails_single_and_group(
             ["up", "-p", str(single_file), "-c", "testchannel", "--rm"],
             env=env,
         )
-        assert res_single.returncode != 0
+        res_single.assert_exit(exit_code)
         assert single_file.exists()
         assert sha256_file(single_file) == single_sha
 
@@ -404,8 +412,8 @@ def test_f20_t2_rm_preserves_local_files_when_send_fails_single_and_group(
             FaultRule(
                 rpc_name="messages.sendMultiMedia",
                 action="rpc_error",
-                error_code=403,
-                error_message="CHAT_WRITE_FORBIDDEN",
+                error_code=code,
+                error_message=message,
                 remaining=None,
             )
         )
@@ -413,7 +421,8 @@ def test_f20_t2_rm_preserves_local_files_when_send_fails_single_and_group(
             ["up", "-p", str(grp_dir), "-c", "testchannel", "--group", "--rm"],
             env=env,
         )
-        assert res_group.returncode != 0
+        res_group.assert_exit(exit_code)
+        assert not cluster.state.sent_media
         assert grp_a.exists() and sha256_file(grp_a) == sha_a
         assert grp_b.exists() and sha256_file(grp_b) == sha_b
 
@@ -426,6 +435,13 @@ def test_f20_t2_rm_preserves_local_files_when_send_fails_single_and_group(
         )
         assert not single_file.exists()
         assert len(cluster.state.sent_media) == 1
+        runner.run(
+            ["up", "-p", str(grp_dir), "-c", "testchannel", "--group", "--rm"],
+            env=env,
+            check=True,
+        )
+        assert not grp_a.exists() and not grp_b.exists()
+        assert len(cluster.state.sent_media) == 2
 
 
 def test_f20_t2_flood_wait_on_save_file_part_retries_and_succeeds(

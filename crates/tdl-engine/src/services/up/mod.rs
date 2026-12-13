@@ -593,6 +593,11 @@ async fn upload_and_send_batch(
         if matches!(
             &result,
             Err(ProtocolError::PermissionDenied(_)
+                | ProtocolError::AuthKeyDuplicated
+                | ProtocolError::PasswordRequired
+                | ProtocolError::SignUpRequired
+                | ProtocolError::InvalidCode
+                | ProtocolError::InvalidPassword { .. }
                 | ProtocolError::InvalidInput(_)
                 | ProtocolError::NotFound(_)
                 | ProtocolError::FloodWait { .. }
