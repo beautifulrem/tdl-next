@@ -76,6 +76,7 @@ pub fn spawn_worker_with_backend(
             history_limit: config.history_limit,
             task_ops: Arc::new(TaskOpGates::default()),
             task_refresh: Arc::default(),
+            dialog_refresh: Arc::default(),
             session_recheck: Arc::default(),
         },
         managed_backend: initial_backend,
@@ -110,6 +111,7 @@ pub(super) struct Ctx {
     pub(super) history_limit: usize,
     task_ops: Arc<TaskOpGates>,
     task_refresh: Arc<tokio::sync::Mutex<()>>,
+    dialog_refresh: Arc<tokio::sync::Mutex<u64>>,
     session_recheck: Arc<Notify>,
 }
 
@@ -704,6 +706,84 @@ mod tests {
     use tdl_engine::EngineConfig;
     use tdl_storage::{SecretBackendMode, SecretStore};
 
+    fn test_context(engine: EngineHandle) -> (Ctx, mpsc::Receiver<WorkerUpdate>) {
+        let (tx, rx) = mpsc::channel(4);
+        let ctx = Ctx {
+            storage: engine.storage().clone(),
+            ns: engine.config().app.namespace.clone(),
+            engine: Arc::new(engine),
+            tx,
+            history_limit: 10,
+            task_ops: Arc::default(),
+            task_refresh: Arc::default(),
+            dialog_refresh: Arc::default(),
+            session_recheck: Arc::default(),
+        };
+        (ctx, rx)
+    }
+
+    #[tokio::test]
+    async fn delayed_dialog_error_cannot_replace_a_newer_refresh() {
+        #[derive(Default)]
+        struct Delayed {
+            entered: std::sync::atomic::AtomicBool,
+            started: Notify,
+            release: Notify,
+        }
+        #[tdl_protocol::async_trait]
+        impl tdl_testkit::InMemHooks for Delayed {
+            async fn on_list_dialogs(
+                &self,
+            ) -> Option<Result<Vec<tdl_protocol::DialogSummary>, tdl_protocol::ProtocolError>>
+            {
+                if self.entered.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                    return Some(Ok(Vec::new()));
+                }
+                self.started.notify_one();
+                self.release.notified().await;
+                Some(Err(tdl_protocol::ProtocolError::NotFound(
+                    "late error".into(),
+                )))
+            }
+        }
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let hook = Arc::new(Delayed::default());
+        let backend = Arc::new(tdl_testkit::InMemBackend::with_hooks(1, hook.clone()));
+        let cfg = EngineConfig::from_app_config(AppConfig {
+            data_dir: tmp.path().to_owned(),
+            ..Default::default()
+        })
+        .expect("config");
+        let storage = StorageHandle::open_in_dir(tmp.path())
+            .await
+            .expect("storage");
+        let secrets =
+            SecretStore::open(tmp.path(), SecretBackendMode::EncryptedFileOnly).expect("secrets");
+        let engine = EngineHandle::open(cfg, storage.clone(), secrets, backend.clone(), backend)
+            .await
+            .expect("engine");
+        let (ctx, mut rx) = test_context(engine);
+        let mut older = Box::pin(load_dialogs(&ctx));
+        tokio::select! {
+            _ = hook.started.notified() => {}
+            () = older.as_mut() => panic!("first query did not wait"),
+        }
+        tokio::time::timeout(Duration::from_secs(3), load_dialogs(&ctx))
+            .await
+            .expect("refresh");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(WorkerUpdate::DialogsLoaded { error: None, .. })
+        ));
+        hook.release.notify_one();
+        older.await;
+        assert!(
+            rx.try_recv().is_err(),
+            "stale error replaced the newer list"
+        );
+        storage.shutdown().await.expect("shutdown");
+    }
+
     #[tokio::test]
     async fn late_query_during_desktop_import_does_not_close_the_new_session() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -730,17 +810,7 @@ mod tests {
             )
         };
         let (old, old_backend) = open().await.expect("signed out");
-        let (tx, mut rx) = mpsc::channel(4);
-        let mut ctx = Ctx {
-            engine: Arc::new(old),
-            storage: storage.clone(),
-            ns: Namespace::default(),
-            tx,
-            history_limit: 10,
-            task_ops: Arc::default(),
-            task_refresh: Arc::default(),
-            session_recheck: Arc::default(),
-        };
+        let (mut ctx, mut rx) = test_context(old);
         let query = ctx.clone();
         // The import persists the session before reconnecting the worker.
         storage

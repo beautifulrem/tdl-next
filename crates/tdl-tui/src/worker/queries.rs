@@ -101,6 +101,11 @@ pub(super) async fn refresh_tasks_and_history(c: &Ctx) {
 }
 
 pub(super) async fn load_dialogs(c: &Ctx) {
+    let request = {
+        let mut latest = c.dialog_refresh.lock().await;
+        *latest = latest.wrapping_add(1);
+        *latest
+    };
     if !c.session_current().await {
         return;
     }
@@ -108,12 +113,17 @@ pub(super) async fn load_dialogs(c: &Ctx) {
         Ok(dialogs) => (dialogs, None),
         Err(err) => (Vec::new(), Some(err.to_string())),
     };
-    c.send(WorkerUpdate::DialogsLoaded {
-        namespace: c.ns.clone(),
-        dialogs,
-        error,
-    })
-    .await;
+    // A refresh can finish before an older paginated query. Order the
+    // check and publication together without locking during Telegram calls.
+    let latest = c.dialog_refresh.lock().await;
+    if *latest == request {
+        c.send(WorkerUpdate::DialogsLoaded {
+            namespace: c.ns.clone(),
+            dialogs,
+            error,
+        })
+        .await;
+    }
 }
 
 pub(super) async fn refresh_network_metrics(c: &Ctx) {

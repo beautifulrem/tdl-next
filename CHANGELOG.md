@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Ignore late chat list responses and errors once a newer fullscreen refresh has started.
 - Keep paused and failed download chunk counts aligned with the recorded bytes when the first header flush is interrupted.
 - Publish completed upload parts before a pause or failure even when a concurrent rate-limit transition delays progress reporting.
 - Continue listing dialogs when a page contains only unavailable groups or channels, keeping them out of the visible list and peer cache.
