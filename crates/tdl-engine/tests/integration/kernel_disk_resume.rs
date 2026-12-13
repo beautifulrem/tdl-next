@@ -289,88 +289,120 @@ async fn check_discarded_upload_state(saved_name: &str, has_digest: bool) {
 
 #[tokio::test]
 async fn paused_upload_reports_a_part_queued_during_a_flood_transition() {
+    check_paused_chunk_progress(TransferKind::Upload).await;
+}
+
+#[tokio::test]
+async fn paused_download_reports_a_chunk_queued_during_the_header_flush() {
+    check_paused_chunk_progress(TransferKind::Download).await;
+}
+
+async fn check_paused_chunk_progress(kind: TransferKind) {
     struct Lanes {
         ready: tokio::sync::Barrier,
-        first: AtomicBool,
+        flood_first: AtomicBool,
         flood: tokio::sync::Notify,
-        uploaded: tokio::sync::Notify,
+        succeed: tokio::sync::Notify,
     }
     #[async_trait]
     impl InMemHooks for Lanes {
         async fn on_acquire_lane(&self, _: i32) -> Option<Result<LaneLease, ProtocolError>> {
-            let first = self.first.swap(false, Ordering::AcqRel);
+            let should_flood = self.flood_first.swap(false, Ordering::AcqRel);
             self.ready.wait().await;
-            if first {
+            if should_flood {
                 self.flood.notified().await;
                 Some(Err(ProtocolError::FloodWait {
                     seconds: 30,
                     premium: false,
                 }))
             } else {
-                self.uploaded.notified().await;
+                self.succeed.notified().await;
                 None
             }
         }
     }
 
+    let uploading = kind == TransferKind::Upload;
+    let threads = if uploading { 2 } else { 1 };
     let lanes = Arc::new(Lanes {
-        ready: tokio::sync::Barrier::new(3),
-        first: AtomicBool::new(true),
+        ready: tokio::sync::Barrier::new(threads + 1),
+        flood_first: AtomicBool::new(uploading),
         flood: tokio::sync::Notify::new(),
-        uploaded: tokio::sync::Notify::new(),
+        succeed: tokio::sync::Notify::new(),
     });
     let tmp = tempdir().expect("tempdir");
     let data_dir = tmp.path().join("state");
     let cfg = EngineConfig::from_app_config(AppConfig {
         data_dir: data_dir.clone(),
-        threads: 2,
+        threads,
         part_size: 65_536,
         ..Default::default()
     })
     .expect("config");
-    let backend = Arc::new(InMemBackend::with_hooks(1, lanes.clone()));
+    let bytes = Arc::new(vec![7; 131_072]);
+    let backend =
+        Arc::new(InMemBackend::with_hooks(1, lanes.clone()).with_shared_payload(bytes.clone()));
     let engine = open_engine(&data_dir, cfg, &backend).await;
     let id = TransferId::new();
-    let source = tmp.path().join("parts.bin");
-    std::fs::write(&source, vec![7; 131_072]).expect("source");
-    let req = KernelUploadRequest {
-        task_id: Some(id),
-        namespace: Namespace::default(),
-        source_path: source,
-        upload_name: "parts.bin".into(),
-        mime_type: "application/octet-stream".into(),
-        is_photo: false,
-        caption: String::new(),
-        restart: false,
-        pause_on_cancel: true,
-    };
     let cancel = engine.cancel_token();
-    let mut upload = Box::pin(engine.run_upload(req, cancel.clone()));
+    let mut transfer = Box::pin(async {
+        if !uploading {
+            let req = download_request_for_file(
+                Some(id),
+                tmp.path().to_owned(),
+                "parts.bin",
+                bytes.len() as u64,
+                backend.doc_location(1),
+                false,
+                true,
+            );
+            return engine.run_download(req, cancel.clone()).await.map(drop);
+        }
+        let source = tmp.path().join("parts.bin");
+        std::fs::write(&source, bytes.as_slice()).expect("source");
+        let req = KernelUploadRequest {
+            task_id: Some(id),
+            namespace: Namespace::default(),
+            source_path: source,
+            upload_name: "parts.bin".into(),
+            mime_type: "application/octet-stream".into(),
+            is_photo: false,
+            caption: String::new(),
+            restart: false,
+            pause_on_cancel: true,
+        };
+        engine.run_upload(req, cancel.clone()).await.map(drop)
+    });
     tokio::time::timeout(Duration::from_secs(10), async {
         tokio::select! {
             _ = lanes.ready.wait() => {}
-            res = upload.as_mut() => panic!("upload finished before both lanes were ready: {res:?}"),
+            res = transfer.as_mut() => panic!("transfer finished before lanes were ready: {res:?}"),
         }
-        // Hold the flooding worker inside the state transition. The second
-        // worker can queue a successful part but cannot publish its counters.
+        // Delay the first download's header flush or the upload's rate-limit
+        // transition. The successful worker can still queue a range.
         let db = rusqlite::Connection::open(engine.storage().db_path()).expect("db");
         db.execute_batch("BEGIN IMMEDIATE").expect("hold writer");
-        lanes.flood.notify_one();
-        while engine.pool_metrics().await.active_cooldowns.is_empty() {
-            tokio::task::yield_now().await;
+        if uploading {
+            lanes.flood.notify_one();
+            while engine.pool_metrics().await.active_cooldowns.is_empty() {
+                tokio::task::yield_now().await;
+            }
         }
-        lanes.uploaded.notify_one();
+        lanes.succeed.notify_one();
         while engine.storage().metrics().pending_overlay_bitmaps == 0 {
             tokio::task::yield_now().await;
         }
         cancel.cancel();
         std::future::poll_fn(|cx| {
-            assert!(upload.as_mut().poll(cx).is_pending());
+            assert!(transfer.as_mut().poll(cx).is_pending());
             std::task::Poll::Ready(())
-        }).await;
+        })
+        .await;
         db.execute_batch("ROLLBACK").expect("release writer");
-    }).await.expect("two concurrent upload parts");
-    assert!(upload.await.expect_err("paused upload").is_canceled());
+    })
+    .await
+    .expect("interrupt queued chunk");
+    assert!(transfer.await.expect_err("paused transfer").is_canceled());
     let task = engine.get_task(id).await.expect("read").expect("task");
     assert_eq!(task.state, TransferState::Paused);
     assert_eq!(task.bitmap.completed_bytes(), 65_536);

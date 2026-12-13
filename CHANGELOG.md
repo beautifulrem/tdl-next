@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Keep paused and failed download chunk counts aligned with the recorded bytes when the first header flush is interrupted.
 - Publish completed upload parts before a pause or failure even when a concurrent rate-limit transition delays progress reporting.
 - Continue listing dialogs when a page contains only unavailable groups or channels, keeping them out of the visible list and peer cache.
 - Report a failed shared Takeout session if any operation failed or dropped its lease, regardless of completion order.

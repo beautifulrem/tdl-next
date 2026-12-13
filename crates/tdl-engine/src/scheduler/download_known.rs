@@ -639,6 +639,10 @@ impl TransferKernel {
             let written_len = payload.len() as u64;
             let payload = Bytes::from(payload);
             let crc_opt = writer.write_chunk(spec.offset, payload.clone()).await?;
+            // Keep the bitmap and counter in step with the storage queue.
+            // Cancellation can stop a worker at any subsequent await,
+            // including the first header flush and short-read replanning.
+            let mut bm = shared.bitmap.lock().await;
             self.storage
                 .mark_download_chunk_done(
                     shared.task_id,
@@ -649,6 +653,8 @@ impl TransferKernel {
                     now_unix_ms(),
                 )
                 .await?;
+            bm.mark_range_done(spec.offset, written_len);
+            shared.chunks_done.fetch_add(1, Ordering::Relaxed);
             if crc_opt.is_some() && !shared.header_flushed.swap(true, Ordering::AcqRel) {
                 self.storage.flush().await?;
             }
@@ -684,11 +690,6 @@ impl TransferKernel {
                     }
                 }
             }
-            // Mark + count + emit under one bitmap guard so coalesced progress can never
-            // publish an older committed byte total after a newer one within this epoch.
-            let mut bm = shared.bitmap.lock().await;
-            bm.mark_range_done(spec.offset, written_len);
-            shared.chunks_done.fetch_add(1, Ordering::Relaxed);
             self.emit_progress_snapshot(shared, bm.completed_bytes(), false)
                 .await;
         }
