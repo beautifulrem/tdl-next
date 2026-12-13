@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Retire verified legacy .part files on download restart, preserving shared files, other downloads' outputs and replacements that fail header checks.
 - Reject empty, oversized or out-of-bounds download checksums before recording any progress.
 - Evaluate HTTP validators before serving ranges so stale If-Match requests fail with 412 and unchanged media can return 304 without a read.
 - Abort HTTP startup on engine shutdown, including while waiting for the token store, before publishing a listener address.

@@ -358,15 +358,14 @@ impl EngineHandle {
         let base_dir = req.base_dir.clone();
         let relative_path = req.relative_path.clone();
         let create_base_dir = req.create_base_dir;
-        let stored_staging = if req.restart {
-            None
-        } else {
-            self.inner
-                .storage
-                .get_task(task_id)
-                .await?
-                .and_then(|task| task.staging_path)
-        };
+        // A restart discards progress, but an interrupted legacy download
+        // can still own a partial under its old <filename>.part name.
+        let stored_staging = self
+            .storage()
+            .get_task(task_id)
+            .await?
+            .filter(|task| !task.state.is_terminal())
+            .and_then(|task| task.staging_path);
         let (mut resolved_paths, has_part) = tokio::task::spawn_blocking(move || {
             let paths = crate::disk::resolve_download_paths_for_resume(
                 &base_dir,
@@ -401,7 +400,7 @@ impl EngineHandle {
                 // Register first so an idle cancellation cannot race a staging lock.
                 let _reservation = if has_part {
                     Some(
-                        self.reserve_existing_partial(task_id, &mut resolved_paths)
+                        self.reserve_existing_partial(task_id, &mut resolved_paths, req.restart)
                             .await?,
                     )
                 } else {
@@ -638,6 +637,7 @@ impl EngineHandle {
         &self,
         id: TransferId,
         paths: &mut StagingPaths,
+        restart: bool,
     ) -> Result<
         (
             crate::transfer_lock::ItemLock,
@@ -656,15 +656,15 @@ impl EngineHandle {
         })
         .await
         .map_err(|e| EngineError::Io(e.to_string()))??;
-        if !self
-            .is_another_output(id, paths.part_path.as_path())
-            .await?
+        let part = paths.part_path.as_path();
+        let legacy = is_legacy_staging(part, paths.final_path.as_path());
+        if !self.is_another_output(id, part).await?
+            && (!legacy || self.can_use_legacy_partial(id, part, restart).await?)
         {
             return Ok((lock, None));
         }
 
-        // Another transfer published the old <filename>.part. Start under
-        // this task's private name and keep the published output intact.
+        // Leave a shared or replaced partial alone and use the private name.
         let base = paths.final_path.base_dir().to_owned();
         let relative = paths.final_path.relative_path().to_owned();
         let fresh = tokio::task::spawn_blocking(move || {
@@ -681,6 +681,56 @@ impl EngineHandle {
         let guard = self.try_reserve_download_path(fresh.part_path.as_path())?;
         *paths = fresh;
         Ok((lock, Some(guard)))
+    }
+
+    async fn can_use_legacy_partial(
+        &self,
+        id: TransferId,
+        path: &Path,
+        restart: bool,
+    ) -> Result<bool, EngineError> {
+        let key = dest_collision_key(path);
+        if self
+            .storage()
+            .list_unfinished_tasks(None)
+            .await?
+            .iter()
+            .any(|other| {
+                other.id != id
+                    && other
+                        .staging_path
+                        .as_deref()
+                        .is_some_and(|p| dest_collision_key(p) == key)
+            })
+        {
+            return Ok(false);
+        }
+        self.legacy_partial_matches(id, path, restart).await
+    }
+
+    async fn legacy_partial_matches(
+        &self,
+        id: TransferId,
+        path: &Path,
+        require_header: bool,
+    ) -> Result<bool, EngineError> {
+        // Restart and cleanup can discard bytes. Check the recorded header
+        // under the staging lock before authorizing that replacement.
+        let Some((bitmap, crc)) = self.storage().get_bitmap_with_crc(id).await? else {
+            return Ok(false);
+        };
+        if require_header
+            && (crc.is_none() || !bitmap.contains_range(0, bitmap.total_size().min(4096)))
+        {
+            return Ok(false);
+        }
+        let path = path.to_owned();
+        tokio::task::spawn_blocking(move || {
+            tdl_storage::try_validate_part_for_resume(&path, &bitmap, crc)
+        })
+        .await
+        .map_err(|e| EngineError::Io(format!("validate legacy partial: {e}")))?
+        .map_err(EngineError::from)
     }
 
     async fn is_another_output(&self, id: TransferId, path: &Path) -> Result<bool, EngineError> {
@@ -742,6 +792,18 @@ impl EngineHandle {
         {
             return;
         }
+        if task.bitmap.completed_bytes() > 0
+            && task
+                .destination
+                .as_deref()
+                .is_some_and(|dest| is_legacy_staging(part, dest))
+            && !self
+                .legacy_partial_matches(task.id, safe.as_path(), true)
+                .await
+                .unwrap_or(false)
+        {
+            return;
+        }
         let shared = self
             .inner
             .storage
@@ -762,6 +824,10 @@ impl EngineHandle {
             .await;
         }
     }
+}
+
+fn is_legacy_staging(part: &Path, destination: &Path) -> bool {
+    part.extension().is_some_and(|ext| ext == "part") && part.file_stem() == destination.file_name()
 }
 
 /// New tasks store canonical paths. Legacy paths may use the system temp directory's
