@@ -624,6 +624,69 @@ async fn takeout_manager_concurrent_reuse_no_resurrection_and_cancel_regression(
 }
 
 #[tokio::test]
+async fn app_config_flood_defers_optional_probes_until_the_dc_is_ready() {
+    let cluster = MockTelegramCluster::start().await;
+    let (_tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    cluster
+        .faults
+        .update(|faults| {
+            faults
+                .constructor_flood_waits
+                .insert(0x61e3_f854, vec![(1, false)]);
+        })
+        .await;
+    let calls = || async {
+        cluster
+            .dc1_primary
+            .metrics()
+            .await
+            .request_log
+            .iter()
+            .filter(|e| e.constructor_id == 0x61e3_f854)
+            .count()
+    };
+    let cancel = engine.cancel_token();
+    let defaults = engine.pool().queue_limits();
+    for _ in 0..2 {
+        let slot = engine
+            .pool()
+            .acquire_task_slot(Some(1024), &cancel)
+            .await
+            .expect("default slot");
+        drop(slot);
+    }
+    engine.pool().refresh_hints().await;
+    assert_eq!(calls().await, 1, "optional probes repeated during the wait");
+    assert_eq!(engine.pool().queue_limits(), defaults);
+    assert!(
+        engine
+            .pool_metrics()
+            .await
+            .active_cooldowns
+            .iter()
+            .any(|c| c.dc_id == Some(1))
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !engine.pool_metrics().await.active_cooldowns.is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("cooldown expired");
+    drop(
+        engine
+            .pool()
+            .acquire_task_slot(Some(1024), &cancel)
+            .await
+            .expect("retry"),
+    );
+    assert_eq!(calls().await, 2);
+    assert_eq!(engine.pool().queue_limits(), (5, 2));
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
 async fn acquire_task_slot_lazily_queries_app_config_hints_once() {
     let cluster = MockTelegramCluster::start().await;
     let (_tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;

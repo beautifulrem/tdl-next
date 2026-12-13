@@ -51,6 +51,15 @@ impl CooldownRegistry {
         insert_monotonic(&mut guard, dc_id, seconds, kind)
     }
 
+    /// Optional probes can defer work without waiting for the DC.
+    pub(crate) fn is_dc_cooling_down(&self, dc_id: i32) -> bool {
+        self.dc_cooldowns
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&dc_id)
+            .is_some_and(|entry| entry.deadline > Instant::now())
+    }
+
     /// Records a per-peer `SLOWMODE_WAIT_X` cooldown.
     pub fn record_slowmode(&self, peer: &PeerRefData, seconds: u32) -> i64 {
         let mut guard = self

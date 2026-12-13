@@ -11,6 +11,7 @@ use crate::config::EngineConfig;
 use crate::error::EngineError;
 use crate::events::{DcPoolTelemetry, EngineEventBus};
 use crate::rate_limit::CooldownRegistry;
+use crate::scheduler::download_common::extract_flood_wait;
 
 /// Dynamic bounded concurrency gate supporting runtime resizing from `appConfig` hints.
 #[derive(Debug)]
@@ -173,24 +174,34 @@ impl DcPoolCoordinator {
         }
     }
 
-    async fn refresh_hints_inner(&self) -> Result<AppConfigHints, ProtocolError> {
-        let hints = self.backend.app_config_hints().await?;
+    async fn refresh_hints_inner(&self) -> Option<AppConfigHints> {
+        let home = self.backend.home_dc();
+        if self.cooldowns.is_dc_cooling_down(home) {
+            return None;
+        }
+        let hints = match self.backend.app_config_hints().await {
+            Ok(hints) => hints,
+            Err(err) => {
+                if let Some((dc, seconds, premium)) = extract_flood_wait(&err, home) {
+                    self.cooldowns.record_dc_flood(dc, seconds, premium);
+                }
+                tracing::debug!(error = %err, "failed to refresh appConfig hints; keeping current limits");
+                return None;
+            }
+        };
         self.small_queue_gate
             .set_limit(hints.small_queue_max_active_operations_count);
         self.large_queue_gate
             .set_limit(hints.large_queue_max_active_operations_count);
         *self.app_hints.write().await = hints;
-        Ok(hints)
+        Some(hints)
     }
 
     /// Queries Telegram `appConfig` concurrency hints and updates queue gate capacities.
     pub async fn refresh_hints(&self) -> AppConfigHints {
         match self.refresh_hints_inner().await {
-            Ok(hints) => hints,
-            Err(err) => {
-                tracing::debug!(error = %err, "failed to refresh appConfig hints; keeping current defaults");
-                *self.app_hints.read().await
-            }
+            Some(hints) => hints,
+            None => *self.app_hints.read().await,
         }
     }
 
@@ -223,13 +234,11 @@ impl DcPoolCoordinator {
         tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(EngineError::Canceled),
-            res = self.hints_once.get_or_try_init(|| async {
-                self.refresh_hints_inner().await.map(|_| ())
-            }) => {
-                if let Err(err) = res {
-                    tracing::debug!(error = %err, "initial appConfig hints refresh failed; using defaults and retrying later");
-                }
-            }
+            // Only a successful probe fills the cell. A later task retries
+            // after a cooldown without blocking work on other DCs.
+            _ = self.hints_once.get_or_try_init(|| async {
+                self.refresh_hints_inner().await.map(|_| ()).ok_or(())
+            }) => {}
         }
 
         Ok(())
