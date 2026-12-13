@@ -133,6 +133,22 @@ fn record_run_start(tx: &Connection, id: TransferId, now_ms: i64) -> Result<(), 
     Ok(())
 }
 
+// The value is the start time. Freeze the timer row's timestamp when
+// work stops, independently of later bitmap repairs or queue changes.
+fn record_run_stop(tx: &Connection, task: &TransferTask) -> Result<(), StorageError> {
+    tx.prepare_cached(
+        "INSERT INTO app_metadata (key, value_json, updated_at_ms)
+         VALUES ('task_started:' || ?1, CAST(?2 AS TEXT), ?3)
+         ON CONFLICT(key) DO UPDATE SET updated_at_ms = excluded.updated_at_ms;",
+    )?
+    .execute(params![
+        task.id.to_string(),
+        task.created_at_ms,
+        task.updated_at_ms
+    ])?;
+    Ok(())
+}
+
 fn finish_run_duration(
     tx: &Connection,
     task: &TransferTask,
@@ -141,21 +157,21 @@ fn finish_run_duration(
 ) -> Result<i64, StorageError> {
     let recorded = tx
         .prepare_cached(
-            "DELETE FROM app_metadata WHERE key = 'task_started:' || ?1 RETURNING updated_at_ms;",
+            "DELETE FROM app_metadata WHERE key = 'task_started:' || ?1
+             RETURNING CAST(value_json AS INTEGER), updated_at_ms;",
         )?
-        .query_row([task.id.to_string()], |row| row.get::<_, i64>(0))
+        .query_row([task.id.to_string()], |row| Ok((row.get(0)?, row.get(1)?)))
         .optional()?;
-    // Canceling an idle task must not count the gap since it stopped.
-    // A failed run already has its own history entry.
+    let (start, stop) = recorded.unwrap_or((task.created_at_ms, previous_update_ms));
     let end = match previous {
+        // A failed run already has a history entry. Merely queuing it
+        // again does not start another run.
         TransferState::Failed => return Ok(0),
-        TransferState::Paused => previous_update_ms.min(task.updated_at_ms),
+        TransferState::Queued if recorded.is_none() => return Ok(0),
+        TransferState::Paused | TransferState::Queued => stop.min(task.updated_at_ms),
         _ => task.updated_at_ms,
     };
-    // Tasks started by older versions only have a creation timestamp.
-    Ok(end
-        .saturating_sub(recorded.unwrap_or(task.created_at_ms))
-        .max(0))
+    Ok(end.saturating_sub(start).max(0))
 }
 
 /// Atomically validates ownership/active/terminal preconditions, transitions `spec.task` into
@@ -281,6 +297,9 @@ fn apply_task_state_transition_in_tx(
     // resume from an inactive state resets the clock.
     if !previous.is_active() && task.state.is_active() {
         record_run_start(tx, task.id, now_ms)?;
+    } else if previous.is_active() && matches!(next, TransferState::Paused | TransferState::Queued)
+    {
+        record_run_stop(tx, &task)?;
     }
     if next == TransferState::WaitingRateLimit {
         task.rate_limit_until_ms = rate_limit_until_ms;

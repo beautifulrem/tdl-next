@@ -1584,7 +1584,12 @@ async fn history_excludes_idle_time_on_cancellation_and_retry() {
     let tmp = tempdir().expect("tempdir");
     let ns = Namespace::default();
     let store = StorageHandle::open_in_dir(tmp.path()).await.expect("store");
-    for state in [Paused, Failed] {
+    for (state, requeue) in [
+        (Paused, false),
+        (Failed, false),
+        (Paused, true),
+        (Failed, true),
+    ] {
         let task = TransferTask::new(ns.clone(), TransferKind::Download, 4096, 1_000);
         store.upsert_task(&task).await.expect("seed");
         store
@@ -1595,10 +1600,27 @@ async fn history_excludes_idle_time_on_cancellation_and_retry() {
             .update_task_state(task.id, state, None, None, 1_150)
             .await
             .expect("stop");
+        if state == Paused {
+            // Startup can reset a missing partial file long after the pause.
+            store
+                .reset_bitmap(task.id, 4096, 96_000)
+                .await
+                .expect("reset during recovery");
+        }
+        if requeue {
+            store
+                .update_task_state(task.id, Queued, None, None, 100_000)
+                .await
+                .expect("queued but not running");
+        }
         store
             .update_task_state_via(
                 task.id,
-                if state == Failed { &[Queued] } else { &[] },
+                if state == Failed && !requeue {
+                    &[Queued]
+                } else {
+                    &[]
+                },
                 Canceled,
                 None,
                 None,
