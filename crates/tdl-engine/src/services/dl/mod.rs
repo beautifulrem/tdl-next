@@ -2,7 +2,7 @@ pub(crate) mod rewrite;
 mod serve;
 pub(super) mod sources;
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -14,7 +14,7 @@ use tdl_protocol::PeerIdKind;
 use tokio::task::JoinSet;
 
 use crate::CancelToken;
-use crate::engine::{DestCollisionKey, EngineHandle, RetryKeyGuard, dest_collision_key};
+use crate::engine::{EngineHandle, RetryKeyGuard, dest_collision_key};
 use crate::error::EngineError;
 use crate::scheduler::{
     KernelDownloadRequest, KernelDownloadResult, now_unix_ms, same_download_payload,
@@ -277,14 +277,19 @@ async fn execute_download_plan(
     }
 
     let DownloadCandidates { items, skipped } = candidates;
-    let (planned, mut first_err) = plan_download_items(items, &skipped, &mut summary, cancel)?;
+    // A sniffed rewrite must also respect the files kept by --skip-same.
+    let rewrite = plan_ctx
+        .opts
+        .rewrite_ext
+        .then(|| Arc::new(std::sync::Mutex::new(skipped.clone())));
+    let (planned, mut first_err) = plan_download_items(items, skipped, &mut summary, cancel)?;
 
     super::emit_deleted_messages_notice(engine, summary.skipped_deleted, &summary.deleted_ids);
 
     run_download_batch(
         engine,
         plan_ctx.opts,
-        (planned, skipped),
+        (planned, rewrite),
         takeout_lease,
         &mut summary,
         &mut first_err,
@@ -305,7 +310,7 @@ async fn execute_download_plan(
 /// later item in the same batch can never plan or rewrite onto an already-skipped target.
 struct DownloadCandidates {
     items: Vec<CandidateItem>,
-    skipped: HashSet<DestCollisionKey>,
+    skipped: BTreeSet<PathBuf>,
 }
 
 async fn collect_download_candidates(
@@ -321,7 +326,7 @@ async fn collect_download_candidates(
     let mut seen_messages: HashSet<(PeerIdKind, i64, i32)> = HashSet::new();
     let mut candidates = Vec::new();
     let mut dir_index = RewriteIndex::default();
-    let mut skipped_paths: HashSet<DestCollisionKey> = HashSet::new();
+    let mut skipped_paths = BTreeSet::new();
     let now_secs = now_unix_ms() / 1000;
 
     for spec in dialog_specs {
@@ -405,7 +410,7 @@ async fn collect_download_candidates(
                             &mut dir_index,
                         )
                     {
-                        skipped_paths.insert(dest_collision_key(&existing));
+                        skipped_paths.insert(dest_collision_key(&existing).into_path());
                         skipped += 1;
                         continue;
                     }
@@ -485,17 +490,32 @@ fn preview_items(
 
 /// Destinations claimed by one `submit_download` batch, consulted under `--rewrite-ext` so a
 /// rewritten name cannot collide with another item's final or rewritten target.
-pub(crate) type BatchDestinations = Arc<std::sync::Mutex<HashSet<DestCollisionKey>>>;
+pub(crate) type BatchDestinations = Arc<std::sync::Mutex<BTreeSet<PathBuf>>>;
 
 pub(crate) fn check_unique_destination(
-    seen: &mut HashSet<DestCollisionKey>,
+    seen: &mut BTreeSet<PathBuf>,
     path: &Path,
 ) -> Result<(), EngineError> {
-    if seen.insert(dest_collision_key(path)) {
-        Ok(())
-    } else {
-        Err(duplicate_destination_error(path))
+    let key = dest_collision_key(path).into_path();
+    // Paths sort by component. All descendants follow their parent together,
+    // and no two previously accepted files can be ancestors of each other.
+    let next = seen.range::<PathBuf, _>(&key..).next();
+    if next == Some(&key) {
+        return Err(duplicate_destination_error(path));
     }
+    if next.is_some_and(|other| other.starts_with(&key))
+        || seen
+            .range::<PathBuf, _>(..&key)
+            .next_back()
+            .is_some_and(|other| key.starts_with(other))
+    {
+        return Err(EngineError::InvalidInput(format!(
+            "destination '{}' creates a file/directory conflict in the download batch",
+            path.display()
+        )));
+    }
+    seen.insert(key);
+    Ok(())
 }
 
 fn duplicate_destination_error(path: &Path) -> EngineError {
@@ -578,7 +598,7 @@ async fn resolve_planned_task_id(
 
 fn plan_download_items(
     candidates: Vec<CandidateItem>,
-    skipped: &HashSet<DestCollisionKey>,
+    mut seen_dest_paths: BTreeSet<PathBuf>,
     summary: &mut DownloadSummary,
     cancel: &CancelToken,
 ) -> Result<(Vec<CandidateItem>, Option<EngineError>), EngineError> {
@@ -586,7 +606,6 @@ fn plan_download_items(
         return Err(EngineError::Canceled);
     }
     let mut first_err: Option<EngineError> = None;
-    let mut seen_dest_paths: HashSet<DestCollisionKey> = HashSet::new();
     let mut planned = Vec::with_capacity(candidates.len());
 
     for cand in candidates {
@@ -594,17 +613,6 @@ fn plan_download_items(
             return Err(EngineError::Canceled);
         }
         let label = format!("{}/{}", cand.peer_id, cand.msg_id);
-        // A path already counted as skipped by `--skip-same` belongs to that item;
-        // planning another item onto it would let `--overwrite` clobber a kept file.
-        if skipped.contains(&dest_collision_key(&cand.final_path)) {
-            record_failure(
-                summary,
-                &mut first_err,
-                label,
-                duplicate_destination_error(&cand.final_path),
-            );
-            continue;
-        }
         if let Err(err) = check_unique_destination(&mut seen_dest_paths, cand.final_path.as_path())
         {
             record_failure(summary, &mut first_err, label, err);
@@ -630,7 +638,7 @@ type BatchResult = (usize, String, Result<KernelDownloadResult, EngineError>);
 async fn run_download_batch(
     engine: &EngineHandle,
     opts: &DownloadOptions,
-    (planned, skipped): (Vec<CandidateItem>, HashSet<DestCollisionKey>),
+    (planned, rewrite): (Vec<CandidateItem>, Option<BatchDestinations>),
     takeout_lease: Option<Arc<TakeoutLease>>,
     summary: &mut DownloadSummary,
     first_err: &mut Option<EngineError>,
@@ -644,11 +652,7 @@ async fn run_download_batch(
         base_dir: opts.dir.clone(),
         overwrite: opts.overwrite,
         restart: opts.restart,
-        // Seed the publication check with every skipped target so a sniffed rewrite can
-        // never publish onto a file this batch already decided to keep.
-        rewrite: opts
-            .rewrite_ext
-            .then(|| Arc::new(std::sync::Mutex::new(skipped))),
+        rewrite,
         takeout: takeout_lease,
     });
     let mut join_set: JoinSet<BatchResult> = JoinSet::new();
@@ -803,6 +807,45 @@ async fn cancel_batch(
         }
     }
     result
+}
+
+#[cfg(test)]
+#[test]
+fn batch_destinations_reject_ancestors_and_descendants_in_any_order() {
+    let mut names = [
+        "report",
+        "report-old",
+        "report.png",
+        "report/a/b",
+        "report/a",
+        "report/a/c",
+        "report/ab",
+        "report/a/b",
+        "Report/A",
+        "résumé",
+        "re\u{301}sume\u{301}/a",
+    ];
+    for _ in 0..names.len() {
+        let mut seen = BTreeSet::new();
+        let mut accepted = Vec::<PathBuf>::new();
+        for name in names {
+            let path = Path::new(name);
+            let key = dest_collision_key(path).into_path();
+            let conflict = accepted
+                .iter()
+                .any(|p| p.starts_with(&key) || key.starts_with(p));
+            assert_eq!(
+                check_unique_destination(&mut seen, path).is_err(),
+                conflict,
+                "{name} after {accepted:?}"
+            );
+            if !conflict {
+                accepted.push(key);
+            }
+        }
+        assert_eq!(seen.len(), accepted.len());
+        names.rotate_left(1);
+    }
 }
 
 #[cfg(test)]

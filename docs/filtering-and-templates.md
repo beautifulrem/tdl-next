@@ -72,6 +72,8 @@ Supported Telegram HTML tags: `<b>`/`<strong>`, `<i>`/`<em>`, `<u>`/`<ins>`, `<s
 {{ .DialogID }}_{{ .MessageID }}_{{ filenamify .FileName }}
 ```
 
+If two paths in a batch require the same name to be both a file and a directory, such as `report` and `report/clip.bin`, the first item in plan order keeps its path. Both `--dry-run` and execution report the later conflict, even with `--overwrite`.
+
 ### Placeholders
 
 | Placeholder | Value |

@@ -74,6 +74,8 @@ tdln fwd --from tdln-export.json --to @archive_channel --topic 7 --mode clone \
 {{ .DialogID }}_{{ .MessageID }}_{{ filenamify .FileName }}
 ```
 
+同一批次中，若模板生成 `report` 和 `report/clip.bin`，`report` 无法同时作为文件和目录。下载计划保留排在前面的项目。即使启用 `--overwrite`，预览和实际下载也都会报告后一项冲突。
+
 ### 占位符
 
 | 占位符 | 值 |

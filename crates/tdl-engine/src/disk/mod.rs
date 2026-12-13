@@ -200,6 +200,17 @@ pub(crate) enum DestCollisionKey {
     Exact(PathBuf),
 }
 
+impl DestCollisionKey {
+    pub(crate) fn into_path(self) -> PathBuf {
+        match self {
+            #[cfg(any(target_os = "macos", windows))]
+            Self::Folded(path) => path.into(),
+            #[cfg(not(any(target_os = "macos", windows)))]
+            Self::Exact(path) => path,
+        }
+    }
+}
+
 pub(crate) fn dest_collision_key(path: &Path) -> DestCollisionKey {
     #[cfg(target_os = "macos")]
     {

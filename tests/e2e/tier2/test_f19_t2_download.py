@@ -344,6 +344,66 @@ def test_rewrite_conflict_reuses_staging(runner: TdlRunner, sandbox: Sandbox) ->
         assert not any(e.rpc_name == "upload.getFile" for e in cluster.state.audit_log)
 
 
+@pytest.mark.parametrize("nested_first", [True, False])
+@pytest.mark.parametrize("descending", [False, True])
+@pytest.mark.parametrize("limit", [1, 4])
+def test_batch_file_directory_conflict_follows_plan_order(
+    runner: TdlRunner,
+    sandbox: Sandbox,
+    nested_first: bool,
+    descending: bool,
+    limit: int,
+) -> None:
+    with MultiDcMockCluster() as cluster:
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        out = sandbox.workdir / "batch"
+        args = [
+            "dl",
+            "--json",
+            "--overwrite",
+            "-l",
+            str(limit),
+            "-d",
+            str(out),
+            "--template",
+            "{{ .FileCaption }}",
+        ]
+        if descending:
+            args.append("--desc")
+        captions = ["report", "report/clip.bin"]
+        if nested_first:
+            captions.reverse()
+        # This sibling is a string prefix match only. It must remain eligible.
+        captions.append("report-old")
+        digests = {}
+        for mid, caption in enumerate(captions, 11):
+            _, digests[caption] = seed_file(
+                cluster,
+                file_id=19240 + mid,
+                msg_id=mid,
+                text=caption,
+                seed=mid,
+                size=4096,
+            )
+            args.extend(["-u", f"https://t.me/c/2001/{mid}"])
+        winner, loser = (12, 11) if descending else (11, 12)
+        preview = runner.run([*args, "--dry-run"], env=env).assert_exit(1).json()
+        assert not out.exists()
+        assert {item["message_id"] for item in preview["dry_run_items"]} == {
+            winner,
+            13,
+        }
+        assert len(preview["failed"]) == 1
+        assert preview["failed"][0]["source"] == f"2001/{loser}"
+        assert "file/directory conflict" in preview["failed"][0]["error"]
+        actual = runner.run(args, env=env).assert_exit(1).json()
+        assert actual["failed"] == preview["failed"]
+        assert len(actual["completed"]) == 2
+        for filename in [captions[winner - 11], "report-old"]:
+            assert sha256_file(out / filename) == digests[filename]
+        assert not part_files(out)
+
+
 @pytest.mark.parametrize(
     "second,second_size",
     [

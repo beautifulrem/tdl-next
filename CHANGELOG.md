@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Detect file and directory conflicts in batch download paths before starting transfers, with the same ordering and errors in dry runs.
 - Interrupt SQLite lock retries during CLI shutdown, including peer-cache writes and WAL checkpoints blocked by other processes.
 - Honor shutdown signals received while closing a command, including backup and recovery, and keep the original command error when one already occurred.
 - Expand albums by neighboring messages so gaps in message IDs do not drop downloads or split a forward into separate posts.
