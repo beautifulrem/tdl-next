@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Leave legacy partials untouched when their header is unverified, including after startup reconciliation resets progress.
 - Retire verified legacy .part files on download restart, preserving shared files, other downloads' outputs and replacements that fail header checks.
 - Reject empty, oversized or out-of-bounds download checksums before recording any progress.
 - Evaluate HTTP validators before serving ranges so stale If-Match requests fail with 412 and unchanged media can return 304 without a read.

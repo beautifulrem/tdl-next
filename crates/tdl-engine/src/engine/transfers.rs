@@ -400,7 +400,7 @@ impl EngineHandle {
                 // Register first so an idle cancellation cannot race a staging lock.
                 let _reservation = if has_part {
                     Some(
-                        self.reserve_existing_partial(task_id, &mut resolved_paths, req.restart)
+                        self.reserve_existing_partial(task_id, &mut resolved_paths)
                             .await?,
                     )
                 } else {
@@ -637,7 +637,6 @@ impl EngineHandle {
         &self,
         id: TransferId,
         paths: &mut StagingPaths,
-        restart: bool,
     ) -> Result<
         (
             crate::transfer_lock::ItemLock,
@@ -657,9 +656,8 @@ impl EngineHandle {
         .await
         .map_err(|e| EngineError::Io(e.to_string()))??;
         let part = paths.part_path.as_path();
-        let legacy = is_legacy_staging(part, paths.final_path.as_path());
         if !self.is_another_output(id, part).await?
-            && (!legacy || self.can_use_legacy_partial(id, part, restart).await?)
+            && (is_private_staging(id, part) || self.can_use_legacy_partial(id, part).await?)
         {
             return Ok((lock, None));
         }
@@ -687,7 +685,6 @@ impl EngineHandle {
         &self,
         id: TransferId,
         path: &Path,
-        restart: bool,
     ) -> Result<bool, EngineError> {
         let key = dest_collision_key(path);
         if self
@@ -705,28 +702,25 @@ impl EngineHandle {
         {
             return Ok(false);
         }
-        self.legacy_partial_matches(id, path, restart).await
+        self.legacy_partial_matches(id, path).await
     }
 
     async fn legacy_partial_matches(
         &self,
         id: TransferId,
         path: &Path,
-        require_header: bool,
     ) -> Result<bool, EngineError> {
-        // Restart and cleanup can discard bytes. Check the recorded header
-        // under the staging lock before authorizing that replacement.
-        let Some((bitmap, crc)) = self.storage().get_bitmap_with_crc(id).await? else {
+        // A shared, user-visible name and a matching length cannot establish
+        // ownership. Reconciliation also clears the CRC on a mismatch.
+        let Some((bitmap, Some(crc))) = self.storage().get_bitmap_with_crc(id).await? else {
             return Ok(false);
         };
-        if require_header
-            && (crc.is_none() || !bitmap.contains_range(0, bitmap.total_size().min(4096)))
-        {
+        if !bitmap.contains_range(0, bitmap.total_size().min(4096)) {
             return Ok(false);
         }
         let path = path.to_owned();
         tokio::task::spawn_blocking(move || {
-            tdl_storage::try_validate_part_for_resume(&path, &bitmap, crc)
+            tdl_storage::try_validate_part_for_resume(&path, &bitmap, Some(crc))
         })
         .await
         .map_err(|e| EngineError::Io(format!("validate legacy partial: {e}")))?
@@ -792,17 +786,22 @@ impl EngineHandle {
         {
             return;
         }
-        if task.bitmap.completed_bytes() > 0
-            && task
-                .destination
-                .as_deref()
-                .is_some_and(|dest| is_legacy_staging(part, dest))
-            && !self
-                .legacy_partial_matches(task.id, safe.as_path(), true)
-                .await
-                .unwrap_or(false)
-        {
-            return;
+        if !is_private_staging(task.id, part) {
+            let legacy = task.destination.as_deref().is_some_and(|dest| {
+                part.extension().is_some_and(|ext| ext == "part")
+                    && part.file_stem() == dest.file_name()
+                    && dest
+                        .parent()
+                        .is_some_and(|parent| staging_parent_matches(parent, safe.base_dir()))
+            });
+            if !legacy
+                || !self
+                    .legacy_partial_matches(task.id, safe.as_path())
+                    .await
+                    .unwrap_or(false)
+            {
+                return;
+            }
         }
         let shared = self
             .inner
@@ -826,8 +825,8 @@ impl EngineHandle {
     }
 }
 
-fn is_legacy_staging(part: &Path, destination: &Path) -> bool {
-    part.extension().is_some_and(|ext| ext == "part") && part.file_stem() == destination.file_name()
+fn is_private_staging(id: TransferId, part: &Path) -> bool {
+    part.file_name().and_then(|s| s.to_str()) == Some(crate::disk::private_part_name(id).as_str())
 }
 
 /// New tasks store canonical paths. Legacy paths may use the system temp directory's

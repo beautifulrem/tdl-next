@@ -1911,6 +1911,11 @@ async fn a_shared_legacy_partial_is_preserved() {
 }
 
 #[tokio::test]
+async fn a_legacy_partial_with_only_tail_progress_cannot_identify_a_replacement() {
+    legacy_partial(false, LegacyPartial::TailOnly).await;
+}
+
+#[tokio::test]
 async fn cancel_only_removes_the_recorded_legacy_partial() {
     let tmp = tempdir().expect("tempdir");
     let engine = open_engine(
@@ -1919,8 +1924,8 @@ async fn cancel_only_removes_the_recorded_legacy_partial() {
         &Arc::new(InMemBackend::new(8192)),
     )
     .await;
-    for replaced in [true, false] {
-        let name = format!("legacy-{replaced}");
+    for (replaced, reconcile) in [(true, false), (true, true), (false, true)] {
+        let name = format!("legacy-{replaced}-{reconcile}");
         let part = tmp.path().join(format!("{name}.part"));
         let mut task = TransferTask::new(Namespace::default(), TransferKind::Download, 8192, 100);
         task.destination = Some(tmp.path().join(name));
@@ -1936,6 +1941,10 @@ async fn cancel_only_removes_the_recorded_legacy_partial() {
             .await
             .expect("old task");
         std::fs::write(&part, [if replaced { 6 } else { 5 }; 4096]).expect("partial");
+        if reconcile {
+            let report = engine.reconcile_on_startup().await.expect("reconcile");
+            assert_eq!(report.bitmaps_reset.contains(&task.id), replaced);
+        }
         engine.cancel_task(task.id).await.expect("cancel");
         assert_eq!(part.exists(), replaced, "replacement={replaced}");
     }
@@ -1947,6 +1956,7 @@ enum LegacyPartial {
     Owned,
     Replaced,
     Shared,
+    TailOnly,
 }
 
 async fn legacy_partial(restart: bool, partial: LegacyPartial) {
@@ -1979,10 +1989,19 @@ async fn legacy_partial(restart: bool, partial: LegacyPartial) {
     task.destination = Some(tmp.path().join("legacy.bin"));
     task.staging_path = Some(legacy_part.clone());
     task.state = TransferState::Paused;
-    task.bitmap.mark_range_done(0, prefix.len() as u64);
+    let crc = if partial == LegacyPartial::TailOnly {
+        let offset = payload.len() - prefix.len();
+        task.bitmap
+            .mark_range_done(offset as u64, prefix.len() as u64);
+        std::fs::write(&legacy_part, vec![0x12; payload.len()]).expect("replace tail");
+        None
+    } else {
+        task.bitmap.mark_range_done(0, prefix.len() as u64);
+        Some(tdl_storage::compute_part_header_crc32(prefix))
+    };
     engine
         .storage()
-        .upsert_task_with_crc(&task, Some(tdl_storage::compute_part_header_crc32(prefix)))
+        .upsert_task_with_crc(&task, crc)
         .await
         .expect("seed legacy paused download");
     if partial == LegacyPartial::Replaced {
@@ -2020,6 +2039,9 @@ async fn legacy_partial(restart: bool, partial: LegacyPartial) {
         );
     } else if partial == LegacyPartial::Shared {
         assert_eq!(std::fs::read(legacy_part).expect("shared partial"), prefix);
+    } else if partial == LegacyPartial::TailOnly {
+        let bytes = std::fs::read(legacy_part).expect("replacement");
+        assert!(bytes.len() == payload.len() && bytes.iter().all(|byte| *byte == 0x12));
     } else {
         assert!(
             !legacy_part.exists(),

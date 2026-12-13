@@ -372,7 +372,14 @@ async fn serve_allowlist_range_reads_and_task_lifecycle_controls() {
     let ctrl_id = task.id;
     task.staging_path = Some(tmp.path().join("ctrl.bin.part"));
     task.destination = Some(tmp.path().join("ctrl.bin"));
-    engine.storage().upsert_task(&task).await.expect("upsert");
+    let bytes = [7; 4096];
+    let crc = Some(tdl_storage::compute_part_header_crc32(&bytes));
+    task.bitmap.mark_range_done(0, bytes.len() as u64);
+    engine
+        .storage()
+        .upsert_task_with_crc(&task, crc)
+        .await
+        .expect("upsert");
     engine.pause_task(ctrl_id).await.expect("pause");
     assert_eq!(
         engine
@@ -396,12 +403,12 @@ async fn serve_allowlist_range_reads_and_task_lifecycle_controls() {
     // Two task records sharing a staging path model an ownership edge case: canceling the
     // older task must leave the file alone, and canceling the last owner deletes it.
     let part = tmp.path().join("ctrl.bin.part");
-    std::fs::write(&part, b"partial").expect("write part");
+    std::fs::write(&part, bytes).expect("write part");
     let mut sibling = task.clone();
     sibling.id = tdl_core::TransferId::new();
     engine
         .storage()
-        .upsert_task(&sibling)
+        .upsert_task_with_crc(&sibling, crc)
         .await
         .expect("upsert sibling");
     engine.cancel_task(ctrl_id).await.expect("cancel");

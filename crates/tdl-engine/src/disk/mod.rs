@@ -115,6 +115,10 @@ pub struct StagingPaths {
     pub final_path: SafePath,
 }
 
+pub(crate) fn private_part_name(task_id: TransferId) -> String {
+    format!(".tdln.{}.part", task_id.as_uuid().simple())
+}
+
 /// Resolves safe, containment-checked destination and task-isolated `.part` staging paths.
 ///
 /// Both files stay in the same parent directory for atomic rename. The staging filename is
@@ -132,7 +136,7 @@ pub fn resolve_download_paths(
         SafePath::resolve_contained(base_dir, rel_path)?
     };
 
-    let part_name = format!(".tdln.{}.part", task_id.as_uuid().simple());
+    let part_name = private_part_name(task_id);
     let part_rel = match final_path.relative_path().parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.join(part_name),
         _ => PathBuf::from(part_name),

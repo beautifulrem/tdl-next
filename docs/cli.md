@@ -166,6 +166,8 @@ For a known-size file, `resumed_bytes` counts previously completed bytes accepte
 
 Before resuming a known-size download, `tdln` reads back chunks with recorded CRC32 checksums. Damaged chunks are downloaded again and excluded from `resumed_bytes`. This adds local reads for large partial files. Older partial files without chunk checksums retain their length and header checks.
 
+Legacy `<filename>.part` files can share a name with an unrelated download. To reuse or remove one, `tdln` requires a complete header with a matching recorded checksum and checks for other owners. If ownership cannot be verified, it leaves the old file in place. A new attempt starts from zero under a task-specific name.
+
 ### tdln upload
 
 ```text
