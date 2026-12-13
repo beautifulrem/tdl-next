@@ -514,19 +514,14 @@ pub(crate) async fn expand_grouped_messages(
             if (upward && cursor == i32::MAX) || (!upward && cursor <= 1) {
                 break;
             }
-            let (offset_id, min_id) = if upward {
-                // The offset is exclusive. Zero starts at the latest message,
-                // including i32::MAX when there is no representable higher ID.
-                (cursor.checked_add(STEP + 1).unwrap_or(0), cursor)
-            } else {
-                (cursor, 0)
-            };
+            // Adjacent messages can be far apart in ID space. A negative
+            // offset includes the anchor, which the exclusive min_id removes.
             let query = tdl_protocol::HistoryQuery {
-                offset_id,
+                offset_id: cursor,
                 offset_date: 0,
-                add_offset: 0,
+                add_offset: if upward { -STEP } else { 0 },
                 limit: STEP,
-                min_id,
+                min_id: if upward { cursor } else { 0 },
                 takeout_id,
             };
             let batch = album_history_window(engine, peer, query, cancel).await?;
@@ -567,7 +562,7 @@ async fn album_history_window(
         }
         let mut page =
             retry_on_flood(engine, cancel, || engine.backend().get_history(peer, query)).await?;
-        page.retain(|m| m.id > query.min_id && (query.offset_id == 0 || m.id < query.offset_id));
+        page.retain(|m| m.id > query.min_id && (query.add_offset < 0 || m.id < query.offset_id));
         let Some(oldest) = page.iter().map(|m| m.id).min() else {
             break;
         };
@@ -576,6 +571,8 @@ async fn album_history_window(
         if oldest <= query.min_id + 1 {
             break;
         }
+        // Continue a short first page in descending order toward the anchor.
+        query.add_offset = 0;
         query.offset_id = oldest;
     }
     Ok(window)

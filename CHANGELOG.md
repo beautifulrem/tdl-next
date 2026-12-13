@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Expand albums by neighboring messages so gaps in message IDs do not drop downloads or split a forward into separate posts.
 - Pin release builds to the event commit and reject manual preview labels that disagree with the selected workspace version.
 - Preserve the signal exit code and JSON error category when interrupting `dl --serve` while it waits for the credential store.
 - Allow normal upload retries after Telegram explicitly rejects delivery to a closed or deleted topic or requires payment.

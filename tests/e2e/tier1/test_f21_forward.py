@@ -7,7 +7,12 @@ from typing import TYPE_CHECKING
 import pytest
 
 from harness.fixtures import write_chat_export_json
-from harness.mock_dc_client import FaultRule, MockChannel, MultiDcMockCluster
+from harness.mock_dc_client import (
+    FaultRule,
+    MockChannel,
+    MockMessage,
+    MultiDcMockCluster,
+)
 from helpers_cluster import (
     bootstrap_authenticated_cluster,
     reassemble_uploaded_parts,
@@ -20,6 +25,59 @@ if TYPE_CHECKING:
     from harness.cli import TdlRunner
 
 pytestmark = pytest.mark.tier1
+
+
+@pytest.mark.parametrize("operation", ["dl", "fwd"])
+def test_album_expansion_counts_messages_across_id_gaps(
+    runner: TdlRunner, sandbox: Sandbox, operation: str
+) -> None:
+    with MultiDcMockCluster() as cluster:
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        expected = [11, 42, 43]
+        for mid in expected:
+            seed_file(
+                cluster,
+                msg_id=mid,
+                file_id=21000 + mid,
+                grouped_id=77,
+                file_name=f"{mid}.bin",
+                size=4096,
+                seed=mid,
+            )
+        # Place the album outside the newest history page.
+        cluster.state.messages[2001].extend(MockMessage(id=i) for i in range(80, 130))
+        directory = sandbox.workdir / "album"
+        for anchors in [(11,), (43,), (11, 43)]:
+            args = [operation, "--json"]
+            for mid in anchors:
+                args.extend(
+                    [
+                        "-u" if operation == "dl" else "--from",
+                        f"https://t.me/c/2001/{mid}",
+                    ]
+                )
+            if operation == "dl":
+                args.extend(
+                    ["--group", "--template", "{{ .FileName }}", "-d", str(directory)]
+                )
+            items = runner.run([*args, "--dry-run"], env=env, check=True).json()[
+                "dry_run_items"
+            ]
+            if operation == "dl":
+                assert [item["message_id"] for item in items] == expected
+            else:
+                assert [item["message_ids"] for item in items] == [expected]
+        runner.run(args, env=env, check=True)
+        if operation == "dl":
+            assert sorted(p.name for p in directory.glob("*.bin")) == [
+                "11.bin",
+                "42.bin",
+                "43.bin",
+            ]
+        else:
+            assert [m["source_msg_ids"] for m in cluster.state.forwarded_messages] == [
+                expected
+            ]
 
 
 @pytest.mark.parametrize("operation", ["dl", "fwd"])

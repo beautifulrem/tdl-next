@@ -43,11 +43,13 @@ async fn album_expansion_handles_short_descending_pages_and_the_last_message_id(
             query: &HistoryQuery,
         ) -> Option<Result<Vec<MessageSummary>, ProtocolError>> {
             self.queries.lock().expect("queries").push(*query);
+            let cursor = self.messages.partition_point(|m| m.id >= query.offset_id);
             let page = self
                 .messages
                 .iter()
-                .filter(|m| m.id > query.min_id && (query.offset_id == 0 || m.id < query.offset_id))
-                .max_by_key(|m| m.id);
+                .skip(cursor.saturating_add_signed(query.add_offset as isize))
+                .take(query.limit as usize)
+                .find(|m| m.id > query.min_id);
             Some(Ok(page.cloned().into_iter().collect()))
         }
     }
@@ -58,14 +60,16 @@ async fn album_expansion_handles_short_descending_pages_and_the_last_message_id(
         access_hash: Some(555),
     };
     let mut seed = InMemBackend::new(1024);
-    let ids = [99, 100, 101, 102, i32::MAX - 1, i32::MAX];
+    let ids = [99, 100, 101, 102, 200, 20_000, i32::MAX - 1, i32::MAX];
     for id in ids {
         seed.seed_message(peer.clone(), id, i64::from(id), 1024, &format!("{id}.bin"));
     }
     let mut messages = seed.get_messages(&peer, &ids).await.expect("seed messages");
+    messages.sort_by_key(|m| std::cmp::Reverse(m.id));
     for m in &mut messages {
         m.grouped_id = match m.id {
             100 | 101 => Some(7),
+            200 | 20_000 => Some(9),
             id if id >= i32::MAX - 1 => Some(8),
             _ => None,
         };
@@ -83,7 +87,7 @@ async fn album_expansion_handles_short_descending_pages_and_the_last_message_id(
     })
     .expect("config");
     let engine = crate::common::open_engine(&state, config, &backend).await;
-    for anchor in [100, i32::MAX - 1] {
+    for (anchor, last) in [(100, 101), (200, 20_000), (i32::MAX - 1, i32::MAX)] {
         let sources = vec![format!("https://t.me/c/7204/{anchor}")];
         let opts = DownloadOptions {
             sources: sources.clone(),
@@ -95,7 +99,7 @@ async fn album_expansion_handles_short_descending_pages_and_the_last_message_id(
             .preview_download(opts.clone(), engine.cancel_token())
             .await
             .expect("preview");
-        let expected = [anchor, anchor + 1];
+        let expected = [anchor, last];
         assert_eq!(
             items.iter().map(|m| m.message_id).collect::<Vec<_>>(),
             expected
@@ -130,7 +134,12 @@ async fn album_expansion_handles_short_descending_pages_and_the_last_message_id(
             .expect("takeout");
         assert_eq!(summary.skipped_filtered, 2);
         let queries = history.queries.lock().expect("queries");
-        assert!(!queries.is_empty());
+        assert!(queries.len() <= 2 * ids.len());
+        assert!(
+            queries
+                .iter()
+                .any(|q| q.offset_id == anchor && q.add_offset < 0)
+        );
         assert!(
             queries
                 .iter()
