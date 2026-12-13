@@ -432,6 +432,19 @@ async fn serve_rfc9110_ranges_multi_chunk_multipart_if_range_and_zero_byte_file(
     let full_bytes = full.bytes().await.expect("bytes");
     assert_eq!(Sha256::digest(&full_bytes), Sha256::digest(&payload));
 
+    let trailing = client
+        .get(format!("{base}/2001/11"))
+        .bearer_auth(&token)
+        .header("Range", "bytes=0-1,")
+        .send()
+        .await
+        .expect("trailing comma");
+    assert_eq!(trailing.status(), 206);
+    assert_eq!(
+        trailing.bytes().await.expect("range").as_ref(),
+        &payload[..2]
+    );
+
     // 2. Single closed-end byte 0-0
     let r0 = client
         .get(format!("{base}/2001/11"))

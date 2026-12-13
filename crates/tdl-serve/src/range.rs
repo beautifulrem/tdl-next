@@ -26,6 +26,7 @@ pub(crate) enum RangeOutcome {
 }
 
 const MIN_AMPLIFICATION_FLOOR_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_EMPTY_RANGE_ELEMENTS: usize = 16;
 
 /// Parses an RFC 9110 §14 `Range` header value against `total_size` and `max_ranges`.
 pub(crate) fn parse_range_header(
@@ -60,11 +61,23 @@ pub(crate) fn parse_range_header(
 
     let cap = max_ranges.max(1);
     let mut satisfiable = Vec::new();
-    for (idx, part) in specs_trimmed.split(',').enumerate() {
-        if idx == cap {
+    let mut empty = 0;
+    let mut requested = 0;
+    for part in specs_trimmed.split(',').map(str::trim) {
+        // RFC 9110 section 5.6.1.2 excludes empty list elements from
+        // the range count. Limit them separately to bound parsing work.
+        if part.is_empty() {
+            empty += 1;
+            if empty > MAX_EMPTY_RANGE_ELEMENTS {
+                return RangeOutcome::Unsatisfiable;
+            }
+            continue;
+        }
+        requested += 1;
+        if requested > cap {
             return RangeOutcome::Unsatisfiable;
         }
-        match parse_single_range_spec(part.trim(), total_size) {
+        match parse_single_range_spec(part, total_size) {
             Err(()) => return RangeOutcome::Unsatisfiable,
             Ok(Some(range)) => satisfiable.push(range),
             Ok(None) => {}
@@ -142,6 +155,35 @@ fn parse_ascii_u64(s: &str) -> Option<u64> {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn empty_list_elements_do_not_count_as_requested_ranges() {
+        let pair = parse_range_header(Some("bytes=0-1,5-6"), 10, 2);
+        assert_eq!(parse_range_header(Some("bytes=, 0-1, ,5-6, "), 10, 2), pair,);
+        assert_eq!(
+            parse_range_header(Some("bytes=0-1,"), 10, 1),
+            RangeOutcome::Single(ByteRange {
+                start: 0,
+                end_inclusive: 1
+            }),
+        );
+        for bad in [
+            "bytes=,,",
+            "bytes=0-1,,2-3",
+            "bytes=,0-1,bad",
+            "bytes=11-,,0-1",
+        ] {
+            assert_eq!(
+                parse_range_header(Some(bad), 10, 1),
+                RangeOutcome::Unsatisfiable
+            );
+        }
+        let excessive = format!("bytes={}0-1", ",".repeat(100_000));
+        assert_eq!(
+            parse_range_header(Some(&excessive), 10, 1),
+            RangeOutcome::Unsatisfiable
+        );
+    }
 
     #[test]
     fn rejects_excessive_comma_bomb_and_overlapping_amplification() {
