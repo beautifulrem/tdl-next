@@ -104,6 +104,7 @@ pub struct TransferHistoryEntry {
     pub final_state: TransferState,
     pub destination: Option<PathBuf>,
     pub total_bytes: u64,
+    /// Elapsed time of the most recent run, including rate-limit waits.
     pub duration_ms: i64,
     pub completed_at_ms: i64,
     pub error_summary: Option<String>,

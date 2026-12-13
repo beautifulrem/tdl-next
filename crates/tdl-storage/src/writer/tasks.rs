@@ -122,6 +122,42 @@ pub(crate) fn upsert_task_tx(
     Ok(())
 }
 
+// The creation time is stable across restarts because it also orders the
+// queue. Keep the current run's clock in the same transaction as its claim.
+fn record_run_start(tx: &Connection, id: TransferId, now_ms: i64) -> Result<(), StorageError> {
+    tx.prepare_cached(
+        "INSERT OR REPLACE INTO app_metadata (key, value_json, updated_at_ms)
+         VALUES ('task_started:' || ?1, CAST(?2 AS TEXT), ?2);",
+    )?
+    .execute(params![id.to_string(), now_ms])?;
+    Ok(())
+}
+
+fn finish_run_duration(
+    tx: &Connection,
+    task: &TransferTask,
+    previous: TransferState,
+    previous_update_ms: i64,
+) -> Result<i64, StorageError> {
+    let recorded = tx
+        .prepare_cached(
+            "DELETE FROM app_metadata WHERE key = 'task_started:' || ?1 RETURNING updated_at_ms;",
+        )?
+        .query_row([task.id.to_string()], |row| row.get::<_, i64>(0))
+        .optional()?;
+    // Canceling an idle task must not count the gap since it stopped.
+    // A failed run already has its own history entry.
+    let end = match previous {
+        TransferState::Failed => return Ok(0),
+        TransferState::Paused => previous_update_ms.min(task.updated_at_ms),
+        _ => task.updated_at_ms,
+    };
+    // Tasks started by older versions only have a creation timestamp.
+    Ok(end
+        .saturating_sub(recorded.unwrap_or(task.created_at_ms))
+        .max(0))
+}
+
 /// Atomically validates ownership/active/terminal preconditions, transitions `spec.task` into
 /// [`TransferState::Running`], upserts `tasks` + `chunk_bitmaps` (and any `metadata_update`),
 /// and commits inside a single `BEGIN IMMEDIATE` transaction so concurrent processes cannot
@@ -193,6 +229,7 @@ pub(crate) fn claim_task_running_tx(
 
     claimed.last_error = None;
     upsert_task_and_bitmap_in_tx(&tx, &claimed, spec.part_header_crc32)?;
+    record_run_start(&tx, claimed.id, spec.now_ms)?;
 
     if let Some((key, val_opt)) = spec.metadata_update {
         match val_opt {
@@ -235,8 +272,15 @@ fn apply_task_state_transition_in_tx(
     rate_limit_until_ms: Option<i64>,
     now_ms: i64,
 ) -> Result<TransferTask, StorageError> {
+    let previous = task.state;
+    let previous_update_ms = task.updated_at_ms;
     for &hop in via.iter().chain([&next]) {
         task.transition_to(hop, now_ms)?;
+    }
+    // A rate-limit wait belongs to the same run. Only a new start or
+    // resume from an inactive state resets the clock.
+    if !previous.is_active() && task.state.is_active() {
+        record_run_start(tx, task.id, now_ms)?;
     }
     if next == TransferState::WaitingRateLimit {
         task.rate_limit_until_ms = rate_limit_until_ms;
@@ -270,7 +314,7 @@ fn apply_task_state_transition_in_tx(
 
     if task.state.is_terminal() || task.state == TransferState::Failed {
         let total_bytes = u64_to_i64(task.bitmap.total_size(), "total_size")?;
-        let duration_ms = task.updated_at_ms.saturating_sub(task.created_at_ms).max(0);
+        let duration_ms = finish_run_duration(tx, &task, previous, previous_update_ms)?;
         let dest_str = task.destination.as_ref().map(|p| encode_path(p));
         tx.prepare_cached(super::TRANSFER_HISTORY_INSERT_SQL)?
             .execute(params![

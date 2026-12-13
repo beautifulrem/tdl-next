@@ -812,6 +812,7 @@ async fn purge_namespace_and_user_switch_clean_namespace_app_metadata() {
         ("upload_idem:work_2:def456", "{\"completed\":true}"),
         (&format!("upload_state:{}", task_a.id), "{}"),
         (&format!("dl_retry:{}", task_a.id), "x"),
+        (&format!("task_started:{}", task_a.id), "100"),
         (&format!("upload_retry:{}", task_a.id), "y"),
         (&format!("upload_state:{}", task_b.id), "{}"),
         (&format!("download_rewrite:{}", download_a.id), "true"),
@@ -836,7 +837,12 @@ async fn purge_namespace_and_user_switch_clean_namespace_app_metadata() {
             .expect("get"),
         None
     );
-    for prefix in ["upload_state:", "dl_retry:", "upload_retry:"] {
+    for prefix in [
+        "upload_state:",
+        "dl_retry:",
+        "upload_retry:",
+        "task_started:",
+    ] {
         assert_eq!(
             storage
                 .get_app_metadata(&format!("{prefix}{}", task_a.id))
@@ -1506,6 +1512,132 @@ async fn purge_namespace_and_user_switch_clean_namespace_app_metadata() {
     );
 
     storage.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn transfer_history_times_each_run_without_changing_creation_order() {
+    let tmp = tempdir().expect("tempdir");
+    let ns = Namespace::default();
+    let task = TransferTask::new(ns.clone(), TransferKind::Download, 4096, 1_000);
+    for start in [1_000, 101_000] {
+        let store = StorageHandle::open_in_dir(tmp.path())
+            .await
+            .expect("storage");
+        let claim = store
+            .claim_task_running(tdl_storage::TaskClaimSpec {
+                task: task.clone(),
+                restart: start != 1_000,
+                precondition: tdl_storage::TaskClaimPrecondition::Any,
+                part_header_crc32: None,
+                metadata_update: None,
+                now_ms: start,
+            })
+            .await
+            .expect("claim");
+        assert!(matches!(
+            claim,
+            tdl_storage::TaskClaimOutcome::Claimed { .. }
+        ));
+        store
+            .update_task_state(
+                task.id,
+                TransferState::WaitingRateLimit,
+                None,
+                Some(start + 50),
+                start + 10,
+            )
+            .await
+            .expect("wait");
+        store
+            .update_task_state(task.id, TransferState::Running, None, None, start + 50)
+            .await
+            .expect("continue");
+        store.shutdown().await.expect("close");
+
+        let store = StorageHandle::open_in_dir(tmp.path())
+            .await
+            .expect("reopen");
+        let saved = store
+            .update_task_state(task.id, TransferState::Completed, None, None, start + 100)
+            .await
+            .expect("complete");
+        assert_eq!(saved.created_at_ms, 1_000);
+        assert!(
+            store
+                .get_app_metadata(&format!("task_started:{}", task.id))
+                .await
+                .expect("run timer")
+                .is_none()
+        );
+        let history = store.query_history(&ns, 10).await.expect("history");
+        assert_eq!(history.len(), if start == 1_000 { 1 } else { 2 });
+        assert_eq!(history[0].completed_at_ms, start + 100);
+        assert_eq!(history[0].duration_ms, 100);
+        assert_eq!(history.last().expect("first run").duration_ms, 100);
+        store.shutdown().await.expect("shutdown");
+    }
+}
+
+#[tokio::test]
+async fn history_excludes_idle_time_on_cancellation_and_retry() {
+    use TransferState::{Canceled, Completed, Failed, Paused, Queued, Running};
+    let tmp = tempdir().expect("tempdir");
+    let ns = Namespace::default();
+    let store = StorageHandle::open_in_dir(tmp.path()).await.expect("store");
+    for state in [Paused, Failed] {
+        let task = TransferTask::new(ns.clone(), TransferKind::Download, 4096, 1_000);
+        store.upsert_task(&task).await.expect("seed");
+        store
+            .update_task_state(task.id, Running, None, None, 1_100)
+            .await
+            .expect("run");
+        store
+            .update_task_state(task.id, state, None, None, 1_150)
+            .await
+            .expect("stop");
+        store
+            .update_task_state_via(
+                task.id,
+                if state == Failed { &[Queued] } else { &[] },
+                Canceled,
+                None,
+                None,
+                101_150,
+            )
+            .await
+            .expect("cancel later");
+        let history = store.query_history(&ns, 10).await.expect("history");
+        let canceled = history
+            .iter()
+            .find(|row| row.task_id == task.id && row.final_state == Canceled)
+            .expect("canceled");
+        assert_eq!(canceled.duration_ms, if state == Failed { 0 } else { 50 });
+        assert_eq!(canceled.completed_at_ms, 101_150);
+    }
+    let retry = TransferTask::new(ns.clone(), TransferKind::Upload, 4096, 2_000);
+    store.upsert_task(&retry).await.expect("seed retry");
+    for (state, time) in [
+        (Running, 2_010),
+        (Failed, 2_030),
+        (Queued, 2_100),
+        (Running, 200_000),
+        (Completed, 200_060),
+    ] {
+        store
+            .update_task_state(retry.id, state, None, None, time)
+            .await
+            .expect("retry step");
+    }
+    let durations: Vec<_> = store
+        .query_history(&ns, 10)
+        .await
+        .expect("history")
+        .into_iter()
+        .filter(|row| row.task_id == retry.id)
+        .map(|row| row.duration_ms)
+        .collect();
+    assert_eq!(durations, vec![60, 20]);
+    store.shutdown().await.expect("close");
 }
 
 #[tokio::test]

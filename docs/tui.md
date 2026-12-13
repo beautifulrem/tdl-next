@@ -52,7 +52,7 @@ Press `1`–`6` or `Tab` / `Shift+Tab` (or click the header tabs) to switch view
 |---|---|---|
 | `1` | **Transfers** | Live transfers with progress bar, size, speed, and ETA; `Enter` toggles the Details panel (bytes done, workers). |
 | `2` | **Queue** | Persisted tasks in creation order with state, progress, retry count, and last error. |
-| `3` | **History** | Up to 200 recent completed, failed, or canceled transfers. |
+| `3` | **History** | Up to 200 recent completed, failed, or canceled transfers. `Took` measures the most recent run, including rate-limit waits. Resuming or restarting a transfer starts a new timer. |
 | `4` | **Chats** | Split pane: accessible dialogs on the left (`h`/`Left`) and forum topics/media messages on the right (`l`/`Right`). |
 | `5` | **Network** | Throughput trace (one dot per 100 ms sample) with current and peak speed, connection pool, clock offset, proxy, storage, per-DC lanes, and flood-wait cooldowns. |
 | `6` | **Accounts** | Stored namespaces (`profile` means saved details without credentials, `●` marks active), account switching (`Enter`), login modals (`c`, `Q`, `i`), and logout (`L`). |
