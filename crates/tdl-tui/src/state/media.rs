@@ -53,10 +53,7 @@ impl TuiApp {
         if !entry.loaded
             || entry.error.is_some()
             || entry.next_before.is_none()
-            || self
-                .filtered_media(entry)
-                .nth(goal.wanted.saturating_sub(1))
-                .is_some()
+            || self.filtered_media(entry).len() >= goal.wanted
         {
             self.media_goal = None;
             return None;
@@ -106,11 +103,15 @@ impl TuiApp {
         }
 
         let key = (peer.kind, peer.id);
+        if before == 0 {
+            self.media_index = None;
+        }
+        self.index_media();
         if let Some(goal) = self.media_goal.filter(|g| g.peer == key)
             && let Some(current) = self.selected_chat()
             && (current.dialog.peer.kind, current.dialog.peer.id) == key
         {
-            let count = self.filtered_media(current).count();
+            let count = self.filtered_media(current).len();
             if count >= goal.wanted || current.next_before.is_none() || current.error.is_some() {
                 self.media_goal = None;
             }

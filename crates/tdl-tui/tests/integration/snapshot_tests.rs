@@ -1345,6 +1345,61 @@ fn chats_page_keys_move_one_visible_pane_and_keep_mouse_rows_aligned() {
 }
 
 #[test]
+fn media_index_follows_the_current_query_refresh_and_account() {
+    let mut app = seed_rich_app(TuiTheme::from_mode(TuiColorMode::Mono));
+    app.set_view(TuiView::Chats);
+    app.handle_key(key(KeyCode::Right));
+    app.dialogs[0].next_before = Some(10);
+    let peer = app.dialogs[0].dialog.peer.clone();
+    let original = app.dialogs[0].messages[0].clone();
+    let mut older = original.clone();
+    older.id = 6;
+    older.media.as_mut().expect("media").file_name = Some("match.mp4".into());
+    let update = |before, messages| WorkerUpdate::ChatMediaLoaded {
+        namespace: Namespace::default(),
+        peer: peer.clone(),
+        topics: Vec::new(),
+        messages,
+        error: None,
+        before,
+    };
+    app.handle_key(key(KeyCode::Char('/')));
+    assert!(app.handle_paste("bin"));
+    assert!(matches!(
+        app.handle_key(key(KeyCode::Enter)),
+        Some(UiCommand::LoadChatMedia { before: 10, .. })
+    ));
+    app.handle_key(key(KeyCode::Esc));
+    app.handle_key(key(KeyCode::Char('/')));
+    assert!(app.handle_paste("MP4"));
+    assert!(app.handle_key(key(KeyCode::Enter)).is_none());
+    app.apply_worker_update(update(10, vec![older]));
+    assert!(matches!(app.handle_key(key(KeyCode::Char('d'))),
+        Some(UiCommand::StartMediaDownload {message,..}) if message.id == 6));
+
+    // A fresh page of the same length must discard the old matching offsets.
+    app.handle_key(key(KeyCode::Char('R')));
+    let replacement = MessageSummary {
+        id: 5,
+        ..original.clone()
+    };
+    app.apply_worker_update(update(0, vec![original.clone(), replacement]));
+    assert!(app.handle_key(key(KeyCode::Char('d'))).is_none());
+    app.handle_key(key(KeyCode::Esc));
+    assert!(matches!(app.handle_key(key(KeyCode::Enter)),
+        Some(UiCommand::StartMediaDownload {message,..}) if message.id == 10));
+    app.handle_key(key(KeyCode::End));
+    assert!(matches!(
+        app.handle_key(key(KeyCode::Down)),
+        Some(UiCommand::LoadChatMedia { before: 5, .. })
+    ));
+    let _ = app.switch_namespace(Namespace::new("work").expect("work"));
+    app.apply_worker_update(update(5, vec![original]));
+    assert!(app.dialogs.is_empty());
+    assert!(app.handle_key(key(KeyCode::Char('d'))).is_none());
+}
+
+#[test]
 fn scrolling_media_keeps_cached_rows_and_retries_the_same_cursor() {
     let mut app = seed_rich_app(TuiTheme::from_mode(TuiColorMode::Mono));
     app.set_view(TuiView::Chats);

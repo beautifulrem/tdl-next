@@ -11,6 +11,14 @@ use super::types::{
     task_name,
 };
 
+/// Row offsets for the current search. Only newly appended pages need matching.
+#[derive(Debug)]
+pub(super) struct MediaIndex {
+    peer: (tdl_protocol::PeerIdKind, i64),
+    indexed: usize,
+    rows: Vec<usize>,
+}
+
 impl TuiApp {
     pub(crate) fn media_focused(&self) -> bool {
         self.active_view == TuiView::Chats && self.chats_focus == ChatsPaneFocus::MediaList
@@ -27,6 +35,7 @@ impl TuiApp {
     pub(crate) fn active_filter_mut(&mut self) -> &mut String {
         self.stop_media_scan();
         if self.media_focused() {
+            self.media_index = None;
             self.media_selected = 0;
             self.media_top = 0;
             &mut self.media_filter_query
@@ -35,18 +44,45 @@ impl TuiApp {
         }
     }
 
-    /// Keep rendering, navigation and download actions on the same rows.
+    pub(super) fn index_media(&mut self) {
+        let previous = self.media_index.take();
+        let query = self.media_filter_query.trim();
+        if query.is_empty() {
+            return;
+        }
+        let Some(entry) = self.selected_chat() else {
+            return;
+        };
+        let peer = (entry.dialog.peer.kind, entry.dialog.peer.id);
+        let mut index = previous
+            .filter(|i| i.peer == peer && i.indexed <= entry.messages.len())
+            .unwrap_or_else(|| MediaIndex {
+                peer,
+                indexed: 0,
+                rows: Vec::new(),
+            });
+        for (offset, msg) in entry.messages[index.indexed..].iter().enumerate() {
+            if contains_ascii_ci(&message_media_name(msg), query)
+                || format!("#{}", msg.id).contains(query)
+            {
+                index.rows.push(index.indexed + offset);
+            }
+        }
+        index.indexed = entry.messages.len();
+        self.media_index = Some(index);
+    }
+
+    /// Rendering, navigation and downloads use the same indexed rows.
     pub(crate) fn filtered_media<'a>(
-        &self,
+        &'a self,
         entry: &'a ChatEntry,
-    ) -> impl Iterator<Item = &'a tdl_protocol::MessageSummary> + 'a {
-        let q = self.media_filter_query.trim().to_ascii_lowercase();
-        entry.messages.iter().filter(move |msg| {
-            msg.media.is_some()
-                && (q.is_empty()
-                    || contains_ascii_ci(&message_media_name(msg), &q)
-                    || format!("#{}", msg.id).contains(&q))
-        })
+    ) -> impl ExactSizeIterator<Item = &'a tdl_protocol::MessageSummary> + Clone + 'a {
+        let index = self
+            .media_index
+            .as_ref()
+            .filter(|i| i.peer == (entry.dialog.peer.kind, entry.dialog.peer.id));
+        let len = index.map_or(entry.messages.len(), |i| i.rows.len());
+        (0..len).map(move |n| &entry.messages[index.map_or(n, |i| i.rows[n])])
     }
 
     /// Active transfers shown in View 1 (`Transfers`), sorted deterministically and filtered.
@@ -173,6 +209,7 @@ impl TuiApp {
         let sel = self.primary_selection_mut();
         *sel = clamp_index(*sel, primary_len);
         if self.active_view == TuiView::Chats {
+            self.index_media();
             let media_len = self.selected_dialog_media_count();
             self.media_selected = clamp_index(self.media_selected, media_len);
         }
@@ -252,7 +289,7 @@ impl TuiApp {
 
     fn selected_dialog_media_count(&self) -> usize {
         self.selected_chat()
-            .map_or(0, |d| self.filtered_media(d).count())
+            .map_or(0, |d| self.filtered_media(d).len())
     }
 
     fn task_matches_filter(&self, q_lower: &str, id: TransferId, state: TransferState) -> bool {

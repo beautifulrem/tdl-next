@@ -79,6 +79,7 @@ pub struct TuiApp {
     pub(crate) chats_top: usize,
     pub(crate) media_top: usize,
     media_goal: Option<media::MediaGoal>,
+    media_index: Option<selection::MediaIndex>,
     pub chats_focus: ChatsPaneFocus,
 
     // View 5: Network / Diagnostics
@@ -164,6 +165,7 @@ impl TuiApp {
             chats_top: 0,
             media_top: 0,
             media_goal: None,
+            media_index: None,
             chats_focus: ChatsPaneFocus::ChatsList,
             pool_telemetry: DcPoolTelemetry::default(),
             ntp_offset_ms: None,
@@ -186,6 +188,7 @@ impl TuiApp {
     pub fn set_view(&mut self, view: TuiView) -> Option<UiCommand> {
         if view != self.active_view {
             self.media_goal = None;
+            self.media_index = None;
             self.filter_active = false;
             self.filter_query.clear();
             self.media_filter_query.clear();
@@ -215,6 +218,7 @@ impl TuiApp {
         self.history.clear();
         self.dialogs.clear();
         self.media_goal = None;
+        self.media_index = None;
         self.media_filter_query.clear();
         self.dialogs_loading = loading_dialogs;
         self.dialogs_error = None;

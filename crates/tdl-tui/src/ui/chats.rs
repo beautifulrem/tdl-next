@@ -184,10 +184,9 @@ fn draw_media(
         || "Media".to_string(),
         |e| format!("Media · {}", sanitize_single_line(&e.dialog.title)),
     );
-    let media: Vec<_> = entry
-        .map(|d| app.filtered_media(d).collect())
-        .unwrap_or_default();
-    let count = entry.filter(|e| e.loaded).map(|_| media.len());
+    let count = entry
+        .filter(|e| e.loaded)
+        .map(|e| app.filtered_media(e).len());
     let Some(inner) = kit::render_panel(frame, theme, area, &title, count, focused) else {
         return (None, 0);
     };
@@ -266,7 +265,8 @@ fn draw_media(
         );
     }
 
-    if media.is_empty() {
+    let media = app.filtered_media(entry);
+    if media.len() == 0 {
         if fetching || entry.error.is_some() {
             let headline = if fetching {
                 "Looking for files…"
@@ -298,11 +298,11 @@ fn draw_media(
         return (Some(list_area), 0);
     }
 
+    // Pages and their matching rows are in descending message ID order.
     let id_w = media
-        .iter()
-        .map(|m| m.id.to_string().len() + 1)
-        .max()
-        .unwrap_or(2);
+        .clone()
+        .next()
+        .map_or(2, |m| m.id.to_string().len() + 1);
     let wide = w >= 40;
     let fixed: &[usize] = if wide { &[id_w, 9] } else { &[id_w] };
     let name_w = kit::flex_width(w, fixed);
@@ -313,7 +313,7 @@ fn draw_media(
         highlight: focused.then_some(theme.selection),
         theme,
         row: |idx: usize| {
-            let msg = media[idx];
+            let msg = media.clone().nth(idx).expect("visible media row");
             let id = format!("#{}", msg.id);
             let name = message_media_name(msg);
             let size = wide.then(|| {
