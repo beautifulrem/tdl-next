@@ -27,6 +27,8 @@ impl TuiApp {
     pub(crate) fn active_filter_mut(&mut self) -> &mut String {
         self.stop_media_scan();
         if self.media_focused() {
+            self.media_selected = 0;
+            self.media_top = 0;
             &mut self.media_filter_query
         } else {
             &mut self.filter_query

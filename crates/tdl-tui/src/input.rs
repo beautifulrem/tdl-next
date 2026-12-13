@@ -66,6 +66,18 @@ impl TuiApp {
         // 4. Filter input bar captures printable keys until Enter/Esc.
         if self.filter_active {
             self.handle_filter_key(key);
+            if key.code == KeyCode::Enter
+                && self.media_focused()
+                && !self.media_filter_query.trim().is_empty()
+            {
+                let entry = self.selected_chat()?;
+                if !entry.loaded && !entry.loading {
+                    return self.reload_selected_chat_media();
+                }
+                let peer = entry.dialog.peer.clone();
+                self.dialog_mut(&peer)?.error = None;
+                return self.request_media_rows(0, self.search_rows());
+            }
             return None;
         }
 
@@ -115,6 +127,7 @@ impl TuiApp {
                 None
             }
             KeyCode::Char('/') if self.active_view != TuiView::Network => {
+                self.stop_media_scan();
                 self.filter_active = true;
                 None
             }
@@ -397,6 +410,14 @@ impl TuiApp {
         }
     }
 
+    fn search_rows(&self) -> usize {
+        // Fill a screen plus one result so a common query doesn't cause
+        // an unbounded scan while the user is reading the first page.
+        self.hitboxes
+            .secondary_list_area
+            .map_or(20, |r| usize::from(r.height) + 1)
+    }
+
     fn page_chats(&mut self, down: bool) -> Option<UiCommand> {
         let (area, offset) = if self.media_focused() {
             (
@@ -461,7 +482,13 @@ impl TuiApp {
             entry.error = None;
         }
         self.media_selected = 0;
-        self.request_media_rows(0, 1);
+        self.media_top = 0;
+        let wanted = if self.media_filter_query.trim().is_empty() {
+            1
+        } else {
+            self.search_rows()
+        };
+        self.request_media_rows(0, wanted);
         Some(UiCommand::LoadChatMedia {
             peer,
             is_forum,

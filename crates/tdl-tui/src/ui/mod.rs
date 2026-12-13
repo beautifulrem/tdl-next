@@ -223,7 +223,12 @@ fn render_footer(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
     let theme = &app.theme;
 
     if app.filter_active {
-        let hints = kit::key_hints(theme, &[("Enter", "keep"), ("Esc", "clear")], width / 2);
+        let action = if app.media_focused() {
+            "search history"
+        } else {
+            "keep"
+        };
+        let hints = kit::key_hints(theme, &[("Enter", action), ("Esc", "clear")], width / 2);
         let budget = width.saturating_sub(hints.width() + 4);
         let query = tail_to_width(
             &format!("{}▏", sanitize_single_line(app.active_filter())),

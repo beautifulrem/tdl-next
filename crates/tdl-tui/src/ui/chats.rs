@@ -222,15 +222,21 @@ fn draw_media(
     }
 
     let fetching = entry.loading || app.scanning_media(entry);
+    let filtered = !app.media_filter_query.trim().is_empty();
     let (status, style) = if let Some(error) = &entry.error {
         (
             format!("↓ retry · {}", sanitize_single_line(error)),
             theme.err,
         )
     } else if fetching {
+        let action = if filtered {
+            "Searching history"
+        } else {
+            "Loading older messages"
+        };
         (
             format!(
-                "{} Loading older messages… · {} checked · Esc stop",
+                "{} {action}… · {} checked · Esc stop",
                 tdl_core::brand::spinner(app.ticks),
                 entry.scanned
             ),
@@ -270,14 +276,19 @@ fn draw_media(
             kit::empty_state(frame, list_area, &app.fx, theme, headline, Line::default());
             return (Some(list_area), 0);
         }
-        if !app.media_filter_query.trim().is_empty() {
+        if filtered {
             let clear = if focused {
                 ("Esc", "clear filter")
             } else {
                 ("l", "focus files")
             };
             let hint = kit::key_hints(theme, &[clear], w).centered();
-            kit::empty_state(frame, list_area, &app.fx, theme, "No matching files.", hint);
+            let headline = if entry.next_before.is_some() {
+                "No matches in loaded files."
+            } else {
+                "No matching files."
+            };
+            kit::empty_state(frame, list_area, &app.fx, theme, headline, hint);
             return (Some(list_area), 0);
         }
         let headline = format!("No files in the last {} messages.", entry.scanned);

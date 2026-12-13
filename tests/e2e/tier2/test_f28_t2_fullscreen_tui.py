@@ -103,6 +103,101 @@ def test_media_scroll_crosses_text_only_pages_and_stops_at_history_end(
             )
 
 
+@pytest.mark.parametrize("query", ["needle", "#37"])
+def test_media_search_finds_and_downloads_matches_beyond_the_first_page(
+    tdl_bin: Path, runner, sandbox, query: str
+) -> None:
+    output = sandbox.workdir / "matched"
+    with MultiDcMockCluster() as cluster:
+        older, _ = seed_download_files(
+            cluster,
+            [(37, "old-NEEDLE.mp4", 4096, 37), (189, "new-needle.mp4", 4096, 189)],
+        )
+        cluster.state.messages[2001].extend(MockMessage(id=i) for i in range(38, 189))
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        with PtySession(
+            [
+                str(tdl_bin),
+                "tui",
+                "--view",
+                "chats",
+                "--no-animation",
+                "-d",
+                str(output),
+            ],
+            env=make_clean_pty_env(sandbox, env),
+            cwd=sandbox.workdir,
+            cols=120,
+            rows=24,
+        ) as tui:
+            tui.read_until("Not loaded yet.", timeout=10, on_screen=True)
+            tui.send_key("Enter")
+            tui.read_until("new-needle.mp4", timeout=10, on_screen=True)
+            tui.send("l/" + query)
+            tui.read_until(query + "▏", timeout=5, on_screen=True)
+            assert "old-NEEDLE.mp4" not in tui.screen.text()
+            tui.send_key("Enter")
+            tui.read_until("old-NEEDLE.mp4", timeout=5, on_screen=True)
+            tui.read_until("End of history", timeout=5, on_screen=True)
+            if query == "needle":
+                assert "new-needle.mp4" in tui.screen.text()
+                tui.send_key("PageDown")
+                tui.send_key("PageUp")
+                tui.send_key("Down")
+            else:
+                assert "new-needle.mp4" not in tui.screen.text()
+            tui.send_key("d")
+            deadline = time.monotonic() + 8
+            while not non_part_files(output):
+                assert time.monotonic() < deadline, tui.screen.text()
+                tui.drain(idle_ms=50, max_s=0.2)
+            tui.send_key("q")
+            assert tui.wait(timeout=5) == 0
+        (downloaded,) = non_part_files(output)
+        assert sha256_file(downloaded) == older.sha256
+
+
+def test_media_escape_stops_search_after_the_pending_page(
+    tdl_bin: Path, runner, sandbox
+) -> None:
+    with MultiDcMockCluster() as cluster:
+        seed_download_files(
+            cluster, [(11, "old.bin", 1024, 11), (180, "recent.bin", 1024, 180)]
+        )
+        cluster.state.messages[2001].extend(MockMessage(id=i) for i in range(12, 180))
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        with PtySession(
+            [str(tdl_bin), "tui", "--view", "chats", "--no-animation"],
+            env=make_clean_pty_env(sandbox, env),
+            cwd=sandbox.workdir,
+            cols=120,
+            rows=24,
+        ) as tui:
+            tui.read_until("Not loaded yet.", timeout=10, on_screen=True)
+            tui.send_key("Enter")
+            tui.read_until("recent.bin", timeout=10, on_screen=True)
+            cluster.faults.inject_stall(
+                "messages.getHistory", stall_seconds=0.6, times=1
+            )
+            tui.send("l/missing")
+            tui.send_key("Enter")
+            tui.read_until("Searching history", timeout=5, on_screen=True)
+            tui.send_key("Esc")
+            tui.read_until("100 messages checked", timeout=5, on_screen=True)
+            assert "recent.bin" in tui.screen.text()
+            assert (
+                sum(
+                    e.rpc_name == "messages.getHistory" for e in cluster.state.audit_log
+                )
+                == 2
+            )
+            tui.send_key("PageDown")
+            tui.read_until("old.bin", timeout=10, on_screen=True)
+            tui.read_until("End of history", timeout=5, on_screen=True)
+            tui.send_key("q")
+            assert tui.wait(timeout=5) == 0
+
+
 def test_media_filter_downloads_only_the_matching_file(
     tdl_bin: Path, runner, sandbox
 ) -> None:
