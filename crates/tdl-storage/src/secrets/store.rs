@@ -253,9 +253,11 @@ impl SecretStore {
         self
     }
 
-    /// A dropped read future can leave a blocking job behind. Only that
-    /// reader should stop waiting, without canceling sibling operations.
-    pub(crate) fn for_async_read(&self) -> (Self, DropGuard) {
+    /// Returns a store clone and a guard for its lock waits. Dropping the guard
+    /// interrupts pending lock acquisition on this clone, preserving sibling
+    /// requests and any writes already running under the lock.
+    #[must_use]
+    pub fn scoped_lock_wait(&self) -> (Self, DropGuard) {
         let cancel = self
             .lock_cancel
             .as_ref()
@@ -297,6 +299,7 @@ impl SecretStore {
                     file.try_lock()
                 };
                 match result {
+                    Ok(()) if cancel.is_cancelled() => break,
                     Ok(()) => return Ok((VaultFileLock(file), mutex)),
                     Err(std::fs::TryLockError::WouldBlock) => {}
                     Err(std::fs::TryLockError::Error(err)) => return Err(err.into()),
@@ -830,7 +833,7 @@ mod tests {
             .with_lock_cancellation(cancel.clone());
         let held = open_secure_rw(&store.vault_lock_path).expect("open lock");
         held.lock().expect("hold lock");
-        let (reader, guard) = store.for_async_read();
+        let (reader, guard) = store.scoped_lock_wait();
         let (tx, rx) = std::sync::mpsc::channel();
         let writer = store.clone();
         let done = tx.clone();

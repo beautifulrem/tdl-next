@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Abort HTTP startup on engine shutdown, including while waiting for the token store, before publishing a listener address.
 - Ignore Range on HEAD requests and report the full media length even for malformed or unsatisfiable ranges.
 - Reject non-final upload parts that do not divide 512 KiB before sending them to Telegram.
 - Keep album forwards intact when single-message links overlap an expanded album in either sort order.

@@ -138,7 +138,12 @@ pub async fn start_serve_session(
         ));
     }
     let takeout_lease = session.takeout_lease.take();
-    start_serve_internal(engine, Arc::new(session), takeout_lease, config).await
+    let shutdown = engine.cancel_token();
+    tokio::select! {
+        biased;
+        () = shutdown.cancelled() => Err(tdl_engine::EngineError::Canceled.into()),
+        result = start_serve_internal(engine, Arc::new(session), takeout_lease, config, shutdown.clone()) => result,
+    }
 }
 
 pub(crate) struct ServerState {
@@ -171,9 +176,10 @@ async fn start_serve_internal(
     session: Arc<ServeSession>,
     takeout_lease: Option<TakeoutLease>,
     config: ServeConfig,
+    request_cancel: CancelToken,
 ) -> Result<ServeHandle, ServeError> {
     config.validate()?;
-    let secrets = engine.secrets().clone();
+    let (secrets, _cancel_wait) = engine.secrets().scoped_lock_wait();
     let ns = config.namespace.clone();
     let auth_mode = config.auth_mode;
     let token = tokio::task::spawn_blocking(move || resolve_serve_token(&secrets, &ns, &auth_mode))
@@ -193,7 +199,9 @@ async fn start_serve_internal(
     let local_addr = listener.local_addr()?;
 
     let takeout_id = takeout_lease.as_ref().map(TakeoutLease::id);
-    let request_cancel = engine.cancel_token();
+    if request_cancel.is_cancelled() {
+        return Err(tdl_engine::EngineError::Canceled.into());
+    }
     let expected_token_digest = token_digest(&token);
     let boundary_key: [u8; 32] = {
         let mut hasher = Sha256::new();

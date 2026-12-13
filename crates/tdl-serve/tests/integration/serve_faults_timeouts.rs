@@ -17,6 +17,72 @@ use crate::common::{
 };
 
 #[tokio::test]
+async fn stopped_engine_cannot_start_a_prepared_serve_session() {
+    let cluster = MockTelegramCluster::start().await;
+    let (_tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let session = tdl_engine::ServeSession::from_allowlist(&engine, ServeAllowlist::new([]))
+        .await
+        .expect("prepared session");
+    let cfg = ServeConfig {
+        auth_mode: ServeAuthMode::StoreOrGenerate,
+        ..test_serve_config()
+    };
+    engine.clone().shutdown().await.expect("shutdown");
+    let result = start_serve_session(engine.clone(), session, cfg).await;
+    assert!(matches!(
+        result,
+        Err(tdl_serve::ServeError::Engine(
+            tdl_engine::EngineError::Canceled
+        ))
+    ));
+    assert!(
+        engine
+            .secrets()
+            .load_serve_token(&engine.config().app.namespace)
+            .is_err()
+    );
+    backend.shutdown().await;
+}
+
+#[tokio::test]
+async fn shutdown_interrupts_serve_startup_waiting_for_the_store() {
+    let cluster = MockTelegramCluster::start().await;
+    let (_tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let session = tdl_engine::ServeSession::from_allowlist(&engine, ServeAllowlist::new([]))
+        .await
+        .expect("prepared session");
+    let guard = tdl_storage::open_secure_rw(&engine.config().app.data_dir.join("vault.lock"))
+        .expect("lock file");
+    guard.try_lock().expect("hold store");
+    let cfg = ServeConfig {
+        auth_mode: ServeAuthMode::StoreOrGenerate,
+        ..test_serve_config()
+    };
+    let mut start = Box::pin(start_serve_session(engine.clone(), session, cfg));
+    tokio::select! {
+        biased;
+        _ = &mut start => panic!("startup finished while the store was locked"),
+        () = std::future::ready(()) => {}
+    }
+    engine.clone().shutdown().await.expect("shutdown");
+    let result = tokio::time::timeout(Duration::from_secs(3), start).await;
+    drop(guard);
+    assert!(matches!(
+        result.expect("startup canceled"),
+        Err(tdl_serve::ServeError::Engine(
+            tdl_engine::EngineError::Canceled
+        ))
+    ));
+    assert!(
+        engine
+            .secrets()
+            .load_serve_token(&engine.config().app.namespace)
+            .is_err()
+    );
+    backend.shutdown().await;
+}
+
+#[tokio::test]
 async fn serving_requires_the_engine_that_locked_the_session() {
     use tdl_core::Namespace;
     use tdl_engine::{EngineHandle, ServeSession};
