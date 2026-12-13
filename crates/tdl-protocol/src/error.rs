@@ -130,6 +130,12 @@ impl ProtocolError {
             }
             "CHAT_FORWARDS_RESTRICTED" => Self::ForwardsRestricted,
             "DROP_AUTHOR_FORBIDDEN" => Self::DropAuthorForbidden,
+            // sendMedia reports these refusals with 406. Keep unrecognized
+            // responses ambiguous so an upload cannot be resent blindly.
+            "TOPIC_CLOSED" | "ALLOW_PAYMENT_REQUIRED" if err.code == 406 => {
+                Self::PermissionDenied(err.to_string())
+            }
+            "TOPIC_DELETED" if err.code == 406 => Self::NotFound(err.to_string()),
             "CHANNEL_INVALID"
             | "CHANNEL_PRIVATE"
             | "USER_NOT_PARTICIPANT"
@@ -288,6 +294,26 @@ mod tests {
                 "{name} must map to InvalidInput, got {err:?}"
             );
             assert!(err.to_string().contains(name));
+        }
+    }
+
+    #[test]
+    fn only_explicit_406_rejections_are_safe_to_retry() {
+        for name in ["TOPIC_CLOSED", "ALLOW_PAYMENT_REQUIRED"] {
+            assert!(matches!(
+                ProtocolError::from_rpc_error(&rpc(406, name)),
+                ProtocolError::PermissionDenied(_)
+            ));
+        }
+        assert!(matches!(
+            ProtocolError::from_rpc_error(&rpc(406, "TOPIC_DELETED")),
+            ProtocolError::NotFound(_)
+        ));
+        for (code, name) in [(406, "UNKNOWN_RESPONSE"), (500, "TOPIC_CLOSED")] {
+            assert!(matches!(
+                ProtocolError::from_rpc_error(&rpc(code, name)),
+                ProtocolError::ProtocolViolation(_)
+            ));
         }
     }
 

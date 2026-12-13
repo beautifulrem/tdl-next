@@ -393,6 +393,41 @@ def test_interrupted_album_preparation_allows_normal_retry(
 
 
 @pytest.mark.parametrize(
+    ("message", "exit_code"),
+    [
+        ("TOPIC_CLOSED", 5),
+        ("TOPIC_DELETED", 6),
+        ("ALLOW_PAYMENT_REQUIRED", 5),
+        ("UNKNOWN_RESPONSE", 4),
+    ],
+)
+def test_upload_only_retries_definite_406_rejections(
+    runner: TdlRunner, sandbox: Sandbox, message: str, exit_code: int
+) -> None:
+    source, _ = write_media_file(sandbox.workdir / "topic.bin", 4096, seed=26)
+    args = ["up", "-p", str(source), "-c", "testchannel", "--topic", "12", "--rm"]
+    with MultiDcMockCluster() as cluster:
+        cluster.state.channels[2001].forum = True
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        cluster.faults.add_rule(
+            FaultRule(
+                rpc_name="messages.sendMedia", error_code=406, error_message=message
+            )
+        )
+        failed = runner.run(args, env=env)
+        failed.assert_exit(exit_code)
+        assert source.exists() and not cluster.state.sent_media
+        cluster.faults.clear()
+        retry = runner.run(args, env=env)
+        if message == "UNKNOWN_RESPONSE":
+            assert retry.returncode != 0 and "--restart" in retry.stderr
+            assert source.exists() and not cluster.state.sent_media
+        else:
+            retry.assert_ok()
+            assert not source.exists() and len(cluster.state.sent_media) == 1
+
+
+@pytest.mark.parametrize(
     ("code", "message", "exit_code"),
     [
         (403, "CHAT_WRITE_FORBIDDEN", 5),
