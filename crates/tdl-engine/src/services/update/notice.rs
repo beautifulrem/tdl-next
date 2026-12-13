@@ -8,7 +8,7 @@
 use std::fs::File;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tdl_core::AppConfig;
@@ -27,6 +27,10 @@ pub const NOTICE_STATE_FILE: &str = "update-check.json";
 
 /// Boolean variable that turns update checks and notices off.
 pub const NO_UPDATE_CHECK_ENV: &str = "TDLN_NO_UPDATE_CHECK";
+
+// Cache writes are normally a single rename. A stuck writer must not
+// keep an interactive command or a closing TUI waiting indefinitely.
+const NOTICE_LOCK_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// How long a successful check is trusted before GitHub is asked again.
 pub(crate) const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
@@ -153,7 +157,7 @@ impl NoticeState {
     pub fn update(path: &Path, change: impl FnOnce(&mut Self)) -> Self {
         let mut state = Self::load(path);
         match lock_notice(path) {
-            Ok(lock) if lock.lock().is_ok() => {
+            Ok(_lock) => {
                 state = Self::load(path);
                 change(&mut state);
                 let _ = state.save(path);
@@ -166,8 +170,7 @@ impl NoticeState {
     /// Test eligibility and commit the change in one critical section. A false
     /// result leaves the cache untouched.
     fn update_if(path: &Path, change: impl FnOnce(&mut Self) -> bool) -> std::io::Result<bool> {
-        let lock = lock_notice(path)?;
-        lock.lock()?;
+        let _lock = lock_notice(path)?;
         let mut state = Self::load(path);
         if !change(&mut state) {
             return Ok(false);
@@ -225,7 +228,22 @@ fn lock_notice(path: &Path) -> std::io::Result<File> {
         }
         Err(err) => return Err(err),
     }
-    tdl_storage::open_secure_rw(&lock_path).map_err(|err| std::io::Error::other(err.to_string()))
+    let file = tdl_storage::open_secure_rw(&lock_path)
+        .map_err(|err| std::io::Error::other(err.to_string()))?;
+    let started = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::Error(err)) => return Err(err),
+            Err(std::fs::TryLockError::WouldBlock) if started.elapsed() >= NOTICE_LOCK_TIMEOUT => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "timed out waiting for the update notice lock",
+                ));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
 }
 
 /// Seconds from `then` to `now`; a `then` in the future (a clock moved back) counts as long ago.
@@ -401,6 +419,11 @@ impl UpdateNotifier {
         }
         let path = self.state_path.clone();
         let claimed = tokio::task::spawn_blocking(move || {
+            // Avoid even opening the lock for disabled or fresh caches.
+            // Check again under the lock to coordinate concurrent starts.
+            if !NoticeState::load(&path).check_due(unix_now()) {
+                return Ok(false);
+            }
             NoticeState::update_if(&path, |state| {
                 let now = unix_now();
                 if !state.check_due(now) {

@@ -34,6 +34,58 @@ if TYPE_CHECKING:
 
 pytestmark = pytest.mark.tier2
 
+
+@pytest.mark.parametrize("command", ["tui", "account", "notify"])
+def test_busy_notice_cache_cannot_keep_commands_alive(
+    tdl_bin: Path, sandbox: Sandbox, command: str
+) -> None:
+    fcntl = pytest.importorskip("fcntl")
+    data_dir = sandbox.root / "notices"
+    path = seed_notice(
+        data_dir, disabled=command == "tui", latest="9.9.9", checked_at=int(time.time())
+    )
+    before = path.read_bytes()
+    lock_path = path.with_suffix(".lock")
+    lock_path.touch(mode=0o600)
+    with MockUpdateServer() as srv, lock_path.open("r+b") as lock:
+        env = notice_env(
+            sandbox, data_dir, srv.base_url, {"TDLN_INSTALL_CHANNEL": "standalone"}
+        )
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if command == "tui":
+            with PtySession(
+                [str(tdl_bin), "tui", "--no-animation"],
+                env=env,
+                cwd=sandbox.workdir,
+                cols=100,
+                rows=30,
+            ) as tui:
+                tui.read_until("Transfers", timeout=10, on_screen=True)
+                tui.drain(idle_ms=100, max_s=0.3)
+                tui.send_key("q")
+                assert tui.wait(timeout=3) == 0
+        elif command == "account":
+            rc, out = run_pty(
+                [str(tdl_bin), "account", "ls"], env, sandbox.workdir, timeout=3
+            )
+            assert rc == 0 and PROMPT not in out
+        else:
+            result = subprocess.run(
+                [str(tdl_bin), "update", "--notify", "off", "--json"],
+                cwd=sandbox.workdir,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            assert result.returncode != 0
+            assert "lock" in result.stderr.lower()
+            assert not result.stdout
+        assert path.read_bytes() == before
+        assert not request_paths(srv)
+
+
 _LINUX_CAPABILITY_VERSION_3 = 0x20080522
 _PR_CAPBSET_DROP = 24
 _CAP_DAC_OVERRIDE = 1
