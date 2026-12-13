@@ -19,8 +19,10 @@ use messages::{build_mock_messages, handle_history_or_replies};
 use tl_builders::empty_notify_settings;
 
 pub(super) use dialogs_topics::participant_bucket_for_filter;
+pub(super) use messages::message_peer_kind;
 pub(super) use tl_builders::{
     build_tl_channel, build_tl_chat, build_tl_user_with, extract_input_peer_id_with_self,
+    input_peer_key,
 };
 
 pub(super) async fn try_dispatch_dialogs(

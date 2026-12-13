@@ -103,6 +103,38 @@ async fn message_ids_in_private_dialogs_do_not_match_channel_messages() {
         history.is_empty(),
         "channel posts leaked into a same-numbered user dialog"
     );
+    cluster
+        .seed_chat(MockChatSpec {
+            id: 100,
+            title: "Private group".into(),
+            noforwards: true,
+            photo_id: None,
+        })
+        .await;
+    let forward = |kind| ForwardRequest {
+        from: PeerRefData {
+            id: 100,
+            kind,
+            access_hash: (kind != PeerIdKind::Chat).then_some(1000),
+        },
+        to: private.clone(),
+        message_ids: vec![7],
+        drop_author: false,
+        drop_captions: false,
+        silent: false,
+        reply_to_topic_id: None,
+    };
+    backend
+        .forward_messages(forward(PeerIdKind::Channel))
+        .await
+        .expect("the same-numbered group's setting does not apply to this channel");
+    assert_eq!(
+        backend
+            .forward_messages(forward(PeerIdKind::Chat))
+            .await
+            .expect_err("restricted group"),
+        ProtocolError::ForwardsRestricted
+    );
     backend.shutdown().await;
 }
 

@@ -1,4 +1,5 @@
 use grammers_tl_types as tl;
+use tdl_protocol::PeerIdKind;
 
 use crate::mock_dc::types::{MockChannelSpec, MockChatSpec, MockUserSpec};
 
@@ -22,13 +23,20 @@ pub(in crate::mock_dc) fn extract_input_peer_id_with_self(
     peer: &tl::enums::InputPeer,
     self_uid: i64,
 ) -> Option<i64> {
+    input_peer_key(peer, self_uid).map(|(_, id)| id)
+}
+
+pub(in crate::mock_dc) fn input_peer_key(
+    peer: &tl::enums::InputPeer,
+    self_uid: i64,
+) -> Option<(PeerIdKind, i64)> {
     match peer {
-        tl::enums::InputPeer::User(u) => Some(u.user_id),
-        tl::enums::InputPeer::Chat(c) => Some(c.chat_id),
-        tl::enums::InputPeer::Channel(c) => Some(c.channel_id),
-        tl::enums::InputPeer::UserFromMessage(u) => Some(u.user_id),
-        tl::enums::InputPeer::ChannelFromMessage(c) => Some(c.channel_id),
-        tl::enums::InputPeer::PeerSelf => Some(self_uid),
+        tl::enums::InputPeer::User(u) => Some((PeerIdKind::User, u.user_id)),
+        tl::enums::InputPeer::Chat(c) => Some((PeerIdKind::Chat, c.chat_id)),
+        tl::enums::InputPeer::Channel(c) => Some((PeerIdKind::Channel, c.channel_id)),
+        tl::enums::InputPeer::UserFromMessage(u) => Some((PeerIdKind::User, u.user_id)),
+        tl::enums::InputPeer::ChannelFromMessage(c) => Some((PeerIdKind::Channel, c.channel_id)),
+        tl::enums::InputPeer::PeerSelf => Some((PeerIdKind::User, self_uid)),
         tl::enums::InputPeer::Empty => None,
     }
 }

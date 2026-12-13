@@ -2,10 +2,12 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use grammers_tl_types::{self as tl, Cursor, Identifiable, Serializable};
+use tdl_protocol::PeerIdKind;
 
 use crate::crypto_server::{encode_rpc_error, encode_rpc_result};
 
 use super::faults::format_flood_wait_message;
+use super::rpc_dialogs::{input_peer_key, message_peer_kind};
 use super::state::{MockClusterShared, UploadedMediaFlags};
 use super::transport::RpcDispatchOutcome;
 use super::types::{MockSentEntity, MockSentRecord};
@@ -296,25 +298,30 @@ async fn handle_forward_messages(
     {
         return err_out;
     }
-    if let Some(fid) = from_peer_id {
-        let ch_nf = shared
-            .channels
-            .read()
-            .await
-            .get(&fid)
-            .is_some_and(|c| c.noforwards);
-        let chat_nf = shared
-            .chats
-            .read()
-            .await
-            .get(&fid)
-            .is_some_and(|c| c.noforwards);
-        let extras = shared.message_extras.read().await;
-        let msg_nf = req
-            .id
-            .iter()
-            .any(|&mid| extras.get(&(fid, mid)).is_some_and(|e| e.noforwards));
-        if ch_nf || chat_nf || msg_nf {
+    if let Some((kind, fid)) = input_peer_key(&req.from_peer, self_uid) {
+        let peer_restricted = match kind {
+            PeerIdKind::Channel => shared
+                .channels
+                .read()
+                .await
+                .get(&fid)
+                .is_some_and(|c| c.noforwards),
+            PeerIdKind::Chat => shared
+                .chats
+                .read()
+                .await
+                .get(&fid)
+                .is_some_and(|c| c.noforwards),
+            PeerIdKind::User => false,
+        };
+        // Message extras belong to the same peer as the seeded history.
+        let message_restricted = message_peer_kind(shared, fid, self_uid).await == kind && {
+            let extras = shared.message_extras.read().await;
+            req.id
+                .iter()
+                .any(|&mid| extras.get(&(fid, mid)).is_some_and(|e| e.noforwards))
+        };
+        if peer_restricted || message_restricted {
             return RpcDispatchOutcome::Reply(encode_rpc_error(
                 req_msg_id,
                 400,
@@ -435,13 +442,9 @@ fn extract_input_peer_kind_and_id(
     self_uid: i64,
 ) -> (&'static str, Option<i64>) {
     match peer {
-        tl::enums::InputPeer::User(u) => ("user", Some(u.user_id)),
-        tl::enums::InputPeer::Chat(c) => ("chat", Some(c.chat_id)),
-        tl::enums::InputPeer::Channel(c) => ("channel", Some(c.channel_id)),
-        tl::enums::InputPeer::UserFromMessage(u) => ("user", Some(u.user_id)),
-        tl::enums::InputPeer::ChannelFromMessage(c) => ("channel", Some(c.channel_id)),
         tl::enums::InputPeer::PeerSelf => ("self", Some(self_uid)),
-        tl::enums::InputPeer::Empty => ("empty", None),
+        _ => input_peer_key(peer, self_uid)
+            .map_or(("empty", None), |(kind, id)| (kind.as_str(), Some(id))),
     }
 }
 

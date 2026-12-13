@@ -12,12 +12,16 @@ use crate::mock_dc::types::{MockFileMeta, MockMessageExtras, MockMessageSpec};
 
 use super::tl_builders::{
     build_forbidden_channel, build_tl_channel, build_tl_chat, build_tl_message, build_tl_user_with,
-    extract_input_peer_id_with_self,
+    input_peer_key,
 };
 
 // Seeded messages carry a raw ID. Resolve its type with the same precedence
 // used when rendering the message, including unregistered channel fixtures.
-async fn message_peer_kind(shared: &MockClusterShared, id: i64, self_uid: i64) -> PeerIdKind {
+pub(in crate::mock_dc) async fn message_peer_kind(
+    shared: &MockClusterShared,
+    id: i64,
+    self_uid: i64,
+) -> PeerIdKind {
     if shared.channels.read().await.contains_key(&id)
         || shared.forbidden_channels.read().await.contains_key(&id)
     {
@@ -49,16 +53,10 @@ pub(super) async fn handle_history_or_replies(
 ) -> RpcDispatchOutcome {
     refresh_expired_file_refs(shared).await;
     let self_uid = shared.auth_cfg.read().await.user_id;
-    let kind = match peer {
-        tl::enums::InputPeer::Channel(_) | tl::enums::InputPeer::ChannelFromMessage(_) => {
-            PeerIdKind::Channel
-        }
-        tl::enums::InputPeer::Chat(_) => PeerIdKind::Chat,
-        _ => PeerIdKind::User,
-    };
-    let is_channel_peer = kind == PeerIdKind::Channel;
-    let target_peer = match extract_input_peer_id_with_self(peer, self_uid) {
-        Some(id) if message_peer_kind(shared, id, self_uid).await == kind => Some(id),
+    let key = input_peer_key(peer, self_uid);
+    let is_channel_peer = matches!(key, Some((PeerIdKind::Channel, _)));
+    let target_peer = match key {
+        Some((kind, id)) if message_peer_kind(shared, id, self_uid).await == kind => Some(id),
         _ => None,
     };
     // Replies to a broadcast post live in the linked discussion, while forum
