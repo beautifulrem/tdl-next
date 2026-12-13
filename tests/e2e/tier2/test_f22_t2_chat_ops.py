@@ -9,6 +9,7 @@ from harness.mock_dc_client import (
     FaultRule,
     MockChannel,
     MockForumTopic,
+    MockMessage,
     MockUser,
     MultiDcMockCluster,
 )
@@ -19,6 +20,51 @@ if TYPE_CHECKING:
     from harness.cli import TdlRunner
 
 pytestmark = pytest.mark.tier2
+
+
+@pytest.mark.parametrize("remove", ["clear", "delete", "replace"])
+def test_empty_private_history_keeps_the_same_numbered_channel(
+    runner: TdlRunner, sandbox: Sandbox, remove: str
+) -> None:
+    with MultiDcMockCluster() as cluster:
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        cluster.state.channels[2001].participants.append(
+            MockUser(id=2001, username="samepeer", is_self=False)
+        )
+        cluster.state.messages[2001] = [
+            MockMessage(id=42, peer_user_id=2001, text="private")
+        ]
+
+        def exported(target: str, name: str) -> list[int]:
+            path = sandbox.workdir / name
+            runner.run(
+                [
+                    "chat",
+                    "export",
+                    "-c",
+                    target,
+                    "-T",
+                    "last",
+                    "-i",
+                    "10",
+                    "--all",
+                    "-o",
+                    str(path),
+                ],
+                env=env,
+                check=True,
+            )
+            return [m["id"] for m in json.loads(path.read_text())["messages"]]
+
+        assert exported("user:2001", "before.json") == [42]
+        if remove == "clear":
+            cluster.state.messages[2001].clear()
+        elif remove == "delete":
+            del cluster.state.messages[2001]
+        else:
+            cluster.state.messages[2001] = []
+        assert exported("testchannel", "channel.json") == [10]
+        assert exported("user:2001", "user.json") == []
 
 
 @pytest.mark.parametrize("fmt", ["table", "json", "jsonl"])

@@ -127,12 +127,24 @@ class _ChannelDictProxy(UserDict[int, MockChannel]):
 class _MessageDictProxy(UserDict[int, _TrackedList]):
     def __init__(self, state: _MockClusterState) -> None:
         self._state = state
+        self._peer_fields: dict[int, str] = {}
         super().__init__()
+
+    def reset_local(self) -> None:
+        self.data.clear()
+        self._peer_fields.clear()
+
+    def peer_field(self, chat_id: int) -> str:
+        # An empty replacement has no message from which to infer its peer.
+        return self._peer_fields.get(chat_id, "peer_id")
 
     def _attach_single(self, chat_id: int, msg: MockMessage) -> None:
         msg._state = self._state
         if msg.peer_channel_id is None and msg.peer_user_id is None:
             object.__setattr__(msg, "peer_channel_id", chat_id)
+        self._peer_fields[chat_id] = (
+            "peer_user_id" if msg.peer_user_id is not None else "peer_channel_id"
+        )
 
     def _wrap_messages(self, chat_id: int, msgs: Iterable[MockMessage]) -> _TrackedList:
         return _TrackedList(
@@ -154,6 +166,7 @@ class _MessageDictProxy(UserDict[int, _TrackedList]):
     def __delitem__(self, key: int) -> None:
         del self.data[key]
         self._state._sync_messages_for_chat(key)
+        self._peer_fields.pop(key, None)
 
 
 def _normalize_sent_record(rec: Mapping[str, Any]) -> dict[str, Any]:
@@ -212,7 +225,7 @@ class _MockClusterState:
         self._local_auth_keys.clear()
         self.files.clear()
         self.channels.data.clear()
-        self.messages.data.clear()
+        self.messages.reset_local()
         self._populate_local_defaults()
 
     def _populate_local_defaults(self) -> None:
@@ -296,7 +309,10 @@ class _MockClusterState:
             self._ensure_message_file(msg)
         self._http.post(
             "/v1/seed/messages",
-            {"peer_id": chat_id, "messages": [msg.to_dict() for msg in messages]},
+            {
+                self.messages.peer_field(chat_id): chat_id,
+                "messages": [msg.to_dict() for msg in messages],
+            },
         )
 
     def _seed_auth_key_remote(
