@@ -232,8 +232,8 @@ fn build_diagnostic_lines(app: &TuiApp) -> Vec<Line<'static>> {
                         .and_then(|d| d.ntp.probe_offset_ms)
                 })
                 .map_or_else(
-                    || "not synced yet".to_string(),
-                    |ms| format!("{ms:+} ms from Telegram"),
+                    || "SNTP offset not measured".to_string(),
+                    |ms| format!("SNTP offset {ms:+} ms"),
                 );
             let ntp_probe_err = app
                 .doctor_report
@@ -241,6 +241,9 @@ fn build_diagnostic_lines(app: &TuiApp) -> Vec<Line<'static>> {
                 .filter(|d| d.ntp.probe_offset_ms.is_none())
                 .and_then(|d| d.ntp.probe_error.as_deref());
             if let Some(err) = ntp_probe_err {
+                if app.ntp_offset_ms.is_some() {
+                    clock_text.insert_str(0, "last ");
+                }
                 clock_text.push_str(&format!(" · {}", sanitize_single_line(err)));
             }
             info(
@@ -466,6 +469,17 @@ mod tests {
     fn diagnostic_lines_surface_secrets_ntp_ca_errors_ipv6_proxy_and_match_line_count() {
         let theme = TuiTheme::from_mode(TuiColorMode::Color);
         let mut app = TuiApp::new(crate::TuiConfig::default(), theme);
+        assert!(
+            build_diagnostic_lines(&app)[1]
+                .to_string()
+                .contains("SNTP offset not measured")
+        );
+        app.ntp_offset_ms = Some(-123);
+        assert!(
+            build_diagnostic_lines(&app)[1]
+                .to_string()
+                .contains("SNTP offset -123 ms")
+        );
         app.doctor_report = Some(tdl_engine::DoctorReport {
             version: "0.1.6".to_string(),
             healthy: false,
@@ -533,6 +547,7 @@ mod tests {
 
         let lines = build_diagnostic_lines(&app);
         assert_eq!(lines.len(), app.network_line_count());
+        assert!(lines[1].to_string().contains("last SNTP offset -123 ms"));
         let rendered: Vec<String> = lines
             .iter()
             .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())

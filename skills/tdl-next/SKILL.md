@@ -177,7 +177,7 @@ Credentials live in the OS keychain or local vault, so migrating machines requir
 | PowerShell splatting error on `-c @channel` | Quote the argument: `-c '@channel'`. |
 | `tdln` not found after install | Restart the shell so PATH updates, or run via `npx tdl-next`. |
 | Cannot connect to Telegram DC / proxy error | Run `tdln doctor --strict --json`, inspect `.network_probe`, then retry with explicit `--proxy <URL>` or `--proxy direct` (`TDLN_NO_SYSTEM_PROXY=1`). |
-| Clock-skew error | Pass `--ntp pool.ntp.org` (or set `TDLN_NTP`). |
+| Clock-skew error | Use `--ntp pool.ntp.org --debug` with a chat or transfer command to measure the offset. Correct the system clock in the operating system settings. |
 | `FLOOD_PREMIUM_WAIT` vs `FLOOD_WAIT` | `FLOOD_PREMIUM_WAIT` is Telegram's non-Premium speed cap; `tdln` waits it out automatically without burning retries, and higher `-t`/`-l` will not speed it up. For ordinary `FLOOD_WAIT`, add `--delay 1s` and lower `-l` and `--pool`. |
 | Download interrupted halfway | Rerun the same command (resume is automatic; `--continue` is explicit). Never pass `--restart` unless you want to discard `.part` progress. |
 | `dl` rerun fails with `destination ... already exists` | `--continue` only resumes `.part` files; finished destinations need `--skip-same` (name + size match) or `--overwrite`. |
