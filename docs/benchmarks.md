@@ -10,6 +10,7 @@ Reproducible throughput, latency, CPU, and memory benchmarks for **tdl-next** (`
 ## Methodology
 
 - **Process isolation** — [`run_benchmarks.py`](../benches/rust_baseline/run_benchmarks.py) uses a fresh subprocess and isolated `HOME` and `TMPDIR` for each run. Wall times cover one full iteration. CPU time per operation divides the iteration cost by its operation count. CPU per GiB uses the full payload transferred in that iteration.
+- **Byte counts** — For message parsing (S10) and SQLite upserts (F4), the table shows operations per second. The JSON report also gives MiB/s. Both the byte rate and CPU/GiB use the measured input file size or total value bytes written per iteration.
 - **Resource measurements** — BSD `time -l` on macOS and GNU `time -v` on Linux report peak RSS per subprocess. The Python `resource` fallback measures CPU time only. Summaries exclude missing measurements. A metric with no samples appears as `null` in JSON and `-` in text reports.
 - **Correctness gate:** Before timing begins, `tdl-bench --sanity` verifies end-to-end SHA-256 digests, HTTP `206` byte-range responses, SQLite WAL bitmap persistence, streaming export parsing, safe template rendering, and encrypted MTProto 2.0 loopback framing.
 - **CLI startup check** — With [`hyperfine`](https://github.com/sharkdp/hyperfine) installed, only selected warm CLI scenarios get a second measurement. The Python runner measures cold startup in a fresh home directory for every run. The F1 partial-failure scenario reports throughput for the 9 MiB completed out of 10 MiB attempted.

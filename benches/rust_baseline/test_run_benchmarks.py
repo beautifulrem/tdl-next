@@ -110,6 +110,31 @@ class ReportTests(unittest.TestCase):
         result = measure("S10a_tmessage_parse_2000", (0, {}), (0, {}))
         self.assertEqual(result["cpu_per_op_ms"]["median"], 1000 / (50 * 2000))
 
+    def test_measured_payload_counts_even_without_a_fixed_scenario_size(self):
+        for name, size in [
+            ("S10a_tmessage_parse_2000", 1 << 20),
+            ("S10b_tmessage_parse_10000", 5 << 20),
+            ("F4a_kv_file_rewrite_50keys", 512),
+            ("F4b_kv_file_rewrite_250keys", 512),
+            ("F4c_kv_file_rewrite_500keys", 512),
+            ("F4d_kv_concurrent8", 8 * 256),
+        ]:
+            with self.subTest(scenario=name):
+                result = measure(name, (0, {}), (size, {}))
+                spec = result["spec"]
+                self.assertEqual(result["throughput_mib_s"]["median"], size / 2**20)
+                self.assertAlmostEqual(
+                    result["cpu_per_gib_s"]["median"], 2**30 / size / spec["iters"]
+                )
+                self.assertIn(
+                    f"{spec['ops_per_iter']} ops/s",
+                    runner.format_markdown_table([result], spec["tier"]),
+                )
+
+    def test_fixed_payload_must_match_the_measured_byte_count(self):
+        with self.assertRaisesRegex(ValueError, "Completed bytes"):
+            measure("S4_dl_1mib", (1 << 20, {}), (1, {}))
+
     def test_frame_report_rejects_old_binaries_with_only_summary_statistics(self):
         output = 0, {"frames": 200, "frame_max_ms": 1}
         with self.assertRaisesRegex(ValueError, "Rebuild tdl-bench"):

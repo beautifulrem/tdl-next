@@ -287,17 +287,16 @@ def run_rust_scenario(
                 if idx >= spec.warmup:
                     frame_samples_ms.extend(ns / 1e6 for ns in frame_ns)
                     events_delivered += last_extra["events_delivered"]
-            payload_bytes = spec.payload_bytes
-            if "attempted_bytes" in last_extra:
-                payload_bytes = int(data["bytes_per_op"])
-                if payload_bytes != spec.payload_bytes:
-                    raise ValueError("Completed bytes disagree with the scenario")
+            # The benchmark measures one iteration, which can contain a batch
+            # of operations or a generated input whose size isn't fixed.
+            payload_bytes = int(data["bytes_per_op"])
             if "resumed_bytes" in last_extra:
-                payload_bytes = int(data["bytes_per_op"])
                 if payload_bytes + last_extra["resumed_bytes"] != spec.payload_bytes:
                     raise ValueError("Resume byte counts disagree with the file size")
                 if idx >= spec.warmup:
                     resumed_samples.append(last_extra["resumed_bytes"])
+            elif spec.payload_bytes and payload_bytes != spec.payload_bytes:
+                raise ValueError("Completed bytes disagree with the scenario")
             op_ms = float(data["ns_per_op"]) / 1e6
             sec_per_op = float(data["ns_per_op"]) / 1e9
             tp_mib_s = (
@@ -518,7 +517,7 @@ def format_markdown_table(rust_results: list[dict[str, Any]], tier: str) -> str:
         ops_s = r["ops_per_s"]["median"]
         tp_str = (
             f"{tp_mib:.2f} MiB/s"
-            if tp_mib > 0
+            if spec["payload_bytes"] and tp_mib > 0
             else (f"{ops_s:.0f} ops/s" if ops_s > 0 else "-")
         )
         cpu_gib = format_median(r["cpu_per_gib_s"], 3)

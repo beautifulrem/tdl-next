@@ -12,6 +12,7 @@
 ## 测试方法
 
 - **进程隔离** — [`run_benchmarks.py`](../../benches/rust_baseline/run_benchmarks.py) 每轮启动独立的子进程，使用隔离的 `HOME` 和 `TMPDIR`。挂钟耗时按完整迭代统计。每次操作的 CPU 时间按本次迭代的操作数均摊，每 GiB 的 CPU 时间按该迭代实际传输的总字节数折算。
+- **字节统计** — 消息解析（S10）和 SQLite 写入（F4）的表格显示每秒操作数，JSON 报告还提供 MiB/s。字节吞吐量和每 GiB 的 CPU 时间按实际输入文件大小或每轮写入的值的总字节数计算。
 - **资源统计** — macOS 使用 BSD `time -l`，Linux 使用 GNU `time -v`，分别测量每个子进程的峰值内存（RSS）。回退到 Python `resource` 时仅测量 CPU 时间。汇总时会排除缺失样本。若某项指标没有有效样本，JSON 中显示 `null`，文本报告中显示 `-`。
 - **正确性门禁**：开始计时之前，`tdl-bench --sanity` 会校验端到端 SHA-256 摘要、HTTP `206` 字节范围响应、SQLite WAL 位图持久化、流式导出解析、安全模板渲染，以及加密的 MTProto 2.0 本地回环分帧。
 - **CLI 启动检查** — 安装了 [`hyperfine`](https://github.com/sharkdp/hyperfine) 时，仅对筛选出的热启动场景做交叉验证。冷启动由 Python 脚本每次使用全新的临时主目录测量。F1 部分失败场景尝试传输 10 MiB，吞吐量按成功完成的 9 MiB 计算。
