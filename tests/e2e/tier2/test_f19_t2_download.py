@@ -23,6 +23,34 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.tier2
 
 
+def test_registered_file_keeps_its_id_until_replaced(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    with MultiDcMockCluster() as cluster:
+        original = MockFile(file_id=9001, data=b"old")
+        message = cluster.state.register_file(original)
+        with pytest.raises(ValueError, match="file_id"):
+            original.file_id = 9002
+        assert original.file_id == 9001
+        assert cluster.state.files[9001] is message.file is original
+        assert 9002 not in cluster.state.files
+        original.data = b"updated"
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        directory = sandbox.workdir / "updated"
+        runner.run(
+            ["dl", "-u", "https://t.me/c/2001/11", "-d", str(directory)],
+            env=env,
+            check=True,
+        )
+        (downloaded,) = non_part_files(directory, recursive=False)
+        assert downloaded.read_bytes() == b"updated"
+        replacement = MockFile(file_id=9001, data=b"new")
+        cluster.state.register_file(replacement)
+        original.file_id = 9002
+        assert cluster.state.files[9001] is replacement
+        assert 9002 not in cluster.state.files
+
+
 @pytest.mark.parametrize("initial", ["absent", "other", "current"])
 def test_batch_file_references_use_the_last_definition(
     runner: TdlRunner, sandbox: Sandbox, initial: str

@@ -398,10 +398,12 @@ class MockFile:
     )
 
     def __setattr__(self, name: str, value: Any) -> None:
+        state = getattr(self, "_state", None)
+        if name == "file_id" and state is not None and value != self.file_id:
+            raise ValueError("register a new file to change a bound file_id")
         object.__setattr__(self, name, value)
         if name == "_state":
             return
-        state = getattr(self, "_state", None)
         if state is not None:
             if name in ("file_name", "mime_type", "media_kind"):
                 state._sync_messages_for_file(self)
