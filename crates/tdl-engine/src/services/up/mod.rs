@@ -88,6 +88,21 @@ struct UploadIdemRecord {
 }
 
 impl UploadIdemRecord {
+    fn matching(
+        receipts: [Option<String>; 2],
+        batch: &[PreparedUploadItem],
+    ) -> Result<Option<Self>, EngineError> {
+        // A new attempt (including --restart) supersedes the old General
+        // receipt for these bytes, even while the new send is pending.
+        for raw in receipts.into_iter().flatten() {
+            let record = Self::decode(&raw, batch)?;
+            if record.matches_content(batch) {
+                return Ok(Some(record));
+            }
+        }
+        Ok(None)
+    }
+
     fn decode(raw: &str, batch: &[PreparedUploadItem]) -> Result<Self, EngineError> {
         let invalid = || {
             EngineError::Storage(
@@ -212,23 +227,26 @@ pub(crate) async fn submit_upload(
         if cancel.is_cancelled() {
             return Err(EngineError::Canceled);
         }
-        let idem_key =
-            compute_upload_idem_key(&opts.namespace, &target_peer, topic_id, raw_caption, &batch);
+        // General is an ordinary group post. Use the same batch lock,
+        // transfer IDs and receipt regardless of how it was selected.
+        let key_for = |topic| {
+            compute_upload_idem_key(&opts.namespace, &target_peer, topic, raw_caption, &batch)
+        };
+        let effective_topic = topic_id.filter(|&id| id > 1);
+        let idem_key = key_for(effective_topic);
         let _idem_lock = if preview.is_none() {
             acquire_upload_idem_lock(engine, &idem_key, &cancel).await?
         } else {
             None
         };
-        let prior = if opts.restart {
-            None
-        } else {
-            engine
-                .storage()
-                .get_app_metadata(&idem_key)
-                .await?
-                .map(|raw| UploadIdemRecord::decode(&raw, &batch))
-                .transpose()?
-        };
+        let mut receipts = [None, None];
+        if !opts.restart {
+            receipts[0] = engine.storage().get_app_metadata(&idem_key).await?;
+            if effective_topic.is_none() {
+                // Older versions stored explicit --topic 1 under its own key.
+                receipts[1] = engine.storage().get_app_metadata(&key_for(Some(1))).await?;
+            }
+        }
         // Hash sources once per batch so idempotent skips, post-send removals, and wire
         // payloads all bind the inspected bytes, not just metadata. Real runs also record
         // per-part digests in the same pass; fresh previews stay hash-free.
@@ -239,7 +257,8 @@ pub(crate) async fn submit_upload(
             && batch
                 .iter()
                 .any(|item| pending.contains_key(&item.file.canon_path));
-        let mut batch = if preview.is_none() || prior.is_some() || has_pending {
+        let mut batch = if preview.is_none() || receipts.iter().any(Option::is_some) || has_pending
+        {
             let cancel = cancel.clone();
             tokio::task::spawn_blocking(move || {
                 let mut batch = batch;
@@ -277,9 +296,7 @@ pub(crate) async fn submit_upload(
                 "a previous upload was delivered but source cleanup is pending. Resolve the cleanup error or use --restart to resend".into()
             ));
         }
-        if let Some(rec) = prior
-            && rec.matches_content(&batch)
-        {
+        if let Some(rec) = UploadIdemRecord::matching(receipts, &batch)? {
             if !rec.completed || super::verify_delivery(&rec.sent_message_ids, batch.len()).is_err()
             {
                 return Err(EngineError::InvalidResponse(
@@ -738,6 +755,26 @@ async fn resolve_upload_task_id(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn general_receipt_fallback_respects_the_latest_attempt() {
+        let complete = r#"{"completed":true,"sent_message_ids":[17]}"#;
+        let pending = r#"{"completed":false,"sent_message_ids":[]}"#;
+        for (current, old, completed) in [
+            (None, complete, true),
+            (None, pending, false),
+            (Some(pending), complete, false),
+            (Some(complete), pending, true),
+            (Some(complete), "{", true),
+        ] {
+            let record =
+                UploadIdemRecord::matching([current.map(String::from), Some(old.into())], &[])
+                    .expect("valid receipt")
+                    .expect("matching receipt");
+            assert_eq!(record.completed, completed);
+        }
+        assert!(UploadIdemRecord::matching([None, Some("{".into())], &[]).is_err());
+    }
 
     /// Receipts written before content fingerprints existed keep suppressing duplicate sends
     /// but must never authorize `--rm` on bytes that were never hashed.

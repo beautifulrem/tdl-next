@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Share upload locks and receipts between General and the default destination, including receipts saved with an explicit topic ID of 1.
 - Clamp arbitrarily large byte-range endpoints and suffixes to the file and retain valid ranges alongside out-of-bounds positions.
 - Filter the focused media pane by filename or message ID without changing the selected chat, and download the visible row.
 - Send uploads and cloned posts to the forum topic root without duplicating the reply ID. Route General posts as ordinary group messages.

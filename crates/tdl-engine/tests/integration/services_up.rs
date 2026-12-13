@@ -380,7 +380,7 @@ async fn up_concurrent_identical_submissions_send_once() {
             username: Some("upchan2".into()),
             broadcast: false,
             megagroup: true,
-            forum: false,
+            forum: true,
             noforwards: false,
             photo_id: None,
         })
@@ -389,20 +389,29 @@ async fn up_concurrent_identical_submissions_send_once() {
     let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
     let path = tmp.path().join("concurrent.bin");
     std::fs::write(&path, b"payload").expect("write");
-    let opts = || UploadOptions {
+    let opts = |topic_id| UploadOptions {
         paths: vec![path.clone()],
         chat: Some("upchan2".into()),
+        topic_id,
         ..Default::default()
     };
 
-    let (first, second) = tokio::join!(
-        engine.submit_upload(opts(), engine.cancel_token()),
-        engine.submit_upload(opts(), engine.cancel_token())
+    let (first, second, general) = tokio::join!(
+        engine.submit_upload(opts(None), engine.cancel_token()),
+        engine.submit_upload(opts(None), engine.cancel_token()),
+        engine.submit_upload(opts(Some(1)), engine.cancel_token())
     );
     let first = first.expect("first upload");
     let second = second.expect("second upload");
-    assert_eq!(first.uploaded.len() + second.uploaded.len(), 1);
-    assert_eq!(first.skipped_idempotent + second.skipped_idempotent, 1);
+    let general = general.expect("explicit General upload");
+    assert_eq!(
+        first.uploaded.len() + second.uploaded.len() + general.uploaded.len(),
+        1
+    );
+    assert_eq!(
+        first.skipped_idempotent + second.skipped_idempotent + general.skipped_idempotent,
+        2
+    );
     assert_eq!(cluster.sent_records().await.len(), 1);
     let state = engine
         .storage()

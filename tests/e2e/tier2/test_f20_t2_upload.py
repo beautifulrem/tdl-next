@@ -68,6 +68,30 @@ def test_same_numbered_recipients_require_a_typed_target(
         assert plan["dry_run_items"][0]["to_peer_kind"] == "channel"
 
 
+@pytest.mark.parametrize("explicit_first", [True, False])
+def test_general_topic_upload_shares_receipt_with_default(
+    runner: TdlRunner, sandbox: Sandbox, explicit_first: bool
+) -> None:
+    source, _ = write_media_file(sandbox.workdir / "general.bin", 4096, seed=25)
+    args = ["up", "-p", str(source), "-c", "testchannel", "--json"]
+    explicit = [*args, "--topic", "1"]
+    first, retry = (explicit, args) if explicit_first else (args, explicit)
+    with MultiDcMockCluster() as cluster:
+        cluster.state.channels[2001].forum = True
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        runner.run(first, env=env, check=True)
+        for extra in (["--dry-run"], []):
+            result = runner.run([*retry, *extra], env=env, check=True).json()
+            assert result["skipped_idempotent"] == 1
+            assert len(cluster.state.sent_media) == 1
+        runner.run([*args, "--topic", "12"], env=env, check=True)
+        assert len(cluster.state.sent_media) == 2
+        runner.run([*retry, "--restart"], env=env, check=True)
+        assert len(cluster.state.sent_media) == 3
+        runner.run([*first, "--rm"], env=env, check=True)
+        assert not source.exists() and len(cluster.state.sent_media) == 3
+
+
 @pytest.mark.parametrize(
     "receipt", ["truncated", "missing_fields", "missing_digests", "legacy"]
 )
@@ -149,6 +173,8 @@ def test_upload_receipt_write_failure_does_not_repeat_delivery(
             assert not source.exists()
         else:
             assert retry.returncode != 0 and "--restart" in retry.stderr
+            general = runner.run([*args, "--topic", "1"], env=env)
+            assert general.returncode != 0 and "--restart" in general.stderr
             assert source.exists()
         assert len(cluster.state.sent_media) == 1
 

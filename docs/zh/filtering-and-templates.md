@@ -47,7 +47,7 @@ tdln up -p ./mixed_dir -c me --include jpg,jpeg,png --photo --group
 
 ## 论坛话题与 HTML 说明文字
 
-上传和转发时，`--topic 1` 表示 General 话题，按普通群消息发送。大于 1 的 ID 指向对应论坛话题。详见 [Telegram 论坛规则](https://core.telegram.org/api/forum)。
+上传和转发时，`--topic 1` 表示 General 话题，按普通群消息发送。上传到 General 与省略 `--topic` 时共用同一份发送回执。大于 1 的 ID 指向对应论坛话题。详见 [Telegram 论坛规则](https://core.telegram.org/api/forum)。
 
 `tdln up` 和 `tdln fwd` 接受原样的 peer 标识（`me`/`self`、`@username`、数字 ID 或链接）、可选的论坛 `--topic <ID>`，以及 Telegram HTML 字符串：
 
