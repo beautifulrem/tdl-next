@@ -228,6 +228,20 @@ class _TrackedList(list[Any]):
         self.extend(values)
         return self
 
+    def __imul__(self, count: SupportsIndex) -> Self:
+        self._replace(self * count)
+        return self
+
+    def reverse(self) -> None:
+        self._replace(self[::-1])
+
+    def sort(
+        self, *, key: Callable[[Any], Any] | None = None, reverse: bool = False
+    ) -> None:
+        items = self.copy()
+        items.sort(key=key, reverse=reverse)
+        self._replace(items)
+
 
 @dataclass
 class MockUser:

@@ -152,6 +152,31 @@ def test_invalid_history_edits_leave_all_bindings_untouched(
             )
 
 
+def test_in_place_history_and_participant_edits_sync_through_local_references(
+    tdl_mock_dc_bin: Path,
+) -> None:
+    with MultiDcMockCluster(binary_path=tdl_mock_dc_bin) as cluster:
+        state = cluster.state
+        history = state.messages[2001]
+        members = state.channels[2001].participants
+        members.append(MockUser(id=1002))
+        with patch.object(state._http, "post") as post:
+            members.reverse()
+            members.sort(key=lambda user: user.id)
+            history *= 0
+            assert post.call_count == 3
+            for update, order in zip(
+                post.call_args_list[:2], [[1002, 1001], [1001, 1002]], strict=True
+            ):
+                path, payload = update.args
+                assert path == "/v1/seed/participants"
+                assert [u["id"] for u in payload["participants"]] == order
+            post.assert_called_with(
+                "/v1/seed/messages", {"peer_channel_id": 2001, "messages": []}
+            )
+            assert not state.messages[2001]
+
+
 def test_bound_channel_and_message_keep_their_peer_keys(tdl_mock_dc_bin: Path) -> None:
     with MultiDcMockCluster(binary_path=tdl_mock_dc_bin) as cluster:
         state = cluster.state
