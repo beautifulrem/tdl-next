@@ -727,6 +727,68 @@ async fn mark_chunk_done_resize_syncs_tasks_total_size_across_overlay_flush_and_
 }
 
 #[tokio::test]
+async fn download_checksum_bounds_are_checked_before_queuing_progress() {
+    let tmp = tempdir().expect("tempdir");
+    let storage = StorageHandle::open_in_dir(tmp.path()).await.expect("open");
+    let max = tdl_protocol::MAX_DOWNLOAD_CHUNK_SIZE as usize;
+    let bytes = vec![7; max * 2];
+    let size = bytes.len() as u64;
+    let task = TransferTask::new(Namespace::default(), TransferKind::Download, size, 100);
+    storage.upsert_task(&task).await.expect("upsert");
+    let part = tmp.path().join("download.part");
+    std::fs::write(&part, &bytes).expect("stage");
+    for (offset, len) in [
+        (0, 0),
+        (0, max + 1),
+        (0, max * 2),
+        (size - 1, 2),
+        (u64::MAX, 1),
+    ] {
+        let result = storage
+            .mark_download_chunk_done(task.id, size, offset, &bytes[..len], None, 101)
+            .await;
+        assert!(
+            matches!(
+                result,
+                Err(StorageError::Domain(tdl_core::CoreError::InvalidChunkSpec(
+                    _
+                )))
+            ),
+            "offset={offset}, len={len}: {result:?}"
+        );
+    }
+    assert_eq!(storage.metrics().pending_overlay_bitmaps, 0);
+    storage.flush().await.expect("flush");
+    assert!(
+        storage
+            .list_app_metadata_prefix("download_crc:")
+            .await
+            .expect("checks")
+            .is_empty()
+    );
+
+    for (offset, len) in [(0, max), (size - 1, 1)] {
+        storage
+            .mark_download_chunk_done(task.id, size, offset, &bytes[..len], None, 102)
+            .await
+            .expect("valid chunk");
+    }
+    storage.flush().await.expect("flush");
+    let bitmap = storage
+        .get_task(task.id)
+        .await
+        .expect("task")
+        .expect("present")
+        .bitmap;
+    let valid = storage
+        .verify_download_chunks(task.id, part, bitmap)
+        .await
+        .expect("verify");
+    assert_eq!(valid.completed_bytes(), max as u64 + 1);
+    storage.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
 async fn reconcile_checks_the_entire_file_after_a_rename_and_releases_checksums() {
     let tmp = tempdir().expect("tempdir");
     let storage = StorageHandle::open_in_dir(tmp.path()).await.expect("open");

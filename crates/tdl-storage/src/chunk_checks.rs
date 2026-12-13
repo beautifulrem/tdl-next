@@ -11,6 +11,10 @@ use tdl_protocol::{MAX_DOWNLOAD_CHUNK_SIZE, MAX_PLANNED_CHUNKS};
 use crate::writer::ChunkDoneUpdate;
 use crate::{StorageError, StorageHandle, open_regular_file_nofollow};
 
+pub(crate) fn valid_chunk_len(len: u64) -> bool {
+    (1..=MAX_DOWNLOAD_CHUNK_SIZE as u64).contains(&len)
+}
+
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ChunkCheck {
     offset: u64,
@@ -75,10 +79,7 @@ fn load(conn: &Connection, id: TransferId) -> Result<Vec<ChunkCheck>, StorageErr
                 .map_err(|e| StorageError::DatabaseCorrupted(e.to_string()))?,
         )
         .map_err(|e| StorageError::DatabaseCorrupted(e.to_string()))?;
-        if checks.len() == MAX_PLANNED_CHUNKS
-            || check.len == 0
-            || check.len > MAX_DOWNLOAD_CHUNK_SIZE as u64
-        {
+        if checks.len() == MAX_PLANNED_CHUNKS || !valid_chunk_len(check.len) {
             return Err(StorageError::DatabaseCorrupted(
                 "invalid download chunk checksum range".into(),
             ));

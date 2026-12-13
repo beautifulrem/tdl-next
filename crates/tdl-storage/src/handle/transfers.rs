@@ -324,11 +324,17 @@ impl StorageHandle {
         part_header_crc32: Option<u32>,
         now_ms: i64,
     ) -> Result<(), StorageError> {
+        let len = bytes.len() as u64;
+        if !crate::chunk_checks::valid_chunk_len(len) || len > total_size.saturating_sub(offset) {
+            return Err(tdl_core::CoreError::InvalidChunkSpec(format!(
+                "invalid download checksum range at offset {offset} with length {len} for {total_size} bytes"
+            )).into());
+        }
         self.queue_chunk(ChunkDoneUpdate {
             task_id,
             total_size,
             offset,
-            len: bytes.len() as u64,
+            len,
             chunk_crc32: Some(crc32fast::hash(bytes)),
             part_header_crc32,
             now_ms,
