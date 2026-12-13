@@ -6,7 +6,7 @@ use tdl_protocol::PeerIdKind;
 
 use crate::crypto_server::encode_rpc_result;
 use crate::mock_dc::rpc_media::refresh_expired_file_refs;
-use crate::mock_dc::state::MockClusterShared;
+use crate::mock_dc::state::{MockClusterShared, file_access_hash};
 use crate::mock_dc::transport::RpcDispatchOutcome;
 use crate::mock_dc::types::{MockFileMeta, MockMessageExtras, MockMessageSpec};
 
@@ -286,7 +286,7 @@ fn build_mock_message_media(
         let photo = tl::enums::Photo::Photo(tl::types::Photo {
             has_stickers: false,
             id: spec.file_id,
-            access_hash: spec.file_id * 111,
+            access_hash: file_access_hash(spec.file_id),
             file_reference: effective_file_ref,
             date,
             sizes: vec![tl::enums::PhotoSize::Size(tl::types::PhotoSize {
@@ -315,7 +315,7 @@ fn build_mock_message_media(
         .unwrap_or_else(|| "application/octet-stream".to_string());
     let doc = tl::enums::Document::Document(tl::types::Document {
         id: spec.file_id,
-        access_hash: spec.file_id * 111,
+        access_hash: file_access_hash(spec.file_id),
         file_reference: effective_file_ref,
         date,
         mime_type,

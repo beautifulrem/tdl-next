@@ -16,6 +16,11 @@ use super::types::{
     MockMessageExtras, MockMessageSpec, MockSelfUserDto, MockSentRecord, MockUserSpec,
 };
 
+/// Deterministic fixture value for the full signed 64-bit file ID range.
+pub(super) const fn file_access_hash(file_id: i64) -> i64 {
+    file_id.wrapping_mul(111)
+}
+
 /// Global chronologically ordered audit record for every dispatched RPC across all DCs.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct MockAuditEntry {
@@ -381,14 +386,14 @@ impl MockClusterShared {
         let enc_key = opts.cdn_key.unwrap_or_else(|| {
             let mut k = [0u8; 32];
             for (i, b) in k.iter_mut().enumerate() {
-                *b = ((i as i64 * 17 + file_id) & 0xff) as u8;
+                *b = file_id.wrapping_add(i as i64 * 17) as u8;
             }
             k
         });
         let enc_iv = opts.cdn_iv.unwrap_or_else(|| {
             let mut iv = [0u8; 16];
             for (i, b) in iv.iter_mut().enumerate() {
-                *b = ((i as i64 * 31 + 9 + file_id) & 0xff) as u8;
+                *b = file_id.wrapping_add(i as i64 * 31 + 9) as u8;
             }
             iv
         });
@@ -425,7 +430,7 @@ impl MockClusterShared {
         FileLocation::Document {
             dc_id,
             id: file_id,
-            access_hash: file_id * 111,
+            access_hash: file_access_hash(file_id),
             file_reference: initial_ref,
             thumb_size: None,
         }

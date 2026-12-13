@@ -743,6 +743,65 @@ fn loc_file_ref(loc: &FileLocation) -> &[u8] {
 }
 
 #[tokio::test]
+async fn mock_media_locations_round_trip_large_file_ids() {
+    let cluster = MockTelegramCluster::start().await;
+    cluster.seed_default_e2e().await;
+    let backend =
+        GrammersBackend::connect(cluster.build_client_session(), BackendConfig::default())
+            .await
+            .expect("connect");
+    let peer = PeerRefData {
+        kind: PeerIdKind::Channel,
+        id: 2001,
+        access_hash: Some(222_233_334_444),
+    };
+    for (id, file_id, is_photo) in [
+        (11, 1_000_000_000_000_000_000, false),
+        (12, i64::MAX, true),
+        (13, i64::MIN, false),
+    ] {
+        let seeded = cluster.seed_file(file_id, vec![1]).await;
+        let FileLocation::Document { access_hash, .. } = seeded else {
+            panic!("expected seeded document");
+        };
+        assert_eq!(access_hash, file_id.wrapping_mul(111));
+        cluster
+            .seed_message_rich(
+                MockMessageSpec {
+                    id,
+                    peer_id: peer.id,
+                    grouped_id: None,
+                    text: String::new(),
+                    file_id,
+                    file_name: "large.bin".into(),
+                    dc_id: 1,
+                },
+                MockMessageExtras {
+                    is_photo,
+                    ..Default::default()
+                },
+            )
+            .await;
+        let messages = backend
+            .get_messages(&peer, &[id])
+            .await
+            .expect("get messages");
+        let media = messages[0].media.as_ref().expect("media");
+        let (received, hash) = match &media.location {
+            FileLocation::Photo {
+                id, access_hash, ..
+            } if is_photo => (*id, *access_hash),
+            FileLocation::Document {
+                id, access_hash, ..
+            } if !is_photo => (*id, *access_hash),
+            _ => panic!("incorrect media type"),
+        };
+        assert_eq!((received, hash), (file_id, access_hash));
+    }
+    backend.shutdown().await;
+}
+
+#[tokio::test]
 async fn mock_file_ref_expired_persists_until_get_file_rejects_and_legacy_chat_noforwards() {
     let cluster = MockTelegramCluster::start().await;
     let payload = MockTelegramCluster::deterministic_bytes(16 * 1024, 0x61);
