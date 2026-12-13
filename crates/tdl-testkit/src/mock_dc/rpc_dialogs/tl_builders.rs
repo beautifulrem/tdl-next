@@ -19,13 +19,6 @@ pub(super) fn empty_notify_settings() -> tl::enums::PeerNotifySettings {
     })
 }
 
-pub(in crate::mock_dc) fn extract_input_peer_id_with_self(
-    peer: &tl::enums::InputPeer,
-    self_uid: i64,
-) -> Option<i64> {
-    input_peer_key(peer, self_uid).map(|(_, id)| id)
-}
-
 pub(in crate::mock_dc) fn input_peer_key(
     peer: &tl::enums::InputPeer,
     self_uid: i64,

@@ -148,13 +148,27 @@ pub(in crate::mock_dc) fn participant_bucket_for_filter(
 }
 
 pub(super) async fn handle_forum_topics_query(
-    peer_id: i64,
+    peer: Option<(PeerIdKind, i64)>,
     q: Option<&str>,
     topic_ids: Option<&HashSet<i32>>,
     offset_topic: i32,
     limit: i32,
     shared: &Arc<MockClusterShared>,
 ) -> tl::enums::messages::ForumTopics {
+    let page = |count, topics, chats| {
+        tl::enums::messages::ForumTopics::Topics(tl::types::messages::ForumTopics {
+            order_by_create_date: false,
+            count,
+            topics,
+            messages: Vec::new(),
+            chats,
+            users: Vec::new(),
+            pts: 1,
+        })
+    };
+    let Some((PeerIdKind::Channel, peer_id)) = peer else {
+        return page(0, Vec::new(), Vec::new());
+    };
     let topics_map = shared.forum_topics.read().await;
     let mut list = topics_map.get(&peer_id).cloned().unwrap_or_default();
     drop(topics_map);
@@ -218,15 +232,7 @@ pub(super) async fn handle_forum_topics_query(
         .map(|c| vec![build_tl_channel(c)])
         .unwrap_or_default();
 
-    tl::enums::messages::ForumTopics::Topics(tl::types::messages::ForumTopics {
-        order_by_create_date: false,
-        count: total as i32,
-        topics,
-        messages: Vec::new(),
-        chats,
-        users: Vec::new(),
-        pts: 1,
-    })
+    page(total as i32, topics, chats)
 }
 
 pub(super) async fn handle_get_dialogs(
@@ -395,6 +401,79 @@ pub(super) async fn handle_get_dialogs(
 mod tests {
     use super::*;
     use crate::{MockMessageSpec, MockTelegramCluster};
+
+    #[tokio::test]
+    async fn forum_topic_requests_require_the_matching_channel() {
+        use grammers_tl_types::{Cursor, Deserializable};
+        let cluster = MockTelegramCluster::start().await;
+        cluster.seed_default_e2e().await;
+        cluster
+            .seed_forum_topics(
+                2001,
+                vec![crate::MockForumTopicSpec {
+                    id: 7,
+                    title: "Seven".into(),
+                    top_message: 70,
+                    date: 1_700_000_000,
+                    closed: false,
+                    pinned: false,
+                    hidden: false,
+                }],
+            )
+            .await;
+        for (peer, count) in [
+            (
+                tl::enums::InputPeer::Channel(tl::types::InputPeerChannel {
+                    channel_id: 2001,
+                    access_hash: 222_233_334_444,
+                }),
+                1,
+            ),
+            (
+                tl::enums::InputPeer::Chat(tl::types::InputPeerChat { chat_id: 2001 }),
+                0,
+            ),
+            (
+                tl::enums::InputPeer::User(tl::types::InputPeerUser {
+                    user_id: 2001,
+                    access_hash: 42,
+                }),
+                0,
+            ),
+        ] {
+            let requests = [
+                tl::functions::messages::GetForumTopics {
+                    peer: peer.clone(),
+                    q: None,
+                    offset_date: 0,
+                    offset_id: 0,
+                    offset_topic: 0,
+                    limit: 100,
+                }
+                .to_bytes(),
+                tl::functions::messages::GetForumTopicsById {
+                    peer,
+                    topics: vec![7],
+                }
+                .to_bytes(),
+            ];
+            for bytes in requests {
+                let mut cursor = Cursor::from_slice(&bytes);
+                let cid = u32::deserialize(&mut cursor).expect("constructor");
+                let Some(RpcDispatchOutcome::Reply(reply)) =
+                    super::super::try_dispatch_dialogs(cid, &mut cursor, 0, 1, &cluster.shared)
+                        .await
+                else {
+                    panic!("expected forum topics response");
+                };
+                let tl::enums::messages::ForumTopics::Topics(page) =
+                    tl::enums::messages::ForumTopics::from_bytes(&reply[12..]).expect("page");
+                assert_eq!(page.topics.len(), count);
+                assert_eq!(page.chats.len(), count);
+                assert_eq!(page.count as usize, count);
+            }
+        }
+    }
 
     #[tokio::test]
     async fn dialog_offsets_and_top_messages_distinguish_equal_peer_ids() {

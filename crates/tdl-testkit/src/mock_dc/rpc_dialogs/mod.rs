@@ -20,10 +20,7 @@ use tl_builders::empty_notify_settings;
 
 pub(super) use dialogs_topics::participant_bucket_for_filter;
 pub(super) use messages::message_peer_kind;
-pub(super) use tl_builders::{
-    build_tl_channel, build_tl_chat, build_tl_user_with, extract_input_peer_id_with_self,
-    input_peer_key,
-};
+pub(super) use tl_builders::{build_tl_channel, build_tl_chat, build_tl_user_with, input_peer_key};
 
 pub(super) async fn try_dispatch_dialogs(
     cid: u32,
@@ -49,9 +46,9 @@ pub(super) async fn try_dispatch_dialogs(
         tl::functions::messages::GetForumTopics::CONSTRUCTOR_ID => {
             let req = decode_tl!(tl::functions::messages::GetForumTopics, cur, req_msg_id);
             let self_uid = shared.auth_cfg.read().await.user_id;
-            let peer_id = extract_input_peer_id_with_self(&req.peer, self_uid).unwrap_or(0);
+            let peer = input_peer_key(&req.peer, self_uid);
             let res = handle_forum_topics_query(
-                peer_id,
+                peer,
                 req.q.as_deref(),
                 None,
                 req.offset_topic,
@@ -64,10 +61,9 @@ pub(super) async fn try_dispatch_dialogs(
         tl::functions::messages::GetForumTopicsById::CONSTRUCTOR_ID => {
             let req = decode_tl!(tl::functions::messages::GetForumTopicsById, cur, req_msg_id);
             let self_uid = shared.auth_cfg.read().await.user_id;
-            let peer_id = extract_input_peer_id_with_self(&req.peer, self_uid).unwrap_or(0);
+            let peer = input_peer_key(&req.peer, self_uid);
             let topic_set: HashSet<i32> = req.topics.into_iter().collect();
-            let res =
-                handle_forum_topics_query(peer_id, None, Some(&topic_set), 0, 100, shared).await;
+            let res = handle_forum_topics_query(peer, None, Some(&topic_set), 0, 100, shared).await;
             RpcDispatchOutcome::Reply(encode_rpc_result(req_msg_id, &res.to_bytes()))
         }
         tl::functions::channels::GetFullChannel::CONSTRUCTOR_ID => {
