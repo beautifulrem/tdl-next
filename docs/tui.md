@@ -105,7 +105,7 @@ Terminals shorter than 14 rows skip the banner row; `u` still opens the dialog. 
 | `1`–`6`, `Tab` / `Shift+Tab` | Jump or cycle between views. |
 | `j` / `Down`, `k` / `Up` | Move selection (mouse wheel also scrolls). |
 | `g` / `Home`, `G` / `End` | Jump to top / bottom row. |
-| `/` | Incremental filter on the active list (`Enter` keeps filter, `Esc` clears; switching views clears it). |
+| `/` | Filter the active list as you type. In Chats, the dialog list and media list have separate filters. Search media by filename or message ID. `Enter` keeps the active filter, `Esc` clears it, and switching views clears both. |
 | `p` / `x` | Pause or cancel the selected task in Transfers or Queue. Canceling a download removes its `.part` file. Control a task running in another process from that process. |
 | `r` | Resume a download from Queue. For uploads and forwards, rerun the original `tdln up` or `tdln fwd` command. |
 | `R` | Refresh the focused chat list or media pane in Chats, rerun diagnostics in Network, or refresh tasks, history and accounts in the other views. Tasks and history refresh about once per second, as do metrics while Network is open. |

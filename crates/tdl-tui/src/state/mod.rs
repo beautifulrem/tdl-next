@@ -47,6 +47,7 @@ pub struct TuiApp {
     pub(crate) qr_poll_token: u64,
     pub filter_active: bool,
     pub filter_query: String,
+    pub(crate) media_filter_query: String,
     pub auth_modal: Option<AuthModal>,
     pub status: Option<StatusBanner>,
     /// A newer release on offer; it outlives account switches.
@@ -128,6 +129,7 @@ impl TuiApp {
             show_help: false,
             filter_active: false,
             filter_query: String::new(),
+            media_filter_query: String::new(),
             auth_modal: None,
             status: None,
             update: None,
@@ -178,6 +180,7 @@ impl TuiApp {
         if view != self.active_view {
             self.filter_active = false;
             self.filter_query.clear();
+            self.media_filter_query.clear();
             self.fx.view_changed();
         }
         self.active_view = view;
@@ -203,6 +206,7 @@ impl TuiApp {
         self.external_transfer_samples.clear();
         self.history.clear();
         self.dialogs.clear();
+        self.media_filter_query.clear();
         self.dialogs_loading = loading_dialogs;
         self.dialogs_error = None;
         self.chats_focus = ChatsPaneFocus::ChatsList;

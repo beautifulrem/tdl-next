@@ -77,7 +77,7 @@ impl TuiApp {
         match key.code {
             KeyCode::Esc => {
                 self.filter_active = false;
-                self.filter_query.clear();
+                self.active_filter_mut().clear();
                 self.clamp_active_selection();
             }
             KeyCode::Enter => {
@@ -85,7 +85,7 @@ impl TuiApp {
                 self.clamp_active_selection();
             }
             KeyCode::Backspace => {
-                self.filter_query.pop();
+                self.active_filter_mut().pop();
                 self.clamp_active_selection();
             }
             KeyCode::Char(ch)
@@ -93,7 +93,7 @@ impl TuiApp {
                     .modifiers
                     .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
-                self.filter_query.push(ch);
+                self.active_filter_mut().push(ch);
                 self.clamp_active_selection();
             }
             _ => {}
@@ -119,8 +119,8 @@ impl TuiApp {
                 None
             }
             KeyCode::Esc => {
-                if !self.filter_query.is_empty() {
-                    self.filter_query.clear();
+                if !self.active_filter().is_empty() {
+                    self.active_filter_mut().clear();
                     self.clamp_active_selection();
                 } else {
                     self.show_transfer_detail = false;
@@ -321,7 +321,7 @@ impl TuiApp {
             return false;
         }
         if self.filter_active {
-            self.filter_query.push_str(&clean);
+            self.active_filter_mut().push_str(&clean);
             self.clamp_active_selection();
             return true;
         }
@@ -457,11 +457,10 @@ impl TuiApp {
         if !entry.loaded || entry.loading || entry.error.is_some() {
             return None;
         }
-        let media_msgs = entry.media_messages();
-        let msg = media_msgs.get(self.media_selected)?;
+        let msg = self.filtered_media(entry).nth(self.media_selected)?;
         Some(UiCommand::StartMediaDownload {
             peer_title: entry.dialog.title.clone(),
-            message: Box::new((*msg).clone()),
+            message: Box::new(msg.clone()),
         })
     }
 }

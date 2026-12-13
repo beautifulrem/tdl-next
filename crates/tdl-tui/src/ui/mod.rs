@@ -226,7 +226,7 @@ fn render_footer(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
         let hints = kit::key_hints(theme, &[("Enter", "keep"), ("Esc", "clear")], width / 2);
         let budget = width.saturating_sub(hints.width() + 4);
         let query = tail_to_width(
-            &format!("{}▏", sanitize_single_line(&app.filter_query)),
+            &format!("{}▏", sanitize_single_line(app.active_filter())),
             budget.saturating_sub(2),
         );
         let pad = width.saturating_sub(2 + display_width(&query) + hints.width());
@@ -243,12 +243,12 @@ fn render_footer(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
     let help = kit::key_hints(theme, &[("?", "help")], width);
     // A kept filter stays visible next to toasts so the list size makes sense.
     let mut left = Line::default();
-    if !app.filter_query.is_empty() {
+    if !app.active_filter().is_empty() {
         left.spans.push(Span::styled("/", theme.key));
         left.spans.push(Span::styled(
             format!(
                 "{}   ",
-                truncate_to_width(&sanitize_single_line(&app.filter_query), 16)
+                truncate_to_width(&sanitize_single_line(app.active_filter()), 16)
             ),
             theme.base,
         ));

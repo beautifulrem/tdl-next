@@ -7,10 +7,45 @@ use crate::config::TuiView;
 
 use super::TuiApp;
 use super::types::{
-    AccountEntry, ChatEntry, ChatsPaneFocus, stored_progress, task_label, task_name,
+    AccountEntry, ChatEntry, ChatsPaneFocus, message_media_name, stored_progress, task_label,
+    task_name,
 };
 
 impl TuiApp {
+    fn media_focused(&self) -> bool {
+        self.active_view == TuiView::Chats && self.chats_focus == ChatsPaneFocus::MediaList
+    }
+
+    pub(crate) fn active_filter(&self) -> &str {
+        if self.media_focused() {
+            &self.media_filter_query
+        } else {
+            &self.filter_query
+        }
+    }
+
+    pub(crate) fn active_filter_mut(&mut self) -> &mut String {
+        if self.media_focused() {
+            &mut self.media_filter_query
+        } else {
+            &mut self.filter_query
+        }
+    }
+
+    /// Keep rendering, navigation and download actions on the same rows.
+    pub(crate) fn filtered_media<'a>(
+        &self,
+        entry: &'a ChatEntry,
+    ) -> impl Iterator<Item = &'a tdl_protocol::MessageSummary> + 'a {
+        let q = self.media_filter_query.trim().to_ascii_lowercase();
+        entry.messages.iter().filter(move |msg| {
+            msg.media.is_some()
+                && (q.is_empty()
+                    || contains_ascii_ci(&message_media_name(msg), &q)
+                    || format!("#{}", msg.id).contains(&q))
+        })
+    }
+
     /// Active transfers shown in View 1 (`Transfers`), sorted deterministically and filtered.
     pub fn filtered_active_transfers(&self) -> Vec<TaskProgressSnapshot> {
         let q = self.filter_query.trim().to_ascii_lowercase();
@@ -208,9 +243,7 @@ impl TuiApp {
                 .filter(|d| dialog_matches_query(d, q_lower))
                 .nth(self.chats_selected)
         };
-        entry.map_or(0, |d| {
-            d.messages.iter().filter(|m| m.media.is_some()).count()
-        })
+        entry.map_or(0, |d| self.filtered_media(d).count())
     }
 
     fn task_matches_filter(&self, q_lower: &str, id: TransferId, state: TransferState) -> bool {

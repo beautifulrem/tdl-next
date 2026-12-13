@@ -174,7 +174,9 @@ fn draw_media(
         || "Media".to_string(),
         |e| format!("Media · {}", sanitize_single_line(&e.dialog.title)),
     );
-    let media = entry.map(ChatEntry::media_messages).unwrap_or_default();
+    let media: Vec<_> = entry
+        .map(|d| app.filtered_media(d).collect())
+        .unwrap_or_default();
     let count = entry.filter(|e| e.loaded).map(|_| media.len());
     let Some(inner) = kit::render_panel(frame, theme, area, &title, count, focused) else {
         return (None, 0);
@@ -210,6 +212,16 @@ fn draw_media(
     }
 
     if media.is_empty() {
+        if !app.media_filter_query.trim().is_empty() {
+            let clear = if focused {
+                ("Esc", "clear filter")
+            } else {
+                ("l", "focus files")
+            };
+            let hint = kit::key_hints(theme, &[clear], w).centered();
+            kit::empty_state(frame, list_area, &app.fx, theme, "No matching files.", hint);
+            return (None, 0);
+        }
         let headline = format!("No files in the last {} messages.", entry.messages.len());
         let reload_key = if focused { "R" } else { "Enter" };
         let hint = kit::key_hints(theme, &[(reload_key, "reload")], w).centered();

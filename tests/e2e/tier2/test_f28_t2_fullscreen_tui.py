@@ -12,7 +12,8 @@ import pytest
 from harness.fixtures import TdataAccount, make_deterministic_bytes, write_tdata
 from harness.mock_dc_client import MultiDcMockCluster
 from harness.pty_driver import PtySession
-from helpers_cluster import bootstrap_authenticated_cluster, free_tcp_port
+from helpers_cluster import bootstrap_authenticated_cluster, free_tcp_port, sha256_file
+from helpers_media import non_part_files
 from helpers_pty import (
     has_high_color_sgr,
     has_sgr_color,
@@ -56,6 +57,52 @@ def _assert_tui_frame_layout_intact(
             f"Expected intact view header/tab on a single row:\n{txt}"
         )
     return lines
+
+
+def test_media_filter_downloads_only_the_matching_file(
+    tdl_bin: Path, runner, sandbox
+) -> None:
+    output = sandbox.workdir / "filtered"
+    with MultiDcMockCluster() as cluster:
+        wanted, _ = seed_download_files(
+            cluster, [(11, "keep.MP4", 8192, 2801), (12, "other.pdf", 4096, 2802)]
+        )
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        with PtySession(
+            [
+                str(tdl_bin),
+                "tui",
+                "--view",
+                "chats",
+                "--no-animation",
+                "-d",
+                str(output),
+            ],
+            env=make_clean_pty_env(sandbox, env),
+            cwd=sandbox.workdir,
+            cols=130,
+            rows=30,
+        ) as tui:
+            tui.read_until("Not loaded yet.", timeout=10, on_screen=True)
+            tui.send_key("Enter")
+            tui.read_until("other.pdf", timeout=10, on_screen=True)
+            tui.send_key("l")
+            tui.read_until(r"d\s+download", timeout=5, on_screen=True)
+            tui.send("/mp4")
+            tui.read_until("mp4▏", timeout=5, on_screen=True)
+            tui.send_key("Enter")
+            tui.read_until(r"d\s+download", timeout=5, on_screen=True)
+            frame = tui.screen.text()
+            assert "keep.MP4" in frame and "other.pdf" not in frame
+            tui.send_key("d")
+            deadline = time.monotonic() + 10
+            while not non_part_files(output):
+                assert time.monotonic() < deadline, tui.screen.text()
+                tui.drain(idle_ms=50, max_s=0.2)
+            tui.send_key("q")
+            assert tui.wait(timeout=5) == 0
+        (downloaded,) = non_part_files(output)
+        assert sha256_file(downloaded) == wanted.sha256
 
 
 @pytest.mark.parametrize("media", [False, True])

@@ -1281,6 +1281,72 @@ fn qr_modal_renders_scannable_qr_and_countdown() {
 }
 
 #[test]
+fn media_filter_keeps_the_selected_chat_and_downloads_the_visible_row() {
+    let mut app = seed_rich_app(TuiTheme::from_mode(TuiColorMode::Mono));
+    app.set_view(TuiView::Chats);
+    for (id, name) in [(20, "video.mp4"), (30, "clip.MP4")] {
+        let mut msg = app.dialogs[0].messages[0].clone();
+        msg.id = id;
+        msg.media.as_mut().expect("attachment").file_name = Some(name.into());
+        app.dialogs[0].messages.push(msg);
+    }
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).expect("term");
+    app.handle_key(key(KeyCode::Char('/')));
+    assert!(app.handle_paste("testchannel"));
+    app.handle_key(key(KeyCode::Enter));
+    app.handle_key(key(KeyCode::Right));
+    app.handle_key(key(KeyCode::Char('/')));
+    for ch in "mp4".chars() {
+        app.handle_key(key(KeyCode::Char(ch)));
+    }
+    app.handle_key(key(KeyCode::Enter));
+    terminal
+        .draw(|f| render(f, &mut app))
+        .expect("filtered media");
+    let text = buffer_lines(terminal.backend().buffer()).join("\n");
+    assert!(
+        text.contains("Test Channel") && text.contains("video.mp4") && text.contains("clip.MP4"),
+        "{text}"
+    );
+    assert!(!text.contains("テスト.bin"));
+    app.handle_key(key(KeyCode::End));
+    assert_eq!(app.media_selected, 1);
+    assert!(matches!(app.handle_key(key(KeyCode::Char('d'))),
+        Some(UiCommand::StartMediaDownload { message, .. }) if message.id == 30));
+    let list = app.hitboxes.secondary_list_area.expect("visible files");
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: list.x,
+        row: list.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(matches!(app.handle_key(key(KeyCode::Enter)),
+        Some(UiCommand::StartMediaDownload { message, .. }) if message.id == 20));
+    app.handle_key(key(KeyCode::Esc));
+    assert_eq!(app.filter_query, "testchannel");
+    app.handle_key(key(KeyCode::Char('/')));
+    assert!(app.handle_paste("#30"));
+    app.handle_key(key(KeyCode::Enter));
+    assert!(matches!(app.handle_key(key(KeyCode::Enter)),
+        Some(UiCommand::StartMediaDownload { message, .. }) if message.id == 30));
+    app.handle_key(key(KeyCode::Esc));
+    app.handle_key(key(KeyCode::Char('/')));
+    assert!(app.handle_paste("no match"));
+    app.handle_key(key(KeyCode::Enter));
+    terminal
+        .draw(|f| render(f, &mut app))
+        .expect("empty filter");
+    let text = buffer_lines(terminal.backend().buffer()).join("\n");
+    assert!(text.contains("No matching files.") && text.contains("Test Channel"));
+    assert!(app.handle_key(key(KeyCode::Char('d'))).is_none());
+    app.set_view(TuiView::Queue);
+    app.set_view(TuiView::Chats);
+    app.handle_key(key(KeyCode::Right));
+    assert!(matches!(app.handle_key(key(KeyCode::Enter)),
+        Some(UiCommand::StartMediaDownload { message, .. }) if message.id == 10));
+}
+
+#[test]
 fn chats_media_ids_use_dynamic_width_for_large_ids() {
     let mut app = seed_rich_app(TuiTheme::from_mode(TuiColorMode::Color));
     app.dialogs[0].messages[0].id = 1_234_567;
