@@ -27,6 +27,30 @@ impl EngineHandle {
         std::sync::Arc::downgrade(&self.inner)
     }
 
+    /// Link a request to engine shutdown even if its caller created a separate token.
+    /// Let the service finish its cancellation path, including pending delivery receipts.
+    pub(super) async fn run_service<T, F: Future<Output = Result<T, EngineError>>>(
+        &self,
+        caller: &CancelToken,
+        start: impl FnOnce(CancelToken) -> F,
+    ) -> Result<T, EngineError> {
+        let cancel = self.cancel_token();
+        if cancel.is_cancelled() || caller.is_cancelled() {
+            return Err(EngineError::Canceled);
+        }
+        let _cancel_on_drop = cancel.drop_guard_ref();
+        let service = start(cancel.clone());
+        tokio::pin!(service);
+        tokio::select! {
+            biased;
+            () = caller.cancelled() => {
+                cancel.cancel();
+                service.await
+            }
+            result = &mut service => result,
+        }
+    }
+
     /// Executes the headless `dl` pipeline (URLs, JSON exports, `--group`, filters, templates,
     /// `--rewrite-ext`, post-rewrite `--skip-same`, `--continue`/`--restart`, takeout).
     pub async fn submit_download(
@@ -34,10 +58,13 @@ impl EngineHandle {
         opts: DownloadOptions,
         cancel: CancelToken,
     ) -> Result<DownloadSummary, EngineError> {
-        let _locks = self
-            .acquire_transfer_locks(&opts.namespace, &cancel)
-            .await?;
-        crate::services::dl::submit_download(self, opts, cancel, None).await
+        self.run_service(&cancel, |cancel| async move {
+            let _locks = self
+                .acquire_transfer_locks(&opts.namespace, &cancel)
+                .await?;
+            crate::services::dl::submit_download(self, opts, cancel, None).await
+        })
+        .await
     }
 
     /// Resolves messages and checks destinations without starting or resetting transfers.
@@ -49,13 +76,16 @@ impl EngineHandle {
         opts: DownloadOptions,
         cancel: CancelToken,
     ) -> Result<(Vec<DownloadPreviewItem>, DownloadSummary), EngineError> {
-        self.validate_transfer_namespace(&opts.namespace)?;
-        self.ensure_current_session().await?;
-        let mut items = Vec::new();
-        let summary =
-            crate::services::dl::submit_download(self, opts, cancel, Some(&mut items)).await?;
-        self.ensure_current_session().await?;
-        Ok((items, summary))
+        self.run_service(&cancel, |cancel| async move {
+            self.validate_transfer_namespace(&opts.namespace)?;
+            self.ensure_current_session().await?;
+            let mut items = Vec::new();
+            let summary =
+                crate::services::dl::submit_download(self, opts, cancel, Some(&mut items)).await?;
+            self.ensure_current_session().await?;
+            Ok((items, summary))
+        })
+        .await
     }
 
     /// Resolves `dl` sources into a [`ServeSession`], retaining any active [`crate::TakeoutLease`] for `tdl-serve`.
@@ -65,7 +95,10 @@ impl EngineHandle {
         takeout: bool,
         cancel: &CancelToken,
     ) -> Result<ServeSession, EngineError> {
-        crate::services::dl::prepare_serve_session(self, sources, takeout, cancel).await
+        self.run_service(cancel, |cancel| async move {
+            crate::services::dl::prepare_serve_session(self, sources, takeout, &cancel).await
+        })
+        .await
     }
 
     /// Executes the headless `up` pipeline (directory walk, `.thumb` pairing/validation, MP4 metadata,
@@ -75,10 +108,13 @@ impl EngineHandle {
         opts: UploadOptions,
         cancel: CancelToken,
     ) -> Result<UploadSummary, EngineError> {
-        let _locks = self
-            .acquire_transfer_locks(&opts.namespace, &cancel)
-            .await?;
-        crate::services::up::submit_upload(self, opts, cancel, None).await
+        self.run_service(&cancel, |cancel| async move {
+            let _locks = self
+                .acquire_transfer_locks(&opts.namespace, &cancel)
+                .await?;
+            crate::services::up::submit_upload(self, opts, cancel, None).await
+        })
+        .await
     }
 
     /// Resolves batches and checks idempotency without uploading, sending, or removing
@@ -89,13 +125,16 @@ impl EngineHandle {
         opts: UploadOptions,
         cancel: CancelToken,
     ) -> Result<(Vec<UploadPreviewItem>, UploadSummary), EngineError> {
-        self.validate_transfer_namespace(&opts.namespace)?;
-        self.ensure_current_session().await?;
-        let mut items = Vec::new();
-        let summary =
-            crate::services::up::submit_upload(self, opts, cancel, Some(&mut items)).await?;
-        self.ensure_current_session().await?;
-        Ok((items, summary))
+        self.run_service(&cancel, |cancel| async move {
+            self.validate_transfer_namespace(&opts.namespace)?;
+            self.ensure_current_session().await?;
+            let mut items = Vec::new();
+            let summary =
+                crate::services::up::submit_upload(self, opts, cancel, Some(&mut items)).await?;
+            self.ensure_current_session().await?;
+            Ok((items, summary))
+        })
+        .await
     }
 
     /// Executes the headless `forward` pipeline (`direct` -> `clone` fallback, `--edit`, `--dry-run`,
@@ -105,17 +144,20 @@ impl EngineHandle {
         opts: ForwardOptions,
         cancel: CancelToken,
     ) -> Result<ForwardSummary, EngineError> {
-        if opts.dry_run {
-            self.validate_transfer_namespace(&opts.namespace)?;
-            self.ensure_current_session().await?;
-            let summary = crate::services::forward::submit_forward(self, opts, cancel).await?;
-            self.ensure_current_session().await?;
-            return Ok(summary);
-        }
-        let _locks = self
-            .acquire_transfer_locks(&opts.namespace, &cancel)
-            .await?;
-        crate::services::forward::submit_forward(self, opts, cancel).await
+        self.run_service(&cancel, |cancel| async move {
+            if opts.dry_run {
+                self.validate_transfer_namespace(&opts.namespace)?;
+                self.ensure_current_session().await?;
+                let summary = crate::services::forward::submit_forward(self, opts, cancel).await?;
+                self.ensure_current_session().await?;
+                return Ok(summary);
+            }
+            let _locks = self
+                .acquire_transfer_locks(&opts.namespace, &cancel)
+                .await?;
+            crate::services::forward::submit_forward(self, opts, cancel).await
+        })
+        .await
     }
 
     async fn chat_query<T, F: Future<Output = Result<T, ProtocolError>>>(
@@ -123,17 +165,20 @@ impl EngineHandle {
         cancel: &CancelToken,
         op: impl Fn() -> F,
     ) -> Result<T, EngineError> {
-        // A different process may replace the account during a flood wait.
-        // Check after each wait and only retry errors from the protocol.
-        let result = crate::services::retry_on_flood(self, cancel, || async {
-            if let Err(err) = self.ensure_current_session().await {
-                return Ok(Err(err));
-            }
-            op().await.map(Ok)
+        self.run_service(cancel, |cancel| async move {
+            // A different process may replace the account during a flood wait.
+            // Check after each wait and only retry errors from the protocol.
+            let result = crate::services::retry_on_flood(self, &cancel, || async {
+                if let Err(err) = self.ensure_current_session().await {
+                    return Ok(Err(err));
+                }
+                op().await.map(Ok)
+            })
+            .await??;
+            self.ensure_current_session().await?;
+            Ok(result)
         })
-        .await??;
-        self.ensure_current_session().await?;
-        Ok(result)
+        .await
     }
 
     /// Lists dialogs without eagerly fetching each forum's topics.
@@ -171,10 +216,13 @@ impl EngineHandle {
         &self,
         cancel: &CancelToken,
     ) -> Result<Vec<ChatDialogRecord>, EngineError> {
-        self.ensure_current_session().await?;
-        let chats = crate::services::chat::list_chats(self, cancel).await?;
-        self.ensure_current_session().await?;
-        Ok(chats)
+        self.run_service(cancel, |cancel| async move {
+            self.ensure_current_session().await?;
+            let chats = crate::services::chat::list_chats(self, &cancel).await?;
+            self.ensure_current_session().await?;
+            Ok(chats)
+        })
+        .await
     }
 
     /// Streams chat history/replies to an atomic JSON export (`time`/`id`/`last`, `--topic`/`--reply`,
@@ -184,10 +232,13 @@ impl EngineHandle {
         opts: ChatExportOptions,
         cancel: CancelToken,
     ) -> Result<ChatExportSummary, EngineError> {
-        let _locks = self
-            .acquire_transfer_locks(&self.config().app.namespace, &cancel)
-            .await?;
-        crate::services::chat::export_chat(self, opts, &cancel).await
+        self.run_service(&cancel, |cancel| async move {
+            let _locks = self
+                .acquire_transfer_locks(&self.config().app.namespace, &cancel)
+                .await?;
+            crate::services::chat::export_chat(self, opts, &cancel).await
+        })
+        .await
     }
 
     /// Exports chat/channel participant buckets (`users`, `admins`, `kicked`, `banned`, `bots`),
@@ -197,10 +248,13 @@ impl EngineHandle {
         opts: ChatUsersOptions,
         cancel: CancelToken,
     ) -> Result<ChatUsersSummary, EngineError> {
-        let _locks = self
-            .acquire_transfer_locks(&self.config().app.namespace, &cancel)
-            .await?;
-        crate::services::chat::export_users(self, opts, &cancel).await
+        self.run_service(&cancel, |cancel| async move {
+            let _locks = self
+                .acquire_transfer_locks(&self.config().app.namespace, &cancel)
+                .await?;
+            crate::services::chat::export_users(self, opts, &cancel).await
+        })
+        .await
     }
 
     /// Returns the NTP clock offset in milliseconds measured at startup, if configured.

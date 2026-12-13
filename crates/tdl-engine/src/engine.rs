@@ -555,8 +555,8 @@ impl EngineHandle {
     /// Cancels active transfers, finishes any active takeout session, flushes storage,
     /// and shuts down storage if this is the last handle.
     pub async fn shutdown(self) -> Result<(), EngineError> {
-        self.persist_resolved_peers().await;
         self.inner.root_cancel.cancel();
+        self.persist_resolved_peers().await;
 
         // Give in-process tasks a bounded window to unwind after cancellation before
         // finishing takeout and flushing storage.

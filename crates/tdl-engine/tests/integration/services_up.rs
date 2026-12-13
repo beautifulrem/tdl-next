@@ -5,14 +5,105 @@ use std::time::{Duration, UNIX_EPOCH};
 use crate::common::{minimal_jpeg_bytes, minimal_png_bytes, setup_engine, synthetic_mp4_bytes};
 use tdl_core::AppConfig;
 use tdl_engine::{
-    ChatExportOptions, ChatExportType, EngineError, EngineEvent, ForwardMode, ForwardOptions,
-    UploadOptions,
+    CancelToken, ChatExportOptions, ChatExportType, EngineError, EngineEvent, ForwardMode,
+    ForwardOptions, UploadOptions,
 };
 use tdl_protocol::{MtprotoBackend, PeerIdKind};
 use tdl_testkit::{
     GenericFaultAction, GenericFaultRule, MockChannelSpec, MockMessageExtras, MockMessageSpec,
     MockTelegramCluster,
 };
+
+#[tokio::test]
+async fn stopped_engine_cannot_forward_with_an_independent_token() {
+    let cluster = MockTelegramCluster::start().await;
+    cluster.seed_default_e2e().await;
+    let (_tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    engine.clone().shutdown().await.expect("shutdown");
+    cluster.clear_audit_log().await;
+    let result = engine
+        .submit_forward(
+            ForwardOptions {
+                from: vec!["https://t.me/testchannel/10".into()],
+                mode: ForwardMode::Direct,
+                ..Default::default()
+            },
+            CancelToken::new(),
+        )
+        .await;
+    assert!(
+        cluster.sent_records().await.is_empty(),
+        "sent after shutdown"
+    );
+    assert!(matches!(result, Err(EngineError::Canceled)), "{result:?}");
+    assert!(cluster.audit_log().await.is_empty());
+    backend.shutdown().await;
+}
+
+#[tokio::test]
+async fn shutdown_stops_a_forward_waiting_with_an_independent_token() {
+    let cluster = MockTelegramCluster::start().await;
+    cluster.seed_default_e2e().await;
+    let (_tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    cluster
+        .faults
+        .update(|f| f.next_forward_flood_waits = vec![(1, false)])
+        .await;
+    let mut events = engine.subscribe();
+    let caller = CancelToken::new();
+    let send = engine.submit_forward(
+        ForwardOptions {
+            from: vec!["https://t.me/testchannel/10".into()],
+            mode: ForwardMode::Direct,
+            ..Default::default()
+        },
+        caller.clone(),
+    );
+    tokio::pin!(send);
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            tokio::select! {
+                ev = events.recv() => if matches!(ev.expect("event"), EngineEvent::RateLimitWait { .. }) {
+                    break;
+                },
+                res = &mut send => panic!("forward did not wait: {res:?}"),
+            }
+        }
+        engine.clone().shutdown().await.expect("shutdown");
+        let result = send.await;
+        assert!(cluster.sent_records().await.is_empty(), "retried after shutdown");
+        assert!(matches!(result, Err(EngineError::Canceled)), "{result:?}");
+        assert!(!caller.is_cancelled());
+    }).await.expect("cancel the forward");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
+async fn stopped_engine_cannot_remove_a_previously_delivered_source() {
+    let cluster = MockTelegramCluster::start().await;
+    cluster.seed_default_e2e().await;
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let path = tmp.path().join("delivered.bin");
+    std::fs::write(&path, b"keep me").expect("source");
+    let opts = |remove| UploadOptions {
+        paths: vec![path.clone()],
+        chat: Some("testchannel".into()),
+        remove,
+        ..Default::default()
+    };
+    let uploaded = engine
+        .submit_upload(opts(false), CancelToken::new())
+        .await
+        .expect("deliver");
+    assert_eq!(uploaded.uploaded.len(), 1);
+    engine.clone().shutdown().await.expect("shutdown");
+    let result = engine.submit_upload(opts(true), CancelToken::new()).await;
+    assert!(path.exists(), "source removed after shutdown");
+    assert_eq!(std::fs::read(path).expect("source"), b"keep me");
+    assert!(matches!(result, Err(EngineError::Canceled)), "{result:?}");
+    assert_eq!(cluster.sent_records().await.len(), 1);
+    backend.shutdown().await;
+}
 
 #[tokio::test]
 async fn up_photo_over_10mib_fails_fast_before_upload() {
