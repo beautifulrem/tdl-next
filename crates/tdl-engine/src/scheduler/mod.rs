@@ -8,7 +8,7 @@ pub use resume::plan_gap_chunks;
 pub(crate) use resume::{now_unix_ms, same_download_payload, select_matching_media};
 pub(crate) use upload::{UploadChecks, select_upload_part_size};
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -488,6 +488,28 @@ impl TransferKernel {
         })
     }
 
+    pub(crate) async fn legacy_partial_matches(
+        &self,
+        id: TransferId,
+        path: &Path,
+    ) -> Result<bool, EngineError> {
+        // A shared, user-visible name and a matching length cannot establish
+        // ownership. Reconciliation also clears the CRC on a mismatch.
+        let Some((bitmap, Some(crc))) = self.storage.get_bitmap_with_crc(id).await? else {
+            return Ok(false);
+        };
+        if !bitmap.contains_range(0, bitmap.total_size().min(4096)) {
+            return Ok(false);
+        }
+        let path = path.to_owned();
+        tokio::task::spawn_blocking(move || {
+            tdl_storage::try_validate_part_for_resume(&path, &bitmap, Some(crc))
+        })
+        .await
+        .map_err(|e| EngineError::Io(format!("validate legacy partial: {e}")))?
+        .map_err(EngineError::from)
+    }
+
     async fn prepare_download_claim(
         &self,
         req: &KernelDownloadRequest,
@@ -503,6 +525,20 @@ impl TransferKernel {
             &req.namespace,
             req.restart,
         )?;
+        // The path was reserved before waiting for a task slot. A file
+        // outside our private naming scheme may have changed in the meantime.
+        let part = paths.part_path.as_path();
+        let legacy = !crate::disk::is_private_staging(id, part);
+        if legacy
+            && (existing.as_ref().is_none_or(|task| {
+                task.state.is_terminal() || task.staging_path.as_deref() != Some(part)
+            }) || !self.legacy_partial_matches(id, part).await?)
+        {
+            return Err(EngineError::UnsafePath(format!(
+                "legacy staging file '{}' changed while queued",
+                part.display()
+            )));
+        }
         if !req.restart
             && let Some(mut existing) = existing
         {
@@ -527,11 +563,15 @@ impl TransferKernel {
             existing.staging_path = Some(paths.part_path.as_path().to_path_buf());
             existing.updated_at_ms = now_ms;
 
-            let resume_valid = if known_size > 0
-                && same_payload
-                && same_staging
-                && stored_bm.total_size() == known_size
+            let resume_valid = if known_size == 0
+                || !same_payload
+                || !same_staging
+                || stored_bm.total_size() != known_size
             {
+                false
+            } else if legacy {
+                true
+            } else {
                 let part_path = paths.part_path.as_path().to_path_buf();
                 let bm_check = stored_bm.clone();
                 tokio::task::spawn_blocking(move || {
@@ -546,8 +586,6 @@ impl TransferKernel {
                 })
                 .await
                 .map_err(|e| EngineError::Io(format!("validate part task panicked: {e}")))??
-            } else {
-                false
             };
 
             let part_header_crc32 = if resume_valid {

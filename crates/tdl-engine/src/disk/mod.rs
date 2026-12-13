@@ -115,8 +115,12 @@ pub struct StagingPaths {
     pub final_path: SafePath,
 }
 
-pub(crate) fn private_part_name(task_id: TransferId) -> String {
+fn private_part_name(task_id: TransferId) -> String {
     format!(".tdln.{}.part", task_id.as_uuid().simple())
+}
+
+pub(crate) fn is_private_staging(id: TransferId, part: &Path) -> bool {
+    part.file_name().and_then(|s| s.to_str()) == Some(private_part_name(id).as_str())
 }
 
 /// Resolves safe, containment-checked destination and task-isolated `.part` staging paths.

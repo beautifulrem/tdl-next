@@ -11,7 +11,7 @@ use super::{
     EngineInner, TaskControl, TaskTransitionGuard,
 };
 use crate::CancelToken;
-use crate::disk::{DestCollisionKey, StagingPaths, dest_collision_key};
+use crate::disk::{DestCollisionKey, StagingPaths, dest_collision_key, is_private_staging};
 use crate::error::EngineError;
 use crate::scheduler::{
     KernelDownloadRequest, KernelDownloadResult, KernelUploadRequest, UploadedFileHandle,
@@ -702,29 +702,7 @@ impl EngineHandle {
         {
             return Ok(false);
         }
-        self.legacy_partial_matches(id, path).await
-    }
-
-    async fn legacy_partial_matches(
-        &self,
-        id: TransferId,
-        path: &Path,
-    ) -> Result<bool, EngineError> {
-        // A shared, user-visible name and a matching length cannot establish
-        // ownership. Reconciliation also clears the CRC on a mismatch.
-        let Some((bitmap, Some(crc))) = self.storage().get_bitmap_with_crc(id).await? else {
-            return Ok(false);
-        };
-        if !bitmap.contains_range(0, bitmap.total_size().min(4096)) {
-            return Ok(false);
-        }
-        let path = path.to_owned();
-        tokio::task::spawn_blocking(move || {
-            tdl_storage::try_validate_part_for_resume(&path, &bitmap, Some(crc))
-        })
-        .await
-        .map_err(|e| EngineError::Io(format!("validate legacy partial: {e}")))?
-        .map_err(EngineError::from)
+        self.inner.kernel.legacy_partial_matches(id, path).await
     }
 
     async fn is_another_output(&self, id: TransferId, path: &Path) -> Result<bool, EngineError> {
@@ -796,6 +774,8 @@ impl EngineHandle {
             });
             if !legacy
                 || !self
+                    .inner
+                    .kernel
                     .legacy_partial_matches(task.id, safe.as_path())
                     .await
                     .unwrap_or(false)
@@ -823,10 +803,6 @@ impl EngineHandle {
             .await;
         }
     }
-}
-
-fn is_private_staging(id: TransferId, part: &Path) -> bool {
-    part.file_name().and_then(|s| s.to_str()) == Some(crate::disk::private_part_name(id).as_str())
 }
 
 /// New tasks store canonical paths. Legacy paths may use the system temp directory's

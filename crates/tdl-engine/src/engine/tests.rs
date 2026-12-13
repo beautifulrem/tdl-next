@@ -925,6 +925,80 @@ async fn unclaimed_transfer_cancel_does_not_mutate_foreign_or_active_tasks() {
 }
 
 #[tokio::test]
+async fn queued_download_cannot_replace_a_legacy_partial_changed_during_the_wait() {
+    for restart in [false, true] {
+        let tmp = tempdir().expect("tempdir");
+        let base = std::fs::canonicalize(tmp.path()).expect("base");
+        let backend = InMemBackend::new(8192);
+        let loc = backend.doc_location(72);
+        let engine = open_in_mem_engine_with(
+            &base.join("state"),
+            AppConfig {
+                limit: 1,
+                ..Default::default()
+            },
+            backend,
+        )
+        .await;
+        let slot = engine
+            .pool()
+            .acquire_task_slot(Some(8192), &engine.cancel_token())
+            .await
+            .expect("hold slot");
+        let part = base.join("queued.bin.part");
+        let mut task = TransferTask::new(Namespace::default(), TransferKind::Download, 8192, 100);
+        let mut req = download_req(task.id, base.clone(), "queued.bin", 8192, loc);
+        req.restart = restart;
+        task.destination = Some(base.join("queued.bin"));
+        task.staging_path = Some(part.clone());
+        task.media = Some(req.media.clone());
+        task.state = TransferState::Paused;
+        task.bitmap.mark_range_done(0, 4096);
+        let original = [6; 4096];
+        std::fs::write(&part, original).expect("seed");
+        engine
+            .storage()
+            .upsert_task_with_crc(
+                &task,
+                Some(tdl_storage::compute_part_header_crc32(&original)),
+            )
+            .await
+            .expect("record");
+
+        let waiter = tokio::spawn({
+            let eng = engine.clone();
+            async move { eng.run_download(req, eng.cancel_token()).await }
+        });
+        wait_until(
+            || engine.pool().small_queue_in_flight() == 2,
+            "download queued",
+        )
+        .await;
+        let changed = [9; 4096];
+        std::fs::write(&part, changed).expect("change during wait");
+        drop(slot);
+        let result = waiter.await.expect("waiter");
+        assert_eq!(
+            std::fs::read(&part).expect("replacement must survive"),
+            changed
+        );
+        assert!(
+            matches!(result, Err(EngineError::UnsafePath(_))),
+            "{result:?}"
+        );
+        let saved = engine
+            .get_task(task.id)
+            .await
+            .expect("lookup")
+            .expect("old task");
+        assert_eq!(saved.state, TransferState::Paused);
+        assert_eq!(saved.bitmap.completed_bytes(), 4096);
+        assert!(!base.join("queued.bin").exists());
+        engine.shutdown().await.expect("shutdown");
+    }
+}
+
+#[tokio::test]
 async fn canceled_slot_waiter_does_not_cancel_or_unlink_concurrently_claimed_task() {
     let tmp = tempdir().expect("tempdir");
     let data_dir = tmp.path().join("state");
