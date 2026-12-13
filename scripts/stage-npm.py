@@ -97,6 +97,15 @@ def check_release_tag(tag: str, version: str) -> None:
         raise ValueError(f"release tag cannot be used as a container tag: {tag!r}")
 
 
+def preview_tag(raw: str, version: str) -> str:
+    """Label a manual dry run of the selected commit."""
+    if raw == "nightly":
+        return raw
+    tag = f"v{normalize_version(raw) if raw else version}"
+    check_release_tag(tag, version)
+    return tag
+
+
 MAX_BINARY_BYTES = 128 * 1024 * 1024
 
 
@@ -330,6 +339,16 @@ def run_self_test() -> None:
     check_platform_tables()
     for version in ("1.2.3", "1.2.3-rc.1"):
         check_release_tag(f"v{version}", version)
+        for label in ("", version, f"v{version}"):
+            assert preview_tag(label, version) == f"v{version}"
+        assert preview_tag("nightly", version) == "nightly"
+    for label in ("1.2.2", "v1.2.2", "latest", "v1.2.3\nother"):
+        try:
+            preview_tag(label, "1.2.3")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"accepted unexpected preview label {label!r}")
     for tag in ("vtest", "v1.2", "1.2.3", "v1.2.4", "v1.2.3-rc.1"):
         try:
             check_release_tag(tag, "1.2.3")
@@ -533,8 +552,12 @@ fi
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", help="Release version or tag (e.g. v0.1.0-rc.1)")
-    parser.add_argument(
+    tags = parser.add_mutually_exclusive_group()
+    tags.add_argument(
         "--check-release-tag", help="Check a pushed tag against Cargo.toml and exit"
+    )
+    tags.add_argument(
+        "--preview-tag", help="Print the validated dry-run tag for this checkout"
     )
     parser.add_argument(
         "--artifacts-dir", type=Path, help="Directory holding release archives"
@@ -556,11 +579,14 @@ def main() -> int:
         run_self_test()
         return 0
 
-    if args.check_release_tag is not None:
+    if args.check_release_tag is not None or args.preview_tag is not None:
         with (REPO_ROOT / "Cargo.toml").open("rb") as manifest:
             version = tomllib.load(manifest)["workspace"]["package"]["version"]
         try:
-            check_release_tag(args.check_release_tag, version)
+            if args.preview_tag is not None:
+                print(preview_tag(args.preview_tag, version))
+            else:
+                check_release_tag(args.check_release_tag, version)
         except ValueError as exc:
             parser.error(str(exc))
         return 0

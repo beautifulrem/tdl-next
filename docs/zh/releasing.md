@@ -20,7 +20,7 @@
 
 ## 发布新版本
 
-1. 更新以下位置的版本号：根目录 `Cargo.toml` 中 `[workspace.package]` 下和 `benches/rust_baseline/Cargo.toml` 中 `[package]` 下的 `version`，`npm/tdl-next/package.json` 中的 `version` 和 `optionalDependencies` 字符串，以及 `.github/workflows/release.yml` 中试运行使用的默认标签（`workflow_dispatch` 输入项和 `INPUT_TAG` 回退值），然后刷新锁文件：
+1. 更新根目录 `Cargo.toml` 中 `[workspace.package]` 下和 `benches/rust_baseline/Cargo.toml` 中 `[package]` 下的 `version`。同步更新 `npm/tdl-next/package.json` 中的 `version` 和 `optionalDependencies`，然后刷新锁文件。
 
    ```sh
    cargo update -w
@@ -43,7 +43,7 @@
 `release.yml` 有三种触发方式：
 - **推送到 `main`（`ci` 成功后经由 `workflow_run` 触发）**：构建经过测试的那个确切提交，用新构建的 5 个平台的压缩包、`tdln_checksums.txt` 和 SLSA 来源证明强制更新滚动的 `nightly` 标签和 GitHub 预发布版本，并推送 `ghcr.io/beautifulrem/tdl-next:edge`。从不触发 `npm-publish.yml`。 正在发布的任务会先运行完毕。若通过 CI 的提交早于现有的 `nightly`，或其工作流与检出时的 `main` 不同，将保留现有标签与发布文件。
 - **推送 `v*` 标签**：发布 GitHub Release、SLSA 来源证明和带版本标签的 GHCR 镜像。包含 `-` 的标签为预发布版。GitHub 的 `latest` 和 GHCR 的 `:latest` 均指向最新稳定版，补发旧版只保留版本标签。仅稳定版 `vX.Y.Z` 触发 `npm-publish.yml`。
-- **手动 `workflow_dispatch`**：以试运行方式执行构建、校验和核对与容器冒烟检查，不发布任何内容。
+- **手动 `workflow_dispatch`** 只对选定的提交执行构建、校验和核对与容器冒烟检查，不发布任何内容。用 `--ref` 选择源码分支或标签。可选的 `tag` 输入用作预演标签，留空时取工作区版本。可以填写该版本（可带 `v` 前缀）或 `nightly`。版本与源码不符时预演会失败。
 
 1. **跨平台构建（`[profile.release]`：`lto = "thin"`、`strip = "symbols"`、`codegen-units = 1`）**：
    - macOS（`aarch64-apple-darwin`、`x86_64-apple-darwin`）和 Windows（`x86_64-pc-windows-msvc`）使用 `cargo build --release --locked --bin tdln` 构建。

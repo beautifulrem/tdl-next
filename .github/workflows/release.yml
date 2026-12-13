@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag or version to build (dry-run when triggered manually)"
+        description: "Dry-run label for the selected ref. Leave blank for its Cargo version, enter the matching version or choose nightly."
         required: false
-        default: "v0.1.6"
+        type: string
   push:
     tags:
       - 'v*'
@@ -87,7 +87,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
         with:
-          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.ref }}
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -190,7 +190,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
         with:
-          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.ref }}
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
           fetch-depth: 0
 
       - name: Compute release metadata
@@ -260,7 +260,7 @@ jobs:
             fi
           else
             MODE="dry-run"
-            TAG="${INPUT_TAG:-v0.1.6}"
+            TAG="$(python3 scripts/stage-npm.py --preview-tag "$INPUT_TAG")"
             TARGET_SHA="$EVENT_SHA"
             if [[ "$TAG" == *-* || "$TAG" == "nightly" ]]; then
               PRERELEASE="true"

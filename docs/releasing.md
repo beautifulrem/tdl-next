@@ -18,7 +18,7 @@ How **tdl-next** (`tdln`) releases are versioned, built, attested, and published
 
 ## Cutting a release
 
-1. Bump `version` under `[workspace.package]` in root `Cargo.toml` and under `[package]` in `benches/rust_baseline/Cargo.toml`, the `version` and `optionalDependencies` strings in `npm/tdl-next/package.json`, and the dry-run tag default in `.github/workflows/release.yml` (the `workflow_dispatch` input and the `INPUT_TAG` fallback), then refresh lockfiles:
+1. Bump `version` under `[workspace.package]` in the root `Cargo.toml` and under `[package]` in `benches/rust_baseline/Cargo.toml`. Update `version` and `optionalDependencies` in `npm/tdl-next/package.json`, then refresh the lockfiles.
 
    ```sh
    cargo update -w
@@ -41,7 +41,7 @@ How **tdl-next** (`tdln`) releases are versioned, built, attested, and published
 `release.yml` runs on three triggers:
 - **Push to `main` (after `ci` succeeds via `workflow_run`):** Builds the exact tested commit, force-updates the rolling `nightly` tag and GitHub Pre-release with fresh 5-platform archives, `tdln_checksums.txt`, and SLSA provenance, and pushes `ghcr.io/beautifulrem/tdl-next:edge`. Never dispatches `npm-publish.yml`. An in-progress publication finishes before another one starts. If the tested commit predates the current nightly or its workflows differ from `main` at checkout, the tag and assets stay unchanged.
 - **Push of a `v*` tag:** Publishes a GitHub Release, SLSA provenance and a versioned GHCR image. Tags containing `-` produce prereleases. The newest published stable version gets both GitHub `latest` and GHCR `:latest`. Older stable versions keep their versioned tags. Only stable `vX.Y.Z` releases trigger `npm-publish.yml`.
-- **Manual `workflow_dispatch`:** Executes build, checksum, and container smoke checks as a dry run without publishing.
+- **Manual `workflow_dispatch`** runs build, checksum and container smoke checks on the selected commit without publishing. Choose the source branch or tag with `--ref`. The optional `tag` input labels the preview and defaults to the workspace version. It accepts that version with or without `v`, or `nightly`. A mismatched version fails the preview.
 
 1. **Cross-platform builds (`[profile.release]`: `lto = "thin"`, `strip = "symbols"`, `codegen-units = 1`):**
    - macOS (`aarch64-apple-darwin`, `x86_64-apple-darwin`) and Windows (`x86_64-pc-windows-msvc`) build with `cargo build --release --locked --bin tdln`.
