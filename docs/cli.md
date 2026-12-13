@@ -212,6 +212,8 @@ tdln fwd --from SOURCE... [OPTIONS]
 | `--drop-captions` | | Strip original media captions. Direct forwarding also requires `--drop-author`. Use `--mode clone` to send a copy. When the combination is invalid, the whole batch stops before sending. |
 | `--progress-jsonl` | | Stream JSON Lines progress and errors on `stderr` (conflicts with `--dry-run`; defaults `stdout` to `--jsonl`). |
 
+A link ending in `?single` selects only that message. A regular link to the same album still selects the whole album unless you use `--single`. Overlapping selections are sent once, even with `--desc`.
+
 ### tdln chat
 
 ```text

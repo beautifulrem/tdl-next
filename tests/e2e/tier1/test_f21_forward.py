@@ -292,9 +292,20 @@ def test_f21_t1_protected_chat_auto_fallback_to_clone(
         assert sha256_bytes(reassemble_uploaded_parts(cluster, fid)) == expected_sha
 
 
-@pytest.mark.parametrize("single", [False, True])
+@pytest.mark.parametrize(
+    ("links", "flags", "expected"),
+    [
+        (["22"], [], [[21, 22, 23]]),
+        (["22"], ["--single"], [[22]]),
+        (["21?single", "22"], [], [[21, 22, 23]]),
+        (["21?single", "22"], ["--desc"], [[23, 22, 21]]),
+        (["23?single", "22"], ["--desc"], [[23, 22, 21]]),
+        (["21?single", "22"], ["--single"], [[21], [22]]),
+        (["21?single", "22?single"], ["--desc"], [[22], [21]]),
+    ],
+)
 def test_f21_t1_album_link_scope_in_preview_and_delivery(
-    runner: TdlRunner, single: bool
+    runner: TdlRunner, links: list[str], flags: list[str], expected: list[list[int]]
 ) -> None:
     with MultiDcMockCluster() as cluster:
         env = bootstrap_authenticated_cluster(runner, cluster)
@@ -308,10 +319,9 @@ def test_f21_t1_album_link_scope_in_preview_and_delivery(
                 size=4096,
                 file_name=f"{msg_id}.bin",
             )
-        args = ["fwd", "--from", "https://t.me/c/2001/22", "--json"]
-        if single:
-            args.append("--single")
-        expected = [[22]] if single else [[21, 22, 23]]
+        args = ["fwd", "--json", *flags]
+        for link in links:
+            args.extend(["--from", f"https://t.me/c/2001/{link}"])
         plan = runner.run([*args, "--dry-run"], env=env, check=True).json()
         assert [item["message_ids"] for item in plan["dry_run_items"]] == expected
         assert not cluster.state.forwarded_messages

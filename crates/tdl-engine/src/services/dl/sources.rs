@@ -244,6 +244,7 @@ pub(crate) async fn fetch_dialog_message_groups(
     }
 
     let mut groups = Vec::new();
+    let mut single_links = Vec::new();
     let mut deleted_ids = Vec::new();
 
     for chunk in req_ids.chunks(100) {
@@ -266,7 +267,13 @@ pub(crate) async fn fetch_dialog_message_groups(
             };
 
             let link_single = single_by_id.get(&req_id).copied().unwrap_or(false);
-            let mut group_msgs = if expand_groups && !link_single && msg.grouped_id.is_some() {
+            // A normal link can still select this item as part of its album,
+            // even if the anchor appears in a later page of requested IDs.
+            if expand_groups && link_single && msg.grouped_id.is_some() {
+                single_links.push(msg);
+                continue;
+            }
+            let mut group_msgs = if expand_groups && msg.grouped_id.is_some() {
                 let mut expanded =
                     expand_grouped_messages(engine, &spec.peer, &msg, takeout_id, cancel).await?;
                 if desc {
@@ -281,6 +288,18 @@ pub(crate) async fn fetch_dialog_message_groups(
             if !group_msgs.is_empty() {
                 groups.push(group_msgs);
             }
+        }
+    }
+
+    if !single_links.is_empty() {
+        for msg in single_links {
+            if seen_messages.insert((spec.peer.kind, spec.peer.id, msg.id)) {
+                groups.push(vec![msg]);
+            }
+        }
+        groups.sort_by_key(|group| group[0].id);
+        if desc {
+            groups.reverse();
         }
     }
 

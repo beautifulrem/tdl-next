@@ -214,6 +214,8 @@ tdln fwd --from SOURCE... [OPTIONS]
 | `--drop-captions` | | 去掉原媒体说明文字。直接转发时需同时指定 `--drop-author`，也可以使用 `--mode clone` 发送副本。参数组合无效时，整批消息均不会发出。 |
 | `--progress-jsonl` | | 在 `stderr` 输出 JSON Lines 进度和错误（与 `--dry-run` 互斥；`stdout` 默认为 `--jsonl`）。 |
 
+以 `?single` 结尾的链接只选中那一条消息。若同时提供同一相册的普通链接，仍会转发整组，除非指定了 `--single`。重叠的消息只发送一次，`--desc` 不改变分组。
+
 ### tdln chat
 
 ```text
