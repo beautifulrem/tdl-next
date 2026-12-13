@@ -436,6 +436,9 @@ impl TransferKernel {
         if first_err.is_some() {
             workers.shutdown().await;
             let _ = self.storage.flush().await;
+            // A worker can commit a part and then be stopped while waiting
+            // for a rate-limit transition to release the progress lock.
+            self.emit_upload_progress(shared, home_dc, true).await;
         }
         first_err
     }
