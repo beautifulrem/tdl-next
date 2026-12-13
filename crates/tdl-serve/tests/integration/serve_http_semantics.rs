@@ -479,22 +479,24 @@ async fn serve_rfc9110_ranges_multi_chunk_multipart_if_range_and_zero_byte_file(
 
     // 4. Closed-end clamped past EOF
     let start_tail = payload.len() - 100;
-    let r_clamp = client
-        .get(format!("{base}/2001/11"))
-        .bearer_auth(&token)
-        .header("Range", format!("bytes={start_tail}-99999999"))
-        .send()
-        .await
-        .expect("clamp");
-    assert_eq!(r_clamp.status(), 206);
-    assert_eq!(
-        r_clamp.headers()["content-range"],
-        format!("bytes {start_tail}-{}/{}", payload.len() - 1, payload.len())
-    );
-    assert_eq!(
-        r_clamp.bytes().await.expect("b").as_ref(),
-        &payload[start_tail..]
-    );
+    for end in ["99999999", "18446744073709551616"] {
+        let r_clamp = client
+            .get(format!("{base}/2001/11"))
+            .bearer_auth(&token)
+            .header("Range", format!("bytes={start_tail}-{end}"))
+            .send()
+            .await
+            .expect("clamp");
+        assert_eq!(r_clamp.status(), 206);
+        assert_eq!(
+            r_clamp.headers()["content-range"],
+            format!("bytes {start_tail}-{}/{}", payload.len() - 1, payload.len())
+        );
+        assert_eq!(
+            r_clamp.bytes().await.expect("b").as_ref(),
+            &payload[start_tail..]
+        );
+    }
 
     // 5. Open-ended and suffix ranges
     let r_open = client

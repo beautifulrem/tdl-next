@@ -111,7 +111,7 @@ fn parse_single_range_spec(spec: &str, total_size: u64) -> Result<Option<ByteRan
         (true, true) => Err(()),
         // Suffix byte range: `bytes=-suffix`
         (true, false) => {
-            let suffix_len = parse_ascii_u64(end_s).ok_or(())?;
+            let suffix_len = parse_saturating_decimal(end_s).ok_or(())?;
             if suffix_len == 0 {
                 return Ok(None);
             }
@@ -123,7 +123,7 @@ fn parse_single_range_spec(spec: &str, total_size: u64) -> Result<Option<ByteRan
         }
         // Open-ended byte range: `bytes=start-`
         (false, true) => {
-            let start = parse_ascii_u64(start_s).ok_or(())?;
+            let start = parse_saturating_decimal(start_s).ok_or(())?;
             Ok((start < total_size).then_some(ByteRange {
                 start,
                 end_inclusive: total_size - 1,
@@ -131,9 +131,11 @@ fn parse_single_range_spec(spec: &str, total_size: u64) -> Result<Option<ByteRan
         }
         // Closed-end byte range: `bytes=start-end`
         (false, false) => {
-            let start = parse_ascii_u64(start_s).ok_or(())?;
-            let end_raw = parse_ascii_u64(end_s).ok_or(())?;
-            if start > end_raw {
+            let start = parse_saturating_decimal(start_s).ok_or(())?;
+            let end_raw = parse_saturating_decimal(end_s).ok_or(())?;
+            // Saturated positions can still describe a reversed range, which
+            // invalidates the whole list even when both lie past EOF.
+            if decimal_key(start_s) > decimal_key(end_s) {
                 return Err(());
             }
             Ok((start < total_size).then_some(ByteRange {
@@ -144,17 +146,53 @@ fn parse_single_range_spec(spec: &str, total_size: u64) -> Result<Option<ByteRan
     }
 }
 
-fn parse_ascii_u64(s: &str) -> Option<u64> {
+fn decimal_key(digits: &str) -> (usize, &str) {
+    let significant = digits.trim_start_matches('0');
+    (significant.len(), significant)
+}
+
+fn parse_saturating_decimal(s: &str) -> Option<u64> {
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    s.parse::<u64>().ok()
+    // RFC 9110 permits arbitrarily long numerals. After digit validation
+    // overflow is the only parse failure, and MAX is beyond every valid index.
+    Some(s.parse::<u64>().unwrap_or(u64::MAX))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn oversized_decimal_positions_are_compared_before_clamping() {
+        for (spec, expected) in [
+            ("7-18446744073709551616", "7-9"),
+            ("-18446744073709551616", "0-9"),
+            ("18446744073709551616-,2-4", "2-4"),
+            ("18446744073709551616-018446744073709551617,2-4", "2-4"),
+            ("0000000000000000000000007-00008", "7-8"),
+        ] {
+            assert_eq!(
+                parse_range_header(Some(&format!("bytes={spec}")), 10, 2),
+                parse_range_header(Some(&format!("bytes={expected}")), 10, 2),
+                "{spec}",
+            );
+        }
+        for spec in [
+            "018446744073709551619-18446744073709551616,2-4",
+            "18446744073709551616-18446744073709551615,2-4",
+            "7-18446744073709551616x",
+            "-+18446744073709551616",
+        ] {
+            assert_eq!(
+                parse_range_header(Some(&format!("bytes={spec}")), 10, 2),
+                RangeOutcome::Unsatisfiable,
+                "{spec}",
+            );
+        }
+    }
 
     #[test]
     fn empty_list_elements_do_not_count_as_requested_ranges() {
