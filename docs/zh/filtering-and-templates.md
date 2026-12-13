@@ -50,7 +50,7 @@ tdln up -p ./mixed_dir -c me --include jpg,jpeg,png --photo --group
 `tdln up` 和 `tdln fwd` 接受原样的 peer 标识（`me`/`self`、`@username`、数字 ID 或链接）、可选的论坛 `--topic <ID>`，以及 Telegram HTML 字符串：
 
 - **`tdln up`**：`-c` / `--chat <PEER>`（默认为 Saved Messages）、`--topic <ID>`（需配合 `--chat`）、`--caption <HTML>`
-- **`tdln fwd`**：`--to <PEER>`（默认为 Saved Messages）、`--topic <ID>`、`--edit <HTML>`（会强制使用 `--mode clone`）
+- **`tdln fwd`** 支持 `--to <PEER>`（默认为 Saved Messages）、`--topic <ID>` 和 `--edit <HTML>`。编辑内容解析后有非空白文字时会切换到 `clone` 模式。如果解析后为空或只有空白，例如 `<b></b>`，则保留原文和所选模式。
 
 ```sh
 tdln up -p ./releases -c -1001234567890 --topic 42 \

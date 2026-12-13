@@ -48,7 +48,7 @@ tdln up -p ./mixed_dir -c me --include jpg,jpeg,png --photo --group
 `tdln up` and `tdln fwd` accept literal peer identifiers (`me`/`self`, `@username`, numeric ID, or link), optional forum `--topic <ID>`, and Telegram HTML strings:
 
 - **`tdln up`**: `-c` / `--chat <PEER>` (default Saved Messages), `--topic <ID>` (requires `--chat`), `--caption <HTML>`
-- **`tdln fwd`**: `--to <PEER>` (default Saved Messages), `--topic <ID>`, `--edit <HTML>` (forces `--mode clone`)
+- **`tdln fwd`** accepts `--to <PEER>` (default Saved Messages), `--topic <ID>` and `--edit <HTML>`. A nonblank edit selects `clone` mode. If the parsed text is empty or whitespace, including an empty tag such as `<b></b>`, the original text and selected mode stay in effect.
 
 ```sh
 tdln up -p ./releases -c -1001234567890 --topic 42 \
