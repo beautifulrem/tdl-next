@@ -144,11 +144,13 @@ fn media_empty_state(
         let hint = kit::key_hints(theme, &[("Enter", "open the selected chat")], w).centered();
         return Some(("Pick a chat to see its files.".to_string(), hint));
     };
-    if entry.loading {
+    if entry.loading && !entry.loaded {
         let headline = format!("{} Loading messages…", tdl_core::brand::spinner(ticks));
         return Some((headline, Line::default()));
     }
-    if let Some(err) = &entry.error {
+    if let Some(err) = &entry.error
+        && !entry.loaded
+    {
         let hint =
             Line::styled(truncate_to_width(&sanitize_single_line(err), w), theme.err).centered();
         return Some(("Couldn't load this chat.".to_string(), hint));
@@ -211,7 +213,55 @@ fn draw_media(
         list_area.height -= 1;
     }
 
+    let fetching = entry.loading || app.scanning_media(entry);
+    let (status, style) = if let Some(error) = &entry.error {
+        (
+            format!("↓ retry · {}", sanitize_single_line(error)),
+            theme.err,
+        )
+    } else if fetching {
+        (
+            format!(
+                "{} Loading older messages… · {} checked · Esc stop",
+                tdl_core::brand::spinner(app.ticks),
+                entry.scanned
+            ),
+            theme.accent,
+        )
+    } else if entry.next_before.is_some() {
+        (
+            format!("↓ more · {} messages checked", entry.scanned),
+            theme.muted,
+        )
+    } else {
+        (
+            format!("End of history · {} messages checked", entry.scanned),
+            theme.muted,
+        )
+    };
+    if list_area.height >= 2 {
+        list_area.height -= 1;
+        let footer = Rect {
+            y: list_area.bottom(),
+            height: 1,
+            ..list_area
+        };
+        frame.render_widget(
+            Paragraph::new(truncate_to_width(&status, w)).style(style),
+            footer,
+        );
+    }
+
     if media.is_empty() {
+        if fetching || entry.error.is_some() {
+            let headline = if fetching {
+                "Looking for files…"
+            } else {
+                "Couldn't load older messages."
+            };
+            kit::empty_state(frame, list_area, &app.fx, theme, headline, Line::default());
+            return (Some(list_area), 0);
+        }
         if !app.media_filter_query.trim().is_empty() {
             let clear = if focused {
                 ("Esc", "clear filter")
@@ -220,13 +270,13 @@ fn draw_media(
             };
             let hint = kit::key_hints(theme, &[clear], w).centered();
             kit::empty_state(frame, list_area, &app.fx, theme, "No matching files.", hint);
-            return (None, 0);
+            return (Some(list_area), 0);
         }
-        let headline = format!("No files in the last {} messages.", entry.messages.len());
+        let headline = format!("No files in the last {} messages.", entry.scanned);
         let reload_key = if focused { "R" } else { "Enter" };
         let hint = kit::key_hints(theme, &[(reload_key, "reload")], w).centered();
         kit::empty_state(frame, list_area, &app.fx, theme, &headline, hint);
-        return (None, 0);
+        return (Some(list_area), 0);
     }
 
     let id_w = media
@@ -296,6 +346,8 @@ mod tests {
             },
             topics: Vec::new(),
             messages: Vec::new(),
+            scanned: 0,
+            next_before: None,
             loaded: false,
             loading: false,
             error: None,

@@ -143,6 +143,10 @@ pub struct ChatEntry {
     pub dialog: DialogSummary,
     pub topics: Vec<ForumTopicSummary>,
     pub messages: Vec<MessageSummary>,
+    /// Number of history entries inspected, including messages without media.
+    pub scanned: usize,
+    /// Exclusive history cursor. None after the last page.
+    pub next_before: Option<i32>,
     pub loaded: bool,
     pub loading: bool,
     pub error: Option<String>,
@@ -259,6 +263,7 @@ pub enum UiCommand {
     CancelTask(TransferId),
     LoadDialogs,
     LoadChatMedia {
+        before: i32,
         peer: PeerRefData,
         is_forum: bool,
     },
@@ -365,6 +370,7 @@ pub enum WorkerUpdate {
         error: Option<String>,
     },
     ChatMediaLoaded {
+        before: i32,
         namespace: Namespace,
         peer: PeerRefData,
         topics: Vec<ForumTopicSummary>,

@@ -240,6 +240,8 @@ fn seed_rich_app(theme: TuiTheme) -> TuiApp {
                 noforwards: false,
                 entities: Vec::new(),
             }],
+            scanned: 0,
+            next_before: None,
             loaded: true,
             loading: false,
             error: None,
@@ -256,6 +258,8 @@ fn seed_rich_app(theme: TuiTheme) -> TuiApp {
             },
             topics: Vec::new(),
             messages: Vec::new(),
+            scanned: 0,
+            next_before: None,
             loaded: false,
             loading: false,
             error: None,
@@ -496,6 +500,7 @@ fn keybindings_mouse_help_filter_chats_and_accounts_interactions() {
     let mut fresh = app.dialogs[0].messages.clone();
     fresh[0].id = 456;
     app.apply_worker_update(WorkerUpdate::ChatMediaLoaded {
+        before: 0,
         namespace: app.active_namespace.clone(),
         peer: app.dialogs[0].dialog.peer.clone(),
         messages: fresh,
@@ -1281,6 +1286,75 @@ fn qr_modal_renders_scannable_qr_and_countdown() {
 }
 
 #[test]
+fn scrolling_media_keeps_cached_rows_and_retries_the_same_cursor() {
+    let mut app = seed_rich_app(TuiTheme::from_mode(TuiColorMode::Mono));
+    app.set_view(TuiView::Chats);
+    app.handle_key(key(KeyCode::Right));
+    let peer = app.dialogs[0].dialog.peer.clone();
+    let mut older = app.dialogs[0].messages[0].clone();
+    let mut text = older.clone();
+    text.media = None;
+    text.id = 7;
+    older.id = 8;
+    let update = |before, messages, error| WorkerUpdate::ChatMediaLoaded {
+        namespace: Namespace::default(),
+        peer: peer.clone(),
+        topics: Vec::new(),
+        messages,
+        error,
+        before,
+    };
+    app.dialogs[0].next_before = Some(10);
+    let mut terminal = Terminal::new(TestBackend::new(120, 20)).expect("terminal");
+    terminal.draw(|f| render(f, &mut app)).expect("draw");
+    let rows = app.hitboxes.secondary_list_area.expect("media area");
+    let cmd = app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: rows.x,
+        row: rows.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(matches!(
+        cmd,
+        Some(UiCommand::LoadChatMedia { before: 10, .. })
+    ));
+    assert!(app.handle_key(key(KeyCode::Down)).is_none());
+    terminal.draw(|f| render(f, &mut app)).expect("draw");
+    let frame = buffer_lines(terminal.backend().buffer()).join("\n");
+    assert!(
+        frame.contains("Loading older") && frame.contains("#10"),
+        "{frame}"
+    );
+    app.apply_worker_update(update(10, vec![], Some("offline".into())));
+    assert_eq!(app.dialogs[0].next_before, Some(10));
+    assert!(matches!(app.handle_key(key(KeyCode::Char('d'))),
+        Some(UiCommand::StartMediaDownload {message,..}) if message.id == 10));
+    assert!(matches!(
+        app.handle_key(key(KeyCode::Down)),
+        Some(UiCommand::LoadChatMedia { before: 10, .. })
+    ));
+    let duplicate = app.dialogs[0].messages[0].clone();
+    app.apply_worker_update(update(
+        10,
+        vec![duplicate, text, older.clone(), older.clone()],
+        None,
+    ));
+    assert_eq!(app.dialogs[0].next_before, Some(7));
+    assert_eq!(app.dialogs[0].messages.len(), 2);
+    assert_eq!(app.dialogs[0].topics.len(), 1);
+    assert_eq!(app.media_selected, 1);
+    assert!(matches!(
+        app.handle_key(key(KeyCode::Down)),
+        Some(UiCommand::LoadChatMedia { before: 7, .. })
+    ));
+    app.apply_worker_update(update(10, vec![], None));
+    assert!(app.dialogs[0].loading);
+    app.apply_worker_update(update(7, vec![older], None));
+    assert!(app.dialogs[0].next_before.is_none());
+    assert!(app.handle_key(key(KeyCode::Down)).is_none());
+}
+
+#[test]
 fn media_filter_keeps_the_selected_chat_and_downloads_the_visible_row() {
     let mut app = seed_rich_app(TuiTheme::from_mode(TuiColorMode::Mono));
     app.set_view(TuiView::Chats);
@@ -1476,7 +1550,7 @@ const GOLDEN: &[&str] = &[
     "mono/Transfers=7342fe36945f11c1",
     "mono/Queue=2830a74bf11883e1",
     "mono/History=bd6612111e4efad1",
-    "mono/Chats=8a75bcd451adf1ef",
+    "mono/Chats=dd525b41ee6d29e0",
     "mono/Network=630fa54b1fb13e38",
     "mono/Accounts=342ea2a61a02bda3",
     "mono/overlays=3a58769c4a3e5079",
@@ -1487,7 +1561,7 @@ const GOLDEN: &[&str] = &[
     "color/Transfers=c180f7faf968e971",
     "color/Queue=c5b78af9459f5569",
     "color/History=feef4251dabfcfe1",
-    "color/Chats=eb6facc6b9a1d21b",
+    "color/Chats=2d315074622caf3a",
     "color/Network=446866ad5b0c7fa2",
     "color/Accounts=75bc33bc9239134d",
     "color/overlays=f1ff85dbbf94d961",
@@ -1498,7 +1572,7 @@ const GOLDEN: &[&str] = &[
     "truecolor/Transfers=715263bd882e6225",
     "truecolor/Queue=ac09b0c0fc3f98c8",
     "truecolor/History=d522148fc08180de",
-    "truecolor/Chats=5b027ee5fc1b764a",
+    "truecolor/Chats=e5173ad9ce33dd41",
     "truecolor/Network=7e993112978140b3",
     "truecolor/Accounts=01911315627ff76a",
     "truecolor/overlays=9a6b087da02ca6a7",

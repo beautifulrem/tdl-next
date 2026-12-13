@@ -1,4 +1,5 @@
 mod auth;
+mod media;
 mod selection;
 mod transfers;
 mod types;
@@ -75,6 +76,7 @@ pub struct TuiApp {
     pub dialogs_error: Option<String>,
     pub chats_selected: usize,
     pub media_selected: usize,
+    media_goal: Option<media::MediaGoal>,
     pub chats_focus: ChatsPaneFocus,
 
     // View 5: Network / Diagnostics
@@ -157,6 +159,7 @@ impl TuiApp {
             dialogs_error: None,
             chats_selected: 0,
             media_selected: 0,
+            media_goal: None,
             chats_focus: ChatsPaneFocus::ChatsList,
             pool_telemetry: DcPoolTelemetry::default(),
             ntp_offset_ms: None,
@@ -178,6 +181,7 @@ impl TuiApp {
     /// Switches to `view`, dropping the previous view's list filter, and clamps selection indices.
     pub fn set_view(&mut self, view: TuiView) -> Option<UiCommand> {
         if view != self.active_view {
+            self.media_goal = None;
             self.filter_active = false;
             self.filter_query.clear();
             self.media_filter_query.clear();
@@ -206,6 +210,7 @@ impl TuiApp {
         self.external_transfer_samples.clear();
         self.history.clear();
         self.dialogs.clear();
+        self.media_goal = None;
         self.media_filter_query.clear();
         self.dialogs_loading = loading_dialogs;
         self.dialogs_error = None;
@@ -250,6 +255,7 @@ impl TuiApp {
             }
             UiCommand::LoadDialogs => self.dialogs_loading = false,
             UiCommand::LoadChatMedia { peer, .. } => {
+                self.media_goal = None;
                 if let Some(entry) = self.dialog_mut(&peer) {
                     entry.loading = false;
                 }
@@ -468,12 +474,13 @@ impl TuiApp {
                 self.apply_dialogs_loaded(dialogs, error);
             }
             WorkerUpdate::ChatMediaLoaded {
+                before,
                 peer,
                 topics,
                 messages,
                 error,
                 ..
-            } => self.apply_chat_media_loaded(peer, topics, messages, error),
+            } => self.apply_chat_media_loaded(peer, before, topics, messages, error),
             WorkerUpdate::NetworkMetricsLoaded {
                 pool,
                 ntp_offset_ms,
@@ -607,6 +614,8 @@ impl TuiApp {
                             dialog: d,
                             topics: Vec::new(),
                             messages: Vec::new(),
+                            scanned: 0,
+                            next_before: None,
                             loaded: false,
                             loading: false,
                             error: None,
@@ -617,22 +626,6 @@ impl TuiApp {
         } else if let Some(ref err) = self.dialogs_error {
             let message = format!("Refresh dialogs failed: {err}");
             self.set_status(true, &message);
-        }
-    }
-
-    fn apply_chat_media_loaded(
-        &mut self,
-        peer: tdl_protocol::PeerRefData,
-        topics: Vec<tdl_protocol::ForumTopicSummary>,
-        messages: Vec<tdl_protocol::MessageSummary>,
-        error: Option<String>,
-    ) {
-        if let Some(entry) = self.dialog_mut(&peer) {
-            entry.loading = false;
-            entry.loaded = error.is_none();
-            entry.topics = topics;
-            entry.messages = messages;
-            entry.error = error;
         }
     }
 
@@ -822,6 +815,7 @@ mod tests {
         });
 
         app.apply_worker_update(WorkerUpdate::ChatMediaLoaded {
+            before: 0,
             namespace: Namespace::default(),
             peer: chan_peer.clone(),
             topics: Vec::new(),
@@ -850,7 +844,8 @@ mod tests {
         assert!(!app.dialogs[0].loaded, "User 2001 must remain unloaded");
         assert!(app.dialogs[0].messages.is_empty());
         assert!(app.dialogs[1].loaded, "Channel 2001 must receive messages");
-        assert_eq!(app.dialogs[1].messages.len(), 1);
+        assert_eq!(app.dialogs[1].scanned, 1);
+        assert!(app.dialogs[1].messages.is_empty());
         assert_eq!(app.dialogs[1].dialog.peer, user_peer_or_chan(true));
     }
 
@@ -1387,6 +1382,7 @@ mod tests {
                 error: Some("dialogs down".to_string()),
             },
             WorkerUpdate::ChatMediaLoaded {
+                before: 0,
                 namespace: namespace(),
                 peer: user_peer_or_chan(false),
                 topics: Vec::new(),
@@ -1713,6 +1709,8 @@ mod tests {
             },
             topics: Vec::new(),
             messages: Vec::new(),
+            scanned: 0,
+            next_before: None,
             loaded: false,
             loading: true,
             error: None,

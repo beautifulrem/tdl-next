@@ -324,8 +324,12 @@ impl Worker {
                     load_dialogs(&c).await;
                 });
             }
-            UiCommand::LoadChatMedia { peer, is_forum } => {
-                self.load_chat_media(peer, is_forum);
+            UiCommand::LoadChatMedia {
+                peer,
+                is_forum,
+                before,
+            } => {
+                self.load_chat_media(peer, is_forum, before);
             }
             UiCommand::StartMediaDownload {
                 peer_title,
@@ -474,9 +478,9 @@ impl Worker {
         });
     }
 
-    fn load_chat_media(&mut self, peer: tdl_protocol::PeerRefData, is_forum: bool) {
+    fn load_chat_media(&mut self, peer: tdl_protocol::PeerRefData, is_forum: bool, before: i32) {
         self.spawn(move |c| async move {
-            let (topics, topic_error) = if is_forum {
+            let (topics, topic_error) = if before == 0 && is_forum {
                 match c.engine.list_forum_topics(&peer, &c.ns_cancel).await {
                     Ok(topics) => (topics, None),
                     Err(err) if err.is_canceled() => return,
@@ -486,6 +490,7 @@ impl Worker {
                 (Vec::new(), None)
             };
             let query = HistoryQuery {
+                offset_id: before,
                 limit: 50,
                 ..HistoryQuery::default()
             };
@@ -495,6 +500,7 @@ impl Worker {
                 Err(err) => (Vec::new(), Some(err.to_string())),
             };
             c.send(WorkerUpdate::ChatMediaLoaded {
+                before,
                 namespace: c.ns.clone(),
                 peer,
                 topics,

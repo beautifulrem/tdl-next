@@ -119,6 +119,7 @@ impl TuiApp {
                 None
             }
             KeyCode::Esc => {
+                self.stop_media_scan();
                 if !self.active_filter().is_empty() {
                     self.active_filter_mut().clear();
                     self.clamp_active_selection();
@@ -135,15 +136,13 @@ impl TuiApp {
             KeyCode::Char('6') => self.set_view(TuiView::Accounts),
             KeyCode::Tab => self.set_view(self.active_view.next()),
             KeyCode::BackTab => self.set_view(self.active_view.prev()),
-            KeyCode::Char('j') | KeyCode::Down => {
-                self.move_selection(1);
-                None
-            }
+            KeyCode::Char('j') | KeyCode::Down => self.scroll_rows(1),
             KeyCode::Char('k') | KeyCode::Up => {
                 self.move_selection(-1);
                 None
             }
             KeyCode::Char('h') | KeyCode::Left => {
+                self.stop_media_scan();
                 if self.active_view == TuiView::Chats {
                     self.chats_focus = ChatsPaneFocus::ChatsList;
                 }
@@ -341,6 +340,7 @@ impl TuiApp {
         }
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
+                self.stop_media_scan();
                 let pos = Position::new(mouse.column, mouse.row);
                 for (rect, view) in self.hitboxes.header_tabs.into_iter().flatten() {
                     if rect.contains(pos) {
@@ -388,11 +388,27 @@ impl TuiApp {
                 } else {
                     -1
                 };
-                self.move_selection(delta);
-                None
+                self.scroll_rows(delta)
             }
             _ => None,
         }
+    }
+
+    fn scroll_rows(&mut self, delta: isize) -> Option<UiCommand> {
+        let target = self.media_selected.saturating_add_signed(delta);
+        self.move_selection(delta);
+        if delta > 0 && self.media_focused() {
+            let entry = self.selected_chat().filter(|e| e.loaded)?;
+            let target = if self.filtered_media(entry).next().is_none() {
+                0
+            } else {
+                target
+            };
+            let peer = entry.dialog.peer.clone();
+            self.dialog_mut(&peer)?.error = None;
+            return self.request_media_rows(target, target.saturating_add(2));
+        }
+        None
     }
 
     fn select_primary_index(&mut self, idx: usize) {
@@ -406,15 +422,22 @@ impl TuiApp {
 
     fn reload_selected_chat_media(&mut self) -> Option<UiCommand> {
         let (peer, is_forum) = self
-            .filtered_dialogs()
-            .get(self.chats_selected)
+            .selected_chat()
             .filter(|d| !d.loading)
             .map(|d| (d.dialog.peer.clone(), d.dialog.is_forum))?;
         if let Some(entry) = self.dialog_mut(&peer) {
             entry.loading = true;
+            entry.loaded = false;
+            entry.next_before = None;
             entry.error = None;
         }
-        Some(UiCommand::LoadChatMedia { peer, is_forum })
+        self.media_selected = 0;
+        self.request_media_rows(0, 1);
+        Some(UiCommand::LoadChatMedia {
+            peer,
+            is_forum,
+            before: 0,
+        })
     }
 
     fn handle_enter(&mut self) -> Option<UiCommand> {
@@ -454,7 +477,7 @@ impl TuiApp {
         }
         let dialogs = self.filtered_dialogs();
         let entry = dialogs.get(self.chats_selected)?;
-        if !entry.loaded || entry.loading || entry.error.is_some() {
+        if !entry.loaded {
             return None;
         }
         let msg = self.filtered_media(entry).nth(self.media_selected)?;
@@ -1279,7 +1302,7 @@ mod tests {
         app.chats_focus = ChatsPaneFocus::MediaList;
         assert!(matches!(
             app.handle_key(r_key),
-            Some(UiCommand::LoadChatMedia { peer: p, is_forum: true }) if p == peer
+            Some(UiCommand::LoadChatMedia { peer: p, is_forum: true, before: 0 }) if p == peer
         ));
     }
 

@@ -185,6 +185,7 @@ async fn setup_stalled_download_worker(
     worker
         .cmd_tx
         .send(UiCommand::LoadChatMedia {
+            before: 0,
             peer,
             is_forum: false,
         })
@@ -573,10 +574,12 @@ async fn chat_queries_wait_for_the_same_home_dc_as_transfers() {
     for cmd in [
         UiCommand::LoadDialogs,
         UiCommand::LoadChatMedia {
+            before: 0,
             peer: peer.clone(),
             is_forum: false,
         },
         UiCommand::LoadChatMedia {
+            before: 0,
             peer,
             is_forum: true,
         },
@@ -899,6 +902,7 @@ async fn external_session_replacement_requires_reopening_before_more_chat_querie
     worker
         .cmd_tx
         .send(UiCommand::LoadChatMedia {
+            before: 0,
             peer: old.peer.clone(),
             is_forum: false,
         })

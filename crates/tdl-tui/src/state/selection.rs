@@ -12,7 +12,7 @@ use super::types::{
 };
 
 impl TuiApp {
-    fn media_focused(&self) -> bool {
+    pub(crate) fn media_focused(&self) -> bool {
         self.active_view == TuiView::Chats && self.chats_focus == ChatsPaneFocus::MediaList
     }
 
@@ -25,6 +25,7 @@ impl TuiApp {
     }
 
     pub(crate) fn active_filter_mut(&mut self) -> &mut String {
+        self.stop_media_scan();
         if self.media_focused() {
             &mut self.media_filter_query
         } else {
@@ -138,6 +139,7 @@ impl TuiApp {
     }
 
     fn set_current_selection(&mut self, compute: impl FnOnce(usize, usize) -> usize) {
+        self.stop_media_scan();
         let len = self.current_list_len();
         let cur = self.current_selection_mut();
         let prev = *cur;
@@ -169,7 +171,7 @@ impl TuiApp {
         let sel = self.primary_selection_mut();
         *sel = clamp_index(*sel, primary_len);
         if self.active_view == TuiView::Chats {
-            let media_len = self.selected_dialog_media_count(&q);
+            let media_len = self.selected_dialog_media_count();
             self.media_selected = clamp_index(self.media_selected, media_len);
         }
     }
@@ -195,7 +197,7 @@ impl TuiApp {
     fn current_list_len(&self) -> usize {
         let q = self.filter_query.trim().to_ascii_lowercase();
         if self.active_view == TuiView::Chats && self.chats_focus == ChatsPaneFocus::MediaList {
-            return self.selected_dialog_media_count(&q);
+            return self.selected_dialog_media_count();
         }
         self.primary_list_len(&q)
     }
@@ -234,16 +236,21 @@ impl TuiApp {
                 || contains_ascii_ci(&t.id.to_string(), q_lower))
     }
 
-    fn selected_dialog_media_count(&self, q_lower: &str) -> usize {
-        let entry = if q_lower.is_empty() {
+    pub(crate) fn selected_chat(&self) -> Option<&ChatEntry> {
+        let q = self.filter_query.trim().to_ascii_lowercase();
+        if q.is_empty() {
             self.dialogs.get(self.chats_selected)
         } else {
             self.dialogs
                 .iter()
-                .filter(|d| dialog_matches_query(d, q_lower))
+                .filter(|d| dialog_matches_query(d, &q))
                 .nth(self.chats_selected)
-        };
-        entry.map_or(0, |d| self.filtered_media(d).count())
+        }
+    }
+
+    fn selected_dialog_media_count(&self) -> usize {
+        self.selected_chat()
+            .map_or(0, |d| self.filtered_media(d).count())
     }
 
     fn task_matches_filter(&self, q_lower: &str, id: TransferId, state: TransferState) -> bool {

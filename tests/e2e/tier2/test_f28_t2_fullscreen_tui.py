@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from harness.fixtures import TdataAccount, make_deterministic_bytes, write_tdata
-from harness.mock_dc_client import MultiDcMockCluster
+from harness.mock_dc_client import MockMessage, MultiDcMockCluster
 from harness.pty_driver import PtySession
 from helpers_cluster import bootstrap_authenticated_cluster, free_tcp_port, sha256_file
 from helpers_media import non_part_files
@@ -57,6 +57,50 @@ def _assert_tui_frame_layout_intact(
             f"Expected intact view header/tab on a single row:\n{txt}"
         )
     return lines
+
+
+def test_media_scroll_crosses_text_only_pages_and_stops_at_history_end(
+    tdl_bin: Path, runner, sandbox
+) -> None:
+    with MultiDcMockCluster() as cluster:
+        seed_download_files(
+            cluster, [(11, "older.bin", 1024, 11), (115, "recent.bin", 1024, 115)]
+        )
+        cluster.state.messages[2001].extend(MockMessage(id=i) for i in range(12, 115))
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        with PtySession(
+            [str(tdl_bin), "tui", "--view", "chats", "--no-animation"],
+            env=make_clean_pty_env(sandbox, env),
+            cwd=sandbox.workdir,
+            cols=120,
+            rows=24,
+        ) as tui:
+            tui.read_until("Not loaded yet.", timeout=10, on_screen=True)
+            tui.send_key("Enter")
+            tui.read_until("recent.bin", timeout=10, on_screen=True)
+            assert "older.bin" not in tui.screen.text()
+            cluster.faults.inject_stall(
+                "messages.getHistory", stall_seconds=0.3, times=1
+            )
+            tui.send("lj")
+            tui.read_until("Loading older", timeout=5, on_screen=True)
+            assert "recent.bin" in tui.screen.text()
+            tui.read_until("older.bin", timeout=10, on_screen=True)
+            tui.read_until("End of history", timeout=10, on_screen=True)
+            count = sum(
+                e.rpc_name == "messages.getHistory" for e in cluster.state.audit_log
+            )
+            assert count == 4
+            tui.send("jjj")
+            tui.drain(idle_ms=100, max_s=0.5)
+            tui.send_key("q")
+            assert tui.wait(timeout=5) == 0
+            assert (
+                sum(
+                    e.rpc_name == "messages.getHistory" for e in cluster.state.audit_log
+                )
+                == count
+            )
 
 
 def test_media_filter_downloads_only_the_matching_file(

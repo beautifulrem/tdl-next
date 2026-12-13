@@ -380,6 +380,10 @@ where
         }
         if tick {
             dirty |= app.on_tick();
+            if !worker_closed && let Some(cmd) = app.next_media_page() {
+                dispatch_user_command(worker, app, &mut worker_closed, cmd).await;
+                dirty = true;
+            }
             if !app.fx.is_live() {
                 last_fx = Instant::now();
             }
