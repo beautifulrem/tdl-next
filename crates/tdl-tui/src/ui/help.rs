@@ -33,7 +33,11 @@ const HELP_LEFT: [HelpSection; 2] = [
 const HELP_RIGHT: [HelpSection; 3] = [
     (
         "Transfers & Queue",
-        &[("p r x", "pause / resume / cancel"), ("R", "refresh now")],
+        &[
+            ("p x", "pause / cancel"),
+            ("r", "resume download"),
+            ("R", "refresh now"),
+        ],
     ),
     (
         "Chats",

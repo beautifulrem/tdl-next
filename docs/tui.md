@@ -106,8 +106,9 @@ Terminals shorter than 14 rows skip the banner row; `u` still opens the dialog. 
 | `j` / `Down`, `k` / `Up` | Move selection (mouse wheel also scrolls). |
 | `g` / `Home`, `G` / `End` | Jump to top / bottom row. |
 | `/` | Incremental filter on the active list (`Enter` keeps filter, `Esc` clears; switching views clears it). |
-| `p` / `r` / `x` | Pause / resume / cancel the selected task in Transfers or Queue. Canceling a download deletes its `.part` file. Tasks actively transferring in another tdln process are rejected rather than mutated. |
-| `R` | Force immediate refresh (views also auto-refresh ~1 Hz without blocking input). |
+| `p` / `x` | Pause or cancel the selected task in Transfers or Queue. Canceling a download removes its `.part` file. Control a task running in another process from that process. |
+| `r` | Resume a download from Queue. For uploads and forwards, rerun the original `tdln up` or `tdln fwd` command. |
+| `R` | Refresh the focused chat list or media pane in Chats, rerun diagnostics in Network, or refresh tasks, history and accounts in the other views. Tasks and history refresh about once per second, as do metrics while Network is open. |
 | `t` | Toggle between color and mono. |
 | `u` / `U` | Open the update dialog / hide the update banner (while a [new release](#new-releases) is offered). |
 | `?` | Toggle the Keyboard overlay. |

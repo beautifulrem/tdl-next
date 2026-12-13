@@ -288,7 +288,7 @@ fn view_actions(app: &TuiApp) -> Vec<(&'static str, &'static str)> {
     let mut actions: Vec<(&str, &str)> = match app.active_view {
         TuiView::Transfers => vec![("p", "pause"), ("x", "cancel"), ("Enter", "details")],
         TuiView::Queue => vec![
-            ("r", "resume"),
+            ("r", "resume download"),
             ("p", "pause"),
             ("x", "cancel"),
             ("Enter", "details"),
