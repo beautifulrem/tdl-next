@@ -157,6 +157,17 @@ class _MessageDictProxy(UserDict[int, _TrackedList]):
         cid = int(chat_id)
         self.data[cid] = self._wrap_messages(cid, msgs)
 
+    def add_channel_message(self, chat_id: int, msg: MockMessage) -> None:
+        # Registration sends a single message. Never replay a same-numbered
+        # user's history as part of a channel update.
+        bucket = self.data.get(chat_id)
+        if bucket is None or self.peer_field(chat_id) != "peer_channel_id":
+            self.set_local(chat_id, [msg])
+        else:
+            self._attach_single(chat_id, msg)
+            list.append(bucket, msg)
+        self._state._sync_message(msg)
+
     def __setitem__(self, key: int, item: Iterable[MockMessage] | None) -> None:
         cid = int(key)
         wrapped = self._wrap_messages(cid, item or ())
@@ -409,13 +420,7 @@ class _MockClusterState:
             text=f"File {f.file_name}",
             file=f,
         )
-        msg._state = self
-        bucket = self.messages.data.get(chat_id)
-        if bucket is None:
-            self.messages.set_local(chat_id, [msg])
-        else:
-            list.append(bucket, msg)
-        self._sync_message(msg)
+        self.messages.add_channel_message(chat_id, msg)
         return msg
 
     @property

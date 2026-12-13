@@ -22,8 +22,8 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.tier2
 
 
-@pytest.mark.parametrize("remove", ["clear", "delete", "replace"])
-def test_empty_private_history_keeps_the_same_numbered_channel(
+@pytest.mark.parametrize("remove", ["clear", "delete", "replace", "keep"])
+def test_private_history_and_same_numbered_channel_stay_separate(
     runner: TdlRunner, sandbox: Sandbox, remove: str
 ) -> None:
     with MultiDcMockCluster() as cluster:
@@ -61,10 +61,18 @@ def test_empty_private_history_keeps_the_same_numbered_channel(
             cluster.state.messages[2001].clear()
         elif remove == "delete":
             del cluster.state.messages[2001]
-        else:
+        elif remove == "replace":
             cluster.state.messages[2001] = []
+        remaining = [42] if remove == "keep" else []
         assert exported("testchannel", "channel.json") == [10]
-        assert exported("user:2001", "user.json") == []
+        assert exported("user:2001", "user.json") == remaining
+
+        seed_file(cluster, file_id=123, chat_id=2001, msg_id=11)
+        assert sorted(exported("testchannel", "seeded.json")) == [10, 11]
+        assert all(m.peer_channel_id == 2001 for m in cluster.state.messages[2001])
+        cluster.state.messages[2001].clear()
+        assert exported("testchannel", "empty.json") == []
+        assert exported("user:2001", "private.json") == remaining
 
 
 @pytest.mark.parametrize("fmt", ["table", "json", "jsonl"])
