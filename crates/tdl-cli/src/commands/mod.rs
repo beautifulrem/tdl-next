@@ -325,7 +325,6 @@ pub async fn dispatch(
     notice: &mut Option<NoticeRun>,
 ) -> Result<CliExit, CliError> {
     let output = OutputConfig::detect(cli.global.json, cli.global.jsonl, cli.global.no_color);
-    let progress_jsonl = cli.command.progress_jsonl();
     // Local-only commands never talk to Telegram or GitHub, so skip system proxy detection.
     let local_app = || build_app_config_with(&cli.global, |k| std::env::var(k).ok());
 
@@ -357,54 +356,7 @@ pub async fn dispatch(
             } else {
                 NoticeRun::start(&other, &output, &app).await
             };
-            if let Some(warning) = storage_path_warning(&app) {
-                if progress_jsonl {
-                    write_stderr_line(
-                        &serde_json::json!({
-                            "schema_version": 1,
-                            "type": "warning",
-                            "message": warning,
-                        })
-                        .to_string(),
-                    )?;
-                } else {
-                    let paint = Paint::stderr(&output);
-                    write_stderr_line(&format!("{} {warning}", paint.ink("warning:", Ink::Warn)))?;
-                }
-            }
-            #[cfg(feature = "tui")]
-            let fullscreen = matches!(other, Commands::Tui(_));
-            #[cfg(not(feature = "tui"))]
-            let fullscreen = false;
-            // Log lines would tear the fullscreen UI when it shares the terminal with stderr,
-            // and would corrupt the JSONL progress stream.
-            if !progress_jsonl
-                && !(fullscreen && std::io::IsTerminal::is_terminal(&std::io::stderr()))
-            {
-                init_logging(app.debug, output.color_stderr());
-            }
-            let detected = crate::system_proxy::active();
-            let skips_telegram_connect = matches!(
-                other,
-                Commands::Backup(_)
-                    | Commands::Recover(_)
-                    | Commands::Update(_)
-                    | Commands::Account(AccountArgs {
-                        command: AccountCommands::Ls(_)
-                    })
-            );
-            let indicator =
-                (!(fullscreen || app.debug || skips_telegram_connect || progress_jsonl)).then(
-                    || {
-                        ConnectIndicator::spawn(
-                            &output,
-                            crate::connecting::route_label(
-                                cli.global.proxy.as_deref(),
-                                detected.as_ref(),
-                            ),
-                        )
-                    },
-                );
+            let indicator = prepare_output(&other, &app, &output, cli.global.proxy.as_deref())?;
 
             let res = match other {
                 Commands::Login(args) => {
@@ -442,6 +394,57 @@ pub async fn dispatch(
             res
         }
     }
+}
+
+fn prepare_output(
+    other: &Commands,
+    app: &AppConfig,
+    output: &OutputConfig,
+    proxy: Option<&str>,
+) -> Result<Option<ConnectIndicator>, CliError> {
+    let progress_jsonl = other.progress_jsonl();
+    if let Some(warning) = storage_path_warning(app) {
+        if progress_jsonl {
+            write_stderr_line(
+                &serde_json::json!({
+                    "schema_version": 1,
+                    "type": "warning",
+                    "message": warning,
+                })
+                .to_string(),
+            )?;
+        } else {
+            let paint = Paint::stderr(output);
+            write_stderr_line(&format!("{} {warning}", paint.ink("warning:", Ink::Warn)))?;
+        }
+    }
+    #[cfg(feature = "tui")]
+    let fullscreen = matches!(other, Commands::Tui(_));
+    #[cfg(not(feature = "tui"))]
+    let fullscreen = false;
+    // Log lines would tear the fullscreen UI when it shares the terminal with stderr,
+    // and would corrupt the JSONL progress stream.
+    if !progress_jsonl && !(fullscreen && std::io::IsTerminal::is_terminal(&std::io::stderr())) {
+        init_logging(app.debug, output.color_stderr());
+    }
+    let detected = crate::system_proxy::active();
+    let skips_telegram_connect = matches!(
+        other,
+        Commands::Backup(_)
+            | Commands::Recover(_)
+            | Commands::Update(_)
+            | Commands::Account(AccountArgs {
+                command: AccountCommands::Ls(_)
+            })
+    );
+    Ok(
+        (!(fullscreen || app.debug || skips_telegram_connect || progress_jsonl)).then(|| {
+            ConnectIndicator::spawn(
+                output,
+                crate::connecting::route_label(proxy, detected.as_ref()),
+            )
+        }),
+    )
 }
 
 #[cfg(test)]
