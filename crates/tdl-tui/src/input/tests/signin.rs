@@ -1,0 +1,579 @@
+use super::*;
+
+#[test]
+fn login_step_ignores_input_until_the_worker_answers() {
+    let mut app = TuiApp::new(
+        TuiConfig::default(),
+        TuiTheme::from_mode(TuiColorMode::Mono),
+    );
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    app.auth_modal = Some(AuthModal::PhoneInput {
+        phone: "+15550100".to_string(),
+    });
+    let Some(UiCommand::LoginCodeStart { req_id, .. }) = app.handle_key(key(KeyCode::Enter)) else {
+        panic!("expected LoginCodeStart");
+    };
+    assert!(
+        app.handle_key(key(KeyCode::Enter)).is_none(),
+        "Enter resent the step"
+    );
+    app.handle_key(key(KeyCode::Char('9')));
+    assert!(!app.handle_paste("123"));
+    assert!(matches!(
+        &app.auth_modal,
+        Some(AuthModal::PhoneInput { phone }) if phone == "+15550100"
+    ));
+
+    app.apply_worker_update(WorkerUpdate::AuthFailed {
+        namespace: Namespace::default(),
+        req_id,
+        message: "Login code start failed: flood".to_string(),
+    });
+    assert!(matches!(
+        app.handle_key(key(KeyCode::Enter)),
+        Some(UiCommand::LoginCodeStart { .. })
+    ));
+}
+
+#[test]
+fn desktop_import_keeps_the_inspected_directory_and_account() {
+    let mut app = TuiApp::new(
+        TuiConfig::default(),
+        TuiTheme::from_mode(TuiColorMode::Mono),
+    );
+    let inspection = TdataInspection {
+        tdata_dir: PathBuf::from("resolved/tdata"),
+        accounts: vec![TdataAccountSummary {
+            index: 3,
+            user_id: 1003,
+            main_dc: 4,
+            file_key: "key3".into(),
+        }],
+    };
+    app.auth_modal = Some(AuthModal::TdataImport {
+        path: String::new(),
+        passcode: Redacted::new(String::new()),
+        editing_passcode: false,
+        inspection: Some(inspection.clone()),
+        selected_account: 0,
+    });
+    let cmd = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(cmd, Some(UiCommand::ImportTdata {
+            account_index: Some(3), inspection: Some(view), ..
+        }) if view == inspection));
+}
+
+#[test]
+fn tdata_import_modal_allows_typing_j_and_k_after_inspection() {
+    let mut app = TuiApp::new(
+        TuiConfig::default(),
+        TuiTheme::from_mode(TuiColorMode::Mono),
+    );
+    app.auth_modal = Some(AuthModal::TdataImport {
+        path: String::new(),
+        passcode: Redacted::new(String::new()),
+        editing_passcode: false,
+        inspection: Some(TdataInspection {
+            tdata_dir: PathBuf::from("/tmp/tdata"),
+            accounts: vec![
+                TdataAccountSummary {
+                    index: 0,
+                    user_id: 1001,
+                    main_dc: 1,
+                    file_key: "key0".to_string(),
+                },
+                TdataAccountSummary {
+                    index: 1,
+                    user_id: 1002,
+                    main_dc: 2,
+                    file_key: "key1".to_string(),
+                },
+            ],
+        }),
+        selected_account: 0,
+    });
+
+    app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+
+    match app.auth_modal.as_ref().expect("modal") {
+        AuthModal::TdataImport {
+            path,
+            passcode,
+            selected_account,
+            ..
+        } => {
+            assert_eq!(path, "jk");
+            assert_eq!(passcode.as_str(), "j");
+            assert_eq!(*selected_account, 0);
+        }
+        other => panic!("unexpected modal: {other:?}"),
+    }
+}
+
+#[test]
+fn auth_modal_and_ui_command_debug_redact_secrets() {
+    let modal = AuthModal::TdataImport {
+        path: "/tmp/tdata".to_string(),
+        passcode: Redacted::new("super-secret-passcode".to_string()),
+        editing_passcode: true,
+        inspection: None,
+        selected_account: 0,
+    };
+    let modal_dbg = format!("{modal:?}");
+    assert!(!modal_dbg.contains("super-secret-passcode"));
+    assert!(modal_dbg.contains("[REDACTED]"));
+
+    let qr_modal = AuthModal::QrLogin {
+        login_url: Redacted::new("tg://login?token=SECRET_QR_TOKEN".to_string()),
+        expires_unix: 1_800_000_000,
+        status: "waiting".to_string(),
+    };
+    let qr_dbg = format!("{qr_modal:?}");
+    assert!(!qr_dbg.contains("SECRET_QR_TOKEN"));
+    assert!(qr_dbg.contains("[REDACTED]"));
+
+    let cmd = UiCommand::ImportTdata {
+        req_id: 1,
+        path: Some(PathBuf::from("/tmp/tdata")),
+        passcode: Redacted::new("super-secret-passcode".to_string()),
+        account_index: Some(0),
+        inspection: None,
+    };
+    let cmd_dbg = format!("{cmd:?}");
+    assert!(!cmd_dbg.contains("super-secret-passcode"));
+    assert!(cmd_dbg.contains("[REDACTED]"));
+}
+
+#[test]
+fn sign_in_steps_answered_after_esc_do_not_reopen_the_dialog() {
+    let mut app = TuiApp::new(
+        TuiConfig::default(),
+        TuiTheme::from_mode(TuiColorMode::Mono),
+    );
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+    let Some(UiCommand::LoginQrStart { req_id: qr_req }) = app.handle_key(key(KeyCode::Char('Q')))
+    else {
+        panic!("expected LoginQrStart");
+    };
+    app.handle_key(key(KeyCode::Esc));
+    app.apply_worker_update(WorkerUpdate::AuthQrStep {
+        namespace: Namespace::default(),
+        req_id: qr_req,
+        step: tdl_engine::QrStepOutcome::Token {
+            login_url: zeroize::Zeroizing::new("tg://login?token=AQID".to_string()),
+            expires_unix: 1_800_000_000,
+        },
+    });
+    assert!(
+        app.auth_modal.is_none(),
+        "a late QR token reopened the dialog"
+    );
+
+    app.handle_key(key(KeyCode::Char('c')));
+    assert!(app.handle_paste("+15550100"));
+    let Some(UiCommand::LoginCodeStart {
+        req_id: code_req, ..
+    }) = app.handle_key(key(KeyCode::Enter))
+    else {
+        panic!("expected LoginCodeStart");
+    };
+    app.handle_key(key(KeyCode::Esc));
+    app.apply_worker_update(WorkerUpdate::AuthCodeSent {
+        namespace: Namespace::default(),
+        req_id: code_req,
+        token: tdl_protocol::CodeToken {
+            phone: "+15550100".to_string(),
+            phone_code_hash: "h".to_string(),
+        },
+    });
+    assert!(
+        app.auth_modal.is_none(),
+        "a late code step reopened the dialog"
+    );
+
+    // Starting over does not pick up the answer to the abandoned request either.
+    app.handle_key(key(KeyCode::Char('c')));
+    app.apply_worker_update(WorkerUpdate::AuthCodeSent {
+        namespace: Namespace::default(),
+        req_id: code_req,
+        token: tdl_protocol::CodeToken {
+            phone: "+15550100".to_string(),
+            phone_code_hash: "h".to_string(),
+        },
+    });
+    assert!(matches!(
+        app.auth_modal,
+        Some(AuthModal::PhoneInput { ref phone }) if phone.is_empty()
+    ));
+}
+
+#[test]
+fn a_step_sent_again_after_esc_gets_its_own_answer() {
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    let token = |hash: &str| tdl_protocol::CodeToken {
+        phone: "+15550100".to_string(),
+        phone_code_hash: hash.to_string(),
+    };
+    for is_error in [false, true] {
+        let mut app = TuiApp::new(
+            TuiConfig::default(),
+            TuiTheme::from_mode(TuiColorMode::Mono),
+        );
+        app.handle_key(key(KeyCode::Char('c')));
+        assert!(app.handle_paste("+15550100"));
+        let Some(UiCommand::LoginCodeStart {
+            req_id: old_req, ..
+        }) = app.handle_key(key(KeyCode::Enter))
+        else {
+            panic!("expected initial LoginCodeStart");
+        };
+        app.handle_key(key(KeyCode::Esc));
+
+        // Reopening and submitting immediately gets a new req_id; stale answers are ignored.
+        app.handle_key(key(KeyCode::Char('c')));
+        assert!(app.handle_paste("+15550100"));
+        let Some(UiCommand::LoginCodeStart {
+            req_id: new_req, ..
+        }) = app.handle_key(key(KeyCode::Enter))
+        else {
+            panic!("expected retry LoginCodeStart");
+        };
+        assert_ne!(old_req, new_req);
+        assert!(app.auth_pending());
+
+        let late = if is_error {
+            WorkerUpdate::AuthFailed {
+                namespace: Namespace::default(),
+                req_id: old_req,
+                message: "Login failed: answer to the abandoned step".to_string(),
+            }
+        } else {
+            WorkerUpdate::AuthCodeSent {
+                namespace: Namespace::default(),
+                req_id: old_req,
+                token: token("abandoned"),
+            }
+        };
+        app.apply_worker_update(late);
+        assert!(matches!(
+            app.auth_modal,
+            Some(AuthModal::PhoneInput { ref phone }) if phone == "+15550100"
+        ));
+        assert!(app.auth_pending());
+        assert!(!app.status.as_ref().is_some_and(|s| s.is_error));
+
+        app.apply_worker_update(WorkerUpdate::AuthCodeSent {
+            namespace: Namespace::default(),
+            req_id: new_req,
+            token: token("current"),
+        });
+        assert!(matches!(
+            app.auth_modal,
+            Some(AuthModal::CodeInput { ref token, .. }) if token.phone_code_hash == "current"
+        ));
+        assert!(!app.auth_pending());
+    }
+}
+
+#[test]
+fn typing_and_pasting_edit_the_open_dialogs_field() {
+    let mut app = TuiApp::new(
+        TuiConfig::default(),
+        TuiTheme::from_mode(TuiColorMode::Mono),
+    );
+    let press = |app: &mut TuiApp, code| app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+
+    app.auth_modal = Some(AuthModal::CodeInput {
+        token: tdl_protocol::CodeToken {
+            phone: "+1000".to_string(),
+            phone_code_hash: "h".to_string(),
+        },
+        code: Redacted::new(String::new()),
+    });
+    press(&mut app, KeyCode::Char('1'));
+    press(&mut app, KeyCode::Char('2'));
+    press(&mut app, KeyCode::Backspace);
+    assert!(app.handle_paste("34"));
+    match press(&mut app, KeyCode::Enter) {
+        Some(UiCommand::LoginCodeComplete { code, .. }) => assert_eq!(code.as_str(), "134"),
+        other => panic!("expected the typed code, got {other:?}"),
+    }
+    app.auth_req = None;
+
+    app.auth_modal = Some(AuthModal::TdataImport {
+        path: String::new(),
+        passcode: Redacted::new(String::new()),
+        editing_passcode: false,
+        inspection: None,
+        selected_account: 0,
+    });
+    press(&mut app, KeyCode::Char('a'));
+    press(&mut app, KeyCode::Char('b'));
+    press(&mut app, KeyCode::Backspace);
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Char('x'));
+    assert!(app.handle_paste("yz"));
+    press(&mut app, KeyCode::Backspace);
+    match press(&mut app, KeyCode::Enter) {
+        Some(UiCommand::ImportTdata { path, passcode, .. }) => {
+            assert_eq!(path, Some(PathBuf::from("a")));
+            assert_eq!(passcode.as_str(), "xy");
+        }
+        other => panic!("expected the typed path and passcode, got {other:?}"),
+    }
+
+    for modal in [
+        AuthModal::QrLogin {
+            login_url: Redacted::new("tg://login?token=AQ".to_string()),
+            expires_unix: 1,
+            status: "waiting".to_string(),
+        },
+        AuthModal::ConfirmLogout {
+            namespace: Namespace::default(),
+            revision: None,
+        },
+    ] {
+        app.auth_modal = Some(modal);
+        assert!(!app.handle_paste("text"), "{:?}", app.auth_modal);
+    }
+}
+
+#[test]
+fn tdata_import_and_qr_login_gate_duplicate_submits_with_auth_pending() {
+    let mut app = TuiApp::new(
+        TuiConfig::default(),
+        TuiTheme::from_mode(TuiColorMode::Mono),
+    );
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+    let Some(UiCommand::LoginQrStart { req_id: qr_req }) = app.handle_key(key(KeyCode::Char('Q')))
+    else {
+        panic!("expected LoginQrStart");
+    };
+    assert!(app.auth_pending());
+    assert!(
+        app.handle_key(key(KeyCode::Enter)).is_none(),
+        "second Enter while LoginQrStart is in flight must be ignored"
+    );
+    app.apply_worker_update(WorkerUpdate::AuthQrStep {
+        namespace: Namespace::default(),
+        req_id: qr_req,
+        step: tdl_engine::QrStepOutcome::Token {
+            login_url: zeroize::Zeroizing::new("tg://login?token=AQ".to_string()),
+            expires_unix: 1_800_000_000,
+        },
+    });
+    assert!(!app.auth_pending());
+    app.handle_key(key(KeyCode::Esc));
+
+    app.handle_key(key(KeyCode::Char('i')));
+    let Some(UiCommand::ImportTdata {
+        req_id: tdata_req, ..
+    }) = app.handle_key(key(KeyCode::Enter))
+    else {
+        panic!("expected ImportTdata");
+    };
+    assert!(app.auth_pending());
+    assert!(
+        app.handle_key(key(KeyCode::Enter)).is_none(),
+        "duplicate Enter while ImportTdata is in flight must be ignored"
+    );
+    app.apply_worker_update(WorkerUpdate::AuthFailed {
+        namespace: Namespace::default(),
+        req_id: tdata_req,
+        message: "tdata import failed: wrong passcode".to_string(),
+    });
+    assert!(!app.auth_pending());
+}
+
+#[test]
+fn qr_auth_failure_stops_auto_polling() {
+    let mut app = TuiApp::new(
+        TuiConfig::default(),
+        TuiTheme::from_mode(TuiColorMode::Mono),
+    );
+    app.auth_modal = Some(AuthModal::QrLogin {
+        login_url: Redacted::new("tg://login?token=failed".to_string()),
+        expires_unix: i32::MAX,
+        status: "Waiting for scan".to_string(),
+    });
+    app.qr_poll_token = 9;
+    app.apply_worker_update(WorkerUpdate::AuthFailed {
+        namespace: Namespace::default(),
+        req_id: 9,
+        message: "QR poll failed".to_string(),
+    });
+    assert_eq!(app.qr_poll_token, 0);
+    assert!(app.status.as_ref().is_some_and(|status| status.is_error));
+}
+
+#[test]
+fn stale_auth_req_id_reply_does_not_affect_superseded_flow() {
+    let mut app = TuiApp::new(
+        TuiConfig::default(),
+        TuiTheme::from_mode(TuiColorMode::Mono),
+    );
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    let Some(UiCommand::LoginQrStart { req_id: stale_id }) =
+        app.handle_key(key(KeyCode::Char('Q')))
+    else {
+        panic!("expected initial LoginQrStart");
+    };
+    assert!(app.auth_pending());
+    app.handle_key(key(KeyCode::Esc));
+    assert!(!app.auth_pending());
+
+    // Start a brand-new QR attempt immediately without waiting for the old one.
+    let Some(UiCommand::LoginQrStart { req_id: current_id }) =
+        app.handle_key(key(KeyCode::Char('Q')))
+    else {
+        panic!("expected new LoginQrStart");
+    };
+    assert_ne!(current_id, stale_id);
+    assert!(app.auth_pending());
+
+    // Late failure from the superseded request is ignored.
+    app.apply_worker_update(WorkerUpdate::AuthFailed {
+        namespace: Namespace::default(),
+        req_id: stale_id,
+        message: "stale failure".to_string(),
+    });
+    assert!(app.auth_pending());
+    assert!(app.status.is_none());
+
+    let stale_info = tdl_engine::AuthSessionInfo {
+        namespace: Namespace::default(),
+        user_id: 999,
+        username: None,
+        first_name: None,
+        last_name: None,
+        is_bot: false,
+        home_dc: 2,
+    };
+    app.apply_worker_update(WorkerUpdate::AuthCompleted {
+        req_id: stale_id,
+        info: stale_info.clone(),
+    });
+    assert!(app.auth_pending());
+    assert!(app.status.is_none());
+
+    app.apply_worker_update(WorkerUpdate::AuthQrStep {
+        namespace: Namespace::default(),
+        req_id: stale_id,
+        step: tdl_engine::QrStepOutcome::Success(stale_info.clone()),
+    });
+    assert!(app.auth_pending());
+    assert!(app.status.is_none());
+
+    app.apply_worker_update(WorkerUpdate::TdataImported {
+        req_id: stale_id,
+        outcome: tdl_engine::TdataImportOutcome {
+            tdata_dir: std::path::PathBuf::from("/tmp/stale-tdata"),
+            account_index: 0,
+            file_key: "stale-key".to_string(),
+            desktop_logged_out: false,
+            session: stale_info,
+        },
+    });
+    assert!(app.auth_pending());
+    assert!(app.status.is_none());
+
+    // Matching reply settles the active request.
+    app.apply_worker_update(WorkerUpdate::AuthQrStep {
+        namespace: Namespace::default(),
+        req_id: current_id,
+        step: tdl_engine::QrStepOutcome::Token {
+            login_url: zeroize::Zeroizing::new("tg://login?token=fresh".to_string()),
+            expires_unix: 1_800_000_000,
+        },
+    });
+    assert!(!app.auth_pending());
+    assert!(matches!(
+        app.auth_modal.as_ref(),
+        Some(AuthModal::QrLogin { login_url, .. }) if login_url.as_str() == "tg://login?token=fresh"
+    ));
+}
+
+#[test]
+fn sign_in_keys_wait_for_pending_namespace_switch_and_failed_switch_clears_modal() {
+    let mut app = TuiApp::new(
+        TuiConfig::default(),
+        TuiTheme::from_mode(TuiColorMode::Mono),
+    );
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    let target = Namespace::new("work").expect("valid namespace");
+    let _ = app.switch_namespace(target.clone());
+    assert!(app.switching_from.is_some());
+
+    for ch in ['c', 'Q', 'i', 'L'] {
+        let cmd = app.handle_key(key(KeyCode::Char(ch)));
+        assert!(
+            !matches!(
+                cmd,
+                Some(
+                    UiCommand::LoginQrStart { .. }
+                        | UiCommand::LoginCodeStart { .. }
+                        | UiCommand::ImportTdata { .. }
+                )
+            ),
+            "key '{ch}' must not emit auth command while switching: {cmd:?}"
+        );
+        assert!(app.auth_modal.is_none());
+        assert!(
+            app.status
+                .as_ref()
+                .is_some_and(|s| s.message.contains("Still switching"))
+        );
+    }
+
+    // Defense-in-depth: a failed switch also clears any stale modal/request state.
+    app.auth_modal = Some(AuthModal::PhoneInput {
+        phone: "+1".to_string(),
+    });
+    app.auth_req = Some(99);
+    app.qr_poll_token = 99;
+    app.apply_worker_update(WorkerUpdate::NamespaceSwitchFailed {
+        requested: target,
+        active_namespace: Namespace::default(),
+        message: "connect failed".to_string(),
+    });
+    assert_eq!(app.active_namespace, Namespace::default());
+    assert!(app.auth_modal.is_none());
+    assert!(!app.auth_pending());
+    assert_eq!(app.qr_poll_token, 0);
+}
+
+#[test]
+fn paste_strips_trailing_newlines_without_corrupting_masked_passwords() {
+    let mut app = TuiApp::new(
+        TuiConfig::default(),
+        TuiTheme::from_mode(TuiColorMode::Mono),
+    );
+    app.auth_modal = Some(AuthModal::TdataImport {
+        path: "/tmp/tdata".to_string(),
+        passcode: crate::state::Redacted::new(String::new()),
+        editing_passcode: true,
+        inspection: None,
+        selected_account: 0,
+    });
+
+    assert!(!app.handle_paste("\r\n"));
+    assert!(app.handle_paste("s3cret\r\n"));
+    let Some(AuthModal::TdataImport { passcode, .. }) = &app.auth_modal else {
+        panic!("expected TdataImport");
+    };
+    assert_eq!(passcode.as_str(), "s3cret");
+
+    // Intentional trailing space is preserved when followed by newline.
+    assert!(app.handle_paste(" \n"));
+    let Some(AuthModal::TdataImport { passcode, .. }) = &app.auth_modal else {
+        panic!("expected TdataImport");
+    };
+    assert_eq!(passcode.as_str(), "s3cret ");
+}

@@ -1,0 +1,357 @@
+use super::*;
+use crate::disk::resolve_download_paths;
+use tdl_core::TransferId;
+
+#[tokio::test]
+async fn oversized_disk_capacities_are_rejected_before_staging() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = resolve_download_paths(dir.path(), Path::new("out.bin"), TransferId::new(), false)
+        .expect("paths");
+    for (name, cfg) in [
+        (
+            "write_queue_chunks",
+            DiskIoConfig {
+                write_queue_chunks: Semaphore::MAX_PERMITS + 1,
+                ..DiskIoConfig::default()
+            },
+        ),
+        (
+            "max_buffered_bytes",
+            DiskIoConfig {
+                max_buffered_bytes: Semaphore::MAX_PERMITS + 1,
+                ..DiskIoConfig::default()
+            },
+        ),
+    ] {
+        let err = BoundedDiskWriter::open(paths.clone(), 8192, false, &cfg)
+            .await
+            .expect_err("oversized capacity");
+        assert!(matches!(err, EngineError::InvalidInput(message) if message.contains(name)));
+        assert!(!paths.part_path.as_path().exists());
+    }
+}
+
+#[tokio::test]
+async fn finalize_refuses_a_truncated_staging_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = resolve_download_paths(dir.path(), Path::new("out.bin"), TransferId::new(), false)
+        .expect("paths");
+    let writer = BoundedDiskWriter::open(paths.clone(), 4096, false, &DiskIoConfig::default())
+        .await
+        .expect("open");
+    writer
+        .write_chunk(0, Bytes::from(vec![7; 4096]))
+        .await
+        .expect("write");
+    std::fs::write(paths.part_path.as_path(), b"short").expect("truncate");
+    assert!(matches!(
+        writer.finalize(false, None).await,
+        Err(EngineError::Integrity(_))
+    ));
+    assert!(!paths.final_path.as_path().exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn finalize_refuses_a_replaced_staging_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = resolve_download_paths(dir.path(), Path::new("out.bin"), TransferId::new(), false)
+        .expect("paths");
+    let writer = BoundedDiskWriter::open(paths.clone(), 4096, false, &DiskIoConfig::default())
+        .await
+        .expect("open");
+    writer
+        .write_chunk(0, Bytes::from(vec![7; 4096]))
+        .await
+        .expect("write");
+    let part = paths.part_path.as_path();
+    std::fs::rename(part, dir.path().join("moved")).expect("move");
+    std::fs::write(part, [4; 4096]).expect("replace");
+    assert!(matches!(
+        writer.finalize(true, None).await,
+        Err(EngineError::UnsafePath(_))
+    ));
+    assert!(!paths.final_path.as_path().exists());
+    assert_eq!(std::fs::read(part).expect("replacement"), [4; 4096]);
+}
+
+#[tokio::test]
+async fn bounded_disk_writer_writes_crc_and_finalizes_atomically() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let tid = TransferId::new();
+    let paths =
+        resolve_download_paths(dir.path(), Path::new("sub/out.bin"), tid, false).expect("resolve");
+    let cfg = DiskIoConfig {
+        write_queue_chunks: 2,
+        max_buffered_bytes: 524_288,
+        ..DiskIoConfig::default()
+    };
+    let writer = BoundedDiskWriter::open(paths.clone(), 8192, false, &cfg)
+        .await
+        .expect("open writer");
+    let first = vec![0x11u8; 4096];
+    let second = vec![0x22u8; 4096];
+    let crc1 = writer
+        .write_chunk(0, Bytes::from(first.clone()))
+        .await
+        .expect("write 1");
+    assert_eq!(crc1, Some(compute_part_header_crc32(&first)));
+    let _ = writer
+        .write_chunk(4096, Bytes::from(second.clone()))
+        .await
+        .expect("write 2");
+    let final_p = writer
+        .finalize(false, Some(1_700_000_000))
+        .await
+        .expect("finalize");
+    assert!(!paths.part_path.as_path().exists());
+    let on_disk = std::fs::read(&final_p).expect("read");
+    assert_eq!(&on_disk[..4096], first.as_slice());
+    assert_eq!(&on_disk[4096..], second.as_slice());
+}
+
+#[tokio::test]
+async fn resume_without_completed_header_does_not_seed_preallocated_zero_crc() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = resolve_download_paths(
+        dir.path(),
+        Path::new("prealloc.bin"),
+        TransferId::new(),
+        false,
+    )
+    .expect("resolve");
+    let cfg = DiskIoConfig::default();
+
+    // Simulate a preallocated `.part` where chunk 1 completed but chunk 0 (0..4096) did not.
+    std::fs::write(paths.part_path.as_path(), vec![0u8; 8192]).expect("seed prealloc");
+    let writer = BoundedDiskWriter::open_with_mode(
+        paths,
+        8192,
+        StagingOpenMode::Resume {
+            header_ranges: Vec::new(),
+            min_len: 8192,
+        },
+        &cfg,
+    )
+    .await
+    .expect("open resumed");
+    let tail_crc = writer
+        .write_chunk(4096, Bytes::from(vec![0xAB; 4096]))
+        .await
+        .expect("write tail");
+    assert_eq!(
+        tail_crc, None,
+        "uncompleted preallocated header must not emit a zero-byte CRC"
+    );
+    let head = vec![0xCD; 4096];
+    let head_crc = writer
+        .write_chunk(0, Bytes::from(head.clone()))
+        .await
+        .expect("write head");
+    assert_eq!(head_crc, Some(compute_part_header_crc32(&head)));
+    writer.close().await;
+}
+
+#[tokio::test]
+async fn partial_header_resume_computes_crc_when_remaining_header_bytes_arrive() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = resolve_download_paths(
+        dir.path(),
+        Path::new("precise_partial_header.bin"),
+        TransferId::new(),
+        false,
+    )
+    .expect("resolve");
+    let cfg = DiskIoConfig::default();
+
+    // Simulate Precise1KiB resume where [0..2048) is already on disk and [2048..4096) is missing.
+    let mut disk_part = vec![0u8; 8192];
+    disk_part[..2048].fill(0x11);
+    std::fs::write(paths.part_path.as_path(), &disk_part).expect("seed partial header");
+
+    let writer = BoundedDiskWriter::open_with_mode(
+        paths,
+        8192,
+        StagingOpenMode::Resume {
+            header_ranges: vec![ByteRange {
+                start: 0,
+                end: 2048,
+            }],
+            min_len: 2048,
+        },
+        &cfg,
+    )
+    .await
+    .expect("open resumed");
+
+    let tail_crc = writer
+        .write_chunk(4096, Bytes::from(vec![0x99; 4096]))
+        .await
+        .expect("write tail");
+    assert_eq!(
+        tail_crc, None,
+        "partial header must not emit a CRC until [2048..4096) arrives"
+    );
+
+    let second_half = vec![0x22; 2048];
+    let completed_crc = writer
+        .write_chunk(2048, Bytes::from(second_half.clone()))
+        .await
+        .expect("write second half of header");
+    let mut expected_header = vec![0x11; 2048];
+    expected_header.extend_from_slice(&second_half);
+    assert_eq!(
+        completed_crc,
+        Some(compute_part_header_crc32(&expected_header))
+    );
+    writer.close().await;
+}
+
+#[tokio::test]
+async fn resume_open_fails_closed_when_part_is_missing_truncated_or_oversized() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = resolve_download_paths(
+        dir.path(),
+        Path::new("missing.bin"),
+        TransferId::new(),
+        false,
+    )
+    .expect("resolve");
+    let cfg = DiskIoConfig::default();
+
+    // Missing `.part` must fail closed instead of zero-creating a new file.
+    let missing_err = BoundedDiskWriter::open_with_mode(
+        paths.clone(),
+        8192,
+        StagingOpenMode::Resume {
+            header_ranges: vec![ByteRange {
+                start: 0,
+                end: 4096,
+            }],
+            min_len: 4096,
+        },
+        &cfg,
+    )
+    .await
+    .expect_err("missing .part must error on resume");
+    assert!(matches!(missing_err, EngineError::Integrity(_)));
+    assert!(!paths.part_path.as_path().exists());
+
+    // Truncated `.part` shorter than min_len must also fail closed without zero-extending.
+    std::fs::write(paths.part_path.as_path(), vec![0xAA; 1024]).expect("write truncated");
+    let trunc_err = BoundedDiskWriter::open_with_mode(
+        paths.clone(),
+        8192,
+        StagingOpenMode::Resume {
+            header_ranges: vec![ByteRange {
+                start: 0,
+                end: 4096,
+            }],
+            min_len: 4096,
+        },
+        &cfg,
+    )
+    .await
+    .expect_err("truncated .part must error on resume");
+    assert!(matches!(trunc_err, EngineError::Integrity(_)));
+    assert_eq!(
+        std::fs::metadata(paths.part_path.as_path())
+            .expect("meta")
+            .len(),
+        1024
+    );
+
+    // Oversized `.part` exceeding total_size must fail closed without silently truncating.
+    std::fs::write(paths.part_path.as_path(), vec![0xBB; 12_288]).expect("write oversized");
+    let oversized_err = BoundedDiskWriter::open_with_mode(
+        paths.clone(),
+        8192,
+        StagingOpenMode::Resume {
+            header_ranges: vec![ByteRange {
+                start: 0,
+                end: 4096,
+            }],
+            min_len: 4096,
+        },
+        &cfg,
+    )
+    .await
+    .expect_err("oversized .part must error on resume");
+    assert!(matches!(oversized_err, EngineError::Integrity(_)));
+    assert_eq!(
+        std::fs::metadata(paths.part_path.as_path())
+            .expect("meta")
+            .len(),
+        12_288
+    );
+}
+
+#[tokio::test]
+async fn reset_total_size_propagates_disk_errors() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths =
+        resolve_download_paths(dir.path(), Path::new("reset.bin"), TransferId::new(), false)
+            .expect("paths");
+    let writer = BoundedDiskWriter::open(paths.clone(), 1024, false, &DiskIoConfig::default())
+        .await
+        .expect("open writer");
+    writer.reset_total_size(2048).await.expect("reset size");
+    assert_eq!(
+        std::fs::metadata(paths.part_path.as_path())
+            .expect("metadata")
+            .len(),
+        2048
+    );
+    let err = writer
+        .reset_total_size(u64::MAX)
+        .await
+        .expect_err("u64::MAX reset must report the disk error");
+    assert!(matches!(
+        err,
+        EngineError::Io(_) | EngineError::DiskFull { .. }
+    ));
+    assert_eq!(
+        std::fs::metadata(paths.part_path.as_path())
+            .expect("metadata after failed reset")
+            .len(),
+        2048
+    );
+    writer.close().await;
+}
+
+#[tokio::test]
+async fn fresh_open_preserves_a_user_file_at_the_legacy_staging_name() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let legacy = dir.path().join("foo.part");
+    std::fs::write(&legacy, b"sentinel").expect("write sentinel");
+    let paths = resolve_download_paths(dir.path(), Path::new("foo"), TransferId::new(), false)
+        .expect("paths");
+    let writer = BoundedDiskWriter::open(paths.clone(), 1024, false, &DiskIoConfig::default())
+        .await
+        .expect("open writer");
+    assert_eq!(std::fs::read(&legacy).expect("read sentinel"), b"sentinel");
+    writer.close().await;
+}
+
+#[tokio::test]
+async fn preallocation_failure_removes_newly_created_staging_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = resolve_download_paths(
+        dir.path(),
+        Path::new("too_big.bin"),
+        TransferId::new(),
+        false,
+    )
+    .expect("paths");
+    let err = BoundedDiskWriter::open(paths.clone(), u64::MAX, false, &DiskIoConfig::default())
+        .await
+        .expect_err("u64::MAX set_len must fail");
+    assert!(matches!(
+        err,
+        EngineError::Io(_) | EngineError::DiskFull { .. }
+    ));
+    assert!(
+        !paths.part_path.as_path().exists(),
+        "failed preallocation must not leave an orphaned .part file behind"
+    );
+}
