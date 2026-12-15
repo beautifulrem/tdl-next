@@ -92,6 +92,10 @@ pub(super) async fn socks5_client_handshake(
         .write_all(&connect_req)
         .await
         .map_err(|e| ProtocolError::ProxyError(format!("SOCKS5 CONNECT write failed: {e}")))?;
+    read_connect_reply(stream).await
+}
+
+async fn read_connect_reply(stream: &mut TcpStream) -> Result<(), ProtocolError> {
     let mut rep = [0u8; 4];
     stream
         .read_exact(&mut rep)

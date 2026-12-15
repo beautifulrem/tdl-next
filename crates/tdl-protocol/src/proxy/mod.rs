@@ -116,31 +116,7 @@ impl ProxyConfig {
         {
             return Ok(Self::Direct);
         }
-        if trimmed.bytes().any(|b| b.is_ascii_control()) {
-            return Err(ProtocolError::ProxyError(
-                "invalid proxy URL: control characters are not allowed".to_string(),
-            ));
-        }
-        let Some((raw_scheme, after_scheme)) = trimmed.split_once("://") else {
-            return Err(ProtocolError::ProxyError(
-                "invalid proxy URL: missing '://' authority separator".to_string(),
-            ));
-        };
-        if !crate::is_rfc3986_scheme(raw_scheme)
-            || after_scheme.is_empty()
-            || after_scheme.starts_with(['/', '\\'])
-        {
-            return Err(ProtocolError::ProxyError(
-                "invalid proxy URL: malformed scheme or empty authority after '://'".to_string(),
-            ));
-        }
-        let parsed = Url::parse(trimmed)
-            .map_err(|e| ProtocolError::ProxyError(format!("invalid proxy URL: {e}")))?;
-        if !raw_scheme.eq_ignore_ascii_case(parsed.scheme()) {
-            return Err(ProtocolError::ProxyError(
-                "invalid proxy URL: scheme must immediately precede '://'".to_string(),
-            ));
-        }
+        let parsed = parse_proxy_url(trimmed)?;
 
         let host = parsed
             .host_str()
@@ -265,6 +241,35 @@ impl ProxyConfig {
     pub(crate) fn is_proxied(&self) -> bool {
         !matches!(self, Self::Direct)
     }
+}
+
+fn parse_proxy_url(trimmed: &str) -> Result<Url, ProtocolError> {
+    if trimmed.bytes().any(|b| b.is_ascii_control()) {
+        return Err(ProtocolError::ProxyError(
+            "invalid proxy URL: control characters are not allowed".to_string(),
+        ));
+    }
+    let Some((raw_scheme, after_scheme)) = trimmed.split_once("://") else {
+        return Err(ProtocolError::ProxyError(
+            "invalid proxy URL: missing '://' authority separator".to_string(),
+        ));
+    };
+    if !crate::is_rfc3986_scheme(raw_scheme)
+        || after_scheme.is_empty()
+        || after_scheme.starts_with(['/', '\\'])
+    {
+        return Err(ProtocolError::ProxyError(
+            "invalid proxy URL: malformed scheme or empty authority after '://'".to_string(),
+        ));
+    }
+    let parsed = Url::parse(trimmed)
+        .map_err(|e| ProtocolError::ProxyError(format!("invalid proxy URL: {e}")))?;
+    if !raw_scheme.eq_ignore_ascii_case(parsed.scheme()) {
+        return Err(ProtocolError::ProxyError(
+            "invalid proxy URL: scheme must immediately precede '://'".to_string(),
+        ));
+    }
+    Ok(parsed)
 }
 
 fn validate_proxy_host_port(host: &str, port: u16) -> Result<(), ProtocolError> {
