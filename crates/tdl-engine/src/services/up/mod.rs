@@ -439,12 +439,12 @@ async fn plan_batch(
             ));
     }
     let receipt = UploadIdemRecord::matching(receipts, &batch)?;
-    if let Some(rec) = &receipt {
-        if !rec.completed || super::verify_delivery(&rec.sent_message_ids, batch.len()).is_err() {
-            return Err(EngineError::InvalidResponse(
+    if let Some(rec) = &receipt
+        && (!rec.completed || super::verify_delivery(&rec.sent_message_ids, batch.len()).is_err())
+    {
+        return Err(EngineError::InvalidResponse(
                     "previous upload has incomplete delivery confirmation; check the destination before using --restart".into(),
                 ));
-        }
     }
     Ok(PlannedBatch {
         files: batch,
