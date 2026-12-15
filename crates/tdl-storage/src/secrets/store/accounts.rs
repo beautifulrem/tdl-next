@@ -117,6 +117,69 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn unavailable_binding_prevents_partial_export_until_explicit_recovery() {
+        use crate::{BackupManager, StorageHandle};
+        let dir = tempfile::tempdir().expect("directory");
+        let vault =
+            || SecretStore::open(dir.path(), SecretBackendMode::EncryptedFileOnly).expect("vault");
+        let store = vault();
+        let storage = StorageHandle::open_in_dir(dir.path())
+            .await
+            .expect("storage");
+        let a = Namespace::new("a").expect("namespace");
+        let b = Namespace::new("b").expect("namespace");
+        for (ns, id) in [(&a, 1), (&b, 2)] {
+            let mut creds = account(ns, id);
+            creds.app_hash = Zeroizing::new(tdl_core::AppProfile::desktop().api_hash().to_owned());
+            store.store_account(&creds).expect("save vault");
+            let mut record = NamespaceRecord::new(ns.clone(), "desktop", Some(2040), 2, 1);
+            record.secret_ref = Some(store.secret_ref_for(ns));
+            record.user_id = Some(id);
+            storage
+                .upsert_namespace_profile(record)
+                .await
+                .expect("profile");
+        }
+        let backup = BackupManager::export_bundle(&storage, &store)
+            .await
+            .expect("initial export");
+        // A stale copy in the vault must not satisfy a later keyring binding.
+        let mut record = storage
+            .get_namespace(&b)
+            .await
+            .expect("read")
+            .expect("profile");
+        record.secret_ref = Some(SecretBackendKind::OsKeyring.reference(&store.dir_hash16, &b));
+        storage
+            .upsert_namespace_profile(record)
+            .await
+            .expect("rebind");
+        storage.shutdown().await.expect("shutdown");
+
+        let storage = StorageHandle::open_in_dir(dir.path())
+            .await
+            .expect("reopen");
+        let store = vault();
+        let listed = storage.list_session_profiles(&store).await.expect("list");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].namespace, a);
+        assert!(matches!(
+            BackupManager::export_bundle(&storage, &store).await,
+            Err(StorageError::SecretStoreUnavailable(_))
+        ));
+        let report = BackupManager::import_bundle(&storage, &store, &backup, 2)
+            .await
+            .expect("restore");
+        assert_eq!(report.sessions_imported, 2);
+        let restored = BackupManager::export_bundle(&storage, &store)
+            .await
+            .expect("full export");
+        assert_eq!(restored.namespaces.len(), 2);
+        assert_eq!(restored.namespaces[b.as_str()].user_id, Some(2));
+        storage.shutdown().await.expect("shutdown");
+    }
+
     #[test]
     fn mixed_profiles_use_their_own_backend_under_one_lock() {
         let dir = tempfile::tempdir().expect("directory");

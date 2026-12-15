@@ -429,7 +429,7 @@ impl StorageHandle {
         .await
     }
 
-    /// Lists the profiles with a matching home DC key in the active store.
+    /// Lists profiles with a readable home DC key in their bound store.
     pub async fn list_session_profiles(
         &self,
         secrets: &SecretStore,
