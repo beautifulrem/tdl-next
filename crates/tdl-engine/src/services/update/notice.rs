@@ -69,6 +69,22 @@ pub struct NoticeState {
 }
 
 impl NoticeState {
+    fn claim_check(path: &Path) -> std::io::Result<bool> {
+        // Avoid even opening the lock for disabled or fresh caches.
+        // Check again under the lock to coordinate concurrent starts.
+        if !Self::load(path).check_due(unix_now()) {
+            return Ok(false);
+        }
+        Self::update_if(path, |state| {
+            let now = unix_now();
+            if !state.check_due(now) {
+                return false;
+            }
+            state.started_at = now;
+            true
+        })
+    }
+
     /// Reads the state at `path`; a missing, symlinked, oversized, or unreadable file is the empty state.
     pub fn load(path: &Path) -> Self {
         const MAX_NOTICE_FILE_BYTES: u64 = 64 * 1024;
@@ -405,12 +421,6 @@ impl UpdateNotifier {
         self.applies() && self.state().check_due(unix_now())
     }
 
-    /// Records the start of an externally coordinated check.
-    pub fn mark_check_started(&self) {
-        let now = unix_now();
-        NoticeState::update(&self.state_path, |s| s.started_at = now);
-    }
-
     /// Run the daily check only if this process claims it. The lock protects
     /// the deadline check and the start timestamp, never the HTTP request.
     pub async fn refresh_if_due(&self, cancel: &CancelToken) -> bool {
@@ -418,22 +428,7 @@ impl UpdateNotifier {
             return false;
         }
         let path = self.state_path.clone();
-        let claimed = tokio::task::spawn_blocking(move || {
-            // Avoid even opening the lock for disabled or fresh caches.
-            // Check again under the lock to coordinate concurrent starts.
-            if !NoticeState::load(&path).check_due(unix_now()) {
-                return Ok(false);
-            }
-            NoticeState::update_if(&path, |state| {
-                let now = unix_now();
-                if !state.check_due(now) {
-                    return false;
-                }
-                state.started_at = now;
-                true
-            })
-        })
-        .await;
+        let claimed = tokio::task::spawn_blocking(move || NoticeState::claim_check(&path)).await;
         if !matches!(claimed, Ok(Ok(true))) {
             return false;
         }
@@ -506,17 +501,6 @@ impl UpdateNotifier {
     pub fn skip(&self, version: &str) {
         let version = super::strip_v_prefix(version).to_string();
         NoticeState::update(&self.state_path, |s| s.skipped = Some(version));
-    }
-
-    /// Notes that `version` was shown and left unanswered, so it waits a day before the
-    /// next reminder.
-    pub fn remind_later(&self, version: &str) {
-        let version = super::strip_v_prefix(version).to_string();
-        let now = unix_now();
-        NoticeState::update(&self.state_path, |s| {
-            s.reminded = Some(version);
-            s.reminded_at = now;
-        });
     }
 
     /// Turns notices on or off for this data directory, creating it if needed.

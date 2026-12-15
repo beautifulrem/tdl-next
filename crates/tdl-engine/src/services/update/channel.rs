@@ -135,10 +135,6 @@ impl InstallChannel {
 
     /// The command that updates this channel, for channels `tdln update` must not touch:
     /// a package manager's install or a container image. `None` where `tdln update` works.
-    pub fn managed_update_hint(&self, version: &str) -> Option<String> {
-        self.managed_update_hint_for(version, false)
-    }
-
     /// With an explicit version, only suggest commands that select that release.
     pub fn managed_update_hint_for(&self, version: &str, pinned: bool) -> Option<String> {
         match self {
@@ -561,13 +557,13 @@ mod tests {
         let version = "0.2.0-rc.1";
         assert_eq!(
             InstallChannel::Container
-                .managed_update_hint(version)
+                .managed_update_hint_for(version, false)
                 .as_deref(),
             Some("docker pull ghcr.io/beautifulrem/tdl-next:v0.2.0-rc.1")
         );
         assert!(
             node(NodeManager::Npm, NodeScope::Global)
-                .managed_update_hint(version)
+                .managed_update_hint_for(version, false)
                 .is_none()
         );
         assert!(matches!(
@@ -584,16 +580,19 @@ mod tests {
         assert!(!InstallChannel::Container.self_updates());
         assert!(!node(NodeManager::Npm, NodeScope::Global).self_updates());
         assert_eq!(
-            InstallChannel::Standalone.managed_update_hint("0.1.7"),
+            InstallChannel::Standalone.managed_update_hint_for("0.1.7", false),
             None
         );
-        assert_eq!(InstallChannel::Source.managed_update_hint("0.1.7"), None);
         assert_eq!(
-            InstallChannel::Container.managed_update_hint("0.1.7"),
+            InstallChannel::Source.managed_update_hint_for("0.1.7", false),
+            None
+        );
+        assert_eq!(
+            InstallChannel::Container.managed_update_hint_for("0.1.7", false),
             Some("docker pull ghcr.io/beautifulrem/tdl-next:latest".to_string())
         );
         assert_eq!(
-            node(NodeManager::Npm, NodeScope::Project).managed_update_hint("0.1.7"),
+            node(NodeManager::Npm, NodeScope::Project).managed_update_hint_for("0.1.7", false),
             Some("npm install tdl-next@0.1.7".to_string())
         );
     }

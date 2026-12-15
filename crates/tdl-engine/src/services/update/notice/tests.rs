@@ -173,10 +173,13 @@ fn the_notifier_remembers_answers_and_respects_the_switch() {
     assert!(notifier.pending().is_some());
     NoticeState::update(notifier.state_path(), |s| s.checked_at = 0);
     assert!(notifier.check_due());
-    notifier.mark_check_started();
+    assert!(NoticeState::claim_check(notifier.state_path()).expect("claim check"));
+    assert!(!NoticeState::claim_check(notifier.state_path()).expect("second claim"));
     assert!(!notifier.check_due(), "one check at a time");
 
-    notifier.remind_later("0.1.7");
+    let offer = notifier.pending().expect("pending update");
+    assert!(notifier.claim_notice(&offer));
+    assert!(!notifier.claim_notice(&offer));
     assert!(notifier.pending().is_none(), "quiet for a day once shown");
     NoticeState::update(notifier.state_path(), |s| s.reminded_at = 0);
     assert!(notifier.pending().is_some());
