@@ -8,6 +8,8 @@ Installs the **`tdln`** CLI (also exposed as `tdl-next`), coexisting cleanly alo
 
 ## Install
 
+Use Node.js 22 or later for the npm launcher. The standalone `tdln` binary has no Node.js dependency.
+
 ```sh
 npm install -g tdl-next
 tdln version

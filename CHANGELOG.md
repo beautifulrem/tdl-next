@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+
+- The npm launcher now supports Node.js 22 and later. Standalone binaries are unaffected.
+
 ### Fixed
 
 - Account listing, TUI switching and backups honor each account’s saved keychain or vault binding in a shared data directory.

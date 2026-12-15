@@ -68,6 +68,8 @@ $script = irm https://raw.githubusercontent.com/beautifulrem/tdl-next/main/scrip
 
 ## npm, pnpm, bun
 
+使用 Node.js 运行 npm 启动器时需要 22 或更高版本。独立安装的 `tdln` 二进制文件无需 Node.js。
+
 `tdl-next` 通过 `optionalDependencies` 只解析出一个与平台匹配的预编译原生二进制，并提供 `tdln` 和 `tdl-next` 两个命令（不会覆盖 `tdl`）：
 
 | 平台 | 包 |

@@ -66,6 +66,8 @@ The script adds the install directory to your user `PATH` (or machine `PATH` for
 
 ## npm, pnpm, bun
 
+Use Node.js 22 or later for the npm launcher. The standalone `tdln` binary has no Node.js dependency.
+
 `tdl-next` resolves a single prebuilt native binary via `optionalDependencies` and exposes two commands: `tdln` and `tdl-next` (never overwriting `tdl`):
 
 | Platform | Package |
