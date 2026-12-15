@@ -12,9 +12,9 @@ use crate::types::{
     SendMediaRequest, SendTextRequest, TakeoutConfig, TakeoutSessionId, UserSummary,
 };
 
-/// Headless Telegram MTProto backend contract consumed by `tdl-engine`.
+/// Datacenter routing, transport configuration and session snapshots.
 #[async_trait]
-pub trait MtprotoBackend: Send + Sync {
+pub trait ConnectionBackend: Send + Sync {
     /// Returns the account's current home datacenter ID.
     fn home_dc(&self) -> i32;
 
@@ -24,6 +24,19 @@ pub trait MtprotoBackend: Send + Sync {
     /// Queries Telegram `appConfig` concurrency hints.
     async fn app_config_hints(&self) -> Result<AppConfigHints, ProtocolError>;
 
+    /// Reconfigures outbound proxy transport.
+    async fn set_proxy(&self, proxy: ProxyConfig) -> Result<(), ProtocolError>;
+
+    /// Queries an NTP server and returns signed clock offset in milliseconds.
+    async fn ntp_offset(&self, server: &str) -> Result<i64, ProtocolError>;
+
+    /// Exports a pure-domain serializable session snapshot.
+    async fn snapshot_session(&self) -> Result<SessionSnapshot, ProtocolError>;
+}
+
+/// Peer resolution and read-only chat queries.
+#[async_trait]
+pub trait ChatBackend: Send + Sync {
     /// Resolves a username, channel ID, or numeric ID into a [`PeerRefData`].
     async fn resolve_peer(&self, target: &LinkTarget) -> Result<PeerRefData, ProtocolError>;
 
@@ -82,7 +95,11 @@ pub trait MtprotoBackend: Send + Sync {
         peer: &PeerRefData,
         filter: ParticipantFilter,
     ) -> Result<Vec<UserSummary>, ProtocolError>;
+}
 
+/// Media preparation, delivery and forwarding.
+#[async_trait]
+pub trait MessageSender: Send + Sync {
     /// Sends a text message (`messages.sendMessage`).
     async fn send_text_message(&self, req: SendTextRequest) -> Result<Vec<i32>, ProtocolError>;
 
@@ -106,7 +123,11 @@ pub trait MtprotoBackend: Send + Sync {
 
     /// Forwards or copies messages between peers.
     async fn forward_messages(&self, req: ForwardRequest) -> Result<Vec<i32>, ProtocolError>;
+}
 
+/// Takeout session lifecycle and the home DC used for cooldowns.
+#[async_trait]
+pub trait TakeoutBackend: ConnectionBackend {
     /// Starts a Telegram takeout session (`account.initTakeoutSession`).
     async fn init_takeout(&self, config: &TakeoutConfig)
     -> Result<TakeoutSessionId, ProtocolError>;
@@ -117,7 +138,11 @@ pub trait MtprotoBackend: Send + Sync {
         id: TakeoutSessionId,
         success: bool,
     ) -> Result<(), ProtocolError>;
+}
 
+/// Account identity and interactive login.
+#[async_trait]
+pub trait AuthBackend: Send + Sync {
     /// Fetches the currently signed-in user (`users.getUsers` with `InputUserSelf`).
     async fn get_self_user(&self) -> Result<Option<UserSummary>, ProtocolError>;
 
@@ -161,16 +186,11 @@ pub trait MtprotoBackend: Send + Sync {
         dc_id: i32,
         token: &[u8],
     ) -> Result<QrLoginStep, ProtocolError>;
-
-    /// Reconfigures outbound proxy transport.
-    async fn set_proxy(&self, proxy: ProxyConfig) -> Result<(), ProtocolError>;
-
-    /// Queries an NTP server and returns signed clock offset in milliseconds.
-    async fn ntp_offset(&self, server: &str) -> Result<i64, ProtocolError>;
-
-    /// Exports a pure-domain serializable session snapshot.
-    async fn snapshot_session(&self) -> Result<SessionSnapshot, ProtocolError>;
 }
+
+/// Complete control plane used when opening an engine.
+pub trait MtprotoBackend: ChatBackend + MessageSender + TakeoutBackend + AuthBackend {}
+impl<T: ChatBackend + MessageSender + TakeoutBackend + AuthBackend + ?Sized> MtprotoBackend for T {}
 
 /// Isolated multi-connection media transfer lane pool contract.
 #[async_trait]

@@ -6,8 +6,8 @@
 use std::sync::Arc;
 
 use tdl_protocol::{
-    BackendConfig, GrammersBackend, MediaPool, MtprotoBackend, ProxyConfig, SessionSnapshot,
-    TdlSession, parse_link,
+    AuthBackend, BackendConfig, ChatBackend, GrammersBackend, MediaPool, ProxyConfig,
+    SessionSnapshot, TdlSession, parse_link,
 };
 
 fn live_credentials() -> Option<(i32, String)> {

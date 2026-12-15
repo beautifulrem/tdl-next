@@ -4,7 +4,7 @@ use tdl_engine::{
     ChatExportOptions, ChatExportType, ChatUsersOptions, EngineError, ForwardMode, ForwardOptions,
     UploadOptions, format_chats_json, format_chats_jsonl, format_chats_table,
 };
-use tdl_protocol::{BackendConfig, GrammersBackend, LinkTarget, MtprotoBackend, PeerIdKind};
+use tdl_protocol::{BackendConfig, ChatBackend, GrammersBackend, LinkTarget, PeerIdKind};
 use tdl_testkit::{
     MockChannelSpec, MockChatSpec, MockForumTopicSpec, MockMessageExtras, MockMessageSpec,
     MockTelegramCluster, MockUserSpec,

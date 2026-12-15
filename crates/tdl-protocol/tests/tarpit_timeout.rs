@@ -2,7 +2,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tdl_protocol::{
-    BackendConfig, FileLocation, GrammersBackend, MediaPool, MtprotoBackend, TdlSession,
+    BackendConfig, ChatBackend, ConnectionBackend, FileLocation, GrammersBackend, MediaPool,
+    TdlSession,
 };
 use tokio::io::AsyncReadExt as _;
 use tokio::net::TcpListener;

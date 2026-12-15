@@ -10,7 +10,7 @@ use tdl_engine::{
     EngineConfig, EngineError, EngineEvent, LoginStepOutcome, NoticeLevel, QrStepOutcome,
     TdataImportOptions, format_accounts_json, format_accounts_jsonl, format_accounts_table,
 };
-use tdl_protocol::MtprotoBackend;
+use tdl_protocol::AuthBackend;
 use tdl_storage::NamespaceRecord;
 use tdl_testkit::{InMemBackend, MockTelegramCluster};
 use tempfile::tempdir;

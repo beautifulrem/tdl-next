@@ -8,7 +8,7 @@ use tdl_engine::{
     CancelToken, ChatExportOptions, ChatExportType, EngineError, EngineEvent, ForwardMode,
     ForwardOptions, UploadOptions,
 };
-use tdl_protocol::{MtprotoBackend, PeerIdKind};
+use tdl_protocol::{ChatBackend, PeerIdKind};
 use tdl_testkit::{
     GenericFaultAction, GenericFaultRule, MockChannelSpec, MockMessageExtras, MockMessageSpec,
     MockTelegramCluster,

@@ -3,9 +3,10 @@ use std::sync::Arc;
 use grammers_crypto::AuthKey;
 use ring::digest::{SHA256, digest};
 use tdl_protocol::{
-    BackendConfig, FileLocation, ForwardRequest, GrammersBackend, HistoryQuery, MediaPool,
-    MessageEntityData, MessageEntityKind, MtprotoBackend, OriginRef, ParticipantFilter, PeerIdKind,
-    PeerRefData, ProtocolError, SendMediaRequest, SendTextRequest, UploadedFileDescriptor,
+    AuthBackend, BackendConfig, ChatBackend, FileLocation, ForwardRequest, GrammersBackend,
+    HistoryQuery, MediaPool, MessageEntityData, MessageEntityKind, MessageSender, OriginRef,
+    ParticipantFilter, PeerIdKind, PeerRefData, ProtocolError, SendMediaRequest, SendTextRequest,
+    UploadedFileDescriptor,
 };
 use tdl_testkit::crypto_server::{decode_plain_packet, encode_plain_packet};
 use tdl_testkit::{

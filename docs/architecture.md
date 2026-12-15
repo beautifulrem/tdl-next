@@ -44,6 +44,8 @@ The chain is a layering: each crate may depend on any crate below it, not just t
 
 ## Protocol layer (`tdl-protocol`)
 
+`MtprotoBackend` combines `ConnectionBackend`, `ChatBackend`, `MessageSender`, `AuthBackend` and `TakeoutBackend`. Consumers that only need a subset can use the corresponding trait directly.
+
 Design rationale and framing measurements live in [ADR 0001](adr/0001-protocol-backend.md).
 
 - **Isolated media pool (`lanes.rs`, `grammers_backend/media_pool.rs`):** Control RPCs run on the main `SenderPool`, while file chunks lease dedicated TCP connections (`LaneLease`) from `MediaLanePool` (`1..=64` lanes per DC via `--pool`, default `8`). Each lane uses its own MTProto `session_id` over CRC32-checked `transport::Full` framing and pins `media_only` endpoints when available, running a `PQInnerDataDc` (`dc = -|dc_id|`) handshake and `exportAuthorization` / `importAuthorization` on foreign DCs. The control backend and the media pool share one per-DC lock map (`DcLocks`), so a DC's auth key is created once even when a lane and a control RPC reach a new DC at the same time.

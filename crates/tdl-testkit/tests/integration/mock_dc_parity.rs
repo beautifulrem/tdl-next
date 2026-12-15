@@ -7,7 +7,7 @@ use grammers_crypto::AuthKey;
 use grammers_tl_types::{self as tl, Cursor, Deserializable, Identifiable, Serializable};
 use ring::digest::{Context, SHA256, digest};
 use tdl_protocol::{
-    BackendConfig, GrammersBackend, MediaPool, MtprotoBackend, ProtocolError, TakeoutConfig,
+    BackendConfig, GrammersBackend, MediaPool, ProtocolError, TakeoutBackend, TakeoutConfig,
 };
 use tdl_testkit::crypto_server::{
     FullServerTransport, PlainDhState, TestRsaKeypair, server_decrypt_v2,

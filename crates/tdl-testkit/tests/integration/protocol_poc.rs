@@ -3,8 +3,8 @@ use std::time::Duration;
 
 use ring::digest::{SHA256, digest};
 use tdl_protocol::{
-    BackendConfig, FileLocation, HistoryQuery, MediaPool, MtprotoBackend, OriginRef, PeerIdKind,
-    PeerRefData, ProtocolError, ProxyConfig, TakeoutConfig,
+    BackendConfig, ChatBackend, FileLocation, HistoryQuery, MediaPool, OriginRef, PeerIdKind,
+    PeerRefData, ProtocolError, ProxyConfig, TakeoutBackend, TakeoutConfig,
 };
 use tdl_testkit::mock_dc::MockMessageSpec;
 use tdl_testkit::{MockHttpProxy, MockHttpsProxy, MockSocks5Proxy, MockTelegramCluster};

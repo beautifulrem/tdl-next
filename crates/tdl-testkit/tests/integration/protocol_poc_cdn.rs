@@ -1,6 +1,6 @@
 use tdl_protocol::{
-    BackendConfig, LinkTarget, MediaPool, MtprotoBackend, PeerIdKind, PeerRefData, ProtocolError,
-    ProxyConfig,
+    BackendConfig, ChatBackend, ConnectionBackend, LinkTarget, MediaPool, PeerIdKind, PeerRefData,
+    ProtocolError, ProxyConfig,
 };
 use tdl_testkit::{MockChannelSpec, MockSocks5Proxy, MockTelegramCluster};
 

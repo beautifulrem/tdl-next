@@ -4,8 +4,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::json;
 use tdl_protocol::{
-    BackendConfig, FileLocation, GrammersBackend, HistoryQuery, MediaPool, MtprotoBackend,
-    OriginRef, ParticipantFilter, PeerIdKind, PeerRefData, ProtocolError, TdlSession,
+    BackendConfig, ChatBackend, FileLocation, GrammersBackend, HistoryQuery, MediaPool, OriginRef,
+    ParticipantFilter, PeerIdKind, PeerRefData, ProtocolError, TdlSession,
 };
 
 use crate::common::{http_request, spawn_mock_dc_control};

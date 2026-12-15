@@ -5,12 +5,13 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tdl_protocol::{
-    AppConfigHints, AuthOutcome, CdnRedirectInfo, CodeToken, DcEndpointTable, DialogSummary,
-    DownloadChunk, FileLocation, ForumTopicSummary, ForwardRequest, HistoryQuery, LaneLease,
-    LinkTarget, MediaPool, MediaPoolMetrics, MediaSummary, MessageSummary, MtprotoBackend,
-    OriginRef, ParticipantFilter, PasswordChallenge, PeerIdKind, PeerRefData, ProtocolError,
-    ProxyConfig, QrLoginStep, SendExistingMediaRequest, SendMediaRequest, SendTextRequest,
-    SessionSnapshot, SnapshotUpdatesState, TakeoutConfig, TakeoutSessionId, UserSummary,
+    AppConfigHints, AuthBackend, AuthOutcome, CdnRedirectInfo, ChatBackend, CodeToken,
+    ConnectionBackend, DcEndpointTable, DialogSummary, DownloadChunk, FileLocation,
+    ForumTopicSummary, ForwardRequest, HistoryQuery, LaneLease, LinkTarget, MediaPool,
+    MediaPoolMetrics, MediaSummary, MessageSender, MessageSummary, OriginRef, ParticipantFilter,
+    PasswordChallenge, PeerIdKind, PeerRefData, ProtocolError, ProxyConfig, QrLoginStep,
+    SendExistingMediaRequest, SendMediaRequest, SendTextRequest, SessionSnapshot,
+    SnapshotUpdatesState, TakeoutBackend, TakeoutConfig, TakeoutSessionId, UserSummary,
     async_trait, validate_download_chunk,
 };
 
@@ -176,7 +177,7 @@ pub trait InMemHooks: Send + Sync {
     }
 }
 
-/// Unified lightweight in-memory [`MtprotoBackend`] + [`MediaPool`] test/benchmark double
+/// Unified lightweight in-memory [`tdl_protocol::MtprotoBackend`] + [`MediaPool`] test/benchmark double
 /// with deterministic on-demand payload synthesis, atomic counters, and pluggable [`InMemHooks`].
 pub struct InMemBackend {
     home_dc: i32,
@@ -354,7 +355,7 @@ impl InMemBackend {
 }
 
 #[async_trait]
-impl MtprotoBackend for InMemBackend {
+impl ConnectionBackend for InMemBackend {
     fn home_dc(&self) -> i32 {
         self.home_dc
     }
@@ -367,6 +368,28 @@ impl MtprotoBackend for InMemBackend {
         Ok(AppConfigHints::default())
     }
 
+    async fn set_proxy(&self, _proxy: ProxyConfig) -> Result<(), ProtocolError> {
+        Ok(())
+    }
+
+    async fn ntp_offset(&self, _server: &str) -> Result<i64, ProtocolError> {
+        Ok(0)
+    }
+
+    async fn snapshot_session(&self) -> Result<SessionSnapshot, ProtocolError> {
+        Ok(SessionSnapshot {
+            home_dc: self.home_dc,
+            dc_options: Vec::new(),
+            updates_state: SnapshotUpdatesState::default(),
+            peers: Vec::new(),
+            media_only_endpoints: HashMap::new(),
+            cdn_endpoints: HashMap::new(),
+        })
+    }
+}
+
+#[async_trait]
+impl ChatBackend for InMemBackend {
     async fn resolve_peer(&self, target: &LinkTarget) -> Result<PeerRefData, ProtocolError> {
         if let Some(hooks) = &self.hooks
             && let Some(res) = hooks.on_resolve_peer(target).await
@@ -507,7 +530,10 @@ impl MtprotoBackend for InMemBackend {
         }
         Ok(Vec::new())
     }
+}
 
+#[async_trait]
+impl MessageSender for InMemBackend {
     async fn send_text_message(&self, _req: SendTextRequest) -> Result<Vec<i32>, ProtocolError> {
         Ok(vec![1])
     }
@@ -526,7 +552,10 @@ impl MtprotoBackend for InMemBackend {
     async fn forward_messages(&self, req: ForwardRequest) -> Result<Vec<i32>, ProtocolError> {
         Ok((1..=req.message_ids.len() as i32).collect())
     }
+}
 
+#[async_trait]
+impl TakeoutBackend for InMemBackend {
     async fn init_takeout(
         &self,
         config: &TakeoutConfig,
@@ -551,7 +580,10 @@ impl MtprotoBackend for InMemBackend {
         }
         Ok(())
     }
+}
 
+#[async_trait]
+impl AuthBackend for InMemBackend {
     async fn get_self_user(&self) -> Result<Option<UserSummary>, ProtocolError> {
         Ok(None)
     }
@@ -607,25 +639,6 @@ impl MtprotoBackend for InMemBackend {
         _token: &[u8],
     ) -> Result<QrLoginStep, ProtocolError> {
         Err(ProtocolError::NotFound("in-memory mock".into()))
-    }
-
-    async fn set_proxy(&self, _proxy: ProxyConfig) -> Result<(), ProtocolError> {
-        Ok(())
-    }
-
-    async fn ntp_offset(&self, _server: &str) -> Result<i64, ProtocolError> {
-        Ok(0)
-    }
-
-    async fn snapshot_session(&self) -> Result<SessionSnapshot, ProtocolError> {
-        Ok(SessionSnapshot {
-            home_dc: self.home_dc,
-            dc_options: Vec::new(),
-            updates_state: SnapshotUpdatesState::default(),
-            peers: Vec::new(),
-            media_only_endpoints: HashMap::new(),
-            cdn_endpoints: HashMap::new(),
-        })
     }
 }
 

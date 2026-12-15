@@ -13,7 +13,7 @@ async fn album_expansion_handles_short_descending_pages_and_the_last_message_id(
     use tdl_core::{PeerIdKind, PeerRefData};
     use tdl_engine::{EngineConfig, ForwardOptions};
     use tdl_protocol::{
-        HistoryQuery, MessageSummary, MtprotoBackend, ProtocolError, TakeoutSessionId,
+        ChatBackend, HistoryQuery, MessageSummary, ProtocolError, TakeoutSessionId,
     };
     use tdl_testkit::{InMemBackend, InMemHooks};
 

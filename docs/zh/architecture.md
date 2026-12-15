@@ -46,6 +46,8 @@
 
 ## 协议层（`tdl-protocol`）
 
+`MtprotoBackend` 组合了连接、会话查询、消息发送、账号认证和数据导出五组接口。只需一组能力的调用方可直接使用 `ConnectionBackend`、`ChatBackend`、`MessageSender`、`AuthBackend` 或 `TakeoutBackend`。
+
 设计依据与分帧测算见 [ADR 0001](adr/0001-protocol-backend.md)。
 
 - **隔离的媒体连接池（`lanes.rs`、`grammers_backend/media_pool.rs`）**：控制类 RPC 运行在主 `SenderPool` 上，文件分块则从 `MediaLanePool`（每个 DC `1..=64` 条通道，通过 `--pool` 设置，默认 `8`）租用专用的 TCP 连接（`LaneLease`）。每条通道使用自己的 MTProto `session_id`，采用带 CRC32 校验的 `transport::Full` 分帧，有 `media_only` 端点时固定使用这些端点；在外部 DC 上会执行 `PQInnerDataDc`（`dc = -|dc_id|`）握手以及 `exportAuthorization` / `importAuthorization`。控制后端与媒体连接池共用同一张按 DC 划分的锁表（`DcLocks`），因此即使某条通道和某个控制 RPC 同时首次访问一个新的 DC，该 DC 的授权密钥也只会创建一次。

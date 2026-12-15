@@ -30,7 +30,7 @@ use crate::proxy::ProxyConfig;
 use crate::session::{SessionSnapshot, TdlSession};
 use crate::takeout::{finish_takeout_session, init_takeout_session};
 use crate::timeout::capped;
-use crate::traits::MtprotoBackend;
+use crate::traits::{AuthBackend, ChatBackend, ConnectionBackend, MessageSender, TakeoutBackend};
 use crate::types::{
     AppConfigHints, DcEndpointTable, DialogSummary, ExportedAuth, ForumTopicSummary,
     ForwardRequest, HistoryQuery, MediaSummary, MessageSummary, OriginRef, ParticipantFilter,
@@ -82,7 +82,7 @@ pub(crate) use connection::{
     tag_flood_dc,
 };
 
-/// Concrete [`MtprotoBackend`] + [`crate::traits::MediaPool`] powered by `grammers 0.12.0`
+/// Concrete [`crate::MtprotoBackend`] + [`crate::traits::MediaPool`] powered by `grammers 0.12.0`
 /// with isolated multi-connection media lanes, strict-TLS proxy bridging, and
 /// verified CDN AES-256-CTR + `FileHash` SHA-256 handling.
 pub struct GrammersBackend {
@@ -294,7 +294,7 @@ impl GrammersBackend {
 }
 
 #[async_trait]
-impl MtprotoBackend for GrammersBackend {
+impl ConnectionBackend for GrammersBackend {
     fn home_dc(&self) -> i32 {
         self.session.home_dc_id()
     }
@@ -310,6 +310,47 @@ impl MtprotoBackend for GrammersBackend {
         Ok(parse_app_config_hints(res))
     }
 
+    async fn set_proxy(&self, proxy: ProxyConfig) -> Result<(), ProtocolError> {
+        let (new_main, new_proxy_url) =
+            spawn_main_connection(&self.session, &self.config, &proxy).await?;
+        // Hold `main.write()` across the switchover so concurrent `set_proxy` calls cannot
+        // interleave `main` with `proxy_url`/`lane_pool`, and keep `old_main` (and any
+        // `LoopbackSocksBridge`) alive until every consumer points at `new_proxy_url`.
+        let mut old_main = {
+            let mut guard = self.main.write().await;
+            let Some(old) = guard.replace(new_main) else {
+                return Err(ProtocolError::TransientDisconnect(
+                    "backend shut down".to_string(),
+                ));
+            };
+            *self
+                .proxy_url
+                .write()
+                .unwrap_or_else(PoisonError::into_inner) = new_proxy_url.clone();
+            self.lane_pool.set_proxy_url(new_proxy_url.clone());
+            self.cdn_client.set_proxy_url(new_proxy_url);
+            self.missing_cdn_dcs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear();
+            old
+        };
+        old_main.shutdown();
+        Ok(())
+    }
+
+    async fn ntp_offset(&self, server: &str) -> Result<i64, ProtocolError> {
+        let timeout = capped(self.config.reconnect_timeout, Duration::from_secs(5));
+        query_ntp_offset_ms(server, timeout).await
+    }
+
+    async fn snapshot_session(&self) -> Result<SessionSnapshot, ProtocolError> {
+        Ok(self.session.export_snapshot())
+    }
+}
+
+#[async_trait]
+impl ChatBackend for GrammersBackend {
     async fn resolve_peer(&self, target: &LinkTarget) -> Result<PeerRefData, ProtocolError> {
         self.resolve_peer_impl(target).await
     }
@@ -391,7 +432,10 @@ impl MtprotoBackend for GrammersBackend {
     ) -> Result<Vec<UserSummary>, ProtocolError> {
         self.list_participants_impl(peer, filter).await
     }
+}
 
+#[async_trait]
+impl MessageSender for GrammersBackend {
     async fn send_text_message(&self, req: SendTextRequest) -> Result<Vec<i32>, ProtocolError> {
         self.send_text_message_impl(req).await
     }
@@ -417,7 +461,10 @@ impl MtprotoBackend for GrammersBackend {
     async fn forward_messages(&self, req: ForwardRequest) -> Result<Vec<i32>, ProtocolError> {
         self.forward_messages_impl(req).await
     }
+}
 
+#[async_trait]
+impl TakeoutBackend for GrammersBackend {
     async fn init_takeout(
         &self,
         config: &TakeoutConfig,
@@ -447,7 +494,10 @@ impl MtprotoBackend for GrammersBackend {
         )
         .await
     }
+}
 
+#[async_trait]
+impl AuthBackend for GrammersBackend {
     async fn get_self_user(&self) -> Result<Option<UserSummary>, ProtocolError> {
         self.get_self_user_impl().await
     }
@@ -558,44 +608,6 @@ impl MtprotoBackend for GrammersBackend {
             self.auth_preauth_context(&proxy_url),
         )
         .await
-    }
-
-    async fn set_proxy(&self, proxy: ProxyConfig) -> Result<(), ProtocolError> {
-        let (new_main, new_proxy_url) =
-            spawn_main_connection(&self.session, &self.config, &proxy).await?;
-        // Hold `main.write()` across the switchover so concurrent `set_proxy` calls cannot
-        // interleave `main` with `proxy_url`/`lane_pool`, and keep `old_main` (and any
-        // `LoopbackSocksBridge`) alive until every consumer points at `new_proxy_url`.
-        let mut old_main = {
-            let mut guard = self.main.write().await;
-            let Some(old) = guard.replace(new_main) else {
-                return Err(ProtocolError::TransientDisconnect(
-                    "backend shut down".to_string(),
-                ));
-            };
-            *self
-                .proxy_url
-                .write()
-                .unwrap_or_else(PoisonError::into_inner) = new_proxy_url.clone();
-            self.lane_pool.set_proxy_url(new_proxy_url.clone());
-            self.cdn_client.set_proxy_url(new_proxy_url);
-            self.missing_cdn_dcs
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clear();
-            old
-        };
-        old_main.shutdown();
-        Ok(())
-    }
-
-    async fn ntp_offset(&self, server: &str) -> Result<i64, ProtocolError> {
-        let timeout = capped(self.config.reconnect_timeout, Duration::from_secs(5));
-        query_ntp_offset_ms(server, timeout).await
-    }
-
-    async fn snapshot_session(&self) -> Result<SessionSnapshot, ProtocolError> {
-        Ok(self.session.export_snapshot())
     }
 }
 

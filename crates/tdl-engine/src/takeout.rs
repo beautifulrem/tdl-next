@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use tdl_protocol::{MtprotoBackend, ProtocolError, TakeoutConfig, TakeoutSessionId};
+use tdl_protocol::{ProtocolError, TakeoutBackend, TakeoutConfig, TakeoutSessionId};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
@@ -78,14 +78,14 @@ impl Drop for PendingCleanupGuard {
     }
 }
 
-async fn finish_takeout_after_cancel(backend: Arc<dyn MtprotoBackend>, id: TakeoutSessionId) {
+async fn finish_takeout_after_cancel(backend: Arc<dyn TakeoutBackend>, id: TakeoutSessionId) {
     if let Err(err) = backend.finish_takeout(id, false).await {
         tracing::warn!(takeout_id = id.0, error = %err, "failed to finish canceled takeout init");
     }
 }
 
 async fn finish_canceled_takeout_init(
-    backend: Arc<dyn MtprotoBackend>,
+    backend: Arc<dyn TakeoutBackend>,
     init: JoinHandle<Result<TakeoutSessionId, ProtocolError>>,
 ) {
     match init.await {
@@ -101,14 +101,14 @@ async fn finish_canceled_takeout_init(
 
 struct InflightTakeoutInit {
     task: Option<JoinHandle<Result<TakeoutSessionId, ProtocolError>>>,
-    backend: Arc<dyn MtprotoBackend>,
+    backend: Arc<dyn TakeoutBackend>,
     cleanup_task: Arc<StdMutex<Vec<JoinHandle<()>>>>,
     rt: tokio::runtime::Handle,
 }
 
 impl InflightTakeoutInit {
     fn new(
-        backend: Arc<dyn MtprotoBackend>,
+        backend: Arc<dyn TakeoutBackend>,
         config: TakeoutConfig,
         cleanup_task: Arc<StdMutex<Vec<JoinHandle<()>>>>,
         rt: tokio::runtime::Handle,
@@ -147,7 +147,7 @@ impl Drop for InflightTakeoutInit {
 /// calling `finish_takeout(id, false)` once the last active lease is released.
 pub struct TakeoutLease {
     id: TakeoutSessionId,
-    backend: Arc<dyn MtprotoBackend>,
+    backend: Arc<dyn TakeoutBackend>,
     usage: Arc<TakeoutUsage>,
     cleanup_task: Arc<StdMutex<Vec<JoinHandle<()>>>>,
     rt: tokio::runtime::Handle,
@@ -167,8 +167,8 @@ impl std::fmt::Debug for TakeoutLease {
 }
 
 impl TakeoutLease {
-    pub(crate) fn uses_backend(&self, backend: &Arc<dyn MtprotoBackend>) -> bool {
-        Arc::ptr_eq(&self.backend, backend)
+    pub(crate) fn uses_backend(&self, backend: &Arc<dyn tdl_protocol::MtprotoBackend>) -> bool {
+        std::ptr::addr_eq(Arc::as_ptr(&self.backend), Arc::as_ptr(backend))
     }
 
     /// Returns the active [`TakeoutSessionId`].
@@ -241,7 +241,7 @@ impl Drop for TakeoutLease {
 /// own. Leases share that session through an atomic user count. No `MediaPool` or
 /// `DcPoolCoordinator` lock is held across network awaits.
 pub struct TakeoutManager {
-    backend: Arc<dyn MtprotoBackend>,
+    backend: Arc<dyn TakeoutBackend>,
     config: TakeoutConfig,
     bus: EngineEventBus,
     slot: Mutex<TakeoutSlot>,
@@ -275,7 +275,7 @@ fn try_increment_nonzero(counter: &AtomicUsize) -> bool {
 impl TakeoutManager {
     /// Creates a new takeout manager for `backend` and `config`.
     pub fn new(
-        backend: Arc<dyn MtprotoBackend>,
+        backend: Arc<dyn TakeoutBackend>,
         config: TakeoutConfig,
         bus: EngineEventBus,
     ) -> Self {
@@ -545,7 +545,7 @@ mod tests {
         });
         let manager = TakeoutManager::new(
             Arc::new(tdl_testkit::InMemBackend::with_hooks(0, hooks.clone()))
-                as Arc<dyn MtprotoBackend>,
+                as Arc<dyn TakeoutBackend>,
             TakeoutConfig::default(),
             EngineEventBus::new(32, Duration::ZERO),
         );
@@ -592,7 +592,7 @@ mod tests {
         });
         let manager = TakeoutManager::new(
             Arc::new(tdl_testkit::InMemBackend::with_hooks(0, hooks.clone()))
-                as Arc<dyn MtprotoBackend>,
+                as Arc<dyn TakeoutBackend>,
             TakeoutConfig::default(),
             EngineEventBus::new(32, Duration::ZERO),
         );
@@ -711,7 +711,7 @@ mod tests {
     async fn dropping_finish_mid_drain_preserves_active_takeout_session_for_later_finish() {
         let backend = Arc::new(tdl_testkit::InMemBackend::new(0));
         let manager = TakeoutManager::new(
-            Arc::clone(&backend) as Arc<dyn MtprotoBackend>,
+            Arc::clone(&backend) as Arc<dyn TakeoutBackend>,
             TakeoutConfig::default(),
             EngineEventBus::new(32, Duration::ZERO),
         );

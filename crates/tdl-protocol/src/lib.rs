@@ -42,7 +42,10 @@ pub use session::{
     SessionSnapshot, SnapshotChannelState, SnapshotDcOption, SnapshotPeer, SnapshotUpdatesState,
     TdlSession,
 };
-pub use traits::{MediaPool, MtprotoBackend};
+pub use traits::{
+    AuthBackend, ChatBackend, ConnectionBackend, MediaPool, MessageSender, MtprotoBackend,
+    TakeoutBackend,
+};
 pub use types::{
     AppConfigHints, AudioMeta, CdnRedirectInfo, DcEndpointTable, DialogSummary, DownloadChunk,
     ExportedAuth, FileHashEntry, FileLocation, ForumTopicSummary, ForwardRequest, HistoryQuery,

@@ -611,7 +611,7 @@ impl EngineHandle {
                 Arc::clone(existing_mgr)
             } else {
                 let m = Arc::new(TakeoutManager::new(
-                    Arc::clone(&self.inner.backend),
+                    self.inner.backend.clone(),
                     config.clone(),
                     self.inner.bus.clone(),
                 ));

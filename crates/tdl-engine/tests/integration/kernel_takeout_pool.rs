@@ -217,7 +217,7 @@ async fn takeout_single_flight_init_delay_and_drop_cleanup() {
 
     // Also test concurrent TakeoutManager::acquire single-flight (only 1 initTakeoutSession).
     let mgr = Arc::new(tdl_engine::TakeoutManager::new(
-        Arc::clone(engine.backend()),
+        engine.backend().clone(),
         Default::default(),
         tdl_engine::EngineEventBus::new(32, Duration::ZERO),
     ));
@@ -256,7 +256,7 @@ async fn takeout_concurrent_drop_and_finish_never_skips_finish_rpc() {
             .count();
 
         let mgr = Arc::new(tdl_engine::TakeoutManager::new(
-            Arc::clone(engine.backend()),
+            engine.backend().clone(),
             Default::default(),
             tdl_engine::EngineEventBus::new(32, Duration::ZERO),
         ));
@@ -310,7 +310,7 @@ async fn takeout_concurrent_drop_and_finish_never_skips_finish_rpc() {
             .count();
 
         let mgr = Arc::new(tdl_engine::TakeoutManager::new(
-            Arc::clone(engine.backend()),
+            engine.backend().clone(),
             Default::default(),
             tdl_engine::EngineEventBus::new(32, Duration::ZERO),
         ));

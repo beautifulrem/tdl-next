@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
 use tdl_protocol::{
-    BackendConfig, FileLocation, ForwardRequest, GrammersBackend, MediaPool, MtprotoBackend,
-    OriginRef, PeerIdKind, PeerRefData, ProtocolError, SendMediaRequest, SendTextRequest,
-    UploadedFileDescriptor,
+    AuthBackend, BackendConfig, ChatBackend, FileLocation, ForwardRequest, GrammersBackend,
+    MediaPool, MessageSender, OriginRef, PeerIdKind, PeerRefData, ProtocolError, SendMediaRequest,
+    SendTextRequest, TakeoutBackend, UploadedFileDescriptor,
 };
 use tdl_testkit::{MockChannelSpec, MockChatSpec, MockTelegramCluster, MockUserSpec};
 
