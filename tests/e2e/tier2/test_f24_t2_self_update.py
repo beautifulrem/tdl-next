@@ -11,7 +11,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import pytest
 
@@ -406,8 +406,8 @@ def test_http_retry_hints(
             self.send_header("Content-Length", "0")
             self.end_headers()
 
-        def log_message(self, format: str, *args: Any) -> None:
-            pass
+        def log_message(self, *_args: object, **_kwargs: object) -> None:
+            """Keep HTTP request logs out of the test output."""
 
     with HTTPServer(("127.0.0.1", 0), Reply) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
