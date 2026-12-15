@@ -63,35 +63,11 @@ pub(crate) async fn import_tdata(
         };
         let accounts = read_tdata_accounts_safe(&dir, &passcode_owned)?;
         let sel = select_tdata_account(accounts, selector)?;
-        if let Some(view) = inspection
-            && !view.accounts.iter().any(|account| {
-                account.index == sel.index
-                    && account.user_id == sel.authorization.user_id
-                    && account.main_dc == sel.authorization.main_dc
-                    && account.file_key == sel.file_key
-            })
-        {
-            return Err(EngineError::InvalidInput(
-                "Telegram Desktop account changed after inspection. Review the accounts and try again".into(),
-            ));
-        }
+        validate_selection(&sel, inspection.as_ref())?;
         Ok::<_, EngineError>((dir, sel, passcode_owned))
     })
     .await
     .map_err(|e| EngineError::Io(format!("tdata read task panicked: {e}")))??;
-
-    if selected.authorization.main_dc <= 0 {
-        return Err(EngineError::InvalidInput(format!(
-            "tdata account index {} (user {}) has invalid main DC {}",
-            selected.index, selected.authorization.user_id, selected.authorization.main_dc
-        )));
-    }
-    if selected.main_auth_key().is_none() {
-        return Err(EngineError::InvalidInput(format!(
-            "tdata account index {} (user {}) is missing main DC {} auth key",
-            selected.index, selected.authorization.user_id, selected.authorization.main_dc
-        )));
-    }
 
     let snapshot = tdata_account_to_snapshot(&selected);
     let user_id = i64::try_from(selected.authorization.user_id).map_err(|_| {
@@ -160,6 +136,38 @@ pub(crate) async fn import_tdata(
             home_dc: snapshot.home_dc,
         },
     })
+}
+
+fn validate_selection(
+    sel: &TdataAccount,
+    inspection: Option<&TdataInspection>,
+) -> Result<(), EngineError> {
+    if let Some(view) = inspection
+        && !view.accounts.iter().any(|account| {
+            account.index == sel.index
+                && account.user_id == sel.authorization.user_id
+                && account.main_dc == sel.authorization.main_dc
+                && account.file_key == sel.file_key
+        })
+    {
+        return Err(EngineError::InvalidInput(
+            "Telegram Desktop account changed after inspection. Review the accounts and try again"
+                .into(),
+        ));
+    }
+    if sel.authorization.main_dc <= 0 {
+        return Err(EngineError::InvalidInput(format!(
+            "tdata account index {} (user {}) has invalid main DC {}",
+            sel.index, sel.authorization.user_id, sel.authorization.main_dc
+        )));
+    }
+    if sel.main_auth_key().is_none() {
+        return Err(EngineError::InvalidInput(format!(
+            "tdata account index {} (user {}) is missing main DC {} auth key",
+            sel.index, sel.authorization.user_id, sel.authorization.main_dc
+        )));
+    }
+    Ok(())
 }
 
 fn select_tdata_account(
