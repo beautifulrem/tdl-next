@@ -120,6 +120,8 @@ tdln account ls [-o table|json|jsonl]
 
 Lists namespaces with a stored authorization key for their home data center. `-o` / `--output` defaults to `table`. Global `--json` / `--jsonl` override it.
 
+If a credential store is unavailable, `account ls` lists the accounts it can read and warns on `stderr` about the others. Backups still require access to every bound account.
+
 An application configuration restored without a home data center key stays available for backup and does not count toward `sessions_imported`. If there is no saved user ID, you can sign in normally. A saved user profile without that key is omitted from `account ls` and marked `profile` in the TUI. Its namespace stays reserved. Restore the full session, use another namespace, or explicitly clear the profile with `tdln logout <namespace>` before signing in again.
 
 ### tdln logout
@@ -190,6 +192,8 @@ For `--chat` and `--to`, a positive numeric ID must identify a single peer type.
 | `--caption <TEXT>` | Literal caption string parsed as Telegram HTML. |
 | `--dry-run` | Preview planned upload batches without uploading, sending, or removing files. |
 | `--progress-jsonl` | Stream JSON Lines progress and errors on `stderr` (conflicts with `--dry-run`; defaults `stdout` to `--jsonl`). |
+
+Audio uploads include the duration rounded to the nearest second, with a minimum of one second. If the duration is unknown, `tdln` sends the file as a document. MP4 uploads advertise streaming only when the movie metadata (`moov`) precedes the first media payload (`mdat`).
 
 Uploads and forwards require a distinct positive message ID for each item in the batch. If the confirmation is incomplete, check the destination before retrying. An upload records a pending receipt before sending. If delivery is interrupted, the final receipt cannot be saved, or an existing receipt cannot be decoded, `tdln` keeps local files and blocks automatic resending of that batch. A confirmed rejection allows an ordinary retry. Use `--restart` only if you intend to resend the whole batch.
 

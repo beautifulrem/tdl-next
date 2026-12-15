@@ -12,6 +12,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Account lists keep readable profiles visible and warn when another account’s credential store is unavailable. A failed keyring rollback now reports both errors.
+- Refreshing chat media in the TUI keeps the previous selection and page cursor if the request fails.
+- Audio uploads now include the measured duration when available. MP4 uploads only advertise streaming when movie metadata precedes the media data.
+- Downloads and chat exports report a warning if Telegram fails to close a Takeout session. Completed files keep their original result.
 - Account listing, TUI switching and backups honor each account’s saved keychain or vault binding in a shared data directory.
 - Login now falls back to the encrypted vault when Linux Secret Service has no default collection ([#6](https://github.com/beautifulrem/tdl-next/issues/6)).
 
