@@ -1,25 +1,22 @@
+mod delivery;
 mod discover;
 mod remove;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tdl_core::{Namespace, TransferId};
-use tdl_protocol::{
-    MessageEntityData, PeerRefData, ProtocolError, SendMediaRequest, encode_hex_lower,
-};
+use tdl_protocol::{MessageEntityData, PeerRefData, encode_hex_lower};
 
 use crate::CancelToken;
 use crate::engine::EngineHandle;
 use crate::error::EngineError;
 use crate::scheduler::{KernelUploadRequest, UploadChecks, now_unix_ms, select_upload_part_size};
-use crate::services::{
-    deterministic_transfer_id, ext_filters, html, resolve_peer_str, retry_on_flood_and_slowmode,
-};
+use crate::services::{deterministic_transfer_id, ext_filters, html, resolve_peer_str};
 use crate::transfer_lock::{ItemLock, acquire_item_lock, transfer_lock_path};
+use delivery::upload_and_send_batch;
 pub(super) use discover::FileIdentity;
 use discover::{
     PreparedUploadItem, UploadKind, collect_upload_files, compute_upload_idem_key,
@@ -216,6 +213,9 @@ pub(crate) async fn submit_upload(
 
     let batch_ctx = UploadBatchCtx {
         namespace: &opts.namespace,
+        raw_caption,
+        pending: &pending,
+        remove: opts.remove,
         target_peer: &target_peer,
         topic_id,
         caption: &caption,
@@ -227,146 +227,18 @@ pub(crate) async fn submit_upload(
         if cancel.is_cancelled() {
             return Err(EngineError::Canceled);
         }
-        // General is an ordinary group post. Use the same batch lock,
-        // transfer IDs and receipt regardless of how it was selected.
-        let key_for = |topic| {
-            compute_upload_idem_key(&opts.namespace, &target_peer, topic, raw_caption, &batch)
-        };
-        let effective_topic = topic_id.filter(|&id| id > 1);
-        let idem_key = key_for(effective_topic);
-        let _idem_lock = if preview.is_none() {
-            acquire_upload_idem_lock(engine, &idem_key, &cancel).await?
-        } else {
-            None
-        };
-        let mut receipts = [None, None];
-        if !opts.restart {
-            receipts[0] = engine.storage().get_app_metadata(&idem_key).await?;
-            if effective_topic.is_none() {
-                // Older versions stored explicit --topic 1 under its own key.
-                receipts[1] = engine.storage().get_app_metadata(&key_for(Some(1))).await?;
-            }
-        }
-        // Hash sources once per batch so idempotent skips, post-send removals, and wire
-        // payloads all bind the inspected bytes, not just metadata. Real runs also record
-        // per-part digests in the same pass; fresh previews stay hash-free.
-        let configured = engine.config().app.part_size;
-        let verifying = preview.is_none();
-        let has_pending = !opts.restart
-            && !pending.is_empty()
-            && batch
-                .iter()
-                .any(|item| pending.contains_key(&item.file.canon_path));
-        let mut batch = if preview.is_none() || receipts.iter().any(Option::is_some) || has_pending
-        {
-            let cancel = cancel.clone();
-            tokio::task::spawn_blocking(move || {
-                let mut batch = batch;
-                let part_size =
-                    |size: u64| verifying.then(|| select_upload_part_size(configured, size));
-                for item in &mut batch {
-                    item.file.checks = item.file.identity.fingerprint(
-                        &item.file.canon_path,
-                        Some(&cancel),
-                        part_size(item.file.size),
-                    )?;
-                    if let Some(t) = &mut item.thumb {
-                        t.checks = t.identity.fingerprint(
-                            &t.canon_path,
-                            Some(&cancel),
-                            part_size(t.identity.size),
-                        )?;
-                    }
-                }
-                Ok::<_, EngineError>(batch)
-            })
-            .await
-            .map_err(|e| EngineError::Io(format!("upload fingerprint task failed: {e}")))??
-        } else {
-            batch
-        };
-        if has_pending
-            && batch.iter().any(|item| {
-                pending
-                    .get(&item.file.canon_path)
-                    .is_some_and(|ids| ids.contains(&item.file.identity))
-            })
-        {
-            return Err(EngineError::InvalidInput(
-                "a previous upload was delivered but source cleanup is pending. Resolve the cleanup error or use --restart to resend".into()
-            ));
-        }
-        if let Some(rec) = UploadIdemRecord::matching(receipts, &batch)? {
-            if !rec.completed || super::verify_delivery(&rec.sent_message_ids, batch.len()).is_err()
-            {
-                return Err(EngineError::InvalidResponse(
-                    "previous upload has incomplete delivery confirmation; check the destination before using --restart".into(),
-                ));
-            }
-            if opts.remove {
-                if preview.is_some() {
-                    preview_removals(
-                        &batch,
-                        Some(&rec),
-                        &mut thumbs,
-                        &mut summary.would_remove_files,
-                    );
-                } else {
-                    remove_batch(
-                        engine,
-                        batch_removals(&batch, Some(&rec), &mut thumbs, false),
-                        &mut summary.removed_files,
-                        &cancel,
-                    )
-                    .await?;
-                }
-            }
-            summary.skipped_idempotent += batch.len();
-            continue;
-        }
-
-        // Dry-run previews report the planned batch without uploading or sending.
-        if let Some(items) = preview.as_mut() {
-            if opts.remove {
-                preview_removals(&batch, None, &mut thumbs, &mut summary.would_remove_files);
-            }
-            items.extend(batch.into_iter().map(|item| UploadPreviewItem {
-                source_path: item.file.path,
-                total_bytes: item.file.size,
-                target_peer_id: target_peer.id,
-                target_peer_kind: target_peer.kind.as_str(),
-                topic_id,
-                batch: batch_index + 1,
-                kind: match item.kind {
-                    UploadKind::Photo => "photo",
-                    UploadKind::Video(_) => "video",
-                    UploadKind::Audio => "audio",
-                    UploadKind::Document => "document",
-                },
-                thumb_path: item.thumb.map(|t| t.path.display().to_string()),
-            }));
-            continue;
-        }
-
-        let sent_ids =
-            upload_and_send_batch(engine, &batch_ctx, &idem_key, &mut batch, &cancel).await?;
-        summary
-            .uploaded
-            .extend(batch.iter().map(|item| UploadedItemResult {
-                source_path: item.file.path.clone(),
-                thumb_path: item.thumb.as_ref().map(|t| t.path.clone()),
-                target: target_peer.clone(),
-                sent_message_ids: sent_ids.clone(),
-            }));
-        if opts.remove {
-            remove_batch(
-                engine,
-                batch_removals(&batch, None, &mut thumbs, false),
-                &mut summary.removed_files,
-                &cancel,
-            )
-            .await?;
-        }
+        let planned = plan_batch(engine, &batch_ctx, batch, preview.is_none(), &cancel).await?;
+        let preview = preview.as_deref_mut().map(|items| (items, batch_index));
+        process_batch(
+            engine,
+            &batch_ctx,
+            planned,
+            &mut thumbs,
+            &mut summary,
+            preview,
+            &cancel,
+        )
+        .await?;
     }
 
     Ok(summary)
@@ -387,6 +259,9 @@ async fn acquire_upload_idem_lock(
 
 struct UploadBatchCtx<'a> {
     namespace: &'a Namespace,
+    raw_caption: &'a str,
+    pending: &'a HashMap<PathBuf, Vec<FileIdentity>>,
+    remove: bool,
     target_peer: &'a PeerRefData,
     topic_id: Option<i32>,
     caption: &'a str,
@@ -473,201 +348,184 @@ async fn upload_single_file(
     Ok(res.descriptor)
 }
 
-async fn upload_and_send_batch(
+struct PlannedBatch {
+    files: Vec<PreparedUploadItem>,
+    idem_key: String,
+    receipt: Option<UploadIdemRecord>,
+    // Keep the lock until both the receipt and any removals are settled.
+    _lock: Option<ItemLock>,
+}
+
+async fn plan_batch(
     engine: &EngineHandle,
     ctx: &UploadBatchCtx<'_>,
-    idem_key: &str,
-    batch: &mut [PreparedUploadItem],
+    batch: Vec<PreparedUploadItem>,
+    verifying: bool,
     cancel: &CancelToken,
-) -> Result<Vec<i32>, EngineError> {
-    let in_album = batch.len() > 1;
-    let mut descriptors = Vec::with_capacity(batch.len());
-
-    for (idx, item) in batch.iter_mut().enumerate() {
-        // Bind the upload-task seed to the actual digest so stale interrupted tasks cannot
-        // be resumed for same-sized changed bytes.
-        let main_digest = item
-            .file
-            .identity
-            .sha256
-            .ok_or_else(|| EngineError::Integrity("missing upload fingerprint".into()))?;
-        let mut descriptor = upload_single_file(
-            engine,
-            &format!("{idem_key}|main|{idx}|{}", encode_hex_lower(&main_digest)),
-            item.file.checks.take(),
-            ctx.restart,
-            KernelUploadRequest {
-                task_id: None,
-                namespace: ctx.namespace.clone(),
-                source_path: item.file.canon_path.clone(),
-                upload_name: item.upload_name.clone(),
-                mime_type: item.mime_type.clone(),
-                is_photo: item.kind.is_photo(),
-                caption: if idx == 0 {
-                    ctx.caption.to_string()
-                } else {
-                    String::new()
-                },
-                restart: false,
-                pause_on_cancel: true,
-            },
-            cancel,
+) -> Result<PlannedBatch, EngineError> {
+    // General is an ordinary group post. Use the same batch lock,
+    // transfer IDs and receipt regardless of how it was selected.
+    let key_for = |topic| {
+        compute_upload_idem_key(
+            ctx.namespace,
+            ctx.target_peer,
+            topic,
+            ctx.raw_caption,
+            &batch,
         )
-        .await?;
-
-        if let Some(ref mut thumb) = item.thumb {
-            let thumb_name = thumb
-                .path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("thumb.jpg")
-                .to_string();
-            let thumb_digest = thumb
-                .identity
-                .sha256
-                .ok_or_else(|| EngineError::Integrity("missing upload fingerprint".into()))?;
-            let thumb_desc = upload_single_file(
-                engine,
-                &format!("{idem_key}|thumb|{idx}|{}", encode_hex_lower(&thumb_digest)),
-                thumb.checks.take(),
-                ctx.restart,
-                KernelUploadRequest {
-                    task_id: None,
-                    namespace: ctx.namespace.clone(),
-                    source_path: thumb.canon_path.clone(),
-                    upload_name: thumb_name,
-                    mime_type: thumb.mime.to_string(),
-                    is_photo: false,
-                    caption: String::new(),
-                    restart: false,
-                    pause_on_cancel: true,
-                },
-                cancel,
-            )
-            .await?;
-            descriptor.thumb = Some(Box::new(thumb_desc));
-        }
-
-        if idx == 0 {
-            descriptor.caption_entities = ctx.caption_entities.to_vec();
-        }
-        match item.kind {
-            UploadKind::Photo => {}
-            UploadKind::Video(vm) => {
-                descriptor.video_meta = Some(vm);
-            }
-            UploadKind::Audio => {
-                descriptor.audio_meta = item.audio_meta.clone();
-            }
-            UploadKind::Document => {
-                descriptor.force_file = in_album;
-            }
-        }
-        descriptors.push(descriptor);
-    }
-
-    let send_req = SendMediaRequest {
-        target: ctx.target_peer.clone(),
-        reply_to_topic_id: ctx.topic_id,
-        silent: false,
-        items: descriptors,
     };
-    // Preparing the hosted media cannot deliver an album. A failure or
-    // interruption here is safe to retry without a pending delivery record.
-    let album = if in_album {
-        retry_on_flood_and_slowmode(engine, ctx.target_peer, cancel, || {
-            engine.backend().prepare_media_album(&send_req)
-        })
-        .await?
+    let effective_topic = ctx.topic_id.filter(|&id| id > 1);
+    let idem_key = key_for(effective_topic);
+    let lock = if verifying {
+        acquire_upload_idem_lock(engine, &idem_key, cancel).await?
     } else {
         None
     };
-    // Make an interrupted send visible even if the process never gets to
-    // persist Telegram's reply. The batch lock covers both receipt writes.
-    let mut record = UploadIdemRecord {
-        completed: false,
-        sent_message_ids: Vec::new(),
-        source_identities: batch.iter().map(|item| item.file.identity).collect(),
-        thumb_digests: batch
+    let mut receipts = [None, None];
+    if !ctx.restart {
+        receipts[0] = engine.storage().get_app_metadata(&idem_key).await?;
+        if effective_topic.is_none() {
+            // Older versions stored explicit --topic 1 under its own key.
+            receipts[1] = engine.storage().get_app_metadata(&key_for(Some(1))).await?;
+        }
+    }
+    let pending = ctx.pending;
+    // Hash sources once per batch so idempotent skips, post-send removals, and wire
+    // payloads all bind the inspected bytes, not just metadata. Real runs also record
+    // per-part digests in the same pass; fresh previews stay hash-free.
+    let configured = engine.config().app.part_size;
+
+    let has_pending = !ctx.restart
+        && !pending.is_empty()
+        && batch
             .iter()
-            .map(|i| i.thumb.as_ref().and_then(|t| t.identity.sha256))
-            .collect(),
-    };
-    let previous = engine.storage().get_app_metadata(idem_key).await?;
-    let pending = serde_json::to_string(&record).map_err(|e| EngineError::Io(e.to_string()))?;
-    engine
-        .storage()
-        .save_app_metadata(idem_key, &pending, now_unix_ms())
-        .await?;
-
-    let uncertain = AtomicBool::new(false);
-    let send = retry_on_flood_and_slowmode(engine, ctx.target_peer, cancel, || async {
-        uncertain.store(true, Ordering::Relaxed);
-        let result = match &album {
-            Some(req) => engine.backend().send_existing_media(req.clone()).await,
-            None => engine.backend().send_media(send_req.clone()).await,
-        };
-        if matches!(
-            &result,
-            Err(ProtocolError::PermissionDenied(_)
-                | ProtocolError::AuthKeyDuplicated
-                | ProtocolError::PasswordRequired
-                | ProtocolError::SignUpRequired
-                | ProtocolError::InvalidCode
-                | ProtocolError::InvalidPassword { .. }
-                | ProtocolError::InvalidInput(_)
-                | ProtocolError::NotFound(_)
-                | ProtocolError::FloodWait { .. }
-                | ProtocolError::DcFloodWait { .. }
-                | ProtocolError::SlowmodeWait { .. }
-                | ProtocolError::FileReferenceExpired
-                | ProtocolError::ForwardsRestricted
-                | ProtocolError::DropAuthorForbidden)
-        ) {
-            uncertain.store(false, Ordering::Relaxed);
-        }
-        result
-    })
-    .await;
-    let sent_ids = match send {
-        Ok(ids) => ids,
-        Err(err) if !uncertain.load(Ordering::Relaxed) => {
-            // No send started or the server explicitly rejected it. A failed
-            // --restart must not erase the previous attempt's receipt.
-            if let Some(raw) = previous {
-                engine
-                    .storage()
-                    .save_app_metadata(idem_key, &raw, now_unix_ms())
-                    .await?;
-            } else {
-                engine
-                    .storage()
-                    .delete_app_metadata_if(idem_key, &pending)
-                    .await?;
+            .any(|item| pending.contains_key(&item.file.canon_path));
+    let batch = if verifying || receipts.iter().any(Option::is_some) || has_pending {
+        let cancel = cancel.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut batch = batch;
+            let part_size =
+                |size: u64| verifying.then(|| select_upload_part_size(configured, size));
+            for item in &mut batch {
+                item.file.checks = item.file.identity.fingerprint(
+                    &item.file.canon_path,
+                    Some(&cancel),
+                    part_size(item.file.size),
+                )?;
+                if let Some(t) = &mut item.thumb {
+                    t.checks = t.identity.fingerprint(
+                        &t.canon_path,
+                        Some(&cancel),
+                        part_size(t.identity.size),
+                    )?;
+                }
             }
-            return Err(err);
-        }
-        Err(EngineError::Canceled) => return Err(EngineError::Canceled),
-        Err(err) => {
-            return Err(EngineError::InvalidResponse(format!(
-                "delivery uncertain ({err}). Check the destination before using --restart"
-            )));
-        }
-    };
-    let delivery = super::verify_delivery(&sent_ids, batch.len());
-    record.completed = delivery.is_ok();
-    record.sent_message_ids.clone_from(&sent_ids);
-    let rec_json = serde_json::to_string(&record).map_err(|e| EngineError::Io(e.to_string()))?;
-    engine
-        .storage()
-        .save_app_metadata(idem_key, &rec_json, now_unix_ms())
+            Ok::<_, EngineError>(batch)
+        })
         .await
-        .map_err(|err| EngineError::Storage(format!(
-            "could not save the delivery receipt ({err}). Check the destination before using --restart"
-        )))?;
+        .map_err(|e| EngineError::Io(format!("upload fingerprint task failed: {e}")))??
+    } else {
+        batch
+    };
+    if has_pending
+        && batch.iter().any(|item| {
+            pending
+                .get(&item.file.canon_path)
+                .is_some_and(|ids| ids.contains(&item.file.identity))
+        })
+    {
+        return Err(EngineError::InvalidInput(
+                "a previous upload was delivered but source cleanup is pending. Resolve the cleanup error or use --restart to resend".into()
+            ));
+    }
+    let receipt = UploadIdemRecord::matching(receipts, &batch)?;
+    if let Some(rec) = &receipt {
+        if !rec.completed || super::verify_delivery(&rec.sent_message_ids, batch.len()).is_err() {
+            return Err(EngineError::InvalidResponse(
+                    "previous upload has incomplete delivery confirmation; check the destination before using --restart".into(),
+                ));
+        }
+    }
+    Ok(PlannedBatch {
+        files: batch,
+        idem_key,
+        receipt,
+        _lock: lock,
+    })
+}
 
-    delivery?;
-    Ok(sent_ids)
+async fn process_batch(
+    engine: &EngineHandle,
+    ctx: &UploadBatchCtx<'_>,
+    planned: PlannedBatch,
+    thumbs: &mut ThumbRefs,
+    summary: &mut UploadSummary,
+    preview: Option<(&mut Vec<UploadPreviewItem>, usize)>,
+    cancel: &CancelToken,
+) -> Result<(), EngineError> {
+    let PlannedBatch {
+        mut files,
+        idem_key,
+        receipt,
+        _lock,
+    } = planned;
+    if let Some(rec) = receipt {
+        if ctx.remove {
+            if preview.is_some() {
+                preview_removals(&files, Some(&rec), thumbs, &mut summary.would_remove_files);
+            } else {
+                remove_batch(
+                    engine,
+                    batch_removals(&files, Some(&rec), thumbs, false),
+                    &mut summary.removed_files,
+                    cancel,
+                )
+                .await?;
+            }
+        }
+        summary.skipped_idempotent += files.len();
+        return Ok(());
+    }
+    if let Some((items, batch_index)) = preview {
+        if ctx.remove {
+            preview_removals(&files, None, thumbs, &mut summary.would_remove_files);
+        }
+        items.extend(files.into_iter().map(|item| UploadPreviewItem {
+            source_path: item.file.path,
+            total_bytes: item.file.size,
+            target_peer_id: ctx.target_peer.id,
+            target_peer_kind: ctx.target_peer.kind.as_str(),
+            topic_id: ctx.topic_id,
+            batch: batch_index + 1,
+            kind: match item.kind {
+                UploadKind::Photo => "photo",
+                UploadKind::Video(_) => "video",
+                UploadKind::Audio => "audio",
+                UploadKind::Document => "document",
+            },
+            thumb_path: item.thumb.map(|t| t.path.display().to_string()),
+        }));
+        return Ok(());
+    }
+    let sent_ids = upload_and_send_batch(engine, ctx, &idem_key, &mut files, cancel).await?;
+    summary
+        .uploaded
+        .extend(files.iter().map(|item| UploadedItemResult {
+            source_path: item.file.path.clone(),
+            thumb_path: item.thumb.as_ref().map(|t| t.path.clone()),
+            target: ctx.target_peer.clone(),
+            sent_message_ids: sent_ids.clone(),
+        }));
+    if ctx.remove {
+        remove_batch(
+            engine,
+            batch_removals(&files, None, thumbs, false),
+            &mut summary.removed_files,
+            cancel,
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 /// `--rm` bookkeeping for `.thumb` sidecars that several batches of one run may share.

@@ -85,6 +85,78 @@ struct UploadPlan {
     total_parts_u64: u64,
 }
 
+impl UploadPlan {
+    fn pending_parts(&self, bitmap: &ChunkBitmap, total_size: u64) -> VecDeque<(i32, u64, usize)> {
+        (0..self.total_parts)
+            .filter_map(|idx| {
+                let off = (idx as u64) * (self.part_size as u64);
+                let len = ((total_size - off).min(self.part_size as u64)) as usize;
+                (!bitmap.contains_range(off, len as u64)).then_some((idx, off, len))
+            })
+            .collect()
+    }
+    fn into_handle(
+        self,
+        req: KernelUploadRequest,
+        task_id: TransferId,
+        md5_checksum: String,
+        total_size: u64,
+    ) -> UploadedFileHandle {
+        UploadedFileHandle {
+            task_id,
+            descriptor: UploadedFileDescriptor {
+                file_id: self.file_id,
+                parts: self.total_parts,
+                name: req.upload_name,
+                md5_checksum,
+                is_big: self.is_big,
+                mime_type: req.mime_type,
+                is_photo: req.is_photo,
+                caption: req.caption,
+                caption_entities: Vec::new(),
+                thumb: None,
+                video_meta: None,
+                audio_meta: None,
+                force_file: false,
+            },
+            total_bytes: total_size,
+        }
+    }
+}
+
+impl UploadSharedState {
+    fn new(
+        task: &TransferTask,
+        req: &KernelUploadRequest,
+        source_file: Arc<std::fs::File>,
+        plan: &UploadPlan,
+        checks: UploadChecks,
+        pending: usize,
+        max_chunk_retries: u32,
+    ) -> Self {
+        let completed_chunks = plan.total_parts_u64.saturating_sub(pending as u64);
+        Self {
+            task_id: task.id,
+            namespace: req.namespace.clone(),
+            source_path: req.source_path.clone(),
+            source_file,
+            file_id: plan.file_id,
+            total_parts: plan.total_parts,
+            is_big: plan.is_big,
+            total_size: checks.size,
+            bytes_done: AtomicU64::new(task.bitmap.completed_bytes()),
+            chunks_done: AtomicU64::new(completed_chunks),
+            total_chunks: plan.total_parts_u64,
+            active_workers: AtomicU64::new(0),
+            started_at: Instant::now(),
+            resumed_bytes: task.bitmap.completed_bytes(),
+            task_state: Mutex::new(task.state),
+            max_chunk_retries,
+            checks,
+        }
+    }
+}
+
 /// Per-part digests computed during the preflight read; each wire payload is verified
 /// against the matching hash before every send so a replaced source can never ship bytes
 /// that were never inspected.
@@ -462,27 +534,9 @@ impl TransferKernel {
             mtime,
             total_size,
         } = Self::open_upload_source(&req).await?;
-        let part_size = select_upload_part_size(self.config.app.part_size, total_size);
-        let checks = match checks {
-            Some(c) if c.size == total_size && c.part_size == part_size => c,
-            Some(_) => {
-                return Err(EngineError::Integrity(
-                    "upload input changed after inspection".into(),
-                ));
-            }
-            None => {
-                UploadChecks::inspect(
-                    &source_file,
-                    &req.source_path,
-                    total_size,
-                    part_size,
-                    self.config.app.threads,
-                    cancel,
-                )
-                .await?
-            }
-        };
-
+        let checks = self
+            .source_checks(&req, &source_file, total_size, checks, cancel)
+            .await?;
         let initial_id = req.task_id.unwrap_or_default();
         let (_slot, mut task, plan) = self
             .acquire_slot_and_claim(
@@ -502,36 +556,16 @@ impl TransferKernel {
             .await?;
         let task_id = task.id;
 
-        let pending_parts: VecDeque<(i32, u64, usize)> = (0..plan.total_parts)
-            .filter_map(|idx| {
-                let off = (idx as u64) * (plan.part_size as u64);
-                let len = ((total_size - off).min(plan.part_size as u64)) as usize;
-                (!task.bitmap.contains_range(off, len as u64)).then_some((idx, off, len))
-            })
-            .collect();
-
-        let completed_chunks = plan
-            .total_parts_u64
-            .saturating_sub(pending_parts.len() as u64);
-        let upload_shared = Arc::new(UploadSharedState {
-            task_id,
-            namespace: req.namespace.clone(),
-            source_path: req.source_path.clone(),
-            source_file: Arc::clone(&source_file),
-            file_id: plan.file_id,
-            total_parts: plan.total_parts,
-            is_big: plan.is_big,
-            total_size,
-            bytes_done: AtomicU64::new(task.bitmap.completed_bytes()),
-            chunks_done: AtomicU64::new(completed_chunks),
-            total_chunks: plan.total_parts_u64,
-            active_workers: AtomicU64::new(0),
-            started_at: Instant::now(),
-            resumed_bytes: task.bitmap.completed_bytes(),
-            task_state: Mutex::new(task.state),
-            max_chunk_retries: self.config.max_chunk_retries,
+        let pending_parts = plan.pending_parts(&task.bitmap, total_size);
+        let upload_shared = Arc::new(UploadSharedState::new(
+            &task,
+            &req,
+            source_file,
+            &plan,
             checks,
-        });
+            pending_parts.len(),
+            self.config.max_chunk_retries,
+        ));
 
         let home_dc = self.pool.backend().home_dc();
         if upload_shared.resumed_bytes > 0 {
@@ -575,25 +609,39 @@ impl TransferKernel {
             }
         };
 
-        Ok(UploadedFileHandle {
-            task_id,
-            descriptor: UploadedFileDescriptor {
-                file_id: plan.file_id,
-                parts: plan.total_parts,
-                name: req.upload_name,
-                md5_checksum,
-                is_big: plan.is_big,
-                mime_type: req.mime_type,
-                is_photo: req.is_photo,
-                caption: req.caption,
-                caption_entities: Vec::new(),
-                thumb: None,
-                video_meta: None,
-                audio_meta: None,
-                force_file: false,
-            },
-            total_bytes: total_size,
-        })
+        Ok(plan.into_handle(req, task_id, md5_checksum, total_size))
+    }
+
+    async fn source_checks(
+        &self,
+        req: &KernelUploadRequest,
+        source_file: &Arc<std::fs::File>,
+        total_size: u64,
+        checks: Option<UploadChecks>,
+        cancel: &CancelToken,
+    ) -> Result<UploadChecks, EngineError> {
+        let part_size = select_upload_part_size(self.config.app.part_size, total_size);
+        let checks = match checks {
+            Some(c) if c.size == total_size && c.part_size == part_size => c,
+            Some(_) => {
+                return Err(EngineError::Integrity(
+                    "upload input changed after inspection".into(),
+                ));
+            }
+            None => {
+                UploadChecks::inspect(
+                    source_file,
+                    &req.source_path,
+                    total_size,
+                    part_size,
+                    self.config.app.threads,
+                    cancel,
+                )
+                .await?
+            }
+        };
+
+        Ok(checks)
     }
 
     async fn send_upload_part(
