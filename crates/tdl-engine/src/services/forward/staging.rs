@@ -83,13 +83,18 @@ impl CloneStage {
 
     async fn recover(&self, engine: &EngineHandle) -> Result<(), EngineError> {
         let path = decode_path(&self.path)?;
+        // Read both halves of the recorded clone from the same storage snapshot.
+        let tasks = engine
+            .storage()
+            .get_tasks_by_ids(&[self.download, self.upload])
+            .await?;
         for (id, kind) in [
             (self.download, TransferKind::Download),
             (self.upload, TransferKind::Upload),
         ] {
             // Startup reconciliation holds the global exclusive lock and
             // processes recorded clone files for every namespace.
-            if let Some(task) = engine.storage().get_task(id).await? {
+            if let Some(task) = tasks.get(&id) {
                 if task.kind != kind || task.destination.as_deref() != Some(&path) {
                     return Err(EngineError::UnsafePath(self.path.clone()));
                 }
