@@ -69,52 +69,13 @@ impl TuiApp {
             return None;
         }
         let modal = self.auth.modal.as_mut()?;
-        if let Some(field) = modal.field_mut() {
-            match key.code {
-                KeyCode::Backspace => {
-                    field.pop();
-                    modal.invalidate_tdata_inspection();
-                    return None;
-                }
-                KeyCode::Char(ch)
-                    if !key
-                        .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-                {
-                    field.push(ch);
-                    modal.invalidate_tdata_inspection();
-                    return None;
-                }
-                _ => {}
-            }
+        if edit_auth_field(modal, key) {
+            return None;
         }
         let next_req = self.auth.sequence.wrapping_add(1).max(1);
         let mut set_qr_token = false;
         let cmd = match modal {
-            AuthModal::ConfirmLogout {
-                namespace,
-                revision,
-            } => match key.code {
-                KeyCode::Char('y' | 'Y') => {
-                    let namespace = namespace.clone();
-                    let revision = revision.take();
-                    self.auth.modal = None;
-                    match revision {
-                        Some(revision) => Some(UiCommand::LogoutSession {
-                            namespace,
-                            revision,
-                        }),
-                        None if namespace == self.active_namespace => {
-                            Some(UiCommand::Logout(Some(namespace)))
-                        }
-                        None => Some(UiCommand::RefreshAll),
-                    }
-                }
-                _ => {
-                    self.auth.modal = None;
-                    None
-                }
-            },
+            AuthModal::ConfirmLogout { .. } => return self.confirm_logout(key.code),
             AuthModal::PhoneInput { phone } => (key.code == KeyCode::Enter).then(|| {
                 let phone_val = phone.trim().to_string();
                 (!phone_val.is_empty()).then_some(UiCommand::LoginCodeStart {
@@ -180,6 +141,100 @@ impl TuiApp {
         }
         cmd
     }
+
+    fn confirm_logout(&mut self, code: KeyCode) -> Option<UiCommand> {
+        let AuthModal::ConfirmLogout {
+            namespace,
+            revision,
+        } = self.auth.modal.take()?
+        else {
+            return None;
+        };
+        if !matches!(code, KeyCode::Char('y' | 'Y')) {
+            return None;
+        }
+        match revision {
+            Some(revision) => Some(UiCommand::LogoutSession {
+                namespace,
+                revision,
+            }),
+            None if namespace == self.active_namespace => Some(UiCommand::Logout(Some(namespace))),
+            None => Some(UiCommand::RefreshAll),
+        }
+    }
+
+    pub(super) fn account_shortcut(&mut self, code: KeyCode) -> Option<UiCommand> {
+        match code {
+            // Sign-in keys work from every view: they bring the Accounts view forward and
+            // open the flow there, so a signed-out user never has to find view 6 first.
+            KeyCode::Char('c') => self.open_sign_in(
+                AuthModal::PhoneInput {
+                    phone: String::new(),
+                },
+                false,
+            ),
+            KeyCode::Char('Q') => self.open_sign_in(
+                AuthModal::QrLogin {
+                    login_url: Redacted::new(String::new()),
+                    expires_unix: 0,
+                    status: "Starting QR login…".to_string(),
+                },
+                true,
+            ),
+            KeyCode::Char('i') => self.open_sign_in(
+                AuthModal::TdataImport {
+                    path: String::new(),
+                    passcode: Redacted::new(String::with_capacity(64)),
+                    editing_passcode: false,
+                    inspection: None,
+                    selected_account: 0,
+                },
+                false,
+            ),
+            KeyCode::Char('L') if self.active_view == TuiView::Accounts => {
+                if self.block_while_switching() {
+                    return None;
+                }
+                let ns = self
+                    .filtered_accounts()
+                    .get(self.accounts.selected)
+                    .map(|a| a.namespace.clone())?;
+                self.status = None;
+                let revision = self.accounts.revisions.get(&ns).cloned();
+                if revision.is_none() && ns != self.active_namespace {
+                    self.set_status(true, "Refresh accounts before logging out");
+                    return Some(UiCommand::RefreshAll);
+                }
+                self.auth.modal = Some(AuthModal::ConfirmLogout {
+                    namespace: ns,
+                    revision,
+                });
+                None
+            }
+            _ => None,
+        }
+    }
+}
+
+fn edit_auth_field(modal: &mut AuthModal, key: KeyEvent) -> bool {
+    let Some(field) = modal.field_mut() else {
+        return false;
+    };
+    match key.code {
+        KeyCode::Backspace => {
+            field.pop();
+        }
+        KeyCode::Char(ch)
+            if !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
+            field.push(ch)
+        }
+        _ => return false,
+    }
+    modal.invalidate_tdata_inspection();
+    true
 }
 
 fn handle_tdata_modal_key(

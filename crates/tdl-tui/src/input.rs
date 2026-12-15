@@ -7,7 +7,9 @@ use ratatui::layout::Position;
 use zeroize::Zeroizing;
 
 use crate::config::TuiView;
-use crate::state::{AuthModal, ChatsPaneFocus, Redacted, TuiApp, UiCommand, UpdatePhase};
+#[cfg(test)]
+use crate::state::{AuthModal, Redacted};
+use crate::state::{ChatsPaneFocus, TuiApp, UiCommand, UpdatePhase};
 use crate::text::sanitize_single_line;
 
 impl TuiApp {
@@ -188,52 +190,12 @@ impl TuiApp {
                 );
                 None
             }
-            KeyCode::Char('R') => match self.active_view {
-                TuiView::Network => Some(UiCommand::RefreshNetworkDiagnostics),
-                TuiView::Chats => {
-                    if self.chats.focus == ChatsPaneFocus::MediaList
-                        && self.filtered_dialogs().get(self.chats.selected).is_some()
-                    {
-                        self.reload_selected_chat_media()
-                    } else {
-                        self.chats.dialogs_loading = true;
-                        self.chats.dialogs_error = None;
-                        Some(UiCommand::LoadDialogs)
-                    }
-                }
-                _ => Some(UiCommand::RefreshAll),
-            },
+            KeyCode::Char('R') => self.refresh_view(),
             KeyCode::Char('p') => self.selected_task_id().map(UiCommand::PauseTask),
             KeyCode::Char('r') => self.selected_task_id().map(UiCommand::ResumeTask),
             KeyCode::Char('x') => self.selected_task_id().map(UiCommand::CancelTask),
             KeyCode::Char('d') => self.trigger_selected_chat_download(),
             KeyCode::Enter => self.handle_enter(),
-            // Sign-in keys work from every view: they bring the Accounts view forward and
-            // open the flow there, so a signed-out user never has to find view 6 first.
-            KeyCode::Char('c') => self.open_sign_in(
-                AuthModal::PhoneInput {
-                    phone: String::new(),
-                },
-                false,
-            ),
-            KeyCode::Char('Q') => self.open_sign_in(
-                AuthModal::QrLogin {
-                    login_url: Redacted::new(String::new()),
-                    expires_unix: 0,
-                    status: "Starting QR login…".to_string(),
-                },
-                true,
-            ),
-            KeyCode::Char('i') => self.open_sign_in(
-                AuthModal::TdataImport {
-                    path: String::new(),
-                    passcode: Redacted::new(String::with_capacity(64)),
-                    editing_passcode: false,
-                    inspection: None,
-                    selected_account: 0,
-                },
-                false,
-            ),
             // Release notice: `u` opens it, `U` puts the banner away for this session.
             KeyCode::Char('u') => {
                 if let Some(update) = self.update.as_mut() {
@@ -248,27 +210,24 @@ impl TuiApp {
                 }
                 None
             }
-            KeyCode::Char('L') if self.active_view == TuiView::Accounts => {
-                if self.block_while_switching() {
-                    return None;
+            code => self.account_shortcut(code),
+        }
+    }
+    fn refresh_view(&mut self) -> Option<UiCommand> {
+        match self.active_view {
+            TuiView::Network => Some(UiCommand::RefreshNetworkDiagnostics),
+            TuiView::Chats => {
+                if self.chats.focus == ChatsPaneFocus::MediaList
+                    && self.filtered_dialogs().get(self.chats.selected).is_some()
+                {
+                    self.reload_selected_chat_media()
+                } else {
+                    self.chats.dialogs_loading = true;
+                    self.chats.dialogs_error = None;
+                    Some(UiCommand::LoadDialogs)
                 }
-                let ns = self
-                    .filtered_accounts()
-                    .get(self.accounts.selected)
-                    .map(|a| a.namespace.clone())?;
-                self.status = None;
-                let revision = self.accounts.revisions.get(&ns).cloned();
-                if revision.is_none() && ns != self.active_namespace {
-                    self.set_status(true, "Refresh accounts before logging out");
-                    return Some(UiCommand::RefreshAll);
-                }
-                self.auth.modal = Some(AuthModal::ConfirmLogout {
-                    namespace: ns,
-                    revision,
-                });
-                None
             }
-            _ => None,
+            _ => Some(UiCommand::RefreshAll),
         }
     }
 
