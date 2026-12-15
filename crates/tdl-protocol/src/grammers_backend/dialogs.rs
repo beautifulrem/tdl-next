@@ -9,6 +9,13 @@ use crate::types::{
     DialogSummary, ForumTopicSummary, ParticipantFilter, PeerIdKind, PeerRefData, UserSummary,
 };
 
+#[derive(Default)]
+struct DialogList {
+    items: Vec<DialogSummary>,
+    seen: HashSet<(PeerIdKind, i64)>,
+    raw: HashSet<(PeerIdKind, i64)>,
+}
+
 impl GrammersBackend {
     async fn fetch_blocked_peers(
         &self,
@@ -61,9 +68,7 @@ impl GrammersBackend {
         let home_dc = self.session.home_dc_id();
         let blocked_peers = self.fetch_blocked_peers(&handle, home_dc).await?;
 
-        let mut out = Vec::new();
-        let mut seen_raw_dialogs: HashSet<(PeerIdKind, i64)> = HashSet::new();
-        let mut seen_dialogs: HashSet<(PeerIdKind, i64)> = HashSet::new();
+        let mut list = DialogList::default();
         let mut seen_cursors: HashSet<(i32, i32, PeerIdKind, i64)> = HashSet::new();
         let mut offset_date = 0i32;
         let mut offset_id = 0i32;
@@ -86,86 +91,8 @@ impl GrammersBackend {
             )
             .await?;
 
-            let (dialogs, messages, chats, users, total_count, is_slice) = match resp {
-                tl::enums::messages::Dialogs::Dialogs(d) => {
-                    (d.dialogs, d.messages, d.chats, d.users, None, false)
-                }
-                tl::enums::messages::Dialogs::Slice(d) => (
-                    d.dialogs,
-                    d.messages,
-                    d.chats,
-                    d.users,
-                    Some(usize::try_from(d.count).unwrap_or(0)),
-                    true,
-                ),
-                tl::enums::messages::Dialogs::NotModified(_) => break,
-            };
-
-            if dialogs.is_empty() {
-                break;
-            }
-
-            let mut user_map = HashMap::new();
-            for u in users {
-                if let tl::enums::User::User(inner) = u {
-                    user_map.insert(inner.id, inner);
-                }
-            }
-            let chat_map = index_chats(chats);
-            let mut saw_unpinned = false;
-            let mut last_unpinned_dated: Option<(i32, i32, PeerRefData)> = None;
-            let mut last_pinned_dated: Option<(i32, i32, PeerRefData)> = None;
-            let mut last_any_cursor: Option<(i32, PeerRefData)> = None;
-
-            for dlg in dialogs {
-                let tl::enums::Dialog::Dialog(d) = dlg else {
-                    continue;
-                };
-                let key = tl_peer_key(&d.peer);
-                seen_raw_dialogs.insert(key);
-                if !d.pinned {
-                    saw_unpinned = true;
-                }
-                let summary = dialog_summary_for_peer(&d.peer, &user_map, &chat_map);
-                // An unavailable chat can still anchor the next page. Use
-                // its identifiers only for pagination, never for the cache.
-                let Some(cursor_peer) = summary
-                    .as_ref()
-                    .map(|s| s.peer.clone())
-                    .or_else(|| unavailable_dialog_cursor(chat_map.get(&key)?))
-                else {
-                    continue;
-                };
-                if let Some(date) = top_message_date(&messages, &cursor_peer, d.top_message)
-                    && date > 0
-                {
-                    if d.pinned {
-                        last_pinned_dated = Some((date, d.top_message, cursor_peer.clone()));
-                    } else {
-                        last_unpinned_dated = Some((date, d.top_message, cursor_peer.clone()));
-                    }
-                }
-                last_any_cursor = Some((d.top_message, cursor_peer));
-                let Some(summary) = summary else {
-                    continue;
-                };
-                self.session.seed_peer(summary.peer.clone());
-                if blocked_peers.contains(&key) || !seen_dialogs.insert(key) {
-                    continue;
-                }
-                out.push(summary);
-            }
-
-            if !is_slice || total_count.is_some_and(|c| seen_raw_dialogs.len() >= c) {
-                break;
-            }
-            let last_dated_cursor = if saw_unpinned {
-                last_unpinned_dated
-            } else {
-                last_pinned_dated
-            };
             let Some((next_date, next_id, next_peer)) =
-                next_dialog_cursor(last_dated_cursor, last_any_cursor, offset_date)
+                self.append_dialog_page(&mut list, resp, &blocked_peers, offset_date)
             else {
                 break;
             };
@@ -177,7 +104,94 @@ impl GrammersBackend {
             offset_peer = to_input_peer(&next_peer);
         }
 
-        Ok(out)
+        Ok(list.items)
+    }
+
+    fn append_dialog_page(
+        &self,
+        list: &mut DialogList,
+        resp: tl::enums::messages::Dialogs,
+        blocked_peers: &HashSet<(PeerIdKind, i64)>,
+        offset_date: i32,
+    ) -> Option<(i32, i32, PeerRefData)> {
+        let (dialogs, messages, chats, users, total_count) = match resp {
+            tl::enums::messages::Dialogs::Dialogs(d) => {
+                (d.dialogs, d.messages, d.chats, d.users, None)
+            }
+            tl::enums::messages::Dialogs::Slice(d) => (
+                d.dialogs,
+                d.messages,
+                d.chats,
+                d.users,
+                Some(usize::try_from(d.count).unwrap_or(0)),
+            ),
+            tl::enums::messages::Dialogs::NotModified(_) => return None,
+        };
+
+        if dialogs.is_empty() {
+            return None;
+        }
+
+        let mut user_map = HashMap::new();
+        for u in users {
+            if let tl::enums::User::User(inner) = u {
+                user_map.insert(inner.id, inner);
+            }
+        }
+        let chat_map = index_chats(chats);
+        let mut saw_unpinned = false;
+        let mut last_unpinned_dated: Option<(i32, i32, PeerRefData)> = None;
+        let mut last_pinned_dated: Option<(i32, i32, PeerRefData)> = None;
+        let mut last_any_cursor: Option<(i32, PeerRefData)> = None;
+
+        for dlg in dialogs {
+            let tl::enums::Dialog::Dialog(d) = dlg else {
+                continue;
+            };
+            let key = tl_peer_key(&d.peer);
+            list.raw.insert(key);
+            if !d.pinned {
+                saw_unpinned = true;
+            }
+            let summary = dialog_summary_for_peer(&d.peer, &user_map, &chat_map);
+            // An unavailable chat can still anchor the next page. Use
+            // its identifiers only for pagination, never for the cache.
+            let Some(cursor_peer) = summary
+                .as_ref()
+                .map(|s| s.peer.clone())
+                .or_else(|| unavailable_dialog_cursor(chat_map.get(&key)?))
+            else {
+                continue;
+            };
+            if let Some(date) = top_message_date(&messages, &cursor_peer, d.top_message)
+                && date > 0
+            {
+                if d.pinned {
+                    last_pinned_dated = Some((date, d.top_message, cursor_peer.clone()));
+                } else {
+                    last_unpinned_dated = Some((date, d.top_message, cursor_peer.clone()));
+                }
+            }
+            last_any_cursor = Some((d.top_message, cursor_peer));
+            let Some(summary) = summary else {
+                continue;
+            };
+            self.session.seed_peer(summary.peer.clone());
+            if blocked_peers.contains(&key) || !list.seen.insert(key) {
+                continue;
+            }
+            list.items.push(summary);
+        }
+
+        if total_count.is_none_or(|c| list.raw.len() >= c) {
+            return None;
+        }
+        let last_dated_cursor = if saw_unpinned {
+            last_unpinned_dated
+        } else {
+            last_pinned_dated
+        };
+        next_dialog_cursor(last_dated_cursor, last_any_cursor, offset_date)
     }
 }
 
