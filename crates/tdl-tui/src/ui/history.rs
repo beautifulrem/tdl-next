@@ -88,36 +88,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<R
         selected: app.transfers.history_selected,
         highlight: Some(theme.selection),
         theme,
-        row: |idx: usize| {
-            let item = entries[idx];
-            let name = entry_name(item);
-            let size = wide.then(|| format_binary_bytes(item.total_bytes));
-            let took = wide.then(|| duration(item));
-            let mut spans = vec![
-                kit::state_glyph(theme, item.final_state, 0),
-                Span::raw("  "),
-            ];
-            spans.extend(
-                kit::row(&[
-                    (direction(item.kind), 1, Align::Left, theme.muted),
-                    (&name, name_w, Align::Left, theme.base),
-                    (
-                        size.as_deref().unwrap_or(""),
-                        if wide { 9 } else { 0 },
-                        Align::Right,
-                        theme.muted,
-                    ),
-                    (
-                        took.as_deref().unwrap_or(""),
-                        if wide { 6 } else { 0 },
-                        Align::Right,
-                        theme.muted,
-                    ),
-                ])
-                .spans,
-            );
-            Line::from(spans)
-        },
+        row: |idx: usize| history_row(app, entries[idx], wide, name_w),
     }
     .render(frame, inner);
     let hit = (Some(rows_area), start);
@@ -148,4 +119,40 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<R
         });
     }
     hit
+}
+
+fn history_row(
+    app: &TuiApp,
+    item: &TransferHistoryEntry,
+    wide: bool,
+    name_w: usize,
+) -> Line<'static> {
+    let theme = &app.theme;
+    let name = entry_name(item);
+    let size = wide.then(|| format_binary_bytes(item.total_bytes));
+    let took = wide.then(|| duration(item));
+    let mut spans = vec![
+        kit::state_glyph(theme, item.final_state, 0),
+        Span::raw("  "),
+    ];
+    spans.extend(
+        kit::row(&[
+            (direction(item.kind), 1, Align::Left, theme.muted),
+            (&name, name_w, Align::Left, theme.base),
+            (
+                size.as_deref().unwrap_or(""),
+                if wide { 9 } else { 0 },
+                Align::Right,
+                theme.muted,
+            ),
+            (
+                took.as_deref().unwrap_or(""),
+                if wide { 6 } else { 0 },
+                Align::Right,
+                theme.muted,
+            ),
+        ])
+        .spans,
+    );
+    Line::from(spans)
 }

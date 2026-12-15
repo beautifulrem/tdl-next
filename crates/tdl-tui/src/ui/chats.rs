@@ -200,6 +200,66 @@ fn draw_media(
         return (None, 0);
     };
 
+    let fetching = entry.loading || app.scanning_media(entry);
+    let filtered = !app.chats.media_filter_query.trim().is_empty();
+    let list_area = draw_media_status(frame, app, inner, entry, fetching, filtered);
+
+    let media = app.filtered_media(entry);
+    if media.len() == 0 {
+        draw_empty_media(frame, app, list_area, entry, fetching, filtered, focused);
+        return (Some(list_area), 0);
+    }
+
+    // Pages and their matching rows are in descending message ID order.
+    let id_w = media
+        .clone()
+        .next()
+        .map_or(2, |m| m.id.to_string().len() + 1);
+    let wide = w >= 40;
+    let fixed: &[usize] = if wide { &[id_w, 9] } else { &[id_w] };
+    let name_w = kit::flex_width(w, fixed);
+    let (rows, start) = ListRender {
+        header: None,
+        total: media.len(),
+        selected: app.chats.media_selected,
+        highlight: focused.then_some(theme.selection),
+        theme,
+        row: |idx: usize| {
+            let msg = media.clone().nth(idx).expect("visible media row");
+            let id = format!("#{}", msg.id);
+            let name = message_media_name(msg);
+            let size = wide.then(|| {
+                msg.media
+                    .as_ref()
+                    .and_then(|m| m.size)
+                    .map_or_else(|| "?".to_string(), format_binary_bytes)
+            });
+            kit::row(&[
+                (&id, id_w, Align::Right, theme.muted),
+                (&name, name_w, Align::Left, theme.base),
+                (
+                    size.as_deref().unwrap_or(""),
+                    if wide { 9 } else { 0 },
+                    Align::Right,
+                    theme.muted,
+                ),
+            ])
+        },
+    }
+    .render_from(frame, list_area, app.chats.media_top);
+    (Some(rows), start)
+}
+
+fn draw_media_status(
+    frame: &mut Frame<'_>,
+    app: &TuiApp,
+    inner: Rect,
+    entry: &ChatEntry,
+    fetching: bool,
+    filtered: bool,
+) -> Rect {
+    let theme = &app.theme;
+    let w = usize::from(inner.width);
     let mut list_area = inner;
     if !entry.topics.is_empty() && inner.height >= 4 {
         let topics = entry
@@ -219,9 +279,6 @@ fn draw_media(
         list_area.y += 1;
         list_area.height -= 1;
     }
-
-    let fetching = entry.loading || app.scanning_media(entry);
-    let filtered = !app.chats.media_filter_query.trim().is_empty();
     let (status, style) = if let Some(error) = &entry.error {
         (
             format!("↓ retry · {}", sanitize_single_line(error)),
@@ -264,78 +321,47 @@ fn draw_media(
             footer,
         );
     }
-
-    let media = app.filtered_media(entry);
-    if media.len() == 0 {
-        if fetching || entry.error.is_some() {
-            let headline = if fetching {
-                "Looking for files…"
-            } else {
-                "Couldn't load older messages."
-            };
-            kit::empty_state(frame, list_area, &app.fx, theme, headline, Line::default());
-            return (Some(list_area), 0);
-        }
-        if filtered {
-            let clear = if focused {
-                ("Esc", "clear filter")
-            } else {
-                ("l", "focus files")
-            };
-            let hint = kit::key_hints(theme, &[clear], w).centered();
-            let headline = if entry.next_before.is_some() {
-                "No matches in loaded files."
-            } else {
-                "No matching files."
-            };
-            kit::empty_state(frame, list_area, &app.fx, theme, headline, hint);
-            return (Some(list_area), 0);
-        }
-        let headline = format!("No files in the last {} messages.", entry.scanned);
-        let reload_key = if focused { "R" } else { "Enter" };
-        let hint = kit::key_hints(theme, &[(reload_key, "reload")], w).centered();
-        kit::empty_state(frame, list_area, &app.fx, theme, &headline, hint);
-        return (Some(list_area), 0);
+    list_area
+}
+fn draw_empty_media(
+    frame: &mut Frame<'_>,
+    app: &TuiApp,
+    list_area: Rect,
+    entry: &ChatEntry,
+    fetching: bool,
+    filtered: bool,
+    focused: bool,
+) {
+    let theme = &app.theme;
+    let w = usize::from(list_area.width);
+    if fetching || entry.error.is_some() {
+        let headline = if fetching {
+            "Looking for files…"
+        } else {
+            "Couldn't load older messages."
+        };
+        kit::empty_state(frame, list_area, &app.fx, theme, headline, Line::default());
+        return;
     }
-
-    // Pages and their matching rows are in descending message ID order.
-    let id_w = media
-        .clone()
-        .next()
-        .map_or(2, |m| m.id.to_string().len() + 1);
-    let wide = w >= 40;
-    let fixed: &[usize] = if wide { &[id_w, 9] } else { &[id_w] };
-    let name_w = kit::flex_width(w, fixed);
-    let (rows, start) = ListRender {
-        header: None,
-        total: media.len(),
-        selected: app.chats.media_selected,
-        highlight: focused.then_some(theme.selection),
-        theme,
-        row: |idx: usize| {
-            let msg = media.clone().nth(idx).expect("visible media row");
-            let id = format!("#{}", msg.id);
-            let name = message_media_name(msg);
-            let size = wide.then(|| {
-                msg.media
-                    .as_ref()
-                    .and_then(|m| m.size)
-                    .map_or_else(|| "?".to_string(), format_binary_bytes)
-            });
-            kit::row(&[
-                (&id, id_w, Align::Right, theme.muted),
-                (&name, name_w, Align::Left, theme.base),
-                (
-                    size.as_deref().unwrap_or(""),
-                    if wide { 9 } else { 0 },
-                    Align::Right,
-                    theme.muted,
-                ),
-            ])
-        },
+    if filtered {
+        let clear = if focused {
+            ("Esc", "clear filter")
+        } else {
+            ("l", "focus files")
+        };
+        let hint = kit::key_hints(theme, &[clear], w).centered();
+        let headline = if entry.next_before.is_some() {
+            "No matches in loaded files."
+        } else {
+            "No matching files."
+        };
+        kit::empty_state(frame, list_area, &app.fx, theme, headline, hint);
+        return;
     }
-    .render_from(frame, list_area, app.chats.media_top);
-    (Some(rows), start)
+    let headline = format!("No files in the last {} messages.", entry.scanned);
+    let reload_key = if focused { "R" } else { "Enter" };
+    let hint = kit::key_hints(theme, &[(reload_key, "reload")], w).centered();
+    kit::empty_state(frame, list_area, &app.fx, theme, &headline, hint);
 }
 
 #[cfg(test)]

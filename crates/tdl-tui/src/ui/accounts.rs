@@ -68,49 +68,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<R
                 selected: app.accounts.selected,
                 highlight: Some(theme.selection),
                 theme,
-                row: |idx: usize| {
-                    let acc = accounts[idx];
-                    let active = acc.namespace == app.active_namespace;
-                    let user = acc.username.as_deref().map_or_else(
-                        || {
-                            acc.user_id
-                                .map_or_else(|| "–".to_string(), |id| id.to_string())
-                        },
-                        |u| format!("@{}", sanitize_single_line(u)),
-                    );
-                    let (status, status_style) = if acc.authenticated {
-                        ("signed in", theme.ok)
-                    } else if acc.user_id.is_some() {
-                        ("profile", theme.muted)
-                    } else {
-                        ("signed out", theme.muted)
-                    };
-                    let dc = wide.then(|| format!("DC {}", acc.home_dc));
-                    let app_kind = wide.then(|| sanitize_single_line(&acc.app_kind));
-                    kit::row(&[
-                        (if active { "●" } else { " " }, 1, Align::Left, theme.accent),
-                        (
-                            acc.namespace.as_str(),
-                            14,
-                            Align::Left,
-                            if active { theme.title } else { theme.base },
-                        ),
-                        (status, 10, Align::Left, status_style),
-                        (&user, user_w, Align::Left, theme.base),
-                        (
-                            dc.as_deref().unwrap_or(""),
-                            if wide { 5 } else { 0 },
-                            Align::Left,
-                            theme.muted,
-                        ),
-                        (
-                            app_kind.as_deref().unwrap_or(""),
-                            if wide { 8 } else { 0 },
-                            Align::Left,
-                            theme.muted,
-                        ),
-                    ])
-                },
+                row: |idx: usize| account_row(app, accounts[idx], wide, user_w),
             }
             .render(frame, inner);
             (Some(rows), start)
@@ -123,6 +81,55 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<R
         draw_settings_panel(frame, app, s_area);
     }
     list_hit
+}
+
+fn account_row(
+    app: &TuiApp,
+    acc: &crate::state::AccountEntry,
+    wide: bool,
+    user_w: usize,
+) -> Line<'static> {
+    let theme = &app.theme;
+    let active = acc.namespace == app.active_namespace;
+    let user = acc.username.as_deref().map_or_else(
+        || {
+            acc.user_id
+                .map_or_else(|| "–".to_string(), |id| id.to_string())
+        },
+        |u| format!("@{}", sanitize_single_line(u)),
+    );
+    let (status, status_style) = if acc.authenticated {
+        ("signed in", theme.ok)
+    } else if acc.user_id.is_some() {
+        ("profile", theme.muted)
+    } else {
+        ("signed out", theme.muted)
+    };
+    let dc = wide.then(|| format!("DC {}", acc.home_dc));
+    let app_kind = wide.then(|| sanitize_single_line(&acc.app_kind));
+    kit::row(&[
+        (if active { "●" } else { " " }, 1, Align::Left, theme.accent),
+        (
+            acc.namespace.as_str(),
+            14,
+            Align::Left,
+            if active { theme.title } else { theme.base },
+        ),
+        (status, 10, Align::Left, status_style),
+        (&user, user_w, Align::Left, theme.base),
+        (
+            dc.as_deref().unwrap_or(""),
+            if wide { 5 } else { 0 },
+            Align::Left,
+            theme.muted,
+        ),
+        (
+            app_kind.as_deref().unwrap_or(""),
+            if wide { 8 } else { 0 },
+            Align::Left,
+            theme.muted,
+        ),
+    ])
 }
 
 fn draw_settings_panel(frame: &mut Frame<'_>, app: &TuiApp, s_area: Rect) {

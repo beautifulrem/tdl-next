@@ -46,51 +46,13 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<R
         ],
     );
 
-    let ticks = app.ticks;
     let (rows_area, start) = ListRender {
         header: Some(header),
         total: tasks.len(),
         selected: app.transfers.queue_selected,
         highlight: Some(theme.selection),
         theme,
-        row: |idx: usize| {
-            let task = tasks[idx];
-            let state_style = match task.state {
-                TransferState::Failed => theme.err,
-                TransferState::Paused | TransferState::WaitingRateLimit => theme.warn,
-                _ => theme.muted,
-            };
-            let (done, total) = app.task_progress(task);
-            let name = task_name(task);
-            let pct = wide.then(|| {
-                format!(
-                    "{}%",
-                    percent(done, total, task.state == TransferState::Completed)
-                )
-            });
-            let size = wide.then(|| format_binary_bytes(total));
-            let mut spans = vec![kit::state_glyph(theme, task.state, ticks), Span::raw("  ")];
-            spans.extend(
-                kit::row(&[
-                    (&name, name_w, Align::Left, theme.base),
-                    (kit::state_label(task.state), 12, Align::Left, state_style),
-                    (
-                        pct.as_deref().unwrap_or(""),
-                        if wide { 4 } else { 0 },
-                        Align::Right,
-                        theme.base,
-                    ),
-                    (
-                        size.as_deref().unwrap_or(""),
-                        if wide { 9 } else { 0 },
-                        Align::Right,
-                        theme.muted,
-                    ),
-                ])
-                .spans,
-            );
-            Line::from(spans)
-        },
+        row: |idx: usize| queue_row(app, tasks[idx], wide, name_w),
     }
     .render(frame, inner);
     let hit = (Some(rows_area), start);
@@ -127,4 +89,51 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<R
         });
     }
     hit
+}
+
+fn queue_row(
+    app: &TuiApp,
+    task: &tdl_core::TransferTask,
+    wide: bool,
+    name_w: usize,
+) -> Line<'static> {
+    let theme = &app.theme;
+    let state_style = match task.state {
+        TransferState::Failed => theme.err,
+        TransferState::Paused | TransferState::WaitingRateLimit => theme.warn,
+        _ => theme.muted,
+    };
+    let (done, total) = app.task_progress(task);
+    let name = task_name(task);
+    let pct = wide.then(|| {
+        format!(
+            "{}%",
+            percent(done, total, task.state == TransferState::Completed)
+        )
+    });
+    let size = wide.then(|| format_binary_bytes(total));
+    let mut spans = vec![
+        kit::state_glyph(theme, task.state, app.ticks),
+        Span::raw("  "),
+    ];
+    spans.extend(
+        kit::row(&[
+            (&name, name_w, Align::Left, theme.base),
+            (kit::state_label(task.state), 12, Align::Left, state_style),
+            (
+                pct.as_deref().unwrap_or(""),
+                if wide { 4 } else { 0 },
+                Align::Right,
+                theme.base,
+            ),
+            (
+                size.as_deref().unwrap_or(""),
+                if wide { 9 } else { 0 },
+                Align::Right,
+                theme.muted,
+            ),
+        ])
+        .spans,
+    );
+    Line::from(spans)
 }

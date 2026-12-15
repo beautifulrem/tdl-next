@@ -268,87 +268,7 @@ fn build_diagnostic_lines(app: &TuiApp) -> Vec<Line<'static>> {
         },
     ];
     if let Some(doc) = &app.network.doctor_report {
-        let proxy = &doc.config.proxy;
-        let mut proxy_text = match (&proxy.host, proxy.port) {
-            (Some(host), Some(port)) => {
-                let host_disp =
-                    if host.contains(':') && !(host.starts_with('[') && host.ends_with(']')) {
-                        format!("[{host}]")
-                    } else {
-                        host.clone()
-                    };
-                format!(
-                    "{} {host_disp}:{port} · TLS verify {}",
-                    proxy.kind,
-                    on_off(proxy.tls_verify)
-                )
-            }
-            _ => proxy.kind.clone(),
-        };
-        let ca_bad = proxy.custom_ca_readable == Some(false);
-        if ca_bad {
-            proxy_text.push_str(" · custom CA unreadable");
-        }
-        lines.push(info(
-            theme,
-            "Proxy",
-            proxy_text,
-            if ca_bad { theme.warn } else { theme.base },
-        ));
-        let storage_ok = doc.storage.db_strict_perms_ok
-            && doc.storage.integrity_check.eq_ignore_ascii_case("ok");
-        lines.push(info(
-            theme,
-            "Storage",
-            format!(
-                "{} · integrity {} · permissions {} · schema v{}",
-                doc.storage.journal_mode,
-                sanitize_single_line(&doc.storage.integrity_check),
-                if doc.storage.db_strict_perms_ok {
-                    "ok"
-                } else {
-                    "too open"
-                },
-                doc.storage.schema_version
-            ),
-            if storage_ok { theme.base } else { theme.warn },
-        ));
-        let secrets = &doc.secrets;
-        let mut secrets_text = format!(
-            "{} · {} accounts",
-            secrets.active_backend, secrets.stored_accounts_count
-        );
-        if let Some(err) = &secrets.store_error {
-            secrets_text.push_str(&format!(" · {}", sanitize_single_line(err)));
-        }
-        lines.push(info(
-            theme,
-            "Secrets",
-            secrets_text,
-            if secrets.store_error.is_none() {
-                theme.base
-            } else {
-                theme.warn
-            },
-        ));
-        let conn = &doc.connectivity;
-        let mut text = format!(
-            "home DC {} · {} DCs · {} media · {} CDN",
-            conn.home_dc, conn.primary_dc_count, conn.media_only_dc_count, conn.cdn_dc_count
-        );
-        if let Some(err) = &conn.dc_options_error {
-            text.push_str(&format!(" · {}", sanitize_single_line(err)));
-        }
-        lines.push(info(
-            theme,
-            "Network",
-            text,
-            if conn.dc_options_ok {
-                theme.base
-            } else {
-                theme.warn
-            },
-        ));
+        append_doctor_lines(&mut lines, theme, doc);
     }
     if let Some(err) = &app.network.error {
         lines.push(info(
@@ -358,6 +278,104 @@ fn build_diagnostic_lines(app: &TuiApp) -> Vec<Line<'static>> {
             theme.warn,
         ));
     }
+    append_connection_lines(&mut lines, theme, &app.network);
+    lines
+}
+
+fn append_doctor_lines(
+    lines: &mut Vec<Line<'static>>,
+    theme: &TuiTheme,
+    doc: &tdl_engine::DoctorReport,
+) {
+    let proxy = &doc.config.proxy;
+    let mut proxy_text = match (&proxy.host, proxy.port) {
+        (Some(host), Some(port)) => {
+            let host_disp = if host.contains(':') && !(host.starts_with('[') && host.ends_with(']'))
+            {
+                format!("[{host}]")
+            } else {
+                host.clone()
+            };
+            format!(
+                "{} {host_disp}:{port} · TLS verify {}",
+                proxy.kind,
+                on_off(proxy.tls_verify)
+            )
+        }
+        _ => proxy.kind.clone(),
+    };
+    let ca_bad = proxy.custom_ca_readable == Some(false);
+    if ca_bad {
+        proxy_text.push_str(" · custom CA unreadable");
+    }
+    lines.push(info(
+        theme,
+        "Proxy",
+        proxy_text,
+        if ca_bad { theme.warn } else { theme.base },
+    ));
+    let storage_ok =
+        doc.storage.db_strict_perms_ok && doc.storage.integrity_check.eq_ignore_ascii_case("ok");
+    lines.push(info(
+        theme,
+        "Storage",
+        format!(
+            "{} · integrity {} · permissions {} · schema v{}",
+            doc.storage.journal_mode,
+            sanitize_single_line(&doc.storage.integrity_check),
+            if doc.storage.db_strict_perms_ok {
+                "ok"
+            } else {
+                "too open"
+            },
+            doc.storage.schema_version
+        ),
+        if storage_ok { theme.base } else { theme.warn },
+    ));
+    let secrets = &doc.secrets;
+    let mut secrets_text = format!(
+        "{} · {} accounts",
+        secrets.active_backend, secrets.stored_accounts_count
+    );
+    if let Some(err) = &secrets.store_error {
+        secrets_text.push_str(&format!(" · {}", sanitize_single_line(err)));
+    }
+    lines.push(info(
+        theme,
+        "Secrets",
+        secrets_text,
+        if secrets.store_error.is_none() {
+            theme.base
+        } else {
+            theme.warn
+        },
+    ));
+    let conn = &doc.connectivity;
+    let mut text = format!(
+        "home DC {} · {} DCs · {} media · {} CDN",
+        conn.home_dc, conn.primary_dc_count, conn.media_only_dc_count, conn.cdn_dc_count
+    );
+    if let Some(err) = &conn.dc_options_error {
+        text.push_str(&format!(" · {}", sanitize_single_line(err)));
+    }
+    lines.push(info(
+        theme,
+        "Network",
+        text,
+        if conn.dc_options_ok {
+            theme.base
+        } else {
+            theme.warn
+        },
+    ));
+}
+
+fn append_connection_lines(
+    lines: &mut Vec<Line<'static>>,
+    theme: &TuiTheme,
+    network: &crate::NetworkState,
+) {
+    let pool = &network.pool_telemetry;
     let dcs: BTreeMap<i32, usize> = pool.lanes_per_dc.iter().map(|(&k, &v)| (k, v)).collect();
     for (dc, lanes) in dcs {
         let media = if pool.media_only_dcs.contains(&dc) {
@@ -387,7 +405,7 @@ fn build_diagnostic_lines(app: &TuiApp) -> Vec<Line<'static>> {
             ),
         ));
     }
-    for rl in app.network.rate_limits.iter().rev() {
+    for rl in network.rate_limits.iter().rev() {
         let peer = rl
             .peer_id
             .map(|p| format!(" · peer {p}"))
@@ -404,7 +422,6 @@ fn build_diagnostic_lines(app: &TuiApp) -> Vec<Line<'static>> {
             ),
         ));
     }
-    lines
 }
 
 #[cfg(test)]
