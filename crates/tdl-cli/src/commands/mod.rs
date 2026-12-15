@@ -395,6 +395,27 @@ async fn run_configured(
     }
 }
 
+fn write_warning(
+    output: &OutputConfig,
+    progress_jsonl: bool,
+    warning: &str,
+) -> Result<(), CliError> {
+    if progress_jsonl {
+        write_stderr_line(
+            &serde_json::json!({
+                "schema_version": 1,
+                "type": "warning",
+                "message": warning,
+            })
+            .to_string(),
+        )?;
+    } else {
+        let paint = Paint::stderr(output);
+        write_stderr_line(&format!("{} {warning}", paint.ink("warning:", Ink::Warn)))?;
+    }
+    Ok(())
+}
+
 fn prepare_output(
     other: &Commands,
     app: &AppConfig,
@@ -403,19 +424,7 @@ fn prepare_output(
 ) -> Result<Option<ConnectIndicator>, CliError> {
     let progress_jsonl = other.progress_jsonl();
     if let Some(warning) = storage_path_warning(app) {
-        if progress_jsonl {
-            write_stderr_line(
-                &serde_json::json!({
-                    "schema_version": 1,
-                    "type": "warning",
-                    "message": warning,
-                })
-                .to_string(),
-            )?;
-        } else {
-            let paint = Paint::stderr(output);
-            write_stderr_line(&format!("{} {warning}", paint.ink("warning:", Ink::Warn)))?;
-        }
+        write_warning(output, progress_jsonl, &warning)?;
     }
     #[cfg(feature = "tui")]
     let fullscreen = matches!(other, Commands::Tui(_));

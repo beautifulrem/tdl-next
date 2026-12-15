@@ -95,6 +95,8 @@ impl Default for ChatExportOptions {
 /// Summary returned by `EngineHandle::export_chat`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ChatExportSummary {
+    #[serde(skip)]
+    pub takeout_warning: Option<&'static str>,
     pub chat_id: i64,
     #[serde(serialize_with = "crate::services::serialize_path_display")]
     pub output_path: PathBuf,
@@ -302,7 +304,7 @@ pub(crate) async fn export_chat(
         .acquire_optional_takeout(opts.takeout, cancel)
         .await?;
 
-    let res = stream_export_chat_to_file(
+    let mut res = stream_export_chat_to_file(
         engine,
         &peer,
         json_chat,
@@ -315,7 +317,10 @@ pub(crate) async fn export_chat(
     .await;
 
     if let Some(lease) = takeout_lease {
-        let _ = lease.finish(res.is_ok()).await;
+        let warning = lease.finish_with_notice(res.is_ok(), engine.bus()).await;
+        if let Ok(summary) = &mut res {
+            summary.takeout_warning = warning;
+        }
     }
 
     res
@@ -415,6 +420,7 @@ async fn stream_export_chat_to_file(
     .map_err(|e| EngineError::Io(format!("finalize chat export task panicked: {e}")))??;
 
     Ok(ChatExportSummary {
+        takeout_warning: None,
         chat_id: json_chat_id,
         output_path: opts.output.clone(),
         exported_count,

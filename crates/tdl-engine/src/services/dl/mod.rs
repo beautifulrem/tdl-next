@@ -86,6 +86,7 @@ pub struct DownloadPreviewItem {
 /// Summary returned by `EngineHandle::submit_download`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DownloadSummary {
+    pub takeout_warning: Option<&'static str>,
     pub completed: Vec<KernelDownloadResult>,
     pub skipped_existing: usize,
     pub skipped_filtered: usize,
@@ -166,7 +167,7 @@ pub(crate) async fn submit_download(
         compiled_template: &compiled_template,
     };
 
-    let res = execute_download_plan(
+    let mut res = execute_download_plan(
         engine,
         &plan_ctx,
         dialog_specs,
@@ -180,9 +181,11 @@ pub(crate) async fn submit_download(
     if let Some(arc_lease) = takeout_lease
         && let Ok(lease) = Arc::try_unwrap(arc_lease)
     {
-        let _ = lease
-            .finish(res.as_ref().is_ok_and(|s| s.failed.is_empty()))
-            .await;
+        let success = res.as_ref().is_ok_and(|s| s.failed.is_empty());
+        let warning = lease.finish_with_notice(success, engine.bus()).await;
+        if let Ok(summary) = &mut res {
+            summary.takeout_warning = warning;
+        }
     }
 
     res

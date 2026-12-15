@@ -106,7 +106,7 @@ pub(super) async fn run(
     };
 
     if args.dry_run {
-        return preview(opts, app, output, sig_num).await;
+        return preview(opts, app, output, sig_num, args.progress_jsonl).await;
     }
 
     let summary =
@@ -120,6 +120,12 @@ pub(super) async fn run(
             },
         )
         .await?;
+    // Human progress already renders the engine notice.
+    if args.progress_jsonl
+        && let Some(warning) = summary.takeout_warning
+    {
+        super::write_warning(&output, true, warning)?;
+    }
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
     render_dl_summary_to(summary, output, &mut stdout, &mut stderr)
@@ -130,6 +136,7 @@ async fn preview(
     app: AppConfig,
     output: OutputConfig,
     sig_num: Arc<AtomicI32>,
+    progress_jsonl: bool,
 ) -> Result<CliExit, CliError> {
     let rewrite_ext = opts.rewrite_ext;
     let overwrite = opts.overwrite;
@@ -141,6 +148,9 @@ async fn preview(
         |engine, _, cancel| async move { Box::pin(engine.preview_download(opts, cancel)).await },
     )
     .await?;
+    if let Some(warning) = summary.takeout_warning {
+        super::write_warning(&output, progress_jsonl, warning)?;
+    }
     if output.json || output.jsonl {
         write_json(
             &output,
@@ -415,6 +425,7 @@ mod tests {
                 resumed_bytes: 0,
                 mtime: None,
             }],
+            takeout_warning: None,
             skipped_existing: 1,
             skipped_filtered: 0,
             skipped_deleted: 0,

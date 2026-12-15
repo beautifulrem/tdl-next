@@ -1101,3 +1101,81 @@ async fn canceled_slot_waiter_does_not_cancel_or_unlink_concurrently_claimed_tas
     drop(slot_guard);
     engine.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn failed_takeout_cleanup_warns_without_failing_download_or_export() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tdl_protocol::{PeerIdKind, PeerRefData, ProtocolError, TakeoutSessionId};
+    struct Hook(AtomicUsize);
+    #[async_trait::async_trait]
+    impl tdl_testkit::InMemHooks for Hook {
+        async fn on_finish_takeout(
+            &self,
+            _: TakeoutSessionId,
+            success: bool,
+        ) -> Option<Result<(), ProtocolError>> {
+            assert!(success);
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Some(Err(ProtocolError::TransientDisconnect(
+                "simulated finish failure".into(),
+            )))
+        }
+    }
+    let temp = tempdir().expect("temp dir");
+    let hook = Arc::new(Hook(AtomicUsize::new(0)));
+    let mut backend = InMemBackend::with_hooks(1, hook.clone());
+    backend.seed_message(
+        PeerRefData {
+            kind: PeerIdKind::Channel,
+            id: 42,
+            access_hash: Some(555),
+        },
+        7,
+        8,
+        1024,
+        "one.bin",
+    );
+    let engine = open_in_mem_engine_with(temp.path(), AppConfig::default(), backend).await;
+    let mut rx = engine.subscribe();
+    let download = engine
+        .submit_download(
+            crate::DownloadOptions {
+                sources: vec!["https://t.me/c/42/7".to_owned()],
+                dir: temp.path().join("out"),
+                takeout: true,
+                ..Default::default()
+            },
+            engine.cancel_token(),
+        )
+        .await
+        .expect("download");
+
+    assert_eq!(download.completed.len(), 1);
+    assert!(download.failed.is_empty());
+    assert!(download.takeout_warning.is_some());
+    let export = engine
+        .export_chat(
+            crate::ChatExportOptions {
+                chat: Some("42".into()),
+                output: temp.path().join("out.json"),
+                takeout: true,
+                all: true,
+                ..Default::default()
+            },
+            engine.cancel_token(),
+        )
+        .await
+        .expect("export");
+    assert!(export.output_path.exists());
+    assert!(export.takeout_warning.is_some());
+    let mut notices = 0;
+    while let Ok(ev) = rx.try_recv() {
+        if matches!(ev,crate::EngineEvent::LogNotice{level:crate::NoticeLevel::Warn,message,..} if message.contains("Takeout"))
+        {
+            notices += 1;
+        }
+    }
+    engine.shutdown().await.expect("shutdown");
+    assert_eq!(hook.0.load(Ordering::SeqCst), 2);
+    assert_eq!(notices, 2);
+}

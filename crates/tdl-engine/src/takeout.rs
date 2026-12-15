@@ -186,6 +186,22 @@ impl TakeoutLease {
         Ok(())
     }
 
+    pub(crate) async fn finish_with_notice(
+        self,
+        success: bool,
+        bus: &EngineEventBus,
+    ) -> Option<&'static str> {
+        let err = self.finish(success).await.err()?;
+        let warning = "Could not close the Telegram Takeout session";
+        tracing::warn!(error = %err, "{warning}");
+        bus.emit(EngineEvent::LogNotice {
+            level: crate::NoticeLevel::Warn,
+            task_id: None,
+            message: warning.to_owned(),
+        });
+        Some(warning)
+    }
+
     // Only explicit finish needs a receiver; drop still registers cleanup for the manager.
     // Holding `cleanup_task` across the decrement and spawn prevents `acquire` / `finish`
     // from observing `active_users == 0` before the cleanup handle is registered.

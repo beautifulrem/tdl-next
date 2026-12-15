@@ -92,6 +92,9 @@ async fn run_export(
     )
     .await?;
 
+    if let Some(warning) = summary.takeout_warning {
+        super::write_warning(&output, false, warning)?;
+    }
     if output.json || output.jsonl {
         write_json(&output, &summary)?;
     } else {
