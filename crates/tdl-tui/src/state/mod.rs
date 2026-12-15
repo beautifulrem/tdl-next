@@ -384,15 +384,30 @@ impl TuiApp {
         }
     }
 
+    fn session_opened(&mut self) {
+        if self.accounts.session_changed {
+            self.accounts.session_changed = false;
+            self.set_status(false, "Account reopened");
+        }
+    }
+    fn switch_failed(&mut self, active_namespace: Namespace, message: &str) {
+        self.active_namespace = active_namespace;
+        self.chats.dialogs_loading = false;
+        self.clear_auth_modal();
+        self.set_status(true, message);
+    }
+    fn logout_failed(&mut self, message: &str) {
+        self.chats.dialogs_loading = false;
+        for d in &mut self.chats.dialogs {
+            d.loading = false;
+        }
+        self.set_status(true, message);
+    }
+
     fn apply_current_update(&mut self, upd: WorkerUpdate) {
         match upd {
             WorkerUpdate::SessionChanged { .. } => self.invalidate_session(),
-            WorkerUpdate::SessionOpened { .. } => {
-                if self.accounts.session_changed {
-                    self.accounts.session_changed = false;
-                    self.set_status(false, "Account reopened");
-                }
-            }
+            WorkerUpdate::SessionOpened { .. } => self.session_opened(),
             WorkerUpdate::EngineEvent(ev) => return self.apply_engine_event(*ev),
             WorkerUpdate::AuthFailed {
                 req_id, message, ..
@@ -416,7 +431,7 @@ impl TuiApp {
             WorkerUpdate::EngineSnapshot(snap) => self.apply_engine_snapshot(*snap),
             WorkerUpdate::ProgressResync { snapshot, .. } => self.resync_progress(*snapshot),
             WorkerUpdate::TasksLoaded { tasks, .. } => {
-                self.apply_tasks_loaded_at(tasks, Instant::now());
+                self.transfers.apply_tasks_loaded_at(tasks, Instant::now());
             }
             WorkerUpdate::HistoryLoaded { history, .. } => self.transfers.history = history,
             WorkerUpdate::DialogsLoaded { dialogs, error, .. } => {
@@ -463,20 +478,9 @@ impl TuiApp {
                 active_namespace,
                 message,
                 ..
-            } => {
-                self.active_namespace = active_namespace;
-                self.chats.dialogs_loading = false;
-                self.clear_auth_modal();
-                self.set_status(true, &message);
-            }
+            } => self.switch_failed(active_namespace, &message),
             WorkerUpdate::LoggedOut(summary) => self.logged_out(&summary),
-            WorkerUpdate::LogoutFailed { message, .. } => {
-                self.chats.dialogs_loading = false;
-                for d in &mut self.chats.dialogs {
-                    d.loading = false;
-                }
-                self.set_status(true, &message);
-            }
+            WorkerUpdate::LogoutFailed { message, .. } => self.logout_failed(&message),
             WorkerUpdate::StatusBanner {
                 is_error, message, ..
             } => {

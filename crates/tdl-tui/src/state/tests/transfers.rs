@@ -16,7 +16,8 @@ fn vanished_stored_transfer_does_not_leave_an_active_row() {
     local.state = TransferState::Running;
     let local_id = local.id;
 
-    app.apply_tasks_loaded_at(vec![external, local], now);
+    app.transfers
+        .apply_tasks_loaded_at(vec![external, local], now);
     assert_eq!(app.filtered_active_transfers().len(), 2);
     app.transfers
         .live_snapshots
@@ -24,7 +25,7 @@ fn vanished_stored_transfer_does_not_leave_an_active_row() {
         .expect("local snapshot")
         .target_workers = 1;
 
-    app.apply_tasks_loaded_at(Vec::new(), now);
+    app.transfers.apply_tasks_loaded_at(Vec::new(), now);
     assert!(!app.transfers.live_snapshots.contains_key(&external_id));
     assert_eq!(
         app.filtered_active_transfers()
@@ -69,7 +70,8 @@ fn tasks_loaded_prunes_terminal_live_snapshots_unless_storage_lags_active() {
         );
     }
 
-    app.apply_tasks_loaded_at(vec![lagging, finished], now);
+    app.transfers
+        .apply_tasks_loaded_at(vec![lagging, finished], now);
     assert!(
         app.transfers.live_snapshots.contains_key(&lagging_id),
         "terminal snapshot must stay while persisted storage still lags as active"
@@ -104,13 +106,14 @@ fn external_transfer_rates_use_local_receipt_time_and_leave_engine_stats_untouch
     first.bitmap.mark_range_done(0, ten_mib);
 
     let t0 = Instant::now();
-    app.apply_tasks_loaded_at(vec![first.clone()], t0);
+    app.transfers.apply_tasks_loaded_at(vec![first.clone()], t0);
     assert_eq!(app.transfers.live_snapshots[&task_id].bytes_per_sec, 0);
 
     let mut second = first.clone();
     second.bitmap.mark_range_done(ten_mib, ten_mib);
     assert_eq!(second.updated_at_ms, first.updated_at_ms);
-    app.apply_tasks_loaded_at(vec![second.clone()], t0 + Duration::from_secs(2));
+    app.transfers
+        .apply_tasks_loaded_at(vec![second.clone()], t0 + Duration::from_secs(2));
 
     let snap = &app.transfers.live_snapshots[&task_id];
     let expected_bps = 5 * 1024 * 1024;
@@ -124,14 +127,16 @@ fn external_transfer_rates_use_local_receipt_time_and_leave_engine_stats_untouch
 
     let mut restarted = first;
     restarted.bitmap = tdl_core::ChunkBitmap::new(total);
-    app.apply_tasks_loaded_at(vec![restarted.clone()], t0 + Duration::from_secs(3));
+    app.transfers
+        .apply_tasks_loaded_at(vec![restarted.clone()], t0 + Duration::from_secs(3));
     let snap = &app.transfers.live_snapshots[&task_id];
     assert_eq!(snap.bytes_done, 0);
     assert_eq!(snap.bytes_per_sec, 0, "reset must clear old rate");
     assert_eq!(snap.eta_seconds, None);
 
     restarted.bitmap.mark_range_done(0, ten_mib);
-    app.apply_tasks_loaded_at(vec![restarted], t0 + Duration::from_secs(4));
+    app.transfers
+        .apply_tasks_loaded_at(vec![restarted], t0 + Duration::from_secs(4));
     let snap = &app.transfers.live_snapshots[&task_id];
     assert_eq!(
         snap.bytes_per_sec, ten_mib,
@@ -141,7 +146,8 @@ fn external_transfer_rates_use_local_receipt_time_and_leave_engine_stats_untouch
 
     let mut completed = second;
     completed.state = TransferState::Completed;
-    app.apply_tasks_loaded_at(vec![completed], t0 + Duration::from_secs(5));
+    app.transfers
+        .apply_tasks_loaded_at(vec![completed], t0 + Duration::from_secs(5));
     assert!(!app.transfers.external_samples.contains_key(&task_id));
 
     let engine_task_id = TransferId::new();
@@ -167,7 +173,8 @@ fn external_transfer_rates_use_local_receipt_time_and_leave_engine_stats_untouch
             updated_at_ms: 99_999,
         },
     );
-    app.apply_tasks_loaded_at(vec![engine_task], t0 + Duration::from_secs(6));
+    app.transfers
+        .apply_tasks_loaded_at(vec![engine_task], t0 + Duration::from_secs(6));
     let engine_snap = &app.transfers.live_snapshots[&engine_task_id];
     assert_eq!(engine_snap.bytes_done, 111);
     assert_eq!(engine_snap.chunks_done, 7);
@@ -205,7 +212,7 @@ fn live_snapshots_clear_eta_ignore_stale_paused_polls_and_prune_settled_paused()
     let mut stale_paused = TransferTask::new(ns.clone(), TransferKind::Download, 1000, 100);
     stale_paused.id = task_id;
     stale_paused.state = TransferState::Paused;
-    app.apply_tasks_loaded_at(vec![stale_paused], now);
+    app.transfers.apply_tasks_loaded_at(vec![stale_paused], now);
     assert_eq!(
         app.transfers.live_snapshots[&task_id].state,
         TransferState::Running
@@ -230,7 +237,7 @@ fn live_snapshots_clear_eta_ignore_stale_paused_polls_and_prune_settled_paused()
     let mut settled_paused = TransferTask::new(ns, TransferKind::Download, 1000, 300);
     settled_paused.id = task_id;
     settled_paused.state = TransferState::Paused;
-    app.apply_tasks_loaded_at(
+    app.transfers.apply_tasks_loaded_at(
         vec![settled_paused],
         now + std::time::Duration::from_secs(1),
     );
@@ -251,7 +258,8 @@ fn lag_recovery_removes_evicted_local_work_but_preserves_other_processes() {
     local.state = TransferState::Running;
     let mut external = local.clone();
     external.id = TransferId::new();
-    app.apply_tasks_loaded_at(vec![local.clone(), external.clone()], Instant::now());
+    app.transfers
+        .apply_tasks_loaded_at(vec![local.clone(), external.clone()], Instant::now());
     let mut running = TaskProgressSnapshot {
         state: TransferState::Running,
         target_workers: 2,
@@ -276,7 +284,8 @@ fn lag_recovery_removes_evicted_local_work_but_preserves_other_processes() {
     assert_eq!(rows[0].task_id, external.id);
     running.task_id = TransferId::new();
     app.apply_engine_event(EngineEvent::TransferProgress(running));
-    app.apply_tasks_loaded_at(vec![external], Instant::now());
+    app.transfers
+        .apply_tasks_loaded_at(vec![external], Instant::now());
     assert_eq!(app.filtered_active_transfers().len(), 2);
     assert_eq!(app.total_speed(), 1000);
     assert!(!app.transfers.live_snapshots.contains_key(&local.id));
@@ -364,7 +373,8 @@ fn engine_snapshot_normalizes_non_running_tasks_ignores_stale_and_unblocks_exter
     ext_task.updated_at_ms = 2_000;
     ext_task.bitmap.mark_range_done(0, 1024);
     let t0 = Instant::now();
-    app.apply_tasks_loaded_at(vec![ext_task.clone()], t0);
+    app.transfers
+        .apply_tasks_loaded_at(vec![ext_task.clone()], t0);
 
     app.apply_worker_update(WorkerUpdate::EngineSnapshot(Box::new(
         tdl_engine::EngineSnapshot {
@@ -389,7 +399,8 @@ fn engine_snapshot_normalizes_non_running_tasks_ignores_stale_and_unblocks_exter
 
     ext_task.bitmap.mark_range_done(1024, 1024);
     ext_task.updated_at_ms = 3_000;
-    app.apply_tasks_loaded_at(vec![ext_task], t0 + std::time::Duration::from_secs(1));
+    app.transfers
+        .apply_tasks_loaded_at(vec![ext_task], t0 + std::time::Duration::from_secs(1));
     let ext_snap = app
         .transfers
         .live_snapshots
@@ -438,7 +449,8 @@ fn engine_snapshot_normalizes_non_running_tasks_ignores_stale_and_unblocks_exter
     done_task.id = id_done;
     done_task.state = TransferState::Completed;
     done_task.updated_at_ms = 5_000;
-    app.apply_tasks_loaded_at(vec![done_task], t0 + std::time::Duration::from_secs(2));
+    app.transfers
+        .apply_tasks_loaded_at(vec![done_task], t0 + std::time::Duration::from_secs(2));
     app.transfers.fx_completed = false;
     app.apply_engine_event(EngineEvent::TransferProgress(TaskProgressSnapshot {
         task_id: id_done,
@@ -536,7 +548,8 @@ fn engine_snapshot_normalizes_non_running_tasks_ignores_stale_and_unblocks_exter
     stale_row.id = id_paused;
     stale_row.state = TransferState::Running;
     stale_row.bitmap.mark_range_done(0, 100);
-    app.apply_tasks_loaded_at(vec![stale_row], t0 + std::time::Duration::from_secs(3));
+    app.transfers
+        .apply_tasks_loaded_at(vec![stale_row], t0 + std::time::Duration::from_secs(3));
     assert_eq!(
         app.transfers.live_snapshots[&id_paused].state,
         TransferState::Paused
@@ -562,14 +575,18 @@ fn stale_storage_poll_keeps_settled_queue_details_and_rate_baseline() {
     let mut newer = old.clone();
     newer.bitmap.mark_range_done(100, 400);
     newer.updated_at_ms = 200;
-    app.apply_tasks_loaded_at(vec![newer.clone()], now);
-    app.apply_tasks_loaded_at(vec![old.clone()], now + std::time::Duration::from_secs(1));
+    app.transfers
+        .apply_tasks_loaded_at(vec![newer.clone()], now);
+    app.transfers
+        .apply_tasks_loaded_at(vec![old.clone()], now + std::time::Duration::from_secs(1));
     assert_eq!(app.transfers.external_samples[&id], (500, now));
     newer.state = TransferState::Failed;
     newer.last_error = Some("write failed".into());
     newer.updated_at_ms = 300;
-    app.apply_tasks_loaded_at(vec![newer], now + std::time::Duration::from_secs(2));
-    app.apply_tasks_loaded_at(vec![old], now + std::time::Duration::from_secs(3));
+    app.transfers
+        .apply_tasks_loaded_at(vec![newer], now + std::time::Duration::from_secs(2));
+    app.transfers
+        .apply_tasks_loaded_at(vec![old], now + std::time::Duration::from_secs(3));
     let row = &app.transfers.persisted_tasks[&id];
     assert_eq!(app.task_progress(row), (500, 1000));
     assert_eq!(row.last_error.as_deref(), Some("write failed"));
