@@ -18,13 +18,7 @@ fn loc_file_ref(loc: &FileLocation) -> &[u8] {
     }
 }
 
-#[tokio::test]
-async fn mock_dc_control_api_seed_fault_and_net_endpoints_contract() {
-    let (mut child, ready) = spawn_mock_dc_control();
-    let control_url = ready["control_url"]
-        .as_str()
-        .expect("control_url")
-        .to_string();
+async fn connect_backend(ready: &serde_json::Value, control_url: &str) -> GrammersBackend {
     let dc1_addr: std::net::SocketAddr = ready["dc1_endpoint"]
         .as_str()
         .expect("dc1_endpoint")
@@ -38,10 +32,43 @@ async fn mock_dc_control_api_seed_fault_and_net_endpoints_contract() {
         .as_str()
         .expect("cdn_pubkey")
         .to_string();
-
-    // 1. /v1/auth_config honors nested self_user object
+    // Register auth key across DCs so GrammersBackend can talk to DC 1, 2, 4
+    let auth_key = [0x99u8; 256];
     let (st, _) = http_request(
-        &control_url,
+        control_url,
+        "POST",
+        "/v1/seed/auth_key",
+        Some(&json!({
+            "auth_key_b64": STANDARD.encode(auth_key),
+            "authorized": true
+        })),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let session = TdlSession::new(1);
+    session.clear_unauthed_default_endpoints();
+    session.set_dc_endpoint(1, dc1_addr, Some(auth_key), false, false);
+    let backend = GrammersBackend::connect(
+        Arc::new(session),
+        BackendConfig {
+            endpoint_override: Some((1, dc1_addr)),
+            test_dc_pubkey_pem: Some(dc_pubkey_pem),
+            test_cdn_pubkey_pem: Some(cdn_pubkey_pem),
+            ..BackendConfig::default()
+        },
+    )
+    .await
+    .expect("connect");
+    let _ = backend.refresh_dc_config().await.expect("refresh dc");
+    backend
+}
+
+#[tokio::test]
+async fn mock_dc_control_auth_config_accepts_nested_self_user() {
+    let (mut child, ready) = spawn_mock_dc_control();
+    let control_url = ready["control_url"].as_str().expect("control_url");
+    let (st, _) = http_request(
+        control_url,
         "POST",
         "/v1/auth_config",
         Some(&json!({
@@ -57,15 +84,21 @@ async fn mock_dc_control_api_seed_fault_and_net_endpoints_contract() {
     )
     .await;
     assert_eq!(st, 200);
-    let (st, state_su) = http_request(&control_url, "GET", "/v1/state", None).await;
+    let (st, state_su) = http_request(control_url, "GET", "/v1/state", None).await;
     assert_eq!(st, 200);
     assert_eq!(state_su["self_user"]["id"], json!(7777));
     assert_eq!(state_su["self_user"]["username"], json!("custom_self"));
     assert_eq!(state_su["self_user"]["phone"], json!("19998887777"));
+    child.shutdown_graceful().await;
+}
 
-    // 2. /v1/seed/participants accepts mock_dc_client.py shape (user objects + multi-bucket)
+#[tokio::test]
+async fn mock_dc_control_typed_history_file_refresh_and_participant_filters() {
+    let (mut child, ready) = spawn_mock_dc_control();
+    let control_url = ready["control_url"].as_str().expect("control_url");
+    // /v1/seed/participants accepts mock_dc_client.py shape (user objects + multi-bucket)
     let (st, _) = http_request(
-        &control_url,
+        control_url,
         "POST",
         "/v1/seed/channel",
         Some(&json!({
@@ -80,7 +113,7 @@ async fn mock_dc_control_api_seed_fault_and_net_endpoints_contract() {
     .await;
     assert_eq!(st, 200);
     let (st, _) = http_request(
-        &control_url,
+        control_url,
         "POST",
         "/v1/seed/participants",
         Some(&json!({
@@ -116,10 +149,10 @@ async fn mock_dc_control_api_seed_fault_and_net_endpoints_contract() {
     .await;
     assert_eq!(st, 200);
 
-    // 3. /v1/seed/file accepts Python field names (file_reference_b64, refreshed_reference_b64, cdn_file_token_b64)
+    // /v1/seed/file accepts Python field names (file_reference_b64, refreshed_reference_b64, cdn_file_token_b64)
     let file_bytes_expired = vec![0x4au8; 8192];
     let (st, _) = http_request(
-        &control_url,
+        control_url,
         "POST",
         "/v1/seed/file",
         Some(&json!({
@@ -136,7 +169,7 @@ async fn mock_dc_control_api_seed_fault_and_net_endpoints_contract() {
     .await;
     assert_eq!(st, 200);
     let (st, _) = http_request(
-        &control_url,
+        control_url,
         "POST",
         "/v1/seed/file",
         Some(&json!({
@@ -150,9 +183,9 @@ async fn mock_dc_control_api_seed_fault_and_net_endpoints_contract() {
         "unknown /v1/seed/file field must fail fast with 400"
     );
 
-    // 4. /v1/seed/message accepts peer_channel_id / peer_user_id + media_kind + forum_topic, rejects missing all peers
+    // /v1/seed/message accepts peer_channel_id / peer_user_id + media_kind + forum_topic, rejects missing all peers
     let (st, _) = http_request(
-        &control_url,
+        control_url,
         "POST",
         "/v1/seed/message",
         Some(&json!({
@@ -173,7 +206,7 @@ async fn mock_dc_control_api_seed_fault_and_net_endpoints_contract() {
     assert_eq!(st, 200);
 
     let (st, _) = http_request(
-        &control_url,
+        control_url,
         "POST",
         "/v1/seed/message",
         Some(&json!({
@@ -187,7 +220,7 @@ async fn mock_dc_control_api_seed_fault_and_net_endpoints_contract() {
     assert_eq!(st, 200);
 
     let (st, _) = http_request(
-        &control_url,
+        control_url,
         "POST",
         "/v1/seed/message",
         Some(&json!({"id": 52, "text": "missing peer"})),
@@ -210,124 +243,12 @@ async fn mock_dc_control_api_seed_fault_and_net_endpoints_contract() {
             json!({"id": 53, "peer_chat_id": 3001, "text": "group"}),
         ),
     ] {
-        let (status, _) = http_request(&control_url, "POST", route, Some(&payload)).await;
+        let (status, _) = http_request(control_url, "POST", route, Some(&payload)).await;
         assert_eq!(status, 200);
     }
-
-    // 5. /v1/faults/add validation + PascalCase + remaining:2 then_rules + file_id + FILE_MIGRATE_4
-    for bad_rem in [json!(-1), json!(0), json!(1.5), json!("bad")] {
-        let (st, _) = http_request(
-            &control_url,
-            "POST",
-            "/v1/faults/add",
-            Some(&json!({
-                "rpc_name": "help.getConfig",
-                "action": "RpcError",
-                "code": 500,
-                "message": "BAD_REM",
-                "remaining": bad_rem
-            })),
-        )
-        .await;
-        assert_eq!(st, 400, "remaining={bad_rem} must be rejected with 400");
-    }
-    let (st, _) = http_request(
-        &control_url,
-        "POST",
-        "/v1/faults/add",
-        Some(&json!({"unknown_fault_patch_key": true})),
-    )
-    .await;
-    assert_eq!(st, 400, "unknown fault patch key must fail fast with 400");
-
-    // Seed file 40201 on DC 2 and file 40202 on DC 1 to test file_id scoping + FILE_MIGRATE_4
-    let dc2_bytes = vec![0x7bu8; 4096];
-    let dc1_bytes = vec![0x8cu8; 4096];
-    let (st, _) = http_request(
-        &control_url,
-        "POST",
-        "/v1/seed/file",
-        Some(&json!({
-            "file_id": 40_201,
-            "dc_id": 2,
-            "data_b64": STANDARD.encode(&dc2_bytes),
-            "file_reference_b64": STANDARD.encode(b"ok_ref")
-        })),
-    )
-    .await;
-    assert_eq!(st, 200);
-    let (st, _) = http_request(
-        &control_url,
-        "POST",
-        "/v1/seed/file",
-        Some(&json!({
-            "file_id": 40_202,
-            "dc_id": 1,
-            "data_b64": STANDARD.encode(&dc1_bytes),
-            "file_reference_b64": STANDARD.encode(b"ok_ref")
-        })),
-    )
-    .await;
-    assert_eq!(st, 200);
-
-    // Register auth key across DCs so GrammersBackend can talk to DC 1, 2, 4
-    let auth_key = [0x99u8; 256];
-    let (st, _) = http_request(
-        &control_url,
-        "POST",
-        "/v1/seed/auth_key",
-        Some(&json!({
-            "auth_key_b64": STANDARD.encode(auth_key),
-            "authorized": true
-        })),
-    )
-    .await;
-    assert_eq!(st, 200);
-
-    // Add PascalCase Pass(remaining=2) -> then_rules RpcError(FLOOD_WAIT_2, remaining=1) scoped to file_id=40202
-    let (st, _) = http_request(
-        &control_url,
-        "POST",
-        "/v1/faults/add",
-        Some(&json!({
-            "rpc_name": "upload.getFile",
-            "action": "Pass",
-            "remaining": 2,
-            "file_id": 40_202,
-            "message": "pass_2",
-            "then_rules": [{
-                "rpc_name": "upload.getFile",
-                "action": "RpcError",
-                "code": 420,
-                "file_id": 40_202,
-                "message": "FLOOD_WAIT_2",
-                "remaining": 1
-            }]
-        })),
-    )
-    .await;
-    assert_eq!(st, 200);
-
-    // Add file_id-scoped FILE_MIGRATE_4 on file 40201 (PascalCase RpcError)
-    let (st, _) = http_request(
-        &control_url,
-        "POST",
-        "/v1/faults/add",
-        Some(&json!({
-            "rpc_name": "upload.getFile",
-            "action": "RpcError",
-            "code": 303,
-            "message": "FILE_MIGRATE_4",
-            "remaining": 1,
-            "file_id": 40_201
-        })),
-    )
-    .await;
-    assert_eq!(st, 200);
-
     // Add participant_filters including 0x0656ac47 alias for search
     let (st, _) = http_request(
-        &control_url,
+        control_url,
         "POST",
         "/v1/faults/add",
         Some(&json!({
@@ -341,23 +262,7 @@ async fn mock_dc_control_api_seed_fault_and_net_endpoints_contract() {
     )
     .await;
     assert_eq!(st, 200);
-
-    let session = TdlSession::new(1);
-    session.clear_unauthed_default_endpoints();
-    session.set_dc_endpoint(1, dc1_addr, Some(auth_key), false, false);
-    let backend = GrammersBackend::connect(
-        Arc::new(session),
-        BackendConfig {
-            endpoint_override: Some((1, dc1_addr)),
-            test_dc_pubkey_pem: Some(dc_pubkey_pem),
-            test_cdn_pubkey_pem: Some(cdn_pubkey_pem),
-            ..BackendConfig::default()
-        },
-    )
-    .await
-    .expect("connect");
-    let _ = backend.refresh_dc_config().await.expect("refresh dc");
-
+    let backend = connect_backend(&ready, control_url).await;
     for (kind, id, expected) in [
         (PeerIdKind::User, 50, "same ID"),
         (PeerIdKind::Chat, 53, "group"),
@@ -400,7 +305,7 @@ async fn mock_dc_control_api_seed_fault_and_net_endpoints_contract() {
         ),
     ] {
         let (actual, _) =
-            http_request(&control_url, "POST", "/v1/seed/messages", Some(&batch)).await;
+            http_request(control_url, "POST", "/v1/seed/messages", Some(&batch)).await;
         assert_eq!(actual, status);
         let rows = backend
             .get_history(&private, HistoryQuery::default())
@@ -410,7 +315,7 @@ async fn mock_dc_control_api_seed_fault_and_net_endpoints_contract() {
         assert_eq!(rows[0].text, "replacement");
     }
     let (status, _) = http_request(
-        &control_url,
+        control_url,
         "POST",
         "/v1/seed/messages",
         Some(&json!({"peer_user_id":3001,"messages":[]})),
@@ -486,7 +391,111 @@ async fn mock_dc_control_api_seed_fault_and_net_endpoints_contract() {
         .expect("bots participants");
     assert_eq!(bots.len(), 1);
     assert_eq!(bots[0].id, 3102);
+    backend.shutdown().await;
+    child.shutdown_graceful().await;
+}
 
+#[tokio::test]
+async fn mock_dc_control_scopes_fault_counts_and_migrations_by_file() {
+    let (mut child, ready) = spawn_mock_dc_control();
+    let control_url = ready["control_url"].as_str().expect("control_url");
+    // /v1/faults/add validation + PascalCase + remaining:2 then_rules + file_id + FILE_MIGRATE_4
+    for bad_rem in [json!(-1), json!(0), json!(1.5), json!("bad")] {
+        let (st, _) = http_request(
+            control_url,
+            "POST",
+            "/v1/faults/add",
+            Some(&json!({
+                "rpc_name": "help.getConfig",
+                "action": "RpcError",
+                "code": 500,
+                "message": "BAD_REM",
+                "remaining": bad_rem
+            })),
+        )
+        .await;
+        assert_eq!(st, 400, "remaining={bad_rem} must be rejected with 400");
+    }
+    let (st, _) = http_request(
+        control_url,
+        "POST",
+        "/v1/faults/add",
+        Some(&json!({"unknown_fault_patch_key": true})),
+    )
+    .await;
+    assert_eq!(st, 400, "unknown fault patch key must fail fast with 400");
+
+    // Seed file 40201 on DC 2 and file 40202 on DC 1 to test file_id scoping + FILE_MIGRATE_4
+    let dc2_bytes = vec![0x7bu8; 4096];
+    let dc1_bytes = vec![0x8cu8; 4096];
+    let (st, _) = http_request(
+        control_url,
+        "POST",
+        "/v1/seed/file",
+        Some(&json!({
+            "file_id": 40_201,
+            "dc_id": 2,
+            "data_b64": STANDARD.encode(&dc2_bytes),
+            "file_reference_b64": STANDARD.encode(b"ok_ref")
+        })),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let (st, _) = http_request(
+        control_url,
+        "POST",
+        "/v1/seed/file",
+        Some(&json!({
+            "file_id": 40_202,
+            "dc_id": 1,
+            "data_b64": STANDARD.encode(&dc1_bytes),
+            "file_reference_b64": STANDARD.encode(b"ok_ref")
+        })),
+    )
+    .await;
+    assert_eq!(st, 200);
+    // Add PascalCase Pass(remaining=2) -> then_rules RpcError(FLOOD_WAIT_2, remaining=1) scoped to file_id=40202
+    let (st, _) = http_request(
+        control_url,
+        "POST",
+        "/v1/faults/add",
+        Some(&json!({
+            "rpc_name": "upload.getFile",
+            "action": "Pass",
+            "remaining": 2,
+            "file_id": 40_202,
+            "message": "pass_2",
+            "then_rules": [{
+                "rpc_name": "upload.getFile",
+                "action": "RpcError",
+                "code": 420,
+                "file_id": 40_202,
+                "message": "FLOOD_WAIT_2",
+                "remaining": 1
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    // Add file_id-scoped FILE_MIGRATE_4 on file 40201 (PascalCase RpcError)
+    let (st, _) = http_request(
+        control_url,
+        "POST",
+        "/v1/faults/add",
+        Some(&json!({
+            "rpc_name": "upload.getFile",
+            "action": "RpcError",
+            "code": 303,
+            "message": "FILE_MIGRATE_4",
+            "remaining": 1,
+            "file_id": 40_201
+        })),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let backend = connect_backend(&ready, control_url).await;
+    let dc1_lease = backend.acquire_lane(1).await.expect("dc1 lease");
     // Verify file_id=40202 on DC 1 does NOT trigger 40201's FILE_MIGRATE_4,
     // and exercises remaining=2 Pass -> then_rules FLOOD_WAIT_2 non-duplication
     let loc_40202 = FileLocation::Document {
@@ -545,7 +554,7 @@ async fn mock_dc_control_api_seed_fault_and_net_endpoints_contract() {
         .expect("DC 4 must serve migrated file 40201 without bouncing back to DC 2");
     assert_eq!(migrated_chunk.bytes, dc2_bytes);
 
-    let (st, final_state) = http_request(&control_url, "GET", "/v1/state", None).await;
+    let (st, final_state) = http_request(control_url, "GET", "/v1/state", None).await;
     assert_eq!(st, 200);
     let hist: Vec<String> = serde_json::from_value(final_state["triggered_history"].clone())
         .expect("triggered_history array");
@@ -558,10 +567,15 @@ async fn mock_dc_control_api_seed_fault_and_net_endpoints_contract() {
     );
 
     backend.shutdown().await;
+    child.shutdown_graceful().await;
+}
 
-    // 6. Verify /v1/net/{proxy,ntp,update} lifecycle & state endpoints
+#[tokio::test]
+async fn mock_dc_control_network_endpoints_start_and_stop() {
+    let (mut child, ready) = spawn_mock_dc_control();
+    let control_url = ready["control_url"].as_str().expect("control_url");
     let (st, socks_start) = http_request(
-        &control_url,
+        control_url,
         "POST",
         "/v1/net/proxy",
         Some(&json!({
@@ -576,7 +590,7 @@ async fn mock_dc_control_api_seed_fault_and_net_endpoints_contract() {
     let socks_id = socks_start["id"].as_u64().expect("socks id");
     assert!(socks_start["port"].as_u64().unwrap_or(0) > 0);
     let (st, _) = http_request(
-        &control_url,
+        control_url,
         "POST",
         "/v1/net/proxy",
         Some(&json!({"action": "stop", "id": socks_id})),
@@ -585,7 +599,7 @@ async fn mock_dc_control_api_seed_fault_and_net_endpoints_contract() {
     assert_eq!(st, 200);
 
     let (st, ntp_start) = http_request(
-        &control_url,
+        control_url,
         "POST",
         "/v1/net/ntp",
         Some(&json!({"action": "start", "skew_ms": 120_000})),
@@ -594,7 +608,7 @@ async fn mock_dc_control_api_seed_fault_and_net_endpoints_contract() {
     assert_eq!(st, 200);
     let ntp_id = ntp_start["id"].as_u64().expect("ntp id");
     let (st, ntp_state) = http_request(
-        &control_url,
+        control_url,
         "POST",
         "/v1/net/ntp",
         Some(&json!({"action": "state", "id": ntp_id})),
@@ -603,7 +617,7 @@ async fn mock_dc_control_api_seed_fault_and_net_endpoints_contract() {
     assert_eq!(st, 200);
     assert_eq!(ntp_state["requests_received"], json!(0));
     let (st, _) = http_request(
-        &control_url,
+        control_url,
         "POST",
         "/v1/net/ntp",
         Some(&json!({"action": "stop", "id": ntp_id})),
@@ -612,7 +626,7 @@ async fn mock_dc_control_api_seed_fault_and_net_endpoints_contract() {
     assert_eq!(st, 200);
 
     let (st, upd_start) = http_request(
-        &control_url,
+        control_url,
         "POST",
         "/v1/net/update",
         Some(&json!({
@@ -636,14 +650,12 @@ async fn mock_dc_control_api_seed_fault_and_net_endpoints_contract() {
             .is_some_and(|s| s.contains("BEGIN PUBLIC KEY"))
     );
     let (st, _) = http_request(
-        &control_url,
+        control_url,
         "POST",
         "/v1/net/update",
         Some(&json!({"action": "stop", "id": upd_id})),
     )
     .await;
     assert_eq!(st, 200);
-
-    // Cleanly terminate child
     child.shutdown_graceful().await;
 }
