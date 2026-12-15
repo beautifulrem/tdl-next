@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import wave
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -140,6 +141,31 @@ def test_f20_t1_group_album_le10_and_gt10_splitting(
             for fid in cluster.state.uploaded_parts
         }
         assert uploaded_11 == shas_11
+
+
+def test_f20_t1_audio_duration_and_document_fallback(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    wav = sandbox.workdir / "tone.wav"
+    with wave.open(str(wav), "wb") as audio:
+        audio.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+        audio.writeframes(bytes(7 * 8000 * 2))
+
+    mp3 = sandbox.workdir / "tone.mp3"
+    # 268 MPEG-1 Layer III frames at 44.1 kHz, 1152 samples per frame.
+    mp3.write_bytes((b"\xff\xfb\x90\x00" + bytes(413)) * 268)
+    invalid = sandbox.workdir / "invalid.mp3"
+    invalid.write_bytes(b"ID3" + bytes(32))
+
+    with MultiDcMockCluster() as cluster:
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        for path in (wav, mp3, invalid):
+            runner.run(
+                ["up", "-p", str(path), "-c", "testchannel"], env=env, check=True
+            )
+        records = cluster.state.sent_media
+        assert [item["audio_duration_secs"] for item in records] == [7, 7, None]
+        assert records[2]["has_audio_meta"] is False
 
 
 def test_f20_t1_thumb_sidecar_pairing_and_mp4_metadata(

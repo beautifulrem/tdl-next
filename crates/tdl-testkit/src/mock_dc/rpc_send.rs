@@ -182,6 +182,7 @@ async fn handle_send_media(
         force_file: flags.force_file,
         has_video_meta: flags.has_video_meta,
         has_audio_meta: flags.has_audio_meta,
+        audio_duration_secs: flags.audio_duration_secs,
         existing_media,
         ..MockSentRecord::default()
     });
@@ -263,6 +264,7 @@ async fn handle_send_multi_media(
         force_file: flags.force_file,
         has_video_meta: flags.has_video_meta,
         has_audio_meta: flags.has_audio_meta,
+        audio_duration_secs: flags.audio_duration_secs,
         existing_media,
         album_captions,
         album_media_kinds,
@@ -366,6 +368,7 @@ fn merge_media_flags(dst: &mut UploadedMediaFlags, src: UploadedMediaFlags) {
     dst.force_file |= src.force_file;
     dst.has_video_meta |= src.has_video_meta;
     dst.has_audio_meta |= src.has_audio_meta;
+    dst.audio_duration_secs = dst.audio_duration_secs.or(src.audio_duration_secs);
 }
 
 async fn check_write_and_rate_faults(
@@ -548,7 +551,10 @@ fn inspect_tl_input_media(media: &tl::enums::InputMedia) -> (UploadedMediaFlags,
             for attr in &doc.attributes {
                 match attr {
                     tl::enums::DocumentAttribute::Video(_) => flags.has_video_meta = true,
-                    tl::enums::DocumentAttribute::Audio(_) => flags.has_audio_meta = true,
+                    tl::enums::DocumentAttribute::Audio(audio) => {
+                        flags.has_audio_meta = true;
+                        flags.audio_duration_secs = Some(audio.duration);
+                    }
                     _ => {}
                 }
             }

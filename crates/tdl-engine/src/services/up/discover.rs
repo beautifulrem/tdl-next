@@ -3,6 +3,7 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+use lofty::{config::ParseOptions, file::AudioFile, probe::Probe};
 use sha2::{Digest as _, Sha256};
 use tdl_core::Namespace;
 use tdl_protocol::{AudioMeta, PeerRefData, VideoMeta, encode_hex_lower};
@@ -390,6 +391,19 @@ fn find_and_validate_thumb(file_path: &Path) -> Result<Option<ValidatedThumb>, E
     }))
 }
 
+fn audio_duration_secs(path: &Path) -> Result<Option<i32>, EngineError> {
+    let file = crate::disk::open_regular_file(path, "audio source")?;
+    let probe = Probe::new(std::io::BufReader::new(file))
+        .options(ParseOptions::new().read_tags(false).read_cover_art(false))
+        .guess_file_type()?;
+    // Unsupported or incomplete audio can still be sent as a document.
+    let Ok(audio) = probe.read() else {
+        return Ok(None);
+    };
+    let duration = audio.properties().duration();
+    Ok((!duration.is_zero()).then(|| duration.as_secs_f64().round().max(1.0) as i32))
+}
+
 pub(super) fn prepare_upload_item(
     file: DiscoveredFile,
     photo: bool,
@@ -440,11 +454,13 @@ pub(super) fn prepare_upload_item(
             Err(EngineError::InvalidInput(_)) => (UploadKind::Document, None),
             Err(err) => return Err(err),
         }
-    } else if mime::is_audio_mime(&mime_type) {
+    } else if mime::is_audio_mime(&mime_type)
+        && let Some(duration_secs) = audio_duration_secs(&file.path)?
+    {
         (
             UploadKind::Audio,
             Some(AudioMeta {
-                duration_secs: 0,
+                duration_secs,
                 title: Some(stem.clone()),
                 performer: None,
                 voice: false,

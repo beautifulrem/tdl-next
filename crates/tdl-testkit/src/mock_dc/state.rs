@@ -127,6 +127,7 @@ pub(super) struct UploadedMediaFlags {
     pub(super) force_file: bool,
     pub(super) has_video_meta: bool,
     pub(super) has_audio_meta: bool,
+    pub(super) audio_duration_secs: Option<i32>,
 }
 
 /// Explicit control-plane peers keep separate histories. Legacy fixtures
