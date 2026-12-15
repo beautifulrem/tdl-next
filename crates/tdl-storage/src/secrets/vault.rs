@@ -111,7 +111,7 @@ impl SecretStore {
             KDF_KEY_FILE_HKDF => self.derive_key_from_keyfile(salt)?,
             KDF_ARGON2ID_PASSPHRASE => {
                 let pass = read_vault_passphrase()?.ok_or_else(|| {
-                    StorageError::VaultCorrupted(
+                    StorageError::SecretStoreUnavailable(
                         "vault requires TDLN_VAULT_PASSPHRASE to unlock".to_string(),
                     )
                 })?;
@@ -212,7 +212,7 @@ impl SecretStore {
 
     fn derive_key_from_keyfile(&self, salt: &[u8]) -> Result<Zeroizing<[u8; 32]>, StorageError> {
         if !path_exists_non_symlink(&self.vault_key_path)? {
-            return Err(StorageError::VaultCorrupted(
+            return Err(StorageError::SecretStoreUnavailable(
                 "vault.key missing while vault.enc exists".to_string(),
             ));
         }

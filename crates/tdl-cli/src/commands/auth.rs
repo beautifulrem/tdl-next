@@ -315,14 +315,31 @@ pub(super) async fn run_account(
 ) -> Result<CliExit, CliError> {
     match args.command {
         AccountCommands::Ls(ls_args) => {
-            let accounts = run_bootstrapped(
-                app,
-                BootstrapPreset::Inspect,
-                sig_num,
-                |engine, _, _| async move { engine.list_accounts().await },
+            // Listing must still work if the selected session cannot be unlocked.
+            let cancel = CancelToken::new();
+            let (sig, _guard) = crate::commands::spawn_cancel_watcher(cancel.clone(), sig_num);
+            let (storage, secrets) =
+                crate::config::open_local_stores(&app, &cancel, tdl_storage::SecretStoreUse::List)
+                    .await?;
+            let result = run_cancellable(
+                &cancel,
+                &sig,
+                tdl_engine::list_local_accounts(&storage, &secrets),
+            )
+            .await;
+            let (accounts, warnings) = crate::commands::finish_command(
+                async { Ok(storage.shutdown().await?) },
+                &cancel,
+                &sig,
+                result,
             )
             .await?;
-
+            for warning in warnings {
+                write_stderr_line(&format!(
+                    "warning: {}",
+                    tdl_core::text::sanitize_single_line(&warning)
+                ))?;
+            }
             let fmt = ls_args.format.resolve(output);
 
             let rendered = match fmt {

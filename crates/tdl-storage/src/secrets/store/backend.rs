@@ -71,7 +71,7 @@ pub(super) fn resolve_backend(
             SecretStore::read_keyring_index(hash).map(drop)
         },
         || match usage {
-            SecretStoreUse::Existing => Ok(()),
+            SecretStoreUse::Existing | SecretStoreUse::List => Ok(()),
             SecretStoreUse::Login | SecretStoreUse::Recover => SecretStore::probe_write(),
         },
     )
@@ -97,7 +97,9 @@ impl StorageHandle {
         };
         run_secret_blocking(move || {
             SecretStore::open_with(&data_dir, SecretBackendMode::Auto, |hash| {
-                let binding = saved_backend(hash, &ns, &records)?;
+                let binding = saved_backend(hash, &ns, &records)?.filter(|kind| {
+                    usage != SecretStoreUse::List || *kind != SecretBackendKind::OsKeyring
+                });
                 resolve_backend(SecretBackendMode::Auto, hash, binding, usage)
             })
         })

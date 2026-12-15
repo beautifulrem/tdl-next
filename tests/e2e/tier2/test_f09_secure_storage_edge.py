@@ -21,7 +21,7 @@ from harness.fixtures import (
 )
 from harness.mock_dc_client import MultiDcMockCluster
 from harness.pty_driver import PtySession
-from helpers_cluster import bootstrap_authenticated_cluster, seed_file
+from helpers_cluster import bootstrap_authenticated_cluster, login, seed_file
 from helpers_pty import wait_for_cluster_rpc
 from helpers_state import assert_mode_secure, find_sqlite_dbs
 
@@ -30,6 +30,22 @@ if TYPE_CHECKING:
     from harness.cli import TdlRunner
 
 pytestmark = pytest.mark.tier2
+
+
+def test_account_list_reports_locked_vault_without_requiring_active_session(
+    runner: TdlRunner,
+) -> None:
+    unlocked = {"TDLN_VAULT_PASSPHRASE": "temporary test passphrase"}
+    with MultiDcMockCluster() as cluster:
+        login(runner, cluster, env=unlocked).assert_ok()
+    args = ["account", "ls", "--json"]
+    locked = runner.run(args, env={"TDLN_VAULT_PASSPHRASE": ""}).assert_ok()
+    assert locked.json() == []
+    assert "default" in locked.stderr and "TDLN_VAULT_PASSPHRASE" in locked.stderr
+    assert "corrupted" not in locked.stderr
+    assert (
+        runner.run(args, env=unlocked).assert_ok().json()[0]["namespace"] == "default"
+    )
 
 
 @pytest.mark.parametrize("name", ["SIGINT", "SIGTERM", "SIGHUP"])

@@ -434,18 +434,31 @@ impl StorageHandle {
         &self,
         secrets: &SecretStore,
     ) -> Result<Vec<NamespaceRecord>, StorageError> {
+        let (profiles, warnings) = self.list_session_profiles_with_warnings(secrets).await?;
+        for warning in warnings {
+            tracing::warn!("{warning}");
+        }
+        Ok(profiles)
+    }
+
+    /// Lists readable profiles and reports unavailable stores without exposing credentials.
+    pub async fn list_session_profiles_with_warnings(
+        &self,
+        secrets: &SecretStore,
+    ) -> Result<(Vec<NamespaceRecord>, Vec<String>), StorageError> {
         let storage = self.clone();
         let (secrets, _cancel_wait) = secrets.scoped_lock_wait();
         run_secret_blocking(move || {
             let sec = secrets.lock_shared()?;
             let mut records = storage.read_snapshot_blocking(query_all_namespaces)?;
-            let accounts = sec.bound_accounts(&records, AccountScope::List)?;
+            let mut warnings = Vec::new();
+            let accounts = sec.bound_accounts(&records, AccountScope::List(&mut warnings))?;
             records.retain(|rec| {
                 accounts
                     .get(&rec.namespace)
                     .is_some_and(|c| c.has_home_dc_key(rec.home_dc))
             });
-            Ok(records)
+            Ok((records, warnings))
         })
         .await
     }

@@ -8,12 +8,11 @@ use super::{
     wrong_store,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AccountScope {
+pub(crate) enum AccountScope<'a> {
     /// Single-session reads and writes must use the store the engine opened.
     Active,
     /// Only authenticated profiles are listed.
-    List,
+    List(&'a mut Vec<String>),
     /// Every binding must resolve before any archive can be written.
     Backup,
 }
@@ -22,7 +21,7 @@ impl SharedSecretGuard<'_> {
     pub(crate) fn bound_accounts<'a>(
         &self,
         records: impl IntoIterator<Item = &'a NamespaceRecord>,
-        scope: AccountScope,
+        scope: AccountScope<'_>,
     ) -> Result<BTreeMap<Namespace, AccountCredentials>, StorageError> {
         self.read_accounts(records, scope, |ns| {
             if let Some(reason) = disabled_reason(self.store.mode)? {
@@ -40,7 +39,7 @@ impl SharedSecretGuard<'_> {
     fn read_accounts<'a>(
         &self,
         records: impl IntoIterator<Item = &'a NamespaceRecord>,
-        scope: AccountScope,
+        mut scope: AccountScope<'_>,
         keyring: impl Fn(&Namespace) -> Result<AccountCredentials, StorageError>,
     ) -> Result<BTreeMap<Namespace, AccountCredentials>, StorageError> {
         let mut loaded = BTreeMap::new();
@@ -51,34 +50,39 @@ impl SharedSecretGuard<'_> {
                 continue;
             }
             let Some(kind) = SecretBackendKind::bound_to(&self.store.dir_hash16, record) else {
-                if scope == AccountScope::List {
+                if matches!(scope, AccountScope::List(_)) {
                     continue;
                 }
                 return Err(wrong_store(ns));
             };
-            if scope == AccountScope::Active && kind != self.store.status.active_backend {
+            if matches!(scope, AccountScope::Active) && kind != self.store.status.active_backend {
                 return Err(wrong_store(ns));
             }
             let result = match kind {
                 SecretBackendKind::OsKeyring => keyring(ns),
-                SecretBackendKind::EncryptedFile => {
-                    let accounts = match vault.as_mut() {
-                        Some(accounts) => accounts,
-                        None => vault.insert(self.store.read_or_init_vault()?.accounts),
-                    };
-                    accounts
-                        .remove(ns.as_str())
-                        .ok_or_else(|| StorageError::SecretNotFound(ns.to_string()))
-                        .and_then(|dto| dto.into_domain())
-                }
+                SecretBackendKind::EncryptedFile => vault
+                    .get_or_insert_with(|| {
+                        self.store.read_or_init_vault().map(|data| data.accounts)
+                    })
+                    .as_mut()
+                    .map_err(|err| err.clone())
+                    .and_then(|accounts| {
+                        accounts
+                            .remove(ns.as_str())
+                            .ok_or_else(|| StorageError::SecretNotFound(ns.to_string()))
+                    })
+                    .and_then(|dto| dto.into_domain()),
             };
             let creds = match result {
                 Ok(creds) => creds,
-                Err(StorageError::SecretNotFound(_)) if scope != AccountScope::Backup => continue,
-                Err(err @ StorageError::SecretStoreUnavailable(_))
-                    if scope == AccountScope::List =>
-                {
-                    tracing::warn!(%ns, error = %err, "account unavailable");
+                Err(StorageError::SecretNotFound(_)) if !matches!(scope, AccountScope::Backup) => {
+                    continue;
+                }
+                Err(err @ StorageError::SecretStoreUnavailable(_)) => {
+                    let AccountScope::List(warnings) = &mut scope else {
+                        return Err(err);
+                    };
+                    warnings.push(format!("account '{ns}' unavailable: {err}"));
                     continue;
                 }
                 Err(err) => return Err(err),
@@ -180,8 +184,12 @@ mod tests {
         storage.shutdown().await.expect("shutdown");
     }
 
-    #[test]
-    fn mixed_profiles_use_their_own_backend_under_one_lock() {
+    fn mixed_profiles() -> (
+        tempfile::TempDir,
+        SecretStore,
+        NamespaceRecord,
+        NamespaceRecord,
+    ) {
         let dir = tempfile::tempdir().expect("directory");
         let store =
             SecretStore::open(dir.path(), SecretBackendMode::EncryptedFileOnly).expect("store");
@@ -194,9 +202,40 @@ mod tests {
         let mut second = NamespaceRecord::new(b.clone(), "desktop", None, 2, 0);
         second.secret_ref = Some(SecretBackendKind::OsKeyring.reference(&store.dir_hash16, &b));
         second.user_id = Some(2);
+
+        (dir, store, first, second)
+    }
+
+    #[test]
+    fn missing_vault_key_does_not_hide_readable_keyring_profiles() {
+        let (dir, store, first, second) = mixed_profiles();
+        let b = second.namespace.clone();
+        std::fs::rename(&store.vault_key_path, dir.path().join("unavailable"))
+            .expect("set aside key");
         let guard = store.lock_shared().expect("lock");
         for records in [[&first, &second], [&second, &first]] {
-            for scope in [AccountScope::List, AccountScope::Backup] {
+            let read = |ns: &Namespace| Ok(account(ns, 2));
+            let mut warnings = Vec::new();
+            let listed = guard
+                .read_accounts(records, AccountScope::List(&mut warnings), read)
+                .expect("list keyring");
+            assert_eq!(warnings.len(), 1);
+            assert!(warnings[0].contains("vault.key missing"));
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[&b].user_id, Some(2));
+            for scope in [AccountScope::Active, AccountScope::Backup] {
+                assert!(guard.read_accounts([&first], scope, read).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_profiles_use_their_own_backend_under_one_lock() {
+        let (_dir, store, first, second) = mixed_profiles();
+        let (a, b) = (first.namespace.clone(), second.namespace.clone());
+        let guard = store.lock_shared().expect("lock");
+        for records in [[&first, &second], [&second, &first]] {
+            for scope in [AccountScope::List(&mut Vec::new()), AccountScope::Backup] {
                 let result = guard
                     .read_accounts(records, scope, |ns| {
                         assert_eq!(ns, &b);
@@ -209,7 +248,7 @@ mod tests {
             }
             assert_eq!(
                 guard
-                    .bound_accounts(records, AccountScope::List)
+                    .bound_accounts(records, AccountScope::List(&mut Vec::new()))
                     .expect("vault only")
                     .len(),
                 1

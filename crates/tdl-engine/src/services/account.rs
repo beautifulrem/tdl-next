@@ -68,16 +68,15 @@ pub struct LogoutSummary {
 
 /// Lists authenticated namespaces (joining SQLite `namespaces` and `SecretStore`,
 /// excluding secretless placeholders).
-pub(crate) async fn list_accounts(
-    engine: &EngineHandle,
-) -> Result<Vec<AccountSummary>, EngineError> {
-    Ok(engine
-        .storage()
-        .list_session_profiles(engine.secrets())
-        .await?
-        .into_iter()
-        .map(AccountSummary::from)
-        .collect())
+pub async fn list_local_accounts(
+    storage: &tdl_storage::StorageHandle,
+    secrets: &tdl_storage::SecretStore,
+) -> Result<(Vec<AccountSummary>, Vec<String>), EngineError> {
+    let (profiles, warnings) = storage.list_session_profiles_with_warnings(secrets).await?;
+    Ok((
+        profiles.into_iter().map(AccountSummary::from).collect(),
+        warnings,
+    ))
 }
 
 /// Formats account summaries as a plain-text table without ANSI escapes.

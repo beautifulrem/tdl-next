@@ -56,6 +56,8 @@ pub enum SecretBackendMode {
 pub enum SecretStoreUse {
     /// Use existing accounts without writing a test item.
     Existing,
+    /// Inspect all bindings without requiring access to the selected session.
+    List,
     /// Check that a new account can be saved before starting authorization.
     Login,
     /// Open a destination for explicit recovery even if the old store is inaccessible.

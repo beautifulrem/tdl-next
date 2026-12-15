@@ -38,7 +38,7 @@ pub use scheduler::{
 pub use serve_stream::{ServeAllowlist, ServeMediaEntry, ServeMediaRangeReader};
 pub use services::account::{
     AccountSummary, LogoutSummary, format_accounts_json, format_accounts_jsonl,
-    format_accounts_table,
+    format_accounts_table, list_local_accounts,
 };
 pub use services::auth::{
     AuthSessionInfo, LoginStepOutcome, QrStepOutcome, TdataAccountSelector, TdataAccountSummary,

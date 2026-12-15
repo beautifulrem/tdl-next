@@ -189,16 +189,15 @@ pub(super) async fn refresh_network(c: &Ctx, ntp_probe: Option<&str>) {
 pub(super) async fn refresh_accounts(c: &Ctx) {
     let request = c.account_refresh.begin().await;
     let (accounts_res, namespaces_res) = tokio::join!(
-        c.engine.list_accounts(),
+        c.engine.list_accounts_with_warnings(),
         c.storage.list_namespaces_with_revisions()
     );
-    let error = match (&accounts_res, &namespaces_res) {
-        (Err(err1), Err(err2)) => Some(format!("{err1}; {err2}")),
-        (Err(err), Ok(_)) => Some(err.to_string()),
-        (Ok(_), Err(err)) => Some(err.to_string()),
-        (Ok(_), Ok(_)) => None,
-    };
-    let accounts = accounts_res.unwrap_or_default();
+    let (accounts, mut warnings) =
+        accounts_res.unwrap_or_else(|err| (Vec::new(), vec![err.to_string()]));
+    if let Err(err) = &namespaces_res {
+        warnings.push(err.to_string());
+    }
+    let error = (!warnings.is_empty()).then(|| warnings.join("; "));
     // Authentication is read separately from the key store. If it raced a
     // profile replacement, never attach a new revision to an older identity.
     let identities: std::collections::HashMap<_, _> = accounts

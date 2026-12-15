@@ -28,7 +28,7 @@ pub(crate) enum BootstrapPreset {
     /// Logout and backups: works without a session (the backend connects lazily and
     /// sends no RPC on its own), skips NTP, and reconciles interrupted transfers.
     Session,
-    /// Read-only views (`account ls`, `doctor`): works without a session, skips NTP,
+    /// Diagnostics (`doctor`): works without a session, skips NTP,
     /// and leaves interrupted transfers alone.
     Inspect,
     /// `dl`/`up`/`fwd --dry-run` and `chat ls` require the same stored session and
