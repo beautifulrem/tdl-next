@@ -84,6 +84,20 @@ impl TuiApp {
             return;
         }
         entry.loading = false;
+        if before == 0
+            && entry.loaded
+            && let Some(reason) = &error
+        {
+            if self
+                .chats
+                .media_goal
+                .is_some_and(|g| g.peer == (peer.kind, peer.id))
+            {
+                self.stop_media_scan();
+            }
+            self.set_status(true, &format!("Media refresh failed: {reason}"));
+            return;
+        }
         entry.error = error;
         if before == 0 {
             entry.topics = topics;
@@ -106,6 +120,13 @@ impl TuiApp {
         let key = (peer.kind, peer.id);
         if before == 0 {
             self.chats.media_index = None;
+            if self
+                .selected_chat()
+                .is_some_and(|entry| (entry.dialog.peer.kind, entry.dialog.peer.id) == key)
+            {
+                self.chats.media_selected = 0;
+                self.chats.media_top = 0;
+            }
         }
         self.index_media();
         if let Some(goal) = self.chats.media_goal.filter(|g| g.peer == key)

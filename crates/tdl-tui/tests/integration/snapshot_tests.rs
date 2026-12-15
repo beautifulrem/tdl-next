@@ -1356,6 +1356,46 @@ fn chats_page_keys_move_one_visible_pane_and_keep_mouse_rows_aligned() {
 }
 
 #[test]
+fn failed_media_refresh_keeps_the_selected_file_and_cursor() {
+    let mut app = seed_rich_app(TuiTheme::from_mode(TuiColorMode::Mono));
+    app.set_view(TuiView::Chats);
+    app.handle_key(key(KeyCode::Right));
+    let chat = &mut app.chats.dialogs[0];
+    let peer = chat.dialog.peer.clone();
+    chat.messages.push(MessageSummary {
+        id: 6,
+        ..chat.messages[0].clone()
+    });
+    chat.next_before = Some(6);
+    app.chats.media_selected = 1;
+    assert!(matches!(
+        app.handle_key(key(KeyCode::Char('R'))),
+        Some(UiCommand::LoadChatMedia { before: 0, .. })
+    ));
+    app.apply_worker_update(WorkerUpdate::ChatMediaLoaded {
+        namespace: Namespace::default(),
+        peer,
+        topics: Vec::new(),
+        messages: Vec::new(),
+        error: Some("offline".into()),
+        before: 0,
+    });
+    assert_eq!(app.chats.dialogs[0].next_before, Some(6));
+    assert!(
+        app.status
+            .as_ref()
+            .is_some_and(|status| status.is_error && status.message.contains("offline"))
+    );
+    assert!(
+        matches!(app.handle_key(key(KeyCode::Char('d'))), Some(UiCommand::StartMediaDownload {message,..}) if message.id==6)
+    );
+    assert!(matches!(
+        app.handle_key(key(KeyCode::Down)),
+        Some(UiCommand::LoadChatMedia { before: 6, .. })
+    ));
+}
+
+#[test]
 fn media_index_follows_the_current_query_refresh_and_account() {
     let mut app = seed_rich_app(TuiTheme::from_mode(TuiColorMode::Mono));
     app.set_view(TuiView::Chats);

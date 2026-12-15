@@ -257,10 +257,16 @@ fn chats_reload_key_reloads_media_when_media_pane_focused_and_dialogs_otherwise(
     ));
 
     app.chats.focus = ChatsPaneFocus::MediaList;
-    assert!(matches!(
-        app.handle_key(r_key),
-        Some(UiCommand::LoadChatMedia { peer: p, is_forum: true, before: 0 }) if p == peer
-    ));
+    app.chats.dialogs[0].loaded = true;
+    app.chats.dialogs[0].next_before = Some(17);
+    let command = app.handle_key(r_key).expect("refresh media");
+    assert!(
+        matches!(&command,UiCommand::LoadChatMedia { peer:p,is_forum:true,before:0 } if p==&peer)
+    );
+    app.command_not_sent(command, false);
+    let chat = &app.chats.dialogs[0];
+    assert!(chat.loaded && !chat.loading);
+    assert_eq!(chat.next_before, Some(17));
 }
 
 #[test]

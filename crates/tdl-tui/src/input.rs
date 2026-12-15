@@ -437,12 +437,7 @@ impl TuiApp {
             .map(|d| (d.dialog.peer.clone(), d.dialog.is_forum))?;
         if let Some(entry) = self.dialog_mut(&peer) {
             entry.loading = true;
-            entry.loaded = false;
-            entry.next_before = None;
-            entry.error = None;
         }
-        self.chats.media_selected = 0;
-        self.chats.media_top = 0;
         let wanted = if self.chats.media_filter_query.trim().is_empty() {
             1
         } else {
@@ -493,7 +488,7 @@ impl TuiApp {
         }
         let dialogs = self.filtered_dialogs();
         let entry = dialogs.get(self.chats.selected)?;
-        if !entry.loaded {
+        if !entry.loaded || entry.loading {
             return None;
         }
         let msg = self.filtered_media(entry).nth(self.chats.media_selected)?;
