@@ -145,6 +145,65 @@ fn record_dry_run_unit(
     });
 }
 
+// A restricted forward falls back to cloning. Other failures stop the batch.
+async fn try_direct_forward(
+    engine: &EngineHandle,
+    opts: &ForwardOptions,
+    unit: &ForwardUnit,
+    target: ForwardTarget<'_>,
+    summary: &mut ForwardSummary,
+    cancel: &CancelToken,
+) -> Result<bool, EngineError> {
+    let message_ids: Vec<i32> = unit.msgs.iter().map(|m| m.id).collect();
+    let req = ForwardRequest {
+        from: unit.from_peer.clone(),
+        to: target.peer.clone(),
+        message_ids,
+        drop_author: opts.drop_author,
+        drop_captions: opts.drop_captions,
+        silent: opts.silent,
+        reply_to_topic_id: target.topic_id,
+    };
+    match retry_on_flood_and_slowmode_raw(engine, target.peer, cancel, || {
+        engine.backend().forward_messages(req.clone())
+    })
+    .await?
+    {
+        Ok(ids) => {
+            super::verify_delivery(&ids, unit.msgs.len())?;
+            summary.forwarded_count += unit.msgs.len();
+            summary.sent_message_ids.extend(ids);
+            Ok(true)
+        }
+        Err(ProtocolError::ForwardsRestricted | ProtocolError::DropAuthorForbidden) => Ok(false),
+        Err(err) => Err(EngineError::from(err)),
+    }
+}
+
+fn forward_mode(
+    opts: &ForwardOptions,
+    units: &[ForwardUnit],
+    edited: bool,
+) -> Result<ForwardMode, EngineError> {
+    let base_mode = if edited {
+        ForwardMode::Clone
+    } else {
+        opts.mode
+    };
+    // Check the whole batch before sending any earlier clone. Direct caption
+    // removal requires a copy, which also removes the original attribution.
+    if opts.drop_captions
+        && !opts.drop_author
+        && base_mode == ForwardMode::Direct
+        && units.iter().any(|unit| !unit.has_protected_content())
+    {
+        return Err(EngineError::InvalidInput(
+            "--drop-captions requires --drop-author for direct forwards or --mode clone".into(),
+        ));
+    }
+    Ok(base_mode)
+}
+
 pub(crate) async fn submit_forward(
     engine: &EngineHandle,
     opts: ForwardOptions,
@@ -188,22 +247,7 @@ pub(crate) async fn submit_forward(
 
     super::emit_deleted_messages_notice(engine, summary.skipped_deleted, &summary.deleted_ids);
 
-    let base_mode = if edited_caption.is_some() {
-        ForwardMode::Clone
-    } else {
-        opts.mode
-    };
-    // Check the whole batch before sending any earlier clone. Direct caption
-    // removal requires a copy, which also removes the original attribution.
-    if opts.drop_captions
-        && !opts.drop_author
-        && base_mode == ForwardMode::Direct
-        && units.iter().any(|unit| !unit.has_protected_content())
-    {
-        return Err(EngineError::InvalidInput(
-            "--drop-captions requires --drop-author for direct forwards or --mode clone".into(),
-        ));
-    }
+    let base_mode = forward_mode(&opts, &units, edited_caption.is_some())?;
     let target = ForwardTarget {
         peer: &target_peer,
         topic_id,
@@ -236,33 +280,10 @@ pub(crate) async fn submit_forward(
             continue;
         }
 
-        if can_direct {
-            let message_ids: Vec<i32> = unit.msgs.iter().map(|m| m.id).collect();
-            let req = ForwardRequest {
-                from: unit.from_peer.clone(),
-                to: target_peer.clone(),
-                message_ids,
-                drop_author: opts.drop_author,
-                drop_captions: opts.drop_captions,
-                silent: opts.silent,
-                reply_to_topic_id: topic_id,
-            };
-            match retry_on_flood_and_slowmode_raw(engine, &target_peer, &cancel, || {
-                engine.backend().forward_messages(req.clone())
-            })
-            .await?
-            {
-                Ok(ids) => {
-                    super::verify_delivery(&ids, unit.msgs.len())?;
-                    summary.forwarded_count += unit.msgs.len();
-                    summary.sent_message_ids.extend(ids);
-                    continue;
-                }
-                Err(ProtocolError::ForwardsRestricted | ProtocolError::DropAuthorForbidden) => {
-                    // Auto-fallback to clone mode
-                }
-                Err(err) => return Err(EngineError::from(err)),
-            }
+        if can_direct
+            && try_direct_forward(engine, &opts, &unit, target, &mut summary, &cancel).await?
+        {
+            continue;
         }
 
         let (cloned_ids, cloned_count) =

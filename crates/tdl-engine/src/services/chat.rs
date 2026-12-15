@@ -347,17 +347,7 @@ async fn stream_export_chat_to_file(
     let header = format!("{{\"id\":{json_chat_id},\"type\":\"{json_chat_kind}\",\"messages\":[");
     std_file = write_export_chunk(std_file, header.into_bytes(), &out_str).await?;
 
-    let (mut offset_id, mut offset_date) = match export_type {
-        ChatExportType::Time { end, .. } => {
-            let od = end.filter(|&e| e < i32::MAX).map_or(0, |e| e + 1);
-            (0i32, od)
-        }
-        ChatExportType::Id { max_id, .. } => {
-            let oi = max_id.filter(|&m| m < i32::MAX).map_or(0, |m| m + 1);
-            (oi, 0i32)
-        }
-        ChatExportType::Last { .. } => (0i32, 0i32),
-    };
+    let (mut offset_id, mut offset_date) = initial_history_offsets(&export_type);
 
     let mut exported_count = 0usize;
 
@@ -429,6 +419,20 @@ async fn stream_export_chat_to_file(
         output_path: opts.output.clone(),
         exported_count,
     })
+}
+
+fn initial_history_offsets(export_type: &ChatExportType) -> (i32, i32) {
+    match export_type {
+        ChatExportType::Time { end, .. } => {
+            let od = end.filter(|&e| e < i32::MAX).map_or(0, |e| e + 1);
+            (0i32, od)
+        }
+        ChatExportType::Id { max_id, .. } => {
+            let oi = max_id.filter(|&m| m < i32::MAX).map_or(0, |m| m + 1);
+            (oi, 0i32)
+        }
+        ChatExportType::Last { .. } => (0i32, 0i32),
+    }
 }
 
 async fn write_export_chunk(
