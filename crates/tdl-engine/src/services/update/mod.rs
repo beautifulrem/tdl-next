@@ -160,20 +160,12 @@ pub async fn check_update(
     check_update_with_client(app, &client, &opts, cancel).await
 }
 
-async fn check_update_with_client(
+async fn requested_release(
     app: &AppConfig,
     client: &reqwest::Client,
     opts: &UpdateOptions,
     cancel: &CancelToken,
-) -> Result<UpdateCheckResult, EngineError> {
-    if cancel.is_cancelled() {
-        return Err(EngineError::Canceled);
-    }
-
-    if let Some(tag) = &opts.target_version {
-        require_tdln_release(tag)?;
-    }
-    let (asset_name, _) = asset_name_for(std::env::consts::OS, std::env::consts::ARCH)?;
+) -> Result<GithubRelease, EngineError> {
     let release_url = build_release_url(
         app,
         opts.base_url.as_deref(),
@@ -223,6 +215,24 @@ async fn check_update_with_client(
             "release tag does not match the requested version".into(),
         ));
     }
+    Ok(release)
+}
+
+async fn check_update_with_client(
+    app: &AppConfig,
+    client: &reqwest::Client,
+    opts: &UpdateOptions,
+    cancel: &CancelToken,
+) -> Result<UpdateCheckResult, EngineError> {
+    if cancel.is_cancelled() {
+        return Err(EngineError::Canceled);
+    }
+
+    if let Some(tag) = &opts.target_version {
+        require_tdln_release(tag)?;
+    }
+    let (asset_name, _) = asset_name_for(std::env::consts::OS, std::env::consts::ARCH)?;
+    let release = requested_release(app, client, opts, cancel).await?;
     require_tdln_release(&release.tag_name)?;
     let current_version = opts
         .current_version
