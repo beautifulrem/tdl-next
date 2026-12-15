@@ -73,13 +73,10 @@ async fn collect_diagnostics(
         match app.mtproto_endpoint {
             Some(addr) => Some(addr),
             None => {
-                let backend = engine.backend();
                 tokio::select! {
                     biased;
                     () = cancel.cancelled() => return Err(cancel_error(local_sig)),
-                    res = backend.dc_options() => res
-                        .ok()
-                        .and_then(|table| table.primary_addr(backend.home_dc(), false)),
+                    res = engine.home_dc_address() => res,
                 }
             }
         }

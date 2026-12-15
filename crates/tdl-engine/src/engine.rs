@@ -381,6 +381,46 @@ impl EngineHandle {
         &self.inner.secrets
     }
 
+    /// Address for direct connectivity diagnostics when no endpoint was configured.
+    pub async fn home_dc_address(&self) -> Option<std::net::SocketAddr> {
+        let backend = self.backend();
+        backend
+            .dc_options()
+            .await
+            .ok()?
+            .primary_addr(backend.home_dc(), false)
+    }
+
+    /// Reopen from the original application profile and the target namespace's binding.
+    pub async fn reopen_for_namespace(
+        &self,
+        namespace: &tdl_core::Namespace,
+        profile: &AppProfile,
+        ntp_server: Option<String>,
+        cancel: &CancelToken,
+    ) -> Result<(Self, Arc<GrammersBackend>), EngineError> {
+        let mut cfg = self.config().clone();
+        cfg.app.namespace = namespace.clone();
+        cfg.app.app_profile = profile.clone();
+        cfg.app.ntp_server = ntp_server;
+        let secrets = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(EngineError::Canceled),
+            result = self.secrets().for_namespace(self.storage(),namespace) => result?,
+        };
+        Self::open_for_namespace(
+            cfg,
+            self.storage().clone(),
+            secrets,
+            OpenNamespaceOptions {
+                require_auth: false,
+                fallback_without_ntp: true,
+            },
+            cancel,
+        )
+        .await
+    }
+
     /// Returns the underlying [`MtprotoBackend`].
     pub fn backend(&self) -> &Arc<dyn MtprotoBackend> {
         &self.inner.backend
