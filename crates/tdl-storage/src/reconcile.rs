@@ -48,47 +48,7 @@ async fn reconcile_download_task(
     report: &mut ReconcileReport,
     now_ms: i64,
 ) -> Result<bool, StorageError> {
-    let part_header_crc32 = storage
-        .get_bitmap_with_crc(task.id)
-        .await?
-        .and_then(|(_, crc)| crc);
-    let confirmed_empty = task.media.as_ref().and_then(|media| media.size) == Some(0);
-    let staging = task.staging_path.clone();
-    let dest = task.destination.clone();
-    let bitmap = task.bitmap.clone();
-
-    let inspection = tokio::task::spawn_blocking(move || {
-        inspect_download_paths(
-            staging.as_deref(),
-            dest.as_deref(),
-            &bitmap,
-            part_header_crc32,
-            confirmed_empty,
-        )
-    })
-    .await
-    .map_err(|e| StorageError::Io(format!("reconcile inspection panicked: {e}")))?;
-
-    // A crash between rename and the Completed transition leaves only the destination.
-    // Never certify it from its length and header when chunk checksums are available.
-    let inspection = if matches!(inspection, FsInspection::FinalizedComplete)
-        && let Some(dest) = &task.destination
-    {
-        match storage
-            .verify_download_chunks(task.id, dest.clone(), task.bitmap.clone())
-            .await
-        {
-            Ok(verified) if verified.is_complete() => FsInspection::FinalizedComplete,
-            Ok(_) => FsInspection::ResetBitmap,
-            Err(StorageError::UnsafePath(_)) => FsInspection::UnsafePath,
-            Err(StorageError::Io(_)) => FsInspection::KeepBitmap,
-            Err(err) => return Err(err),
-        }
-    } else {
-        inspection
-    };
-
-    match inspection {
+    match inspect_download(storage, task).await? {
         FsInspection::UnsafePath => {
             if task.state != TransferState::Failed {
                 // Paused cannot fail directly; it goes through Queued.
@@ -146,6 +106,52 @@ async fn reconcile_download_task(
         }
         FsInspection::NoBitmap => Ok(false),
     }
+}
+
+async fn inspect_download(
+    storage: &StorageHandle,
+    task: &TransferTask,
+) -> Result<FsInspection, StorageError> {
+    let part_header_crc32 = storage
+        .get_bitmap_with_crc(task.id)
+        .await?
+        .and_then(|(_, crc)| crc);
+    let confirmed_empty = task.media.as_ref().and_then(|media| media.size) == Some(0);
+    let staging = task.staging_path.clone();
+    let dest = task.destination.clone();
+    let bitmap = task.bitmap.clone();
+
+    let inspection = tokio::task::spawn_blocking(move || {
+        inspect_download_paths(
+            staging.as_deref(),
+            dest.as_deref(),
+            &bitmap,
+            part_header_crc32,
+            confirmed_empty,
+        )
+    })
+    .await
+    .map_err(|e| StorageError::Io(format!("reconcile inspection panicked: {e}")))?;
+
+    // A crash between rename and the Completed transition leaves only the destination.
+    // Never certify it from its length and header when chunk checksums are available.
+    let inspection = if matches!(inspection, FsInspection::FinalizedComplete)
+        && let Some(dest) = &task.destination
+    {
+        match storage
+            .verify_download_chunks(task.id, dest.clone(), task.bitmap.clone())
+            .await
+        {
+            Ok(verified) if verified.is_complete() => FsInspection::FinalizedComplete,
+            Ok(_) => FsInspection::ResetBitmap,
+            Err(StorageError::UnsafePath(_)) => FsInspection::UnsafePath,
+            Err(StorageError::Io(_)) => FsInspection::KeepBitmap,
+            Err(err) => return Err(err),
+        }
+    } else {
+        inspection
+    };
+    Ok(inspection)
 }
 
 /// Pauses a still-active task as interrupted by the unexpected shutdown and records it.
