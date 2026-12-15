@@ -83,6 +83,63 @@ pub struct InlineProgressTask {
     join: Option<tokio::task::JoinHandle<()>>,
 }
 
+struct ProgressDisplay {
+    state: InlineProgressState,
+    opts: InlineRenderOptions,
+    tty_inline: bool,
+    jsonl: bool,
+    paint: Paint,
+    cursor: InlineCursorGuard,
+    last_rendered: Vec<String>,
+    log: Vec<LogLine>,
+}
+
+impl ProgressDisplay {
+    fn apply(&mut self, event: tdl_engine::EngineEvent) {
+        if self.jsonl {
+            jsonl::apply(&mut self.state, event);
+        } else if let Some(line) = self.state.apply_event(event, self.opts.debug) {
+            emit(line, self.tty_inline, &mut self.log);
+        }
+    }
+
+    fn draw(&mut self) {
+        draw_or_flush(
+            &self.state,
+            &self.opts,
+            &self.paint,
+            &mut self.cursor,
+            &mut self.last_rendered,
+            &mut self.log,
+        );
+    }
+
+    async fn resync(&mut self, engine: &EngineHandle) {
+        let snap = engine.snapshot().await;
+        if self.jsonl {
+            self.state.replace_snapshot(snap.tasks, snap.pool);
+            jsonl::resync(&self.state);
+        } else {
+            self.state.reconcile_snapshot(snap.tasks, snap.pool);
+        }
+    }
+
+    fn drain(
+        &mut self,
+        rx: &mut tokio::sync::broadcast::Receiver<tdl_engine::EngineEvent>,
+    ) -> bool {
+        use tokio::sync::broadcast::error::TryRecvError;
+        let mut lagged = false;
+        loop {
+            match rx.try_recv() {
+                Ok(event) => self.apply(event),
+                Err(TryRecvError::Lagged(_)) => lagged = true,
+                Err(TryRecvError::Empty | TryRecvError::Closed) => return lagged,
+            }
+        }
+    }
+}
+
 impl InlineProgressTask {
     pub fn spawn(
         engine: EngineHandle,
@@ -99,11 +156,16 @@ impl InlineProgressTask {
 
         let join = tokio::spawn(async move {
             let mut rx = rx;
-            let mut state = InlineProgressState::default();
-            let mut cursor_guard = InlineCursorGuard::new(tty_inline);
-            let paint = Paint::new(opts.color);
-            let mut last_rendered: Vec<String> = Vec::new();
-            let mut log: Vec<LogLine> = Vec::new();
+            let mut display = ProgressDisplay {
+                state: InlineProgressState::default(),
+                paint: Paint::new(opts.color),
+                opts,
+                tty_inline,
+                jsonl,
+                cursor: InlineCursorGuard::new(tty_inline),
+                last_rendered: Vec::new(),
+                log: Vec::new(),
+            };
             let mut last_draw: Option<Instant> = None;
             let tick_dur = Duration::from_millis(100);
             let mut interval = tokio::time::interval(tick_dur);
@@ -112,97 +174,59 @@ impl InlineProgressTask {
 
             loop {
                 tokio::select! {
-                    biased;
-                    _ = &mut stop_rx => {
-                        loop {
-                            match rx.try_recv() {
-                                Ok(ev) => {
-                                    if jsonl {
-                                        jsonl::apply(&mut state, ev);
-                                    } else if let Some(line) = state.apply_event(ev, opts.debug) {
-                                        emit(line, tty_inline, &mut log);
+                                    biased;
+                                    _ = &mut stop_rx => {
+                if display.drain(&mut rx) || lagged {
+                display.resync(&engine).await;
+                }
+                                        break;
+                                    }
+                                    recv = rx.recv() => {
+                                        match recv {
+                                            Ok(ev) => {
+                display.apply(ev);
+                                                // Drain retained notices and completion logs before
+                                                // reconciling, so an old event cannot revive an evicted row.
+                                                if lagged && rx.is_empty() {
+                display.resync(&engine).await;
+                                                    lagged = false;
+                                                }
+                                                dirty = true;
+                                                if tty_inline
+                                                    && last_draw.is_none_or(|d| d.elapsed() >= tick_dur)
+                                                {
+                display.draw();
+                                                    dirty = false;
+                                                    last_draw = Some(Instant::now());
+                                                }
+                                            }
+                                            Err(RecvError::Lagged(_)) => {
+                                                if jsonl {
+                                                    rx = rx.resubscribe();
+                display.resync(&engine).await;
+                                                } else {
+                                                    lagged = true;
+                                                }
+                                                dirty = true;
+                                            }
+                Err(RecvError::Closed) => break,
+                                        }
+                                    }
+                                    _ = interval.tick() => {
+                display.state.frame=display.state.frame.wrapping_add(1);
+                if tty_inline && (dirty || !display.state.tasks.is_empty() || !display.log.is_empty()) {
+                display.draw();
+                                            dirty = false;
+                                            last_draw = Some(Instant::now());
+                                        }
                                     }
                                 }
-                                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
-                                    lagged = true;
-                                }
-                                Err(
-                                    tokio::sync::broadcast::error::TryRecvError::Empty
-                                    | tokio::sync::broadcast::error::TryRecvError::Closed,
-                                ) => break,
-                            }
-                        }
-                        if lagged {
-                            let snap = engine.snapshot().await;
-                            if jsonl {
-                                state.replace_snapshot(snap.tasks, snap.pool);
-                                jsonl::resync(&state);
-                            } else {
-                                state.reconcile_snapshot(snap.tasks, snap.pool);
-                            }
-                        }
-                        state.settled = true;
-                        if tty_inline {
-                            draw_or_flush(&state, &opts, &paint, &mut cursor_guard, &mut last_rendered, &mut log);
-                        }
-                        cursor_guard.finish();
-                        break;
-                    }
-                    recv = rx.recv() => {
-                        match recv {
-                            Ok(ev) => {
-                                if jsonl {
-                                    jsonl::apply(&mut state, ev);
-                                } else if let Some(line) = state.apply_event(ev, opts.debug) {
-                                    emit(line, tty_inline, &mut log);
-                                }
-                                // Drain retained notices and completion logs before
-                                // reconciling, so an old event cannot revive an evicted row.
-                                if lagged && rx.is_empty() {
-                                    let snap = engine.snapshot().await;
-                                    state.reconcile_snapshot(snap.tasks, snap.pool);
-                                    lagged = false;
-                                }
-                                dirty = true;
-                                if tty_inline
-                                    && last_draw.is_none_or(|d| d.elapsed() >= tick_dur)
-                                {
-                                    draw_or_flush(&state, &opts, &paint, &mut cursor_guard, &mut last_rendered, &mut log);
-                                    dirty = false;
-                                    last_draw = Some(Instant::now());
-                                }
-                            }
-                            Err(RecvError::Lagged(_)) => {
-                                if jsonl {
-                                    rx = rx.resubscribe();
-                                    let snap = engine.snapshot().await;
-                                    state.replace_snapshot(snap.tasks, snap.pool);
-                                    jsonl::resync(&state);
-                                } else {
-                                    lagged = true;
-                                }
-                                dirty = true;
-                            }
-                            Err(RecvError::Closed) => {
-                                state.settled = true;
-                                if tty_inline {
-                                    draw_or_flush(&state, &opts, &paint, &mut cursor_guard, &mut last_rendered, &mut log);
-                                }
-                                cursor_guard.finish();
-                                break;
-                            }
-                        }
-                    }
-                    _ = interval.tick() => {
-                        state.frame = state.frame.wrapping_add(1);
-                        if tty_inline && (dirty || !state.tasks.is_empty() || !log.is_empty()) {
-                            draw_or_flush(&state, &opts, &paint, &mut cursor_guard, &mut last_rendered, &mut log);
-                            dirty = false;
-                            last_draw = Some(Instant::now());
-                        }
-                    }
-                }
             }
+            display.state.settled = true;
+            if tty_inline {
+                display.draw();
+            }
+            display.cursor.finish();
         });
 
         Self {
