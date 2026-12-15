@@ -358,41 +358,40 @@ pub async fn dispatch(
             };
             let indicator = prepare_output(&other, &app, &output, cli.global.proxy.as_deref())?;
 
-            let res = match other {
-                Commands::Login(args) => {
-                    Box::pin(auth::run_login(args, app, output, sig_num)).await
-                }
-                Commands::Account(args) => {
-                    Box::pin(auth::run_account(args, app, output, sig_num)).await
-                }
-                Commands::Logout(args) => {
-                    Box::pin(auth::run_logout(args, app, output, sig_num)).await
-                }
-                Commands::Download(args) => Box::pin(dl::run(args, app, output, sig_num)).await,
-                Commands::Upload(args) => Box::pin(up::run(args, app, output, sig_num)).await,
-                Commands::Forward(args) => Box::pin(forward::run(args, app, output, sig_num)).await,
-                Commands::Chat(args) => Box::pin(chat::run(args, app, output, sig_num)).await,
-                Commands::Backup(args) => {
-                    Box::pin(backup::run_backup(args, app, output, sig_num)).await
-                }
-                Commands::Recover(args) => {
-                    Box::pin(backup::run_recover(args, app, output, sig_num)).await
-                }
-                Commands::Update(args) => Box::pin(update::run(args, app, output, sig_num)).await,
-                Commands::Doctor(args) => Box::pin(doctor::run(args, app, output, sig_num)).await,
-                #[cfg(feature = "tui")]
-                Commands::Tui(args) => Box::pin(tui::run(args, app, output, sig_num)).await,
-                Commands::Version(_)
-                | Commands::Completion(_)
-                | Commands::Capabilities { .. }
-                | Commands::Extension(_)
-                | Commands::External(_) => unreachable!(),
-            };
+            let res = run_configured(other, app, output, sig_num).await;
             if let Some(indicator) = indicator {
                 indicator.finish().await;
             }
             res
         }
+    }
+}
+
+async fn run_configured(
+    command: Commands,
+    app: AppConfig,
+    output: OutputConfig,
+    sig_num: Arc<AtomicI32>,
+) -> Result<CliExit, CliError> {
+    match command {
+        Commands::Login(args) => Box::pin(auth::run_login(args, app, output, sig_num)).await,
+        Commands::Account(args) => Box::pin(auth::run_account(args, app, output, sig_num)).await,
+        Commands::Logout(args) => Box::pin(auth::run_logout(args, app, output, sig_num)).await,
+        Commands::Download(args) => Box::pin(dl::run(args, app, output, sig_num)).await,
+        Commands::Upload(args) => Box::pin(up::run(args, app, output, sig_num)).await,
+        Commands::Forward(args) => Box::pin(forward::run(args, app, output, sig_num)).await,
+        Commands::Chat(args) => Box::pin(chat::run(args, app, output, sig_num)).await,
+        Commands::Backup(args) => Box::pin(backup::run_backup(args, app, output, sig_num)).await,
+        Commands::Recover(args) => Box::pin(backup::run_recover(args, app, output, sig_num)).await,
+        Commands::Update(args) => Box::pin(update::run(args, app, output, sig_num)).await,
+        Commands::Doctor(args) => Box::pin(doctor::run(args, app, output, sig_num)).await,
+        #[cfg(feature = "tui")]
+        Commands::Tui(args) => Box::pin(tui::run(args, app, output, sig_num)).await,
+        Commands::Version(_)
+        | Commands::Completion(_)
+        | Commands::Capabilities { .. }
+        | Commands::Extension(_)
+        | Commands::External(_) => unreachable!(),
     }
 }
 
