@@ -7,7 +7,7 @@ use crate::output::OutputConfig;
 
 /// What a piece of text means; [`Paint`] turns it into an SGR sequence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Ink {
+pub(crate) enum Ink {
     Dim,
     Bold,
     Accent,
@@ -27,12 +27,12 @@ pub enum Ink {
 
 impl Ink {
     /// Gradient ink for `t` in `0..=1`.
-    pub fn grad(t: f32) -> Self {
+    pub(crate) fn grad(t: f32) -> Self {
         Self::Grad(Self::byte(t))
     }
 
     /// Fill ink for cell `i` of a `width`-cell bar.
-    pub fn fill(i: usize, width: usize) -> Self {
+    pub(crate) fn fill(i: usize, width: usize) -> Self {
         Self::Fill(Self::byte(i as f32 / width.saturating_sub(1).max(1) as f32))
     }
 
@@ -43,13 +43,13 @@ impl Ink {
 
 /// Styles text for one stream; with `color` off every method returns the text unchanged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Paint {
+pub(crate) struct Paint {
     pub color: bool,
     pub truecolor: bool,
 }
 
 impl Paint {
-    pub fn new(color: bool) -> Self {
+    pub(crate) fn new(color: bool) -> Self {
         let color = color && vt_supported();
         Self {
             color,
@@ -57,16 +57,16 @@ impl Paint {
         }
     }
 
-    pub fn stdout(output: &OutputConfig) -> Self {
+    pub(crate) fn stdout(output: &OutputConfig) -> Self {
         Self::new(output.color_stdout())
     }
 
-    pub fn stderr(output: &OutputConfig) -> Self {
+    pub(crate) fn stderr(output: &OutputConfig) -> Self {
         Self::new(output.color_stderr())
     }
 
     /// The SGR sequence that starts `ink`, or `None` without color.
-    pub fn sgr(&self, ink: Ink) -> Option<String> {
+    pub(crate) fn sgr(&self, ink: Ink) -> Option<String> {
         if !self.color {
             return None;
         }
@@ -99,7 +99,7 @@ impl Paint {
     }
 
     /// `text` in `ink`, reset afterwards.
-    pub fn ink(&self, text: &str, ink: Ink) -> String {
+    pub(crate) fn ink(&self, text: &str, ink: Ink) -> String {
         match self.sgr(ink) {
             Some(sgr) if !text.is_empty() => format!("{sgr}{text}\x1b[0m"),
             _ => text.to_string(),
@@ -108,7 +108,7 @@ impl Paint {
 
     /// `text` with the brand gradient running across its characters; for the wordmark only,
     /// since per-character colors split words for anything that searches the output.
-    pub fn word(&self, text: &str) -> String {
+    pub(crate) fn word(&self, text: &str) -> String {
         if !self.color {
             return text.to_string();
         }
@@ -127,7 +127,7 @@ impl Paint {
 
 /// How a command ended, shown as the glyph in front of its receipt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Outcome {
+pub(crate) enum Outcome {
     Ok,
     Partial,
 }
@@ -136,7 +136,7 @@ impl Paint {
     /// One result line: a status glyph on color terminals, a bold headline, and dim
     /// details joined with ` · `; empty details are dropped. Plain:
     /// `Downloaded 4 files · 2 already downloaded`.
-    pub fn receipt(&self, outcome: Outcome, headline: &str, details: &[String]) -> String {
+    pub(crate) fn receipt(&self, outcome: Outcome, headline: &str, details: &[String]) -> String {
         let mut out = String::new();
         if self.color {
             let (glyph, ink) = match outcome {
@@ -155,7 +155,7 @@ impl Paint {
 
     /// `Key: value` lines as a block of right-aligned dim keys; other lines, and keys too
     /// long to align, pass through. A trailing newline is kept.
-    pub fn fields(&self, text: &str) -> String {
+    pub(crate) fn fields(&self, text: &str) -> String {
         const KEY_MAX: usize = 14;
         if !self.color {
             return text.to_string();
@@ -186,17 +186,17 @@ impl Paint {
 }
 
 /// `n noun`, adding `s` unless `n` is one.
-pub fn count(n: usize, noun: &str) -> String {
+pub(crate) fn count(n: usize, noun: &str) -> String {
     format!("{n} {noun}{}", if n == 1 { "" } else { "s" })
 }
 
 /// `text` when `n` is non-zero, for optional receipt details.
-pub fn nonzero(n: usize, text: impl FnOnce(usize) -> String) -> String {
+pub(crate) fn nonzero(n: usize, text: impl FnOnce(usize) -> String) -> String {
     if n == 0 { String::new() } else { text(n) }
 }
 
 /// Whether the console understands ANSI escapes; always true outside Windows.
-pub fn vt_supported() -> bool {
+pub(crate) fn vt_supported() -> bool {
     #[cfg(windows)]
     {
         crossterm::ansi_support::supports_ansi()

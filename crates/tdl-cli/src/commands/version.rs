@@ -24,7 +24,7 @@ const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 const FRAMES: u16 = 14;
 const FRAME: Duration = Duration::from_millis(28);
 
-pub async fn run(args: VersionArgs, output: OutputConfig) -> Result<(), CliError> {
+pub(super) async fn run(args: VersionArgs, output: OutputConfig) -> Result<(), CliError> {
     let info = VersionInfo {
         name: "tdln",
         version: env!("CARGO_PKG_VERSION"),

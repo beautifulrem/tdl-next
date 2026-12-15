@@ -17,7 +17,7 @@ use tokio::sync::Mutex as TokioMutex;
 use crate::common::open_engine;
 
 #[derive(Debug, Default)]
-pub struct AdversarialMock {
+pub(crate) struct AdversarialMock {
     pub payload: Vec<u8>,
     pub cdn_calls: AtomicUsize,
     pub cdn_flood_dc: MutexFloodMode,
@@ -46,7 +46,7 @@ pub struct AdversarialMock {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
-pub enum MutexFloodMode {
+pub(crate) enum MutexFloodMode {
     #[default]
     None,
     /// `get_cdn_file_chunk` emits `DcFloodWait { dc_id: 203 }` once.
@@ -121,7 +121,7 @@ impl AdversarialMock {
             Some(guard.remove(0))
         }
     }
-    pub fn as_backend(self: &Arc<Self>) -> Arc<InMemBackend> {
+    pub(crate) fn as_backend(self: &Arc<Self>) -> Arc<InMemBackend> {
         Arc::new(InMemBackend::with_hooks(1, self.clone()))
     }
 }
@@ -416,7 +416,9 @@ impl InMemHooks for AdversarialMock {
     }
 }
 
-pub async fn open_mock_engine(mock: Arc<AdversarialMock>) -> (tempfile::TempDir, EngineHandle) {
+pub(crate) async fn open_mock_engine(
+    mock: Arc<AdversarialMock>,
+) -> (tempfile::TempDir, EngineHandle) {
     let tmp = tempdir().expect("tempdir");
     let data_dir = tmp.path().join("state");
     let app = AppConfig {

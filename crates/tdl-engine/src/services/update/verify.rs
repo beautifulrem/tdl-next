@@ -57,7 +57,7 @@ impl UpdatePublicKey {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VersionCompare {
+pub(super) enum VersionCompare {
     UpdateAvailable,
     UpToDate,
     UnknownCurrent,
@@ -75,7 +75,10 @@ const RELEASE_ASSETS: &[(&str, &str, &str, &str)] = &[
 ];
 
 /// Maps `(os, arch)` to `(release_archive_name, inner_binary_name)`.
-pub fn asset_name_for(os: &str, arch: &str) -> Result<(&'static str, &'static str), EngineError> {
+pub(super) fn asset_name_for(
+    os: &str,
+    arch: &str,
+) -> Result<(&'static str, &'static str), EngineError> {
     RELEASE_ASSETS
         .iter()
         .find(|(asset_os, asset_arch, _, _)| *asset_os == os && *asset_arch == arch)
@@ -86,7 +89,10 @@ pub fn asset_name_for(os: &str, arch: &str) -> Result<(&'static str, &'static st
 }
 
 /// Compares `current` vs `target` semver versions (ignoring a single optional leading `'v'`).
-pub fn compare_update_versions(current: &str, target: &str) -> Result<VersionCompare, EngineError> {
+pub(super) fn compare_update_versions(
+    current: &str,
+    target: &str,
+) -> Result<VersionCompare, EngineError> {
     let target_clean = super::strip_v_prefix(target);
     let target_ver = semver::Version::parse(target_clean).map_err(|e| {
         EngineError::InvalidResponse(format!("invalid release tag semver '{target}': {e}"))
@@ -105,7 +111,7 @@ pub fn compare_update_versions(current: &str, target: &str) -> Result<VersionCom
 }
 
 /// Parses `tdln_checksums.txt` (`<64-hex>  [*]<filename>`).
-pub fn parse_checksums_txt(raw: &str) -> Result<HashMap<String, String>, EngineError> {
+pub(super) fn parse_checksums_txt(raw: &str) -> Result<HashMap<String, String>, EngineError> {
     let mut map = HashMap::new();
     for (idx, line) in raw.lines().enumerate() {
         let trimmed = line.trim();

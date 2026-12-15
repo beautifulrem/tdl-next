@@ -82,7 +82,7 @@ const MAX_TARGZ_DECOMPRESSED_BYTES: u64 = MAX_BINARY_BYTES.saturating_mul(2);
 
 /// Extracts `bin_name` from a `.tar.gz` file into `out_file`, rejecting traversal, symlinks,
 /// hardlinks, and oversized payloads or decompression bombs.
-pub fn extract_binary_from_targz(
+pub(super) fn extract_binary_from_targz(
     archive_file: &File,
     bin_name: &str,
     out_file: &mut File,

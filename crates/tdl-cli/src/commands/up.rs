@@ -28,7 +28,7 @@ struct UpSummaryJson {
     removed_files: Vec<String>,
 }
 
-pub async fn run(
+pub(super) async fn run(
     args: UploadArgs,
     app: AppConfig,
     output: OutputConfig,

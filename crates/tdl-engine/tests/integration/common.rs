@@ -13,7 +13,11 @@ use tempfile::tempdir;
 
 /// Opens storage and secrets in `data_dir`, then an engine that sends both MTProto calls and
 /// media chunks through `backend`.
-pub async fn open_engine<B>(data_dir: &Path, cfg: EngineConfig, backend: &Arc<B>) -> EngineHandle
+pub(crate) async fn open_engine<B>(
+    data_dir: &Path,
+    cfg: EngineConfig,
+    backend: &Arc<B>,
+) -> EngineHandle
 where
     B: MtprotoBackend + MediaPool + 'static,
 {
@@ -33,7 +37,7 @@ where
     .expect("open engine")
 }
 
-pub async fn open_engine_with_config_in_dir(
+pub(crate) async fn open_engine_with_config_in_dir(
     cluster: &MockTelegramCluster,
     data_dir: &Path,
     cfg: EngineConfig,
@@ -53,7 +57,7 @@ pub async fn open_engine_with_config_in_dir(
     (engine, backend)
 }
 
-pub async fn open_engine_in_dir(
+pub(crate) async fn open_engine_in_dir(
     cluster: &MockTelegramCluster,
     data_dir: &Path,
     mut app: AppConfig,
@@ -64,7 +68,7 @@ pub async fn open_engine_in_dir(
     open_engine_with_config_in_dir(cluster, data_dir, cfg).await
 }
 
-pub async fn setup_engine(
+pub(crate) async fn setup_engine(
     cluster: &MockTelegramCluster,
     app: AppConfig,
 ) -> (tempfile::TempDir, EngineHandle, Arc<GrammersBackend>) {
@@ -77,7 +81,7 @@ pub async fn setup_engine(
 /// Downloads `media` into `base_dir` under its file name with the settings most tests share:
 /// no task id, default namespace, create `base_dir`, overwrite, pause on cancel, no restart and
 /// no takeout. Tests override the rest with struct-update syntax.
-pub fn download_request(base_dir: PathBuf, media: MediaDescriptor) -> KernelDownloadRequest {
+pub(crate) fn download_request(base_dir: PathBuf, media: MediaDescriptor) -> KernelDownloadRequest {
     let relative_path = PathBuf::from(media.file_name.as_deref().expect("media has a file name"));
     KernelDownloadRequest {
         task_id: None,
@@ -93,7 +97,7 @@ pub fn download_request(base_dir: PathBuf, media: MediaDescriptor) -> KernelDown
     }
 }
 
-pub fn download_request_for_file(
+pub(crate) fn download_request_for_file(
     task_id: Option<TransferId>,
     base_dir: PathBuf,
     file_name: &str,
@@ -120,7 +124,7 @@ pub fn download_request_for_file(
     }
 }
 
-pub fn spawn_cancel_after_bytes(
+pub(crate) fn spawn_cancel_after_bytes(
     engine: &EngineHandle,
     task_id: TransferId,
     min_bytes: u64,
@@ -140,7 +144,7 @@ pub fn spawn_cancel_after_bytes(
     });
 }
 
-pub async fn setup_engine_with_session(
+pub(crate) async fn setup_engine_with_session(
     session: Arc<TdlSession>,
     cluster: &MockTelegramCluster,
     mut app: AppConfig,
@@ -162,14 +166,14 @@ pub async fn setup_engine_with_session(
     (tmp, engine, backend)
 }
 
-pub fn minimal_png_bytes() -> Vec<u8> {
+pub(crate) fn minimal_png_bytes() -> Vec<u8> {
     let mut b = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
     b.extend_from_slice(&[0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D', b'R']);
     b.extend_from_slice(&[0u8; 256]);
     b
 }
 
-pub fn minimal_jpeg_bytes() -> Vec<u8> {
+pub(crate) fn minimal_jpeg_bytes() -> Vec<u8> {
     let mut b = vec![
         0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00,
     ];
@@ -178,7 +182,12 @@ pub fn minimal_jpeg_bytes() -> Vec<u8> {
     b
 }
 
-pub fn synthetic_mp4_bytes(width: u16, height: u16, timescale: u32, duration: u32) -> Vec<u8> {
+pub(crate) fn synthetic_mp4_bytes(
+    width: u16,
+    height: u16,
+    timescale: u32,
+    duration: u32,
+) -> Vec<u8> {
     let make_box = |tag: &[u8; 4], payload: &[u8]| -> Vec<u8> {
         let len = (8 + payload.len()) as u32;
         let mut out = Vec::with_capacity(8 + payload.len());

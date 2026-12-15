@@ -73,22 +73,22 @@ fn write_out<W: Write>(out: &mut W, bytes: &[u8]) -> Result<(), CliError> {
     }
 }
 
-pub fn write_stdout_bytes(bytes: &[u8]) -> Result<(), CliError> {
+pub(crate) fn write_stdout_bytes(bytes: &[u8]) -> Result<(), CliError> {
     write_out(&mut io::stdout().lock(), bytes)
 }
 
 /// Writes `line` and a newline to `out` with the stdout rules of [`write_stdout_bytes`].
-pub fn write_line<W: Write>(out: &mut W, line: &str) -> Result<(), CliError> {
+pub(crate) fn write_line<W: Write>(out: &mut W, line: &str) -> Result<(), CliError> {
     write_out(out, format!("{line}\n").as_bytes())
 }
 
-pub fn write_stdout_line(line: &str) -> Result<(), CliError> {
+pub(crate) fn write_stdout_line(line: &str) -> Result<(), CliError> {
     write_line(&mut io::stdout().lock(), line)
 }
 
 /// Writes `value` to `out` as a machine-readable result: pretty-printed for `--json`, one
 /// compact line otherwise (`--jsonl`).
-pub fn write_json_to<W: Write, T: Serialize>(
+pub(crate) fn write_json_to<W: Write, T: Serialize>(
     out: &mut W,
     output: &OutputConfig,
     value: &T,
@@ -103,7 +103,7 @@ pub fn write_json_to<W: Write, T: Serialize>(
 }
 
 /// [`write_json_to`] on stdout.
-pub fn write_json<T: Serialize>(output: &OutputConfig, value: &T) -> Result<(), CliError> {
+pub(crate) fn write_json<T: Serialize>(output: &OutputConfig, value: &T) -> Result<(), CliError> {
     write_json_to(&mut io::stdout().lock(), output, value)
 }
 
@@ -120,12 +120,12 @@ fn write_diag_line_raw<W: Write>(err: &mut W, line: &str) -> Result<(), CliError
 
 /// Writes `line` and a newline to a diagnostics stream, first erasing the connect
 /// indicator; a closed reader is ignored.
-pub fn write_diag_line<W: Write>(err: &mut W, line: &str) -> Result<(), CliError> {
+pub(crate) fn write_diag_line<W: Write>(err: &mut W, line: &str) -> Result<(), CliError> {
     crate::connecting::retire();
     write_diag_line_raw(err, line)
 }
 
-pub fn write_stderr_line(line: &str) -> Result<(), CliError> {
+pub(crate) fn write_stderr_line(line: &str) -> Result<(), CliError> {
     crate::connecting::retire();
     write_diag_line_raw(&mut io::stderr().lock(), line)
 }

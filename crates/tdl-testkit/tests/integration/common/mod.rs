@@ -5,7 +5,7 @@ use serde_json::Value;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 
-pub async fn http_request(
+pub(crate) async fn http_request(
     base_url: &str,
     method: &str,
     path: &str,
@@ -40,13 +40,13 @@ pub async fn http_request(
     (status, parsed)
 }
 
-pub struct MockDcChildGuard {
+pub(crate) struct MockDcChildGuard {
     child: Child,
     exited: bool,
 }
 
 impl MockDcChildGuard {
-    pub async fn shutdown_graceful(&mut self) {
+    pub(crate) async fn shutdown_graceful(&mut self) {
         if self.exited {
             return;
         }
@@ -93,7 +93,7 @@ impl Drop for MockDcChildGuard {
     }
 }
 
-pub fn spawn_mock_dc_control() -> (MockDcChildGuard, Value) {
+pub(crate) fn spawn_mock_dc_control() -> (MockDcChildGuard, Value) {
     let bin_path = env!("CARGO_BIN_EXE_tdl-mock-dc");
     let child = Command::new(bin_path)
         .args(["--control-addr", "127.0.0.1:0"])

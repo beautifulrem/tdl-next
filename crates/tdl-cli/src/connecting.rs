@@ -116,7 +116,7 @@ fn retire_generation(generation: u64) {
 /// Running indicator. The output helpers retire it before printing; call
 /// [`ConnectIndicator::finish`] once the command returns.
 #[derive(Debug)]
-pub struct ConnectIndicator {
+pub(crate) struct ConnectIndicator {
     generation: u64,
     stop: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<()>>,
@@ -125,7 +125,7 @@ pub struct ConnectIndicator {
 impl ConnectIndicator {
     /// Starts the indicator. `route` names how Telegram is reached (`direct`, or the
     /// proxy and where it came from).
-    pub fn spawn(output: &OutputConfig, route: String) -> Self {
+    pub(crate) fn spawn(output: &OutputConfig, route: String) -> Self {
         if !io::stderr().is_terminal() || output.term_dumb || !crate::style::vt_supported() {
             return Self {
                 generation: 0,
@@ -198,7 +198,7 @@ impl ConnectIndicator {
     }
 
     /// Stops the indicator and clears its line.
-    pub async fn finish(mut self) {
+    pub(crate) async fn finish(mut self) {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
@@ -288,7 +288,7 @@ fn short_reason(err: &str) -> String {
 
 /// How Telegram is reached, for the status line: `via` the proxy endpoint (and where it
 /// was found), or `directly`.
-pub fn route_label(proxy_flag: Option<&str>, detected: Option<&DetectedProxy>) -> String {
+pub(crate) fn route_label(proxy_flag: Option<&str>, detected: Option<&DetectedProxy>) -> String {
     match proxy_route(proxy_flag, detected) {
         Some((endpoint, Some(source))) => format!("via {endpoint} ({source})"),
         Some((endpoint, None)) => format!("via {endpoint}"),

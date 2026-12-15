@@ -9,7 +9,7 @@ use tracing_subscriber::EnvFilter;
 /// When `debug == true` (via `--debug`, `--verbose`, or `TDLN_DEBUG=1`), diagnostic logs are
 /// emitted to `stderr` at `debug` level, with ANSI color codes only when `color` is set
 /// (the caller passes the stderr color decision, so a piped stderr stays plain text).
-pub fn init_logging(debug: bool, color: bool) {
+pub(crate) fn init_logging(debug: bool, color: bool) {
     if !debug {
         return;
     }

@@ -25,20 +25,20 @@ struct CooldownEntry {
 
 /// Shared per-DC and per-peer rate-limit cooldown tracker.
 #[derive(Debug, Default)]
-pub struct CooldownRegistry {
+pub(crate) struct CooldownRegistry {
     dc_cooldowns: Mutex<HashMap<i32, CooldownEntry>>,
     peer_cooldowns: Mutex<HashMap<(PeerIdKind, i64), CooldownEntry>>,
 }
 
 impl CooldownRegistry {
     /// Creates an empty cooldown registry.
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 
     /// Records a `FLOOD_WAIT_X` or `FLOOD_PREMIUM_WAIT_X` cooldown for `dc_id`,
     /// preserving monotonic maximum deadlines. Returns the Unix ms deadline.
-    pub fn record_dc_flood(&self, dc_id: i32, seconds: u32, premium: bool) -> i64 {
+    pub(crate) fn record_dc_flood(&self, dc_id: i32, seconds: u32, premium: bool) -> i64 {
         let kind = if premium {
             RateLimitKind::FloodPremiumWait
         } else {
@@ -61,7 +61,7 @@ impl CooldownRegistry {
     }
 
     /// Records a per-peer `SLOWMODE_WAIT_X` cooldown.
-    pub fn record_slowmode(&self, peer: &PeerRefData, seconds: u32) -> i64 {
+    pub(crate) fn record_slowmode(&self, peer: &PeerRefData, seconds: u32) -> i64 {
         let mut guard = self
             .peer_cooldowns
             .lock()
@@ -114,7 +114,7 @@ impl CooldownRegistry {
     }
 
     /// Waits cooperatively until `dc_id` has no active flood cooldown, or returns `Canceled`.
-    pub async fn wait_dc_ready(
+    pub(crate) async fn wait_dc_ready(
         &self,
         dc_id: i32,
         task_id: Option<TransferId>,
@@ -147,7 +147,7 @@ impl CooldownRegistry {
 
     /// Waits for this peer's cooldown, independent of its current access hash.
     /// Returns true if the caller slept and must recheck its DC before sending.
-    pub async fn wait_slowmode_ready(
+    pub(crate) async fn wait_slowmode_ready(
         &self,
         peer: &PeerRefData,
         task_id: Option<TransferId>,
@@ -174,7 +174,7 @@ impl CooldownRegistry {
     }
 
     /// Returns currently active cooldowns across DCs and peers.
-    pub fn active_cooldowns(&self) -> Vec<DcCooldownInfo> {
+    pub(crate) fn active_cooldowns(&self) -> Vec<DcCooldownInfo> {
         let now = Instant::now();
         let mut out = Vec::new();
         collect_active_cooldowns(&self.dc_cooldowns, now, &mut out, |dc_id| {

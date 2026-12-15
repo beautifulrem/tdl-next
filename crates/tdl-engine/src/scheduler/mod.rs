@@ -142,7 +142,7 @@ fn last_error_for_transition(to: TransferState, reason: &Option<String>) -> Opti
 /// Stateless transfer execution kernel coordinating chunk planning, DC lanes,
 /// adaptive concurrency, error recovery, disk I/O, and SQLite persistence.
 #[derive(Debug, Clone)]
-pub struct TransferKernel {
+pub(crate) struct TransferKernel {
     pub(super) config: EngineConfig,
     pub(super) storage: StorageHandle,
     pub(super) pool: Arc<DcPoolCoordinator>,
@@ -160,7 +160,11 @@ pub(super) struct ClaimRequest<'a> {
 
 impl TransferKernel {
     /// Creates a new [`TransferKernel`].
-    pub fn new(config: EngineConfig, storage: StorageHandle, pool: Arc<DcPoolCoordinator>) -> Self {
+    pub(crate) fn new(
+        config: EngineConfig,
+        storage: StorageHandle,
+        pool: Arc<DcPoolCoordinator>,
+    ) -> Self {
         Self {
             config,
             storage,

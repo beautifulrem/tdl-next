@@ -1,17 +1,17 @@
-pub mod auth;
-pub mod backup;
+mod auth;
+mod backup;
 mod capabilities;
-pub mod chat;
-pub mod completion;
-pub mod dl;
-pub mod doctor;
-pub mod extension;
-pub mod forward;
+pub(crate) mod chat;
+pub(crate) mod completion;
+mod dl;
+mod doctor;
+mod extension;
+mod forward;
 #[cfg(feature = "tui")]
-pub mod tui;
-pub mod up;
-pub mod update;
-pub mod version;
+mod tui;
+mod up;
+pub(crate) mod update;
+mod version;
 
 use std::future::Future;
 use std::sync::Arc;
@@ -98,13 +98,13 @@ pub(crate) fn spawn_cancel_watcher(
     (sig_num, guard)
 }
 
-pub fn interrupted_signal(sig_num: &AtomicI32) -> Option<i32> {
+pub(crate) fn interrupted_signal(sig_num: &AtomicI32) -> Option<i32> {
     let v = sig_num.load(Ordering::Acquire);
     (v != 0).then_some(v)
 }
 
 /// The error for work stopped by its cancel token: the signal that fired it, if any.
-pub fn cancel_error(sig_num: &AtomicI32) -> CliError {
+pub(crate) fn cancel_error(sig_num: &AtomicI32) -> CliError {
     match interrupted_signal(sig_num) {
         Some(sig) => CliError::Signal(sig),
         None => CliError::Engine(EngineError::Canceled),
@@ -114,7 +114,7 @@ pub fn cancel_error(sig_num: &AtomicI32) -> CliError {
 /// Runs a `CancelToken`-aware engine future, giving it up to [`SIGNAL_SHUTDOWN_TIMEOUT`] to
 /// unwind cooperatively (persist `Paused`/`Canceled`, close disk writers, clean staging dirs)
 /// after `cancel` fires before dropping it.
-pub async fn run_cancellable_graceful<F, T>(
+pub(crate) async fn run_cancellable_graceful<F, T>(
     cancel: &CancelToken,
     sig_num: &AtomicI32,
     fut: F,
@@ -138,7 +138,7 @@ where
 
 /// Races an engine future against cooperative OS signal cancellation (`SIGINT`/`SIGTERM`),
 /// dropping stalled network awaits immediately instead of hanging until TCP/HTTP timeouts.
-pub async fn run_cancellable<F, T>(
+pub(crate) async fn run_cancellable<F, T>(
     cancel: &CancelToken,
     sig_num: &AtomicI32,
     fut: F,
@@ -157,7 +157,7 @@ where
 }
 
 /// Shuts down the bootstrapped engine cleanly on normal exits or boundedly when interrupted by a signal.
-pub async fn shutdown_after_run<T>(
+pub(crate) async fn shutdown_after_run<T>(
     boot: BootstrappedEngine,
     cancel: &CancelToken,
     local_sig: &AtomicI32,
@@ -282,7 +282,7 @@ pub(crate) fn write_rendered_output(rendered: &str) -> Result<(), CliError> {
 
 /// Bootstraps an authenticated engine with signal cancellation and inline stderr progress,
 /// runs `op`, flushes progress, and shuts down cleanly.
-pub async fn run_with_inline_progress<F, Fut, T>(
+pub(crate) async fn run_with_inline_progress<F, Fut, T>(
     app: AppConfig,
     output: OutputConfig,
     sig_num: Arc<AtomicI32>,
@@ -319,7 +319,7 @@ where
 
 /// Top-level async dispatcher for parsed `Cli` commands. A command that may end with an
 /// update notice leaves it in `notice`, for the caller to show once the result is printed.
-pub async fn dispatch(
+pub(crate) async fn dispatch(
     cli: Cli,
     sig_num: Arc<AtomicI32>,
     notice: &mut Option<NoticeRun>,

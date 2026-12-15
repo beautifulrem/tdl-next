@@ -19,7 +19,7 @@ use crate::output::{OutputConfig, write_json, write_stdout_line};
 use crate::prompt::prompt_password_cancellable;
 use crate::style::{Outcome, Paint, count};
 
-pub async fn run_backup(
+pub(super) async fn run_backup(
     args: BackupArgs,
     app: AppConfig,
     output: OutputConfig,
@@ -126,7 +126,7 @@ fn is_encrypted_backup_file(path: &Path) -> bool {
         .is_ok_and(|()| has_encrypted_backup_magic(&prefix))
 }
 
-pub async fn run_recover(
+pub(super) async fn run_recover(
     args: RecoverArgs,
     app: AppConfig,
     output: OutputConfig,

@@ -238,7 +238,7 @@ async fn prompt_non_tty_line(
 
 /// Prompts for a single line on `stderr` and reads from `stdin` (works in both PTY and pipe),
 /// aborting cooperatively when `cancel` is triggered or `Ctrl-C`/`Ctrl-D` is pressed.
-pub async fn prompt_line_cancellable(
+pub(crate) async fn prompt_line_cancellable(
     prompt: &str,
     cancel: &CancelToken,
     sig_num: &AtomicI32,
@@ -264,7 +264,7 @@ fn eof_error(what: &str) -> CliError {
 
 /// Prompts for a secret/password on `stderr` with terminal echo suppressed on TTYs,
 /// aborting cooperatively when `cancel` is triggered or `Ctrl-C`/`Ctrl-D` is pressed.
-pub async fn prompt_password_cancellable(
+pub(crate) async fn prompt_password_cancellable(
     prompt: &str,
     cancel: &CancelToken,
     sig_num: &AtomicI32,
@@ -276,7 +276,7 @@ pub async fn prompt_password_cancellable(
 
 /// Prompts for a `[y/N]` confirmation on `stderr`, returning `Ok(None)` on end of input
 /// (`Ctrl-D` or a closed pipe) and aborting cooperatively when `cancel` is triggered.
-pub async fn prompt_confirm_or_eof_cancellable(
+pub(crate) async fn prompt_confirm_or_eof_cancellable(
     prompt: &str,
     cancel: &CancelToken,
     sig_num: &AtomicI32,
@@ -292,7 +292,7 @@ pub async fn prompt_confirm_or_eof_cancellable(
 
 /// Prompts for a `[y/N]` confirmation on `stderr`, answering no on an empty answer or end of
 /// input and aborting cooperatively when `cancel` is triggered.
-pub async fn prompt_confirm_cancellable(
+pub(crate) async fn prompt_confirm_cancellable(
     prompt: &str,
     cancel: &CancelToken,
     sig_num: &AtomicI32,
@@ -383,7 +383,7 @@ fn select_tdata_tty(
 }
 
 /// Interactive account selector for Telegram Desktop `tdata` import with cooperative cancellation.
-pub async fn select_tdata_account_cancellable(
+pub(crate) async fn select_tdata_account_cancellable(
     accounts: &[TdataAccountSummary],
     cancel: &CancelToken,
     sig_num: &AtomicI32,
@@ -458,7 +458,7 @@ fn parse_tdata_account_answer(
 }
 
 /// Renders QR login tokens smoothly in place on `stderr` without entering alternate screen.
-pub struct QrTerminalRenderer {
+pub(crate) struct QrTerminalRenderer {
     is_tty: bool,
     color: bool,
     prev_lines: usize,
@@ -478,7 +478,7 @@ impl std::fmt::Debug for QrTerminalRenderer {
 }
 
 impl QrTerminalRenderer {
-    pub fn new(is_tty: bool) -> Self {
+    pub(crate) fn new(is_tty: bool) -> Self {
         let vt_tty = is_tty && term_supports_ansi_cursor();
         Self {
             is_tty: vt_tty,
@@ -490,12 +490,12 @@ impl QrTerminalRenderer {
     }
 
     /// Enables black-on-white ANSI styling for scannable contrast on dark terminals.
-    pub fn with_color(mut self, color: bool) -> Self {
+    pub(crate) fn with_color(mut self, color: bool) -> Self {
         self.color = color && self.is_tty;
         self
     }
 
-    pub fn render_url(&mut self, login_url: &str) -> Result<(), CliError> {
+    pub(crate) fn render_url(&mut self, login_url: &str) -> Result<(), CliError> {
         crate::connecting::retire();
         if self.is_tty && self.cursor.is_none() {
             self.cursor = Some(CursorHideGuard::new(true));
@@ -543,7 +543,7 @@ impl QrTerminalRenderer {
         Ok(())
     }
 
-    pub fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         if self.is_tty && self.prev_lines > 0 {
             let mut err = io::stderr().lock();
             let _ = write!(

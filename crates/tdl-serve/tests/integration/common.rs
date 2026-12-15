@@ -12,7 +12,7 @@ use tempfile::tempdir;
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 
-pub async fn setup_engine(
+pub(crate) async fn setup_engine(
     cluster: &MockTelegramCluster,
     app: AppConfig,
 ) -> (tempfile::TempDir, EngineHandle, Arc<GrammersBackend>) {
@@ -53,7 +53,7 @@ pub async fn setup_engine(
     (tmp, engine, backend)
 }
 
-pub fn test_serve_config() -> ServeConfig {
+pub(crate) fn test_serve_config() -> ServeConfig {
     ServeConfig {
         bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
         allow_non_loopback: false,
@@ -62,7 +62,7 @@ pub fn test_serve_config() -> ServeConfig {
     }
 }
 
-pub fn make_entry(
+pub(crate) fn make_entry(
     dialog_id: i64,
     message_id: i32,
     file_name: &str,
@@ -87,7 +87,9 @@ pub fn make_entry(
     }
 }
 
-pub async fn read_http_response_head_and_prefix(sock: &mut TcpStream) -> (String, usize, Vec<u8>) {
+pub(crate) async fn read_http_response_head_and_prefix(
+    sock: &mut TcpStream,
+) -> (String, usize, Vec<u8>) {
     let mut raw = Vec::new();
     let mut buf = [0u8; 4096];
     let header_end = loop {
@@ -118,7 +120,7 @@ pub async fn read_http_response_head_and_prefix(sock: &mut TcpStream) -> (String
 }
 
 /// Plain-HTTP test client; reqwest is built with `rustls-no-provider`, so ring is installed first.
-pub fn http_client() -> reqwest::Client {
+pub(crate) fn http_client() -> reqwest::Client {
     let _ = rustls::crypto::ring::default_provider().install_default();
     reqwest::Client::builder()
         .no_proxy()

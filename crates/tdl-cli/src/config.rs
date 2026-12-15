@@ -16,7 +16,7 @@ use crate::exit_code::CliError;
 
 /// What a command needs from engine startup in [`bootstrap`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BootstrapPreset {
+pub(crate) enum BootstrapPreset {
     /// Transfers and chat queries: fails fast with `AuthError` when the namespace has no
     /// stored session, measures the configured NTP offset, and reconciles interrupted transfers.
     Transfer,
@@ -65,7 +65,10 @@ impl BootstrapPreset {
 /// `globals` already holds each flag or, when it is absent, its `TDLN_*` variable (clap
 /// reads both); the environment supplies only the variables that have no flag. `update`
 /// says the command is `tdln update`, the only one `TDLN_UPDATE_BASE_URL` redirects.
-pub async fn build_app_config(globals: &GlobalArgs, update: bool) -> Result<AppConfig, CliError> {
+pub(crate) async fn build_app_config(
+    globals: &GlobalArgs,
+    update: bool,
+) -> Result<AppConfig, CliError> {
     let get_env = |k: &str| std::env::var(k).ok();
     let mut app = build_app_config_with(globals, get_env)?;
     if should_detect_system_proxy(globals, get_env, update)?
@@ -228,18 +231,18 @@ fn parse_positive_api_id(raw: &str) -> Result<i32, CliError> {
 }
 
 /// Maximum time spent flushing storage and closing backend connections when exiting on `SIGINT`/`SIGTERM`.
-pub const SIGNAL_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
+pub(crate) const SIGNAL_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Active bootstrapped engine and backend handles for clean shutdown.
 #[derive(Debug)]
-pub struct BootstrappedEngine {
+pub(crate) struct BootstrappedEngine {
     pub engine: EngineHandle,
     pub backend: Arc<GrammersBackend>,
     pub app: AppConfig,
 }
 
 impl BootstrappedEngine {
-    pub async fn shutdown(self) -> Result<(), CliError> {
+    pub(crate) async fn shutdown(self) -> Result<(), CliError> {
         let Self {
             engine, backend, ..
         } = self;
@@ -250,7 +253,7 @@ impl BootstrappedEngine {
     }
 
     #[cfg(feature = "tui")]
-    pub async fn shutdown_bounded(self, timeout: Duration) -> Result<(), CliError> {
+    pub(crate) async fn shutdown_bounded(self, timeout: Duration) -> Result<(), CliError> {
         match tokio::time::timeout(timeout, self.shutdown()).await {
             Ok(res) => res,
             Err(_) => Ok(()),
@@ -260,7 +263,7 @@ impl BootstrappedEngine {
 
 /// Opens the engine for a command as `preset` describes. `cancel` stops startup
 /// and credential lock waits. Commands also pass it to individual operations.
-pub async fn bootstrap(
+pub(crate) async fn bootstrap(
     app: AppConfig,
     preset: BootstrapPreset,
     cancel: &CancelToken,

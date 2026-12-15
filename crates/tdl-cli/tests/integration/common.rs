@@ -90,7 +90,7 @@ const PROXY_VARS: [&str; 8] = [
 /// (`TDLN_PROXY`, `TDLN_POOL`, ...) and every proxy variable, sets `TDLN_DISABLE_KEYRING=1`
 /// so nothing reaches the OS keychain, and `TDLN_NO_UPDATE_CHECK=1` so a run on a terminal
 /// never asks GitHub for releases. Tests set what they need on top.
-pub fn scrub_env(cmd: &mut Command) -> &mut Command {
+pub(crate) fn scrub_env(cmd: &mut Command) -> &mut Command {
     for (key, _) in std::env::vars_os() {
         if key.to_str().is_some_and(|k| k.starts_with("TDLN_")) {
             cmd.env_remove(key);
@@ -104,14 +104,14 @@ pub fn scrub_env(cmd: &mut Command) -> &mut Command {
 }
 
 /// The `tdln` binary under test, run with a [`scrub_env`] environment.
-pub fn tdln_cmd() -> Command {
+pub(crate) fn tdln_cmd() -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_tdln"));
     scrub_env(&mut cmd);
     cmd
 }
 
 /// Authenticates `tdln` against a local [`MockTelegramCluster`] using `login -T code`.
-pub fn login_mock_cluster(cluster: &MockTelegramCluster, home: &Path, data_dir: &Path) {
+pub(crate) fn login_mock_cluster(cluster: &MockTelegramCluster, home: &Path, data_dir: &Path) {
     let endpoint = cluster.dc1_primary.addr.to_string();
     let dc_pem = cluster.dc_public_key_pem();
     let cdn_pem = cluster.cdn_public_key_pem();
@@ -144,7 +144,7 @@ pub fn login_mock_cluster(cluster: &MockTelegramCluster, home: &Path, data_dir: 
 
 /// Runs an embedded Python 3 PTY test script with [`PYTHON_PTY_PREAMBLE`] prepended.
 #[cfg(unix)]
-pub fn run_python_pty_script(script_body: &str, args: &[&str], label: &str) {
+pub(crate) fn run_python_pty_script(script_body: &str, args: &[&str], label: &str) {
     let full_script = format!("{PYTHON_PTY_PREAMBLE}\n{script_body}");
     // The script's `tdln` children inherit its environment.
     let mut cmd = Command::new("python3");

@@ -10,11 +10,11 @@ use ratatui::style::{Color, Modifier, Style};
 use crate::theme::TuiTheme;
 
 mod splash;
-pub use splash::splash_fits;
+pub(crate) use splash::splash_fits;
 use splash::{SPLASH_END, splash};
 
 /// Frame interval while an effect runs.
-pub const FRAME: Duration = Duration::from_millis(33);
+pub(crate) const FRAME: Duration = Duration::from_millis(33);
 
 const SCRAMBLE_GLYPHS: [char; 12] = ['▖', '▗', '▘', '▝', '▚', '▞', '▙', '▛', '▜', '▟', '▓', '▒'];
 
@@ -24,7 +24,7 @@ const FIREWORKS: f32 = 2000.0;
 
 /// Screen regions the in-app effects act on, recorded while the UI renders.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Regions {
+pub(crate) struct Regions {
     pub body: Rect,
     pub footer: Option<Rect>,
     pub brand: Option<Rect>,
@@ -32,7 +32,7 @@ pub struct Regions {
 
 /// Running effects and their clock.
 #[derive(Debug, Default)]
-pub struct Fx {
+pub(crate) struct Fx {
     /// In-app effects run only when the run loop enables them (not in tests, not with
     /// `--no-animation`).
     enabled: bool,
@@ -48,7 +48,7 @@ pub struct Fx {
 }
 
 impl Fx {
-    pub fn enable(&mut self) {
+    pub(crate) fn enable(&mut self) {
         self.enabled = true;
     }
 
@@ -57,7 +57,7 @@ impl Fx {
     }
 
     /// Advances the effect clock and retires finished effects.
-    pub fn advance(&mut self, dt: Duration) {
+    pub(crate) fn advance(&mut self, dt: Duration) {
         self.now += dt;
         let over = |start: &mut Option<Duration>, len: f32, now: Duration| {
             if start.is_some_and(|s| ms(now - s) >= len) {
@@ -71,32 +71,32 @@ impl Fx {
     }
 
     /// Starts the startup banner with its label, version and subtitle.
-    pub fn start_splash(&mut self, label: &str, version: &str, subtitle: &str) {
+    pub(crate) fn start_splash(&mut self, label: &str, version: &str, subtitle: &str) {
         self.splash = Some(self.now);
         self.banner_text = (label.into(), version.into(), subtitle.into());
     }
 
     /// Ends the splash at once.
-    pub fn skip_splash(&mut self) {
+    pub(crate) fn skip_splash(&mut self) {
         self.splash = None;
     }
 
     /// A scanline sweeps down the new view, decrypting it.
-    pub fn view_changed(&mut self) {
+    pub(crate) fn view_changed(&mut self) {
         if self.enabled && self.splash.is_none() {
             self.transition = Some(self.now);
         }
     }
 
     /// A new toast types itself in.
-    pub fn toast_shown(&mut self) {
+    pub(crate) fn toast_shown(&mut self) {
         if self.enabled {
             self.toast = Some(self.now);
         }
     }
 
     /// Celebrates a drained queue.
-    pub fn fireworks(&mut self) {
+    pub(crate) fn fireworks(&mut self) {
         if self.enabled {
             self.fireworks = Some(self.now);
         }
@@ -104,7 +104,7 @@ impl Fx {
 
     /// Called after each frame: starts the plasma when an empty state appeared and drops
     /// it when none is on screen.
-    pub fn end_frame(&mut self) {
+    pub(crate) fn end_frame(&mut self) {
         if self.plasma_wanted.replace(false) {
             if self.enabled && self.plasma.is_none() {
                 self.plasma = Some(self.now);
@@ -115,12 +115,12 @@ impl Fx {
     }
 
     /// Whether the startup banner is still on screen.
-    pub fn splash_showing(&self) -> bool {
+    pub(crate) fn splash_showing(&self) -> bool {
         self.splash.is_some()
     }
 
     /// Whether an effect needs frames at [`FRAME`] pace.
-    pub fn is_live(&self) -> bool {
+    pub(crate) fn is_live(&self) -> bool {
         self.splash.is_some()
             || self.transition.is_some()
             || self.toast.is_some()
@@ -129,7 +129,7 @@ impl Fx {
     }
 
     /// Paints running effects over the finished UI frame.
-    pub fn render(&self, buf: &mut Buffer, theme: &TuiTheme, regions: Regions) {
+    pub(crate) fn render(&self, buf: &mut Buffer, theme: &TuiTheme, regions: Regions) {
         if let Some(t) = self.age(self.transition) {
             scanline(buf, theme, regions.body, t / TRANSITION);
             if let Some(brand) = regions.brand {
@@ -150,7 +150,7 @@ impl Fx {
 
     /// Paints the empty-state plasma into the blank cells of `area`, keeping `keep` rows
     /// clear for the message.
-    pub fn plasma(&self, buf: &mut Buffer, theme: &TuiTheme, area: Rect, keep: (u16, u16)) {
+    pub(crate) fn plasma(&self, buf: &mut Buffer, theme: &TuiTheme, area: Rect, keep: (u16, u16)) {
         self.plasma_wanted.set(true);
         if let Some(t) = self.age(self.plasma) {
             plasma(buf, theme, area, keep, t / 1000.0);
@@ -162,7 +162,7 @@ impl Fx {
 /// tab, bars) takes the brand gradient by column, so the whole frame shares one light.
 /// Dimmed borders fade with their distance along the frame from a lit one, so an
 /// unfocused panel brightens into the joint it shares with the focused panel.
-pub fn rim_light(buf: &mut Buffer, theme: &TuiTheme) {
+pub(crate) fn rim_light(buf: &mut Buffer, theme: &TuiTheme) {
     if theme.gradient != crate::theme::Gradient::Rgb {
         return;
     }

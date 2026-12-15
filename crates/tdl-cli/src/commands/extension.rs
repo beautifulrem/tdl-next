@@ -11,7 +11,7 @@ use crate::output::{OutputConfig, write_json, write_stderr_line, write_stdout_li
 
 const DEPRECATION_NOTICE: &str = "Legacy Go `tdl` binary extensions are deprecated and unsigned binary execution is blocked in TDL Next for security (eliminating /tmp raw-session leaks and arbitrary code execution). Use native `tdln` commands (`--json`, `--jsonl`, `chat export`, `dl`, `up`, `forward`) or see `docs/migration.md`.";
 
-pub async fn run(
+pub(super) async fn run(
     args: ExtensionArgs,
     app: &AppConfig,
     output: OutputConfig,
@@ -226,7 +226,7 @@ async fn run_remove(
     Ok(CliExit::Ok)
 }
 
-pub async fn handle_external_subcommand(ext_args: &[OsString], app: &AppConfig) -> CliError {
+pub(super) async fn handle_external_subcommand(ext_args: &[OsString], app: &AppConfig) -> CliError {
     let cmd_name = ext_args
         .first()
         .and_then(|s| s.to_str())

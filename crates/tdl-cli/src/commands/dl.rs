@@ -59,7 +59,7 @@ struct ServeReadyJson {
     allowlist_count: usize,
 }
 
-pub async fn run(
+pub(super) async fn run(
     args: DownloadArgs,
     app: AppConfig,
     output: OutputConfig,

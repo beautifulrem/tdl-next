@@ -6,7 +6,7 @@ use crate::error::EngineError;
 const SNIFF_LIMIT: usize = 4096;
 
 /// Reads up to 4096 prefix bytes from `path` after verifying it is a regular non-symlink file.
-pub fn sniff_file_prefix(path: &Path) -> Result<Vec<u8>, EngineError> {
+pub(crate) fn sniff_file_prefix(path: &Path) -> Result<Vec<u8>, EngineError> {
     let p_str = path.display().to_string();
     let mut file = crate::disk::open_regular_file(path, "source")?;
     let mut buf = vec![0u8; SNIFF_LIMIT];
@@ -57,7 +57,7 @@ const MAGIC_PREFIXES: &[(&[u8], (&str, &str))] = &[
 
 /// Detects MIME type and preferred leading-dot file extension from magic bytes, falling back
 /// to `file_name_hint` only when magic bytes are ambiguous or generic.
-pub fn detect_mime_and_ext(
+pub(crate) fn detect_mime_and_ext(
     prefix: &[u8],
     file_name_hint: Option<&str>,
 ) -> (&'static str, &'static str) {
@@ -206,15 +206,15 @@ fn mime_has_prefix(mime: &str, prefix: &str) -> bool {
         .starts_with(prefix)
 }
 
-pub fn is_image_mime(mime: &str) -> bool {
+pub(crate) fn is_image_mime(mime: &str) -> bool {
     mime_has_prefix(mime, "image/")
 }
 
-pub fn is_video_mime(mime: &str) -> bool {
+pub(crate) fn is_video_mime(mime: &str) -> bool {
     mime_has_prefix(mime, "video/")
 }
 
-pub fn is_audio_mime(mime: &str) -> bool {
+pub(crate) fn is_audio_mime(mime: &str) -> bool {
     mime_has_prefix(mime, "audio/")
 }
 

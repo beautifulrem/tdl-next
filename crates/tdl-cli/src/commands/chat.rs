@@ -17,7 +17,7 @@ use crate::exit_code::{CliError, CliExit};
 use crate::output::{OutputConfig, write_json, write_stderr_line, write_stdout_line};
 use crate::style::{Ink, Outcome, Paint, count};
 
-pub async fn run(
+pub(super) async fn run(
     args: ChatArgs,
     app: AppConfig,
     output: OutputConfig,

@@ -19,7 +19,7 @@ pub fn generate_completion_bytes(shell: CompletionShell) -> Vec<u8> {
     buf
 }
 
-pub fn run(args: CompletionArgs) -> Result<(), CliError> {
+pub(super) fn run(args: CompletionArgs) -> Result<(), CliError> {
     let bytes = generate_completion_bytes(args.shell);
     write_stdout_bytes(&bytes)
 }

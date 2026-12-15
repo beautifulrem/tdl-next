@@ -15,7 +15,7 @@ use crate::output::{OutputConfig, write_json, write_stdout_line};
 use crate::prompt::prompt_confirm_or_eof_cancellable;
 use crate::style::{Outcome, Paint};
 
-pub async fn run(
+pub(crate) async fn run(
     args: UpdateArgs,
     app: AppConfig,
     output: OutputConfig,

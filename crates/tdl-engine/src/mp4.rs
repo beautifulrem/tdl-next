@@ -12,7 +12,7 @@ const VISUAL_FOURCCS: &[[u8; 4]] = &[
 
 /// Basic metadata extracted from an ISO-BMFF / MP4 video container.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Mp4Info {
+pub(crate) struct Mp4Info {
     pub duration_ms: u64,
     pub width: i32,
     pub height: i32,
@@ -72,13 +72,13 @@ struct BoxHeader {
 }
 
 /// Parses ISO-BMFF/MP4 video duration and dimensions from a regular non-symlink file.
-pub fn parse_mp4_info_path(path: &Path) -> Result<Mp4Info, EngineError> {
+pub(crate) fn parse_mp4_info_path(path: &Path) -> Result<Mp4Info, EngineError> {
     let mut file = crate::disk::open_regular_file(path, "MP4 source")?;
     parse_mp4_info(&mut file)
 }
 
 /// Parses ISO-BMFF/MP4 video duration and dimensions using streaming `Seek`-based box traversal.
-pub fn parse_mp4_info<R: Read + Seek>(reader: &mut R) -> Result<Mp4Info, EngineError> {
+pub(crate) fn parse_mp4_info<R: Read + Seek>(reader: &mut R) -> Result<Mp4Info, EngineError> {
     let file_len = reader.seek(SeekFrom::End(0))?;
     if file_len < 8 {
         return Err(EngineError::InvalidInput(

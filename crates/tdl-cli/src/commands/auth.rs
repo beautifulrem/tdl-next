@@ -36,7 +36,7 @@ struct LoginJsonSummary {
     method: &'static str,
 }
 
-pub async fn run_login(
+pub(super) async fn run_login(
     mut args: LoginArgs,
     app: AppConfig,
     output: OutputConfig,
@@ -307,7 +307,7 @@ async fn run_login_qr(
     emit_login_summary(&info, "qr", "", output)
 }
 
-pub async fn run_account(
+pub(super) async fn run_account(
     args: AccountArgs,
     app: AppConfig,
     output: OutputConfig,
@@ -337,7 +337,7 @@ pub async fn run_account(
     }
 }
 
-pub async fn run_logout(
+pub(super) async fn run_logout(
     args: LogoutArgs,
     app: AppConfig,
     output: OutputConfig,

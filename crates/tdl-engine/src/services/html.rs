@@ -16,7 +16,9 @@ struct StackFrame {
 /// `<code>`, `<pre>` (including `<pre language="...">` and `<pre><code class="language-...">`),
 /// `<a href="...">` (including `tg://user?id=<i64>`), `<blockquote>` / `<blockquote expandable>`,
 /// `<tg-spoiler>` / `<span class="tg-spoiler">`, `<br>`, and standard HTML entities.
-pub fn parse_telegram_html(input: &str) -> Result<(String, Vec<MessageEntityData>), EngineError> {
+pub(crate) fn parse_telegram_html(
+    input: &str,
+) -> Result<(String, Vec<MessageEntityData>), EngineError> {
     let mut text = String::with_capacity(input.len());
     let mut utf16_len: usize = 0;
     let mut stack: Vec<StackFrame> = Vec::new();

@@ -161,7 +161,7 @@ fn render_doctor_text(
     paint.fields(&text)
 }
 
-pub async fn run(
+pub(super) async fn run(
     args: DoctorArgs,
     app: AppConfig,
     output: OutputConfig,

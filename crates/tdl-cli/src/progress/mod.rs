@@ -77,7 +77,7 @@ impl Drop for InlineCursorGuard {
 
 /// Background inline progress consumer subscribed to `EngineHandle::subscribe()`.
 #[derive(Debug)]
-pub struct InlineProgressTask {
+pub(crate) struct InlineProgressTask {
     tty_inline: bool,
     stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
     join: Option<tokio::task::JoinHandle<()>>,
@@ -141,7 +141,7 @@ impl ProgressDisplay {
 }
 
 impl InlineProgressTask {
-    pub fn spawn(
+    pub(crate) fn spawn(
         engine: EngineHandle,
         output: OutputConfig,
         opts: InlineRenderOptions,
@@ -236,7 +236,7 @@ impl InlineProgressTask {
         }
     }
 
-    pub async fn finish(mut self) {
+    pub(crate) async fn finish(mut self) {
         if let Some(tx) = self.stop_tx.take() {
             let _ = tx.send(());
         }

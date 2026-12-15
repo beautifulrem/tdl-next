@@ -16,7 +16,7 @@ use zeroize::Zeroizing;
 
 /// A proxy found on this machine.
 #[derive(Clone, PartialEq, Eq)]
-pub struct DetectedProxy {
+pub(crate) struct DetectedProxy {
     /// Normalized URL (`http://host:port` or `socks5://host:port`). It keeps any
     /// `user:pass@`, so only its credential-free endpoint is ever shown.
     pub url: Zeroizing<String>,
@@ -37,7 +37,7 @@ impl fmt::Debug for DetectedProxy {
 static ACTIVE: Mutex<Option<DetectedProxy>> = Mutex::new(None);
 
 /// The system proxy this process picked up (with any credentials stripped), if any.
-pub fn active() -> Option<DetectedProxy> {
+pub(crate) fn active() -> Option<DetectedProxy> {
     ACTIVE
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -67,7 +67,7 @@ const ENV_KEYS: [&str; 6] = [
 ];
 
 /// Looks for a usable proxy in `get_env`, then in the OS settings when `probe_os` is set.
-pub fn detect<F>(get_env: F, probe_os: bool) -> Option<DetectedProxy>
+pub(crate) fn detect<F>(get_env: F, probe_os: bool) -> Option<DetectedProxy>
 where
     F: Fn(&str) -> Option<String>,
 {
@@ -113,7 +113,7 @@ pub(crate) async fn detect_process_async() -> Option<DetectedProxy> {
 
 /// Turns `host:port`, `http://host:port/`, `socks://host:port` and friends into a URL
 /// [`tdl_protocol::ProxyConfig::from_url`] accepts; `None` for anything unusable.
-pub fn normalize(raw: &str) -> Option<String> {
+pub(crate) fn normalize(raw: &str) -> Option<String> {
     let raw = raw.trim().trim_end_matches('/');
     if raw.is_empty() {
         return None;

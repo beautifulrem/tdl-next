@@ -26,7 +26,7 @@ use crate::error::EngineError;
 pub const NOTICE_STATE_FILE: &str = "update-check.json";
 
 /// Boolean variable that turns update checks and notices off.
-pub const NO_UPDATE_CHECK_ENV: &str = "TDLN_NO_UPDATE_CHECK";
+pub(super) const NO_UPDATE_CHECK_ENV: &str = "TDLN_NO_UPDATE_CHECK";
 
 // Cache writes are normally a single rename. A stuck writer must not
 // keep an interactive command or a closing TUI waiting indefinitely.
@@ -273,7 +273,7 @@ fn same_version(a: Option<&str>, b: &str) -> bool {
 
 /// Whether `latest` is a stable release newer than `current`. Pre-release tags never count,
 /// build metadata is ignored, and an unparsable `current` is never nagged.
-pub fn is_newer_stable(current: &str, latest: &str) -> bool {
+pub(super) fn is_newer_stable(current: &str, latest: &str) -> bool {
     let Ok(latest) = semver::Version::parse(super::strip_v_prefix(latest)) else {
         return false;
     };

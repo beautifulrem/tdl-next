@@ -53,7 +53,7 @@ async fn build_tui_config(args: TuiArgs, app: &AppConfig, output: OutputConfig) 
     }
 }
 
-pub async fn run(
+pub(super) async fn run(
     args: TuiArgs,
     app: AppConfig,
     output: OutputConfig,

@@ -224,6 +224,6 @@ fn render_laser_and_sparks(
 }
 
 /// Whether the screen is big enough for the splash.
-pub fn splash_fits(area: Rect) -> bool {
+pub(crate) fn splash_fits(area: Rect) -> bool {
     area.width >= SPLASH_MIN.0 && area.height >= SPLASH_MIN.1
 }

@@ -13,7 +13,7 @@ use super::{UPDATE_REPO_NAME, UPDATE_REPO_OWNER};
 
 /// The variable that names the install channel. The npm launcher and the Docker images set
 /// it; a packager may set it too. Unknown values fall back to detection from the path.
-pub const INSTALL_CHANNEL_ENV: &str = "TDLN_INSTALL_CHANNEL";
+pub(super) const INSTALL_CHANNEL_ENV: &str = "TDLN_INSTALL_CHANNEL";
 
 /// The npm package that ships `tdln`.
 const NPM_PACKAGE: &str = "tdl-next";
