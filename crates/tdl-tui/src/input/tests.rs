@@ -265,7 +265,7 @@ fn chats_reload_key_reloads_media_when_media_pane_focused_and_dialogs_otherwise(
     );
     app.command_not_sent(command, false);
     let chat = &app.chats.dialogs[0];
-    assert!(chat.loaded && !chat.loading);
+    assert!(chat.loaded && chat.loading_before.is_none());
     assert_eq!(chat.next_before, Some(17));
 }
 

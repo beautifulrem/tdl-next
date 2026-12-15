@@ -48,7 +48,7 @@ impl TuiApp {
             self.chats.media_goal = None;
             return None;
         };
-        if entry.loading {
+        if entry.loading_before.is_some() {
             return None;
         }
         if !entry.loaded
@@ -61,7 +61,7 @@ impl TuiApp {
         }
         let before = entry.next_before?;
         let peer = entry.dialog.peer.clone();
-        self.dialog_mut(&peer)?.loading = true;
+        self.dialog_mut(&peer)?.loading_before = Some(before);
         Some(UiCommand::LoadChatMedia {
             peer,
             is_forum: false,
@@ -80,10 +80,10 @@ impl TuiApp {
         let Some(entry) = self.dialog_mut(&peer) else {
             return;
         };
-        if before != 0 && (!entry.loading || entry.next_before != Some(before)) {
+        if before != 0 && entry.loading_before != Some(before) {
             return;
         }
-        entry.loading = false;
+        entry.loading_before = None;
         if before == 0
             && entry.loaded
             && let Some(reason) = &error

@@ -76,7 +76,7 @@ fn keybindings_mouse_help_filter_chats_and_accounts_interactions() {
     app.handle_key(key(KeyCode::Char('k')));
     assert_eq!(app.chats.selected, 0);
     app.handle_key(key(KeyCode::Char('l')));
-    assert!(app.chats.dialogs[0].loading);
+    assert!(app.chats.dialogs[0].loading_before.is_some());
     assert!(app.handle_key(key(KeyCode::Char('d'))).is_none());
     assert!(app.handle_key(key(KeyCode::Enter)).is_none());
     let mut fresh = app.chats.dialogs[0].messages.clone();
@@ -225,10 +225,10 @@ fn chats_enter_ignores_duplicate_when_loading_and_tasks_loaded_syncs_snapshots()
     let mut app = seed_rich_app(TuiTheme::from_mode(TuiColorMode::Color));
     app.set_view(TuiView::Chats);
 
-    // First Enter triggers LoadChatMedia and sets entry.loading = true.
+    // First Enter triggers LoadChatMedia and requests the first page.
     let first = app.handle_key(key(KeyCode::Enter));
     assert!(matches!(first, Some(UiCommand::LoadChatMedia { .. })));
-    assert!(app.chats.dialogs[0].loading);
+    assert!(app.chats.dialogs[0].loading_before.is_some());
 
     // Second Enter while still loading must not emit duplicate LoadChatMedia.
     let second = app.handle_key(key(KeyCode::Enter));

@@ -152,7 +152,7 @@ fn media_empty_state(
         let hint = kit::key_hints(theme, &[("Enter", "open the selected chat")], w).centered();
         return Some(("Pick a chat to see its files.".to_string(), hint));
     };
-    if entry.loading && !entry.loaded {
+    if entry.loading_before.is_some() && !entry.loaded {
         let headline = format!("{} Loading messages…", tdl_core::brand::spinner(ticks));
         return Some((headline, Line::default()));
     }
@@ -200,7 +200,7 @@ fn draw_media(
         return (None, 0);
     };
 
-    let fetching = entry.loading || app.scanning_media(entry);
+    let fetching = entry.loading_before.is_some() || app.scanning_media(entry);
     let filtered = !app.chats.media_filter_query.trim().is_empty();
     let list_area = draw_media_status(frame, app, inner, entry, fetching, filtered);
 
@@ -279,7 +279,15 @@ fn draw_media_status(
         list_area.y += 1;
         list_area.height -= 1;
     }
-    let (status, style) = if let Some(error) = &entry.error {
+    let (status, style) = if entry.loading_before == Some(0) {
+        (
+            format!(
+                "{} Refreshing messages…",
+                tdl_core::brand::spinner(app.ticks)
+            ),
+            theme.accent,
+        )
+    } else if let Some(error) = &entry.error {
         (
             format!("↓ retry · {}", sanitize_single_line(error)),
             theme.err,
@@ -394,7 +402,7 @@ mod tests {
             scanned: 0,
             next_before: None,
             loaded: false,
-            loading: false,
+            loading_before: None,
             error: None,
         };
 

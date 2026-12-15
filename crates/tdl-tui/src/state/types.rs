@@ -148,7 +148,8 @@ pub struct ChatEntry {
     /// Exclusive history cursor. None after the last page.
     pub next_before: Option<i32>,
     pub loaded: bool,
-    pub loading: bool,
+    /// Cursor of the in-flight request. Zero refreshes the first page.
+    pub loading_before: Option<i32>,
     pub error: Option<String>,
 }
 

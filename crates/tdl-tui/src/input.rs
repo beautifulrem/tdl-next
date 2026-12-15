@@ -74,7 +74,7 @@ impl TuiApp {
                 && !self.chats.media_filter_query.trim().is_empty()
             {
                 let entry = self.selected_chat()?;
-                if !entry.loaded && !entry.loading {
+                if !entry.loaded && entry.loading_before.is_none() {
                     return self.reload_selected_chat_media();
                 }
                 let peer = entry.dialog.peer.clone();
@@ -433,10 +433,10 @@ impl TuiApp {
     fn reload_selected_chat_media(&mut self) -> Option<UiCommand> {
         let (peer, is_forum) = self
             .selected_chat()
-            .filter(|d| !d.loading)
+            .filter(|d| d.loading_before.is_none())
             .map(|d| (d.dialog.peer.clone(), d.dialog.is_forum))?;
         if let Some(entry) = self.dialog_mut(&peer) {
-            entry.loading = true;
+            entry.loading_before = Some(0);
         }
         let wanted = if self.chats.media_filter_query.trim().is_empty() {
             1
@@ -488,7 +488,7 @@ impl TuiApp {
         }
         let dialogs = self.filtered_dialogs();
         let entry = dialogs.get(self.chats.selected)?;
-        if !entry.loaded || entry.loading {
+        if !entry.loaded || entry.loading_before == Some(0) {
             return None;
         }
         let msg = self.filtered_media(entry).nth(self.chats.media_selected)?;

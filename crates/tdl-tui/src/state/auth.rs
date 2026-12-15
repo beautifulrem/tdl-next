@@ -99,7 +99,7 @@ impl TuiApp {
             self.clear_auth_modal();
             self.chats.dialogs_error = None;
             for d in &mut self.chats.dialogs {
-                d.loading = false;
+                d.loading_before = None;
             }
         }
         self.set_status(false, status);

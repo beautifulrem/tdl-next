@@ -244,7 +244,7 @@ fn seed_rich_app(theme: TuiTheme) -> TuiApp {
             scanned: 0,
             next_before: None,
             loaded: true,
-            loading: false,
+            loading_before: None,
             error: None,
         },
         ChatEntry {
@@ -262,7 +262,7 @@ fn seed_rich_app(theme: TuiTheme) -> TuiApp {
             scanned: 0,
             next_before: None,
             loaded: false,
-            loading: false,
+            loading_before: None,
             error: None,
         },
     ];

@@ -417,7 +417,7 @@ fn logout_failed_and_tdata_imported_clear_quiesced_loading_flags() {
         scanned: 0,
         next_before: None,
         loaded: false,
-        loading: true,
+        loading_before: Some(0),
         error: None,
     });
 
@@ -426,11 +426,11 @@ fn logout_failed_and_tdata_imported_clear_quiesced_loading_flags() {
         message: "Logout failed: not found".to_string(),
     });
     assert!(!app.chats.dialogs_loading);
-    assert!(!app.chats.dialogs[0].loading);
+    assert!(app.chats.dialogs[0].loading_before.is_none());
     assert!(app.status.as_ref().is_some_and(|s| s.is_error));
 
     // Re-mark chat loading, then deliver TdataImported and verify loading is cleared.
-    app.chats.dialogs[0].loading = true;
+    app.chats.dialogs[0].loading_before = Some(0);
     app.auth.pending = Some(1);
     app.apply_worker_update(WorkerUpdate::TdataImported {
         req_id: 1,
@@ -450,5 +450,5 @@ fn logout_failed_and_tdata_imported_clear_quiesced_loading_flags() {
             },
         },
     });
-    assert!(!app.chats.dialogs[0].loading);
+    assert!(app.chats.dialogs[0].loading_before.is_none());
 }

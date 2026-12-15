@@ -194,6 +194,8 @@ fn scrolling_media_keeps_cached_rows_and_retries_the_same_cursor() {
         frame.contains("Loading older") && frame.contains("#10"),
         "{frame}"
     );
+    assert!(matches!(app.handle_key(key(KeyCode::Char('d'))),
+        Some(UiCommand::StartMediaDownload {message,..}) if message.id == 10));
     app.apply_worker_update(update(10, vec![], Some("offline".into())));
     assert_eq!(app.chats.dialogs[0].next_before, Some(10));
     assert!(matches!(app.handle_key(key(KeyCode::Char('d'))),
@@ -217,7 +219,7 @@ fn scrolling_media_keeps_cached_rows_and_retries_the_same_cursor() {
         Some(UiCommand::LoadChatMedia { before: 7, .. })
     ));
     app.apply_worker_update(update(10, vec![], None));
-    assert!(app.chats.dialogs[0].loading);
+    assert_eq!(app.chats.dialogs[0].loading_before, Some(7));
     app.apply_worker_update(update(7, vec![older], None));
     assert!(app.chats.dialogs[0].next_before.is_none());
     assert!(app.handle_key(key(KeyCode::Down)).is_none());

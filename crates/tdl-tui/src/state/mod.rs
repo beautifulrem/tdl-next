@@ -172,7 +172,7 @@ impl TuiApp {
             UiCommand::LoadChatMedia { peer, .. } => {
                 self.chats.media_goal = None;
                 if let Some(entry) = self.dialog_mut(&peer) {
-                    entry.loading = false;
+                    entry.loading_before = None;
                 }
             }
             cmd if cmd.auth_req_id().is_some() => {
@@ -298,7 +298,12 @@ impl TuiApp {
                 })
             }
             TuiView::Chats => {
-                self.chats.dialogs_loading || self.chats.dialogs.iter().any(|d| d.loading)
+                self.chats.dialogs_loading
+                    || self
+                        .chats
+                        .dialogs
+                        .iter()
+                        .any(|d| d.loading_before.is_some())
             }
             _ => self.auth_pending(),
         }
@@ -399,7 +404,7 @@ impl TuiApp {
     fn logout_failed(&mut self, message: &str) {
         self.chats.dialogs_loading = false;
         for d in &mut self.chats.dialogs {
-            d.loading = false;
+            d.loading_before = None;
         }
         self.set_status(true, message);
     }
@@ -544,7 +549,7 @@ impl TuiApp {
                             scanned: 0,
                             next_before: None,
                             loaded: false,
-                            loading: false,
+                            loading_before: None,
                             error: None,
                         }
                     }
