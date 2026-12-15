@@ -10,8 +10,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use super::store::SecretStore;
 use super::{
-    KDF_ARGON2ID_PASSPHRASE, KDF_KEY_FILE_HKDF, SecretBackendKind, SecretBackendMode,
-    SecretBackendStatus, VAULT_HEADER_LEN, VAULT_MAGIC, VaultPayload,
+    KDF_ARGON2ID_PASSPHRASE, KDF_KEY_FILE_HKDF, VAULT_HEADER_LEN, VAULT_MAGIC, VaultPayload,
 };
 use crate::error::StorageError;
 use crate::fs_sec::{
@@ -132,7 +131,7 @@ impl SecretStore {
                 if legacy_hash == self.dir_hash16 {
                     None
                 } else {
-                    let legacy_aad = self.vault_aad_with_hash(&raw[0..41], &legacy_hash);
+                    let legacy_aad = Self::vault_aad_with_hash(&raw[0..41], &legacy_hash);
                     aead_open_chacha20(&key, nonce_bytes, &legacy_aad, ciphertext)
                 }
             })
@@ -244,86 +243,15 @@ impl SecretStore {
     }
 
     fn vault_aad(&self, header_prefix: &[u8]) -> Vec<u8> {
-        self.vault_aad_with_hash(header_prefix, &self.dir_hash16)
+        Self::vault_aad_with_hash(header_prefix, &self.dir_hash16)
     }
 
-    fn vault_aad_with_hash(&self, header_prefix: &[u8], dir_hash: &str) -> Vec<u8> {
+    fn vault_aad_with_hash(header_prefix: &[u8], dir_hash: &str) -> Vec<u8> {
         let mut aad = Vec::with_capacity(header_prefix.len() + dir_hash.len() + 16);
         aad.extend_from_slice(b"tdl-storage-vault-v1:");
         aad.extend_from_slice(dir_hash.as_bytes());
         aad.extend_from_slice(header_prefix);
         aad
-    }
-}
-
-pub(super) fn disabled_reason(
-    mode: SecretBackendMode,
-) -> Result<Option<&'static str>, StorageError> {
-    if mode == SecretBackendMode::EncryptedFileOnly {
-        return Ok(Some("configured for encrypted file vault"));
-    }
-    // Read like every boolean `TDLN_*` variable. Unknown or non-UTF-8 values are rejected:
-    // ignoring them would put secrets in the OS keychain the user asked to keep them out of.
-    let disabled_by_env = match std::env::var_os("TDLN_DISABLE_KEYRING") {
-        Some(raw) => {
-            let s = raw.into_string().map_err(|_| {
-                StorageError::Domain(tdl_core::CoreError::InvalidConfig(
-                    "invalid TDLN_DISABLE_KEYRING: value is not valid UTF-8".to_string(),
-                ))
-            })?;
-            if s.trim().is_empty() {
-                false
-            } else {
-                tdl_core::parse_env_bool(&s, "TDLN_DISABLE_KEYRING")?
-            }
-        }
-        None => false,
-    };
-    let empty_dbus = std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|v| v.is_empty());
-
-    Ok(if disabled_by_env {
-        Some("TDLN_DISABLE_KEYRING is set")
-    } else if empty_dbus {
-        Some("DBUS_SESSION_BUS_ADDRESS is empty (headless sandbox)")
-    } else {
-        None
-    })
-}
-
-pub(super) fn select_backend(
-    binding: Option<SecretBackendKind>,
-    disabled: Option<&str>,
-    read: impl FnOnce() -> Result<(), StorageError>,
-    write: impl FnOnce() -> Result<(), StorageError>,
-) -> Result<SecretBackendStatus, StorageError> {
-    let vault = |reason: String| SecretBackendStatus {
-        active_backend: SecretBackendKind::EncryptedFile,
-        keyring_probe_ok: false,
-        reason: Some(reason),
-    };
-    if let Some(reason) = disabled {
-        if binding == Some(SecretBackendKind::OsKeyring) {
-            return Err(StorageError::SecretStoreUnavailable(format!(
-                "this account uses the OS keyring, but {reason}. Restore keyring access and unset TDLN_DISABLE_KEYRING"
-            )));
-        }
-        return Ok(vault(reason.into()));
-    }
-    if binding == Some(SecretBackendKind::EncryptedFile) {
-        return Ok(vault("using the saved encrypted vault".into()));
-    }
-
-    // A bound keyring can still read an existing account without a default
-    // collection for new items. Never switch it on a transient failure.
-    let result = read().and_then(|()| if binding.is_none() { write() } else { Ok(()) });
-    match result {
-        Ok(()) => Ok(SecretBackendStatus {
-            active_backend: SecretBackendKind::OsKeyring,
-            keyring_probe_ok: true,
-            reason: None,
-        }),
-        Err(StorageError::SecretStoreUnavailable(reason)) if binding.is_none() => Ok(vault(reason)),
-        Err(err) => Err(err),
     }
 }
 
