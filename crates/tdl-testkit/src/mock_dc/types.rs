@@ -107,6 +107,7 @@ pub struct MockSentRecord {
     pub nosound_video: bool,
     pub force_file: bool,
     pub has_video_meta: bool,
+    pub supports_streaming: bool,
     pub has_audio_meta: bool,
     pub audio_duration_secs: Option<i32>,
     pub existing_media: bool,

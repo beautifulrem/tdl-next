@@ -181,6 +181,7 @@ async fn handle_send_media(
         nosound_video: flags.nosound_video,
         force_file: flags.force_file,
         has_video_meta: flags.has_video_meta,
+        supports_streaming: flags.supports_streaming,
         has_audio_meta: flags.has_audio_meta,
         audio_duration_secs: flags.audio_duration_secs,
         existing_media,
@@ -263,6 +264,7 @@ async fn handle_send_multi_media(
         nosound_video: flags.nosound_video,
         force_file: flags.force_file,
         has_video_meta: flags.has_video_meta,
+        supports_streaming: flags.supports_streaming,
         has_audio_meta: flags.has_audio_meta,
         audio_duration_secs: flags.audio_duration_secs,
         existing_media,
@@ -367,6 +369,7 @@ fn merge_media_flags(dst: &mut UploadedMediaFlags, src: UploadedMediaFlags) {
     dst.nosound_video |= src.nosound_video;
     dst.force_file |= src.force_file;
     dst.has_video_meta |= src.has_video_meta;
+    dst.supports_streaming |= src.supports_streaming;
     dst.has_audio_meta |= src.has_audio_meta;
     dst.audio_duration_secs = dst.audio_duration_secs.or(src.audio_duration_secs);
 }
@@ -550,7 +553,10 @@ fn inspect_tl_input_media(media: &tl::enums::InputMedia) -> (UploadedMediaFlags,
             };
             for attr in &doc.attributes {
                 match attr {
-                    tl::enums::DocumentAttribute::Video(_) => flags.has_video_meta = true,
+                    tl::enums::DocumentAttribute::Video(video) => {
+                        flags.has_video_meta = true;
+                        flags.supports_streaming = video.supports_streaming;
+                    }
                     tl::enums::DocumentAttribute::Audio(audio) => {
                         flags.has_audio_meta = true;
                         flags.audio_duration_secs = Some(audio.duration);

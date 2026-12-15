@@ -446,7 +446,7 @@ pub(super) fn prepare_upload_item(
                     duration_ms: info.duration_ms,
                     width: info.width,
                     height: info.height,
-                    supports_streaming: true,
+                    supports_streaming: info.supports_streaming,
                     round_message: false,
                 }),
                 None,

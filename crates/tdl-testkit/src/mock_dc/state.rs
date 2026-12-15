@@ -126,6 +126,7 @@ pub(super) struct UploadedMediaFlags {
     pub(super) nosound_video: bool,
     pub(super) force_file: bool,
     pub(super) has_video_meta: bool,
+    pub(super) supports_streaming: bool,
     pub(super) has_audio_meta: bool,
     pub(super) audio_duration_secs: Option<i32>,
 }

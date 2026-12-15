@@ -16,6 +16,7 @@ pub(crate) struct Mp4Info {
     pub duration_ms: u64,
     pub width: i32,
     pub height: i32,
+    pub supports_streaming: bool,
 }
 
 #[derive(Debug, Default)]
@@ -90,6 +91,8 @@ pub(crate) fn parse_mp4_info<R: Read + Seek>(reader: &mut R) -> Result<Mp4Info, 
     let mut state = Mp4ParseState::default();
     let mut pos = 0u64;
     let mut found_moov = false;
+    let mut found_mdat = false;
+    let mut supports_streaming = false;
 
     while pos < file_len {
         let Some(hdr) = read_box_header(reader, pos, file_len)? else {
@@ -97,9 +100,14 @@ pub(crate) fn parse_mp4_info<R: Read + Seek>(reader: &mut R) -> Result<Mp4Info, 
         };
         state.step_box()?;
 
-        if &hdr.box_type == b"moov" {
-            found_moov = true;
+        if &hdr.box_type == b"moov" && !found_moov {
             parse_moov(reader, hdr, &mut state)?;
+            found_moov = true;
+        } else if &hdr.box_type == b"mdat" && hdr.payload_start < hdr.box_end {
+            found_mdat = true;
+            supports_streaming = found_moov;
+        }
+        if found_moov && found_mdat {
             break;
         }
 
@@ -130,6 +138,7 @@ pub(crate) fn parse_mp4_info<R: Read + Seek>(reader: &mut R) -> Result<Mp4Info, 
         duration_ms,
         width,
         height,
+        supports_streaming,
     })
 }
 
@@ -558,6 +567,7 @@ mod tests {
         assert_eq!(
             info,
             Mp4Info {
+                supports_streaming: false,
                 duration_ms: 12_500,
                 width: 1920,
                 height: 1080,
@@ -570,6 +580,7 @@ mod tests {
         assert_eq!(
             info2,
             Mp4Info {
+                supports_streaming: false,
                 duration_ms: 3000,
                 width: 1280,
                 height: 720,
@@ -600,10 +611,17 @@ mod tests {
         let trak = make_box(b"trak", &[tkhd, mdia].concat());
         let moov = make_box(b"moov", &[mvhd, trak].concat());
         let full = [ftyp.clone(), moov].concat();
+        let fast_start = [full.clone(), make_box(b"mdat", &[1])].concat();
+        assert!(
+            parse_mp4_info(&mut Cursor::new(fast_start))
+                .expect("fast start")
+                .supports_streaming
+        );
         let info = parse_mp4_info(&mut Cursor::new(full)).expect("v1 mp4");
         assert_eq!(
             info,
             Mp4Info {
+                supports_streaming: false,
                 duration_ms: 45_000,
                 width: 640,
                 height: 480

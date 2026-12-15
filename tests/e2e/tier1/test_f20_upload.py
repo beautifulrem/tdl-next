@@ -196,6 +196,7 @@ def test_f20_t1_thumb_sidecar_pairing_and_mp4_metadata(
         assert sent["rpc"] == "messages.sendMedia"
         assert sent["has_thumb"] is True
         assert sent["has_video_meta"] is True
+        assert sent["supports_streaming"] is True
         assert len(cluster.state.uploaded_parts) == 2
         uploaded_shas = {
             sha256_bytes(reassemble_uploaded_parts(cluster, fid))

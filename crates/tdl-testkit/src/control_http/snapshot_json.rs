@@ -124,6 +124,7 @@ fn sent_record_to_json(rec: &MockSentRecord) -> Value {
         "nosound_video": rec.nosound_video,
         "force_file": rec.force_file,
         "has_video_meta": rec.has_video_meta,
+        "supports_streaming": rec.supports_streaming,
         "has_audio_meta": rec.has_audio_meta,
         "audio_duration_secs": rec.audio_duration_secs,
         "existing_media": rec.existing_media,
