@@ -55,55 +55,7 @@ pub async fn run(
     };
 
     if args.dry_run {
-        let (items, summary) = run_bootstrapped(
-            app,
-            BootstrapPreset::Preview,
-            sig_num,
-            |engine, _, cancel| async move { Box::pin(engine.preview_upload(opts, cancel)).await },
-        )
-        .await?;
-        if output.json || output.jsonl {
-            write_json(
-                &output,
-                &serde_json::json!({
-                    "dry_run": true,
-                    "dry_run_count": items.len(),
-                    "dry_run_items": items,
-                    "skipped_idempotent": summary.skipped_idempotent,
-                    "remove_requested": args.rm,
-                    "would_remove_count": summary.would_remove_files.len(),
-                    "would_remove_files": summary.would_remove_files.iter().map(|p|p.display().to_string()).collect::<Vec<_>>(),
-                    "restart": args.restart,
-                }),
-            )?;
-        } else {
-            for item in &items {
-                write_stdout_line(&tdl_core::text::sanitize_single_line(&format!(
-                    "dry-run: {} -> {} {} (batch {})",
-                    item.source_path.display(),
-                    item.target_peer_kind,
-                    item.target_peer_id,
-                    item.batch
-                )))?;
-            }
-            for path in &summary.would_remove_files {
-                write_stdout_line(&tdl_core::text::sanitize_single_line(&format!(
-                    "dry-run: would remove {}",
-                    path.display()
-                )))?;
-            }
-            write_stdout_line(&format!(
-                "dry-run: {} to upload, {} already uploaded{}",
-                items.len(),
-                summary.skipped_idempotent,
-                if args.rm {
-                    "; source removal requested"
-                } else {
-                    ""
-                }
-            ))?;
-        }
-        return Ok(CliExit::Ok);
+        return preview(opts, app, output, sig_num).await;
     }
 
     let summary =
@@ -159,5 +111,64 @@ pub async fn run(
         ))?;
     }
 
+    Ok(CliExit::Ok)
+}
+
+async fn preview(
+    opts: UploadOptions,
+    app: AppConfig,
+    output: OutputConfig,
+    sig_num: Arc<AtomicI32>,
+) -> Result<CliExit, CliError> {
+    let remove = opts.remove;
+    let restart = opts.restart;
+    let (items, summary) = run_bootstrapped(
+        app,
+        BootstrapPreset::Preview,
+        sig_num,
+        |engine, _, cancel| async move { Box::pin(engine.preview_upload(opts, cancel)).await },
+    )
+    .await?;
+    if output.json || output.jsonl {
+        write_json(
+            &output,
+            &serde_json::json!({
+                "dry_run": true,
+                "dry_run_count": items.len(),
+                "dry_run_items": items,
+                "skipped_idempotent": summary.skipped_idempotent,
+                "remove_requested": remove,
+                "would_remove_count": summary.would_remove_files.len(),
+                "would_remove_files": summary.would_remove_files.iter().map(|p|p.display().to_string()).collect::<Vec<_>>(),
+                "restart": restart,
+            }),
+        )?;
+    } else {
+        for item in &items {
+            write_stdout_line(&tdl_core::text::sanitize_single_line(&format!(
+                "dry-run: {} -> {} {} (batch {})",
+                item.source_path.display(),
+                item.target_peer_kind,
+                item.target_peer_id,
+                item.batch
+            )))?;
+        }
+        for path in &summary.would_remove_files {
+            write_stdout_line(&tdl_core::text::sanitize_single_line(&format!(
+                "dry-run: would remove {}",
+                path.display()
+            )))?;
+        }
+        write_stdout_line(&format!(
+            "dry-run: {} to upload, {} already uploaded{}",
+            items.len(),
+            summary.skipped_idempotent,
+            if remove {
+                "; source removal requested"
+            } else {
+                ""
+            }
+        ))?;
+    }
     Ok(CliExit::Ok)
 }

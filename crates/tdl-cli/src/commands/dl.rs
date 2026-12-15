@@ -106,70 +106,7 @@ pub async fn run(
     };
 
     if args.dry_run {
-        let (items, summary) = run_bootstrapped(
-            app,
-            BootstrapPreset::Preview,
-            sig_num,
-            |engine, _, cancel| async move {
-                Box::pin(engine.preview_download(opts, cancel)).await
-            },
-        )
-        .await?;
-        if output.json || output.jsonl {
-            write_json(
-                &output,
-                &serde_json::json!({
-                    "dry_run": true,
-                    "dry_run_count": items.len(),
-                    "dry_run_items": items,
-                    "skipped_existing": summary.skipped_existing,
-                    "skipped_filtered": summary.skipped_filtered,
-                    "skipped_deleted": summary.skipped_deleted,
-                    "deleted_ids": summary.deleted_ids,
-                    "failed": summary
-                        .failed
-                        .iter()
-                        .map(|(source, error)| {
-                            serde_json::json!({"source": source, "error": error})
-                        })
-                        .collect::<Vec<_>>(),
-                    "rewrite_ext": args.rewrite_ext,
-                    "overwrite": args.overwrite,
-                    "restart": args.restart,
-                }),
-            )?;
-        } else {
-            for item in &items {
-                let size = item
-                    .total_bytes
-                    .map(format_binary_bytes)
-                    .unwrap_or_else(|| "unknown size".to_string());
-                write_stdout_line(&tdl_core::text::sanitize_single_line(&format!(
-                    "dry-run: {}/{} -> {} ({size})",
-                    item.peer_id,
-                    item.message_id,
-                    item.destination.display()
-                )))?;
-            }
-            write_stdout_line(&format!(
-                "dry-run: {} to download, {} existing, {} filtered out, {} deleted, {} failed",
-                items.len(),
-                summary.skipped_existing,
-                summary.skipped_filtered,
-                summary.skipped_deleted,
-                summary.failed.len()
-            ))?;
-            for (source, error) in &summary.failed {
-                write_stdout_line(&tdl_core::text::sanitize_single_line(&format!(
-                    "dry-run failed: {source}: {error}"
-                )))?;
-            }
-        }
-        return Ok(if summary.failed.is_empty() {
-            CliExit::Ok
-        } else {
-            CliExit::General
-        });
+        return preview(opts, app, output, sig_num).await;
     }
 
     let summary =
@@ -186,6 +123,79 @@ pub async fn run(
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
     render_dl_summary_to(summary, output, &mut stdout, &mut stderr)
+}
+
+async fn preview(
+    opts: DownloadOptions,
+    app: AppConfig,
+    output: OutputConfig,
+    sig_num: Arc<AtomicI32>,
+) -> Result<CliExit, CliError> {
+    let rewrite_ext = opts.rewrite_ext;
+    let overwrite = opts.overwrite;
+    let restart = opts.restart;
+    let (items, summary) = run_bootstrapped(
+        app,
+        BootstrapPreset::Preview,
+        sig_num,
+        |engine, _, cancel| async move { Box::pin(engine.preview_download(opts, cancel)).await },
+    )
+    .await?;
+    if output.json || output.jsonl {
+        write_json(
+            &output,
+            &serde_json::json!({
+                "dry_run": true,
+                "dry_run_count": items.len(),
+                "dry_run_items": items,
+                "skipped_existing": summary.skipped_existing,
+                "skipped_filtered": summary.skipped_filtered,
+                "skipped_deleted": summary.skipped_deleted,
+                "deleted_ids": summary.deleted_ids,
+                "failed": summary
+                    .failed
+                    .iter()
+                    .map(|(source, error)| {
+                        serde_json::json!({"source": source, "error": error})
+                    })
+                    .collect::<Vec<_>>(),
+                "rewrite_ext": rewrite_ext,
+                "overwrite": overwrite,
+                "restart": restart,
+            }),
+        )?;
+    } else {
+        for item in &items {
+            let size = item
+                .total_bytes
+                .map(format_binary_bytes)
+                .unwrap_or_else(|| "unknown size".to_string());
+            write_stdout_line(&tdl_core::text::sanitize_single_line(&format!(
+                "dry-run: {}/{} -> {} ({size})",
+                item.peer_id,
+                item.message_id,
+                item.destination.display()
+            )))?;
+        }
+        write_stdout_line(&format!(
+            "dry-run: {} to download, {} existing, {} filtered out, {} deleted, {} failed",
+            items.len(),
+            summary.skipped_existing,
+            summary.skipped_filtered,
+            summary.skipped_deleted,
+            summary.failed.len()
+        ))?;
+        for (source, error) in &summary.failed {
+            write_stdout_line(&tdl_core::text::sanitize_single_line(&format!(
+                "dry-run failed: {source}: {error}"
+            )))?;
+        }
+    }
+    Ok(if summary.failed.is_empty() {
+        CliExit::Ok
+    } else {
+        CliExit::General
+    })
 }
 
 fn render_dl_summary_to<W1: Write, W2: Write>(
