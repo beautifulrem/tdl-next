@@ -196,6 +196,66 @@ impl Drop for ResumeSlotGuard {
     }
 }
 
+async fn resume_request(
+    c: &Ctx,
+    id: TransferId,
+) -> Result<Option<(String, KernelDownloadRequest)>, String> {
+    let task = c
+        .engine
+        .get_task(id)
+        .await
+        .map_err(|err| format!("Failed to load task {id}: {err}"))?
+        .ok_or_else(|| format!("Task {id} not found"))?;
+    if task.kind != TransferKind::Download {
+        let cmd = if task.kind == TransferKind::Upload {
+            "up"
+        } else {
+            "fwd"
+        };
+        return Err(format!(
+            "Resuming uploads/forwards from the TUI isn't supported (target chat is not stored); re-run the original `tdln {cmd}` command"
+        ));
+    }
+    // The download path claims Paused/Failed/Queued tasks itself; setting Queued eagerly would
+    // strand the task if validation fails before the claim.
+    if !matches!(
+        task.state,
+        TransferState::Paused | TransferState::Failed | TransferState::Queued
+    ) {
+        return Ok(None);
+    }
+    let name = task_name(&task);
+    let (Some(media), Some(dest)) = (task.media, task.destination) else {
+        return Err(format!(
+            "Cannot resume '{name}': missing media or destination"
+        ));
+    };
+    let base_dir = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    let rel = dest
+        .file_name()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("download.bin"));
+    Ok(Some((
+        name,
+        KernelDownloadRequest {
+            task_id: Some(task.id),
+            namespace: task.namespace,
+            media,
+            base_dir,
+            relative_path: rel,
+            create_base_dir: true,
+            overwrite: false,
+            restart: false,
+            pause_on_cancel: true,
+            takeout: None,
+        },
+    )))
+}
+
 /// Resumes a persisted `Paused`/`Failed` download; uploads and forwards are refused because
 /// their target chat is not stored with the task.
 pub(super) async fn resume_task(
@@ -213,93 +273,29 @@ pub(super) async fn resume_task(
     let Some(resume_slot) = op_guard.try_arm_resume(item_cancel.clone()) else {
         return;
     };
-    let task = match eng.get_task(id).await {
-        Ok(Some(task)) => task,
-        Ok(None) => {
+    let (name, request) = match resume_request(&c, id).await {
+        Ok(Some(ready)) => ready,
+        Ok(None) => return,
+        Err(message) => {
             drop(resume_slot);
             drop(op_guard);
-            c.banner(true, format!("Task {id} not found")).await;
-            return;
-        }
-        Err(err) => {
-            drop(resume_slot);
-            drop(op_guard);
-            c.banner(true, format!("Failed to load task {id}: {err}"))
-                .await;
+            c.banner(true, message).await;
             return;
         }
     };
-    if task.kind != TransferKind::Download {
-        let cmd = if task.kind == TransferKind::Upload {
-            "up"
-        } else {
-            "fwd"
-        };
-        let message = format!(
-            "Resuming uploads/forwards from the TUI isn't supported (target chat is not stored); re-run the original `tdln {cmd}` command"
-        );
-        drop(resume_slot);
-        drop(op_guard);
-        c.banner(true, message).await;
-        return;
-    }
-    // The download path claims Paused/Failed/Queued tasks itself; setting Queued eagerly would
-    // strand the task if validation fails before the claim.
-    if !matches!(
-        task.state,
-        TransferState::Paused | TransferState::Failed | TransferState::Queued
-    ) {
-        return;
-    }
-    let name = task_name(&task);
-    let (Some(media), Some(dest)) = (task.media, task.destination) else {
-        drop(resume_slot);
-        drop(op_guard);
-        c.banner(
-            true,
-            format!("Cannot resume '{name}': missing media or destination"),
-        )
-        .await;
-        return;
-    };
-    let base_dir = dest
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-        .to_path_buf();
-    let rel = dest
-        .file_name()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("download.bin"));
     if item_cancel.is_cancelled() {
         return;
     }
     c.banner(false, format!("Resumed '{name}'")).await;
     drop(op_guard);
-    let dl_res = eng
-        .resume_download(
-            KernelDownloadRequest {
-                task_id: Some(task.id),
-                namespace: task.namespace,
-                media,
-                base_dir,
-                relative_path: rel,
-                create_base_dir: true,
-                overwrite: false,
-                restart: false,
-                pause_on_cancel: true,
-                takeout: None,
-            },
-            item_cancel.clone(),
-        )
-        .await;
+    let dl_res = eng.resume_download(request, item_cancel.clone()).await;
     drop(resume_slot);
     if let Err(err) = dl_res
         && !err.is_canceled()
         && !item_cancel.is_cancelled()
         && !matches!(
             err,
-            tdl_engine::EngineError::InvalidState(tid, TransferState::Canceled) if tid == task.id
+            tdl_engine::EngineError::InvalidState(tid, TransferState::Canceled) if tid == id
         )
     {
         c.banner(true, format!("Download '{name}' failed: {err}"))

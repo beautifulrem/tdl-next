@@ -297,28 +297,16 @@ impl Worker {
     async fn on_command(&mut self, cmd: UiCommand) -> ControlFlow<()> {
         match cmd {
             UiCommand::Quit => return ControlFlow::Break(()),
-            UiCommand::RefreshTasks => {
-                self.request_refresh();
-            }
-            UiCommand::RefreshAll => {
-                self.spawn(|c| async move {
-                    c.send_snapshot().await;
-                    refresh_tasks_and_history(&c).await;
-                    refresh_accounts(&c).await;
-                });
-            }
+            UiCommand::RefreshTasks => self.request_refresh(),
+            UiCommand::RefreshAll => self.refresh_all(),
             UiCommand::SwitchNamespace(ns) => return self.switch_namespace(ns).await,
-            UiCommand::PauseTask(id) => {
-                self.spawn_task_control(id, TaskControlAction::Pause);
-            }
+            UiCommand::PauseTask(id) => self.spawn_task_control(id, TaskControlAction::Pause),
             UiCommand::ResumeTask(id) => {
                 let ticket = self.ctx.task_ops.enqueue(id);
                 let dl_cancel = self.ctx.ns_cancel.child_token();
                 self.spawn(move |c| commands::resume_task(c, ticket, dl_cancel, id));
             }
-            UiCommand::CancelTask(id) => {
-                self.spawn_task_control(id, TaskControlAction::Cancel);
-            }
+            UiCommand::CancelTask(id) => self.spawn_task_control(id, TaskControlAction::Cancel),
             UiCommand::LoadDialogs => {
                 self.spawn(|c| async move {
                     load_dialogs(&c).await;
@@ -341,20 +329,8 @@ impl Worker {
                     commands::start_media_download(c, dl_dir, dl_cancel, peer_title, message)
                 });
             }
-            UiCommand::RefreshNetworkMetrics => {
-                // Transfers in other processes only report progress through storage.
-                self.request_refresh();
-                self.spawn(|c| async move {
-                    refresh_network_metrics(&c).await;
-                });
-            }
-            UiCommand::RefreshNetworkDiagnostics => {
-                self.request_refresh();
-                let ntp = self.ntp.clone();
-                self.spawn(move |c| async move {
-                    refresh_network(&c, ntp.as_deref()).await;
-                });
-            }
+            UiCommand::RefreshNetworkMetrics => self.refresh_network(false),
+            UiCommand::RefreshNetworkDiagnostics => self.refresh_network(true),
             UiCommand::LoginCodeStart { req_id, phone } => {
                 self.spawn_login_code_start(req_id, phone);
             }
@@ -404,15 +380,38 @@ impl Worker {
                 return self.logout(Some(namespace), Some(revision)).await;
             }
             UiCommand::InstallUpdate { version } => self.install_update(version),
-            UiCommand::SkipUpdate { version } => {
-                if let Some(notifier) = self.update_notifier.clone() {
-                    self.update_tasks.spawn(async move {
-                        let _ = tokio::task::spawn_blocking(move || notifier.skip(&version)).await;
-                    });
-                }
-            }
+            UiCommand::SkipUpdate { version } => self.skip_update(version),
         }
         ControlFlow::Continue(())
+    }
+
+    fn refresh_all(&mut self) {
+        self.spawn(|c| async move {
+            c.send_snapshot().await;
+            refresh_tasks_and_history(&c).await;
+            refresh_accounts(&c).await;
+        });
+    }
+    fn refresh_network(&mut self, diagnostics: bool) {
+        // Transfers in other processes only report progress through storage.
+        self.request_refresh();
+        if diagnostics {
+            let ntp = self.ntp.clone();
+            self.spawn(move |c| async move {
+                refresh_network(&c, ntp.as_deref()).await;
+            });
+        } else {
+            self.spawn(|c| async move {
+                refresh_network_metrics(&c).await;
+            });
+        }
+    }
+    fn skip_update(&mut self, version: String) {
+        if let Some(notifier) = self.update_notifier.clone() {
+            self.update_tasks.spawn(async move {
+                let _ = tokio::task::spawn_blocking(move || notifier.skip(&version)).await;
+            });
+        }
     }
 
     /// Installs release `version` in the background, when this copy replaces itself.
