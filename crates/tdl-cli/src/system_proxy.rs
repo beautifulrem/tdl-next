@@ -271,10 +271,7 @@ fn push_unique_proxy(out: &mut Vec<String>, candidate: Option<String>) {
 /// Reads `ProxyEnable` / `ProxyServer` from `reg query` output in priority order
 /// (`socks`, `https`, `http`). `ProxyServer` is either `host:port` or
 /// per-protocol `http=a:1;https=b:2;socks=c:3`.
-#[cfg_attr(
-    all(not(windows), not(test)),
-    expect(dead_code, reason = "only the Windows backend calls it outside tests")
-)]
+#[cfg(any(test, windows))]
 fn parse_windows_reg(out: &str) -> Vec<String> {
     let value = |name: &str| {
         out.lines().find_map(|line| {
@@ -332,10 +329,7 @@ fn parse_windows_reg(out: &str) -> Vec<String> {
 }
 
 /// Reads SOCKS, HTTPS, and HTTP proxies (in priority order) from `scutil --proxy` output.
-#[cfg_attr(
-    all(not(target_os = "macos"), not(test)),
-    expect(dead_code, reason = "only the macOS backend calls it outside tests")
-)]
+#[cfg(any(test, target_os = "macos"))]
 fn parse_scutil(out: &str) -> Vec<String> {
     let value = |key: &str| {
         out.lines().find_map(|line| {
@@ -367,13 +361,7 @@ fn parse_scutil(out: &str) -> Vec<String> {
 
 /// Reads SOCKS, HTTPS, and HTTP proxies (in priority order) from
 /// `gsettings list-recursively org.gnome.system.proxy`.
-#[cfg_attr(
-    all(any(not(unix), target_os = "macos"), not(test)),
-    expect(
-        dead_code,
-        reason = "only the Linux/GNOME backend calls it outside tests"
-    )
-)]
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
 fn parse_gsettings(out: &str) -> Vec<String> {
     let value = |schema: &str, key: &str| {
         out.lines().find_map(|line| {
