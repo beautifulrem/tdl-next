@@ -1,0 +1,412 @@
+use super::download_known::KnownDownloadOutcome;
+use super::{
+    ClaimRequest, FinalizedDownload, KernelDownloadRequest, KernelDownloadResult, StagedDownload,
+    TransferKernel, now_unix_ms, resume, validate_existing_for_start,
+};
+use crate::disk::StagingPaths;
+use crate::engine::{ClaimTracker, EngineHandle, TaskControl};
+use crate::error::EngineError;
+use crate::events::EngineEvent;
+use crate::services::dl::BatchDestinations;
+use std::path::Path;
+use std::sync::Arc;
+use tdl_core::{ChunkBitmap, TransferId, TransferKind, TransferState, TransferTask};
+use tdl_storage::{TaskClaimPrecondition, TaskClaimSpec};
+
+async fn verify_download_paths(paths: &StagingPaths, overwrite: bool) -> Result<(), EngineError> {
+    let paths_check = paths.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), EngineError> {
+        let base = paths_check.final_path.base_dir();
+        let current_base = std::fs::canonicalize(base)
+            .map_err(|e| EngineError::from_io_with_path(base.display().to_string(), e))?;
+        if current_base != base || !current_base.is_dir() {
+            return Err(EngineError::UnsafePath(format!(
+                "download base '{}' changed while waiting for the transfer lock",
+                base.display()
+            )));
+        }
+        paths_check.final_path.reverify()?;
+        paths_check.part_path.reverify()?;
+        if !overwrite && paths_check.final_path.as_path().exists() {
+            return Err(EngineError::InvalidInput(format!(
+                "destination '{}' already exists and overwrite is disabled",
+                paths_check.final_path.as_path().display()
+            )));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| EngineError::Io(format!("verify download paths task panicked: {e}")))?
+}
+
+impl TransferKernel {
+    /// Executes a chunked download (known-size parallel or unknown-size streaming) with
+    /// crash-consistent `.part` staging, `ChunkBitmap` persistence, atomic rename, and
+    /// optional `--rewrite-ext` before persisting `Completed` and `transfer_history`.
+    pub(crate) async fn execute_download(
+        &self,
+        req: KernelDownloadRequest,
+        task_id: TransferId,
+        paths: StagingPaths,
+        rewrite_engine: Option<(&EngineHandle, &BatchDestinations)>,
+        ctrl: Arc<TaskControl>,
+        claim_tracker: Arc<ClaimTracker>,
+    ) -> Result<KernelDownloadResult, EngineError> {
+        let cancel = &ctrl.cancel;
+        let _destination_lock =
+            crate::disk::acquire_destination_lock(paths.final_path.as_path(), cancel).await?;
+        verify_download_paths(&paths, req.overwrite).await?;
+
+        let known_total = req.media.size;
+        let (_slot, mut task, ()) = self
+            .acquire_slot_and_claim(
+                ClaimRequest {
+                    initial_id: task_id,
+                    kind: TransferKind::Download,
+                    namespace: &req.namespace,
+                    restart: req.restart,
+                    known_total,
+                    destination: Some(paths.final_path.as_path().to_path_buf()),
+                    pause_on_cancel: req.pause_on_cancel,
+                },
+                &ctrl,
+                &claim_tracker,
+                || async {
+                    let mut spec = self
+                        .prepare_download_claim(&req, task_id, &paths, now_unix_ms())
+                        .await?;
+                    // Persist the --rewrite-ext decision with the claim so a later resume
+                    // re-applies it; a retry without rewrite clears the flag in the same
+                    // transaction (skipped entirely for a brand-new non-rewrite task).
+                    if rewrite_engine.is_some()
+                        || !matches!(spec.precondition, TaskClaimPrecondition::Absent)
+                    {
+                        spec.metadata_update = Some((
+                            format!("download_rewrite:{task_id}"),
+                            rewrite_engine.is_some().then(|| "true".to_string()),
+                        ));
+                    }
+                    Ok((spec, ()))
+                },
+            )
+            .await?;
+        let task_id = task.id;
+
+        let outcome = self
+            .stage_and_publish(&req, &mut task, &paths, rewrite_engine, cancel)
+            .await;
+
+        match outcome {
+            Ok(finalized) => {
+                if finalized.result.destination != paths.final_path.as_path() {
+                    self.pool.bus().emit(EngineEvent::TaskDestinationChanged {
+                        task_id,
+                        namespace: task.namespace.clone(),
+                        destination: Some(finalized.result.destination.clone()),
+                    });
+                }
+                if let Err(err) = self
+                    .persist_transition(
+                        task_id,
+                        TransferState::Running,
+                        &[],
+                        TransferState::Completed,
+                        None,
+                        None,
+                    )
+                    .await
+                {
+                    return Err(self
+                        .fail_task_and_emit(&mut task, err, &claim_tracker)
+                        .await);
+                }
+                claim_tracker.mark_settled(TransferState::Completed);
+                self.pool
+                    .bus()
+                    .emit_progress(finalized.final_progress, true);
+                Ok(finalized.result)
+            }
+            Err(EngineError::Canceled) => {
+                self.handle_transfer_cancel(
+                    &mut task,
+                    ctrl.effective_pause_on_cancel(req.pause_on_cancel),
+                    &claim_tracker,
+                )
+                .await
+            }
+            Err(err) => Err(self
+                .fail_task_and_emit(&mut task, err, &claim_tracker)
+                .await),
+        }
+    }
+
+    async fn stage_and_publish(
+        &self,
+        req: &KernelDownloadRequest,
+        task: &mut TransferTask,
+        paths: &StagingPaths,
+        rewrite_engine: Option<(&EngineHandle, &BatchDestinations)>,
+        cancel: &crate::CancelToken,
+    ) -> Result<FinalizedDownload, EngineError> {
+        let staged = match req.media.size {
+            Some(total) => match self
+                .run_known_size_download(req, task, paths, total, cancel)
+                .await?
+            {
+                KnownDownloadOutcome::Staged(staged) => staged,
+                KnownDownloadOutcome::SwitchToStream {
+                    location,
+                    refreshes_used,
+                } => {
+                    let mut stream_req = req.clone();
+                    stream_req.media.location = location;
+                    stream_req.media.size = None;
+                    self.run_unknown_size_download(&stream_req, task, paths, refreshes_used, cancel)
+                        .await?
+                }
+            },
+            None => {
+                self.run_unknown_size_download(req, task, paths, 0, cancel)
+                    .await?
+            }
+        };
+        // Publication can still fail after all bytes have reached staging.
+        let mut pre_complete = staged.final_progress.clone();
+        pre_complete.state = TransferState::Running;
+        self.pool.bus().emit_progress(pre_complete, true);
+        self.publish_download(staged, rewrite_engine, paths, req.overwrite, task)
+            .await
+    }
+
+    /// Publishes a completed `.part` file: plans `--rewrite-ext` against the staged bytes and
+    /// renames straight to the rewritten name while its reservation stays held, so a rewrite
+    /// failure never publishes or discards an unrevised destination.
+    async fn publish_download(
+        &self,
+        staged: StagedDownload,
+        engine: Option<(&EngineHandle, &BatchDestinations)>,
+        paths: &StagingPaths,
+        overwrite: bool,
+        task: &mut TransferTask,
+    ) -> Result<FinalizedDownload, EngineError> {
+        // Sniff the complete .part, never publish a temporary file at the unrewritten name.
+        let target = if let Some((engine, batch)) = engine {
+            let batch = Arc::clone(batch);
+            let paths = paths.clone();
+            let engine = engine.clone();
+            let planned = tokio::task::spawn_blocking(move || {
+                let target =
+                    crate::services::dl::rewrite::prepare_rewrite(&engine, &paths, overwrite)?;
+                let path = target
+                    .as_ref()
+                    .map_or(paths.final_path.as_path(), |t| t.0.as_path());
+                crate::services::dl::check_unique_destination(
+                    &mut batch.lock().unwrap_or_else(|p| p.into_inner()),
+                    path,
+                )?;
+                Ok::<_, EngineError>(target)
+            })
+            .await
+            .map_err(|e| EngineError::Io(format!("rewrite-ext task panicked: {e}")))
+            .and_then(|r| r);
+            match planned {
+                Ok(target) => target,
+                Err(err) => {
+                    staged.writer.close().await;
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
+        // Hold the reservation and OS lock until the disk writer publishes the new name.
+        let dest = if let Some(target) = target {
+            let dest = target.0.as_path().to_owned();
+            task.updated_at_ms = now_unix_ms();
+            if let Err(err) = self
+                .storage
+                .update_task_destination(task.id, Some(&dest), false, task.updated_at_ms)
+                .await
+            {
+                staged.writer.close().await;
+                return Err(err.into());
+            }
+            task.destination = Some(dest);
+            staged
+                .writer
+                .finalize_to(overwrite, staged.mtime, Some(Box::new(target)))
+                .await?
+        } else {
+            staged.writer.finalize(overwrite, staged.mtime).await?
+        };
+        Ok(FinalizedDownload {
+            result: KernelDownloadResult {
+                task_id: task.id,
+                destination: dest,
+                total_bytes: staged.final_progress.total_bytes,
+                resumed_bytes: staged.resumed_bytes,
+                mtime: staged.mtime,
+            },
+            final_progress: staged.final_progress,
+        })
+    }
+
+    pub(crate) async fn legacy_partial_matches(
+        &self,
+        id: TransferId,
+        path: &Path,
+    ) -> Result<bool, EngineError> {
+        // A shared, user-visible name and a matching length cannot establish
+        // ownership. Reconciliation also clears the CRC on a mismatch.
+        let Some((bitmap, Some(crc))) = self.storage.get_bitmap_with_crc(id).await? else {
+            return Ok(false);
+        };
+        if !bitmap.contains_range(0, bitmap.total_size().min(4096)) {
+            return Ok(false);
+        }
+        let path = path.to_owned();
+        tokio::task::spawn_blocking(move || {
+            tdl_storage::try_validate_part_for_resume(&path, &bitmap, Some(crc))
+        })
+        .await
+        .map_err(|e| EngineError::Io(format!("validate legacy partial: {e}")))?
+        .map_err(EngineError::from)
+    }
+
+    async fn prepare_download_claim(
+        &self,
+        req: &KernelDownloadRequest,
+        id: TransferId,
+        paths: &StagingPaths,
+        now_ms: i64,
+    ) -> Result<TaskClaimSpec, EngineError> {
+        let known_size = req.media.size.unwrap_or(0);
+        let existing = self.storage.get_task(id).await?;
+        validate_existing_for_start(
+            existing.as_ref(),
+            TransferKind::Download,
+            &req.namespace,
+            req.restart,
+        )?;
+        // The path was reserved before waiting for a task slot. A file
+        // outside our private naming scheme may have changed in the meantime.
+        let part = paths.part_path.as_path();
+        let legacy = !crate::disk::is_private_staging(id, part);
+        if legacy
+            && (existing.as_ref().is_none_or(|task| {
+                task.state.is_terminal() || task.staging_path.as_deref() != Some(part)
+            }) || !self.legacy_partial_matches(id, part).await?)
+        {
+            return Err(EngineError::UnsafePath(format!(
+                "legacy staging file '{}' changed while queued",
+                part.display()
+            )));
+        }
+        if !req.restart
+            && let Some(existing) = existing
+        {
+            return self
+                .resume_download_claim(req, existing, paths, legacy, now_ms)
+                .await;
+        }
+
+        let mut task = TransferTask::new(
+            req.namespace.clone(),
+            TransferKind::Download,
+            known_size,
+            now_ms,
+        );
+        task.id = id;
+        task.media = Some(req.media.clone());
+        task.destination = Some(paths.final_path.as_path().to_path_buf());
+        task.staging_path = Some(paths.part_path.as_path().to_path_buf());
+        Ok(TaskClaimSpec {
+            task,
+            restart: req.restart,
+            precondition: if req.restart {
+                TaskClaimPrecondition::Any
+            } else {
+                TaskClaimPrecondition::Absent
+            },
+            part_header_crc32: None,
+            metadata_update: None,
+            now_ms,
+        })
+    }
+
+    async fn resume_download_claim(
+        &self,
+        req: &KernelDownloadRequest,
+        mut existing: TransferTask,
+        paths: &StagingPaths,
+        legacy: bool,
+        now_ms: i64,
+    ) -> Result<TaskClaimSpec, EngineError> {
+        let id = existing.id;
+        let known_size = req.media.size.unwrap_or(0);
+        let precondition = TaskClaimPrecondition::Matches {
+            state: existing.state,
+            attempt: existing.attempt,
+            updated_at_ms: existing.updated_at_ms,
+        };
+        let (stored_bm, stored_crc) = self
+            .storage
+            .get_bitmap_with_crc(id)
+            .await?
+            .unwrap_or_else(|| (existing.bitmap.clone(), None));
+
+        let same_payload = existing.media.as_ref().is_some_and(|media| {
+            resume::same_download_payload(&media.location, &req.media.location)
+        });
+        let same_staging = existing.staging_path.as_deref() == Some(paths.part_path.as_path());
+
+        existing.media = Some(req.media.clone());
+        existing.destination = Some(paths.final_path.as_path().to_path_buf());
+        existing.staging_path = Some(paths.part_path.as_path().to_path_buf());
+        existing.updated_at_ms = now_ms;
+
+        let resume_valid = if known_size == 0
+            || !same_payload
+            || !same_staging
+            || stored_bm.total_size() != known_size
+        {
+            false
+        } else if legacy {
+            true
+        } else {
+            let part_path = paths.part_path.as_path().to_path_buf();
+            let bm_check = stored_bm.clone();
+            tokio::task::spawn_blocking(move || {
+                tdl_storage::try_validate_part_for_resume(&part_path, &bm_check, stored_crc)
+                    .map_err(|e| {
+                        if e.kind() == std::io::ErrorKind::InvalidInput {
+                            EngineError::UnsafePath(part_path.display().to_string())
+                        } else {
+                            EngineError::from_io_with_path(part_path.display().to_string(), e)
+                        }
+                    })
+            })
+            .await
+            .map_err(|e| EngineError::Io(format!("validate part task panicked: {e}")))??
+        };
+
+        let part_header_crc32 = if resume_valid {
+            existing.bitmap = self
+                .storage
+                .verify_download_chunks(id, paths.part_path.as_path().to_owned(), stored_bm)
+                .await?;
+            stored_crc
+        } else {
+            existing.bitmap = ChunkBitmap::new(known_size);
+            None
+        };
+        Ok(TaskClaimSpec {
+            task: existing,
+            restart: false,
+            precondition,
+            part_header_crc32,
+            metadata_update: None,
+            now_ms,
+        })
+    }
+}
