@@ -33,7 +33,9 @@ pub use domain::{MediaDescriptor, TransferId, TransferKind, TransferState, Trans
 pub use error::CoreError;
 pub use export::ExportStreamParser;
 pub use links::{LinkTarget, MessageSourceInput, parse_message_source, parse_peer_url};
-pub use path::{SafePath, sanitize_filename_component, validate_path_segment};
+pub use path::{
+    SafePath, open_dir_nofollow_deletable, sanitize_filename_component, validate_path_segment,
+};
 pub use tdata::{
     DBI_MTP_AUTHORIZATION, LOCAL_ENCRYPT_SALT_SIZE, TdataAccount, TdataReader, account_data_prefix,
     create_local_key, discover_tdata_paths, encode_tdf_file, encrypt_local, open_tdf_file,

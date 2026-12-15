@@ -321,8 +321,9 @@ impl SafePath {
     }
 }
 
-fn open_dir_nofollow_deletable(parent: &Dir, name: &Path) -> std::io::Result<Dir> {
-    #[cfg(unix)]
+/// Open a single child directory without following links, allowing later deletion on Windows.
+pub fn open_dir_nofollow_deletable(parent: &Dir, name: &Path) -> std::io::Result<Dir> {
+    #[cfg(not(windows))]
     {
         use cap_fs_ext::DirExt as _;
         parent.open_dir_nofollow(name)
@@ -354,11 +355,6 @@ fn open_dir_nofollow_deletable(parent: &Dir, name: &Path) -> std::io::Result<Dir
             ));
         }
         Ok(Dir::from_std_file(file))
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        use cap_fs_ext::DirExt as _;
-        parent.open_dir_nofollow(name)
     }
 }
 
