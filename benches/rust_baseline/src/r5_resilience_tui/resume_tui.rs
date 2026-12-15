@@ -242,7 +242,7 @@ pub(super) fn run_tui_burst(
         ops_per_iter: (PROGRESS_EVENTS + FRAMES) as u64,
         extra: serde_json::json!({
             "tasks": NUM_TASKS,
-            "history_entries": app.history.len(),
+            "history_entries": app.transfers.history.len(),
             "events_delivered": events_delivered,
             "frames": frame_ns_samples.len(),
             "frame_ns_samples": frame_ns_samples,
@@ -261,8 +261,8 @@ mod tests {
     fn burst_draws_named_transfers_queue_and_history() {
         let (mut app, _) = populated_tui(100);
         assert_eq!(app.filtered_active_transfers().len(), 100);
-        assert_eq!(app.persisted_tasks.len(), 100);
-        assert_eq!(app.history.len(), 100);
+        assert_eq!(app.transfers.persisted_tasks.len(), 100);
+        assert_eq!(app.transfers.history.len(), 100);
         let mut terminal = Terminal::new(TestBackend::new(160, 48)).expect("test terminal");
         for view in [TuiView::Transfers, TuiView::Queue, TuiView::History] {
             app.active_view = view;

@@ -117,12 +117,12 @@ async fn qr_auto_poll_respects_expiry_and_keeps_success_until_the_next_frame() {
         TuiConfig::default(),
         TuiTheme::from_mode(TuiColorMode::Mono),
     );
-    app.auth_modal = Some(AuthModal::QrLogin {
+    app.auth.modal = Some(AuthModal::QrLogin {
         login_url: Redacted::new("tg://login?token=expired".to_string()),
         expires_unix: 1,
         status: "Waiting for scan".to_string(),
     });
-    app.qr_poll_token = 7;
+    app.auth.qr_poll_token = 7;
     let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel(1);
     let (_update_tx, update_rx) = tokio::sync::mpsc::channel(1);
     let worker = WorkerHandle {
@@ -142,7 +142,7 @@ async fn qr_auto_poll_respects_expiry_and_keeps_success_until_the_next_frame() {
     ));
     assert!(cmd_rx.try_recv().is_err(), "expired QR must not be polled");
 
-    app.auth_modal = Some(AuthModal::QrLogin {
+    app.auth.modal = Some(AuthModal::QrLogin {
         login_url: Redacted::new("tg://login?token=fresh".to_string()),
         expires_unix: i32::MAX,
         status: "Waiting for scan".to_string(),
@@ -187,7 +187,7 @@ async fn qr_auto_poll_respects_expiry_and_keeps_success_until_the_next_frame() {
             home_dc: 1,
         }),
     });
-    assert!(app.auth_modal.is_none());
+    assert!(app.auth.modal.is_none());
     assert!(!app.auth_pending());
     assert!(
         app.status
@@ -381,8 +381,8 @@ async fn a_dropped_account_switch_returns_the_ui_to_the_worker_account() {
     let cmd = app.switch_namespace(other.clone());
     dispatch_user_command(&worker, &mut app, &mut worker_closed, cmd).await;
     assert_eq!(app.active_namespace, start);
-    assert!(app.switching_from.is_none());
-    assert!(!app.dialogs_loading);
+    assert!(app.accounts.switching_from.is_none());
+    assert!(!app.chats.dialogs_loading);
     assert!(app.status.as_ref().is_some_and(|s| s.is_error));
     assert!(matches!(cmd_rx.try_recv(), Ok(UiCommand::RefreshTasks)));
     assert!(
@@ -394,7 +394,7 @@ async fn a_dropped_account_switch_returns_the_ui_to_the_worker_account() {
     let cmd = app.switch_namespace(other.clone());
     dispatch_user_command(&worker, &mut app, &mut worker_closed, cmd).await;
     assert_eq!(app.active_namespace, other);
-    assert_eq!(app.switching_from, Some(start));
+    assert_eq!(app.accounts.switching_from, Some(start));
     assert!(matches!(cmd_rx.try_recv(), Ok(UiCommand::SwitchNamespace(ns)) if ns == other));
 }
 
@@ -404,7 +404,7 @@ async fn a_dropped_sign_in_command_can_be_retried_without_closing_the_dialog() {
         TuiConfig::default(),
         TuiTheme::from_mode(TuiColorMode::Mono),
     );
-    app.auth_modal = Some(AuthModal::PhoneInput {
+    app.auth.modal = Some(AuthModal::PhoneInput {
         phone: "+15555550100".into(),
     });
     let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel(1);

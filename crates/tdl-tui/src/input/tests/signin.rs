@@ -7,7 +7,7 @@ fn login_step_ignores_input_until_the_worker_answers() {
         TuiTheme::from_mode(TuiColorMode::Mono),
     );
     let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
-    app.auth_modal = Some(AuthModal::PhoneInput {
+    app.auth.modal = Some(AuthModal::PhoneInput {
         phone: "+15550100".to_string(),
     });
     let Some(UiCommand::LoginCodeStart { req_id, .. }) = app.handle_key(key(KeyCode::Enter)) else {
@@ -20,7 +20,7 @@ fn login_step_ignores_input_until_the_worker_answers() {
     app.handle_key(key(KeyCode::Char('9')));
     assert!(!app.handle_paste("123"));
     assert!(matches!(
-        &app.auth_modal,
+        &app.auth.modal,
         Some(AuthModal::PhoneInput { phone }) if phone == "+15550100"
     ));
 
@@ -50,7 +50,7 @@ fn desktop_import_keeps_the_inspected_directory_and_account() {
             file_key: "key3".into(),
         }],
     };
-    app.auth_modal = Some(AuthModal::TdataImport {
+    app.auth.modal = Some(AuthModal::TdataImport {
         path: String::new(),
         passcode: Redacted::new(String::new()),
         editing_passcode: false,
@@ -69,7 +69,7 @@ fn tdata_import_modal_allows_typing_j_and_k_after_inspection() {
         TuiConfig::default(),
         TuiTheme::from_mode(TuiColorMode::Mono),
     );
-    app.auth_modal = Some(AuthModal::TdataImport {
+    app.auth.modal = Some(AuthModal::TdataImport {
         path: String::new(),
         passcode: Redacted::new(String::new()),
         editing_passcode: false,
@@ -100,7 +100,7 @@ fn tdata_import_modal_allows_typing_j_and_k_after_inspection() {
     app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
     app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
 
-    match app.auth_modal.as_ref().expect("modal") {
+    match app.auth.modal.as_ref().expect("modal") {
         AuthModal::TdataImport {
             path,
             passcode,
@@ -171,7 +171,7 @@ fn sign_in_steps_answered_after_esc_do_not_reopen_the_dialog() {
         },
     });
     assert!(
-        app.auth_modal.is_none(),
+        app.auth.modal.is_none(),
         "a late QR token reopened the dialog"
     );
 
@@ -193,7 +193,7 @@ fn sign_in_steps_answered_after_esc_do_not_reopen_the_dialog() {
         },
     });
     assert!(
-        app.auth_modal.is_none(),
+        app.auth.modal.is_none(),
         "a late code step reopened the dialog"
     );
 
@@ -208,7 +208,7 @@ fn sign_in_steps_answered_after_esc_do_not_reopen_the_dialog() {
         },
     });
     assert!(matches!(
-        app.auth_modal,
+        app.auth.modal,
         Some(AuthModal::PhoneInput { ref phone }) if phone.is_empty()
     ));
 }
@@ -262,7 +262,7 @@ fn a_step_sent_again_after_esc_gets_its_own_answer() {
         };
         app.apply_worker_update(late);
         assert!(matches!(
-            app.auth_modal,
+            app.auth.modal,
             Some(AuthModal::PhoneInput { ref phone }) if phone == "+15550100"
         ));
         assert!(app.auth_pending());
@@ -274,7 +274,7 @@ fn a_step_sent_again_after_esc_gets_its_own_answer() {
             token: token("current"),
         });
         assert!(matches!(
-            app.auth_modal,
+            app.auth.modal,
             Some(AuthModal::CodeInput { ref token, .. }) if token.phone_code_hash == "current"
         ));
         assert!(!app.auth_pending());
@@ -289,7 +289,7 @@ fn typing_and_pasting_edit_the_open_dialogs_field() {
     );
     let press = |app: &mut TuiApp, code| app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
 
-    app.auth_modal = Some(AuthModal::CodeInput {
+    app.auth.modal = Some(AuthModal::CodeInput {
         token: tdl_protocol::CodeToken {
             phone: "+1000".to_string(),
             phone_code_hash: "h".to_string(),
@@ -304,9 +304,9 @@ fn typing_and_pasting_edit_the_open_dialogs_field() {
         Some(UiCommand::LoginCodeComplete { code, .. }) => assert_eq!(code.as_str(), "134"),
         other => panic!("expected the typed code, got {other:?}"),
     }
-    app.auth_req = None;
+    app.auth.pending = None;
 
-    app.auth_modal = Some(AuthModal::TdataImport {
+    app.auth.modal = Some(AuthModal::TdataImport {
         path: String::new(),
         passcode: Redacted::new(String::new()),
         editing_passcode: false,
@@ -339,8 +339,8 @@ fn typing_and_pasting_edit_the_open_dialogs_field() {
             revision: None,
         },
     ] {
-        app.auth_modal = Some(modal);
-        assert!(!app.handle_paste("text"), "{:?}", app.auth_modal);
+        app.auth.modal = Some(modal);
+        assert!(!app.handle_paste("text"), "{:?}", app.auth.modal);
     }
 }
 
@@ -398,18 +398,18 @@ fn qr_auth_failure_stops_auto_polling() {
         TuiConfig::default(),
         TuiTheme::from_mode(TuiColorMode::Mono),
     );
-    app.auth_modal = Some(AuthModal::QrLogin {
+    app.auth.modal = Some(AuthModal::QrLogin {
         login_url: Redacted::new("tg://login?token=failed".to_string()),
         expires_unix: i32::MAX,
         status: "Waiting for scan".to_string(),
     });
-    app.qr_poll_token = 9;
+    app.auth.qr_poll_token = 9;
     app.apply_worker_update(WorkerUpdate::AuthFailed {
         namespace: Namespace::default(),
         req_id: 9,
         message: "QR poll failed".to_string(),
     });
-    assert_eq!(app.qr_poll_token, 0);
+    assert_eq!(app.auth.qr_poll_token, 0);
     assert!(app.status.as_ref().is_some_and(|status| status.is_error));
 }
 
@@ -495,7 +495,7 @@ fn stale_auth_req_id_reply_does_not_affect_superseded_flow() {
     });
     assert!(!app.auth_pending());
     assert!(matches!(
-        app.auth_modal.as_ref(),
+        app.auth.modal.as_ref(),
         Some(AuthModal::QrLogin { login_url, .. }) if login_url.as_str() == "tg://login?token=fresh"
     ));
 }
@@ -509,7 +509,7 @@ fn sign_in_keys_wait_for_pending_namespace_switch_and_failed_switch_clears_modal
     let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
     let target = Namespace::new("work").expect("valid namespace");
     let _ = app.switch_namespace(target.clone());
-    assert!(app.switching_from.is_some());
+    assert!(app.accounts.switching_from.is_some());
 
     for ch in ['c', 'Q', 'i', 'L'] {
         let cmd = app.handle_key(key(KeyCode::Char(ch)));
@@ -524,7 +524,7 @@ fn sign_in_keys_wait_for_pending_namespace_switch_and_failed_switch_clears_modal
             ),
             "key '{ch}' must not emit auth command while switching: {cmd:?}"
         );
-        assert!(app.auth_modal.is_none());
+        assert!(app.auth.modal.is_none());
         assert!(
             app.status
                 .as_ref()
@@ -533,20 +533,20 @@ fn sign_in_keys_wait_for_pending_namespace_switch_and_failed_switch_clears_modal
     }
 
     // Defense-in-depth: a failed switch also clears any stale modal/request state.
-    app.auth_modal = Some(AuthModal::PhoneInput {
+    app.auth.modal = Some(AuthModal::PhoneInput {
         phone: "+1".to_string(),
     });
-    app.auth_req = Some(99);
-    app.qr_poll_token = 99;
+    app.auth.pending = Some(99);
+    app.auth.qr_poll_token = 99;
     app.apply_worker_update(WorkerUpdate::NamespaceSwitchFailed {
         requested: target,
         active_namespace: Namespace::default(),
         message: "connect failed".to_string(),
     });
     assert_eq!(app.active_namespace, Namespace::default());
-    assert!(app.auth_modal.is_none());
+    assert!(app.auth.modal.is_none());
     assert!(!app.auth_pending());
-    assert_eq!(app.qr_poll_token, 0);
+    assert_eq!(app.auth.qr_poll_token, 0);
 }
 
 #[test]
@@ -555,7 +555,7 @@ fn paste_strips_trailing_newlines_without_corrupting_masked_passwords() {
         TuiConfig::default(),
         TuiTheme::from_mode(TuiColorMode::Mono),
     );
-    app.auth_modal = Some(AuthModal::TdataImport {
+    app.auth.modal = Some(AuthModal::TdataImport {
         path: "/tmp/tdata".to_string(),
         passcode: crate::state::Redacted::new(String::new()),
         editing_passcode: true,
@@ -565,14 +565,14 @@ fn paste_strips_trailing_newlines_without_corrupting_masked_passwords() {
 
     assert!(!app.handle_paste("\r\n"));
     assert!(app.handle_paste("s3cret\r\n"));
-    let Some(AuthModal::TdataImport { passcode, .. }) = &app.auth_modal else {
+    let Some(AuthModal::TdataImport { passcode, .. }) = &app.auth.modal else {
         panic!("expected TdataImport");
     };
     assert_eq!(passcode.as_str(), "s3cret");
 
     // Intentional trailing space is preserved when followed by newline.
     assert!(app.handle_paste(" \n"));
-    let Some(AuthModal::TdataImport { passcode, .. }) = &app.auth_modal else {
+    let Some(AuthModal::TdataImport { passcode, .. }) = &app.auth.modal else {
         panic!("expected TdataImport");
     };
     assert_eq!(passcode.as_str(), "s3cret ");

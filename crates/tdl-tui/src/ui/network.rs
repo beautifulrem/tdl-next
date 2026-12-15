@@ -157,8 +157,14 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<R
         let [spark, body] = Layout::vertical([Constraint::Length(chart), Constraint::Min(4)])
             .spacing(kit::JOIN)
             .areas(area);
-        let now = app.throughput_history.back().copied().unwrap_or(0);
-        let peak = app.throughput_history.iter().copied().max().unwrap_or(0);
+        let now = app.network.throughput_history.back().copied().unwrap_or(0);
+        let peak = app
+            .network
+            .throughput_history
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0);
         let block = kit::panel(theme, "Throughput", None, true, spark.width).title(
             Line::from(vec![
                 Span::styled(" now ", theme.muted),
@@ -170,7 +176,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<R
         );
         let inner = block.inner(spark);
         frame.render_widget(block, spark);
-        let data: Vec<u64> = app.throughput_history.iter().copied().collect();
+        let data: Vec<u64> = app.network.throughput_history.iter().copied().collect();
         draw_throughput(frame.buffer_mut(), inner, &data, app.ticks, theme);
         body
     } else {
@@ -182,7 +188,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<R
     };
 
     let lines = build_diagnostic_lines(app);
-    let selected = app.network_selected.min(lines.len().saturating_sub(1));
+    let selected = app.network.selected.min(lines.len().saturating_sub(1));
     let (rows, start) = ListRender {
         header: None,
         total: lines.len(),
@@ -209,7 +215,7 @@ fn cooldown_row(theme: &TuiTheme, dc_id: Option<i32>, detail: String) -> Line<'s
 
 fn build_diagnostic_lines(app: &TuiApp) -> Vec<Line<'static>> {
     let theme = &app.theme;
-    let pool = &app.pool_telemetry;
+    let pool = &app.network.pool_telemetry;
     let mut lines = vec![
         info(
             theme,
@@ -225,9 +231,11 @@ fn build_diagnostic_lines(app: &TuiApp) -> Vec<Line<'static>> {
         ),
         {
             let mut clock_text = app
+                .network
                 .ntp_offset_ms
                 .or_else(|| {
-                    app.doctor_report
+                    app.network
+                        .doctor_report
                         .as_ref()
                         .and_then(|d| d.ntp.probe_offset_ms)
                 })
@@ -236,12 +244,13 @@ fn build_diagnostic_lines(app: &TuiApp) -> Vec<Line<'static>> {
                     |ms| format!("SNTP offset {ms:+} ms"),
                 );
             let ntp_probe_err = app
+                .network
                 .doctor_report
                 .as_ref()
                 .filter(|d| d.ntp.probe_offset_ms.is_none())
                 .and_then(|d| d.ntp.probe_error.as_deref());
             if let Some(err) = ntp_probe_err {
-                if app.ntp_offset_ms.is_some() {
+                if app.network.ntp_offset_ms.is_some() {
                     clock_text.insert_str(0, "last ");
                 }
                 clock_text.push_str(&format!(" · {}", sanitize_single_line(err)));
@@ -258,7 +267,7 @@ fn build_diagnostic_lines(app: &TuiApp) -> Vec<Line<'static>> {
             )
         },
     ];
-    if let Some(doc) = &app.doctor_report {
+    if let Some(doc) = &app.network.doctor_report {
         let proxy = &doc.config.proxy;
         let mut proxy_text = match (&proxy.host, proxy.port) {
             (Some(host), Some(port)) => {
@@ -341,7 +350,7 @@ fn build_diagnostic_lines(app: &TuiApp) -> Vec<Line<'static>> {
             },
         ));
     }
-    if let Some(err) = &app.network_error {
+    if let Some(err) = &app.network.error {
         lines.push(info(
             theme,
             "Warning",
@@ -378,7 +387,7 @@ fn build_diagnostic_lines(app: &TuiApp) -> Vec<Line<'static>> {
             ),
         ));
     }
-    for rl in app.rate_limits.iter().rev() {
+    for rl in app.network.rate_limits.iter().rev() {
         let peer = rl
             .peer_id
             .map(|p| format!(" · peer {p}"))
@@ -474,13 +483,13 @@ mod tests {
                 .to_string()
                 .contains("SNTP offset not measured")
         );
-        app.ntp_offset_ms = Some(-123);
+        app.network.ntp_offset_ms = Some(-123);
         assert!(
             build_diagnostic_lines(&app)[1]
                 .to_string()
                 .contains("SNTP offset -123 ms")
         );
-        app.doctor_report = Some(tdl_engine::DoctorReport {
+        app.network.doctor_report = Some(tdl_engine::DoctorReport {
             version: "0.1.6".to_string(),
             healthy: false,
             config: tdl_engine::RedactedConfigReport {

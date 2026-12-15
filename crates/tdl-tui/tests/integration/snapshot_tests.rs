@@ -97,6 +97,7 @@ fn fixed_id(n: u8) -> TransferId {
 fn clear_active_profile(app: &mut TuiApp) {
     let account = app
         .accounts
+        .entries
         .iter_mut()
         .find(|entry| entry.namespace == app.active_namespace)
         .expect("active account");
@@ -147,8 +148,8 @@ fn seed_rich_app(theme: TuiTheme) -> TuiApp {
     bm.mark_range_done(0, 4_096);
     task2.bitmap = bm;
 
-    app.persisted_tasks.insert(tid1, task1);
-    app.persisted_tasks.insert(tid2, task2);
+    app.transfers.persisted_tasks.insert(tid1, task1);
+    app.transfers.persisted_tasks.insert(tid2, task2);
 
     app.apply_engine_event(EngineEvent::TransferProgress(TaskProgressSnapshot {
         task_id: tid1,
@@ -166,7 +167,7 @@ fn seed_rich_app(theme: TuiTheme) -> TuiApp {
         updated_at_ms: 1_500,
     }));
 
-    app.history.push(TransferHistoryEntry {
+    app.transfers.history.push(TransferHistoryEntry {
         id: 1,
         task_id: fixed_id(3),
         namespace: ns_default.clone(),
@@ -189,7 +190,7 @@ fn seed_rich_app(theme: TuiTheme) -> TuiApp {
         kind: PeerIdKind::Channel,
         access_hash: Some(102),
     };
-    app.dialogs = vec![
+    app.chats.dialogs = vec![
         ChatEntry {
             dialog: DialogSummary {
                 peer: peer1.clone(),
@@ -266,7 +267,7 @@ fn seed_rich_app(theme: TuiTheme) -> TuiApp {
         },
     ];
 
-    app.pool_telemetry = DcPoolTelemetry {
+    app.network.pool_telemetry = DcPoolTelemetry {
         total_lanes: 4,
         total_in_flight: 2,
         lanes_per_dc: HashMap::from([(1, 2), (2, 2)]),
@@ -283,7 +284,7 @@ fn seed_rich_app(theme: TuiTheme) -> TuiApp {
             large_queue_max_active_operations_count: 2,
         },
     };
-    app.ntp_offset_ms = Some(-12);
+    app.network.ntp_offset_ms = Some(-12);
     app.on_tick();
 
     app.apply_worker_update(WorkerUpdate::AccountsLoaded {
@@ -490,19 +491,19 @@ fn keybindings_mouse_help_filter_chats_and_accounts_interactions() {
     let cmd = app.handle_key(key(KeyCode::Enter));
     assert!(matches!(cmd, Some(UiCommand::LoadChatMedia { .. })));
     app.handle_key(key(KeyCode::Char('j')));
-    assert_eq!(app.chats_selected, 1);
+    assert_eq!(app.chats.selected, 1);
     app.handle_key(key(KeyCode::Char('k')));
-    assert_eq!(app.chats_selected, 0);
+    assert_eq!(app.chats.selected, 0);
     app.handle_key(key(KeyCode::Char('l')));
-    assert!(app.dialogs[0].loading);
+    assert!(app.chats.dialogs[0].loading);
     assert!(app.handle_key(key(KeyCode::Char('d'))).is_none());
     assert!(app.handle_key(key(KeyCode::Enter)).is_none());
-    let mut fresh = app.dialogs[0].messages.clone();
+    let mut fresh = app.chats.dialogs[0].messages.clone();
     fresh[0].id = 456;
     app.apply_worker_update(WorkerUpdate::ChatMediaLoaded {
         before: 0,
         namespace: app.active_namespace.clone(),
-        peer: app.dialogs[0].dialog.peer.clone(),
+        peer: app.chats.dialogs[0].dialog.peer.clone(),
         messages: fresh,
         topics: Vec::new(),
         error: None,
@@ -511,9 +512,9 @@ fn keybindings_mouse_help_filter_chats_and_accounts_interactions() {
     assert!(
         matches!(dl_cmd, Some(UiCommand::StartMediaDownload { message, .. }) if message.id == 456)
     );
-    app.media_selected = 99;
+    app.chats.media_selected = 99;
     assert!(app.handle_key(key(KeyCode::Char('d'))).is_none());
-    app.media_selected = 0;
+    app.chats.media_selected = 0;
     assert!(matches!(
         app.handle_key(key(KeyCode::Char('R'))),
         Some(UiCommand::LoadChatMedia { .. })
@@ -578,14 +579,14 @@ fn auth_modals_mask_secrets_and_mouse_scroll_row_click_work() {
         row: list_rect.y + 1,
         modifiers: KeyModifiers::NONE,
     });
-    assert_eq!(app.accounts_selected, 1);
+    assert_eq!(app.accounts.selected, 1);
     app.handle_mouse(MouseEvent {
         kind: MouseEventKind::ScrollUp,
         column: list_rect.x + 1,
         row: list_rect.y + 1,
         modifiers: KeyModifiers::NONE,
     });
-    assert_eq!(app.accounts_selected, 0);
+    assert_eq!(app.accounts.selected, 0);
 
     // Phone login modal (the intentionally signed-in active namespace refuses c/Q,
     // so exercise login entry points as an unauthenticated account).
@@ -600,7 +601,7 @@ fn auth_modals_mask_secrets_and_mouse_scroll_row_click_work() {
         Some(UiCommand::LoginCodeStart { ref phone, .. }) if phone == "+15550100"
     ));
     app.handle_key(key(KeyCode::Esc));
-    assert!(app.auth_modal.is_none());
+    assert!(app.auth.modal.is_none());
 
     // tdata modal masks passcode with '*'
     app.handle_key(key(KeyCode::Char('i')));
@@ -624,7 +625,7 @@ fn auth_modals_mask_secrets_and_mouse_scroll_row_click_work() {
     app.handle_key(key(KeyCode::Esc));
     assert!(app.handle_key(key(KeyCode::Char('L'))).is_none());
     assert!(matches!(
-        app.auth_modal,
+        app.auth.modal,
         Some(tdl_tui::AuthModal::ConfirmLogout { .. })
     ));
     assert!(matches!(
@@ -644,18 +645,18 @@ fn bidi_controls_and_zwj_emoji_are_safe_in_rendered_buffers() {
     let nasty =
         "\u{202E}fdp.exe\u{202C}_\u{2066}rtl\u{2069}_\u{200E}l\u{200F}r\u{061C}_👨‍👩‍👧‍👦_family_🏳️‍🌈_👩🏽‍🔬";
 
-    for task in app.persisted_tasks.values_mut() {
+    for task in app.transfers.persisted_tasks.values_mut() {
         task.destination = Some(PathBuf::from(format!("downloads/{nasty}")));
         task.last_error = Some(nasty.to_string());
         if let Some(ref mut media) = task.media {
             media.file_name = Some(nasty.to_string());
         }
     }
-    for item in &mut app.history {
+    for item in &mut app.transfers.history {
         item.destination = Some(PathBuf::from(format!("downloads/{nasty}")));
         item.error_summary = Some(nasty.to_string());
     }
-    for chat in &mut app.dialogs {
+    for chat in &mut app.chats.dialogs {
         chat.dialog.title = nasty.to_string();
         for msg in &mut chat.messages {
             if let Some(ref mut media) = msg.media {
@@ -663,9 +664,9 @@ fn bidi_controls_and_zwj_emoji_are_safe_in_rendered_buffers() {
             }
         }
     }
-    app.network_error = Some(nasty.to_string());
-    app.accounts_error = Some(nasty.to_string());
-    for acc in &mut app.accounts {
+    app.network.error = Some(nasty.to_string());
+    app.accounts.error = Some(nasty.to_string());
+    for acc in &mut app.accounts.entries {
         acc.username = Some(format!("\x1b[31m{nasty}\x1b[0m"));
         acc.app_kind = nasty.to_string();
     }
@@ -714,14 +715,14 @@ fn network_view_scrolling_reaches_bottom_empty_and_populated() {
         TuiTheme::from_mode(TuiColorMode::Color),
     );
     app.set_view(TuiView::Network);
-    app.network_error = Some("offline warning".to_string());
+    app.network.error = Some("offline warning".to_string());
     assert_eq!(app.network_line_count(), 3);
 
     // Height 9 (< 12 so no sparkline, inner_h = 5 with header+footer, or let's use height=6 without footer -> inner_h = 3; wait: 2 rows header+body border -> inner_h = 2)
     let backend = TestBackend::new(60, 6);
     let mut terminal = Terminal::new(backend).expect("term");
     app.handle_key(key(KeyCode::Char('G')));
-    assert_eq!(app.network_selected, 2);
+    assert_eq!(app.network.selected, 2);
     terminal
         .draw(|f| render(f, &mut app))
         .expect("draw net empty");
@@ -746,7 +747,7 @@ fn network_view_scrolling_reaches_bottom_empty_and_populated() {
     // 2 (DC Pool, NTP) + 0 (no doctor/error) + 2 (DC 1, DC 2) + 1 (cooldown) + 1 (rate_limit) = 6 lines
     assert_eq!(rich.network_line_count(), 6);
     rich.handle_key(key(KeyCode::Char('G')));
-    assert_eq!(rich.network_selected, 5);
+    assert_eq!(rich.network.selected, 5);
 
     let backend2 = TestBackend::new(80, 10);
     let mut terminal2 = Terminal::new(backend2).expect("term2");
@@ -768,7 +769,7 @@ fn chats_enter_ignores_duplicate_when_loading_and_tasks_loaded_syncs_snapshots()
     // First Enter triggers LoadChatMedia and sets entry.loading = true.
     let first = app.handle_key(key(KeyCode::Enter));
     assert!(matches!(first, Some(UiCommand::LoadChatMedia { .. })));
-    assert!(app.dialogs[0].loading);
+    assert!(app.chats.dialogs[0].loading);
 
     // Second Enter while still loading must not emit duplicate LoadChatMedia.
     let second = app.handle_key(key(KeyCode::Enter));
@@ -781,6 +782,7 @@ fn chats_enter_ignores_duplicate_when_loading_and_tasks_loaded_syncs_snapshots()
         .expect("active task")
         .task_id;
     let mut completed = app
+        .transfers
         .persisted_tasks
         .get(&active_id)
         .expect("persisted")
@@ -839,20 +841,20 @@ fn tui_audit_regressions_chats_refresh_detail_toggle_overlay_paste_and_tdata_pas
 
     // 2. Chats: pressing 'R' triggers LoadDialogs and sets dialogs_loading.
     app.handle_key(key(KeyCode::Char('4')));
-    app.dialogs_error = Some("temporary offline".to_string());
+    app.chats.dialogs_error = Some("temporary offline".to_string());
     let refresh_cmd = app.handle_key(key(KeyCode::Char('R')));
     assert!(matches!(refresh_cmd, Some(UiCommand::LoadDialogs)));
-    assert!(app.dialogs_loading);
-    assert!(app.dialogs_error.is_none());
+    assert!(app.chats.dialogs_loading);
+    assert!(app.chats.dialogs_error.is_none());
 
     // 3. Accounts: Enter on already-active namespace does not emit SwitchNamespace.
     app.handle_key(key(KeyCode::Char('6')));
-    assert_eq!(app.accounts_selected, 0);
+    assert_eq!(app.accounts.selected, 0);
     assert!(app.handle_key(key(KeyCode::Enter)).is_none());
 
     // 4. AuthModal renders above Help overlay even if both flags are set, and accepts Paste.
     app.show_help = true;
-    app.auth_modal = Some(tdl_tui::AuthModal::PhoneInput {
+    app.auth.modal = Some(tdl_tui::AuthModal::PhoneInput {
         phone: String::new(),
     });
     assert!(app.handle_paste("+1555\n0199"));
@@ -940,7 +942,8 @@ fn tui_deep_audit_regressions_modifiers_filter_status_isolation_errors_and_mouse
 
     // 3. Transfer >100% clamps to 100%, and TaskStateChanged to Paused zeroes speed & prevents stale resurrection.
     let active_id = app.filtered_active_transfers()[0].task_id;
-    app.live_snapshots
+    app.transfers
+        .live_snapshots
         .get_mut(&active_id)
         .expect("snap")
         .bytes_done = 15_000;
@@ -952,7 +955,11 @@ fn tui_deep_audit_regressions_modifiers_filter_status_isolation_errors_and_mouse
     assert!(!pct_frame.contains("150%"));
 
     // An unfinished transfer one byte short never reads 100% (the CLI rounds down too).
-    let snap = app.live_snapshots.get_mut(&active_id).expect("snap");
+    let snap = app
+        .transfers
+        .live_snapshots
+        .get_mut(&active_id)
+        .expect("snap");
     snap.bytes_done = snap.total_bytes - 1;
     terminal
         .draw(|f| render(f, &mut app))
@@ -970,16 +977,20 @@ fn tui_deep_audit_regressions_modifiers_filter_status_isolation_errors_and_mouse
         reason: None,
         at_ms: 2_000,
     });
-    let paused_snap = app.live_snapshots.get(&active_id).expect("snap");
+    let paused_snap = app.transfers.live_snapshots.get(&active_id).expect("snap");
     assert_eq!(paused_snap.bytes_per_sec, 0);
     assert_eq!(paused_snap.active_workers, 0);
     // Simulate stale persisted task still claiming Running: filtered_active_transfers must NOT resurrect it.
-    app.persisted_tasks.get_mut(&active_id).expect("task").state = TransferState::Running;
+    app.transfers
+        .persisted_tasks
+        .get_mut(&active_id)
+        .expect("task")
+        .state = TransferState::Running;
     assert!(app.filtered_active_transfers().is_empty());
 
     // 4. History detail pane shows error_summary and toggles on Enter.
-    app.history[0].final_state = TransferState::Failed;
-    app.history[0].error_summary = Some("network reset by peer".to_string());
+    app.transfers.history[0].final_state = TransferState::Failed;
+    app.transfers.history[0].error_summary = Some("network reset by peer".to_string());
     app.handle_key(key(KeyCode::Char('3')));
     terminal
         .draw(|f| render(f, &mut app))
@@ -999,9 +1010,9 @@ fn tui_deep_audit_regressions_modifiers_filter_status_isolation_errors_and_mouse
     app.handle_key(key(KeyCode::Enter));
 
     // 5. Chats: mouse scroll over right-hand Media pane scrolls MediaList, and no-op chat movement preserves media_selected.
-    let mut second_media = app.dialogs[0].messages[0].clone();
+    let mut second_media = app.chats.dialogs[0].messages[0].clone();
     second_media.id = 11;
-    app.dialogs[0].messages.push(second_media);
+    app.chats.dialogs[0].messages.push(second_media);
     app.handle_key(key(KeyCode::Char('4')));
     terminal.draw(|f| render(f, &mut app)).expect("draw chats");
     let media_rect = app.hitboxes.secondary_list_area.expect("media hitbox");
@@ -1011,13 +1022,13 @@ fn tui_deep_audit_regressions_modifiers_filter_status_isolation_errors_and_mouse
         row: media_rect.y,
         modifiers: KeyModifiers::NONE,
     });
-    assert_eq!(app.chats_focus, tdl_tui::ChatsPaneFocus::MediaList);
-    assert_eq!(app.media_selected, 1);
-    assert_eq!(app.chats_selected, 0);
+    assert_eq!(app.chats.focus, tdl_tui::ChatsPaneFocus::MediaList);
+    assert_eq!(app.chats.media_selected, 1);
+    assert_eq!(app.chats.selected, 0);
     // Focus back to ChatsList and press 'k' at row 0 -> chats_selected unchanged, so media_selected stays 1.
     app.handle_key(key(KeyCode::Char('h')));
     app.handle_key(key(KeyCode::Char('k')));
-    assert_eq!(app.media_selected, 1);
+    assert_eq!(app.chats.media_selected, 1);
 
     // 6. Accounts renders accounts_error visibly, and switch_namespace purges rate_limits & pool_telemetry.
     app.apply_engine_event(EngineEvent::RateLimitWait {
@@ -1029,7 +1040,7 @@ fn tui_deep_audit_regressions_modifiers_filter_status_isolation_errors_and_mouse
         kind: RateLimitKind::FloodWait,
         until_ms: 50_000,
     });
-    app.accounts_error = Some("keyring locked".to_string());
+    app.accounts.error = Some("keyring locked".to_string());
     app.handle_key(key(KeyCode::Char('6')));
     terminal
         .draw(|f| render(f, &mut app))
@@ -1041,12 +1052,12 @@ fn tui_deep_audit_regressions_modifiers_filter_status_isolation_errors_and_mouse
     );
 
     let _ = app.switch_namespace(Namespace::new("work").expect("work"));
-    assert!(app.rate_limits.is_empty());
-    assert_eq!(app.pool_telemetry.total_lanes, 0);
-    assert!(app.ntp_offset_ms.is_none());
-    assert!(app.accounts_error.is_none());
-    assert_eq!(app.throughput_history.len(), 1);
-    assert_eq!(app.throughput_history[0], 0);
+    assert!(app.network.rate_limits.is_empty());
+    assert_eq!(app.network.pool_telemetry.total_lanes, 0);
+    assert!(app.network.ntp_offset_ms.is_none());
+    assert!(app.accounts.error.is_none());
+    assert_eq!(app.network.throughput_history.len(), 1);
+    assert_eq!(app.network.throughput_history[0], 0);
 }
 
 #[test]
@@ -1152,7 +1163,7 @@ fn tui_round3_audit_regressions_input_tail_qr_wrap_ns_race_and_cached_dialogs_er
     app.handle_key(key(KeyCode::Char('i')));
     app.handle_key(key(KeyCode::BackTab));
     assert!(matches!(
-        app.auth_modal,
+        app.auth.modal,
         Some(tdl_tui::AuthModal::TdataImport {
             editing_passcode: true,
             ..
@@ -1167,7 +1178,7 @@ fn tui_round3_audit_regressions_input_tail_qr_wrap_ns_race_and_cached_dialogs_er
         dialogs: Vec::new(),
         error: Some("dc timeout".to_string()),
     });
-    assert_eq!(app.dialogs.len(), 2);
+    assert_eq!(app.chats.dialogs.len(), 2);
     assert!(
         app.status
             .as_ref()
@@ -1215,11 +1226,11 @@ fn tui_round3_audit_regressions_input_tail_qr_wrap_ns_race_and_cached_dialogs_er
         },
     )));
     assert!(
-        app.rate_limits.is_empty(),
+        app.network.rate_limits.is_empty(),
         "stale RateLimitWait must be ignored while switch is pending"
     );
     assert_eq!(
-        app.pool_telemetry.total_lanes, 0,
+        app.network.pool_telemetry.total_lanes, 0,
         "stale pool telemetry must be ignored while switch is pending"
     );
 
@@ -1232,7 +1243,7 @@ fn tui_round3_audit_regressions_input_tail_qr_wrap_ns_race_and_cached_dialogs_er
         },
         ntp_offset_ms: Some(5),
     });
-    assert_eq!(app.pool_telemetry.total_lanes, 3);
+    assert_eq!(app.network.pool_telemetry.total_lanes, 3);
     app.apply_worker_update(WorkerUpdate::StatusBanner {
         namespace: ns_work,
         is_error: false,
@@ -1252,7 +1263,7 @@ fn tui_round3_audit_regressions_input_tail_qr_wrap_ns_race_and_cached_dialogs_er
         kind: RateLimitKind::FloodWait,
         until_ms: 95_000,
     });
-    assert_eq!(app.rate_limits.len(), 1);
+    assert_eq!(app.network.rate_limits.len(), 1);
 }
 
 #[test]
@@ -1265,7 +1276,7 @@ fn qr_modal_renders_scannable_qr_and_countdown() {
         .duration_since(std::time::UNIX_EPOCH)
         .expect("time")
         .as_secs() as i32;
-    app.auth_modal = Some(tdl_tui::AuthModal::QrLogin {
+    app.auth.modal = Some(tdl_tui::AuthModal::QrLogin {
         login_url: tdl_tui::Redacted::new("tg://login?token=TESTTOKEN".to_string()),
         expires_unix: now + 30,
         status: "Waiting for scan".to_string(),
@@ -1289,8 +1300,8 @@ fn qr_modal_renders_scannable_qr_and_countdown() {
 fn chats_page_keys_move_one_visible_pane_and_keep_mouse_rows_aligned() {
     let mut app = seed_rich_app(TuiTheme::from_mode(TuiColorMode::Mono));
     app.set_view(TuiView::Chats);
-    let template = app.dialogs[0].messages[0].clone();
-    app.dialogs[0].messages = (1..=100)
+    let template = app.chats.dialogs[0].messages[0].clone();
+    app.chats.dialogs[0].messages = (1..=100)
         .rev()
         .map(|id| MessageSummary {
             id,
@@ -1298,9 +1309,9 @@ fn chats_page_keys_move_one_visible_pane_and_keep_mouse_rows_aligned() {
         })
         .collect();
     for i in 1..40 {
-        let mut chat = app.dialogs[1].clone();
+        let mut chat = app.chats.dialogs[1].clone();
         chat.dialog.peer.id += i;
-        app.dialogs.push(chat);
+        app.chats.dialogs.push(chat);
     }
     let mut terminal = Terminal::new(TestBackend::new(100, 18)).expect("terminal");
     let mut draw = |app: &mut TuiApp| {
@@ -1311,7 +1322,7 @@ fn chats_page_keys_move_one_visible_pane_and_keep_mouse_rows_aligned() {
     app.handle_key(key(KeyCode::PageDown));
     draw(&mut app);
     assert_eq!(
-        (app.chats_selected, app.hitboxes.primary_list_offset),
+        (app.chats.selected, app.hitboxes.primary_list_offset),
         (left, left)
     );
     app.handle_key(key(KeyCode::PageUp));
@@ -1324,7 +1335,7 @@ fn chats_page_keys_move_one_visible_pane_and_keep_mouse_rows_aligned() {
     app.handle_key(key(KeyCode::PageDown));
     draw(&mut app);
     assert_eq!(
-        (app.media_selected, app.hitboxes.secondary_list_offset),
+        (app.chats.media_selected, app.hitboxes.secondary_list_offset),
         (height + 1, height)
     );
     app.handle_mouse(MouseEvent {
@@ -1338,10 +1349,10 @@ fn chats_page_keys_move_one_visible_pane_and_keep_mouse_rows_aligned() {
     app.handle_key(key(KeyCode::PageUp));
     draw(&mut app);
     assert_eq!(
-        (app.media_selected, app.hitboxes.secondary_list_offset),
+        (app.chats.media_selected, app.hitboxes.secondary_list_offset),
         (0, 0)
     );
-    assert_eq!(app.chats_selected, 0);
+    assert_eq!(app.chats.selected, 0);
 }
 
 #[test]
@@ -1349,9 +1360,9 @@ fn media_index_follows_the_current_query_refresh_and_account() {
     let mut app = seed_rich_app(TuiTheme::from_mode(TuiColorMode::Mono));
     app.set_view(TuiView::Chats);
     app.handle_key(key(KeyCode::Right));
-    app.dialogs[0].next_before = Some(10);
-    let peer = app.dialogs[0].dialog.peer.clone();
-    let original = app.dialogs[0].messages[0].clone();
+    app.chats.dialogs[0].next_before = Some(10);
+    let peer = app.chats.dialogs[0].dialog.peer.clone();
+    let original = app.chats.dialogs[0].messages[0].clone();
     let mut older = original.clone();
     older.id = 6;
     older.media.as_mut().expect("media").file_name = Some("match.mp4".into());
@@ -1395,7 +1406,7 @@ fn media_index_follows_the_current_query_refresh_and_account() {
     ));
     let _ = app.switch_namespace(Namespace::new("work").expect("work"));
     app.apply_worker_update(update(5, vec![original]));
-    assert!(app.dialogs.is_empty());
+    assert!(app.chats.dialogs.is_empty());
     assert!(app.handle_key(key(KeyCode::Char('d'))).is_none());
 }
 
@@ -1404,8 +1415,8 @@ fn scrolling_media_keeps_cached_rows_and_retries_the_same_cursor() {
     let mut app = seed_rich_app(TuiTheme::from_mode(TuiColorMode::Mono));
     app.set_view(TuiView::Chats);
     app.handle_key(key(KeyCode::Right));
-    let peer = app.dialogs[0].dialog.peer.clone();
-    let mut older = app.dialogs[0].messages[0].clone();
+    let peer = app.chats.dialogs[0].dialog.peer.clone();
+    let mut older = app.chats.dialogs[0].messages[0].clone();
     let mut text = older.clone();
     text.media = None;
     text.id = 7;
@@ -1418,7 +1429,7 @@ fn scrolling_media_keeps_cached_rows_and_retries_the_same_cursor() {
         error,
         before,
     };
-    app.dialogs[0].next_before = Some(10);
+    app.chats.dialogs[0].next_before = Some(10);
     let mut terminal = Terminal::new(TestBackend::new(120, 20)).expect("terminal");
     terminal.draw(|f| render(f, &mut app)).expect("draw");
     let rows = app.hitboxes.secondary_list_area.expect("media area");
@@ -1440,31 +1451,31 @@ fn scrolling_media_keeps_cached_rows_and_retries_the_same_cursor() {
         "{frame}"
     );
     app.apply_worker_update(update(10, vec![], Some("offline".into())));
-    assert_eq!(app.dialogs[0].next_before, Some(10));
+    assert_eq!(app.chats.dialogs[0].next_before, Some(10));
     assert!(matches!(app.handle_key(key(KeyCode::Char('d'))),
         Some(UiCommand::StartMediaDownload {message,..}) if message.id == 10));
     assert!(matches!(
         app.handle_key(key(KeyCode::Down)),
         Some(UiCommand::LoadChatMedia { before: 10, .. })
     ));
-    let duplicate = app.dialogs[0].messages[0].clone();
+    let duplicate = app.chats.dialogs[0].messages[0].clone();
     app.apply_worker_update(update(
         10,
         vec![duplicate, text, older.clone(), older.clone()],
         None,
     ));
-    assert_eq!(app.dialogs[0].next_before, Some(7));
-    assert_eq!(app.dialogs[0].messages.len(), 2);
-    assert_eq!(app.dialogs[0].topics.len(), 1);
-    assert_eq!(app.media_selected, 1);
+    assert_eq!(app.chats.dialogs[0].next_before, Some(7));
+    assert_eq!(app.chats.dialogs[0].messages.len(), 2);
+    assert_eq!(app.chats.dialogs[0].topics.len(), 1);
+    assert_eq!(app.chats.media_selected, 1);
     assert!(matches!(
         app.handle_key(key(KeyCode::Down)),
         Some(UiCommand::LoadChatMedia { before: 7, .. })
     ));
     app.apply_worker_update(update(10, vec![], None));
-    assert!(app.dialogs[0].loading);
+    assert!(app.chats.dialogs[0].loading);
     app.apply_worker_update(update(7, vec![older], None));
-    assert!(app.dialogs[0].next_before.is_none());
+    assert!(app.chats.dialogs[0].next_before.is_none());
     assert!(app.handle_key(key(KeyCode::Down)).is_none());
 }
 
@@ -1473,10 +1484,10 @@ fn media_filter_keeps_the_selected_chat_and_downloads_the_visible_row() {
     let mut app = seed_rich_app(TuiTheme::from_mode(TuiColorMode::Mono));
     app.set_view(TuiView::Chats);
     for (id, name) in [(20, "video.mp4"), (30, "clip.MP4")] {
-        let mut msg = app.dialogs[0].messages[0].clone();
+        let mut msg = app.chats.dialogs[0].messages[0].clone();
         msg.id = id;
         msg.media.as_mut().expect("attachment").file_name = Some(name.into());
-        app.dialogs[0].messages.push(msg);
+        app.chats.dialogs[0].messages.push(msg);
     }
     let mut terminal = Terminal::new(TestBackend::new(120, 30)).expect("term");
     app.handle_key(key(KeyCode::Char('/')));
@@ -1498,7 +1509,7 @@ fn media_filter_keeps_the_selected_chat_and_downloads_the_visible_row() {
     );
     assert!(!text.contains("テスト.bin"));
     app.handle_key(key(KeyCode::End));
-    assert_eq!(app.media_selected, 1);
+    assert_eq!(app.chats.media_selected, 1);
     assert!(matches!(app.handle_key(key(KeyCode::Char('d'))),
         Some(UiCommand::StartMediaDownload { message, .. }) if message.id == 30));
     let list = app.hitboxes.secondary_list_area.expect("visible files");
@@ -1537,9 +1548,9 @@ fn media_filter_keeps_the_selected_chat_and_downloads_the_visible_row() {
 #[test]
 fn chats_media_ids_use_dynamic_width_for_large_ids() {
     let mut app = seed_rich_app(TuiTheme::from_mode(TuiColorMode::Color));
-    app.dialogs[0].messages[0].id = 1_234_567;
+    app.chats.dialogs[0].messages[0].id = 1_234_567;
     app.set_view(TuiView::Chats);
-    app.chats_focus = tdl_tui::ChatsPaneFocus::MediaList;
+    app.chats.focus = tdl_tui::ChatsPaneFocus::MediaList;
     let backend = TestBackend::new(120, 30);
     let mut terminal = Terminal::new(backend).expect("term");
     terminal.draw(|f| render(f, &mut app)).expect("draw");
@@ -1562,7 +1573,7 @@ fn tdata_modal_error_banner_wraps_instead_of_truncating() {
     clear_active_profile(&mut app);
     app.handle_key(key(KeyCode::Char('i')));
     assert!(matches!(
-        app.auth_modal,
+        app.auth.modal,
         Some(tdl_tui::AuthModal::TdataImport { .. })
     ));
 
@@ -1631,8 +1642,8 @@ fn seed_golden_app(theme: TuiTheme) -> TuiApp {
     failed.state = TransferState::Failed;
     failed.attempt = 2;
     failed.last_error = Some("FLOOD_WAIT_X\nretry later".to_string());
-    app.persisted_tasks.insert(failed.id, failed);
-    app.history.push(TransferHistoryEntry {
+    app.transfers.persisted_tasks.insert(failed.id, failed);
+    app.transfers.history.push(TransferHistoryEntry {
         id: 2,
         task_id: fixed_id(5),
         namespace: Namespace::default(),
@@ -1644,14 +1655,14 @@ fn seed_golden_app(theme: TuiTheme) -> TuiApp {
         completed_at_ms: 1_700_000_900,
         error_summary: Some("peer not found".to_string()),
     });
-    app.rate_limits.push_back(tdl_tui::RateLimitRecord {
+    app.network.rate_limits.push_back(tdl_tui::RateLimitRecord {
         dc_id: Some(2),
         peer_id: Some(2001),
         wait_seconds: 30,
         premium: false,
         kind: RateLimitKind::FloodWait,
     });
-    app.network_error = Some("probe timed out".to_string());
+    app.network.error = Some("probe timed out".to_string());
     app
 }
 
@@ -1715,12 +1726,12 @@ fn every_view_dialog_and_effect_draws_the_same_cells() {
                 app.active_view = view;
                 draw_into(&mut hash, &mut app, size);
 
-                app.show_transfer_detail = true;
-                app.chats_focus = tdl_tui::ChatsPaneFocus::MediaList;
+                app.transfers.show_detail = true;
+                app.chats.focus = tdl_tui::ChatsPaneFocus::MediaList;
                 app.move_selection(1);
                 draw_into(&mut hash, &mut app, size);
 
-                app.chats_focus = tdl_tui::ChatsPaneFocus::ChatsList;
+                app.chats.focus = tdl_tui::ChatsPaneFocus::ChatsList;
                 app.filter_active = true;
                 app.filter_query = "te".to_string();
                 app.status = Some(tdl_tui::StatusBanner {
@@ -1760,7 +1771,7 @@ fn every_view_dialog_and_effect_draws_the_same_cells() {
             for size in GOLDEN_SIZES {
                 let mut app = seed_golden_app(theme.clone());
                 app.active_view = TuiView::Accounts;
-                app.auth_modal = Some(modal.clone());
+                app.auth.modal = Some(modal.clone());
                 draw_into(&mut hash, &mut app, size);
             }
         }
@@ -1845,7 +1856,7 @@ fn every_view_dialog_and_effect_draws_the_same_cells() {
             reason: None,
             at_ms: 2_000,
         });
-        if let Some(snap) = app.live_snapshots.get_mut(&fixed_id(1)) {
+        if let Some(snap) = app.transfers.live_snapshots.get_mut(&fixed_id(1)) {
             snap.state = TransferState::Completed;
         }
         app.on_tick();

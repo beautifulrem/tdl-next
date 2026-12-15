@@ -37,7 +37,7 @@ fn input_line(
 
 pub(super) fn render_auth_modal(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     app.ensure_qr_cache();
-    let Some(ref modal_state) = app.auth_modal else {
+    let Some(ref modal_state) = app.auth.modal else {
         return;
     };
     let theme = &app.theme;
@@ -337,7 +337,7 @@ mod tests {
             TuiTheme::from_mode(TuiColorMode::Mono),
         );
         app.active_namespace = Namespace::new("default").expect("default");
-        app.auth_modal = Some(AuthModal::ConfirmLogout {
+        app.auth.modal = Some(AuthModal::ConfirmLogout {
             namespace: Namespace::new("work").expect("work"),
             revision: None,
         });

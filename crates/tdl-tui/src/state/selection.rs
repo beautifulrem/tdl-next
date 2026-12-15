@@ -21,12 +21,12 @@ pub(super) struct MediaIndex {
 
 impl TuiApp {
     pub(crate) fn media_focused(&self) -> bool {
-        self.active_view == TuiView::Chats && self.chats_focus == ChatsPaneFocus::MediaList
+        self.active_view == TuiView::Chats && self.chats.focus == ChatsPaneFocus::MediaList
     }
 
     pub(crate) fn active_filter(&self) -> &str {
         if self.media_focused() {
-            &self.media_filter_query
+            &self.chats.media_filter_query
         } else {
             &self.filter_query
         }
@@ -35,18 +35,18 @@ impl TuiApp {
     pub(crate) fn active_filter_mut(&mut self) -> &mut String {
         self.stop_media_scan();
         if self.media_focused() {
-            self.media_index = None;
-            self.media_selected = 0;
-            self.media_top = 0;
-            &mut self.media_filter_query
+            self.chats.media_index = None;
+            self.chats.media_selected = 0;
+            self.chats.media_top = 0;
+            &mut self.chats.media_filter_query
         } else {
             &mut self.filter_query
         }
     }
 
     pub(super) fn index_media(&mut self) {
-        let previous = self.media_index.take();
-        let query = self.media_filter_query.trim();
+        let previous = self.chats.media_index.take();
+        let query = self.chats.media_filter_query.trim();
         if query.is_empty() {
             return;
         }
@@ -69,7 +69,7 @@ impl TuiApp {
             }
         }
         index.indexed = entry.messages.len();
-        self.media_index = Some(index);
+        self.chats.media_index = Some(index);
     }
 
     /// Rendering, navigation and downloads use the same indexed rows.
@@ -78,6 +78,7 @@ impl TuiApp {
         entry: &'a ChatEntry,
     ) -> impl ExactSizeIterator<Item = &'a tdl_protocol::MessageSummary> + Clone + 'a {
         let index = self
+            .chats
             .media_index
             .as_ref()
             .filter(|i| i.peer == (entry.dialog.peer.kind, entry.dialog.peer.id));
@@ -96,6 +97,7 @@ impl TuiApp {
         // Creation order keeps rows still while progress updates stream in.
         items.sort_by_key(|s| {
             let created = self
+                .transfers
                 .persisted_tasks
                 .get(&s.task_id)
                 .map_or(i64::MAX, |t| t.created_at_ms);
@@ -108,6 +110,7 @@ impl TuiApp {
     pub(crate) fn filtered_queue_tasks(&self) -> Vec<&TransferTask> {
         let q = self.filter_query.trim().to_ascii_lowercase();
         let mut items: Vec<&TransferTask> = self
+            .transfers
             .persisted_tasks
             .values()
             .filter(|t| self.queue_task_matches(t, &q))
@@ -119,7 +122,8 @@ impl TuiApp {
     /// History entries shown in View 3 (`History`), filtered.
     pub(crate) fn filtered_history(&self) -> Vec<&TransferHistoryEntry> {
         let q = self.filter_query.trim().to_ascii_lowercase();
-        self.history
+        self.transfers
+            .history
             .iter()
             .filter(|h| history_matches_query(h, &q))
             .collect()
@@ -128,7 +132,8 @@ impl TuiApp {
     /// Dialog entries shown in View 4 (`Chats`), filtered.
     pub(crate) fn filtered_dialogs(&self) -> Vec<&ChatEntry> {
         let q = self.filter_query.trim().to_ascii_lowercase();
-        self.dialogs
+        self.chats
+            .dialogs
             .iter()
             .filter(|d| dialog_matches_query(d, &q))
             .collect()
@@ -138,6 +143,7 @@ impl TuiApp {
     pub(crate) fn filtered_accounts(&self) -> Vec<&AccountEntry> {
         let q = self.filter_query.trim().to_ascii_lowercase();
         self.accounts
+            .entries
             .iter()
             .filter(|a| account_matches_query(a, &q))
             .collect()
@@ -145,7 +151,7 @@ impl TuiApp {
 
     /// Resolves a human-friendly name for `task_id`.
     pub(crate) fn task_display_name(&self, task_id: TransferId) -> String {
-        if let Some(task) = self.persisted_tasks.get(&task_id) {
+        if let Some(task) = self.transfers.persisted_tasks.get(&task_id) {
             return task_name(task);
         }
         task_label(task_id)
@@ -156,11 +162,11 @@ impl TuiApp {
         match self.active_view {
             TuiView::Transfers => self
                 .filtered_active_transfers()
-                .get(self.transfers_selected)
+                .get(self.transfers.selected)
                 .map(|s| s.task_id),
             TuiView::Queue => self
                 .filtered_queue_tasks()
-                .get(self.queue_selected)
+                .get(self.transfers.queue_selected)
                 .map(|t| t.id),
             _ => None,
         }
@@ -185,21 +191,25 @@ impl TuiApp {
         *cur = next;
         if next != prev
             && self.active_view == TuiView::Chats
-            && self.chats_focus == ChatsPaneFocus::ChatsList
+            && self.chats.focus == ChatsPaneFocus::ChatsList
         {
-            self.media_selected = 0;
+            self.chats.media_selected = 0;
         }
     }
 
     /// Total rendered diagnostic lines in the `Network` view, matching `ui::network::render`.
     pub fn network_line_count(&self) -> usize {
-        let doctor_lines = if self.doctor_report.is_some() { 4 } else { 0 };
-        let error_lines = usize::from(self.network_error.is_some());
+        let doctor_lines = if self.network.doctor_report.is_some() {
+            4
+        } else {
+            0
+        };
+        let error_lines = usize::from(self.network.error.is_some());
         2 + doctor_lines
             + error_lines
-            + self.pool_telemetry.lanes_per_dc.len()
-            + self.pool_telemetry.active_cooldowns.len()
-            + self.rate_limits.len()
+            + self.network.pool_telemetry.lanes_per_dc.len()
+            + self.network.pool_telemetry.active_cooldowns.len()
+            + self.network.rate_limits.len()
     }
 
     /// Clamps only the selection(s) rendered by the currently active view.
@@ -211,7 +221,7 @@ impl TuiApp {
         if self.active_view == TuiView::Chats {
             self.index_media();
             let media_len = self.selected_dialog_media_count();
-            self.media_selected = clamp_index(self.media_selected, media_len);
+            self.chats.media_selected = clamp_index(self.chats.media_selected, media_len);
         }
     }
 
@@ -222,20 +232,25 @@ impl TuiApp {
                 live.count() + persisted.count()
             }
             TuiView::Queue => self
+                .transfers
                 .persisted_tasks
                 .values()
                 .filter(|t| self.queue_task_matches(t, q_lower))
                 .count(),
-            TuiView::History => count_matching(&self.history, q_lower, history_matches_query),
-            TuiView::Chats => count_matching(&self.dialogs, q_lower, dialog_matches_query),
+            TuiView::History => {
+                count_matching(&self.transfers.history, q_lower, history_matches_query)
+            }
+            TuiView::Chats => count_matching(&self.chats.dialogs, q_lower, dialog_matches_query),
             TuiView::Network => self.network_line_count(),
-            TuiView::Accounts => count_matching(&self.accounts, q_lower, account_matches_query),
+            TuiView::Accounts => {
+                count_matching(&self.accounts.entries, q_lower, account_matches_query)
+            }
         }
     }
 
     fn current_list_len(&self) -> usize {
         let q = self.filter_query.trim().to_ascii_lowercase();
-        if self.active_view == TuiView::Chats && self.chats_focus == ChatsPaneFocus::MediaList {
+        if self.active_view == TuiView::Chats && self.chats.focus == ChatsPaneFocus::MediaList {
             return self.selected_dialog_media_count();
         }
         self.primary_list_len(&q)
@@ -251,13 +266,13 @@ impl TuiApp {
         impl Iterator<Item = &'a TaskProgressSnapshot>,
         impl Iterator<Item = &'a TransferTask>,
     ) {
-        let live = self.live_snapshots.values().filter(move |snap| {
+        let live = self.transfers.live_snapshots.values().filter(move |snap| {
             snap.namespace == self.active_namespace
                 && snap.state.is_active()
                 && self.task_matches_filter(q_lower, snap.task_id, snap.state)
         });
-        let persisted = self.persisted_tasks.values().filter(move |task| {
-            !self.live_snapshots.contains_key(&task.id)
+        let persisted = self.transfers.persisted_tasks.values().filter(move |task| {
+            !self.transfers.live_snapshots.contains_key(&task.id)
                 && task.namespace == self.active_namespace
                 && task.state.is_active()
                 && self.task_matches_filter(q_lower, task.id, task.state)
@@ -278,12 +293,13 @@ impl TuiApp {
     pub(crate) fn selected_chat(&self) -> Option<&ChatEntry> {
         let q = self.filter_query.trim().to_ascii_lowercase();
         if q.is_empty() {
-            self.dialogs.get(self.chats_selected)
+            self.chats.dialogs.get(self.chats.selected)
         } else {
-            self.dialogs
+            self.chats
+                .dialogs
                 .iter()
                 .filter(|d| dialog_matches_query(d, &q))
-                .nth(self.chats_selected)
+                .nth(self.chats.selected)
         }
     }
 
@@ -303,18 +319,18 @@ impl TuiApp {
 
     pub(crate) fn primary_selection_mut(&mut self) -> &mut usize {
         match self.active_view {
-            TuiView::Transfers => &mut self.transfers_selected,
-            TuiView::Queue => &mut self.queue_selected,
-            TuiView::History => &mut self.history_selected,
-            TuiView::Chats => &mut self.chats_selected,
-            TuiView::Network => &mut self.network_selected,
-            TuiView::Accounts => &mut self.accounts_selected,
+            TuiView::Transfers => &mut self.transfers.selected,
+            TuiView::Queue => &mut self.transfers.queue_selected,
+            TuiView::History => &mut self.transfers.history_selected,
+            TuiView::Chats => &mut self.chats.selected,
+            TuiView::Network => &mut self.network.selected,
+            TuiView::Accounts => &mut self.accounts.selected,
         }
     }
 
     fn current_selection_mut(&mut self) -> &mut usize {
-        if self.active_view == TuiView::Chats && self.chats_focus == ChatsPaneFocus::MediaList {
-            return &mut self.media_selected;
+        if self.active_view == TuiView::Chats && self.chats.focus == ChatsPaneFocus::MediaList {
+            return &mut self.chats.media_selected;
         }
         self.primary_selection_mut()
     }

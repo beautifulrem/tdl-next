@@ -1,9 +1,11 @@
 mod accounts;
 mod transfers;
 
-use tdl_core::TransferKind;
+use tdl_core::{TransferId, TransferKind, TransferTask};
+use tdl_engine::{DcPoolTelemetry, TaskProgressSnapshot};
 use tdl_engine::{EngineEvent, QrStepOutcome};
 use tdl_protocol::{DialogSummary, MessageSummary, PeerIdKind, PeerRefData};
+use tdl_storage::TransferHistoryEntry;
 
 use super::*;
 use crate::config::TuiColorMode;
@@ -40,7 +42,7 @@ fn queue_lists_only_unfinished_tasks() {
     assert_eq!(shown, [TransferState::Failed, TransferState::Paused]);
     app.move_selection(10);
     assert_eq!(
-        app.queue_selected, 1,
+        app.transfers.queue_selected, 1,
         "selection must clamp to the shown rows"
     );
 }
@@ -168,12 +170,18 @@ fn dialogs_and_chat_media_key_by_peer_kind_and_id() {
         error: None,
     });
 
-    assert!(!app.dialogs[0].loaded, "User 2001 must remain unloaded");
-    assert!(app.dialogs[0].messages.is_empty());
-    assert!(app.dialogs[1].loaded, "Channel 2001 must receive messages");
-    assert_eq!(app.dialogs[1].scanned, 1);
-    assert!(app.dialogs[1].messages.is_empty());
-    assert_eq!(app.dialogs[1].dialog.peer, user_peer_or_chan(true));
+    assert!(
+        !app.chats.dialogs[0].loaded,
+        "User 2001 must remain unloaded"
+    );
+    assert!(app.chats.dialogs[0].messages.is_empty());
+    assert!(
+        app.chats.dialogs[1].loaded,
+        "Channel 2001 must receive messages"
+    );
+    assert_eq!(app.chats.dialogs[1].scanned, 1);
+    assert!(app.chats.dialogs[1].messages.is_empty());
+    assert_eq!(app.chats.dialogs[1].dialog.peer, user_peer_or_chan(true));
 }
 
 #[test]
@@ -182,7 +190,7 @@ fn list_filters_match_the_state_words_on_screen() {
         TuiConfig::default(),
         TuiTheme::from_mode(TuiColorMode::Mono),
     );
-    app.history.push(TransferHistoryEntry {
+    app.transfers.history.push(TransferHistoryEntry {
         id: 1,
         task_id: TransferId::new(),
         namespace: Namespace::default(),
@@ -262,7 +270,7 @@ fn network_metrics_poll_preserves_probed_ntp_offset_from_diagnostics() {
         pool: tdl_engine::DcPoolTelemetry::default(),
         ntp_offset_ms: Some(150),
     });
-    assert_eq!(app.ntp_offset_ms, Some(150));
+    assert_eq!(app.network.ntp_offset_ms, Some(150));
 
     // A freshly probed diagnostics report updates the displayed offset.
     let doctor = Box::new(tdl_engine::DoctorReport {
@@ -336,7 +344,7 @@ fn network_metrics_poll_preserves_probed_ntp_offset_from_diagnostics() {
         doctor: Some(doctor.clone()),
         error: None,
     });
-    assert_eq!(app.ntp_offset_ms, Some(-42));
+    assert_eq!(app.network.ntp_offset_ms, Some(-42));
 
     // Periodic metrics polls (both None and stale startup Some(150)) and failed diagnostics
     // probes must NOT overwrite the freshly probed offset.
@@ -346,7 +354,7 @@ fn network_metrics_poll_preserves_probed_ntp_offset_from_diagnostics() {
             pool: tdl_engine::DcPoolTelemetry::default(),
             ntp_offset_ms: stale,
         });
-        assert_eq!(app.ntp_offset_ms, Some(-42));
+        assert_eq!(app.network.ntp_offset_ms, Some(-42));
     }
     app.apply_worker_update(WorkerUpdate::NetworkDiagnosticsLoaded {
         namespace: ns.clone(),
@@ -355,7 +363,7 @@ fn network_metrics_poll_preserves_probed_ntp_offset_from_diagnostics() {
         doctor: None,
         error: Some("probe failed".to_string()),
     });
-    assert_eq!(app.ntp_offset_ms, Some(-42));
+    assert_eq!(app.network.ntp_offset_ms, Some(-42));
 
     // A diagnostics report whose SNTP probe errored (probe_offset_ms = None) must also
     // preserve the previously probed offset instead of reverting to None or stale startup data.
@@ -370,7 +378,7 @@ fn network_metrics_poll_preserves_probed_ntp_offset_from_diagnostics() {
             doctor: Some(failed_probe_doctor.clone()),
             error: None,
         });
-        assert_eq!(app.ntp_offset_ms, Some(-42));
+        assert_eq!(app.network.ntp_offset_ms, Some(-42));
     }
 
     // A later successful diagnostics probe updates the offset again.
@@ -383,5 +391,5 @@ fn network_metrics_poll_preserves_probed_ntp_offset_from_diagnostics() {
         doctor: Some(next_doctor),
         error: None,
     });
-    assert_eq!(app.ntp_offset_ms, Some(15));
+    assert_eq!(app.network.ntp_offset_ms, Some(15));
 }

@@ -12,7 +12,7 @@ use crate::ui::kit::{self, Align, ListRender};
 pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>, usize) {
     let tasks = app.filtered_queue_tasks();
     let (list_area, detail_area) =
-        kit::split_detail(area, app.show_transfer_detail && !tasks.is_empty(), 5);
+        kit::split_detail(area, app.transfers.show_detail && !tasks.is_empty(), 5);
 
     let theme = &app.theme;
     let Some(inner) = kit::render_panel(frame, theme, list_area, "Queue", Some(tasks.len()), true)
@@ -50,7 +50,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<R
     let (rows_area, start) = ListRender {
         header: Some(header),
         total: tasks.len(),
-        selected: app.queue_selected,
+        selected: app.transfers.queue_selected,
         highlight: Some(theme.selection),
         theme,
         row: |idx: usize| {
@@ -95,7 +95,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<R
     .render(frame, inner);
     let hit = (Some(rows_area), start);
 
-    if let (Some(d_area), Some(task)) = (detail_area, tasks.get(app.queue_selected)) {
+    if let (Some(d_area), Some(task)) = (detail_area, tasks.get(app.transfers.queue_selected)) {
         kit::render_detail_panel(frame, theme, d_area, |dw| {
             let (done, total) = app.task_progress(task);
             let mut stats = vec![

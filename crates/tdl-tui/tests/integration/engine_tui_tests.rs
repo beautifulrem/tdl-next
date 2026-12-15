@@ -172,10 +172,10 @@ async fn setup_stalled_download_worker(
         .await
         .expect("send");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while app.dialogs.is_empty() && tokio::time::Instant::now() < deadline {
+    while app.chats.dialogs.is_empty() && tokio::time::Instant::now() < deadline {
         pump(&mut app, &mut worker, 200).await;
     }
-    assert_eq!(app.dialogs.len(), 1);
+    assert_eq!(app.chats.dialogs.len(), 1);
 
     let peer = PeerRefData {
         id: 2001,
@@ -192,17 +192,17 @@ async fn setup_stalled_download_worker(
         .await
         .expect("send load media");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while !app.dialogs[0].loaded && tokio::time::Instant::now() < deadline {
+    while !app.chats.dialogs[0].loaded && tokio::time::Instant::now() < deadline {
         pump(&mut app, &mut worker, 200).await;
     }
-    assert_eq!(app.dialogs[0].media_messages().len(), 1);
+    assert_eq!(app.chats.dialogs[0].media_messages().len(), 1);
 
     app.set_view(TuiView::Chats);
-    let msg = app.dialogs[0].media_messages()[0].clone();
+    let msg = app.chats.dialogs[0].media_messages()[0].clone();
     worker
         .cmd_tx
         .send(UiCommand::StartMediaDownload {
-            peer_title: app.dialogs[0].dialog.title.clone(),
+            peer_title: app.chats.dialogs[0].dialog.title.clone(),
             message: Box::new(msg),
         })
         .await
@@ -235,7 +235,7 @@ async fn worker_chats_lazy_load_download_and_pause_resume_lifecycle() {
     assert!(expected_path.exists(), "downloaded CJK file missing");
     assert_eq!(std::fs::read(&expected_path).expect("read"), payload);
 
-    let loc = match &app.dialogs[0].media_messages()[0].media {
+    let loc = match &app.chats.dialogs[0].media_messages()[0].media {
         Some(m) => m.location.clone(),
         None => panic!("media missing"),
     };
@@ -633,7 +633,7 @@ async fn offline_closed_endpoint_degrades_gracefully_across_all_views() {
         .expect("send");
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while app.dialogs_error.is_none() && tokio::time::Instant::now() < deadline {
+    while app.chats.dialogs_error.is_none() && tokio::time::Instant::now() < deadline {
         if let Ok(Some(upd)) =
             tokio::time::timeout(Duration::from_millis(100), worker.update_rx.recv()).await
         {
@@ -701,21 +701,22 @@ async fn logout_confirmation_cannot_revoke_a_replaced_inactive_session() {
     );
     let mut app = TuiApp::new(cfg, TuiTheme::from_mode(TuiColorMode::Mono));
     tokio::time::timeout(Duration::from_secs(5), async {
-        while !app.accounts.iter().any(|a| a.user_id == Some(9001)) {
+        while !app.accounts.entries.iter().any(|a| a.user_id == Some(9001)) {
             app.apply_worker_update(worker.update_rx.recv().await.expect("accounts"));
         }
     })
     .await
     .expect("load accounts");
-    app.accounts_selected = app
+    app.accounts.selected = app
         .accounts
+        .entries
         .iter()
         .position(|a| a.namespace == ns)
         .expect("work");
     let key = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE);
     assert!(app.handle_key(key('L')).is_none());
     assert!(
-        matches!(&app.auth_modal, Some(tdl_tui::AuthModal::ConfirmLogout {namespace, ..}) if namespace == &ns)
+        matches!(&app.auth.modal, Some(tdl_tui::AuthModal::ConfirmLogout {namespace, ..}) if namespace == &ns)
     );
 
     let other = StorageHandle::open_in_dir(&tmp.path().join("state"))
@@ -781,11 +782,12 @@ async fn logout_confirmation_cannot_revoke_a_replaced_inactive_session() {
     );
     // A fresh confirmation of the newly displayed session still works.
     tokio::time::timeout(Duration::from_secs(5), async {
-        while !app.accounts.iter().any(|a| a.user_id == Some(9002)) {
+        while !app.accounts.entries.iter().any(|a| a.user_id == Some(9002)) {
             app.apply_worker_update(worker.update_rx.recv().await.expect("refresh accounts"));
         }
-        app.accounts_selected = app
+        app.accounts.selected = app
             .accounts
+            .entries
             .iter()
             .position(|a| a.namespace == ns)
             .expect("work");
@@ -877,13 +879,13 @@ async fn external_session_replacement_requires_reopening_before_more_chat_querie
     );
     let mut app = TuiApp::new(cfg, TuiTheme::from_mode(TuiColorMode::Mono));
     tokio::time::timeout(Duration::from_secs(5), async {
-        while app.dialogs.is_empty() {
+        while app.chats.dialogs.is_empty() {
             app.apply_worker_update(worker.update_rx.recv().await.expect("initial dialogs"));
         }
     })
     .await
     .expect("load original dialogs");
-    let old = app.dialogs[0].dialog.clone();
+    let old = app.chats.dialogs[0].dialog.clone();
     let replacement = StorageHandle::open_in_dir(&dir)
         .await
         .expect("second process");
@@ -913,7 +915,7 @@ async fn external_session_replacement_requires_reopening_before_more_chat_querie
         .expect("detect replacement")
         .expect("worker response");
     app.apply_worker_update(update);
-    assert!(app.dialogs.is_empty(), "stale chat still visible");
+    assert!(app.chats.dialogs.is_empty(), "stale chat still visible");
     assert!(
         first.audit_log().await.is_empty(),
         "queried the old account"
@@ -923,7 +925,10 @@ async fn external_session_replacement_requires_reopening_before_more_chat_querie
         dialogs: vec![old],
         error: None,
     });
-    assert!(app.dialogs.is_empty(), "late reply restored stale dialogs");
+    assert!(
+        app.chats.dialogs.is_empty(),
+        "late reply restored stale dialogs"
+    );
     let mut terminal = Terminal::new(TestBackend::new(80, 20)).expect("terminal");
     terminal
         .draw(|f| render(f, &mut app))
@@ -948,13 +953,13 @@ async fn external_session_replacement_requires_reopening_before_more_chat_querie
         .expect("reopen");
     worker.cmd_tx.send(reopen).await.expect("reopen command");
     tokio::time::timeout(Duration::from_secs(5), async {
-        while app.dialogs.is_empty() {
+        while app.chats.dialogs.is_empty() {
             app.apply_worker_update(worker.update_rx.recv().await.expect("replacement dialogs"));
         }
     })
     .await
     .expect("reload replacement");
-    assert_eq!(app.dialogs[0].dialog.title, "Replacement");
+    assert_eq!(app.chats.dialogs[0].dialog.title, "Replacement");
     // Periodic task refreshes must detect a replacement even when the user
     // never opens Chats again and the same owner signs in.
     replacement
@@ -974,13 +979,13 @@ async fn external_session_replacement_requires_reopening_before_more_chat_querie
         .await
         .expect("refresh");
     tokio::time::timeout(Duration::from_secs(5), async {
-        while !app.dialogs.is_empty() {
+        while !app.chats.dialogs.is_empty() {
             app.apply_worker_update(worker.update_rx.recv().await.expect("detect stale session"));
         }
     })
     .await
     .expect("periodic refresh must clear the old account");
-    assert!(app.accounts.is_empty());
+    assert!(app.accounts.entries.is_empty());
     cancel.cancel();
     worker.join_handle.await.expect("worker exit");
     replacement.shutdown().await.expect("second process exit");
@@ -1057,36 +1062,36 @@ async fn switch_namespace_clears_stale_dialogs_and_rebinds_worker_engine() {
         .await
         .expect("send load dialogs");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while app.dialogs.is_empty() && tokio::time::Instant::now() < deadline {
+    while app.chats.dialogs.is_empty() && tokio::time::Instant::now() < deadline {
         if let Ok(Some(upd)) =
             tokio::time::timeout(Duration::from_millis(100), worker.update_rx.recv()).await
         {
             app.apply_worker_update(upd);
         }
     }
-    assert_eq!(app.dialogs.len(), 1);
-    assert_eq!(app.dialogs[0].dialog.title, "Default Private Chat");
+    assert_eq!(app.chats.dialogs.len(), 1);
+    assert_eq!(app.chats.dialogs[0].dialog.title, "Default Private Chat");
 
     // 2. Switch to `work`: `TuiApp` immediately purges `default`'s dialogs, and `worker`
     // rebinds its `EngineHandle` to `work` (`cluster_b`) and loads `Work Secret Channel`.
     let sw_cmd = app.switch_namespace(ns_work.clone());
     assert!(
-        app.dialogs.is_empty(),
+        app.chats.dialogs.is_empty(),
         "stale dialogs must clear immediately"
     );
     assert_eq!(app.active_namespace, ns_work);
 
     worker.cmd_tx.send(sw_cmd).await.expect("send switch ns");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while app.dialogs.is_empty() && tokio::time::Instant::now() < deadline {
+    while app.chats.dialogs.is_empty() && tokio::time::Instant::now() < deadline {
         if let Ok(Some(upd)) =
             tokio::time::timeout(Duration::from_millis(100), worker.update_rx.recv()).await
         {
             app.apply_worker_update(upd);
         }
     }
-    assert_eq!(app.dialogs.len(), 1);
-    assert_eq!(app.dialogs[0].dialog.title, "Work Secret Channel");
+    assert_eq!(app.chats.dialogs.len(), 1);
+    assert_eq!(app.chats.dialogs[0].dialog.title, "Work Secret Channel");
 
     // 2b. Stale updates from `default` must be ignored while `work` is active.
     app.apply_worker_update(WorkerUpdate::DialogsLoaded {
@@ -1102,11 +1107,11 @@ async fn switch_namespace_clears_stale_dialogs_and_rebinds_worker_engine() {
         destination: None,
     });
     assert_eq!(
-        app.dialogs[0].dialog.title, "Work Secret Channel",
+        app.chats.dialogs[0].dialog.title, "Work Secret Channel",
         "stale default DialogsLoaded must not overwrite work dialogs"
     );
     assert!(
-        app.live_snapshots.is_empty(),
+        app.transfers.live_snapshots.is_empty(),
         "stale default TaskAdded must not leak into work live_snapshots"
     );
 
@@ -1145,7 +1150,7 @@ async fn switch_namespace_clears_stale_dialogs_and_rebinds_worker_engine() {
         .await
         .expect("send failing switch");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while (app.active_namespace != ns_work || app.dialogs.is_empty())
+    while (app.active_namespace != ns_work || app.chats.dialogs.is_empty())
         && tokio::time::Instant::now() < deadline
     {
         if let Ok(Some(upd)) =
@@ -1159,11 +1164,11 @@ async fn switch_namespace_clears_stale_dialogs_and_rebinds_worker_engine() {
         "failed namespace switch must revert TuiApp active_namespace"
     );
     assert_eq!(
-        app.dialogs.len(),
+        app.chats.dialogs.len(),
         1,
         "previous namespace backend must remain live after failed switch"
     );
-    assert_eq!(app.dialogs[0].dialog.title, "Work Secret Channel");
+    assert_eq!(app.chats.dialogs[0].dialog.title, "Work Secret Channel");
 
     // 2d. Verify `configured_ntp` was preserved across namespace switches.
     worker
@@ -1172,7 +1177,7 @@ async fn switch_namespace_clears_stale_dialogs_and_rebinds_worker_engine() {
         .await
         .expect("refresh net");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while app.doctor_report.is_none() && tokio::time::Instant::now() < deadline {
+    while app.network.doctor_report.is_none() && tokio::time::Instant::now() < deadline {
         if let Ok(Some(upd)) =
             tokio::time::timeout(Duration::from_millis(100), worker.update_rx.recv()).await
         {
@@ -1180,7 +1185,8 @@ async fn switch_namespace_clears_stale_dialogs_and_rebinds_worker_engine() {
         }
     }
     assert_eq!(
-        app.doctor_report
+        app.network
+            .doctor_report
             .as_ref()
             .and_then(|r| r.ntp.configured_server.as_deref()),
         Some("127.0.0.1:1"),
@@ -1208,11 +1214,11 @@ async fn switch_namespace_clears_stale_dialogs_and_rebinds_worker_engine() {
     }
     assert!(saw_logout, "expected LoggedOut for work namespace");
     assert!(
-        app.dialogs.is_empty(),
+        app.chats.dialogs.is_empty(),
         "LoggedOut must purge active namespace private dialogs"
     );
-    assert!(app.persisted_tasks.is_empty());
-    assert!(app.live_snapshots.is_empty());
+    assert!(app.transfers.persisted_tasks.is_empty());
+    assert!(app.transfers.live_snapshots.is_empty());
 
     // Drain any follow-up worker updates (AccountsLoaded, TasksLoaded) and confirm dialogs stay empty.
     while let Ok(Some(upd)) =
@@ -1220,7 +1226,7 @@ async fn switch_namespace_clears_stale_dialogs_and_rebinds_worker_engine() {
     {
         app.apply_worker_update(upd);
     }
-    assert!(app.dialogs.is_empty());
+    assert!(app.chats.dialogs.is_empty());
 
     cancel.cancel();
     let _ = worker.join_handle.await;

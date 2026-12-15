@@ -21,7 +21,7 @@ fn normalize_engine_snapshot(snap: &mut TaskProgressSnapshot) {
 impl TuiApp {
     /// Bytes done and total for a task, preferring live progress over the persisted bitmap.
     pub(crate) fn task_progress(&self, task: &TransferTask) -> (u64, u64) {
-        self.live_snapshots.get(&task.id).map_or_else(
+        self.transfers.live_snapshots.get(&task.id).map_or_else(
             || (task.bitmap.completed_bytes(), task.bitmap.total_size()),
             |s| (s.bytes_done, s.total_bytes),
         )
@@ -29,7 +29,8 @@ impl TuiApp {
 
     /// Aggregate speed of the active namespace's running transfers.
     pub(crate) fn total_speed(&self) -> u64 {
-        self.live_snapshots
+        self.transfers
+            .live_snapshots
             .values()
             .filter(|s| s.namespace == self.active_namespace && s.state == TransferState::Running)
             .map(|s| s.bytes_per_sec)
@@ -44,47 +45,56 @@ impl TuiApp {
         state: TransferState,
         progress_only: bool,
     ) -> bool {
-        self.live_snapshots.get(&task_id).is_some_and(|existing| {
-            is_stale_transfer_update(
-                existing.updated_at_ms,
-                existing.state,
-                updated_at_ms,
-                state,
-                progress_only,
-            )
-        }) || self.persisted_tasks.get(&task_id).is_some_and(|persisted| {
-            is_stale_transfer_update(
-                persisted.updated_at_ms,
-                persisted.state,
-                updated_at_ms,
-                state,
-                progress_only,
-            )
-        })
+        self.transfers
+            .live_snapshots
+            .get(&task_id)
+            .is_some_and(|existing| {
+                is_stale_transfer_update(
+                    existing.updated_at_ms,
+                    existing.state,
+                    updated_at_ms,
+                    state,
+                    progress_only,
+                )
+            })
+            || self
+                .transfers
+                .persisted_tasks
+                .get(&task_id)
+                .is_some_and(|persisted| {
+                    is_stale_transfer_update(
+                        persisted.updated_at_ms,
+                        persisted.state,
+                        updated_at_ms,
+                        state,
+                        progress_only,
+                    )
+                })
     }
 
     /// The event stream has a gap. The engine retains every live task, even
     /// when enough transfers have finished to evict older terminal updates.
     pub(super) fn resync_progress(&mut self, snap: EngineSnapshot) {
         let ids: HashSet<_> = snap.tasks.iter().map(|t| t.task_id).collect();
-        self.live_snapshots.retain(|id, row| {
+        self.transfers.live_snapshots.retain(|id, row| {
             if ids.contains(id)
                 || (!row.state.is_active() && row.state != TransferState::Queued)
                 || (row.active_workers == 0
                     && row.target_workers == 0
-                    && self.external_transfer_samples.contains_key(id))
+                    && self.transfers.external_samples.contains_key(id))
             {
                 return true;
             }
             // Don't fall back to a stale running row before the storage poll.
             if self
+                .transfers
                 .persisted_tasks
                 .get(id)
                 .is_some_and(|t| t.state.is_active())
             {
-                self.persisted_tasks.remove(id);
+                self.transfers.persisted_tasks.remove(id);
             }
-            self.external_transfer_samples.remove(id);
+            self.transfers.external_samples.remove(id);
             false
         });
         self.apply_engine_snapshot(snap);
@@ -101,18 +111,19 @@ impl TuiApp {
                 continue;
             }
             if !t.state.is_active()
-                && !self.live_snapshots.contains_key(&t.task_id)
+                && !self.transfers.live_snapshots.contains_key(&t.task_id)
                 && self
+                    .transfers
                     .persisted_tasks
                     .get(&t.task_id)
                     .is_none_or(|persisted| !persisted.state.is_active())
             {
                 continue;
             }
-            self.live_snapshots.insert(t.task_id, t);
+            self.transfers.live_snapshots.insert(t.task_id, t);
         }
-        if self.switching_from.is_none() {
-            self.pool_telemetry = snap.pool;
+        if self.accounts.switching_from.is_none() {
+            self.network.pool_telemetry = snap.pool;
         }
     }
 
@@ -128,8 +139,8 @@ impl TuiApp {
         };
         match namespace {
             Some(ns) if *ns != self.active_namespace => return,
-            Some(_) => self.switching_from = None,
-            None if self.switching_from.is_some() => return,
+            Some(_) => self.accounts.switching_from = None,
+            None if self.accounts.switching_from.is_some() => return,
             None => {}
         }
         let mut needs_clamp = false;
@@ -141,9 +152,12 @@ impl TuiApp {
                 total_bytes,
                 destination: _,
             } => {
-                self.live_snapshots.entry(task_id).or_insert_with(|| {
-                    TaskProgressSnapshot::queued(task_id, namespace, kind, total_bytes, 0)
-                });
+                self.transfers
+                    .live_snapshots
+                    .entry(task_id)
+                    .or_insert_with(|| {
+                        TaskProgressSnapshot::queued(task_id, namespace, kind, total_bytes, 0)
+                    });
             }
             EngineEvent::TaskStateChanged {
                 task_id, to, at_ms, ..
@@ -152,18 +166,24 @@ impl TuiApp {
                     return;
                 }
                 let was_completed = self
+                    .transfers
                     .live_snapshots
                     .get(&task_id)
                     .map(|s| s.state)
-                    .or_else(|| self.persisted_tasks.get(&task_id).map(|t| t.state))
+                    .or_else(|| {
+                        self.transfers
+                            .persisted_tasks
+                            .get(&task_id)
+                            .map(|t| t.state)
+                    })
                     == Some(TransferState::Completed);
-                self.fx_completed |= to == TransferState::Completed && !was_completed;
-                if let Some(snap) = self.live_snapshots.get_mut(&task_id) {
+                self.transfers.fx_completed |= to == TransferState::Completed && !was_completed;
+                if let Some(snap) = self.transfers.live_snapshots.get_mut(&task_id) {
                     snap.state = to;
                     snap.updated_at_ms = at_ms;
                     normalize_engine_snapshot(snap);
                 }
-                if let Some(task) = self.persisted_tasks.get_mut(&task_id) {
+                if let Some(task) = self.transfers.persisted_tasks.get_mut(&task_id) {
                     task.state = to;
                     task.updated_at_ms = at_ms;
                 }
@@ -174,7 +194,7 @@ impl TuiApp {
                 destination,
                 ..
             } => {
-                if let Some(task) = self.persisted_tasks.get_mut(&task_id) {
+                if let Some(task) = self.transfers.persisted_tasks.get_mut(&task_id) {
                     task.destination = destination;
                 }
             }
@@ -184,23 +204,29 @@ impl TuiApp {
                     return;
                 }
                 let prev_state = self
+                    .transfers
                     .live_snapshots
                     .get(&snap.task_id)
                     .map(|prev| prev.state)
-                    .or_else(|| self.persisted_tasks.get(&snap.task_id).map(|t| t.state));
+                    .or_else(|| {
+                        self.transfers
+                            .persisted_tasks
+                            .get(&snap.task_id)
+                            .map(|t| t.state)
+                    });
                 let state_changed =
                     prev_state.is_none_or(|prev| prev.is_active() != snap.state.is_active());
-                if let Some(task) = self.persisted_tasks.get_mut(&snap.task_id) {
+                if let Some(task) = self.transfers.persisted_tasks.get_mut(&snap.task_id) {
                     task.state = snap.state;
                     task.updated_at_ms = snap.updated_at_ms;
                 }
-                self.fx_completed |= snap.state == TransferState::Completed
+                self.transfers.fx_completed |= snap.state == TransferState::Completed
                     && prev_state != Some(TransferState::Completed);
                 let skip_settled_insert = !snap.state.is_active()
-                    && !self.live_snapshots.contains_key(&snap.task_id)
+                    && !self.transfers.live_snapshots.contains_key(&snap.task_id)
                     && prev_state.is_none_or(|s| !s.is_active());
                 if !skip_settled_insert {
-                    self.live_snapshots.insert(snap.task_id, snap);
+                    self.transfers.live_snapshots.insert(snap.task_id, snap);
                 }
                 needs_clamp = state_changed;
             }
@@ -215,10 +241,10 @@ impl TuiApp {
                 if wait_seconds == 0 {
                     return;
                 }
-                if self.rate_limits.len() >= MAX_RATE_LIMIT_EVENTS {
-                    self.rate_limits.pop_front();
+                if self.network.rate_limits.len() >= MAX_RATE_LIMIT_EVENTS {
+                    self.network.rate_limits.pop_front();
                 }
-                self.rate_limits.push_back(RateLimitRecord {
+                self.network.rate_limits.push_back(RateLimitRecord {
                     dc_id,
                     peer_id,
                     wait_seconds,
@@ -236,7 +262,7 @@ impl TuiApp {
 
     /// Applies a persisted-task refresh using local receipt time for cross-process rate sampling.
     pub(super) fn apply_tasks_loaded_at(&mut self, tasks: Vec<TransferTask>, now: Instant) {
-        let mut prev_persisted = std::mem::take(&mut self.persisted_tasks);
+        let mut prev_persisted = std::mem::take(&mut self.transfers.persisted_tasks);
         let mut raw_storage_meta = HashMap::with_capacity(tasks.len());
         for mut task in tasks {
             let raw_ms = task.updated_at_ms;
@@ -254,7 +280,7 @@ impl TuiApp {
             {
                 task = prev;
             }
-            if let Some(live) = self.live_snapshots.get(&task.id)
+            if let Some(live) = self.transfers.live_snapshots.get(&task.id)
                 && is_stale_transfer_update(
                     live.updated_at_ms,
                     live.state,
@@ -266,27 +292,27 @@ impl TuiApp {
                 task.state = live.state;
                 task.updated_at_ms = live.updated_at_ms;
             }
-            self.persisted_tasks.insert(task.id, task);
+            self.transfers.persisted_tasks.insert(task.id, task);
         }
         // A stored-only transfer can disappear (e.g. another process purged its namespace).
-        for id in self.external_transfer_samples.keys() {
-            if !self.persisted_tasks.contains_key(id)
-                && self.live_snapshots.get(id).is_some_and(|snap| {
+        for id in self.transfers.external_samples.keys() {
+            if !self.transfers.persisted_tasks.contains_key(id)
+                && self.transfers.live_snapshots.get(id).is_some_and(|snap| {
                     snap.active_workers == 0 && snap.target_workers == 0 && snap.state.is_active()
                 })
             {
-                self.live_snapshots.remove(id);
+                self.transfers.live_snapshots.remove(id);
             }
         }
         let mut next_samples = HashMap::new();
-        for task in self.persisted_tasks.values() {
+        for task in self.transfers.persisted_tasks.values() {
             let (raw_ms, raw_state) = raw_storage_meta
                 .get(&task.id)
                 .copied()
                 .unwrap_or((task.updated_at_ms, task.state));
             if is_stale_transfer_update(task.updated_at_ms, task.state, raw_ms, raw_state, false) {
                 if task.state.is_active()
-                    && let Some(&sample) = self.external_transfer_samples.get(&task.id)
+                    && let Some(&sample) = self.transfers.external_samples.get(&task.id)
                 {
                     next_samples.insert(task.id, sample);
                 }
@@ -297,7 +323,8 @@ impl TuiApp {
             let mut reset = false;
             if task.state.is_active() {
                 let mut sample = (bytes, now);
-                if let Some(&(prev_bytes, prev_at)) = self.external_transfer_samples.get(&task.id) {
+                if let Some(&(prev_bytes, prev_at)) = self.transfers.external_samples.get(&task.id)
+                {
                     if bytes < prev_bytes {
                         reset = true;
                     } else if bytes == prev_bytes {
@@ -315,7 +342,7 @@ impl TuiApp {
                 next_samples.insert(task.id, sample);
             }
 
-            if let Some(snap) = self.live_snapshots.get_mut(&task.id) {
+            if let Some(snap) = self.transfers.live_snapshots.get_mut(&task.id) {
                 let fresh = !is_stale_transfer_update(
                     snap.updated_at_ms,
                     snap.state,
@@ -346,10 +373,12 @@ impl TuiApp {
                     }
                 }
             } else if task.state.is_active() {
-                self.live_snapshots.insert(task.id, stored_progress(task));
+                self.transfers
+                    .live_snapshots
+                    .insert(task.id, stored_progress(task));
             }
         }
-        self.live_snapshots.retain(|id, snap| {
+        self.transfers.live_snapshots.retain(|id, snap| {
             // Keep inactive snapshots only if raw persisted storage still lags behind as active
             // so `active_transfer_rows` does not resurrect a freshly paused/finished task.
             snap.state.is_active()
@@ -357,6 +386,6 @@ impl TuiApp {
                     .get(id)
                     .is_some_and(|&(_, state)| state.is_active())
         });
-        self.external_transfer_samples = next_samples;
+        self.transfers.external_samples = next_samples;
     }
 }

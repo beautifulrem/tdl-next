@@ -11,7 +11,7 @@ use crate::ui::kit::{self, Align, ListRender};
 pub(super) fn render(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     let dialogs = app.filtered_dialogs();
     let (chats_area, media_area) = if area.width < 30 {
-        match app.chats_focus {
+        match app.chats.focus {
             ChatsPaneFocus::ChatsList => (Some(area), None),
             ChatsPaneFocus::MediaList => (None, Some(area)),
         }
@@ -29,23 +29,23 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     let chat_draw = chats_area.map(|a| draw_chats(frame, app, a, &dialogs));
     let media_draw = media_area.map(|b| draw_media(frame, app, b, &dialogs));
     let pending = dialogs
-        .get(app.chats_selected)
+        .get(app.chats.selected)
         .is_some_and(|entry| app.scanning_media(entry));
     if let Some((rows, offset)) = chat_draw {
-        app.chats_top = offset;
+        app.chats.top = offset;
         app.hitboxes.primary_list_area = rows;
         app.hitboxes.primary_list_offset = offset;
     }
     if let Some((rows, offset)) = media_draw {
         // Keep a pending PageDown's destination until the new rows arrive.
         if !pending {
-            app.media_top = offset;
+            app.chats.media_top = offset;
         }
         app.hitboxes.secondary_list_area = rows;
         app.hitboxes.secondary_list_offset = offset;
     }
     if let (Some(a), Some(_)) = (chats_area, media_area)
-        && app.chats_focus == ChatsPaneFocus::ChatsList
+        && app.chats.focus == ChatsPaneFocus::ChatsList
     {
         kit::outline(frame.buffer_mut(), a, &app.theme);
     }
@@ -70,8 +70,8 @@ fn draw_chats(
     dialogs: &[&ChatEntry],
 ) -> (Option<Rect>, usize) {
     let theme = &app.theme;
-    let focused = app.chats_focus == ChatsPaneFocus::ChatsList;
-    let title = if app.dialogs_error.is_some() && !dialogs.is_empty() {
+    let focused = app.chats.focus == ChatsPaneFocus::ChatsList;
+    let title = if app.chats.dialogs_error.is_some() && !dialogs.is_empty() {
         "Chats [!]"
     } else {
         "Chats"
@@ -83,12 +83,12 @@ fn draw_chats(
     let w = usize::from(inner.width);
 
     if dialogs.is_empty() {
-        let (headline, hint) = if app.dialogs_loading {
+        let (headline, hint) = if app.chats.dialogs_loading {
             (
                 format!("{} Loading chats…", tdl_core::brand::spinner(app.ticks)),
                 Line::default(),
             )
-        } else if let Some(err) = &app.dialogs_error {
+        } else if let Some(err) = &app.chats.dialogs_error {
             (
                 "Can't reach Telegram.".to_string(),
                 Line::styled(truncate_to_width(&sanitize_single_line(err), w), theme.err)
@@ -110,7 +110,7 @@ fn draw_chats(
     let (rows, start) = ListRender {
         header: None,
         total: dialogs.len(),
-        selected: app.chats_selected,
+        selected: app.chats.selected,
         highlight: Some(if focused { theme.selection } else { theme.key }),
         theme,
         row: |idx: usize| {
@@ -137,7 +137,7 @@ fn draw_chats(
             Line::from(spans)
         },
     }
-    .render_from(frame, inner, app.chats_top);
+    .render_from(frame, inner, app.chats.top);
     (Some(rows), start)
 }
 
@@ -178,8 +178,8 @@ fn draw_media(
     dialogs: &[&ChatEntry],
 ) -> (Option<Rect>, usize) {
     let theme = &app.theme;
-    let focused = app.chats_focus == ChatsPaneFocus::MediaList;
-    let entry = dialogs.get(app.chats_selected).copied();
+    let focused = app.chats.focus == ChatsPaneFocus::MediaList;
+    let entry = dialogs.get(app.chats.selected).copied();
     let title = entry.map_or_else(
         || "Media".to_string(),
         |e| format!("Media · {}", sanitize_single_line(&e.dialog.title)),
@@ -221,7 +221,7 @@ fn draw_media(
     }
 
     let fetching = entry.loading || app.scanning_media(entry);
-    let filtered = !app.media_filter_query.trim().is_empty();
+    let filtered = !app.chats.media_filter_query.trim().is_empty();
     let (status, style) = if let Some(error) = &entry.error {
         (
             format!("↓ retry · {}", sanitize_single_line(error)),
@@ -309,7 +309,7 @@ fn draw_media(
     let (rows, start) = ListRender {
         header: None,
         total: media.len(),
-        selected: app.media_selected,
+        selected: app.chats.media_selected,
         highlight: focused.then_some(theme.selection),
         theme,
         row: |idx: usize| {
@@ -334,7 +334,7 @@ fn draw_media(
             ])
         },
     }
-    .render_from(frame, list_area, app.media_top);
+    .render_from(frame, list_area, app.chats.media_top);
     (Some(rows), start)
 }
 

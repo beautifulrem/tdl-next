@@ -35,14 +35,14 @@ fn authenticated_accounts_keys_do_not_start_login_flows() {
         TuiTheme::from_mode(TuiColorMode::Mono),
     );
     app.set_view(TuiView::Accounts);
-    app.accounts[0].authenticated = true;
+    app.accounts.entries[0].authenticated = true;
 
     for code in [KeyCode::Char('c'), KeyCode::Char('Q'), KeyCode::Char('i')] {
-        app.auth_modal = None;
+        app.auth.modal = None;
         app.status = None;
         let cmd = app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
         assert!(matches!(cmd, None | Some(UiCommand::RefreshAll)));
-        assert!(app.auth_modal.is_none());
+        assert!(app.auth.modal.is_none());
         let status = app.status.as_ref().expect("guidance banner");
         assert!(status.is_error);
         assert!(status.message.contains("already signed in"));
@@ -64,19 +64,19 @@ fn sign_in_keys_work_from_any_view() {
         app.set_view(view);
         app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
         assert_eq!(app.active_view, TuiView::Accounts);
-        assert!(matches!(app.auth_modal, Some(AuthModal::PhoneInput { .. })));
+        assert!(matches!(app.auth.modal, Some(AuthModal::PhoneInput { .. })));
 
-        app.auth_modal = None;
+        app.auth.modal = None;
         app.set_view(view);
         let cmd = app.handle_key(KeyEvent::new(KeyCode::Char('Q'), KeyModifiers::SHIFT));
         assert!(matches!(cmd, Some(UiCommand::LoginQrStart { .. })));
-        assert!(matches!(app.auth_modal, Some(AuthModal::QrLogin { .. })));
+        assert!(matches!(app.auth.modal, Some(AuthModal::QrLogin { .. })));
 
-        app.auth_modal = None;
+        app.auth.modal = None;
         app.set_view(view);
         app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
         assert!(matches!(
-            app.auth_modal,
+            app.auth.modal,
             Some(AuthModal::TdataImport { .. })
         ));
     }
@@ -89,13 +89,13 @@ fn logout_does_not_target_a_hidden_account() {
         TuiTheme::from_mode(TuiColorMode::Mono),
     );
     app.set_view(TuiView::Accounts);
-    app.accounts[0].authenticated = true;
+    app.accounts.entries[0].authenticated = true;
     app.filter_query = "absent".into();
     assert!(app.filtered_accounts().is_empty());
     for c in ['L', 'y'] {
         let cmd = app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
         assert!(!matches!(cmd, Some(UiCommand::Logout(_))));
-        assert!(app.auth_modal.is_none());
+        assert!(app.auth.modal.is_none());
     }
 }
 
@@ -106,10 +106,10 @@ fn metadata_only_account_explains_why_login_is_blocked() {
         TuiTheme::from_mode(TuiColorMode::Mono),
     );
     app.set_view(TuiView::Accounts);
-    app.accounts[0].user_id = Some(42);
+    app.accounts.entries[0].user_id = Some(42);
     for c in ['c', 'Q', 'i'] {
         app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
-        assert!(app.auth_modal.is_none());
+        assert!(app.auth.modal.is_none());
         let banner = &app.status.as_ref().expect("guidance").message;
         assert!(banner.contains("credentials") && banner.contains("logout"));
     }
@@ -128,15 +128,15 @@ fn logout_requires_y_confirmation() {
             .is_none()
     );
     assert!(matches!(
-        app.auth_modal,
+        app.auth.modal,
         Some(AuthModal::ConfirmLogout { .. })
     ));
 
     let cancelled = app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
     assert!(cancelled.is_none());
-    assert!(app.auth_modal.is_none());
+    assert!(app.auth.modal.is_none());
 
-    app.auth_modal = Some(AuthModal::ConfirmLogout {
+    app.auth.modal = Some(AuthModal::ConfirmLogout {
         namespace: ns.clone(),
         revision: None,
     });
@@ -161,7 +161,7 @@ fn enter_on_active_namespace_is_noop_with_banner() {
     assert!(status.message.contains("already the active namespace"));
 
     let other = Namespace::new("other").expect("namespace");
-    app.accounts.push(AccountEntry {
+    app.accounts.entries.push(AccountEntry {
         namespace: other.clone(),
         authenticated: false,
         app_kind: "builtin".to_string(),
@@ -169,7 +169,7 @@ fn enter_on_active_namespace_is_noop_with_banner() {
         user_id: None,
         username: None,
     });
-    app.accounts_selected = 1;
+    app.accounts.selected = 1;
     let cmd = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert!(matches!(cmd, Some(UiCommand::SwitchNamespace(target)) if target == other));
 }
@@ -184,7 +184,7 @@ fn enter_waits_for_a_pending_switch_before_starting_another() {
     );
     app.set_view(TuiView::Accounts);
     for name in ["b", "c"] {
-        app.accounts.push(AccountEntry {
+        app.accounts.entries.push(AccountEntry {
             namespace: Namespace::new(name).expect("namespace"),
             authenticated: false,
             app_kind: "builtin".to_string(),
@@ -194,13 +194,13 @@ fn enter_waits_for_a_pending_switch_before_starting_another() {
         });
     }
     let enter = || KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
-    app.accounts_selected = 1;
+    app.accounts.selected = 1;
     assert!(matches!(
         app.handle_key(enter()),
         Some(UiCommand::SwitchNamespace(_))
     ));
 
-    app.accounts_selected = 2;
+    app.accounts.selected = 2;
     assert!(
         app.handle_key(enter()).is_none(),
         "a second switch must wait for the first"
@@ -250,13 +250,13 @@ fn chats_reload_key_reloads_media_when_media_pane_focused_and_dialogs_otherwise(
     });
 
     let r_key = KeyEvent::new(KeyCode::Char('R'), KeyModifiers::NONE);
-    app.chats_focus = ChatsPaneFocus::ChatsList;
+    app.chats.focus = ChatsPaneFocus::ChatsList;
     assert!(matches!(
         app.handle_key(r_key),
         Some(UiCommand::LoadDialogs)
     ));
 
-    app.chats_focus = ChatsPaneFocus::MediaList;
+    app.chats.focus = ChatsPaneFocus::MediaList;
     assert!(matches!(
         app.handle_key(r_key),
         Some(UiCommand::LoadChatMedia { peer: p, is_forum: true, before: 0 }) if p == peer

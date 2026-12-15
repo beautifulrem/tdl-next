@@ -8,7 +8,7 @@ use crate::state::{AuthModal, Redacted, TuiApp, UiCommand};
 impl TuiApp {
     /// Sets a wait banner and returns `true` when an account switch is still in flight.
     pub(super) fn block_while_switching(&mut self) -> bool {
-        if self.switching_from.is_some() {
+        if self.accounts.switching_from.is_some() {
             self.set_status(
                 false,
                 &format!(
@@ -40,6 +40,7 @@ impl TuiApp {
         }
         if self
             .accounts
+            .entries
             .iter()
             .any(|a| a.namespace == self.active_namespace && a.user_id.is_some())
         {
@@ -47,14 +48,14 @@ impl TuiApp {
             return refresh;
         }
         self.status = None;
-        self.auth_modal = Some(modal);
+        self.auth.modal = Some(modal);
         if start_qr {
             let req_id = self.begin_auth_req();
-            self.qr_poll_token = req_id;
+            self.auth.qr_poll_token = req_id;
             Some(UiCommand::LoginQrStart { req_id })
         } else {
-            self.auth_req = None;
-            self.qr_poll_token = 0;
+            self.auth.pending = None;
+            self.auth.qr_poll_token = 0;
             refresh
         }
     }
@@ -67,7 +68,7 @@ impl TuiApp {
         if self.auth_pending() {
             return None;
         }
-        let modal = self.auth_modal.as_mut()?;
+        let modal = self.auth.modal.as_mut()?;
         if let Some(field) = modal.field_mut() {
             match key.code {
                 KeyCode::Backspace => {
@@ -87,7 +88,7 @@ impl TuiApp {
                 _ => {}
             }
         }
-        let next_req = self.auth_req_seq.wrapping_add(1).max(1);
+        let next_req = self.auth.sequence.wrapping_add(1).max(1);
         let mut set_qr_token = false;
         let cmd = match modal {
             AuthModal::ConfirmLogout {
@@ -97,7 +98,7 @@ impl TuiApp {
                 KeyCode::Char('y' | 'Y') => {
                     let namespace = namespace.clone();
                     let revision = revision.take();
-                    self.auth_modal = None;
+                    self.auth.modal = None;
                     match revision {
                         Some(revision) => Some(UiCommand::LogoutSession {
                             namespace,
@@ -110,7 +111,7 @@ impl TuiApp {
                     }
                 }
                 _ => {
-                    self.auth_modal = None;
+                    self.auth.modal = None;
                     None
                 }
             },
@@ -171,10 +172,10 @@ impl TuiApp {
             ),
         };
         if let Some(req_id) = cmd.as_ref().and_then(UiCommand::auth_req_id) {
-            self.auth_req_seq = req_id;
-            self.auth_req = Some(req_id);
+            self.auth.sequence = req_id;
+            self.auth.pending = Some(req_id);
             if set_qr_token {
-                self.qr_poll_token = req_id;
+                self.auth.qr_poll_token = req_id;
             }
         }
         cmd

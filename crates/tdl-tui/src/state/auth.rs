@@ -8,23 +8,23 @@ use super::types::{AuthModal, Redacted};
 impl TuiApp {
     /// Whether a sign-in step is currently awaiting a worker reply.
     pub const fn auth_pending(&self) -> bool {
-        self.auth_req.is_some()
+        self.auth.pending.is_some()
     }
 
     pub(crate) fn begin_auth_req(&mut self) -> u64 {
-        self.auth_req_seq = self.auth_req_seq.wrapping_add(1).max(1);
-        let id = self.auth_req_seq;
-        self.auth_req = Some(id);
+        self.auth.sequence = self.auth.sequence.wrapping_add(1).max(1);
+        let id = self.auth.sequence;
+        self.auth.pending = Some(id);
         id
     }
 
     fn is_auth_reply_current(&self, req_id: u64) -> bool {
-        self.auth_req == Some(req_id) || (req_id != 0 && self.qr_poll_token == req_id)
+        self.auth.pending == Some(req_id) || (req_id != 0 && self.auth.qr_poll_token == req_id)
     }
 
     fn settle_auth_req(&mut self, req_id: u64) {
-        if self.auth_req == Some(req_id) {
-            self.auth_req = None;
+        if self.auth.pending == Some(req_id) {
+            self.auth.pending = None;
         }
     }
 
@@ -33,7 +33,7 @@ impl TuiApp {
             return;
         }
         self.settle_auth_req(req_id);
-        match &mut self.auth_modal {
+        match &mut self.auth.modal {
             Some(AuthModal::CodeInput { code, .. }) => code.zeroize(),
             Some(AuthModal::PasswordInput { password, .. }) => password.zeroize(),
             Some(modal @ AuthModal::TdataImport { .. }) => {
@@ -44,7 +44,7 @@ impl TuiApp {
             }
             Some(AuthModal::QrLogin { status, .. }) => {
                 *status = "QR sign-in failed — press Enter to retry".to_string();
-                self.qr_poll_token = 0;
+                self.auth.qr_poll_token = 0;
             }
             _ => {}
         }
@@ -52,11 +52,11 @@ impl TuiApp {
     }
 
     pub(super) fn apply_auth_code_sent(&mut self, req_id: u64, token: CodeToken) {
-        if self.auth_req != Some(req_id) {
+        if self.auth.pending != Some(req_id) {
             return;
         }
         self.settle_auth_req(req_id);
-        if matches!(self.auth_modal, Some(AuthModal::PhoneInput { .. })) {
+        if matches!(self.auth.modal, Some(AuthModal::PhoneInput { .. })) {
             self.auth_input_required(
                 AuthModal::CodeInput {
                     token,
@@ -72,11 +72,11 @@ impl TuiApp {
         req_id: u64,
         challenge: tdl_engine::TwoFactorChallenge,
     ) {
-        if self.auth_req != Some(req_id) {
+        if self.auth.pending != Some(req_id) {
             return;
         }
         self.settle_auth_req(req_id);
-        if matches!(self.auth_modal, Some(AuthModal::CodeInput { .. })) {
+        if matches!(self.auth.modal, Some(AuthModal::CodeInput { .. })) {
             self.auth_input_required(
                 AuthModal::PasswordInput {
                     challenge,
@@ -88,17 +88,17 @@ impl TuiApp {
     }
 
     pub(crate) fn clear_auth_modal(&mut self) {
-        self.auth_modal = None;
-        self.auth_req = None;
-        self.qr_poll_token = 0;
-        self.qr_cache = None;
+        self.auth.modal = None;
+        self.auth.pending = None;
+        self.auth.qr_poll_token = 0;
+        self.auth.qr_cache = None;
     }
 
     fn finish_active_auth(&mut self, namespace: &tdl_core::Namespace, status: &str) {
         if *namespace == self.active_namespace {
             self.clear_auth_modal();
-            self.dialogs_error = None;
-            for d in &mut self.dialogs {
+            self.chats.dialogs_error = None;
+            for d in &mut self.chats.dialogs {
                 d.loading = false;
             }
         }
@@ -120,15 +120,15 @@ impl TuiApp {
     }
 
     pub(super) fn apply_tdata_inspected(&mut self, req_id: u64, inspection: TdataInspection) {
-        if self.auth_req != Some(req_id) {
+        if self.auth.pending != Some(req_id) {
             return;
         }
-        self.auth_req = None;
+        self.auth.pending = None;
         if let Some(AuthModal::TdataImport {
             inspection: slot,
             selected_account,
             ..
-        }) = self.auth_modal.as_mut()
+        }) = self.auth.modal.as_mut()
         {
             *slot = Some(inspection);
             *selected_account = 0;
@@ -175,7 +175,7 @@ impl TuiApp {
                 }
                 self.show_help = false;
                 self.clear_error_status();
-                self.auth_modal = Some(AuthModal::QrLogin {
+                self.auth.modal = Some(AuthModal::QrLogin {
                     login_url: Redacted::from(login_url),
                     expires_unix,
                     status: "Waiting for scan (press Enter to poll, Esc to cancel)".to_string(),
@@ -185,8 +185,8 @@ impl TuiApp {
                 if !self.accept_qr_modal_reply(req_id) {
                     return;
                 }
-                self.qr_poll_token = 0;
-                self.qr_cache = None;
+                self.auth.qr_poll_token = 0;
+                self.auth.qr_cache = None;
                 self.auth_input_required(
                     AuthModal::PasswordInput {
                         challenge,
@@ -203,7 +203,7 @@ impl TuiApp {
             return false;
         }
         self.settle_auth_req(req_id);
-        matches!(self.auth_modal, Some(AuthModal::QrLogin { .. }))
+        matches!(self.auth.modal, Some(AuthModal::QrLogin { .. }))
     }
 
     fn clear_error_status(&mut self) {
@@ -215,31 +215,33 @@ impl TuiApp {
     /// Shared tail of the code-sent and password-required steps: open the input modal.
     fn auth_input_required(&mut self, modal: AuthModal, message: &str) {
         self.show_help = false;
-        self.auth_modal = Some(modal);
+        self.auth.modal = Some(modal);
         self.set_status(false, message);
     }
 
     pub(crate) fn ensure_qr_cache(&mut self) {
-        let Some(AuthModal::QrLogin { login_url, .. }) = self.auth_modal.as_ref() else {
+        let Some(AuthModal::QrLogin { login_url, .. }) = self.auth.modal.as_ref() else {
             return;
         };
         let url = login_url.as_str();
         if url.is_empty() {
-            self.qr_cache = None;
+            self.auth.qr_cache = None;
             return;
         }
         if self
+            .auth
             .qr_cache
             .as_ref()
             .is_none_or(|(u, _)| u.as_str() != url)
         {
             let lines = crate::ui::qr_render_lines(url);
-            self.qr_cache = Some((Redacted::new(url.to_string()), lines));
+            self.auth.qr_cache = Some((Redacted::new(url.to_string()), lines));
         }
     }
 
     pub(crate) fn cached_qr_lines(&self) -> &[String] {
-        self.qr_cache
+        self.auth
+            .qr_cache
             .as_ref()
             .map_or(&[], |(_, lines)| lines.as_slice())
     }

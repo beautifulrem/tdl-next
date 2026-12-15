@@ -31,8 +31,9 @@ use zeroize::Zeroizing;
 pub use config::{TuiColorMode, TuiConfig, TuiView};
 pub use error::{TuiError, TuiExit};
 pub use state::{
-    AuthModal, ChatEntry, ChatsPaneFocus, RateLimitRecord, Redacted, StatusBanner, TuiApp,
-    UiCommand, UpdateOffer, UpdatePhase, UpdateState, WorkerUpdate,
+    AccountState, AuthModal, AuthState, ChatEntry, ChatState, ChatsPaneFocus, NetworkState,
+    RateLimitRecord, Redacted, StatusBanner, TransferListState, TuiApp, UiCommand, UpdateOffer,
+    UpdatePhase, UpdateState, WorkerUpdate,
 };
 pub use terminal::{TerminalGuard, ensure_tty};
 pub use theme::TuiTheme;
@@ -67,7 +68,7 @@ pub async fn run_tui_with_backend(
     let mut guard = TerminalGuard::enter(config.mouse_enabled)?;
     let mut app = TuiApp::new(config.clone(), theme);
     if app.active_view == TuiView::Chats {
-        app.dialogs_loading = true;
+        app.chats.dialogs_loading = true;
     }
     let size = guard.terminal_mut().size()?;
     if config.animations {
@@ -456,7 +457,7 @@ fn maybe_poll_qr(
     last_qr_poll: &mut Option<Instant>,
     last_qr_redraw: &mut Option<Instant>,
 ) -> bool {
-    let qr_ready = match app.auth_modal.as_ref() {
+    let qr_ready = match app.auth.modal.as_ref() {
         Some(AuthModal::QrLogin {
             login_url,
             expires_unix,
@@ -482,21 +483,21 @@ fn maybe_poll_qr(
         redraw = true;
     }
     if !app.auth_pending()
-        && app.qr_poll_token != 0
+        && app.auth.qr_poll_token != 0
         && last_qr_poll.is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_secs(3))
         && !worker_closed
     {
         if worker
             .cmd_tx
             .try_send(UiCommand::LoginQrStep {
-                req_id: app.qr_poll_token,
+                req_id: app.auth.qr_poll_token,
                 background: true,
             })
             .is_ok()
         {
             // Keep Enter from replacing the token while this reply is
             // in flight or buffered until the next frame.
-            app.auth_req = Some(app.qr_poll_token);
+            app.auth.pending = Some(app.auth.qr_poll_token);
             *last_qr_poll = Some(now);
         }
         return true;

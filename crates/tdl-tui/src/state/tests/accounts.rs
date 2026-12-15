@@ -10,7 +10,7 @@ fn auth_failed_clears_modal_input_and_sets_single_banner() {
         phone: "+1000".to_string(),
         phone_code_hash: "h".to_string(),
     };
-    app.auth_modal = Some(AuthModal::PhoneInput {
+    app.auth.modal = Some(AuthModal::PhoneInput {
         phone: "+1000".to_string(),
     });
     let req_id = app.begin_auth_req();
@@ -19,7 +19,7 @@ fn auth_failed_clears_modal_input_and_sets_single_banner() {
         req_id,
         token,
     });
-    match &mut app.auth_modal {
+    match &mut app.auth.modal {
         Some(AuthModal::CodeInput { code, .. }) => {
             code.push_str("99999");
         }
@@ -31,7 +31,7 @@ fn auth_failed_clears_modal_input_and_sets_single_banner() {
         req_id: code_req,
         message: "Login failed: invalid login code".to_string(),
     });
-    match &app.auth_modal {
+    match &app.auth.modal {
         Some(AuthModal::CodeInput { code, .. }) => {
             assert!(code.is_empty(), "wrong code must be cleared for retype");
         }
@@ -42,7 +42,7 @@ fn auth_failed_clears_modal_input_and_sets_single_banner() {
     assert_eq!(banner.message, "Login failed: invalid login code");
 
     // TdataImport passcode is also cleared on AuthFailed.
-    app.auth_modal = Some(AuthModal::TdataImport {
+    app.auth.modal = Some(AuthModal::TdataImport {
         path: "/tmp/tdata".to_string(),
         passcode: Redacted::new("wrong-pass".to_string()),
         editing_passcode: true,
@@ -55,7 +55,7 @@ fn auth_failed_clears_modal_input_and_sets_single_banner() {
         req_id: tdata_req,
         message: "tdata import failed: wrong passcode".to_string(),
     });
-    match &app.auth_modal {
+    match &app.auth.modal {
         Some(AuthModal::TdataImport { passcode, .. }) => {
             assert!(passcode.is_empty(), "wrong tdata passcode must be cleared");
         }
@@ -91,7 +91,7 @@ fn tdata_inspection_is_invalidated_on_edit_paste_and_auth_failure() {
         }],
     };
 
-    app.auth_modal = Some(AuthModal::TdataImport {
+    app.auth.modal = Some(AuthModal::TdataImport {
         path: "/tmp/tdata".into(),
         passcode: Redacted::new(String::new()),
         editing_passcode: false,
@@ -103,7 +103,7 @@ fn tdata_inspection_is_invalidated_on_edit_paste_and_auth_failure() {
         inspection,
         selected_account,
         ..
-    }) = &app.auth_modal
+    }) = &app.auth.modal
     else {
         panic!("expected TdataImport modal");
     };
@@ -112,7 +112,7 @@ fn tdata_inspection_is_invalidated_on_edit_paste_and_auth_failure() {
 
     // Re-populate and verify AuthFailed also clears inspection and zeroizes passcode.
     let req_id = app.begin_auth_req();
-    app.auth_modal = Some(AuthModal::TdataImport {
+    app.auth.modal = Some(AuthModal::TdataImport {
         path: "/tmp/tdata".into(),
         passcode: Redacted::new("secret".into()),
         editing_passcode: true,
@@ -129,7 +129,7 @@ fn tdata_inspection_is_invalidated_on_edit_paste_and_auth_failure() {
         inspection,
         selected_account,
         ..
-    }) = &app.auth_modal
+    }) = &app.auth.modal
     else {
         panic!("expected TdataImport modal");
     };
@@ -165,7 +165,7 @@ fn a_failed_earlier_switch_does_not_revert_a_later_one() {
         history: Vec::new(),
     });
     assert!(
-        app.switching_from.is_none(),
+        app.accounts.switching_from.is_none(),
         "c's own data confirms the switch"
     );
 
@@ -207,7 +207,7 @@ fn the_engine_being_replaced_cannot_reach_the_new_account() {
     });
     assert_eq!(app.status, banner);
     assert!(
-        !app.fx_completed,
+        !app.transfers.fx_completed,
         "another account's finished task must not set off fireworks"
     );
 }
@@ -289,8 +289,8 @@ fn app_awaiting_switch_and_code() -> TuiApp {
         TuiConfig::default(),
         TuiTheme::from_mode(TuiColorMode::Mono),
     );
-    app.switching_from = Some(Namespace::new("previous").expect("namespace"));
-    app.auth_modal = Some(AuthModal::PhoneInput {
+    app.accounts.switching_from = Some(Namespace::new("previous").expect("namespace"));
+    app.auth.modal = Some(AuthModal::PhoneInput {
         phone: "+1000".to_string(),
     });
     let _ = app.begin_auth_req();
@@ -325,7 +325,7 @@ fn updates_for_the_active_account_confirm_a_pending_switch() {
         let mut app = app_awaiting_switch_and_code();
         let label = format!("{upd:?}");
         app.apply_worker_update(upd);
-        assert!(app.switching_from.is_none(), "{label}");
+        assert!(app.accounts.switching_from.is_none(), "{label}");
     }
 }
 
@@ -338,7 +338,7 @@ fn tdata_inspect_and_qr_progress_clear_stale_auth_error_banner() {
         TuiConfig::default(),
         TuiTheme::from_mode(TuiColorMode::Mono),
     );
-    app.auth_modal = Some(AuthModal::TdataImport {
+    app.auth.modal = Some(AuthModal::TdataImport {
         path: "/tmp/tdata".to_string(),
         passcode: Redacted::new(String::new()),
         editing_passcode: false,
@@ -364,7 +364,7 @@ fn tdata_inspect_and_qr_progress_clear_stale_auth_error_banner() {
     assert!(app.status.is_none());
 
     // QrStepOutcome::Token clears a stale error from a prior QR poll failure.
-    app.auth_modal = Some(AuthModal::QrLogin {
+    app.auth.modal = Some(AuthModal::QrLogin {
         login_url: Redacted::new(String::new()),
         expires_unix: 0,
         status: "Starting".to_string(),
@@ -395,8 +395,8 @@ fn logout_failed_and_tdata_imported_clear_quiesced_loading_flags() {
         TuiConfig::default(),
         TuiTheme::from_mode(TuiColorMode::Mono),
     );
-    app.dialogs_loading = true;
-    app.dialogs.push(ChatEntry {
+    app.chats.dialogs_loading = true;
+    app.chats.dialogs.push(ChatEntry {
         dialog: tdl_protocol::DialogSummary {
             peer: tdl_protocol::PeerRefData {
                 kind: tdl_protocol::PeerIdKind::Channel,
@@ -423,13 +423,13 @@ fn logout_failed_and_tdata_imported_clear_quiesced_loading_flags() {
         namespace: ns.clone(),
         message: "Logout failed: not found".to_string(),
     });
-    assert!(!app.dialogs_loading);
-    assert!(!app.dialogs[0].loading);
+    assert!(!app.chats.dialogs_loading);
+    assert!(!app.chats.dialogs[0].loading);
     assert!(app.status.as_ref().is_some_and(|s| s.is_error));
 
     // Re-mark chat loading, then deliver TdataImported and verify loading is cleared.
-    app.dialogs[0].loading = true;
-    app.auth_req = Some(1);
+    app.chats.dialogs[0].loading = true;
+    app.auth.pending = Some(1);
     app.apply_worker_update(WorkerUpdate::TdataImported {
         req_id: 1,
         outcome: tdl_engine::TdataImportOutcome {
@@ -448,5 +448,5 @@ fn logout_failed_and_tdata_imported_clear_quiesced_loading_flags() {
             },
         },
     });
-    assert!(!app.dialogs[0].loading);
+    assert!(!app.chats.dialogs[0].loading);
 }

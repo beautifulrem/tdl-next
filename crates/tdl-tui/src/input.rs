@@ -13,6 +13,7 @@ use crate::text::sanitize_single_line;
 impl TuiApp {
     pub(crate) fn active_account_authenticated(&self) -> bool {
         self.accounts
+            .entries
             .iter()
             .any(|a| a.namespace == self.active_namespace && a.authenticated)
     }
@@ -31,10 +32,10 @@ impl TuiApp {
             return Some(UiCommand::Quit);
         }
 
-        if self.session_changed {
+        if self.accounts.session_changed {
             return match key.code {
                 KeyCode::Char('q') => Some(UiCommand::Quit),
-                KeyCode::Enter if self.switching_from.is_none() => {
+                KeyCode::Enter if self.accounts.switching_from.is_none() => {
                     Some(self.switch_namespace(self.active_namespace.clone()))
                 }
                 _ => None,
@@ -42,7 +43,7 @@ impl TuiApp {
         }
 
         // 1. Auth modal captures input first when active.
-        if self.auth_modal.is_some() {
+        if self.auth.modal.is_some() {
             return self.handle_auth_modal_key(key);
         }
 
@@ -68,7 +69,7 @@ impl TuiApp {
             self.handle_filter_key(key);
             if key.code == KeyCode::Enter
                 && self.media_focused()
-                && !self.media_filter_query.trim().is_empty()
+                && !self.chats.media_filter_query.trim().is_empty()
             {
                 let entry = self.selected_chat()?;
                 if !entry.loaded && !entry.loading {
@@ -137,7 +138,7 @@ impl TuiApp {
                     self.active_filter_mut().clear();
                     self.clamp_active_selection();
                 } else {
-                    self.show_transfer_detail = false;
+                    self.transfers.show_detail = false;
                 }
                 None
             }
@@ -160,13 +161,13 @@ impl TuiApp {
             KeyCode::Char('h') | KeyCode::Left => {
                 self.stop_media_scan();
                 if self.active_view == TuiView::Chats {
-                    self.chats_focus = ChatsPaneFocus::ChatsList;
+                    self.chats.focus = ChatsPaneFocus::ChatsList;
                 }
                 None
             }
             KeyCode::Char('l') | KeyCode::Right => {
                 if self.active_view == TuiView::Chats {
-                    self.chats_focus = ChatsPaneFocus::MediaList;
+                    self.chats.focus = ChatsPaneFocus::MediaList;
                     self.clamp_active_selection();
                 }
                 None
@@ -190,13 +191,13 @@ impl TuiApp {
             KeyCode::Char('R') => match self.active_view {
                 TuiView::Network => Some(UiCommand::RefreshNetworkDiagnostics),
                 TuiView::Chats => {
-                    if self.chats_focus == ChatsPaneFocus::MediaList
-                        && self.filtered_dialogs().get(self.chats_selected).is_some()
+                    if self.chats.focus == ChatsPaneFocus::MediaList
+                        && self.filtered_dialogs().get(self.chats.selected).is_some()
                     {
                         self.reload_selected_chat_media()
                     } else {
-                        self.dialogs_loading = true;
-                        self.dialogs_error = None;
+                        self.chats.dialogs_loading = true;
+                        self.chats.dialogs_error = None;
                         Some(UiCommand::LoadDialogs)
                     }
                 }
@@ -253,15 +254,15 @@ impl TuiApp {
                 }
                 let ns = self
                     .filtered_accounts()
-                    .get(self.accounts_selected)
+                    .get(self.accounts.selected)
                     .map(|a| a.namespace.clone())?;
                 self.status = None;
-                let revision = self.account_revisions.get(&ns).cloned();
+                let revision = self.accounts.revisions.get(&ns).cloned();
                 if revision.is_none() && ns != self.active_namespace {
                     self.set_status(true, "Refresh accounts before logging out");
                     return Some(UiCommand::RefreshAll);
                 }
-                self.auth_modal = Some(AuthModal::ConfirmLogout {
+                self.auth.modal = Some(AuthModal::ConfirmLogout {
                     namespace: ns,
                     revision,
                 });
@@ -313,7 +314,7 @@ impl TuiApp {
     ///
     /// Returns `true` when UI state changed and a redraw is needed.
     pub fn handle_paste(&mut self, text: &str) -> bool {
-        if self.session_changed {
+        if self.accounts.session_changed {
             return false;
         }
         self.fx.skip_splash();
@@ -324,7 +325,7 @@ impl TuiApp {
         if self.auth_pending() {
             return false;
         }
-        if let Some(modal) = self.auth_modal.as_mut() {
+        if let Some(modal) = self.auth.modal.as_mut() {
             let Some(field) = modal.field_mut() else {
                 return false;
             };
@@ -345,13 +346,13 @@ impl TuiApp {
 
     /// Processes a synchronous terminal [`MouseEvent`] using layout hitboxes recorded by [`crate::render`].
     pub fn handle_mouse(&mut self, mouse: MouseEvent) -> Option<UiCommand> {
-        if self.session_changed {
+        if self.accounts.session_changed {
             return None;
         }
         if !matches!(mouse.kind, MouseEventKind::Moved) {
             self.fx.skip_splash();
         }
-        if self.show_help || self.show_update || self.auth_modal.is_some() {
+        if self.show_help || self.show_update || self.auth.modal.is_some() {
             return None;
         }
         match mouse.kind {
@@ -367,7 +368,7 @@ impl TuiApp {
                     && area.contains(pos)
                 {
                     if self.active_view == TuiView::Chats {
-                        self.chats_focus = ChatsPaneFocus::ChatsList;
+                        self.chats.focus = ChatsPaneFocus::ChatsList;
                     }
                     let clicked = self.hitboxes.primary_list_offset
                         + usize::from(pos.y.saturating_sub(area.y));
@@ -378,10 +379,10 @@ impl TuiApp {
                     && area.contains(pos)
                     && self.active_view == TuiView::Chats
                 {
-                    self.chats_focus = ChatsPaneFocus::MediaList;
+                    self.chats.focus = ChatsPaneFocus::MediaList;
                     let clicked = self.hitboxes.secondary_list_offset
                         + usize::from(pos.y.saturating_sub(area.y));
-                    self.media_selected = clicked;
+                    self.chats.media_selected = clicked;
                     self.clamp_active_selection();
                 }
                 None
@@ -392,11 +393,11 @@ impl TuiApp {
                     if let Some(area) = self.hitboxes.secondary_list_area
                         && area.contains(pos)
                     {
-                        self.chats_focus = ChatsPaneFocus::MediaList;
+                        self.chats.focus = ChatsPaneFocus::MediaList;
                     } else if let Some(area) = self.hitboxes.primary_list_area
                         && area.contains(pos)
                     {
-                        self.chats_focus = ChatsPaneFocus::ChatsList;
+                        self.chats.focus = ChatsPaneFocus::ChatsList;
                     }
                 }
                 let delta = if matches!(mouse.kind, MouseEventKind::ScrollDown) {
@@ -433,15 +434,15 @@ impl TuiApp {
         let rows = area.map_or(1, |rect| rect.height.max(1) as isize);
         let delta = if down { rows } else { -rows };
         if self.media_focused() {
-            self.media_top = offset.saturating_add_signed(delta);
+            self.chats.media_top = offset.saturating_add_signed(delta);
         } else {
-            self.chats_top = offset.saturating_add_signed(delta);
+            self.chats.top = offset.saturating_add_signed(delta);
         }
         self.scroll_rows(delta)
     }
 
     fn scroll_rows(&mut self, delta: isize) -> Option<UiCommand> {
-        let target = self.media_selected.saturating_add_signed(delta);
+        let target = self.chats.media_selected.saturating_add_signed(delta);
         self.move_selection(delta);
         if delta > 0 && self.media_focused() {
             let entry = self.selected_chat().filter(|e| e.loaded)?;
@@ -454,7 +455,7 @@ impl TuiApp {
             self.dialog_mut(&peer)?.error = None;
             let mut wanted = target.saturating_add(2);
             if delta > 1 {
-                wanted = wanted.max(self.media_top.saturating_add(delta as usize));
+                wanted = wanted.max(self.chats.media_top.saturating_add(delta as usize));
             }
             return self.request_media_rows(target, wanted);
         }
@@ -462,11 +463,11 @@ impl TuiApp {
     }
 
     fn select_primary_index(&mut self, idx: usize) {
-        let prev_chat = self.chats_selected;
+        let prev_chat = self.chats.selected;
         *self.primary_selection_mut() = idx;
         self.clamp_active_selection();
-        if self.active_view == TuiView::Chats && self.chats_selected != prev_chat {
-            self.media_selected = 0;
+        if self.active_view == TuiView::Chats && self.chats.selected != prev_chat {
+            self.chats.media_selected = 0;
         }
     }
 
@@ -481,9 +482,9 @@ impl TuiApp {
             entry.next_before = None;
             entry.error = None;
         }
-        self.media_selected = 0;
-        self.media_top = 0;
-        let wanted = if self.media_filter_query.trim().is_empty() {
+        self.chats.media_selected = 0;
+        self.chats.media_top = 0;
+        let wanted = if self.chats.media_filter_query.trim().is_empty() {
             1
         } else {
             self.search_rows()
@@ -499,17 +500,17 @@ impl TuiApp {
     fn handle_enter(&mut self) -> Option<UiCommand> {
         match self.active_view {
             TuiView::Transfers | TuiView::Queue | TuiView::History => {
-                self.show_transfer_detail = !self.show_transfer_detail;
+                self.transfers.show_detail = !self.transfers.show_detail;
                 None
             }
-            TuiView::Chats => match self.chats_focus {
+            TuiView::Chats => match self.chats.focus {
                 ChatsPaneFocus::ChatsList => self.reload_selected_chat_media(),
                 ChatsPaneFocus::MediaList => self.trigger_selected_chat_download(),
             },
             TuiView::Accounts => {
                 let target_ns = self
                     .filtered_accounts()
-                    .get(self.accounts_selected)
+                    .get(self.accounts.selected)
                     .map(|a| a.namespace.clone())?;
                 if self.block_while_switching() {
                     return None;
@@ -528,15 +529,15 @@ impl TuiApp {
     }
 
     fn trigger_selected_chat_download(&mut self) -> Option<UiCommand> {
-        if self.active_view != TuiView::Chats || self.chats_focus != ChatsPaneFocus::MediaList {
+        if self.active_view != TuiView::Chats || self.chats.focus != ChatsPaneFocus::MediaList {
             return None;
         }
         let dialogs = self.filtered_dialogs();
-        let entry = dialogs.get(self.chats_selected)?;
+        let entry = dialogs.get(self.chats.selected)?;
         if !entry.loaded {
             return None;
         }
-        let msg = self.filtered_media(entry).nth(self.media_selected)?;
+        let msg = self.filtered_media(entry).nth(self.chats.media_selected)?;
         Some(UiCommand::StartMediaDownload {
             peer_title: entry.dialog.title.clone(),
             message: Box::new(msg.clone()),

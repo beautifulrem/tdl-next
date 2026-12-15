@@ -3,14 +3,13 @@ mod media;
 mod selection;
 mod transfers;
 mod types;
+mod views;
+pub use views::{AccountState, AuthState, ChatState, NetworkState, TransferListState};
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::HashMap;
 use std::time::Instant;
-
-use tdl_core::{Namespace, TransferId, TransferState, TransferTask};
-use tdl_engine::{DcPoolTelemetry, DoctorReport, TaskProgressSnapshot};
+use tdl_core::{Namespace, TransferState};
 use tdl_protocol::PeerIdKind;
-use tdl_storage::TransferHistoryEntry;
 
 use crate::config::{TuiConfig, TuiView};
 use crate::text::sanitize_single_line;
@@ -40,16 +39,8 @@ pub struct TuiApp {
 
     // Overlay & filter state
     pub show_help: bool,
-    /// Monotonic counter tagging each interactive auth request so stale replies are ignored.
-    pub(crate) auth_req_seq: u64,
-    /// Pending sign-in step, including an automatic QR poll. Esc can still close the modal.
-    pub(crate) auth_req: Option<u64>,
-    /// Token identifying the currently open QR login session for periodic background polls.
-    pub(crate) qr_poll_token: u64,
     pub filter_active: bool,
     pub filter_query: String,
-    pub(crate) media_filter_query: String,
-    pub auth_modal: Option<AuthModal>,
     pub status: Option<StatusBanner>,
     /// A newer release on offer; it outlives account switches.
     pub update: Option<UpdateState>,
@@ -57,45 +48,11 @@ pub struct TuiApp {
     pub show_update: bool,
     /// The info toast on screen and the tick it appeared on.
     toast: Option<(String, u64)>,
-    pub show_transfer_detail: bool,
-
-    // View 1 & 2: Transfers & Queue
-    pub live_snapshots: HashMap<TransferId, TaskProgressSnapshot>,
-    pub persisted_tasks: HashMap<TransferId, TransferTask>,
-    external_transfer_samples: HashMap<TransferId, (u64, Instant)>,
-    pub transfers_selected: usize,
-    pub queue_selected: usize,
-
-    // View 3: History
-    pub history: Vec<TransferHistoryEntry>,
-    pub history_selected: usize,
-
-    // View 4: Chats / Media Browser
-    pub dialogs: Vec<ChatEntry>,
-    pub dialogs_loading: bool,
-    pub dialogs_error: Option<String>,
-    pub chats_selected: usize,
-    pub media_selected: usize,
-    pub(crate) chats_top: usize,
-    pub(crate) media_top: usize,
-    media_goal: Option<media::MediaGoal>,
-    media_index: Option<selection::MediaIndex>,
-    pub chats_focus: ChatsPaneFocus,
-
-    // View 5: Network / Diagnostics
-    pub pool_telemetry: DcPoolTelemetry,
-    pub ntp_offset_ms: Option<i64>,
-    pub doctor_report: Option<DoctorReport>,
-    pub network_error: Option<String>,
-    pub throughput_history: VecDeque<u64>,
-    pub rate_limits: VecDeque<RateLimitRecord>,
-    pub network_selected: usize,
-
-    // View 6: Accounts / Settings
-    pub accounts: Vec<AccountEntry>,
-    pub(crate) account_revisions: HashMap<Namespace, tdl_storage::SessionRevision>,
-    pub accounts_error: Option<String>,
-    pub accounts_selected: usize,
+    pub auth: AuthState,
+    pub transfers: TransferListState,
+    pub chats: ChatState,
+    pub network: NetworkState,
+    pub accounts: AccountState,
 
     // Hitboxes recorded by `render()`
     pub hitboxes: RenderHitboxes,
@@ -106,18 +63,6 @@ pub struct TuiApp {
     pub(crate) fx_regions: crate::fx::Regions,
     /// The last status message an effect has seen, to spot new toasts.
     fx_toast_seen: Option<String>,
-    /// A transfer finished since the queue was last idle.
-    fx_completed: bool,
-    /// Cached Unicode QR code rows for the current `AuthModal::QrLogin` URL so rendering
-    /// does not re-encode the matrix every tick.
-    qr_cache: Option<(Redacted<String>, Vec<String>)>,
-
-    /// The namespace a switch left, until the switched namespace confirms. Meanwhile
-    /// un-namespaced telemetry from the previous engine is suppressed and further switches
-    /// wait; a switch command that never reached the worker restores it.
-    pub(crate) switching_from: Option<Namespace>,
-    /// Ignore responses from an obsolete backend until an explicit reopen succeeds.
-    pub(crate) session_changed: bool,
 }
 
 impl TuiApp {
@@ -134,71 +79,44 @@ impl TuiApp {
             show_help: false,
             filter_active: false,
             filter_query: String::new(),
-            media_filter_query: String::new(),
-            auth_modal: None,
             status: None,
             update: None,
             show_update: false,
             toast: None,
-            show_transfer_detail: true,
-            auth_req_seq: 0,
-            auth_req: None,
-            qr_poll_token: 0,
+            auth: AuthState::default(),
+            chats: ChatState::default(),
+            transfers: TransferListState {
+                show_detail: true,
+                ..TransferListState::default()
+            },
+            accounts: AccountState {
+                entries: vec![initial_account],
+                ..AccountState::default()
+            },
+            network: NetworkState::new(),
             ticks: 0,
             fx: crate::fx::Fx::default(),
             fx_regions: crate::fx::Regions::default(),
             fx_toast_seen: None,
-            fx_completed: false,
-            qr_cache: None,
-            live_snapshots: HashMap::new(),
-            persisted_tasks: HashMap::new(),
-            external_transfer_samples: HashMap::new(),
-            transfers_selected: 0,
-            queue_selected: 0,
-            history: Vec::new(),
-            history_selected: 0,
-            dialogs: Vec::new(),
-            dialogs_loading: false,
-            dialogs_error: None,
-            chats_selected: 0,
-            media_selected: 0,
-            chats_top: 0,
-            media_top: 0,
-            media_goal: None,
-            media_index: None,
-            chats_focus: ChatsPaneFocus::ChatsList,
-            pool_telemetry: DcPoolTelemetry::default(),
-            ntp_offset_ms: None,
-            doctor_report: None,
-            network_error: None,
-            throughput_history: VecDeque::from([0]),
-            rate_limits: VecDeque::new(),
-            network_selected: 0,
-            accounts: vec![initial_account],
-            account_revisions: HashMap::new(),
-            accounts_error: None,
-            accounts_selected: 0,
             hitboxes: RenderHitboxes::default(),
-            switching_from: None,
-            session_changed: false,
         }
     }
 
     /// Switches to `view`, dropping the previous view's list filter, and clamps selection indices.
     pub fn set_view(&mut self, view: TuiView) -> Option<UiCommand> {
         if view != self.active_view {
-            self.media_goal = None;
-            self.media_index = None;
+            self.chats.media_goal = None;
+            self.chats.media_index = None;
             self.filter_active = false;
             self.filter_query.clear();
-            self.media_filter_query.clear();
+            self.chats.media_filter_query.clear();
             self.fx.view_changed();
         }
         self.active_view = view;
         self.clamp_active_selection();
         match view {
-            TuiView::Chats if self.dialogs.is_empty() && !self.dialogs_loading => {
-                self.dialogs_loading = true;
+            TuiView::Chats if self.chats.dialogs.is_empty() && !self.chats.dialogs_loading => {
+                self.chats.dialogs_loading = true;
                 Some(UiCommand::LoadDialogs)
             }
             TuiView::Network => Some(UiCommand::RefreshNetworkDiagnostics),
@@ -212,34 +130,21 @@ impl TuiApp {
     /// private metadata never leaks across accounts.
     fn clear_active_account_data(&mut self, loading_dialogs: bool) {
         let ns = &self.active_namespace;
-        self.live_snapshots.retain(|_, s| &s.namespace == ns);
-        self.persisted_tasks.clear();
-        self.external_transfer_samples.clear();
-        self.history.clear();
-        self.dialogs.clear();
-        self.media_goal = None;
-        self.media_index = None;
-        self.media_filter_query.clear();
-        self.dialogs_loading = loading_dialogs;
-        self.dialogs_error = None;
-        self.chats_focus = ChatsPaneFocus::ChatsList;
+        self.transfers
+            .live_snapshots
+            .retain(|_, s| &s.namespace == ns);
+        self.transfers = TransferListState {
+            live_snapshots: std::mem::take(&mut self.transfers.live_snapshots),
+            show_detail: self.transfers.show_detail,
+            ..TransferListState::default()
+        };
+        self.chats = ChatState {
+            dialogs_loading: loading_dialogs,
+            ..ChatState::default()
+        };
         self.clear_auth_modal();
-        self.fx_completed = false;
-        self.pool_telemetry = DcPoolTelemetry::default();
-        self.ntp_offset_ms = None;
-        self.doctor_report = None;
-        self.network_error = None;
-        self.throughput_history = VecDeque::from([0]);
-        self.rate_limits.clear();
-        self.accounts_error = None;
-        self.transfers_selected = 0;
-        self.queue_selected = 0;
-        self.history_selected = 0;
-        self.chats_selected = 0;
-        self.media_selected = 0;
-        self.chats_top = 0;
-        self.media_top = 0;
-        self.network_selected = 0;
+        self.network = NetworkState::new();
+        self.accounts.error = None;
     }
 
     /// Switches the active account namespace, purging cached per-account UI state
@@ -248,7 +153,7 @@ impl TuiApp {
     pub fn switch_namespace(&mut self, ns: Namespace) -> UiCommand {
         let previous = std::mem::replace(&mut self.active_namespace, ns.clone());
         // A switch made while another is pending keeps the namespace the worker still runs.
-        self.switching_from.get_or_insert(previous);
+        self.accounts.switching_from.get_or_insert(previous);
         self.clear_active_account_data(true);
         self.set_status(false, &format!("Switched active namespace to '{ns}'"));
         self.clamp_active_selection();
@@ -263,16 +168,16 @@ impl TuiApp {
                     return;
                 }
             }
-            UiCommand::LoadDialogs => self.dialogs_loading = false,
+            UiCommand::LoadDialogs => self.chats.dialogs_loading = false,
             UiCommand::LoadChatMedia { peer, .. } => {
-                self.media_goal = None;
+                self.chats.media_goal = None;
                 if let Some(entry) = self.dialog_mut(&peer) {
                     entry.loading = false;
                 }
             }
             cmd if cmd.auth_req_id().is_some() => {
-                if cmd.auth_req_id() == self.auth_req {
-                    self.auth_req = None;
+                if cmd.auth_req_id() == self.auth.pending {
+                    self.auth.pending = None;
                 }
             }
             UiCommand::InstallUpdate { version } => {
@@ -297,12 +202,12 @@ impl TuiApp {
     /// Undoes [`Self::switch_namespace`] when its command never reached the worker, which
     /// therefore still runs the namespace the switch left.
     fn namespace_switch_not_sent(&mut self) {
-        let Some(previous) = self.switching_from.take() else {
+        let Some(previous) = self.accounts.switching_from.take() else {
             return;
         };
         let target = std::mem::replace(&mut self.active_namespace, previous);
         // Nothing will answer the dialog load the switch started.
-        self.dialogs_loading = false;
+        self.chats.dialogs_loading = false;
         self.set_status(
             true,
             &format!("Worker queue busy; did not switch to '{target}', please retry"),
@@ -331,17 +236,18 @@ impl TuiApp {
             (_, msg) => self.toast = msg.map(|m| (m.clone(), self.ticks)),
         }
         let total_bps = self.total_speed();
-        if self.throughput_history.len() >= MAX_THROUGHPUT_SAMPLES {
-            self.throughput_history.pop_front();
+        if self.network.throughput_history.len() >= MAX_THROUGHPUT_SAMPLES {
+            self.network.throughput_history.pop_front();
         }
-        self.throughput_history.push_back(total_bps);
-        if self.fx_completed
+        self.network.throughput_history.push_back(total_bps);
+        if self.transfers.fx_completed
             && !self
+                .transfers
                 .live_snapshots
                 .values()
                 .any(|s| s.namespace == self.active_namespace && s.state.is_active())
         {
-            self.fx_completed = false;
+            self.transfers.fx_completed = false;
             self.fx.fireworks();
         }
         expired
@@ -385,11 +291,15 @@ impl TuiApp {
             return true;
         }
         match self.active_view {
-            TuiView::Transfers | TuiView::Queue => self.live_snapshots.values().any(|s| {
-                s.namespace == self.active_namespace
-                    && matches!(s.state, TransferState::Running | TransferState::Resolving)
-            }),
-            TuiView::Chats => self.dialogs_loading || self.dialogs.iter().any(|d| d.loading),
+            TuiView::Transfers | TuiView::Queue => {
+                self.transfers.live_snapshots.values().any(|s| {
+                    s.namespace == self.active_namespace
+                        && matches!(s.state, TransferState::Running | TransferState::Resolving)
+                })
+            }
+            TuiView::Chats => {
+                self.chats.dialogs_loading || self.chats.dialogs.iter().any(|d| d.loading)
+            }
             _ => self.auth_pending(),
         }
     }
@@ -407,14 +317,15 @@ impl TuiApp {
         &mut self,
         peer: &tdl_protocol::PeerRefData,
     ) -> Option<&mut ChatEntry> {
-        self.dialogs
+        self.chats
+            .dialogs
             .iter_mut()
             .find(|d| d.dialog.peer.kind == peer.kind && d.dialog.peer.id == peer.id)
     }
 
     /// Applies an asynchronous [`WorkerUpdate`] to the UI state.
     pub fn apply_worker_update(&mut self, upd: WorkerUpdate) {
-        if self.session_changed
+        if self.accounts.session_changed
             && !matches!(
                 &upd,
                 WorkerUpdate::SessionOpened { .. }
@@ -430,27 +341,55 @@ impl TuiApp {
             if *namespace != self.active_namespace {
                 return;
             }
-            self.switching_from = None;
+            self.accounts.switching_from = None;
         }
+
+        self.apply_current_update(upd);
+    }
+
+    fn invalidate_session(&mut self) {
+        self.accounts.session_changed = true;
+        self.clear_active_account_data(false);
+        self.transfers.live_snapshots.clear();
+        self.accounts.entries.clear();
+        self.accounts.revisions.clear();
+        self.accounts.selected = 0;
+        self.transfers.show_detail = false;
+        self.show_help = false;
+        self.show_update = false;
+        self.filter_query.clear();
+        self.filter_active = false;
+        self.status = None;
+        self.toast = None;
+    }
+
+    fn logged_out(&mut self, summary: &tdl_engine::LogoutSummary) {
+        if summary.namespace == self.active_namespace {
+            self.transfers.live_snapshots.clear();
+            self.clear_active_account_data(false);
+        }
+        self.set_status(
+            false,
+            &format!(
+                "Logged out ns '{}' (remote={}, local_purged={})",
+                summary.namespace, summary.remote_logged_out, summary.local_purged
+            ),
+        );
+    }
+
+    fn finish_update(&mut self, version: &str, phase: UpdatePhase) {
+        if let Some(update) = self.update.as_mut().filter(|u| u.offer.latest == version) {
+            update.phase = phase;
+            update.dismissed = false;
+        }
+    }
+
+    fn apply_current_update(&mut self, upd: WorkerUpdate) {
         match upd {
-            WorkerUpdate::SessionChanged { .. } => {
-                self.session_changed = true;
-                self.clear_active_account_data(false);
-                self.live_snapshots.clear();
-                self.accounts.clear();
-                self.account_revisions.clear();
-                self.accounts_selected = 0;
-                self.show_transfer_detail = false;
-                self.show_help = false;
-                self.show_update = false;
-                self.filter_query.clear();
-                self.filter_active = false;
-                self.status = None;
-                self.toast = None;
-            }
+            WorkerUpdate::SessionChanged { .. } => self.invalidate_session(),
             WorkerUpdate::SessionOpened { .. } => {
-                if self.session_changed {
-                    self.session_changed = false;
+                if self.accounts.session_changed {
+                    self.accounts.session_changed = false;
                     self.set_status(false, "Account reopened");
                 }
             }
@@ -479,7 +418,7 @@ impl TuiApp {
             WorkerUpdate::TasksLoaded { tasks, .. } => {
                 self.apply_tasks_loaded_at(tasks, Instant::now());
             }
-            WorkerUpdate::HistoryLoaded { history, .. } => self.history = history,
+            WorkerUpdate::HistoryLoaded { history, .. } => self.transfers.history = history,
             WorkerUpdate::DialogsLoaded { dialogs, error, .. } => {
                 self.apply_dialogs_loaded(dialogs, error);
             }
@@ -496,10 +435,7 @@ impl TuiApp {
                 ntp_offset_ms,
                 ..
             } => {
-                self.pool_telemetry = pool;
-                if self.ntp_offset_ms.is_none() {
-                    self.ntp_offset_ms = ntp_offset_ms;
-                }
+                self.network.metrics(pool, ntp_offset_ms);
             }
             WorkerUpdate::NetworkDiagnosticsLoaded {
                 pool,
@@ -508,16 +444,8 @@ impl TuiApp {
                 error,
                 ..
             } => {
-                self.pool_telemetry = pool;
-                if let Some(probed) = doctor.as_ref().and_then(|d| d.ntp.probe_offset_ms) {
-                    self.ntp_offset_ms = Some(probed);
-                } else if self.ntp_offset_ms.is_none() {
-                    self.ntp_offset_ms = ntp_offset_ms;
-                }
-                if let Some(rep) = doctor {
-                    self.doctor_report = Some(*rep);
-                }
-                self.network_error = error;
+                self.network
+                    .diagnostics(pool, ntp_offset_ms, doctor.map(|report| *report), error);
             }
             WorkerUpdate::AccountsLoaded {
                 accounts,
@@ -525,8 +453,9 @@ impl TuiApp {
                 revisions,
                 error,
             } => {
-                self.account_revisions = revisions;
-                self.apply_accounts_loaded(accounts, namespaces, error);
+                self.accounts.revisions = revisions;
+                self.accounts
+                    .merge(&self.active_namespace, accounts, namespaces, error);
             }
             // Gated on `requested`: a failure for a switch the UI already moved past must not
             // drag it back.
@@ -536,26 +465,14 @@ impl TuiApp {
                 ..
             } => {
                 self.active_namespace = active_namespace;
-                self.dialogs_loading = false;
+                self.chats.dialogs_loading = false;
                 self.clear_auth_modal();
                 self.set_status(true, &message);
             }
-            WorkerUpdate::LoggedOut(summary) => {
-                if summary.namespace == self.active_namespace {
-                    self.live_snapshots.clear();
-                    self.clear_active_account_data(false);
-                }
-                self.set_status(
-                    false,
-                    &format!(
-                        "Logged out ns '{}' (remote={}, local_purged={})",
-                        summary.namespace, summary.remote_logged_out, summary.local_purged
-                    ),
-                );
-            }
+            WorkerUpdate::LoggedOut(summary) => self.logged_out(&summary),
             WorkerUpdate::LogoutFailed { message, .. } => {
-                self.dialogs_loading = false;
-                for d in &mut self.dialogs {
+                self.chats.dialogs_loading = false;
+                for d in &mut self.chats.dialogs {
                     d.loading = false;
                 }
                 self.set_status(true, &message);
@@ -567,17 +484,12 @@ impl TuiApp {
             }
             WorkerUpdate::UpdateAvailable(offer) => self.offer_update(offer),
             WorkerUpdate::UpdateInstalled { version } => {
-                if let Some(update) = self.update.as_mut().filter(|u| u.offer.latest == version) {
-                    update.phase = UpdatePhase::Installed;
-                    update.dismissed = false;
-                }
+                self.finish_update(&version, UpdatePhase::Installed)
             }
-            WorkerUpdate::UpdateFailed { version, message } => {
-                if let Some(update) = self.update.as_mut().filter(|u| u.offer.latest == version) {
-                    update.phase = UpdatePhase::Failed(sanitize_single_line(&message));
-                    update.dismissed = false;
-                }
-            }
+            WorkerUpdate::UpdateFailed { version, message } => self.finish_update(
+                &version,
+                UpdatePhase::Failed(sanitize_single_line(&message)),
+            ),
         }
         self.clamp_active_selection();
     }
@@ -605,15 +517,16 @@ impl TuiApp {
         dialogs: Vec<tdl_protocol::DialogSummary>,
         error: Option<String>,
     ) {
-        self.dialogs_loading = false;
-        self.dialogs_error = error;
-        if !dialogs.is_empty() || self.dialogs_error.is_none() {
+        self.chats.dialogs_loading = false;
+        self.chats.dialogs_error = error;
+        if !dialogs.is_empty() || self.chats.dialogs_error.is_none() {
             let mut prev_by_peer: HashMap<(PeerIdKind, i64), ChatEntry> = self
+                .chats
                 .dialogs
                 .drain(..)
                 .map(|e| ((e.dialog.peer.kind, e.dialog.peer.id), e))
                 .collect();
-            self.dialogs = dialogs
+            self.chats.dialogs = dialogs
                 .into_iter()
                 .map(|d| {
                     if let Some(mut existing) = prev_by_peer.remove(&(d.peer.kind, d.peer.id)) {
@@ -633,52 +546,10 @@ impl TuiApp {
                     }
                 })
                 .collect();
-        } else if let Some(ref err) = self.dialogs_error {
+        } else if let Some(ref err) = self.chats.dialogs_error {
             let message = format!("Refresh dialogs failed: {err}");
             self.set_status(true, &message);
         }
-    }
-
-    /// Merges the engine's authenticated accounts with the stored namespace list, keeping a
-    /// synthetic entry for the active namespace even when nothing is stored for it.
-    fn apply_accounts_loaded(
-        &mut self,
-        accounts: Vec<tdl_engine::AccountSummary>,
-        namespaces: Vec<tdl_storage::NamespaceRecord>,
-        error: Option<String>,
-    ) {
-        self.accounts_error = error;
-        let mut merged: BTreeMap<Namespace, AccountEntry> = BTreeMap::new();
-        for ns in namespaces {
-            merged.insert(
-                ns.namespace.clone(),
-                AccountEntry {
-                    namespace: ns.namespace,
-                    authenticated: false,
-                    app_kind: ns.app_kind,
-                    home_dc: ns.home_dc,
-                    user_id: ns.user_id,
-                    username: ns.username,
-                },
-            );
-        }
-        for acc in accounts {
-            merged.insert(
-                acc.namespace.clone(),
-                AccountEntry {
-                    namespace: acc.namespace,
-                    authenticated: true,
-                    app_kind: acc.app_kind,
-                    home_dc: acc.home_dc,
-                    user_id: acc.user_id,
-                    username: acc.username,
-                },
-            );
-        }
-        merged
-            .entry(self.active_namespace.clone())
-            .or_insert_with(|| AccountEntry::signed_out(self.active_namespace.clone()));
-        self.accounts = merged.into_values().collect();
     }
 }
 

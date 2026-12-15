@@ -36,7 +36,7 @@ const fn direction(kind: TransferKind) -> &'static str {
 pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>, usize) {
     let entries = app.filtered_history();
     let (list_area, detail_area) =
-        kit::split_detail(area, app.show_transfer_detail && !entries.is_empty(), 5);
+        kit::split_detail(area, app.transfers.show_detail && !entries.is_empty(), 5);
 
     let theme = &app.theme;
     let Some(inner) = kit::render_panel(
@@ -85,7 +85,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<R
     let (rows_area, start) = ListRender {
         header: Some(header),
         total: entries.len(),
-        selected: app.history_selected,
+        selected: app.transfers.history_selected,
         highlight: Some(theme.selection),
         theme,
         row: |idx: usize| {
@@ -122,7 +122,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<R
     .render(frame, inner);
     let hit = (Some(rows_area), start);
 
-    if let (Some(d_area), Some(item)) = (detail_area, entries.get(app.history_selected)) {
+    if let (Some(d_area), Some(item)) = (detail_area, entries.get(app.transfers.history_selected)) {
         kit::render_detail_panel(frame, theme, d_area, |dw| {
             let last = kit::outcome_line(
                 theme,

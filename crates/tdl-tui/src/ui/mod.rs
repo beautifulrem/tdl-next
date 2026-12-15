@@ -27,10 +27,10 @@ use crate::text::{
 
 /// Pure synchronous frame renderer for [`TuiApp`].
 pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp) {
-    if app.session_changed {
+    if app.accounts.session_changed {
         app.hitboxes = RenderHitboxes::default();
         let mut lines = vec![Line::styled("Session changed", app.theme.accent)];
-        if app.switching_from.is_some() {
+        if app.accounts.switching_from.is_some() {
             lines.push(Line::from("Reopening account…"));
         } else {
             lines.push(Line::from("Enter  Reopen account"));
@@ -110,7 +110,7 @@ fn render_ui(frame: &mut Frame<'_>, app: &mut TuiApp) {
 
 fn render_active_overlay(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     // Matches `input.rs` priority: auth modal, then the update dialog, then help.
-    if app.auth_modal.is_some() {
+    if app.auth.modal.is_some() {
         render_auth_modal(frame, app, area);
     } else if app.show_update {
         update::render_dialog(frame, app, area);
@@ -299,7 +299,7 @@ fn view_actions(app: &TuiApp) -> Vec<(&'static str, &'static str)> {
             ("Enter", "details"),
         ],
         TuiView::History => vec![("Enter", "details")],
-        TuiView::Chats => match app.chats_focus {
+        TuiView::Chats => match app.chats.focus {
             ChatsPaneFocus::ChatsList => vec![
                 ("Enter", "open"),
                 ("l", "media"),

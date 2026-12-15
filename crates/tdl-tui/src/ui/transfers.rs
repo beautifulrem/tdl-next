@@ -137,7 +137,7 @@ fn transfer_detail_lines(
 pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>, usize) {
     let items = app.filtered_active_transfers();
     let (list_area, detail_area) =
-        kit::split_detail(area, app.show_transfer_detail && !items.is_empty(), 5);
+        kit::split_detail(area, app.transfers.show_detail && !items.is_empty(), 5);
 
     let Some(inner) = kit::render_panel(
         frame,
@@ -199,7 +199,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<R
     let (rows_area, start) = ListRender {
         header: Some(header),
         total: items.len(),
-        selected: app.transfers_selected,
+        selected: app.transfers.selected,
         highlight: Some(theme.selection),
         theme,
         row: |idx: usize| transfer_row(theme, &items[idx], &names[idx], ticks, tier, name_w, bar_w),
@@ -207,8 +207,8 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<R
     .render(frame, inner);
     let hit = (Some(rows_area), start);
 
-    if let (Some(d_area), Some(snap)) = (detail_area, items.get(app.transfers_selected)) {
-        let name = &names[app.transfers_selected];
+    if let (Some(d_area), Some(snap)) = (detail_area, items.get(app.transfers.selected)) {
+        let name = &names[app.transfers.selected];
         kit::render_detail_panel(frame, theme, d_area, |dw| {
             transfer_detail_lines(theme, snap, name, dw)
         });

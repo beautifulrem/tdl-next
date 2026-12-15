@@ -20,7 +20,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<R
     };
 
     let accounts = app.filtered_accounts();
-    let title = if app.accounts_error.is_some() {
+    let title = if app.accounts.error.is_some() {
         "Accounts [!]"
     } else {
         "Accounts"
@@ -65,7 +65,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<R
             let (rows, start) = ListRender {
                 header: Some(header),
                 total: accounts.len(),
-                selected: app.accounts_selected,
+                selected: app.accounts.selected,
                 highlight: Some(theme.selection),
                 theme,
                 row: |idx: usize| {
@@ -151,12 +151,12 @@ fn draw_settings_panel(frame: &mut Frame<'_>, app: &TuiApp, s_area: Rect) {
         ],
         w,
     )];
-    lines.push(if let Some(err) = &app.accounts_error {
+    lines.push(if let Some(err) = &app.accounts.error {
         Line::styled(
             truncate_to_width(&format!("✗ {}", sanitize_single_line(err)), w),
             theme.err,
         )
-    } else if let Some(doc) = &app.doctor_report {
+    } else if let Some(doc) = &app.network.doctor_report {
         kit::fields(
             theme,
             &[

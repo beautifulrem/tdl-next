@@ -13,11 +13,12 @@ pub(super) struct MediaGoal {
 
 impl TuiApp {
     pub(crate) fn stop_media_scan(&mut self) {
-        self.media_goal = None;
+        self.chats.media_goal = None;
     }
 
     pub(crate) fn scanning_media(&self, entry: &ChatEntry) -> bool {
-        self.media_goal
+        self.chats
+            .media_goal
             .is_some_and(|goal| goal.peer == (entry.dialog.peer.kind, entry.dialog.peer.id))
     }
 
@@ -28,7 +29,7 @@ impl TuiApp {
     ) -> Option<UiCommand> {
         let entry = self.selected_chat()?;
         let peer = &entry.dialog.peer;
-        self.media_goal = Some(MediaGoal {
+        self.chats.media_goal = Some(MediaGoal {
             peer: (peer.kind, peer.id),
             selection,
             wanted,
@@ -39,12 +40,12 @@ impl TuiApp {
     /// Advance at most once per tick. An empty result or a stuck cursor
     /// ends the scan, but a short page can still have older neighbors.
     pub(crate) fn next_media_page(&mut self) -> Option<UiCommand> {
-        let goal = self.media_goal?;
+        let goal = self.chats.media_goal?;
         let Some(entry) = self.selected_chat().filter(|e| {
             self.active_view == TuiView::Chats
                 && (e.dialog.peer.kind, e.dialog.peer.id) == goal.peer
         }) else {
-            self.media_goal = None;
+            self.chats.media_goal = None;
             return None;
         };
         if entry.loading {
@@ -55,7 +56,7 @@ impl TuiApp {
             || entry.next_before.is_none()
             || self.filtered_media(entry).len() >= goal.wanted
         {
-            self.media_goal = None;
+            self.chats.media_goal = None;
             return None;
         }
         let before = entry.next_before?;
@@ -104,18 +105,18 @@ impl TuiApp {
 
         let key = (peer.kind, peer.id);
         if before == 0 {
-            self.media_index = None;
+            self.chats.media_index = None;
         }
         self.index_media();
-        if let Some(goal) = self.media_goal.filter(|g| g.peer == key)
+        if let Some(goal) = self.chats.media_goal.filter(|g| g.peer == key)
             && let Some(current) = self.selected_chat()
             && (current.dialog.peer.kind, current.dialog.peer.id) == key
         {
             let count = self.filtered_media(current).len();
             if count >= goal.wanted || current.next_before.is_none() || current.error.is_some() {
-                self.media_goal = None;
+                self.chats.media_goal = None;
             }
-            self.media_selected = goal.selection.min(count.saturating_sub(1));
+            self.chats.media_selected = goal.selection.min(count.saturating_sub(1));
         }
     }
 }
