@@ -6,7 +6,7 @@ import re
 import subprocess
 import unicodedata
 from dataclasses import dataclass, field
-from functools import lru_cache
+from functools import cache
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
@@ -160,12 +160,12 @@ def parse(capture: str, cols: int, rows: int) -> list[list[Cell]]:
     return grid
 
 
-@lru_cache(maxsize=None)
+@cache
 def font(path: Path, size: int = FONT_SIZE) -> ImageFont.FreeTypeFont:
     return ImageFont.truetype(str(path), size)
 
 
-@lru_cache(maxsize=None)
+@cache
 def coverage(path: Path) -> list[tuple[int, int]]:
     """Code point ranges the font covers, from `fc-query`."""
     out = subprocess.run(["fc-query", "--format", "%{charset} ", str(path)],
@@ -193,8 +193,11 @@ def font_for(ch: str, bold: bool) -> ImageFont.FreeTypeFont:
     return font(primary)
 
 
-def blend(a: tuple[int, int, int], b: tuple[int, int, int], t: float) -> tuple[int, int, int]:
-    return tuple(round(x + (y - x) * t) for x, y in zip(a, b))  # type: ignore[return-value]
+def blend(
+    a: tuple[int, int, int], b: tuple[int, int, int], t: float
+) -> tuple[int, int, int]:
+    red, green, blue = (round(x + (y - x) * t) for x, y in zip(a, b))
+    return red, green, blue
 
 
 def draw_block(d: ImageDraw.ImageDraw, ch: str, x: int, y: int, w: int, color) -> bool:
