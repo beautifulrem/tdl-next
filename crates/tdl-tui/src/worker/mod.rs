@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use tdl_core::{AppProfile, Namespace, TransferId};
 use tdl_engine::{CancelToken, EngineEvent, EngineHandle, UpdateNotifier, UpdateRoute};
-use tdl_protocol::{GrammersBackend, HistoryQuery};
+use tdl_protocol::GrammersBackend;
 use tdl_storage::StorageHandle;
 use tokio::sync::{Notify, broadcast, mpsc};
 use tokio::task::JoinSet;
@@ -317,7 +317,9 @@ impl Worker {
                 is_forum,
                 before,
             } => {
-                self.load_chat_media(peer, is_forum, before);
+                self.spawn(move |c| async move {
+                    queries::load_chat_media(&c, peer, is_forum, before).await
+                });
             }
             UiCommand::StartMediaDownload {
                 peer_title,
@@ -474,45 +476,6 @@ impl Worker {
             };
             c.banner(is_error, message).await;
             refresh_tasks_and_history(&c).await;
-        });
-    }
-
-    fn load_chat_media(&mut self, peer: tdl_protocol::PeerRefData, is_forum: bool, before: i32) {
-        self.spawn(move |c| async move {
-            let (topics, topic_error) = if before == 0 && is_forum {
-                match c.engine.list_forum_topics(&peer, &c.ns_cancel).await {
-                    Ok(topics) => (topics, None),
-                    Err(err) if err.is_canceled() => return,
-                    Err(err) => (Vec::new(), Some(err.to_string())),
-                }
-            } else {
-                (Vec::new(), None)
-            };
-            let query = HistoryQuery {
-                offset_id: before,
-                limit: 50,
-                ..HistoryQuery::default()
-            };
-            let (messages, error) = match c.engine.get_history(&peer, query, &c.ns_cancel).await {
-                Ok(messages) => (messages, None),
-                Err(err) if err.is_canceled() => return,
-                Err(err) => (Vec::new(), Some(err.to_string())),
-            };
-            c.send(WorkerUpdate::ChatMediaLoaded {
-                before,
-                namespace: c.ns.clone(),
-                peer,
-                topics,
-                messages,
-                error,
-            })
-            .await;
-            if let Some(err) = topic_error
-                && c.engine.ensure_current_session().await.is_ok()
-            {
-                c.banner(true, format!("Failed to load forum topics: {err}"))
-                    .await;
-            }
         });
     }
 

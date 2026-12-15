@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use tdl_protocol::{HistoryQuery, PeerRefData};
 use tokio::task::JoinSet;
 
 use crate::state::WorkerUpdate;
@@ -117,6 +118,43 @@ pub(super) async fn refresh_tasks_and_history(c: &Ctx) {
             c.banner(true, format!("Failed to query history: {err}"))
                 .await
         }
+    }
+}
+
+pub(super) async fn load_chat_media(c: &Ctx, peer: PeerRefData, is_forum: bool, before: i32) {
+    let (topics, topic_error) = if before == 0 && is_forum {
+        match c.engine.list_forum_topics(&peer, &c.ns_cancel).await {
+            Ok(topics) => (topics, None),
+            Err(err) if err.is_canceled() => return,
+            Err(err) => (Vec::new(), Some(err.to_string())),
+        }
+    } else {
+        (Vec::new(), None)
+    };
+    let query = HistoryQuery {
+        offset_id: before,
+        limit: 50,
+        ..HistoryQuery::default()
+    };
+    let (messages, error) = match c.engine.get_history(&peer, query, &c.ns_cancel).await {
+        Ok(messages) => (messages, None),
+        Err(err) if err.is_canceled() => return,
+        Err(err) => (Vec::new(), Some(err.to_string())),
+    };
+    c.send(WorkerUpdate::ChatMediaLoaded {
+        before,
+        namespace: c.ns.clone(),
+        peer,
+        topics,
+        messages,
+        error,
+    })
+    .await;
+    if let Some(err) = topic_error
+        && c.engine.ensure_current_session().await.is_ok()
+    {
+        c.banner(true, format!("Failed to load forum topics: {err}"))
+            .await;
     }
 }
 
