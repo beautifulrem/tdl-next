@@ -328,3 +328,17 @@ fn corrupt_existing_vault_entry_does_not_block_purge_or_overwrite() {
         Some(77)
     );
 }
+
+#[test]
+fn keyring_rollback_keeps_the_original_failure_and_reports_a_second_failure() {
+    let primary = StorageError::VaultCorrupted("invalid index".into());
+    assert_eq!(keyring::with_rollback(primary.clone(), Ok(())), primary);
+    let err = keyring::with_rollback(
+        primary,
+        Err(StorageError::SecretStoreUnavailable(
+            "cannot restore entry".into(),
+        )),
+    );
+    let message = err.to_string();
+    assert!(message.contains("invalid index") && message.contains("cannot restore entry"));
+}

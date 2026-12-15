@@ -398,15 +398,11 @@ impl SecretStore {
                 let account_user = self.keyring_user("account", creds.namespace.as_str());
                 Self::keyring_set_secret(&account_user, &json)?;
                 if let Err(err) = self.keyring_index_add(creds.namespace.as_str()) {
-                    match &prev_raw {
-                        Some(old) => {
-                            let _ = Self::keyring_set_secret(&account_user, old);
-                        }
-                        None => {
-                            let _ = Self::keyring_delete_entry(&account_user);
-                        }
-                    }
-                    return Err(err);
+                    let rollback = match &prev_raw {
+                        Some(old) => Self::keyring_set_secret(&account_user, old),
+                        None => Self::keyring_delete_entry(&account_user),
+                    };
+                    return Err(keyring::with_rollback(err, rollback));
                 }
                 Ok(return_prev
                     .then_some(prev_raw)
@@ -475,7 +471,10 @@ impl SecretStore {
                 Self::keyring_delete_entry(&account_user)?;
                 if let Err(err) = self.keyring_index_remove(namespace.as_str()) {
                     if let Some(old) = &prev_raw {
-                        let _ = Self::keyring_set_secret(&account_user, old);
+                        return Err(keyring::with_rollback(
+                            err,
+                            Self::keyring_set_secret(&account_user, old),
+                        ));
                     }
                     return Err(err);
                 }
@@ -623,7 +622,10 @@ impl SecretStore {
                     &self.keyring_user("serve_token", namespace.as_str()),
                 ) {
                     if let Some(account) = prev_account {
-                        let _ = self.restore_account_inner(namespace, Some(account));
+                        return Err(keyring::with_rollback(
+                            err,
+                            self.restore_account_inner(namespace, Some(account)),
+                        ));
                     }
                     return Err(err);
                 }
