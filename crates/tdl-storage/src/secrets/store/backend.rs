@@ -7,6 +7,13 @@ use super::{
 use crate::StorageHandle;
 
 impl SecretBackendKind {
+    pub(super) fn bound_to(hash: &str, record: &NamespaceRecord) -> Option<Self> {
+        let reference = record.secret_ref.as_deref()?;
+        [Self::EncryptedFile, Self::OsKeyring]
+            .into_iter()
+            .find(|kind| kind.reference(hash, &record.namespace) == reference)
+    }
+
     pub(super) fn reference(self, hash: &str, ns: &Namespace) -> String {
         let prefix = match self {
             Self::EncryptedFile => "vault",
@@ -32,23 +39,17 @@ pub(super) fn saved_backend(
     let mut has_vault = false;
     let mut has_keyring = false;
     for record in records {
-        let Some(reference) = &record.secret_ref else {
+        if record.secret_ref.is_none() {
             continue;
-        };
-        let ns = &record.namespace;
-        let kind = if reference == &SecretBackendKind::EncryptedFile.reference(hash, ns) {
-            has_vault = true;
-            SecretBackendKind::EncryptedFile
-        } else if reference == &SecretBackendKind::OsKeyring.reference(hash, ns) {
-            has_keyring = true;
-            SecretBackendKind::OsKeyring
-        } else if ns == namespace {
-            return Err(wrong_store(ns));
-        } else {
-            continue;
-        };
-        if ns == namespace {
-            return Ok(Some(kind));
+        }
+        let kind = SecretBackendKind::bound_to(hash, record);
+        if &record.namespace == namespace {
+            return kind.map(Some).ok_or_else(|| wrong_store(namespace));
+        }
+        match kind {
+            Some(SecretBackendKind::EncryptedFile) => has_vault = true,
+            Some(SecretBackendKind::OsKeyring) => has_keyring = true,
+            None => {}
         }
     }
     Ok((has_vault && !has_keyring).then_some(SecretBackendKind::EncryptedFile))
@@ -95,7 +96,7 @@ impl StorageHandle {
             self.list_namespaces().await?
         };
         run_secret_blocking(move || {
-            SecretStore::open_with(&data_dir, |hash| {
+            SecretStore::open_with(&data_dir, SecretBackendMode::Auto, |hash| {
                 let binding = saved_backend(hash, &ns, &records)?;
                 resolve_backend(SecretBackendMode::Auto, hash, binding, usage)
             })
@@ -104,7 +105,9 @@ impl StorageHandle {
     }
 }
 
-fn disabled_reason(mode: SecretBackendMode) -> Result<Option<&'static str>, StorageError> {
+pub(super) fn disabled_reason(
+    mode: SecretBackendMode,
+) -> Result<Option<&'static str>, StorageError> {
     if mode == SecretBackendMode::EncryptedFileOnly {
         return Ok(Some("configured for encrypted file vault"));
     }

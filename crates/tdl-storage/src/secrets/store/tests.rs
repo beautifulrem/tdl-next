@@ -19,7 +19,7 @@ async fn readable_keyring_without_default_collection_saves_and_reopens_login() {
     let storage = StorageHandle::open_in_dir(dir.path())
         .await
         .expect("storage");
-    let secrets = SecretStore::open_with(dir.path(), |_| {
+    let secrets = SecretStore::open_with(dir.path(), SecretBackendMode::Auto, |_| {
         select_backend(
             None,
             None,
@@ -83,6 +83,10 @@ async fn readable_keyring_without_default_collection_saves_and_reopens_login() {
         .expect("stored login");
     assert_eq!(account.user_id, Some(7));
     assert!(account.has_home_dc_key(2));
+    let mut other = reopened.clone();
+    other.status.active_backend = SecretBackendKind::OsKeyring;
+    let rebound = other.for_namespace(&storage, &ns).await.expect("rebind");
+    assert_eq!(rebound.secret_ref_for(&ns), reopened.secret_ref_for(&ns));
     storage.shutdown().await.expect("shutdown");
 }
 

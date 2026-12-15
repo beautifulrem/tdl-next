@@ -19,7 +19,7 @@ Secrets are stored in `SecretStore` using one of two backends:
 
 If all accounts in a data directory use the vault, new logins use it too, even when the keychain becomes available again.
 
-Each stored session references its credential backend and data directory. Loading a session or exporting a backup rejects mismatched stores and conflicting user IDs. Use the original store or restore a backup with `tdln recover` when moving a session. A profile restored without credentials stays signed out even if another store contains an older session under the same name.
+Accounts in one directory may use different backends. The account list includes readable sessions. Switching accounts in the TUI selects the target account’s backend. Backups read both stores under one lock and stop if a bound credential is missing, unavailable, or belongs to a different directory or user. Use the original store or restore a backup with `tdln recover` when moving a session. A profile restored without credentials stays signed out even if another store contains an older session under the same name.
 
 ### Encrypted vault (`vault.enc`)
 

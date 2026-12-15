@@ -1,9 +1,10 @@
+mod accounts;
 mod backend;
+pub(crate) use accounts::AccountScope;
 mod keyring;
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -20,6 +21,7 @@ use super::{
     SecretBackendStatus, SecretStoreUse, SecretString, ServeAuthToken, VAULT_FILE_NAME,
     VAULT_KEY_FILE_NAME, VAULT_LOCK_FILE_NAME, global_vault_lock,
 };
+use crate::StorageHandle;
 use crate::error::StorageError;
 use crate::fs_sec::{
     ensure_secure_dir, open_secure_rw, path_exists_non_symlink, verify_strict_existing_file,
@@ -134,57 +136,8 @@ impl SharedSecretGuard<'_> {
         &self,
         namespace: &Namespace,
     ) -> Result<AccountCredentials, StorageError> {
-        self.store.load_account_inner(namespace)
-    }
-
-    /// Join only credentials bound to this store and profile. A metadata-only
-    /// restore deliberately leaves no reference, even if an older vault exists.
-    pub(crate) fn bound_accounts<'a>(
-        &self,
-        records: impl IntoIterator<Item = &'a NamespaceRecord>,
-    ) -> Result<BTreeMap<Namespace, AccountCredentials>, StorageError> {
-        let mut loaded = BTreeMap::new();
-        let mut vault = None;
-        for record in records {
-            let ns = &record.namespace;
-            if record.secret_ref.is_none() {
-                continue;
-            }
-            self.store.check_store_reference(record)?;
-            let creds = match self.store.status.active_backend {
-                SecretBackendKind::OsKeyring => match self.load_account(ns) {
-                    Ok(c) => c,
-                    Err(StorageError::SecretNotFound(_)) => continue,
-                    Err(e) => return Err(e),
-                },
-                SecretBackendKind::EncryptedFile => {
-                    // Decrypt the vault only once for a list or backup.
-                    if vault.is_none() {
-                        vault = Some(match self.store.read_existing_vault_or_not_found(ns) {
-                            Ok(payload) => payload.accounts,
-                            Err(StorageError::SecretNotFound(_)) => BTreeMap::new(),
-                            Err(e) => return Err(e),
-                        });
-                    }
-                    let Some(dto) = vault.as_mut().and_then(|v| v.remove(ns.as_str())) else {
-                        continue;
-                    };
-                    dto.into_domain()?
-                }
-            };
-            if creds.namespace != *ns
-                || record
-                    .user_id
-                    .zip(creds.user_id)
-                    .is_some_and(|(a, b)| a != b)
-            {
-                return Err(StorageError::SecretStoreUnavailable(format!(
-                    "credentials do not match the saved profile for namespace '{ns}'"
-                )));
-            }
-            loaded.insert(ns.clone(), creds);
-        }
-        Ok(loaded)
+        self.store
+            .load_account_inner(namespace, self.store.status.active_backend)
     }
 }
 
@@ -198,6 +151,7 @@ pub struct SecretStore {
     pub(super) vault_key_path: PathBuf,
     pub(super) vault_lock_path: PathBuf,
     pub(super) lock: Arc<Mutex<()>>,
+    mode: SecretBackendMode,
     lock_cancel: Option<CancellationToken>,
     pub(super) status: SecretBackendStatus,
 }
@@ -220,13 +174,14 @@ impl SecretStore {
 
     /// Opens a [`SecretStore`] scoped to `data_dir` using the specified backend mode.
     pub fn open(data_dir: &Path, mode: SecretBackendMode) -> Result<Self, StorageError> {
-        Self::open_with(data_dir, |hash| {
+        Self::open_with(data_dir, mode, |hash| {
             resolve_backend(mode, hash, None, SecretStoreUse::Login)
         })
     }
 
     fn open_with(
         data_dir: &Path,
+        mode: SecretBackendMode,
         resolve: impl FnOnce(&str) -> Result<SecretBackendStatus, StorageError>,
     ) -> Result<Self, StorageError> {
         ensure_secure_dir(data_dir)?;
@@ -255,9 +210,26 @@ impl SecretStore {
             vault_key_path,
             vault_lock_path,
             lock,
+            mode,
             lock_cancel: None,
             status,
         })
+    }
+
+    /// Resolve a different namespace without changing an explicitly pinned vault.
+    pub async fn for_namespace(
+        &self,
+        storage: &StorageHandle,
+        namespace: &Namespace,
+    ) -> Result<Self, StorageError> {
+        if self.mode == SecretBackendMode::EncryptedFileOnly {
+            return Ok(self.clone());
+        }
+        let mut selected = storage
+            .open_secret_store(namespace, SecretStoreUse::Login)
+            .await?;
+        selected.lock_cancel.clone_from(&self.lock_cancel);
+        Ok(selected)
     }
 
     /// Interrupt lock acquisition on shutdown. Once both locks are held, a
@@ -469,8 +441,9 @@ impl SecretStore {
     fn load_account_inner(
         &self,
         namespace: &Namespace,
+        backend: SecretBackendKind,
     ) -> Result<AccountCredentials, StorageError> {
-        match self.status.active_backend {
+        match backend {
             SecretBackendKind::OsKeyring => {
                 let Some(bytes) = self.load_keyring_account_raw(namespace)? else {
                     return Err(StorageError::SecretNotFound(namespace.to_string()));

@@ -9,7 +9,7 @@ use tdl_protocol::GrammersBackend;
 use super::Worker;
 
 impl Worker {
-    /// Opens a fresh engine and backend for `ns` from the active engine's config and secrets.
+    /// Opens a fresh engine and backend for `ns` with its own saved backend.
     /// Each step races the worker's cancel token, so quitting never waits on a reconnect.
     pub(super) async fn build_engine_for(
         &self,
@@ -20,10 +20,16 @@ impl Worker {
         cfg.app.app_profile = self.base_app_profile.clone();
         cfg.app.ntp_server = self.ntp.clone();
 
+        let secrets = tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => return Err("worker canceled".into()),
+            result = self.ctx.engine.secrets().for_namespace(&self.ctx.storage, ns) =>
+                result.map_err(|err| err.to_string())?,
+        };
         EngineHandle::open_for_namespace(
             cfg,
             self.ctx.storage.clone(),
-            self.ctx.engine.secrets().clone(),
+            secrets,
             OpenNamespaceOptions {
                 require_auth: false,
                 fallback_without_ntp: true,

@@ -8,7 +8,7 @@ use tdl_protocol::{
 };
 use zeroize::Zeroizing;
 
-use super::{AccountCredentials, SecretStore, run_secret_blocking};
+use super::{AccountCredentials, AccountScope, SecretStore, run_secret_blocking};
 use crate::error::StorageError;
 use crate::handle::StorageHandle;
 use crate::models::{CachedPeerRecord, DcEndpointRecord, NamespaceRecord, SessionRevision};
@@ -247,7 +247,7 @@ impl StorageHandle {
         };
         // A backup can contain a usable home DC key before the user ID is known.
         let signed_in = sec
-            .bound_accounts([&record])?
+            .bound_accounts([&record], AccountScope::Active)?
             .get(ns)
             .is_some_and(|creds| creds.has_home_dc_key(record.home_dc));
         if record.user_id.is_some() && !signed_in {
@@ -417,7 +417,10 @@ impl StorageHandle {
             let Some((record, meta)) = meta else {
                 return Ok((None, revision));
             };
-            let Some(creds) = sec.bound_accounts([&record])?.remove(&ns_load) else {
+            let Some(creds) = sec
+                .bound_accounts([&record], AccountScope::Active)?
+                .remove(&ns_load)
+            else {
                 return Ok((None, revision));
             };
             let snapshot = rehydrate_session_snapshot(&creds, meta)?;
@@ -436,10 +439,7 @@ impl StorageHandle {
         run_secret_blocking(move || {
             let sec = secrets.lock_shared()?;
             let mut records = storage.read_snapshot_blocking(query_all_namespaces)?;
-            records.retain(|rec| {
-                rec.secret_ref.as_ref() == Some(&secrets.secret_ref_for(&rec.namespace))
-            });
-            let accounts = sec.bound_accounts(&records)?;
+            let accounts = sec.bound_accounts(&records, AccountScope::List)?;
             records.retain(|rec| {
                 accounts
                     .get(&rec.namespace)

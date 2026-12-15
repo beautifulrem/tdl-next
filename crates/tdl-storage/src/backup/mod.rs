@@ -16,7 +16,7 @@ use crate::handle::StorageHandle;
 use crate::models::{CachedPeerRecord, DcEndpointRecord, NamespaceRecord};
 use crate::queries::{query_all_namespaces, query_dc_endpoints, query_peers, query_updates_state};
 use crate::secrets::{
-    AccountCredentials, ExclusiveSecretGuard, SecretStore, decode_auth_keys_b64,
+    AccountCredentials, AccountScope, ExclusiveSecretGuard, SecretStore, decode_auth_keys_b64,
     encode_auth_keys_b64, run_secret_blocking,
 };
 use crate::writer::{PreparedNamespaceImport, PreparedSessionMeta};
@@ -150,7 +150,10 @@ impl BackupManager {
                 }
                 Ok(rows)
             })?;
-            let loaded = sec.bound_accounts(namespaces.iter().map(|(record, ..)| record))?;
+            let loaded = sec.bound_accounts(
+                namespaces.iter().map(|(record, ..)| record),
+                AccountScope::Backup,
+            )?;
             Ok((namespaces, loaded))
         })
         .await?;
