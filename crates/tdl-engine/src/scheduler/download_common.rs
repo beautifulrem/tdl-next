@@ -420,6 +420,37 @@ async fn fetch_pool_chunk(
     }
 }
 
+impl ChunkEndpointState {
+    async fn redirect_for(&self, req: ChunkRequest) -> Option<CdnRedirectInfo> {
+        if req.force_master {
+            None
+        } else {
+            self.cdn_redirect.read().await.clone()
+        }
+    }
+}
+
+impl ChunkRequest {
+    fn fetch_params<'a>(
+        self,
+        location: &'a FileLocation,
+        cdn_redirect: Option<&'a CdnRedirectInfo>,
+        task_id: Option<TransferId>,
+        takeout_id: Option<TakeoutSessionId>,
+    ) -> ChunkFetchParams<'a> {
+        ChunkFetchParams {
+            task_id,
+            location,
+            cdn_redirect,
+            offset: self.offset,
+            limit: self.limit,
+            precise: self.precise,
+            force_master: self.force_master,
+            takeout_id,
+        }
+    }
+}
+
 impl ChunkRetryCounters {
     fn record_redirect(
         &mut self,
@@ -490,30 +521,16 @@ pub(crate) async fn fetch_chunk_resilient(
 
         let attempt_epoch = endpoint.refresh_epoch.load(Ordering::Acquire);
         let loc = endpoint.location.read().await.clone();
-        let redirect_opt = if req.force_master {
-            None
-        } else {
-            endpoint.cdn_redirect.read().await.clone()
-        };
-        let used_cdn = redirect_opt.is_some();
-        let effective_dc = redirect_opt.as_ref().map_or(loc.dc_id(), |r| r.dc_id);
-
-        let (fetch_res, rtt) = fetch_pool_chunk(
-            pool,
-            ChunkFetchParams {
-                task_id: flood_handler.task_id(),
-                location: &loc,
-                cdn_redirect: redirect_opt.as_ref(),
-                offset: req.offset,
-                limit: req.limit,
-                precise: req.precise,
-                force_master: req.force_master,
-                takeout_id: policy.takeout_id,
-            },
-            cancel,
-        )
-        .await?;
-
+        let redirect = endpoint.redirect_for(req).await;
+        let effective_dc = redirect.as_ref().map_or(loc.dc_id(), |r| r.dc_id);
+        let used_cdn = redirect.is_some();
+        let params = req.fetch_params(
+            &loc,
+            redirect.as_ref(),
+            flood_handler.task_id(),
+            policy.takeout_id,
+        );
+        let (fetch_res, rtt) = fetch_pool_chunk(pool, params, cancel).await?;
         match fetch_res {
             Ok(chunk) => {
                 if let Some(settled) = policy.probe_settled {
