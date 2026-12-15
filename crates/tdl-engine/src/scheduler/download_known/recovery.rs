@@ -127,7 +127,7 @@ impl TransferKernel {
             .apply_refreshed_location(new_location.clone())
             .await;
         shared.total_size.store(total, Ordering::Release);
-        shared.resumed_bytes.store(0, Ordering::Release);
+        shared.progress.resumed_bytes.store(0, Ordering::Release);
         shared.mtime.store(0, Ordering::Release);
         let now_ms = now_unix_ms();
         self.storage
@@ -143,7 +143,7 @@ impl TransferKernel {
             .await?;
         *bm_guard = new_bm;
         q_guard.clear();
-        shared.chunks_done.store(0, Ordering::Release);
+        shared.progress.chunks_done.store(0, Ordering::Release);
         shared.header_flushed.store(false, Ordering::Release);
         if new_size.is_none() {
             *shared.switch_to_stream.lock().await = Some(new_location);
@@ -155,6 +155,7 @@ impl TransferKernel {
             }));
         }
         shared
+            .progress
             .total_chunks
             .store(q_guard.len() as u64, Ordering::Release);
         let old_tok = {
@@ -236,12 +237,12 @@ impl TransferKernel {
             kind: TransferKind::Download,
             state: *state_guard,
             bytes_done,
-            resumed_bytes: shared.resumed_bytes.load(Ordering::Acquire),
+            resumed_bytes: shared.progress.resumed_bytes.load(Ordering::Acquire),
             total_bytes,
-            chunks_done: shared.chunks_done.load(Ordering::Acquire),
-            total_chunks: shared.total_chunks.load(Ordering::Acquire),
-            started_at: shared.started_at,
-            active_workers: shared.active_workers.load(Ordering::Acquire) as usize,
+            chunks_done: shared.progress.chunks_done.load(Ordering::Acquire),
+            total_chunks: shared.progress.total_chunks.load(Ordering::Acquire),
+            started_at: shared.progress.started_at,
+            active_workers: shared.progress.active_workers.load(Ordering::Acquire) as usize,
             target_workers: self
                 .pool
                 .adaptive()

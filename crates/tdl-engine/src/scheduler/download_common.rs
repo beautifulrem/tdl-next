@@ -420,6 +420,58 @@ async fn fetch_pool_chunk(
     }
 }
 
+impl ChunkRetryCounters {
+    fn record_redirect(
+        &mut self,
+        req: ChunkRequest,
+        used_cdn: bool,
+        target_dc: i32,
+    ) -> Result<(), EngineError> {
+        if req.force_master || used_cdn {
+            return Err(EngineError::Protocol(format!(
+                "unexpected CDN redirect to DC {} while fetching from {} DC",
+                target_dc,
+                if req.force_master { "master" } else { "CDN" }
+            )));
+        }
+        self.cdn_redirects += 1;
+        if self.cdn_redirects > MAX_CDN_REDIRECTS {
+            return Err(EngineError::Protocol(format!(
+                "request at offset {} received more than {MAX_CDN_REDIRECTS} CDN redirects",
+                req.offset
+            )));
+        }
+
+        Ok(())
+    }
+}
+
+impl FloodHandler<'_> {
+    async fn retry_slowmode(
+        &mut self,
+        counters: &mut ChunkRetryCounters,
+        policy: &ChunkRetryPolicy<'_>,
+        seconds: u32,
+        cancel: &CancelToken,
+    ) -> Result<(), EngineError> {
+        let Self::Kernel {
+            kernel,
+            task_id,
+            target,
+        } = self
+        else {
+            return Err(ProtocolError::SlowmodeWait { seconds }.into());
+        };
+        counters.slowmode_retries += 1;
+        if counters.slowmode_retries > policy.max_retries {
+            return Err(ProtocolError::SlowmodeWait { seconds }.into());
+        }
+        kernel
+            .handle_slowmode_wait(*task_id, target, seconds, cancel)
+            .await
+    }
+}
+
 /// Fetches one chunk described by `req` with unified CDN redirect, `FILE_MIGRATE`,
 /// slowmode, transient disconnect backoff, and flood-wait recovery.
 pub(crate) async fn fetch_chunk_resilient(
@@ -473,20 +525,7 @@ pub(crate) async fn fetch_chunk_resilient(
                 return Ok(FetchAttempt::Chunk { chunk, used_cdn });
             }
             Err(ProtocolError::CdnRedirect(redirect)) => {
-                if req.force_master || used_cdn {
-                    return Err(EngineError::Protocol(format!(
-                        "unexpected CDN redirect to DC {} while fetching from {} DC",
-                        redirect.dc_id,
-                        if req.force_master { "master" } else { "CDN" }
-                    )));
-                }
-                counters.cdn_redirects += 1;
-                if counters.cdn_redirects > MAX_CDN_REDIRECTS {
-                    return Err(EngineError::Protocol(format!(
-                        "request at offset {} received more than {MAX_CDN_REDIRECTS} CDN redirects",
-                        req.offset
-                    )));
-                }
+                counters.record_redirect(req, used_cdn, redirect.dc_id)?;
                 endpoint
                     .set_cdn_redirect(attempt_epoch, *redirect, policy.overwrite_cdn, cancel)
                     .await?;
@@ -506,24 +545,11 @@ pub(crate) async fn fetch_chunk_resilient(
             Err(ProtocolError::FileReferenceExpired) => {
                 return Ok(FetchAttempt::FileReferenceExpired { attempt_epoch });
             }
-            Err(ProtocolError::SlowmodeWait { seconds }) => match flood_handler {
-                FloodHandler::Kernel {
-                    kernel,
-                    task_id,
-                    target,
-                } => {
-                    counters.slowmode_retries += 1;
-                    if counters.slowmode_retries > policy.max_retries {
-                        return Err(EngineError::from(ProtocolError::SlowmodeWait { seconds }));
-                    }
-                    kernel
-                        .handle_slowmode_wait(*task_id, target, seconds, cancel)
-                        .await?;
-                }
-                FloodHandler::Serve => {
-                    return Err(EngineError::from(ProtocolError::SlowmodeWait { seconds }));
-                }
-            },
+            Err(ProtocolError::SlowmodeWait { seconds }) => {
+                flood_handler
+                    .retry_slowmode(counters, policy, seconds, cancel)
+                    .await?;
+            }
             Err(ProtocolError::TransientDisconnect(msg)) => {
                 backoff_transient_disconnect(
                     pool,

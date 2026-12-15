@@ -39,6 +39,51 @@ impl StreamState {
         }
     }
 
+    fn check_chunk(
+        &mut self,
+        chunk: &tdl_protocol::DownloadChunk,
+        req_limit: i32,
+        used_cdn: bool,
+        expected_size: Option<u64>,
+    ) -> Result<Option<(u64, bool)>, EngineError> {
+        if chunk.mtime > 0 && self.mtime.is_none() {
+            self.mtime = Some(chunk.mtime);
+        }
+        let got_len = chunk.bytes.len();
+        if got_len > req_limit as usize {
+            return Err(EngineError::Protocol(format!(
+                "stream chunk length {got_len} exceeds requested limit {req_limit}"
+            )));
+        }
+        if chunk.offset != self.offset {
+            return Err(EngineError::Protocol(format!(
+                "unexpected stream chunk offset {} (expected {})",
+                chunk.offset, self.offset
+            )));
+        }
+        let next_offset = self.offset.saturating_add(got_len as u64);
+        if got_len > 0
+            && used_cdn
+            && got_len < req_limit as usize
+            && !next_offset.is_multiple_of(4096)
+        {
+            // A short unaligned CDN chunk may be mid-file truncation rather than
+            // EOF; re-fetch this aligned offset from the master DC to verify.
+            self.force_master = true;
+            return Ok(None);
+        }
+        let eof = got_len == 0 || (got_len < req_limit as usize && !used_cdn);
+        if let Some(expected) = expected_size
+            && (next_offset > expected || (eof && next_offset != expected))
+        {
+            return Err(EngineError::Integrity(format!(
+                "stream reached {next_offset} bytes, expected {expected} after file reference refresh"
+            )));
+        }
+
+        Ok(Some((next_offset, eof)))
+    }
+
     fn reset_payload(&mut self) {
         self.offset = 0;
         self.chunks_done = 0;
@@ -113,41 +158,16 @@ impl TransferKernel {
             .await?
             {
                 FetchAttempt::Chunk { chunk, used_cdn } => {
-                    if chunk.mtime > 0 && state.mtime.is_none() {
-                        state.mtime = Some(chunk.mtime);
-                    }
-                    let got_len = chunk.bytes.len();
-                    if got_len > req_limit as usize {
-                        return Err(EngineError::Protocol(format!(
-                            "stream chunk length {got_len} exceeds requested limit {req_limit}"
-                        )));
-                    }
-                    if chunk.offset != state.offset {
-                        return Err(EngineError::Protocol(format!(
-                            "unexpected stream chunk offset {} (expected {})",
-                            chunk.offset, state.offset
-                        )));
-                    }
-                    let next_offset = state.offset.saturating_add(got_len as u64);
-                    if got_len > 0
-                        && used_cdn
-                        && got_len < req_limit as usize
-                        && !next_offset.is_multiple_of(4096)
-                    {
-                        // A short unaligned CDN chunk may be mid-file truncation rather than
-                        // EOF; re-fetch this aligned offset from the master DC to verify.
-                        state.force_master = true;
+                    let Some((next_offset, eof)) = state.check_chunk(
+                        &chunk,
+                        req_limit,
+                        used_cdn,
+                        task.media.as_ref().and_then(|media| media.size),
+                    )?
+                    else {
                         continue;
-                    }
-                    let eof = got_len == 0 || (got_len < req_limit as usize && !used_cdn);
-                    if let Some(expected) = task.media.as_ref().and_then(|media| media.size)
-                        && (next_offset > expected || (eof && next_offset != expected))
-                    {
-                        return Err(EngineError::Integrity(format!(
-                            "stream reached {next_offset} bytes, expected {expected} after file reference refresh"
-                        )));
-                    }
-                    if got_len > 0 {
+                    };
+                    if !chunk.bytes.is_empty() {
                         let writer = writer_opt
                             .as_ref()
                             .ok_or_else(|| EngineError::Io("disk writer closed".into()))?;

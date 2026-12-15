@@ -167,6 +167,17 @@ impl ServeMediaRangeReader {
         Ok(out.map_or_else(Bytes::new, Bytes::from))
     }
 
+    fn block_retry_policy(&self) -> ChunkRetryPolicy<'_> {
+        ChunkRetryPolicy {
+            takeout_id: self.takeout_id,
+            max_retries: 5,
+            max_flood_retries: MAX_SERVE_FLOOD_RETRIES,
+            overwrite_cdn: true,
+            notify_migrate: false,
+            probe_settled: None,
+        }
+    }
+
     async fn fetch_aligned_block(
         &self,
         block_start: u64,
@@ -175,14 +186,7 @@ impl ServeMediaRangeReader {
         let block_end = block_start
             .saturating_add(SERVE_CHUNK_SIZE as u64)
             .min(self.entry.total_size);
-        let policy = ChunkRetryPolicy {
-            takeout_id: self.takeout_id,
-            max_retries: 5,
-            max_flood_retries: MAX_SERVE_FLOOD_RETRIES,
-            overwrite_cdn: true,
-            notify_migrate: false,
-            probe_settled: None,
-        };
+        let policy = self.block_retry_policy();
         let mut flood_handler = FloodHandler::Serve;
         let mut assembled: Option<Vec<u8>> = None;
         let mut cur = block_start;
