@@ -7,7 +7,7 @@ use tdl_protocol::{MessageSummary, PeerIdKind, PeerRefData, TakeoutSessionId};
 use crate::CancelToken;
 use crate::engine::EngineHandle;
 use crate::error::EngineError;
-use crate::services::{expand_grouped_messages, peer_kind_tag, retry_on_flood};
+use crate::services::{peer_kind_tag, retry_on_flood};
 
 #[derive(Debug, Clone)]
 pub(crate) struct DialogSourceSpec {
@@ -307,4 +307,89 @@ pub(crate) async fn fetch_dialog_message_groups(
         groups,
         deleted_ids,
     })
+}
+
+async fn expand_grouped_messages(
+    engine: &EngineHandle,
+    peer: &PeerRefData,
+    anchor: &MessageSummary,
+    takeout_id: Option<TakeoutSessionId>,
+    cancel: &CancelToken,
+) -> Result<Vec<MessageSummary>, EngineError> {
+    let Some(gid) = anchor.grouped_id else {
+        return Ok(vec![anchor.clone()]);
+    };
+
+    let mut by_id: BTreeMap<i32, MessageSummary> = BTreeMap::new();
+    by_id.insert(anchor.id, anchor.clone());
+
+    const STEP: i32 = 30;
+    for upward in [true, false] {
+        let mut cursor = anchor.id;
+        for _ in 0..16 {
+            if (upward && cursor == i32::MAX) || (!upward && cursor <= 1) {
+                break;
+            }
+            // Adjacent messages can be far apart in ID space. A negative
+            // offset includes the anchor, which the exclusive min_id removes.
+            let query = tdl_protocol::HistoryQuery {
+                offset_id: cursor,
+                offset_date: 0,
+                add_offset: if upward { -STEP } else { 0 },
+                limit: STEP,
+                min_id: if upward { cursor } else { 0 },
+                takeout_id,
+            };
+            let batch = album_history_window(engine, peer, query, cancel).await?;
+            let edge = if upward {
+                batch.iter().map(|m| m.id).max()
+            } else {
+                batch.iter().map(|m| m.id).min()
+            };
+            let Some(edge) = edge else { break };
+            for msg in batch {
+                if msg.grouped_id == Some(gid) {
+                    by_id.insert(msg.id, msg);
+                }
+            }
+            if !by_id.contains_key(&edge) {
+                break;
+            }
+            cursor = edge;
+        }
+    }
+
+    Ok(by_id.into_values().collect())
+}
+
+/// History is returned newest first. A short first page can contain only
+/// unrelated messages above the album, so finish the window before deciding
+/// whether its far edge belongs to the group.
+async fn album_history_window(
+    engine: &EngineHandle,
+    peer: &PeerRefData,
+    mut query: tdl_protocol::HistoryQuery,
+    cancel: &CancelToken,
+) -> Result<Vec<MessageSummary>, EngineError> {
+    let mut window = Vec::new();
+    while query.limit > 0 {
+        if cancel.is_cancelled() {
+            return Err(EngineError::Canceled);
+        }
+        let mut page =
+            retry_on_flood(engine, cancel, || engine.backend().get_history(peer, query)).await?;
+        page.retain(|m| m.id > query.min_id && (query.add_offset < 0 || m.id < query.offset_id));
+        let Some(oldest) = page.iter().map(|m| m.id).min() else {
+            break;
+        };
+        query.limit -= page.len() as i32;
+        window.extend(page);
+        if oldest <= query.min_id + 1 {
+            break;
+        }
+        // Continue a short first page in descending order toward the anchor.
+        query.add_offset = 0;
+        query.offset_id = oldest;
+    }
+    Ok(window)
 }
