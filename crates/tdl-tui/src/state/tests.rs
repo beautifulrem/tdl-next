@@ -242,9 +242,6 @@ fn tasks_without_a_name_show_the_same_label_in_every_view() {
     }
 }
 
-/// One update of each namespaced kind, tagged with `ns`. `AuthPasswordRequired` is left
-/// out: its 2FA challenge can only be built by the engine.
-
 const fn user_peer_or_chan(is_chan: bool) -> PeerRefData {
     PeerRefData {
         id: 2001,

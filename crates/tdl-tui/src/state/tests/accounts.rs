@@ -212,6 +212,8 @@ fn the_engine_being_replaced_cannot_reach_the_new_account() {
     );
 }
 
+/// One update of each namespaced kind, tagged with `ns`. `AuthPasswordRequired` is left
+/// out: its 2FA challenge can only be built by the engine.
 fn namespaced_updates(ns: &Namespace) -> Vec<WorkerUpdate> {
     let namespace = || ns.clone();
     vec![

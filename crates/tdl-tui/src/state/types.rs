@@ -152,13 +152,6 @@ pub struct ChatEntry {
     pub error: Option<String>,
 }
 
-impl ChatEntry {
-    /// Returns messages in this dialog that carry media attachments.
-    pub fn media_messages(&self) -> Vec<&MessageSummary> {
-        self.messages.iter().filter(|m| m.media.is_some()).collect()
-    }
-}
-
 /// Merged account/namespace entry displayed in the `Accounts` view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountEntry {

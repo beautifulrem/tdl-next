@@ -195,18 +195,15 @@ async fn setup_stalled_download_worker(
     while !app.chats.dialogs[0].loaded && tokio::time::Instant::now() < deadline {
         pump(&mut app, &mut worker, 200).await;
     }
-    assert_eq!(app.chats.dialogs[0].media_messages().len(), 1);
-
+    assert_eq!(app.chats.dialogs[0].messages.len(), 1);
     app.set_view(TuiView::Chats);
-    let msg = app.chats.dialogs[0].media_messages()[0].clone();
-    worker
-        .cmd_tx
-        .send(UiCommand::StartMediaDownload {
-            peer_title: app.chats.dialogs[0].dialog.title.clone(),
-            message: Box::new(msg),
-        })
-        .await
-        .expect("send start dl");
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    let cmd = app
+        .handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE))
+        .expect("download selected media");
+    assert!(matches!(cmd, UiCommand::StartMediaDownload { .. }));
+    worker.cmd_tx.send(cmd).await.expect("send start dl");
     (tmp, engine, storage, worker, app, cancel)
 }
 
@@ -235,7 +232,7 @@ async fn worker_chats_lazy_load_download_and_pause_resume_lifecycle() {
     assert!(expected_path.exists(), "downloaded CJK file missing");
     assert_eq!(std::fs::read(&expected_path).expect("read"), payload);
 
-    let loc = match &app.chats.dialogs[0].media_messages()[0].media {
+    let loc = match &app.chats.dialogs[0].messages[0].media {
         Some(m) => m.location.clone(),
         None => panic!("media missing"),
     };
