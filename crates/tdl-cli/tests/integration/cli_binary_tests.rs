@@ -1,7 +1,6 @@
-use clap::CommandFactory;
+use clap::{CommandFactory, Parser};
 
 use tdl_cli::cli::Cli;
-use tdl_cli::parse_cli_from;
 
 use crate::common::tdln_cmd;
 
@@ -145,7 +144,7 @@ fn negative_topic_and_reply_flags_fail_with_usage_exit_code_2() {
     ];
     for args in bad_cases {
         assert!(
-            parse_cli_from(args.iter().copied()).is_err(),
+            Cli::try_parse_from(args.iter().copied()).is_err(),
             "expected parse error for {args:?}"
         );
     }
@@ -197,9 +196,11 @@ fn negative_topic_and_reply_flags_fail_with_usage_exit_code_2() {
     }
 
     // --topic=0 remains accepted on CLI for Go-compat omission (still requires --chat on `up`).
-    assert!(parse_cli_from(["tdln", "up", "-p", "a.txt", "-c", "testchat", "--topic=0"]).is_ok());
     assert!(
-        parse_cli_from([
+        Cli::try_parse_from(["tdln", "up", "-p", "a.txt", "-c", "testchat", "--topic=0"]).is_ok()
+    );
+    assert!(
+        Cli::try_parse_from([
             "tdln",
             "forward",
             "--from",
@@ -210,7 +211,7 @@ fn negative_topic_and_reply_flags_fail_with_usage_exit_code_2() {
         ])
         .is_ok()
     );
-    assert!(parse_cli_from(["tdln", "chat", "export", "-c", "testchat", "--topic=0"]).is_ok());
+    assert!(Cli::try_parse_from(["tdln", "chat", "export", "-c", "testchat", "--topic=0"]).is_ok());
 }
 
 #[test]

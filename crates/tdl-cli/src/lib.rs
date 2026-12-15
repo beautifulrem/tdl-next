@@ -34,7 +34,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicI32;
 
 use clap::error::ErrorKind as ClapErrorKind;
-use clap::{ColorChoice, CommandFactory, Parser};
+use clap::{ColorChoice, CommandFactory};
 
 use crate::cli::Cli;
 
@@ -242,13 +242,4 @@ fn handle_clap_error(err: &clap::Error, out_cfg: &OutputConfig, json_errors: boo
             CliExit::Usage
         }
     }
-}
-
-/// Ensures `Cli` parse error conversion is available for tests.
-pub fn parse_cli_from<I, T>(args: I) -> Result<Cli, CliError>
-where
-    I: IntoIterator<Item = T>,
-    T: Into<OsString> + Clone,
-{
-    Cli::try_parse_from(args).map_err(|e| CliError::Usage(e.to_string()))
 }

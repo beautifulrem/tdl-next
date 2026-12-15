@@ -18,7 +18,7 @@ use tdl_cli::cli::{
 use tdl_cli::tui_exit_to_cli;
 use tdl_cli::{
     CliError, CliExit, OutputConfig, build_app_config_with, generate_completion_bytes,
-    has_cli_no_color_flag, parse_cli_from, parse_export_type,
+    has_cli_no_color_flag, parse_export_type,
 };
 
 use crate::common::tdln_cmd;
@@ -29,7 +29,7 @@ fn negative_numeric_values_parse_through_to_validators() {
     // "unexpected argument '-5'". Now `-5` is treated as the value: usize args reject
     // it with a clear invalid-value error naming the flag, while signed/string args
     // parse through to their validators.
-    let err = parse_cli_from(["tdln", "dl", "-u", "https://t.me/c/1/1", "--threads", "-5"])
+    let err = Cli::try_parse_from(["tdln", "dl", "-u", "https://t.me/c/1/1", "--threads", "-5"])
         .expect_err("usize rejects negative");
     let msg = err.to_string();
     assert!(
@@ -62,7 +62,7 @@ fn negative_numeric_values_parse_through_to_validators() {
             "abc",
         ],
     ] {
-        let err = parse_cli_from(args.clone()).expect_err("must reject");
+        let err = Cli::try_parse_from(args.clone()).expect_err("must reject");
         let msg = err.to_string();
         assert!(
             msg.contains("expected a non-negative integer") && !msg.contains("unexpected argument"),
@@ -70,7 +70,7 @@ fn negative_numeric_values_parse_through_to_validators() {
         );
     }
 
-    let cli = parse_cli_from(["tdln", "dl", "-u", "https://t.me/c/1/1", "--delay", "-5"])
+    let cli = Cli::try_parse_from(["tdln", "dl", "-u", "https://t.me/c/1/1", "--delay", "-5"])
         .expect("delay parses as string");
     let err = build_app_config_with(&cli.global, |_| None)
         .expect_err("negative delay must be rejected by validator");
@@ -79,7 +79,7 @@ fn negative_numeric_values_parse_through_to_validators() {
         "validator message must quote the bad value, got: {err}"
     );
 
-    let cli = parse_cli_from(["tdln", "dl", "-u", "https://t.me/c/1/1", "--size", "-5"])
+    let cli = Cli::try_parse_from(["tdln", "dl", "-u", "https://t.me/c/1/1", "--size", "-5"])
         .expect("size is i32 and parses");
     let err = build_app_config_with(&cli.global, |_| None)
         .expect_err("negative size must be rejected by validator");
@@ -96,19 +96,19 @@ fn clap_command_tree_passes_debug_assert() {
 
 #[test]
 fn go_command_and_flag_aliases_parse() {
-    let dl = parse_cli_from(["tdln", "dl", "-u", "https://t.me/c/2001/11", "--continue"])
+    let dl = Cli::try_parse_from(["tdln", "dl", "-u", "https://t.me/c/2001/11", "--continue"])
         .expect("dl alias");
     assert!(matches!(dl.command, Commands::Download(_)));
 
-    let download = parse_cli_from(["tdln", "download", "-f", "exp.json", "--restart"])
+    let download = Cli::try_parse_from(["tdln", "download", "-f", "exp.json", "--restart"])
         .expect("download alias");
     assert!(matches!(download.command, Commands::Download(_)));
 
-    let up = parse_cli_from(["tdln", "up", "-p", "a.bin", "-c", "me", "--topic", "5"])
+    let up = Cli::try_parse_from(["tdln", "up", "-p", "a.bin", "-c", "me", "--topic", "5"])
         .expect("up alias");
     assert!(matches!(up.command, Commands::Upload(_)));
 
-    let fwd = parse_cli_from([
+    let fwd = Cli::try_parse_from([
         "tdln",
         "fwd",
         "--from",
@@ -119,44 +119,44 @@ fn go_command_and_flag_aliases_parse() {
     .expect("fwd alias");
     assert!(matches!(fwd.command, Commands::Forward(_)));
 
-    let upg = parse_cli_from(["tdln", "upgrade", "--dry-run"]).expect("upgrade alias");
+    let upg = Cli::try_parse_from(["tdln", "upgrade", "--dry-run"]).expect("upgrade alias");
     assert!(matches!(upg.command, Commands::Update(_)));
 
-    let ext = parse_cli_from(["tdln", "ext", "ls"]).expect("ext alias");
+    let ext = Cli::try_parse_from(["tdln", "ext", "ls"]).expect("ext alias");
     assert!(matches!(ext.command, Commands::Extension(_)));
 
-    let exts = parse_cli_from(["tdln", "extensions", "install", "--dry-run", "owner/repo"])
+    let exts = Cli::try_parse_from(["tdln", "extensions", "install", "--dry-run", "owner/repo"])
         .expect("extensions alias");
     assert!(matches!(exts.command, Commands::Extension(_)));
 
-    let login_code = parse_cli_from(["tdln", "login", "--code"]).expect("login --code");
+    let login_code = Cli::try_parse_from(["tdln", "login", "--code"]).expect("login --code");
     match login_code.command {
         Commands::Login(l) => assert!(l.code_alias),
         other => panic!("unexpected: {other:?}"),
     }
 
-    let login_qr = parse_cli_from(["tdln", "login", "-T", "QR"]).expect("login -T QR");
+    let login_qr = Cli::try_parse_from(["tdln", "login", "-T", "QR"]).expect("login -T QR");
     match login_qr.command {
         Commands::Login(l) => assert_eq!(l.login_type, Some(LoginTypeArg::Qr)),
         other => panic!("unexpected: {other:?}"),
     }
 
-    let logout_top = parse_cli_from(["tdln", "-n", "work", "logout"]).expect("logout alias");
+    let logout_top = Cli::try_parse_from(["tdln", "-n", "work", "logout"]).expect("logout alias");
     assert_eq!(logout_top.global.ns.as_deref(), Some("work"));
     assert!(matches!(logout_top.command, Commands::Logout(_)));
 }
 
 #[test]
 fn mutually_exclusive_and_missing_required_flags_fail() {
-    assert!(parse_cli_from(["tdln", "dl", "-u", "u", "--continue", "--restart"]).is_err());
-    assert!(parse_cli_from(["tdln", "dl", "-u", "u", "-i", "mp4", "-e", "jpg"]).is_err());
-    assert!(parse_cli_from(["tdln", "up"]).is_err());
-    assert!(parse_cli_from(["tdln", "up", "-p", "a.bin", "--to", "x"]).is_err());
-    assert!(parse_cli_from(["tdln", "up", "-p", "a.bin", "--topic", "5"]).is_err());
-    assert!(parse_cli_from(["tdln", "dl", "-u", "u", "--filter", "x"]).is_err());
-    assert!(parse_cli_from(["tdln", "chat", "ls", "--filter", "x"]).is_err());
-    assert!(parse_cli_from(["tdln", "chat", "export", "--filter", "x"]).is_err());
-    let fwd_topic = parse_cli_from([
+    assert!(Cli::try_parse_from(["tdln", "dl", "-u", "u", "--continue", "--restart"]).is_err());
+    assert!(Cli::try_parse_from(["tdln", "dl", "-u", "u", "-i", "mp4", "-e", "jpg"]).is_err());
+    assert!(Cli::try_parse_from(["tdln", "up"]).is_err());
+    assert!(Cli::try_parse_from(["tdln", "up", "-p", "a.bin", "--to", "x"]).is_err());
+    assert!(Cli::try_parse_from(["tdln", "up", "-p", "a.bin", "--topic", "5"]).is_err());
+    assert!(Cli::try_parse_from(["tdln", "dl", "-u", "u", "--filter", "x"]).is_err());
+    assert!(Cli::try_parse_from(["tdln", "chat", "ls", "--filter", "x"]).is_err());
+    assert!(Cli::try_parse_from(["tdln", "chat", "export", "--filter", "x"]).is_err());
+    let fwd_topic = Cli::try_parse_from([
         "tdln",
         "forward",
         "--from",
@@ -174,14 +174,18 @@ fn mutually_exclusive_and_missing_required_flags_fail() {
         }
         other => panic!("unexpected command: {other:?}"),
     }
-    assert!(parse_cli_from(["tdln", "recover"]).is_err());
+    assert!(Cli::try_parse_from(["tdln", "recover"]).is_err());
     assert!(Cli::command().find_subcommand("migrate").is_none());
-    let migrate_parsed = parse_cli_from(["tdln", "migrate"]).expect("external fallback");
+    let migrate_parsed = Cli::try_parse_from(["tdln", "migrate"]).expect("external fallback");
     assert!(matches!(migrate_parsed.command, Commands::External(_)));
-    assert!(parse_cli_from(["tdln", "dl", "-u", "u", "--json", "--jsonl"]).is_err());
-    assert!(parse_cli_from(["tdln", "completion", "invalid_shell"]).is_err());
-    assert!(parse_cli_from(["tdln", "login", "--account-index", "0", "--user-id", "42"]).is_err());
-    assert!(parse_cli_from(["tdln", "chat", "export", "--topic", "1", "--reply", "2"]).is_err());
+    assert!(Cli::try_parse_from(["tdln", "dl", "-u", "u", "--json", "--jsonl"]).is_err());
+    assert!(Cli::try_parse_from(["tdln", "completion", "invalid_shell"]).is_err());
+    assert!(
+        Cli::try_parse_from(["tdln", "login", "--account-index", "0", "--user-id", "42"]).is_err()
+    );
+    assert!(
+        Cli::try_parse_from(["tdln", "chat", "export", "--topic", "1", "--reply", "2"]).is_err()
+    );
 }
 
 #[test]
@@ -318,7 +322,7 @@ fn download_dir_comes_from_the_flag_or_tdln_download_dir() {
         assert_eq!(dir.get_short(), Some('d'), "{sub}");
     }
     #[cfg(feature = "tui")]
-    match parse_cli_from(["tdln", "tui", "-d", "/tmp/media"]).map(|c| c.command) {
+    match Cli::try_parse_from(["tdln", "tui", "-d", "/tmp/media"]).map(|c| c.command) {
         Ok(Commands::Tui(args)) => assert_eq!(args.dir, PathBuf::from("/tmp/media")),
         other => panic!("unexpected parse: {other:?}"),
     }
@@ -487,24 +491,24 @@ fn shell_completions_contain_expected_markers() {
 
 #[test]
 fn debug_and_disable_progress_ps_flags_parse_with_boolish_values() {
-    let dbg_before = parse_cli_from(["tdln", "--debug", "version"]).expect("--debug version");
+    let dbg_before = Cli::try_parse_from(["tdln", "--debug", "version"]).expect("--debug version");
     assert!(dbg_before.global.debug);
     assert!(matches!(dbg_before.command, Commands::Version(_)));
 
-    let dbg_after = parse_cli_from(["tdln", "version", "--debug"]).expect("version --debug");
+    let dbg_after = Cli::try_parse_from(["tdln", "version", "--debug"]).expect("version --debug");
     assert!(dbg_after.global.debug);
 
-    let ps_before = parse_cli_from(["tdln", "--disable-progress-ps", "version"])
+    let ps_before = Cli::try_parse_from(["tdln", "--disable-progress-ps", "version"])
         .expect("--disable-progress-ps version");
     assert!(ps_before.global.disable_progress_ps);
     assert!(matches!(ps_before.command, Commands::Version(_)));
 
-    let ps_after = parse_cli_from(["tdln", "version", "--disable-progress-ps"])
+    let ps_after = Cli::try_parse_from(["tdln", "version", "--disable-progress-ps"])
         .expect("version --disable-progress-ps");
     assert!(ps_after.global.disable_progress_ps);
 
     // ArgAction::SetTrue takes no positional CLI argument
-    let no_pos = parse_cli_from(["tdln", "--debug", "doctor"]).expect("--debug doctor");
+    let no_pos = Cli::try_parse_from(["tdln", "--debug", "doctor"]).expect("--debug doctor");
     assert!(no_pos.global.debug);
     assert!(matches!(no_pos.command, Commands::Doctor(_)));
 }
@@ -593,13 +597,13 @@ fn has_cli_no_color_flag_respects_double_dash_separator() {
 #[test]
 fn negative_peer_ids_parse_without_swallowing_flags() {
     let up_chat =
-        parse_cli_from(["tdln", "up", "-p", "a.bin", "-c", "-1000000002001"]).expect("up -c");
+        Cli::try_parse_from(["tdln", "up", "-p", "a.bin", "-c", "-1000000002001"]).expect("up -c");
     match up_chat.command {
         Commands::Upload(u) => assert_eq!(u.chat.as_deref(), Some("-1000000002001")),
         other => panic!("unexpected command: {other:?}"),
     }
 
-    let fwd_to = parse_cli_from([
+    let fwd_to = Cli::try_parse_from([
         "tdln",
         "forward",
         "--from",
@@ -613,8 +617,8 @@ fn negative_peer_ids_parse_without_swallowing_flags() {
         other => panic!("unexpected command: {other:?}"),
     }
 
-    let chat_export =
-        parse_cli_from(["tdln", "chat", "export", "-c", "-1000000002001"]).expect("chat export -c");
+    let chat_export = Cli::try_parse_from(["tdln", "chat", "export", "-c", "-1000000002001"])
+        .expect("chat export -c");
     match chat_export.command {
         Commands::Chat(c) => match c.command {
             ChatCommands::Export(e) => assert_eq!(e.chat.as_deref(), Some("-1000000002001")),
@@ -624,7 +628,7 @@ fn negative_peer_ids_parse_without_swallowing_flags() {
     }
 
     let chat_users =
-        parse_cli_from(["tdln", "chat", "users", "-c", "-3001"]).expect("chat users -c");
+        Cli::try_parse_from(["tdln", "chat", "users", "-c", "-3001"]).expect("chat users -c");
     match chat_users.command {
         Commands::Chat(c) => match c.command {
             ChatCommands::Users(u) => assert_eq!(u.chat.as_deref(), Some("-3001")),
@@ -635,7 +639,7 @@ fn negative_peer_ids_parse_without_swallowing_flags() {
 
     // `allow_negative_numbers = true` must NOT swallow subsequent long/short flags.
     assert!(
-        parse_cli_from([
+        Cli::try_parse_from([
             "tdln",
             "forward",
             "--from",
@@ -645,9 +649,9 @@ fn negative_peer_ids_parse_without_swallowing_flags() {
         ])
         .is_err()
     );
-    assert!(parse_cli_from(["tdln", "up", "-p", "a.bin", "-c", "--photo"]).is_err());
-    assert!(parse_cli_from(["tdln", "chat", "export", "-c", "--raw"]).is_err());
-    assert!(parse_cli_from(["tdln", "chat", "users", "-c", "--raw"]).is_err());
+    assert!(Cli::try_parse_from(["tdln", "up", "-p", "a.bin", "-c", "--photo"]).is_err());
+    assert!(Cli::try_parse_from(["tdln", "chat", "export", "-c", "--raw"]).is_err());
+    assert!(Cli::try_parse_from(["tdln", "chat", "users", "-c", "--raw"]).is_err());
 }
 
 #[test]
@@ -700,20 +704,20 @@ fn optional_tui_and_serve_feature_gates_match_compiled_cli() {
     #[cfg(feature = "tui")]
     {
         assert!(Cli::command().find_subcommand("tui").is_some());
-        let parsed = parse_cli_from(["tdln", "tui"]).expect("tui subcommand enabled");
+        let parsed = Cli::try_parse_from(["tdln", "tui"]).expect("tui subcommand enabled");
         assert!(matches!(parsed.command, Commands::Tui(_)));
     }
     #[cfg(not(feature = "tui"))]
     {
         assert!(Cli::command().find_subcommand("tui").is_none());
         let parsed =
-            parse_cli_from(["tdln", "tui"]).expect("external fallback without tui feature");
+            Cli::try_parse_from(["tdln", "tui"]).expect("external fallback without tui feature");
         assert!(matches!(parsed.command, Commands::External(_)));
     }
 
     #[cfg(feature = "serve")]
     {
-        let parsed = parse_cli_from(["tdln", "dl", "-u", "u", "--serve", "--port", "9090"])
+        let parsed = Cli::try_parse_from(["tdln", "dl", "-u", "u", "--serve", "--port", "9090"])
             .expect("dl --serve enabled");
         match parsed.command {
             Commands::Download(dl) => {
@@ -724,9 +728,9 @@ fn optional_tui_and_serve_feature_gates_match_compiled_cli() {
         }
         // --serve rejects download-only filter and disk-write flags instead of silently ignoring them.
         // --port without --serve is rejected instead of silently ignored.
-        assert!(parse_cli_from(["tdln", "dl", "-u", "u", "--port", "9090"]).is_err());
+        assert!(Cli::try_parse_from(["tdln", "dl", "-u", "u", "--port", "9090"]).is_err());
         // Plain dl without --port still parses using the default port value.
-        assert!(parse_cli_from(["tdln", "dl", "-u", "u"]).is_ok());
+        assert!(Cli::try_parse_from(["tdln", "dl", "-u", "u"]).is_ok());
 
         for bad in [
             vec!["tdln", "dl", "-u", "u", "--serve", "--group"],
@@ -743,15 +747,15 @@ fn optional_tui_and_serve_feature_gates_match_compiled_cli() {
             vec!["tdln", "dl", "-u", "u", "--serve", "--overwrite"],
         ] {
             assert!(
-                parse_cli_from(bad.clone()).is_err(),
+                Cli::try_parse_from(bad.clone()).is_err(),
                 "expected --serve conflict for {bad:?}"
             );
         }
     }
     #[cfg(not(feature = "serve"))]
     {
-        assert!(parse_cli_from(["tdln", "dl", "-u", "u", "--serve"]).is_err());
-        assert!(parse_cli_from(["tdln", "dl", "-u", "u", "--port", "9090"]).is_err());
+        assert!(Cli::try_parse_from(["tdln", "dl", "-u", "u", "--serve"]).is_err());
+        assert!(Cli::try_parse_from(["tdln", "dl", "-u", "u", "--port", "9090"]).is_err());
     }
 }
 
@@ -771,7 +775,7 @@ fn root_version_flag_coexists_with_update_version_flag() {
         ["tdln", "update", "-v", "v0.1.6", "--dry-run"],
         ["tdln", "update", "--version", "v0.1.6", "--dry-run"],
     ] {
-        let parsed = parse_cli_from(args).expect("update version flag");
+        let parsed = Cli::try_parse_from(args).expect("update version flag");
         match parsed.command {
             Commands::Update(u) => {
                 assert_eq!(u.version.as_deref(), Some("v0.1.6"));
@@ -804,13 +808,14 @@ fn backup_and_recover_bind_hidden_passphrase_env_var() {
 
 #[test]
 fn doctor_strict_flag_parses() {
-    let default = parse_cli_from(["tdln", "doctor"]).expect("doctor default");
+    let default = Cli::try_parse_from(["tdln", "doctor"]).expect("doctor default");
     match default.command {
         Commands::Doctor(d) => assert!(!d.strict),
         other => panic!("unexpected command: {other:?}"),
     }
 
-    let strict = parse_cli_from(["tdln", "doctor", "--strict", "--json"]).expect("doctor strict");
+    let strict =
+        Cli::try_parse_from(["tdln", "doctor", "--strict", "--json"]).expect("doctor strict");
     assert!(strict.global.json);
     match strict.command {
         Commands::Doctor(d) => assert!(d.strict),
