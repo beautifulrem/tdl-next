@@ -1,0 +1,631 @@
+use super::*;
+
+#[tokio::test]
+async fn retry_after_canceled_download_resumes_paused_progress_on_continue() {
+    let cluster = MockTelegramCluster::start().await;
+    cluster
+        .seed_channel(MockChannelSpec {
+            id: 7501,
+            access_hash: 750_111,
+            title: "Retry Resume".into(),
+            username: Some("retryresume".into()),
+            broadcast: true,
+            megagroup: false,
+            forum: false,
+            noforwards: false,
+            photo_id: None,
+        })
+        .await;
+    let payload = MockTelegramCluster::deterministic_bytes(2 * 1024 * 1024, 0x5A);
+    let expected_hash = Sha256::digest(&payload).to_vec();
+    cluster.seed_file(75_010, payload).await;
+    cluster
+        .seed_message(MockMessageSpec {
+            id: 1,
+            peer_id: 7501,
+            grouped_id: None,
+            text: "resumable retry".into(),
+            file_id: 75_010,
+            file_name: "retry.bin".into(),
+            dc_id: 1,
+        })
+        .await;
+
+    let (tmp, engine, backend) = setup_engine(
+        &cluster,
+        AppConfig {
+            threads: 1,
+            ..AppConfig::default()
+        },
+    )
+    .await;
+    let dl_dir = tmp.path().join("dl");
+    let opts = DownloadOptions {
+        dir: dl_dir.clone(),
+        sources: vec!["https://t.me/c/7501/1".to_string()],
+        ..Default::default()
+    };
+
+    // 1. Start initial download, pause after the first chunk, and cancel permanently
+    //    so its deterministic TransferId becomes terminal (`Canceled`).
+    cluster
+        .faults
+        .update(|f| f.chunk_delay = Some(Duration::from_millis(60)))
+        .await;
+    let mut rx = engine.subscribe();
+    let c1 = engine.cancel_token().child_token();
+    let h1 = tokio::spawn({
+        let eng = engine.clone();
+        let o = opts.clone();
+        let tok = c1.clone();
+        async move { eng.submit_download(o, tok).await }
+    });
+    let det_id = loop {
+        if let EngineEvent::TransferProgress(p) = rx.recv().await.expect("ev1")
+            && p.bytes_done > 0
+        {
+            break p.task_id;
+        }
+    };
+    c1.cancel();
+    assert!(matches!(
+        h1.await.expect("join1"),
+        Err(EngineError::Canceled)
+    ));
+    engine.cancel_task(det_id).await.expect("cancel det_id");
+    assert_eq!(
+        engine
+            .get_task(det_id)
+            .await
+            .expect("get")
+            .expect("row")
+            .state,
+        TransferState::Canceled
+    );
+
+    // 2. Retry after terminal `Canceled` gets a fresh task_id, downloads >= 1 chunk, then pauses.
+    let c2 = engine.cancel_token().child_token();
+    let h2 = tokio::spawn({
+        let eng = engine.clone();
+        let o = opts.clone();
+        let tok = c2.clone();
+        async move { eng.submit_download(o, tok).await }
+    });
+    let retry_id = loop {
+        if let EngineEvent::TransferProgress(p) = rx.recv().await.expect("ev2")
+            && p.task_id != det_id
+            && p.bytes_done > 0
+        {
+            break p.task_id;
+        }
+    };
+    c2.cancel();
+    assert!(matches!(
+        h2.await.expect("join2"),
+        Err(EngineError::Canceled)
+    ));
+    let paused_retry = engine
+        .get_task(retry_id)
+        .await
+        .expect("get retry")
+        .expect("retry row");
+    assert_eq!(paused_retry.state, TransferState::Paused);
+    assert!(paused_retry.bitmap.completed_bytes() > 0);
+
+    // 3. Re-run submit_download without --restart: must reuse `retry_id` and resume its `.part`.
+    cluster.faults.update(|f| f.chunk_delay = None).await;
+    let done = engine
+        .submit_download(opts, engine.cancel_token())
+        .await
+        .expect("resumed retry must complete");
+    assert_eq!(done.completed.len(), 1);
+    assert_eq!(done.completed[0].task_id, retry_id);
+    assert!(
+        done.completed[0].resumed_bytes > 0,
+        "expected resumed_bytes > 0, got {}",
+        done.completed[0].resumed_bytes
+    );
+    assert_eq!(
+        Sha256::digest(std::fs::read(&done.completed[0].destination).expect("read")).to_vec(),
+        expected_hash
+    );
+
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
+async fn retry_after_terminal_download_does_not_hijack_other_messages_paused_task_at_same_path() {
+    let cluster = MockTelegramCluster::start().await;
+    cluster
+        .seed_channel(MockChannelSpec {
+            id: 7502,
+            access_hash: 9_876_543_210,
+            title: "RetryIsolation".into(),
+            username: Some("retry_iso".into()),
+            broadcast: true,
+            megagroup: false,
+            forum: false,
+            noforwards: false,
+            photo_id: None,
+        })
+        .await;
+
+    let payload_a = MockTelegramCluster::deterministic_bytes(2 * 1024 * 1024, 0x3A);
+    let payload_b = MockTelegramCluster::deterministic_bytes(2 * 1024 * 1024, 0x7B);
+    let expected_a = Sha256::digest(&payload_a).to_vec();
+    cluster.seed_file(75_020, payload_a).await;
+    cluster.seed_file(75_021, payload_b).await;
+    for (msg_id, file_id) in [(1, 75_020), (2, 75_021)] {
+        cluster
+            .seed_message(MockMessageSpec {
+                id: msg_id,
+                peer_id: 7502,
+                grouped_id: None,
+                text: format!("msg {msg_id}"),
+                file_id,
+                file_name: "shared.bin".into(),
+                dc_id: 1,
+            })
+            .await;
+    }
+
+    let (tmp, engine, backend) = setup_engine(
+        &cluster,
+        AppConfig {
+            threads: 1,
+            ..AppConfig::default()
+        },
+    )
+    .await;
+    let dl_dir = tmp.path().join("dl");
+
+    // 1. Download Message A under `{{ .FileName }}`, pause mid-way, and cancel terminally.
+    cluster
+        .faults
+        .update(|f| f.chunk_delay = Some(Duration::from_millis(60)))
+        .await;
+    let mut rx = engine.subscribe();
+    let opts_a = DownloadOptions {
+        dir: dl_dir.clone(),
+        template: "{{ .FileName }}".to_string(),
+        sources: vec!["https://t.me/c/7502/1".to_string()],
+        ..Default::default()
+    };
+    let c_a = engine.cancel_token().child_token();
+    let h_a = tokio::spawn({
+        let eng = engine.clone();
+        let o = opts_a.clone();
+        let tok = c_a.clone();
+        async move { eng.submit_download(o, tok).await }
+    });
+    let det_a = loop {
+        if let EngineEvent::TransferProgress(p) = rx.recv().await.expect("ev a")
+            && p.bytes_done > 0
+        {
+            break p.task_id;
+        }
+    };
+    c_a.cancel();
+    assert!(matches!(
+        h_a.await.expect("join a"),
+        Err(EngineError::Canceled)
+    ));
+    engine.cancel_task(det_a).await.expect("cancel det_a");
+
+    // 2. Start Message B rendering to the exact same path `shared.bin`, pause mid-way.
+    let opts_b = DownloadOptions {
+        dir: dl_dir.clone(),
+        template: "{{ .FileName }}".to_string(),
+        sources: vec!["https://t.me/c/7502/2".to_string()],
+        ..Default::default()
+    };
+    let c_b = engine.cancel_token().child_token();
+    let h_b = tokio::spawn({
+        let eng = engine.clone();
+        let o = opts_b.clone();
+        let tok = c_b.clone();
+        async move { eng.submit_download(o, tok).await }
+    });
+    let det_b = loop {
+        if let EngineEvent::TransferProgress(p) = rx.recv().await.expect("ev b")
+            && p.task_id != det_a
+            && p.bytes_done > 0
+        {
+            break p.task_id;
+        }
+    };
+    c_b.cancel();
+    assert!(matches!(
+        h_b.await.expect("join b"),
+        Err(EngineError::Canceled)
+    ));
+    let paused_b_before = engine.get_task(det_b).await.expect("get b").expect("row b");
+    assert_eq!(paused_b_before.state, TransferState::Paused);
+    let b_done_before = paused_b_before.bitmap.completed_bytes();
+    assert!(b_done_before > 0);
+
+    // 3. Retry Message A (whose `det_a` is terminal Canceled): must NOT hijack `det_b`!
+    cluster.faults.update(|f| f.chunk_delay = None).await;
+    let done_a = engine
+        .submit_download(opts_a, engine.cancel_token())
+        .await
+        .expect("retry A must complete");
+    assert_eq!(done_a.completed.len(), 1);
+    assert_ne!(
+        done_a.completed[0].task_id, det_b,
+        "retrying terminal Message A must never hijack Message B's paused task"
+    );
+    assert_eq!(
+        Sha256::digest(std::fs::read(&done_a.completed[0].destination).expect("read a")).to_vec(),
+        expected_a
+    );
+
+    let paused_b_after = engine
+        .get_task(det_b)
+        .await
+        .expect("get b after")
+        .expect("row b after");
+    assert_eq!(paused_b_after.state, TransferState::Paused);
+    assert_eq!(paused_b_after.bitmap.completed_bytes(), b_done_before);
+    assert_eq!(paused_b_after.media, paused_b_before.media);
+
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
+async fn restart_blocks_active_retry_and_cancels_paused_retry_so_part_cleans_up() {
+    let cluster = MockTelegramCluster::start().await;
+    cluster
+        .seed_channel(MockChannelSpec {
+            id: 7503,
+            access_hash: 750_333,
+            title: "RestartRetryCleanup".into(),
+            username: Some("restart_cleanup".into()),
+            broadcast: true,
+            megagroup: false,
+            forum: false,
+            noforwards: false,
+            photo_id: None,
+        })
+        .await;
+    let payload = MockTelegramCluster::deterministic_bytes(2 * 1024 * 1024, 0x6C);
+    cluster.seed_file(75_030, payload).await;
+    cluster
+        .seed_message(MockMessageSpec {
+            id: 1,
+            peer_id: 7503,
+            grouped_id: None,
+            text: "restart cleanup".into(),
+            file_id: 75_030,
+            file_name: "clean.bin".into(),
+            dc_id: 1,
+        })
+        .await;
+
+    let (tmp, engine, backend) = setup_engine(
+        &cluster,
+        AppConfig {
+            threads: 1,
+            ..AppConfig::default()
+        },
+    )
+    .await;
+    let dl_dir = tmp.path().join("dl");
+    let base_opts = DownloadOptions {
+        dir: dl_dir.clone(),
+        sources: vec!["https://t.me/c/7503/1".to_string()],
+        ..Default::default()
+    };
+
+    // 1. Make det_id terminal (`Canceled`).
+    cluster
+        .faults
+        .update(|f| f.chunk_delay = Some(Duration::from_millis(60)))
+        .await;
+    let mut rx = engine.subscribe();
+    let c1 = engine.cancel_token().child_token();
+    let h1 = tokio::spawn({
+        let eng = engine.clone();
+        let o = base_opts.clone();
+        let tok = c1.clone();
+        async move { eng.submit_download(o, tok).await }
+    });
+    let det_id = loop {
+        if let EngineEvent::TransferProgress(p) = rx.recv().await.expect("ev1")
+            && p.bytes_done > 0
+        {
+            break p.task_id;
+        }
+    };
+    c1.cancel();
+    assert!(matches!(
+        h1.await.expect("join1"),
+        Err(EngineError::Canceled)
+    ));
+    engine.cancel_task(det_id).await.expect("cancel det_id");
+
+    // 2. Start tracked retry `retry_id`; while it is active, a concurrent `--restart` must fail
+    //    without clearing `dl_retry:{det_id}`.
+    let c2 = engine.cancel_token().child_token();
+    let h2 = tokio::spawn({
+        let eng = engine.clone();
+        let o = base_opts.clone();
+        let tok = c2.clone();
+        async move { eng.submit_download(o, tok).await }
+    });
+    let retry_id = loop {
+        if let EngineEvent::TransferProgress(p) = rx.recv().await.expect("ev2")
+            && p.task_id != det_id
+            && p.bytes_done > 0
+        {
+            break p.task_id;
+        }
+    };
+    let restart_opts = DownloadOptions {
+        restart: true,
+        ..base_opts.clone()
+    };
+    let race_err = engine
+        .submit_download(restart_opts.clone(), engine.cancel_token())
+        .await
+        .expect_err("concurrent --restart while retry is active must fail");
+    assert!(
+        matches!(race_err, EngineError::InvalidInput(_)),
+        "expected InvalidInput, got {race_err:?}"
+    );
+    assert_eq!(
+        engine
+            .storage()
+            .get_app_metadata(&format!("dl_retry:{det_id}"))
+            .await
+            .expect("meta"),
+        Some(retry_id.to_string()),
+        "failed concurrent --restart must preserve dl_retry metadata"
+    );
+
+    // Pause retry_id.
+    c2.cancel();
+    assert!(matches!(
+        h2.await.expect("join2"),
+        Err(EngineError::Canceled)
+    ));
+    let part_path = engine
+        .get_task(retry_id)
+        .await
+        .expect("get retry")
+        .expect("retry row")
+        .staging_path
+        .expect("staging_path");
+    assert!(part_path.exists());
+
+    // 3. Now run `--restart`: must cancel superseded paused `retry_id` cleanly so canceling
+    //    the restarted `det_id` removes `.part` from disk instead of leaving a zombie blocker.
+    let c3 = engine.cancel_token().child_token();
+    let h3 = tokio::spawn({
+        let eng = engine.clone();
+        let o = restart_opts;
+        let tok = c3.clone();
+        async move { eng.submit_download(o, tok).await }
+    });
+    loop {
+        if let EngineEvent::TransferProgress(p) = rx.recv().await.expect("ev3")
+            && p.task_id == det_id
+            && p.bytes_done > 0
+        {
+            break;
+        }
+    }
+    assert_eq!(
+        engine
+            .get_task(retry_id)
+            .await
+            .expect("get retry after restart")
+            .expect("retry row")
+            .state,
+        TransferState::Canceled,
+        "superseded paused retry must be canceled on --restart"
+    );
+    c3.cancel();
+    assert!(matches!(
+        h3.await.expect("join3"),
+        Err(EngineError::Canceled)
+    ));
+    engine
+        .cancel_task(det_id)
+        .await
+        .expect("cancel restarted det_id");
+    assert!(
+        !part_path.exists(),
+        ".part must be removed once restarted det_id is canceled (no zombie paused retry blocker)"
+    );
+
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
+async fn restart_without_overwrite_preserves_paused_retry_and_rejects_active_retry_without_mutation()
+ {
+    let cluster = MockTelegramCluster::start().await;
+    cluster
+        .seed_channel(MockChannelSpec {
+            id: 9201,
+            access_hash: 920_111,
+            title: "RestartOverwriteGuard".into(),
+            username: Some("restart_overwrite_guard".into()),
+            broadcast: true,
+            megagroup: false,
+            forum: false,
+            noforwards: false,
+            photo_id: None,
+        })
+        .await;
+    let payload = MockTelegramCluster::deterministic_bytes(2 * 1024 * 1024, 0xC3);
+    cluster.seed_file(92_010, payload).await;
+    cluster
+        .seed_message(MockMessageSpec {
+            id: 1,
+            peer_id: 9201,
+            grouped_id: None,
+            text: "retry guard".into(),
+            file_id: 92_010,
+            file_name: "keep_retry.bin".into(),
+            dc_id: 1,
+        })
+        .await;
+
+    let app = AppConfig {
+        threads: 1,
+        ..AppConfig::default()
+    };
+    let (tmp, engine, backend) = setup_engine(&cluster, app).await;
+    let dl_dir = tmp.path().join("dl_restart_guard");
+    std::fs::create_dir_all(&dl_dir).expect("mkdir");
+
+    let base_opts = DownloadOptions {
+        dir: dl_dir.clone(),
+        sources: vec!["https://t.me/c/9201/1".to_string()],
+        overwrite: true,
+        ..Default::default()
+    };
+
+    // 1. Complete initial download so `det_id` is Completed and destination file exists on disk.
+    let done = engine
+        .submit_download(base_opts.clone(), engine.cancel_token())
+        .await
+        .expect("initial download");
+    assert_eq!(done.completed.len(), 1);
+    let det_id = done.completed[0].task_id;
+    let dest_path = done.completed[0].destination.clone();
+    assert!(dest_path.exists());
+
+    // 2. Start tracked retry and pause it so `retry_id` is Paused with a live `.part`.
+    cluster
+        .faults
+        .update(|f| f.chunk_delay = Some(Duration::from_millis(80)))
+        .await;
+    let mut rx = engine.subscribe();
+    let c1 = engine.cancel_token().child_token();
+    let h1 = tokio::spawn({
+        let eng = engine.clone();
+        let o = base_opts.clone();
+        let tok = c1.clone();
+        async move { eng.submit_download(o, tok).await }
+    });
+    let retry_id = loop {
+        if let EngineEvent::TransferProgress(p) = rx.recv().await.expect("ev")
+            && p.task_id != det_id
+            && p.bytes_done > 0
+        {
+            break p.task_id;
+        }
+    };
+    c1.cancel();
+    assert!(matches!(
+        h1.await.expect("join1"),
+        Err(EngineError::Canceled)
+    ));
+    let retry_row = engine
+        .get_task(retry_id)
+        .await
+        .expect("get retry")
+        .expect("retry row");
+    assert_eq!(retry_row.state, TransferState::Paused);
+    let part_path = retry_row.staging_path.clone().expect("staging_path");
+    assert!(part_path.exists());
+
+    // 3. `--restart` WITHOUT `--overwrite` when destination exists must fail BEFORE canceling
+    //    the paused retry, deleting its `.part`, or clearing `dl_retry:{det_id}`.
+    let restart_no_overwrite = DownloadOptions {
+        restart: true,
+        overwrite: false,
+        ..base_opts.clone()
+    };
+    let err = engine
+        .submit_download(restart_no_overwrite, engine.cancel_token())
+        .await
+        .expect_err("--restart without --overwrite must fail when destination exists");
+    assert!(
+        matches!(err, EngineError::InvalidInput(ref m) if m.contains("already exists")),
+        "expected already-exists InvalidInput, got {err:?}"
+    );
+    assert_eq!(
+        engine
+            .get_task(retry_id)
+            .await
+            .expect("get retry after rejected restart")
+            .expect("retry row")
+            .state,
+        TransferState::Paused,
+        "rejected --restart without --overwrite must not cancel paused retry"
+    );
+    assert!(
+        part_path.exists(),
+        "rejected --restart without --overwrite must preserve paused retry .part"
+    );
+    assert_eq!(
+        engine
+            .storage()
+            .get_app_metadata(&format!("dl_retry:{det_id}"))
+            .await
+            .expect("meta"),
+        Some(retry_id.to_string()),
+        "rejected --restart without --overwrite must preserve dl_retry metadata"
+    );
+
+    // 4. Mark `retry_id` persisted `Running` (simulating another live process) with mismatched
+    //    destination so both `--restart` and non-restart retry replacement must fail closed
+    //    without canceling `retry_id` or unlinking its `.part`.
+    let mut active_retry = retry_row;
+    active_retry.state = TransferState::Running;
+    active_retry.destination = Some(dl_dir.join("other_name.bin"));
+    engine
+        .storage()
+        .upsert_task(&active_retry)
+        .await
+        .expect("seed active retry");
+
+    for restart in [true, false] {
+        let opts = DownloadOptions {
+            restart,
+            overwrite: true,
+            ..base_opts.clone()
+        };
+        let err = engine
+            .submit_download(opts, engine.cancel_token())
+            .await
+            .expect_err("persisted active tracked retry must reject restart/replacement");
+        assert!(
+            matches!(err, EngineError::InvalidInput(ref m) if m.contains("already has an active transfer")),
+            "restart={restart}: expected active-transfer InvalidInput, got {err:?}"
+        );
+        assert_eq!(
+            engine
+                .get_task(retry_id)
+                .await
+                .expect("get active retry")
+                .expect("row")
+                .state,
+            TransferState::Running,
+            "restart={restart}: active tracked retry must not be mutated"
+        );
+        assert!(
+            part_path.exists(),
+            "restart={restart}: active tracked retry .part must not be unlinked"
+        );
+        assert_eq!(
+            engine
+                .storage()
+                .get_app_metadata(&format!("dl_retry:{det_id}"))
+                .await
+                .expect("meta"),
+            Some(retry_id.to_string()),
+            "restart={restart}: dl_retry metadata must not be overwritten or deleted"
+        );
+    }
+
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
