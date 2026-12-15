@@ -153,7 +153,7 @@ fn a_failed_earlier_switch_does_not_revert_a_later_one() {
     // The worker stays on the first account after building `b` fails, then moves to `c`.
     app.apply_worker_update(WorkerUpdate::NamespaceSwitchFailed {
         requested: b.clone(),
-        active_namespace: first.clone(),
+        active_namespace: first,
         message: "Failed to switch engine to 'b': unreachable".to_string(),
     });
     assert_eq!(
@@ -306,7 +306,7 @@ fn updates_for_another_account_change_nothing() {
     stale.push(WorkerUpdate::EngineEvent(Box::new(
         EngineEvent::TaskAdded {
             task_id: TransferId::new(),
-            namespace: other.clone(),
+            namespace: other,
             kind: TransferKind::Download,
             total_bytes: 10,
             destination: None,

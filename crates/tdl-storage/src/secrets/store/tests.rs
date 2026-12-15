@@ -167,14 +167,13 @@ fn canceled_vault_waits_leave_the_holder_and_other_readers_alone() {
     held.lock().expect("hold lock");
     let (reader, guard) = store.scoped_lock_wait();
     let (tx, rx) = std::sync::mpsc::channel();
-    let writer = store.clone();
     let done = tx.clone();
     let read = std::thread::spawn(move || {
         done.send(reader.lock_shared().is_err())
             .expect("report read");
     });
     let write = std::thread::spawn(move || {
-        tx.send(writer.lock_exclusive().is_err())
+        tx.send(store.lock_exclusive().is_err())
             .expect("report write");
     });
     drop(guard);

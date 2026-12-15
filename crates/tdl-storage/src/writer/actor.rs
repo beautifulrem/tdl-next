@@ -500,7 +500,7 @@ mod tests {
             .execute_batch("BEGIN; SELECT * FROM sample;")
             .expect("pin read snapshot");
         let cfg = WriterConfig {
-            db_path: db_path.clone(),
+            db_path,
             flush_interval: Duration::from_millis(20),
             flush_batch_size: 16,
             overlay: Arc::new(RwLock::new(HashMap::new())),

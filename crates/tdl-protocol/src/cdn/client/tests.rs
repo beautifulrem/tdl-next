@@ -204,7 +204,7 @@ fn verify_and_slice_chunk_rejects_missing_hash_coverage() {
         },
     ];
     let err_b = verify_and_slice_chunk(
-        block.clone(),
+        block,
         HashCoverage::Missing,
         (0, 524_288),
         (0, 524_288),

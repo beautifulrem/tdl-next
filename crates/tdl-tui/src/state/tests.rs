@@ -122,7 +122,7 @@ fn dialogs_and_chat_media_key_by_peer_kind_and_id() {
         namespace: Namespace::default(),
         dialogs: vec![
             DialogSummary {
-                peer: user_peer.clone(),
+                peer: user_peer,
                 title: "User 2001".to_string(),
                 username: None,
                 is_forum: false,

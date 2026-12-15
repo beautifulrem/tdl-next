@@ -421,11 +421,10 @@ fn resolve_contained_tolerates_concurrent_leaf_unlink() {
     let target = base.join("transient.part");
     let done = Arc::new(AtomicBool::new(false));
     let writer_done = Arc::clone(&done);
-    let writer_target = target.clone();
     let writer = std::thread::spawn(move || {
         while !writer_done.load(Ordering::Relaxed) {
-            let _ = std::fs::write(&writer_target, b"x");
-            let _ = std::fs::remove_file(&writer_target);
+            let _ = std::fs::write(&target, b"x");
+            let _ = std::fs::remove_file(&target);
             std::thread::yield_now();
         }
     });
