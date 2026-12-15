@@ -103,7 +103,7 @@ tdln login [-T desktop|code|qr] [OPTIONS]
 
 | Option | Description |
 |---|---|
-| `-T`, `--type <TYPE>` | Login method: `desktop` (default), `code`, or `qr` (hidden `--code` alias maps to `-T code`). |
+| `-T`, `--type <TYPE>` | Choose `desktop` (default), `code`, or `qr`. Replace the deprecated `--code` alias with `-T code` in scripts. |
 | `-d`, `--desktop <PATH>` | Telegram Desktop root directory, `tdata` directory, or executable path. |
 | `-p`, `--passcode <PASSCODE>` | Telegram Desktop local passcode. |
 | `--account-index <INDEX>` | Non-interactive 0-based `tdata` account index. |

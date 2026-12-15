@@ -105,7 +105,7 @@ tdln login [-T desktop|code|qr] [OPTIONS]
 
 | 选项 | 说明 |
 |---|---|
-| `-T`, `--type <TYPE>` | 登录方式：`desktop`（默认）、`code` 或 `qr`（隐藏别名 `--code` 等同于 `-T code`）。 |
+| `-T`, `--type <TYPE>` | 可选 `desktop`（默认）、`code` 或 `qr`。旧别名 `--code` 已弃用，现有脚本请改用 `-T code`。 |
 | `-d`, `--desktop <PATH>` | Telegram Desktop 根目录、`tdata` 目录或可执行文件路径。 |
 | `-p`, `--passcode <PASSCODE>` | Telegram Desktop 本地密码。 |
 | `--account-index <INDEX>` | 非交互模式下的 `tdata` 账号索引（从 0 开始）。 |
