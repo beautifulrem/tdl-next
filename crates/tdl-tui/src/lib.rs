@@ -288,6 +288,69 @@ async fn recv_signal(sig: Option<&mut tokio::signal::unix::Signal>) {
     }
 }
 
+struct FrameState {
+    pending_updates: Vec<WorkerUpdate>,
+    dirty: bool,
+    worker_closed: bool,
+    last_draw: Instant,
+    last_fx: Instant,
+    last_qr_poll: Option<Instant>,
+    last_qr_redraw: Option<Instant>,
+}
+
+impl FrameState {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            pending_updates: Vec::new(),
+            dirty: true,
+            worker_closed: false,
+            last_draw: now,
+            last_fx: now,
+            last_qr_poll: None,
+            last_qr_redraw: None,
+        }
+    }
+
+    async fn tick(&mut self, app: &mut TuiApp, worker: &mut WorkerHandle) -> bool {
+        self.dirty |= app.on_tick();
+        if !self.worker_closed
+            && let Some(cmd) = app.next_media_page()
+        {
+            dispatch_user_command(worker, app, &mut self.worker_closed, cmd).await;
+            self.dirty = true;
+        }
+        if !app.fx.is_live() {
+            self.last_fx = Instant::now();
+        }
+        maybe_poll_qr(
+            app,
+            worker,
+            self.worker_closed,
+            &mut self.last_qr_poll,
+            &mut self.last_qr_redraw,
+        ) || self.dirty
+            || app.active_view == TuiView::Network
+            || app.is_animating()
+    }
+
+    fn draw<B: ratatui::backend::Backend>(
+        &mut self,
+        terminal: &mut ratatui::Terminal<B>,
+        app: &mut TuiApp,
+    ) -> Result<(), TuiError>
+    where
+        B::Error: std::fmt::Display,
+    {
+        terminal
+            .draw(|f| render(f, app))
+            .map_err(|err| TuiError::Io(std::io::Error::other(err.to_string())))?;
+        self.dirty = false;
+        self.last_draw = Instant::now();
+        Ok(())
+    }
+}
+
 async fn run_event_loop_with_terminal<B>(
     terminal: &mut ratatui::Terminal<B>,
     app: &mut TuiApp,
@@ -309,97 +372,70 @@ where
     // Keep key and mouse actions bound to the last frame. Changing selection
     // indices or update offers between draws can silently retarget a command.
     const UPDATE_BATCH: usize = 64;
-    let mut pending_updates = Vec::new();
-    let mut dirty = true;
-    let mut worker_closed = false;
-    let mut last_draw = Instant::now();
-    let mut last_qr_poll: Option<Instant> = None;
-    let mut last_qr_redraw: Option<Instant> = None;
+    let mut frame = FrameState::new();
     // Effects get their own frame clock so the 100 ms tick that feeds throughput history
     // and toasts keeps its pace.
     let mut frame_interval = tokio::time::interval(fx::FRAME);
     frame_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut last_fx = Instant::now();
 
     loop {
-        let batch_space = UPDATE_BATCH - pending_updates.len();
+        let batch_space = UPDATE_BATCH - frame.pending_updates.len();
         let mut draw_now = false;
         let mut tick = false;
         let was_live = app.fx.is_live();
         let was_splash = app.fx.splash_showing();
 
         tokio::select! {
-            signal = signals.recv() => {
-                return Ok(TuiExit::Interrupted { signal });
-            }
-            _ = cancel.cancelled() => {
-                return Ok(TuiExit::Clean);
-            }
-            maybe_ev = ev_rx.recv() => {
-                match maybe_ev {
-                    Some(Ok(ev)) => {
-                        match handle_terminal_event(terminal, app, worker, &mut worker_closed, ev).await {
-                            EventOutcome::Exit(exit) => return Ok(exit),
-                            EventOutcome::Draw => draw_now = true,
-                            EventOutcome::Idle => {}
+                    signal = signals.recv() => {
+                        return Ok(TuiExit::Interrupted { signal });
+                    }
+                    _ = cancel.cancelled() => {
+                        return Ok(TuiExit::Clean);
+                    }
+                    maybe_ev = ev_rx.recv() => {
+        let Some(result) = maybe_ev else {return Ok(TuiExit::Clean);};
+        match handle_terminal_event(terminal, app, worker, &mut frame.worker_closed, result.map_err(TuiError::Io)?).await {
+                                    EventOutcome::Exit(exit) => return Ok(exit),
+                                    EventOutcome::Draw => draw_now = true,
+                                    EventOutcome::Idle => {}
+                                }
+                    }
+                    count = worker.update_rx.recv_many(&mut frame.pending_updates, batch_space), if !frame.worker_closed => {
+                        if count == 0 {
+                            frame.worker_closed = true;
+                        } else {
+                            frame.dirty = true;
+                            draw_now = frame.pending_updates.len() == UPDATE_BATCH || frame.last_draw.elapsed() >= tick_dur;
                         }
                     }
-                    Some(Err(err)) => return Err(TuiError::Io(err)),
-                    None => return Ok(TuiExit::Clean),
+                    _ = frame_interval.tick(), if app.fx.is_live() => {
+                        let now = Instant::now();
+                        app.advance_effects(now.saturating_duration_since(frame.last_fx).min(Duration::from_millis(100)));
+                        frame.last_fx = now;
+                        draw_now = true;
+                    }
+                    _ = tick_interval.tick() => tick = true,
+                    _ = metrics_interval.tick(), if !frame.worker_closed => {
+                        let cmd = match app.active_view {
+                            TuiView::Network => UiCommand::RefreshNetworkMetrics,
+                            _ => UiCommand::RefreshTasks,
+                        };
+                        let _ = worker.cmd_tx.try_send(cmd);
+                    }
                 }
-            }
-            count = worker.update_rx.recv_many(&mut pending_updates, batch_space), if !worker_closed => {
-                if count == 0 {
-                    worker_closed = true;
-                } else {
-                    dirty = true;
-                    draw_now = pending_updates.len() == UPDATE_BATCH || last_draw.elapsed() >= tick_dur;
-                }
-            }
-            _ = frame_interval.tick(), if app.fx.is_live() => {
-                let now = Instant::now();
-                app.advance_effects(now.saturating_duration_since(last_fx).min(Duration::from_millis(100)));
-                last_fx = now;
-                draw_now = true;
-            }
-            _ = tick_interval.tick() => tick = true,
-            _ = metrics_interval.tick(), if !worker_closed => {
-                let cmd = match app.active_view {
-                    TuiView::Network => UiCommand::RefreshNetworkMetrics,
-                    _ => UiCommand::RefreshTasks,
-                };
-                let _ = worker.cmd_tx.try_send(cmd);
-            }
-        }
 
         // No input can run between applying these updates and drawing them.
         // A tick samples the latest transfer and authentication state.
         if draw_now || tick {
-            for update in pending_updates.drain(..) {
+            for update in frame.pending_updates.drain(..) {
                 app.apply_worker_update(update);
             }
         }
         if tick {
-            dirty |= app.on_tick();
-            if !worker_closed && let Some(cmd) = app.next_media_page() {
-                dispatch_user_command(worker, app, &mut worker_closed, cmd).await;
-                dirty = true;
-            }
-            if !app.fx.is_live() {
-                last_fx = Instant::now();
-            }
-            draw_now = maybe_poll_qr(
-                app,
-                worker,
-                worker_closed,
-                &mut last_qr_poll,
-                &mut last_qr_redraw,
-            ) || dirty
-                || app.active_view == TuiView::Network
-                || app.is_animating();
+            draw_now = frame.tick(app, worker).await;
         }
         if !was_live && app.fx.is_live() {
-            last_fx = Instant::now();
+            frame.last_fx = Instant::now();
             frame_interval.reset();
         }
         if (was_live && !app.fx.is_live()) || (was_splash && !app.fx.splash_showing()) {
@@ -409,11 +445,7 @@ where
             draw_now = true;
         }
         if draw_now {
-            terminal
-                .draw(|f| render(f, app))
-                .map_err(|err| TuiError::Io(std::io::Error::other(err.to_string())))?;
-            dirty = false;
-            last_draw = Instant::now();
+            frame.draw(terminal, app)?;
         }
     }
 }
