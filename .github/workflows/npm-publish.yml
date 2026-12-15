@@ -45,7 +45,7 @@ jobs:
         uses: actions/setup-node@v7
         with:
           # No registry-url: publishing authenticates via npm trusted publishing (OIDC) only.
-          node-version: "22"
+          node-version: "24"
           package-manager-cache: false
 
       - name: Upgrade npm (trusted publishing needs npm >= 11.5.1)
