@@ -66,7 +66,7 @@ pub async fn run_login(
 
     run_session(
         app,
-        BootstrapPreset::Session,
+        BootstrapPreset::Login,
         sig_num,
         |engine, _, cancel, local_sig| async move {
             run_cancellable(&cancel, &local_sig, engine.ensure_namespace_not_signed_in()).await?;

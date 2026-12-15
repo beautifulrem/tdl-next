@@ -9,12 +9,13 @@ use tdl_core::Namespace;
 use tokio_util::sync::{CancellationToken, DropGuard};
 use zeroize::Zeroizing;
 
-use super::vault::{compute_dir_hash16, resolve_backend};
+use super::vault::{compute_dir_hash16, disabled_reason, select_backend};
 use super::{
     AccountCredentials, AccountCredentialsDto, KEYRING_SERVICE, SecretBackendKind,
-    SecretBackendMode, SecretBackendStatus, SecretString, ServeAuthToken, VAULT_FILE_NAME,
-    VAULT_KEY_FILE_NAME, VAULT_LOCK_FILE_NAME, global_vault_lock,
+    SecretBackendMode, SecretBackendStatus, SecretStoreUse, SecretString, ServeAuthToken,
+    VAULT_FILE_NAME, VAULT_KEY_FILE_NAME, VAULT_LOCK_FILE_NAME, global_vault_lock,
 };
+use crate::StorageHandle;
 use crate::error::StorageError;
 use crate::fs_sec::{
     ensure_secure_dir, open_secure_rw, path_exists_non_symlink, verify_strict_existing_file,
@@ -206,6 +207,111 @@ impl fmt::Debug for SecretStore {
     }
 }
 
+fn keyring_error(err: impl fmt::Display) -> StorageError {
+    StorageError::SecretStoreUnavailable(format!(
+        "OS keyring unavailable: {err}. Restore keyring access for existing accounts. \
+         For a new account, set TDLN_DISABLE_KEYRING=1 to use the encrypted vault."
+    ))
+}
+
+impl SecretBackendKind {
+    fn reference(self, hash: &str, ns: &Namespace) -> String {
+        let prefix = match self {
+            Self::EncryptedFile => "vault",
+            Self::OsKeyring => "keyring",
+        };
+        format!("{prefix}:{hash}:{ns}")
+    }
+}
+
+fn wrong_store(ns: &Namespace) -> StorageError {
+    StorageError::SecretStoreUnavailable(format!(
+        "namespace '{ns}' belongs to a different credential store. Select the original store or recover a backup"
+    ))
+}
+
+// An explicit binding wins. With no selected session, keep a vault-only directory
+// together so account listing and backups also work outside the original environment.
+fn saved_backend(
+    hash: &str,
+    namespace: &Namespace,
+    records: &[NamespaceRecord],
+) -> Result<Option<SecretBackendKind>, StorageError> {
+    let mut has_vault = false;
+    let mut has_keyring = false;
+    for record in records {
+        let Some(reference) = &record.secret_ref else {
+            continue;
+        };
+        let ns = &record.namespace;
+        let kind = if reference == &SecretBackendKind::EncryptedFile.reference(hash, ns) {
+            has_vault = true;
+            SecretBackendKind::EncryptedFile
+        } else if reference == &SecretBackendKind::OsKeyring.reference(hash, ns) {
+            has_keyring = true;
+            SecretBackendKind::OsKeyring
+        } else if ns == namespace {
+            return Err(wrong_store(ns));
+        } else {
+            continue;
+        };
+        if ns == namespace {
+            return Ok(Some(kind));
+        }
+    }
+    Ok((has_vault && !has_keyring).then_some(SecretBackendKind::EncryptedFile))
+}
+
+fn resolve_backend(
+    mode: SecretBackendMode,
+    hash: &str,
+    binding: Option<SecretBackendKind>,
+    usage: SecretStoreUse,
+) -> Result<SecretBackendStatus, StorageError> {
+    select_backend(
+        binding,
+        disabled_reason(mode)?,
+        || {
+            keyring::Entry::store_status()
+                .as_ref()
+                .map_err(keyring_error)?;
+            SecretStore::read_keyring_index(hash).map(drop)
+        },
+        || match usage {
+            SecretStoreUse::Existing => Ok(()),
+            SecretStoreUse::Login | SecretStoreUse::Recover => SecretStore::probe_write(),
+        },
+    )
+}
+
+impl StorageHandle {
+    /// Open the store next to this database. Normal startup honors saved bindings.
+    pub async fn open_secret_store(
+        &self,
+        namespace: &Namespace,
+        usage: SecretStoreUse,
+    ) -> Result<SecretStore, StorageError> {
+        let data_dir = self
+            .db_path()
+            .parent()
+            .ok_or_else(|| StorageError::UnsafePath("database has no parent directory".into()))?
+            .to_owned();
+        let ns = namespace.clone();
+        let records = if usage == SecretStoreUse::Recover {
+            Vec::new()
+        } else {
+            self.list_namespaces().await?
+        };
+        super::run_secret_blocking(move || {
+            SecretStore::open_with(&data_dir, |hash| {
+                let binding = saved_backend(hash, &ns, &records)?;
+                resolve_backend(SecretBackendMode::Auto, hash, binding, usage)
+            })
+        })
+        .await
+    }
+}
+
 impl SecretStore {
     /// Opens a [`SecretStore`] scoped to `data_dir` with `SecretBackendMode::Auto`.
     pub fn open_auto(data_dir: &Path) -> Result<Self, StorageError> {
@@ -214,6 +320,15 @@ impl SecretStore {
 
     /// Opens a [`SecretStore`] scoped to `data_dir` using the specified backend mode.
     pub fn open(data_dir: &Path, mode: SecretBackendMode) -> Result<Self, StorageError> {
+        Self::open_with(data_dir, |hash| {
+            resolve_backend(mode, hash, None, SecretStoreUse::Login)
+        })
+    }
+
+    fn open_with(
+        data_dir: &Path,
+        resolve: impl FnOnce(&str) -> Result<SecretBackendStatus, StorageError>,
+    ) -> Result<Self, StorageError> {
         ensure_secure_dir(data_dir)?;
         let canon_dir = std::fs::canonicalize(data_dir)?;
         let dir_hash16 = compute_dir_hash16(&canon_dir);
@@ -222,7 +337,7 @@ impl SecretStore {
         let vault_lock_path = canon_dir.join(VAULT_LOCK_FILE_NAME);
         let lock = global_vault_lock(&canon_dir);
 
-        let status = resolve_backend(mode)?;
+        let status = resolve(&dir_hash16)?;
 
         if status.active_backend == SecretBackendKind::EncryptedFile {
             let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
@@ -317,14 +432,9 @@ impl SecretStore {
 
     /// Returns the non-secret reference identifier recorded in SQLite `namespaces.secret_ref`.
     pub fn secret_ref_for(&self, namespace: &Namespace) -> String {
-        match self.status.active_backend {
-            SecretBackendKind::OsKeyring => {
-                format!("keyring:{}:{}", self.dir_hash16, namespace)
-            }
-            SecretBackendKind::EncryptedFile => {
-                format!("vault:{}:{}", self.dir_hash16, namespace)
-            }
-        }
+        self.status
+            .active_backend
+            .reference(&self.dir_hash16, namespace)
     }
 
     pub(super) fn check_store_reference(
@@ -335,9 +445,7 @@ impl SecretStore {
         if let Some(reference) = &record.secret_ref
             && reference != &self.secret_ref_for(ns)
         {
-            return Err(StorageError::SecretStoreUnavailable(format!(
-                "namespace '{ns}' belongs to a different credential store. Select the original store or recover a backup"
-            )));
+            return Err(wrong_store(ns));
         }
         Ok(())
     }
@@ -402,7 +510,7 @@ impl SecretStore {
         match entry.get_secret() {
             Ok(bytes) => Ok(Some(Zeroizing::new(bytes))),
             Err(keyring::Error::NoEntry) => Ok(None),
-            Err(e) => Err(StorageError::SecretStoreUnavailable(e.to_string())),
+            Err(e) => Err(keyring_error(e)),
         }
     }
 
@@ -414,7 +522,7 @@ impl SecretStore {
         match entry.get_password() {
             Ok(pw) => Ok(Some(Zeroizing::new(pw))),
             Err(keyring::Error::NoEntry) => Ok(None),
-            Err(e) => Err(StorageError::SecretStoreUnavailable(e.to_string())),
+            Err(e) => Err(keyring_error(e)),
         }
     }
 
@@ -748,46 +856,55 @@ impl SecretStore {
         format!("{kind}:{ns}:{}", self.dir_hash16)
     }
 
-    fn keyring_index_user(&self) -> String {
-        format!("index:{}", self.dir_hash16)
+    fn probe_write() -> Result<(), StorageError> {
+        // Secret Service can return an empty search result even without a default
+        // collection. Exercise the same create path as an account, never its name.
+        let mut nonce = [0_u8; 16];
+        super::fill_random(&mut nonce, StorageError::Io)?;
+        let user = format!("__tdln_probe_{}", tdl_protocol::encode_hex_lower(&nonce));
+        Self::keyring_set_secret(&user, b"tdln write probe")?;
+        Self::keyring_delete_entry(&user)
     }
 
     fn keyring_entry(user: &str) -> Result<keyring::Entry, StorageError> {
-        keyring::Entry::new(KEYRING_SERVICE, user)
-            .map_err(|e| StorageError::SecretStoreUnavailable(e.to_string()))
+        keyring::Entry::new(KEYRING_SERVICE, user).map_err(keyring_error)
     }
 
     fn keyring_set_secret(user: &str, bytes: &[u8]) -> Result<(), StorageError> {
         Self::keyring_entry(user)?
             .set_secret(bytes)
-            .map_err(|e| StorageError::SecretStoreUnavailable(e.to_string()))
+            .map_err(keyring_error)
     }
 
     fn keyring_set_password(user: &str, password: &str) -> Result<(), StorageError> {
         Self::keyring_entry(user)?
             .set_password(password)
-            .map_err(|e| StorageError::SecretStoreUnavailable(e.to_string()))
+            .map_err(keyring_error)
     }
 
     fn keyring_delete_entry(user: &str) -> Result<(), StorageError> {
         match Self::keyring_entry(user)?.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(e) => Err(StorageError::SecretStoreUnavailable(e.to_string())),
+            Err(e) => Err(keyring_error(e)),
         }
     }
 
     fn keyring_index_list(&self) -> Result<Vec<String>, StorageError> {
-        let entry = Self::keyring_entry(&self.keyring_index_user())?;
+        Self::read_keyring_index(&self.dir_hash16)
+    }
+
+    fn read_keyring_index(hash: &str) -> Result<Vec<String>, StorageError> {
+        let entry = Self::keyring_entry(&format!("index:{hash}"))?;
         match entry.get_password() {
             Ok(json) => serde_json::from_str(&json)
                 .map_err(|e| StorageError::VaultCorrupted(format!("corrupt keyring index: {e}"))),
             Err(keyring::Error::NoEntry) => Ok(Vec::new()),
-            Err(e) => Err(StorageError::SecretStoreUnavailable(e.to_string())),
+            Err(e) => Err(keyring_error(e)),
         }
     }
 
     fn keyring_index_write(&self, list: &[String]) -> Result<(), StorageError> {
-        let user = self.keyring_index_user();
+        let user = format!("index:{}", self.dir_hash16);
         if list.is_empty() {
             return Self::keyring_delete_entry(&user);
         }
@@ -823,6 +940,154 @@ mod tests {
     use std::sync::Barrier;
 
     use super::*;
+    use tdl_core::AppProfile;
+    use tdl_protocol::{AuthOutcome, TdlSession, encode_hex_lower};
+
+    fn unexpected_probe() -> Result<(), StorageError> {
+        panic!("unexpected keyring access")
+    }
+
+    #[tokio::test]
+    async fn readable_keyring_without_default_collection_saves_and_reopens_login() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ns = Namespace::new("work").expect("namespace");
+        let storage = StorageHandle::open_in_dir(dir.path())
+            .await
+            .expect("storage");
+        let secrets = SecretStore::open_with(dir.path(), |_| {
+            select_backend(
+                None,
+                None,
+                || Ok(()),
+                || Err(keyring_error("SS error: result not returned from SS API")),
+            )
+        })
+        .expect("fall back before saving");
+        let status = secrets.status();
+        assert_eq!(status.active_backend, SecretBackendKind::EncryptedFile);
+        assert!(!status.keyring_probe_ok);
+        let reason = status.reason.as_deref().expect("diagnostic");
+        assert!(reason.contains("SS error"));
+        assert!(reason.contains("TDLN_DISABLE_KEYRING=1"));
+
+        let mut snapshot = TdlSession::new(2).export_snapshot();
+        for option in &mut snapshot.dc_options {
+            if option.id == 2 {
+                option.auth_key_hex = Some(encode_hex_lower(&[42; 256]));
+            }
+        }
+        let profile = AuthOutcome {
+            user_id: 7,
+            username: None,
+            first_name: None,
+            last_name: None,
+            is_bot: false,
+        };
+        storage
+            .save_new_login(
+                &secrets,
+                &ns,
+                &AppProfile::desktop(),
+                (profile, None),
+                &snapshot,
+                1,
+            )
+            .await
+            .expect("save first login");
+        assert!(dir.path().join("vault.enc").is_file());
+        storage.shutdown().await.expect("shutdown");
+
+        let storage = StorageHandle::open_in_dir(dir.path())
+            .await
+            .expect("reopen");
+        let records = storage.list_namespaces().await.expect("saved bindings");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].secret_ref, Some(secrets.secret_ref_for(&ns)));
+        let reopened = storage
+            .open_secret_store(&ns, SecretStoreUse::Existing)
+            .await
+            .expect("keep vault");
+        assert_eq!(
+            reopened.status().active_backend,
+            SecretBackendKind::EncryptedFile
+        );
+        let (_, account) = storage
+            .load_session_rehydrated(&reopened, &ns)
+            .await
+            .expect("read vault")
+            .expect("stored login");
+        assert_eq!(account.user_id, Some(7));
+        assert!(account.has_home_dc_key(2));
+        storage.shutdown().await.expect("shutdown");
+    }
+
+    #[test]
+    fn bound_vault_skips_all_keyring_access() {
+        let bound = Some(SecretBackendKind::EncryptedFile);
+        let status = select_backend(bound, None, unexpected_probe, unexpected_probe)
+            .expect("use saved vault even when keyring is enabled");
+        assert_eq!(status.active_backend, SecretBackendKind::EncryptedFile);
+    }
+
+    #[test]
+    fn bound_keyring_never_switches_on_probe_failure_or_disable() {
+        let bound = Some(SecretBackendKind::OsKeyring);
+        let status = select_backend(bound, None, || Ok(()), unexpected_probe).expect("reuse");
+        assert_eq!(status.active_backend, SecretBackendKind::OsKeyring);
+        let err = select_backend(
+            bound,
+            None,
+            || Err(keyring_error("locked")),
+            unexpected_probe,
+        )
+        .expect_err("must not switch stores");
+        assert!(err.to_string().contains("TDLN_DISABLE_KEYRING=1"));
+        assert!(
+            select_backend(bound, Some("disabled"), unexpected_probe, unexpected_probe).is_err()
+        );
+    }
+
+    #[test]
+    fn new_store_probes_write_only_after_successful_read() {
+        let status = select_backend(None, None, || Ok(()), || Ok(())).expect("writable");
+        assert_eq!(status.active_backend, SecretBackendKind::OsKeyring);
+        assert!(status.keyring_probe_ok);
+        let status = select_backend(
+            None,
+            None,
+            || Err(keyring_error("offline")),
+            unexpected_probe,
+        )
+        .expect("fallback");
+        assert_eq!(status.active_backend, SecretBackendKind::EncryptedFile);
+        let corrupt = StorageError::VaultCorrupted("corrupt keyring index".into());
+        assert_eq!(
+            select_backend(None, None, || Err(corrupt.clone()), unexpected_probe),
+            Err(corrupt)
+        );
+    }
+
+    #[test]
+    fn saved_backend_checks_directory_and_prefers_selected_namespace() {
+        let ns = Namespace::default();
+        let work = Namespace::new("work").expect("namespace");
+        let mut records = [
+            NamespaceRecord::new(ns.clone(), "desktop", None, 2, 1),
+            NamespaceRecord::new(work.clone(), "desktop", None, 2, 1),
+        ];
+        records[1].secret_ref = Some("vault:here:work".into());
+        let vault = Some(SecretBackendKind::EncryptedFile);
+        assert_eq!(saved_backend("here", &ns, &records), Ok(vault));
+        records[0].secret_ref = Some("keyring:here:default".into());
+        assert_eq!(
+            saved_backend("here", &ns, &records),
+            Ok(Some(SecretBackendKind::OsKeyring))
+        );
+        assert_eq!(saved_backend("here", &work, &records), Ok(vault));
+        assert!(saved_backend("elsewhere", &work, &records).is_err());
+        records[1].secret_ref = Some("vault:here:other".into());
+        assert!(saved_backend("here", &work, &records).is_err());
+    }
 
     #[test]
     fn canceled_vault_waits_leave_the_holder_and_other_readers_alone() {

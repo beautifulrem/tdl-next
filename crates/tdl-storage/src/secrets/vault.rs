@@ -10,8 +10,8 @@ use zeroize::{Zeroize, Zeroizing};
 
 use super::store::SecretStore;
 use super::{
-    KDF_ARGON2ID_PASSPHRASE, KDF_KEY_FILE_HKDF, KEYRING_SERVICE, SecretBackendKind,
-    SecretBackendMode, SecretBackendStatus, VAULT_HEADER_LEN, VAULT_MAGIC, VaultPayload,
+    KDF_ARGON2ID_PASSPHRASE, KDF_KEY_FILE_HKDF, SecretBackendKind, SecretBackendMode,
+    SecretBackendStatus, VAULT_HEADER_LEN, VAULT_MAGIC, VaultPayload,
 };
 use crate::error::StorageError;
 use crate::fs_sec::{
@@ -256,17 +256,12 @@ impl SecretStore {
     }
 }
 
-pub(super) fn resolve_backend(
+pub(super) fn disabled_reason(
     mode: SecretBackendMode,
-) -> Result<SecretBackendStatus, StorageError> {
+) -> Result<Option<&'static str>, StorageError> {
     if mode == SecretBackendMode::EncryptedFileOnly {
-        return Ok(SecretBackendStatus {
-            active_backend: SecretBackendKind::EncryptedFile,
-            keyring_probe_ok: false,
-            reason: Some("configured for encrypted file vault".to_string()),
-        });
+        return Ok(Some("configured for encrypted file vault"));
     }
-
     // Read like every boolean `TDLN_*` variable. Unknown or non-UTF-8 values are rejected:
     // ignoring them would put secrets in the OS keychain the user asked to keep them out of.
     let disabled_by_env = match std::env::var_os("TDLN_DISABLE_KEYRING") {
@@ -286,40 +281,49 @@ pub(super) fn resolve_backend(
     };
     let empty_dbus = std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|v| v.is_empty());
 
-    if disabled_by_env || empty_dbus {
-        let reason = if disabled_by_env {
-            "TDLN_DISABLE_KEYRING is set".to_string()
-        } else {
-            "DBUS_SESSION_BUS_ADDRESS is empty (headless sandbox)".to_string()
-        };
-        return Ok(SecretBackendStatus {
-            active_backend: SecretBackendKind::EncryptedFile,
-            keyring_probe_ok: false,
-            reason: Some(reason),
-        });
+    Ok(if disabled_by_env {
+        Some("TDLN_DISABLE_KEYRING is set")
+    } else if empty_dbus {
+        Some("DBUS_SESSION_BUS_ADDRESS is empty (headless sandbox)")
+    } else {
+        None
+    })
+}
+
+pub(super) fn select_backend(
+    binding: Option<SecretBackendKind>,
+    disabled: Option<&str>,
+    read: impl FnOnce() -> Result<(), StorageError>,
+    write: impl FnOnce() -> Result<(), StorageError>,
+) -> Result<SecretBackendStatus, StorageError> {
+    let vault = |reason: String| SecretBackendStatus {
+        active_backend: SecretBackendKind::EncryptedFile,
+        keyring_probe_ok: false,
+        reason: Some(reason),
+    };
+    if let Some(reason) = disabled {
+        if binding == Some(SecretBackendKind::OsKeyring) {
+            return Err(StorageError::SecretStoreUnavailable(format!(
+                "this account uses the OS keyring, but {reason}. Restore keyring access and unset TDLN_DISABLE_KEYRING"
+            )));
+        }
+        return Ok(vault(reason.into()));
+    }
+    if binding == Some(SecretBackendKind::EncryptedFile) {
+        return Ok(vault("using the saved encrypted vault".into()));
     }
 
-    let probe_err = match keyring::Entry::store_status() {
-        Err(err) => Some(err.to_string()),
-        Ok(()) => match keyring::Entry::new(KEYRING_SERVICE, "__tdln_keyring_probe__") {
-            Ok(entry) => match entry.get_password() {
-                Ok(_) | Err(keyring::Error::NoEntry) => None,
-                Err(err) => Some(err.to_string()),
-            },
-            Err(err) => Some(err.to_string()),
-        },
-    };
-    match probe_err {
-        None => Ok(SecretBackendStatus {
+    // A bound keyring can still read an existing account without a default
+    // collection for new items. Never switch it on a transient failure.
+    let result = read().and_then(|()| if binding.is_none() { write() } else { Ok(()) });
+    match result {
+        Ok(()) => Ok(SecretBackendStatus {
             active_backend: SecretBackendKind::OsKeyring,
             keyring_probe_ok: true,
             reason: None,
         }),
-        Some(err) => Ok(SecretBackendStatus {
-            active_backend: SecretBackendKind::EncryptedFile,
-            keyring_probe_ok: false,
-            reason: Some(format!("OS keyring unavailable: {err}")),
-        }),
+        Err(StorageError::SecretStoreUnavailable(reason)) if binding.is_none() => Ok(vault(reason)),
+        Err(err) => Err(err),
     }
 }
 

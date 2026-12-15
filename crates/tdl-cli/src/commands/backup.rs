@@ -169,7 +169,8 @@ pub async fn run_recover(
     }
 
     let config = EngineConfig::from_app_config(app)?;
-    let (storage, secrets) = open_local_stores(&config.app, &cancel).await?;
+    let (storage, secrets) =
+        open_local_stores(&config.app, &cancel, tdl_storage::SecretStoreUse::Recover).await?;
     let res: Result<CliExit, CliError> = async {
         let report = run_cancellable(
             &cancel,

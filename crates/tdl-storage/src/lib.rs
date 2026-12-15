@@ -39,5 +39,5 @@ pub use path_codec::{decode_path, encode_path};
 pub use reconcile::{try_validate_part_for_resume, validate_part_for_resume};
 pub use secrets::{
     AccountCredentials, SecretBackendKind, SecretBackendMode, SecretBackendStatus, SecretStore,
-    ServeAuthToken,
+    SecretStoreUse, ServeAuthToken,
 };

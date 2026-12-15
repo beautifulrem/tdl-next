@@ -69,13 +69,7 @@ pub async fn run(
     // so no signal arriving between bootstrap and `EventSignals::os()` is swallowed after
     // `SIG_DFL` was replaced.
     let (local_sig, _boot_guard) = spawn_cancel_watcher(boot_cancel.clone(), sig_num);
-    let boot = bootstrap(
-        app.clone(),
-        BootstrapPreset::Inspect,
-        &boot_cancel,
-        &local_sig,
-    )
-    .await?;
+    let boot = bootstrap(app.clone(), BootstrapPreset::Tui, &boot_cancel, &local_sig).await?;
 
     if let Some(sig) = interrupted_signal(&local_sig) {
         let _ = boot.shutdown_bounded(SIGNAL_SHUTDOWN_TIMEOUT).await;

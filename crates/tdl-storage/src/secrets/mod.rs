@@ -51,6 +51,17 @@ pub enum SecretBackendMode {
     EncryptedFileOnly,
 }
 
+/// Determines whether startup can create credentials or replace a broken binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretStoreUse {
+    /// Use existing accounts without writing a test item.
+    Existing,
+    /// Check that a new account can be saved before starting authorization.
+    Login,
+    /// Open a destination for explicit recovery even if the old store is inaccessible.
+    Recover,
+}
+
 /// Active backend used by [`SecretStore`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SecretBackendKind {

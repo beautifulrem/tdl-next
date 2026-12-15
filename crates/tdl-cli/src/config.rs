@@ -8,9 +8,7 @@ use tdl_core::{
 };
 use tdl_engine::{CancelToken, EngineConfig, EngineError, EngineHandle, OpenNamespaceOptions};
 use tdl_protocol::GrammersBackend;
-use tdl_storage::{
-    SecretBackendKind, SecretBackendMode, SecretStore, StorageError, StorageHandle, StorageOptions,
-};
+use tdl_storage::{SecretStore, SecretStoreUse, StorageHandle, StorageOptions};
 
 use crate::cli::GlobalArgs;
 use crate::commands::cancel_error;
@@ -22,10 +20,15 @@ pub enum BootstrapPreset {
     /// Transfers and chat queries: fails fast with `AuthError` when the namespace has no
     /// stored session, measures the configured NTP offset, and reconciles interrupted transfers.
     Transfer,
-    /// Login, logout and backups: works without a session (the backend connects lazily and
+    /// Interactive login can create credentials and reconciles interrupted transfers.
+    Login,
+    /// The TUI supports login but leaves interrupted transfers alone at startup.
+    #[cfg(feature = "tui")]
+    Tui,
+    /// Logout and backups: works without a session (the backend connects lazily and
     /// sends no RPC on its own), skips NTP, and reconciles interrupted transfers.
     Session,
-    /// Read-only views (`account ls`, `doctor`, `tui`): works without a session, skips NTP,
+    /// Read-only views (`account ls`, `doctor`): works without a session, skips NTP,
     /// and leaves interrupted transfers alone.
     Inspect,
     /// `dl`/`up`/`fwd --dry-run` and `chat ls` require the same stored session and
@@ -43,7 +46,16 @@ impl BootstrapPreset {
     }
 
     fn reconcile(self) -> bool {
-        matches!(self, Self::Transfer | Self::Session)
+        matches!(self, Self::Transfer | Self::Session | Self::Login)
+    }
+
+    fn secret_store_use(self) -> SecretStoreUse {
+        match self {
+            Self::Login => SecretStoreUse::Login,
+            #[cfg(feature = "tui")]
+            Self::Tui => SecretStoreUse::Login,
+            _ => SecretStoreUse::Existing,
+        }
     }
 }
 
@@ -262,10 +274,11 @@ pub async fn bootstrap(
         })
 }
 
-/// Open the local database and secret store without reading the current session.
+/// Open the local stores using saved backend references without loading session credentials.
 pub(crate) async fn open_local_stores(
     app: &AppConfig,
     cancel: &CancelToken,
+    usage: SecretStoreUse,
 ) -> Result<(StorageHandle, SecretStore), CliError> {
     let storage = tokio::select! {
         biased;
@@ -274,36 +287,13 @@ pub(crate) async fn open_local_stores(
             StorageOptions::in_data_dir(&app.data_dir), cancel.clone()
         ) => res?,
     };
-    let result: Result<SecretStore, CliError> = async {
-        let data_dir_secrets = app.data_dir.clone();
-        let lock_cancel = cancel.clone();
-        let secrets_fut =
-            tokio::task::spawn_blocking(move || -> Result<SecretStore, StorageError> {
-                let auto = SecretStore::open_auto(&data_dir_secrets)?
-                    .with_lock_cancellation(lock_cancel.clone());
-                if auto.status().active_backend == SecretBackendKind::OsKeyring
-                    && matches!(
-                        auto.list_account_namespaces(),
-                        Err(StorageError::SecretStoreUnavailable(_))
-                    )
-                {
-                    SecretStore::open(&data_dir_secrets, SecretBackendMode::EncryptedFileOnly)
-                        .map(|store| store.with_lock_cancellation(lock_cancel))
-                } else {
-                    Ok(auto)
-                }
-            });
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => Err(CliError::Engine(EngineError::Canceled)),
-            res = secrets_fut => Ok(res.map_err(|e| {
-                CliError::Engine(EngineError::Io(format!("secret store init panicked: {e}")))
-            })??),
-        }
-    }
-    .await;
+    let result = tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(CliError::Engine(EngineError::Canceled)),
+        res = storage.open_secret_store(&app.namespace, usage) => res.map_err(CliError::from),
+    };
     match result {
-        Ok(secrets) => Ok((storage, secrets)),
+        Ok(secrets) => Ok((storage, secrets.with_lock_cancellation(cancel.clone()))),
         Err(err) => {
             let _ = storage.shutdown().await;
             Err(err)
@@ -317,7 +307,7 @@ async fn open_engine(
     preset: BootstrapPreset,
     cancel: &CancelToken,
 ) -> Result<BootstrappedEngine, CliError> {
-    let (storage, secrets) = open_local_stores(&app, cancel).await?;
+    let (storage, secrets) = open_local_stores(&app, cancel, preset.secret_store_use()).await?;
     let res: Result<BootstrappedEngine, CliError> = async {
         let mut cfg = EngineConfig::from_app_config(app)?;
         if !preset.probe_ntp() {
