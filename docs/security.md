@@ -14,8 +14,10 @@ Secrets are stored in `SecretStore` using one of two backends:
 
 | Backend | Selection rule |
 |---|---|
-| **OS keychain** (`keyring`, service `tdl-next`: macOS Keychain, Windows Credential Manager, Linux Secret Service) | Default whenever an OS keychain is reachable and functional. |
-| **Encrypted vault** (`~/.tdl-next/vault.enc`) | Used automatically on headless systems/containers without a keychain, or when `TDLN_DISABLE_KEYRING=1` is set. |
+| **OS keychain** (`keyring`, service `tdl-next`: macOS Keychain, Windows Credential Manager, Linux Secret Service) | Before the first login, `tdln` reads the account index, then creates and deletes a randomly named test item containing no account data. |
+| **Encrypted vault** (`~/.tdl-next/vault.enc`) | Used when the keychain is unavailable or fails the write check, including Linux systems without a default Secret Service collection. Set `TDLN_DISABLE_KEYRING=1` to select it explicitly for a new account. |
+
+If all accounts in a data directory use the vault, new logins use it too, even when the keychain becomes available again.
 
 Each stored session references its credential backend and data directory. Loading a session or exporting a backup rejects mismatched stores and conflicting user IDs. Use the original store or restore a backup with `tdln recover` when moving a session. A profile restored without credentials stays signed out even if another store contains an older session under the same name.
 

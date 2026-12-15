@@ -65,7 +65,7 @@ Boolean `TDLN_*` variables accept `1`/`true`/`yes`/`on` and `0`/`false`/`no`/`of
 | `TDLN_PROXY_CA` / `TDLN_PROXY_CA_PEM` | Custom PEM CA bundle trusted for `https://` `CONNECT` proxies. |
 | `TDLN_NO_SYSTEM_PROXY` | Boolean; when true, skip system proxy detection and connect directly unless `--proxy` / `TDLN_PROXY` names a proxy. |
 | `TDLN_DOWNLOAD_DIR` | Default download directory for `tdln dl` and `tdln tui` (`downloads` under the current directory when unset); `-d` / `--dir` overrides it. |
-| `TDLN_DISABLE_KEYRING` | Force encrypted `vault.enc` secret storage instead of OS keychain. |
+| `TDLN_DISABLE_KEYRING` | Set to `1` to use `vault.enc` for new logins or recovery. Existing keychain accounts require keychain access. This setting does not migrate them. |
 | `TDLN_VAULT_PASSPHRASE` | Derive the `vault.enc` encryption key from this passphrase via Argon2id. |
 | `TDLN_BACKUP_PASSPHRASE` | Passphrase for `tdln backup` and `tdln recover` without exposing it in command-line arguments (overridden by `--passphrase`). |
 | `TDLN_UPDATE_BASE_URL` | Override GitHub API base URL for `tdln update`; that command then skips system proxy detection. |

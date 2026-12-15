@@ -67,7 +67,7 @@
 | `TDLN_PROXY_CA` / `TDLN_PROXY_CA_PEM` | `https://` `CONNECT` 代理所信任的自定义 PEM CA 证书包。 |
 | `TDLN_NO_SYSTEM_PROXY` | 布尔值；为真时不识别系统代理，除非 `--proxy` / `TDLN_PROXY` 指定了代理，否则直连。 |
 | `TDLN_DOWNLOAD_DIR` | `tdln dl` 和 `tdln tui` 的默认下载目录（未设置时为当前目录下的 `downloads`）；`-d` / `--dir` 优先于它。 |
-| `TDLN_DISABLE_KEYRING` | 强制使用加密的 `vault.enc` 存放密钥，不使用系统钥匙串。 |
+| `TDLN_DISABLE_KEYRING` | 设为 `1` 后，新登录或恢复的账号使用加密保险库 `vault.enc`。已有的钥匙串账号仍需访问钥匙串，该设置不会迁移凭据。 |
 | `TDLN_VAULT_PASSPHRASE` | 通过 Argon2id 从该口令派生 `vault.enc` 的加密密钥。 |
 | `TDLN_BACKUP_PASSPHRASE` | 为 `tdln backup` 和 `tdln recover` 提供加密/解密口令，避免口令暴露在命令行参数中（`--passphrase` 优先）。 |
 | `TDLN_UPDATE_BASE_URL` | 覆盖 `tdln update` 使用的 GitHub API 基础 URL；此时该命令不识别系统代理。 |
