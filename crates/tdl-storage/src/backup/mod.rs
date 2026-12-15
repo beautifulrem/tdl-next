@@ -233,90 +233,23 @@ impl BackupManager {
         run_secret_blocking(move || {
             let sec = secrets.lock_exclusive()?;
             let mut report = RecoverReport::default();
-            let mut rollback_snapshots: Vec<(
-                Namespace,
-                Option<crate::secrets::PreviousAccountPayload>,
-            )> = Vec::new();
-            let mut prepared_items: Vec<PreparedNamespaceImport> = Vec::with_capacity(staged.len());
-
+            let mut rollback_snapshots = Vec::with_capacity(staged.len());
+            let mut prepared_items = Vec::with_capacity(staged.len());
             for item in staged {
-                let namespace = item.namespace;
-                report.peers_imported += item.peers.len();
-                report.namespaces_imported.push(namespace.clone());
-                let prepared = if let Some(creds) = item.credentials {
-                    let (auth_keys_replaced, preserved_prior_auth_keys) =
-                        match sec.store_account_returning_previous(&creds) {
-                            Ok(prev) => {
-                                let replaced = prev
-                                    .as_ref()
-                                    .is_some_and(|p| p.auth_keys_replaced_by(&creds));
-                                let preserved = prev
-                                    .as_ref()
-                                    .is_some_and(|p| p.auth_keys_preserved_by(&creds));
-                                rollback_snapshots.push((namespace.clone(), prev));
-                                (replaced, preserved)
-                            }
-                            Err(e) => {
-                                rollback_secrets(&sec, rollback_snapshots);
-                                return Err(e);
-                            }
-                        };
-                    if creds.has_home_dc_key(item.home_dc) {
-                        report.sessions_imported += 1;
+                match prepare_namespace(
+                    item,
+                    &sec,
+                    &secrets,
+                    &mut rollback_snapshots,
+                    &mut report,
+                    now_ms,
+                ) {
+                    Ok(prepared) => prepared_items.push(prepared),
+                    Err(err) => {
+                        rollback_secrets(&sec, rollback_snapshots);
+                        return Err(err);
                     }
-                    PreparedNamespaceImport::WithSession {
-                        session: PreparedSessionMeta {
-                            app_kind: item.app_kind,
-                            api_id: item.api_id,
-                            home_dc: item.home_dc,
-                            user_id: item.user_id,
-                            username: item.username,
-                            first_name: item.first_name,
-                            last_name: item.last_name,
-                            is_bot: item.is_bot,
-                            mode: crate::writer::SessionWrite::Restore,
-                            auth_keys_replaced,
-                            preserved_prior_auth_keys,
-                            secret_ref: secrets.secret_ref_for(&namespace),
-                            dc_endpoints: item.dc_endpoints,
-                            updates_state: item.updates_state.unwrap_or_default(),
-                        },
-                        namespace,
-                        peers: item.peers,
-                    }
-                } else {
-                    match sec.delete_account_returning_previous(&namespace) {
-                        Ok(prev) => {
-                            if prev.is_some() {
-                                rollback_snapshots.push((namespace.clone(), prev));
-                            }
-                        }
-                        Err(e) => {
-                            rollback_secrets(&sec, rollback_snapshots);
-                            return Err(e);
-                        }
-                    }
-                    PreparedNamespaceImport::WithoutSession {
-                        record: NamespaceRecord {
-                            namespace,
-                            app_kind: item.app_kind,
-                            api_id: item.api_id,
-                            home_dc: item.home_dc,
-                            user_id: item.user_id,
-                            username: item.username,
-                            first_name: item.first_name,
-                            last_name: item.last_name,
-                            is_bot: item.is_bot,
-                            secret_ref: None,
-                            created_at_ms: now_ms,
-                            updated_at_ms: now_ms,
-                        },
-                        dc_endpoints: item.dc_endpoints,
-                        peers: item.peers,
-                        updates_state: item.updates_state,
-                    }
-                };
-                prepared_items.push(prepared);
+                }
             }
 
             // Keep the writer reply and rollback with the blocking vault writes on cancellation.
@@ -344,6 +277,78 @@ struct StagedNamespaceImport {
     dc_endpoints: Vec<DcEndpointRecord>,
     peers: Vec<CachedPeerRecord>,
     updates_state: Option<SnapshotUpdatesState>,
+}
+
+type RollbackSnapshot = (Namespace, Option<crate::secrets::PreviousAccountPayload>);
+
+fn prepare_namespace(
+    item: StagedNamespaceImport,
+    sec: &ExclusiveSecretGuard<'_>,
+    secrets: &SecretStore,
+    rollback_snapshots: &mut Vec<RollbackSnapshot>,
+    report: &mut RecoverReport,
+    now_ms: i64,
+) -> Result<PreparedNamespaceImport, StorageError> {
+    let namespace = item.namespace;
+    report.peers_imported += item.peers.len();
+    report.namespaces_imported.push(namespace.clone());
+    let prepared = if let Some(creds) = item.credentials {
+        let prev = sec.store_account_returning_previous(&creds)?;
+        let auth_keys_replaced = prev
+            .as_ref()
+            .is_some_and(|p| p.auth_keys_replaced_by(&creds));
+        let preserved_prior_auth_keys = prev
+            .as_ref()
+            .is_some_and(|p| p.auth_keys_preserved_by(&creds));
+        rollback_snapshots.push((namespace.clone(), prev));
+        if creds.has_home_dc_key(item.home_dc) {
+            report.sessions_imported += 1;
+        }
+        PreparedNamespaceImport::WithSession {
+            session: PreparedSessionMeta {
+                app_kind: item.app_kind,
+                api_id: item.api_id,
+                home_dc: item.home_dc,
+                user_id: item.user_id,
+                username: item.username,
+                first_name: item.first_name,
+                last_name: item.last_name,
+                is_bot: item.is_bot,
+                mode: crate::writer::SessionWrite::Restore,
+                auth_keys_replaced,
+                preserved_prior_auth_keys,
+                secret_ref: secrets.secret_ref_for(&namespace),
+                dc_endpoints: item.dc_endpoints,
+                updates_state: item.updates_state.unwrap_or_default(),
+            },
+            namespace,
+            peers: item.peers,
+        }
+    } else {
+        if let Some(prev) = sec.delete_account_returning_previous(&namespace)? {
+            rollback_snapshots.push((namespace.clone(), Some(prev)));
+        }
+        PreparedNamespaceImport::WithoutSession {
+            record: NamespaceRecord {
+                namespace,
+                app_kind: item.app_kind,
+                api_id: item.api_id,
+                home_dc: item.home_dc,
+                user_id: item.user_id,
+                username: item.username,
+                first_name: item.first_name,
+                last_name: item.last_name,
+                is_bot: item.is_bot,
+                secret_ref: None,
+                created_at_ms: now_ms,
+                updated_at_ms: now_ms,
+            },
+            dc_endpoints: item.dc_endpoints,
+            peers: item.peers,
+            updates_state: item.updates_state,
+        }
+    };
+    Ok(prepared)
 }
 
 fn stage_bundle_import(
@@ -528,10 +533,7 @@ fn resolve_profile_and_credentials(
     ))
 }
 
-fn rollback_secrets(
-    sec: &ExclusiveSecretGuard<'_>,
-    snapshots: Vec<(Namespace, Option<crate::secrets::PreviousAccountPayload>)>,
-) {
+fn rollback_secrets(sec: &ExclusiveSecretGuard<'_>, snapshots: Vec<RollbackSnapshot>) {
     for (ns, prev) in snapshots.into_iter().rev() {
         if let Err(rb_err) = sec.restore_account(&ns, prev) {
             tracing::warn!(
