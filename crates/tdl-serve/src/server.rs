@@ -266,40 +266,13 @@ async fn accept_loop(
             break;
         }
 
-        let permit = tokio::select! {
-            _ = stop_rx.wait_for(|&stopped| stopped) => break,
-            () = request_cancel.cancelled() => break,
-            res = Arc::clone(&conn_sem).acquire_owned() => match res {
-                Ok(p) => p,
-                Err(_) => break,
-            }
+        let accepted = tokio::select! {
+        _ = stop_rx.wait_for(|&stopped| stopped) => break,
+        () = request_cancel.cancelled() => break,
+        res = accept_connection(&listener,&conn_sem) => res,
         };
-
-        let accept_res = tokio::select! {
-            _ = stop_rx.wait_for(|&stopped| stopped) => break,
-            () = request_cancel.cancelled() => break,
-            res = listener.accept() => res,
-        };
-
-        let (stream, _peer_addr) = match accept_res {
-            Ok(pair) => pair,
-            Err(err) => {
-                tracing::debug!(error = %err, "tdl-serve accept error");
-                drop(permit);
-                if !matches!(
-                    err.kind(),
-                    std::io::ErrorKind::ConnectionAborted
-                        | std::io::ErrorKind::ConnectionReset
-                        | std::io::ErrorKind::Interrupted
-                ) {
-                    tokio::select! {
-                        _ = stop_rx.wait_for(|&stopped| stopped) => break,
-                        () = request_cancel.cancelled() => break,
-                        () = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
-                    }
-                }
-                continue;
-            }
+        let Some((stream, permit)) = accepted else {
+            break;
         };
 
         spawn_connection(
@@ -322,6 +295,31 @@ async fn accept_loop(
         request_cancel.cancel();
         conn_tasks.abort_all();
         while conn_tasks.join_next().await.is_some() {}
+    }
+}
+
+// Keep permit acquisition, accept and retry delays under the same shutdown select.
+async fn accept_connection(
+    listener: &TcpListener,
+    slots: &Arc<Semaphore>,
+) -> Option<(TcpStream, OwnedSemaphorePermit)> {
+    loop {
+        let permit = Arc::clone(slots).acquire_owned().await.ok()?;
+        match listener.accept().await {
+            Ok((stream, _)) => return Some((stream, permit)),
+            Err(err) => {
+                tracing::debug!(error = %err, "tdl-serve accept error");
+                drop(permit);
+                if !matches!(
+                    err.kind(),
+                    std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::Interrupted
+                ) {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }
+        }
     }
 }
 
