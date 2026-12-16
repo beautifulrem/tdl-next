@@ -40,6 +40,11 @@ jobs:
   publish:
     name: Publish npm packages (${{ inputs.tag }})
     runs-on: ubuntu-24.04
+    env:
+      # Publish platform packages before the launcher that depends on them.
+      PUBLISH_PACKAGES: >-
+        tdl-next-darwin-arm64 tdl-next-darwin-x64 tdl-next-linux-x64-gnu
+        tdl-next-linux-arm64-gnu tdl-next-windows-x64 tdl-next
     steps:
       - name: Setup Node.js
         uses: actions/setup-node@v7
@@ -124,14 +129,7 @@ jobs:
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
           set -euo pipefail
-          # Platform packages first so the launcher's optionalDependencies resolve on install.
-          for pkg in \
-            tdl-next-darwin-arm64 \
-            tdl-next-darwin-x64 \
-            tdl-next-linux-x64-gnu \
-            tdl-next-linux-arm64-gnu \
-            tdl-next-windows-x64 \
-            tdl-next; do
+          for pkg in $PUBLISH_PACKAGES; do
             if [[ "$(npm view "$pkg@$VERSION" version --prefer-online 2>/dev/null || true)" == "$VERSION" ]]; then
               echo "$pkg@$VERSION is already published; skipping."
               continue
@@ -175,8 +173,7 @@ jobs:
           # New versions can take several minutes to appear ("Your package is being
           # processed"), so poll with one shared 10-minute budget for all packages.
           deadline=$(( $(date +%s) + 600 ))
-          for pkg in tdl-next-darwin-arm64 tdl-next-darwin-x64 tdl-next-linux-x64-gnu \
-                     tdl-next-linux-arm64-gnu tdl-next-windows-x64 tdl-next; do
+          for pkg in $PUBLISH_PACKAGES; do
             until [[ "$(npm view "$pkg@$VERSION" version 2>/dev/null || true)" == "$VERSION" ]]; do
               if (( $(date +%s) >= deadline )); then
                 echo "::error::$pkg@$VERSION not visible on the registry after 10 minutes"

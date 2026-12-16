@@ -164,24 +164,23 @@ def extract_binary(
 
 def stage_packages(version: str, artifacts_dir: Path, out_dir: Path) -> list[Path]:
     ver = normalize_version(version)
-    if out_dir.exists():
-        raise ValueError(
-            f"output directory already exists; choose a new --out-dir: {out_dir}"
-        )
-    out_dir.parent.mkdir(parents=True, exist_ok=True)
-    tmp_stage = Path(
-        tempfile.mkdtemp(prefix=f".{out_dir.name}.staging.", dir=out_dir.parent)
-    )
-    try:
-        _populate_stage_dir(ver, artifacts_dir, tmp_stage)
-        if out_dir.exists():
+
+    def require_new_output() -> None:
+        if out_dir.exists() or out_dir.is_symlink():
             raise ValueError(
                 f"output directory already exists; choose a new --out-dir: {out_dir}"
             )
+
+    require_new_output()
+    out_dir.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(
+        prefix=f".{out_dir.name}.staging.", dir=out_dir.parent
+    ) as work:
+        tmp_stage = Path(work) / "packages"
+        tmp_stage.mkdir(mode=0o700)
+        _populate_stage_dir(ver, artifacts_dir, tmp_stage)
+        require_new_output()
         tmp_stage.rename(out_dir)
-    except Exception:
-        shutil.rmtree(tmp_stage, ignore_errors=True)
-        raise
     return [*(out_dir / spec.pkg_name for spec in PLATFORMS), out_dir / "tdl-next"]
 
 
@@ -295,16 +294,22 @@ def check_platform_tables() -> None:
 
     bootstrap = (REPO_ROOT / "scripts" / "npm-bootstrap.sh").read_text(encoding="utf-8")
     listed = bootstrap.split("PACKAGES=(", 1)[1].split(")", 1)[0].split()
-    expected_pkgs = {spec.pkg_name for spec in PLATFORMS} | {"tdl-next"}
-    assert set(listed) == expected_pkgs, (
-        f"npm-bootstrap.sh PACKAGES {sorted(listed)} != {sorted(expected_pkgs)}"
+    publish = (REPO_ROOT / ".github/workflows/npm-publish.yml").read_text(
+        encoding="utf-8"
+    )
+    published = (
+        publish.split("PUBLISH_PACKAGES: >-", 1)[1].split("steps:", 1)[0].split()
+    )
+    expected = [spec.pkg_name for spec in PLATFORMS]
+    assert listed == published == [*expected, "tdl-next"], (
+        f"npm package order differs: bootstrap={listed}, publish={published}, stage={expected}"
     )
 
     committed = json.loads(
         (REPO_ROOT / "npm" / "tdl-next" / "package.json").read_text(encoding="utf-8")
     )
     optional = set(committed.get("optionalDependencies", {}))
-    assert optional == expected_pkgs - {"tdl-next"}, (
+    assert optional == set(expected), (
         f"package.json optionalDependencies {sorted(optional)}"
     )
 
@@ -335,7 +340,72 @@ def check_platform_tables() -> None:
     )
 
 
+def _check_node_launcher(out_dir: Path, stub_sh: bytes) -> None:
+    if platform.system().lower() not in ("darwin", "linux") or not shutil.which("node"):
+        return
+
+    # Let require.resolve find the staged platform packages.
+    root = out_dir / "tdl-next"
+    modules = root / "node_modules"
+    modules.mkdir()
+    for spec in PLATFORMS:
+        shutil.copytree(out_dir / spec.pkg_name, modules / spec.pkg_name)
+    launcher = root / "bin" / "tdln.js"
+    env = os.environ.copy()
+    env.pop("TDLN_BINARY_PATH", None)
+
+    def launch(*args: str, **extra_env: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["node", launcher, *args],
+            cwd=out_dir.parent,
+            env={**env, **extra_env},
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+
+    version = launch("version", "--json")
+    version.check_returncode()
+    assert json.loads(version.stdout)["name"] == "tdln"
+    for marker, expected in (
+        ("", "node"),
+        ("npm", "npm"),
+        (" pnPM ", "pnpm"),
+        ("bun", "bun"),
+        ("yarn", "yarn"),
+        ("standalone", "node"),
+    ):
+        proc = launch("channel", TDLN_INSTALL_CHANNEL=marker)
+        proc.check_returncode()
+        assert proc.stdout.strip() == expected, (marker, proc)
+
+    proc = launch("-c", "kill -HUP $$", TDLN_BINARY_PATH="/bin/sh")
+    assert proc.returncode == 128 + signal.SIGHUP, proc
+
+    override = out_dir.parent / "local-tdln-override"
+    override.write_bytes(stub_sh.replace(b'"tdln"', b'"override"'))
+    override.chmod(0o755)
+    proc = launch(
+        "channel", TDLN_BINARY_PATH=str(override), TDLN_INSTALL_CHANNEL="source"
+    )
+    proc.check_returncode()
+    assert proc.stdout.strip() == "source"
+    proc = launch("version", "--json", TDLN_BINARY_PATH=override.name)
+    proc.check_returncode()
+    assert json.loads(proc.stdout)["name"] == "override"
+
+    proc = launch("version", TDLN_BINARY_PATH=str(out_dir.parent / "does-not-exist"))
+    assert (
+        proc.returncode != 0 and "does not point to an existing file" in proc.stderr
+    ), proc
+
+
 def run_self_test() -> None:
+    from unittest import TestCase
+    from unittest.mock import patch
+
+    check = TestCase()
     check_platform_tables()
     for version in ("1.2.3", "1.2.3-rc.1"):
         check_release_tag(f"v{version}", version)
@@ -343,19 +413,14 @@ def run_self_test() -> None:
             assert preview_tag(label, version) == f"v{version}"
         assert preview_tag("nightly", version) == "nightly"
     for label in ("1.2.2", "v1.2.2", "latest", "v1.2.3\nother"):
-        try:
+        with check.assertRaises(ValueError, msg=label):
             preview_tag(label, "1.2.3")
-        except ValueError:
-            pass
-        else:
-            raise AssertionError(f"accepted unexpected preview label {label!r}")
     for tag in ("vtest", "v1.2", "1.2.3", "v1.2.4", "v1.2.3-rc.1"):
-        try:
+        with check.assertRaises(ValueError, msg=tag):
             check_release_tag(tag, "1.2.3")
-        except ValueError:
-            pass
-        else:
-            raise AssertionError(f"accepted unexpected release tag {tag!r}")
+    for bad_ver in ("", "v", "not-semver", "1.2", "../0.1.0"):
+        with check.assertRaises(ValueError, msg=bad_ver):
+            normalize_version(bad_ver)
     with tempfile.TemporaryDirectory(prefix="tdln_npm_selftest_") as tmp:
         tmp_path = Path(tmp)
         artifacts = tmp_path / "dist"
@@ -374,6 +439,13 @@ fi
             _make_mock_archive(artifacts / spec.archive_name, spec.bin_name, payload)
 
         out_dir = tmp_path / "npm_stage"
+        with (
+            patch("shutil.copy2", side_effect=KeyboardInterrupt),
+            check.assertRaises(KeyboardInterrupt),
+        ):
+            stage_packages("v0.1.0", artifacts, out_dir)
+        assert not out_dir.exists() and not list(tmp_path.glob(".npm_stage.staging.*"))
+
         staged = stage_packages("v0.1.0", artifacts, out_dir)
         assert len(staged) == 6
 
@@ -394,158 +466,29 @@ fi
 
         sentinel = out_dir / "keep.txt"
         sentinel.write_text("keep me", encoding="utf-8")
-        try:
+        with check.assertRaisesRegex(ValueError, "choose a new --out-dir"):
             stage_packages("v0.1.0", artifacts, out_dir)
-        except ValueError as exc:
-            assert "choose a new --out-dir" in str(exc)
-        else:
-            raise AssertionError(
-                "expected staging to refuse an existing output directory"
-            )
         assert sentinel.read_text(encoding="utf-8") == "keep me"
+        _check_node_launcher(out_dir, stub_sh)
 
-        if os.name != "nt" and shutil.which("node"):
-            # Wire a node_modules layout so require.resolve('<pkg>/package.json') resolves naturally
-            nm = out_dir / "tdl-next" / "node_modules"
-            nm.mkdir()
-            for spec in PLATFORMS:
-                shutil.copytree(out_dir / spec.pkg_name, nm / spec.pkg_name)
-            sys_os = platform.system().lower()
-            if sys_os in ("darwin", "linux"):
-                clean_env = {
-                    k: v for k, v in os.environ.items() if k != "TDLN_BINARY_PATH"
-                }
-                proc = subprocess.run(
-                    [
-                        "node",
-                        str(out_dir / "tdl-next" / "bin" / "tdln.js"),
-                        "version",
-                        "--json",
-                    ],
-                    env=clean_env,
-                    capture_output=True,
-                    text=True,
-                    timeout=10,
-                    check=True,
+        for archive, binary in [
+            ("oversized.tar.gz", "tdln"),
+            ("oversized.zip", "tdln.exe"),
+        ]:
+            _make_mock_archive(tmp_path / archive, binary, b"x" * 64)
+            with check.assertRaisesRegex(ValueError, "exceeds limit"):
+                extract_binary(
+                    tmp_path / archive, binary, tmp_path / binary, max_bytes=32
                 )
-                parsed = json.loads(proc.stdout)
-                assert parsed["name"] == "tdln"
-                launcher = out_dir / "tdl-next" / "bin" / "tdln.js"
-                for marker, expected in (
-                    ("", "node"),
-                    ("npm", "npm"),
-                    (" pnPM ", "pnpm"),
-                    ("bun", "bun"),
-                    ("yarn", "yarn"),
-                    ("standalone", "node"),
-                ):
-                    output = subprocess.check_output(
-                        ["node", launcher, "channel"],
-                        env={**clean_env, "TDLN_INSTALL_CHANNEL": marker},
-                        text=True,
-                        timeout=10,
-                    )
-                    assert output.strip() == expected, (marker, output)
-                proc = subprocess.run(
-                    [
-                        "node",
-                        str(out_dir / "tdl-next" / "bin" / "tdln.js"),
-                        "-c",
-                        "kill -HUP $$",
-                    ],
-                    env={**os.environ, "TDLN_BINARY_PATH": "/bin/sh"},
-                    capture_output=True,
-                    timeout=10,
-                    check=False,
-                )
-                assert proc.returncode == 128 + signal.SIGHUP, proc
-                override = tmp_path / "local-tdln-override"
-                override.write_bytes(stub_sh.replace(b'"tdln"', b'"override"'))
-                override.chmod(0o755)
-                override_channel = subprocess.check_output(
-                    ["node", launcher, "channel"],
-                    env={
-                        **clean_env,
-                        "TDLN_BINARY_PATH": str(override),
-                        "TDLN_INSTALL_CHANNEL": "source",
-                    },
-                    text=True,
-                    timeout=10,
-                )
-                assert override_channel.strip() == "source"
-                proc = subprocess.run(
-                    [
-                        "node",
-                        str(out_dir / "tdl-next" / "bin" / "tdln.js"),
-                        "version",
-                        "--json",
-                    ],
-                    cwd=tmp_path,
-                    env={**os.environ, "TDLN_BINARY_PATH": override.name},
-                    capture_output=True,
-                    text=True,
-                    timeout=10,
-                    check=False,
-                )
-                assert proc.returncode == 0, proc
-                assert json.loads(proc.stdout)["name"] == "override"
-                proc = subprocess.run(
-                    ["node", str(out_dir / "tdl-next" / "bin" / "tdln.js"), "version"],
-                    env={
-                        **os.environ,
-                        "TDLN_BINARY_PATH": str(tmp_path / "does-not-exist"),
-                    },
-                    capture_output=True,
-                    text=True,
-                    timeout=10,
-                    check=False,
-                )
-                assert (
-                    proc.returncode != 0
-                    and "does not point to an existing file" in proc.stderr
-                ), proc
-
-        oversized_tar = tmp_path / "oversized.tar.gz"
-        _make_mock_archive(oversized_tar, "tdln", b"x" * 64)
-        try:
-            extract_binary(oversized_tar, "tdln", tmp_path / "out_tdln", max_bytes=32)
-        except ValueError as exc:
-            assert "exceeds limit" in str(exc)
-        else:
-            raise AssertionError("expected oversized tar member to be rejected")
-
-        oversized_zip = tmp_path / "oversized.zip"
-        _make_mock_archive(oversized_zip, "tdln.exe", b"x" * 64)
-        try:
-            extract_binary(
-                oversized_zip, "tdln.exe", tmp_path / "out_tdln.exe", max_bytes=32
-            )
-        except ValueError as exc:
-            assert "exceeds limit" in str(exc)
-        else:
-            raise AssertionError("expected oversized zip member to be rejected")
+            assert not (tmp_path / binary).exists()
 
         symlink_zip = tmp_path / "symlink.zip"
         with zipfile.ZipFile(symlink_zip, "w") as zf:
             zi = zipfile.ZipInfo("tdln.exe")
             zi.external_attr = (stat.S_IFLNK | 0o777) << 16
             zf.writestr(zi, "/etc/passwd")
-        try:
+        with check.assertRaisesRegex(ValueError, "symlink"):
             extract_binary(symlink_zip, "tdln.exe", tmp_path / "out_sym.exe")
-        except ValueError as exc:
-            assert "symlink" in str(exc)
-        else:
-            raise AssertionError("expected zip symlink member to be rejected")
-
-        for bad_ver in ("", "v", "not-semver", "1.2", "../0.1.0"):
-            try:
-                normalize_version(bad_ver)
-            except ValueError:
-                pass
-            else:
-                raise AssertionError(
-                    f"expected invalid version to be rejected: {bad_ver!r}"
-                )
     print("stage-npm self-test OK")
 
 
