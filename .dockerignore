@@ -5,6 +5,9 @@
 /downloads
 /.git
 /.tdl
+/.tdl-next
+**/*.backup.tdln
+**/*.backup.tdln.enc
 /benches
 /npm
 /scripts

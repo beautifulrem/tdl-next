@@ -1,6 +1,13 @@
 * text=auto eol=lf
 *.ps1 text eol=crlf
-*.{png,jpg,jpeg,gif,webp,woff,woff2,ico} binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.woff binary
+*.woff2 binary
+*.ico binary
 
 docs/** linguist-documentation=true
 *.md linguist-documentation=true
