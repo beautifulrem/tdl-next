@@ -10,6 +10,7 @@ Also needs tmux, ffmpeg, JetBrains Mono and WenQuanYi Zen Hei.
 
 from __future__ import annotations
 
+import os
 import shlex
 import shutil
 import subprocess
@@ -19,23 +20,25 @@ import threading
 import time
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Self
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import render  # noqa: E402
-import seed  # noqa: E402
-from seed import REPO, MultiDcMockCluster  # noqa: E402
+import render
+import seed
+from seed import REPO, MultiDcMockCluster
 
 TDLN = REPO / "target" / "debug" / "tdln"
 OUT = REPO / "docs" / "assets" / "demo"
-SOCKET = "tdln-demo"
+SOCKET = f"tdln-demo-{os.getpid()}"
 FPS = 12
 
 
-def tmux(*args: str, capture: bool = False) -> str:
-    res = subprocess.run(["tmux", "-L", SOCKET, *args], check=True,
-                         capture_output=True, text=True)
-    return res.stdout if capture else ""
+def tmux(*args: str) -> str:
+    res = subprocess.run(
+        ["tmux", "-L", SOCKET, *args], check=True, capture_output=True, text=True
+    )
+    return res.stdout
 
 
 class Recorder:
@@ -46,14 +49,15 @@ class Recorder:
         self.show_cursor = show_cursor
         self.frames: list[tuple[float, str, tuple[int, int] | None]] = []
         self._stop = threading.Event()
+        self._error: Exception | None = None
         self._thread = threading.Thread(target=self._run, daemon=True)
 
     def _snap(self) -> tuple[str, tuple[int, int] | None]:
-        text = tmux("capture-pane", "-p", "-e", "-t", "demo", capture=True)
+        text = tmux("capture-pane", "-p", "-e", "-t", "demo")
         cursor = None
         if self.show_cursor:
             x, y, flag = tmux("display", "-p", "-t", "demo",
-                              "#{cursor_x},#{cursor_y},#{cursor_flag}", capture=True).strip().split(",")
+                              "#{cursor_x},#{cursor_y},#{cursor_flag}").strip().split(",")
             if flag == "1":
                 cursor = (int(x), int(y))
         return text, cursor
@@ -64,18 +68,24 @@ class Recorder:
             t = time.monotonic() - start
             try:
                 text, cursor = self._snap()
-            except subprocess.CalledProcessError:
-                break
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                self._error = exc
+                return
             self.frames.append((t, text, cursor))
-            time.sleep(max(0.0, 1 / FPS - (time.monotonic() - start - t)))
+            self._stop.wait(max(0.0, 1 / FPS - (time.monotonic() - start - t)))
 
-    def __enter__(self) -> Recorder:
+    def __enter__(self) -> Self:
         self._thread.start()
         return self
 
-    def __exit__(self, *exc: object) -> None:
+    def __exit__(self, exc_type, exc, tb) -> None:
         self._stop.set()
         self._thread.join()
+        if exc_type is None:
+            if self._error is not None:
+                raise self._error
+            if not self.frames:
+                raise RuntimeError("No terminal frames captured")
 
     def write_gif(self, path: Path, hold_last: float = 2.5) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -103,7 +113,7 @@ class Recorder:
                  "-loop", "0", str(path.resolve())],
                 cwd=tmpdir, check=True,
             )
-        print(f"wrote {path} ({len(kept)} frames)")
+        print(f"rendered {path.name} ({len(kept)} frames)")
 
     def still(self, path: Path, index: int = -1) -> None:
         _, text, cursor = self.frames[index]
@@ -113,7 +123,6 @@ class Recorder:
 def start_session(
     cols: int, rows: int, env: dict[str, str], cwd: Path, command: Sequence[str]
 ) -> None:
-    subprocess.run(["tmux", "-L", SOCKET, "kill-server"], capture_output=True)
     conf = cwd / "tmux.conf"
     conf.write_text(
         "set -g status off\nset -g default-terminal tmux-256color\n"
@@ -138,7 +147,7 @@ def key(name: str, pause: float = 0.0) -> None:
 
 
 def screen() -> str:
-    return tmux("capture-pane", "-p", "-t", "demo", capture=True)
+    return tmux("capture-pane", "-p", "-t", "demo")
 
 
 def wait_for(text: str, timeout: float = 30.0) -> None:
@@ -165,7 +174,9 @@ def throttle(cluster: MultiDcMockCluster, seconds: float) -> None:
     cluster.faults.inject_stall("upload.getFile", stall_seconds=seconds, times=100_000)
 
 
-def scene_cli(env: dict[str, str], home: Path, cluster: MultiDcMockCluster) -> None:
+def scene_cli(
+    env: dict[str, str], home: Path, cluster: MultiDcMockCluster, output: Path
+) -> None:
     cols, rows = 100, 30
     media = home / "media"
     media.mkdir(exist_ok=True)
@@ -199,10 +210,12 @@ def scene_cli(env: dict[str, str], home: Path, cluster: MultiDcMockCluster) -> N
         key("Enter")
         wait_prompt(timeout=120)
         time.sleep(0.5)
-    rec.write_gif(OUT / "cli.gif", hold_last=4.0)
+    rec.write_gif(output / "cli.gif", hold_last=4.0)
 
 
-def scene_tui(env: dict[str, str], home: Path, cluster: MultiDcMockCluster) -> None:
+def scene_tui(
+    env: dict[str, str], home: Path, cluster: MultiDcMockCluster, output: Path
+) -> None:
     cols, rows = 120, 34
     throttle(cluster, 0.5)
     start_session(cols, rows, env, home, [str(TDLN), "tui"])
@@ -224,32 +237,46 @@ def scene_tui(env: dict[str, str], home: Path, cluster: MultiDcMockCluster) -> N
         key("3", 2.0)                        # History
         key("?", 3.0)                        # keyboard overlay
         key("Escape", 1.5)
-    rec.write_gif(OUT / "tui.gif", hold_last=1.5)
-    rec.still(OUT / "transfers.png", rec_transfers)
-    rec.still(OUT / "network.png", rec_network)
+    rec.write_gif(output / "tui.gif", hold_last=1.5)
+    rec.still(output / "transfers.png", rec_transfers)
+    rec.still(output / "network.png", rec_network)
     key("4", 1.0)
     with Recorder(cols, rows, "tdln tui", show_cursor=False) as rec:
         time.sleep(0.6)
-    rec.still(OUT / "chats.png")
+    rec.still(output / "chats.png")
     key("q", 0.5)
 
 
 def main() -> None:
     which = sys.argv[1] if len(sys.argv) > 1 else "all"
+    scenes = {"cli": scene_cli, "tui": scene_tui}
+    if which != "all" and which not in scenes:
+        sys.exit("expected cli, tui, or all")
     for tool in ("tmux", "ffmpeg"):
         if not shutil.which(tool):
             sys.exit(f"{tool} is required")
-    for name in (["cli", "tui"] if which == "all" else [which]):
-        with tempfile.TemporaryDirectory(prefix="tdln-demo-") as tmp_home:
-            home = Path(tmp_home)
-            with MultiDcMockCluster() as cluster:
+    # Do not replace the README assets if capture or rendering fails.
+    with tempfile.TemporaryDirectory(dir=OUT) as staging:
+        output = Path(staging)
+        for name in scenes if which == "all" else [which]:
+            with (
+                tempfile.TemporaryDirectory(prefix="tdln-demo-") as tmp_home,
+                MultiDcMockCluster() as cluster,
+            ):
+                home = Path(tmp_home)
                 seed.seed(cluster)
                 env = seed.demo_env(home, cluster)
                 seed.login(TDLN, env, cluster)
                 try:
-                    {"cli": scene_cli, "tui": scene_tui}[name](env, home, cluster)
+                    scenes[name](env, home, cluster, output)
                 finally:
-                    subprocess.run(["tmux", "-L", SOCKET, "kill-server"], capture_output=True)
+                    subprocess.run(
+                        ["tmux", "-L", SOCKET, "kill-server"],
+                        check=False,
+                        capture_output=True,
+                    )
+        for path in output.iterdir():
+            path.replace(OUT / path.name)
 
 
 if __name__ == "__main__":

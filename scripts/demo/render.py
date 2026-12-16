@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import subprocess
 import unicodedata
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cache
 from pathlib import Path
 
@@ -56,12 +56,8 @@ class Style:
     bg: tuple[int, int, int] | None = None
     bold: bool = False
     dim: bool = False
-    italic: bool = False
     underline: bool = False
     reverse: bool = False
-
-    def copy(self) -> Style:
-        return Style(**self.__dict__)
 
 
 @dataclass
@@ -86,16 +82,12 @@ def apply_sgr(style: Style, params: str) -> Style:
             style.bold = True
         elif c == 2:
             style.dim = True
-        elif c == 3:
-            style.italic = True
         elif c == 4:
             style.underline = True
         elif c == 7:
             style.reverse = True
         elif c == 22:
             style.bold = style.dim = False
-        elif c == 23:
-            style.italic = False
         elif c == 24:
             style.underline = False
         elif c == 27:
@@ -145,7 +137,8 @@ def parse(capture: str, cols: int, rows: int) -> list[list[Cell]]:
         while pos < len(line) and x < cols:
             m = SGR_RE.match(line, pos)
             if m:
-                style = apply_sgr(style.copy(), m.group(1))
+                # Cells share the current style until the next escape sequence.
+                style = apply_sgr(replace(style), m.group(1))
                 pos = m.end()
                 continue
             ch = line[pos]
@@ -153,9 +146,9 @@ def parse(capture: str, cols: int, rows: int) -> list[list[Cell]]:
             w = char_width(ch)
             if w == 0:
                 continue
-            grid[y][x] = Cell(ch, style.copy(), w)
+            grid[y][x] = Cell(ch, style, w)
             if w == 2 and x + 1 < cols:
-                grid[y][x + 1] = Cell("", style.copy(), 0)
+                grid[y][x + 1] = Cell("", style, 0)
             x += w
     return grid
 
