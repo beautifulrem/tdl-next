@@ -167,7 +167,7 @@ async fn with_block_deadline<T>(
 }
 
 async fn fetch_or_coalesce_block(
-    (dialog_id, message_id, block_start): BlockKey,
+    key @ (_, _, block_start): BlockKey,
     expected_block_len: usize,
     cache: &ServerChunkCache,
     fetch_timeout: Duration,
@@ -175,78 +175,64 @@ async fn fetch_or_coalesce_block(
     stream_cancel: &CancelToken,
     read: impl Future<Output = Result<Bytes, EngineError>>,
 ) -> Result<Option<Bytes>, ServeError> {
-    let block_deadline = Instant::now().checked_add(fetch_timeout);
-    loop {
-        match cache.acquire_block_slot(dialog_id, message_id, block_start, expected_block_len) {
-            BlockFetchSlot::Cached(cached) => return Ok(Some(cached)),
-            BlockFetchSlot::Waiter(mut rx) => {
-                let wait_fut = with_block_deadline(block_deadline, fetch_timeout, async {
-                    rx.wait_for(Option::is_some)
-                        .await
-                        .ok()
-                        .and_then(|bytes| bytes.clone())
-                });
-                let maybe_bytes = tokio::select! {
-                    () = tx.closed() => {
-                        stream_cancel.cancel();
-                        return Ok(None);
+    let deadline = Instant::now().checked_add(fetch_timeout);
+    let timed_out = |_| {
+        ServeError::Http(format!(
+            "chunk fetch timed out after {fetch_timeout:?} at offset {block_start}"
+        ))
+    };
+    let fetch = async {
+        let leader = loop {
+            match cache.acquire_block_slot(key, expected_block_len) {
+                BlockFetchSlot::Cached(bytes) => return Ok(Some(bytes)),
+                BlockFetchSlot::Leader(leader) => break leader,
+                BlockFetchSlot::Waiter(mut rx) => {
+                    let outcome =
+                        with_block_deadline(deadline, fetch_timeout, rx.wait_for(Option::is_some))
+                            .await
+                            .map_err(timed_out)?
+                            .ok()
+                            .and_then(|result| result.clone());
+                    match outcome {
+                        Some(BlockFetchOutcome::Ready(bytes))
+                            if bytes.len() == expected_block_len =>
+                        {
+                            return Ok(Some(bytes));
+                        }
+                        Some(BlockFetchOutcome::Failed(err)) => return Err(err),
+                        // A disconnected reader must not cancel another client's request.
+                        Some(BlockFetchOutcome::Canceled | BlockFetchOutcome::Ready(_)) | None => {
+                            continue;
+                        }
                     }
-                    () = stream_cancel.cancelled() => return Ok(None),
-                    res = wait_fut => match res {
-                        Ok(Some(BlockFetchOutcome::Ready(bytes)))
-                            if bytes.len() == expected_block_len => Some(bytes),
-                        Ok(Some(BlockFetchOutcome::Ready(_))) | Ok(None) => None,
-                        Ok(Some(BlockFetchOutcome::Canceled)) => None,
-                        Ok(Some(BlockFetchOutcome::Failed(err))) => return Err(err),
-                        Err(_) => return Err(ServeError::Http(format!(
-                            "chunk fetch timed out after {fetch_timeout:?} at offset {block_start}"
-                        ))),
-                    }
-                };
-                if let Some(bytes) = maybe_bytes {
-                    return Ok(Some(bytes));
                 }
             }
-            BlockFetchSlot::Leader(leader) => {
-                let fetch_fut = with_block_deadline(block_deadline, fetch_timeout, read);
-                let fetched = tokio::select! {
-                    () = tx.closed() => {
-                        stream_cancel.cancel();
-                        return Ok(None);
-                    }
-                    res = fetch_fut => match res {
-                        Ok(Ok(bytes)) => bytes,
-                        // The body can cancel its read before tx.closed() wins.
-                        // Drop the leader so other clients retry this block.
-                        Ok(Err(EngineError::Canceled)) if stream_cancel.is_cancelled() => {
-                            return Ok(None);
-                        }
-                        Ok(Err(err)) => {
-                            let err = ServeError::Engine(err);
-                            leader.fail(err.clone());
-                            return Err(err);
-                        }
-                        Err(_) => {
-                            let err = ServeError::Http(format!(
-                                "chunk fetch timed out after {fetch_timeout:?} at offset {block_start}"
-                            ));
-                            leader.fail(err.clone());
-                            return Err(err);
-                        }
-                    }
-                };
-                if fetched.len() != expected_block_len {
-                    let err = ServeError::Engine(EngineError::Integrity(format!(
-                        "short upstream read at offset {block_start}: expected {expected_block_len} bytes, got {}",
-                        fetched.len()
-                    )));
-                    leader.fail(err.clone());
-                    return Err(err);
-                }
-                leader.complete(fetched.clone());
-                return Ok(Some(fetched));
+        };
+        let error = match with_block_deadline(deadline, fetch_timeout, read).await {
+            Ok(Ok(bytes)) if bytes.len() == expected_block_len => {
+                leader.complete(bytes.clone());
+                return Ok(Some(bytes));
             }
+            Ok(Ok(bytes)) => ServeError::Engine(EngineError::Integrity(format!(
+                "short upstream read at offset {block_start}: expected {expected_block_len} bytes, got {}",
+                bytes.len()
+            ))),
+            Ok(Err(EngineError::Canceled)) if stream_cancel.is_cancelled() => return Ok(None),
+            Ok(Err(err)) => ServeError::Engine(err),
+            Err(err) => timed_out(err),
+        };
+        leader.fail(error.clone());
+        Err(error)
+    };
+
+    tokio::select! {
+        biased;
+        () = stream_cancel.cancelled() => Ok(None),
+        () = tx.closed() => {
+            stream_cancel.cancel();
+            Ok(None)
         }
+        result = fetch => result,
     }
 }
 
@@ -343,26 +329,70 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn concurrent_readers_share_errors_and_retry_without_caching_a_short_block() {
+        let cache = ServerChunkCache::new(2);
+        let (tx, _body) = mpsc::channel(1);
+        let cancel = CancelToken::new();
+        let key = (1, 2, 0);
+        let fetch = |read| {
+            fetch_or_coalesce_block(key, 2, &cache, Duration::from_secs(1), &tx, &cancel, read)
+        };
+        let read = async |data: &'static [u8]| {
+            tokio::task::yield_now().await;
+            Ok(Bytes::from_static(data))
+        };
+        let (a, b) = tokio::join!(biased; fetch(read(b"x")), fetch(read(b"ok")));
+        for result in [a, b] {
+            assert!(
+                matches!(result, Err(ServeError::Engine(EngineError::Integrity(message)))
+                if message.contains("expected 2 bytes, got 1"))
+            );
+        }
+        assert!(matches!(
+            cache.acquire_block_slot(key, 1),
+            BlockFetchSlot::Leader(_)
+        ));
+        let (a, b) = tokio::join!(biased; fetch(read(b"ok")), fetch(read(b"xx")));
+        for result in [a, b, fetch(read(b"xx")).await] {
+            assert_eq!(result.expect("complete").as_deref(), Some(&b"ok"[..]));
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellation_releases_waiters_even_if_the_started_read_stalls() {
+        check_client_cancellation(true).await;
+    }
+
+    #[tokio::test]
     async fn canceled_block_reader_does_not_abort_another_client() {
+        check_client_cancellation(false).await;
+    }
+
+    async fn check_client_cancellation(stalled: bool) {
         let cache = ServerChunkCache::new(0);
-        let timeout = Duration::from_secs(5);
-        let (tx1, _rx1) = mpsc::channel(1);
-        let (tx2, _rx2) = mpsc::channel(1);
+        let (tx, _body) = mpsc::channel(1);
+        let (tx2, _body2) = mpsc::channel(1);
         let first = CancelToken::new();
         let second = CancelToken::new();
-        let leader = fetch_or_coalesce_block((1, 2, 0), 2, &cache, timeout, &tx1, &first, async {
-            // Let the other request join this read, then cancel before the body
-            // receiver closes, as can happen while dropping ChannelBodyStream.
+        let timeout = Duration::from_secs(5);
+        let leader = fetch_or_coalesce_block((1, 2, 0), 2, &cache, timeout, &tx, &first, async {
             tokio::task::yield_now().await;
             first.cancel();
+            if stalled {
+                std::future::pending::<()>().await;
+            }
             Err(EngineError::Canceled)
         });
         let waiter = fetch_or_coalesce_block((1, 2, 0), 2, &cache, timeout, &tx2, &second, async {
             assert!(first.is_cancelled());
             Ok(Bytes::from_static(b"ok"))
         });
-        let (abandoned, retried) = tokio::join!(biased; leader, waiter);
-        assert_eq!(retried.expect("retry").as_deref(), Some(&b"ok"[..]));
-        assert!(abandoned.expect("abandoned read").is_none());
+        let (abandoned, retried) = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(biased; leader, waiter)
+        })
+        .await
+        .expect("cancel should unblock the waiter before the fetch deadline");
+        assert!(abandoned.expect("first").is_none());
+        assert_eq!(retried.expect("second").as_deref(), Some(&b"ok"[..]));
     }
 }

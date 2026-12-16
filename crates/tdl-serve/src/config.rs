@@ -156,20 +156,17 @@ impl ServeConfig {
                 )));
             }
         }
-        if self.limits.max_header_bytes < 512 {
-            return Err(ServeError::InvalidConfig(
-                "max_header_bytes must be >= 512".into(),
-            ));
-        }
-        if self.limits.stream_chunk_bytes < 1024 {
-            return Err(ServeError::InvalidConfig(
-                "stream_chunk_bytes must be >= 1024".into(),
-            ));
-        }
-        if self.limits.max_ranges_per_request == 0 {
-            return Err(ServeError::InvalidConfig(
-                "max_ranges_per_request must be >= 1".into(),
-            ));
+        let limits = &self.limits;
+        for (name, value, min) in [
+            ("max_header_bytes", limits.max_header_bytes, 512),
+            ("stream_chunk_bytes", limits.stream_chunk_bytes, 1024),
+            ("max_ranges_per_request", limits.max_ranges_per_request, 1),
+        ] {
+            if value < min {
+                return Err(ServeError::InvalidConfig(format!(
+                    "{name} must be >= {min}"
+                )));
+            }
         }
         Ok(())
     }
@@ -180,45 +177,52 @@ mod tests {
     use super::*;
 
     #[test]
-    fn config_rejects_oversized_tokio_capacities() {
+    fn config_checks_the_limits_before_starting_the_server() {
         let max = Semaphore::MAX_PERMITS;
-        let mut cfg = ServeConfig::default();
-        for (name, limits) in [
-            (
-                "max_concurrent_connections",
-                ServeLimits {
-                    max_concurrent_connections: max + 1,
-                    ..ServeLimits::default()
-                },
-            ),
-            (
-                "max_in_flight_requests",
-                ServeLimits {
-                    max_in_flight_requests: max + 1,
-                    ..ServeLimits::default()
-                },
-            ),
-            (
-                "stream_channel_chunks",
-                ServeLimits {
-                    stream_channel_chunks: max + 1,
-                    ..ServeLimits::default()
-                },
-            ),
-        ] {
-            cfg.limits = limits;
-            assert!(matches!(
-                cfg.validate(),
-                Err(ServeError::InvalidConfig(message)) if message.contains(name)
-            ));
+        for value in [0, max + 1] {
+            assert_invalid("max_concurrent_connections", |cfg| {
+                cfg.limits.max_concurrent_connections = value
+            });
+            assert_invalid("max_in_flight_requests", |cfg| {
+                cfg.limits.max_in_flight_requests = value
+            });
+            assert_invalid("stream_channel_chunks", |cfg| {
+                cfg.limits.stream_channel_chunks = value
+            });
         }
-        cfg.limits = ServeLimits {
+        assert_invalid("max_ranges_per_request", |cfg| {
+            cfg.limits.max_ranges_per_request = 0
+        });
+        assert_invalid("stream_chunk_bytes", |cfg| {
+            cfg.limits.stream_chunk_bytes = 1023
+        });
+        assert_invalid("max_header_bytes", |cfg| cfg.limits.max_header_bytes = 511);
+
+        let limits = ServeLimits {
             max_concurrent_connections: max,
             max_in_flight_requests: max,
             stream_channel_chunks: max,
-            ..ServeLimits::default()
+            max_cache_bytes: 0,
+            max_header_bytes: 512,
+            stream_chunk_bytes: 1024,
+            max_ranges_per_request: 1,
         };
-        cfg.validate().expect("capacity at Tokio's limit is valid");
+        ServeConfig {
+            limits,
+            ..ServeConfig::default()
+        }
+        .validate()
+        .expect("boundary limits including disabled cache");
+    }
+
+    fn assert_invalid(name: &str, change: impl FnOnce(&mut ServeConfig)) {
+        let mut cfg = ServeConfig::default();
+        change(&mut cfg);
+        let err = cfg.validate().expect_err(name);
+        assert!(
+            matches!(&err, ServeError::InvalidConfig(msg) if msg.contains(name)),
+            "{name}: {err}"
+        );
     }
 
     #[test]
@@ -240,8 +244,17 @@ mod tests {
 
     #[test]
     fn config_timeouts_reject_zero_durations() {
-        let mut cfg = ServeConfig::default();
-        cfg.timeouts.header_read_timeout = Duration::ZERO;
-        assert!(matches!(cfg.validate(), Err(ServeError::InvalidConfig(_))));
+        assert_invalid("header_read_timeout", |cfg| {
+            cfg.timeouts.header_read_timeout = Duration::ZERO
+        });
+        assert_invalid("chunk_fetch_timeout", |cfg| {
+            cfg.timeouts.chunk_fetch_timeout = Duration::ZERO
+        });
+        assert_invalid("idle_connection_timeout", |cfg| {
+            cfg.timeouts.idle_connection_timeout = Duration::ZERO
+        });
+        assert_invalid("shutdown_grace_timeout", |cfg| {
+            cfg.timeouts.shutdown_grace_timeout = Duration::ZERO
+        });
     }
 }

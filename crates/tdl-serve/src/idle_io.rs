@@ -34,6 +34,10 @@ impl ConnActivity {
         }
     }
 
+    fn is_idle(&self) -> bool {
+        self.active_requests.load(Ordering::Acquire) == 0
+    }
+
     fn end_request(&self) {
         self.idle_epoch.fetch_add(1, Ordering::Release);
         if self.active_requests.fetch_sub(1, Ordering::AcqRel) == 1
@@ -190,47 +194,39 @@ impl<S: AsyncRead + Unpin> AsyncRead for IdleTimeoutStream<S> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if self.activity.active_requests.load(Ordering::Acquire) > 0 {
+        let mut idle = self.activity.is_idle();
+        if !idle {
             self.was_active = true;
             self.observed_request_seq = self.activity.request_seq.load(Ordering::Acquire);
             self.header_sleep = None;
             if let Ok(mut guard) = self.activity.read_waker.lock() {
                 *guard = Some(cx.waker().clone());
             }
-            if self.activity.active_requests.load(Ordering::Acquire) > 0 {
-                let before = buf.filled().len();
-                let res = Pin::new(&mut self.inner).poll_read(cx, buf);
-                if let Poll::Ready(Ok(())) = &res
-                    && buf.filled().len() > before
-                {
-                    self.feed_read_bytes(&buf.filled()[before..]);
-                    self.reset_timer();
-                }
-                return res;
+            // The last request may have ended before its waker was registered.
+            idle = self.activity.is_idle();
+        }
+
+        if idle {
+            if self.sync_completed_request() {
+                self.reset_timer();
             }
-        }
 
-        if self.sync_completed_request() {
-            self.reset_timer();
-        }
+            if let Some(header_sleep) = self.header_sleep.as_mut()
+                && header_sleep.as_mut().poll(cx).is_ready()
+                && self.activity.is_idle()
+            {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "header read timeout",
+                )));
+            }
 
-        if let Some(header_sleep) = self.header_sleep.as_mut()
-            && header_sleep.as_mut().poll(cx).is_ready()
-            && self.activity.active_requests.load(Ordering::Acquire) == 0
-        {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "header read timeout",
-            )));
-        }
-
-        if self.sleep.as_mut().poll(cx).is_ready()
-            && self.activity.active_requests.load(Ordering::Acquire) == 0
-        {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "idle connection timeout",
-            )));
+            if self.sleep.as_mut().poll(cx).is_ready() && self.activity.is_idle() {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "idle connection timeout",
+                )));
+            }
         }
 
         let before = buf.filled().len();
@@ -240,7 +236,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for IdleTimeoutStream<S> {
         {
             self.feed_read_bytes(&buf.filled()[before..]);
             self.reset_timer();
-            if self.activity.active_requests.load(Ordering::Acquire) == 0 {
+            if idle && self.activity.is_idle() {
                 let header_timeout = self.header_timeout;
                 self.header_sleep
                     .get_or_insert_with(|| Box::pin(tokio::time::sleep(header_timeout)));
@@ -264,7 +260,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for IdleTimeoutStream<S> {
                 // Keep timers synchronized and registered when idle so hyper's `is_read_blocked()`
                 // fast-path after response flush wakes at 1x timeout rather than re-arming.
                 // Start pipelined Request 2's header timeout from the final write of Response 1.
-                if self.activity.active_requests.load(Ordering::Acquire) == 0 {
+                if self.activity.is_idle() {
                     if !self.sync_completed_request() && self.header_sleep.is_some() {
                         self.reset_header_timer();
                     }

@@ -177,40 +177,16 @@ pub(super) fn unauthorized_response() -> Response<ServeBody> {
 /// Parses a canonical `/{dialog_id}/{message_id}` media route, rejecting leading zeros,
 /// `-0`, `+`, non-numeric segments, traversal tokens, or non-positive message IDs.
 pub(super) fn parse_media_route(path: &str) -> Option<(i64, i32)> {
-    let trimmed = path.strip_prefix('/')?;
-    if trimmed.contains("..") {
+    let (peer, message) = path.strip_prefix('/')?.split_once('/')?;
+    // Integer parsing checks the remaining digits and overflow, but permits '+' and leading zeros.
+    let positive_start = |s: &str| matches!(s.as_bytes().first(), Some(b'1'..=b'9'));
+    if peer != "0" && !positive_start(peer.strip_prefix('-').unwrap_or(peer)) {
         return None;
     }
-    let mut parts = trimmed.split('/');
-    let peer_seg = parts.next()?;
-    let msg_seg = parts.next()?;
-    if parts.next().is_some() {
+    if !positive_start(message) {
         return None;
     }
-    if !is_canonical_signed_int(peer_seg) || !is_canonical_positive_int(msg_seg) {
-        return None;
-    }
-    let dialog_id = peer_seg.parse::<i64>().ok()?;
-    let message_id = msg_seg.parse::<i32>().ok()?;
-    if message_id <= 0 {
-        return None;
-    }
-    Some((dialog_id, message_id))
-}
-
-fn is_canonical_signed_int(s: &str) -> bool {
-    if s == "0" {
-        return true;
-    }
-    let digits = s.strip_prefix('-').unwrap_or(s);
-    is_canonical_positive_int(digits)
-}
-
-fn is_canonical_positive_int(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    !bytes.is_empty()
-        && matches!(bytes[0], b'1'..=b'9')
-        && bytes[1..].iter().all(u8::is_ascii_digit)
+    Some((peer.parse().ok()?, message.parse().ok()?))
 }
 
 pub(super) fn format_last_modified(secs: i64) -> Option<String> {
@@ -254,8 +230,19 @@ mod tests {
         assert_eq!(parse_media_route("/2001/11"), Some((2001, 11)));
         assert_eq!(parse_media_route("/-1002001/11"), Some((-1002001, 11)));
         assert_eq!(parse_media_route("/0/1"), Some((0, 1)));
+        assert_eq!(
+            parse_media_route("/-9223372036854775808/2147483647"),
+            Some((i64::MIN, i32::MAX))
+        );
 
         for bad in [
+            "/9223372036854775808/1",
+            "/-9223372036854775809/1",
+            "/1/2147483648",
+            "/--1/2",
+            "/1/1.2",
+            "/1../2",
+            "/1/ 2",
             "/002001/11",
             "/2001/0011",
             "/002001/0011",

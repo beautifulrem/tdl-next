@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 
 use bytes::Bytes;
+use hashlink::LinkedHashMap;
 use tdl_engine::{EngineHandle, ServeMediaEntry, ServeMediaRangeReader};
 use tdl_protocol::TakeoutSessionId;
 use tokio::sync::watch;
@@ -20,76 +21,36 @@ pub(crate) enum BlockFetchOutcome {
 
 const MAX_CACHE_ENTRIES: usize = 4096;
 
-#[derive(Debug)]
-struct CacheEntry {
-    data: Bytes,
-    last_used: u64,
-}
-
 #[derive(Debug, Default)]
-struct CacheInner {
-    map: HashMap<BlockKey, CacheEntry>,
+struct CacheState {
+    blocks: LinkedHashMap<BlockKey, Bytes>,
     total_bytes: usize,
     cap_bytes: usize,
-    clock: u64,
+    in_flight: HashMap<BlockKey, InFlightReceiver>,
 }
 
-impl CacheInner {
-    fn new(cap_bytes: usize) -> Self {
-        Self {
-            map: HashMap::new(),
-            total_bytes: 0,
-            cap_bytes,
-            clock: 0,
-        }
-    }
-
+impl CacheState {
     fn get(&mut self, key: BlockKey) -> Option<Bytes> {
-        self.clock = self.clock.wrapping_add(1);
-        let entry = self.map.get_mut(&key)?;
-        entry.last_used = self.clock;
-        Some(entry.data.clone())
+        self.blocks.to_back(&key).cloned()
     }
 
     fn insert(&mut self, key: BlockKey, data: Bytes) {
-        if self.cap_bytes == 0 || data.is_empty() || data.len() > self.cap_bytes {
+        if data.is_empty() || data.len() > self.cap_bytes {
             return;
         }
-        if let Some(old) = self.map.remove(&key) {
-            self.total_bytes = self.total_bytes.saturating_sub(old.data.len());
+        if let Some(old) = self.blocks.remove(&key) {
+            self.total_bytes -= old.len();
         }
-        while !self.map.is_empty()
-            && (self.map.len() >= MAX_CACHE_ENTRIES
-                || self.total_bytes.saturating_add(data.len()) > self.cap_bytes)
-        {
-            let oldest = self
-                .map
-                .iter()
-                .min_by_key(|(_, entry)| entry.last_used)
-                .map(|(&key, _)| key);
-            let Some(oldest) = oldest else {
+        let remaining = self.cap_bytes - data.len();
+        while self.blocks.len() >= MAX_CACHE_ENTRIES || self.total_bytes > remaining {
+            let Some((_, evicted)) = self.blocks.pop_front() else {
                 break;
             };
-            if let Some(evicted) = self.map.remove(&oldest) {
-                self.total_bytes = self.total_bytes.saturating_sub(evicted.data.len());
-            }
+            self.total_bytes -= evicted.len();
         }
-        self.clock = self.clock.wrapping_add(1);
-        self.total_bytes = self.total_bytes.saturating_add(data.len());
-        self.map.insert(
-            key,
-            CacheEntry {
-                data,
-                last_used: self.clock,
-            },
-        );
+        self.total_bytes += data.len();
+        self.blocks.insert(key, data);
     }
-}
-
-#[derive(Debug)]
-struct CacheState {
-    lru: CacheInner,
-    in_flight: HashMap<BlockKey, InFlightReceiver>,
 }
 
 pub(crate) enum BlockFetchSlot {
@@ -118,7 +79,7 @@ impl InFlightLeaderGuard {
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if let BlockFetchOutcome::Ready(data) = &outcome {
-                st.lru.insert(self.key, data.clone());
+                st.insert(self.key, data.clone());
             }
             st.in_flight.remove(&self.key);
             self.completed = true;
@@ -147,22 +108,15 @@ impl ServerChunkCache {
     pub(crate) fn new(cap_bytes: usize) -> Self {
         Self {
             state: Arc::new(StdMutex::new(CacheState {
-                lru: CacheInner::new(cap_bytes),
-                in_flight: HashMap::new(),
+                cap_bytes,
+                ..Default::default()
             })),
         }
     }
 
-    pub(crate) fn acquire_block_slot(
-        &self,
-        dialog_id: i64,
-        message_id: i32,
-        block_start: u64,
-        expected_len: usize,
-    ) -> BlockFetchSlot {
-        let key = (dialog_id, message_id, block_start);
+    pub(crate) fn acquire_block_slot(&self, key: BlockKey, expected_len: usize) -> BlockFetchSlot {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(cached) = st.lru.get(key)
+        if let Some(cached) = st.get(key)
             && cached.len() == expected_len
         {
             return BlockFetchSlot::Cached(cached);
@@ -178,36 +132,6 @@ impl ServerChunkCache {
             tx,
             completed: false,
         })
-    }
-
-    /// Looks up a cached aligned block for `(dialog_id, message_id, block_start)`.
-    #[cfg(test)]
-    fn get(&self, dialog_id: i64, message_id: i32, block_start: u64) -> Option<Bytes> {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .lru
-            .get((dialog_id, message_id, block_start))
-    }
-
-    /// Inserts an aligned block, evicting LRU entries if needed to stay within `cap_bytes`.
-    #[cfg(test)]
-    fn insert(&self, dialog_id: i64, message_id: i32, block_start: u64, data: Bytes) {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .lru
-            .insert((dialog_id, message_id, block_start), data);
-    }
-
-    /// Returns the total cached payload bytes currently retained.
-    #[cfg(test)]
-    fn total_bytes(&self) -> usize {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .lru
-            .total_bytes
     }
 }
 
@@ -247,108 +171,115 @@ mod tests {
 
     #[test]
     fn server_chunk_cache_evicts_lru_and_never_collides_keys() {
-        let cache = ServerChunkCache::new(1024);
+        let mut cache = CacheState {
+            cap_bytes: 1024,
+            ..Default::default()
+        };
         let a = Bytes::from(vec![0x11u8; 512]);
         let b = Bytes::from(vec![0x22u8; 512]);
         let c = Bytes::from(vec![0x33u8; 512]);
 
         // (200, 111) vs (2001, 11) must not collide!
-        cache.insert(200, 111, 0, a.clone());
-        cache.insert(2001, 11, 0, b.clone());
-        assert_eq!(cache.total_bytes(), 1024);
-        assert_eq!(cache.get(200, 111, 0).as_ref(), Some(&a));
-        assert_eq!(cache.get(2001, 11, 0).as_ref(), Some(&b));
+        cache.insert((200, 111, 0), a.clone());
+        cache.insert((2001, 11, 0), b.clone());
+        assert_eq!(cache.total_bytes, 1024);
+        assert_eq!(cache.get((200, 111, 0)).as_ref(), Some(&a));
+        assert_eq!(cache.get((2001, 11, 0)).as_ref(), Some(&b));
 
         // Touch (200, 111, 0) so (2001, 11, 0) is LRU and gets evicted on next insert.
-        let _ = cache.get(200, 111, 0);
-        cache.insert(3000, 1, 0, c.clone());
-        assert!(cache.total_bytes() <= 1024);
-        assert_eq!(cache.get(200, 111, 0).as_ref(), Some(&a));
-        assert!(cache.get(2001, 11, 0).is_none());
-        assert_eq!(cache.get(3000, 1, 0).as_ref(), Some(&c));
+        let _ = cache.get((200, 111, 0));
+        cache.insert((3000, 1, 0), c.clone());
+        assert!(cache.total_bytes <= 1024);
+        assert_eq!(cache.get((200, 111, 0)).as_ref(), Some(&a));
+        assert!(cache.get((2001, 11, 0)).is_none());
+        assert_eq!(cache.get((3000, 1, 0)).as_ref(), Some(&c));
+    }
+
+    #[test]
+    fn replacement_refreshes_recency_and_accounts_for_bytes_once() {
+        let mut cache = CacheState {
+            cap_bytes: 6,
+            ..Default::default()
+        };
+        cache.insert((1, 1, 0), Bytes::from_static(b"a"));
+        cache.insert((1, 2, 0), Bytes::from_static(b"bb"));
+        cache.insert((1, 1, 0), Bytes::from_static(b"aaa"));
+        assert_eq!(cache.total_bytes, 5);
+        cache.insert((1, 3, 0), Bytes::from_static(b"cc"));
+        assert!(cache.get((1, 2, 0)).is_none());
+        assert_eq!(cache.total_bytes, 5);
+        cache.insert((1, 1, 0), Bytes::from_static(b"too big"));
+        assert_eq!(cache.get((1, 1, 0)).as_deref(), Some(&b"aaa"[..]));
+        cache.insert((1, 4, 0), Bytes::from_static(b"123456"));
+        assert_eq!(cache.total_bytes, 6);
+        assert!(cache.get((1, 1, 0)).is_none());
+        assert!(cache.get((1, 3, 0)).is_none());
     }
 
     #[test]
     fn server_chunk_cache_bounds_entry_count_and_evicts_lru_entries() {
-        let cache = ServerChunkCache::new(1024 * 1024);
+        let mut cache = CacheState {
+            cap_bytes: 1024 * 1024,
+            ..Default::default()
+        };
         for index in 0..MAX_CACHE_ENTRIES {
-            cache.insert(1, 1, index as u64, Bytes::from_static(b"x"));
+            cache.insert((1, 1, index as u64), Bytes::from_static(b"x"));
         }
-        let _ = cache.get(1, 1, 0);
+        let _ = cache.get((1, 1, 0));
         for index in MAX_CACHE_ENTRIES..MAX_CACHE_ENTRIES + 32 {
-            cache.insert(1, 1, index as u64, Bytes::from_static(b"x"));
+            cache.insert((1, 1, index as u64), Bytes::from_static(b"x"));
         }
-        assert_eq!(cache.total_bytes(), MAX_CACHE_ENTRIES);
+        assert_eq!(cache.total_bytes, MAX_CACHE_ENTRIES);
         assert!(
-            cache.get(1, 1, 0).is_some(),
+            cache.get((1, 1, 0)).is_some(),
             "recently used entry must remain"
         );
-        assert!(cache.get(1, 1, 1).is_none(), "oldest entry must be evicted");
+        assert!(
+            cache.get((1, 1, 1)).is_none(),
+            "oldest entry must be evicted"
+        );
     }
 
-    #[tokio::test]
-    async fn failed_block_leader_publishes_the_error_to_waiters() {
-        let cache = ServerChunkCache::new(0);
-        let BlockFetchSlot::Leader(leader) = cache.acquire_block_slot(1, 1, 0, 2) else {
+    fn two_readers(cache: &ServerChunkCache) -> (InFlightLeaderGuard, InFlightReceiver) {
+        let acquire = || cache.acquire_block_slot((1, 1, 0), 2);
+        let BlockFetchSlot::Leader(leader) = acquire() else {
             panic!("first request must lead");
         };
-        let BlockFetchSlot::Waiter(mut waiter) = cache.acquire_block_slot(1, 1, 0, 2) else {
+        let BlockFetchSlot::Waiter(waiter) = acquire() else {
             panic!("second request must wait");
         };
-        leader.fail(ServeError::Http("upstream failed".to_string()));
-        let outcome = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            waiter.wait_for(Option::is_some),
-        )
-        .await
-        .expect("wait")
-        .expect("failure outcome");
+        (leader, waiter)
+    }
+
+    #[test]
+    fn failed_block_leader_publishes_the_error_to_waiters() {
+        let cache = ServerChunkCache::new(0);
+        let (leader, waiter) = two_readers(&cache);
+        leader.fail(ServeError::Http("upstream failed".into()));
         assert!(matches!(
-            outcome.as_ref(),
-            Some(BlockFetchOutcome::Failed(ServeError::Http(message)))
-                if message == "upstream failed"
+            waiter.borrow().as_ref(),
+            Some(BlockFetchOutcome::Failed(ServeError::Http(message))) if message == "upstream failed"
         ));
         assert!(matches!(
-            cache.acquire_block_slot(1, 1, 0, 2),
+            cache.acquire_block_slot((1, 1, 0), 2),
             BlockFetchSlot::Leader(_)
         ));
     }
 
-    #[tokio::test]
-    async fn dropped_block_leader_releases_waiters_and_allows_retry() {
+    #[test]
+    fn dropped_block_leader_releases_waiters_and_allows_retry() {
         let cache = ServerChunkCache::new(0);
-        let BlockFetchSlot::Leader(leader) = cache.acquire_block_slot(1, 1, 0, 2) else {
-            panic!("first request must lead");
-        };
-        let BlockFetchSlot::Waiter(mut abandoned) = cache.acquire_block_slot(1, 1, 0, 2) else {
-            panic!("second request must wait");
-        };
+        let (leader, abandoned) = two_readers(&cache);
         drop(leader);
-        let abandoned_outcome = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            abandoned.wait_for(Option::is_some),
-        )
-        .await
-        .expect("abandoned wait")
-        .expect("cancel outcome");
         assert!(matches!(
-            &*abandoned_outcome,
+            abandoned.borrow().as_ref(),
             Some(BlockFetchOutcome::Canceled)
         ));
-        let BlockFetchSlot::Leader(retry) = cache.acquire_block_slot(1, 1, 0, 2) else {
-            panic!("abandoned block must allow retry");
-        };
-        let BlockFetchSlot::Waiter(mut recovered) = cache.acquire_block_slot(1, 1, 0, 2) else {
-            panic!("request must join retry");
-        };
+        let (retry, recovered) = two_readers(&cache);
         let expected = Bytes::from_static(b"ok");
         retry.complete(expected.clone());
-        let recovered_outcome = recovered
-            .wait_for(Option::is_some)
-            .await
-            .expect("recovered wait");
         assert!(matches!(
-            &*recovered_outcome,
+            recovered.borrow().as_ref(),
             Some(BlockFetchOutcome::Ready(bytes)) if bytes == &expected
         ));
     }

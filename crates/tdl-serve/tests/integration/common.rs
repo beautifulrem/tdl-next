@@ -3,10 +3,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tdl_core::{AppConfig, MediaDescriptor, OriginRef};
-use tdl_engine::{EngineConfig, EngineHandle, ServeMediaEntry};
+use tdl_engine::{EngineConfig, EngineHandle, ServeAllowlist, ServeMediaEntry};
 use tdl_protocol::{BackendConfig, FileLocation, GrammersBackend, MtprotoBackend};
-use tdl_serve::{ServeAuthMode, ServeConfig};
-use tdl_storage::{SecretBackendMode, SecretStore, StorageHandle, StorageOptions};
+use tdl_serve::{ServeAuthMode, ServeConfig, ServeHandle, start_serve};
+use tdl_storage::{SecretBackendMode, SecretStore, StorageHandle};
 use tdl_testkit::MockTelegramCluster;
 use tempfile::tempdir;
 use tokio::io::AsyncReadExt;
@@ -14,13 +14,14 @@ use tokio::net::TcpStream;
 
 pub(crate) async fn setup_engine(
     cluster: &MockTelegramCluster,
-    app: AppConfig,
 ) -> (tempfile::TempDir, EngineHandle, Arc<GrammersBackend>) {
     let tmp = tempdir().expect("tempdir");
     let data_dir = tmp.path().join("state");
-    let mut app_cfg = app;
-    app_cfg.data_dir = data_dir.clone();
-    let storage = StorageHandle::open(StorageOptions::in_data_dir(&data_dir))
+    let app_cfg = AppConfig {
+        data_dir: data_dir.clone(),
+        ..AppConfig::default()
+    };
+    let storage = StorageHandle::open_in_dir(&data_dir)
         .await
         .expect("open storage");
     let secrets =
@@ -51,6 +52,65 @@ pub(crate) async fn setup_engine(
     .expect("open engine");
 
     (tmp, engine, backend)
+}
+
+/// Keep the mock DCs and their data directory alive for the whole HTTP exchange.
+pub(crate) struct TestServer {
+    pub handle: ServeHandle,
+    pub client: reqwest::Client,
+    pub cluster: MockTelegramCluster,
+    engine: EngineHandle,
+    backend: Arc<GrammersBackend>,
+    _dir: tempfile::TempDir,
+}
+
+impl TestServer {
+    pub async fn start(
+        cluster: MockTelegramCluster,
+        allowlist: ServeAllowlist,
+        cfg: ServeConfig,
+    ) -> Self {
+        let (dir, engine, backend) = setup_engine(&cluster).await;
+        let handle = start_serve(engine.clone(), allowlist, cfg)
+            .await
+            .expect("start serve");
+        Self {
+            handle,
+            client: http_client(),
+            cluster,
+            engine,
+            backend,
+            _dir: dir,
+        }
+    }
+
+    pub fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+        self.client
+            .request(method, format!("{}{path}", self.handle.base_url()))
+            .bearer_auth(self.handle.token().as_str())
+    }
+
+    pub async fn shutdown(self) {
+        self.handle.shutdown().await.expect("shutdown");
+        self.engine.shutdown().await.expect("engine shutdown");
+        self.backend.shutdown().await;
+    }
+}
+
+pub(crate) async fn checked_response(
+    request: reqwest::RequestBuilder,
+    status: u16,
+) -> reqwest::Response {
+    let response = request.send().await.expect("http response");
+    assert_eq!(response.status(), status);
+    assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+    let policy = if status == 401 {
+        "no-store"
+    } else {
+        "private, no-store"
+    };
+    assert_eq!(response.headers()["cache-control"], policy);
+    response
 }
 
 pub(crate) fn test_serve_config() -> ServeConfig {

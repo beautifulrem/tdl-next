@@ -5,16 +5,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
-use http::{HeaderMap, Method, Request, Response, StatusCode, header};
+use http::{Method, Request, Response, StatusCode, header};
 use hyper::body::{Body as _, Incoming};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use sha2::{Digest as _, Sha256};
-use tdl_engine::{
-    CancelToken, EngineHandle, ServeAllowlist, ServeMediaEntry, ServeSession, TakeoutLease,
-};
-use tdl_protocol::{FileLocation, PeerIdKind, TakeoutSessionId, encode_hex_lower};
+use tdl_engine::{CancelToken, EngineHandle, ServeAllowlist, ServeSession, TakeoutLease};
+use tdl_protocol::{TakeoutSessionId, encode_hex_lower};
 use tdl_storage::ServeAuthToken;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
@@ -24,17 +22,16 @@ use crate::auth::{authorize_request, resolve_serve_token, token_digest};
 use crate::cache::{ReaderRegistry, ServerChunkCache};
 use crate::config::{ServeAuthMode, ServeConfig};
 use crate::error::ServeError;
-use crate::headers::{content_disposition_attachment, escape_html, sanitize_content_type};
+use crate::headers::escape_html;
 use crate::idle_io::{ActiveRequestGuard, ConnActivity, IdleTimeoutStream};
-use crate::range::{ByteRange, RangeOutcome, parse_range_header};
-use crate::stream::{ServeBody, StreamHold, spawn_range_stream};
+use crate::stream::ServeBody;
 
+mod media;
 mod responses;
 
 use responses::{
-    apply_common_media_headers, format_last_modified, if_range_matches, insert_base_headers,
-    parse_media_route, plain_error_response, precondition_response, unauthorized_response,
-    unsatisfiable_response,
+    insert_base_headers, parse_media_route, plain_error_response, precondition_response,
+    unauthorized_response,
 };
 
 /// Running HTTP range server handle returned by [`start_serve`] / [`start_serve_session`].
@@ -88,7 +85,10 @@ impl ServeHandle {
     /// `shutdown_grace_timeout`, cancels any remaining work, and finishes any active `TakeoutLease`.
     pub async fn shutdown(self) -> Result<(), ServeError> {
         let _ = self.stop_tx.send(true);
-        let _ = self.accept_task.await;
+        let stopped = self
+            .accept_task
+            .await
+            .map_err(|err| ServeError::Http(format!("HTTP accept loop failed: {err}")));
         self.request_cancel.cancel();
 
         // Wait briefly for detached range-stream producer tasks holding `in_flight_sem`
@@ -102,9 +102,9 @@ impl ServeHandle {
         }
 
         if let Some(lease) = self.takeout_lease {
-            lease.finish(true).await?;
+            lease.finish(stopped.is_ok()).await?;
         }
-        Ok(())
+        stopped
     }
 }
 
@@ -415,15 +415,12 @@ async fn handle_request_inner(
             .insert(header::ALLOW, http::HeaderValue::from_static("GET, HEAD"));
         return resp;
     }
-
-    let in_flight = tokio::select! {
-        res = Arc::clone(&state.in_flight_sem).acquire_owned() => match res {
-            Ok(p) => p,
-            Err(_) => return plain_error_response(StatusCode::SERVICE_UNAVAILABLE, "server shutting down\n"),
-        },
-        () = state.request_cancel.cancelled() => {
-            return plain_error_response(StatusCode::SERVICE_UNAVAILABLE, "server shutting down\n");
-        }
+    let permit = tokio::select! {
+        res = Arc::clone(&state.in_flight_sem).acquire_owned() => res.ok(),
+        () = state.request_cancel.cancelled() => None,
+    };
+    let Some(in_flight) = permit else {
+        return plain_error_response(StatusCode::SERVICE_UNAVAILABLE, "server shutting down\n");
     };
 
     let is_head = method == Method::HEAD;
@@ -441,7 +438,7 @@ async fn handle_request_inner(
         return plain_error_response(StatusCode::FORBIDDEN, "forbidden\n");
     };
 
-    handle_media_request(
+    media::handle_media_request(
         req.headers(),
         entry,
         is_head,
@@ -488,207 +485,4 @@ fn handle_index(allowlist: &ServeAllowlist, is_head: bool) -> Response<ServeBody
     resp.headers_mut()
         .insert(header::CONTENT_LENGTH, http::HeaderValue::from(len));
     resp
-}
-
-struct MediaResponsePlan {
-    status: StatusCode,
-    content_type: http::HeaderValue,
-    content_length: u64,
-    content_range: Option<http::HeaderValue>,
-    stream_spec: Option<(MultipartParts, Bytes)>,
-}
-
-fn plan_media_response(
-    state: &ServerState,
-    effective_range: Option<&str>,
-    content_type: http::HeaderValue,
-    total_size: u64,
-) -> Option<MediaResponsePlan> {
-    Some(
-        match parse_range_header(
-            effective_range,
-            total_size,
-            state.config.limits.max_ranges_per_request,
-        ) {
-            RangeOutcome::Unsatisfiable => return None,
-            // The whole file is the range 0..=total-1; an empty file has none to stream.
-            RangeOutcome::Full => MediaResponsePlan {
-                status: StatusCode::OK,
-                content_type,
-                content_length: total_size,
-                content_range: None,
-                stream_spec: total_size.checked_sub(1).map(|end_inclusive| {
-                    (
-                        vec![(
-                            Bytes::new(),
-                            ByteRange {
-                                start: 0,
-                                end_inclusive,
-                            },
-                        )],
-                        Bytes::new(),
-                    )
-                }),
-            },
-            RangeOutcome::Single(range) => MediaResponsePlan {
-                status: StatusCode::PARTIAL_CONTENT,
-                content_type,
-                content_length: range.len(),
-                content_range: http::HeaderValue::from_str(&format!(
-                    "bytes {}-{}/{total_size}",
-                    range.start, range.end_inclusive
-                ))
-                .ok(),
-                stream_spec: Some((vec![(Bytes::new(), range)], Bytes::new())),
-            },
-            RangeOutcome::Multiple(ranges) => {
-                let (multipart_ct, total_body_len, parts, epilogue) =
-                    build_multipart_spec(state, &content_type, total_size, ranges)?;
-                MediaResponsePlan {
-                    status: StatusCode::PARTIAL_CONTENT,
-                    content_type: multipart_ct,
-                    content_length: total_body_len,
-                    content_range: None,
-                    stream_spec: Some((parts, epilogue)),
-                }
-            }
-        },
-    )
-}
-
-fn media_etag(entry: &ServeMediaEntry) -> String {
-    let mut h = Sha256::new();
-    h.update(entry.dialog_id.to_le_bytes());
-    h.update(entry.message_id.to_le_bytes());
-    h.update(entry.total_size.to_le_bytes());
-    // Identify the payload, not a temporary file reference or its hosting DC.
-    match &entry.media.location {
-        FileLocation::Document { id, thumb_size, .. } => {
-            h.update([0]);
-            h.update(id.to_le_bytes());
-            h.update(thumb_size.as_deref().unwrap_or_default().as_bytes());
-        }
-        FileLocation::Photo { id, thumb_size, .. } => {
-            h.update([1]);
-            h.update(id.to_le_bytes());
-            h.update(thumb_size.as_bytes());
-        }
-        FileLocation::PeerPhoto {
-            peer,
-            photo_id,
-            big,
-            ..
-        } => {
-            let kind = match peer.kind {
-                PeerIdKind::User => 0,
-                PeerIdKind::Chat => 1,
-                PeerIdKind::Channel => 2,
-            };
-            h.update([2, kind, u8::from(*big)]);
-            h.update(peer.id.to_le_bytes());
-            h.update(photo_id.to_le_bytes());
-        }
-    }
-    format!("\"tdln-{}\"", encode_hex_lower(&h.finalize()))
-}
-
-fn handle_media_request(
-    headers: &HeaderMap,
-    entry: ServeMediaEntry,
-    is_head: bool,
-    state: &Arc<ServerState>,
-    in_flight: OwnedSemaphorePermit,
-    request_guard: ActiveRequestGuard,
-) -> Response<ServeBody> {
-    let total_size = entry.total_size;
-    let etag = media_etag(&entry);
-    let last_modified = entry.mtime.and_then(format_last_modified);
-    if let Some(resp) = precondition_response(headers, Some(&etag), last_modified.as_deref()) {
-        return resp;
-    }
-    let content_type = sanitize_content_type(&entry.mime_type);
-    let content_disposition = content_disposition_attachment(&entry.file_name);
-
-    // RFC 9110 section 14.2 defines Range for GET only.
-    let effective_range = if is_head {
-        None
-    } else {
-        match select_effective_range(headers, &etag) {
-            Ok(range) => range,
-            Err(()) => return unsatisfiable_response(total_size),
-        }
-    };
-    let Some(plan) = plan_media_response(state, effective_range, content_type, total_size) else {
-        return unsatisfiable_response(total_size);
-    };
-
-    let mut resp = match plan.stream_spec {
-        Some((parts, epilogue)) if !is_head => {
-            let reader = state
-                .readers
-                .get_or_open(&entry, &state.engine, state.takeout_id);
-            let hold = StreamHold::new(in_flight, Arc::new(request_guard));
-            Response::new(spawn_range_stream(parts, epilogue, reader, state, hold))
-        }
-        _ => Response::new(ServeBody::Empty),
-    };
-    *resp.status_mut() = plan.status;
-    apply_common_media_headers(
-        resp.headers_mut(),
-        &plan.content_type,
-        &content_disposition,
-        &etag,
-        last_modified.as_deref(),
-        plan.content_length,
-    );
-    if let Some(cr) = plan.content_range {
-        resp.headers_mut().insert(header::CONTENT_RANGE, cr);
-    }
-    resp
-}
-
-fn select_effective_range<'a>(headers: &'a HeaderMap, etag: &str) -> Result<Option<&'a str>, ()> {
-    let mut conditions = headers.get_all(header::IF_RANGE).iter();
-    if let Some(condition) = conditions.next()
-        && (conditions.next().is_some() || !if_range_matches(condition, etag))
-    {
-        return Ok(None);
-    }
-    let mut range_headers = headers.get_all(header::RANGE).iter();
-    match (range_headers.next(), range_headers.next()) {
-        (None, _) => Ok(None),
-        (Some(_), Some(_)) => Err(()),
-        (Some(v), None) => v.to_str().map(Some).map_err(|_| ()),
-    }
-}
-
-type MultipartParts = Vec<(Bytes, ByteRange)>;
-
-fn build_multipart_spec(
-    state: &ServerState,
-    content_type: &http::HeaderValue,
-    total_size: u64,
-    ranges: Vec<ByteRange>,
-) -> Option<(http::HeaderValue, u64, MultipartParts, Bytes)> {
-    let boundary = state.next_multipart_boundary();
-    let part_ct = content_type.to_str().unwrap_or("application/octet-stream");
-    let mut parts = Vec::with_capacity(ranges.len());
-    let mut total_body_len = 0u64;
-    for (idx, range) in ranges.into_iter().enumerate() {
-        let lead = if idx == 0 { "" } else { "\r\n" };
-        let prefix = format!(
-            "{lead}--{boundary}\r\nContent-Type: {part_ct}\r\nContent-Range: bytes {}-{}/{total_size}\r\n\r\n",
-            range.start, range.end_inclusive
-        );
-        total_body_len = total_body_len
-            .checked_add(prefix.len() as u64)?
-            .checked_add(range.len())?;
-        parts.push((Bytes::from(prefix), range));
-    }
-    let epilogue = Bytes::from(format!("\r\n--{boundary}--\r\n"));
-    total_body_len = total_body_len.checked_add(epilogue.len() as u64)?;
-    let multipart_ct =
-        http::HeaderValue::from_str(&format!("multipart/byteranges; boundary={boundary}"))
-            .unwrap_or_else(|_| http::HeaderValue::from_static("multipart/byteranges"));
-    Some((multipart_ct, total_body_len, parts, epilogue))
 }

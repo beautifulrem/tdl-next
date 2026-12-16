@@ -18,6 +18,7 @@ tdl-protocol.workspace = true
 tdl-storage.workspace = true
 
 bytes.workspace = true
+hashlink.workspace = true
 http.workspace = true
 httpdate.workspace = true
 hyper.workspace = true

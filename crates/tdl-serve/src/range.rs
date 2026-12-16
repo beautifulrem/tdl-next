@@ -271,51 +271,27 @@ mod tests {
             RangeOutcome::Full
         );
 
-        // Single closed, clamped, open-ended, suffix
-        assert_eq!(
-            parse_range_header(Some("bytes=0-0"), 1000, 16),
-            RangeOutcome::Single(ByteRange {
-                start: 0,
-                end_inclusive: 0
-            })
-        );
-        assert_eq!(
-            parse_range_header(Some("bytes=900-5000"), 1000, 16),
-            RangeOutcome::Single(ByteRange {
-                start: 900,
-                end_inclusive: 999
-            })
-        );
-        assert_eq!(
-            parse_range_header(Some("bytes=900-"), 1000, 16),
-            RangeOutcome::Single(ByteRange {
-                start: 900,
-                end_inclusive: 999
-            })
-        );
-        assert_eq!(
-            parse_range_header(Some("bytes=-64"), 1000, 16),
-            RangeOutcome::Single(ByteRange {
-                start: 936,
-                end_inclusive: 999
-            })
-        );
-        assert_eq!(
-            parse_range_header(Some("bytes=-999999"), 1000, 16),
-            RangeOutcome::Single(ByteRange {
-                start: 0,
-                end_inclusive: 999
-            })
-        );
-
-        // Maximum permitted configured limit.
-        assert_eq!(
-            parse_range_header(Some("bytes=0-0"), 1000, usize::MAX),
-            RangeOutcome::Single(ByteRange {
-                start: 0,
-                end_inclusive: 0
-            })
-        );
+        // The expected endpoints are inclusive, including when one of the
+        // requested ranges is unsatisfiable and must be discarded.
+        for (header, max_ranges, start, end_inclusive) in [
+            ("bytes=0-0", 16, 0, 0),
+            ("bytes=900-5000", 16, 900, 999),
+            ("bytes=900-", 16, 900, 999),
+            ("bytes=-64", 16, 936, 999),
+            ("bytes=-999999", 16, 0, 999),
+            ("bytes=0-0", usize::MAX, 0, 0),
+            ("bytes=-0, 0-10", 16, 0, 10),
+            ("bytes=12-17, 1000-", 16, 12, 17),
+        ] {
+            assert_eq!(
+                parse_range_header(Some(header), 1000, max_ranges),
+                RangeOutcome::Single(ByteRange {
+                    start,
+                    end_inclusive
+                }),
+                "{header}"
+            );
+        }
 
         // Multi-range and cap enforcement
         assert_eq!(
@@ -334,15 +310,6 @@ mod tests {
         assert_eq!(
             parse_range_header(Some("bytes=0-0, 1-1, 2-2"), 1000, 2),
             RangeOutcome::Unsatisfiable
-        );
-
-        // Multi-range where one range is unsatisfiable (-0 or past EOF) returns remaining satisfiable range.
-        assert_eq!(
-            parse_range_header(Some("bytes=-0, 0-10"), 1000, 16),
-            RangeOutcome::Single(ByteRange {
-                start: 0,
-                end_inclusive: 10
-            })
         );
 
         // Unsatisfiable and malformed

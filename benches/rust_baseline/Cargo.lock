@@ -3267,6 +3267,7 @@ name = "tdl-serve"
 version = "0.2.1"
 dependencies = [
  "bytes",
+ "hashlink",
  "http",
  "httpdate",
  "hyper",
