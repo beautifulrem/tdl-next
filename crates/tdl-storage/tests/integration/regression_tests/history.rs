@@ -1,4 +1,5 @@
 use super::*;
+use tdl_storage::{TaskClaimOutcome, TaskClaimPrecondition, TaskClaimSpec, TaskStateUpdateOutcome};
 
 #[tokio::test]
 async fn transfer_history_times_each_run_without_changing_creation_order() {
@@ -10,20 +11,17 @@ async fn transfer_history_times_each_run_without_changing_creation_order() {
             .await
             .expect("storage");
         let claim = store
-            .claim_task_running(tdl_storage::TaskClaimSpec {
+            .claim_task_running(TaskClaimSpec {
                 task: task.clone(),
                 restart: start != 1_000,
-                precondition: tdl_storage::TaskClaimPrecondition::Any,
+                precondition: TaskClaimPrecondition::Any,
                 part_header_crc32: None,
                 metadata_update: None,
                 now_ms: start,
             })
             .await
             .expect("claim");
-        assert!(matches!(
-            claim,
-            tdl_storage::TaskClaimOutcome::Claimed { .. }
-        ));
+        assert!(matches!(claim, TaskClaimOutcome::Claimed { .. }));
         store
             .update_task_state(
                 task.id,
@@ -148,8 +146,12 @@ async fn history_excludes_idle_time_on_cancellation_and_retry() {
     store.shutdown().await.expect("close");
 }
 
-#[tokio::test]
-async fn claim_task_running_serializes_across_independent_storage_handles() {
+async fn paused_upload() -> (
+    tempfile::TempDir,
+    StorageHandle,
+    StorageHandle,
+    TransferTask,
+) {
     let dir = tempdir().expect("tempdir");
     let handle_a = StorageHandle::open_in_dir(dir.path())
         .await
@@ -159,7 +161,7 @@ async fn claim_task_running_serializes_across_independent_storage_handles() {
         .expect("open B");
 
     let ns = Namespace::default();
-    let mut seed = TransferTask::new(ns.clone(), TransferKind::Upload, 16_384, 100);
+    let mut seed = TransferTask::new(ns, TransferKind::Upload, 16_384, 100);
     seed.state = TransferState::Paused;
     let task_id = seed.id;
     let meta_key = format!("upload_state:{task_id}");
@@ -167,91 +169,191 @@ async fn claim_task_running_serializes_across_independent_storage_handles() {
     handle_a
         .save_app_metadata(&meta_key, "{\"file_id\":1}", 100)
         .await
-        .expect("seed meta");
+        .expect("seed metadata");
+    (dir, handle_a, handle_b, seed)
+}
 
-    let mut cand_a = seed.clone();
-    cand_a.updated_at_ms = 200;
-    let mut cand_b = seed.clone();
-    cand_b.updated_at_ms = 201;
+fn claim(seed: &TransferTask, now_ms: i64, file_id: i32) -> TaskClaimSpec {
+    TaskClaimSpec {
+        task: TransferTask {
+            updated_at_ms: now_ms,
+            ..seed.clone()
+        },
+        restart: false,
+        precondition: TaskClaimPrecondition::for_resume(Some(seed)),
+        part_header_crc32: None,
+        metadata_update: Some((
+            format!("upload_state:{}", seed.id),
+            Some(format!(r#"{{"file_id":{file_id}}}"#)),
+        )),
+        now_ms,
+    }
+}
 
+#[tokio::test]
+async fn missing_task_rejects_a_resume_but_accepts_a_new_claim() {
+    let dir = tempdir().expect("tempdir");
+    let store = StorageHandle::open_in_dir(dir.path()).await.expect("open");
+    let task = TransferTask::new(Namespace::default(), TransferKind::Upload, 4096, 100);
+    let mut spec = claim(&task, 200, 1);
+    let stale = store
+        .claim_task_running(spec.clone())
+        .await
+        .expect("resume");
+    assert!(matches!(stale, TaskClaimOutcome::Stale));
+    assert!(store.get_task(task.id).await.expect("task").is_none());
+    let key = format!("upload_state:{}", task.id);
+    assert!(
+        store
+            .get_app_metadata(&key)
+            .await
+            .expect("metadata")
+            .is_none()
+    );
+
+    spec.precondition = TaskClaimPrecondition::for_resume(None);
+    let result = store.claim_task_running(spec).await.expect("create");
+    assert!(matches!(result, TaskClaimOutcome::Claimed {
+        prev_state: TransferState::Queued, task
+    } if task.state == TransferState::Running));
+    store.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn ignored_claim_write_leaves_the_previous_task_and_metadata_intact() {
+    let (_dir, writer, reader, seed) = paused_upload().await;
+    let db = rusqlite::Connection::open(writer.db_path()).expect("database");
+    for target in [
+        "tasks",
+        "chunk_bitmaps",
+        "app_metadata WHEN NEW.key GLOB 'upload_state:*'",
+    ] {
+        db.execute_batch(&format!(
+            "CREATE TRIGGER skip_write BEFORE UPDATE ON {target} BEGIN SELECT RAISE(IGNORE); END;"
+        ))
+        .expect("simulate an ignored row");
+        let (ack, receipt) = tokio::sync::oneshot::channel();
+        let result = writer
+            .claim_task_running_with_receipt(claim(&seed, 200, 2), Some(ack))
+            .await;
+        assert!(result.is_err(), "{target}: {result:?}");
+        assert!(receipt.await.is_err());
+        assert_eq!(
+            reader.get_task(seed.id).await.expect("read"),
+            Some(seed.clone())
+        );
+        assert_eq!(
+            reader
+                .get_app_metadata(&format!("upload_state:{}", seed.id))
+                .await
+                .expect("metadata")
+                .as_deref(),
+            Some(r#"{"file_id":1}"#)
+        );
+        assert!(
+            reader
+                .get_app_metadata(&format!("task_started:{}", seed.id))
+                .await
+                .expect("clock")
+                .is_none()
+        );
+        db.execute_batch("DROP TRIGGER skip_write").expect("reset");
+    }
+    writer.shutdown().await.expect("shutdown");
+    reader.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn ignored_transition_or_history_insert_does_not_finish_a_task() {
+    let (_dir, writer, reader, seed) = paused_upload().await;
+    let db = rusqlite::Connection::open(writer.db_path()).expect("database");
+    for operation in ["UPDATE OF state ON tasks", "INSERT ON transfer_history"] {
+        db.execute_batch(&format!(
+            "CREATE TRIGGER skip_write BEFORE {operation} BEGIN SELECT RAISE(IGNORE); END;"
+        ))
+        .expect("simulate an ignored row");
+        let result = writer
+            .update_task_state(seed.id, TransferState::Canceled, None, None, 200)
+            .await;
+        assert!(result.is_err(), "{operation}: {result:?}");
+        assert_eq!(
+            reader.get_task(seed.id).await.expect("read"),
+            Some(seed.clone())
+        );
+        let count: i64 = db
+            .query_row("SELECT COUNT(*) FROM transfer_history", [], |row| {
+                row.get(0)
+            })
+            .expect("history");
+        assert_eq!(count, 0);
+        assert!(
+            reader
+                .get_app_metadata(&format!("upload_state:{}", seed.id))
+                .await
+                .expect("metadata")
+                .is_some()
+        );
+        db.execute_batch("DROP TRIGGER skip_write").expect("reset");
+    }
+    writer.shutdown().await.expect("shutdown");
+    reader.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn claim_task_running_serializes_across_independent_storage_handles() {
+    let (_dir, handle_a, handle_b, seed) = paused_upload().await;
+    let task_id = seed.id;
+    let meta_key = format!("upload_state:{task_id}");
     let (ack_a, receipt_a) = tokio::sync::oneshot::channel();
     let (ack_b, receipt_b) = tokio::sync::oneshot::channel();
     let (res_a, res_b) = tokio::join!(
-        handle_a.claim_task_running_with_receipt(
-            tdl_storage::TaskClaimSpec {
-                task: cand_a,
-                restart: false,
-                precondition: tdl_storage::TaskClaimPrecondition::Matches {
-                    state: seed.state,
-                    attempt: seed.attempt,
-                    updated_at_ms: seed.updated_at_ms,
-                },
-                part_header_crc32: None,
-                metadata_update: Some((meta_key.clone(), Some("{\"file_id\":2}".to_string()))),
-                now_ms: 200,
-            },
-            Some(ack_a)
-        ),
-        handle_b.claim_task_running_with_receipt(
-            tdl_storage::TaskClaimSpec {
-                task: cand_b,
-                restart: false,
-                precondition: tdl_storage::TaskClaimPrecondition::Matches {
-                    state: seed.state,
-                    attempt: seed.attempt,
-                    updated_at_ms: seed.updated_at_ms,
-                },
-                part_header_crc32: None,
-                metadata_update: Some((meta_key.clone(), Some("{\"file_id\":3}".to_string()))),
-                now_ms: 201,
-            },
-            Some(ack_b)
-        ),
+        handle_a.claim_task_running_with_receipt(claim(&seed, 200, 2), Some(ack_a)),
+        handle_b.claim_task_running_with_receipt(claim(&seed, 201, 3), Some(ack_b)),
     );
+    let results = [
+        (res_a.expect("claim A"), receipt_a.await, r#"{"file_id":2}"#),
+        (res_b.expect("claim B"), receipt_b.await, r#"{"file_id":3}"#),
+    ];
+    let mut winners = 0;
+    for (outcome, receipt, metadata) in results {
+        match outcome {
+            TaskClaimOutcome::Claimed { prev_state, task } => {
+                receipt.expect("winner receipt");
+                winners += 1;
+                assert_eq!(prev_state, TransferState::Paused);
+                assert_eq!(task.state, TransferState::Running);
+                assert_eq!(task.attempt, 1);
+                assert_eq!(handle_a.get_task(task_id).await.expect("read"), Some(*task));
+                assert_eq!(
+                    handle_b
+                        .get_app_metadata(&meta_key)
+                        .await
+                        .expect("metadata")
+                        .as_deref(),
+                    Some(metadata)
+                );
+            }
+            TaskClaimOutcome::AlreadyActive => assert!(receipt.is_err()),
+            other => panic!("unexpected claim result: {other:?}"),
+        }
+    }
+    assert_eq!(winners, 1);
+    handle_b.shutdown().await.expect("shutdown B");
+    handle_a.shutdown().await.expect("shutdown A");
+}
 
-    let out_a = res_a.expect("claim A");
-    let out_b = res_b.expect("claim B");
-    assert_eq!(
-        receipt_a.await.is_ok(),
-        matches!(out_a, tdl_storage::TaskClaimOutcome::Claimed { .. })
-    );
-    assert_eq!(
-        receipt_b.await.is_ok(),
-        matches!(out_b, tdl_storage::TaskClaimOutcome::Claimed { .. })
-    );
-    let (winner_meta, winner_attempt) = match (&out_a, &out_b) {
-        (
-            tdl_storage::TaskClaimOutcome::Claimed { prev_state, task },
-            tdl_storage::TaskClaimOutcome::AlreadyActive,
-        ) => {
-            assert_eq!(*prev_state, TransferState::Paused);
-            assert_eq!(task.state, TransferState::Running);
-            ("{\"file_id\":2}", task.attempt)
-        }
-        (
-            tdl_storage::TaskClaimOutcome::AlreadyActive,
-            tdl_storage::TaskClaimOutcome::Claimed { prev_state, task },
-        ) => {
-            assert_eq!(*prev_state, TransferState::Paused);
-            assert_eq!(task.state, TransferState::Running);
-            ("{\"file_id\":3}", task.attempt)
-        }
-        other => panic!("expected exactly one Claimed and one AlreadyActive, got {other:?}"),
+#[tokio::test]
+async fn stale_state_changes_and_claims_do_not_mutate_the_winning_upload() {
+    let (_dir, handle_a, handle_b, seed) = paused_upload().await;
+    let task_id = seed.id;
+    let meta_key = format!("upload_state:{task_id}");
+    let TaskClaimOutcome::Claimed { task, .. } = handle_a
+        .claim_task_running(claim(&seed, 200, 2))
+        .await
+        .expect("claim")
+    else {
+        panic!("expected initial claim");
     };
-    assert_eq!(winner_attempt, 1);
-
-    let persisted = handle_a.get_task(task_id).await.expect("get").expect("row");
-    assert_eq!(persisted.state, TransferState::Running);
-    assert_eq!(
-        handle_a
-            .get_app_metadata(&meta_key)
-            .await
-            .expect("get meta")
-            .as_deref(),
-        Some(winner_meta),
-        "loser must not overwrite winner's upload_state metadata"
-    );
-
     // Conditional state transition rejects a stale expected_from without mutating SQLite.
     let mismatch = handle_b
         .update_task_state_if(
@@ -268,19 +370,11 @@ async fn claim_task_running_serializes_across_independent_storage_handles() {
     assert!(
         matches!(
             mismatch,
-            tdl_storage::TaskStateUpdateOutcome::StateMismatch(TransferState::Running)
+            TaskStateUpdateOutcome::StateMismatch(TransferState::Running)
         ),
         "expected StateMismatch(Running), got {mismatch:?}"
     );
-    assert_eq!(
-        handle_a
-            .get_task(task_id)
-            .await
-            .expect("get")
-            .expect("row")
-            .state,
-        TransferState::Running
-    );
+    assert_eq!(handle_a.get_task(task_id).await.expect("read"), Some(*task));
 
     // Pause the task via conditional transition matching Running, then verify a claim using the
     // stale pre-claim snapshot (attempt=0, updated_at_ms=100) returns Stale without mutating.
@@ -296,40 +390,53 @@ async fn claim_task_running_serializes_across_independent_storage_handles() {
         )
         .await
         .expect("pause matching Running");
-    assert!(matches!(
-        paused,
-        tdl_storage::TaskStateUpdateOutcome::Updated(ref t) if t.state == TransferState::Paused
-    ));
-
-    let stale = handle_b
-        .claim_task_running(tdl_storage::TaskClaimSpec {
-            task: seed.clone(),
-            restart: false,
-            precondition: tdl_storage::TaskClaimPrecondition::Matches {
-                state: TransferState::Paused,
-                attempt: 0,
-                updated_at_ms: 100,
-            },
-            part_header_crc32: None,
-            metadata_update: Some((meta_key.clone(), Some("{\"file_id\":999}".to_string()))),
-            now_ms: 270,
-        })
-        .await
-        .expect("stale claim");
-    assert!(
-        matches!(stale, tdl_storage::TaskClaimOutcome::Stale),
-        "expected Stale, got {stale:?}"
-    );
+    let TaskStateUpdateOutcome::Updated(row) = paused else {
+        panic!("expected pause")
+    };
+    assert_eq!(row.state, TransferState::Paused);
+    // Check each part of the version independently as well as a fully stale snapshot.
+    let version = |state, attempt, updated_at_ms| TaskClaimPrecondition::Matches {
+        state,
+        attempt,
+        updated_at_ms,
+    };
+    for precondition in [
+        TaskClaimPrecondition::Absent,
+        TaskClaimPrecondition::for_resume(Some(&seed)),
+        version(TransferState::Queued, row.attempt, row.updated_at_ms),
+        version(row.state, seed.attempt, row.updated_at_ms),
+        version(row.state, row.attempt, seed.updated_at_ms),
+    ] {
+        let stale = handle_b
+            .claim_task_running(TaskClaimSpec {
+                precondition,
+                ..claim(&seed, 270, 999)
+            })
+            .await
+            .expect("stale claim");
+        assert!(
+            matches!(stale, TaskClaimOutcome::Stale),
+            "{precondition:?}: {stale:?}"
+        );
+    }
     assert_eq!(
         handle_a
             .get_app_metadata(&meta_key)
             .await
-            .expect("get meta")
+            .expect("metadata")
             .as_deref(),
-        Some(winner_meta),
-        "stale claim must not overwrite persisted upload_state"
+        Some(r#"{"file_id":2}"#)
     );
+    assert_eq!(handle_b.get_task(task_id).await.expect("read"), Some(*row));
+    handle_b.shutdown().await.expect("shutdown B");
+    handle_a.shutdown().await.expect("shutdown A");
+}
 
+#[tokio::test]
+async fn cancel_clears_upload_metadata_and_restart_preserves_creation_time() {
+    let (_dir, handle_a, handle_b, seed) = paused_upload().await;
+    let task_id = seed.id;
+    let meta_key = format!("upload_state:{task_id}");
     // Terminal upload transition deletes `upload_state:{id}` atomically inside the same tx.
     let canceled = handle_a
         .update_task_state_if(
@@ -345,7 +452,7 @@ async fn claim_task_running_serializes_across_independent_storage_handles() {
         .expect("cancel matching Paused");
     assert!(matches!(
         canceled,
-        tdl_storage::TaskStateUpdateOutcome::Updated(ref t) if t.state == TransferState::Canceled
+        TaskStateUpdateOutcome::Updated(ref t) if t.state == TransferState::Canceled
     ));
     assert_eq!(
         handle_a
@@ -360,17 +467,17 @@ async fn claim_task_running_serializes_across_independent_storage_handles() {
     let mut restart_seed = seed.clone();
     restart_seed.created_at_ms = 999;
     let restarted = handle_b
-        .claim_task_running(tdl_storage::TaskClaimSpec {
+        .claim_task_running(TaskClaimSpec {
             task: restart_seed,
             restart: true,
-            precondition: tdl_storage::TaskClaimPrecondition::Any,
+            precondition: TaskClaimPrecondition::Any,
             part_header_crc32: None,
             metadata_update: None,
             now_ms: 300,
         })
         .await
         .expect("restart claim");
-    let tdl_storage::TaskClaimOutcome::Claimed {
+    let TaskClaimOutcome::Claimed {
         task: restarted, ..
     } = restarted
     else {

@@ -6,13 +6,15 @@ use tdl_protocol::SnapshotUpdatesState;
 
 use super::tasks::ensure_namespace_in_tx;
 use super::{
-    OverlayMap, PreparedNamespaceImport, PreparedSessionMeta, SeqGuard, with_immediate_tx,
+    OverlayMap, PreparedSession, SeqGuard, SessionWrite, require_one_row, with_immediate_tx,
 };
 use crate::error::StorageError;
+use crate::models::SessionRevision;
 use crate::models::{
     CachedPeerRecord, DcEndpointRecord, NamespaceRecord, peer_kind_to_str, revision_key,
 };
 use crate::queries::query_namespace;
+use crate::secrets::PriorAuthKeys;
 
 fn upsert_namespace_profile_in_tx(
     tx: &Connection,
@@ -48,7 +50,8 @@ fn upsert_namespace_profile_in_tx(
         rec.secret_ref,
         rec.created_at_ms,
         rec.updated_at_ms,
-    ])?;
+    ])
+    .and_then(require_one_row)?;
     Ok(())
 }
 
@@ -236,7 +239,8 @@ fn upsert_peers_in_tx(
             p.phone,
             p.contacts_hash,
             now_ms,
-        ])?;
+        ])
+        .and_then(require_one_row)?;
     }
     Ok(())
 }
@@ -284,7 +288,8 @@ fn save_dc_endpoints_in_tx(
             ep.media_only_addr,
             ep.cdn_addr,
             now_ms,
-        ])?;
+        ])
+        .and_then(require_one_row)?;
     }
     Ok(())
 }
@@ -325,7 +330,8 @@ fn save_updates_state_in_tx(
             state.date,
             state.seq,
             now_ms
-        ])?;
+        ])
+        .and_then(require_one_row)?;
     }
     {
         let mut del =
@@ -337,7 +343,8 @@ fn save_updates_state_in_tx(
          VALUES (?1, ?2, ?3, ?4);",
     )?;
     for ch in &state.channels {
-        stmt.execute(params![ns.as_str(), ch.id, ch.pts, now_ms])?;
+        stmt.execute(params![ns.as_str(), ch.id, ch.pts, now_ms])
+            .and_then(require_one_row)?;
     }
     Ok(())
 }
@@ -348,15 +355,10 @@ pub(crate) fn save_app_metadata_tx(
     now_ms: i64,
 ) -> Result<(), StorageError> {
     with_immediate_tx(conn, |tx| {
-        let mut stmt = tx.prepare_cached(
-            "INSERT INTO app_metadata (key, value_json, updated_at_ms)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(key) DO UPDATE SET
-                 value_json = excluded.value_json,
-                 updated_at_ms = excluded.updated_at_ms;",
-        )?;
+        let mut stmt = tx.prepare_cached(super::APP_METADATA_UPSERT_SQL)?;
         for (key, value_json) in entries {
-            stmt.execute(params![key, value_json, now_ms])?;
+            stmt.execute(params![key, value_json, now_ms])
+                .and_then(require_one_row)?;
         }
         Ok(())
     })
@@ -369,109 +371,59 @@ pub(crate) fn delete_app_metadata_tx(conn: &mut Connection, key: &str) -> Result
     Ok(())
 }
 
-fn advance_revision(tx: &Connection, ns: &Namespace, now_ms: i64) -> Result<(), StorageError> {
-    // Timestamps can coincide, and restoring the same user can still replace their session.
-    tx.prepare_cached(
-        "INSERT OR REPLACE INTO app_metadata (key, value_json, updated_at_ms)
-         VALUES (?1, ?2, ?3)",
-    )?
-    .execute(params![
-        revision_key(ns),
-        format!("\"{}\"", TransferId::new()),
-        now_ms
-    ])?;
-    Ok(())
-}
-
-fn save_session_split_in_tx(
+fn save_session_in_tx(
     tx: &Connection,
-    ns: &Namespace,
-    session: &PreparedSessionMeta,
-    peers: &[CachedPeerRecord],
-    now_ms: i64,
-) -> Result<(), StorageError> {
-    let existing = query_namespace(tx, ns.as_str())?;
-    let replace_profile = session.mode != super::SessionWrite::Refresh;
-    session.mode.check_occupied(
-        ns,
-        existing.as_ref().is_some_and(|rec| rec.user_id.is_some()),
-    )?;
-    let (rec, purge_stale_peers, purge_transfers, purge_upload_state) = match existing {
-        Some(prev) => {
-            let user_changed = session.user_id.is_some() && prev.user_id != session.user_id;
-            let switched_account = prev.user_id.is_some() && user_changed;
-            let unknown_or_switched_owner = prev.user_id.is_none()
-                || session.user_id.is_none()
-                || prev.user_id != session.user_id;
-            let auth_keys_changed = session.auth_keys_replaced
-                || (prev.secret_ref.is_some() && !session.preserved_prior_auth_keys);
-            let unverified_anonymous_takeover =
-                session.user_id.is_none() && !session.preserved_prior_auth_keys;
-            let replaced_unknown_owner =
-                (auth_keys_changed && unknown_or_switched_owner) || unverified_anonymous_takeover;
-            let purge_idem = switched_account
-                || ((replace_profile || auth_keys_changed) && unknown_or_switched_owner)
-                || unverified_anonymous_takeover;
-            let purge_state = purge_idem || replace_profile || auth_keys_changed;
-            let (username, first_name, last_name, is_bot) = if replace_profile {
-                (
-                    session.username.clone(),
-                    session.first_name.clone(),
-                    session.last_name.clone(),
-                    session.is_bot,
-                )
-            } else if user_changed || replaced_unknown_owner {
-                (None, None, None, false)
-            } else {
-                (prev.username, prev.first_name, prev.last_name, prev.is_bot)
-            };
-            (
-                NamespaceRecord {
-                    namespace: ns.clone(),
-                    app_kind: session.app_kind.clone(),
-                    api_id: session.api_id,
-                    home_dc: session.home_dc,
-                    user_id: if replace_profile || replaced_unknown_owner {
-                        session.user_id
-                    } else {
-                        session.user_id.or(prev.user_id)
-                    },
-                    username,
-                    first_name,
-                    last_name,
-                    is_bot,
-                    secret_ref: Some(session.secret_ref.clone()),
-                    created_at_ms: prev.created_at_ms,
-                    updated_at_ms: now_ms,
-                },
-                user_changed || replace_profile || replaced_unknown_owner,
-                purge_idem,
-                purge_state,
-            )
-        }
-        None => {
-            let mut rec = NamespaceRecord::new(
-                ns.clone(),
-                session.app_kind.clone(),
-                session.api_id,
-                session.home_dc,
-                now_ms,
-            );
-            rec.user_id = session.user_id;
-            rec.username = session.username.clone();
-            rec.first_name = session.first_name.clone();
-            rec.last_name = session.last_name.clone();
-            rec.is_bot = session.is_bot;
-            rec.secret_ref = Some(session.secret_ref.clone());
-            (rec, false, false, false)
-        }
-    };
+    session: PreparedSession,
+) -> Result<SessionRevision, StorageError> {
+    let mut record = session.record;
+    let ns = &record.namespace;
+    let now_ms = record.updated_at_ms;
+    let mut purge_peers = record.secret_ref.is_none();
+    let mut purge_transfers = false;
+    let mut purge_upload_state = false;
+    if let Some(prev) = query_namespace(tx, ns.as_str())? {
+        session.mode.check_occupied(ns, prev.user_id.is_some())?;
+        record.created_at_ms = prev.created_at_ms;
+        let user_changed = record.user_id.is_some() && prev.user_id != record.user_id;
+        let switched_account = prev.user_id.is_some() && user_changed;
+        let same_owner = prev.user_id.is_some() && prev.user_id == record.user_id;
+        let preserved = session.prior_keys == PriorAuthKeys::Preserved;
+        let keys_changed = session.prior_keys == PriorAuthKeys::Replaced
+            || (prev.secret_ref.is_some() && !preserved);
+        let unverified = record.user_id.is_none() && !preserved;
+        let replace_profile =
+            session.mode != SessionWrite::Refresh || (keys_changed && !same_owner) || unverified;
 
-    upsert_namespace_profile_in_tx(tx, &rec)?;
-    advance_revision(tx, ns, now_ms)?;
+        // Only a continuous refresh can inherit the old profile and peer cache.
+        purge_peers = replace_profile || user_changed;
+        if !purge_peers {
+            record.user_id = prev.user_id;
+            record.username = prev.username;
+            record.first_name = prev.first_name;
+            record.last_name = prev.last_name;
+            record.is_bot = prev.is_bot;
+        }
+
+        // Key rotation invalidates unfinished uploads. A new or unverified
+        // owner must also lose the prior account's tasks and delivery receipts.
+        purge_transfers = switched_account || (replace_profile && !same_owner);
+        purge_upload_state = replace_profile || keys_changed;
+    }
+
+    upsert_namespace_profile_in_tx(tx, &record)?;
+    // Return the exact revision committed by this writer, without a fallible
+    // second read after the transaction has already succeeded.
+    let revision = format!("\"{}\"", TransferId::new());
+    tx.prepare_cached(super::APP_METADATA_UPSERT_SQL)?
+        .execute(params![revision_key(ns), revision, now_ms])
+        .and_then(require_one_row)?;
     save_dc_endpoints_in_tx(tx, ns, &session.dc_endpoints, now_ms)?;
-    save_updates_state_in_tx(tx, ns, &session.updates_state, now_ms)?;
-    if purge_stale_peers {
+    if let Some(state) = session.updates_state {
+        save_updates_state_in_tx(tx, ns, &state, now_ms)?;
+    } else {
+        delete_updates_state_in_tx(tx, ns)?;
+    }
+    if purge_peers {
         delete_peers_in_tx(tx, ns)?;
     }
     if purge_transfers {
@@ -479,63 +431,27 @@ fn save_session_split_in_tx(
     } else if purge_upload_state {
         delete_namespace_upload_state_in_tx(tx, ns)?;
     }
-    upsert_peers_in_tx(tx, ns, peers, now_ms)?;
-    Ok(())
+    upsert_peers_in_tx(tx, ns, &session.peers, now_ms)?;
+    Ok(SessionRevision {
+        namespace: record.namespace,
+        value: Some(revision),
+    })
 }
 
 pub(crate) fn save_session_split_tx(
     conn: &mut Connection,
-    ns: &Namespace,
-    session: &PreparedSessionMeta,
-    peers: &[CachedPeerRecord],
-    now_ms: i64,
-) -> Result<(), StorageError> {
-    with_immediate_tx(conn, |tx| {
-        save_session_split_in_tx(tx, ns, session, peers, now_ms)
-    })
+    session: PreparedSession,
+) -> Result<SessionRevision, StorageError> {
+    with_immediate_tx(conn, |tx| save_session_in_tx(tx, session))
 }
 
 pub(crate) fn import_prepared_tx(
     conn: &mut Connection,
-    items: Vec<PreparedNamespaceImport>,
-    now_ms: i64,
+    items: Vec<PreparedSession>,
 ) -> Result<(), StorageError> {
     with_immediate_tx(conn, |tx| {
         for item in items {
-            match item {
-                PreparedNamespaceImport::WithSession {
-                    namespace,
-                    session,
-                    peers,
-                } => save_session_split_in_tx(tx, &namespace, &session, &peers, now_ms)?,
-                PreparedNamespaceImport::WithoutSession {
-                    mut record,
-                    dc_endpoints,
-                    peers,
-                    updates_state,
-                } => {
-                    let ns = &record.namespace;
-                    let existing = query_namespace(tx, ns.as_str())?;
-                    record.created_at_ms = existing.as_ref().map_or(now_ms, |p| p.created_at_ms);
-                    upsert_namespace_profile_in_tx(tx, &record)?;
-                    advance_revision(tx, ns, now_ms)?;
-                    save_dc_endpoints_in_tx(tx, ns, &dc_endpoints, now_ms)?;
-                    delete_peers_in_tx(tx, ns)?;
-                    if let Some(prev) = existing {
-                        if prev.user_id.is_none() || prev.user_id != record.user_id {
-                            delete_namespace_transfers_in_tx(tx, ns)?;
-                        } else {
-                            delete_namespace_upload_state_in_tx(tx, ns)?;
-                        }
-                    }
-                    upsert_peers_in_tx(tx, ns, &peers, now_ms)?;
-                    if let Some(ref state) = updates_state {
-                        save_updates_state_in_tx(tx, ns, state, now_ms)?;
-                    } else {
-                        delete_updates_state_in_tx(tx, ns)?;
-                    }
-                }
-            }
+            save_session_in_tx(tx, item)?;
         }
         Ok(())
     })

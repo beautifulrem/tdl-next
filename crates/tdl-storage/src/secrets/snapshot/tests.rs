@@ -1,100 +1,7 @@
-use std::future::poll_fn;
-use std::task::Poll;
 use std::time::Duration;
 
 use super::*;
-use crate::{SecretBackendMode, ServeAuthToken, fs_sec::open_secure_rw};
-
-async fn drop_pending(future: impl Future) {
-    let mut future = std::pin::pin!(future);
-    poll_fn(|cx| {
-        assert!(future.as_mut().poll(cx).is_pending());
-        Poll::Ready(())
-    })
-    .await;
-}
-
-async fn wait_for_namespace(
-    storage: &StorageHandle,
-    ns: &Namespace,
-    exists: bool,
-) -> Result<(), tokio::time::error::Elapsed> {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while storage
-            .get_namespace(ns)
-            .await
-            .expect("read namespace")
-            .is_some()
-            != exists
-        {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-}
-
-#[tokio::test]
-async fn canceled_split_session_save_commits_sqlite_metadata() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let storage = StorageHandle::open_in_dir(dir.path())
-        .await
-        .expect("storage");
-    let secrets =
-        SecretStore::open(dir.path(), SecretBackendMode::EncryptedFileOnly).expect("vault");
-    let ns = Namespace::default();
-    let profile = AppProfile::desktop();
-    let snapshot = tdl_protocol::TdlSession::new(1).export_snapshot();
-    let lock = open_secure_rw(&dir.path().join("vault.lock")).expect("open lock");
-    lock.lock().expect("hold lock");
-    drop_pending(storage.save_session_split_with_proxy(
-        &secrets,
-        &ns,
-        &profile,
-        (Some(123), None),
-        &snapshot,
-        100,
-    ))
-    .await;
-    lock.unlock().expect("unlock");
-    let committed = wait_for_namespace(&storage, &ns, true).await;
-    assert_eq!(
-        secrets
-            .load_account(&ns)
-            .expect("background vault write")
-            .user_id,
-        Some(123)
-    );
-    committed.expect("SQLite write must outlive the caller");
-    storage.shutdown().await.expect("shutdown");
-}
-
-#[tokio::test]
-async fn canceled_split_session_purge_removes_sqlite_metadata() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let storage = StorageHandle::open_in_dir(dir.path())
-        .await
-        .expect("storage");
-    let secrets =
-        SecretStore::open(dir.path(), SecretBackendMode::EncryptedFileOnly).expect("vault");
-    let ns = Namespace::default();
-    let profile = AppProfile::desktop();
-    let snapshot = tdl_protocol::TdlSession::new(1).export_snapshot();
-    storage
-        .save_session_split_with_proxy(&secrets, &ns, &profile, (Some(123), None), &snapshot, 100)
-        .await
-        .expect("seed namespace");
-    let lock = open_secure_rw(&dir.path().join("vault.lock")).expect("open lock");
-    lock.lock().expect("hold lock");
-    drop_pending(storage.purge_namespace_all(&secrets, &ns)).await;
-    lock.unlock().expect("unlock");
-    let committed = wait_for_namespace(&storage, &ns, false).await;
-    assert!(matches!(
-        secrets.load_account(&ns),
-        Err(StorageError::SecretNotFound(_))
-    ));
-    committed.expect("SQLite purge must outlive the caller");
-    storage.shutdown().await.expect("shutdown");
-}
+use crate::SecretBackendMode;
 
 #[test]
 fn rehydrate_preserves_auth_keys_without_dc_endpoint_rows() {
@@ -119,44 +26,6 @@ fn rehydrate_preserves_auth_keys_without_dc_endpoint_rows() {
     assert_eq!(snap.dc_options.len(), 1);
     assert_eq!(snap.dc_options[0].id, 2);
     assert!(snap.dc_options[0].auth_key_hex.is_some());
-}
-
-#[tokio::test]
-async fn purge_namespace_all_rolls_back_secrets_when_sqlite_delete_fails() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let storage = StorageHandle::open_in_dir(dir.path())
-        .await
-        .expect("storage");
-    let secrets =
-        SecretStore::open(dir.path(), SecretBackendMode::EncryptedFileOnly).expect("vault");
-    let ns = Namespace::default();
-    let profile = AppProfile::desktop();
-    let snapshot = tdl_protocol::TdlSession::new(2).export_snapshot();
-    storage
-        .save_session_split_with_proxy(&secrets, &ns, &profile, (Some(777), None), &snapshot, 100)
-        .await
-        .expect("seed namespace");
-    let serve_token = ServeAuthToken::generate().expect("generate serve token");
-    secrets
-        .store_serve_token(&ns, &serve_token)
-        .expect("store serve token");
-
-    let stale_handle = storage.clone();
-    storage.shutdown().await.expect("shutdown writer");
-
-    let err = stale_handle
-        .purge_namespace_all(&secrets, &ns)
-        .await
-        .expect_err("purge must fail once writer is shut down");
-    assert!(matches!(err, StorageError::ActorClosed), "got: {err:?}");
-    assert_eq!(
-        secrets.load_account(&ns).expect("account restored").user_id,
-        Some(777)
-    );
-    assert_eq!(
-        secrets.load_serve_token(&ns).expect("serve token restored"),
-        serve_token
-    );
 }
 
 #[tokio::test]

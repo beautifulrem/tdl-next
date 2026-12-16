@@ -9,9 +9,8 @@ use tdl_protocol::{
     PeerIdKind, SessionSnapshot, SnapshotDcOption, SnapshotPeer, SnapshotUpdatesState,
 };
 use tdl_storage::{
-    AccountCredentials, BACKUP_BUNDLE_VERSION, BackupManager, BackupOptions, CachedPeerRecord,
-    NamespaceBackupBundle, NamespaceBackupEntry, SecretBackendMode, SecretStore, StorageError,
-    StorageHandle,
+    AccountCredentials, BackupManager, BackupOptions, CachedPeerRecord, SecretBackendMode,
+    SecretStore, StorageError, StorageHandle,
 };
 use tempfile::tempdir;
 use zeroize::Zeroizing;
@@ -42,8 +41,22 @@ fn has_updates_state(db_path: &std::path::Path, ns: &Namespace) -> bool {
     .is_ok()
 }
 
-fn synthetic_auth_key(byte: u8) -> Zeroizing<[u8; 256]> {
-    Zeroizing::new([byte; 256])
+use super::common::{bundle, desktop_entry, open_stores, synthetic_auth_key};
+
+fn snapshot(seed: u8) -> SessionSnapshot {
+    SessionSnapshot {
+        home_dc: 2,
+        dc_options: vec![SnapshotDcOption {
+            id: 2,
+            ipv4: SocketAddrV4::new(Ipv4Addr::new(149, 154, 167, 51), 443),
+            ipv6: SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0),
+            auth_key_hex: Some(tdl_protocol::encode_hex_lower(&[seed; 256])),
+        }],
+        updates_state: SnapshotUpdatesState::default(),
+        peers: Vec::new(),
+        media_only_endpoints: Default::default(),
+        cdn_endpoints: Default::default(),
+    }
 }
 
 #[test]
@@ -114,27 +127,10 @@ async fn import_bundle_and_save_session_split_roll_back_secrets_on_a_closed_writ
     let dir1 = tmp.path().join("store1");
     let dir2 = tmp.path().join("store2");
 
-    let storage1 = StorageHandle::open_in_dir(&dir1).await.expect("open1");
-    let secrets1 = SecretStore::open(&dir1, SecretBackendMode::EncryptedFileOnly).expect("sec1");
+    let (storage1, secrets1) = open_stores(&dir1).await;
 
     let ns_existing = Namespace::new("existing_ns").expect("ns");
-    let old_key_hex: String = synthetic_auth_key(0x11)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    let old_snapshot = SessionSnapshot {
-        home_dc: 2,
-        dc_options: vec![SnapshotDcOption {
-            id: 2,
-            ipv4: SocketAddrV4::new(Ipv4Addr::new(149, 154, 167, 51), 443),
-            ipv6: SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0),
-            auth_key_hex: Some(old_key_hex.clone()),
-        }],
-        updates_state: SnapshotUpdatesState::default(),
-        peers: Vec::new(),
-        media_only_endpoints: Default::default(),
-        cdn_endpoints: Default::default(),
-    };
+    let old_snapshot = snapshot(0x11);
     let custom_profile = AppProfile::custom(99_999, "my_custom_hash_secret").expect("custom");
     storage1
         .save_session_split_with_proxy(
@@ -149,12 +145,11 @@ async fn import_bundle_and_save_session_split_roll_back_secrets_on_a_closed_writ
         .expect("save initial custom session");
 
     // Seed store 2 with the custom profile through a bundle import (the backup round trip
-    // itself is pinned by secrets_backup_tests::native_backup_recover_multi_dc_custom_profile_encrypted_and_rollback).
+    // itself is covered by the archive tests).
     let exported = BackupManager::export_bundle(&storage1, &secrets1)
         .await
         .expect("export custom profile");
-    let storage2 = StorageHandle::open_in_dir(&dir2).await.expect("open2");
-    let secrets2 = SecretStore::open(&dir2, SecretBackendMode::EncryptedFileOnly).expect("sec2");
+    let (storage2, secrets2) = open_stores(&dir2).await;
     BackupManager::import_bundle(&storage2, &secrets2, &exported, 2000)
         .await
         .expect("import custom profile");
@@ -237,22 +232,9 @@ async fn contacts_hash_does_not_inject_zero_id_peer_and_roundtrips_via_export() 
     let tmp = tempdir().expect("tempdir");
     let dir1 = tmp.path().join("s1");
     let dir2 = tmp.path().join("s2");
-    let storage = StorageHandle::open_in_dir(&dir1).await.expect("open");
-    let secrets = SecretStore::open(&dir1, SecretBackendMode::EncryptedFileOnly).expect("secrets");
+    let (storage, secrets) = open_stores(&dir1).await;
 
-    let auth_key_hex: String = synthetic_auth_key(0x5A)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
     let base_snap = SessionSnapshot {
-        home_dc: 2,
-        dc_options: vec![SnapshotDcOption {
-            id: 2,
-            ipv4: SocketAddrV4::new(Ipv4Addr::new(149, 154, 167, 51), 443),
-            ipv6: SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0),
-            auth_key_hex: Some(auth_key_hex),
-        }],
-        updates_state: SnapshotUpdatesState::default(),
         peers: vec![SnapshotPeer {
             id: 42_000,
             kind: PeerIdKind::User,
@@ -260,8 +242,7 @@ async fn contacts_hash_does_not_inject_zero_id_peer_and_roundtrips_via_export() 
             bot: None,
             is_self: None,
         }],
-        media_only_endpoints: Default::default(),
-        cdn_endpoints: Default::default(),
+        ..snapshot(0x5A)
     };
 
     let ns = Namespace::default();
@@ -325,8 +306,7 @@ async fn contacts_hash_does_not_inject_zero_id_peer_and_roundtrips_via_export() 
     let exported = BackupManager::export_bundle(&storage, &secrets)
         .await
         .expect("export");
-    let storage2 = StorageHandle::open_in_dir(&dir2).await.expect("open2");
-    let secrets2 = SecretStore::open(&dir2, SecretBackendMode::EncryptedFileOnly).expect("sec2");
+    let (storage2, secrets2) = open_stores(&dir2).await;
     BackupManager::import_bundle(&storage2, &secrets2, &exported, 2000)
         .await
         .expect("import");
@@ -394,22 +374,10 @@ async fn profile_backfill_cannot_recreate_or_overwrite_an_account() {
 async fn user_switch_and_secretless_recover_purge_stale_peers_secrets_and_updates() {
     let tmp = tempdir().expect("tempdir");
     let dir = tmp.path().join("store");
-    let storage = StorageHandle::open_in_dir(&dir).await.expect("open");
-    let secrets = SecretStore::open(&dir, SecretBackendMode::EncryptedFileOnly).expect("secrets");
+    let (storage, secrets) = open_stores(&dir).await;
     let ns = Namespace::new("shared_ns").expect("ns");
 
-    let key1_hex: String = synthetic_auth_key(0x21)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
     let snap_u1 = SessionSnapshot {
-        home_dc: 2,
-        dc_options: vec![SnapshotDcOption {
-            id: 2,
-            ipv4: SocketAddrV4::new(Ipv4Addr::new(149, 154, 167, 51), 443),
-            ipv6: SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0),
-            auth_key_hex: Some(key1_hex),
-        }],
         updates_state: SnapshotUpdatesState {
             pts: 55,
             qts: 1,
@@ -424,8 +392,7 @@ async fn user_switch_and_secretless_recover_purge_stale_peers_secrets_and_update
             bot: Some(false),
             is_self: Some(true),
         }],
-        media_only_endpoints: Default::default(),
-        cdn_endpoints: Default::default(),
+        ..snapshot(0x21)
     };
 
     storage
@@ -496,10 +463,7 @@ async fn user_switch_and_secretless_recover_purge_stale_peers_secrets_and_update
     );
 
     // Logging a different user_id (2002) into the same namespace must purge user 1001's peers.
-    let key2_hex: String = synthetic_auth_key(0x32)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+
     let snap_u2 = SessionSnapshot {
         peers: vec![SnapshotPeer {
             id: 2002,
@@ -508,13 +472,8 @@ async fn user_switch_and_secretless_recover_purge_stale_peers_secrets_and_update
             bot: Some(false),
             is_self: Some(true),
         }],
-        dc_options: vec![SnapshotDcOption {
-            id: 2,
-            ipv4: SocketAddrV4::new(Ipv4Addr::new(149, 154, 167, 51), 443),
-            ipv6: SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0),
-            auth_key_hex: Some(key2_hex),
-        }],
-        ..snap_u1
+        updates_state: snap_u1.updates_state,
+        ..snapshot(0x32)
     };
     storage
         .save_session_split_with_proxy(
@@ -557,28 +516,7 @@ async fn user_switch_and_secretless_recover_purge_stale_peers_secrets_and_update
 
     // Importing a metadata-only (has_secrets == false) backup entry for `ns` must purge
     // pre-existing SecretStore credentials, peer_cache, and updates_state.
-    let secretless_bundle = NamespaceBackupBundle {
-        version: BACKUP_BUNDLE_VERSION,
-        namespaces: BTreeMap::from([(
-            "shared_ns".to_string(),
-            NamespaceBackupEntry {
-                app_kind: "desktop".to_string(),
-                api_id: Some(2040),
-                app_hash: None,
-                proxy_password: None,
-                home_dc: 2,
-                user_id: None,
-                username: None,
-                first_name: None,
-                last_name: None,
-                is_bot: false,
-                dc_auth_keys_b64: BTreeMap::new(),
-                dc_endpoints: Vec::new(),
-                updates_state: None,
-                peers: Vec::new(),
-            },
-        )]),
-    };
+    let secretless_bundle = bundle(ns.as_str(), desktop_entry());
     BackupManager::import_bundle(&storage, &secrets, &secretless_bundle, 300)
         .await
         .expect("import secretless bundle");
@@ -625,28 +563,11 @@ fn oversized_encrypted_backup_returns_backup_too_large_instead_of_auth_failed() 
         });
     }
 
-    let bundle = NamespaceBackupBundle {
-        version: BACKUP_BUNDLE_VERSION,
-        namespaces: BTreeMap::from([(
-            "default".to_string(),
-            NamespaceBackupEntry {
-                app_kind: "builtin".to_string(),
-                api_id: None,
-                app_hash: None,
-                proxy_password: None,
-                home_dc: 2,
-                user_id: None,
-                username: None,
-                first_name: None,
-                last_name: None,
-                is_bot: false,
-                dc_auth_keys_b64: BTreeMap::new(),
-                dc_endpoints: Vec::new(),
-                updates_state: None,
-                peers,
-            },
-        )]),
-    };
+    let mut entry = desktop_entry();
+    entry.app_kind = "builtin".into();
+    entry.api_id = None;
+    entry.peers = peers;
+    let bundle = bundle("default", entry);
 
     let enc_path = tmp.path().join("big.backup.tdln.enc");
     BackupManager::write_backup(
@@ -667,185 +588,6 @@ fn oversized_encrypted_backup_returns_backup_too_large_instead_of_auth_failed() 
     );
 }
 
-#[tokio::test]
-async fn mark_chunk_done_resize_syncs_tasks_total_size_across_overlay_flush_and_reconcile() {
-    let tmp = tempdir().expect("tempdir");
-    let dir = tmp.path().join("store");
-    let storage = StorageHandle::open_in_dir(&dir).await.expect("open");
-    let ns = Namespace::new("resize_ns").expect("ns");
-    let id = TransferId::new();
-    let task = TransferTask {
-        id,
-        namespace: ns.clone(),
-        kind: TransferKind::Download,
-        state: TransferState::Running,
-        media: None,
-        destination: Some(tmp.path().join("grow.bin")),
-        staging_path: Some(tmp.path().join("grow.bin.part")),
-        bitmap: ChunkBitmap::new(0),
-        created_at_ms: 100,
-        updated_at_ms: 100,
-        rate_limit_until_ms: None,
-        attempt: 0,
-        last_error: None,
-    };
-    storage.upsert_task(&task).await.expect("upsert");
-
-    // Mark a chunk whose total_size grew beyond the initial task total_size (0 -> 8192).
-    storage
-        .mark_chunk_done(id, 8192, 0, 8192, Some(0x1234_5678), 200)
-        .await
-        .expect("mark_chunk_done");
-
-    // Pre-flush read must see the resized overlay bitmap rather than dropping it.
-    let pre_flush = storage
-        .get_task(id)
-        .await
-        .expect("pre-flush get_task")
-        .expect("task present");
-    assert_eq!(pre_flush.bitmap.total_size(), 8192);
-    assert_eq!(pre_flush.bitmap.completed_bytes(), 8192);
-
-    // Flush must update both chunk_bitmaps.total_size and tasks.total_size atomically.
-    storage.flush().await.expect("flush");
-    let post_flush = storage
-        .get_task(id)
-        .await
-        .expect("post-flush get_task")
-        .expect("task present");
-    assert_eq!(post_flush.bitmap.total_size(), 8192);
-    assert_eq!(post_flush.bitmap.completed_bytes(), 8192);
-
-    // Startup reconciliation must also parse the task without InvalidChunkSpec errors.
-    let report = storage
-        .reconcile_on_startup(300)
-        .await
-        .expect("reconcile_on_startup");
-    assert_eq!(report.paused_interrupted, vec![id]);
-
-    storage.shutdown().await.expect("shutdown");
-}
-
-#[tokio::test]
-async fn download_checksum_bounds_are_checked_before_queuing_progress() {
-    let tmp = tempdir().expect("tempdir");
-    let storage = StorageHandle::open_in_dir(tmp.path()).await.expect("open");
-    let max = tdl_protocol::MAX_DOWNLOAD_CHUNK_SIZE as usize;
-    let bytes = vec![7; max * 2];
-    let size = bytes.len() as u64;
-    let task = TransferTask::new(Namespace::default(), TransferKind::Download, size, 100);
-    storage.upsert_task(&task).await.expect("upsert");
-    let part = tmp.path().join("download.part");
-    std::fs::write(&part, &bytes).expect("stage");
-    for (offset, len) in [
-        (0, 0),
-        (0, max + 1),
-        (0, max * 2),
-        (size - 1, 2),
-        (u64::MAX, 1),
-    ] {
-        let result = storage
-            .mark_download_chunk_done(task.id, size, offset, &bytes[..len], None, 101)
-            .await;
-        assert!(
-            matches!(
-                result,
-                Err(StorageError::Domain(tdl_core::CoreError::InvalidChunkSpec(
-                    _
-                )))
-            ),
-            "offset={offset}, len={len}: {result:?}"
-        );
-    }
-    assert_eq!(storage.metrics().pending_overlay_bitmaps, 0);
-    storage.flush().await.expect("flush");
-    assert!(
-        storage
-            .list_app_metadata_prefix("download_crc:")
-            .await
-            .expect("checks")
-            .is_empty()
-    );
-
-    for (offset, len) in [(0, max), (size - 1, 1)] {
-        storage
-            .mark_download_chunk_done(task.id, size, offset, &bytes[..len], None, 102)
-            .await
-            .expect("valid chunk");
-    }
-    storage.flush().await.expect("flush");
-    let bitmap = storage
-        .get_task(task.id)
-        .await
-        .expect("task")
-        .expect("present")
-        .bitmap;
-    let valid = storage
-        .verify_download_chunks(task.id, part, bitmap)
-        .await
-        .expect("verify");
-    assert_eq!(valid.completed_bytes(), max as u64 + 1);
-    storage.shutdown().await.expect("shutdown");
-}
-
-#[tokio::test]
-async fn reconcile_checks_the_entire_file_after_a_rename_and_releases_checksums() {
-    let tmp = tempdir().expect("tempdir");
-    let storage = StorageHandle::open_in_dir(tmp.path()).await.expect("open");
-    let mut ids = Vec::new();
-    let bytes = vec![7; 8192];
-    for corrupt in [false, true] {
-        let mut task = TransferTask::new(Namespace::default(), TransferKind::Download, 8192, 100);
-        task.state = TransferState::Running;
-        let dest = tmp.path().join(task.id.to_string());
-        task.staging_path = Some(dest.with_extension("part"));
-        task.destination = Some(dest.clone());
-        storage.upsert_task(&task).await.expect("upsert");
-        for offset in [4096, 0] {
-            storage
-                .mark_download_chunk_done(
-                    task.id,
-                    8192,
-                    offset,
-                    &bytes[..4096],
-                    (offset == 0).then(|| tdl_storage::compute_part_header_crc32(&bytes)),
-                    101,
-                )
-                .await
-                .expect("record download");
-        }
-        let mut published = bytes.clone();
-        if corrupt {
-            published[6000] ^= 1;
-        }
-        std::fs::write(dest, published).expect("publish");
-        ids.push(task.id);
-    }
-    storage.flush().await.expect("flush");
-    assert_eq!(
-        storage
-            .list_app_metadata_prefix("download_crc:")
-            .await
-            .expect("checks")
-            .len(),
-        4
-    );
-    storage.shutdown().await.expect("shutdown");
-    let storage = StorageHandle::open_in_dir(tmp.path())
-        .await
-        .expect("reopen");
-    let report = storage.reconcile_on_startup(102).await.expect("reconcile");
-    assert_eq!(report.finalized_completed, [ids[0]]);
-    assert_eq!(report.bitmaps_reset, [ids[1]]);
-    assert!(
-        storage
-            .list_app_metadata_prefix("download_crc:")
-            .await
-            .expect("cleanup")
-            .is_empty()
-    );
-    storage.shutdown().await.expect("shutdown");
-}
-
 mod history;
+mod progress;
 mod session_metadata;

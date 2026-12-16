@@ -17,7 +17,7 @@ use zeroize::Zeroizing;
 
 use super::vault::compute_dir_hash16;
 use super::{
-    AccountCredentials, AccountCredentialsDto, SecretBackendKind, SecretBackendMode,
+    AccountCredentials, AccountCredentialsDto, PriorAuthKeys, SecretBackendKind, SecretBackendMode,
     SecretBackendStatus, SecretStoreUse, SecretString, ServeAuthToken, VAULT_FILE_NAME,
     VAULT_KEY_FILE_NAME, VAULT_LOCK_FILE_NAME, global_vault_lock,
 };
@@ -45,19 +45,11 @@ pub(crate) enum PreviousAccountPayload {
 }
 
 impl PreviousAccountPayload {
-    pub(crate) fn auth_keys_replaced_by(&self, next: &AccountCredentials) -> bool {
+    pub(crate) fn compare_keys(&self, next: &AccountCredentials) -> PriorAuthKeys {
         match self {
-            Self::Vault(dto) => dto.auth_keys_replaced_by(next),
+            Self::Vault(dto) => dto.compare_keys(next),
             Self::Keyring(bytes) => serde_json::from_slice::<AccountCredentialsDto>(bytes)
-                .map_or(true, |dto| dto.auth_keys_replaced_by(next)),
-        }
-    }
-
-    pub(crate) fn auth_keys_preserved_by(&self, next: &AccountCredentials) -> bool {
-        match self {
-            Self::Vault(dto) => dto.auth_keys_preserved_by(next),
-            Self::Keyring(bytes) => serde_json::from_slice::<AccountCredentialsDto>(bytes)
-                .is_ok_and(|dto| dto.auth_keys_preserved_by(next)),
+                .map_or(PriorAuthKeys::Replaced, |dto| dto.compare_keys(next)),
         }
     }
 }
@@ -85,14 +77,14 @@ impl ExclusiveSecretGuard<'_> {
         &self,
         creds: &AccountCredentials,
     ) -> Result<Option<PreviousAccountPayload>, StorageError> {
-        self.read.store.store_account_inner(creds, true)
+        self.read.store.store_account_inner(creds)
     }
 
     pub(crate) fn delete_account_returning_previous(
         &self,
         namespace: &Namespace,
     ) -> Result<Option<PreviousAccountPayload>, StorageError> {
-        self.read.store.delete_account_inner(namespace, true)
+        self.read.store.delete_account_inner(namespace)
     }
 
     pub(crate) fn restore_account(
@@ -349,7 +341,7 @@ impl SecretStore {
     /// Stores or updates [`AccountCredentials`] for `creds.namespace`.
     pub fn store_account(&self, creds: &AccountCredentials) -> Result<(), StorageError> {
         let _guard = self.lock_exclusive()?;
-        self.store_account_inner(creds, false).map(|_| ())
+        self.store_account_inner(creds).map(|_| ())
     }
 
     fn restore_account_inner(
@@ -370,14 +362,13 @@ impl SecretStore {
                 )?;
                 self.keyring_index_add(namespace.as_str())
             }
-            None => self.delete_account_inner(namespace, false).map(|_| ()),
+            None => self.delete_account_inner(namespace).map(|_| ()),
         }
     }
 
     fn store_account_inner(
         &self,
         creds: &AccountCredentials,
-        return_prev: bool,
     ) -> Result<Option<PreviousAccountPayload>, StorageError> {
         if let Some(&dc_id) = creds.dc_auth_keys.keys().find(|&&dc_id| dc_id <= 0) {
             return Err(StorageError::Domain(tdl_core::CoreError::InvalidConfig(
@@ -402,29 +393,15 @@ impl SecretStore {
                         Some(old) => Self::keyring_set_secret(&account_user, old),
                         None => Self::keyring_delete_entry(&account_user),
                     };
-                    return Err(keyring::with_rollback(err, rollback));
+                    return Err(err.with_secret_rollback(rollback));
                 }
-                Ok(return_prev
-                    .then_some(prev_raw)
-                    .flatten()
-                    .map(PreviousAccountPayload::Keyring))
+                Ok(prev_raw.map(PreviousAccountPayload::Keyring))
             }
             SecretBackendKind::EncryptedFile => {
                 let mut vault = self.read_or_init_vault()?;
-                let prev = if return_prev {
-                    vault
-                        .accounts
-                        .get(creds.namespace.as_str())
-                        .cloned()
-                        .map(PreviousAccountPayload::Vault)
-                } else {
-                    None
-                };
-                vault
-                    .accounts
-                    .insert(creds.namespace.as_str().to_string(), dto);
+                let previous = vault.accounts.insert(creds.namespace.to_string(), dto);
                 self.write_vault(&vault)?;
-                Ok(prev)
+                Ok(previous.map(PreviousAccountPayload::Vault))
             }
         }
     }
@@ -462,7 +439,6 @@ impl SecretStore {
     fn delete_account_inner(
         &self,
         namespace: &Namespace,
-        return_prev: bool,
     ) -> Result<Option<PreviousAccountPayload>, StorageError> {
         match self.status.active_backend {
             SecretBackendKind::OsKeyring => {
@@ -471,17 +447,13 @@ impl SecretStore {
                 Self::keyring_delete_entry(&account_user)?;
                 if let Err(err) = self.keyring_index_remove(namespace.as_str()) {
                     if let Some(old) = &prev_raw {
-                        return Err(keyring::with_rollback(
-                            err,
-                            Self::keyring_set_secret(&account_user, old),
-                        ));
+                        return Err(
+                            err.with_secret_rollback(Self::keyring_set_secret(&account_user, old))
+                        );
                     }
                     return Err(err);
                 }
-                Ok(return_prev
-                    .then_some(prev_raw)
-                    .flatten()
-                    .map(PreviousAccountPayload::Keyring))
+                Ok(prev_raw.map(PreviousAccountPayload::Keyring))
             }
             SecretBackendKind::EncryptedFile => {
                 if !path_exists_non_symlink(&self.vault_path)? {
@@ -489,15 +461,10 @@ impl SecretStore {
                 }
                 let mut vault = self.read_or_init_vault()?;
                 let removed = vault.accounts.remove(namespace.as_str());
-                let had_entry = removed.is_some();
-                let prev = return_prev
-                    .then_some(removed)
-                    .flatten()
-                    .map(PreviousAccountPayload::Vault);
-                if had_entry {
+                if removed.is_some() {
                     self.write_vault(&vault)?;
                 }
-                Ok(prev)
+                Ok(removed.map(PreviousAccountPayload::Vault))
             }
         }
     }
@@ -617,13 +584,12 @@ impl SecretStore {
                 let prev_token = self
                     .load_keyring_serve_token_raw(namespace)?
                     .map(PreviousServeTokenPayload::Keyring);
-                let prev_account = self.delete_account_inner(namespace, true)?;
+                let prev_account = self.delete_account_inner(namespace)?;
                 if let Err(err) = Self::keyring_delete_entry(
                     &self.keyring_user("serve_token", namespace.as_str()),
                 ) {
                     if let Some(account) = prev_account {
-                        return Err(keyring::with_rollback(
-                            err,
+                        return Err(err.with_secret_rollback(
                             self.restore_account_inner(namespace, Some(account)),
                         ));
                     }
@@ -668,25 +634,19 @@ impl SecretStore {
         }
         match self.status.active_backend {
             SecretBackendKind::OsKeyring => {
-                let mut first_err: Option<StorageError> = None;
-                if let Some(account) = prev.account
-                    && let Err(err) = self.restore_account_inner(namespace, Some(account))
-                {
-                    first_err = Some(err);
-                }
-                if let Some(PreviousServeTokenPayload::Keyring(pw)) = prev.serve_token
-                    && let Err(err) = Self::keyring_set_password(
+                let account = match prev.account {
+                    Some(account) => self.restore_account_inner(namespace, Some(account)),
+                    None => Ok(()),
+                };
+                // Attempt both restorations even if the account write failed.
+                let token = match prev.serve_token {
+                    Some(PreviousServeTokenPayload::Keyring(pw)) => Self::keyring_set_password(
                         &self.keyring_user("serve_token", namespace.as_str()),
                         &pw,
-                    )
-                    && first_err.is_none()
-                {
-                    first_err = Some(err);
-                }
-                match first_err {
-                    Some(err) => Err(err),
-                    None => Ok(()),
-                }
+                    ),
+                    _ => Ok(()),
+                };
+                account.and(token)
             }
             SecretBackendKind::EncryptedFile => {
                 let mut vault = self.read_or_init_vault()?;

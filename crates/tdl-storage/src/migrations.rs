@@ -251,18 +251,16 @@ fn run_pragma_check(conn: &Connection, sql: &str) -> Result<String, StorageError
 
 /// Applies pending schema migrations inside an immediate transaction and updates `PRAGMA user_version`.
 fn run_migrations(conn: &mut Connection, now_ms: i64) -> Result<(), StorageError> {
-    let check_version = |v: u32| -> Result<(), StorageError> {
+    let read_version = |db: &Connection| {
+        let v: u32 = db.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
         if v > LATEST_SCHEMA_VERSION {
             return Err(StorageError::DatabaseCorrupted(format!(
                 "database schema version {v} is newer than supported {LATEST_SCHEMA_VERSION}"
             )));
         }
-        Ok(())
+        Ok(v)
     };
-
-    let observed_version: u32 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
-    check_version(observed_version)?;
-    if observed_version == LATEST_SCHEMA_VERSION {
+    if read_version(conn)? == LATEST_SCHEMA_VERSION {
         return Ok(());
     }
 
@@ -275,8 +273,7 @@ fn run_migrations(conn: &mut Connection, now_ms: i64) -> Result<(), StorageError
          ) STRICT;",
     )?;
     // Re-read inside the IMMEDIATE transaction so a concurrent process cannot race and downgrade.
-    let current_version: u32 = tx.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
-    check_version(current_version)?;
+    let current_version = read_version(&tx)?;
 
     for migration in MIGRATIONS {
         if current_version >= migration.version {
@@ -293,5 +290,48 @@ fn run_migrations(conn: &mut Connection, now_ms: i64) -> Result<(), StorageError
     }
     tx.commit()?;
 
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn failed_migration_keeps_legacy_rows_and_schema_version_for_retry() -> Result<(), StorageError> {
+    let mut db = Connection::open_in_memory()?;
+    // v2 drops legacy_resume. The incomplete tasks schema makes v3's index creation fail.
+    db.execute_batch(
+        "PRAGMA user_version = 1;
+         CREATE TABLE legacy_resume (payload TEXT);
+         INSERT INTO legacy_resume VALUES ('saved');
+         CREATE TABLE tasks (id TEXT PRIMARY KEY);",
+    )?;
+    let version = |db: &Connection| db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0));
+    assert!(run_migrations(&mut db, 1).is_err());
+    assert_eq!(version(&db)?, 1);
+    let saved: String = db.query_row("SELECT payload FROM legacy_resume", [], |r| r.get(0))?;
+    assert_eq!(saved, "saved");
+
+    db.execute("DROP TABLE tasks", [])?;
+    run_migrations(&mut db, 2)?;
+    assert_eq!(version(&db)?, LATEST_SCHEMA_VERSION);
+    let v2_time: i64 = db.query_row(
+        "SELECT applied_at_ms FROM schema_migrations WHERE version=2",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(v2_time, 2);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn newer_schema_is_left_untouched() -> Result<(), StorageError> {
+    let mut db = Connection::open_in_memory()?;
+    db.pragma_update(None, "user_version", LATEST_SCHEMA_VERSION + 1)?;
+    assert!(matches!(
+        run_migrations(&mut db, 1),
+        Err(StorageError::DatabaseCorrupted(_))
+    ));
+    let tables: i64 = db.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get(0))?;
+    assert_eq!(tables, 0);
     Ok(())
 }

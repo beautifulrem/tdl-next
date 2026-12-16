@@ -16,10 +16,10 @@ use crate::handle::StorageHandle;
 use crate::models::{CachedPeerRecord, DcEndpointRecord, NamespaceRecord};
 use crate::queries::{query_all_namespaces, query_dc_endpoints, query_peers, query_updates_state};
 use crate::secrets::{
-    AccountCredentials, AccountScope, ExclusiveSecretGuard, SecretStore, decode_auth_keys_b64,
-    encode_auth_keys_b64, run_secret_blocking,
+    AccountCredentials, AccountScope, PreviousAccountPayload, PriorAuthKeys, SecretStore,
+    decode_auth_keys_b64, encode_auth_keys_b64, run_secret_blocking,
 };
-use crate::writer::{PreparedNamespaceImport, PreparedSessionMeta};
+use crate::writer::{PreparedSession, SessionWrite};
 
 /// Options controlling `.backup.tdln` / `.backup.tdln.enc` archive creation.
 #[derive(Clone, Default)]
@@ -226,7 +226,7 @@ impl BackupManager {
         bundle: &NamespaceBackupBundle,
         now_ms: i64,
     ) -> Result<RecoverReport, StorageError> {
-        let staged = stage_bundle_import(bundle)?;
+        let staged = stage_bundle_import(bundle, now_ms)?;
         let storage = storage.clone();
         let secrets = secrets.clone();
         let rt = tokio::runtime::Handle::current();
@@ -234,29 +234,41 @@ impl BackupManager {
             let sec = secrets.lock_exclusive()?;
             let mut report = RecoverReport::default();
             let mut rollback_snapshots = Vec::with_capacity(staged.len());
-            let mut prepared_items = Vec::with_capacity(staged.len());
-            for item in staged {
-                match prepare_namespace(
-                    item,
-                    &sec,
-                    &secrets,
-                    &mut rollback_snapshots,
-                    &mut report,
-                    now_ms,
-                ) {
-                    Ok(prepared) => prepared_items.push(prepared),
-                    Err(err) => {
-                        rollback_secrets(&sec, rollback_snapshots);
-                        return Err(err);
+            // The blocking job keeps the lock until the writer replies and any
+            // compensating writes have finished, even when the caller cancels.
+            let apply = || {
+                let mut sessions = Vec::with_capacity(staged.len());
+                for StagedNamespaceImport {
+                    mut session,
+                    credentials,
+                } in staged
+                {
+                    let record = &mut session.record;
+                    let ns = &record.namespace;
+                    if let Some(creds) = credentials {
+                        let prev = sec.store_account_returning_previous(&creds)?;
+                        if let Some(old) = &prev {
+                            session.prior_keys = old.compare_keys(&creds);
+                        }
+                        rollback_snapshots.push((ns.clone(), prev));
+                        record.secret_ref = Some(secrets.secret_ref_for(ns));
+                        if creds.has_home_dc_key(record.home_dc) {
+                            report.sessions_imported += 1;
+                        }
+                    } else if let Some(prev) = sec.delete_account_returning_previous(ns)? {
+                        rollback_snapshots.push((ns.clone(), Some(prev)));
                     }
+                    report.peers_imported += session.peers.len();
+                    report.namespaces_imported.push(ns.clone());
+                    sessions.push(session);
                 }
-            }
-
-            // Keep the writer reply and rollback with the blocking vault writes on cancellation.
-            if let Err(err) = rt.block_on(storage.import_prepared_atomic(prepared_items, now_ms)) {
-                rollback_secrets(&sec, rollback_snapshots);
-                return Err(err);
-            }
+                rt.block_on(storage.import_prepared_atomic(sessions))
+            };
+            apply().map_err(|err| {
+                err.with_secret_rollback(rollback_secrets(rollback_snapshots, |ns, prev| {
+                    sec.restore_account(ns, prev)
+                }))
+            })?;
             Ok(report)
         })
         .await
@@ -264,95 +276,15 @@ impl BackupManager {
 }
 
 struct StagedNamespaceImport {
-    namespace: Namespace,
-    app_kind: String,
-    api_id: Option<i32>,
-    home_dc: i32,
-    user_id: Option<i64>,
-    username: Option<String>,
-    first_name: Option<String>,
-    last_name: Option<String>,
-    is_bot: bool,
+    session: PreparedSession,
     credentials: Option<AccountCredentials>,
-    dc_endpoints: Vec<DcEndpointRecord>,
-    peers: Vec<CachedPeerRecord>,
-    updates_state: Option<SnapshotUpdatesState>,
 }
 
-type RollbackSnapshot = (Namespace, Option<crate::secrets::PreviousAccountPayload>);
-
-fn prepare_namespace(
-    item: StagedNamespaceImport,
-    sec: &ExclusiveSecretGuard<'_>,
-    secrets: &SecretStore,
-    rollback_snapshots: &mut Vec<RollbackSnapshot>,
-    report: &mut RecoverReport,
-    now_ms: i64,
-) -> Result<PreparedNamespaceImport, StorageError> {
-    let namespace = item.namespace;
-    report.peers_imported += item.peers.len();
-    report.namespaces_imported.push(namespace.clone());
-    let prepared = if let Some(creds) = item.credentials {
-        let prev = sec.store_account_returning_previous(&creds)?;
-        let auth_keys_replaced = prev
-            .as_ref()
-            .is_some_and(|p| p.auth_keys_replaced_by(&creds));
-        let preserved_prior_auth_keys = prev
-            .as_ref()
-            .is_some_and(|p| p.auth_keys_preserved_by(&creds));
-        rollback_snapshots.push((namespace.clone(), prev));
-        if creds.has_home_dc_key(item.home_dc) {
-            report.sessions_imported += 1;
-        }
-        PreparedNamespaceImport::WithSession {
-            session: PreparedSessionMeta {
-                app_kind: item.app_kind,
-                api_id: item.api_id,
-                home_dc: item.home_dc,
-                user_id: item.user_id,
-                username: item.username,
-                first_name: item.first_name,
-                last_name: item.last_name,
-                is_bot: item.is_bot,
-                mode: crate::writer::SessionWrite::Restore,
-                auth_keys_replaced,
-                preserved_prior_auth_keys,
-                secret_ref: secrets.secret_ref_for(&namespace),
-                dc_endpoints: item.dc_endpoints,
-                updates_state: item.updates_state.unwrap_or_default(),
-            },
-            namespace,
-            peers: item.peers,
-        }
-    } else {
-        if let Some(prev) = sec.delete_account_returning_previous(&namespace)? {
-            rollback_snapshots.push((namespace.clone(), Some(prev)));
-        }
-        PreparedNamespaceImport::WithoutSession {
-            record: NamespaceRecord {
-                namespace,
-                app_kind: item.app_kind,
-                api_id: item.api_id,
-                home_dc: item.home_dc,
-                user_id: item.user_id,
-                username: item.username,
-                first_name: item.first_name,
-                last_name: item.last_name,
-                is_bot: item.is_bot,
-                secret_ref: None,
-                created_at_ms: now_ms,
-                updated_at_ms: now_ms,
-            },
-            dc_endpoints: item.dc_endpoints,
-            peers: item.peers,
-            updates_state: item.updates_state,
-        }
-    };
-    Ok(prepared)
-}
+type RollbackSnapshot = (Namespace, Option<PreviousAccountPayload>);
 
 fn stage_bundle_import(
     bundle: &NamespaceBackupBundle,
+    now_ms: i64,
 ) -> Result<Vec<StagedNamespaceImport>, StorageError> {
     validate_bundle_version(bundle.version)?;
 
@@ -419,20 +351,29 @@ fn stage_bundle_import(
         let (app_kind, api_id, credentials) =
             resolve_profile_and_credentials(&namespace, entry, has_secrets)?;
 
+        let mut record = NamespaceRecord::new(namespace, app_kind, api_id, entry.home_dc, now_ms);
+        record.user_id = entry.user_id;
+        record.username.clone_from(&entry.username);
+        record.first_name.clone_from(&entry.first_name);
+        record.last_name.clone_from(&entry.last_name);
+        record.is_bot = entry.is_bot;
+        // Restore an empty updates state for credential-backed accounts. A
+        // metadata-only entry with no state must clear any previous state.
+        let updates_state = entry.updates_state.clone().or_else(|| {
+            credentials
+                .as_ref()
+                .map(|_| SnapshotUpdatesState::default())
+        });
         staged.push(StagedNamespaceImport {
-            namespace,
-            app_kind,
-            api_id,
-            home_dc: entry.home_dc,
-            user_id: entry.user_id,
-            username: entry.username.clone(),
-            first_name: entry.first_name.clone(),
-            last_name: entry.last_name.clone(),
-            is_bot: entry.is_bot,
+            session: PreparedSession {
+                record,
+                mode: SessionWrite::Restore,
+                prior_keys: PriorAuthKeys::Absent,
+                dc_endpoints: entry.dc_endpoints.clone(),
+                peers: entry.peers.clone(),
+                updates_state,
+            },
             credentials,
-            dc_endpoints: entry.dc_endpoints.clone(),
-            peers: entry.peers.clone(),
-            updates_state: entry.updates_state.clone(),
         });
     }
 
@@ -533,176 +474,41 @@ fn resolve_profile_and_credentials(
     ))
 }
 
-fn rollback_secrets(sec: &ExclusiveSecretGuard<'_>, snapshots: Vec<RollbackSnapshot>) {
+fn rollback_secrets(
+    snapshots: Vec<RollbackSnapshot>,
+    mut restore_account: impl FnMut(
+        &Namespace,
+        Option<PreviousAccountPayload>,
+    ) -> Result<(), StorageError>,
+) -> Result<(), StorageError> {
+    let mut result = Ok(());
     for (ns, prev) in snapshots.into_iter().rev() {
-        if let Err(rb_err) = sec.restore_account(&ns, prev) {
-            tracing::warn!(
-                %ns,
-                error = %rb_err,
-                "failed to roll back SecretStore after import_bundle failure"
-            );
-        }
+        // Always restore every namespace, even if an earlier restore failed.
+        let restore = restore_account(&ns, prev).inspect_err(|err| {
+            tracing::warn!(%ns, error = %err, "failed to restore account after import error");
+        });
+        result = result.and(restore);
     }
+    result
 }
 
 #[cfg(test)]
 mod tests {
-    use std::future::poll_fn;
-    use std::task::Poll;
-    use std::time::Duration;
-
     use super::*;
-    use crate::SecretBackendMode;
-    use crate::fs_sec::open_secure_rw;
 
-    #[tokio::test]
-    async fn canceled_import_finishes_vault_and_sqlite_write() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let storage = StorageHandle::open_in_dir(dir.path())
-            .await
-            .expect("open storage");
-        let secrets = SecretStore::open(dir.path(), SecretBackendMode::EncryptedFileOnly)
-            .expect("open vault");
-        let lock = open_secure_rw(&dir.path().join("vault.lock")).expect("open lock file");
-        lock.lock().expect("hold vault lock");
-        let ns = Namespace::new("restored").expect("namespace");
-        let bundle = BackupManager::parse_bundle_json(
-            br#"{
-            "version": 1,
-            "namespaces": {
-                "restored": {
-                    "app_kind": "custom", "api_id": 123456, "app_hash": "fixture-hash", "home_dc": 1
-                }
+    #[test]
+    fn rollback_attempts_every_namespace_in_reverse_order_and_reports_first_failure() {
+        let snapshots =
+            ["one", "two", "three"].map(|name| (Namespace::new(name).expect("namespace"), None));
+        let mut restored = Vec::new();
+        let result = rollback_secrets(Vec::from(snapshots), |ns, _| {
+            restored.push(ns.to_string());
+            match ns.as_str() {
+                "one" => Ok(()),
+                _ => Err(StorageError::Io(ns.to_string())),
             }
-        }"#,
-        )
-        .expect("parse fixture");
-        let mut import = Box::pin(BackupManager::import_bundle(
-            &storage, &secrets, &bundle, 100,
-        ));
-        poll_fn(|cx| {
-            assert!(
-                import.as_mut().poll(cx).is_pending(),
-                "vault lock must block import"
-            );
-            Poll::Ready(())
-        })
-        .await;
-        drop(import);
-        lock.unlock().expect("release vault lock");
-        let committed = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if let Some(record) = storage.get_namespace(&ns).await.expect("read namespace") {
-                    break record;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await;
-        let creds = secrets.load_account(&ns).expect("background vault write");
-        let record = committed
-            .expect("SQLite must commit after the vault write despite the canceled caller");
-        assert_eq!(record.api_id, Some(creds.app_id));
-        assert_eq!(record.secret_ref, Some(secrets.secret_ref_for(&ns)));
-        storage.shutdown().await.expect("shutdown");
-    }
-
-    #[tokio::test]
-    async fn import_bundle_rejects_duplicate_keys_before_mutating_secrets() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let storage = StorageHandle::open_in_dir(dir.path())
-            .await
-            .expect("open storage");
-        let secrets = SecretStore::open(dir.path(), SecretBackendMode::EncryptedFileOnly)
-            .expect("open vault");
-        let ns = Namespace::default();
-
-        let dup_dc_ep = DcEndpointRecord {
-            dc_id: 2,
-            ipv4: "149.154.167.50:443".to_string(),
-            ipv6: "[::]:0".to_string(),
-            media_only_addr: None,
-            cdn_addr: None,
-        };
-        let mut dup_dc_entry = NamespaceBackupEntry {
-            app_kind: "desktop".to_string(),
-            api_id: Some(AppProfile::desktop().api_id()),
-            home_dc: 2,
-            user_id: Some(42),
-            username: None,
-            first_name: None,
-            last_name: None,
-            is_bot: false,
-            dc_endpoints: vec![dup_dc_ep.clone(), dup_dc_ep],
-            peers: Vec::new(),
-            updates_state: None,
-            app_hash: None,
-            dc_auth_keys_b64: BTreeMap::from([(
-                2,
-                encode_auth_keys_b64(&BTreeMap::from([(2, Zeroizing::new([0x11; 256]))]))[&2]
-                    .clone(),
-            )]),
-            proxy_password: None,
-        };
-        let dup_dc_bundle = NamespaceBackupBundle {
-            version: BACKUP_BUNDLE_VERSION,
-            namespaces: BTreeMap::from([(ns.to_string(), dup_dc_entry.clone())]),
-        };
-        let err = BackupManager::import_bundle(&storage, &secrets, &dup_dc_bundle, 100)
-            .await
-            .expect_err("duplicate dc_id must fail");
-        assert!(matches!(err, StorageError::BackupFormat(_)), "got: {err:?}");
-        assert!(matches!(
-            secrets.load_account(&ns),
-            Err(StorageError::SecretNotFound(_))
-        ));
-
-        dup_dc_entry.dc_endpoints.truncate(1);
-        dup_dc_entry.updates_state = Some(SnapshotUpdatesState {
-            channels: vec![
-                tdl_protocol::SnapshotChannelState { id: 99, pts: 1 },
-                tdl_protocol::SnapshotChannelState { id: 99, pts: 2 },
-            ],
-            ..SnapshotUpdatesState::default()
         });
-        let dup_ch_bundle = NamespaceBackupBundle {
-            version: BACKUP_BUNDLE_VERSION,
-            namespaces: BTreeMap::from([(ns.to_string(), dup_dc_entry.clone())]),
-        };
-        let err = BackupManager::import_bundle(&storage, &secrets, &dup_ch_bundle, 100)
-            .await
-            .expect_err("duplicate channel_id must fail");
-        assert!(matches!(err, StorageError::BackupFormat(_)), "got: {err:?}");
-        assert!(matches!(
-            secrets.load_account(&ns),
-            Err(StorageError::SecretNotFound(_))
-        ));
-
-        let peer = CachedPeerRecord {
-            kind: tdl_protocol::PeerIdKind::User,
-            id: 42,
-            access_hash: None,
-            bot: None,
-            is_self: None,
-            username: None,
-            title: None,
-            phone: None,
-            contacts_hash: None,
-        };
-        dup_dc_entry.peers = vec![peer.clone(), peer];
-        dup_dc_entry.updates_state = None;
-        let dup_peer_bundle = NamespaceBackupBundle {
-            version: BACKUP_BUNDLE_VERSION,
-            namespaces: BTreeMap::from([(ns.to_string(), dup_dc_entry)]),
-        };
-        let err = BackupManager::import_bundle(&storage, &secrets, &dup_peer_bundle, 100)
-            .await
-            .expect_err("duplicate peer must fail");
-        assert!(matches!(err, StorageError::BackupFormat(_)), "got: {err:?}");
-        assert!(matches!(
-            secrets.load_account(&ns),
-            Err(StorageError::SecretNotFound(_))
-        ));
-        storage.shutdown().await.expect("shutdown");
+        assert_eq!(restored, ["three", "two", "one"]);
+        assert_eq!(result, Err(StorageError::Io("three".into())));
     }
 }

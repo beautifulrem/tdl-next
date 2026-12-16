@@ -23,8 +23,8 @@ pub(crate) use session::{
     upsert_peers_tx,
 };
 pub(crate) use tasks::{
-    claim_task_running_tx, reset_bitmap_tx, update_task_destination_tx, update_task_media_tx,
-    update_task_state_if_tx, update_task_state_tx, upsert_task_tx,
+    claim_task_running_tx, reconcile_task_tx, reset_bitmap_tx, transition_task,
+    update_task_destination_tx, update_task_media_tx, upsert_task_tx,
 };
 
 #[derive(Debug)]
@@ -37,17 +37,9 @@ pub(crate) struct OverlayEntry {
 
 impl OverlayEntry {
     pub(crate) fn mark(&mut self, update: &ChunkDoneUpdate) {
-        if self.bitmap.total_size() != update.total_size {
-            self.bitmap = ChunkBitmap::new(update.total_size);
-            self.part_header_crc32 = None;
+        if update.apply(&mut self.bitmap, &mut self.part_header_crc32) {
             // Older commands still need to be acknowledged in queue order.
-            for check in &mut self.checks {
-                *check = None;
-            }
-        }
-        self.bitmap.mark_range_done(update.offset, update.len);
-        if let Some(crc) = update.part_header_crc32 {
-            self.part_header_crc32 = Some(crc);
+            self.checks.iter_mut().for_each(|check| *check = None);
         }
         self.checks.push_back(update.check());
     }
@@ -73,7 +65,7 @@ impl Drop for SeqGuard<'_> {
     }
 }
 
-pub(super) fn with_immediate_tx<T>(
+pub(crate) fn with_immediate_tx<T>(
     conn: &mut Connection,
     f: impl FnOnce(&Transaction<'_>) -> Result<T, StorageError>,
 ) -> Result<T, StorageError> {
@@ -109,35 +101,14 @@ impl SessionWrite {
     }
 }
 
-pub(crate) struct PreparedSessionMeta {
-    pub(crate) app_kind: String,
-    pub(crate) api_id: Option<i32>,
-    pub(crate) home_dc: i32,
-    pub(crate) user_id: Option<i64>,
-    pub(crate) username: Option<String>,
-    pub(crate) first_name: Option<String>,
-    pub(crate) last_name: Option<String>,
-    pub(crate) is_bot: bool,
+/// Metadata sent to the SQLite writer. Credential material stays in the secret store.
+pub(crate) struct PreparedSession {
+    pub(crate) record: NamespaceRecord,
     pub(crate) mode: SessionWrite,
-    pub(crate) auth_keys_replaced: bool,
-    pub(crate) preserved_prior_auth_keys: bool,
-    pub(crate) secret_ref: String,
+    pub(crate) prior_keys: crate::secrets::PriorAuthKeys,
     pub(crate) dc_endpoints: Vec<DcEndpointRecord>,
-    pub(crate) updates_state: SnapshotUpdatesState,
-}
-
-pub(crate) enum PreparedNamespaceImport {
-    WithSession {
-        namespace: Namespace,
-        session: PreparedSessionMeta,
-        peers: Vec<CachedPeerRecord>,
-    },
-    WithoutSession {
-        record: NamespaceRecord,
-        dc_endpoints: Vec<DcEndpointRecord>,
-        peers: Vec<CachedPeerRecord>,
-        updates_state: Option<SnapshotUpdatesState>,
-    },
+    pub(crate) peers: Vec<CachedPeerRecord>,
+    pub(crate) updates_state: Option<SnapshotUpdatesState>,
 }
 
 pub(crate) struct ChunkDoneUpdate {
@@ -150,7 +121,37 @@ pub(crate) struct ChunkDoneUpdate {
     pub(crate) now_ms: i64,
 }
 
-/// Upserts a chunk bitmap, preserving the old header CRC only while retaining same-size progress.
+impl ChunkDoneUpdate {
+    /// The reader overlay and the pending database write must see the same progress.
+    /// A different total starts a new bitmap and invalidates all its old checks.
+    fn apply(&self, bitmap: &mut ChunkBitmap, header: &mut Option<u32>) -> bool {
+        let resized = bitmap.total_size() != self.total_size;
+        if resized {
+            *bitmap = ChunkBitmap::new(self.total_size);
+        }
+        if resized || self.part_header_crc32.is_some() {
+            *header = self.part_header_crc32;
+        }
+        bitmap.mark_range_done(self.offset, self.len);
+        resized
+    }
+}
+
+pub(crate) const APP_METADATA_UPSERT_SQL: &str =
+    "INSERT INTO app_metadata (key, value_json, updated_at_ms)
+     VALUES (?1, ?2, ?3)
+     ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json,
+                                   updated_at_ms = excluded.updated_at_ms;";
+
+/// For required writes only. A trigger may skip a row without raising a SQLite error.
+pub(crate) fn require_one_row(changed: usize) -> rusqlite::Result<()> {
+    match changed {
+        1 => Ok(()),
+        count => Err(rusqlite::Error::StatementChangedRows(count)),
+    }
+}
+
+/// Bind ?7 to true when a resize invalidated the old header, even if the final size matches.
 pub(super) const CHUNK_BITMAP_UPSERT_SQL: &str =
     "INSERT INTO chunk_bitmaps (task_id, total_size, completed_bytes, compact_ranges, part_header_crc32, updated_at_ms)
      VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -161,7 +162,7 @@ pub(super) const CHUNK_BITMAP_UPSERT_SQL: &str =
          part_header_crc32 = COALESCE(
              excluded.part_header_crc32,
              CASE
-                 WHEN excluded.completed_bytes > 0
+                 WHEN NOT ?7 AND excluded.completed_bytes > 0
                   AND excluded.total_size = chunk_bitmaps.total_size
                  THEN chunk_bitmaps.part_header_crc32
              END

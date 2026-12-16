@@ -25,11 +25,10 @@ use crate::queries::{
 };
 use crate::reconcile::reconcile_storage;
 use crate::writer::{
-    AtomicMetrics, OverlayEntry, OverlayMap, PreparedNamespaceImport, PreparedSessionMeta,
-    WriteCommand, WriterConfig, delete_app_metadata_tx, delete_namespace_tx,
-    enforce_sidecar_permissions_or_warn, import_prepared_tx, run_writer_actor,
-    save_app_metadata_tx, save_dc_endpoints_tx, save_session_split_tx, upsert_namespace_profile_tx,
-    upsert_peers_tx,
+    AtomicMetrics, OverlayEntry, OverlayMap, PreparedSession, WriteCommand, WriterConfig,
+    delete_app_metadata_tx, delete_namespace_tx, enforce_sidecar_permissions_or_warn,
+    import_prepared_tx, run_writer_actor, save_app_metadata_tx, save_dc_endpoints_tx,
+    save_session_split_tx, upsert_namespace_profile_tx, upsert_peers_tx,
 };
 
 const TASK_LOCK_SHARDS: usize = 64;
@@ -47,11 +46,19 @@ pub(super) struct StorageInner {
 }
 
 impl StorageInner {
-    pub(super) fn task_shard_lock(&self, id: TransferId) -> &tokio::sync::Mutex<()> {
+    pub(super) async fn lock_task(
+        &self,
+        id: TransferId,
+    ) -> (
+        tokio::sync::MutexGuard<'_, ()>,
+        tokio::sync::RwLockReadGuard<'_, ()>,
+    ) {
+        // Namespace exclusion always precedes the per-task shard lock.
+        let namespace = self.ns_sync.read().await;
         let mut hasher = DefaultHasher::new();
         id.hash(&mut hasher);
         let idx = (hasher.finish() as usize) % self.task_locks.len();
-        &self.task_locks[idx]
+        (self.task_locks[idx].lock().await, namespace)
     }
 }
 
@@ -98,7 +105,7 @@ impl StorageHandle {
             ))
             .into());
         }
-        let now_ms = current_unix_ms();
+        let now_ms = tdl_core::now_unix_ms();
         let db_path = options.db_path.clone();
         let db_path_open = db_path.clone();
         let read_pool_size = options.read_pool_size;
@@ -402,6 +409,32 @@ impl StorageHandle {
             .await
     }
 
+    /// Replaces a pending value only if this operation still owns it.
+    pub async fn replace_app_metadata_if(
+        &self,
+        key: &str,
+        expected: &str,
+        value_json: &str,
+        now_ms: i64,
+    ) -> Result<bool, StorageError> {
+        let args = (
+            key.to_owned(),
+            expected.to_owned(),
+            value_json.to_owned(),
+            now_ms,
+        );
+        self.run_write(move |conn, _| {
+            let changed = conn
+                .prepare_cached(
+                    "UPDATE app_metadata SET value_json = ?3, updated_at_ms = ?4
+                     WHERE key = ?1 AND value_json = ?2",
+                )?
+                .execute(args)?;
+            Ok(changed == 1)
+        })
+        .await
+    }
+
     /// Removes a mapping only if it still belongs to the expected operation.
     pub async fn delete_app_metadata_if(
         &self,
@@ -441,24 +474,17 @@ impl StorageHandle {
 
     pub(crate) async fn save_session_split_atomic(
         &self,
-        namespace: &Namespace,
-        session: PreparedSessionMeta,
-        peers: Vec<CachedPeerRecord>,
-        now_ms: i64,
-    ) -> Result<(), StorageError> {
-        let namespace = namespace.clone();
-        self.run_write(move |conn, _| {
-            save_session_split_tx(conn, &namespace, &session, &peers, now_ms)
-        })
-        .await
+        session: PreparedSession,
+    ) -> Result<crate::SessionRevision, StorageError> {
+        self.run_write(move |conn, _| save_session_split_tx(conn, session))
+            .await
     }
 
     pub(crate) async fn import_prepared_atomic(
         &self,
-        items: Vec<PreparedNamespaceImport>,
-        now_ms: i64,
+        items: Vec<PreparedSession>,
     ) -> Result<(), StorageError> {
-        self.run_write(move |conn, _| import_prepared_tx(conn, items, now_ms))
+        self.run_write(move |conn, _| import_prepared_tx(conn, items))
             .await
     }
 
@@ -531,15 +557,31 @@ impl StorageHandle {
             Ok(()) | Err(StorageError::ActorClosed) => Ok(()),
             Err(e) => Err(e),
         };
-        let _ = join.await;
+        if let Err(err) = join.await {
+            return Err(StorageError::Io(match res {
+                Ok(()) => format!("storage writer failed during shutdown: {err}"),
+                Err(cause) => format!("{cause}; storage writer failed during shutdown: {err}"),
+            }));
+        }
         res
     }
 }
 
-pub(crate) fn current_unix_ms() -> i64 {
-    let ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    i64::try_from(ms).unwrap_or(i64::MAX)
+#[cfg(test)]
+#[tokio::test]
+async fn shutdown_reports_a_writer_failure_after_the_last_reply() {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let store = StorageHandle::open(StorageOptions::in_data_dir(tmp.path()))
+        .await
+        .expect("storage");
+    {
+        let mut writer = store.inner.writer_join.lock().await;
+        let task = writer.take().expect("writer");
+        *writer = Some(tokio::spawn(async move {
+            task.await.expect("writer exit");
+            panic!("simulated writer failure");
+        }));
+    }
+    let err = store.shutdown().await.expect_err("failed writer");
+    assert!(err.to_string().contains("writer"));
 }

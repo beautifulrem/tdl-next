@@ -45,6 +45,22 @@ pub enum StorageError {
     Io(String),
 }
 
+impl StorageError {
+    /// Keep the original error category when compensation succeeded. If it
+    /// failed, callers must know the credentials may be out of sync with SQLite.
+    pub(crate) fn with_secret_rollback(self, rollback: Result<(), Self>) -> Self {
+        match rollback {
+            Ok(()) => self,
+            Err(err) => {
+                tracing::warn!(error = %err, "secret store rollback failed");
+                Self::SecretStoreUnavailable(format!(
+                    "{self}; secret store rollback also failed: {err}"
+                ))
+            }
+        }
+    }
+}
+
 impl From<std::io::Error> for StorageError {
     fn from(err: std::io::Error) -> Self {
         Self::Io(err.to_string())
@@ -57,12 +73,4 @@ impl From<rusqlite::Error> for StorageError {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::StorageError;
-
-    #[test]
-    fn storage_error_fits_clippy_result_large_err_limit() {
-        assert!(std::mem::size_of::<StorageError>() <= 128);
-    }
-}
+const _: () = assert!(std::mem::size_of::<StorageError>() <= 128);

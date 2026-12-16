@@ -16,7 +16,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::error::StorageError;
 
 pub use store::SecretStore;
-pub(crate) use store::{AccountScope, ExclusiveSecretGuard, PreviousAccountPayload};
+pub(crate) use store::{AccountScope, PreviousAccountPayload};
 pub(crate) use vault::{aead_open_chacha20, aead_seal_chacha20, derive_argon2_key, fill_random};
 
 pub(super) const KEYRING_SERVICE: &str = "tdl-next";
@@ -178,7 +178,7 @@ pub(super) struct VaultPayload {
     pub(super) serve_tokens: BTreeMap<String, SecretString>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub(super) struct AccountCredentialsDto {
     namespace: String,
     user_id: Option<i64>,
@@ -238,41 +238,33 @@ impl AccountCredentialsDto {
         })
     }
 
-    /// Returns `true` when this stored payload contained at least one DC `auth_key` that is
-    /// missing or different in `next` (or if the stored payload cannot be decoded).
-    pub(super) fn auth_keys_replaced_by(&self, next: &AccountCredentials) -> bool {
+    fn compare_keys(&self, next: &AccountCredentials) -> PriorAuthKeys {
         if self.dc_auth_keys_b64.is_empty() {
-            return false;
+            return PriorAuthKeys::Absent;
         }
-        let Ok(prev_keys) =
+        let Ok(keys) =
             decode_auth_keys_b64(&self.dc_auth_keys_b64, "", StorageError::VaultCorrupted)
         else {
-            return true;
+            return PriorAuthKeys::Replaced;
         };
-        prev_keys.iter().any(|(dc_id, prev_key)| {
-            next.dc_auth_keys
-                .get(dc_id)
-                .is_none_or(|next_key| next_key.as_ref() != prev_key.as_ref())
-        })
+        if keys
+            .iter()
+            .all(|(id, key)| next.dc_auth_keys.get(id) == Some(key))
+        {
+            PriorAuthKeys::Preserved
+        } else {
+            PriorAuthKeys::Replaced
+        }
     }
+}
 
-    /// Returns `true` when this stored payload contained at least one decodable DC `auth_key`
-    /// and every stored `(dc_id, key)` is still present and unchanged in `next`.
-    pub(super) fn auth_keys_preserved_by(&self, next: &AccountCredentials) -> bool {
-        if self.dc_auth_keys_b64.is_empty() {
-            return false;
-        }
-        let Ok(prev_keys) =
-            decode_auth_keys_b64(&self.dc_auth_keys_b64, "", StorageError::VaultCorrupted)
-        else {
-            return false;
-        };
-        prev_keys.iter().all(|(dc_id, prev_key)| {
-            next.dc_auth_keys
-                .get(dc_id)
-                .is_some_and(|next_key| next_key.as_ref() == prev_key.as_ref())
-        })
-    }
+/// An absent key set gives no evidence of session continuity. A corrupt
+/// prior payload is treated as replaced, just like a removed or rotated key.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PriorAuthKeys {
+    Absent,
+    Preserved,
+    Replaced,
 }
 
 /// Base64-encodes each DC's `auth_key`; whoever owns the result must zeroize it on drop.

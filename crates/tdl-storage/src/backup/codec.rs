@@ -54,6 +54,12 @@ impl BackupManager {
             .map_err(|e| StorageError::BackupFormat(format!("failed to encode backup JSON: {e}")))
     }
 
+    /// Checks the header without decoding the archive or opening the destination store.
+    pub fn is_encrypted(path: &Path) -> Result<bool, StorageError> {
+        let (_, _, magic) = open_archive(path)?;
+        Ok(magic.is_some())
+    }
+
     /// Reads a `.backup.tdln` (raw zstd) or encrypted `.backup.tdln.enc` archive
     /// with strict bounded zstd decompression (`max_uncompressed_bytes`).
     pub fn read_backup(
@@ -61,35 +67,9 @@ impl BackupManager {
         passphrase: Option<&str>,
         max_uncompressed_bytes: usize,
     ) -> Result<NamespaceBackupBundle, StorageError> {
-        let meta = symlink_metadata_stable(path)?;
-        if meta.file_type().is_symlink() {
-            return Err(StorageError::UnsafePath(format!(
-                "refusing symlink at '{}'",
-                path.display()
-            )));
-        }
-        if !meta.is_file() {
-            return Err(StorageError::BackupFormat(format!(
-                "backup '{}' is not a regular file",
-                path.display()
-            )));
-        }
-
         let cap_bytes = max_uncompressed_bytes.min(MAX_BACKUP_UNCOMPRESSED_BYTES);
-        let (mut file, fd_meta) = open_regular_file_verified(path, &meta)?;
-        let file_len = fd_meta.len();
-        let mut prefix = [0u8; 8];
-        let mut n = 0usize;
-        while n < prefix.len() {
-            match file.read(&mut prefix[n..]) {
-                Ok(0) => break,
-                Ok(k) => n += k,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e.into()),
-            }
-        }
-
-        if n == 8 && has_encrypted_backup_magic(&prefix) {
+        let (mut file, file_len, magic) = open_archive(path)?;
+        if let Some(prefix) = magic {
             decrypt_and_decompress(&mut file, file_len, &prefix, passphrase, cap_bytes)
         } else {
             let max_compressed =
@@ -171,6 +151,30 @@ impl BackupManager {
             Ok(compressed)
         }
     }
+}
+
+fn open_archive(path: &Path) -> Result<(File, u64, Option<[u8; 8]>), StorageError> {
+    let meta = symlink_metadata_stable(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(StorageError::UnsafePath(format!(
+            "refusing symlink at '{}'",
+            path.display()
+        )));
+    }
+    if !meta.is_file() {
+        return Err(StorageError::BackupFormat(format!(
+            "backup '{}' is not a regular file",
+            path.display()
+        )));
+    }
+    let (mut file, meta) = open_regular_file_verified(path, &meta)?;
+    let mut prefix = [0; 8];
+    let magic = match file.read_exact(&mut prefix) {
+        Ok(()) => has_encrypted_backup_magic(&prefix).then_some(prefix),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => None,
+        Err(e) => return Err(e.into()),
+    };
+    Ok((file, meta.len(), magic))
 }
 
 fn decrypt_and_decompress(
@@ -307,6 +311,24 @@ mod tests {
                 "symlink at target file must still be rejected"
             );
         }
+    }
+
+    #[test]
+    fn encryption_probe_recognizes_both_complete_headers_only() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("archive");
+        assert!(BackupManager::is_encrypted(&path).is_err());
+        for prefix in [ENCRYPTED_BACKUP_MAGIC, LEGACY_ENCRYPTED_BACKUP_MAGIC] {
+            for len in 0..=prefix.len() {
+                std::fs::write(&path, &prefix[..len]).expect("write prefix");
+                assert_eq!(
+                    BackupManager::is_encrypted(&path).expect("probe"),
+                    len == prefix.len()
+                );
+            }
+        }
+        std::fs::write(&path, b"plain zstd").expect("write unrelated header");
+        assert!(!BackupManager::is_encrypted(&path).expect("probe"));
     }
 
     #[test]

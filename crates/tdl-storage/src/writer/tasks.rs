@@ -1,15 +1,25 @@
-use std::sync::atomic::AtomicU64;
-
 use rusqlite::{Connection, OptionalExtension, params};
 use tdl_core::{MediaDescriptor, Namespace, TransferId, TransferKind, TransferState, TransferTask};
 
-use super::{OverlayMap, SeqGuard, with_immediate_tx};
+use super::{SeqGuard, WriterConfig, require_one_row};
 use crate::error::StorageError;
-use crate::models::{
-    TaskClaimOutcome, TaskClaimPrecondition, TaskClaimSpec, TaskStateUpdateOutcome, u64_to_i64,
-};
+use crate::models::{TaskClaimOutcome, TaskClaimPrecondition, TaskClaimSpec, u64_to_i64};
 use crate::path_codec::encode_path;
 use crate::queries::load_task_row;
+
+pub(super) fn task_exists(conn: &Connection, id: TransferId) -> Result<bool, StorageError> {
+    Ok(conn
+        .prepare_cached("SELECT 1 FROM tasks WHERE id = ?1")?
+        .exists([id.to_string()])?)
+}
+
+// Late updates can race deletion. A skipped write to an existing task is an error.
+fn confirm_missing_task(tx: &Connection, id: TransferId) -> Result<(), StorageError> {
+    if task_exists(tx, id)? {
+        return Err(StorageError::Sqlite(format!("task {id} was not updated")));
+    }
+    Ok(())
+}
 
 pub(super) fn ensure_namespace_in_tx(
     conn: &Connection,
@@ -28,6 +38,11 @@ pub(super) fn ensure_namespace_in_tx(
     Ok(())
 }
 
+fn bitmap_has_size(tx: &Connection, id: &str, total: i64) -> rusqlite::Result<bool> {
+    tx.prepare_cached("SELECT 1 FROM chunk_bitmaps WHERE task_id = ?1 AND total_size = ?2")?
+        .exists(params![id, total])
+}
+
 fn upsert_task_and_bitmap_in_tx(
     tx: &Connection,
     task: &TransferTask,
@@ -44,8 +59,14 @@ fn upsert_task_and_bitmap_in_tx(
     let total_size_i64 = u64_to_i64(task.bitmap.total_size(), "total_size")?;
     let completed_i64 = u64_to_i64(task.bitmap.completed_bytes(), "completed_bytes")?;
     let compact = task.bitmap.to_compact_bytes();
-    if task.kind == TransferKind::Download && (completed_i64 == 0 || task.state.is_terminal()) {
-        crate::chunk_checks::clear(tx, task.id)?;
+    let id = task.id.to_string();
+    if task.kind == TransferKind::Download {
+        let reuse_checks = completed_i64 > 0
+            && !task.state.is_terminal()
+            && bitmap_has_size(tx, &id, total_size_i64)?;
+        if !reuse_checks {
+            crate::chunk_checks::clear(tx, task.id)?;
+        }
     }
 
     ensure_namespace_in_tx(tx, &task.namespace, "builtin", None, 2, task.created_at_ms)?;
@@ -71,7 +92,7 @@ fn upsert_task_and_bitmap_in_tx(
                  last_error = excluded.last_error;",
         )?;
         stmt.execute(params![
-            task.id.to_string(),
+            id,
             task.namespace.as_str(),
             task.kind.as_str(),
             task.state.as_str(),
@@ -84,21 +105,42 @@ fn upsert_task_and_bitmap_in_tx(
             task.rate_limit_until_ms,
             i64::from(task.attempt),
             task.last_error,
-        ])?;
+        ])
+        .and_then(require_one_row)?;
     }
 
     {
         let mut stmt = tx.prepare_cached(super::CHUNK_BITMAP_UPSERT_SQL)?;
         stmt.execute(params![
-            task.id.to_string(),
+            id,
             total_size_i64,
             completed_i64,
             compact,
             part_header_crc32.map(i64::from),
             task.updated_at_ms,
-        ])?;
+            false,
+        ])
+        .and_then(require_one_row)?;
     }
 
+    Ok(())
+}
+
+// A reader may see the old overlay or the committed bitmap, never both
+// from different generations. Failed commits keep the overlay intact.
+fn commit_task(
+    tx: rusqlite::Transaction<'_>,
+    cfg: &WriterConfig,
+    invalidate: Option<TransferId>,
+) -> Result<(), StorageError> {
+    let _guard = invalidate.map(|_| SeqGuard::begin(&cfg.flush_seq));
+    tx.commit()?;
+    if let Some(id) = invalidate {
+        cfg.overlay
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&id);
+    }
     Ok(())
 }
 
@@ -106,20 +148,12 @@ pub(crate) fn upsert_task_tx(
     conn: &mut Connection,
     task: &TransferTask,
     part_header_crc32: Option<u32>,
-    overlay: &OverlayMap,
-    flush_seq: &AtomicU64,
+    cfg: &WriterConfig,
 ) -> Result<(), StorageError> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     upsert_task_and_bitmap_in_tx(&tx, task, part_header_crc32)?;
 
-    let _seq_guard = SeqGuard::begin(flush_seq);
-    tx.commit()?;
-
-    {
-        let mut guard = overlay.write().unwrap_or_else(|p| p.into_inner());
-        guard.remove(&task.id);
-    }
-    Ok(())
+    commit_task(tx, cfg, Some(task.id))
 }
 
 // The creation time is stable across restarts because it also orders the
@@ -129,7 +163,8 @@ fn record_run_start(tx: &Connection, id: TransferId, now_ms: i64) -> Result<(), 
         "INSERT OR REPLACE INTO app_metadata (key, value_json, updated_at_ms)
          VALUES ('task_started:' || ?1, CAST(?2 AS TEXT), ?2);",
     )?
-    .execute(params![id.to_string(), now_ms])?;
+    .execute(params![id.to_string(), now_ms])
+    .and_then(require_one_row)?;
     Ok(())
 }
 
@@ -145,7 +180,8 @@ fn record_run_stop(tx: &Connection, task: &TransferTask) -> Result<(), StorageEr
         task.id.to_string(),
         task.created_at_ms,
         task.updated_at_ms
-    ])?;
+    ])
+    .and_then(require_one_row)?;
     Ok(())
 }
 
@@ -181,68 +217,40 @@ fn finish_run_duration(
 pub(crate) fn claim_task_running_tx(
     conn: &mut Connection,
     spec: TaskClaimSpec,
-    overlay: &OverlayMap,
-    flush_seq: &AtomicU64,
+    cfg: &WriterConfig,
 ) -> Result<TaskClaimOutcome, StorageError> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let existing = load_task_row(&tx, spec.task.id)?;
 
-    let (prev_state, mut claimed) = match existing {
-        Some(existing) => {
-            if existing.kind != spec.task.kind || existing.namespace != spec.task.namespace {
-                return Ok(TaskClaimOutcome::WrongOwner);
-            }
-            if existing.state.is_active() {
-                return Ok(TaskClaimOutcome::AlreadyActive);
-            }
-            if !spec.restart && existing.state.is_terminal() {
-                return Ok(TaskClaimOutcome::Terminal(existing.state));
-            }
-            if !spec.restart {
-                match spec.precondition {
-                    TaskClaimPrecondition::Any => {}
-                    TaskClaimPrecondition::Absent => return Ok(TaskClaimOutcome::Stale),
-                    TaskClaimPrecondition::Matches {
-                        state,
-                        attempt,
-                        updated_at_ms,
-                    } if existing.state != state
-                        || existing.attempt != attempt
-                        || existing.updated_at_ms != updated_at_ms =>
-                    {
-                        return Ok(TaskClaimOutcome::Stale);
-                    }
-                    TaskClaimPrecondition::Matches { .. } => {}
-                }
-            }
-            let mut task = spec.task;
-            task.created_at_ms = existing.created_at_ms;
-            if spec.restart {
-                task.state = TransferState::Queued;
-                task.transition_to(TransferState::Running, spec.now_ms)?;
-                (TransferState::Queued, task)
-            } else {
-                let prev = existing.state;
-                task.attempt = existing.attempt;
-                task.state = prev;
-                if prev == TransferState::Failed {
-                    task.transition_to(TransferState::Queued, spec.now_ms)?;
-                }
-                task.transition_to(TransferState::Running, spec.now_ms)?;
-                (prev, task)
-            }
+    let mut claimed = spec.task;
+    let mut prev_state = TransferState::Queued;
+    if let Some(task) = &existing {
+        if task.kind != claimed.kind || task.namespace != claimed.namespace {
+            return Ok(TaskClaimOutcome::WrongOwner);
         }
-        None => {
-            if !spec.restart && matches!(spec.precondition, TaskClaimPrecondition::Matches { .. }) {
-                return Ok(TaskClaimOutcome::Stale);
-            }
-            let mut task = spec.task;
-            task.state = TransferState::Queued;
-            task.transition_to(TransferState::Running, spec.now_ms)?;
-            (TransferState::Queued, task)
+        if task.state.is_active() {
+            return Ok(TaskClaimOutcome::AlreadyActive);
         }
-    };
-
+        claimed.created_at_ms = task.created_at_ms;
+        if !spec.restart {
+            if task.state.is_terminal() {
+                return Ok(TaskClaimOutcome::Terminal(task.state));
+            }
+            claimed.attempt = task.attempt;
+            prev_state = task.state;
+        }
+    }
+    if !spec.restart
+        && spec.precondition != TaskClaimPrecondition::Any
+        && spec.precondition != TaskClaimPrecondition::for_resume(existing.as_ref())
+    {
+        return Ok(TaskClaimOutcome::Stale);
+    }
+    claimed.state = prev_state;
+    if prev_state == TransferState::Failed {
+        claimed.transition_to(TransferState::Queued, spec.now_ms)?;
+    }
+    claimed.transition_to(TransferState::Running, spec.now_ms)?;
     claimed.last_error = None;
     upsert_task_and_bitmap_in_tx(&tx, &claimed, spec.part_header_crc32)?;
     record_run_start(&tx, claimed.id, spec.now_ms)?;
@@ -250,14 +258,9 @@ pub(crate) fn claim_task_running_tx(
     if let Some((key, val_opt)) = spec.metadata_update {
         match val_opt {
             Some(val) => {
-                tx.prepare_cached(
-                    "INSERT INTO app_metadata (key, value_json, updated_at_ms)
-                     VALUES (?1, ?2, ?3)
-                     ON CONFLICT(key) DO UPDATE SET
-                         value_json = excluded.value_json,
-                         updated_at_ms = excluded.updated_at_ms;",
-                )?
-                .execute(params![key, val, spec.now_ms])?;
+                tx.prepare_cached(super::APP_METADATA_UPSERT_SQL)?
+                    .execute(params![key, val, spec.now_ms])
+                    .and_then(require_one_row)?;
             }
             None => {
                 tx.prepare_cached("DELETE FROM app_metadata WHERE key = ?1;")?
@@ -266,20 +269,14 @@ pub(crate) fn claim_task_running_tx(
         }
     }
 
-    let _seq_guard = SeqGuard::begin(flush_seq);
-    tx.commit()?;
-
-    {
-        let mut guard = overlay.write().unwrap_or_else(|p| p.into_inner());
-        guard.remove(&claimed.id);
-    }
+    commit_task(tx, cfg, Some(claimed.id))?;
     Ok(TaskClaimOutcome::Claimed {
         prev_state,
         task: Box::new(claimed),
     })
 }
 
-fn apply_task_state_transition_in_tx(
+pub(crate) fn transition_task(
     tx: &rusqlite::Transaction<'_>,
     mut task: TransferTask,
     via: &[TransferState],
@@ -329,7 +326,8 @@ fn apply_task_state_transition_in_tx(
         i64::from(task.attempt),
         task.last_error,
         task.id.to_string(),
-    ])?;
+    ])
+    .and_then(require_one_row)?;
 
     if task.state.is_terminal() || task.state == TransferState::Failed {
         let total_bytes = u64_to_i64(task.bitmap.total_size(), "total_size")?;
@@ -346,7 +344,8 @@ fn apply_task_state_transition_in_tx(
                 duration_ms,
                 task.updated_at_ms,
                 task.last_error,
-            ])?;
+            ])
+            .and_then(require_one_row)?;
     }
     if task.kind == TransferKind::Upload && task.state.is_terminal() {
         tx.prepare_cached("DELETE FROM app_metadata WHERE key = ?1;")?
@@ -360,75 +359,97 @@ fn apply_task_state_transition_in_tx(
     Ok(task)
 }
 
-/// Moves a task through each state in `via` and then to `next`, validating every hop, and stores
-/// only the result. `last_error`, `rate_limit_until_ms` and the history row concern `next` alone.
-pub(crate) fn update_task_state_tx(
-    conn: &mut Connection,
+fn reset_progress(
+    tx: &Connection,
     id: TransferId,
-    via: &[TransferState],
-    next: TransferState,
-    last_error: Option<String>,
-    rate_limit_until_ms: Option<i64>,
+    total_size: i64,
+    crc: Option<u32>,
     now_ms: i64,
-) -> Result<TransferTask, StorageError> {
-    with_immediate_tx(conn, |tx| {
-        let task = load_task_row(tx, id)?
-            .ok_or_else(|| StorageError::Sqlite(format!("task '{id}' not found")))?;
-        apply_task_state_transition_in_tx(
-            tx,
-            task,
-            via,
-            next,
-            last_error,
-            rate_limit_until_ms,
+) -> Result<(), StorageError> {
+    crate::chunk_checks::clear(tx, id)?;
+    tx.prepare_cached(super::CHUNK_BITMAP_UPSERT_SQL)?
+        .execute(params![
+            id.to_string(),
+            total_size,
+            0,
+            &[] as &[u8],
+            crc,
             now_ms,
-        )
-    })
+            true,
+        ])
+        .and_then(require_one_row)?;
+    Ok(())
 }
 
-/// Like [`update_task_state_tx`], but checks `task.state == expected_from` inside `BEGIN IMMEDIATE`
-/// and returns [`TaskStateUpdateOutcome::StateMismatch`] without mutating if the row changed.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal writer transaction helper mirroring update_task_state_if parameters"
-)]
-pub(crate) fn update_task_state_if_tx(
+/// Apply one filesystem inspection atomically, including run timing, history
+/// and any invalidated progress. Ignore results from a superseded snapshot.
+pub(crate) fn reconcile_task_tx(
     conn: &mut Connection,
-    id: TransferId,
-    expected_from: TransferState,
-    via: &[TransferState],
-    next: TransferState,
-    last_error: Option<String>,
-    rate_limit_until_ms: Option<i64>,
+    cfg: &WriterConfig,
+    task: TransferTask,
+    inspection: crate::reconcile::FsInspection,
     now_ms: i64,
-) -> Result<TaskStateUpdateOutcome, StorageError> {
-    with_immediate_tx(conn, |tx| {
-        let task = load_task_row(tx, id)?
-            .ok_or_else(|| StorageError::Sqlite(format!("task '{id}' not found")))?;
-        if task.state != expected_from {
-            return Ok(TaskStateUpdateOutcome::StateMismatch(task.state));
+) -> Result<bool, StorageError> {
+    use crate::reconcile::FsInspection;
+    use TransferState::{Completed, Failed, Paused, Queued, Running};
+
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let id = task.id;
+    if load_task_row(&tx, id)?.as_ref() != Some(&task) {
+        return Ok(false);
+    }
+    let reset = matches!(
+        inspection,
+        FsInspection::UnsafePath | FsInspection::ResetBitmap
+    );
+    let total = task.bitmap.total_size();
+    let via: &[TransferState] = match (inspection, task.state) {
+        (FsInspection::UnsafePath, Paused) => &[Queued],
+        (FsInspection::FinalizedComplete, Failed) => &[Queued, Running],
+        (FsInspection::FinalizedComplete, state) if state != Running => &[Running],
+        _ => &[],
+    };
+    let update = match inspection {
+        FsInspection::UnsafePath if task.state != Failed => Some((
+            Failed,
+            Some("unsafe non-regular file at transfer path".into()),
+        )),
+        FsInspection::FinalizedComplete => Some((Completed, None)),
+        _ if task.state.is_active() => {
+            Some((Paused, Some("interrupted by unexpected shutdown".into())))
         }
-        let updated = apply_task_state_transition_in_tx(
-            tx,
-            task,
-            via,
-            next,
-            last_error,
-            rate_limit_until_ms,
-            now_ms,
-        )?;
-        Ok(TaskStateUpdateOutcome::Updated(Box::new(updated)))
-    })
+        _ => None,
+    };
+    if let Some((next, reason)) = update {
+        transition_task(&tx, task, via, next, reason, None, now_ms)?;
+    } else if reset {
+        tx.prepare_cached("UPDATE tasks SET updated_at_ms = ?1 WHERE id = ?2;")?
+            .execute(params![now_ms, id.to_string()])
+            .and_then(require_one_row)?;
+    }
+    if reset {
+        reset_progress(&tx, id, u64_to_i64(total, "total_size")?, None, now_ms)?;
+    }
+    commit_task(tx, cfg, reset.then_some(id))?;
+    Ok(true)
 }
 
-/// Replaces a task's media descriptor and total size, and its `.part` header CRC-32 when one is
-/// given, without touching its state or retry bookkeeping. When `total_size` changes, the chunk
-/// bitmap is reset to match the new size atomically; otherwise existing progress is preserved.
-/// A missing task is not an error: there is nothing to update.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal writer transaction helper taking connection, task update fields, and overlay sync primitives"
-)]
+fn write_media(
+    tx: &Connection,
+    id: &str,
+    media: &MediaDescriptor,
+    total: i64,
+    now_ms: i64,
+) -> Result<usize, StorageError> {
+    let json = serde_json::to_string(media)
+        .map_err(|e| StorageError::Sqlite(format!("serialize media_json: {e}")))?;
+    Ok(tx
+        .prepare_cached(
+            "UPDATE tasks SET media_json = ?1, total_size = ?2, updated_at_ms = ?3 WHERE id = ?4;",
+        )?
+        .execute(params![json, total, now_ms, id])?)
+}
+
 pub(crate) fn update_task_media_tx(
     conn: &mut Connection,
     id: TransferId,
@@ -436,89 +457,53 @@ pub(crate) fn update_task_media_tx(
     total_size: u64,
     part_header_crc32: Option<u32>,
     now_ms: i64,
-    overlay: &OverlayMap,
-    flush_seq: &AtomicU64,
+    cfg: &WriterConfig,
 ) -> Result<(), StorageError> {
-    let id_str = id.to_string();
-    let media_json = serde_json::to_string(media)
-        .map_err(|e| StorageError::Sqlite(format!("serialize media_json: {e}")))?;
-    let total_size_i64 = u64_to_i64(total_size, "total_size")?;
+    let total = u64_to_i64(total_size, "total_size")?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let updated = tx
-        .prepare_cached(
-            "UPDATE tasks SET media_json = ?1, total_size = ?2, updated_at_ms = ?3 WHERE id = ?4;",
+    let id_str = id.to_string();
+    if write_media(&tx, &id_str, media, total, now_ms)? == 0 {
+        return confirm_missing_task(&tx, id);
+    }
+    let reset = !bitmap_has_size(&tx, &id_str, total)?;
+    if reset {
+        reset_progress(&tx, id, total, part_header_crc32, now_ms)?;
+    } else if let Some(crc) = part_header_crc32 {
+        tx.prepare_cached(
+            "UPDATE chunk_bitmaps SET part_header_crc32 = ?1, updated_at_ms = ?2 WHERE task_id = ?3;",
         )?
-        .execute(params![media_json, total_size_i64, now_ms, &id_str])?;
-    let mut cleared_overlay = false;
-    if updated > 0 {
-        let existing_size: Option<i64> = tx
-            .prepare_cached("SELECT total_size FROM chunk_bitmaps WHERE task_id = ?1;")?
-            .query_row(params![&id_str], |row| row.get(0))
-            .optional()?;
-        if existing_size != Some(total_size_i64) {
-            crate::chunk_checks::clear(&tx, id)?;
-            tx.prepare_cached(
-                "UPDATE chunk_bitmaps
-                 SET total_size = ?1,
-                     completed_bytes = 0,
-                     compact_ranges = ?2,
-                     part_header_crc32 = ?3,
-                     updated_at_ms = ?4
-                 WHERE task_id = ?5;",
-            )?
-            .execute(params![
-                total_size_i64,
-                Vec::<u8>::new(),
-                part_header_crc32.map(i64::from),
-                now_ms,
-                &id_str
-            ])?;
-            cleared_overlay = true;
-        } else if let Some(crc) = part_header_crc32 {
-            tx.prepare_cached(
-                "UPDATE chunk_bitmaps SET part_header_crc32 = ?1, updated_at_ms = ?2 WHERE task_id = ?3;",
-            )?
-            .execute(params![i64::from(crc), now_ms, &id_str])?;
-        }
+        .execute(params![crc, now_ms, id_str]).and_then(require_one_row)?;
     }
-    let _seq_guard = cleared_overlay.then(|| SeqGuard::begin(flush_seq));
-    tx.commit()?;
-    if cleared_overlay {
-        let mut guard = overlay.write().unwrap_or_else(|p| p.into_inner());
-        guard.remove(&id);
-    }
-    Ok(())
+    commit_task(tx, cfg, reset.then_some(id))
 }
 
 pub(crate) fn reset_bitmap_tx(
     conn: &mut Connection,
     task_id: TransferId,
     total_size: u64,
+    replacement: Option<&MediaDescriptor>,
     now_ms: i64,
-    overlay: &OverlayMap,
-    flush_seq: &AtomicU64,
+    cfg: &WriterConfig,
 ) -> Result<(), StorageError> {
-    let task_id_str = task_id.to_string();
-    let total_i64 = u64_to_i64(total_size, "total_size")?;
+    let total = u64_to_i64(total_size, "total_size")?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    crate::chunk_checks::clear(&tx, task_id)?;
-    tx.prepare_cached("UPDATE tasks SET total_size = ?1, updated_at_ms = ?2 WHERE id = ?3;")?
-        .execute(params![total_i64, now_ms, &task_id_str])?;
-    tx.prepare_cached(
-        "UPDATE chunk_bitmaps
-         SET total_size = ?1,
-             completed_bytes = 0,
-             compact_ranges = ?2,
-             part_header_crc32 = NULL,
-             updated_at_ms = ?3
-         WHERE task_id = ?4;",
-    )?
-    .execute(params![total_i64, Vec::<u8>::new(), now_ms, &task_id_str])?;
-    let _seq_guard = SeqGuard::begin(flush_seq);
-    tx.commit()?;
-    let mut guard = overlay.write().unwrap_or_else(|p| p.into_inner());
-    guard.remove(&task_id);
-    Ok(())
+    if let Some(media) = replacement {
+        require_one_row(write_media(
+            &tx,
+            &task_id.to_string(),
+            media,
+            total,
+            now_ms,
+        )?)?;
+    } else if tx
+        .prepare_cached("UPDATE tasks SET total_size = ?1, updated_at_ms = ?2 WHERE id = ?3;")?
+        .execute(params![total, now_ms, task_id.to_string()])?
+        == 0
+    {
+        return confirm_missing_task(&tx, task_id);
+    }
+    reset_progress(&tx, task_id, total, None, now_ms)?;
+    commit_task(tx, cfg, Some(task_id))
 }
 
 /// Updates only a task's `destination` (and optionally resets its chunk bitmap), preserving
@@ -529,31 +514,18 @@ pub(crate) fn update_task_destination_tx(
     destination: Option<&std::path::Path>,
     reset_bitmap: bool,
     now_ms: i64,
-    overlay: &OverlayMap,
-    flush_seq: &AtomicU64,
+    cfg: &WriterConfig,
 ) -> Result<(), StorageError> {
-    let task_id_str = task_id.to_string();
-    let dest_str = destination.map(encode_path);
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    tx.prepare_cached("UPDATE tasks SET destination = ?1, updated_at_ms = ?2 WHERE id = ?3;")?
-        .execute(params![dest_str, now_ms, &task_id_str])?;
-    if reset_bitmap {
-        crate::chunk_checks::clear(&tx, task_id)?;
-        tx.prepare_cached(
-            "UPDATE chunk_bitmaps
-             SET completed_bytes = 0,
-                 compact_ranges = ?1,
-                 part_header_crc32 = NULL,
-                 updated_at_ms = ?2
-             WHERE task_id = ?3;",
-        )?
-        .execute(params![Vec::<u8>::new(), now_ms, &task_id_str])?;
+    let size = tx.prepare_cached(
+        "UPDATE tasks SET destination = ?1, updated_at_ms = ?2 WHERE id = ?3 RETURNING total_size;",
+    )?
+        .query_row(params![destination.map(encode_path), now_ms, task_id.to_string()], |row| row.get(0))
+        .optional()?;
+    match size {
+        Some(total) if reset_bitmap => reset_progress(&tx, task_id, total, None, now_ms)?,
+        Some(_) => {}
+        None => confirm_missing_task(&tx, task_id)?,
     }
-    let _seq_guard = reset_bitmap.then(|| SeqGuard::begin(flush_seq));
-    tx.commit()?;
-    if reset_bitmap {
-        let mut guard = overlay.write().unwrap_or_else(|p| p.into_inner());
-        guard.remove(&task_id);
-    }
-    Ok(())
+    commit_task(tx, cfg, reset_bitmap.then_some(task_id))
 }

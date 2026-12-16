@@ -8,21 +8,6 @@ pub(super) fn keyring_error(err: impl fmt::Display) -> StorageError {
     ))
 }
 
-pub(super) fn with_rollback(
-    primary: StorageError,
-    rollback: Result<(), StorageError>,
-) -> StorageError {
-    match rollback {
-        Ok(()) => primary,
-        Err(err) => {
-            tracing::warn!(error = %err, "keyring rollback failed");
-            StorageError::SecretStoreUnavailable(format!(
-                "{primary}; keyring rollback also failed: {err}"
-            ))
-        }
-    }
-}
-
 impl SecretStore {
     pub(super) fn load_keyring_account_raw(
         &self,

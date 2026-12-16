@@ -1,13 +1,47 @@
 use super::*;
 
 #[tokio::test]
-async fn purge_namespace_and_user_switch_clean_namespace_app_metadata() {
-    let tmp = tempdir().expect("tempdir");
-    let storage = StorageHandle::open_in_dir(tmp.path())
+async fn stale_delivery_cannot_recreate_or_replace_a_newer_receipt() {
+    let dir = tempdir().expect("tempdir");
+    let db = StorageHandle::open_in_dir(dir.path())
         .await
-        .expect("open storage");
-    let secrets =
-        SecretStore::open(tmp.path(), SecretBackendMode::EncryptedFileOnly).expect("open secrets");
+        .expect("storage");
+    let key = "upload_idem:default:file";
+    assert!(
+        !db.replace_app_metadata_if(key, "pending", "late", 1)
+            .await
+            .expect("missing")
+    );
+    assert_eq!(db.get_app_metadata(key).await.expect("empty"), None);
+    db.save_app_metadata(key, "pending", 2)
+        .await
+        .expect("upload");
+    assert!(
+        db.replace_app_metadata_if(key, "pending", "new", 3)
+            .await
+            .expect("confirm")
+    );
+    assert!(
+        !db.replace_app_metadata_if(key, "pending", "old", 4)
+            .await
+            .expect("late rollback")
+    );
+    assert!(
+        !db.delete_app_metadata_if(key, "pending")
+            .await
+            .expect("late delete")
+    );
+    assert_eq!(
+        db.get_app_metadata(key).await.expect("read").as_deref(),
+        Some("new")
+    );
+    db.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn purge_removes_only_the_selected_namespaces_transfer_metadata() {
+    let tmp = tempdir().expect("tempdir");
+    let (storage, secrets) = open_stores(tmp.path()).await;
 
     let ns_a = Namespace::new("work").expect("ns_a");
     let ns_b = Namespace::new("work_2").expect("ns_b");
@@ -45,147 +79,153 @@ async fn purge_namespace_and_user_switch_clean_namespace_app_metadata() {
         .purge_namespace_all(&secrets, &ns_a)
         .await
         .expect("purge work");
-    assert_eq!(
-        storage
-            .get_app_metadata("upload_idem:work:abc123")
-            .await
-            .expect("get"),
-        None
-    );
-    for prefix in [
-        "upload_state:",
-        "dl_retry:",
-        "upload_retry:",
-        "task_started:",
+    for (key, expected) in [
+        ("upload_idem:work:abc123", None),
+        (&format!("upload_state:{}", task_a.id), None),
+        (&format!("dl_retry:{}", task_a.id), None),
+        (&format!("task_started:{}", task_a.id), None),
+        (&format!("upload_retry:{}", task_a.id), None),
+        (&format!("download_rewrite:{}", download_a.id), None),
+        (&format!("download_rewrite:{}", download_b.id), Some("true")),
+        ("upload_idem:work_2:def456", Some(r#"{"completed":true}"#)),
+        (&format!("upload_state:{}", task_b.id), Some("{}")),
+        ("global_unrelated", Some("keep")),
     ] {
         assert_eq!(
-            storage
-                .get_app_metadata(&format!("{prefix}{}", task_a.id))
-                .await
-                .expect("get"),
-            None
+            storage.get_app_metadata(key).await.expect("get").as_deref(),
+            expected,
+            "{key}"
         );
     }
-    for (task, expected) in [(&download_a, None), (&download_b, Some("true"))] {
+    storage.shutdown().await.expect("shutdown");
+}
+
+struct Account {
+    db: StorageHandle,
+    secrets: SecretStore,
+    task: TransferTask,
+    dir: tempfile::TempDir,
+}
+
+impl Account {
+    async fn open() -> Self {
+        let dir = tempdir().expect("tempdir");
+        let (db, secrets) = open_stores(dir.path()).await;
+        let task = TransferTask::new(
+            Namespace::new("work_2").expect("ns"),
+            TransferKind::Upload,
+            4096,
+            101,
+        );
+        Self {
+            db,
+            secrets,
+            task,
+            dir,
+        }
+    }
+
+    async fn save(&self, owner: Option<i64>, snapshot: &SessionSnapshot) {
+        self.db
+            .save_session_split_with_proxy(
+                &self.secrets,
+                &self.task.namespace,
+                &AppProfile::desktop(),
+                (owner, None),
+                snapshot,
+                1000,
+            )
+            .await
+            .expect("save session");
+    }
+
+    async fn seed_upload(&self) {
+        self.db.upsert_task(&self.task).await.expect("upload");
+        self.db
+            .save_app_metadata("upload_idem:work_2:receipt", r#"{"completed":true}"#, 1001)
+            .await
+            .expect("receipt");
+        self.db
+            .save_app_metadata(&format!("upload_state:{}", self.task.id), "{}", 1001)
+            .await
+            .expect("state");
+    }
+
+    async fn check_upload(&self, step: &str, receipt: bool, progress: bool) {
+        for (key, expected) in [
+            ("upload_idem:work_2:receipt", receipt),
+            (&format!("upload_state:{}", self.task.id), progress),
+        ] {
+            let value = self.db.get_app_metadata(key).await.expect("metadata");
+            assert_eq!(value.is_some(), expected, "{step}: {key}");
+        }
         assert_eq!(
-            storage
-                .get_app_metadata(&format!("download_rewrite:{}", task.id))
+            self.db
+                .get_task(self.task.id)
                 .await
-                .expect("get rewrite policy")
-                .as_deref(),
-            expected
+                .expect("task")
+                .is_some(),
+            receipt,
+            "{step}: task"
         );
     }
-    assert_eq!(
-        storage
-            .get_app_metadata("upload_idem:work_2:def456")
-            .await
-            .expect("get"),
-        Some("{\"completed\":true}".to_string())
-    );
-    assert_eq!(
-        storage
-            .get_app_metadata(&format!("upload_state:{}", task_b.id))
-            .await
-            .expect("get"),
-        Some("{}".to_string())
-    );
-    assert_eq!(
-        storage
-            .get_app_metadata("global_unrelated")
-            .await
-            .expect("get"),
-        Some("keep".to_string())
-    );
 
-    // Switching user_id inside `work_2` also clears `upload_idem:work_2:*`.
-    let make_snap = |seed: u8| SessionSnapshot {
-        home_dc: 2,
-        dc_options: vec![SnapshotDcOption {
-            id: 2,
-            ipv4: SocketAddrV4::new(Ipv4Addr::new(149, 154, 167, 51), 443),
-            ipv6: SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0),
-            auth_key_hex: Some(
-                synthetic_auth_key(seed)
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect(),
-            ),
-        }],
-        updates_state: SnapshotUpdatesState::default(),
-        peers: Vec::new(),
-        media_only_endpoints: Default::default(),
-        cdn_endpoints: Default::default(),
-    };
-    storage
-        .save_session_split_with_proxy(
-            &secrets,
-            &ns_b,
-            &AppProfile::desktop(),
-            (Some(1001), None),
-            &make_snap(0x11),
-            1000,
+    async fn profile(&self) -> tdl_storage::NamespaceRecord {
+        self.db
+            .get_namespace(&self.task.namespace)
+            .await
+            .expect("get ns")
+            .expect("ns")
+    }
+}
+
+#[tokio::test]
+async fn skipped_revision_write_rolls_back_the_restore_and_keeps_uploads() {
+    let account = Account::open().await;
+    account.save(Some(1001), &snapshot(0x11)).await;
+    account.seed_upload().await;
+    let ns = &account.task.namespace;
+    let db = &account.db;
+    let revision = db.session_revision(ns).await.expect("revision");
+    let original = account.secrets.load_account(ns).expect("saved account");
+    rusqlite::Connection::open(db.db_path())
+        .expect("open")
+        .execute_batch(
+            "CREATE TRIGGER skip_revision BEFORE UPDATE ON app_metadata
+             WHEN NEW.key GLOB 'session_revision:*' BEGIN SELECT RAISE(IGNORE); END;",
         )
+        .expect("skip revision write");
+    let archive = bundle(ns.as_str(), desktop_entry());
+    let err = BackupManager::import_bundle(db, &account.secrets, &archive, 1001)
         .await
-        .expect("save user 1001");
-    // Initial user_id None -> Some(1001) does not wipe same-account upload_idem.
-    assert!(
-        storage
-            .get_app_metadata("upload_idem:work_2:def456")
-            .await
-            .expect("get")
-            .is_some()
-    );
-
-    storage
-        .save_session_split_with_proxy(
-            &secrets,
-            &ns_b,
-            &AppProfile::desktop(),
-            (Some(2002), None),
-            &make_snap(0x22),
-            1001,
-        )
-        .await
-        .expect("save user 2002");
+        .expect_err("a restore must advance the revision");
+    assert!(matches!(err, StorageError::Sqlite(_)), "{err}");
+    assert_eq!(db.session_revision(ns).await.expect("read"), revision);
+    assert_eq!(account.profile().await.user_id, Some(1001));
     assert_eq!(
-        storage
-            .get_app_metadata("upload_idem:work_2:def456")
-            .await
-            .expect("get"),
-        None,
-        "switching Telegram user inside a namespace must clear upload_idem records"
+        account.secrets.load_account(ns).expect("restored"),
+        original
     );
-    assert_eq!(
-        storage
-            .get_app_metadata(&format!("upload_state:{}", task_b.id))
-            .await
-            .expect("get"),
-        None,
-        "switching Telegram user inside a namespace must clear auth_key-scoped upload_state"
-    );
+    account.check_upload("failed restore", true, true).await;
+    account.db.shutdown().await.expect("shutdown");
+}
 
-    // Re-seed metadata under user 2002, then import a secretless backup with user_id = None:
-    // both upload_idem and upload_state must be purged.
-    assert!(storage.get_task(task_b.id).await.expect("get").is_none());
-    storage.upsert_task(&task_b).await.expect("user 2002 task");
-    storage
-        .save_app_metadata("upload_idem:work_2:user2002", "{\"completed\":true}", 1002)
-        .await
-        .expect("reseed idem");
-    storage
-        .save_app_metadata(&format!("upload_state:{}", task_b.id), "{}", 1002)
-        .await
-        .expect("reseed state");
+#[tokio::test]
+async fn switching_owners_and_restoring_without_an_owner_clear_uploads() {
+    let account = Account::open().await;
+    account.seed_upload().await;
+    account.save(Some(1001), &snapshot(0x11)).await;
+    account.check_upload("first known user", true, true).await;
+
+    account.save(Some(2002), &snapshot(0x22)).await;
+    account.check_upload("new user", false, false).await;
+    account.seed_upload().await;
+
     let src_dir = tempdir().expect("src_dir");
-    let src_storage = StorageHandle::open_in_dir(src_dir.path())
-        .await
-        .expect("src storage");
-    let src_secrets = SecretStore::open(src_dir.path(), SecretBackendMode::EncryptedFileOnly)
-        .expect("src secrets");
+    let (src_storage, src_secrets) = open_stores(src_dir.path()).await;
     src_storage
         .upsert_peers(
-            &ns_b,
+            &account.task.namespace,
             vec![CachedPeerRecord {
                 kind: PeerIdKind::User,
                 id: 55,
@@ -205,526 +245,126 @@ async fn purge_namespace_and_user_switch_clean_namespace_app_metadata() {
         .await
         .expect("export secretless");
     src_storage.shutdown().await.expect("shutdown src");
-    BackupManager::import_bundle(&storage, &secrets, &bundle, 1003)
+    BackupManager::import_bundle(&account.db, &account.secrets, &bundle, 1003)
         .await
         .expect("import secretless");
-    assert_eq!(
-        storage
-            .get_app_metadata("upload_idem:work_2:user2002")
-            .await
-            .expect("get"),
-        None,
-        "secretless backup import with user_id=None must clear previous user's upload_idem"
-    );
-    assert_eq!(
-        storage
-            .get_app_metadata(&format!("upload_state:{}", task_b.id))
-            .await
-            .expect("get"),
-        None,
-        "secretless backup import removing credentials must clear upload_state"
-    );
+    account
+        .check_upload("metadata-only restore", false, false)
+        .await;
+    account.db.shutdown().await.expect("shutdown");
+}
 
-    // Auth-key replacement edge cases under `save_session_split_with_proxy`:
-    // (a) Same-user additive DC key preserves both upload_idem and upload_state.
-    storage
-        .save_session_split_with_proxy(
-            &secrets,
-            &ns_b,
-            &AppProfile::desktop(),
-            (Some(3003), None),
-            &make_snap(0x33),
-            1010,
-        )
-        .await
-        .expect("save user 3003 K1");
-    assert!(storage.get_task(task_b.id).await.expect("get").is_none());
-    storage.upsert_task(&task_b).await.expect("user 3003 task");
-    storage
-        .save_app_metadata("upload_idem:work_2:u3003", "{\"completed\":true}", 1011)
-        .await
-        .expect("seed idem 3003");
-    storage
-        .save_app_metadata(&format!("upload_state:{}", task_b.id), "{}", 1011)
-        .await
-        .expect("seed state 3003");
-    let mut additive_snap = make_snap(0x33);
-    additive_snap.dc_options.push(SnapshotDcOption {
+#[tokio::test]
+async fn adding_a_dc_keeps_progress_but_rotating_keys_preserves_only_the_receipt() {
+    let account = Account::open().await;
+    let mut session = snapshot(0x33);
+    account.save(Some(3003), &session).await;
+    account.seed_upload().await;
+    session.dc_options.push(SnapshotDcOption {
         id: 4,
         ipv4: SocketAddrV4::new(Ipv4Addr::new(149, 154, 167, 91), 443),
         ipv6: SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0),
-        auth_key_hex: Some(
-            synthetic_auth_key(0x44)
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect(),
-        ),
+        auth_key_hex: Some(tdl_protocol::encode_hex_lower(&[0x44; 256])),
     });
-    storage
-        .save_session_split_with_proxy(
-            &secrets,
-            &ns_b,
-            &AppProfile::desktop(),
-            (Some(3003), None),
-            &additive_snap,
-            1012,
-        )
-        .await
-        .expect("additive foreign DC key");
-    assert!(
-        storage
-            .get_app_metadata("upload_idem:work_2:u3003")
-            .await
-            .expect("get")
-            .is_some(),
-        "additive DC key must preserve upload_idem"
-    );
-    assert!(
-        storage
-            .get_app_metadata(&format!("upload_state:{}", task_b.id))
-            .await
-            .expect("get")
-            .is_some(),
-        "additive DC key must preserve upload_state"
-    );
+    account.save(Some(3003), &session).await;
+    account.check_upload("added DC", true, true).await;
+    account.save(Some(3003), &snapshot(0x55)).await;
+    account.check_upload("rotated keys", true, false).await;
+    account.db.shutdown().await.expect("shutdown");
+}
 
-    // (b) Same-user key rotation (K1 -> K2) clears auth_key-scoped upload_state while keeping upload_idem.
-    storage
-        .save_session_split_with_proxy(
-            &secrets,
-            &ns_b,
-            &AppProfile::desktop(),
-            (Some(3003), None),
-            &make_snap(0x55),
-            1013,
-        )
-        .await
-        .expect("same-user key rotation");
-    assert!(
-        storage
-            .get_app_metadata("upload_idem:work_2:u3003")
-            .await
-            .expect("get")
-            .is_some(),
-        "same-user key rotation must preserve upload_idem"
-    );
-    assert_eq!(
-        storage
-            .get_app_metadata(&format!("upload_state:{}", task_b.id))
-            .await
-            .expect("get"),
-        None,
-        "same-user key rotation must clear auth_key-scoped upload_state"
-    );
+fn cached_peer(id: i64) -> CachedPeerRecord {
+    CachedPeerRecord {
+        kind: PeerIdKind::User,
+        id,
+        access_hash: Some(id * 100 + 99),
+        bot: Some(false),
+        is_self: Some(id == 4004),
+        username: Some(format!("u{id}")),
+        title: Some(format!("User {id}")),
+        phone: None,
+        contacts_hash: None,
+    }
+}
 
-    // (c) Replacing existing key K2 (user 3003) with anonymous K3 (user_id=None) clears user_id,
-    //     upload_idem, and upload_state.
-    storage
-        .save_app_metadata(&format!("upload_state:{}", task_b.id), "{}", 1014)
-        .await
-        .expect("reseed state");
-    storage
-        .save_session_split_with_proxy(
-            &secrets,
-            &ns_b,
-            &AppProfile::desktop(),
-            (None, None),
-            &make_snap(0x66),
-            1015,
-        )
-        .await
-        .expect("anonymous key replacement");
-    assert_eq!(
-        storage
-            .get_namespace(&ns_b)
-            .await
-            .expect("get ns")
-            .expect("ns")
-            .user_id,
-        None,
-        "anonymous key replacement must not inherit prior user_id"
-    );
-    assert_eq!(
-        storage
-            .get_app_metadata("upload_idem:work_2:u3003")
-            .await
-            .expect("get"),
-        None,
-        "anonymous key replacement must clear prior user's upload_idem"
-    );
-    assert_eq!(
-        storage
-            .get_app_metadata(&format!("upload_state:{}", task_b.id))
-            .await
-            .expect("get"),
-        None,
-        "anonymous key replacement must clear prior auth_key's upload_state"
-    );
+#[tokio::test]
+async fn anonymous_refresh_keeps_the_owner_only_with_continuous_keys() {
+    let account = Account::open().await;
+    account.save(Some(3003), &snapshot(0x55)).await;
+    account.seed_upload().await;
+    account.save(None, &snapshot(0x66)).await;
+    assert_eq!(account.profile().await.user_id, None);
+    account
+        .check_upload("known to anonymous with new key", false, false)
+        .await;
 
-    // (d) Replacing anonymous existing key K3 (prev.user_id=None) with user 4004 key K4 clears both.
-    assert!(storage.get_task(task_b.id).await.expect("get").is_none());
-    storage.upsert_task(&task_b).await.expect("anonymous task");
-    storage
-        .save_app_metadata("upload_idem:work_2:anon", "{\"completed\":true}", 1016)
-        .await
-        .expect("seed anon idem");
-    storage
-        .save_app_metadata(&format!("upload_state:{}", task_b.id), "{}", 1016)
-        .await
-        .expect("seed anon state");
-    storage
-        .save_session_split_with_proxy(
-            &secrets,
-            &ns_b,
-            &AppProfile::desktop(),
-            (Some(4004), None),
-            &make_snap(0x77),
-            1017,
-        )
-        .await
-        .expect("anon K3 -> user 4004 K4");
-    assert_eq!(
-        storage
-            .get_app_metadata("upload_idem:work_2:anon")
-            .await
-            .expect("get"),
-        None,
-        "replacing prior anonymous auth key with new user must clear upload_idem"
-    );
-    assert_eq!(
-        storage
-            .get_app_metadata(&format!("upload_state:{}", task_b.id))
-            .await
-            .expect("get"),
-        None,
-        "replacing prior anonymous auth key with new user must clear upload_state"
-    );
+    account.seed_upload().await;
+    account.save(Some(4004), &snapshot(0x77)).await;
+    account
+        .check_upload("anonymous to known with new key", false, false)
+        .await;
 
-    // (e) Same-session anonymous refresh (user_id=None, unchanged prior auth keys) preserves
-    //     existing user_id, peers, upload_idem, and upload_state.
-    assert!(storage.get_task(task_b.id).await.expect("get").is_none());
-    storage.upsert_task(&task_b).await.expect("user 4004 task");
-    storage
-        .upsert_peers(
-            &ns_b,
-            vec![CachedPeerRecord {
-                kind: PeerIdKind::User,
-                id: 4004,
-                access_hash: Some(400_499),
-                bot: Some(false),
-                is_self: Some(true),
-                username: Some("u4004".to_string()),
-                title: Some("User 4004".to_string()),
-                phone: None,
-                contacts_hash: None,
-            }],
-            1018,
-        )
+    account.seed_upload().await;
+    let ns = &account.task.namespace;
+    account
+        .db
+        .upsert_peers(ns, vec![cached_peer(4004)], 1018)
         .await
-        .expect("seed peer 4004");
-    storage
-        .save_app_metadata("upload_idem:work_2:u4004", "{\"completed\":true}", 1018)
-        .await
-        .expect("seed idem 4004");
-    storage
-        .save_app_metadata(&format!("upload_state:{}", task_b.id), "{}", 1018)
-        .await
-        .expect("seed state 4004");
-    storage
-        .save_session_split_with_proxy(
-            &secrets,
-            &ns_b,
-            &AppProfile::desktop(),
-            (None, None),
-            &make_snap(0x77),
-            1019,
-        )
-        .await
-        .expect("same-key anonymous refresh");
-    assert_eq!(
-        storage
-            .get_namespace(&ns_b)
-            .await
-            .expect("get ns")
-            .expect("ns")
-            .user_id,
-        Some(4004),
-        "same-key anonymous refresh must preserve existing user_id"
-    );
-    assert!(
-        !query_peer_rows(storage.db_path(), &ns_b).is_empty(),
-        "same-key anonymous refresh must preserve peers"
-    );
-    assert!(
-        storage
-            .get_app_metadata("upload_idem:work_2:u4004")
-            .await
-            .expect("get")
-            .is_some(),
-        "same-key anonymous refresh must preserve upload_idem"
-    );
-    assert!(
-        storage
-            .get_app_metadata(&format!("upload_state:{}", task_b.id))
-            .await
-            .expect("get")
-            .is_some(),
-        "same-key anonymous refresh must preserve upload_state"
-    );
+        .expect("seed peer");
+    account.save(None, &snapshot(0x77)).await;
+    assert_eq!(account.profile().await.user_id, Some(4004));
+    assert!(!query_peer_rows(account.db.db_path(), ns).is_empty());
+    account.check_upload("same-key refresh", true, true).await;
+    account.db.shutdown().await.expect("shutdown");
+}
 
-    // (f) Secretless WithoutSession import retaining user_id=Some(4004) followed by an anonymous
-    //     session save (user_id=None, no prior auth keys in SecretStore) must NOT inherit user_id,
-    //     peers, upload_idem, or upload_state.
-    let secretless_keep_uid = NamespaceBackupBundle {
-        version: BACKUP_BUNDLE_VERSION,
-        namespaces: BTreeMap::from([(
-            ns_b.to_string(),
-            NamespaceBackupEntry {
-                app_kind: "desktop".to_string(),
-                api_id: Some(2040),
-                app_hash: None,
-                proxy_password: None,
-                home_dc: 2,
-                user_id: Some(4004),
-                username: Some("u4004".to_string()),
-                first_name: Some("User".to_string()),
-                last_name: None,
-                is_bot: false,
-                dc_auth_keys_b64: BTreeMap::new(),
-                dc_endpoints: Vec::new(),
-                updates_state: None,
-                peers: vec![CachedPeerRecord {
-                    kind: PeerIdKind::User,
-                    id: 4004,
-                    access_hash: Some(400_499),
-                    bot: Some(false),
-                    is_self: Some(true),
-                    username: Some("u4004".to_string()),
-                    title: Some("User 4004".to_string()),
-                    phone: None,
-                    contacts_hash: None,
-                }],
-            },
-        )]),
-    };
-    BackupManager::import_bundle(&storage, &secrets, &secretless_keep_uid, 1020)
-        .await
-        .expect("import secretless keep uid");
-    storage
-        .save_app_metadata(&format!("upload_state:{}", task_b.id), "{}", 1021)
-        .await
-        .expect("reseed state after secretless");
-    storage
-        .save_session_split_with_proxy(
-            &secrets,
-            &ns_b,
-            &AppProfile::desktop(),
-            (None, None),
-            &make_snap(0x88),
-            1022,
-        )
-        .await
-        .expect("anonymous takeover after secretless import");
-    let after_takeover = storage
-        .get_namespace(&ns_b)
-        .await
-        .expect("get ns")
-        .expect("ns");
-    assert_eq!(
-        after_takeover.user_id, None,
-        "anonymous save without prior auth keys must not inherit prior user_id"
-    );
-    assert_eq!(after_takeover.username, None);
-    assert_eq!(after_takeover.first_name, None);
-    assert!(
-        query_peer_rows(storage.db_path(), &ns_b).is_empty(),
-        "anonymous save without prior auth keys must clear stale peers"
-    );
-    assert_eq!(
-        storage
-            .get_app_metadata("upload_idem:work_2:u4004")
+#[tokio::test]
+async fn anonymous_save_after_a_metadata_only_restore_cannot_inherit_a_profile() {
+    for user_id in [Some(4004), None] {
+        let account = Account::open().await;
+        let ns = &account.task.namespace;
+        account.save(Some(4004), &snapshot(0x77)).await;
+        account.seed_upload().await;
+        let mut entry = desktop_entry();
+        entry.user_id = user_id;
+        entry.username = Some("stale".into());
+        entry.first_name = Some("Stale".into());
+        entry.last_name = Some("Profile".into());
+        entry.is_bot = true;
+        entry.peers.push(cached_peer(user_id.unwrap_or(5005)));
+        let archive = bundle(ns.as_str(), entry);
+        BackupManager::import_bundle(&account.db, &account.secrets, &archive, 1020)
             .await
-            .expect("get"),
-        None,
-        "anonymous save without prior auth keys must clear prior user's upload_idem"
-    );
-    assert_eq!(
-        storage
-            .get_app_metadata(&format!("upload_state:{}", task_b.id))
-            .await
-            .expect("get"),
-        None,
-        "anonymous save without prior auth keys must clear upload_state"
-    );
+            .expect("restore");
+        account
+            .check_upload("restore", user_id.is_some(), false)
+            .await;
+        assert!(!query_peer_rows(account.db.db_path(), ns).is_empty());
+        account.seed_upload().await;
+        account.save(None, &snapshot(0x88)).await;
+        let profile = account.profile().await;
+        assert_eq!(profile.user_id, None);
+        assert_eq!(profile.username, None);
+        assert_eq!(profile.first_name, None);
+        assert_eq!(profile.last_name, None);
+        assert!(!profile.is_bot);
+        assert!(query_peer_rows(account.db.db_path(), ns).is_empty());
+        account
+            .check_upload("anonymous takeover", false, false)
+            .await;
+        account.db.shutdown().await.expect("shutdown");
+    }
+}
 
-    // (g) Secretless WithoutSession import with user_id=None + profile/peers followed by anonymous
-    //     session save must NOT inherit stale profile, peers, upload_idem, or upload_state.
-    let secretless_anon_profile = NamespaceBackupBundle {
-        version: BACKUP_BUNDLE_VERSION,
-        namespaces: BTreeMap::from([(
-            ns_b.to_string(),
-            NamespaceBackupEntry {
-                app_kind: "desktop".to_string(),
-                api_id: Some(2040),
-                app_hash: None,
-                proxy_password: None,
-                home_dc: 2,
-                user_id: None,
-                username: Some("stale_anon".to_string()),
-                first_name: Some("Stale".to_string()),
-                last_name: Some("Anon".to_string()),
-                is_bot: true,
-                dc_auth_keys_b64: BTreeMap::new(),
-                dc_endpoints: Vec::new(),
-                updates_state: None,
-                peers: vec![CachedPeerRecord {
-                    kind: PeerIdKind::User,
-                    id: 5005,
-                    access_hash: Some(500_599),
-                    bot: Some(false),
-                    is_self: Some(false),
-                    username: Some("stale_peer".to_string()),
-                    title: Some("Stale Peer".to_string()),
-                    phone: None,
-                    contacts_hash: None,
-                }],
-            },
-        )]),
-    };
-    BackupManager::import_bundle(&storage, &secrets, &secretless_anon_profile, 1025)
-        .await
-        .expect("import secretless anon profile");
-    storage.upsert_task(&task_b).await.expect("secretless task");
-    storage
-        .save_app_metadata(
-            "upload_idem:work_2:stale_anon",
-            "{\"completed\":true}",
-            1026,
-        )
-        .await
-        .expect("seed stale_anon idem");
-    storage
-        .save_app_metadata(&format!("upload_state:{}", task_b.id), "{}", 1026)
-        .await
-        .expect("seed stale_anon state");
-    storage
-        .save_session_split_with_proxy(
-            &secrets,
-            &ns_b,
-            &AppProfile::desktop(),
-            (None, None),
-            &make_snap(0x99),
-            1027,
-        )
-        .await
-        .expect("anonymous takeover over user_id=None row");
-    let after_anon_takeover = storage
-        .get_namespace(&ns_b)
-        .await
-        .expect("get ns")
-        .expect("ns");
-    assert_eq!(after_anon_takeover.username, None);
-    assert_eq!(after_anon_takeover.first_name, None);
-    assert_eq!(after_anon_takeover.last_name, None);
-    assert!(!after_anon_takeover.is_bot);
-    assert!(query_peer_rows(storage.db_path(), &ns_b).is_empty());
-    assert_eq!(
-        storage
-            .get_app_metadata("upload_idem:work_2:stale_anon")
-            .await
-            .expect("get"),
-        None
-    );
-    assert_eq!(
-        storage
-            .get_app_metadata(&format!("upload_state:{}", task_b.id))
-            .await
-            .expect("get"),
-        None
-    );
-
-    // (h) Vanished secret entry on prior anonymous session (prev.secret_ref=Some, prev.user_id=None)
-    //     followed by known user 6006 must clear both upload_idem and upload_state.
-    storage
-        .upsert_task(&task_b)
-        .await
-        .expect("prior anonymous task");
-    storage
-        .save_app_metadata("upload_idem:work_2:vanished_anon", "{}", 1028)
-        .await
-        .expect("seed vanished_anon idem");
-    storage
-        .save_app_metadata(&format!("upload_state:{}", task_b.id), "{}", 1028)
-        .await
-        .expect("seed vanished_anon state");
-    std::fs::remove_file(tmp.path().join("vault.enc")).expect("simulate vanished vault");
-    storage
-        .save_session_split_with_proxy(
-            &secrets,
-            &ns_b,
-            &AppProfile::desktop(),
-            (Some(6006), None),
-            &make_snap(0xAA),
-            1029,
-        )
-        .await
-        .expect("known user after vanished anon secret");
-    assert_eq!(
-        storage
-            .get_app_metadata("upload_idem:work_2:vanished_anon")
-            .await
-            .expect("get"),
-        None,
-        "vanished prior anonymous secret must clear upload_idem on user login"
-    );
-    assert_eq!(
-        storage
-            .get_app_metadata(&format!("upload_state:{}", task_b.id))
-            .await
-            .expect("get"),
-        None,
-        "vanished prior anonymous secret must clear upload_state on user login"
-    );
-
-    // (i) Same-user re-login after vanished secret entry (prev.secret_ref=Some, same user_id=6006)
-    //     clears auth_key-scoped upload_state while preserving user-scoped upload_idem.
-    storage.upsert_task(&task_b).await.expect("user 6006 task");
-    storage
-        .save_app_metadata("upload_idem:work_2:u6006", "{}", 1030)
-        .await
-        .expect("seed u6006 idem");
-    storage
-        .save_app_metadata(&format!("upload_state:{}", task_b.id), "{}", 1030)
-        .await
-        .expect("seed u6006 state");
-    std::fs::remove_file(tmp.path().join("vault.enc")).expect("simulate vault reset");
-    storage
-        .save_session_split_with_proxy(
-            &secrets,
-            &ns_b,
-            &AppProfile::desktop(),
-            (Some(6006), None),
-            &make_snap(0xBB),
-            1031,
-        )
-        .await
-        .expect("same-user relogin after vault reset");
-    assert!(
-        storage
-            .get_app_metadata("upload_idem:work_2:u6006")
-            .await
-            .expect("get")
-            .is_some(),
-        "same-user relogin after vault reset must preserve upload_idem"
-    );
-    assert_eq!(
-        storage
-            .get_app_metadata(&format!("upload_state:{}", task_b.id))
-            .await
-            .expect("get"),
-        None,
-        "same-user relogin after vault reset must clear auth_key-scoped upload_state"
-    );
-
-    storage.shutdown().await.expect("shutdown");
+#[tokio::test]
+async fn missing_vault_keeps_receipts_only_for_the_same_known_user() {
+    let account = Account::open().await;
+    account.save(None, &snapshot(0x99)).await;
+    for (key, same_user) in [(0xAA, false), (0xBB, true)] {
+        account.seed_upload().await;
+        std::fs::remove_file(account.dir.path().join("vault.enc")).expect("simulate vault reset");
+        account.save(Some(6006), &snapshot(key)).await;
+        account.check_upload("vault reset", same_user, false).await;
+    }
+    account.db.shutdown().await.expect("shutdown");
 }

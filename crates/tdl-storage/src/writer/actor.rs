@@ -8,7 +8,7 @@ use tdl_core::{ChunkBitmap, TransferId};
 use tokio::sync::mpsc;
 use tokio::time::{Instant, timeout_at};
 
-use super::{ChunkDoneUpdate, OverlayMap, SeqGuard, WriteCommand, WriterConfig};
+use super::{ChunkDoneUpdate, OverlayMap, SeqGuard, WriteCommand, WriterConfig, require_one_row};
 use crate::error::StorageError;
 use crate::fs_sec::enforce_db_sidecar_permissions;
 use crate::models::u64_to_i64;
@@ -72,6 +72,43 @@ struct PendingBitmap {
     part_header_crc32: Option<u32>,
     updated_at_ms: i64,
     ops: usize,
+    resized: bool,
+}
+
+impl PendingBitmap {
+    fn save(
+        &self,
+        tx: &Connection,
+        task_id: TransferId,
+        db_total: i64,
+        total: i64,
+        done: i64,
+    ) -> rusqlite::Result<()> {
+        let resized = self.resized || db_total != total;
+        if resized {
+            crate::chunk_checks::clear(tx, task_id)?;
+        }
+        let id = task_id.to_string();
+        tx.prepare_cached(super::CHUNK_BITMAP_UPSERT_SQL)?
+            .execute(params![
+                id,
+                total,
+                done,
+                self.bitmap.to_compact_bytes(),
+                self.part_header_crc32,
+                self.updated_at_ms,
+                resized,
+            ])
+            .and_then(require_one_row)?;
+        if db_total != total {
+            tx.prepare_cached(
+                "UPDATE tasks SET total_size = ?1, updated_at_ms = ?2 WHERE id = ?3;",
+            )?
+            .execute(params![total, self.updated_at_ms, id])
+            .and_then(require_one_row)?;
+        }
+        crate::chunk_checks::save(tx, task_id, &self.checks, self.updated_at_ms)
+    }
 }
 
 #[derive(Default)]
@@ -84,6 +121,29 @@ struct WriterState {
 }
 
 impl WriterState {
+    fn mark_chunk(&mut self, conn: &mut Connection, cfg: &WriterConfig, upd: ChunkDoneUpdate) {
+        if self.pending.is_empty() {
+            // An interval beyond the clock range has no timed flush; batch and explicit flushes still apply.
+            self.flush_deadline = Instant::now().checked_add(cfg.flush_interval);
+        }
+        let task_id = upd.task_id;
+        match stage_chunk_done(conn, &mut self.pending, &cfg.overlay, upd) {
+            Ok(true) => {
+                self.pending_ops += 1;
+                // A failed batch is still pending. Only the timer or an explicit
+                // barrier can retry it, not every subsequent chunk.
+                if self.pending_ops >= cfg.flush_batch_size && self.consecutive_flush_errors == 0 {
+                    let _ = self.flush_and_reschedule(conn, cfg);
+                }
+            }
+            Ok(false) => {}
+            Err(e) => {
+                decrement_or_remove_overlay(&cfg.overlay, task_id, 1);
+                tracing::error!(%task_id, error = %e, "failed staging chunk bitmap update");
+            }
+        }
+    }
+
     /// Flushes pending bitmaps and schedules an exponential backoff on failure.
     fn flush_and_reschedule(
         &mut self,
@@ -155,75 +215,34 @@ pub(crate) fn run_writer_actor(
 
     while let Some(cmd) = state.next_command(&rt, &mut conn, &mut rx, &cfg) {
         match cmd {
-            WriteCommand::MarkChunkDone(upd) => {
-                if state.pending.is_empty() {
-                    // An interval beyond the clock range has no timed flush; batch and explicit flushes still apply.
-                    state.flush_deadline = Instant::now().checked_add(cfg.flush_interval);
-                }
-                let task_id = upd.task_id;
-                match stage_chunk_done(&conn, &mut state.pending, &cfg.overlay, upd) {
-                    Ok(true) => {
-                        state.pending_ops += 1;
-                        if state.pending_ops >= cfg.flush_batch_size {
-                            let _ = state.flush_and_reschedule(&mut conn, &cfg);
-                        }
-                    }
-                    Ok(false) => {}
-                    Err(e) => {
-                        decrement_or_remove_overlay(&cfg.overlay, task_id, 1);
-                        tracing::error!(%task_id, error = %e, "failed staging chunk bitmap update");
-                    }
-                }
+            WriteCommand::MarkChunkDone(upd) => state.mark_chunk(&mut conn, &cfg, upd),
+            WriteCommand::Shutdown { reply } => {
+                let res = state
+                    .flush_and_reschedule(&mut conn, &cfg)
+                    .and_then(|()| checkpoint_truncate_impl(&conn, &cfg, &mut state.sidecar_ready));
+                drop(conn);
+                let _ = reply.send(res);
+                return;
             }
-            other => {
-                if !state.pending.is_empty()
-                    && let Err(e) = state.flush_and_reschedule(&mut conn, &cfg)
-                {
-                    match other {
-                        WriteCommand::Shutdown { reply } => {
-                            drop(conn);
-                            let _ = reply.send(Err(e));
-                            return;
-                        }
-                        WriteCommand::Flush { reply } => {
-                            let _ = reply.send(Err(e));
-                        }
-                        WriteCommand::Immediate(job) => job(Err(e)),
-                        WriteCommand::MarkChunkDone(_) => {}
-                    }
-                    continue;
-                }
-
-                match other {
-                    WriteCommand::Shutdown { reply } => {
-                        let res = checkpoint_truncate_impl(&conn, &cfg, &mut state.sidecar_ready);
-                        drop(conn);
-                        let _ = reply.send(res);
-                        return;
-                    }
-                    WriteCommand::Flush { reply } => {
-                        let _ = reply.send(maybe_enforce_sidecar_permissions(
-                            &cfg.db_path,
-                            &mut state.sidecar_ready,
-                        ));
-                    }
-                    WriteCommand::Immediate(job) => {
-                        job(Ok((&mut conn, &cfg, &mut state.sidecar_ready)));
-                    }
-                    WriteCommand::MarkChunkDone(_) => {}
-                }
+            WriteCommand::Flush { reply } => {
+                let res = state.flush_and_reschedule(&mut conn, &cfg).and_then(|()| {
+                    maybe_enforce_sidecar_permissions(&cfg.db_path, &mut state.sidecar_ready)
+                });
+                let _ = reply.send(res);
+            }
+            WriteCommand::Immediate(job) => {
+                let flushed = state.flush_and_reschedule(&mut conn, &cfg);
+                job(flushed.map(|()| (&mut conn, &cfg, &mut state.sidecar_ready)));
             }
         }
     }
 
-    let _ = flush_pending_bitmaps(
-        &mut conn,
-        &mut state.pending,
-        &mut state.pending_ops,
-        &cfg,
-        &mut state.sidecar_ready,
-    );
-    let _ = checkpoint_truncate_impl(&conn, &cfg, &mut state.sidecar_ready);
+    if let Err(error) = state.flush_and_reschedule(&mut conn, &cfg) {
+        tracing::error!(%error, "writer closed with unsaved progress");
+    }
+    if let Err(error) = checkpoint_truncate_impl(&conn, &cfg, &mut state.sidecar_ready) {
+        tracing::warn!(%error, "final writer checkpoint failed");
+    }
 }
 
 fn next_flush_backoff(base: Duration, consecutive_errors: u32) -> Duration {
@@ -245,71 +264,47 @@ fn decrement_or_remove_overlay(overlay: &OverlayMap, task_id: TransferId, ops: u
     }
 }
 
-fn task_exists(conn: &Connection, task_id: TransferId) -> Result<bool, StorageError> {
-    let mut stmt = conn
-        .prepare_cached("SELECT 1 FROM tasks WHERE id = ?1;")
-        .map_err(StorageError::from)?;
-    stmt.query_row(params![task_id.to_string()], |_| Ok(()))
-        .optional()
-        .map(|exists| exists.is_some())
-        .map_err(StorageError::from)
-}
-
 fn stage_chunk_done(
     conn: &Connection,
     pending: &mut HashMap<TransferId, PendingBitmap>,
     overlay: &OverlayMap,
     upd: ChunkDoneUpdate,
 ) -> Result<bool, StorageError> {
-    if let Some(entry) = pending.get_mut(&upd.task_id) {
-        if entry.bitmap.total_size() != upd.total_size {
-            entry.bitmap = ChunkBitmap::new(upd.total_size);
-            entry.part_header_crc32 = None;
-            entry.checks.clear();
+    use std::collections::hash_map::Entry;
+    let entry = match pending.entry(upd.task_id) {
+        Entry::Occupied(slot) => slot.into_mut(),
+        Entry::Vacant(slot) => {
+            match super::tasks::task_exists(conn, upd.task_id) {
+                Ok(false) => {
+                    tracing::warn!(task_id = %upd.task_id, "dropping chunk bitmap update for missing or deleted task");
+                    decrement_or_remove_overlay(overlay, upd.task_id, 1);
+                    return Ok(false);
+                }
+                Err(err) => return stage_chunk_done_from_overlay(pending, overlay, upd, err),
+                Ok(true) => {}
+            }
+            let (bitmap, part_header_crc32) = match load_bitmap_row(conn, upd.task_id) {
+                Ok(Some(row)) => row,
+                Ok(None) => (ChunkBitmap::new(upd.total_size), None),
+                Err(err) => return stage_chunk_done_from_overlay(pending, overlay, upd, err),
+            };
+            slot.insert(PendingBitmap {
+                bitmap,
+                checks: Vec::new(),
+                part_header_crc32,
+                updated_at_ms: upd.now_ms,
+                ops: 0,
+                resized: false,
+            })
         }
-        entry.checks.extend(upd.check());
-        entry.bitmap.mark_range_done(upd.offset, upd.len);
-        if let Some(crc) = upd.part_header_crc32 {
-            entry.part_header_crc32 = Some(crc);
-        }
-        entry.updated_at_ms = upd.now_ms;
-        entry.ops += 1;
-        return Ok(true);
-    }
-
-    let task_exists = match task_exists(conn, upd.task_id) {
-        Ok(exists) => exists,
-        Err(err) => return stage_chunk_done_from_overlay(pending, overlay, upd, err),
     };
-    if !task_exists {
-        tracing::warn!(task_id = %upd.task_id, "dropping chunk bitmap update for missing or deleted task");
-        decrement_or_remove_overlay(overlay, upd.task_id, 1);
-        return Ok(false);
+    if upd.apply(&mut entry.bitmap, &mut entry.part_header_crc32) {
+        entry.resized = true;
+        entry.checks.clear();
     }
-
-    let existing = match load_bitmap_row(conn, upd.task_id) {
-        Ok(existing) => existing,
-        Err(err) => return stage_chunk_done_from_overlay(pending, overlay, upd, err),
-    };
-    let (mut bitmap, mut existing_crc) = match existing {
-        Some((bm, crc)) if bm.total_size() == upd.total_size => (bm, crc),
-        _ => (ChunkBitmap::new(upd.total_size), None),
-    };
-    bitmap.mark_range_done(upd.offset, upd.len);
-    if let Some(crc) = upd.part_header_crc32 {
-        existing_crc = Some(crc);
-    }
-
-    pending.insert(
-        upd.task_id,
-        PendingBitmap {
-            bitmap,
-            checks: upd.check().into_iter().collect(),
-            part_header_crc32: existing_crc,
-            updated_at_ms: upd.now_ms,
-            ops: 1,
-        },
-    );
+    entry.checks.extend(upd.check());
+    entry.updated_at_ms = upd.now_ms;
+    entry.ops += 1;
     Ok(true)
 }
 
@@ -319,28 +314,28 @@ fn stage_chunk_done_from_overlay(
     upd: ChunkDoneUpdate,
     db_error: StorageError,
 ) -> Result<bool, StorageError> {
-    let Some((bitmap, part_header_crc32, checks)) = overlay.read().ok().and_then(|entries| {
-        entries.get(&upd.task_id).map(|entry| {
-            if entry.bitmap.total_size() != upd.total_size {
-                let mut bitmap = ChunkBitmap::new(upd.total_size);
-                bitmap.mark_range_done(upd.offset, upd.len);
-                return (
-                    bitmap,
-                    upd.part_header_crc32,
-                    upd.check().into_iter().collect(),
-                );
-            }
-            // The overlay may already include writes still queued behind
-            // this command. Persist their checks in the same transaction.
-            (
-                entry.bitmap.clone(),
-                entry.part_header_crc32,
-                entry.checks.iter().flatten().copied().collect(),
-            )
-        })
-    }) else {
+    let Ok(guard) = overlay.read() else {
         return Err(db_error);
     };
+    let entry = guard.get(&upd.task_id).ok_or(db_error)?;
+    let resized = entry.bitmap.total_size() != upd.total_size;
+    let (bitmap, part_header_crc32, checks) = if resized {
+        let mut bitmap = ChunkBitmap::new(upd.total_size);
+        bitmap.mark_range_done(upd.offset, upd.len);
+        (
+            bitmap,
+            upd.part_header_crc32,
+            upd.check().into_iter().collect(),
+        )
+    } else {
+        // The overlay may include later commands. Persist their checks together.
+        (
+            entry.bitmap.clone(),
+            entry.part_header_crc32,
+            entry.checks.iter().flatten().copied().collect(),
+        )
+    };
+    drop(guard);
     pending.insert(
         upd.task_id,
         PendingBitmap {
@@ -350,6 +345,7 @@ fn stage_chunk_done_from_overlay(
             updated_at_ms: upd.now_ms,
             // Only this command has been consumed from the writer queue.
             ops: 1,
+            resized,
         },
     );
     Ok(true)
@@ -399,36 +395,16 @@ fn flush_pending_bitmaps(
         };
 
         let sp = tx.savepoint()?;
-        let res = sp
-            .prepare_cached(super::CHUNK_BITMAP_UPSERT_SQL)?
-            .execute(params![
-                &task_id_str,
-                total_i64,
-                done_i64,
-                entry.bitmap.to_compact_bytes(),
-                entry.part_header_crc32.map(i64::from),
-                entry.updated_at_ms
-            ])
-            .and_then(|_| {
-                if db_total_size != total_i64 {
-                    sp.prepare_cached(
-                        "UPDATE tasks SET total_size = ?1, updated_at_ms = ?2 WHERE id = ?3;",
-                    )?
-                    .execute(params![
-                        total_i64,
-                        entry.updated_at_ms,
-                        &task_id_str
-                    ])?;
-                }
-                crate::chunk_checks::save(&sp, *task_id, &entry.checks, entry.updated_at_ms)
-            });
-        match res {
+        match entry.save(&sp, *task_id, db_total_size, total_i64, done_i64) {
             Ok(()) => {
                 sp.commit()?;
                 flushed += 1;
             }
             // Roll back both the progress and any earlier checksum rows for this task.
-            Err(e) if e.sqlite_error_code() == Some(ErrorCode::ConstraintViolation) => {
+            Err(e)
+                if matches!(e, rusqlite::Error::StatementChangedRows(_))
+                    || e.sqlite_error_code() == Some(ErrorCode::ConstraintViolation) =>
+            {
                 sp.finish()?;
                 discard(e.into());
             }
@@ -468,6 +444,59 @@ mod tests {
     use super::*;
     use crate::writer::AtomicMetrics;
 
+    fn writer_config(db_path: std::path::PathBuf) -> WriterConfig {
+        WriterConfig {
+            db_path,
+            flush_interval: Duration::from_millis(20),
+            flush_batch_size: 16,
+            overlay: Arc::new(RwLock::new(HashMap::new())),
+            flush_seq: Arc::new(AtomicU64::new(0)),
+            metrics: Arc::new(AtomicMetrics::default()),
+        }
+    }
+
+    #[test]
+    fn new_chunks_respect_flush_backoff_but_an_explicit_flush_can_retry_now() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut cfg = writer_config(tmp.path().join("tdln.sqlite"));
+        cfg.flush_batch_size = 1;
+        cfg.flush_interval = Duration::from_secs(2);
+        let mut conn =
+            crate::migrations::open_writer_connection(&cfg.db_path, 100, None).expect("open");
+        let task = TransferTask::new(Namespace::default(), TransferKind::Download, 8192, 100);
+        upsert_task_tx(&mut conn, &task, None, &cfg).expect("seed task");
+        let chunk = |offset| ChunkDoneUpdate {
+            task_id: task.id,
+            total_size: 8192,
+            offset,
+            len: 4096,
+            chunk_crc32: None,
+            part_header_crc32: None,
+            now_ms: 200,
+        };
+        let mut state = WriterState::default();
+
+        conn.execute_batch("PRAGMA query_only = ON")
+            .expect("stop writes");
+        state.mark_chunk(&mut conn, &cfg, chunk(0));
+        assert_eq!(state.consecutive_flush_errors, 1);
+        let retry_at = state.flush_deadline.expect("retry scheduled");
+        state.mark_chunk(&mut conn, &cfg, chunk(4096));
+        assert_eq!(state.consecutive_flush_errors, 1);
+        assert_eq!(state.flush_deadline, Some(retry_at));
+        assert_eq!(state.pending_ops, 2);
+
+        conn.execute_batch("PRAGMA query_only = OFF")
+            .expect("resume writes");
+        state.flush_and_reschedule(&mut conn, &cfg).expect("flush");
+        assert_eq!(state.consecutive_flush_errors, 0);
+        assert!(state.flush_deadline.is_none());
+        let (bitmap, _) = load_bitmap_row(&conn, task.id)
+            .expect("query")
+            .expect("bitmap");
+        assert_eq!(bitmap.completed_bytes(), 8192);
+    }
+
     #[test]
     fn backoff_scales_exponentially_and_caps_at_two_seconds() {
         let base = Duration::from_millis(25);
@@ -499,14 +528,7 @@ mod tests {
         reader
             .execute_batch("BEGIN; SELECT * FROM sample;")
             .expect("pin read snapshot");
-        let cfg = WriterConfig {
-            db_path,
-            flush_interval: Duration::from_millis(20),
-            flush_batch_size: 16,
-            overlay: Arc::new(RwLock::new(HashMap::new())),
-            flush_seq: Arc::new(AtomicU64::new(0)),
-            metrics: Arc::new(AtomicMetrics::default()),
-        };
+        let cfg = writer_config(db_path);
         let mut sidecar_ready = false;
 
         checkpoint_truncate_impl(&writer, &cfg, &mut sidecar_ready)
@@ -525,10 +547,9 @@ mod tests {
         let db_path = tmp.path().join("tdln.sqlite");
         let conn = crate::migrations::open_writer_connection(&db_path, 100, None).expect("open");
         let task = TransferTask::new(Namespace::default(), TransferKind::Download, 8192, 100);
-        let overlay: OverlayMap = Arc::new(RwLock::new(HashMap::new()));
-        let flush_seq = Arc::new(AtomicU64::new(0));
-        let metrics = Arc::new(AtomicMetrics::default());
-        upsert_task_tx(&mut { conn }, &task, None, &overlay, &flush_seq).expect("seed task");
+        let cfg = writer_config(db_path.clone());
+        let overlay = Arc::clone(&cfg.overlay);
+        upsert_task_tx(&mut { conn }, &task, None, &cfg).expect("seed task");
 
         let writer_conn =
             crate::migrations::open_writer_connection(&db_path, 101, None).expect("reopen");
@@ -564,14 +585,6 @@ mod tests {
 
         let (tx, rx) = mpsc::channel(8);
         let rt = tokio::runtime::Handle::current();
-        let cfg = WriterConfig {
-            db_path,
-            flush_interval: Duration::from_millis(20),
-            flush_batch_size: 16,
-            overlay: Arc::clone(&overlay),
-            flush_seq,
-            metrics,
-        };
         let join = tokio::task::spawn_blocking(move || run_writer_actor(rt, writer_conn, rx, cfg));
 
         tx.send(WriteCommand::MarkChunkDone(first))

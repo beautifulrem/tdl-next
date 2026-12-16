@@ -1,0 +1,430 @@
+use super::*;
+
+#[tokio::test]
+async fn sqlite_wal_migrations_overlay_concurrency_and_history() {
+    let tmp = tempdir().expect("tempdir");
+    let data_dir = tmp.path().join("store");
+
+    let opts = StorageOptions {
+        bitmap_flush_interval: std::time::Duration::from_secs(60),
+        bitmap_flush_batch_size: 64,
+        ..StorageOptions::in_data_dir(&data_dir)
+    };
+    let handle = StorageHandle::open(opts).await.expect("open storage");
+
+    assert_eq!(handle.journal_mode().await.expect("wal"), "wal");
+    assert_eq!(
+        handle.schema_version().await.expect("ver"),
+        LATEST_SCHEMA_VERSION
+    );
+    assert_eq!(handle.integrity_check().await.expect("integrity"), "ok");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir_mode = fs::metadata(&data_dir)
+            .expect("dir meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        let db_mode = fs::metadata(handle.db_path())
+            .expect("db meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(db_mode, 0o600);
+    }
+
+    let ns = Namespace::default();
+    let mut task = TransferTask::new(ns.clone(), TransferKind::Download, 16_384, 1_000);
+    task.destination = Some(tmp.path().join("out.bin"));
+    task.staging_path = Some(tmp.path().join("out.bin.part"));
+    handle.upsert_task(&task).await.expect("upsert");
+
+    // Mark chunk done without flushing yet; overlay must make it immediately readable.
+    let crc = compute_part_header_crc32(&[0xABu8; 4096]);
+    handle
+        .mark_chunk_done(task.id, 16_384, 0, 4096, Some(crc), 1_100)
+        .await
+        .expect("mark chunk 0");
+    let overlay_bm = handle
+        .get_resume_bitmap(task.id)
+        .await
+        .expect("get_resume_bitmap")
+        .expect("bitmap present");
+    assert_eq!(overlay_bm.completed_bytes(), 4096);
+
+    // Concurrent WAL readers while marking another chunk.
+    let reader_tasks: Vec<_> = (0..6)
+        .map(|_| {
+            let h = handle.clone();
+            let id = task.id;
+            tokio::spawn(async move {
+                let t = h.get_task(id).await.expect("read").expect("exists");
+                assert!(t.bitmap.completed_bytes() >= 4096);
+            })
+        })
+        .collect();
+    handle
+        .mark_chunk_done(task.id, 16_384, 4096, 4096, None, 1_200)
+        .await
+        .expect("mark chunk 1");
+    for rt in reader_tasks {
+        rt.await.expect("join");
+    }
+
+    handle.flush().await.expect("flush");
+    let (bm_with_crc, stored_crc) = handle
+        .get_bitmap_with_crc(task.id)
+        .await
+        .expect("get_bitmap_with_crc")
+        .expect("exists");
+    assert_eq!(bm_with_crc.completed_bytes(), 8192);
+    assert_eq!(stored_crc, Some(crc));
+
+    // State transition & history recording.
+    handle
+        .update_task_state(task.id, TransferState::Running, None, None, 1_400)
+        .await
+        .expect("running");
+    handle
+        .update_task_state(task.id, TransferState::Completed, None, None, 2_000)
+        .await
+        .expect("completed");
+    let hist = handle.query_history(&ns, 10).await.expect("history");
+    assert_eq!(hist.len(), 1);
+    assert_eq!(hist[0].final_state, TransferState::Completed);
+
+    handle.shutdown().await.expect("shutdown");
+
+    // Reopen and verify persistence survived shutdown & WAL truncate.
+    let reopened = StorageHandle::open_in_dir(&data_dir).await.expect("reopen");
+    let loaded = reopened
+        .get_task(task.id)
+        .await
+        .expect("get")
+        .expect("exists");
+    assert_eq!(loaded.state, TransferState::Completed);
+    assert_eq!(loaded.bitmap.completed_bytes(), 8192);
+    reopened.shutdown().await.expect("shutdown 2");
+}
+
+#[tokio::test]
+async fn corrupt_sqlite_db_fails_closed_and_symlinks_rejected() {
+    let tmp = tempdir().expect("tempdir");
+    let db_path = tmp.path().join("corrupt.sqlite");
+    fs::write(&db_path, b"not a valid sqlite database header!!").expect("write junk");
+    let err = StorageHandle::open(StorageOptions {
+        db_path,
+        ..StorageOptions::in_data_dir(tmp.path())
+    })
+    .await
+    .expect_err("corrupt DB must fail closed");
+    assert!(matches!(
+        err,
+        StorageError::DatabaseCorrupted(_) | StorageError::Sqlite(_)
+    ));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let sym_dir = tmp.path().join("sym_test");
+        fs::create_dir_all(&sym_dir).expect("mkdir");
+        let real_target = tmp.path().join("outside.sqlite");
+        fs::write(&real_target, b"").expect("create target");
+        let link_db = sym_dir.join("tdln.sqlite");
+        symlink(&real_target, &link_db).expect("symlink");
+        let err = StorageHandle::open_in_dir(&sym_dir)
+            .await
+            .expect_err("symlink DB must be rejected");
+        assert!(matches!(err, StorageError::UnsafePath(_)));
+    }
+}
+
+#[tokio::test]
+async fn sqlite_v1_to_v2_migration_drops_legacy_tables_and_preserves_data() {
+    let tmp = tempdir().expect("tempdir");
+    let data_dir = tmp.path().join("v1_store");
+    fs::create_dir_all(&data_dir).expect("mkdir");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o700)).expect("chmod dir");
+    }
+    let db_path = data_dir.join("tdln.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open v1 db");
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA foreign_keys = ON;
+             CREATE TABLE schema_migrations (
+                 version INTEGER PRIMARY KEY,
+                 name TEXT NOT NULL,
+                 applied_at_ms INTEGER NOT NULL
+             ) STRICT;
+             CREATE TABLE namespaces (
+                 namespace TEXT PRIMARY KEY,
+                 app_kind TEXT NOT NULL,
+                 api_id INTEGER,
+                 home_dc INTEGER NOT NULL DEFAULT 2,
+                 user_id INTEGER,
+                 username TEXT,
+                 first_name TEXT,
+                 last_name TEXT,
+                 is_bot INTEGER NOT NULL DEFAULT 0,
+                 secret_ref TEXT,
+                 created_at_ms INTEGER NOT NULL,
+                 updated_at_ms INTEGER NOT NULL
+             ) STRICT;
+             CREATE TABLE legacy_kv_extras (
+                 namespace TEXT NOT NULL REFERENCES namespaces(namespace) ON DELETE CASCADE,
+                 kv_key TEXT NOT NULL,
+                 kv_value BLOB NOT NULL,
+                 PRIMARY KEY (namespace, kv_key)
+             ) STRICT;
+             CREATE TABLE legacy_resume (
+                 namespace TEXT NOT NULL REFERENCES namespaces(namespace) ON DELETE CASCADE,
+                 fingerprint TEXT NOT NULL,
+                 indices_json TEXT NOT NULL,
+                 updated_at_ms INTEGER NOT NULL,
+                 PRIMARY KEY (namespace, fingerprint)
+             ) STRICT;
+             CREATE TABLE config_audit (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 namespace TEXT NOT NULL,
+                 changed_at_ms INTEGER NOT NULL,
+                 summary_json TEXT NOT NULL
+             ) STRICT;
+             INSERT INTO namespaces (namespace, app_kind, api_id, home_dc, user_id, username, first_name, last_name, is_bot, secret_ref, created_at_ms, updated_at_ms)
+             VALUES ('default', 'desktop', 2040, 2, 1001, 'alice', 'Alice', 'Smith', 0, NULL, 100, 100);
+             INSERT INTO config_audit (namespace, changed_at_ms, summary_json) VALUES ('default', 100, '{\"kept\":true}');
+             INSERT INTO config_audit (namespace, changed_at_ms, summary_json) VALUES ('orphan_ns', 99, '{\"orphan\":true}');
+             INSERT INTO legacy_kv_extras (namespace, kv_key, kv_value) VALUES ('default', 'k', X'0102');
+             INSERT INTO legacy_resume (namespace, fingerprint, indices_json, updated_at_ms) VALUES ('default', 'fp1', '[1,2]', 100);
+             INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (1, 'initial_schema', 100);
+             PRAGMA user_version = 1;",
+        )
+        .expect("seed v1 db");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for path in [
+            &db_path,
+            &data_dir.join("tdln.sqlite-wal"),
+            &data_dir.join("tdln.sqlite-shm"),
+        ] {
+            if path.exists() {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o600)).expect("chmod db");
+            }
+        }
+    }
+
+    let handle = StorageHandle::open_in_dir(&data_dir)
+        .await
+        .expect("migrate v1 to latest");
+    assert_eq!(
+        handle.schema_version().await.expect("ver"),
+        LATEST_SCHEMA_VERSION
+    );
+    assert_eq!(handle.integrity_check().await.expect("integrity"), "ok");
+
+    let audit_rows = |namespace: &str| -> i64 {
+        rusqlite::Connection::open(&db_path)
+            .expect("open audit reader")
+            .query_row(
+                "SELECT COUNT(*) FROM config_audit WHERE namespace = ?1;",
+                [namespace],
+                |r| r.get(0),
+            )
+            .expect("count config_audit rows")
+    };
+    assert_eq!(
+        audit_rows("orphan_ns"),
+        0,
+        "v3 migration must purge orphaned config_audit rows"
+    );
+    assert_eq!(audit_rows("default"), 1);
+
+    let ns_rec = handle
+        .get_namespace(&Namespace::default())
+        .await
+        .expect("get_namespace")
+        .expect("default namespace preserved");
+    assert_eq!(ns_rec.username.as_deref(), Some("alice"));
+    assert_eq!(ns_rec.user_id, Some(1001));
+
+    let secrets =
+        SecretStore::open(tmp.path(), SecretBackendMode::EncryptedFileOnly).expect("open secrets");
+    handle
+        .purge_namespace_all(&secrets, &Namespace::default())
+        .await
+        .expect("purge_namespace_all");
+    assert_eq!(
+        audit_rows("default"),
+        0,
+        "purge_namespace_all must purge config_audit rows"
+    );
+
+    handle.shutdown().await.expect("shutdown");
+
+    let verify_conn = rusqlite::Connection::open(&db_path).expect("reopen sqlite");
+    let legacy_count: i64 = verify_conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('legacy_kv_extras', 'legacy_resume');",
+            [],
+            |r| r.get(0),
+        )
+        .expect("count legacy tables");
+    assert_eq!(legacy_count, 0, "v2 migration must drop legacy tables");
+    let idx_count: i64 = verify_conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN ('idx_tasks_ns_created', 'idx_tasks_ns_state_created', 'idx_config_audit_ns_changed');",
+            [],
+            |r| r.get(0),
+        )
+        .expect("count v3 indexes");
+    assert_eq!(
+        idx_count, 3,
+        "v3 migration must create task and audit indexes"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn immediate_metadata_writes_enforce_sidecar_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use tdl_protocol::PeerIdKind;
+    use tdl_storage::{CachedPeerRecord, DcEndpointRecord};
+
+    let tmp = tempdir().expect("tempdir");
+    let ns = Namespace::default();
+    let task = TransferTask::new(ns.clone(), TransferKind::Download, 4096, 100);
+    {
+        let storage = StorageHandle::open_in_dir(tmp.path()).await.expect("open");
+        storage.upsert_task(&task).await.expect("upsert task");
+        storage.shutdown().await.expect("shutdown");
+    }
+
+    // Each write runs on a freshly opened writer (whose sidecar check has not run yet) after the
+    // sidecars were loosened, so the write path itself must restore `0o600`.
+    async fn check_write<F, Fut>(dir: &std::path::Path, stage: &str, write: F)
+    where
+        F: FnOnce(StorageHandle) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let storage = StorageHandle::open_in_dir(dir).await.expect("open");
+        let sidecar = |suffix: &str| {
+            let mut os = storage.db_path().as_os_str().to_os_string();
+            os.push(suffix);
+            PathBuf::from(os)
+        };
+        let sidecars = [sidecar("-wal"), sidecar("-shm")];
+        for p in &sidecars {
+            if p.exists() {
+                fs::set_permissions(p, fs::Permissions::from_mode(0o644)).expect("relax perm");
+            }
+        }
+        write(storage.clone()).await;
+        for p in &sidecars {
+            if p.exists() {
+                let mode = fs::metadata(p).expect("meta").permissions().mode() & 0o777;
+                assert_eq!(
+                    mode,
+                    0o600,
+                    "expected 0o600 on {} after {stage}, got {mode:o}",
+                    p.display()
+                );
+            }
+        }
+        storage.shutdown().await.expect("shutdown");
+    }
+
+    check_write(tmp.path(), "update_task_state", |s| async move {
+        s.update_task_state(task.id, TransferState::Running, None, None, 150)
+            .await
+            .expect("update_task_state");
+    })
+    .await;
+    check_write(tmp.path(), "upsert_peers", |s| async move {
+        s.upsert_peers(
+            &Namespace::default(),
+            vec![CachedPeerRecord {
+                kind: PeerIdKind::User,
+                id: 42,
+                access_hash: Some(123),
+                bot: Some(false),
+                is_self: Some(true),
+                username: Some("alice".to_string()),
+                title: None,
+                phone: None,
+                contacts_hash: None,
+            }],
+            300,
+        )
+        .await
+        .expect("upsert_peers");
+    })
+    .await;
+    check_write(tmp.path(), "save_dc_endpoints", |s| async move {
+        s.save_dc_endpoints(
+            &Namespace::default(),
+            &[DcEndpointRecord {
+                dc_id: 2,
+                ipv4: "149.154.167.51:443".to_string(),
+                ipv6: "[::]:443".to_string(),
+                media_only_addr: None,
+                cdn_addr: None,
+            }],
+            400,
+        )
+        .await
+        .expect("save_dc_endpoints");
+    })
+    .await;
+    check_write(tmp.path(), "save_app_metadata", |s| async move {
+        s.save_app_metadata("k1", "{\"ok\":true}", 700)
+            .await
+            .expect("save_app_metadata");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn corrupt_persisted_sqlite_fields_return_database_corrupted() {
+    let dir = tempdir().expect("tempdir");
+    let storage = StorageHandle::open_in_dir(dir.path()).await.expect("open");
+    let task = TransferTask::new(Namespace::default(), TransferKind::Download, 8192, 100);
+    storage.upsert_task(&task).await.expect("upsert");
+    storage.flush().await.expect("flush");
+
+    // Corrupt `chunk_bitmaps.compact_ranges` directly in SQLite (non-multiple-of-16 payload).
+    let raw = rusqlite::Connection::open(storage.db_path()).expect("raw open");
+    raw.execute(
+        "UPDATE chunk_bitmaps SET compact_ranges = X'DEADBEEF' WHERE task_id = ?1;",
+        rusqlite::params![task.id.to_string()],
+    )
+    .expect("corrupt compact_ranges");
+    drop(raw);
+
+    let err_task = storage
+        .get_task(task.id)
+        .await
+        .expect_err("corrupt compact_ranges must fail get_task");
+    assert!(
+        matches!(err_task, StorageError::DatabaseCorrupted(_)),
+        "expected DatabaseCorrupted, got {err_task:?}"
+    );
+    let err_bm = storage
+        .get_bitmap_with_crc(task.id)
+        .await
+        .expect_err("corrupt compact_ranges must fail get_bitmap_with_crc");
+    assert!(
+        matches!(err_bm, StorageError::DatabaseCorrupted(_)),
+        "expected DatabaseCorrupted, got {err_bm:?}"
+    );
+
+    storage.shutdown().await.expect("shutdown");
+}

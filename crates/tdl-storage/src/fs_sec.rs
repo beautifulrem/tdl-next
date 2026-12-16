@@ -311,20 +311,13 @@ fn open_regular_file_with(
     let path_handle = match same_file::Handle::from_path(path) {
         Ok(handle) => Some(handle),
         Err(err) if err.kind() == ErrorKind::NotFound => None,
-        Err(err) => return Err(err.into()),
+        Err(err) => return Err(err),
     };
-    #[cfg(windows)]
     let mut opts = OpenOptions::new();
+    opts.read(true).write(write);
     #[cfg(windows)]
-    opts.read(true).write(write).custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
-    #[cfg(windows)]
+    opts.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
     let file = opts.open(path)?;
-    #[cfg(not(windows))]
-    let file = if write {
-        OpenOptions::new().read(true).write(true).open(path)?
-    } else {
-        File::open(path)?
-    };
     let fd_meta = file.metadata()?;
     if !fd_meta.is_file() {
         return Err(std::io::Error::new(
@@ -368,7 +361,7 @@ fn open_regular_file_with(
             ));
         }
     }
-    #[cfg(not(any(unix, windows)))]
+    #[cfg(not(unix))]
     let _ = lstat_meta;
     Ok((file, fd_meta))
 }
@@ -591,7 +584,7 @@ mod windows_tests {
                 assert!(open_regular_file_nofollow(&link).is_err());
                 assert!(open_regular_file_rw_nofollow(&link).is_err());
             }
-            Err(err) if err.kind() == ErrorKind::PermissionDenied => return,
+            Err(err) if err.kind() == ErrorKind::PermissionDenied => (),
             Err(err) => panic!("create symlink: {err}"),
         }
     }

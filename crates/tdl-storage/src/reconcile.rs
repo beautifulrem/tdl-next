@@ -2,14 +2,15 @@ use std::fs::Metadata;
 use std::io::{ErrorKind, Read};
 use std::path::Path;
 
-use tdl_core::{ChunkBitmap, TransferId, TransferKind, TransferState, TransferTask};
+use tdl_core::{ChunkBitmap, TransferKind, TransferTask};
 
 use crate::error::StorageError;
 use crate::fs_sec::symlink_metadata_stable;
 use crate::handle::StorageHandle;
 use crate::models::{ReconcileReport, compute_part_header_crc32};
 
-enum FsInspection {
+#[derive(Clone, Copy)]
+pub(crate) enum FsInspection {
     UnsafePath,
     FinalizedComplete,
     ResetBitmap,
@@ -28,84 +29,45 @@ pub(crate) async fn reconcile_storage(
     let mut report = ReconcileReport::default();
 
     for task in tasks {
-        if task.kind == TransferKind::Download
-            && reconcile_download_task(storage, &task, &mut report, now_ms).await?
+        let id = task.id;
+        let inspection = if task.kind == TransferKind::Download {
+            inspect_download(storage, &task).await?
+        } else {
+            FsInspection::NoBitmap
+        };
+        let active = task.state.is_active();
+        if active
+            || !matches!(
+                inspection,
+                FsInspection::KeepBitmap | FsInspection::NoBitmap
+            )
         {
-            continue;
+            let _guards = storage.inner.lock_task(id).await;
+            let applied = storage
+                .run_write(move |conn, cfg| {
+                    crate::writer::reconcile_task_tx(conn, cfg, task, inspection, now_ms)
+                })
+                .await?;
+            if !applied {
+                continue;
+            }
         }
-
-        if task.state.is_active() {
-            pause_interrupted(storage, &mut report, task.id, now_ms).await?;
+        match inspection {
+            FsInspection::UnsafePath => report.failed_unsafe_paths.push(id),
+            FsInspection::FinalizedComplete => report.finalized_completed.push(id),
+            remaining => {
+                if active {
+                    report.paused_interrupted.push(id);
+                }
+                if matches!(remaining, FsInspection::ResetBitmap) {
+                    report.bitmaps_reset.push(id);
+                } else if matches!(remaining, FsInspection::KeepBitmap) {
+                    report.preserved_for_resume.push(id);
+                }
+            }
         }
     }
-
     Ok(report)
-}
-
-async fn reconcile_download_task(
-    storage: &StorageHandle,
-    task: &TransferTask,
-    report: &mut ReconcileReport,
-    now_ms: i64,
-) -> Result<bool, StorageError> {
-    match inspect_download(storage, task).await? {
-        FsInspection::UnsafePath => {
-            if task.state != TransferState::Failed {
-                // Paused cannot fail directly; it goes through Queued.
-                let via: &[TransferState] = if task.state == TransferState::Paused {
-                    &[TransferState::Queued]
-                } else {
-                    &[]
-                };
-                storage
-                    .update_task_state_via(
-                        task.id,
-                        via,
-                        TransferState::Failed,
-                        Some("unsafe non-regular file at transfer path".to_string()),
-                        None,
-                        now_ms,
-                    )
-                    .await?;
-            }
-            storage
-                .reset_bitmap(task.id, task.bitmap.total_size(), now_ms)
-                .await?;
-            report.failed_unsafe_paths.push(task.id);
-            Ok(true)
-        }
-        FsInspection::FinalizedComplete => {
-            // Only Running can complete, and Failed can only be retried through Queued.
-            let via: &[TransferState] = match task.state {
-                TransferState::Running => &[],
-                TransferState::Failed => &[TransferState::Queued, TransferState::Running],
-                _ => &[TransferState::Running],
-            };
-            storage
-                .update_task_state_via(task.id, via, TransferState::Completed, None, None, now_ms)
-                .await?;
-            report.finalized_completed.push(task.id);
-            Ok(true)
-        }
-        FsInspection::ResetBitmap => {
-            if task.state.is_active() {
-                pause_interrupted(storage, report, task.id, now_ms).await?;
-            }
-            storage
-                .reset_bitmap(task.id, task.bitmap.total_size(), now_ms)
-                .await?;
-            report.bitmaps_reset.push(task.id);
-            Ok(true)
-        }
-        FsInspection::KeepBitmap => {
-            if task.state.is_active() {
-                pause_interrupted(storage, report, task.id, now_ms).await?;
-            }
-            report.preserved_for_resume.push(task.id);
-            Ok(true)
-        }
-        FsInspection::NoBitmap => Ok(false),
-    }
 }
 
 async fn inspect_download(
@@ -152,26 +114,6 @@ async fn inspect_download(
         inspection
     };
     Ok(inspection)
-}
-
-/// Pauses a still-active task as interrupted by the unexpected shutdown and records it.
-async fn pause_interrupted(
-    storage: &StorageHandle,
-    report: &mut ReconcileReport,
-    task_id: TransferId,
-    now_ms: i64,
-) -> Result<(), StorageError> {
-    storage
-        .update_task_state(
-            task_id,
-            TransferState::Paused,
-            Some("interrupted by unexpected shutdown".to_string()),
-            None,
-            now_ms,
-        )
-        .await?;
-    report.paused_interrupted.push(task_id);
-    Ok(())
 }
 
 enum HeaderCheck {
@@ -326,6 +268,58 @@ pub fn validate_part_for_resume(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stale_inspection_cannot_finalize_a_different_destination() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = StorageHandle::open_in_dir(dir.path()).await.expect("open");
+        let mut task = TransferTask::new(
+            tdl_core::Namespace::default(),
+            TransferKind::Download,
+            3,
+            100,
+        );
+        task.state = tdl_core::TransferState::Running;
+        task.destination = Some(dir.path().join("old"));
+        storage.upsert_task(&task).await.expect("seed");
+        storage
+            .mark_chunk_done(task.id, 3, 0, 3, None, 110)
+            .await
+            .expect("mark");
+        storage.flush().await.expect("flush");
+        std::fs::write(dir.path().join("old"), b"old").expect("old destination");
+        let snapshot = storage
+            .get_task(task.id)
+            .await
+            .expect("read")
+            .expect("snapshot");
+        let result = inspect_download(&storage, &snapshot)
+            .await
+            .expect("inspect");
+        assert!(matches!(result, FsInspection::FinalizedComplete));
+
+        // Same millisecond and state, but another operation has replanned the target.
+        let new = dir.path().join("new");
+        storage
+            .update_task_destination(task.id, Some(&new), false, snapshot.updated_at_ms)
+            .await
+            .expect("replan");
+        let applied = storage
+            .run_write(move |conn, cfg| {
+                crate::writer::reconcile_task_tx(conn, cfg, snapshot, result, 120)
+            })
+            .await
+            .expect("repair");
+        assert!(!applied);
+        let current = storage
+            .get_task(task.id)
+            .await
+            .expect("read")
+            .expect("current");
+        assert_eq!(current.state, task.state);
+        assert_eq!(current.destination, Some(new));
+        storage.shutdown().await.expect("shutdown");
+    }
 
     #[cfg(unix)]
     #[test]

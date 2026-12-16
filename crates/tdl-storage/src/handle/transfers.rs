@@ -15,8 +15,8 @@ use crate::queries::{
 };
 use crate::writer::{
     ChunkDoneUpdate, OverlayEntry, WriteCommand, claim_task_running_tx, reset_bitmap_tx,
-    update_task_destination_tx, update_task_media_tx, update_task_state_if_tx,
-    update_task_state_tx, upsert_task_tx,
+    transition_task, update_task_destination_tx, update_task_media_tx, upsert_task_tx,
+    with_immediate_tx,
 };
 
 impl StorageHandle {
@@ -31,13 +31,10 @@ impl StorageHandle {
         task: &TransferTask,
         part_header_crc32: Option<u32>,
     ) -> Result<(), StorageError> {
-        let _ns_guard = self.inner.ns_sync.read().await;
-        let _task_guard = self.inner.task_shard_lock(task.id).lock().await;
+        let _guards = self.inner.lock_task(task.id).await;
         let task = task.clone();
-        self.run_write(move |conn, cfg| {
-            upsert_task_tx(conn, &task, part_header_crc32, &cfg.overlay, &cfg.flush_seq)
-        })
-        .await
+        self.run_write(move |conn, cfg| upsert_task_tx(conn, &task, part_header_crc32, cfg))
+            .await
     }
 
     /// Atomically validates ownership/active/terminal rules, transitions `spec.task` to
@@ -57,10 +54,9 @@ impl StorageHandle {
         spec: TaskClaimSpec,
         receipt: Option<tokio::sync::oneshot::Sender<()>>,
     ) -> Result<TaskClaimOutcome, StorageError> {
-        let _ns_guard = self.inner.ns_sync.read().await;
-        let _task_guard = self.inner.task_shard_lock(spec.task.id).lock().await;
+        let _guards = self.inner.lock_task(spec.task.id).await;
         self.run_write(move |conn, cfg| {
-            let outcome = claim_task_running_tx(conn, spec, &cfg.overlay, &cfg.flush_seq)?;
+            let outcome = claim_task_running_tx(conn, spec, cfg)?;
             if matches!(outcome, TaskClaimOutcome::Claimed { .. })
                 && let Some(receipt) = receipt
             {
@@ -212,10 +208,10 @@ impl StorageHandle {
         now_ms: i64,
     ) -> Result<TransferTask, StorageError> {
         let via = via.to_vec();
-        self.run_write(move |conn, _| {
-            update_task_state_tx(
-                conn,
-                id,
+        self.write_task(id, move |tx, task| {
+            transition_task(
+                tx,
+                task,
                 &via,
                 next,
                 last_error,
@@ -244,17 +240,38 @@ impl StorageHandle {
         now_ms: i64,
     ) -> Result<TaskStateUpdateOutcome, StorageError> {
         let via = via.to_vec();
-        self.run_write(move |conn, _| {
-            update_task_state_if_tx(
-                conn,
-                id,
-                expected_from,
+        self.write_task(id, move |tx, task| {
+            if task.state != expected_from {
+                return Ok(TaskStateUpdateOutcome::StateMismatch(task.state));
+            }
+            let updated = transition_task(
+                tx,
+                task,
                 &via,
                 next,
                 last_error,
                 rate_limit_until_ms,
                 now_ms,
-            )
+            )?;
+            Ok(TaskStateUpdateOutcome::Updated(Box::new(updated)))
+        })
+        .await
+    }
+
+    /// Load the current row under the same write lock used for the transition.
+    async fn write_task<T: Send + 'static>(
+        &self,
+        id: TransferId,
+        change: impl FnOnce(&rusqlite::Transaction<'_>, TransferTask) -> Result<T, StorageError>
+        + Send
+        + 'static,
+    ) -> Result<T, StorageError> {
+        self.run_write(move |conn, _| {
+            with_immediate_tx(conn, |tx| {
+                let task = load_task_row(tx, id)?
+                    .ok_or_else(|| StorageError::Sqlite(format!("task '{id}' not found")))?;
+                change(tx, task)
+            })
         })
         .await
     }
@@ -263,8 +280,8 @@ impl StorageHandle {
     /// `part_header_crc32` is `Some`.
     ///
     /// Unlike [`Self::upsert_task`] this leaves the state, attempt, rate-limit deadline, last error
-    /// and chunk bitmap alone, so it cannot undo a state change made concurrently by a transfer
-    /// worker. A task that no longer exists is skipped.
+    /// and same-size progress alone. A task that no longer exists is skipped.
+    /// Use [`Self::replace_download_payload`] if the file itself changed.
     pub async fn update_task_media(
         &self,
         id: TransferId,
@@ -273,20 +290,10 @@ impl StorageHandle {
         part_header_crc32: Option<u32>,
         now_ms: i64,
     ) -> Result<(), StorageError> {
-        let _ns_guard = self.inner.ns_sync.read().await;
-        let _task_guard = self.inner.task_shard_lock(id).lock().await;
+        let _guards = self.inner.lock_task(id).await;
         let media = media.clone();
         self.run_write(move |conn, cfg| {
-            update_task_media_tx(
-                conn,
-                id,
-                &media,
-                total_size,
-                part_header_crc32,
-                now_ms,
-                &cfg.overlay,
-                &cfg.flush_seq,
-            )
+            update_task_media_tx(conn, id, &media, total_size, part_header_crc32, now_ms, cfg)
         })
         .await
     }
@@ -348,8 +355,7 @@ impl StorageHandle {
             total_size,
             ..
         } = update;
-        let _ns_guard = self.inner.ns_sync.read().await;
-        let _task_guard = self.inner.task_shard_lock(task_id).lock().await;
+        let _guards = self.inner.lock_task(task_id).await;
 
         let lock_overlay = || {
             self.inner
@@ -365,15 +371,12 @@ impl StorageHandle {
         loop {
             let needs_seed = seeded.is_none() && !lock_overlay().contains_key(&task_id);
             if needs_seed {
-                let row = match self
+                let row = self
                     .inner
                     .read_pool
                     .query(move |conn| load_bitmap_row(conn, task_id))
                     .await?
-                {
-                    Some((bm, crc)) if bm.total_size() == total_size => (bm, crc),
-                    _ => (ChunkBitmap::new(total_size), None),
-                };
+                    .unwrap_or_else(|| (ChunkBitmap::new(total_size), None));
                 seeded = Some(row);
             }
 
@@ -452,17 +455,24 @@ impl StorageHandle {
         total_size: u64,
         now_ms: i64,
     ) -> Result<(), StorageError> {
-        let _ns_guard = self.inner.ns_sync.read().await;
-        let _task_guard = self.inner.task_shard_lock(task_id).lock().await;
+        let _guards = self.inner.lock_task(task_id).await;
         self.run_write(move |conn, cfg| {
-            reset_bitmap_tx(
-                conn,
-                task_id,
-                total_size,
-                now_ms,
-                &cfg.overlay,
-                &cfg.flush_seq,
-            )
+            reset_bitmap_tx(conn, task_id, total_size, None, now_ms, cfg)
+        })
+        .await
+    }
+
+    /// Replace the media and discard all old checksums and progress in one transaction,
+    /// including when the new payload happens to be the same size.
+    pub async fn replace_download_payload(
+        &self,
+        id: TransferId,
+        media: MediaDescriptor,
+        now_ms: i64,
+    ) -> Result<(), StorageError> {
+        let _guards = self.inner.lock_task(id).await;
+        self.run_write(move |conn, cfg| {
+            reset_bitmap_tx(conn, id, media.size.unwrap_or(0), Some(&media), now_ms, cfg)
         })
         .await
     }
@@ -476,8 +486,7 @@ impl StorageHandle {
         reset_bitmap: bool,
         now_ms: i64,
     ) -> Result<(), StorageError> {
-        let _ns_guard = self.inner.ns_sync.read().await;
-        let _task_guard = self.inner.task_shard_lock(task_id).lock().await;
+        let _guards = self.inner.lock_task(task_id).await;
         let destination = destination.map(std::path::Path::to_path_buf);
         self.run_write(move |conn, cfg| {
             update_task_destination_tx(
@@ -486,8 +495,7 @@ impl StorageHandle {
                 destination.as_deref(),
                 reset_bitmap,
                 now_ms,
-                &cfg.overlay,
-                &cfg.flush_seq,
+                cfg,
             )
         })
         .await

@@ -8,7 +8,7 @@ use tdl_protocol::{
 };
 use zeroize::Zeroizing;
 
-use super::{AccountCredentials, AccountScope, SecretStore, run_secret_blocking};
+use super::{AccountCredentials, AccountScope, PriorAuthKeys, SecretStore, run_secret_blocking};
 use crate::error::StorageError;
 use crate::handle::StorageHandle;
 use crate::models::{CachedPeerRecord, DcEndpointRecord, NamespaceRecord, SessionRevision};
@@ -16,7 +16,7 @@ use crate::queries::query_session_revision;
 use crate::queries::{
     query_all_namespaces, query_dc_endpoints, query_namespace, query_peers, query_updates_state,
 };
-use crate::writer::{PreparedSessionMeta, SessionWrite};
+use crate::writer::{PreparedSession, SessionWrite};
 
 /// Non-secret session metadata split out of [`SessionSnapshot`] for SQLite persistence.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -315,61 +315,49 @@ impl StorageHandle {
         login: Option<tdl_protocol::AuthOutcome>,
         now_ms: i64,
     ) -> Result<SessionRevision, StorageError> {
-        let mut prepared = PreparedSessionMeta {
-            app_kind: creds.app_kind.clone(),
-            api_id: Some(creds.app_id),
-            home_dc: meta.home_dc,
-            user_id: creds.user_id,
-            username: None,
-            first_name: None,
-            last_name: None,
-            is_bot: false,
-            mode: SessionWrite::Refresh,
-            auth_keys_replaced: false,
-            preserved_prior_auth_keys: false,
-            secret_ref: secrets.secret_ref_for(namespace),
-            dc_endpoints: meta.dc_endpoints,
-            updates_state: meta.updates_state,
+        let mut record = NamespaceRecord::new(
+            namespace.clone(),
+            &creds.app_kind,
+            Some(creds.app_id),
+            meta.home_dc,
+            now_ms,
+        );
+        record.user_id = creds.user_id;
+        record.secret_ref = Some(secrets.secret_ref_for(namespace));
+        let mode = if let Some(login) = login {
+            record.username = login.username;
+            record.first_name = login.first_name;
+            record.last_name = login.last_name;
+            record.is_bot = login.is_bot;
+            SessionWrite::Login
+        } else {
+            SessionWrite::Refresh
         };
-        if let Some(login) = login {
-            prepared.mode = SessionWrite::Login;
-            prepared.username = login.username;
-            prepared.first_name = login.first_name;
-            prepared.last_name = login.last_name;
-            prepared.is_bot = login.is_bot;
-        }
 
         let storage = self.clone();
         let secrets = secrets.clone();
-        let namespace = namespace.clone();
         let rt = tokio::runtime::Handle::current();
         run_secret_blocking(move || {
             let sec = secrets.lock_exclusive()?;
-            // Recheck under the same lock as restore and logout before touching any
-            // existing credentials. The writer also checks the owner in the transaction.
-            if prepared.mode == SessionWrite::Login {
-                storage.check_login_locked(&sec.read, &namespace)?;
+            // The writer also checks the owner in the transaction.
+            if mode == SessionWrite::Login {
+                storage.check_login_locked(&sec.read, &record.namespace)?;
             }
-            let prev_creds = sec.store_account_returning_previous(&creds)?;
-            prepared.auth_keys_replaced = prev_creds
-                .as_ref()
-                .is_some_and(|prev| prev.auth_keys_replaced_by(&creds));
-            prepared.preserved_prior_auth_keys = prev_creds
-                .as_ref()
-                .is_some_and(|prev| prev.auth_keys_preserved_by(&creds));
-            if let Err(err) = rt.block_on(
-                storage.save_session_split_atomic(&namespace, prepared, meta.peers, now_ms),
-            ) {
-                if let Err(rb_err) = sec.restore_account(&namespace, prev_creds) {
-                    tracing::warn!(
-                        %namespace,
-                        error = %rb_err,
-                        "failed to roll back SecretStore after save_session_split SQLite error"
-                    );
-                }
-                return Err(err);
-            }
-            storage.read_snapshot_blocking(|conn| query_session_revision(conn, &namespace))
+            let prev = sec.store_account_returning_previous(&creds)?;
+            let session = PreparedSession {
+                record,
+                mode,
+                prior_keys: prev
+                    .as_ref()
+                    .map_or(PriorAuthKeys::Absent, |old| old.compare_keys(&creds)),
+                dc_endpoints: meta.dc_endpoints,
+                updates_state: Some(meta.updates_state),
+                peers: meta.peers,
+            };
+            rt.block_on(storage.save_session_split_atomic(session))
+                .map_err(|err| {
+                    err.with_secret_rollback(sec.restore_account(&creds.namespace, prev))
+                })
         })
         .await
     }
@@ -546,17 +534,8 @@ impl StorageHandle {
                     }
                 }
                 let prev = sec.purge_namespace_returning_previous(&namespace)?;
-                if let Err(err) = rt.block_on(storage_inner.delete_namespace_unlocked(&namespace)) {
-                    if let Err(rb_err) = sec.restore_namespace_secrets(&namespace, prev) {
-                        tracing::warn!(
-                            %namespace,
-                            error = %rb_err,
-                            "failed to roll back SecretStore after purge_namespace_all SQLite error"
-                        );
-                    }
-                    return Err(err);
-                }
-                Ok(())
+                rt.block_on(storage_inner.delete_namespace_unlocked(&namespace))
+                    .map_err(|err| err.with_secret_rollback(sec.restore_namespace_secrets(&namespace, prev)))
             })
             .await
         })

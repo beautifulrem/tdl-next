@@ -107,16 +107,16 @@ impl WalReadPool {
             true
         };
 
-        let mut drop_conn = Some(conn);
         if healthy && !matches!(res, Err(StorageError::DatabaseCorrupted(_))) {
             let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
             if !guard.closed && guard.idle.len() < max_conns {
-                guard.idle.push(drop_conn.take().expect("conn present"));
+                guard.idle.push(conn);
+                return res;
             }
         }
         // Close any unpooled handle before `_active` decrements `active` to 0 so `shutdown()`
         // never returns while a reader connection still holds `-wal`/`-shm` open on Windows.
-        drop(drop_conn);
+        drop(conn);
         res
     }
 
@@ -189,8 +189,10 @@ impl WalReadPool {
             }
             notified.await;
         }
-        if !idle_conns.is_empty() {
-            let _ = tokio::task::spawn_blocking(move || drop(idle_conns)).await;
+        if !idle_conns.is_empty()
+            && let Err(err) = tokio::task::spawn_blocking(move || drop(idle_conns)).await
+        {
+            tracing::warn!(error = %err, "could not join the reader pool shutdown task");
         }
     }
 }

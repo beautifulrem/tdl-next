@@ -41,17 +41,14 @@ pub(crate) fn save(
     if checks.is_empty() {
         return Ok(());
     }
-    let mut stmt = tx.prepare_cached(
-        "INSERT INTO app_metadata (key, value_json, updated_at_ms) VALUES (?1, ?2, ?3)
-         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json,
-                                        updated_at_ms = excluded.updated_at_ms;",
-    )?;
+    let mut stmt = tx.prepare_cached(crate::writer::APP_METADATA_UPSERT_SQL)?;
     for check in checks {
         // Fixed-width offsets give sequential reads even when workers finished out of order.
         let key = format!("download_crc:{id}:{:016x}", check.offset);
         let value = serde_json::to_string(check)
             .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?;
-        stmt.execute(params![key, value, now_ms])?;
+        stmt.execute(params![key, value, now_ms])
+            .and_then(crate::writer::require_one_row)?;
     }
     Ok(())
 }
@@ -60,9 +57,17 @@ fn bounds(id: TransferId) -> [String; 2] {
     [format!("download_crc:{id}:"), format!("download_crc:{id};")]
 }
 
-pub(crate) fn clear(tx: &Connection, id: TransferId) -> Result<(), StorageError> {
+pub(crate) fn clear(tx: &Connection, id: TransferId) -> rusqlite::Result<()> {
+    let keys = bounds(id);
     tx.prepare_cached("DELETE FROM app_metadata WHERE key >= ?1 AND key < ?2;")?
-        .execute(bounds(id))?;
+        .execute(keys.each_ref())?;
+    // An empty range is valid. A skipped deletion must roll back the new bitmap.
+    if tx
+        .prepare_cached("SELECT 1 FROM app_metadata WHERE key >= ?1 AND key < ?2;")?
+        .exists(keys)?
+    {
+        return Err(rusqlite::Error::StatementChangedRows(0));
+    }
     Ok(())
 }
 

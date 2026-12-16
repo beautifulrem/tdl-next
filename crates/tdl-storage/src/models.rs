@@ -284,6 +284,20 @@ pub enum TaskClaimPrecondition {
     },
 }
 
+impl TaskClaimPrecondition {
+    /// Pins a resume to the task version observed during preparation, including its absence.
+    pub fn for_resume(existing: Option<&TransferTask>) -> Self {
+        match existing {
+            None => Self::Absent,
+            Some(task) => Self::Matches {
+                state: task.state,
+                attempt: task.attempt,
+                updated_at_ms: task.updated_at_ms,
+            },
+        }
+    }
+}
+
 /// Specification for atomically claiming a transfer task into [`TransferState::Running`].
 #[derive(Debug, Clone)]
 pub struct TaskClaimSpec {
