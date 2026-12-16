@@ -241,12 +241,10 @@ impl ChunkBitmap {
         let mut ranges = Vec::with_capacity(data.len() / 16);
         let mut prev_end: Option<u64> = None;
 
-        for pair in data.as_chunks::<16>().0 {
-            let [s_buf, e_buf] = pair.as_chunks::<8>().0 else {
-                unreachable!("16-byte chunk always contains two 8-byte halves");
-            };
-            let start = u64::from_le_bytes(*s_buf);
-            let end = u64::from_le_bytes(*e_buf);
+        let (words, _) = data.as_chunks::<8>();
+        for &[start, end] in words.as_chunks::<2>().0 {
+            let start = u64::from_le_bytes(start);
+            let end = u64::from_le_bytes(end);
             if start >= end || end > total_size {
                 return Err(CoreError::InvalidChunkSpec(format!(
                     "compact bitmap range [{start}, {end}) out of bounds for total_size {total_size}"
@@ -272,6 +270,25 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+
+    #[test]
+    fn compact_bitmap_requires_complete_ordered_non_adjacent_pairs() {
+        for words in [
+            &[0u64][..],
+            &[1, 1],
+            &[2, 1],
+            &[0, 11],
+            &[1, 3, 2, 5],
+            &[1, 3, 3, 4],
+            &[5, 6, 1, 2],
+        ] {
+            let bytes: Vec<_> = words.iter().flat_map(|n| n.to_le_bytes()).collect();
+            assert!(
+                ChunkBitmap::from_compact_bytes(10, &bytes).is_err(),
+                "{words:?}"
+            );
+        }
+    }
 
     #[test]
     fn coalesces_overlapping_and_adjacent_ranges() {

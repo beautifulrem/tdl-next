@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use super::http::MAX_CUSTOM_CA_PEM_BYTES;
 use super::*;
 
 #[test]
@@ -41,26 +42,37 @@ fn debug_redacts_secrets() {
 }
 
 #[test]
-fn parses_go_durations_and_env_overrides() {
-    assert_eq!(parse_go_duration("0").expect("0"), Duration::ZERO);
-    assert_eq!(
-        parse_go_duration("5m").expect("5m"),
-        Duration::from_secs(300)
-    );
-    assert_eq!(
-        parse_go_duration("1h30m15s").expect("1h30m15s"),
-        Duration::from_secs(5415)
-    );
-    assert_eq!(
-        parse_go_duration("200ms").expect("200ms"),
-        Duration::from_millis(200)
-    );
-    assert_eq!(
-        parse_go_duration("1.5s").expect("1.5s"),
-        Duration::from_millis(1500)
-    );
-    assert!(parse_go_duration("-5s").is_err());
+fn invalid_environment_leaves_the_active_config_intact() {
+    for (key, value) in [
+        ("TDLN_MTPROTO_ENDPOINT", "invalid"),
+        ("TDLN_UPDATE_BASE_URL", "invalid"),
+    ] {
+        let mut config = AppConfig::default();
+        let original = config.clone();
+        let result = config.apply_env_with(|name| match name {
+            "TDLN_DATA_DIR" => Some("new-dir".into()),
+            _ if name == key => Some(value.into()),
+            _ => None,
+        });
+        assert!(result.is_err(), "{key}");
+        assert_eq!(config, original, "{key}");
+    }
+}
 
+#[test]
+fn unavailable_ca_does_not_replace_the_active_proxy() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut config = AppConfig {
+        custom_ca_pem_path: Some(dir.path().join("missing.pem")),
+        ..AppConfig::default()
+    };
+    let proxy = ProxyConfig::from_url("https://proxy.local:9443").expect("proxy");
+    assert!(config.set_proxy(proxy).is_err());
+    assert_eq!(config.proxy, ProxyConfig::Direct);
+}
+
+#[test]
+fn core_ignores_flag_backed_environment_variables() {
     // Variables backing a flag are the CLI parser's to read, so a flag can override them;
     // the core leaves them alone. `tdl-cli`'s `env_and_cli_precedence_with_api_profile_override`
     // covers how their values are applied.
@@ -86,13 +98,43 @@ fn parses_go_durations_and_env_overrides() {
 }
 
 #[test]
-fn fractional_minutes_and_hours_keep_whole_nanoseconds() {
+fn go_durations_preserve_whole_nanoseconds() {
     for (input, expected) in [
+        ("0", Duration::ZERO),
+        (" +0 ", Duration::ZERO),
+        ("5m", Duration::from_secs(300)),
+        ("1h30m15s", Duration::from_secs(5415)),
+        ("200ms", Duration::from_millis(200)),
+        ("1.5s", Duration::from_millis(1500)),
+        ("+1.us.25µs1μs", Duration::from_nanos(2250)),
+        ("18446744073709551615.999999999s", Duration::MAX),
         ("0.00000000009m", Duration::from_nanos(5)),
         ("0.0000000000005h", Duration::from_nanos(1)),
         ("1.00000000009m0.999ns", Duration::new(60, 5)),
     ] {
         assert_eq!(parse_go_duration(input).expect(input), expected, "{input}");
+    }
+}
+
+#[test]
+fn invalid_or_out_of_range_durations_are_rejected() {
+    for input in [
+        "",
+        "+",
+        "-5s",
+        "5",
+        "s",
+        ".s",
+        "1..2s",
+        "5d",
+        "1h30",
+        "1m 1s",
+        "18446744073709551616s",
+        "18446744073709551615.999999999s1ns",
+        "340282366920938463463374607431768211455h",
+        "340282366920938463463374607431768211455ns1ns",
+    ] {
+        assert!(parse_go_duration(input).is_err(), "{input}");
     }
 }
 

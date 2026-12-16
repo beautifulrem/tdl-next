@@ -73,10 +73,8 @@ pub fn parse_go_duration(raw: &str) -> Result<Duration, CoreError> {
             }
         };
 
-        let seg_ns = scale_decimal_ns(num_str, unit_ns)
-            .ok_or_else(|| CoreError::InvalidConfig(format!("duration overflow in '{raw}'")))?;
-        total_ns = total_ns
-            .checked_add(seg_ns)
+        total_ns = scale_decimal_ns(num_str, unit_ns)
+            .and_then(|segment| total_ns.checked_add(segment))
             .ok_or_else(|| CoreError::InvalidConfig(format!("duration overflow in '{raw}'")))?;
     }
 
@@ -87,20 +85,16 @@ pub fn parse_go_duration(raw: &str) -> Result<Duration, CoreError> {
 }
 
 fn scale_decimal_ns(num_str: &str, unit_ns: u128) -> Option<u128> {
-    if let Some((int_part, frac_part)) = num_str.split_once('.') {
-        let whole: u128 = if int_part.is_empty() {
-            0
-        } else {
-            int_part.parse().ok()?
-        };
-        // Fold right to left so fractional digits can contribute whole nanoseconds
-        // even when the unit is not a power of ten.
-        let frac_ns = frac_part.bytes().rev().fold(0, |ns, digit| {
-            (ns + u128::from(digit - b'0') * unit_ns) / 10
-        });
-        whole.checked_mul(unit_ns)?.checked_add(frac_ns)
+    let (int_part, frac_part) = num_str.split_once('.').unwrap_or((num_str, ""));
+    let whole: u128 = if int_part.is_empty() {
+        0
     } else {
-        let whole: u128 = num_str.parse().ok()?;
-        whole.checked_mul(unit_ns)
-    }
+        int_part.parse().ok()?
+    };
+    // Fold right to left so fractional digits can contribute whole nanoseconds
+    // even when the unit is not a power of ten.
+    let frac_ns = frac_part.bytes().rev().fold(0, |ns, digit| {
+        (ns + u128::from(digit - b'0') * unit_ns) / 10
+    });
+    whole.checked_mul(unit_ns)?.checked_add(frac_ns)
 }

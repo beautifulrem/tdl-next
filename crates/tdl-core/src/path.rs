@@ -120,7 +120,7 @@ impl SafePath {
 
     fn resolve_contained_segments(
         base_dir: &Path,
-        segments: &[String],
+        segments: &[&str],
         allow_dir_last: bool,
     ) -> Result<Self, CoreError> {
         let canon_base = std::fs::canonicalize(base_dir).map_err(|e| {
@@ -139,14 +139,9 @@ impl SafePath {
 
         let root = Dir::open_ambient_dir(&canon_base, ambient_authority())?;
         let resolved_path = walk_and_verify_contained(&canon_base, segments, allow_dir_last)?;
-        let mut clean_rel = PathBuf::new();
-        for seg in segments {
-            clean_rel.push(seg);
-        }
-
         Ok(Self {
             canon_base,
-            relative_path: clean_rel,
+            relative_path: segments.iter().collect(),
             resolved_path,
             root: Arc::new(root),
         })
@@ -169,9 +164,10 @@ impl SafePath {
 
     /// Creates missing parent directories one segment at a time, verifying no symlink swaps.
     pub fn create_parent_dirs_checked(&self) -> Result<(), CoreError> {
-        let components: Vec<_> = self.relative_path.iter().collect();
+        let mut parents = self.relative_path.iter();
+        parents.next_back(); // Leave the file itself for open_staged_new.
         let mut relative = PathBuf::new();
-        for seg in &components[..components.len().saturating_sub(1)] {
+        for seg in parents {
             relative.push(seg);
             match self.root.symlink_metadata(&relative) {
                 Ok(meta) => {
@@ -235,16 +231,21 @@ impl SafePath {
         self.remove_file_checked(Some(expected))
     }
 
-    fn remove_file_checked(&self, expected: Option<&std::fs::Metadata>) -> Result<bool, CoreError> {
-        let segments = parse_and_validate_relative(&self.relative_path)?;
-        let (name, parents) = segments
-            .split_last()
+    /// Both removal paths walk the same verified components relative to the open root.
+    fn removal_target(&self) -> Result<(Dir, &Path), CoreError> {
+        let mut parents = parse_and_validate_relative(&self.relative_path)?;
+        let name = parents
+            .pop()
             .ok_or_else(|| CoreError::UnsafePath("empty relative path".to_string()))?;
         let mut parent = self.root.try_clone()?;
         for segment in parents {
             parent = open_dir_nofollow_deletable(&parent, Path::new(segment))?;
         }
-        let name = Path::new(name);
+        Ok((parent, Path::new(name)))
+    }
+
+    fn remove_file_checked(&self, expected: Option<&std::fs::Metadata>) -> Result<bool, CoreError> {
+        let (parent, name) = self.removal_target()?;
         let meta = match parent.symlink_metadata(name) {
             Ok(meta) => meta,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
@@ -288,15 +289,8 @@ impl SafePath {
     /// Removes an existing directory tree through capability-relative handles, refusing
     /// symlinks at every level. Returns `false` when the directory is already absent.
     pub fn remove_dir_tree_checked(&self) -> Result<bool, CoreError> {
-        let segments = parse_and_validate_relative(&self.relative_path)?;
-        let (name, parents) = segments
-            .split_last()
-            .ok_or_else(|| CoreError::UnsafePath("empty relative path".to_string()))?;
-        let mut parent = self.root.try_clone()?;
-        for segment in parents {
-            parent = open_dir_nofollow_deletable(&parent, Path::new(segment))?;
-        }
-        remove_dir_tree_at(&parent, Path::new(name), 0)
+        let (parent, name) = self.removal_target()?;
+        remove_dir_tree_at(&parent, name, 0)
     }
 
     /// Creates parent directories safely, reverifies containment, and atomically creates a new file
@@ -439,7 +433,7 @@ fn remove_dir_tree_at(parent: &Dir, name: &Path, depth: usize) -> Result<bool, C
     }
 }
 
-fn parse_and_validate_relative(rel_path: &Path) -> Result<Vec<String>, CoreError> {
+fn parse_and_validate_relative(rel_path: &Path) -> Result<Vec<&str>, CoreError> {
     let raw = rel_path
         .to_str()
         .ok_or_else(|| CoreError::UnsafePath("relative path must be valid UTF-8".to_string()))?;
@@ -463,7 +457,7 @@ fn parse_and_validate_relative(rel_path: &Path) -> Result<Vec<String>, CoreError
     let mut segments = Vec::new();
     for seg in raw.split(['/', '\\']) {
         validate_path_segment(seg)?;
-        segments.push(seg.to_string());
+        segments.push(seg);
     }
     debug_assert!(!segments.is_empty());
     Ok(segments)
@@ -612,7 +606,7 @@ fn check_contained_segment(
 
 fn walk_and_verify_contained(
     canon_base: &Path,
-    segments: &[String],
+    segments: &[&str],
     allow_dir_last: bool,
 ) -> Result<PathBuf, CoreError> {
     let mut cur = canon_base.to_path_buf();

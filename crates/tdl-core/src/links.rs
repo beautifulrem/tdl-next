@@ -32,9 +32,7 @@ pub fn parse_message_source(input: &str) -> Result<MessageSourceInput, CoreError
     if lower.starts_with("http://")
         || lower.starts_with("https://")
         || lower.starts_with("tg://")
-        || lower.starts_with("t.me/")
-        || lower.starts_with("telegram.me/")
-        || lower.starts_with("telegram.dog/")
+        || tdl_protocol::has_telegram_host_prefix(trimmed)
     {
         let parsed = parse_link(trimmed)?;
         return Ok(MessageSourceInput::Link(parsed));
@@ -105,7 +103,19 @@ mod tests {
             parse_message_source("exports/result.json").expect("file"),
             MessageSourceInput::ExportFile(PathBuf::from("exports/result.json"))
         );
-        for path in ["./a.json ", " a.json", "/tmp/a.json "] {
+        for host in ["T.Me", "TELEGRAM.me", "Telegram.Dog"] {
+            assert!(matches!(
+                parse_message_source(&format!("{host}/durov/42")).expect("link"),
+                MessageSourceInput::Link(ParsedLink { message_id: 42, .. })
+            ));
+        }
+        for path in [
+            "./a.json ",
+            " a.json",
+            "/tmp/a.json ",
+            "t.me.json",
+            "t.me.local/export.json",
+        ] {
             assert_eq!(
                 parse_message_source(path).expect("export path"),
                 MessageSourceInput::ExportFile(PathBuf::from(path))

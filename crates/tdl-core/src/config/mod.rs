@@ -1,7 +1,6 @@
 use std::fmt;
-use std::io::Read as _;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -12,150 +11,15 @@ use zeroize::Zeroize as _;
 use crate::error::CoreError;
 
 mod duration;
+mod http;
 #[cfg(test)]
 mod tests;
 
 pub use duration::parse_go_duration;
+pub use http::{read_bounded_ca_pem, redact_url_credentials};
 
 /// Default download filename template.
 pub const DEFAULT_DL_TEMPLATE: &str = "{{ .DialogID }}_{{ .MessageID }}_{{ filenamify .FileName }}";
-
-/// Maximum custom CA PEM bundle size accepted by config, update, and doctor probes.
-const MAX_CUSTOM_CA_PEM_BYTES: usize = 1024 * 1024;
-
-/// Reads a custom CA PEM bundle from a regular file, rejecting special files and oversized inputs.
-pub fn read_bounded_ca_pem(path: &Path) -> std::io::Result<Vec<u8>> {
-    let canonical = std::fs::canonicalize(path)?;
-    let meta = std::fs::symlink_metadata(&canonical)?;
-    if !meta.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "custom CA PEM must be a regular file",
-        ));
-    }
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        #[cfg(target_os = "linux")]
-        let flags = 0x0002_0000 | 0x0000_0800; // O_NOFOLLOW | O_NONBLOCK
-        #[cfg(target_os = "macos")]
-        let flags = 0x0000_0100 | 0x0000_0004; // O_NOFOLLOW | O_NONBLOCK
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        let flags = 0;
-        options.custom_flags(flags);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
-    }
-    let file = options.open(&canonical)?;
-    let fd_meta = file.metadata()?;
-    if !fd_meta.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "custom CA PEM must be a regular file",
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        if (meta.dev(), meta.ino()) != (fd_meta.dev(), fd_meta.ino()) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "custom CA PEM changed while opening",
-            ));
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
-        if fd_meta.file_attributes() & 0x0000_0400 != 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "custom CA PEM must not be a reparse point",
-            ));
-        }
-    }
-    let mut buf = Vec::new();
-    file.take((MAX_CUSTOM_CA_PEM_BYTES as u64) + 1)
-        .read_to_end(&mut buf)?;
-    if buf.len() > MAX_CUSTOM_CA_PEM_BYTES {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("custom CA PEM exceeds {MAX_CUSTOM_CA_PEM_BYTES} byte limit"),
-        ));
-    }
-    Ok(buf)
-}
-
-/// Strips any embedded `user:pass@` userinfo from a URL before logging or returning errors.
-pub fn redact_url_credentials(raw: &str) -> String {
-    match url::Url::parse(raw) {
-        Ok(mut parsed) if !parsed.username().is_empty() || parsed.password().is_some() => {
-            let _ = parsed.set_username("");
-            let _ = parsed.set_password(None);
-            parsed.to_string()
-        }
-        Ok(parsed) if parsed.host_str().is_some() => raw.to_string(),
-        Ok(_) | Err(_) => {
-            let trimmed = raw.trim_start_matches(|c: char| c <= '\u{0020}' || c.is_whitespace());
-            let trimmed_offset = raw.len() - trimmed.len();
-            if let Some(colon) = trimmed.find(':') {
-                let norm_scheme: String = trimmed[..colon]
-                    .bytes()
-                    .filter(|&b| !matches!(b, b'\t' | b'\n' | b'\r'))
-                    .map(|b| (b as char).to_ascii_lowercase())
-                    .collect();
-                let valid_scheme = norm_scheme
-                    .as_bytes()
-                    .first()
-                    .is_some_and(u8::is_ascii_alphabetic)
-                    && norm_scheme
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
-                if valid_scheme && norm_scheme != "file" {
-                    let is_special_non_file = matches!(
-                        norm_scheme.as_str(),
-                        "http" | "https" | "ws" | "wss" | "ftp"
-                    );
-                    let after_colon = &trimmed[colon + 1..];
-                    let mut slash_len = 0;
-                    let mut saw_slash = false;
-                    for &b in after_colon.as_bytes() {
-                        match b {
-                            b'/' | b'\\' => {
-                                saw_slash = true;
-                                slash_len += 1;
-                            }
-                            b'\t' | b'\n' | b'\r' => slash_len += 1,
-                            _ => break,
-                        }
-                    }
-                    if saw_slash || is_special_non_file {
-                        let auth_start = trimmed_offset + colon + 1 + slash_len;
-                        let rest = &raw[auth_start..];
-                        let auth_end = if is_special_non_file {
-                            rest.find(['/', '\\', '?', '#'])
-                        } else {
-                            rest.find(['/', '?', '#'])
-                        }
-                        .unwrap_or(rest.len());
-                        if let Some(at_pos) = rest[..auth_end].rfind('@') {
-                            let mut out = String::with_capacity(raw.len() - at_pos - 1);
-                            out.push_str(&raw[..auth_start]);
-                            out.push_str(&rest[at_pos + 1..]);
-                            return out;
-                        }
-                    }
-                }
-            }
-            raw.to_string()
-        }
-    }
-}
 
 /// Built-in TDL Next API ID, registered by beautifulrem. Telegram shows the app title
 /// registered for this ID in the active-sessions list.
@@ -537,34 +401,6 @@ impl fmt::Debug for AppConfig {
 }
 
 impl AppConfig {
-    /// Sets `proxy`, synchronizes `custom_ca_pem_path` onto `HttpConnect`, and validates.
-    pub fn set_proxy(&mut self, proxy: ProxyConfig) -> Result<(), CoreError> {
-        self.proxy = proxy;
-        self.sync_proxy_ca()?;
-        self.validate()
-    }
-
-    /// Propagates `custom_ca_pem_path` onto `ProxyConfig::HttpConnect` without altering `tls_verify`.
-    pub fn sync_proxy_ca(&mut self) -> Result<(), CoreError> {
-        if let ProxyConfig::HttpConnect { custom_ca_pem, .. } = &mut self.proxy {
-            match &self.custom_ca_pem_path {
-                Some(path) => {
-                    let pem_bytes = read_bounded_ca_pem(path).map_err(|e| {
-                        CoreError::InvalidConfig(format!(
-                            "failed to read custom CA PEM '{}': {e}",
-                            path.display()
-                        ))
-                    })?;
-                    *custom_ca_pem = Some(pem_bytes);
-                }
-                None => {
-                    *custom_ca_pem = None;
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// Validates configuration invariants including strict TLS verification and chunk bounds.
     pub fn validate(&self) -> Result<(), CoreError> {
         Namespace::new(self.namespace.as_str())?;
@@ -608,6 +444,7 @@ impl AppConfig {
 
     /// Applies the `TDLN_*` variables that have no command-line flag (data directory, proxy CA,
     /// test harness and update overrides) via a pure lookup closure, then validates.
+    /// A read or validation error leaves the original configuration intact.
     ///
     /// Variables backing a flag (`TDLN_NS`, `TDLN_PROXY`, `TDLN_THREADS`, ...) are read by
     /// the CLI parser together with their flag, so a flag always overrides its variable.
@@ -615,35 +452,32 @@ impl AppConfig {
     where
         F: Fn(&str) -> Option<String>,
     {
+        let mut next = self.clone();
         if let Some(v) = get_env("TDLN_DATA_DIR")
             && !v.trim().is_empty()
         {
-            self.data_dir = PathBuf::from(v.trim());
+            next.data_dir = PathBuf::from(v.trim());
         }
-        let ca_env = match get_env("TDLN_PROXY_CA") {
-            Some(v) => Some(("TDLN_PROXY_CA", v)),
-            None => get_env("TDLN_PROXY_CA_PEM").map(|v| ("TDLN_PROXY_CA_PEM", v)),
-        };
-        let mut loaded_ca_pem = None;
-        if let Some((var_name, v)) = ca_env {
-            let trimmed = v.trim();
-            if trimmed.is_empty() {
-                self.custom_ca_pem_path = None;
-            } else {
-                let path = PathBuf::from(trimmed);
-                let pem_bytes = read_bounded_ca_pem(&path).map_err(|e| {
-                    CoreError::InvalidConfig(format!(
-                        "failed to read {var_name} '{}': {e}",
-                        path.display()
-                    ))
-                })?;
-                loaded_ca_pem = Some(pem_bytes);
-                self.custom_ca_pem_path = Some(path);
+        let ca = get_env("TDLN_PROXY_CA")
+            .map(|v| ("TDLN_PROXY_CA", v))
+            .or_else(|| get_env("TDLN_PROXY_CA_PEM").map(|v| ("TDLN_PROXY_CA_PEM", v)));
+        if let Some((source, value)) = ca {
+            let value = value.trim();
+            next.custom_ca_pem_path = (!value.is_empty()).then(|| PathBuf::from(value));
+            let pem = next
+                .custom_ca_pem_path
+                .as_deref()
+                .map(|path| http::load_ca(path, source))
+                .transpose()?;
+            if let ProxyConfig::HttpConnect { custom_ca_pem, .. } = &mut next.proxy {
+                *custom_ca_pem = pem;
             }
+        } else {
+            next.sync_proxy_ca()?;
         }
         if let Some(v) = get_env("TDLN_MTPROTO_ENDPOINT") {
             let trimmed = v.trim();
-            self.mtproto_endpoint = if trimmed.is_empty() {
+            next.mtproto_endpoint = if trimmed.is_empty() {
                 None
             } else {
                 Some(SocketAddr::from_str(trimmed).map_err(|e| {
@@ -653,27 +487,19 @@ impl AppConfig {
                 })?)
             };
         }
-        if let Some(v) = get_env("TDLN_TEST_DC_PUBKEY") {
-            let trimmed = v.trim();
-            self.test_dc_pubkey = (!trimmed.is_empty()).then(|| trimmed.to_string());
-        }
-        if let Some(v) = get_env("TDLN_TEST_CDN_PUBKEY") {
-            let trimmed = v.trim();
-            self.test_cdn_pubkey = (!trimmed.is_empty()).then(|| trimmed.to_string());
-        }
-        if let Some(v) = get_env("TDLN_UPDATE_BASE_URL") {
-            let trimmed = v.trim();
-            self.update_base_url = (!trimmed.is_empty()).then(|| trimmed.to_string());
-        }
-
-        if let Some(pem_bytes) = loaded_ca_pem {
-            if let ProxyConfig::HttpConnect { custom_ca_pem, .. } = &mut self.proxy {
-                *custom_ca_pem = Some(pem_bytes);
+        for (name, field) in [
+            ("TDLN_TEST_DC_PUBKEY", &mut next.test_dc_pubkey),
+            ("TDLN_TEST_CDN_PUBKEY", &mut next.test_cdn_pubkey),
+            ("TDLN_UPDATE_BASE_URL", &mut next.update_base_url),
+        ] {
+            if let Some(value) = get_env(name) {
+                let trimmed = value.trim();
+                *field = (!trimmed.is_empty()).then(|| trimmed.to_owned());
             }
-        } else {
-            self.sync_proxy_ca()?;
         }
-        self.validate()
+        next.validate()?;
+        *self = next;
+        Ok(())
     }
 }
 

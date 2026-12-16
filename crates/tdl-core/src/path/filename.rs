@@ -1,51 +1,20 @@
 use crate::error::CoreError;
 
-const WINDOWS_RESERVED_STEMS: &[&str] = &[
-    "CON",
-    "PRN",
-    "AUX",
-    "NUL",
-    "CONIN$",
-    "CONOUT$",
-    "COM0",
-    "COM1",
-    "COM2",
-    "COM3",
-    "COM4",
-    "COM5",
-    "COM6",
-    "COM7",
-    "COM8",
-    "COM9",
-    "COM\u{00B9}",
-    "COM\u{00B2}",
-    "COM\u{00B3}",
-    "LPT0",
-    "LPT1",
-    "LPT2",
-    "LPT3",
-    "LPT4",
-    "LPT5",
-    "LPT6",
-    "LPT7",
-    "LPT8",
-    "LPT9",
-    "LPT\u{00B9}",
-    "LPT\u{00B2}",
-    "LPT\u{00B3}",
-];
-
-/// Returns true if `segment`'s base stem (case-insensitive) is a Windows reserved DOS device name.
+/// Returns true if the stem is a Windows reserved device name, ignoring case and padding.
 pub(crate) fn is_windows_reserved_name(segment: &str) -> bool {
     let stem = segment
-        .trim_end_matches(['.', ' '])
         .split('.')
         .next()
-        .unwrap_or("")
+        .unwrap_or_default()
         .trim_end_matches(' ');
-    WINDOWS_RESERVED_STEMS
+    ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"]
         .iter()
-        .any(|reserved| stem.eq_ignore_ascii_case(reserved))
+        .any(|name| stem.eq_ignore_ascii_case(name))
+        || stem
+            .strip_suffix(|c: char| c.is_ascii_digit() || matches!(c, '¹' | '²' | '³'))
+            .is_some_and(|prefix| {
+                prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT")
+            })
 }
 
 /// Validates a single relative path segment (filename or directory name) for cross-platform safety.
@@ -72,7 +41,7 @@ pub fn validate_path_segment(seg: &str) -> Result<(), CoreError> {
         )));
     }
     for ch in seg.chars() {
-        if ch == '\0' || ch.is_control() {
+        if ch.is_control() {
             return Err(CoreError::InvalidFilename(
                 "path segment contains NUL or control character".to_string(),
             ));
@@ -120,7 +89,7 @@ pub fn sanitize_filename_component(input: &str, max_bytes: usize) -> Result<Stri
         if crate::text::is_bidi_control(ch) {
             continue;
         }
-        if ch == '\0' || ch.is_control() || is_reserved_filename_char(ch) {
+        if ch.is_control() || is_reserved_filename_char(ch) {
             cleaned.push('_');
         } else {
             cleaned.push(ch);
@@ -128,7 +97,7 @@ pub fn sanitize_filename_component(input: &str, max_bytes: usize) -> Result<Stri
     }
 
     let trimmed = cleaned.trim().trim_end_matches(['.', ' ']);
-    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+    if trimmed.is_empty() {
         return Err(CoreError::InvalidFilename(format!(
             "filename '{input}' is empty or invalid after sanitization"
         )));
@@ -142,20 +111,19 @@ pub fn sanitize_filename_component(input: &str, max_bytes: usize) -> Result<Stri
 
     if safe.len() > limit {
         safe = truncate_utf8_preserving_ext(&safe, limit);
-        safe = safe.trim_end_matches(['.', ' ']).to_string();
-        if safe.is_empty() || safe == "." || safe == ".." {
+        safe.truncate(safe.trim_end_matches(['.', ' ']).len());
+        if safe.is_empty() {
             return Err(CoreError::InvalidFilename(format!(
                 "filename '{input}' cannot fit within {limit} bytes"
             )));
         }
         if is_windows_reserved_name(&safe) {
-            safe = format!("_{safe}");
-            if safe.len() > limit {
-                safe = truncate_utf8_floor(&safe, limit)
+            safe.insert(0, '_');
+            safe.truncate(
+                truncate_utf8_floor(&safe, limit)
                     .trim_end_matches(['.', ' '])
-                    .to_string();
-                debug_assert!(safe.starts_with('_'));
-            }
+                    .len(),
+            );
         }
     }
 

@@ -54,12 +54,4 @@ impl From<tdl_protocol::ProtocolError> for CoreError {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::CoreError;
-
-    #[test]
-    fn core_error_fits_clippy_result_large_err_limit() {
-        assert!(std::mem::size_of::<CoreError>() <= 128);
-    }
-}
+const _: () = assert!(std::mem::size_of::<CoreError>() <= 128);

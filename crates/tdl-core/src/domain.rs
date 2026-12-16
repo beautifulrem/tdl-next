@@ -10,6 +10,18 @@ use crate::chunk::ChunkBitmap;
 use crate::config::Namespace;
 use crate::error::CoreError;
 
+/// Wall-clock time for persisted timestamps. Clocks before 1970 map to zero.
+pub fn unix_time() -> std::time::Duration {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+}
+
+/// Unix timestamp in milliseconds, saturated to the range of a SQLite integer.
+pub fn now_unix_ms() -> i64 {
+    i64::try_from(unix_time().as_millis()).unwrap_or(i64::MAX)
+}
+
 /// Globally unique identifier for a persistent transfer task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct TransferId(Uuid);

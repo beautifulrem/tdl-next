@@ -29,7 +29,9 @@ pub use config::{
     AppConfig, AppProfile, DEFAULT_DL_TEMPLATE, Namespace, StorageConfig, StorageKind,
     parse_env_bool, parse_go_duration, read_bounded_ca_pem, redact_url_credentials,
 };
-pub use domain::{MediaDescriptor, TransferId, TransferKind, TransferState, TransferTask};
+pub use domain::{
+    MediaDescriptor, TransferId, TransferKind, TransferState, TransferTask, now_unix_ms, unix_time,
+};
 pub use error::CoreError;
 pub use export::ExportStreamParser;
 pub use links::{LinkTarget, MessageSourceInput, parse_message_source, parse_peer_url};
