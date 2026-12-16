@@ -16,6 +16,11 @@ struct DialogList {
     raw: HashSet<(PeerIdKind, i64)>,
 }
 
+fn next_page_offset(offset: i32, step: usize, count: i32) -> Option<i32> {
+    let next = offset.checked_add(i32::try_from(step).ok()?)?;
+    (next > offset && next < count).then_some(next)
+}
+
 impl GrammersBackend {
     async fn fetch_blocked_peers(
         &self,
@@ -36,29 +41,20 @@ impl GrammersBackend {
                 self.config.reconnect_timeout,
             )
             .await?;
-            let (entries, total_count, is_slice) = match resp {
-                tl::enums::contacts::Blocked::Blocked(b) => (b.blocked, None, false),
-                tl::enums::contacts::Blocked::Slice(b) => {
-                    (b.blocked, Some(usize::try_from(b.count).unwrap_or(0)), true)
-                }
+            let (entries, total) = match resp {
+                tl::enums::contacts::Blocked::Blocked(b) => (b.blocked, None),
+                tl::enums::contacts::Blocked::Slice(b) => (b.blocked, Some(b.count)),
             };
             let batch_len = entries.len();
-            if batch_len == 0 {
-                break;
-            }
             for tl::enums::PeerBlocked::Blocked(pb) in entries {
                 blocked_peers.insert(tl_peer_key(&pb.peer_id));
             }
-            let Some(next_offset) = i32::try_from(batch_len)
-                .ok()
-                .and_then(|step| block_offset.checked_add(step))
+            let Some(next) =
+                total.and_then(|count| next_page_offset(block_offset, batch_len, count))
             else {
                 break;
             };
-            block_offset = next_offset;
-            if !is_slice || total_count.is_some_and(|c| (block_offset as usize) >= c) {
-                break;
-            }
+            block_offset = next;
         }
         Ok(blocked_peers)
     }
@@ -367,18 +363,10 @@ impl GrammersBackend {
                     };
                     let count = batch.count;
                     let step = push_channel_participants(batch, &mut seen_user_ids, &mut out);
-                    if step == 0 {
-                        break;
-                    }
-                    let Some(next_offset) =
-                        i32::try_from(step).ok().and_then(|s| offset.checked_add(s))
-                    else {
+                    let Some(next) = next_page_offset(offset, step, count) else {
                         break;
                     };
-                    offset = next_offset;
-                    if (offset as usize) >= count.max(0) as usize {
-                        break;
-                    }
+                    offset = next;
                 }
             }
             PeerIdKind::Chat => {
@@ -389,7 +377,7 @@ impl GrammersBackend {
                     self.config.reconnect_timeout,
                 )
                 .await?;
-                filter_chat_users(full, &filter, &mut seen_user_ids, &mut out)?;
+                return filter_chat_users(full, &filter);
             }
             PeerIdKind::User => {}
         }
@@ -519,19 +507,16 @@ fn top_message_date(messages: &[tl::enums::Message], peer: &PeerRefData, id: i32
     })
 }
 
-/// Appends a [`UserSummary`] for every full `User` in `users` whose id was not seen yet.
-fn push_new_users(
-    users: impl IntoIterator<Item = tl::enums::User>,
-    seen_user_ids: &mut HashSet<i64>,
-    out: &mut Vec<UserSummary>,
-) {
-    for u in users {
-        if let tl::enums::User::User(user) = u
-            && seen_user_ids.insert(user.id)
-        {
-            out.push(user_summary_from_tl(user));
-        }
-    }
+/// Keep the first full user for each member ID. A response may include
+/// auxiliary users such as inviters and moderators.
+fn participant_users(
+    users: Vec<tl::enums::User>,
+    mut ids: HashSet<i64>,
+) -> impl Iterator<Item = UserSummary> {
+    users.into_iter().filter_map(move |u| match u {
+        tl::enums::User::User(user) if ids.remove(&user.id) => Some(user_summary_from_tl(user)),
+        _ => None,
+    })
 }
 
 fn channel_participant_user_id(part: &tl::enums::ChannelParticipant) -> Option<i64> {
@@ -560,24 +545,12 @@ fn push_channel_participants(
     out: &mut Vec<UserSummary>,
 ) -> usize {
     let step = batch.participants.len();
-    if step == 0 {
-        return 0;
-    }
-    let participant_ids: HashSet<i64> = batch
+    let ids = batch
         .participants
         .iter()
         .filter_map(channel_participant_user_id)
         .collect();
-    if !participant_ids.is_empty() {
-        push_new_users(
-            batch.users.into_iter().filter(|u| match u {
-                tl::enums::User::User(user) => participant_ids.contains(&user.id),
-                tl::enums::User::Empty(_) => false,
-            }),
-            seen_user_ids,
-            out,
-        );
-    }
+    out.extend(participant_users(batch.users, ids).filter(|user| seen_user_ids.insert(user.id)));
     step
 }
 
@@ -585,14 +558,12 @@ fn push_channel_participants(
 fn filter_chat_users(
     full: tl::types::messages::ChatFull,
     filter: &ParticipantFilter,
-    seen_user_ids: &mut HashSet<i64>,
-    out: &mut Vec<UserSummary>,
-) -> Result<(), ProtocolError> {
+) -> Result<Vec<UserSummary>, ProtocolError> {
     if matches!(
         filter,
         ParticipantFilter::Kicked { .. } | ParticipantFilter::Banned { .. }
     ) {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let admins_only = matches!(filter, ParticipantFilter::Admins);
     let allowed_ids: HashSet<i64> = match full.full_chat {
@@ -616,41 +587,23 @@ fn filter_chat_users(
         },
         _ => HashSet::new(),
     };
-    if allowed_ids.is_empty() {
-        return Ok(());
-    }
-    let mut users = Vec::new();
-    push_new_users(
-        full.users.into_iter().filter(|u| match u {
-            tl::enums::User::User(user) => allowed_ids.contains(&user.id),
-            tl::enums::User::Empty(_) => false,
-        }),
-        seen_user_ids,
-        &mut users,
-    );
+    let mut users: Vec<_> = participant_users(full.users, allowed_ids).collect();
     match filter {
-        ParticipantFilter::Default | ParticipantFilter::Admins => {
-            out.extend(users);
-        }
-        ParticipantFilter::Bots => {
-            out.extend(users.into_iter().filter(|u| u.is_bot));
-        }
+        ParticipantFilter::Bots => users.retain(|user| user.is_bot),
         ParticipantFilter::Search { query } => {
             let needle = query.trim().to_lowercase();
-            if needle.is_empty() {
-                out.extend(users);
-            } else {
-                out.extend(users.into_iter().filter(|u| {
+            if !needle.is_empty() {
+                users.retain(|u| {
                     [&u.username, &u.first_name, &u.last_name, &u.phone]
                         .into_iter()
                         .flatten()
                         .any(|s| s.to_lowercase().contains(&needle))
-                }));
+                });
             }
         }
-        ParticipantFilter::Kicked { .. } | ParticipantFilter::Banned { .. } => {}
+        _ => {}
     }
-    Ok(())
+    Ok(users)
 }
 
 #[cfg(test)]

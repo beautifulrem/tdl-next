@@ -132,7 +132,44 @@ pub enum FileLocation {
     },
 }
 
+/// Stable identity of one media rendition, shared by resume checks and HTTP validators.
+/// A DC migration, refreshed file reference or new access hash leaves this unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PayloadId<'a> {
+    /// Document ID and thumbnail size (empty for the original).
+    Document(i64, &'a str),
+    /// Photo ID and requested size.
+    Photo(i64, &'a str),
+    PeerPhoto {
+        kind: PeerIdKind,
+        peer_id: i64,
+        photo_id: i64,
+        big: bool,
+    },
+}
+
 impl FileLocation {
+    /// Identifies the requested bytes independently of the route used to fetch them.
+    pub fn payload_id(&self) -> PayloadId<'_> {
+        match self {
+            Self::Document { id, thumb_size, .. } => {
+                PayloadId::Document(*id, thumb_size.as_deref().unwrap_or_default())
+            }
+            Self::Photo { id, thumb_size, .. } => PayloadId::Photo(*id, thumb_size),
+            Self::PeerPhoto {
+                peer,
+                photo_id,
+                big,
+                ..
+            } => PayloadId::PeerPhoto {
+                kind: peer.kind,
+                peer_id: peer.id,
+                photo_id: *photo_id,
+                big: *big,
+            },
+        }
+    }
+
     /// Returns the datacenter ID hosting this file.
     pub fn dc_id(&self) -> i32 {
         match self {

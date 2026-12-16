@@ -1,4 +1,8 @@
+use grammers_tl_types::functions::upload::GetFile;
+
 use crate::error::ProtocolError;
+use crate::fileref::to_input_file_location;
+use crate::types::FileLocation;
 
 /// Maximum download chunk size allowed on unpatched `grammers-mtproto 0.12.0` (512 KiB).
 ///
@@ -27,6 +31,25 @@ pub struct ChunkSpec {
     pub precise: bool,
 }
 
+impl ChunkSpec {
+    pub(crate) fn get_file_request(
+        self,
+        location: &FileLocation,
+        cdn_supported: bool,
+    ) -> Result<GetFile, ProtocolError> {
+        let offset = i64::try_from(self.offset).map_err(|_| {
+            ProtocolError::InvalidChunkSpec(format!("offset {} exceeds i64::MAX", self.offset))
+        })?;
+        Ok(GetFile {
+            precise: self.precise,
+            cdn_supported,
+            location: to_input_file_location(location),
+            offset,
+            limit: self.limit,
+        })
+    }
+}
+
 /// Validates a `upload.getFile` / `upload.getCdnFile` chunk request against
 /// Telegram protocol alignment rules and `tdl-protocol`'s 512 KiB safe ceiling.
 pub fn validate_download_chunk(
@@ -52,33 +75,22 @@ pub fn validate_download_chunk(
     }
 
     let limit_u64 = limit as u64;
-    if precise {
-        if !offset.is_multiple_of(1024) {
-            return Err(ProtocolError::InvalidChunkSpec(format!(
-                "precise offset {offset} must be divisible by 1024"
-            )));
-        }
-        if !limit_u64.is_multiple_of(1024) {
-            return Err(ProtocolError::InvalidChunkSpec(format!(
-                "precise limit {limit} must be divisible by 1024"
-            )));
-        }
+    let (prefix, alignment) = if precise {
+        ("precise ", 1024)
     } else {
-        if !offset.is_multiple_of(4096) {
+        ("", 4096)
+    };
+    for (name, value) in [("offset", offset), ("limit", limit_u64)] {
+        if !value.is_multiple_of(alignment) {
             return Err(ProtocolError::InvalidChunkSpec(format!(
-                "offset {offset} must be divisible by 4096"
+                "{prefix}{name} {value} must be divisible by {alignment}"
             )));
         }
-        if !limit_u64.is_multiple_of(4096) {
-            return Err(ProtocolError::InvalidChunkSpec(format!(
-                "limit {limit} must be divisible by 4096"
-            )));
-        }
-        if !ONE_MIB.is_multiple_of(limit_u64) {
-            return Err(ProtocolError::InvalidChunkSpec(format!(
-                "limit {limit} must divide 1 MiB ({ONE_MIB})"
-            )));
-        }
+    }
+    if !precise && !ONE_MIB.is_multiple_of(limit_u64) {
+        return Err(ProtocolError::InvalidChunkSpec(format!(
+            "limit {limit} must divide 1 MiB ({ONE_MIB})"
+        )));
     }
 
     // Single 1 MiB boundary invariant: [offset, offset + limit - 1] cannot span across 1 MiB blocks
@@ -105,6 +117,34 @@ pub fn validate_download_chunk(
         limit,
         precise,
     })
+}
+
+/// Checks an upload request before sending it. Only big-file requests carry the
+/// total count, so a short small-file part may always be the final part.
+pub fn validate_upload_request(
+    part_index: i32,
+    total_parts: Option<i32>,
+    len: usize,
+) -> Result<(), ProtocolError> {
+    match total_parts {
+        Some(total) if !(0..total).contains(&part_index) => {
+            return Err(ProtocolError::InvalidChunkSpec(format!(
+                "invalid big upload part indices: part_index={part_index}, total_parts={total}"
+            )));
+        }
+        None if part_index < 0 => {
+            return Err(ProtocolError::InvalidChunkSpec(format!(
+                "upload part_index must be non-negative, got {part_index}"
+            )));
+        }
+        _ => {}
+    }
+    let size = i32::try_from(len)
+        .map_err(|_| ProtocolError::InvalidChunkSpec("upload part size exceeds i32::MAX".into()))?;
+    validate_upload_part(
+        size,
+        total_parts.is_none_or(|total| part_index == total - 1),
+    )
 }
 
 /// Validates an upload part size per Telegram's `upload.saveFilePart` / `saveBigFilePart` rules.
@@ -164,17 +204,25 @@ mod tests {
     }
 
     #[test]
-    fn rejects_one_mib_chunk_and_accepts_512_kib() {
-        assert!(matches!(
-            validate_download_chunk(0, 1_048_576, false),
-            Err(ProtocolError::InvalidChunkSpec(_))
-        ));
-        assert!(matches!(
-            validate_download_chunk(0, 1_048_576, true),
-            Err(ProtocolError::InvalidChunkSpec(_))
-        ));
-        assert!(validate_download_chunk(0, MAX_DOWNLOAD_CHUNK_SIZE, false).is_ok());
-        assert!(validate_download_chunk(524_288, MAX_DOWNLOAD_CHUNK_SIZE, false).is_ok());
+    fn download_size_and_alignment_limits_depend_on_precision() {
+        for precise in [false, true] {
+            for limit in [-1, 0, 1, MAX_DOWNLOAD_CHUNK_SIZE + 1024, 1_048_576] {
+                assert!(matches!(
+                    validate_download_chunk(0, limit, precise),
+                    Err(ProtocolError::InvalidChunkSpec(_))
+                ));
+            }
+            for offset in [0, 524_288] {
+                assert!(validate_download_chunk(offset, MAX_DOWNLOAD_CHUNK_SIZE, precise).is_ok());
+            }
+            assert!(validate_download_chunk(1025, 4096, precise).is_err());
+            for (offset, limit) in [(1024, 4096), (0, 1024), (0, 12_288)] {
+                assert_eq!(
+                    validate_download_chunk(offset, limit, precise).is_ok(),
+                    precise
+                );
+            }
+        }
     }
 
     #[test]

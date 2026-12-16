@@ -71,19 +71,12 @@ fn take_matching_lanes(
     dc_id: i32,
     mut remove: impl FnMut(&Arc<MediaLane>) -> bool,
 ) -> Vec<Arc<MediaLane>> {
-    let mut removed = Vec::new();
-    if let Some(vec) = map.get_mut(&dc_id) {
-        vec.retain(|lane| {
-            if remove(lane) {
-                removed.push(Arc::clone(lane));
-                false
-            } else {
-                true
-            }
-        });
-        if vec.is_empty() {
-            map.remove(&dc_id);
-        }
+    let Some(lanes) = map.get_mut(&dc_id) else {
+        return Vec::new();
+    };
+    let removed = lanes.extract_if(.., |lane| remove(lane)).collect();
+    if lanes.is_empty() {
+        map.remove(&dc_id);
     }
     removed
 }
@@ -133,7 +126,7 @@ impl MediaLanePool {
             proxy_url: RwLock::new(proxy_url),
             lanes: RwLock::new(HashMap::new()),
             primary_lanes: RwLock::new(HashMap::new()),
-            auth_locks: DcLocks::new(),
+            auth_locks: DcLocks::default(),
             auth_exported: RwLock::new(HashSet::new()),
             media_auth_exported: RwLock::new(HashSet::new()),
             media_only_disabled: RwLock::new(HashSet::new()),
@@ -384,30 +377,20 @@ impl MediaLanePool {
         let vec = map.entry(dc_id).or_default();
 
         // Prune idle lanes belonging to a superseded endpoint/mode while preserving active leases.
-        let mut stale = Vec::new();
-        vec.retain(|lane| {
-            if !lane.matches_endpoint(pinned_addr, is_media_only)
+        for lane in vec.extract_if(.., |lane| {
+            !lane.matches_endpoint(pinned_addr, is_media_only)
                 && lane.in_flight.load(Ordering::Acquire) == 0
-            {
-                stale.push(Arc::clone(lane));
-                false
-            } else {
-                true
-            }
-        });
-        for lane in stale {
+        }) {
             lane.abort();
         }
 
         // Reuse the least-loaded matching lane when it is idle or the DC is at its lane cap;
         // otherwise open the next lane.
-        let matching_count = vec
+        let matching = vec
             .iter()
-            .filter(|l| l.matches_endpoint(pinned_addr, is_media_only))
-            .count();
-        let least_loaded = vec
-            .iter()
-            .filter(|l| l.matches_endpoint(pinned_addr, is_media_only))
+            .filter(|l| l.matches_endpoint(pinned_addr, is_media_only));
+        let matching_count = matching.clone().count();
+        let least_loaded = matching
             .min_by_key(|l| l.in_flight.load(Ordering::Acquire))
             .cloned();
         let chosen = match least_loaded {

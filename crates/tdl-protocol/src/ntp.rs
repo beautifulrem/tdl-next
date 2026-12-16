@@ -258,28 +258,30 @@ mod tests {
         assert!(clock_offset_ms(0, u64::MAX, u64::MAX, 0).is_err());
     }
 
+    async fn answer_once(srv: UdpSocket, offset_secs: u64) {
+        let mut buf = [0u8; 48];
+        let (_, peer) = srv.recv_from(&mut buf).await.expect("recv");
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_secs()
+            + offset_secs;
+        let ntp_secs = (now_unix + NTP_TO_UNIX_SECONDS) as u32;
+        let mut reply = [0u8; 48];
+        reply[0] = 0b00_100_100; // LI=0, VN=4, Mode=4
+        reply[1] = 1; // Stratum 1
+        reply[24..32].copy_from_slice(&buf[40..48]);
+        reply[32..36].copy_from_slice(&ntp_secs.to_be_bytes());
+        reply[40..44].copy_from_slice(&ntp_secs.to_be_bytes());
+        srv.send_to(&reply, peer).await.expect("send reply");
+    }
+
     #[tokio::test]
     async fn queries_local_mock_ntp_server_and_validates_rfc4330_fields() {
         let srv = UdpSocket::bind("127.0.0.1:0").await.expect("bind ntp");
         let addr = srv.local_addr().expect("ntp addr");
 
-        let srv_task = tokio::spawn(async move {
-            let mut buf = [0u8; 48];
-            let (_, peer) = srv.recv_from(&mut buf).await.expect("recv");
-            let now_unix = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .expect("clock")
-                .as_secs()
-                + 5;
-            let ntp_secs = (now_unix + NTP_TO_UNIX_SECONDS) as u32;
-            let mut reply = [0u8; 48];
-            reply[0] = 0b00_100_100; // LI=0, VN=4, Mode=4
-            reply[1] = 1; // Stratum 1
-            reply[24..32].copy_from_slice(&buf[40..48]);
-            reply[32..36].copy_from_slice(&ntp_secs.to_be_bytes());
-            reply[40..44].copy_from_slice(&ntp_secs.to_be_bytes());
-            srv.send_to(&reply, peer).await.expect("send reply");
-        });
+        let srv_task = tokio::spawn(answer_once(srv, 5));
 
         let offset_ms = query_ntp_offset_ms(&addr.to_string(), Duration::from_secs(2))
             .await
@@ -347,22 +349,7 @@ mod tests {
             return;
         };
         let addr = srv.local_addr().expect("v6 addr");
-        let srv_task = tokio::spawn(async move {
-            let mut buf = [0u8; 48];
-            let (_, peer) = srv.recv_from(&mut buf).await.expect("recv v6");
-            let ntp_secs = (SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .expect("clock")
-                .as_secs()
-                + NTP_TO_UNIX_SECONDS) as u32;
-            let mut reply = [0u8; 48];
-            reply[0] = 0b00_100_100;
-            reply[1] = 1;
-            reply[24..32].copy_from_slice(&buf[40..48]);
-            reply[32..36].copy_from_slice(&ntp_secs.to_be_bytes());
-            reply[40..44].copy_from_slice(&ntp_secs.to_be_bytes());
-            srv.send_to(&reply, peer).await.expect("send v6");
-        });
+        let srv_task = tokio::spawn(answer_once(srv, 0));
         let _ = query_ntp_offset_ms(&addr.to_string(), Duration::from_secs(2))
             .await
             .expect("v6 ntp");
@@ -393,6 +380,25 @@ mod tests {
         assert_eq!(era1_one - (era0_last - 500), 2000);
     }
 
+    async fn assert_ntp_fallback(first: SocketAddr) {
+        let srv = UdpSocket::bind("127.0.0.1:0").await.expect("bind ntp");
+        let srv_addr = srv.local_addr().expect("ntp addr");
+
+        let srv_task = tokio::spawn(answer_once(srv, 0));
+
+        let offset_ms = query_ntp_targets(
+            &[first, srv_addr],
+            Instant::now() + Duration::from_millis(600),
+        )
+        .await
+        .expect("should fall back to second target");
+        srv_task.await.expect("srv task");
+        assert!(
+            offset_ms.abs() < 2000,
+            "unexpected fallback offset: {offset_ms}ms"
+        );
+    }
+
     #[tokio::test]
     async fn falls_back_across_multiple_resolved_targets() {
         // Interleaves address families so an unreachable primary family falls back immediately.
@@ -407,37 +413,7 @@ mod tests {
             .await
             .expect("bind blackhole");
         let blackhole_addr = blackhole.local_addr().expect("blackhole addr");
-        let srv = UdpSocket::bind("127.0.0.1:0").await.expect("bind ntp");
-        let srv_addr = srv.local_addr().expect("ntp addr");
-
-        let srv_task = tokio::spawn(async move {
-            let mut buf = [0u8; 48];
-            let (_, peer) = srv.recv_from(&mut buf).await.expect("recv");
-            let now_unix = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .expect("clock")
-                .as_secs();
-            let ntp_secs = (now_unix + NTP_TO_UNIX_SECONDS) as u32;
-            let mut reply = [0u8; 48];
-            reply[0] = 0b00_100_100;
-            reply[1] = 1;
-            reply[24..32].copy_from_slice(&buf[40..48]);
-            reply[32..36].copy_from_slice(&ntp_secs.to_be_bytes());
-            reply[40..44].copy_from_slice(&ntp_secs.to_be_bytes());
-            srv.send_to(&reply, peer).await.expect("send reply");
-        });
-
-        let offset_ms = query_ntp_targets(
-            &[blackhole_addr, srv_addr],
-            Instant::now() + Duration::from_millis(600),
-        )
-        .await
-        .expect("should fall back to second target");
-        srv_task.await.expect("srv task");
-        assert!(
-            offset_ms.abs() < 2000,
-            "unexpected fallback offset: {offset_ms}ms"
-        );
+        assert_ntp_fallback(blackhole_addr).await;
     }
 
     #[tokio::test]
@@ -446,11 +422,6 @@ mod tests {
             .await
             .expect("bind invalid ntp");
         let invalid_addr = invalid.local_addr().expect("invalid addr");
-        let valid = UdpSocket::bind("127.0.0.1:0")
-            .await
-            .expect("bind valid ntp");
-        let valid_addr = valid.local_addr().expect("valid addr");
-
         let invalid_task = tokio::spawn(async move {
             let mut buf = [0u8; 48];
             let (_, peer) = invalid.recv_from(&mut buf).await.expect("recv invalid");
@@ -459,34 +430,7 @@ mod tests {
                 .await
                 .expect("send invalid reply");
         });
-        let valid_task = tokio::spawn(async move {
-            let mut buf = [0u8; 48];
-            let (_, peer) = valid.recv_from(&mut buf).await.expect("recv valid");
-            let now_secs = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .expect("clock")
-                .as_secs();
-            let ntp_secs = (now_secs + NTP_TO_UNIX_SECONDS) as u32;
-            let mut reply = [0u8; 48];
-            reply[0] = 0b00_100_100;
-            reply[1] = 1;
-            reply[24..32].copy_from_slice(&buf[40..48]);
-            reply[32..36].copy_from_slice(&ntp_secs.to_be_bytes());
-            reply[40..44].copy_from_slice(&ntp_secs.to_be_bytes());
-            valid.send_to(&reply, peer).await.expect("send valid reply");
-        });
-
-        let offset_ms = query_ntp_targets(
-            &[invalid_addr, valid_addr],
-            Instant::now() + Duration::from_millis(600),
-        )
-        .await
-        .expect("should fall back after invalid response");
+        assert_ntp_fallback(invalid_addr).await;
         invalid_task.await.expect("invalid task");
-        valid_task.await.expect("valid task");
-        assert!(
-            offset_ms.abs() < 2000,
-            "unexpected fallback offset: {offset_ms}ms"
-        );
     }
 }

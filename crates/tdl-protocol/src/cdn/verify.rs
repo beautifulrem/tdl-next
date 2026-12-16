@@ -84,16 +84,7 @@ pub(crate) fn verify_cdn_hashes(
     };
 
     let mut covered_until = offset;
-    let matching = overlapping_hashes_sorted(offset, end, hashes);
-
-    if matching.is_empty() {
-        return Err(ProtocolError::CdnHashMismatch {
-            offset,
-            limit: plaintext.len(),
-        });
-    }
-
-    for entry in matching {
+    for entry in overlapping_hashes_sorted(offset, end, hashes) {
         let h_end = entry.offset.saturating_add(entry.limit as u64);
         if entry.offset > covered_until {
             return Err(ProtocolError::CdnHashMismatch {
@@ -167,13 +158,12 @@ pub(super) fn classify_hash_coverage(
             fetch_start,
             fetch_end: covered_until,
         }
-    } else if covered_until > offset {
+    } else {
+        // The first overlapping hash covers offset, so this is a non-empty prefix.
         HashCoverage::Partial {
             fetch_start,
             covered_until,
         }
-    } else {
-        HashCoverage::Missing
     }
 }
 
@@ -218,12 +208,6 @@ pub(super) fn plan_cdn_fetch_subchunks(
             fetch_end - fetch_start,
             MAX_CDN_FETCH_SPAN
         )));
-    }
-    if !fetch_start.is_multiple_of(4096) {
-        return Err(ProtocolError::CdnHashMismatch {
-            offset: fetch_start,
-            limit: (fetch_end - fetch_start).min(i32::MAX as u64) as usize,
-        });
     }
     let mut out = Vec::new();
     let mut cur = fetch_start;

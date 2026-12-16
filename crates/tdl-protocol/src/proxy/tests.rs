@@ -5,6 +5,25 @@ use super::tls::build_tls_connector;
 use super::*;
 
 #[test]
+fn proxy_endpoints_keep_the_transport_and_bracket_ipv6_once() {
+    let direct = ProxyConfig::Direct;
+    assert_eq!(direct.scheme(), "direct");
+    assert_eq!(direct.host_port(), None);
+    assert_eq!(
+        format_authority("proxy.example", 8080),
+        "proxy.example:8080"
+    );
+    assert_eq!(format_authority("[::1]", 8080), "[::1]:8080");
+    for scheme in ["socks5", "socks5h", "http", "https"] {
+        let url = format!("{scheme}://user:pass@[::1]:8080");
+        let proxy = ProxyConfig::from_url(&url).expect("proxy");
+        assert_eq!(proxy.scheme(), scheme);
+        let (host, port) = proxy.host_port().expect("configured proxy");
+        assert_eq!(format_authority(host, port), "[::1]:8080");
+    }
+}
+
+#[test]
 fn parses_proxy_urls_with_strict_tls_default() {
     assert_eq!(
         ProxyConfig::from_url("").expect("empty"),

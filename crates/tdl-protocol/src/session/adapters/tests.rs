@@ -588,31 +588,28 @@ async fn rejects_invalid_primary_endpoints_and_non_positive_dc_ids() {
     assert_eq!(t2.preferred_media_addr(2, false), Some((good_media, true)));
     assert!(!t2.media_only_v4.contains_key(&0));
     assert!(!t2.media_only_v4.contains_key(&i32::MAX));
+}
 
-    // GrammersBackend::connect must fail closed on invalid endpoint_override without mutating session.
-    let cfg_bad_dc = crate::BackendConfig {
-        endpoint_override: Some((0, valid_v4)),
-        ..crate::BackendConfig::default()
-    };
-    let err = crate::GrammersBackend::connect(Arc::new(TdlSession::new(2)), cfg_bad_dc)
-        .await
-        .expect_err("dc_id=0 override must fail closed");
-    assert!(
-        matches!(err, crate::ProtocolError::InvalidInput(_)),
-        "got {err:?}"
-    );
-
-    let cfg_bad_addr = crate::BackendConfig {
-        endpoint_override: Some((2, "0.0.0.0:0".parse().expect("zero"))),
-        ..crate::BackendConfig::default()
-    };
-    let err = crate::GrammersBackend::connect(Arc::new(TdlSession::new(2)), cfg_bad_addr)
-        .await
-        .expect_err("0.0.0.0:0 override must fail closed");
-    assert!(
-        matches!(err, crate::ProtocolError::InvalidInput(_)),
-        "got {err:?}"
-    );
+#[tokio::test]
+async fn invalid_endpoint_overrides_leave_the_session_unchanged() {
+    let valid = "198.51.100.42:443".parse().expect("valid address");
+    let zero = "0.0.0.0:0".parse().expect("zero address");
+    for endpoint in [(0, valid), (-2, valid), (i32::MIN, valid), (2, zero)] {
+        let session = Arc::new(TdlSession::new(2));
+        let before = session.export_snapshot();
+        let cfg = crate::BackendConfig {
+            endpoint_override: Some(endpoint),
+            ..Default::default()
+        };
+        let err = crate::GrammersBackend::connect(session.clone(), cfg)
+            .await
+            .expect_err("invalid override");
+        assert!(
+            matches!(err, crate::ProtocolError::InvalidInput(_)),
+            "{endpoint:?}: {err:?}"
+        );
+        assert_eq!(session.export_snapshot(), before);
+    }
 }
 
 #[tokio::test]

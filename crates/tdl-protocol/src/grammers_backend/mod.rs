@@ -1,3 +1,4 @@
+mod chat;
 pub(crate) mod connection;
 mod dialogs;
 mod media_pool;
@@ -22,20 +23,15 @@ use crate::auth::{
 };
 use crate::cdn::{CdnClient, RsaPublicKeyEntry};
 use crate::error::ProtocolError;
-use crate::fileref::{fetch_messages, refresh_origin_media};
 use crate::lanes::MediaLanePool;
-use crate::links::LinkTarget;
 use crate::ntp::query_ntp_offset_ms;
 use crate::proxy::ProxyConfig;
 use crate::session::{SessionSnapshot, TdlSession};
 use crate::takeout::{finish_takeout_session, init_takeout_session};
 use crate::timeout::capped;
-use crate::traits::{AuthBackend, ChatBackend, ConnectionBackend, MessageSender, TakeoutBackend};
+use crate::traits::{AuthBackend, ConnectionBackend, TakeoutBackend};
 use crate::types::{
-    AppConfigHints, DcEndpointTable, DialogSummary, ExportedAuth, ForumTopicSummary,
-    ForwardRequest, HistoryQuery, MediaSummary, MessageSummary, OriginRef, ParticipantFilter,
-    PeerRefData, SendExistingMediaRequest, SendMediaRequest, SendTextRequest, TakeoutConfig,
-    TakeoutSessionId, UserSummary,
+    AppConfigHints, DcEndpointTable, ExportedAuth, TakeoutConfig, TakeoutSessionId, UserSummary,
 };
 
 /// Configuration for [`GrammersBackend`].
@@ -273,6 +269,13 @@ impl GrammersBackend {
         import_authorization_rpc(&self.main, dc_id, auth, self.config.reconnect_timeout).await
     }
 
+    fn current_proxy_url(&self) -> Option<Zeroizing<String>> {
+        self.proxy_url
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     fn auth_preauth_context<'a>(
         &'a self,
         proxy_url: &'a Option<Zeroizing<String>>,
@@ -350,120 +353,6 @@ impl ConnectionBackend for GrammersBackend {
 }
 
 #[async_trait]
-impl ChatBackend for GrammersBackend {
-    async fn resolve_peer(&self, target: &LinkTarget) -> Result<PeerRefData, ProtocolError> {
-        self.resolve_peer_impl(target).await
-    }
-
-    async fn get_messages(
-        &self,
-        peer: &PeerRefData,
-        ids: &[i32],
-    ) -> Result<Vec<MessageSummary>, ProtocolError> {
-        let handle = self.home_handle().await?;
-        fetch_messages(
-            &handle,
-            self.session.home_dc_id(),
-            peer,
-            ids,
-            self.config.reconnect_timeout,
-            Some(&self.session),
-        )
-        .await
-    }
-
-    async fn get_history(
-        &self,
-        peer: &PeerRefData,
-        query: HistoryQuery,
-    ) -> Result<Vec<MessageSummary>, ProtocolError> {
-        self.get_history_impl(peer, query).await
-    }
-
-    async fn get_replies(
-        &self,
-        peer: &PeerRefData,
-        msg_id: i32,
-        query: HistoryQuery,
-    ) -> Result<Vec<MessageSummary>, ProtocolError> {
-        self.get_replies_impl(peer, msg_id, query).await
-    }
-
-    async fn get_linked_chat(
-        &self,
-        peer: &PeerRefData,
-    ) -> Result<Option<PeerRefData>, ProtocolError> {
-        self.get_linked_chat_impl(peer).await
-    }
-
-    async fn get_channel_summary(
-        &self,
-        peer: &PeerRefData,
-    ) -> Result<Option<DialogSummary>, ProtocolError> {
-        self.get_channel_summary_impl(peer).await
-    }
-
-    async fn refresh_file_reference(
-        &self,
-        origin: &OriginRef,
-    ) -> Result<Vec<MediaSummary>, ProtocolError> {
-        let handle = self.home_handle().await?;
-        let home_dc = self.session.home_dc_id();
-        refresh_origin_media(&handle, home_dc, origin, self.config.reconnect_timeout)
-            .await
-            .map_err(|e| tag_flood_dc(e, home_dc))
-    }
-
-    async fn list_dialogs(&self) -> Result<Vec<DialogSummary>, ProtocolError> {
-        self.list_dialogs_impl().await
-    }
-
-    async fn list_forum_topics(
-        &self,
-        peer: &PeerRefData,
-    ) -> Result<Vec<ForumTopicSummary>, ProtocolError> {
-        self.list_forum_topics_impl(peer).await
-    }
-
-    async fn list_participants(
-        &self,
-        peer: &PeerRefData,
-        filter: ParticipantFilter,
-    ) -> Result<Vec<UserSummary>, ProtocolError> {
-        self.list_participants_impl(peer, filter).await
-    }
-}
-
-#[async_trait]
-impl MessageSender for GrammersBackend {
-    async fn send_text_message(&self, req: SendTextRequest) -> Result<Vec<i32>, ProtocolError> {
-        self.send_text_message_impl(req).await
-    }
-
-    async fn prepare_media_album(
-        &self,
-        req: &SendMediaRequest,
-    ) -> Result<Option<SendExistingMediaRequest>, ProtocolError> {
-        self.prepare_media_album_impl(req).await
-    }
-
-    async fn send_media(&self, req: SendMediaRequest) -> Result<Vec<i32>, ProtocolError> {
-        self.send_media_impl(req).await
-    }
-
-    async fn send_existing_media(
-        &self,
-        req: SendExistingMediaRequest,
-    ) -> Result<Vec<i32>, ProtocolError> {
-        self.send_existing_media_impl(req).await
-    }
-
-    async fn forward_messages(&self, req: ForwardRequest) -> Result<Vec<i32>, ProtocolError> {
-        self.forward_messages_impl(req).await
-    }
-}
-
-#[async_trait]
 impl TakeoutBackend for GrammersBackend {
     async fn init_takeout(
         &self,
@@ -514,11 +403,7 @@ impl AuthBackend for GrammersBackend {
         api_hash: &str,
     ) -> Result<CodeToken, ProtocolError> {
         let handle = self.home_handle().await?;
-        let proxy_url = self
-            .proxy_url
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+        let proxy_url = self.current_proxy_url();
         request_login_code_rpc(
             &handle,
             &self.session,
@@ -595,11 +480,7 @@ impl AuthBackend for GrammersBackend {
         token: &[u8],
     ) -> Result<QrLoginStep, ProtocolError> {
         let handle = self.home_handle().await?;
-        let proxy_url = self
-            .proxy_url
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+        let proxy_url = self.current_proxy_url();
         import_login_token_rpc(
             &handle,
             &self.session,

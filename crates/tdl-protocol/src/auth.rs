@@ -323,65 +323,48 @@ pub(crate) async fn check_password_rpc(
     reconnect_timeout: Option<Duration>,
 ) -> Result<AuthOutcome, ProtocolError> {
     let home_dc = session.home_dc_id();
-    let mut pwd = (*challenge.password_tl).clone();
+    let mut refreshed = None;
+    let mut retried = false;
+    loop {
+        let pwd = &refreshed.as_ref().unwrap_or(challenge).password_tl;
+        if let Some((srp_id, a, m1)) =
+            compute_srp_if_valid(pwd, password, reconnect_timeout).await?
+        {
+            let req =
+                tl::functions::auth::CheckPassword {
+                    password: tl::enums::InputCheckPasswordSrp::Srp(
+                        tl::types::InputCheckPasswordSrp { srp_id, a, m1 },
+                    ),
+                };
 
-    let (mut srp_id, mut a, mut m1) =
-        match compute_srp_if_valid(&pwd, password, reconnect_timeout).await? {
-            Some(srp) => srp,
-            None => {
-                pwd = *fetch_password_challenge(handle, home_dc, reconnect_timeout)
-                    .await?
-                    .password_tl;
-                compute_srp_if_valid(&pwd, password, reconnect_timeout)
-                    .await?
-                    .ok_or_else(|| {
-                        ProtocolError::ProtocolViolation(
-                            "invalid 2FA DH parameters from server".to_string(),
-                        )
-                    })?
+            match invoke_dc_raw_with_timeout(handle, home_dc, &req, reconnect_timeout).await {
+                Ok(tl::enums::auth::Authorization::Authorization(auth)) => {
+                    return Ok(extract_auth_outcome(auth));
+                }
+                Ok(tl::enums::auth::Authorization::SignUpRequired(_)) => {
+                    return Err(ProtocolError::SignUpRequired);
+                }
+                Err(err) if err.is("PASSWORD_HASH_INVALID") => {
+                    return Err(ProtocolError::InvalidPassword {
+                        hint: pwd.hint.clone(),
+                    });
+                }
+                Err(err)
+                    if !retried && (err.is("SRP_ID_INVALID") || err.is("SRP_PASSWORD_CHANGED")) =>
+                {
+                    retried = true;
+                }
+                Err(err) => return Err(ProtocolError::from_invocation_error(err)),
             }
-        };
-
-    for attempt in 0..2 {
-        let req = tl::functions::auth::CheckPassword {
-            password: tl::enums::InputCheckPasswordSrp::Srp(tl::types::InputCheckPasswordSrp {
-                srp_id,
-                a,
-                m1,
-            }),
-        };
-
-        match invoke_dc_raw_with_timeout(handle, home_dc, &req, reconnect_timeout).await {
-            Ok(tl::enums::auth::Authorization::Authorization(auth)) => {
-                return Ok(extract_auth_outcome(auth));
-            }
-            Ok(tl::enums::auth::Authorization::SignUpRequired(_)) => {
-                return Err(ProtocolError::SignUpRequired);
-            }
-            Err(err) if err.is("PASSWORD_HASH_INVALID") => {
-                return Err(ProtocolError::InvalidPassword {
-                    hint: pwd.hint.clone(),
-                });
-            }
-            Err(err)
-                if attempt == 0 && (err.is("SRP_ID_INVALID") || err.is("SRP_PASSWORD_CHANGED")) =>
-            {
-                pwd = *fetch_password_challenge(handle, home_dc, reconnect_timeout)
-                    .await?
-                    .password_tl;
-                (srp_id, a, m1) = compute_srp_if_valid(&pwd, password, reconnect_timeout)
-                    .await?
-                    .ok_or_else(|| {
-                        ProtocolError::ProtocolViolation(
-                            "invalid 2FA DH parameters from server".to_string(),
-                        )
-                    })?;
-            }
-            Err(err) => return Err(ProtocolError::from_invocation_error(err)),
+        } else if refreshed.is_some() {
+            return Err(ProtocolError::ProtocolViolation(
+                "invalid 2FA DH parameters from server".to_string(),
+            ));
         }
+        // Invalid initial parameters can be refreshed once, independently of
+        // the single retry allowed for an expired request.
+        refreshed = Some(fetch_password_challenge(handle, home_dc, reconnect_timeout).await?);
     }
-
-    unreachable!("check_password_rpc loop always returns within two attempts")
 }
 
 pub(crate) async fn export_login_token_rpc(

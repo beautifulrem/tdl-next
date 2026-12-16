@@ -20,6 +20,8 @@ mod ntp;
 mod proxy;
 mod session;
 mod takeout;
+#[cfg(test)]
+mod test_fixtures;
 mod timeout;
 mod traits;
 mod types;
@@ -31,13 +33,13 @@ pub use cdn::compute_rsa_fingerprint;
 pub use chunk::{
     BIG_FILE_THRESHOLD, ChunkSpec, MAX_DOWNLOAD_CHUNK_SIZE, MAX_PLANNED_CHUNKS,
     MAX_UPLOAD_PART_SIZE, ONE_MIB, should_use_big_file, validate_download_chunk,
-    validate_upload_part,
+    validate_upload_part, validate_upload_request,
 };
 pub use cooldown::with_dc_cooldowns;
 pub use error::ProtocolError;
 pub use grammers_backend::{BackendConfig, GrammersBackend};
-pub use links::{LinkTarget, ParsedLink, parse_link, parse_peer_url};
-pub use proxy::{ProxyConfig, build_tls_client_config};
+pub use links::{LinkTarget, ParsedLink, has_telegram_host_prefix, parse_link, parse_peer_url};
+pub use proxy::{ProxyConfig, build_tls_client_config, format_authority};
 pub use session::{
     SessionSnapshot, SnapshotChannelState, SnapshotDcOption, SnapshotPeer, SnapshotUpdatesState,
     TdlSession,
@@ -50,9 +52,9 @@ pub use types::{
     AppConfigHints, AudioMeta, CdnRedirectInfo, DcEndpointTable, DialogSummary, DownloadChunk,
     ExportedAuth, FileHashEntry, FileLocation, ForumTopicSummary, ForwardRequest, HistoryQuery,
     LaneLease, MediaPoolMetrics, MediaSummary, MessageEntityData, MessageEntityKind,
-    MessageSummary, OriginRef, ParticipantFilter, PeerIdKind, PeerRefData, SendExistingMediaItem,
-    SendExistingMediaRequest, SendMediaRequest, SendTextRequest, TakeoutConfig, TakeoutSessionId,
-    UploadedFileDescriptor, UserSummary, VideoMeta,
+    MessageSummary, OriginRef, ParticipantFilter, PayloadId, PeerIdKind, PeerRefData,
+    SendExistingMediaItem, SendExistingMediaRequest, SendMediaRequest, SendTextRequest,
+    TakeoutConfig, TakeoutSessionId, UploadedFileDescriptor, UserSummary, VideoMeta,
 };
 
 /// Encodes `bytes` as lowercase hexadecimal ASCII without separators.
@@ -66,13 +68,17 @@ pub fn encode_hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-pub(crate) fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
+/// Decodes exactly two hexadecimal ASCII digits, accepting either case.
+pub fn decode_hex_byte([hi, lo]: [u8; 2]) -> Option<u8> {
+    fn nibble(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
     }
+    Some((nibble(hi)? << 4) | nibble(lo)?)
 }
 
 /// Decodes a 512-character ASCII hexadecimal string into a zeroizing 256-byte auth key.
@@ -85,7 +91,7 @@ pub fn decode_hex_256(hex: &str) -> Option<zeroize::Zeroizing<[u8; 256]>> {
     }
     let mut out = zeroize::Zeroizing::new([0u8; 256]);
     for (pair, slot) in bytes.as_chunks::<2>().0.iter().zip(out.iter_mut()) {
-        *slot = (hex_nibble(pair[0])? << 4) | hex_nibble(pair[1])?;
+        *slot = decode_hex_byte(*pair)?;
     }
     Some(out)
 }

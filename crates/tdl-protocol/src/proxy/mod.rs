@@ -237,6 +237,29 @@ impl ProxyConfig {
         }
     }
 
+    /// Scheme used by proxy URLs and diagnostics, or `direct` for an unproxied connection.
+    pub const fn scheme(&self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::Socks5 {
+                remote_dns: true, ..
+            } => "socks5h",
+            Self::Socks5 { .. } => "socks5",
+            Self::HttpConnect { tls: true, .. } => "https",
+            Self::HttpConnect { .. } => "http",
+        }
+    }
+
+    /// Configured proxy host and port, without the authentication fields.
+    pub fn host_port(&self) -> Option<(&str, u16)> {
+        match self {
+            Self::Direct => None,
+            Self::Socks5 { host, port, .. } | Self::HttpConnect { host, port, .. } => {
+                Some((host, *port))
+            }
+        }
+    }
+
     /// Returns true if a proxy is configured (`!= Direct`).
     pub(crate) fn is_proxied(&self) -> bool {
         !matches!(self, Self::Direct)
@@ -460,17 +483,12 @@ fn decode_percent_utf8(raw: &str) -> Result<String, ProtocolError> {
                     "malformed percent-encoding in proxy credentials".to_string(),
                 ));
             }
-            let hi = crate::hex_nibble(bytes[i + 1]).ok_or_else(|| {
+            let byte = crate::decode_hex_byte([bytes[i + 1], bytes[i + 2]]).ok_or_else(|| {
                 ProtocolError::ProxyError(
                     "invalid hex digit in proxy credential percent-encoding".to_string(),
                 )
             })?;
-            let lo = crate::hex_nibble(bytes[i + 2]).ok_or_else(|| {
-                ProtocolError::ProxyError(
-                    "invalid hex digit in proxy credential percent-encoding".to_string(),
-                )
-            })?;
-            out.push((hi << 4) | lo);
+            out.push(byte);
             i += 3;
         } else {
             out.push(bytes[i]);
@@ -484,8 +502,9 @@ fn decode_percent_utf8(raw: &str) -> Result<String, ProtocolError> {
     })
 }
 
-fn format_authority(host: &str, port: u16) -> String {
-    if host.contains(':') && !host.starts_with('[') {
+/// Formats a host and port, adding brackets to a bare IPv6 address.
+pub fn format_authority(host: &str, port: u16) -> String {
+    if host.contains(':') && !(host.starts_with('[') && host.ends_with(']')) {
         format!("[{host}]:{port}")
     } else {
         format!("{host}:{port}")

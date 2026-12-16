@@ -32,17 +32,15 @@ async fn live_telegram_connect_config_and_qr_token_poc() {
         .and_then(|u| ProxyConfig::from_url(&u).ok())
         .unwrap_or(ProxyConfig::Direct);
 
+    let config = BackendConfig {
+        api_id,
+        proxy,
+        ..BackendConfig::default()
+    };
     let session = Arc::new(TdlSession::new(2));
-    let backend = GrammersBackend::connect(
-        Arc::clone(&session),
-        BackendConfig {
-            api_id,
-            proxy,
-            ..BackendConfig::default()
-        },
-    )
-    .await
-    .expect("connect to live Telegram DC");
+    let backend = GrammersBackend::connect(Arc::clone(&session), config.clone())
+        .await
+        .expect("connect to live Telegram DC");
 
     let table = backend.refresh_dc_config().await.expect("help.getConfig");
     assert!(!table.primary_v4.is_empty());
@@ -60,20 +58,9 @@ async fn live_telegram_connect_config_and_qr_token_poc() {
         let snap: SessionSnapshot =
             serde_json::from_str(&raw).expect("parse TDLN_LIVE_SESSION_JSON");
         let authed_session = Arc::new(TdlSession::from_snapshot(snap));
-        let proxy_authed = std::env::var("TDLN_PROXY")
-            .ok()
-            .and_then(|u| ProxyConfig::from_url(&u).ok())
-            .unwrap_or(ProxyConfig::Direct);
-        let authed_backend = GrammersBackend::connect(
-            Arc::clone(&authed_session),
-            BackendConfig {
-                api_id,
-                proxy: proxy_authed,
-                ..BackendConfig::default()
-            },
-        )
-        .await
-        .expect("connect authed session");
+        let authed_backend = GrammersBackend::connect(Arc::clone(&authed_session), config)
+            .await
+            .expect("connect authed session");
         let parsed = parse_link(&link_str).expect("parse TDLN_LIVE_LINK");
         let peer = authed_backend
             .resolve_peer(&parsed.target)

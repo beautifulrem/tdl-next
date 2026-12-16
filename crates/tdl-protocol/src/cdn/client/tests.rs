@@ -1,41 +1,44 @@
+use super::fetch::verify_and_slice_chunk;
 use super::*;
+use crate::cdn::verify::HashCoverage;
+use grammers_mtsender::connect_with_auth;
+use sha2::{Digest as _, Sha256};
+use tokio::net::{TcpListener, TcpStream};
 
-async fn dummy_sender(addr: SocketAddr, key_byte: u8) -> CdnSender {
-    connect_with_auth(
+async fn test_sender_pool(dc_id: i32) -> (CdnClient, TcpListener, CdnSenderPoolKey) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback listener");
+    let addr = listener.local_addr().expect("local addr");
+
+    let client = CdnClient::new(12345, None, Some(Duration::from_secs(5)), None);
+    (client, listener, (dc_id, addr))
+}
+
+async fn dummy_sender(listener: &TcpListener, key_byte: u8) -> (CdnSender, TcpStream) {
+    let addr = listener.local_addr().expect("local addr");
+    let sender = connect_with_auth(
         transport::Full::new(),
         ServerAddr::Tcp { address: addr },
         [key_byte; 256],
     )
     .await
-    .expect("connect dummy sender to local listener")
+    .expect("connect dummy sender to local listener");
+    let (peer, _) = listener.accept().await.expect("accept sender");
+    (sender, peer)
 }
 
 #[tokio::test]
 async fn invalidate_cdn_auth_key_preserves_newer_generation() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind loopback listener");
-    let addr = listener.local_addr().expect("local addr");
-    let accept_task = tokio::spawn(async move {
-        let mut conns = Vec::new();
-        for _ in 0..4 {
-            if let Ok((stream, _)) = listener.accept().await {
-                conns.push(stream);
-            }
-        }
-        conns
-    });
-
-    let client = CdnClient::new(12345, None, Some(Duration::from_secs(5)), None);
     let dc_id = 203;
-    let pool_key: CdnSenderPoolKey = (dc_id, addr);
+    let (client, listener, pool_key) = test_sender_pool(dc_id).await;
     let epoch0 = client.lock_senders().epoch;
 
     let gen1 = client
         .store_auth_key(dc_id, Zeroizing::new([1u8; 256]))
         .await;
-    let sender_gen1_a = dummy_sender(addr, 1).await;
-    let sender_gen1_b = dummy_sender(addr, 1).await;
+    let (sender_gen1_a, _sender_gen1_a_peer) = dummy_sender(&listener, 1).await;
+    let (sender_gen1_b, _sender_gen1_b_peer) = dummy_sender(&listener, 1).await;
     client.return_cdn_sender_sync(pool_key, gen1.generation, epoch0, sender_gen1_a);
 
     // A concurrent worker refreshes the DC auth key to gen2 and pools a gen2 sender.
@@ -43,7 +46,7 @@ async fn invalidate_cdn_auth_key_preserves_newer_generation() {
         .store_auth_key(dc_id, Zeroizing::new([2u8; 256]))
         .await;
     assert_ne!(gen1.generation, gen2.generation);
-    let sender_gen2 = dummy_sender(addr, 2).await;
+    let (sender_gen2, _sender_gen2_peer) = dummy_sender(&listener, 2).await;
     client.return_cdn_sender_sync(pool_key, gen2.generation, epoch0, sender_gen2);
 
     // Late -404 from an in-flight gen1 request must NOT wipe gen2's key or sender.
@@ -82,7 +85,7 @@ async fn invalidate_cdn_auth_key_preserves_newer_generation() {
         assert_eq!(pool.proxy_url, next_proxy);
         assert_eq!(pool.epoch, epoch0 + 1);
     }
-    let stale_epoch_sender = dummy_sender(addr, 2).await;
+    let (stale_epoch_sender, _stale_epoch_sender_peer) = dummy_sender(&listener, 2).await;
     client.return_cdn_sender_sync(pool_key, gen2.generation, epoch0, stale_epoch_sender);
     assert!(
         !client.lock_senders().senders.contains_key(&pool_key),
@@ -97,65 +100,34 @@ async fn invalidate_cdn_auth_key_preserves_newer_generation() {
     // Shutdown rejects subsequent CDN fetches without dialing.
     client.shutdown();
     assert!(client.ensure_open().is_err());
-
-    let _conns = accept_task.await.expect("accept task");
 }
 
 #[tokio::test]
 async fn checked_out_sender_drop_recycles_only_after_success() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind loopback listener");
-    let addr = listener.local_addr().expect("local addr");
-    let accept_task = tokio::spawn(async move {
-        let mut conns = Vec::new();
-        for _ in 0..2 {
-            if let Ok((stream, _)) = listener.accept().await {
-                conns.push(stream);
-            }
-        }
-        conns
-    });
-
-    let client = CdnClient::new(12345, None, Some(Duration::from_secs(5)), None);
     let dc_id = 204;
-    let pool_key: CdnSenderPoolKey = (dc_id, addr);
+    let (client, listener, pool_key) = test_sender_pool(dc_id).await;
     let epoch = client.lock_senders().epoch;
     let auth = client
         .store_auth_key(dc_id, Zeroizing::new([7u8; 256]))
         .await;
 
-    let recycled = dummy_sender(addr, 7).await;
-    drop(CheckedOutSender {
-        client: &client,
-        pool_key,
-        sender: Some(recycled),
-        key_gen: auth.generation,
-        pool_epoch: epoch,
-        initialized: true,
-        recycle: true,
-    });
-    assert_eq!(
-        client.lock_senders().senders.get(&pool_key).map(Vec::len),
-        Some(1)
-    );
-
-    let discarded = dummy_sender(addr, 7).await;
-    drop(CheckedOutSender {
-        client: &client,
-        pool_key,
-        sender: Some(discarded),
-        key_gen: auth.generation,
-        pool_epoch: epoch,
-        initialized: true,
-        recycle: false,
-    });
-    assert_eq!(
-        client.lock_senders().senders.get(&pool_key).map(Vec::len),
-        Some(1)
-    );
-
-    let _conns = accept_task.await.expect("accept task");
+    for recycle in [true, false] {
+        let (sender, _peer) = dummy_sender(&listener, 7).await;
+        drop(CheckedOutSender {
+            client: &client,
+            pool_key,
+            sender: Some(sender),
+            key_gen: auth.generation,
+            pool_epoch: epoch,
+            initialized: true,
+            recycle,
+        });
+        assert_eq!(
+            client.lock_senders().senders.get(&pool_key).map(Vec::len),
+            Some(1),
+            "recycle={recycle}"
+        );
+    }
 }
 
 #[test]

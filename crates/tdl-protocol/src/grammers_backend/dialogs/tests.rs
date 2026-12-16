@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_fixtures::{channel, user};
 
 fn service_message(peer_id: tl::enums::Peer, id: i32, date: i32) -> tl::enums::Message {
     tl::enums::Message::Service(tl::types::MessageService {
@@ -114,59 +115,10 @@ fn basic_chat_and_channel_sharing_numeric_id_do_not_collide() {
         default_banned_rights: None,
     });
     let chan = tl::enums::Chat::Channel(tl::types::Channel {
-        creator: false,
-        left: false,
         broadcast: true,
-        verified: false,
-        megagroup: false,
-        restricted: false,
-        signatures: false,
-        min: false,
-        scam: false,
-        has_link: false,
-        has_geo: false,
-        slowmode_enabled: false,
-        call_active: false,
-        call_not_empty: false,
-        fake: false,
-        gigagroup: false,
         noforwards: true,
-        join_to_send: false,
-        join_request: false,
-        forum: false,
-        stories_hidden: false,
-        stories_hidden_min: false,
-        stories_unavailable: false,
-        signature_profiles: false,
-        autotranslation: false,
-        broadcast_messages_allowed: false,
-        monoforum: false,
-        forum_tabs: false,
-        in_news: false,
-        forum_sidebar: false,
-        id: shared_id,
-        access_hash: Some(999),
-        title: "Broadcast Channel".to_string(),
         username: Some("bcast".to_string()),
-        photo: tl::enums::ChatPhoto::Empty,
-        date: 200,
-        restriction_reason: None,
-        admin_rights: None,
-        banned_rights: None,
-        default_banned_rights: None,
-        participants_count: None,
-        usernames: None,
-        stories_max_id: None,
-        color: None,
-        profile_color: None,
-        emoji_status: None,
-        level: None,
-        subscription_until_date: None,
-        bot_verification_icon: None,
-        send_paid_messages_stars: None,
-        linked_monoforum_id: None,
-        linked_community_id: None,
-        pinned_msg_id: None,
+        ..channel(shared_id, 999, "Broadcast Channel")
     });
     let chat_map = index_chats(vec![basic, chan]);
     let users = HashMap::new();
@@ -193,58 +145,11 @@ fn basic_chat_and_channel_sharing_numeric_id_do_not_collide() {
 
 fn test_tl_user(id: i64, username: &str, bot: bool) -> tl::enums::User {
     tl::enums::User::User(tl::types::User {
-        is_self: false,
-        contact: false,
-        mutual_contact: false,
-        deleted: false,
-        bot,
-        bot_chat_history: false,
-        bot_nochats: false,
-        verified: false,
-        restricted: false,
-        min: false,
-        bot_inline_geo: false,
-        support: false,
-        scam: false,
-        apply_min_photo: false,
-        fake: false,
-        bot_attach_menu: false,
-        premium: false,
-        attach_menu_enabled: false,
-        bot_can_edit: false,
-        close_friend: false,
-        stories_hidden: false,
-        stories_unavailable: true,
-        contact_require_premium: false,
-        bot_business: false,
-        bot_has_main_app: false,
-        bot_forum_view: false,
-        bot_forum_can_manage_topics: false,
-        bot_can_manage_bots: false,
-        bot_guestchat: false,
-        bot_guard: false,
-        bot_forum_sidebar: false,
-        id,
-        access_hash: Some(id * 10),
         first_name: Some(username.to_string()),
-        last_name: None,
         username: Some(username.to_string()),
-        phone: None,
-        photo: None,
-        status: None,
-        bot_info_version: None,
-        restriction_reason: None,
-        bot_inline_placeholder: None,
-        lang_code: None,
-        emoji_status: None,
-        usernames: None,
-        stories_max_id: None,
-        color: None,
-        profile_color: None,
-        bot_active_users: None,
-        bot_verification_icon: None,
-        send_paid_messages_stars: None,
-        linked_community_id: None,
+        bot,
+        stories_unavailable: true,
+        ..user(id, Some(id * 10))
     })
 }
 
@@ -365,11 +270,27 @@ fn channel_participants_exclude_auxiliary_users_and_step_by_participants() {
 }
 
 #[test]
+fn page_offsets_stop_at_end_or_overflow() {
+    assert_eq!(next_page_offset(10, 3, 14), Some(13));
+    for (offset, step, total) in [
+        (0, 0, 10),
+        (10, 3, 13),
+        (10, 4, 13),
+        (0, 1, -1),
+        (0, usize::MAX, i32::MAX),
+        (i32::MAX - 1, 2, i32::MAX),
+    ] {
+        assert_eq!(next_page_offset(offset, step, total), None);
+    }
+}
+
+#[test]
 fn filter_chat_users_enforces_membership_and_forbidden_participants() {
     let users = vec![
         test_tl_user(1, "creator", false),
         test_tl_user(2, "member_bot", true),
         test_tl_user(3, "aux_nonmember_bot", true),
+        test_tl_user(2, "duplicate", false),
     ];
     let participants = tl::enums::ChatParticipants::Participants(tl::types::ChatParticipants {
         chat_id: 50,
@@ -388,49 +309,54 @@ fn filter_chat_users_enforces_membership_and_forbidden_participants() {
         version: 1,
     });
 
-    let mut out = Vec::new();
-    filter_chat_users(
-        test_messages_chat_full(participants.clone(), users.clone()),
-        &ParticipantFilter::Default,
-        &mut HashSet::new(),
-        &mut out,
-    )
-    .expect("visible members");
-    assert_eq!(out.iter().map(|u| u.id).collect::<Vec<_>>(), vec![1, 2]);
-
-    let mut bots = Vec::new();
-    filter_chat_users(
-        test_messages_chat_full(participants.clone(), users.clone()),
-        &ParticipantFilter::Bots,
-        &mut HashSet::new(),
-        &mut bots,
-    )
-    .expect("visible bots");
-    assert_eq!(bots.iter().map(|u| u.id).collect::<Vec<_>>(), vec![2]);
-
-    let mut admins = Vec::new();
-    filter_chat_users(
-        test_messages_chat_full(participants, users.clone()),
-        &ParticipantFilter::Admins,
-        &mut HashSet::new(),
-        &mut admins,
-    )
-    .expect("visible admins");
-    assert_eq!(admins.iter().map(|u| u.id).collect::<Vec<_>>(), vec![1]);
+    for (filter, ids) in [
+        (ParticipantFilter::Default, vec![1, 2]),
+        (ParticipantFilter::Bots, vec![2]),
+        (ParticipantFilter::Admins, vec![1]),
+        (
+            ParticipantFilter::Search {
+                query: " MEMBER_BOT ".into(),
+            },
+            vec![2],
+        ),
+        (ParticipantFilter::Search { query: " ".into() }, vec![1, 2]),
+        (
+            ParticipantFilter::Search {
+                query: "aux".into(),
+            },
+            vec![],
+        ),
+        (
+            ParticipantFilter::Banned {
+                query: String::new(),
+            },
+            vec![],
+        ),
+        (
+            ParticipantFilter::Kicked {
+                query: String::new(),
+            },
+            vec![],
+        ),
+    ] {
+        let full = test_messages_chat_full(participants.clone(), users.clone());
+        let visible = filter_chat_users(full, &filter).expect("visible members");
+        assert_eq!(
+            visible.iter().map(|u| u.id).collect::<Vec<_>>(),
+            ids,
+            "{filter:?}"
+        );
+    }
 
     let forbidden = tl::enums::ChatParticipants::Forbidden(tl::types::ChatParticipantsForbidden {
         chat_id: 50,
         self_participant: None,
     });
-    let mut forbidden_out = Vec::new();
-    let result = filter_chat_users(
-        test_messages_chat_full(forbidden, users),
-        &ParticipantFilter::Default,
-        &mut HashSet::new(),
-        &mut forbidden_out,
-    );
-    assert!(matches!(result, Err(ProtocolError::PermissionDenied(_))));
-    assert!(forbidden_out.is_empty());
+    let full = test_messages_chat_full(forbidden, users);
+    assert!(matches!(
+        filter_chat_users(full, &ParticipantFilter::Default),
+        Err(ProtocolError::PermissionDenied(_))
+    ));
 }
 
 #[test]

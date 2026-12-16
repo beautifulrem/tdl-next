@@ -1,13 +1,13 @@
+use async_trait::async_trait;
 use grammers_tl_types as tl;
 
 use super::GrammersBackend;
 use crate::error::ProtocolError;
-use crate::fileref::{extract_messages_from_tl, to_input_peer, to_tl_entities};
-use crate::takeout::wrap_with_takeout;
+use crate::fileref::{to_input_peer, to_tl_entities};
+use crate::traits::MessageSender;
 use crate::types::{
-    FileLocation, ForwardRequest, HistoryQuery, MessageSummary, PeerRefData, SendExistingMediaItem,
-    SendExistingMediaRequest, SendMediaRequest, SendTextRequest, TakeoutSessionId,
-    UploadedFileDescriptor,
+    FileLocation, ForwardRequest, PeerRefData, SendExistingMediaItem, SendExistingMediaRequest,
+    SendMediaRequest, SendTextRequest, UploadedFileDescriptor,
 };
 
 struct PreparedMediaItem {
@@ -17,111 +17,6 @@ struct PreparedMediaItem {
 }
 
 impl GrammersBackend {
-    async fn invoke_home_with_optional_takeout<R>(
-        &self,
-        req: R,
-        takeout_id: Option<TakeoutSessionId>,
-    ) -> Result<R::Return, ProtocolError>
-    where
-        R: tl::RemoteCall,
-    {
-        match takeout_id {
-            Some(tid) => self.invoke_home(&wrap_with_takeout(tid, req)).await,
-            None => self.invoke_home(&req).await,
-        }
-    }
-
-    pub(super) async fn get_history_impl(
-        &self,
-        peer: &PeerRefData,
-        query: HistoryQuery,
-    ) -> Result<Vec<MessageSummary>, ProtocolError> {
-        self.message_page(peer, None, query).await
-    }
-
-    pub(super) async fn get_replies_impl(
-        &self,
-        peer: &PeerRefData,
-        msg_id: i32,
-        query: HistoryQuery,
-    ) -> Result<Vec<MessageSummary>, ProtocolError> {
-        self.message_page(peer, Some(msg_id), query).await
-    }
-
-    /// Pages `messages.getHistory` (`thread` `None`) or `messages.getReplies` (`Some(msg_id)`)
-    /// until a page yields at least one extracted message or Telegram reports no more raw
-    /// entries. A page that extracts to nothing (all service/empty/filtered) is not EOF:
-    /// the raw cursor is advanced and the next page is fetched.
-    async fn message_page(
-        &self,
-        peer: &PeerRefData,
-        thread: Option<i32>,
-        mut query: HistoryQuery,
-    ) -> Result<Vec<MessageSummary>, ProtocolError> {
-        loop {
-            // Apply a relative offset once. If extraction drops the entire
-            // page, continue strictly before its last raw entry.
-            let add_offset = std::mem::take(&mut query.add_offset);
-            let raw = match thread {
-                Some(msg_id) => {
-                    let req = tl::functions::messages::GetReplies {
-                        peer: to_input_peer(peer),
-                        msg_id,
-                        offset_id: query.offset_id,
-                        offset_date: query.offset_date,
-                        add_offset,
-                        limit: query.limit,
-                        max_id: 0,
-                        min_id: query.min_id,
-                        hash: 0,
-                    };
-                    self.invoke_home_with_optional_takeout(req, query.takeout_id)
-                        .await?
-                }
-                None => {
-                    let req = tl::functions::messages::GetHistory {
-                        peer: to_input_peer(peer),
-                        offset_id: query.offset_id,
-                        offset_date: query.offset_date,
-                        add_offset,
-                        limit: query.limit,
-                        max_id: 0,
-                        min_id: query.min_id,
-                        hash: 0,
-                    };
-                    self.invoke_home_with_optional_takeout(req, query.takeout_id)
-                        .await?
-                }
-            };
-            let last = match &raw {
-                tl::enums::messages::Messages::Messages(m) => m.messages.last(),
-                tl::enums::messages::Messages::Slice(m) => m.messages.last(),
-                tl::enums::messages::Messages::ChannelMessages(m) => m.messages.last(),
-                tl::enums::messages::Messages::NotModified(_) => None,
-            };
-            let Some(last) = last else {
-                return Ok(Vec::new());
-            };
-            let next = match last {
-                tl::enums::Message::Message(m) => m.id,
-                tl::enums::Message::Service(m) => m.id,
-                tl::enums::Message::Empty(m) => m.id,
-            };
-            let batch = extract_messages_from_tl(raw, peer, &self.session);
-            if !batch.is_empty() {
-                return Ok(batch);
-            }
-            // A page of filtered service/empty messages is not EOF. Advance by the raw cursor.
-            if next <= 0 || (add_offset >= 0 && query.offset_id > 0 && next >= query.offset_id) {
-                return Err(ProtocolError::ProtocolViolation(
-                    "message pagination did not advance".into(),
-                ));
-            }
-            query.offset_id = next;
-            query.offset_date = 0;
-        }
-    }
-
     async fn invoke_updates<R: tl::RemoteCall<Return = tl::enums::Updates>>(
         &self,
         req: &R,
@@ -132,79 +27,7 @@ impl GrammersBackend {
         Ok(collect_update_msg_ids(updates, target, random_ids))
     }
 
-    pub(super) async fn send_text_message_impl(
-        &self,
-        req: SendTextRequest,
-    ) -> Result<Vec<i32>, ProtocolError> {
-        let peer = to_input_peer(&req.target);
-        let reply_to = build_input_reply_to(req.reply_to_topic_id);
-        let entities =
-            (!req.entities.is_empty()).then(|| to_tl_entities(&req.entities, &self.session));
-        let random_id = next_random_i64()?;
-
-        self.invoke_updates(
-            &tl::functions::messages::SendMessage {
-                no_webpage: false,
-                silent: req.silent,
-                background: false,
-                clear_draft: false,
-                noforwards: false,
-                update_stickersets_order: false,
-                invert_media: false,
-                allow_paid_floodskip: false,
-                peer,
-                reply_to,
-                message: req.text,
-                random_id,
-                reply_markup: None,
-                entities,
-                schedule_date: None,
-                send_as: None,
-                quick_reply_shortcut: None,
-                effect: None,
-                allow_paid_stars: None,
-                suggested_post: None,
-                schedule_repeat_period: None,
-                rich_message: None,
-            },
-            &req.target,
-            &[random_id],
-        )
-        .await
-    }
-
-    pub(super) async fn prepare_media_album_impl(
-        &self,
-        req: &SendMediaRequest,
-    ) -> Result<Option<SendExistingMediaRequest>, ProtocolError> {
-        if req.items.len() < 2 {
-            return Ok(None);
-        }
-        let peer = to_input_peer(&req.target);
-        let mut items = Vec::with_capacity(req.items.len());
-        for item in &req.items {
-            let uploaded = self
-                .invoke_home(&tl::functions::messages::UploadMedia {
-                    business_connection_id: None,
-                    peer: peer.clone(),
-                    media: build_input_media(item.clone()),
-                })
-                .await?;
-            items.push(SendExistingMediaItem {
-                location: uploaded_media_location(uploaded)?,
-                caption: item.caption.clone(),
-                caption_entities: item.caption_entities.clone(),
-            });
-        }
-        Ok(Some(SendExistingMediaRequest {
-            target: req.target.clone(),
-            reply_to_topic_id: req.reply_to_topic_id,
-            silent: req.silent,
-            items,
-        }))
-    }
-
-    async fn send_media_items_impl(
+    async fn send_media_items(
         &self,
         target: &PeerRefData,
         reply_to_topic_id: Option<i32>,
@@ -286,13 +109,82 @@ impl GrammersBackend {
             Ok(Vec::new())
         }
     }
+}
 
-    pub(super) async fn send_media_impl(
+#[async_trait]
+impl MessageSender for GrammersBackend {
+    async fn send_text_message(&self, req: SendTextRequest) -> Result<Vec<i32>, ProtocolError> {
+        let peer = to_input_peer(&req.target);
+        let reply_to = build_input_reply_to(req.reply_to_topic_id);
+        let entities =
+            (!req.entities.is_empty()).then(|| to_tl_entities(&req.entities, &self.session));
+        let random_id = next_random_i64()?;
+
+        self.invoke_updates(
+            &tl::functions::messages::SendMessage {
+                no_webpage: false,
+                silent: req.silent,
+                background: false,
+                clear_draft: false,
+                noforwards: false,
+                update_stickersets_order: false,
+                invert_media: false,
+                allow_paid_floodskip: false,
+                peer,
+                reply_to,
+                message: req.text,
+                random_id,
+                reply_markup: None,
+                entities,
+                schedule_date: None,
+                send_as: None,
+                quick_reply_shortcut: None,
+                effect: None,
+                allow_paid_stars: None,
+                suggested_post: None,
+                schedule_repeat_period: None,
+                rich_message: None,
+            },
+            &req.target,
+            &[random_id],
+        )
+        .await
+    }
+
+    async fn prepare_media_album(
         &self,
-        req: SendMediaRequest,
-    ) -> Result<Vec<i32>, ProtocolError> {
-        if let Some(album) = self.prepare_media_album_impl(&req).await? {
-            return self.send_existing_media_impl(album).await;
+        req: &SendMediaRequest,
+    ) -> Result<Option<SendExistingMediaRequest>, ProtocolError> {
+        if req.items.len() < 2 {
+            return Ok(None);
+        }
+        let peer = to_input_peer(&req.target);
+        let mut items = Vec::with_capacity(req.items.len());
+        for item in &req.items {
+            let uploaded = self
+                .invoke_home(&tl::functions::messages::UploadMedia {
+                    business_connection_id: None,
+                    peer: peer.clone(),
+                    media: build_input_media(item.clone()),
+                })
+                .await?;
+            items.push(SendExistingMediaItem {
+                location: uploaded_media_location(uploaded)?,
+                caption: item.caption.clone(),
+                caption_entities: item.caption_entities.clone(),
+            });
+        }
+        Ok(Some(SendExistingMediaRequest {
+            target: req.target.clone(),
+            reply_to_topic_id: req.reply_to_topic_id,
+            silent: req.silent,
+            items,
+        }))
+    }
+
+    async fn send_media(&self, req: SendMediaRequest) -> Result<Vec<i32>, ProtocolError> {
+        if let Some(album) = self.prepare_media_album(&req).await? {
+            return self.send_existing_media(album).await;
         }
         let items = req
             .items
@@ -304,11 +196,11 @@ impl GrammersBackend {
                 media: build_input_media(item),
             })
             .collect();
-        self.send_media_items_impl(&req.target, req.reply_to_topic_id, req.silent, items)
+        self.send_media_items(&req.target, req.reply_to_topic_id, req.silent, items)
             .await
     }
 
-    pub(super) async fn send_existing_media_impl(
+    async fn send_existing_media(
         &self,
         req: SendExistingMediaRequest,
     ) -> Result<Vec<i32>, ProtocolError> {
@@ -324,48 +216,41 @@ impl GrammersBackend {
                 })
             })
             .collect::<Result<Vec<_>, ProtocolError>>()?;
-        self.send_media_items_impl(&req.target, req.reply_to_topic_id, req.silent, items)
+        self.send_media_items(&req.target, req.reply_to_topic_id, req.silent, items)
             .await
     }
 
-    pub(super) async fn forward_messages_impl(
-        &self,
-        req: ForwardRequest,
-    ) -> Result<Vec<i32>, ProtocolError> {
+    async fn forward_messages(&self, req: ForwardRequest) -> Result<Vec<i32>, ProtocolError> {
         let mut random_id = Vec::with_capacity(req.message_ids.len());
         for _ in &req.message_ids {
             random_id.push(next_random_i64()?);
         }
-        let sent_random_ids = random_id.clone();
-        self.invoke_updates(
-            &tl::functions::messages::ForwardMessages {
-                silent: req.silent,
-                background: false,
-                with_my_score: false,
-                drop_author: req.drop_author,
-                drop_media_captions: req.drop_captions,
-                noforwards: false,
-                from_ephemeral: false,
-                allow_paid_floodskip: false,
-                from_peer: to_input_peer(&req.from),
-                id: req.message_ids,
-                random_id,
-                to_peer: to_input_peer(&req.to),
-                top_msg_id: forum_topic_root(req.reply_to_topic_id),
-                reply_to: None,
-                schedule_date: None,
-                send_as: None,
-                quick_reply_shortcut: None,
-                effect: None,
-                video_timestamp: None,
-                allow_paid_stars: None,
-                suggested_post: None,
-                schedule_repeat_period: None,
-            },
-            &req.to,
-            &sent_random_ids,
-        )
-        .await
+        let request = tl::functions::messages::ForwardMessages {
+            silent: req.silent,
+            background: false,
+            with_my_score: false,
+            drop_author: req.drop_author,
+            drop_media_captions: req.drop_captions,
+            noforwards: false,
+            from_ephemeral: false,
+            allow_paid_floodskip: false,
+            from_peer: to_input_peer(&req.from),
+            id: req.message_ids,
+            random_id,
+            to_peer: to_input_peer(&req.to),
+            top_msg_id: forum_topic_root(req.reply_to_topic_id),
+            reply_to: None,
+            schedule_date: None,
+            send_as: None,
+            quick_reply_shortcut: None,
+            effect: None,
+            video_timestamp: None,
+            allow_paid_stars: None,
+            suggested_post: None,
+            schedule_repeat_period: None,
+        };
+        self.invoke_updates(&request, &req.to, &request.random_id)
+            .await
     }
 }
 
@@ -573,7 +458,7 @@ fn collect_update_list_msg_ids(
     let mut has_mappings = false;
 
     for upd in updates {
-        match upd {
+        let message = match upd {
             tl::enums::Update::MessageId(m) => {
                 has_mappings = true;
                 if let Some(index) = random_ids.iter().position(|&id| id == m.random_id)
@@ -583,24 +468,17 @@ fn collect_update_list_msg_ids(
                     // Two assignments for one request cannot confirm two distinct items.
                     return Vec::new();
                 }
+                continue;
             }
-            tl::enums::Update::NewMessage(m) => {
-                if let tl::enums::Message::Message(inner) = m.message
-                    && inner.out
-                    && crate::fileref::tl_peer_key(&inner.peer_id) == (target.kind, target.id)
-                {
-                    push_unique_id(&mut by_target_peer, inner.id);
-                }
-            }
-            tl::enums::Update::NewChannelMessage(m) => {
-                if let tl::enums::Message::Message(inner) = m.message
-                    && inner.out
-                    && crate::fileref::tl_peer_key(&inner.peer_id) == (target.kind, target.id)
-                {
-                    push_unique_id(&mut by_target_peer, inner.id);
-                }
-            }
-            _ => {}
+            tl::enums::Update::NewMessage(m) => m.message,
+            tl::enums::Update::NewChannelMessage(m) => m.message,
+            _ => continue,
+        };
+        if let tl::enums::Message::Message(inner) = message
+            && inner.out
+            && crate::fileref::tl_peer_key(&inner.peer_id) == (target.kind, target.id)
+        {
+            push_unique_id(&mut by_target_peer, inner.id);
         }
     }
 
@@ -654,54 +532,8 @@ mod tests {
     fn bare_msg(id: i32, peer_id: tl::enums::Peer, out: bool) -> tl::enums::Message {
         tl::enums::Message::Message(tl::types::Message {
             out,
-            mentioned: false,
-            media_unread: false,
-            silent: false,
-            post: false,
-            from_scheduled: false,
-            legacy: false,
-            edit_hide: false,
-            pinned: false,
-            noforwards: false,
-            invert_media: false,
-            offline: false,
-            video_processing_pending: false,
-            paid_suggested_post_stars: false,
-            paid_suggested_post_ton: false,
-            id,
-            from_id: None,
-            from_boosts_applied: None,
-            saved_peer_id: None,
-            peer_id,
-            fwd_from: None,
-            via_bot_id: None,
-            via_business_bot_id: None,
-            reply_to: None,
             date: 100,
-            message: String::new(),
-            media: None,
-            reply_markup: None,
-            entities: None,
-            views: None,
-            forwards: None,
-            replies: None,
-            edit_date: None,
-            post_author: None,
-            grouped_id: None,
-            reactions: None,
-            restriction_reason: None,
-            ttl_period: None,
-            quick_reply_shortcut_id: None,
-            effect: None,
-            factcheck: None,
-            report_delivery_until_date: None,
-            paid_message_stars: None,
-            suggested_post: None,
-            schedule_repeat_period: None,
-            summary_from_language: None,
-            from_rank: None,
-            guestchat_via_from: None,
-            rich_message: None,
+            ..crate::test_fixtures::message(id, peer_id)
         })
     }
 
@@ -728,12 +560,8 @@ mod tests {
             kind: PeerIdKind::Channel,
             access_hash: Some(99),
         };
-        let updates = tl::enums::Updates::Updates(tl::types::Updates {
-            updates: vec![
-                tl::enums::Update::MessageId(tl::types::UpdateMessageId {
-                    id: 777,
-                    random_id: 12345,
-                }),
+        let bundled = |random_id: Option<i64>, out| {
+            let mut updates = vec![
                 tl::enums::Update::NewMessage(tl::types::UpdateNewMessage {
                     message: bare_msg(
                         999,
@@ -747,51 +575,31 @@ mod tests {
                     message: bare_msg(
                         888,
                         tl::enums::Peer::Channel(tl::types::PeerChannel { channel_id: 42 }),
-                        true,
+                        out,
                     ),
                     pts: 2,
                     pts_count: 1,
                 }),
-            ],
-            users: Vec::new(),
-            chats: Vec::new(),
-            date: 100,
-            seq: 1,
-        });
-        let ids = collect_update_msg_ids(updates, &target, &[12345]);
-        assert_eq!(ids, vec![777]);
-
-        // An incoming message from the right peer still cannot acknowledge our send.
-        let peer_only = |out| {
-            tl::enums::Updates::Updates(tl::types::Updates {
-                updates: vec![
-                    tl::enums::Update::NewMessage(tl::types::UpdateNewMessage {
-                        message: bare_msg(
-                            999,
-                            tl::enums::Peer::User(tl::types::PeerUser { user_id: 555 }),
-                            true,
-                        ),
-                        pts: 1,
-                        pts_count: 1,
-                    }),
-                    tl::enums::Update::NewChannelMessage(tl::types::UpdateNewChannelMessage {
-                        message: bare_msg(
-                            888,
-                            tl::enums::Peer::Channel(tl::types::PeerChannel { channel_id: 42 }),
-                            out,
-                        ),
-                        pts: 2,
-                        pts_count: 1,
-                    }),
-                ],
+            ];
+            if let Some(random_id) = random_id {
+                updates.insert(
+                    0,
+                    tl::enums::Update::MessageId(tl::types::UpdateMessageId { id: 777, random_id }),
+                );
+            }
+            let batch = tl::enums::Updates::Updates(tl::types::Updates {
+                updates,
                 users: Vec::new(),
                 chats: Vec::new(),
                 date: 100,
                 seq: 1,
-            })
+            });
+            collect_update_msg_ids(batch, &target, &[12345])
         };
-        assert!(collect_update_msg_ids(peer_only(false), &target, &[54321]).is_empty());
-        let peer_ids = collect_update_msg_ids(peer_only(true), &target, &[54321]);
-        assert_eq!(peer_ids, vec![888]);
+        assert_eq!(bundled(Some(12345), true), vec![777]);
+        // A mapping for a different request rules out the peer-only fallback.
+        assert!(bundled(Some(54321), true).is_empty());
+        assert!(bundled(None, false).is_empty());
+        assert_eq!(bundled(None, true), vec![888]);
     }
 }

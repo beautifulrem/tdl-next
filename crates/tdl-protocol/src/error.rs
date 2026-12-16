@@ -223,9 +223,28 @@ pub(crate) fn is_transport_404(err: &InvocationError) -> bool {
     )
 }
 
+pub(crate) fn require_rpc_success(method: &str, success: bool) -> Result<(), ProtocolError> {
+    if success {
+        Ok(())
+    } else {
+        Err(ProtocolError::ProtocolViolation(format!(
+            "{method} returned false"
+        )))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn negative_acknowledgement_is_an_error_even_after_a_successful_rpc() {
+        let method = "account.finishTakeoutSession";
+        assert!(require_rpc_success(method, true).is_ok());
+        assert!(matches!(require_rpc_success(method, false),
+            Err(ProtocolError::ProtocolViolation(msg)) if msg.contains(method)
+        ));
+    }
 
     fn rpc(code: i32, name: &str) -> RpcError {
         RpcError {

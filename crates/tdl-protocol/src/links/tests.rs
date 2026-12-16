@@ -1,29 +1,29 @@
 use super::*;
 
+fn message_link(target: LinkTarget, message_id: i32) -> ParsedLink {
+    ParsedLink {
+        target,
+        message_id,
+        topic_id: None,
+        thread_id: None,
+        comment_id: None,
+        single: false,
+    }
+}
+
 #[test]
 fn parses_all_tme_and_tg_formats() {
     assert_eq!(
         parse_link("https://t.me/durov/42").expect("parse"),
-        ParsedLink {
-            target: LinkTarget::Username("durov".into()),
-            message_id: 42,
-            topic_id: None,
-            thread_id: None,
-            comment_id: None,
-            single: false,
-        }
+        message_link(LinkTarget::Username("durov".into()), 42)
     );
 
     // Schemeless + trailing slash
     assert_eq!(
         parse_link("t.me/durov/10/99/").expect("parse"),
         ParsedLink {
-            target: LinkTarget::Username("durov".into()),
-            message_id: 99,
             topic_id: Some(10),
-            thread_id: None,
-            comment_id: None,
-            single: false,
+            ..message_link(LinkTarget::Username("durov".into()), 99)
         }
     );
 
@@ -31,12 +31,8 @@ fn parses_all_tme_and_tg_formats() {
     assert_eq!(
         parse_link("https://t.me/s/telegram/300?single").expect("parse"),
         ParsedLink {
-            target: LinkTarget::Username("telegram".into()),
-            message_id: 300,
-            topic_id: None,
-            thread_id: None,
-            comment_id: None,
             single: true,
+            ..message_link(LinkTarget::Username("telegram".into()), 300)
         }
     );
 
@@ -44,12 +40,9 @@ fn parses_all_tme_and_tg_formats() {
     assert_eq!(
         parse_link("https://t.me/c/1234567890/55?comment=77&thread=12").expect("parse"),
         ParsedLink {
-            target: LinkTarget::ChannelId(1_234_567_890),
-            message_id: 55,
-            topic_id: None,
             thread_id: Some(12),
             comment_id: Some(77),
-            single: false,
+            ..message_link(LinkTarget::ChannelId(1_234_567_890), 55)
         }
     );
 
@@ -57,12 +50,8 @@ fn parses_all_tme_and_tg_formats() {
     assert_eq!(
         parse_link("https://telegram.me/c/987654/5/88").expect("parse"),
         ParsedLink {
-            target: LinkTarget::ChannelId(987_654),
-            message_id: 88,
             topic_id: Some(5),
-            thread_id: None,
-            comment_id: None,
-            single: false,
+            ..message_link(LinkTarget::ChannelId(987_654), 88)
         }
     );
 
@@ -70,23 +59,16 @@ fn parses_all_tme_and_tg_formats() {
     assert_eq!(
         parse_link("tg://resolve?domain=news&post=123&comment=456&single").expect("parse"),
         ParsedLink {
-            target: LinkTarget::Username("news".into()),
-            message_id: 123,
-            topic_id: None,
-            thread_id: None,
             comment_id: Some(456),
             single: true,
+            ..message_link(LinkTarget::Username("news".into()), 123)
         }
     );
     assert_eq!(
         parse_link("tg://privatepost?channel=112233&post=44&thread=9").expect("parse"),
         ParsedLink {
-            target: LinkTarget::ChannelId(112_233),
-            message_id: 44,
-            topic_id: None,
             thread_id: Some(9),
-            comment_id: None,
-            single: false,
+            ..message_link(LinkTarget::ChannelId(112_233), 44)
         }
     );
 }
@@ -105,62 +87,31 @@ fn rejects_invalid_links() {
 fn handles_at_prefix_preview_topics_and_single_flag_values() {
     assert_eq!(
         parse_link("https://t.me/@durov/42").expect("strip @"),
-        ParsedLink {
-            target: LinkTarget::Username("durov".into()),
-            message_id: 42,
-            topic_id: None,
-            thread_id: None,
-            comment_id: None,
-            single: false,
-        }
+        message_link(LinkTarget::Username("durov".into()), 42)
     );
     assert_eq!(
         parse_link("tg://resolve?domain=@news&post=10&single=0").expect("tg @ + single=0"),
-        ParsedLink {
-            target: LinkTarget::Username("news".into()),
-            message_id: 10,
-            topic_id: None,
-            thread_id: None,
-            comment_id: None,
-            single: false,
-        }
+        message_link(LinkTarget::Username("news".into()), 10)
     );
     assert_eq!(
         parse_link("https://t.me/s/durov/10/99").expect("4-segment preview topic"),
         ParsedLink {
-            target: LinkTarget::Username("durov".into()),
-            message_id: 99,
             topic_id: Some(10),
-            thread_id: None,
-            comment_id: None,
-            single: false,
+            ..message_link(LinkTarget::Username("durov".into()), 99)
         }
     );
-    assert!(
-        !parse_link("https://t.me/durov/42?single=0")
-            .expect("single=0")
-            .single
-    );
-    assert!(
-        !parse_link("https://t.me/durov/42?single=false")
-            .expect("single=false")
-            .single
-    );
-    assert!(
-        parse_link("https://t.me/durov/42?single")
-            .expect("single bare")
-            .single
-    );
-    assert!(
-        parse_link("https://t.me/durov/42?single=1")
-            .expect("single=1")
-            .single
-    );
-    assert!(
-        parse_link("https://t.me/durov/42?single=true")
-            .expect("single=true")
-            .single
-    );
+    for (flag, expected) in [
+        ("=0", false),
+        ("=false", false),
+        ("=NO", false),
+        ("=off", false),
+        ("", true),
+        ("=1", true),
+        ("=true", true),
+    ] {
+        let url = format!("https://t.me/durov/42?single{flag}");
+        assert_eq!(parse_link(&url).expect("parse").single, expected, "{url}");
+    }
 }
 
 #[test]

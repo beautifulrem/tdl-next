@@ -3,9 +3,8 @@ use grammers_tl_types as tl;
 
 use super::{GrammersBackend, tag_flood_dc};
 use crate::cdn::convert_tl_hashes;
-use crate::chunk::{validate_download_chunk, validate_upload_part};
-use crate::error::ProtocolError;
-use crate::fileref::to_input_file_location;
+use crate::chunk::{validate_download_chunk, validate_upload_request};
+use crate::error::{ProtocolError, require_rpc_success};
 use crate::takeout::wrap_with_takeout;
 use crate::traits::MediaPool;
 use crate::types::{
@@ -54,18 +53,8 @@ impl MediaPool for GrammersBackend {
         cdn_supported: bool,
         takeout_id: Option<TakeoutSessionId>,
     ) -> Result<DownloadChunk, ProtocolError> {
-        validate_download_chunk(offset, limit, precise)?;
-        let offset_i64 = i64::try_from(offset).map_err(|_| {
-            ProtocolError::InvalidChunkSpec(format!("offset {offset} exceeds i64::MAX"))
-        })?;
-        let tl_loc = to_input_file_location(location);
-        let req = tl::functions::upload::GetFile {
-            precise,
-            cdn_supported,
-            location: tl_loc,
-            offset: offset_i64,
-            limit,
-        };
+        let spec = validate_download_chunk(offset, limit, precise)?;
+        let req = spec.get_file_request(location, cdn_supported)?;
 
         let resp = match takeout_id {
             Some(tid) => {
@@ -112,52 +101,39 @@ impl MediaPool for GrammersBackend {
         limit: i32,
         precise: bool,
     ) -> Result<DownloadChunk, ProtocolError> {
+        let spec = validate_download_chunk(offset, limit, precise)?;
         let home_dc = self.session.home_dc_id();
         self.ensure_home_ready()
             .await
             .map_err(|e| tag_flood_dc(e, home_dc))?;
-        self.refresh_dc_config_if(|| {
-            let cdn_missing = self
-                .session
+        let endpoint = || {
+            self.session
                 .dc_endpoint_table()
                 .cdn_addr(redirect.dc_id, self.config.use_ipv6)
-                .is_none()
-                && !self
-                    .missing_cdn_dcs
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .contains(&redirect.dc_id);
+        };
+        let missing = || {
+            self.missing_cdn_dcs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+        };
+        self.refresh_dc_config_if(|| {
             (self.test_dc_key.is_some() && !self.is_config_refreshed())
-                || (!self
-                    .session
-                    .has_dc_endpoint(master_dc_id, self.config.use_ipv6)
-                    && master_dc_id != home_dc)
-                || cdn_missing
+                || (master_dc_id != home_dc
+                    && !self
+                        .session
+                        .has_dc_endpoint(master_dc_id, self.config.use_ipv6))
+                || (endpoint().is_none() && !missing().contains(&redirect.dc_id))
         })
         .await
         .map_err(|e| tag_flood_dc(e, home_dc))?;
-        let cdn_addr = self
-            .session
-            .dc_endpoint_table()
-            .cdn_addr(redirect.dc_id, self.config.use_ipv6);
-        if cdn_addr.is_none()
-            && !self
-                .missing_cdn_dcs
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .contains(&redirect.dc_id)
-        {
+
+        let mut cdn_addr = endpoint();
+        if cdn_addr.is_none() && !missing().contains(&redirect.dc_id) {
+            // A concurrent refresh may have supplied the address while we waited.
             let _guard = self.config_refresh_lock.lock().await;
-            if self
-                .session
-                .dc_endpoint_table()
-                .cdn_addr(redirect.dc_id, self.config.use_ipv6)
-                .is_none()
-            {
-                self.missing_cdn_dcs
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .insert(redirect.dc_id);
+            cdn_addr = endpoint();
+            if cdn_addr.is_none() {
+                missing().insert(redirect.dc_id);
             }
         }
         self.cdn_client
@@ -168,9 +144,7 @@ impl MediaPool for GrammersBackend {
                 redirect,
                 master_dc_id,
                 cdn_addr,
-                offset,
-                limit,
-                precise,
+                spec,
             )
             .await
     }
@@ -182,27 +156,14 @@ impl MediaPool for GrammersBackend {
         part_index: i32,
         bytes: Vec<u8>,
     ) -> Result<(), ProtocolError> {
-        if part_index < 0 {
-            return Err(ProtocolError::InvalidChunkSpec(format!(
-                "upload part_index must be non-negative, got {part_index}"
-            )));
-        }
-        let part_len = i32::try_from(bytes.len()).map_err(|_| {
-            ProtocolError::InvalidChunkSpec("upload part size exceeds i32::MAX".to_string())
-        })?;
-        validate_upload_part(part_len, true)?;
+        validate_upload_request(part_index, None, bytes.len())?;
         let req = tl::functions::upload::SaveFilePart {
             file_id,
             file_part: part_index,
             bytes,
         };
-        let ok: bool = self.lane_pool.invoke_on_lease(lease, &req).await?;
-        if !ok {
-            return Err(ProtocolError::ProtocolViolation(
-                "upload.saveFilePart returned false".to_string(),
-            ));
-        }
-        Ok(())
+        let saved = self.lane_pool.invoke_on_lease(lease, &req).await?;
+        require_rpc_success("upload.saveFilePart", saved)
     }
 
     async fn save_big_file_part(
@@ -213,29 +174,15 @@ impl MediaPool for GrammersBackend {
         total_parts: i32,
         bytes: Vec<u8>,
     ) -> Result<(), ProtocolError> {
-        if part_index < 0 || total_parts <= 0 || part_index >= total_parts {
-            return Err(ProtocolError::InvalidChunkSpec(format!(
-                "invalid big upload part indices: part_index={part_index}, total_parts={total_parts}"
-            )));
-        }
-        let part_len = i32::try_from(bytes.len()).map_err(|_| {
-            ProtocolError::InvalidChunkSpec("upload part size exceeds i32::MAX".to_string())
-        })?;
-        let is_last = part_index + 1 == total_parts;
-        validate_upload_part(part_len, is_last)?;
+        validate_upload_request(part_index, Some(total_parts), bytes.len())?;
         let req = tl::functions::upload::SaveBigFilePart {
             file_id,
             file_part: part_index,
             file_total_parts: total_parts,
             bytes,
         };
-        let ok: bool = self.lane_pool.invoke_on_lease(lease, &req).await?;
-        if !ok {
-            return Err(ProtocolError::ProtocolViolation(
-                "upload.saveBigFilePart returned false".to_string(),
-            ));
-        }
-        Ok(())
+        let saved = self.lane_pool.invoke_on_lease(lease, &req).await?;
+        require_rpc_success("upload.saveBigFilePart", saved)
     }
 
     async fn pool_metrics(&self) -> MediaPoolMetrics {

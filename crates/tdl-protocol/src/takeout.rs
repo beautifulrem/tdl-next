@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use grammers_tl_types as tl;
 
-use crate::error::ProtocolError;
+use crate::error::{ProtocolError, require_rpc_success};
 use crate::grammers_backend::{MainHandle, invoke_dc_with_timeout};
 use crate::types::{TakeoutConfig, TakeoutSessionId};
 
@@ -42,8 +42,8 @@ pub(crate) async fn finish_takeout_session(
 ) -> Result<(), ProtocolError> {
     let req = tl::functions::account::FinishTakeoutSession { success };
     let wrapped = wrap_with_takeout(takeout_id, req);
-    let _ok: bool = invoke_dc_with_timeout(handle, home_dc, &wrapped, timeout).await?;
-    Ok(())
+    let finished = invoke_dc_with_timeout(handle, home_dc, &wrapped, timeout).await?;
+    require_rpc_success("account.finishTakeoutSession", finished)
 }
 
 /// Wraps an arbitrary TL `RemoteCall` inside `invokeWithTakeout`.
