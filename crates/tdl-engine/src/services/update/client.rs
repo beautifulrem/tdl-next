@@ -135,46 +135,41 @@ pub(super) async fn build_update_http_client(
         .read_timeout(Duration::from_secs(30))
         .timeout(Duration::from_secs(600));
 
-    match &app.proxy {
-        ProxyConfig::Direct => {
-            builder = builder.no_proxy();
-        }
+    builder = match &app.proxy {
+        ProxyConfig::Direct => builder.no_proxy(),
         ProxyConfig::Socks5 {
             host,
             port,
             username,
             password,
-            remote_dns,
-        } => {
-            let scheme = if *remote_dns { "socks5h" } else { "socks5" };
-            builder = builder.proxy(build_reqwest_proxy(
-                scheme,
-                host,
-                *port,
-                username.as_deref(),
-                password.as_deref(),
-                "SOCKS5",
-            )?);
+            ..
         }
-        ProxyConfig::HttpConnect {
+        | ProxyConfig::HttpConnect {
             host,
             port,
             username,
             password,
-            tls,
             ..
         } => {
-            let scheme = if *tls { "https" } else { "http" };
-            builder = builder.proxy(build_reqwest_proxy(
-                scheme,
-                host,
-                *port,
-                username.as_deref(),
-                password.as_deref(),
-                "HTTP",
-            )?);
+            let authority = tdl_protocol::format_authority(host, *port);
+            let url = format!("{}://{authority}", app.proxy.scheme());
+            let mut proxy = reqwest::Proxy::all(&url).map_err(|e| {
+                let label = if matches!(app.proxy, ProxyConfig::Socks5 { .. }) {
+                    "SOCKS5"
+                } else {
+                    "HTTP"
+                };
+                EngineError::InvalidInput(format!("invalid {label} proxy URL: {e}"))
+            })?;
+            if username.is_some() || password.is_some() {
+                proxy = proxy.basic_auth(
+                    username.as_deref().unwrap_or(""),
+                    password.as_deref().unwrap_or(""),
+                );
+            }
+            builder.proxy(proxy)
         }
-    }
+    };
 
     builder
         .build()
@@ -204,31 +199,6 @@ fn update_redirect_policy(allow_custom_base: bool) -> reqwest::redirect::Policy 
         }
         attempt.follow()
     })
-}
-
-fn build_reqwest_proxy(
-    scheme: &str,
-    host: &str,
-    port: u16,
-    username: Option<&str>,
-    password: Option<&str>,
-    label: &str,
-) -> Result<reqwest::Proxy, EngineError> {
-    let url = format_proxy_url(scheme, host, port);
-    let mut proxy = reqwest::Proxy::all(&url)
-        .map_err(|e| EngineError::InvalidInput(format!("invalid {label} proxy URL: {e}")))?;
-    if username.is_some() || password.is_some() {
-        proxy = proxy.basic_auth(username.unwrap_or(""), password.unwrap_or(""));
-    }
-    Ok(proxy)
-}
-
-fn format_proxy_url(scheme: &str, host: &str, port: u16) -> String {
-    if host.contains(':') && !host.starts_with('[') {
-        format!("{scheme}://[{host}]:{port}")
-    } else {
-        format!("{scheme}://{host}:{port}")
-    }
 }
 
 fn build_repo_url(

@@ -155,27 +155,22 @@ try {
     }
 
     $ExpectedSha256 = $null
-    $ChecksumLines = @(Get-Content -LiteralPath $ChecksumPath | Where-Object { $null -ne $_ })
-    foreach ($Line in $ChecksumLines) {
+    foreach ($Line in (Get-Content -LiteralPath $ChecksumPath)) {
         $Trimmed = $Line.Trim()
-        if (-not $Trimmed -or $Trimmed.StartsWith("#")) {
+        if ($Trimmed.StartsWith("#") -or $Trimmed -notmatch '^(\S+)\s+\*?(?:\./)?(.+)$') {
             continue
         }
-        if ($Trimmed -match '^([0-9a-fA-F]{64})\s+\*?(.+)$') {
-            $CandidateDigest = $Matches[1].ToLowerInvariant()
-            $CandidateName = $Matches[2].Trim()
-            if ($CandidateName.StartsWith("./")) {
-                $CandidateName = $CandidateName.Substring(2)
-            }
-            if ($CandidateName -eq $ArchiveName) {
-                $ExpectedSha256 = $CandidateDigest
+        if ($Matches[2] -eq $ArchiveName) {
+            if ($ExpectedSha256) {
+                $ExpectedSha256 = $null
                 break
             }
+            $ExpectedSha256 = $Matches[1].ToLowerInvariant()
         }
     }
 
-    if (-not $ExpectedSha256) {
-        Write-Host "Checksum entry for '$ArchiveName' missing or invalid in $ChecksumFile." -ForegroundColor Red
+    if (-not $ExpectedSha256 -or $ExpectedSha256 -notmatch '^[0-9a-f]{64}$') {
+        Write-Host "Checksum entry for '$ArchiveName' missing, invalid or duplicated in $ChecksumFile." -ForegroundColor Red
         exit 1
     }
 

@@ -345,29 +345,23 @@ pub async fn apply_update(
     }
 
     let (_, bin_name) = asset_name_for(std::env::consts::OS, std::env::consts::ARCH)?;
-    let asset_name_owned = check.asset_name.clone();
-    let exe_for_swap = exe_path.clone();
-    let parent_for_swap = parent_dir.clone();
-
+    // Dropping the async caller detaches a running blocking task. Stop it at
+    // the pre-swap check without canceling other work that uses the caller's token.
+    let cancel = cancel.child_token();
+    let _cancel_on_drop = cancel.clone().drop_guard();
     tokio::task::spawn_blocking(move || {
-        extract_and_swap_archive(
-            archive_tmp,
-            &asset_name_owned,
-            bin_name,
-            &exe_for_swap,
-            &parent_for_swap,
-        )
+        let staged = stage_executable(archive_tmp, &check.asset_name, bin_name, &parent_dir)?;
+        swap_executable_atomically(staged, &exe_path, &parent_dir, &cancel)?;
+        Ok(UpdateApplyResult {
+            check,
+            updated: true,
+            binary_path: exe_path,
+            sha256_hex: actual_sha256,
+            signature_verified,
+        })
     })
     .await
-    .map_err(|e| EngineError::Io(format!("update archive extract/swap task panicked: {e}")))??;
-
-    Ok(UpdateApplyResult {
-        check,
-        updated: true,
-        binary_path: exe_path,
-        sha256_hex: actual_sha256,
-        signature_verified,
-    })
+    .map_err(|e| EngineError::Io(format!("update archive extract/swap task panicked: {e}")))?
 }
 
 async fn fetch_verified_asset_sha256(
@@ -402,13 +396,12 @@ async fn fetch_verified_asset_sha256(
     Ok((expected, signature_verified))
 }
 
-fn extract_and_swap_archive(
+fn stage_executable(
     mut archive_tmp: NamedTempFile,
     asset_name: &str,
     bin_name: &str,
-    exe_path: &std::path::Path,
     parent_dir: &std::path::Path,
-) -> Result<(), EngineError> {
+) -> Result<NamedTempFile, EngineError> {
     archive_tmp
         .as_file_mut()
         .rewind()
@@ -441,7 +434,7 @@ fn extract_and_swap_archive(
         .sync_all()
         .map_err(|e| EngineError::from_io_with_path(staged_bin.path().display().to_string(), e))?;
 
-    swap_executable_atomically(staged_bin, exe_path, parent_dir)
+    Ok(staged_bin)
 }
 
 #[cfg(test)]

@@ -324,21 +324,22 @@ fi
 EXPECTED_SHA256=$(awk -v target="$ARCHIVE_NAME" '
     { sub(/\r$/, "", $0) }
     /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
-    {
-        digest = tolower($1)
+    NF == 2 {
         fname = $2
-        sub(/\r$/, "", fname)
         sub(/^\*/, "", fname)
         sub(/^\.\//, "", fname)
-        if (fname == target && length(digest) == 64 && digest ~ /^[0-9a-f]+$/) {
-            print digest
-            exit
+        if (fname == target) {
+            count++
+            digest = tolower($1)
         }
+    }
+    END {
+        if (count == 1 && length(digest) == 64 && digest ~ /^[0-9a-f]+$/) print digest
     }
 ' "$CHECKSUM_PATH")
 
 if [ -z "$EXPECTED_SHA256" ]; then
-    echo_red "Checksum entry for '${ARCHIVE_NAME}' missing or invalid in ${CHECKSUM_FILE}."
+    echo_red "Checksum entry for '${ARCHIVE_NAME}' missing, invalid or duplicated in ${CHECKSUM_FILE}."
     exit 1
 fi
 

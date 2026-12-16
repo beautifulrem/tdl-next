@@ -118,11 +118,7 @@ pub(super) fn parse_checksums_txt(raw: &str) -> Result<HashMap<String, String>, 
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let mut parts = trimmed.split_whitespace();
-        let Some(hash) = parts.next() else {
-            continue;
-        };
-        let Some(file_token) = parts.next() else {
+        let Some((hash, filename)) = trimmed.split_once(char::is_whitespace) else {
             return Err(EngineError::Integrity(format!(
                 "malformed checksum line {} in {CHECKSUM_ASSET_NAME}",
                 idx + 1
@@ -134,7 +130,8 @@ pub(super) fn parse_checksums_txt(raw: &str) -> Result<HashMap<String, String>, 
                 idx + 1
             )));
         }
-        let filename = file_token.strip_prefix('*').unwrap_or(file_token);
+        let filename = filename.trim_start();
+        let filename = filename.strip_prefix('*').unwrap_or(filename);
         let filename = filename.strip_prefix("./").unwrap_or(filename);
         if filename.is_empty() {
             return Err(EngineError::Integrity(format!(
@@ -278,6 +275,29 @@ mod tests {
             ("windows", "aarch64"),
         ] {
             assert!(asset_name_for(os, arch).is_err(), "{os}/{arch}");
+        }
+    }
+
+    #[test]
+    fn checksum_parser_uses_the_whole_filename_and_reports_bad_records() {
+        let hash = "B".repeat(64);
+        let input = format!(" # release\r\n\n{hash}\t*./tdln copy\r\n");
+        let entries = parse_checksums_txt(&input).expect("binary checksum");
+        assert!(!entries.contains_key("tdln"));
+        assert_eq!(entries["tdln copy"], hash.to_ascii_lowercase());
+
+        for record in [
+            hash.clone(),
+            format!("{hash}  *./"),
+            format!("{}  tdln", "z".repeat(64)),
+            "aa  tdln".to_string(),
+        ] {
+            let error =
+                parse_checksums_txt(&format!("# release\n{record}")).expect_err("malformed record");
+            assert!(
+                matches!(error, EngineError::Integrity(ref msg) if msg.contains("line 2")),
+                "{error}"
+            );
         }
     }
 

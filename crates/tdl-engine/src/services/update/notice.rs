@@ -72,11 +72,11 @@ impl NoticeState {
     fn claim_check(path: &Path) -> std::io::Result<bool> {
         // Avoid even opening the lock for disabled or fresh caches.
         // Check again under the lock to coordinate concurrent starts.
-        if !Self::load(path).check_due(unix_now()) {
+        if !Self::load(path).check_due(tdl_core::unix_time().as_secs()) {
             return Ok(false);
         }
         Self::update_if(path, |state| {
-            let now = unix_now();
+            let now = tdl_core::unix_time().as_secs();
             if !state.check_due(now) {
                 return false;
             }
@@ -171,14 +171,11 @@ impl NoticeState {
     /// Reloads `path`, applies `change`, and saves under a cross-process lock; every I/O error
     /// is ignored, since a notice is never worth failing a command over.
     pub fn update(path: &Path, change: impl FnOnce(&mut Self)) -> Self {
+        let lock = lock_notice(path).ok();
         let mut state = Self::load(path);
-        match lock_notice(path) {
-            Ok(_lock) => {
-                state = Self::load(path);
-                change(&mut state);
-                let _ = state.save(path);
-            }
-            _ => change(&mut state),
+        change(&mut state);
+        if lock.is_some() {
+            let _ = state.save(path);
         }
         state
     }
@@ -312,14 +309,11 @@ pub fn update_check_disabled_by_env<F>(get_env: F) -> bool
 where
     F: Fn(&str) -> Option<String>,
 {
-    let off = get_env(NO_UPDATE_CHECK_ENV)
-        .filter(|v| !v.trim().is_empty())
-        .is_some_and(|v| tdl_core::parse_env_bool(&v, NO_UPDATE_CHECK_ENV).unwrap_or(true));
-    let ci = get_env("CI").is_some_and(|v| {
-        let v = v.trim().to_ascii_lowercase();
-        !v.is_empty() && v != "0" && v != "false" && v != "no" && v != "off"
-    });
-    off || ci
+    [NO_UPDATE_CHECK_ENV, "CI"].into_iter().any(|name| {
+        get_env(name)
+            .filter(|v| !v.trim().is_empty())
+            .is_some_and(|v| tdl_core::parse_env_bool(&v, name).unwrap_or(true))
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -362,11 +356,6 @@ pub async fn fetch_latest_stable(
             )))
         }),
     }
-}
-
-/// Current Unix time in seconds.
-pub(crate) fn unix_now() -> u64 {
-    (crate::scheduler::now_unix_ms().max(0) as u64) / 1000
 }
 
 /// One install's update notices: where its state lives, which version runs, how it updates.
@@ -418,7 +407,7 @@ impl UpdateNotifier {
 
     /// Whether a check is currently due. Use [`Self::refresh_if_due`] to run it.
     pub fn check_due(&self) -> bool {
-        self.applies() && self.state().check_due(unix_now())
+        self.applies() && self.state().check_due(tdl_core::unix_time().as_secs())
     }
 
     /// Run the daily check only if this process claims it. The lock protects
@@ -439,7 +428,7 @@ impl UpdateNotifier {
     /// Runs one check and records its outcome; a canceled check records nothing.
     pub async fn refresh(&self, cancel: &CancelToken) -> NoticeState {
         let result = fetch_latest_stable(&self.app, cancel).await;
-        let now = unix_now();
+        let now = tdl_core::unix_time().as_secs();
         let state_path = self.state_path.clone();
         match result {
             Ok(latest) => tokio::task::spawn_blocking(move || {
@@ -472,7 +461,8 @@ impl UpdateNotifier {
         if !self.applies() {
             return None;
         }
-        self.state().pending(&self.current, unix_now())
+        self.state()
+            .pending(&self.current, tdl_core::unix_time().as_secs())
     }
 
     /// Claim this release's daily reminder immediately before displaying it.
@@ -481,7 +471,7 @@ impl UpdateNotifier {
     pub fn claim_notice(&self, expected: &UpdateNotice) -> bool {
         self.applies()
             && NoticeState::update_if(&self.state_path, |state| {
-                let now = unix_now();
+                let now = tdl_core::unix_time().as_secs();
                 if state.pending(&self.current, now).as_ref() != Some(expected) {
                     return false;
                 }
@@ -497,10 +487,25 @@ impl UpdateNotifier {
         self.channel.route(&notice.latest)
     }
 
-    /// Remembers that the user does not want `version`; a later release is offered again.
+    /// Best-effort skip for callers that do not display a confirmation.
     pub fn skip(&self, version: &str) {
-        let version = super::strip_v_prefix(version).to_string();
-        NoticeState::update(&self.state_path, |s| s.skipped = Some(version));
+        let _ = self.try_skip(version);
+    }
+
+    fn try_skip(&self, version: &str) -> std::io::Result<()> {
+        NoticeState::update_if(&self.state_path, |state| {
+            state.skipped = Some(super::strip_v_prefix(version).to_owned());
+            true
+        })
+        .map(|_| ())
+    }
+
+    /// Both interactive clients confirm the choice only after it has been saved.
+    pub async fn skip_and_confirm(self, version: String) -> Result<(), &'static str> {
+        match tokio::task::spawn_blocking(move || self.try_skip(&version)).await {
+            Ok(Ok(())) => Ok(()),
+            _ => Err("Could not save your choice. This update may appear again."),
+        }
     }
 
     /// Turns notices on or off for this data directory, creating it if needed.

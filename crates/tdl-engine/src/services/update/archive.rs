@@ -9,6 +9,7 @@ use tempfile::NamedTempFile;
 use zip::ZipArchive;
 
 use super::MAX_BINARY_BYTES;
+use crate::CancelToken;
 use crate::error::EngineError;
 
 pub(super) fn resolve_and_preflight_executable(
@@ -292,7 +293,13 @@ pub(super) fn swap_executable_atomically(
     staged: NamedTempFile,
     target: &Path,
     parent_dir: &Path,
+    cancel: &CancelToken,
 ) -> Result<(), EngineError> {
+    // Extraction runs on a blocking thread. Once replacement starts, complete
+    // it (including any necessary restore) without another cancellation point.
+    if cancel.is_cancelled() {
+        return Err(EngineError::Canceled);
+    }
     #[cfg(not(windows))]
     {
         staged
@@ -306,7 +313,6 @@ pub(super) fn swap_executable_atomically(
 
     #[cfg(windows)]
     {
-        let _ = parent_dir;
         let staged_path = staged.into_temp_path();
         let backup = NamedTempFile::new_in(parent_dir)?;
         let backup_path = backup.into_temp_path();
@@ -319,22 +325,18 @@ pub(super) fn swap_executable_atomically(
             false
         };
         if let Err(err) = staged_path.persist(target) {
-            if moved_old {
-                if let Err(restore_err) = std::fs::rename(&backup_path, target) {
-                    let _ = backup_path.keep();
-                    return Err(EngineError::Io(format!(
-                        "failed to install executable and restore original; backup preserved at \
-                         '{backup_display}': {restore_err}"
-                    )));
-                }
+            if moved_old && let Err(restore_err) = std::fs::rename(&backup_path, target) {
+                let _ = backup_path.keep();
+                return Err(EngineError::Io(format!(
+                    "failed to install executable ({}), failed to restore original from \
+                     '{backup_display}': {restore_err}",
+                    err.error
+                )));
             }
             return Err(EngineError::from_io_with_path(
                 target.display().to_string(),
                 err.error,
             ));
-        }
-        if moved_old {
-            drop(backup_path);
         }
         Ok(())
     }
@@ -345,6 +347,22 @@ mod tests {
     use super::*;
     use flate2::Compression;
     use flate2::write::GzEncoder;
+
+    #[test]
+    fn canceled_update_discards_staging_and_keeps_original_executable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("tdln");
+        std::fs::write(&target, b"old").expect("original executable");
+        let mut staged = NamedTempFile::new_in(dir.path()).expect("stage update");
+        staged.write_all(b"new").expect("write staged executable");
+        let path = staged.path().to_owned();
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        let result = swap_executable_atomically(staged, &target, dir.path(), &cancel);
+        assert!(matches!(result, Err(EngineError::Canceled)), "{result:?}");
+        assert_eq!(std::fs::read(target).expect("original executable"), b"old");
+        assert!(!path.exists());
+    }
 
     #[cfg(windows)]
     #[test]
@@ -358,7 +376,8 @@ mod tests {
         staged.write_all(b"new").expect("write staged");
         staged.as_file().sync_all().expect("sync staged");
 
-        swap_executable_atomically(staged, &target, dir.path()).expect("swap executable");
+        swap_executable_atomically(staged, &target, dir.path(), &CancelToken::new())
+            .expect("swap executable");
         assert_eq!(std::fs::read(&target).expect("read target"), b"new");
         assert_eq!(std::fs::read(&old).expect("read sentinel"), b"sentinel");
     }

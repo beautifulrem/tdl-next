@@ -102,35 +102,21 @@ fn a_pending_notice_needs_a_newer_unskipped_unreminded_release() {
 
 #[test]
 fn env_switches_turn_checks_off() {
-    let env = |pairs: &'static [(&'static str, &'static str)]| {
-        move |k: &str| {
-            pairs
-                .iter()
-                .find(|(key, _)| *key == k)
-                .map(|(_, v)| (*v).to_string())
+    assert!(!update_check_disabled_by_env(|_| None));
+    for name in [NO_UPDATE_CHECK_ENV, "CI"] {
+        for (values, expected) in [
+            (&["1", "true", " YeS ", "maybe", "on"][..], true),
+            (&["off", "0", "false", " NO ", "", " "][..], false),
+        ] {
+            for &value in values {
+                let disabled = update_check_disabled_by_env(|k| (k == name).then(|| value.into()));
+                assert_eq!(disabled, expected, "{name}={value:?}");
+            }
         }
-    };
-    assert!(!update_check_disabled_by_env(env(&[])));
-    assert!(update_check_disabled_by_env(env(&[(
-        NO_UPDATE_CHECK_ENV,
-        "1"
-    )])));
-    assert!(update_check_disabled_by_env(env(&[(
-        NO_UPDATE_CHECK_ENV,
-        "maybe"
-    )])));
-    assert!(!update_check_disabled_by_env(env(&[(
-        NO_UPDATE_CHECK_ENV,
-        "off"
-    )])));
-    assert!(!update_check_disabled_by_env(env(&[(
-        NO_UPDATE_CHECK_ENV,
-        ""
-    )])));
-    assert!(update_check_disabled_by_env(env(&[("CI", "true")])));
-    assert!(update_check_disabled_by_env(env(&[("CI", "1")])));
-    assert!(!update_check_disabled_by_env(env(&[("CI", "false")])));
-    assert!(!update_check_disabled_by_env(env(&[("CI", "")])));
+    }
+    assert!(update_check_disabled_by_env(|k| {
+        Some(if k == "CI" { "1" } else { "off" }.into())
+    }));
 }
 
 #[test]
@@ -156,6 +142,31 @@ fn state_round_trips_and_never_creates_the_data_dir() {
     assert_eq!(NoticeState::load(&path).latest.as_deref(), Some("0.2.0"));
 }
 
+#[tokio::test]
+async fn skip_confirmation_requires_a_writable_notice_file() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let app = AppConfig {
+        data_dir: tmp.path().to_owned(),
+        ..AppConfig::default()
+    };
+    let notifier = UpdateNotifier::new(app, "0.1.6", InstallChannel::Standalone);
+    std::fs::create_dir(notifier.state_path()).expect("non-file");
+    assert!(
+        notifier
+            .clone()
+            .skip_and_confirm("v0.1.7".into())
+            .await
+            .is_err()
+    );
+    std::fs::remove_dir(notifier.state_path()).expect("clear");
+    notifier
+        .clone()
+        .skip_and_confirm("v0.1.7".into())
+        .await
+        .expect("remember");
+    assert_eq!(notifier.state().skipped.as_deref(), Some("0.1.7"));
+}
+
 #[test]
 fn the_notifier_remembers_answers_and_respects_the_switch() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -166,7 +177,7 @@ fn the_notifier_remembers_answers_and_respects_the_switch() {
     let notifier = UpdateNotifier::new(app, "0.1.6", InstallChannel::Standalone);
     notifier.set_enabled(true).expect("creates the data dir");
     NoticeState::update(notifier.state_path(), |s| {
-        s.checked_at = unix_now();
+        s.checked_at = tdl_core::unix_time().as_secs();
         s.latest = Some("0.1.7".to_string());
     });
     assert!(!notifier.check_due());
