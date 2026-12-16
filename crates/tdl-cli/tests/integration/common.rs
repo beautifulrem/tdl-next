@@ -4,76 +4,6 @@ use std::process::{Command, Stdio};
 
 use tdl_testkit::MockTelegramCluster;
 
-/// Shared Python 3 Unix PTY/termios helper preamble for `tdl-cli` integration tests.
-#[cfg(unix)]
-const PYTHON_PTY_PREAMBLE: &str = r#"
-import fcntl
-import os
-import pty
-import select
-import struct
-import subprocess
-import sys
-import tempfile
-import termios
-import time
-
-def open_sized_pty(rows=24, cols=100):
-    master_fd, slave_fd = pty.openpty()
-    fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
-    return master_fd, slave_fd
-
-def drain_pty(master_fd, timeout=2.0, proc=None, chunk_size=4096):
-    out = bytearray()
-    deadline = time.monotonic() + timeout
-    while True:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
-        poll_s = min(remaining, 0.25) if proc is not None else remaining
-        r, _, _ = select.select([master_fd], [], [], poll_s)
-        if not r:
-            if proc is None or proc.poll() is not None:
-                break
-            continue
-        try:
-            chunk = os.read(master_fd, chunk_size)
-        except OSError:
-            break
-        if not chunk:
-            break
-        out.extend(chunk)
-    return out
-
-def assert_termios_restored(master_fd, check_opost=False):
-    _iflag, oflag, _cflag, lflag = termios.tcgetattr(master_fd)[:4]
-    req = termios.ICANON | termios.ECHO | termios.ISIG
-    assert (lflag & req) == req, f"termios lflag not restored: {lflag:#x}"
-    if check_opost:
-        assert (oflag & termios.OPOST) == termios.OPOST, f"termios oflag missing OPOST: {oflag:#x}"
-
-def close_streams(*streams):
-    for stream in streams:
-        if stream is not None:
-            try:
-                stream.close()
-            except OSError:
-                pass
-
-def cleanup_pty_proc(proc, master_fd=None):
-    if proc is not None and proc.poll() is None:
-        proc.kill()
-        try:
-            proc.wait(timeout=5.0)
-        except subprocess.TimeoutExpired:
-            pass
-    if master_fd is not None:
-        try:
-            os.close(master_fd)
-        except OSError:
-            pass
-"#;
-
 /// Proxy variables `tdln` reads when it looks for the machine's proxy.
 const PROXY_VARS: [&str; 8] = [
     "ALL_PROXY",
@@ -110,19 +40,25 @@ pub(crate) fn tdln_cmd() -> Command {
     cmd
 }
 
+/// Runs the binary with both the home and account storage scoped to the test.
+pub(crate) fn tdln_with_data(home: &Path, data_dir: impl AsRef<Path>) -> Command {
+    let mut cmd = tdln_cmd();
+    cmd.env("HOME", home)
+        .env("TDLN_DATA_DIR", data_dir.as_ref());
+    cmd
+}
+
 /// Authenticates `tdln` against a local [`MockTelegramCluster`] using `login -T code`.
 pub(crate) fn login_mock_cluster(cluster: &MockTelegramCluster, home: &Path, data_dir: &Path) {
     let endpoint = cluster.dc1_primary.addr.to_string();
     let dc_pem = cluster.dc_public_key_pem();
     let cdn_pem = cluster.cdn_public_key_pem();
 
-    let mut login = tdln_cmd()
+    let mut login = tdln_with_data(home, data_dir)
         .args(["login", "-T", "code"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .env("HOME", home)
-        .env("TDLN_DATA_DIR", data_dir)
         .env("TDLN_MTPROTO_ENDPOINT", &endpoint)
         .env("TDLN_TEST_DC_PUBKEY", dc_pem)
         .env("TDLN_TEST_CDN_PUBKEY", cdn_pem)
@@ -142,21 +78,18 @@ pub(crate) fn login_mock_cluster(cluster: &MockTelegramCluster, home: &Path, dat
     );
 }
 
-/// Runs an embedded Python 3 PTY test script with [`PYTHON_PTY_PREAMBLE`] prepended.
+/// Python drivers live in tests/pty so their fixtures and assertions can be checked directly.
 #[cfg(unix)]
-pub(crate) fn run_python_pty_script(script_body: &str, args: &[&str], label: &str) {
-    let full_script = format!("{PYTHON_PTY_PREAMBLE}\n{script_body}");
-    // The script's `tdln` children inherit its environment.
-    let mut cmd = Command::new("python3");
-    scrub_env(&mut cmd)
-        .arg("-c")
-        .arg(full_script)
-        .arg(env!("CARGO_BIN_EXE_tdln"));
-    for arg in args {
-        cmd.arg(arg);
-    }
-    let status = cmd
+pub(crate) fn run_python_pty_script(name: &str, args: &[&str]) {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/pty")
+        .join(name);
+    let status = scrub_env(&mut Command::new("python3"))
+        .args(["-E", "-B"])
+        .arg(path)
+        .arg(env!("CARGO_BIN_EXE_tdln"))
+        .args(args)
         .status()
-        .unwrap_or_else(|e| panic!("spawn {label}: {e}"));
-    assert!(status.success(), "{label} failed: {status}");
+        .unwrap_or_else(|e| panic!("spawn {name}: {e}"));
+    assert!(status.success(), "{name} failed: {status}");
 }

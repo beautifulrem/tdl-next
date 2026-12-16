@@ -7,15 +7,13 @@ use clap::Parser;
 use serde_json::Value;
 use tdl_cli::cli::Cli;
 
-use crate::common::tdln_cmd;
+use crate::common::tdln_with_data;
 
 /// Runs `tdln` fully isolated: HOME and `TDLN_DATA_DIR` inside `tmp`, an unreachable
 /// MTProto endpoint, and no system proxy so nothing can escape to the network.
 fn run_isolated(tmp: &tempfile::TempDir, data_dir: &Path, args: &[&str]) -> Output {
-    tdln_cmd()
+    tdln_with_data(tmp.path(), data_dir)
         .args(args)
-        .env("HOME", tmp.path())
-        .env("TDLN_DATA_DIR", data_dir)
         .env("TDLN_NO_SYSTEM_PROXY", "1")
         .env("TDLN_MTPROTO_ENDPOINT", "127.0.0.1:9")
         .output()
@@ -38,11 +36,9 @@ fn capabilities_describes_the_real_cli_without_connecting_or_creating_state() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let data_dir = tmp.path().join("missing-data-dir");
 
-    let mut cmd = tdln_cmd();
+    let mut cmd = tdln_with_data(tmp.path(), &data_dir);
     let out = cmd
         .args(["capabilities", "--json"])
-        .env("HOME", tmp.path())
-        .env("TDLN_DATA_DIR", &data_dir)
         .env("TDLN_NO_SYSTEM_PROXY", "1")
         .env("TDLN_MTPROTO_ENDPOINT", "127.0.0.1:9")
         .env("TDLN_PROXY", "socks5://user:sentinel@localhost:1234")
@@ -241,7 +237,7 @@ fn piped_prompt_keeps_final_error_on_its_own_line() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let data_dir = tmp.path().join("data");
     let dst = tmp.path().join("backup.tar");
-    let mut child = tdln_cmd()
+    let mut child = tdln_with_data(tmp.path(), &data_dir)
         .args([
             "backup",
             "--encrypt",
@@ -250,8 +246,6 @@ fn piped_prompt_keeps_final_error_on_its_own_line() {
             "-d",
             dst.to_str().expect("utf8 tmp"),
         ])
-        .env("HOME", tmp.path())
-        .env("TDLN_DATA_DIR", &data_dir)
         .env("TDLN_NO_SYSTEM_PROXY", "1")
         .env_remove("TDLN_BACKUP_PASSPHRASE")
         .stdin(std::process::Stdio::piped())

@@ -4,23 +4,19 @@ use tdl_core::{AppProfile, Namespace};
 use tdl_protocol::TdlSession;
 use tdl_storage::{SecretBackendMode, SecretStore, StorageHandle, StorageOptions};
 
-use crate::common::tdln_cmd;
+use crate::common::tdln_with_data;
 
 #[test]
 fn backup_encrypt_closed_stdin_eof_exits_usage_2() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let out_file = tmp.path().join("out.tdln.enc");
 
-    let output = tdln_cmd()
+    let output = tdln_with_data(tmp.path(), tmp.path().join("data"))
         .args(["backup", "--encrypt", "-d"])
         .arg(&out_file)
-        .env("HOME", tmp.path())
-        .env("TDLN_DATA_DIR", tmp.path().join("data"))
         .env("NO_COLOR", "1")
         .env_remove("TDLN_BACKUP_PASSPHRASE")
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
         .output()
         .expect("spawn tdln backup --encrypt");
 
@@ -76,16 +72,12 @@ async fn dl_rejects_userinfo_and_port_in_telegram_url_with_exit_2() {
         "https://t.me:443/c/12345/67",
         "https://user@telegram.me/s/durov/42",
     ] {
-        let output = tdln_cmd()
+        let output = tdln_with_data(tmp.path(), &data_dir)
             .args(["dl", "-u", bad_url, "-d"])
             .arg(tmp.path().join("dl"))
-            .env("HOME", tmp.path())
-            .env("TDLN_DATA_DIR", &data_dir)
             .env("DBUS_SESSION_BUS_ADDRESS", "")
             .env("NO_COLOR", "1")
             .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
             .output()
             .expect("spawn tdln dl");
 
@@ -107,17 +99,17 @@ async fn update_closed_stdin_eof_exits_usage_2_instead_of_silent_ok() {
     let srv = tdl_testkit::MockUpdateServer::start(false).await;
     srv.set_tag("v9.9.9").await;
 
-    let eof_out = tdln_cmd()
-        .args(["update", "--json"])
-        .env("HOME", tmp.path())
-        .env("TDLN_DATA_DIR", tmp.path().join("data"))
-        .env("TDLN_UPDATE_BASE_URL", srv.base_url())
-        .env("TDLN_INSTALL_CHANNEL", "standalone")
-        .env("TDLN_NO_SYSTEM_PROXY", "1")
-        .env("NO_COLOR", "1")
+    let update = || {
+        let mut cmd = tdln_with_data(tmp.path(), tmp.path().join("data"));
+        cmd.args(["update", "--json"])
+            .env("TDLN_UPDATE_BASE_URL", srv.base_url())
+            .env("TDLN_INSTALL_CHANNEL", "standalone")
+            .env("TDLN_NO_SYSTEM_PROXY", "1")
+            .env("NO_COLOR", "1");
+        cmd
+    };
+    let eof_out = update()
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
         .output()
         .expect("spawn tdln update on closed stdin");
 
@@ -139,14 +131,7 @@ async fn update_closed_stdin_eof_exits_usage_2_instead_of_silent_ok() {
         "expected --yes hint in stderr: {stderr}"
     );
 
-    let mut declined = tdln_cmd()
-        .args(["update", "--json"])
-        .env("HOME", tmp.path())
-        .env("TDLN_DATA_DIR", tmp.path().join("data"))
-        .env("TDLN_UPDATE_BASE_URL", srv.base_url())
-        .env("TDLN_INSTALL_CHANNEL", "standalone")
-        .env("TDLN_NO_SYSTEM_PROXY", "1")
-        .env("NO_COLOR", "1")
+    let mut declined = update()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

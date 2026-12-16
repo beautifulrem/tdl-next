@@ -272,6 +272,8 @@ pub fn tui_exit_to_cli(exit: TuiExit) -> CliExit {
     }
 }
 
+const _: () = assert!(std::mem::size_of::<CliError>() <= 128);
+
 #[cfg(test)]
 mod tests {
     use std::io::{Error as IoError, ErrorKind};
@@ -280,11 +282,6 @@ mod tests {
     use tdl_core::{CoreError, TransferId, TransferState};
     use tdl_engine::EngineError;
     use tdl_storage::StorageError;
-
-    #[test]
-    fn cli_error_fits_clippy_result_large_err_limit() {
-        assert!(std::mem::size_of::<CliError>() <= 128);
-    }
 
     fn s() -> String {
         "x".to_string()

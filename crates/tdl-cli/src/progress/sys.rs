@@ -23,24 +23,22 @@ fn parse_proc_status_vm_rss_bytes(status: &str) -> Option<u64> {
     None
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn statm_resident_bytes(statm: &str, page_size: usize) -> Option<u64> {
+    let pages = statm.split_whitespace().nth(1)?.parse::<u64>().ok()?;
+    Some(pages.saturating_mul(page_size as u64))
+}
+
 #[cfg(target_os = "linux")]
 pub(super) fn read_process_stats_line() -> Option<String> {
-    if let Ok(status) = std::fs::read_to_string("/proc/self/status")
-        && let Some(bytes) = parse_proc_status_vm_rss_bytes(&status)
-    {
-        return Some(format!("RSS: {}", format_binary_bytes(bytes)));
-    }
-    if let Ok(statm) = std::fs::read_to_string("/proc/self/statm") {
-        let mut parts = statm.split_whitespace();
-        let _total_pages = parts.next();
-        if let Some(rss_pages_str) = parts.next()
-            && let Ok(pages) = rss_pages_str.parse::<u64>()
-        {
-            let bytes = pages.saturating_mul(4096);
-            return Some(format!("RSS: {}", format_binary_bytes(bytes)));
-        }
-    }
-    None
+    let bytes = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| parse_proc_status_vm_rss_bytes(&status))
+        .or_else(|| {
+            let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+            statm_resident_bytes(&statm, rustix::param::page_size())
+        })?;
+    Some(format!("RSS: {}", format_binary_bytes(bytes)))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -57,30 +55,36 @@ pub(crate) fn stderr_terminal_size() -> (u16, u16) {
         return (cols.max(1), rows.max(1));
     }
 
-    let env_cols = std::env::var("COLUMNS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u16>().ok())
-        .filter(|&v| v > 0);
-    let env_rows = std::env::var("LINES")
-        .ok()
-        .and_then(|v| v.trim().parse::<u16>().ok())
-        .filter(|&v| v > 0);
-    if env_cols.is_some() || env_rows.is_some() {
-        let fallback = crossterm::terminal::size().unwrap_or((80, 24));
-        return (
-            env_cols.unwrap_or(fallback.0).max(1),
-            env_rows.unwrap_or(fallback.1).max(1),
-        );
-    }
-
-    crossterm::terminal::size()
-        .map(|(c, r)| (c.max(1), r.max(1)))
-        .unwrap_or((80, 24))
+    let fallback = crossterm::terminal::size().unwrap_or((80, 24));
+    let dimension = |name, default| {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.trim().parse::<u16>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(default)
+            .max(1)
+    };
+    (
+        dimension("COLUMNS", fallback.0),
+        dimension("LINES", fallback.1),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn statm_uses_the_resident_column_and_host_page_size() {
+        for page in [4096, 16_384, 65_536] {
+            assert_eq!(
+                statm_resident_bytes("17 3 2 0 0 0 0", page),
+                Some(3 * page as u64)
+            );
+        }
+        assert_eq!(statm_resident_bytes("17", 4096), None);
+        assert_eq!(statm_resident_bytes("17 invalid", 4096), None);
+    }
 
     #[test]
     fn parse_proc_status_vm_rss_handles_kb_missing_and_malformed() {

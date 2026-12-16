@@ -93,13 +93,14 @@ pub(crate) fn write_json_to<W: Write, T: Serialize>(
     output: &OutputConfig,
     value: &T,
 ) -> Result<(), CliError> {
-    let text = if output.json {
-        serde_json::to_string_pretty(value)
+    let mut bytes = if output.json {
+        serde_json::to_vec_pretty(value)
     } else {
-        serde_json::to_string(value)
+        serde_json::to_vec(value)
     }
     .map_err(|e| CliError::General(format!("failed to serialize JSON output: {e}")))?;
-    write_line(out, &text)
+    bytes.push(b'\n');
+    write_out(out, &bytes)
 }
 
 /// [`write_json_to`] on stdout.
@@ -107,36 +108,26 @@ pub(crate) fn write_json<T: Serialize>(output: &OutputConfig, value: &T) -> Resu
     write_json_to(&mut io::stdout().lock(), output, value)
 }
 
-fn write_diag_line_raw<W: Write>(err: &mut W, line: &str) -> Result<(), CliError> {
-    match err
-        .write_all(format!("{line}\n").as_bytes())
-        .and_then(|()| err.flush())
-    {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == ErrorKind::BrokenPipe => Ok(()),
-        Err(e) => Err(CliError::Io(e)),
-    }
-}
-
 /// Writes `line` and a newline to a diagnostics stream, first erasing the connect
 /// indicator; a closed reader is ignored.
 pub(crate) fn write_diag_line<W: Write>(err: &mut W, line: &str) -> Result<(), CliError> {
-    crate::connecting::retire();
-    write_diag_line_raw(err, line)
+    match write_line(err, line) {
+        Err(CliError::BrokenPipe) => Ok(()),
+        result => result,
+    }
 }
 
 pub(crate) fn write_stderr_line(line: &str) -> Result<(), CliError> {
-    crate::connecting::retire();
-    write_diag_line_raw(&mut io::stderr().lock(), line)
+    write_diag_line(&mut io::stderr(), line)
 }
 
 /// Moves the cursor to the first of `lines` newline-terminated rows just written.
-/// The cursor is already on the row after the final newline, so it moves up `lines - 1`.
+/// Each trailing newline advances the cursor, including the one after the last row.
 pub(crate) fn cursor_up_after_lines(lines: usize) -> String {
     if lines == 0 {
         String::new()
     } else {
-        format!("\x1b[{}A\r", lines - 1)
+        format!("\x1b[{lines}A\r")
     }
 }
 
@@ -147,7 +138,7 @@ mod tests {
     #[test]
     fn cursor_up_accounts_for_the_trailing_newline() {
         assert_eq!(cursor_up_after_lines(0), "");
-        assert_eq!(cursor_up_after_lines(1), "\x1b[0A\r");
-        assert_eq!(cursor_up_after_lines(4), "\x1b[3A\r");
+        assert_eq!(cursor_up_after_lines(1), "\x1b[1A\r");
+        assert_eq!(cursor_up_after_lines(4), "\x1b[4A\r");
     }
 }

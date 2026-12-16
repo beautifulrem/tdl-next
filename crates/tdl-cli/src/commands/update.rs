@@ -7,8 +7,8 @@ use tdl_engine::{
     UpdateOptions, apply_update, check_update, update_check_disabled_by_env,
 };
 
+use crate::cancel::{OnCancel, interrupted_signal, spawn_cancel_watcher};
 use crate::cli::{NotifySwitch, UpdateArgs};
-use crate::commands::{interrupted_signal, run_cancellable_graceful, spawn_cancel_watcher};
 use crate::exit_code::{CliError, CliExit};
 use crate::notice::current_channel_async;
 use crate::output::{OutputConfig, write_json, write_stdout_line};
@@ -58,8 +58,9 @@ async fn run_dry_run(
     local_sig: &AtomicI32,
 ) -> Result<CliExit, CliError> {
     let pinned = opts.target_version.is_some();
-    let check =
-        run_cancellable_graceful(cancel, local_sig, check_update(app, opts, cancel)).await?;
+    let check = OnCancel::Drain
+        .run(cancel, local_sig, check_update(app, opts, cancel))
+        .await?;
     if output.json || output.jsonl {
         write_json(output, &check)?;
         return Ok(CliExit::Ok);
@@ -106,16 +107,18 @@ async fn run_apply(
         // A package manager or image owns this binary: replacing it here would leave
         // the manager's records stale, so point at the manager's own command.
         let pinned = opts.target_version.is_some();
-        let check =
-            run_cancellable_graceful(cancel, local_sig, check_update(app, opts, cancel)).await?;
+        let check = OnCancel::Drain
+            .run(cancel, local_sig, check_update(app, opts, cancel))
+            .await?;
         report_managed(output, &check, channel, pinned)?;
         return Ok(CliExit::Ok);
     }
     if !yes && !confirm_update(app, &mut opts, output, cancel, local_sig).await? {
         return Ok(CliExit::Ok);
     }
-    let apply =
-        run_cancellable_graceful(cancel, local_sig, apply_update(app, opts, cancel)).await?;
+    let apply = OnCancel::Drain
+        .run(cancel, local_sig, apply_update(app, opts, cancel))
+        .await?;
     if output.json || output.jsonl {
         // A no-op with --yes is also a version check. Keep the original
         // receipt fields for scripts that inspect updated or check directly.
@@ -159,9 +162,9 @@ async fn confirm_update(
     cancel: &CancelToken,
     local_sig: &AtomicI32,
 ) -> Result<bool, CliError> {
-    let check =
-        run_cancellable_graceful(cancel, local_sig, check_update(app, opts.clone(), cancel))
-            .await?;
+    let check = OnCancel::Drain
+        .run(cancel, local_sig, check_update(app, opts.clone(), cancel))
+        .await?;
     if !check.update_available && !opts.force {
         report_up_to_date(output, &check)?;
         return Ok(false);

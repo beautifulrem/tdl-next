@@ -93,7 +93,7 @@ fn effects_by_flag(cmd: &Command) -> Value {
         flags["dry-run"] = json!(["read_only"]);
     }
     match cmd.get_name() {
-        "upload" => flags["rm"] = json!(["upload", "send", "delete"]),
+        "upload" => flags["rm"] = json!(side_effects(cmd)),
         "login" => flags["logout-desktop"] = json!(side_effects(cmd)),
         "update" => flags["notify"] = json!(["write_state"]),
         "download" if cfg!(feature = "serve") => flags["serve"] = json!(["serve"]),

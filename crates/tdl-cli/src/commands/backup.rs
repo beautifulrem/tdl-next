@@ -1,18 +1,14 @@
-use std::fs::File;
-use std::io::{self, IsTerminal, Read};
-use std::path::Path;
+use std::io::{self, IsTerminal};
 use std::sync::Arc;
 use std::sync::atomic::AtomicI32;
 
 use tdl_core::{AppConfig, Namespace, format_binary_bytes};
 use tdl_engine::{BackupOptions, CancelToken, EngineConfig, RecoverOptions, recover_backup};
-use tdl_storage::has_encrypted_backup_magic;
+use tdl_storage::BackupManager;
 use zeroize::Zeroizing;
 
+use crate::cancel::{OnCancel, finish_command, interrupted_signal, spawn_cancel_watcher};
 use crate::cli::{BackupArgs, RecoverArgs};
-use crate::commands::{
-    finish_command, interrupted_signal, run_cancellable, shutdown_after_run, spawn_cancel_watcher,
-};
 use crate::config::{BootstrapPreset, bootstrap, open_local_stores};
 use crate::exit_code::{CliError, CliExit};
 use crate::output::{OutputConfig, write_json, write_stdout_line};
@@ -48,16 +44,17 @@ pub(super) async fn run_backup(
     let boot = bootstrap(app, BootstrapPreset::Session, &cancel, &local_sig).await?;
 
     let res: Result<CliExit, CliError> = async {
-        let summary = run_cancellable(
-            &cancel,
-            &local_sig,
-            boot.engine.backup(BackupOptions {
-                dst: args.dst,
-                passphrase,
-                ..BackupOptions::default()
-            }),
-        )
-        .await?;
+        let summary = OnCancel::Drop
+            .run(
+                &cancel,
+                &local_sig,
+                boot.engine.backup(BackupOptions {
+                    dst: args.dst,
+                    passphrase,
+                    ..BackupOptions::default()
+                }),
+            )
+            .await?;
 
         if output.json || output.jsonl {
             write_json(&output, &summary)?;
@@ -83,7 +80,7 @@ pub(super) async fn run_backup(
     }
     .await;
 
-    shutdown_after_run(boot, &cancel, &local_sig, res).await
+    finish_command(boot.shutdown(), &cancel, &local_sig, res).await
 }
 
 fn validate_non_empty_passphrase(
@@ -98,32 +95,38 @@ fn validate_non_empty_passphrase(
     Ok(passphrase)
 }
 
-fn is_encrypted_backup_file(path: &Path) -> bool {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return false;
+async fn recover_options(
+    args: RecoverArgs,
+    cancel: &CancelToken,
+    local_sig: &AtomicI32,
+) -> Result<RecoverOptions, CliError> {
+    let mut options = RecoverOptions {
+        file: args.file,
+        passphrase: None,
+        max_uncompressed_bytes: None,
     };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return false;
-    }
-    let Ok(mut file) = File::open(path) else {
-        return false;
-    };
-    let Ok(fd_meta) = file.metadata() else {
-        return false;
-    };
-    if !fd_meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        if (meta.dev(), meta.ino()) != (fd_meta.dev(), fd_meta.ino()) {
-            return false;
+    let passphrase = if let Some(value) = args.secret.passphrase {
+        Zeroizing::new(value)
+    } else {
+        let path = options.file.clone();
+        let encrypted = tokio::task::spawn_blocking(move || BackupManager::is_encrypted(&path))
+            .await
+            .map_err(|e| CliError::General(format!("backup probe failed: {e}")))?
+            .map_err(tdl_engine::EngineError::from)?;
+        if !encrypted {
+            return Ok(options);
         }
-    }
-    let mut prefix = [0u8; 8];
-    file.read_exact(&mut prefix)
-        .is_ok_and(|()| has_encrypted_backup_magic(&prefix))
+        if !io::stdin().is_terminal() {
+            return Err(CliError::Usage(
+                "encrypted backup requires a passphrase; set TDLN_BACKUP_PASSPHRASE or pass --passphrase in non-interactive mode"
+                    .to_string(),
+            ));
+        }
+        prompt_password_cancellable("Enter backup decryption passphrase: ", cancel, local_sig)
+            .await?
+    };
+    options.passphrase = Some(validate_non_empty_passphrase(passphrase)?);
+    Ok(options)
 }
 
 pub(super) async fn run_recover(
@@ -134,35 +137,7 @@ pub(super) async fn run_recover(
 ) -> Result<CliExit, CliError> {
     let cancel = CancelToken::new();
     let (local_sig, _guard) = spawn_cancel_watcher(cancel.clone(), sig_num);
-    let passphrase = match args.secret.passphrase {
-        Some(p) => Some(validate_non_empty_passphrase(Zeroizing::new(p))?),
-        None => {
-            let probe_path = args.file.clone();
-            let is_encrypted =
-                tokio::task::spawn_blocking(move || is_encrypted_backup_file(&probe_path))
-                    .await
-                    .unwrap_or(false);
-            if is_encrypted {
-                if io::stdin().is_terminal() {
-                    Some(validate_non_empty_passphrase(
-                        prompt_password_cancellable(
-                            "Enter backup decryption passphrase: ",
-                            &cancel,
-                            &local_sig,
-                        )
-                        .await?,
-                    )?)
-                } else {
-                    return Err(CliError::Usage(
-                        "encrypted backup requires a passphrase; set TDLN_BACKUP_PASSPHRASE or pass --passphrase in non-interactive mode"
-                            .to_string(),
-                    ));
-                }
-            } else {
-                None
-            }
-        }
-    };
+    let options = recover_options(args, &cancel, &local_sig).await?;
 
     if let Some(sig) = interrupted_signal(&local_sig) {
         return Err(CliError::Signal(sig));
@@ -172,21 +147,8 @@ pub(super) async fn run_recover(
     let (storage, secrets) =
         open_local_stores(&config.app, &cancel, tdl_storage::SecretStoreUse::Recover).await?;
     let res: Result<CliExit, CliError> = async {
-        let report = run_cancellable(
-            &cancel,
-            &local_sig,
-            recover_backup(
-                &config,
-                &storage,
-                &secrets,
-                RecoverOptions {
-                    file: args.file,
-                    passphrase,
-                    max_uncompressed_bytes: None,
-                },
-            ),
-        )
-        .await?;
+        let recover = recover_backup(&config, &storage, &secrets, options);
+        let report = OnCancel::Drop.run(&cancel, &local_sig, recover).await?;
 
         if output.json || output.jsonl {
             write_json(&output, &report)?;

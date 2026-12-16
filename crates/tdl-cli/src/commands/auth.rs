@@ -12,12 +12,11 @@ use tdl_engine::{
 };
 use zeroize::Zeroizing;
 
+use crate::cancel::{OnCancel, cancel_error, finish_command, spawn_cancel_watcher};
 use crate::cli::{
     AccountArgs, AccountCommands, LoginArgs, LoginTypeArg, LogoutArgs, TableOutputFormat,
 };
-use crate::commands::{
-    cancel_error, run_bootstrapped, run_cancellable, run_session, write_rendered_output,
-};
+use crate::commands::{run_bootstrapped, run_session, write_rendered_output};
 use crate::config::BootstrapPreset;
 use crate::exit_code::{CliError, CliExit};
 use crate::output::{OutputConfig, write_json, write_stderr_line, write_stdout_line};
@@ -69,7 +68,9 @@ pub(super) async fn run_login(
         BootstrapPreset::Login,
         sig_num,
         |engine, _, cancel, local_sig| async move {
-            run_cancellable(&cancel, &local_sig, engine.ensure_namespace_not_signed_in()).await?;
+            OnCancel::Drop
+                .run(&cancel, &local_sig, engine.ensure_namespace_not_signed_in())
+                .await?;
             match method {
                 LoginTypeArg::Desktop => {
                     run_login_desktop(&engine, args, passcode, output, &cancel, &local_sig).await
@@ -90,12 +91,13 @@ async fn inspect_tdata_cancellable(
 ) -> Result<tdl_engine::TdataInspection, CliError> {
     let path = desktop.map(std::path::Path::to_path_buf);
     let pass = Zeroizing::new(passcode.to_vec());
-    run_cancellable(cancel, local_sig, async move {
-        tokio::task::spawn_blocking(move || tdl_engine::inspect_tdata(path.as_deref(), &pass))
-            .await
-            .map_err(|e| EngineError::Io(format!("tdata inspect task panicked: {e}")))?
-    })
-    .await
+    OnCancel::Drop
+        .run(cancel, local_sig, async move {
+            tokio::task::spawn_blocking(move || tdl_engine::inspect_tdata(path.as_deref(), &pass))
+                .await
+                .map_err(|e| EngineError::Io(format!("tdata inspect task panicked: {e}")))?
+        })
+        .await
 }
 
 async fn run_login_desktop(
@@ -163,21 +165,15 @@ async fn run_login_desktop(
         TdataAccountSelector::ByUserId(uid) => (None, Some(uid)),
         TdataAccountSelector::SingleOrFirst => (None, None),
     };
-    let outcome = run_cancellable(
-        cancel,
-        local_sig,
-        engine.import_inspected_tdata(
-            tdl_engine::TdataImportOptions {
-                passcode,
-                account_index,
-                user_id,
-                logout_desktop,
-                ..Default::default()
-            },
-            inspection,
-        ),
-    )
-    .await?;
+    let options = tdl_engine::TdataImportOptions {
+        passcode,
+        account_index,
+        user_id,
+        logout_desktop,
+        ..Default::default()
+    };
+    let import = engine.import_inspected_tdata(options, inspection);
+    let outcome = OnCancel::Drop.run(cancel, local_sig, import).await?;
 
     let note = if outcome.desktop_logged_out {
         "Telegram Desktop signed out"
@@ -194,14 +190,17 @@ async fn run_login_code(
     local_sig: &AtomicI32,
 ) -> Result<CliExit, CliError> {
     let phone = prompt_line_cancellable("Enter your phone number: ", cancel, local_sig).await?;
-    let token = run_cancellable(cancel, local_sig, engine.login_code_start(&phone)).await?;
+    let token = OnCancel::Drop
+        .run(cancel, local_sig, engine.login_code_start(&phone))
+        .await?;
     let code = crate::prompt::prompt_zeroizing_line_cancellable(
         "Enter the login code: ",
         cancel,
         local_sig,
     )
     .await?;
-    let info = match run_cancellable(cancel, local_sig, engine.login_code_complete(&token, &code))
+    let info = match OnCancel::Drop
+        .run(cancel, local_sig, engine.login_code_complete(&token, &code))
         .await?
     {
         LoginStepOutcome::Success(info) => info,
@@ -227,12 +226,13 @@ async fn login_with_password(
         ))?;
     }
     let password = prompt_password_cancellable("Enter 2FA password: ", cancel, local_sig).await?;
-    run_cancellable(
-        cancel,
-        local_sig,
-        engine.login_password(challenge, password.as_bytes()),
-    )
-    .await
+    OnCancel::Drop
+        .run(
+            cancel,
+            local_sig,
+            engine.login_password(challenge, password.as_bytes()),
+        )
+        .await
 }
 
 /// Prints the login result: the JSON summary, or a receipt line with `note` as its last
@@ -285,7 +285,10 @@ async fn run_login_qr(
             if cancel.is_cancelled() {
                 return Err(cancel_error(local_sig));
             }
-            match run_cancellable(cancel, local_sig, engine.login_qr_step(&[])).await? {
+            match OnCancel::Drop
+                .run(cancel, local_sig, engine.login_qr_step(&[]))
+                .await?
+            {
                 QrStepOutcome::Token { login_url, .. } => {
                     qr.render_url(&login_url)?;
                     tokio::select! {
@@ -317,17 +320,18 @@ pub(super) async fn run_account(
         AccountCommands::Ls(ls_args) => {
             // Listing must still work if the selected session cannot be unlocked.
             let cancel = CancelToken::new();
-            let (sig, _guard) = crate::commands::spawn_cancel_watcher(cancel.clone(), sig_num);
+            let (sig, _guard) = spawn_cancel_watcher(cancel.clone(), sig_num);
             let (storage, secrets) =
                 crate::config::open_local_stores(&app, &cancel, tdl_storage::SecretStoreUse::List)
                     .await?;
-            let result = run_cancellable(
-                &cancel,
-                &sig,
-                tdl_engine::list_local_accounts(&storage, &secrets),
-            )
-            .await;
-            let (accounts, warnings) = crate::commands::finish_command(
+            let result = OnCancel::Drop
+                .run(
+                    &cancel,
+                    &sig,
+                    tdl_engine::list_local_accounts(&storage, &secrets),
+                )
+                .await;
+            let (accounts, warnings) = finish_command(
                 async { Ok(storage.shutdown().await?) },
                 &cancel,
                 &sig,
@@ -370,6 +374,7 @@ pub(super) async fn run_logout(
     }
 
     let summary = run_bootstrapped(
+        OnCancel::Drop,
         app,
         BootstrapPreset::Session,
         sig_num,

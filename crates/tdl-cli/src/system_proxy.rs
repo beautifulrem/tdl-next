@@ -7,7 +7,7 @@
 //! closed without clearing the system setting does not break direct connections.
 
 use std::fmt;
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
@@ -71,12 +71,13 @@ pub(crate) fn detect<F>(get_env: F, probe_os: bool) -> Option<DetectedProxy>
 where
     F: Fn(&str) -> Option<String>,
 {
-    let no_proxy = get_env("NO_PROXY")
-        .filter(|v| !v.trim().is_empty())
-        .or_else(|| get_env("no_proxy").filter(|v| !v.trim().is_empty()));
     // Target-aware bypass is not available in the MTProto transport. Fail closed for
     // automatic detection so a standard NO_PROXY list can never leak bypass targets to a proxy.
-    if no_proxy.is_some_and(|v| v.split(',').any(|p| !p.trim().is_empty())) {
+    if ["NO_PROXY", "no_proxy"]
+        .into_iter()
+        .filter_map(&get_env)
+        .any(|value| value.split(',').any(|entry| !entry.trim().is_empty()))
+    {
         return None;
     }
     for key in ENV_KEYS {
@@ -143,41 +144,18 @@ pub(crate) fn redact_endpoint(raw: &str) -> Option<String> {
         return None;
     }
     let parsed = tdl_protocol::ProxyConfig::from_url(raw).ok()?;
-    let (scheme, host, port) = match &parsed {
-        tdl_protocol::ProxyConfig::Direct => return None,
-        tdl_protocol::ProxyConfig::Socks5 {
-            host,
-            port,
-            remote_dns,
-            ..
-        } => (
-            if *remote_dns { "socks5h" } else { "socks5" },
-            host.as_str(),
-            *port,
-        ),
-        tdl_protocol::ProxyConfig::HttpConnect {
-            host, port, tls, ..
-        } => (if *tls { "https" } else { "http" }, host.as_str(), *port),
-    };
-    Some(format!("{scheme}://{}", format_host_port(host, port)))
-}
-
-/// Formats a host and port as `host:port`, bracketing bare IPv6 addresses.
-pub(crate) fn format_host_port(host: &str, port: impl std::fmt::Display) -> String {
-    if host.contains(':') && !(host.starts_with('[') && host.ends_with(']')) {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    }
+    let (host, port) = parsed.host_port()?;
+    Some(format!(
+        "{}://{}",
+        parsed.scheme(),
+        tdl_protocol::format_authority(host, port)
+    ))
 }
 
 fn proxy_host_port(url: &str) -> Option<(String, u16)> {
     let parsed = tdl_protocol::ProxyConfig::from_url(url).ok()?;
-    match &parsed {
-        tdl_protocol::ProxyConfig::Socks5 { host, port, .. }
-        | tdl_protocol::ProxyConfig::HttpConnect { host, port, .. } => Some((host.clone(), *port)),
-        tdl_protocol::ProxyConfig::Direct => None,
-    }
+    let (host, port) = parsed.host_port()?;
+    Some((host.to_owned(), port))
 }
 
 /// Whether the proxy's port takes a TCP connection within a short timeout.
@@ -185,13 +163,10 @@ fn reachable(url: &str) -> bool {
     let Some((host, port)) = proxy_host_port(url) else {
         return false;
     };
-    let addrs: Vec<SocketAddr> = match (host.as_str(), port).to_socket_addrs() {
-        Ok(addrs) => addrs.collect(),
-        Err(_) => return false,
+    let Ok(mut addrs) = (host.as_str(), port).to_socket_addrs() else {
+        return false;
     };
-    addrs
-        .iter()
-        .any(|addr| TcpStream::connect_timeout(addr, Duration::from_millis(400)).is_ok())
+    addrs.any(|addr| TcpStream::connect_timeout(&addr, Duration::from_millis(400)).is_ok())
 }
 
 fn command_output(program: &str, args: &[&str]) -> Option<String> {
@@ -206,51 +181,39 @@ fn command_output(program: &str, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, unix))]
 fn os_proxies() -> Vec<DetectedProxy> {
-    let Some(out) = command_output(
-        "reg",
-        &[
-            "query",
-            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
-        ],
-    ) else {
-        return Vec::new();
-    };
-    parse_windows_reg(&out)
-        .into_iter()
-        .map(|url| DetectedProxy {
-            url: Zeroizing::new(url),
-            source: "Windows proxy settings",
-        })
-        .collect()
-}
+    #[cfg(windows)]
+    let (out, parse, source) = (
+        command_output(
+            "reg",
+            &[
+                "query",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+            ],
+        ),
+        parse_windows_reg,
+        "Windows proxy settings",
+    );
+    #[cfg(target_os = "macos")]
+    let (out, parse, source) = (
+        command_output("scutil", &["--proxy"]),
+        parse_scutil,
+        "macOS proxy settings",
+    );
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let (out, parse, source) = (
+        command_output("gsettings", &["list-recursively", "org.gnome.system.proxy"]),
+        parse_gsettings,
+        "GNOME proxy settings",
+    );
 
-#[cfg(target_os = "macos")]
-fn os_proxies() -> Vec<DetectedProxy> {
-    let Some(out) = command_output("scutil", &["--proxy"]) else {
-        return Vec::new();
-    };
-    parse_scutil(&out)
+    out.as_deref()
         .into_iter()
+        .flat_map(parse)
         .map(|url| DetectedProxy {
             url: Zeroizing::new(url),
-            source: "macOS proxy settings",
-        })
-        .collect()
-}
-
-#[cfg(all(unix, not(target_os = "macos")))]
-fn os_proxies() -> Vec<DetectedProxy> {
-    let Some(out) = command_output("gsettings", &["list-recursively", "org.gnome.system.proxy"])
-    else {
-        return Vec::new();
-    };
-    parse_gsettings(&out)
-        .into_iter()
-        .map(|url| DetectedProxy {
-            url: Zeroizing::new(url),
-            source: "GNOME proxy settings",
+            source,
         })
         .collect()
 }
@@ -337,26 +300,16 @@ fn parse_scutil(out: &str) -> Vec<String> {
             (k.trim() == key).then(|| v.trim().to_string())
         })
     };
-    let mut urls = Vec::new();
-    for (prefix, scheme) in [("SOCKS", "socks5"), ("HTTPS", "http"), ("HTTP", "http")] {
+    unix_proxy_urls(|kind| {
+        let prefix = kind.to_ascii_uppercase();
         if value(&format!("{prefix}Enable")).as_deref() != Some("1") {
-            continue;
+            return None;
         }
-        let Some(host) = value(&format!("{prefix}Proxy")).filter(|h| !h.is_empty()) else {
-            continue;
-        };
-        let Some(port) = value(&format!("{prefix}Port"))
-            .and_then(|p| p.parse::<u16>().ok())
-            .filter(|&p| p > 0)
-        else {
-            continue;
-        };
-        push_unique_proxy(
-            &mut urls,
-            normalize(&format!("{scheme}://{}", format_host_port(&host, port))),
-        );
-    }
-    urls
+        Some((
+            value(&format!("{prefix}Proxy"))?,
+            value(&format!("{prefix}Port"))?,
+        ))
+    })
 }
 
 /// Reads SOCKS, HTTPS, and HTTP proxies (in priority order) from
@@ -377,22 +330,28 @@ fn parse_gsettings(out: &str) -> Vec<String> {
     if value("org.gnome.system.proxy", "mode").as_deref() != Some("manual") {
         return Vec::new();
     }
+    unix_proxy_urls(|kind| {
+        let schema = format!("org.gnome.system.proxy.{kind}");
+        Some((value(&schema, "host")?, value(&schema, "port")?))
+    })
+}
+
+/// Both settings providers list preferred transports in the same order.
+/// The HTTPS setting denotes a tunnel through an HTTP proxy.
+#[cfg(any(test, unix))]
+fn unix_proxy_urls(setting: impl Fn(&str) -> Option<(String, String)>) -> Vec<String> {
     let mut urls = Vec::new();
     for (kind, scheme) in [("socks", "socks5"), ("https", "http"), ("http", "http")] {
-        let schema = format!("org.gnome.system.proxy.{kind}");
-        let Some(host) = value(&schema, "host").filter(|h| !h.is_empty()) else {
+        let Some((host, port)) = setting(kind) else {
             continue;
         };
-        let Some(port) = value(&schema, "port")
-            .and_then(|p| p.parse::<u16>().ok())
-            .filter(|&p| p > 0)
-        else {
+        let Ok(port) = port.parse::<u16>() else {
             continue;
         };
-        push_unique_proxy(
-            &mut urls,
-            normalize(&format!("{scheme}://{}", format_host_port(&host, port))),
-        );
+        if !host.is_empty() && port > 0 {
+            let addr = tdl_protocol::format_authority(&host, port);
+            push_unique_proxy(&mut urls, normalize(&format!("{scheme}://{addr}")));
+        }
     }
     urls
 }
@@ -503,22 +462,27 @@ org.gnome.system.proxy.socks port 7891
         assert!(parse_gsettings(disabled).is_empty());
     }
 
+    fn proxy_listener() -> (TcpListener, String) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("addr").to_string();
+        (listener, address)
+    }
+
     #[test]
     fn env_proxy_falls_back_across_unreachable_candidates() {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let port = listener.local_addr().expect("addr").port();
+        let (_listener, address) = proxy_listener();
         let env = HashMap::from([
             ("ALL_PROXY", "127.0.0.1:1".to_string()),
-            ("HTTPS_PROXY", format!("127.0.0.1:{port}")),
+            ("HTTPS_PROXY", address.clone()),
             ("NO_PROXY", "".to_string()),
             ("no_proxy", "".to_string()),
         ]);
         let found = detect(|k| env.get(k).cloned(), false).expect("fallback detected");
-        assert_eq!(found.url.as_str(), format!("http://127.0.0.1:{port}"));
+        assert_eq!(found.url.as_str(), format!("http://{address}"));
         assert_eq!(found.source, "HTTPS_PROXY");
 
         let blocked = HashMap::from([
-            ("HTTPS_PROXY", format!("127.0.0.1:{port}")),
+            ("HTTPS_PROXY", address.clone()),
             ("NO_PROXY", "".to_string()),
             ("no_proxy", "localhost, *".to_string()),
         ]);
@@ -527,11 +491,10 @@ org.gnome.system.proxy.socks port 7891
 
     #[test]
     fn env_proxy_is_used_only_when_listening() {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let port = listener.local_addr().expect("addr").port();
-        let env = HashMap::from([("https_proxy", format!("127.0.0.1:{port}"))]);
+        let (listener, address) = proxy_listener();
+        let env = HashMap::from([("https_proxy", address.clone())]);
         let found = detect(|k| env.get(k).cloned(), false).expect("detected");
-        assert_eq!(found.url.as_str(), format!("http://127.0.0.1:{port}"));
+        assert_eq!(found.url.as_str(), format!("http://{address}"));
         assert_eq!(found.source, "https_proxy");
         drop(listener);
 
@@ -540,29 +503,24 @@ org.gnome.system.proxy.socks port 7891
     }
 
     #[test]
-    fn no_proxy_star_disables_detection() {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let port = listener.local_addr().expect("addr").port();
-        let env = HashMap::from([
-            ("ALL_PROXY", format!("socks5://127.0.0.1:{port}")),
-            ("NO_PROXY", "*".to_string()),
-        ]);
-        assert_eq!(detect(|k| env.get(k).cloned(), false), None);
-    }
-
-    #[test]
     fn no_proxy_entries_disable_automatic_detection() {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let port = listener.local_addr().expect("addr").port();
-        for value in ["localhost", "example.com, 127.0.0.1", "*"] {
+        let (_listener, address) = proxy_listener();
+        for (upper, lower) in [
+            ("localhost", ""),
+            ("example.com, 127.0.0.1", ""),
+            ("*", ""),
+            ("", "example.com"),
+            (" , ", "localhost"),
+        ] {
             let env = HashMap::from([
-                ("ALL_PROXY", format!("socks5://127.0.0.1:{port}")),
-                ("NO_PROXY", value.to_string()),
+                ("ALL_PROXY", format!("socks5://{address}")),
+                ("NO_PROXY", upper.to_string()),
+                ("no_proxy", lower.to_string()),
             ]);
             assert_eq!(
                 detect(|k| env.get(k).cloned(), false),
                 None,
-                "NO_PROXY={value} must disable automatic proxy detection"
+                "NO_PROXY={upper} no_proxy={lower} must disable automatic proxy detection"
             );
         }
     }

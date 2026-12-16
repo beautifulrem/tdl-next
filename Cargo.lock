@@ -3423,6 +3423,7 @@ dependencies = [
  "clap_complete",
  "crossterm",
  "qrcode",
+ "rustix",
  "serde",
  "serde_json",
  "tdl-core",
@@ -3436,6 +3437,7 @@ dependencies = [
  "terminal_size",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
  "tracing-subscriber",
  "zeroize",
 ]

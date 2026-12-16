@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use clap::{CommandFactory, Parser};
 use tdl_cli::cli::{Cli, Commands};
 
-use crate::common::tdln_cmd;
+use crate::common::tdln_with_data;
 
 const ALLOWED_FRONTMATTER_KEYS: &[&str] = &[
     "name",
@@ -545,10 +545,8 @@ fn agent_skill_env_vars_and_doctor_json_fields_match_real_cli() {
 
     // Verify the exact doctor JSON keys referenced in SKILL.md actually exist in serialized output.
     let tmp = tempfile::tempdir().expect("tempdir");
-    let out = tdln_cmd()
+    let out = tdln_with_data(tmp.path(), tmp.path())
         .args(["doctor", "--json"])
-        .env("HOME", tmp.path())
-        .env("TDLN_DATA_DIR", tmp.path())
         .env("TDLN_MTPROTO_ENDPOINT", "127.0.0.1:9")
         .env("TDLN_NO_SYSTEM_PROXY", "1")
         .env("TDLN_DISABLE_KEYRING", "1")

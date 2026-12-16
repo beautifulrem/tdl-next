@@ -10,8 +10,8 @@ use tdl_engine::{CancelToken, EngineConfig, EngineError, EngineHandle, OpenNames
 use tdl_protocol::GrammersBackend;
 use tdl_storage::{SecretStore, SecretStoreUse, StorageHandle, StorageOptions};
 
+use crate::cancel::cancel_error;
 use crate::cli::GlobalArgs;
-use crate::commands::cancel_error;
 use crate::exit_code::CliError;
 
 /// What a command needs from engine startup in [`bootstrap`].
@@ -81,6 +81,11 @@ pub(crate) async fn build_app_config(
     Ok(app)
 }
 
+// Skip blank settings without trimming meaningful whitespace in e.g. a template.
+fn nonblank(value: Option<&str>) -> Option<&str> {
+    value.filter(|v| !v.trim().is_empty())
+}
+
 /// System proxy detection runs only when no proxy was asked for (`--proxy`, `TDLN_PROXY`,
 /// both of which also accept `direct`), `TDLN_NO_SYSTEM_PROXY` is not true, and no test
 /// harness points the traffic at loopback: `TDLN_MTPROTO_ENDPOINT` / `TDLN_TEST_DC_PUBKEY`
@@ -94,15 +99,12 @@ fn should_detect_system_proxy<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
-    let non_empty = |key: &str| get_env(key).is_some_and(|v| !v.trim().is_empty());
-    let opted_out = match get_env("TDLN_NO_SYSTEM_PROXY") {
-        Some(v) if !v.trim().is_empty() => parse_env_bool(&v, "TDLN_NO_SYSTEM_PROXY")?,
-        _ => false,
+    let non_empty = |key: &str| nonblank(get_env(key).as_deref()).is_some();
+    let opted_out = match nonblank(get_env("TDLN_NO_SYSTEM_PROXY").as_deref()) {
+        Some(v) => parse_env_bool(v, "TDLN_NO_SYSTEM_PROXY")?,
+        None => false,
     };
-    let explicit_proxy = globals
-        .proxy
-        .as_deref()
-        .is_some_and(|v| !v.trim().is_empty());
+    let explicit_proxy = nonblank(globals.proxy.as_deref()).is_some();
     let harness = ["TDLN_MTPROTO_ENDPOINT", "TDLN_TEST_DC_PUBKEY"]
         .iter()
         .any(|key| non_empty(key))
@@ -120,86 +122,37 @@ where
     let mut app = AppConfig::default();
     app.apply_env_with(&get_env)?;
 
-    let api_id_env = get_env("TDLN_API_ID");
-    let api_hash_env = get_env("TDLN_API_HASH");
-    let id_trimmed = api_id_env.as_deref().map(str::trim).unwrap_or("");
-    let hash_trimmed = api_hash_env.as_deref().map(str::trim).unwrap_or("");
-
-    match (!id_trimmed.is_empty(), !hash_trimmed.is_empty()) {
-        (false, false) => {}
-        (true, false) => {
-            let _ = parse_positive_api_id(id_trimmed)?;
-            return Err(CliError::Usage(
-                "TDLN_API_HASH must be set and non-empty when TDLN_API_ID is set".to_string(),
-            ));
-        }
-        (false, true) => {
-            return Err(CliError::Usage(
-                "TDLN_API_ID must be set and non-empty when TDLN_API_HASH is set".to_string(),
-            ));
-        }
-        (true, true) => {
-            let api_id = parse_positive_api_id(id_trimmed)?;
-            app.app_profile = AppProfile::custom(api_id, hash_trimmed)?;
-        }
-    }
+    app.app_profile = custom_profile(get_env)?.unwrap_or(app.app_profile);
 
     if let Some(ref ns) = globals.ns {
         app.namespace = Namespace::new(ns.trim())?;
     }
-    if let Some(ref storage) = globals.storage
-        && !storage.trim().is_empty()
-    {
+    if let Some(storage) = nonblank(globals.storage.as_deref()) {
         app.storage = StorageConfig::parse(storage)?;
     }
-    if let Some(ref proxy) = globals.proxy
-        && !proxy.trim().is_empty()
-    {
+    if let Some(proxy) = nonblank(globals.proxy.as_deref()) {
         // A bad URL is a configuration error, exactly as when it comes from TDLN_PROXY.
         app.proxy = ProxyConfig::from_url(proxy).map_err(CoreError::from)?;
     }
-    if let Some(ref ntp) = globals.ntp {
-        let trimmed = ntp.trim();
-        app.ntp_server = if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed.to_string())
-        };
+    if let Some(ntp) = globals.ntp.as_deref().map(str::trim) {
+        app.ntp_server = (!ntp.is_empty()).then(|| ntp.to_owned());
     }
-    if let Some(ref timeout) = globals.reconnect_timeout
-        && !timeout.trim().is_empty()
-    {
+    if let Some(timeout) = nonblank(globals.reconnect_timeout.as_deref()) {
         let dur = parse_go_duration(timeout)?;
-        app.reconnect_timeout = if dur.is_zero() { None } else { Some(dur) };
+        app.reconnect_timeout = (!dur.is_zero()).then_some(dur);
     }
-    if let Some(threads) = globals.threads {
-        app.threads = threads;
-    }
-    if let Some(limit) = globals.limit {
-        app.limit = limit;
-    }
-    if let Some(pool) = globals.pool {
-        app.pool_size = pool;
-    }
-    if let Some(ref delay) = globals.delay
-        && !delay.trim().is_empty()
-    {
+    if let Some(delay) = nonblank(globals.delay.as_deref()) {
         app.delay = parse_go_duration(delay)?;
     }
-    if let Some(size) = globals.size {
-        app.part_size = size;
+    if let Some(tpl) = nonblank(globals.template.as_deref()) {
+        tpl.clone_into(&mut app.dl_template);
     }
-    if let Some(ref tpl) = globals.template
-        && !tpl.trim().is_empty()
-    {
-        app.dl_template = tpl.clone();
-    }
-    if globals.debug || globals.verbose {
-        app.debug = true;
-    }
-    if globals.disable_progress_ps {
-        app.disable_progress_ps = true;
-    }
+    app.threads = globals.threads.unwrap_or(app.threads);
+    app.limit = globals.limit.unwrap_or(app.limit);
+    app.pool_size = globals.pool.unwrap_or(app.pool_size);
+    app.part_size = globals.size.unwrap_or(app.part_size);
+    app.debug |= globals.debug || globals.verbose;
+    app.disable_progress_ps |= globals.disable_progress_ps;
 
     app.sync_proxy_ca()?;
     app.validate()?;
@@ -218,7 +171,20 @@ pub(crate) fn storage_path_warning(app: &AppConfig) -> Option<String> {
     ))
 }
 
-fn parse_positive_api_id(raw: &str) -> Result<i32, CliError> {
+fn custom_profile(
+    get_env: impl Fn(&str) -> Option<String>,
+) -> Result<Option<AppProfile>, CliError> {
+    let id = get_env("TDLN_API_ID").unwrap_or_default();
+    let hash = get_env("TDLN_API_HASH").unwrap_or_default();
+    let (raw, hash) = (id.trim(), hash.trim());
+    if raw.is_empty() {
+        if hash.is_empty() {
+            return Ok(None);
+        }
+        return Err(CliError::Usage(
+            "TDLN_API_ID must be set and non-empty when TDLN_API_HASH is set".to_string(),
+        ));
+    }
     let api_id: i32 = raw
         .parse()
         .map_err(|e| CliError::Usage(format!("invalid TDLN_API_ID '{raw}': {e}")))?;
@@ -227,7 +193,12 @@ fn parse_positive_api_id(raw: &str) -> Result<i32, CliError> {
             "invalid TDLN_API_ID '{raw}': must be > 0"
         )));
     }
-    Ok(api_id)
+    if hash.is_empty() {
+        return Err(CliError::Usage(
+            "TDLN_API_HASH must be set and non-empty when TDLN_API_ID is set".to_string(),
+        ));
+    }
+    Ok(Some(AppProfile::custom(api_id, hash)?))
 }
 
 /// Maximum time spent flushing storage and closing backend connections when exiting on `SIGINT`/`SIGTERM`.
@@ -253,10 +224,11 @@ impl BootstrappedEngine {
     }
 
     #[cfg(feature = "tui")]
-    pub(crate) async fn shutdown_bounded(self, timeout: Duration) -> Result<(), CliError> {
+    pub(crate) async fn shutdown_bounded(self, timeout: Duration) {
         match tokio::time::timeout(timeout, self.shutdown()).await {
-            Ok(res) => res,
-            Err(_) => Ok(()),
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::debug!(%error, "TUI shutdown failed after signal"),
+            Err(_) => tracing::debug!("TUI shutdown timed out after signal"),
         }
     }
 }
@@ -298,7 +270,9 @@ pub(crate) async fn open_local_stores(
     match result {
         Ok(secrets) => Ok((storage, secrets.with_lock_cancellation(cancel.clone()))),
         Err(err) => {
-            let _ = storage.shutdown().await;
+            if let Err(error) = storage.shutdown().await {
+                tracing::warn!(%error, "failed to close storage after opening the secret store failed");
+            }
             Err(err)
         }
     }
@@ -329,11 +303,15 @@ async fn open_engine(
         .await?;
 
         let init = async {
-            if preset.reconcile() {
-                let _ = engine.reconcile_on_startup().await;
+            if preset.reconcile()
+                && let Err(error) = engine.reconcile_on_startup().await
+            {
+                tracing::warn!(%error, "startup reconciliation was incomplete");
             }
-            if preset == BootstrapPreset::Transfer {
-                let _ = engine.backfill_profile().await;
+            if preset == BootstrapPreset::Transfer
+                && let Err(error) = engine.backfill_profile().await
+            {
+                tracing::debug!(%error, "optional profile refresh failed");
             }
         };
         tokio::select! {
@@ -353,8 +331,10 @@ async fn open_engine(
         })
     }
     .await;
-    if res.is_err() {
-        let _ = storage.shutdown().await;
+    if res.is_err()
+        && let Err(error) = storage.shutdown().await
+    {
+        tracing::warn!(%error, "failed to close storage after engine startup failed");
     }
     res
 }

@@ -7,14 +7,15 @@ use tdl_engine::{
     format_chats_table,
 };
 
+use crate::cancel::OnCancel;
 use crate::cli::{
     ChatArgs, ChatCommands, ChatExportArgs, ChatExportTypeArg, ChatLsArgs, ChatUsersArgs,
     TableOutputFormat,
 };
-use crate::commands::{run_bootstrapped_graceful, write_rendered_output};
+use crate::commands::{run_bootstrapped, write_rendered_output};
 use crate::config::BootstrapPreset;
 use crate::exit_code::{CliError, CliExit};
-use crate::output::{OutputConfig, write_json, write_stderr_line, write_stdout_line};
+use crate::output::{OutputConfig, write_json, write_stdout_line};
 use crate::style::{Ink, Outcome, Paint, count};
 
 pub(super) async fn run(
@@ -36,7 +37,8 @@ async fn run_ls(
     output: OutputConfig,
     sig_num: Arc<AtomicI32>,
 ) -> Result<CliExit, CliError> {
-    let chats = run_bootstrapped_graceful(
+    let chats = run_bootstrapped(
+        OnCancel::Drain,
         app,
         BootstrapPreset::Preview,
         sig_num,
@@ -44,9 +46,8 @@ async fn run_ls(
     )
     .await?;
 
-    let paint = Paint::stderr(&output);
     for warning in chats.iter().filter_map(|chat| chat.topics_error.as_deref()) {
-        write_stderr_line(&format!("{} {warning}", paint.ink("warning:", Ink::Warn)))?;
+        super::write_warning(&output, false, warning)?;
     }
     let rendered = match ls_args.format.resolve(output) {
         TableOutputFormat::Table => {
@@ -84,7 +85,8 @@ async fn run_export(
         all: exp_args.all,
         takeout: exp_args.takeout,
     };
-    let summary = run_bootstrapped_graceful(
+    let summary = run_bootstrapped(
+        OnCancel::Drain,
         app,
         BootstrapPreset::Transfer,
         sig_num,
@@ -130,7 +132,8 @@ async fn run_users(
         output: u_args.output,
         raw: u_args.raw,
     };
-    let summary = run_bootstrapped_graceful(
+    let summary = run_bootstrapped(
+        OnCancel::Drain,
         app,
         BootstrapPreset::Transfer,
         sig_num,

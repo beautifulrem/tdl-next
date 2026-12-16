@@ -5,6 +5,7 @@ use serde::Serialize;
 use tdl_core::AppConfig;
 use tdl_engine::UploadOptions;
 
+use crate::cancel::OnCancel;
 use crate::cli::UploadArgs;
 use crate::commands::{run_bootstrapped, run_with_inline_progress};
 use crate::config::BootstrapPreset;
@@ -123,6 +124,7 @@ async fn preview(
     let remove = opts.remove;
     let restart = opts.restart;
     let (items, summary) = run_bootstrapped(
+        OnCancel::Drop,
         app,
         BootstrapPreset::Preview,
         sig_num,

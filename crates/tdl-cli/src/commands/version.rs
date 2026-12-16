@@ -30,7 +30,7 @@ pub(super) async fn run(args: VersionArgs, output: OutputConfig) -> Result<(), C
         version: env!("CARGO_PKG_VERSION"),
         os: std::env::consts::OS,
         arch: std::env::consts::ARCH,
-        repository: "https://github.com/beautifulrem/tdl-next",
+        repository: env!("CARGO_PKG_REPOSITORY"),
     };
 
     if output.json || output.jsonl {
@@ -83,6 +83,8 @@ fn banner_row(banner: &Banner, paint: &Paint, y: u16, laser: Option<i32>) -> Str
     let (w0, w1) = banner.word;
     let word_w = f32::from(w1.saturating_sub(w0).max(1));
     let mut row = vec![(' ', String::new()); usize::from(banner.width)];
+    let dim = paint.sgr(Ink::Dim).unwrap_or_default();
+    let bold = paint.sgr(Ink::Bold).unwrap_or_default();
     for cell in banner.cells.iter().filter(|c| c.y == y) {
         let x = i32::from(cell.x);
         if laser.is_some_and(|l| x > l) {
@@ -90,15 +92,12 @@ fn banner_row(banner: &Banner, paint: &Paint, y: u16, laser: Option<i32>) -> Str
         }
         let t = banner.cell_hue(cell);
         let hue = paint.sgr(Ink::grad(t)).unwrap_or_default();
-        let dim = paint.sgr(Ink::Dim).unwrap_or_default();
-        let bold = paint.sgr(Ink::Bold).unwrap_or_default();
         let glowing = laser.is_some_and(|l| l - x < 3);
         let style = match cell.ink {
             Part::Hatch | Part::Shadow => format!("{dim}{hue}"),
-            Part::Word if glowing => format!("{bold}{hue}"),
-            Part::Word => hue,
-            Part::Label | Part::Version => format!("{bold}{hue}"),
-            Part::Subtitle => dim,
+            Part::Word if !glowing => hue,
+            Part::Word | Part::Label | Part::Version => format!("{bold}{hue}"),
+            Part::Subtitle => dim.clone(),
         };
         row[usize::from(cell.x)] = (cell.ch, style);
     }
@@ -109,10 +108,7 @@ fn banner_row(banner: &Banner, paint: &Paint, y: u16, laser: Option<i32>) -> Str
         && x < row.len()
     {
         let t = (l as f32 - f32::from(w0)) / word_w;
-        row[x] = (
-            '┃',
-            paint.sgr(Ink::Bold).unwrap_or_default() + &paint.sgr(Ink::grad(t)).unwrap_or_default(),
-        );
+        row[x] = ('┃', bold + &paint.sgr(Ink::grad(t)).unwrap_or_default());
     }
     let mut text = String::new();
     for (ch, style) in row {
@@ -124,7 +120,8 @@ fn banner_row(banner: &Banner, paint: &Paint, y: u16, laser: Option<i32>) -> Str
             text.push_str("\x1b[0m");
         }
     }
-    text.trim_end().to_string()
+    text.truncate(text.trim_end().len());
+    text
 }
 
 #[cfg(test)]

@@ -14,9 +14,12 @@ use tdl_engine::{DownloadOptions, DownloadSummary};
 #[cfg(feature = "serve")]
 use tdl_serve::{ServeConfig, ServeTimeouts, start_serve_session};
 
+use crate::cancel::OnCancel;
+#[cfg(feature = "serve")]
+use crate::cancel::{cancel_error, interrupted_signal};
 use crate::cli::DownloadArgs;
 #[cfg(feature = "serve")]
-use crate::commands::{cancel_error, interrupted_signal, run_cancellable_graceful, run_session};
+use crate::commands::run_session;
 use crate::commands::{run_bootstrapped, run_with_inline_progress};
 use crate::config::BootstrapPreset;
 #[cfg(feature = "serve")]
@@ -142,6 +145,7 @@ async fn preview(
     let overwrite = opts.overwrite;
     let restart = opts.restart;
     let (items, summary) = run_bootstrapped(
+        OnCancel::Drop,
         app,
         BootstrapPreset::Preview,
         sig_num,
@@ -340,12 +344,13 @@ async fn serve_until_cancelled(
     cancel: &CancelToken,
     local_sig: &AtomicI32,
 ) -> Result<CliExit, CliError> {
-    let session = run_cancellable_graceful(
-        cancel,
-        local_sig,
-        engine.prepare_serve_session(sources, args.takeout, cancel),
-    )
-    .await?;
+    let session = OnCancel::Drain
+        .run(
+            cancel,
+            local_sig,
+            engine.prepare_serve_session(sources, args.takeout, cancel),
+        )
+        .await?;
     let serve_cfg = ServeConfig {
         bind_addr: SocketAddr::from(([127, 0, 0, 1], args.port)),
         allow_non_loopback: false,

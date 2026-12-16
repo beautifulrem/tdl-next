@@ -5,16 +5,15 @@ use std::time::Duration;
 use serde::Serialize;
 use tdl_core::AppConfig;
 use tdl_engine::{CancelToken, DoctorReport, EngineHandle, format_doctor_table};
-use tdl_protocol::ProxyConfig;
 use tokio::net::TcpStream;
 
+use crate::cancel::{OnCancel, cancel_error};
 use crate::cli::DoctorArgs;
-use crate::commands::{cancel_error, run_cancellable, run_session};
+use crate::commands::run_session;
 use crate::config::BootstrapPreset;
 use crate::exit_code::{CliError, CliExit};
 use crate::output::{OutputConfig, write_json, write_stdout_line};
 use crate::style::{Ink, Paint};
-use crate::system_proxy::format_host_port;
 
 #[derive(Debug, Serialize)]
 struct EndpointProbe {
@@ -23,7 +22,7 @@ struct EndpointProbe {
     error: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 struct NetworkProbeSummary {
     mtproto_endpoint: Option<EndpointProbe>,
     proxy_endpoint: Option<EndpointProbe>,
@@ -34,27 +33,20 @@ async fn probe_tcp(
     cancel: &CancelToken,
     sig_num: &AtomicI32,
 ) -> Result<EndpointProbe, CliError> {
-    tokio::select! {
+    let error = tokio::select! {
         biased;
-        () = cancel.cancelled() => Err(cancel_error(sig_num)),
-        res = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(target)) => Ok(match res {
-            Ok(Ok(_stream)) => EndpointProbe {
-                target: target.to_string(),
-                reachable: true,
-                error: None,
-            },
-            Ok(Err(err)) => EndpointProbe {
-                target: target.to_string(),
-                reachable: false,
-                error: Some(format!("unreachable: {err}")),
-            },
-            Err(_) => EndpointProbe {
-                target: target.to_string(),
-                reachable: false,
-                error: Some("unreachable: connection timed out".to_string()),
-            },
-        }),
-    }
+        () = cancel.cancelled() => return Err(cancel_error(sig_num)),
+        res = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(target)) => match res {
+            Ok(Ok(_)) => None,
+            Ok(Err(err)) => Some(format!("unreachable: {err}")),
+            Err(_) => Some("unreachable: connection timed out".to_string()),
+        },
+    };
+    Ok(EndpointProbe {
+        target: target.to_string(),
+        reachable: error.is_none(),
+        error,
+    })
 }
 
 async fn collect_diagnostics(
@@ -64,51 +56,35 @@ async fn collect_diagnostics(
     cancel: &CancelToken,
     local_sig: &AtomicI32,
 ) -> Result<(DoctorReport, NetworkProbeSummary), CliError> {
-    let mut report =
-        run_cancellable(cancel, local_sig, engine.doctor_diagnostics(ntp_probe)).await?;
+    let mut report = OnCancel::Drop
+        .run(cancel, local_sig, engine.doctor_diagnostics(ntp_probe))
+        .await?;
 
-    // Without a proxy, probe the home DC itself so an unreachable network is not
-    // reported as healthy; behind a proxy the proxy probe below stands in for it.
-    let mtproto_target = if matches!(&app.proxy, ProxyConfig::Direct) {
-        match app.mtproto_endpoint {
-            Some(addr) => Some(addr),
-            None => {
-                tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => return Err(cancel_error(local_sig)),
-                    res = engine.home_dc_address() => res,
-                }
-            }
-        }
+    // Probe only the configured route. A direct connection uses the home DC by default.
+    let mut probes = NetworkProbeSummary::default();
+    let (target, endpoint) = if let Some((host, port)) = app.proxy.host_port() {
+        (
+            tdl_protocol::format_authority(host, port),
+            &mut probes.proxy_endpoint,
+        )
     } else {
-        None
+        let address = match app.mtproto_endpoint {
+            Some(addr) => Some(addr),
+            None => tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(cancel_error(local_sig)),
+                res = engine.home_dc_address() => res,
+            },
+        };
+        let Some(addr) = address else {
+            return Ok((report, probes));
+        };
+        (addr.to_string(), &mut probes.mtproto_endpoint)
     };
-    let mtproto_probe = match mtproto_target {
-        Some(addr) => Some(probe_tcp(&addr.to_string(), cancel, local_sig).await?),
-        None => None,
-    };
-
-    let proxy_probe = match &app.proxy {
-        ProxyConfig::Direct => None,
-        ProxyConfig::Socks5 { host, port, .. } | ProxyConfig::HttpConnect { host, port, .. } => {
-            let target = format_host_port(host, port);
-            Some(probe_tcp(&target, cancel, local_sig).await?)
-        }
-    };
-
-    if mtproto_probe.as_ref().is_some_and(|p| !p.reachable)
-        || proxy_probe.as_ref().is_some_and(|p| !p.reachable)
-    {
-        report.healthy = false;
-    }
-
-    Ok((
-        report,
-        NetworkProbeSummary {
-            mtproto_endpoint: mtproto_probe,
-            proxy_endpoint: proxy_probe,
-        },
-    ))
+    let probe = probe_tcp(&target, cancel, local_sig).await?;
+    report.healthy &= probe.reachable;
+    *endpoint = Some(probe);
+    Ok((report, probes))
 }
 
 fn append_probe_line(text: &mut String, label: &str, probe: Option<&EndpointProbe>) {

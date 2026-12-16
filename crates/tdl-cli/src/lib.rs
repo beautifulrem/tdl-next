@@ -2,6 +2,7 @@
 
 //! TDL Next modern CLI, inline progress UI (`F27`), and fullscreen TUI launcher (`F28`).
 
+mod cancel;
 pub mod cli;
 mod commands;
 mod config;
@@ -38,19 +39,22 @@ use clap::{ColorChoice, CommandFactory};
 
 use crate::cli::Cli;
 
-/// Returns `true` if `"--no-color"` appears in `args` before `"--"`.
-pub fn has_cli_no_color_flag(args: &[OsString]) -> bool {
+fn args_before_separator(args: &[OsString]) -> impl Iterator<Item = &OsString> {
     args.iter()
         .skip(1)
         .take_while(|arg| arg.as_os_str() != "--")
-        .any(|arg| arg.as_os_str() == "--no-color")
+}
+
+/// Returns `true` if `"--no-color"` appears in `args` before `"--"`.
+pub fn has_cli_no_color_flag(args: &[OsString]) -> bool {
+    args_before_separator(args).any(|arg| arg == "--no-color")
 }
 
 /// Parses `args` and executes the CLI asynchronously, returning a deterministic [`CliExit`].
 pub async fn run_cli_args<I, T>(args: I) -> CliExit
 where
     I: IntoIterator<Item = T>,
-    T: Into<OsString> + Clone,
+    T: Into<OsString>,
 {
     let raw_args: Vec<OsString> = args.into_iter().map(Into::into).collect();
     if raw_args.len() <= 1
@@ -62,18 +66,14 @@ where
     system_proxy::clear();
     // `--json-errors` must be honored even when argument parsing fails, so detect it on the
     // raw argv (before a `--` boundary) rather than on the parsed globals.
-    let parse_json_errors = raw_args
-        .iter()
-        .skip(1)
-        .take_while(|a| a.as_os_str() != "--")
-        .any(|a| a.as_os_str() == "--json-errors" || a.as_os_str() == "--progress-jsonl");
+    let parse_json_errors = args_before_separator(&raw_args)
+        .any(|arg| arg == "--json-errors" || arg == "--progress-jsonl");
     let cli_no_color = has_cli_no_color_flag(&raw_args);
     let out_cfg = OutputConfig::detect(false, false, cli_no_color);
-    let matches = match styled_command(&out_cfg).try_get_matches_from(raw_args) {
-        Ok(m) => m,
-        Err(err) => return handle_clap_error(&err, &out_cfg, parse_json_errors),
-    };
-    let mut cli = match <Cli as clap::FromArgMatches>::from_arg_matches(&matches) {
+    let mut cli = match styled_command(&out_cfg)
+        .try_get_matches_from(raw_args)
+        .and_then(|mut matches| <Cli as clap::FromArgMatches>::from_arg_matches_mut(&mut matches))
+    {
         Ok(c) => c,
         Err(err) => return handle_clap_error(&err, &out_cfg, parse_json_errors),
     };
@@ -114,7 +114,7 @@ where
         }
         Err(err) => report_failure(
             err,
-            commands::interrupted_signal(&sig_num),
+            cancel::interrupted_signal(&sig_num),
             json_errors,
             &out_cfg,
             proxy_endpoint.as_deref(),

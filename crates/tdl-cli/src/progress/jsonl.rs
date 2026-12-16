@@ -31,11 +31,16 @@ fn emit(s: &TaskProgressSnapshot) {
 }
 
 pub(super) fn apply(state: &mut InlineProgressState, event: EngineEvent) {
-    let id = match &event {
-        EngineEvent::TaskAdded { task_id, .. }
-        | EngineEvent::TaskStateChanged { task_id, .. }
-        | EngineEvent::TaskDestinationChanged { task_id, .. } => *task_id,
-        EngineEvent::TransferProgress(s) => s.task_id,
+    let id = match event {
+        EngineEvent::TaskAdded { task_id, .. } | EngineEvent::TaskStateChanged { task_id, .. } => {
+            task_id
+        }
+        EngineEvent::TransferProgress(snap) => {
+            if let Some((snap, true)) = state.record_progress(snap, true) {
+                emit(snap);
+            }
+            return;
+        }
         EngineEvent::RateLimitWait {
             task_id,
             wait_seconds,
@@ -54,7 +59,9 @@ pub(super) fn apply(state: &mut InlineProgressState, event: EngineEvent) {
             let _ = write_plain_stderr(&line.to_string());
             return;
         }
-        EngineEvent::LogNotice { .. } | EngineEvent::Error { .. } => return,
+        EngineEvent::TaskDestinationChanged { .. }
+        | EngineEvent::LogNotice { .. }
+        | EngineEvent::Error { .. } => return,
     };
     // Emit only the accepted snapshot, not a delayed raw event or its freeform message.
     let previous = state.tasks.get(&id).cloned();

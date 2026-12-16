@@ -25,10 +25,10 @@ use tdl_engine::{
     update_check_disabled_by_env,
 };
 
+use crate::cancel::spawn_cancel_watcher;
 use crate::cli::{
     AccountArgs, AccountCommands, ChatArgs, ChatCommands, Commands, TableOutputFormat, UpdateArgs,
 };
-use crate::commands::spawn_cancel_watcher;
 use crate::exit_code::CliExit;
 use crate::output::{OutputConfig, write_stderr_line};
 use crate::prompt::prompt_line_cancellable;
@@ -159,9 +159,7 @@ impl NoticeRun {
                 return None;
             }
             let state = notifier.state();
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs());
+            let now = tdl_core::unix_time().as_secs();
             let pending_at_start = state.pending(notifier.current(), now);
             let check_child = if state.check_due(now) {
                 spawn_check(&app_owned)
@@ -225,9 +223,10 @@ impl NoticeRun {
         match answer.as_deref().map(|a| a.trim().to_ascii_lowercase()) {
             Ok(a) if a == "y" || a == "yes" => self.update(paint, notice).await,
             Ok(a) if a == "n" || a == "no" => {
-                let notifier = self.notifier;
-                let latest = notice.latest.clone();
-                let _ = tokio::task::spawn_blocking(move || notifier.skip(&latest)).await;
+                if let Err(message) = self.notifier.skip_and_confirm(notice.latest.clone()).await {
+                    let _ = write_stderr_line(message);
+                    return;
+                }
                 let _ = write_stderr_line(&paint.ink(
                     &format!(
                         "  Not asking about {} again · tdln update installs it any time",

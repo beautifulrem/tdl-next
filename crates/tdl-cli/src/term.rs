@@ -17,14 +17,9 @@ fn install_panic_hook() {
     PANIC_HOOK_INIT.call_once(|| {
         let prev = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            if RAW_ACTIVE.swap(false, Ordering::AcqRel) {
-                let _ = terminal::disable_raw_mode();
-            }
-            if CURSOR_HIDDEN.swap(false, Ordering::AcqRel) {
-                let mut err = io::stderr().lock();
-                let _ = crossterm::execute!(err, crossterm::cursor::Show);
-                let _ = err.write_all(b"\n");
-                let _ = err.flush();
+            restore_raw_mode();
+            if restore_cursor_if_hidden() {
+                let _ = writeln!(io::stderr());
             }
             prev(info);
         }));
@@ -32,70 +27,55 @@ fn install_panic_hook() {
 }
 
 /// RAII guard that disables raw mode unconditionally on drop and panic.
-pub(crate) struct RawModeGuard {
-    active: bool,
-}
+pub(crate) struct RawModeGuard(());
 
 impl RawModeGuard {
     pub(crate) fn enter() -> std::io::Result<Self> {
         install_panic_hook();
         terminal::enable_raw_mode()?;
         RAW_ACTIVE.store(true, Ordering::Release);
-        Ok(Self { active: true })
+        Ok(Self(()))
     }
 }
 
 impl Drop for RawModeGuard {
     fn drop(&mut self) {
-        if self.active {
-            self.active = false;
-            RAW_ACTIVE.store(false, Ordering::Release);
-            let _ = terminal::disable_raw_mode();
-        }
+        restore_raw_mode();
+    }
+}
+
+fn restore_raw_mode() {
+    if RAW_ACTIVE.swap(false, Ordering::AcqRel) {
+        let _ = terminal::disable_raw_mode();
     }
 }
 
 /// RAII guard that hides the terminal cursor on `stderr` and restores it on drop and panic.
 #[derive(Debug)]
-pub(crate) struct CursorHideGuard {
-    active: bool,
-}
+pub(crate) struct CursorHideGuard(());
 
 impl CursorHideGuard {
-    pub(crate) fn new(is_tty: bool) -> Self {
-        if is_tty {
-            install_panic_hook();
-            CURSOR_HIDDEN.store(true, Ordering::Release);
-            let mut err = io::stderr().lock();
-            let _ = crossterm::execute!(err, crossterm::cursor::Hide);
-            let _ = err.flush();
-        }
-        Self { active: is_tty }
-    }
-
-    /// Shows the cursor again; idempotent, and `Drop` calls it for anything left active.
-    pub(crate) fn show(&mut self) {
-        if self.active {
-            self.active = false;
-            CURSOR_HIDDEN.store(false, Ordering::Release);
-            let mut err = io::stderr().lock();
-            let _ = crossterm::execute!(err, crossterm::cursor::Show);
-            let _ = err.flush();
-        }
+    pub(crate) fn new() -> Self {
+        install_panic_hook();
+        CURSOR_HIDDEN.store(true, Ordering::Release);
+        let mut err = io::stderr().lock();
+        let _ = crossterm::execute!(err, crossterm::cursor::Hide);
+        Self(())
     }
 }
 
 impl Drop for CursorHideGuard {
     fn drop(&mut self) {
-        self.show();
+        restore_cursor_if_hidden();
     }
 }
 
-/// Restores the cursor on `stderr` only if a [`CursorHideGuard`] actually hid it.
-pub(crate) fn restore_cursor_if_hidden() {
-    if CURSOR_HIDDEN.swap(false, Ordering::AcqRel) {
+/// Returns whether a hidden cursor needed restoring.
+pub(crate) fn restore_cursor_if_hidden() -> bool {
+    let hidden = CURSOR_HIDDEN.swap(false, Ordering::AcqRel);
+    if hidden {
         let mut err = io::stderr().lock();
         let _ = crossterm::execute!(err, crossterm::cursor::Show);
-        let _ = err.flush();
     }
+    hidden
 }

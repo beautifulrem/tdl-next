@@ -113,6 +113,24 @@ fn stale_terminal_state_events_do_not_emit_logs() {
     }
 }
 
+fn stream_progress(id: TransferId) -> TaskProgressSnapshot {
+    TaskProgressSnapshot {
+        task_id: id,
+        namespace: tdl_core::Namespace::default(),
+        kind: tdl_core::TransferKind::Download,
+        state: TransferState::Running,
+        bytes_done: 4096,
+        total_bytes: 0,
+        chunks_done: 1,
+        total_chunks: 1,
+        bytes_per_sec: 4096,
+        eta_seconds: None,
+        active_workers: 1,
+        target_workers: 1,
+        updated_at_ms: 100,
+    }
+}
+
 #[test]
 fn completed_unknown_size_task_logs_observed_bytes_not_zero() {
     let mut state = InlineProgressState::default();
@@ -127,24 +145,8 @@ fn completed_unknown_size_task_logs_observed_bytes_not_zero() {
         },
         false,
     );
-    state.apply_event(
-        EngineEvent::TransferProgress(TaskProgressSnapshot {
-            task_id: tid,
-            namespace: tdl_core::Namespace::default(),
-            kind: tdl_core::TransferKind::Download,
-            state: TransferState::Running,
-            bytes_done: 4096,
-            total_bytes: 0,
-            chunks_done: 1,
-            total_chunks: 1,
-            bytes_per_sec: 4096,
-            eta_seconds: None,
-            active_workers: 1,
-            target_workers: 1,
-            updated_at_ms: 100,
-        }),
-        false,
-    );
+    let running = stream_progress(tid);
+    state.apply_event(EngineEvent::TransferProgress(running.clone()), false);
 
     let log = state
         .apply_event(
@@ -168,34 +170,24 @@ fn completed_unknown_size_task_logs_observed_bytes_not_zero() {
     state.reconcile_snapshot(
         vec![
             TaskProgressSnapshot {
-                task_id: tid,
-                namespace: tdl_core::Namespace::default(),
-                kind: tdl_core::TransferKind::Download,
-                state: TransferState::Running,
                 bytes_done: 1024,
-                total_bytes: 0,
-                chunks_done: 1,
-                total_chunks: 1,
                 bytes_per_sec: 1024,
                 eta_seconds: Some(3),
-                active_workers: 1,
-                target_workers: 1,
                 updated_at_ms: 150,
+                ..running.clone()
             },
             TaskProgressSnapshot {
                 task_id: tid_wait,
-                namespace: tdl_core::Namespace::default(),
-                kind: tdl_core::TransferKind::Download,
                 state: TransferState::WaitingRateLimit,
                 bytes_done: 512,
                 total_bytes: 2048,
-                chunks_done: 1,
                 total_chunks: 4,
                 bytes_per_sec: 5000,
                 eta_seconds: Some(9),
                 active_workers: 2,
                 target_workers: 2,
                 updated_at_ms: 250,
+                ..running
             },
         ],
         DcPoolTelemetry::default(),
@@ -204,70 +196,64 @@ fn completed_unknown_size_task_logs_observed_bytes_not_zero() {
     assert_eq!(state.tasks[&tid].total_bytes, 4096);
     assert_eq!(state.tasks[&tid_wait].bytes_per_sec, 0);
     assert_eq!(state.tasks[&tid_wait].eta_seconds, None);
+    assert_eq!(state.tasks[&tid_wait].active_workers, 0);
+    assert_eq!(state.tasks[&tid_wait].target_workers, 2);
+}
 
-    // Stale TransferProgress(Running) arriving after Completed must not regress state,
-    // and final TransferProgress(Completed) with stale speed/eta is normalized.
-    state.apply_event(
-        EngineEvent::TransferProgress(TaskProgressSnapshot {
-            task_id: tid,
-            namespace: tdl_core::Namespace::default(),
-            kind: tdl_core::TransferKind::Download,
-            state: TransferState::Running,
-            bytes_done: 2048,
-            total_bytes: 0,
-            chunks_done: 1,
-            total_chunks: 2,
-            bytes_per_sec: 4096,
-            eta_seconds: Some(2),
-            active_workers: 1,
-            target_workers: 1,
-            updated_at_ms: 199,
-        }),
-        false,
-    );
-    assert_eq!(state.tasks[&tid].state, TransferState::Completed);
-    assert_eq!(state.tasks[&tid].total_bytes, 4096);
-
-    state.apply_event(
-        EngineEvent::TransferProgress(TaskProgressSnapshot {
-            task_id: tid,
-            namespace: tdl_core::Namespace::default(),
-            kind: tdl_core::TransferKind::Download,
+#[test]
+fn stale_progress_cannot_overwrite_completion_or_diagnostics() {
+    let mut state = InlineProgressState::default();
+    let tid = TransferId::new();
+    let running = stream_progress(tid);
+    state.reconcile_snapshot(
+        vec![TaskProgressSnapshot {
             state: TransferState::Completed,
-            bytes_done: 4096,
-            total_bytes: 0,
-            chunks_done: 1,
-            total_chunks: 1,
+            updated_at_ms: 200,
+            ..running.clone()
+        }],
+        DcPoolTelemetry::default(),
+    );
+
+    // A late running event and a final event carrying stale metrics must
+    // both leave a normalized completion.
+    for event in [
+        TaskProgressSnapshot {
+            bytes_done: 2048,
+            total_chunks: 2,
+            eta_seconds: Some(2),
+            updated_at_ms: 199,
+            ..running.clone()
+        },
+        TaskProgressSnapshot {
+            state: TransferState::Completed,
             bytes_per_sec: 8192,
             eta_seconds: Some(1),
             active_workers: 0,
-            target_workers: 1,
             updated_at_ms: 210,
-        }),
-        false,
-    );
-    assert_eq!(state.tasks[&tid].state, TransferState::Completed);
-    assert_eq!(state.tasks[&tid].total_bytes, 4096);
-    assert_eq!(state.tasks[&tid].bytes_per_sec, 0);
-    assert_eq!(state.tasks[&tid].eta_seconds, None);
+            ..running.clone()
+        },
+    ] {
+        state.apply_event(EngineEvent::TransferProgress(event), false);
+        let task = &state.tasks[&tid];
+        assert_eq!(task.state, TransferState::Completed);
+        assert_eq!(task.total_bytes, 4096);
+        assert_eq!(task.bytes_per_sec, 0);
+        assert_eq!(task.eta_seconds, None);
+    }
 
     // Same-ms Running TransferProgress must neither regress Completed nor overwrite last_diag.
     state.last_diag = Some("fresh-diag".to_string());
     state.apply_event(
         EngineEvent::TransferProgress(TaskProgressSnapshot {
-            task_id: tid,
-            namespace: tdl_core::Namespace::default(),
-            kind: tdl_core::TransferKind::Download,
-            state: TransferState::Running,
             bytes_done: 1024,
             total_bytes: 4096,
-            chunks_done: 1,
             total_chunks: 4,
             bytes_per_sec: 9999,
             eta_seconds: Some(4),
             active_workers: 2,
             target_workers: 2,
             updated_at_ms: 210,
+            ..running
         }),
         true,
     );

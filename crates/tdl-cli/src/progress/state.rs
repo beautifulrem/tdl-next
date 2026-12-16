@@ -137,19 +137,8 @@ impl InlineProgressState {
                 }
                 None
             }
-            EngineEvent::TransferProgress(mut snap) => {
-                normalize_snapshot(&mut snap);
-                if self.tasks.get(&snap.task_id).is_some_and(|existing| {
-                    is_stale_transfer_update(
-                        existing.updated_at_ms,
-                        existing.state,
-                        snap.updated_at_ms,
-                        snap.state,
-                        true,
-                    )
-                }) {
-                    return None;
-                }
+            EngineEvent::TransferProgress(snap) => {
+                let (snap, _) = self.record_progress(snap, true)?;
                 if debug {
                     self.last_diag = Some(format!(
                         "debug: chunk={}/{} workers={}/{} rate={}",
@@ -160,7 +149,6 @@ impl InlineProgressState {
                         format_rate(snap.bytes_per_sec),
                     ));
                 }
-                self.tasks.insert(snap.task_id, snap);
                 None
             }
             EngineEvent::RateLimitWait {
@@ -186,6 +174,37 @@ impl InlineProgressState {
                 sanitize_single_line(&message),
                 None,
             )),
+        }
+    }
+
+    /// Reject stale updates. For accepted ones return the normalized snapshot
+    /// and whether it changed, so JSONL can skip duplicates without cloning it.
+    pub(super) fn record_progress(
+        &mut self,
+        mut snap: TaskProgressSnapshot,
+        progress_only: bool,
+    ) -> Option<(&TaskProgressSnapshot, bool)> {
+        use std::collections::btree_map::Entry;
+        snap.normalize_for_state();
+        match self.tasks.entry(snap.task_id) {
+            Entry::Vacant(entry) => Some((entry.insert(snap), true)),
+            Entry::Occupied(mut entry) => {
+                let old = entry.get();
+                if is_stale_transfer_update(
+                    old.updated_at_ms,
+                    old.state,
+                    snap.updated_at_ms,
+                    snap.state,
+                    progress_only,
+                ) {
+                    return None;
+                }
+                let changed = old != &snap;
+                if changed {
+                    entry.insert(snap);
+                }
+                Some((entry.into_mut(), changed))
+            }
         }
     }
 
@@ -254,7 +273,7 @@ impl InlineProgressState {
             }
             snap.state = to;
             snap.updated_at_ms = at_ms;
-            normalize_snapshot(snap);
+            snap.normalize_for_state();
         }
         let name = self
             .labels
@@ -311,20 +330,8 @@ impl InlineProgressState {
             ids.contains(id)
                 || (keep_idle && !t.state.is_active() && t.state != TransferState::Queued)
         });
-        for mut snap in tasks {
-            normalize_snapshot(&mut snap);
-            if self.tasks.get(&snap.task_id).is_some_and(|existing| {
-                is_stale_transfer_update(
-                    existing.updated_at_ms,
-                    existing.state,
-                    snap.updated_at_ms,
-                    snap.state,
-                    false,
-                )
-            }) {
-                continue;
-            }
-            self.tasks.insert(snap.task_id, snap);
+        for snap in tasks {
+            self.record_progress(snap, false);
         }
         self.labels.retain(|id, _| self.tasks.contains_key(id));
         self.total_added = self.tasks.len();
@@ -337,24 +344,6 @@ fn destination_label(path: Option<&std::path::Path>) -> Option<String> {
         .and_then(|s| s.to_str())
         .map(sanitize_single_line)
         .filter(|s| !s.is_empty())
-}
-
-fn normalize_snapshot(snap: &mut TaskProgressSnapshot) {
-    if snap.state == TransferState::Completed {
-        if snap.total_bytes > 0 {
-            snap.bytes_done = snap.total_bytes;
-        } else if snap.bytes_done > 0 {
-            snap.total_bytes = snap.bytes_done;
-        }
-    }
-    if snap.state != TransferState::Running {
-        snap.bytes_per_sec = 0;
-        snap.eta_seconds = None;
-        snap.active_workers = 0;
-    }
-    if !snap.state.is_active() {
-        snap.target_workers = 0;
-    }
 }
 
 #[cfg(test)]

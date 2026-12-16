@@ -4,8 +4,9 @@ use std::sync::atomic::AtomicI32;
 use tdl_core::AppConfig;
 use tdl_engine::{ForwardMode, ForwardOptions, ForwardSummary};
 
+use crate::cancel::OnCancel;
 use crate::cli::{ForwardArgs, ForwardModeArg};
-use crate::commands::{run_bootstrapped_graceful, run_with_inline_progress};
+use crate::commands::{run_bootstrapped, run_with_inline_progress};
 use crate::config::BootstrapPreset;
 use crate::exit_code::{CliError, CliExit};
 use crate::output::{OutputConfig, write_json, write_stdout_line};
@@ -41,23 +42,20 @@ pub(super) async fn run(
         drop_captions: args.drop_captions,
     };
 
+    let submit = |engine: tdl_engine::EngineHandle, _, cancel| async move {
+        Box::pin(engine.submit_forward(opts, cancel)).await
+    };
     let summary = if args.dry_run {
-        run_bootstrapped_graceful(
+        run_bootstrapped(
+            OnCancel::Drain,
             app,
             BootstrapPreset::Preview,
             sig_num,
-            |engine, _, cancel| async move { Box::pin(engine.submit_forward(opts, cancel)).await },
+            submit,
         )
         .await?
     } else {
-        run_with_inline_progress(
-            app,
-            output,
-            sig_num,
-            args.progress_jsonl,
-            |engine, _, cancel| async move { Box::pin(engine.submit_forward(opts, cancel)).await },
-        )
-        .await?
+        run_with_inline_progress(app, output, sig_num, args.progress_jsonl, submit).await?
     };
 
     if output.json || output.jsonl {
