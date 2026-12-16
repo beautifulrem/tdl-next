@@ -110,7 +110,68 @@ fn seed_rich_app(theme: TuiTheme) -> TuiApp {
     let mut app = TuiApp::new(TuiConfig::default(), theme);
     let ns_default = Namespace::default();
     let ns_work = Namespace::new("work").expect("ns");
+    seed_transfers(&mut app, &ns_default);
+    seed_chats(&mut app);
 
+    app.network.pool_telemetry = DcPoolTelemetry {
+        total_lanes: 4,
+        total_in_flight: 2,
+        lanes_per_dc: HashMap::from([(1, 2), (2, 2)]),
+        media_only_dcs: vec![2],
+        active_cooldowns: vec![DcCooldownInfo {
+            dc_id: Some(2),
+            peer_id: None,
+            kind: RateLimitKind::FloodWait,
+            until_ms: 9_999,
+            remaining_seconds: 5,
+        }],
+        app_hints: AppConfigHints {
+            small_queue_max_active_operations_count: 5,
+            large_queue_max_active_operations_count: 2,
+        },
+    };
+    app.network.ntp_offset_ms = Some(-12);
+    app.on_tick();
+
+    app.apply_worker_update(WorkerUpdate::AccountsLoaded {
+        revisions: Default::default(),
+        accounts: vec![
+            AccountSummary {
+                namespace: ns_default.clone(),
+                app_kind: "builtin".to_string(),
+                api_id: Some(15_055_931),
+                home_dc: 1,
+                user_id: Some(10001),
+                username: Some("alice".to_string()),
+                first_name: Some("Alice".to_string()),
+                last_name: None,
+                is_bot: false,
+                updated_at_ms: 1_000,
+            },
+            AccountSummary {
+                namespace: ns_work.clone(),
+                app_kind: "desktop".to_string(),
+                api_id: Some(2040),
+                home_dc: 2,
+                user_id: Some(10002),
+                username: Some("bob".to_string()),
+                first_name: Some("Bob".to_string()),
+                last_name: None,
+                is_bot: false,
+                updated_at_ms: 2_000,
+            },
+        ],
+        namespaces: vec![
+            NamespaceRecord::new(ns_default, "builtin", Some(15_055_931), 1, 1_000),
+            NamespaceRecord::new(ns_work, "desktop", Some(2040), 2, 2_000),
+        ],
+        error: None,
+    });
+
+    app
+}
+
+fn seed_transfers(app: &mut TuiApp, ns_default: &Namespace) {
     // Fixed ids keep the rows' order and labels the same on every run.
     let tid1 = fixed_id(1);
     let tid2 = fixed_id(2);
@@ -179,7 +240,9 @@ fn seed_rich_app(theme: TuiTheme) -> TuiApp {
         completed_at_ms: 1_700_000_500,
         error_summary: None,
     });
+}
 
+fn seed_chats(app: &mut TuiApp) {
     let peer1 = PeerRefData {
         id: 2001,
         kind: PeerIdKind::Channel,
@@ -266,63 +329,6 @@ fn seed_rich_app(theme: TuiTheme) -> TuiApp {
             error: None,
         },
     ];
-
-    app.network.pool_telemetry = DcPoolTelemetry {
-        total_lanes: 4,
-        total_in_flight: 2,
-        lanes_per_dc: HashMap::from([(1, 2), (2, 2)]),
-        media_only_dcs: vec![2],
-        active_cooldowns: vec![DcCooldownInfo {
-            dc_id: Some(2),
-            peer_id: None,
-            kind: RateLimitKind::FloodWait,
-            until_ms: 9_999,
-            remaining_seconds: 5,
-        }],
-        app_hints: AppConfigHints {
-            small_queue_max_active_operations_count: 5,
-            large_queue_max_active_operations_count: 2,
-        },
-    };
-    app.network.ntp_offset_ms = Some(-12);
-    app.on_tick();
-
-    app.apply_worker_update(WorkerUpdate::AccountsLoaded {
-        revisions: Default::default(),
-        accounts: vec![
-            AccountSummary {
-                namespace: ns_default.clone(),
-                app_kind: "builtin".to_string(),
-                api_id: Some(15_055_931),
-                home_dc: 1,
-                user_id: Some(10001),
-                username: Some("alice".to_string()),
-                first_name: Some("Alice".to_string()),
-                last_name: None,
-                is_bot: false,
-                updated_at_ms: 1_000,
-            },
-            AccountSummary {
-                namespace: ns_work.clone(),
-                app_kind: "desktop".to_string(),
-                api_id: Some(2040),
-                home_dc: 2,
-                user_id: Some(10002),
-                username: Some("bob".to_string()),
-                first_name: Some("Bob".to_string()),
-                last_name: None,
-                is_bot: false,
-                updated_at_ms: 2_000,
-            },
-        ],
-        namespaces: vec![
-            NamespaceRecord::new(ns_default, "builtin", Some(15_055_931), 1, 1_000),
-            NamespaceRecord::new(ns_work, "desktop", Some(2040), 2, 2_000),
-        ],
-        error: None,
-    });
-
-    app
 }
 
 #[test]
@@ -330,33 +336,35 @@ fn all_six_views_render_distinctly_and_resize_cjk_safely() {
     let sizes = [(24, 10), (30, 12), (44, 18), (48, 20), (80, 24), (160, 48)];
     let mut app = seed_rich_app(TuiTheme::from_mode(TuiColorMode::Color));
 
-    let mut frames_at_100x30 = Vec::new();
+    let mut frames_at_100x30 = std::collections::HashSet::new();
     for view in TuiView::ALL {
         app.set_view(view);
-        let backend = TestBackend::new(100, 30);
-        let mut terminal = Terminal::new(backend).expect("terminal");
-        terminal.draw(|f| render(f, &mut app)).expect("draw");
-        let text = buffer_lines(terminal.backend().buffer()).join("\n");
+        let text = screen(&mut app, (100, 30)).join("\n");
         assert!(text.contains(view.title()));
-        frames_at_100x30.push(text);
+        assert!(frames_at_100x30.insert(text), "duplicate view {view:?}");
     }
-    let unique: std::collections::HashSet<&String> = frames_at_100x30.iter().collect();
-    assert_eq!(unique.len(), 6);
+    assert_eq!(frames_at_100x30.len(), 6);
 
     for (w, h) in sizes {
         for view in TuiView::ALL {
             app.set_view(view);
-            let backend = TestBackend::new(w, h);
-            let mut terminal = Terminal::new(backend).expect("terminal");
-            terminal.draw(|f| render(f, &mut app)).expect("draw");
-            assert_layout_invariants(terminal.backend().buffer(), view);
+            assert_layout_invariants(&draw(&mut app, (w, h)), view);
         }
     }
 
     // Ultra-tiny boundary must never panic or underflow.
-    let tiny_backend = TestBackend::new(3, 2);
-    let mut tiny_term = Terminal::new(tiny_backend).expect("tiny");
-    tiny_term.draw(|f| render(f, &mut app)).expect("draw tiny");
+    draw(&mut app, (3, 2));
+}
+
+#[test]
+fn disabling_truecolor_restores_the_original_theme_for_every_mode() {
+    for mode in [TuiColorMode::Color, TuiColorMode::Mono] {
+        let theme = TuiTheme::from_mode(mode);
+        assert_eq!(
+            theme.clone().with_truecolor(true).with_truecolor(false),
+            theme
+        );
+    }
 }
 
 #[test]
@@ -371,10 +379,7 @@ fn no_color_mono_emits_zero_colors_and_color_mode_never_paints_backgrounds() {
     let mut app = seed_rich_app(mono_theme);
     for view in TuiView::ALL {
         app.set_view(view);
-        let backend = TestBackend::new(90, 26);
-        let mut terminal = Terminal::new(backend).expect("terminal");
-        terminal.draw(|f| render(f, &mut app)).expect("draw");
-        for cell in &terminal.backend().buffer().content {
+        for cell in &draw(&mut app, (90, 26)).content {
             assert_eq!(
                 cell.fg,
                 Color::Reset,
@@ -390,10 +395,7 @@ fn no_color_mono_emits_zero_colors_and_color_mode_never_paints_backgrounds() {
 
     // Help overlay under Mono must also emit zero colors.
     app.show_help = true;
-    let backend = TestBackend::new(90, 26);
-    let mut terminal = Terminal::new(backend).expect("terminal");
-    terminal.draw(|f| render(f, &mut app)).expect("draw help");
-    for cell in &terminal.backend().buffer().content {
+    for cell in &draw(&mut app, (90, 26)).content {
         assert_eq!(cell.fg, Color::Reset);
         assert_eq!(cell.bg, Color::Reset);
     }
@@ -409,10 +411,7 @@ fn no_color_mono_emits_zero_colors_and_color_mode_never_paints_backgrounds() {
     let mut ansi_app = seed_rich_app(ansi_theme);
     for view in TuiView::ALL {
         ansi_app.set_view(view);
-        let backend = TestBackend::new(90, 26);
-        let mut terminal = Terminal::new(backend).expect("terminal");
-        terminal.draw(|f| render(f, &mut ansi_app)).expect("draw");
-        for cell in &terminal.backend().buffer().content {
+        for cell in &draw(&mut ansi_app, (90, 26)).content {
             assert!(!matches!(cell.fg, Color::Indexed(_) | Color::Rgb(_, _, _)));
             assert_eq!(cell.bg, Color::Reset, "painted background on {view:?}");
         }
@@ -459,11 +458,9 @@ fn bidi_controls_and_zwj_emoji_are_safe_in_rendered_buffers() {
     for (w, h) in [(24, 10), (30, 12), (48, 20), (80, 24), (160, 40)] {
         for view in TuiView::ALL {
             app.set_view(view);
-            let backend = TestBackend::new(w, h);
-            let mut terminal = Terminal::new(backend).expect("term");
-            terminal.draw(|f| render(f, &mut app)).expect("draw");
-            assert_layout_invariants(terminal.backend().buffer(), view);
-            for cell in &terminal.backend().buffer().content {
+            let frame = draw(&mut app, (w, h));
+            assert_layout_invariants(&frame, view);
+            for cell in &frame.content {
                 for ch in cell.symbol().chars() {
                     assert!(
                         !matches!(
@@ -478,7 +475,7 @@ fn bidi_controls_and_zwj_emoji_are_safe_in_rendered_buffers() {
                     );
                 }
             }
-            let rendered = buffer_lines(terminal.backend().buffer()).join("\n");
+            let rendered = buffer_lines(&frame).join("\n");
             assert!(
                 !rendered.contains("\u{200D}…"),
                 "dangling ZWJ ellipsis leaked at {w}x{h} view {view:?}: {rendered}"
@@ -498,15 +495,10 @@ fn network_view_scrolling_reaches_bottom_empty_and_populated() {
     app.network.error = Some("offline warning".to_string());
     assert_eq!(app.network_line_count(), 3);
 
-    // Height 9 (< 12 so no sparkline, inner_h = 5 with header+footer, or let's use height=6 without footer -> inner_h = 3; wait: 2 rows header+body border -> inner_h = 2)
-    let backend = TestBackend::new(60, 6);
-    let mut terminal = Terminal::new(backend).expect("term");
+    // Keep the last line outside the initial viewport.
     app.handle_key(key(KeyCode::Char('G')));
     assert_eq!(app.network.selected, 2);
-    terminal
-        .draw(|f| render(f, &mut app))
-        .expect("draw net empty");
-    let frame_text = buffer_lines(terminal.backend().buffer()).join("\n");
+    let frame_text = screen(&mut app, (60, 6)).join("\n");
     assert!(
         frame_text.contains("Warning  offline warning"),
         "expected bottom diagnostic row visible on G: {frame_text}"
@@ -529,12 +521,7 @@ fn network_view_scrolling_reaches_bottom_empty_and_populated() {
     rich.handle_key(key(KeyCode::Char('G')));
     assert_eq!(rich.network.selected, 5);
 
-    let backend2 = TestBackend::new(80, 10);
-    let mut terminal2 = Terminal::new(backend2).expect("term2");
-    terminal2
-        .draw(|f| render(f, &mut rich))
-        .expect("draw net populated");
-    let pop_text = buffer_lines(terminal2.backend().buffer()).join("\n");
+    let pop_text = screen(&mut rich, (80, 10)).join("\n");
     assert!(
         pop_text.contains("flood wait 15s"),
         "expected bottom RateLimit row visible on G: {pop_text}"
@@ -556,10 +543,7 @@ fn qr_modal_renders_scannable_qr_and_countdown() {
         expires_unix: now + 30,
         status: "Waiting for scan".to_string(),
     });
-    let backend = TestBackend::new(100, 45);
-    let mut terminal = Terminal::new(backend).expect("term");
-    terminal.draw(|f| render(f, &mut app)).expect("draw");
-    let text = buffer_lines(terminal.backend().buffer()).join("\n");
+    let text = screen(&mut app, (100, 45)).join("\n");
     assert!(
         text.contains('▀') || text.contains('▄') || text.contains('█'),
         "no QR blocks: {text}"
@@ -576,8 +560,6 @@ fn tdata_modal_error_banner_wraps_instead_of_truncating() {
     use tdl_tui::StatusBanner;
 
     let mut app = seed_rich_app(TuiTheme::from_mode(TuiColorMode::Color));
-    let backend = TestBackend::new(100, 30);
-    let mut terminal = Terminal::new(backend).expect("terminal");
 
     app.handle_key(key(KeyCode::Char('6')));
     clear_active_profile(&mut app);
@@ -596,10 +578,7 @@ fn tdata_modal_error_banner_wraps_instead_of_truncating() {
         message: long_err.to_string(),
     });
 
-    terminal
-        .draw(|f| render(f, &mut app))
-        .expect("draw tdata modal with error");
-    let lines = buffer_lines(terminal.backend().buffer());
+    let lines = screen(&mut app, (100, 30));
     let joined = lines.join("\n");
 
     // The tail of the message must be visible — before the fix it was truncated away.

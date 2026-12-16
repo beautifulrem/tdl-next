@@ -2,10 +2,7 @@ use super::*;
 
 #[test]
 fn auth_failed_clears_modal_input_and_sets_single_banner() {
-    let mut app = TuiApp::new(
-        TuiConfig::default(),
-        TuiTheme::from_mode(TuiColorMode::Mono),
-    );
+    let mut app = mono_app();
     let token = tdl_protocol::CodeToken {
         phone: "+1000".to_string(),
         phone_code_hash: "h".to_string(),
@@ -77,10 +74,7 @@ fn auth_failed_clears_modal_input_and_sets_single_banner() {
 
 #[test]
 fn tdata_inspection_is_invalidated_on_edit_paste_and_auth_failure() {
-    let mut app = TuiApp::new(
-        TuiConfig::default(),
-        TuiTheme::from_mode(TuiColorMode::Mono),
-    );
+    let mut app = mono_app();
     let sample_inspection = || tdl_engine::TdataInspection {
         tdata_dir: std::path::PathBuf::from("/tmp/tdata"),
         accounts: vec![tdl_engine::TdataAccountSummary {
@@ -140,10 +134,7 @@ fn tdata_inspection_is_invalidated_on_edit_paste_and_auth_failure() {
 
 #[test]
 fn a_failed_earlier_switch_does_not_revert_a_later_one() {
-    let mut app = TuiApp::new(
-        TuiConfig::default(),
-        TuiTheme::from_mode(TuiColorMode::Mono),
-    );
+    let mut app = mono_app();
     let first = app.active_namespace.clone();
     let b = Namespace::new("b").expect("namespace");
     let c = Namespace::new("c").expect("namespace");
@@ -182,10 +173,7 @@ fn a_failed_earlier_switch_does_not_revert_a_later_one() {
 
 #[test]
 fn the_engine_being_replaced_cannot_reach_the_new_account() {
-    let mut app = TuiApp::new(
-        TuiConfig::default(),
-        TuiTheme::from_mode(TuiColorMode::Mono),
-    );
+    let mut app = mono_app();
     app.switch_namespace(Namespace::new("b").expect("namespace"));
     let banner = app.status.clone();
     app.apply_engine_event(EngineEvent::LogNotice {
@@ -287,10 +275,7 @@ fn namespaced_updates(ns: &Namespace) -> Vec<WorkerUpdate> {
 /// An app mid-switch with a phone dialog waiting, so every namespaced update that is
 /// applied leaves a visible trace.
 fn app_awaiting_switch_and_code() -> TuiApp {
-    let mut app = TuiApp::new(
-        TuiConfig::default(),
-        TuiTheme::from_mode(TuiColorMode::Mono),
-    );
+    let mut app = mono_app();
     app.accounts.switching_from = Some(Namespace::new("previous").expect("namespace"));
     app.auth.modal = Some(AuthModal::PhoneInput {
         phone: "+1000".to_string(),
@@ -336,10 +321,7 @@ fn tdata_inspect_and_qr_progress_clear_stale_auth_error_banner() {
     let ns = Namespace::default();
 
     // TdataInspected clears a stale error from a previous failed inspect/import attempt.
-    let mut app = TuiApp::new(
-        TuiConfig::default(),
-        TuiTheme::from_mode(TuiColorMode::Mono),
-    );
+    let mut app = mono_app();
     app.auth.modal = Some(AuthModal::TdataImport {
         path: "/tmp/tdata".to_string(),
         passcode: Redacted::new(String::new()),
@@ -393,10 +375,7 @@ fn tdata_inspect_and_qr_progress_clear_stale_auth_error_banner() {
 #[test]
 fn logout_failed_and_tdata_imported_clear_quiesced_loading_flags() {
     let ns = Namespace::default();
-    let mut app = TuiApp::new(
-        TuiConfig::default(),
-        TuiTheme::from_mode(TuiColorMode::Mono),
-    );
+    let mut app = mono_app();
     app.chats.dialogs_loading = true;
     app.chats.dialogs.push(ChatEntry {
         dialog: tdl_protocol::DialogSummary {

@@ -1,7 +1,7 @@
 //! The worker's side of release notices: the startup check and installing a release.
 
-use tdl_core::AppConfig;
-use tdl_engine::{CancelToken, UpdateNotice, UpdateNotifier, UpdateOptions, UpdateRoute};
+use super::Worker;
+use tdl_engine::{CancelToken, UpdateNotifier, UpdateOptions, UpdateRoute};
 use tokio::sync::mpsc;
 
 use crate::state::{UpdateOffer, WorkerUpdate};
@@ -22,96 +22,134 @@ pub(super) async fn offer_update(
     tx: mpsc::Sender<WorkerUpdate>,
     cancel: CancelToken,
 ) {
-    if let Some(notice) = run_blocking_notifier(&notifier, |n| n.pending())
-        .await
-        .flatten()
-    {
-        send_offer(&notifier, &notice, &tx).await;
-    }
-    if !notifier.refresh_if_due(&cancel).await {
-        return;
-    }
-    if let Some(notice) = run_blocking_notifier(&notifier, |n| n.pending())
-        .await
-        .flatten()
-    {
-        send_offer(&notifier, &notice, &tx).await;
+    send_offer(&notifier, &tx, &cancel).await;
+    if !tx.is_closed() && notifier.refresh_if_due(&cancel).await {
+        send_offer(&notifier, &tx, &cancel).await;
     }
 }
 
 async fn send_offer(
     notifier: &UpdateNotifier,
-    notice: &UpdateNotice,
     tx: &mpsc::Sender<WorkerUpdate>,
+    cancel: &CancelToken,
 ) {
-    let command = match notifier.route(notice) {
+    if cancel.is_cancelled() || tx.is_closed() {
+        return;
+    }
+    let Some(notice) = run_blocking_notifier(notifier, |n| n.pending())
+        .await
+        .flatten()
+    else {
+        return;
+    };
+    let command = match notifier.route(&notice) {
         UpdateRoute::SelfUpdate => None,
         UpdateRoute::Command(cmd) => Some(cmd),
         UpdateRoute::Silent => return,
     };
-    let offer = UpdateOffer {
-        current: notice.current.clone(),
-        latest: notice.latest.clone(),
-        release_url: notice.release_url(),
-        installed_with: notifier.channel().label(),
-        command,
+    let permit = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return,
+        permit = tx.clone().reserve_owned() => match permit {
+            Ok(permit) => permit,
+            Err(_) => return,
+        },
     };
-    // A closed or full UI queue must not consume the daily reminder.
-    let Ok(permit) = tx.reserve().await else {
-        return;
-    };
-    let expected = notice.clone();
-    if run_blocking_notifier(notifier, move |n| n.claim_notice(&expected)).await == Some(true) {
-        permit.send(WorkerUpdate::UpdateAvailable(offer));
+    // Claim and enqueue in the same task so dropping the async waiter cannot
+    // consume a reminder between these two steps.
+    let cancel = cancel.clone();
+    let tx = tx.clone();
+    run_blocking_notifier(notifier, move |n| {
+        if !cancel.is_cancelled() && !tx.is_closed() && n.claim_notice(&notice) {
+            permit.send(WorkerUpdate::UpdateAvailable(UpdateOffer {
+                release_url: notice.release_url(),
+                current: notice.current,
+                latest: notice.latest,
+                installed_with: n.channel().label(),
+                command,
+            }));
+        }
+    })
+    .await;
+}
+
+impl Worker {
+    pub(super) fn skip_update(&mut self, version: String) {
+        let notifier = self.update_notifier.clone();
+        let tx = self.ctx.tx.clone();
+        self.update_tasks.spawn(async move {
+            let result = match notifier {
+                Some(n) => n.skip_and_confirm(version.clone()).await,
+                None => Err("Release notices are unavailable in this session"),
+            };
+            let _ = tx
+                .send(WorkerUpdate::UpdateSkipFinished { version, result })
+                .await;
+        });
+    }
+
+    pub(super) fn install_update(&mut self, version: String) {
+        let notifier = self.update_notifier.clone();
+        let tx = self.ctx.tx.clone();
+        let cancel = self.cancel.child_token();
+        self.update_tasks.spawn(async move {
+            let update = match install(notifier, &version, &cancel).await {
+                Ok(()) => WorkerUpdate::UpdateInstalled { version },
+                Err(message) => WorkerUpdate::UpdateFailed { version, message },
+            };
+            let _ = tx.send(update).await;
+        });
     }
 }
 
-/// Downloads, verifies and swaps in release `version`, then reports how it went. The swap
-/// itself is a rename, so stopping part way leaves the running binary as it was.
-pub(super) async fn install_update(
-    app: AppConfig,
-    current: String,
-    version: String,
-    tx: mpsc::Sender<WorkerUpdate>,
-    cancel: CancelToken,
-) {
+/// Only install the offered version, and only for a self-managed binary.
+async fn install(
+    notifier: Option<UpdateNotifier>,
+    version: &str,
+    cancel: &CancelToken,
+) -> Result<(), String> {
+    let notifier = notifier.ok_or("self-update is unavailable in this session")?;
+    if notifier.channel().route(version) != UpdateRoute::SelfUpdate {
+        return Err(
+            "this installation is managed externally; update via its package manager".into(),
+        );
+    }
     let opts = UpdateOptions {
-        // Pin the offered tag so the release cannot move between the offer and the install.
-        target_version: Some(version.clone()),
-        current_version: Some(current),
+        target_version: Some(version.to_string()),
+        current_version: Some(notifier.current().to_string()),
         ..UpdateOptions::default()
     };
-    let upd = match tdl_engine::apply_update(&app, opts, &cancel).await {
-        Ok(res) if res.updated => WorkerUpdate::UpdateInstalled { version },
-        Ok(res) => WorkerUpdate::UpdateFailed {
-            version,
-            message: format!(
-                "nothing to install: this binary is already {}",
-                res.check.current_version
-            ),
-        },
-        Err(err) => WorkerUpdate::UpdateFailed {
-            version,
-            message: err.to_string(),
-        },
-    };
-    let _ = tx.send(upd).await;
+    let result = tdl_engine::apply_update(notifier.app(), opts, cancel)
+        .await
+        .map_err(|err| err.to_string())?;
+    if result.updated {
+        Ok(())
+    } else {
+        Err(format!(
+            "nothing to install: this binary is already {}",
+            result.check.current_version
+        ))
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::time::{SystemTime, UNIX_EPOCH};
-
     use tdl_core::AppConfig;
     use tdl_engine::{InstallChannel, NOTICE_STATE_FILE, NoticeState};
     use tdl_testkit::MockUpdateServer;
 
     use super::*;
 
-    fn now() -> u64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs())
+    #[tokio::test]
+    async fn installation_requires_an_available_self_managed_notifier() {
+        let cancel = CancelToken::new();
+        let absent = install(None, "0.2.0", &cancel).await.expect_err("disabled");
+        assert!(absent.contains("unavailable"));
+        let cargo = UpdateNotifier::new(AppConfig::default(), "0.1.6", InstallChannel::Cargo);
+        let managed = install(Some(cargo), "0.2.0", &cancel)
+            .await
+            .expect_err("managed");
+        assert!(managed.contains("package manager"));
     }
 
     fn offers(rx: &mut mpsc::Receiver<WorkerUpdate>) -> Vec<UpdateOffer> {
@@ -138,7 +176,7 @@ mod tests {
             ..AppConfig::default()
         };
         NoticeState {
-            checked_at: now() - 2 * 86_400,
+            checked_at: tdl_core::unix_time().as_secs() - 2 * 86_400,
             latest: Some("0.1.7".to_string()),
             ..NoticeState::default()
         }
@@ -184,22 +222,47 @@ mod tests {
         };
         let notifier = UpdateNotifier::new(app, "0.1.6", InstallChannel::Standalone);
         NoticeState {
-            checked_at: now(),
+            checked_at: tdl_core::unix_time().as_secs(),
             latest: Some("0.1.7".into()),
             ..Default::default()
         }
         .save(notifier.state_path())
         .expect("seed cache");
-        let notice = notifier.pending().expect("pending");
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        let (canceled, mut rx) = mpsc::channel(1);
+        offer_update(notifier.clone(), canceled, cancel.clone()).await;
+        assert!(
+            offers(&mut rx).is_empty(),
+            "a canceled session must not show a reminder"
+        );
+        assert!(notifier.pending().is_some());
+
+        let (full, _rx) = mpsc::channel(1);
+        let _slot = full.try_reserve().expect("fill queue");
+        let cancel = CancelToken::new();
+        let offer = send_offer(&notifier, &full, &cancel);
+        tokio::pin!(offer);
+        tokio::select! {
+            biased;
+            () = &mut offer => panic!("full channel accepted an offer"),
+            () = tokio::task::yield_now() => cancel.cancel(),
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(1), offer)
+            .await
+            .expect("full queue must not block shutdown");
+        assert!(notifier.pending().is_some());
+
+        let cancel = CancelToken::new();
         let (closed, rx) = mpsc::channel(1);
         drop(rx);
-        send_offer(&notifier, &notice, &closed).await;
+        send_offer(&notifier, &closed, &cancel).await;
         assert!(notifier.pending().is_some());
 
         let (tx, mut rx) = mpsc::channel(2);
         tokio::join!(
-            send_offer(&notifier, &notice, &tx),
-            send_offer(&notifier, &notice, &tx)
+            send_offer(&notifier, &tx, &cancel),
+            send_offer(&notifier, &tx, &cancel)
         );
         assert_eq!(offers(&mut rx).len(), 1);
         assert!(notifier.pending().is_none());
@@ -210,7 +273,7 @@ mod tests {
     async fn release_binaries_are_offered_the_install_itself() {
         let tmp = tempfile::tempdir().expect("tempdir");
         NoticeState {
-            checked_at: now(),
+            checked_at: tdl_core::unix_time().as_secs(),
             latest: Some("0.1.7".to_string()),
             ..NoticeState::default()
         }

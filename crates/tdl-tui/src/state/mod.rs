@@ -44,6 +44,8 @@ pub struct TuiApp {
     pub status: Option<StatusBanner>,
     /// A newer release on offer; it outlives account switches.
     pub update: Option<UpdateState>,
+    /// Keep the original offer for a retry until the preference is on disk.
+    pub(crate) pending_skip: Option<UpdateState>,
     /// The update dialog is open.
     pub show_update: bool,
     /// The info toast on screen and the tick it appeared on.
@@ -81,6 +83,7 @@ impl TuiApp {
             filter_query: String::new(),
             status: None,
             update: None,
+            pending_skip: None,
             show_update: false,
             toast: None,
             auth: AuthState::default(),
@@ -161,7 +164,13 @@ impl TuiApp {
     }
 
     pub(crate) fn command_not_sent(&mut self, command: UiCommand, worker_closed: bool) {
+        let error = if worker_closed {
+            "Worker disconnected; restart the TUI to retry"
+        } else {
+            "Worker queue busy; please retry action"
+        };
         match command {
+            UiCommand::SkipUpdate { version } => return self.finish_skip(&version, Err(error)),
             UiCommand::SwitchNamespace(_) => {
                 self.namespace_switch_not_sent();
                 if !worker_closed {
@@ -189,14 +198,7 @@ impl TuiApp {
             }
             _ => {}
         }
-        self.set_status(
-            true,
-            if worker_closed {
-                "Worker disconnected; restart the TUI to retry"
-            } else {
-                "Worker queue busy; please retry action"
-            },
-        );
+        self.set_status(true, error);
     }
 
     /// Undoes [`Self::switch_namespace`] when its command never reached the worker, which
@@ -336,6 +338,7 @@ impl TuiApp {
                 WorkerUpdate::SessionOpened { .. }
                     | WorkerUpdate::NamespaceSwitchFailed { .. }
                     | WorkerUpdate::UpdateAvailable(_)
+                    | WorkerUpdate::UpdateSkipFinished { .. }
                     | WorkerUpdate::UpdateInstalled { .. }
                     | WorkerUpdate::UpdateFailed { .. }
             )
@@ -380,6 +383,20 @@ impl TuiApp {
                 summary.namespace, summary.remote_logged_out, summary.local_purged
             ),
         );
+    }
+
+    fn finish_skip(&mut self, version: &str, result: Result<(), &str>) {
+        let Some(offer) = self.pending_skip.take_if(|u| u.offer.latest == version) else {
+            return;
+        };
+        match result {
+            Ok(()) => self.set_status(false, &format!("Not offering tdln {version} again")),
+            Err(message) => {
+                // A newer release may have arrived while the file was being written.
+                self.update.get_or_insert(offer);
+                self.set_status(true, message);
+            }
+        }
     }
 
     fn finish_update(&mut self, version: &str, phase: UpdatePhase) {
@@ -492,6 +509,9 @@ impl TuiApp {
                 self.set_status(is_error, &message);
             }
             WorkerUpdate::UpdateAvailable(offer) => self.offer_update(offer),
+            WorkerUpdate::UpdateSkipFinished { version, result } => {
+                self.finish_skip(&version, result)
+            }
             WorkerUpdate::UpdateInstalled { version } => {
                 self.finish_update(&version, UpdatePhase::Installed)
             }
@@ -509,7 +529,13 @@ impl TuiApp {
             .update
             .as_ref()
             .is_some_and(|u| matches!(u.phase, UpdatePhase::Installing | UpdatePhase::Installed));
-        if busy || self.update.as_ref().is_some_and(|u| u.offer == offer) {
+        if busy
+            || self.update.as_ref().is_some_and(|u| u.offer == offer)
+            || self
+                .pending_skip
+                .as_ref()
+                .is_some_and(|u| u.offer.latest == offer.latest)
+        {
             return;
         }
         self.update = Some(UpdateState {

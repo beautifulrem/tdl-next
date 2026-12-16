@@ -18,21 +18,18 @@ impl TuiApp {
         id
     }
 
-    fn is_auth_reply_current(&self, req_id: u64) -> bool {
-        self.auth.pending == Some(req_id) || (req_id != 0 && self.auth.qr_poll_token == req_id)
+    fn take_pending_auth(&mut self, req_id: u64) -> bool {
+        self.auth.pending.take_if(|id| *id == req_id).is_some()
     }
 
-    fn settle_auth_req(&mut self, req_id: u64) {
-        if self.auth.pending == Some(req_id) {
-            self.auth.pending = None;
-        }
+    fn accept_auth_reply(&mut self, req_id: u64) -> bool {
+        self.take_pending_auth(req_id) || (req_id != 0 && self.auth.qr_poll_token == req_id)
     }
 
     pub(super) fn apply_auth_failed(&mut self, req_id: u64, message: String) {
-        if !self.is_auth_reply_current(req_id) {
+        if !self.accept_auth_reply(req_id) {
             return;
         }
-        self.settle_auth_req(req_id);
         match &mut self.auth.modal {
             Some(AuthModal::CodeInput { code, .. }) => code.zeroize(),
             Some(AuthModal::PasswordInput { password, .. }) => password.zeroize(),
@@ -52,11 +49,9 @@ impl TuiApp {
     }
 
     pub(super) fn apply_auth_code_sent(&mut self, req_id: u64, token: CodeToken) {
-        if self.auth.pending != Some(req_id) {
-            return;
-        }
-        self.settle_auth_req(req_id);
-        if matches!(self.auth.modal, Some(AuthModal::PhoneInput { .. })) {
+        if self.take_pending_auth(req_id)
+            && matches!(self.auth.modal, Some(AuthModal::PhoneInput { .. }))
+        {
             self.auth_input_required(
                 AuthModal::CodeInput {
                     token,
@@ -72,19 +67,23 @@ impl TuiApp {
         req_id: u64,
         challenge: tdl_engine::TwoFactorChallenge,
     ) {
-        if self.auth.pending != Some(req_id) {
-            return;
+        if self.take_pending_auth(req_id)
+            && matches!(self.auth.modal, Some(AuthModal::CodeInput { .. }))
+        {
+            self.prompt_for_password(challenge);
         }
-        self.settle_auth_req(req_id);
-        if matches!(self.auth.modal, Some(AuthModal::CodeInput { .. })) {
-            self.auth_input_required(
-                AuthModal::PasswordInput {
-                    challenge,
-                    password: Redacted::new(String::with_capacity(128)),
-                },
-                "2FA password required",
-            );
-        }
+    }
+
+    fn prompt_for_password(&mut self, challenge: tdl_engine::TwoFactorChallenge) {
+        self.auth.qr_poll_token = 0;
+        self.auth.qr_cache = None;
+        self.auth_input_required(
+            AuthModal::PasswordInput {
+                challenge,
+                password: Redacted::new(String::with_capacity(128)),
+            },
+            "2FA password required",
+        );
     }
 
     pub(crate) fn clear_auth_modal(&mut self) {
@@ -106,10 +105,9 @@ impl TuiApp {
     }
 
     pub(super) fn apply_auth_completed(&mut self, req_id: u64, info: AuthSessionInfo) {
-        if !self.is_auth_reply_current(req_id) {
+        if !self.accept_auth_reply(req_id) {
             return;
         }
-        self.settle_auth_req(req_id);
         self.finish_active_auth(
             &info.namespace,
             &format!(
@@ -120,15 +118,12 @@ impl TuiApp {
     }
 
     pub(super) fn apply_tdata_inspected(&mut self, req_id: u64, inspection: TdataInspection) {
-        if self.auth.pending != Some(req_id) {
-            return;
-        }
-        self.auth.pending = None;
-        if let Some(AuthModal::TdataImport {
-            inspection: slot,
-            selected_account,
-            ..
-        }) = self.auth.modal.as_mut()
+        if self.take_pending_auth(req_id)
+            && let Some(AuthModal::TdataImport {
+                inspection: slot,
+                selected_account,
+                ..
+            }) = self.auth.modal.as_mut()
         {
             *slot = Some(inspection);
             *selected_account = 0;
@@ -137,10 +132,9 @@ impl TuiApp {
     }
 
     pub(super) fn apply_tdata_imported(&mut self, req_id: u64, outcome: TdataImportOutcome) {
-        if !self.is_auth_reply_current(req_id) {
+        if !self.accept_auth_reply(req_id) {
             return;
         }
-        self.settle_auth_req(req_id);
         self.finish_active_auth(
             &outcome.session.namespace,
             &format!(
@@ -152,12 +146,11 @@ impl TuiApp {
 
     /// Drives the QR dialog. A token or 2FA step for a closed or superseded dialog is dropped.
     pub(super) fn apply_qr_step(&mut self, req_id: u64, step: QrStepOutcome) {
+        if !self.accept_auth_reply(req_id) {
+            return;
+        }
         match step {
             QrStepOutcome::Success(info) => {
-                if !self.is_auth_reply_current(req_id) {
-                    return;
-                }
-                self.settle_auth_req(req_id);
                 self.finish_active_auth(
                     &info.namespace,
                     &format!(
@@ -166,13 +159,11 @@ impl TuiApp {
                     ),
                 );
             }
+            _ if !matches!(self.auth.modal, Some(AuthModal::QrLogin { .. })) => {}
             QrStepOutcome::Token {
                 login_url,
                 expires_unix,
             } => {
-                if !self.accept_qr_modal_reply(req_id) {
-                    return;
-                }
                 self.show_help = false;
                 self.clear_error_status();
                 self.auth.modal = Some(AuthModal::QrLogin {
@@ -181,29 +172,8 @@ impl TuiApp {
                     status: "Waiting for scan (press Enter to poll, Esc to cancel)".to_string(),
                 });
             }
-            QrStepOutcome::PasswordRequired(challenge) => {
-                if !self.accept_qr_modal_reply(req_id) {
-                    return;
-                }
-                self.auth.qr_poll_token = 0;
-                self.auth.qr_cache = None;
-                self.auth_input_required(
-                    AuthModal::PasswordInput {
-                        challenge,
-                        password: Redacted::new(String::with_capacity(128)),
-                    },
-                    "2FA password required",
-                );
-            }
+            QrStepOutcome::PasswordRequired(challenge) => self.prompt_for_password(challenge),
         }
-    }
-
-    fn accept_qr_modal_reply(&mut self, req_id: u64) -> bool {
-        if !self.is_auth_reply_current(req_id) {
-            return false;
-        }
-        self.settle_auth_req(req_id);
-        matches!(self.auth.modal, Some(AuthModal::QrLogin { .. }))
     }
 
     fn clear_error_status(&mut self) {

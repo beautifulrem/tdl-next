@@ -1,9 +1,10 @@
 use std::io::{self, BufWriter, IsTerminal, Stdout, Write};
 use std::sync::Once;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use crossterm::event::{
-    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -17,6 +18,75 @@ use crate::error::TuiError;
 static PANIC_HOOK_ONCE: Once = Once::new();
 static PANIC_RESTORE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PANIC_MOUSE_ENABLED: AtomicBool = AtomicBool::new(false);
+
+type Events = tokio::sync::mpsc::Receiver<io::Result<Event>>;
+
+pub(super) struct InputThread(Option<std::thread::JoinHandle<()>>);
+
+// A dead TTY can leave crossterm blocked in poll even when given a timeout.
+// Detach only in that case, so terminal restoration cannot hang on exit.
+const JOIN_LIMIT: Duration = Duration::from_millis(250);
+const JOIN_POLL: Duration = Duration::from_millis(2);
+
+impl InputThread {
+    pub(super) fn start() -> io::Result<(Self, Events)> {
+        let (tx, rx) = tokio::sync::mpsc::channel(128);
+        let handle = std::thread::Builder::new()
+            .name("tdln-tui-input".into())
+            .spawn(move || {
+                while !tx.is_closed() {
+                    let event = match crossterm::event::poll(Duration::from_millis(25)) {
+                        Ok(false) => continue,
+                        Ok(true) => crossterm::event::read(),
+                        Err(err) => Err(err),
+                    };
+                    if event
+                        .as_ref()
+                        .is_err_and(|e| e.kind() == io::ErrorKind::Interrupted)
+                    {
+                        continue;
+                    }
+                    let failed = event.is_err();
+                    if tx.blocking_send(event).is_err() || failed {
+                        break;
+                    }
+                }
+            })?;
+        Ok((Self(Some(handle)), rx))
+    }
+
+    fn try_join(&mut self, deadline: Instant) -> io::Result<bool> {
+        let Some(handle) = self.0.take() else {
+            return Ok(true);
+        };
+        if handle.is_finished() {
+            handle
+                .join()
+                .map_err(|_| io::Error::other("TUI input thread panicked"))?;
+        } else if Instant::now() < deadline {
+            self.0 = Some(handle);
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    pub(super) async fn join(mut self) -> io::Result<()> {
+        let deadline = Instant::now() + JOIN_LIMIT;
+        while !self.try_join(deadline)? {
+            tokio::time::sleep(JOIN_POLL).await;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for InputThread {
+    fn drop(&mut self) {
+        let deadline = Instant::now() + JOIN_LIMIT;
+        while let Ok(false) = self.try_join(deadline) {
+            std::thread::sleep(JOIN_POLL);
+        }
+    }
+}
 
 /// Verifies that both stdin and stdout are attached to an interactive terminal.
 pub fn ensure_tty() -> Result<(), TuiError> {
@@ -62,7 +132,7 @@ fn install_panic_hook_once() {
 pub struct TerminalGuard {
     terminal: Terminal<CrosstermBackend<BufWriter<Stdout>>>,
     mouse_enabled: bool,
-    active: AtomicBool,
+    active: bool,
 }
 
 impl TerminalGuard {
@@ -72,8 +142,8 @@ impl TerminalGuard {
         install_panic_hook_once();
         enable_raw_mode()?;
 
-        let mut stdout = io::stdout();
-        let setup_res = (|| -> io::Result<()> {
+        let terminal = (|| {
+            let mut stdout = io::stdout();
             execute!(
                 stdout,
                 EnterAlternateScreen,
@@ -84,22 +154,10 @@ impl TerminalGuard {
                 execute!(stdout, EnableMouseCapture)?;
             }
             stdout.flush()?;
-            Ok(())
-        })();
-
-        if let Err(err) = setup_res {
-            restore_terminal_best_effort(mouse_enabled);
-            return Err(TuiError::Io(err));
-        }
-
-        let writer = BufWriter::with_capacity(64 * 1024, io::stdout());
-        let terminal = match Terminal::new(CrosstermBackend::new(writer)) {
-            Ok(t) => t,
-            Err(err) => {
-                restore_terminal_best_effort(mouse_enabled);
-                return Err(TuiError::Io(err));
-            }
-        };
+            let writer = BufWriter::with_capacity(64 * 1024, stdout);
+            Terminal::new(CrosstermBackend::new(writer))
+        })()
+        .inspect_err(|_| restore_terminal_best_effort(mouse_enabled))?;
 
         PANIC_MOUSE_ENABLED.store(mouse_enabled, Ordering::Release);
         PANIC_RESTORE_ACTIVE.store(true, Ordering::Release);
@@ -107,7 +165,7 @@ impl TerminalGuard {
         Ok(Self {
             terminal,
             mouse_enabled,
-            active: AtomicBool::new(true),
+            active: true,
         })
     }
 
@@ -118,9 +176,7 @@ impl TerminalGuard {
 
     /// Explicitly restores the terminal if still active (idempotent with `Drop`).
     pub fn restore(&mut self) {
-        if self.active.swap(false, Ordering::AcqRel)
-            && PANIC_RESTORE_ACTIVE.swap(false, Ordering::AcqRel)
-        {
+        if std::mem::take(&mut self.active) && PANIC_RESTORE_ACTIVE.swap(false, Ordering::AcqRel) {
             let _ = self.terminal.backend_mut().flush();
             restore_terminal_best_effort(self.mouse_enabled);
         }

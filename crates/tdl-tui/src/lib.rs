@@ -20,7 +20,6 @@ mod worker;
 use tdl_core::text;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{Event, KeyEventKind, MouseEventKind};
@@ -78,6 +77,7 @@ pub async fn run_tui_with_backend(
         }
     }
 
+    let (input, events) = terminal::InputThread::start()?;
     let worker_cancel = cancel.child_token();
     let storage = engine.storage().clone();
     let mut worker = spawn_worker_with_backend(
@@ -89,18 +89,33 @@ pub async fn run_tui_with_backend(
         worker_cancel.clone(),
     );
 
-    let exit = run_event_loop(&mut guard, &mut app, &mut worker, &cancel, signals).await;
-
+    // Dropping the receiver wakes a blocked input sender before we restore the TTY.
+    let exit = run_event_loop_with_terminal(
+        guard.terminal_mut(),
+        &mut app,
+        &mut worker,
+        &cancel,
+        events,
+        signals,
+    )
+    .await;
+    let input_result = input.join().await;
     guard.restore();
-    shutdown_worker_handle(&worker_cancel, worker).await;
-    exit
+    let worker_result = shutdown_worker_handle(&worker_cancel, worker).await;
+    let exit = exit?;
+    input_result?;
+    worker_result?;
+    Ok(exit)
 }
 
 /// How long quitting waits for the worker: its exit drain plus room to flush storage and
 /// close its connections before the task is aborted.
 const WORKER_SHUTDOWN: Duration = worker::EXIT_DRAIN.saturating_add(Duration::from_millis(200));
 
-async fn shutdown_worker_handle(worker_cancel: &CancelToken, worker: WorkerHandle) {
+async fn shutdown_worker_handle(
+    worker_cancel: &CancelToken,
+    worker: WorkerHandle,
+) -> std::io::Result<()> {
     let WorkerHandle {
         cmd_tx,
         update_rx,
@@ -108,113 +123,25 @@ async fn shutdown_worker_handle(worker_cancel: &CancelToken, worker: WorkerHandl
     } = worker;
     drop(cmd_tx);
     drop(update_rx);
-    shutdown_worker(worker_cancel, &mut join_handle).await;
+    shutdown_worker(worker_cancel, &mut join_handle).await
 }
 
 async fn shutdown_worker(
     worker_cancel: &CancelToken,
     join_handle: &mut tokio::task::JoinHandle<()>,
-) {
+) -> std::io::Result<()> {
     worker_cancel.cancel();
-    if tokio::time::timeout(WORKER_SHUTDOWN, &mut *join_handle)
-        .await
-        .is_err()
-    {
-        join_handle.abort();
-        let _ = join_handle.await;
-    }
-}
-
-async fn run_event_loop(
-    guard: &mut TerminalGuard,
-    app: &mut TuiApp,
-    worker: &mut WorkerHandle,
-    cancel: &CancelToken,
-    signals: EventSignals,
-) -> Result<TuiExit, TuiError> {
-    let input_stop = Arc::new(AtomicBool::new(false));
-    struct StopOnDrop {
-        stop: Arc<AtomicBool>,
-        handle: Option<std::thread::JoinHandle<()>>,
-    }
-    impl StopOnDrop {
-        async fn join_async(&mut self) {
-            self.stop.store(true, Ordering::Release);
-            if let Some(handle) = self.handle.take() {
-                // crossterm 0.29 never returns from `poll` once the tty fd hits EOF/EIO
-                // (dead terminal), so join only briefly; a stuck input thread is detached
-                // and dies with the process instead of blocking exit forever.
-                let deadline = Instant::now() + Duration::from_millis(250);
-                while !handle.is_finished() && Instant::now() < deadline {
-                    tokio::time::sleep(Duration::from_millis(2)).await;
-                }
-                if handle.is_finished() {
-                    let _ = handle.join();
-                }
+    let result = match tokio::time::timeout(WORKER_SHUTDOWN, &mut *join_handle).await {
+        Ok(result) => result,
+        Err(_) => {
+            join_handle.abort();
+            match join_handle.await {
+                Err(e) if e.is_cancelled() => return Ok(()),
+                result => result,
             }
         }
-
-        fn join_now(&mut self) {
-            self.stop.store(true, Ordering::Release);
-            if let Some(handle) = self.handle.take() {
-                let deadline = Instant::now() + Duration::from_millis(250);
-                while !handle.is_finished() && Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-                if handle.is_finished() {
-                    let _ = handle.join();
-                }
-            }
-        }
-    }
-    impl Drop for StopOnDrop {
-        fn drop(&mut self) {
-            self.join_now();
-        }
-    }
-    // Declared before `run_event_loop_with_terminal` consumes `ev_rx`, so `ev_rx`
-    // drops first (unblocking any `blocking_send`), then `stop_guard` joins the
-    // input thread (bounded wait, see `join_now`) before the caller restores the terminal.
-    let mut stop_guard = StopOnDrop {
-        stop: Arc::clone(&input_stop),
-        handle: None,
     };
-
-    let (ev_tx, ev_rx) = tokio::sync::mpsc::channel::<std::io::Result<Event>>(128);
-    let input_stop_thread = Arc::clone(&input_stop);
-    let input_thread = std::thread::Builder::new()
-        .name("tdln-tui-input".to_string())
-        .spawn(move || {
-            while !input_stop_thread.load(Ordering::Acquire) {
-                match crossterm::event::poll(Duration::from_millis(25)) {
-                    Ok(true) => match crossterm::event::read() {
-                        Ok(ev) => {
-                            if ev_tx.blocking_send(Ok(ev)).is_err() {
-                                break;
-                            }
-                        }
-                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
-                        Err(err) => {
-                            let _ = ev_tx.blocking_send(Err(err));
-                            break;
-                        }
-                    },
-                    Ok(false) => {}
-                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
-                    Err(err) => {
-                        let _ = ev_tx.blocking_send(Err(err));
-                        break;
-                    }
-                }
-            }
-        })?;
-    stop_guard.handle = Some(input_thread);
-
-    let exit =
-        run_event_loop_with_terminal(guard.terminal_mut(), app, worker, cancel, ev_rx, signals)
-            .await;
-    stop_guard.join_async().await;
-    exit
+    result.map_err(|_| std::io::Error::other("TUI worker terminated unexpectedly"))
 }
 
 struct EventSignals {
@@ -386,43 +313,44 @@ where
         let was_splash = app.fx.splash_showing();
 
         tokio::select! {
-                    signal = signals.recv() => {
-                        return Ok(TuiExit::Interrupted { signal });
-                    }
-                    _ = cancel.cancelled() => {
-                        return Ok(TuiExit::Clean);
-                    }
-                    maybe_ev = ev_rx.recv() => {
-        let Some(result) = maybe_ev else {return Ok(TuiExit::Clean);};
-        match handle_terminal_event(terminal, app, worker, &mut frame.worker_closed, result.map_err(TuiError::Io)?).await {
-                                    EventOutcome::Exit(exit) => return Ok(exit),
-                                    EventOutcome::Draw => draw_now = true,
-                                    EventOutcome::Idle => {}
-                                }
-                    }
-                    count = worker.update_rx.recv_many(&mut frame.pending_updates, batch_space), if !frame.worker_closed => {
-                        if count == 0 {
-                            frame.worker_closed = true;
-                        } else {
-                            frame.dirty = true;
-                            draw_now = frame.pending_updates.len() == UPDATE_BATCH || frame.last_draw.elapsed() >= tick_dur;
-                        }
-                    }
-                    _ = frame_interval.tick(), if app.fx.is_live() => {
-                        let now = Instant::now();
-                        app.advance_effects(now.saturating_duration_since(frame.last_fx).min(Duration::from_millis(100)));
-                        frame.last_fx = now;
-                        draw_now = true;
-                    }
-                    _ = tick_interval.tick() => tick = true,
-                    _ = metrics_interval.tick(), if !frame.worker_closed => {
-                        let cmd = match app.active_view {
-                            TuiView::Network => UiCommand::RefreshNetworkMetrics,
-                            _ => UiCommand::RefreshTasks,
-                        };
-                        let _ = worker.cmd_tx.try_send(cmd);
-                    }
+            signal = signals.recv() => return Ok(TuiExit::Interrupted { signal }),
+            _ = cancel.cancelled() => return Ok(TuiExit::Clean),
+            maybe_ev = ev_rx.recv() => {
+                let Some(result) = maybe_ev else { return Ok(TuiExit::Clean) };
+                match handle_terminal_event(
+                    terminal, app, worker, &mut frame.worker_closed, result?,
+                ).await {
+                    EventOutcome::Exit(exit) => return Ok(exit),
+                    EventOutcome::Draw => draw_now = true,
+                    EventOutcome::Idle => {}
                 }
+            }
+            count = worker.update_rx.recv_many(&mut frame.pending_updates, batch_space),
+                if !frame.worker_closed => {
+                if count == 0 {
+                    frame.worker_closed = true;
+                } else {
+                    frame.dirty = true;
+                    draw_now = frame.pending_updates.len() == UPDATE_BATCH
+                        || frame.last_draw.elapsed() >= tick_dur;
+                }
+            }
+            _ = frame_interval.tick(), if app.fx.is_live() => {
+                let now = Instant::now();
+                let elapsed = now.saturating_duration_since(frame.last_fx);
+                app.advance_effects(elapsed.min(Duration::from_millis(100)));
+                frame.last_fx = now;
+                draw_now = true;
+            }
+            _ = tick_interval.tick() => tick = true,
+            _ = metrics_interval.tick(), if !frame.worker_closed => {
+                let cmd = match app.active_view {
+                    TuiView::Network => UiCommand::RefreshNetworkMetrics,
+                    _ => UiCommand::RefreshTasks,
+                };
+                let _ = worker.cmd_tx.try_send(cmd);
+            }
+        }
 
         // No input can run between applying these updates and drawing them.
         // A tick samples the latest transfer and authentication state.
@@ -482,6 +410,13 @@ fn validated_intervals(
     ))
 }
 
+fn qr_seconds_remaining(expires_unix: i32) -> u64 {
+    let Ok(elapsed) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+        return 0;
+    };
+    (expires_unix.max(0) as u64).saturating_sub(elapsed.as_secs())
+}
+
 fn maybe_poll_qr(
     app: &mut TuiApp,
     worker: &WorkerHandle,
@@ -489,24 +424,15 @@ fn maybe_poll_qr(
     last_qr_poll: &mut Option<Instant>,
     last_qr_redraw: &mut Option<Instant>,
 ) -> bool {
-    let qr_ready = match app.auth.modal.as_ref() {
-        Some(AuthModal::QrLogin {
-            login_url,
-            expires_unix,
-            ..
-        }) => {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|duration| i64::try_from(duration.as_secs()).unwrap_or(i64::MAX))
-                .unwrap_or(i64::MAX);
-            !login_url.is_empty() && i64::from(*expires_unix) > now
-        }
-        _ => false,
-    };
+    let qr_ready = matches!(
+        &app.auth.modal,
+        Some(AuthModal::QrLogin { login_url, expires_unix, .. })
+            if !login_url.is_empty() && qr_seconds_remaining(*expires_unix) > 0
+    );
     if !qr_ready {
         *last_qr_poll = None;
-        *last_qr_redraw = None;
-        return false;
+        // Paint the final zero once even if no other view needs a redraw.
+        return last_qr_redraw.take().is_some();
     }
     let now = Instant::now();
     let mut redraw = false;

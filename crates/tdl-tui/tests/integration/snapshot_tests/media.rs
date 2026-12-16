@@ -174,8 +174,7 @@ fn scrolling_media_keeps_cached_rows_and_retries_the_same_cursor() {
         before,
     };
     app.chats.dialogs[0].next_before = Some(10);
-    let mut terminal = Terminal::new(TestBackend::new(120, 20)).expect("terminal");
-    terminal.draw(|f| render(f, &mut app)).expect("draw");
+    draw(&mut app, (120, 20));
     let rows = app.hitboxes.secondary_list_area.expect("media area");
     let cmd = app.handle_mouse(MouseEvent {
         kind: MouseEventKind::ScrollDown,
@@ -188,8 +187,7 @@ fn scrolling_media_keeps_cached_rows_and_retries_the_same_cursor() {
         Some(UiCommand::LoadChatMedia { before: 10, .. })
     ));
     assert!(app.handle_key(key(KeyCode::Down)).is_none());
-    terminal.draw(|f| render(f, &mut app)).expect("draw");
-    let frame = buffer_lines(terminal.backend().buffer()).join("\n");
+    let frame = screen(&mut app, (120, 20)).join("\n");
     assert!(
         frame.contains("Loading older") && frame.contains("#10"),
         "{frame}"
@@ -235,7 +233,6 @@ fn media_filter_keeps_the_selected_chat_and_downloads_the_visible_row() {
         msg.media.as_mut().expect("attachment").file_name = Some(name.into());
         app.chats.dialogs[0].messages.push(msg);
     }
-    let mut terminal = Terminal::new(TestBackend::new(120, 30)).expect("term");
     app.handle_key(key(KeyCode::Char('/')));
     assert!(app.handle_paste("testchannel"));
     app.handle_key(key(KeyCode::Enter));
@@ -245,10 +242,7 @@ fn media_filter_keeps_the_selected_chat_and_downloads_the_visible_row() {
         app.handle_key(key(KeyCode::Char(ch)));
     }
     app.handle_key(key(KeyCode::Enter));
-    terminal
-        .draw(|f| render(f, &mut app))
-        .expect("filtered media");
-    let text = buffer_lines(terminal.backend().buffer()).join("\n");
+    let text = screen(&mut app, (120, 30)).join("\n");
     assert!(
         text.contains("Test Channel") && text.contains("video.mp4") && text.contains("clip.MP4"),
         "{text}"
@@ -278,10 +272,7 @@ fn media_filter_keeps_the_selected_chat_and_downloads_the_visible_row() {
     app.handle_key(key(KeyCode::Char('/')));
     assert!(app.handle_paste("no match"));
     app.handle_key(key(KeyCode::Enter));
-    terminal
-        .draw(|f| render(f, &mut app))
-        .expect("empty filter");
-    let text = buffer_lines(terminal.backend().buffer()).join("\n");
+    let text = screen(&mut app, (120, 30)).join("\n");
     assert!(text.contains("No matching files.") && text.contains("Test Channel"));
     assert!(app.handle_key(key(KeyCode::Char('d'))).is_none());
     app.set_view(TuiView::Queue);
@@ -292,15 +283,49 @@ fn media_filter_keeps_the_selected_chat_and_downloads_the_visible_row() {
 }
 
 #[test]
+fn unnamed_attachments_use_readable_document_and_photo_names() {
+    let mut app = seed_rich_app(TuiTheme::from_mode(TuiColorMode::Mono));
+    app.set_view(TuiView::Chats);
+    let msg = &app.chats.dialogs[0].messages[0];
+    let doc = msg.media.as_ref().expect("attachment").location.clone();
+    let photo = FileLocation::Photo {
+        dc_id: 1,
+        id: 86,
+        access_hash: 1,
+        file_reference: vec![],
+        thumb_size: "x".into(),
+    };
+    let avatar = FileLocation::PeerPhoto {
+        dc_id: 1,
+        peer: msg.peer.clone(),
+        photo_id: 27,
+        big: true,
+    };
+    for (location, mime, expected) in [
+        (doc.clone(), Some("audio/ogg"), "500.ogg"),
+        (doc, Some("application/octet-stream"), "500.bin"),
+        (photo, None, "photo_86.jpg"),
+        (avatar, None, "peer_photo_27.jpg"),
+    ] {
+        let media = app.chats.dialogs[0].messages[0]
+            .media
+            .as_mut()
+            .expect("media");
+        media.location = location;
+        media.file_name = Some("   ".into());
+        media.mime_type = mime.map(str::to_owned);
+        let text = screen(&mut app, (120, 30)).join("\n");
+        assert!(text.contains(expected), "{expected} missing from {text}");
+    }
+}
+
+#[test]
 fn chats_media_ids_use_dynamic_width_for_large_ids() {
     let mut app = seed_rich_app(TuiTheme::from_mode(TuiColorMode::Color));
     app.chats.dialogs[0].messages[0].id = 1_234_567;
     app.set_view(TuiView::Chats);
     app.chats.focus = tdl_tui::ChatsPaneFocus::MediaList;
-    let backend = TestBackend::new(120, 30);
-    let mut terminal = Terminal::new(backend).expect("term");
-    terminal.draw(|f| render(f, &mut app)).expect("draw");
-    let text = buffer_lines(terminal.backend().buffer()).join("\n");
+    let text = screen(&mut app, (120, 30)).join("\n");
     assert!(
         text.contains("#1234567"),
         "large id was truncated or padded incorrectly: {text}"

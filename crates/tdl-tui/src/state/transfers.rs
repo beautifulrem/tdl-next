@@ -7,17 +7,6 @@ use tdl_engine::{EngineEvent, EngineSnapshot, TaskProgressSnapshot, is_stale_tra
 use super::types::{RateLimitRecord, stored_progress};
 use super::{MAX_RATE_LIMIT_EVENTS, TransferListState, TuiApp};
 
-fn normalize_engine_snapshot(snap: &mut TaskProgressSnapshot) {
-    if snap.state != TransferState::Running {
-        snap.bytes_per_sec = 0;
-        snap.eta_seconds = None;
-        snap.active_workers = 0;
-    }
-    if !snap.state.is_active() {
-        snap.target_workers = 0;
-    }
-}
-
 impl TuiApp {
     /// Bytes done and total for a task, preferring live progress over the persisted bitmap.
     pub(crate) fn task_progress(&self, task: &TransferTask) -> (u64, u64) {
@@ -71,7 +60,7 @@ impl TuiApp {
             if t.namespace != self.active_namespace {
                 continue;
             }
-            normalize_engine_snapshot(&mut t);
+            t.normalize_for_state();
             if self
                 .transfers
                 .is_stale_snapshot(t.task_id, t.updated_at_ms, t.state, false)
@@ -217,7 +206,7 @@ impl TransferListState {
         if let Some(snap) = self.live_snapshots.get_mut(&task_id) {
             snap.state = to;
             snap.updated_at_ms = at_ms;
-            normalize_engine_snapshot(snap);
+            snap.normalize_for_state();
         }
         if let Some(task) = self.persisted_tasks.get_mut(&task_id) {
             task.state = to;
@@ -227,7 +216,7 @@ impl TransferListState {
     }
 
     fn progress(&mut self, mut snap: TaskProgressSnapshot) -> bool {
-        normalize_engine_snapshot(&mut snap);
+        snap.normalize_for_state();
         if self.is_stale_snapshot(snap.task_id, snap.updated_at_ms, snap.state, true) {
             return false;
         }
@@ -368,7 +357,7 @@ fn refresh_stored_progress(
     }
     snap.state = raw_state;
     snap.updated_at_ms = raw_ms;
-    normalize_engine_snapshot(snap);
+    snap.normalize_for_state();
     if snap.active_workers == 0 && snap.target_workers == 0 {
         snap.bytes_done = bytes;
         snap.total_bytes = task.bitmap.total_size();

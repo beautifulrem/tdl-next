@@ -10,7 +10,7 @@ use tdl_engine::RateLimitKind;
 use crate::state::TuiApp;
 use crate::text::{format_rate, sanitize_single_line};
 use crate::theme::TuiTheme;
-use crate::ui::kit::{self, ListRender};
+use crate::ui::kit;
 
 const LABEL_W: usize = 9;
 
@@ -189,16 +189,15 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<R
 
     let lines = build_diagnostic_lines(app);
     let selected = app.network.selected.min(lines.len().saturating_sub(1));
-    let (rows, start) = ListRender {
-        header: None,
-        total: lines.len(),
+    let (rows, start) = kit::render_list(
+        frame,
+        inner,
         selected,
-        highlight: Some(theme.selection),
-        theme,
-        // Paragraph clips anything wider than the panel.
-        row: |idx: usize| lines[idx].clone(),
-    }
-    .render(frame, inner);
+        0,
+        Some(theme.selection),
+        lines.into_iter(),
+        std::convert::identity,
+    );
     (Some(rows), start)
 }
 
@@ -290,15 +289,10 @@ fn append_doctor_lines(
     let proxy = &doc.config.proxy;
     let mut proxy_text = match (&proxy.host, proxy.port) {
         (Some(host), Some(port)) => {
-            let host_disp = if host.contains(':') && !(host.starts_with('[') && host.ends_with(']'))
-            {
-                format!("[{host}]")
-            } else {
-                host.clone()
-            };
             format!(
-                "{} {host_disp}:{port} · TLS verify {}",
+                "{} {} · TLS verify {}",
                 proxy.kind,
+                tdl_protocol::format_authority(host, port),
                 on_off(proxy.tls_verify)
             )
         }
@@ -506,70 +500,24 @@ mod tests {
                 .to_string()
                 .contains("SNTP offset -123 ms")
         );
-        app.network.doctor_report = Some(tdl_engine::DoctorReport {
-            version: "0.1.6".to_string(),
-            healthy: false,
-            config: tdl_engine::RedactedConfigReport {
-                namespace: "default".to_string(),
-                data_dir: std::path::PathBuf::from("/tmp/tdln"),
-                storage_kind: "sqlite".to_string(),
-                app_kind: "builtin".to_string(),
-                api_id: 1,
-                threads: 4,
-                limit: 2,
-                pool_size: 4,
-                part_size: 524_288,
-                reconnect_timeout_ms: None,
-                proxy: tdl_engine::RedactedProxyReport {
-                    kind: "https".to_string(),
-                    host: Some("::1".to_string()),
-                    port: Some(8443),
-                    has_auth: false,
-                    tls: true,
-                    tls_verify: true,
-                    custom_ca_configured: true,
-                    custom_ca_readable: Some(false),
-                },
-                ntp_server: Some("pool.ntp.org".to_string()),
-                mtproto_endpoint: None,
-                update_base_url: None,
-            },
-            storage: tdl_engine::StorageDiagnostics {
-                db_path: std::path::PathBuf::from("/tmp/tdln/tdln.sqlite"),
-                db_strict_perms_ok: true,
-                db_perm_error: None,
-                integrity_check: "corrupted".to_string(),
-                journal_mode: "wal".to_string(),
-                schema_version: 3,
-                pending_overlay_bitmaps: 0,
-                total_writes: 0,
-                wal_checkpoint_count: 0,
-                namespaces_count: 1,
-            },
-            secrets: tdl_engine::SecretDiagnostics {
-                active_backend: "encrypted_file".to_string(),
-                keyring_probe_ok: false,
-                fallback_reason: None,
-                stored_accounts_count: 0,
-                store_error: Some("vault corrupted".to_string()),
-            },
-            pool: tdl_engine::DcPoolTelemetry::default(),
-            ntp: tdl_engine::NtpDiagnostics {
-                configured_server: Some("pool.ntp.org".to_string()),
-                cached_offset_ms: None,
-                probe_server: Some("pool.ntp.org".to_string()),
-                probe_offset_ms: None,
-                probe_error: Some("sntp timeout".to_string()),
-            },
-            connectivity: tdl_engine::ConnectivityDiagnostics {
-                home_dc: 2,
-                primary_dc_count: 1,
-                media_only_dc_count: 0,
-                cdn_dc_count: 0,
-                dc_options_ok: true,
-                dc_options_error: None,
-            },
-        });
+        let mut report = crate::tests::doctor_report();
+        report.healthy = false;
+        report.config.proxy = tdl_engine::RedactedProxyReport {
+            kind: "https".into(),
+            host: Some("::1".into()),
+            port: Some(8443),
+            tls: true,
+            custom_ca_configured: true,
+            custom_ca_readable: Some(false),
+            ..report.config.proxy
+        };
+        report.storage.integrity_check = "corrupted".into();
+        report.storage.schema_version = 3;
+        report.secrets.active_backend = "encrypted_file".into();
+        report.secrets.stored_accounts_count = 0;
+        report.secrets.store_error = Some("vault corrupted".into());
+        report.ntp.probe_error = Some("sntp timeout".into());
+        app.network.doctor_report = Some(report);
 
         let lines = build_diagnostic_lines(&app);
         assert_eq!(lines.len(), app.network_line_count());

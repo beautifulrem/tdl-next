@@ -1,4 +1,71 @@
 use super::*;
+use tdl_core::TransferId;
+use tdl_tui::WorkerHandle;
+
+async fn assert_resume_rejected(worker: &mut WorkerHandle, id: TransferId, expected: &str) {
+    worker
+        .cmd_tx
+        .send(UiCommand::ResumeTask(id))
+        .await
+        .expect("resume");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(update) = worker.update_rx.recv().await {
+            if let WorkerUpdate::StatusBanner {
+                is_error: true,
+                message,
+                ..
+            } = update
+            {
+                assert!(
+                    message.contains(expected),
+                    "unexpected resume error: {message}"
+                );
+                return;
+            }
+        }
+        panic!("worker closed before resume rejection");
+    })
+    .await
+    .expect("missing rejection banner");
+}
+
+// A Paused row alone cannot distinguish an untouched task from a completed
+// Resume -> Pause pair. Wait for the acknowledgement and drain late errors.
+async fn assert_settled(
+    worker: &mut WorkerHandle,
+    storage: &StorageHandle,
+    id: TransferId,
+    expected: TransferState,
+    banner: Option<&str>,
+) {
+    let mut acknowledged = banner.is_none();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match tokio::time::timeout(Duration::from_millis(120), worker.update_rx.recv()).await {
+                Ok(Some(WorkerUpdate::StatusBanner {
+                    is_error, message, ..
+                })) => {
+                    assert!(
+                        !is_error,
+                        "unexpected error while waiting for {expected:?}: {message}"
+                    );
+                    acknowledged |= banner.is_some_and(|prefix| message.starts_with(prefix));
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => panic!("worker closed before {expected:?}"),
+                Err(_) if acknowledged => {
+                    let task = storage.get_task(id).await.expect("get").expect("task");
+                    if task.state == expected {
+                        return;
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("task {id} did not settle to {expected:?}, expected {banner:?}"));
+}
 
 #[tokio::test]
 async fn worker_rejects_upload_and_forward_resume_without_mutating_task() {
@@ -16,32 +83,50 @@ async fn worker_rejects_upload_and_forward_resume_without_mutating_task() {
         task.state = TransferState::Paused;
         task.destination = Some(PathBuf::from("source.bin"));
         storage.upsert_task(&task).await.expect("upsert task");
-        worker
-            .cmd_tx
-            .send(UiCommand::ResumeTask(task.id))
-            .await
-            .expect("send resume");
-
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
-        let mut saw_rejection = false;
-        while !saw_rejection && tokio::time::Instant::now() < deadline {
-            if let Ok(Some(WorkerUpdate::StatusBanner {
-                is_error, message, ..
-            })) = tokio::time::timeout(Duration::from_millis(200), worker.update_rx.recv()).await
-            {
-                saw_rejection = is_error && message.contains("isn't supported");
-            }
-        }
-        assert!(
-            saw_rejection,
-            "missing unsupported-resume banner for {kind:?}"
-        );
+        assert_resume_rejected(&mut worker, task.id, "isn't supported").await;
         let after = storage.get_task(task.id).await.expect("get").expect("task");
         assert_eq!(after.state, TransferState::Paused);
     }
 
     cancel.cancel();
-    let _ = worker.join_handle.await;
+    worker.join_handle.await.expect("worker shutdown");
+}
+
+fn paused_download(
+    dir: &std::path::Path,
+    name: &str,
+    location: tdl_protocol::FileLocation,
+    size: u64,
+) -> (TransferTask, PathBuf, PathBuf) {
+    let mut task = TransferTask::new(
+        Namespace::default(),
+        TransferKind::Download,
+        size,
+        1_700_000_020,
+    );
+    let paths = tdl_engine::resolve_download_paths(dir, std::path::Path::new(name), task.id, false)
+        .expect("download paths");
+    let dest = paths.final_path.as_path().to_owned();
+    let part = paths.part_path.as_path().to_owned();
+    std::fs::write(&part, b"partial").expect("write .part");
+    task.state = TransferState::Paused;
+    task.destination = Some(dest.clone());
+    task.staging_path = Some(part.clone());
+    task.media = Some(MediaDescriptor {
+        file_name: Some(name.to_string()),
+        mime_type: Some("application/octet-stream".into()),
+        size: Some(size),
+        location,
+        origin: OriginRef::Message {
+            peer: PeerRefData {
+                kind: PeerIdKind::Channel,
+                id: 1,
+                access_hash: Some(1),
+            },
+            message_id: 1,
+        },
+    });
+    (task, dest, part)
 }
 
 #[tokio::test]
@@ -61,68 +146,15 @@ async fn worker_resume_serializes_with_pause_cancel_and_duplicate_resume() {
         cancel.clone(),
     );
 
-    let seed_paused = |name: &str| {
-        let mut task = TransferTask::new(
-            Namespace::default(),
-            TransferKind::Download,
-            payload.len() as u64,
-            1_700_000_020,
-        );
-        let paths = tdl_engine::resolve_download_paths(
-            tmp.path(),
-            std::path::Path::new(name),
-            task.id,
-            false,
-        )
-        .expect("download paths");
-        let dest = paths.final_path.as_path().to_owned();
-        let part = paths.part_path.as_path().to_owned();
-        std::fs::write(&part, b"partial").expect("write .part");
-        task.state = TransferState::Paused;
-        task.destination = Some(dest.clone());
-        task.staging_path = Some(part.clone());
-        task.media = Some(MediaDescriptor {
-            file_name: Some(name.to_string()),
-            mime_type: Some("application/octet-stream".into()),
-            size: Some(payload.len() as u64),
-            location: loc.clone(),
-            origin: OriginRef::Message {
-                peer: PeerRefData {
-                    kind: PeerIdKind::Channel,
-                    id: 1,
-                    access_hash: Some(1),
-                },
-                message_id: 1,
-            },
-        });
-        (task, dest, part)
-    };
+    let seed_paused =
+        |name: &str| paused_download(tmp.path(), name, loc.clone(), payload.len() as u64);
 
     // 0) Resume of a paused download whose destination is occupied must surface the conflict
     //    and leave the task Paused with its .part untouched (never stuck Queued).
     let (blocked, dest, part) = seed_paused("occupied.bin");
     storage.upsert_task(&blocked).await.expect("seed");
     std::fs::write(&dest, b"existing").expect("occupy");
-    worker
-        .cmd_tx
-        .send(UiCommand::ResumeTask(blocked.id))
-        .await
-        .expect("resume");
-    tokio::time::timeout(Duration::from_secs(4), async {
-        while let Some(msg) = worker.update_rx.recv().await {
-            if matches!(msg, WorkerUpdate::StatusBanner {
-                is_error: true,
-                ref message,
-                ..
-            } if message.contains("already exists"))
-            {
-                return;
-            }
-        }
-        panic!("updates closed");
-    })
-    .await
-    .expect("error banner");
+    assert_resume_rejected(&mut worker, blocked.id, "already exists").await;
     assert_eq!(
         storage
             .get_task(blocked.id)
@@ -133,70 +165,27 @@ async fn worker_resume_serializes_with_pause_cancel_and_duplicate_resume() {
         TransferState::Paused
     );
     assert_eq!(std::fs::read(dest).expect("file"), b"existing");
-    assert!(part.exists());
+    assert_eq!(std::fs::read(part).expect("staging"), b"partial");
 
     // 1) Duplicate ResumeTask back-to-back must complete cleanly with zero error banners.
     let (dup_task, dup_dest, _) = seed_paused("dup-resume.bin");
     storage.upsert_task(&dup_task).await.expect("seed dup");
-    worker
-        .cmd_tx
-        .send(UiCommand::ResumeTask(dup_task.id))
-        .await
-        .expect("send resume 1");
-    worker
-        .cmd_tx
-        .send(UiCommand::ResumeTask(dup_task.id))
-        .await
-        .expect("send resume 2");
-
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    let mut error_banners = Vec::new();
-    while tokio::time::Instant::now() < deadline {
-        if let Ok(Some(upd)) =
-            tokio::time::timeout(Duration::from_millis(80), worker.update_rx.recv()).await
-            && let WorkerUpdate::StatusBanner {
-                is_error: true,
-                message,
-                ..
-            } = upd
-        {
-            error_banners.push(message);
-        }
-        if storage
-            .get_task(dup_task.id)
+    for _ in 0..2 {
+        worker
+            .cmd_tx
+            .send(UiCommand::ResumeTask(dup_task.id))
             .await
-            .expect("get dup")
-            .is_some_and(|t| t.state == TransferState::Completed)
-        {
-            break;
-        }
+            .expect("resume");
     }
-    while let Ok(Some(upd)) =
-        tokio::time::timeout(Duration::from_millis(60), worker.update_rx.recv()).await
-    {
-        if let WorkerUpdate::StatusBanner {
-            is_error: true,
-            message,
-            ..
-        } = upd
-        {
-            error_banners.push(message);
-        }
-    }
-    assert_eq!(
-        storage
-            .get_task(dup_task.id)
-            .await
-            .expect("get dup")
-            .expect("row")
-            .state,
-        TransferState::Completed
-    );
+    assert_settled(
+        &mut worker,
+        &storage,
+        dup_task.id,
+        TransferState::Completed,
+        None,
+    )
+    .await;
     assert_eq!(std::fs::read(&dup_dest).expect("read dup"), payload);
-    assert!(
-        error_banners.is_empty(),
-        "duplicate ResumeTask must not emit error banners: {error_banners:?}"
-    );
 
     // 2) With chunk latency, ResumeTask immediately followed by PauseTask must preserve FIFO order
     //    and deterministically settle to Paused (never run to Completed or emit error banners).
@@ -216,33 +205,14 @@ async fn worker_resume_serializes_with_pause_cancel_and_duplicate_resume() {
         .send(UiCommand::PauseTask(pause_task.id))
         .await
         .expect("send pause");
-    let settle_until = tokio::time::Instant::now() + Duration::from_secs(5);
-    let mut saw_pause_banner = false;
-    while tokio::time::Instant::now() < settle_until {
-        match tokio::time::timeout(Duration::from_millis(120), worker.update_rx.recv()).await {
-            Ok(Some(WorkerUpdate::StatusBanner {
-                is_error: true,
-                message,
-                ..
-            })) => panic!("unexpected error banner during Resume->Pause: {message}"),
-            Ok(Some(WorkerUpdate::StatusBanner {
-                is_error: false,
-                message,
-                ..
-            })) => {
-                if message.starts_with("Paused ") {
-                    saw_pause_banner = true;
-                }
-            }
-            Ok(Some(_)) => {}
-            Err(_) | Ok(None) => {
-                if saw_pause_banner {
-                    break;
-                }
-            }
-        }
-    }
-    assert!(saw_pause_banner, "expected Paused banner");
+    assert_settled(
+        &mut worker,
+        &storage,
+        pause_task.id,
+        TransferState::Paused,
+        Some("Paused "),
+    )
+    .await;
     // Give any misordered download a full chunk-delay window to prove it was not started.
     tokio::time::sleep(Duration::from_millis(350)).await;
     let pause_state = storage
@@ -276,56 +246,22 @@ async fn worker_resume_serializes_with_pause_cancel_and_duplicate_resume() {
         .send(UiCommand::CancelTask(cancel_task.id))
         .await
         .expect("send cancel");
-    let settle_until = tokio::time::Instant::now() + Duration::from_secs(5);
-    let mut saw_cancel_banner = false;
-    while tokio::time::Instant::now() < settle_until {
-        match tokio::time::timeout(Duration::from_millis(120), worker.update_rx.recv()).await {
-            Ok(Some(WorkerUpdate::StatusBanner {
-                is_error: true,
-                message,
-                ..
-            })) => panic!("Resume->Cancel must emit zero error banners, got: {message}"),
-            Ok(Some(WorkerUpdate::StatusBanner {
-                is_error: false,
-                message,
-                ..
-            })) => {
-                if message.starts_with("Canceled ") {
-                    saw_cancel_banner = true;
-                }
-            }
-            Ok(Some(_)) => {}
-            Err(_) | Ok(None) => {
-                if saw_cancel_banner && matches!(cancel_part.try_exists(), Ok(false)) {
-                    break;
-                }
-            }
-        }
-    }
-    assert!(saw_cancel_banner, "expected Canceled banner");
-    let cancel_state = storage
-        .get_task(cancel_task.id)
-        .await
-        .expect("get cancel")
-        .expect("row")
-        .state;
-    assert_eq!(
-        cancel_state,
+    assert_settled(
+        &mut worker,
+        &storage,
+        cancel_task.id,
         TransferState::Canceled,
-        "Resume->Cancel must settle strictly to Canceled"
-    );
-    assert!(
-        !cancel_part
-            .try_exists()
-            .expect("check canceled staging file")
-    );
+        Some("Canceled "),
+    )
+    .await;
+    super::downloads::wait_for_part_removal(&cancel_part).await;
     assert_eq!(
         std::fs::read(unrelated).expect("keep other file"),
         b"unrelated"
     );
 
     cancel.cancel();
-    let _ = worker.join_handle.await;
+    worker.join_handle.await.expect("worker shutdown");
     (*engine).clone().shutdown().await.expect("shutdown");
     backend.shutdown().await;
 }
@@ -337,15 +273,7 @@ async fn worker_resume_keeps_rewrite_policy() {
     let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRtest".to_vec();
     cluster.seed_file(9103, png.clone()).await;
     cluster
-        .seed_message(MockMessageSpec {
-            id: 51,
-            peer_id: 2001,
-            grouped_id: None,
-            text: "png".into(),
-            file_id: 9103,
-            file_name: "file.bin".into(),
-            dc_id: 1,
-        })
+        .seed_message(MockMessageSpec::new(2001, 51, "png").with_file(9103, "file.bin"))
         .await;
     let (tmp, engine, backend, storage) = setup_test_engine_with_backend(Some(&cluster)).await;
 
@@ -395,36 +323,7 @@ async fn worker_resume_keeps_rewrite_policy() {
 
     // 1) Resume must keep --rewrite-ext: the occupied file.png errors instead of
     //    silently publishing file.bin without rewriting.
-    worker
-        .cmd_tx
-        .send(UiCommand::ResumeTask(task.id))
-        .await
-        .expect("resume");
-    let mut saw_exists = false;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while tokio::time::Instant::now() < deadline && !saw_exists {
-        if let Ok(Some(WorkerUpdate::StatusBanner {
-            is_error: true,
-            message,
-            ..
-        })) = tokio::time::timeout(Duration::from_millis(120), worker.update_rx.recv()).await
-            && message.contains("already exists")
-        {
-            saw_exists = true;
-        }
-        if storage
-            .get_task(task.id)
-            .await
-            .expect("get")
-            .is_some_and(|t| t.state == TransferState::Completed)
-        {
-            break;
-        }
-    }
-    assert!(
-        saw_exists,
-        "resume without the rewrite policy would publish file.bin instead of failing on file.png"
-    );
+    assert_resume_rejected(&mut worker, task.id, "already exists").await;
     let resumed = storage.get_task(task.id).await.expect("get").expect("row");
     assert_eq!(resumed.state, TransferState::Failed);
     let bm = storage
@@ -449,22 +348,14 @@ async fn worker_resume_keeps_rewrite_policy() {
         .send(UiCommand::ResumeTask(task.id))
         .await
         .expect("resume again");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        if storage
-            .get_task(task.id)
-            .await
-            .expect("get")
-            .is_some_and(|t| t.state == TransferState::Completed)
-        {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "second resume did not complete"
-        );
-        tokio::time::sleep(Duration::from_millis(80)).await;
-    }
+    assert_settled(
+        &mut worker,
+        &storage,
+        task.id,
+        TransferState::Completed,
+        None,
+    )
+    .await;
     assert_eq!(
         std::fs::read(tmp.path().join("file.png")).expect("png"),
         png
@@ -480,7 +371,7 @@ async fn worker_resume_keeps_rewrite_policy() {
     );
 
     cancel.cancel();
-    let _ = worker.join_handle.await;
+    worker.join_handle.await.expect("worker shutdown");
     (*engine).clone().shutdown().await.expect("shutdown");
     backend.shutdown().await;
 }

@@ -8,14 +8,11 @@ use tdl_protocol::{DialogSummary, MessageSummary, PeerIdKind, PeerRefData};
 use tdl_storage::TransferHistoryEntry;
 
 use super::*;
-use crate::config::TuiColorMode;
+use crate::tests::mono_app;
 
 #[test]
 fn queue_lists_only_unfinished_tasks() {
-    let mut app = TuiApp::new(
-        TuiConfig::default(),
-        TuiTheme::from_mode(TuiColorMode::Mono),
-    );
+    let mut app = mono_app();
     let tasks = [
         TransferState::Paused,
         TransferState::Failed,
@@ -49,10 +46,7 @@ fn queue_lists_only_unfinished_tasks() {
 
 #[test]
 fn info_toasts_expire_and_errors_stay() {
-    let mut app = TuiApp::new(
-        TuiConfig::default(),
-        TuiTheme::from_mode(TuiColorMode::Mono),
-    );
+    let mut app = mono_app();
     for is_error in [false, true] {
         app.status = Some(StatusBanner {
             is_error,
@@ -66,10 +60,7 @@ fn info_toasts_expire_and_errors_stay() {
 
 #[test]
 fn state_changes_keep_queue_rows_in_place() {
-    let mut app = TuiApp::new(
-        TuiConfig::default(),
-        TuiTheme::from_mode(TuiColorMode::Mono),
-    );
+    let mut app = mono_app();
     let tasks: Vec<TransferTask> = (0..3)
         .map(|i| {
             let mut task =
@@ -103,10 +94,7 @@ fn state_changes_keep_queue_rows_in_place() {
 
 #[test]
 fn dialogs_and_chat_media_key_by_peer_kind_and_id() {
-    let mut app = TuiApp::new(
-        TuiConfig::default(),
-        TuiTheme::from_mode(TuiColorMode::Mono),
-    );
+    let mut app = mono_app();
     let user_peer = PeerRefData {
         id: 2001,
         kind: PeerIdKind::User,
@@ -186,10 +174,7 @@ fn dialogs_and_chat_media_key_by_peer_kind_and_id() {
 
 #[test]
 fn list_filters_match_the_state_words_on_screen() {
-    let mut app = TuiApp::new(
-        TuiConfig::default(),
-        TuiTheme::from_mode(TuiColorMode::Mono),
-    );
+    let mut app = mono_app();
     app.transfers.history.push(TransferHistoryEntry {
         id: 1,
         task_id: TransferId::new(),
@@ -257,10 +242,7 @@ const fn user_peer_or_chan(is_chan: bool) -> PeerRefData {
 #[test]
 fn network_metrics_poll_preserves_probed_ntp_offset_from_diagnostics() {
     let ns = Namespace::default();
-    let mut app = TuiApp::new(
-        TuiConfig::default(),
-        TuiTheme::from_mode(TuiColorMode::Mono),
-    );
+    let mut app = mono_app();
     // Initial backfill from startup engine offset works when no offset is cached yet.
     app.apply_worker_update(WorkerUpdate::NetworkMetricsLoaded {
         namespace: ns.clone(),
@@ -270,70 +252,8 @@ fn network_metrics_poll_preserves_probed_ntp_offset_from_diagnostics() {
     assert_eq!(app.network.ntp_offset_ms, Some(150));
 
     // A freshly probed diagnostics report updates the displayed offset.
-    let doctor = Box::new(tdl_engine::DoctorReport {
-        version: "0.1.6".to_string(),
-        healthy: true,
-        config: tdl_engine::RedactedConfigReport {
-            namespace: "default".to_string(),
-            data_dir: std::path::PathBuf::from("/tmp/tdln"),
-            storage_kind: "sqlite".to_string(),
-            app_kind: "builtin".to_string(),
-            api_id: 1,
-            threads: 4,
-            limit: 2,
-            pool_size: 4,
-            part_size: 524_288,
-            reconnect_timeout_ms: None,
-            proxy: tdl_engine::RedactedProxyReport {
-                kind: "direct".to_string(),
-                host: None,
-                port: None,
-                has_auth: false,
-                tls: false,
-                tls_verify: true,
-                custom_ca_configured: false,
-                custom_ca_readable: None,
-            },
-            ntp_server: Some("pool.ntp.org".to_string()),
-            mtproto_endpoint: None,
-            update_base_url: None,
-        },
-        storage: tdl_engine::StorageDiagnostics {
-            db_path: std::path::PathBuf::from("/tmp/tdln/tdln.sqlite"),
-            db_strict_perms_ok: true,
-            db_perm_error: None,
-            integrity_check: "ok".to_string(),
-            journal_mode: "wal".to_string(),
-            schema_version: 1,
-            pending_overlay_bitmaps: 0,
-            total_writes: 0,
-            wal_checkpoint_count: 0,
-            namespaces_count: 1,
-        },
-        secrets: tdl_engine::SecretDiagnostics {
-            active_backend: "file".to_string(),
-            keyring_probe_ok: false,
-            fallback_reason: None,
-            stored_accounts_count: 1,
-            store_error: None,
-        },
-        pool: tdl_engine::DcPoolTelemetry::default(),
-        ntp: tdl_engine::NtpDiagnostics {
-            configured_server: Some("pool.ntp.org".to_string()),
-            cached_offset_ms: None,
-            probe_server: Some("pool.ntp.org".to_string()),
-            probe_offset_ms: Some(-42),
-            probe_error: None,
-        },
-        connectivity: tdl_engine::ConnectivityDiagnostics {
-            home_dc: 2,
-            primary_dc_count: 1,
-            media_only_dc_count: 0,
-            cdn_dc_count: 0,
-            dc_options_ok: true,
-            dc_options_error: None,
-        },
-    });
+    let mut doctor = Box::new(crate::tests::doctor_report());
+    doctor.ntp.probe_offset_ms = Some(-42);
     app.apply_worker_update(WorkerUpdate::NetworkDiagnosticsLoaded {
         namespace: ns.clone(),
         pool: tdl_engine::DcPoolTelemetry::default(),

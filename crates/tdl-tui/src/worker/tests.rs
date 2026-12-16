@@ -3,6 +3,151 @@ use tdl_core::AppConfig;
 use tdl_engine::EngineConfig;
 use tdl_storage::{SecretBackendMode, SecretStore};
 
+async fn open_stores(tmp: &tempfile::TempDir) -> (StorageHandle, SecretStore) {
+    let storage = StorageHandle::open_in_dir(tmp.path())
+        .await
+        .expect("storage");
+    let secrets =
+        SecretStore::open(tmp.path(), SecretBackendMode::EncryptedFileOnly).expect("secrets");
+    (storage, secrets)
+}
+
+async fn dialog_engine(
+    tmp: &tempfile::TempDir,
+    hook: Arc<dyn tdl_testkit::InMemHooks>,
+) -> EngineHandle {
+    let backend = Arc::new(tdl_testkit::InMemBackend::with_hooks(1, hook));
+    let cfg = EngineConfig::from_app_config(AppConfig {
+        data_dir: tmp.path().to_owned(),
+        ..Default::default()
+    })
+    .expect("config");
+    let (storage, secrets) = open_stores(tmp).await;
+    EngineHandle::open(cfg, storage, secrets, backend.clone(), backend)
+        .await
+        .expect("engine")
+}
+
+#[tokio::test]
+async fn failed_skip_can_be_retried_and_success_is_confirmed_on_disk() {
+    use crate::tests::{mono_app, release_offer};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    struct Offline;
+    impl tdl_testkit::InMemHooks for Offline {}
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = dialog_engine(&dir, Arc::new(Offline)).await;
+    let storage = engine.storage().clone();
+    // A silent channel keeps the startup check offline.
+    let notifier = UpdateNotifier::new(
+        engine.config().app.clone(),
+        "0.1.6",
+        tdl_engine::InstallChannel::Container,
+    );
+    let config = TuiConfig {
+        update_notifier: Some(notifier.clone()),
+        ..Default::default()
+    };
+    let cancel = CancelToken::new();
+    let mut worker = spawn_worker(Arc::new(engine), storage.clone(), config, cancel.clone());
+    let mut app = mono_app();
+    app.apply_worker_update(release_offer("0.1.7"));
+    std::fs::create_dir(notifier.state_path()).expect("block notice write");
+    for failed in [true, false] {
+        app.show_update = true;
+        let cmd = app
+            .handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE))
+            .expect("skip");
+        worker.cmd_tx.send(cmd).await.expect("send");
+        let outcome = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let update = worker.update_rx.recv().await.expect("worker running");
+                if matches!(update, WorkerUpdate::UpdateSkipFinished { .. }) {
+                    break update;
+                }
+            }
+        })
+        .await
+        .expect("skip result");
+        app.apply_worker_update(outcome);
+        assert_eq!(app.status.as_ref().expect("status").is_error, failed);
+        assert_eq!(app.update.is_some(), failed);
+        if failed {
+            std::fs::remove_dir(notifier.state_path()).expect("enable writes");
+        } else {
+            assert_eq!(notifier.state().skipped.as_deref(), Some("0.1.7"));
+        }
+    }
+    cancel.cancel();
+    worker.join_handle.await.expect("worker");
+    storage.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn failed_background_task_is_reported_and_the_worker_stays_responsive() {
+    #[derive(Default)]
+    struct Once(std::sync::atomic::AtomicBool);
+    #[tdl_protocol::async_trait]
+    impl tdl_testkit::InMemHooks for Once {
+        async fn on_list_dialogs(
+            &self,
+        ) -> Option<Result<Vec<tdl_protocol::DialogSummary>, tdl_protocol::ProtocolError>> {
+            assert!(
+                self.0.swap(true, std::sync::atomic::Ordering::Relaxed),
+                "first call"
+            );
+            Some(Ok(Vec::new()))
+        }
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let engine = dialog_engine(&tmp, Arc::new(Once::default())).await;
+    let storage = engine.storage().clone();
+    let cancel = CancelToken::new();
+    let mut worker = spawn_worker(
+        Arc::new(engine),
+        storage.clone(),
+        TuiConfig::default(),
+        cancel.clone(),
+    );
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        worker
+            .cmd_tx
+            .send(UiCommand::LoadDialogs)
+            .await
+            .expect("query");
+        let mut retried = false;
+        loop {
+            match worker.update_rx.recv().await.expect("worker still running") {
+                WorkerUpdate::StatusBanner {
+                    is_error: true,
+                    message,
+                    ..
+                } => {
+                    assert!(!retried && message.contains("background task"));
+                    assert!(!message.contains("first call"));
+                    retried = true;
+                    worker
+                        .cmd_tx
+                        .send(UiCommand::LoadDialogs)
+                        .await
+                        .expect("retry");
+                }
+                WorkerUpdate::DialogsLoaded { error, .. } => {
+                    assert!(retried && error.is_none());
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("error followed by a successful retry");
+    cancel.cancel();
+    worker.join_handle.await.expect("worker");
+    storage.shutdown().await.expect("shutdown");
+}
+
 fn test_context(engine: EngineHandle) -> (Ctx, mpsc::Receiver<WorkerUpdate>) {
     let (tx, rx) = mpsc::channel(4);
     let ctx = Ctx {
@@ -47,20 +192,8 @@ async fn delayed_dialog_error_cannot_replace_a_newer_refresh() {
     }
     let tmp = tempfile::tempdir().expect("tempdir");
     let hook = Arc::new(Delayed::default());
-    let backend = Arc::new(tdl_testkit::InMemBackend::with_hooks(1, hook.clone()));
-    let cfg = EngineConfig::from_app_config(AppConfig {
-        data_dir: tmp.path().to_owned(),
-        ..Default::default()
-    })
-    .expect("config");
-    let storage = StorageHandle::open_in_dir(tmp.path())
-        .await
-        .expect("storage");
-    let secrets =
-        SecretStore::open(tmp.path(), SecretBackendMode::EncryptedFileOnly).expect("secrets");
-    let engine = EngineHandle::open(cfg, storage.clone(), secrets, backend.clone(), backend)
-        .await
-        .expect("engine");
+    let engine = dialog_engine(&tmp, hook.clone()).await;
+    let storage = engine.storage().clone();
     let (ctx, mut rx) = test_context(engine);
     let mut older = Box::pin(load_dialogs(&ctx));
     tokio::select! {
@@ -86,11 +219,7 @@ async fn delayed_dialog_error_cannot_replace_a_newer_refresh() {
 #[tokio::test]
 async fn delayed_clock_probe_cannot_replace_a_newer_diagnostic_report() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let storage = StorageHandle::open_in_dir(tmp.path())
-        .await
-        .expect("storage");
-    let secrets =
-        SecretStore::open(tmp.path(), SecretBackendMode::EncryptedFileOnly).expect("secrets");
+    let (storage, secrets) = open_stores(&tmp).await;
     let cluster = tdl_testkit::MockTelegramCluster::start().await;
     let cfg = EngineConfig::from_app_config(AppConfig {
         data_dir: tmp.path().to_owned(),
@@ -147,11 +276,7 @@ async fn delayed_clock_probe_cannot_replace_a_newer_diagnostic_report() {
 #[tokio::test]
 async fn late_query_during_desktop_import_does_not_close_the_new_session() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let storage = StorageHandle::open_in_dir(tmp.path())
-        .await
-        .expect("storage");
-    let secrets =
-        SecretStore::open(tmp.path(), SecretBackendMode::EncryptedFileOnly).expect("secrets");
+    let (storage, secrets) = open_stores(&tmp).await;
     let cluster = tdl_testkit::MockTelegramCluster::start().await;
     let cancel = CancelToken::new();
     let cfg = EngineConfig::from_app_config(AppConfig {

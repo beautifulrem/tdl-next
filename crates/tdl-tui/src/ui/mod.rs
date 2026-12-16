@@ -173,7 +173,7 @@ fn render_header(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         }
     } else {
         let label = format!(" {} ", app.active_view.title());
-        let counter = format!(" {}/6", app.active_view.number());
+        let counter = format!(" {}/{}", app.active_view.number(), TuiView::ALL.len());
         used = display_width(&label) + display_width(&counter);
         spans.push(Span::styled(label, theme.active_tab));
         spans.push(Span::styled(counter, theme.muted));

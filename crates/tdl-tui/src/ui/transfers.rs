@@ -8,7 +8,7 @@ use tdl_engine::TaskProgressSnapshot;
 use crate::state::TuiApp;
 use crate::text::{format_duration_secs, format_rate, truncate_to_width};
 use crate::theme::TuiTheme;
-use crate::ui::kit::{self, Align, ListRender};
+use crate::ui::kit::{self, Align};
 
 fn transfers_header(theme: &TuiTheme, tier: u8, name_w: usize, bar_w: usize) -> Line<'static> {
     kit::header(
@@ -136,17 +136,7 @@ fn transfer_detail_lines(
 /// Draws the view and returns the clickable rows area with its first visible index.
 pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>, usize) {
     let items = app.filtered_active_transfers();
-    let (list_area, detail_area) =
-        kit::split_detail(area, app.transfers.show_detail && !items.is_empty(), 5);
-
-    let Some(inner) = kit::render_panel(
-        frame,
-        &app.theme,
-        list_area,
-        "Transfers",
-        Some(items.len()),
-        true,
-    ) else {
+    let (Some(inner), detail_area) = kit::transfer_panel(frame, app, area, items.len()) else {
         return (None, 0);
     };
 
@@ -192,28 +182,26 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<R
     let header = transfers_header(theme, tier, name_w, bar_w);
 
     let ticks = app.ticks;
-    let names: Vec<String> = items
-        .iter()
-        .map(|s| app.task_display_name(s.task_id))
-        .collect();
-    let (rows_area, start) = ListRender {
-        header: Some(header),
-        total: items.len(),
-        selected: app.transfers.selected,
-        highlight: Some(theme.selection),
+    let (rows_area, start) = kit::render_table(
+        frame,
+        inner,
         theme,
-        row: |idx: usize| transfer_row(theme, &items[idx], &names[idx], ticks, tier, name_w, bar_w),
-    }
-    .render(frame, inner);
-    let hit = (Some(rows_area), start);
+        header,
+        app.transfers.selected,
+        items.iter(),
+        |snap| {
+            let name = app.task_display_name(snap.task_id);
+            transfer_row(theme, snap, &name, ticks, tier, name_w, bar_w)
+        },
+    );
 
     if let (Some(d_area), Some(snap)) = (detail_area, items.get(app.transfers.selected)) {
-        let name = &names[app.transfers.selected];
+        let name = app.task_display_name(snap.task_id);
         kit::render_detail_panel(frame, theme, d_area, |dw| {
-            transfer_detail_lines(theme, snap, name, dw)
+            transfer_detail_lines(theme, snap, &name, dw)
         });
     }
-    hit
+    (Some(rows_area), start)
 }
 
 #[cfg(test)]

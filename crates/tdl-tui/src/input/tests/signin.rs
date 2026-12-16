@@ -2,10 +2,7 @@ use super::*;
 
 #[test]
 fn login_step_ignores_input_until_the_worker_answers() {
-    let mut app = TuiApp::new(
-        TuiConfig::default(),
-        TuiTheme::from_mode(TuiColorMode::Mono),
-    );
+    let mut app = mono_app();
     let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
     app.auth.modal = Some(AuthModal::PhoneInput {
         phone: "+15550100".to_string(),
@@ -37,10 +34,7 @@ fn login_step_ignores_input_until_the_worker_answers() {
 
 #[test]
 fn desktop_import_keeps_the_inspected_directory_and_account() {
-    let mut app = TuiApp::new(
-        TuiConfig::default(),
-        TuiTheme::from_mode(TuiColorMode::Mono),
-    );
+    let mut app = mono_app();
     let inspection = TdataInspection {
         tdata_dir: PathBuf::from("resolved/tdata"),
         accounts: vec![TdataAccountSummary {
@@ -65,10 +59,7 @@ fn desktop_import_keeps_the_inspected_directory_and_account() {
 
 #[test]
 fn tdata_import_modal_allows_typing_j_and_k_after_inspection() {
-    let mut app = TuiApp::new(
-        TuiConfig::default(),
-        TuiTheme::from_mode(TuiColorMode::Mono),
-    );
+    let mut app = mono_app();
     app.auth.modal = Some(AuthModal::TdataImport {
         path: String::new(),
         passcode: Redacted::new(String::new()),
@@ -151,10 +142,7 @@ fn auth_modal_and_ui_command_debug_redact_secrets() {
 
 #[test]
 fn sign_in_steps_answered_after_esc_do_not_reopen_the_dialog() {
-    let mut app = TuiApp::new(
-        TuiConfig::default(),
-        TuiTheme::from_mode(TuiColorMode::Mono),
-    );
+    let mut app = mono_app();
     let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
 
     let Some(UiCommand::LoginQrStart { req_id: qr_req }) = app.handle_key(key(KeyCode::Char('Q')))
@@ -221,10 +209,7 @@ fn a_step_sent_again_after_esc_gets_its_own_answer() {
         phone_code_hash: hash.to_string(),
     };
     for is_error in [false, true] {
-        let mut app = TuiApp::new(
-            TuiConfig::default(),
-            TuiTheme::from_mode(TuiColorMode::Mono),
-        );
+        let mut app = mono_app();
         app.handle_key(key(KeyCode::Char('c')));
         assert!(app.handle_paste("+15550100"));
         let Some(UiCommand::LoginCodeStart {
@@ -283,10 +268,7 @@ fn a_step_sent_again_after_esc_gets_its_own_answer() {
 
 #[test]
 fn typing_and_pasting_edit_the_open_dialogs_field() {
-    let mut app = TuiApp::new(
-        TuiConfig::default(),
-        TuiTheme::from_mode(TuiColorMode::Mono),
-    );
+    let mut app = mono_app();
     let press = |app: &mut TuiApp, code| app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
 
     app.auth.modal = Some(AuthModal::CodeInput {
@@ -346,10 +328,7 @@ fn typing_and_pasting_edit_the_open_dialogs_field() {
 
 #[test]
 fn tdata_import_and_qr_login_gate_duplicate_submits_with_auth_pending() {
-    let mut app = TuiApp::new(
-        TuiConfig::default(),
-        TuiTheme::from_mode(TuiColorMode::Mono),
-    );
+    let mut app = mono_app();
     let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
 
     let Some(UiCommand::LoginQrStart { req_id: qr_req }) = app.handle_key(key(KeyCode::Char('Q')))
@@ -394,10 +373,7 @@ fn tdata_import_and_qr_login_gate_duplicate_submits_with_auth_pending() {
 
 #[test]
 fn qr_auth_failure_stops_auto_polling() {
-    let mut app = TuiApp::new(
-        TuiConfig::default(),
-        TuiTheme::from_mode(TuiColorMode::Mono),
-    );
+    let mut app = mono_app();
     app.auth.modal = Some(AuthModal::QrLogin {
         login_url: Redacted::new("tg://login?token=failed".to_string()),
         expires_unix: i32::MAX,
@@ -415,10 +391,7 @@ fn qr_auth_failure_stops_auto_polling() {
 
 #[test]
 fn stale_auth_req_id_reply_does_not_affect_superseded_flow() {
-    let mut app = TuiApp::new(
-        TuiConfig::default(),
-        TuiTheme::from_mode(TuiColorMode::Mono),
-    );
+    let mut app = mono_app();
     let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
     let Some(UiCommand::LoginQrStart { req_id: stale_id }) =
         app.handle_key(key(KeyCode::Char('Q')))
@@ -502,10 +475,7 @@ fn stale_auth_req_id_reply_does_not_affect_superseded_flow() {
 
 #[test]
 fn sign_in_keys_wait_for_pending_namespace_switch_and_failed_switch_clears_modal() {
-    let mut app = TuiApp::new(
-        TuiConfig::default(),
-        TuiTheme::from_mode(TuiColorMode::Mono),
-    );
+    let mut app = mono_app();
     let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
     let target = Namespace::new("work").expect("valid namespace");
     let _ = app.switch_namespace(target.clone());
@@ -551,10 +521,7 @@ fn sign_in_keys_wait_for_pending_namespace_switch_and_failed_switch_clears_modal
 
 #[test]
 fn paste_strips_trailing_newlines_without_corrupting_masked_passwords() {
-    let mut app = TuiApp::new(
-        TuiConfig::default(),
-        TuiTheme::from_mode(TuiColorMode::Mono),
-    );
+    let mut app = mono_app();
     app.auth.modal = Some(AuthModal::TdataImport {
         path: "/tmp/tdata".to_string(),
         passcode: crate::state::Redacted::new(String::new()),

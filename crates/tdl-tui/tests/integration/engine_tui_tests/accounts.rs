@@ -1,5 +1,47 @@
 use super::*;
 
+async fn save_account(
+    storage: &StorageHandle,
+    secrets: &SecretStore,
+    ns: &Namespace,
+    cluster: &MockTelegramCluster,
+    user: i64,
+    now_ms: i64,
+) {
+    storage
+        .save_session_split_with_proxy(
+            secrets,
+            ns,
+            &tdl_core::AppProfile::builtin(),
+            (Some(user), None),
+            &cluster.build_client_session().export_snapshot(),
+            now_ms,
+        )
+        .await
+        .expect("persist test account");
+}
+
+async fn wait_for_logout(app: &mut TuiApp, worker: &mut tdl_tui::WorkerHandle, ns: &Namespace) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let update = worker
+                .update_rx
+                .recv()
+                .await
+                .expect("worker closed before logout");
+            if let WorkerUpdate::LoggedOut(summary) = &update {
+                assert_eq!(&summary.namespace, ns);
+                assert!(summary.remote_logged_out && summary.local_purged);
+                app.apply_worker_update(update);
+                return;
+            }
+            app.apply_worker_update(update);
+        }
+    })
+    .await
+    .expect("expected logout confirmation");
+}
+
 #[tokio::test]
 async fn logout_confirmation_cannot_revoke_a_replaced_inactive_session() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -7,18 +49,7 @@ async fn logout_confirmation_cannot_revoke_a_replaced_inactive_session() {
     let cluster = MockTelegramCluster::start().await;
     let (tmp, engine, backend, storage) = setup_test_engine_with_backend(Some(&cluster)).await;
     let ns = Namespace::new("work").expect("namespace");
-    let profile = tdl_core::AppProfile::builtin();
-    storage
-        .save_session_split_with_proxy(
-            engine.secrets(),
-            &ns,
-            &profile,
-            (Some(9001), None),
-            &cluster.build_client_session().export_snapshot(),
-            100,
-        )
-        .await
-        .expect("original account");
+    save_account(&storage, engine.secrets(), &ns, &cluster, 9001, 100).await;
     let cfg = TuiConfig {
         initial_view: TuiView::Accounts,
         ..Default::default()
@@ -33,13 +64,10 @@ async fn logout_confirmation_cannot_revoke_a_replaced_inactive_session() {
         cancel.clone(),
     );
     let mut app = TuiApp::new(cfg, TuiTheme::from_mode(TuiColorMode::Mono));
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !app.accounts.entries.iter().any(|a| a.user_id == Some(9001)) {
-            app.apply_worker_update(worker.update_rx.recv().await.expect("accounts"));
-        }
+    wait_for_app(&mut app, &mut worker, |app| {
+        app.accounts.entries.iter().any(|a| a.user_id == Some(9001))
     })
-    .await
-    .expect("load accounts");
+    .await;
     app.accounts.selected = app
         .accounts
         .entries
@@ -55,17 +83,7 @@ async fn logout_confirmation_cannot_revoke_a_replaced_inactive_session() {
     let other = StorageHandle::open_in_dir(&tmp.path().join("state"))
         .await
         .expect("second process");
-    other
-        .save_session_split_with_proxy(
-            engine.secrets(),
-            &ns,
-            &profile,
-            (Some(9002), None),
-            &cluster.build_client_session().export_snapshot(),
-            101,
-        )
-        .await
-        .expect("replace inactive account");
+    save_account(&other, engine.secrets(), &ns, &cluster, 9002, 101).await;
     let revision = other
         .session_revision(&ns)
         .await
@@ -114,33 +132,23 @@ async fn logout_confirmation_cannot_revoke_a_replaced_inactive_session() {
             .all(|e| e.rpc_name != "auth.logOut")
     );
     // A fresh confirmation of the newly displayed session still works.
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !app.accounts.entries.iter().any(|a| a.user_id == Some(9002)) {
-            app.apply_worker_update(worker.update_rx.recv().await.expect("refresh accounts"));
-        }
-        app.accounts.selected = app
-            .accounts
-            .entries
-            .iter()
-            .position(|a| a.namespace == ns)
-            .expect("work");
-        assert!(app.handle_key(key('L')).is_none());
-        worker
-            .cmd_tx
-            .send(app.handle_key(key('y')).expect("confirm again"))
-            .await
-            .expect("logout");
-        loop {
-            if let WorkerUpdate::LoggedOut(summary) = worker.update_rx.recv().await.expect("result")
-            {
-                assert_eq!(summary.namespace, ns);
-                assert!(summary.remote_logged_out && summary.local_purged);
-                break;
-            }
-        }
+    wait_for_app(&mut app, &mut worker, |app| {
+        app.accounts.entries.iter().any(|a| a.user_id == Some(9002))
     })
-    .await
-    .expect("logout after refresh");
+    .await;
+    app.accounts.selected = app
+        .accounts
+        .entries
+        .iter()
+        .position(|a| a.namespace == ns)
+        .expect("work");
+    assert!(app.handle_key(key('L')).is_none());
+    worker
+        .cmd_tx
+        .send(app.handle_key(key('y')).expect("confirm again"))
+        .await
+        .expect("logout");
+    wait_for_logout(&mut app, &mut worker, &ns).await;
     assert!(engine.secrets().load_account(&ns).is_err());
     cancel.cancel();
     worker.join_handle.await.expect("worker exit");
@@ -155,34 +163,14 @@ async fn external_session_replacement_requires_reopening_before_more_chat_querie
     first.seed_default_e2e().await;
     let second = MockTelegramCluster::start().await;
     second
-        .seed_channel(MockChannelSpec {
-            id: 3100,
-            access_hash: 3101,
-            title: "Replacement".into(),
-            username: None,
-            broadcast: true,
-            megagroup: false,
-            forum: false,
-            noforwards: false,
-            photo_id: None,
-        })
+        .seed_channel(MockChannelSpec::broadcast(3100, 3101, "Replacement", None))
         .await;
     let tmp = tempdir().expect("tempdir");
     let dir = tmp.path().join("state");
     let storage = StorageHandle::open_in_dir(&dir).await.expect("storage");
     let secrets = SecretStore::open(&dir, SecretBackendMode::EncryptedFileOnly).expect("secrets");
     let ns = Namespace::default();
-    storage
-        .save_session_split_with_proxy(
-            &secrets,
-            &ns,
-            &tdl_core::AppProfile::builtin(),
-            (Some(1001), None),
-            &first.build_client_session().export_snapshot(),
-            100,
-        )
-        .await
-        .expect("initial account");
+    save_account(&storage, &secrets, &ns, &first, 1001, 100).await;
     let cancel = CancelToken::new();
     let config = EngineConfig::from_app_config(AppConfig {
         data_dir: dir.clone(),
@@ -211,28 +199,12 @@ async fn external_session_replacement_requires_reopening_before_more_chat_querie
         cancel.clone(),
     );
     let mut app = TuiApp::new(cfg, TuiTheme::from_mode(TuiColorMode::Mono));
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while app.chats.dialogs.is_empty() {
-            app.apply_worker_update(worker.update_rx.recv().await.expect("initial dialogs"));
-        }
-    })
-    .await
-    .expect("load original dialogs");
+    wait_for_app(&mut app, &mut worker, |app| !app.chats.dialogs.is_empty()).await;
     let old = app.chats.dialogs[0].dialog.clone();
     let replacement = StorageHandle::open_in_dir(&dir)
         .await
         .expect("second process");
-    replacement
-        .save_session_split_with_proxy(
-            &secrets,
-            &ns,
-            &tdl_core::AppProfile::builtin(),
-            (Some(9002), None),
-            &second.build_client_session().export_snapshot(),
-            101,
-        )
-        .await
-        .expect("replace account");
+    save_account(&replacement, &secrets, &ns, &second, 9002, 101).await;
     first.clear_audit_log().await;
     worker
         .cmd_tx
@@ -285,39 +257,17 @@ async fn external_session_replacement_requires_reopening_before_more_chat_querie
         .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
         .expect("reopen");
     worker.cmd_tx.send(reopen).await.expect("reopen command");
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while app.chats.dialogs.is_empty() {
-            app.apply_worker_update(worker.update_rx.recv().await.expect("replacement dialogs"));
-        }
-    })
-    .await
-    .expect("reload replacement");
+    wait_for_app(&mut app, &mut worker, |app| !app.chats.dialogs.is_empty()).await;
     assert_eq!(app.chats.dialogs[0].dialog.title, "Replacement");
     // Periodic task refreshes must detect a replacement even when the user
     // never opens Chats again and the same owner signs in.
-    replacement
-        .save_session_split_with_proxy(
-            &secrets,
-            &ns,
-            &tdl_core::AppProfile::builtin(),
-            (Some(9002), None),
-            &second.build_client_session().export_snapshot(),
-            102,
-        )
-        .await
-        .expect("refresh session");
+    save_account(&replacement, &secrets, &ns, &second, 9002, 102).await;
     worker
         .cmd_tx
         .send(UiCommand::RefreshTasks)
         .await
         .expect("refresh");
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !app.chats.dialogs.is_empty() {
-            app.apply_worker_update(worker.update_rx.recv().await.expect("detect stale session"));
-        }
-    })
-    .await
-    .expect("periodic refresh must clear the old account");
+    wait_for_app(&mut app, &mut worker, |app| app.chats.dialogs.is_empty()).await;
     assert!(app.accounts.entries.is_empty());
     cancel.cancel();
     worker.join_handle.await.expect("worker exit");
@@ -328,32 +278,22 @@ async fn external_session_replacement_requires_reopening_before_more_chat_querie
 async fn switch_namespace_clears_stale_dialogs_and_rebinds_worker_engine() {
     let cluster_a = MockTelegramCluster::start().await;
     cluster_a
-        .seed_channel(MockChannelSpec {
-            id: 2001,
-            access_hash: 111,
-            title: "Default Private Chat".to_string(),
-            username: Some("defaultchat".to_string()),
-            broadcast: true,
-            megagroup: false,
-            forum: false,
-            noforwards: false,
-            photo_id: None,
-        })
+        .seed_channel(MockChannelSpec::broadcast(
+            2001,
+            111,
+            "Default Private Chat",
+            Some("defaultchat"),
+        ))
         .await;
 
     let cluster_b = MockTelegramCluster::start().await;
     cluster_b
-        .seed_channel(MockChannelSpec {
-            id: 3002,
-            access_hash: 222,
-            title: "Work Secret Channel".to_string(),
-            username: Some("workchat".to_string()),
-            broadcast: true,
-            megagroup: false,
-            forum: false,
-            noforwards: false,
-            photo_id: None,
-        })
+        .seed_channel(MockChannelSpec::broadcast(
+            3002,
+            222,
+            "Work Secret Channel",
+            Some("workchat"),
+        ))
         .await;
 
     let (tmp, engine, initial_backend, storage) =
@@ -361,17 +301,15 @@ async fn switch_namespace_clears_stale_dialogs_and_rebinds_worker_engine() {
     let ns_work = Namespace::new("work").expect("work ns");
 
     // Persist authenticated session for `work` pointing at `cluster_b` in the shared store.
-    storage
-        .save_session_split_with_proxy(
-            engine.secrets(),
-            &ns_work,
-            &tdl_core::AppProfile::builtin(),
-            (Some(9002), None),
-            &cluster_b.build_client_session().export_snapshot(),
-            1_700_000_000,
-        )
-        .await
-        .expect("persist work session");
+    save_account(
+        &storage,
+        engine.secrets(),
+        &ns_work,
+        &cluster_b,
+        9002,
+        1_700_000_000,
+    )
+    .await;
 
     let cfg = TuiConfig {
         download_dir: tmp.path().join("downloads"),
@@ -394,14 +332,7 @@ async fn switch_namespace_clears_stale_dialogs_and_rebinds_worker_engine() {
         .send(UiCommand::LoadDialogs)
         .await
         .expect("send load dialogs");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while app.chats.dialogs.is_empty() && tokio::time::Instant::now() < deadline {
-        if let Ok(Some(upd)) =
-            tokio::time::timeout(Duration::from_millis(100), worker.update_rx.recv()).await
-        {
-            app.apply_worker_update(upd);
-        }
-    }
+    wait_for_app(&mut app, &mut worker, |app| !app.chats.dialogs.is_empty()).await;
     assert_eq!(app.chats.dialogs.len(), 1);
     assert_eq!(app.chats.dialogs[0].dialog.title, "Default Private Chat");
 
@@ -415,14 +346,7 @@ async fn switch_namespace_clears_stale_dialogs_and_rebinds_worker_engine() {
     assert_eq!(app.active_namespace, ns_work);
 
     worker.cmd_tx.send(sw_cmd).await.expect("send switch ns");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while app.chats.dialogs.is_empty() && tokio::time::Instant::now() < deadline {
-        if let Ok(Some(upd)) =
-            tokio::time::timeout(Duration::from_millis(100), worker.update_rx.recv()).await
-        {
-            app.apply_worker_update(upd);
-        }
-    }
+    wait_for_app(&mut app, &mut worker, |app| !app.chats.dialogs.is_empty()).await;
     assert_eq!(app.chats.dialogs.len(), 1);
     assert_eq!(app.chats.dialogs[0].dialog.title, "Work Secret Channel");
 
@@ -450,17 +374,15 @@ async fn switch_namespace_clears_stale_dialogs_and_rebinds_worker_engine() {
 
     // 2c. Failed switch to a corrupt namespace must NOT kill `work`'s backend or strand the worker.
     let ns_broken = Namespace::new("broken").expect("broken ns");
-    storage
-        .save_session_split_with_proxy(
-            engine.secrets(),
-            &ns_broken,
-            &tdl_core::AppProfile::builtin(),
-            (Some(9999), None),
-            &cluster_b.build_client_session().export_snapshot(),
-            1_700_000_100,
-        )
-        .await
-        .expect("seed broken session");
+    save_account(
+        &storage,
+        engine.secrets(),
+        &ns_broken,
+        &cluster_b,
+        9999,
+        1_700_000_100,
+    )
+    .await;
     storage
         .save_dc_endpoints(
             &ns_broken,
@@ -482,16 +404,10 @@ async fn switch_namespace_clears_stale_dialogs_and_rebinds_worker_engine() {
         .send(fail_cmd)
         .await
         .expect("send failing switch");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while (app.active_namespace != ns_work || app.chats.dialogs.is_empty())
-        && tokio::time::Instant::now() < deadline
-    {
-        if let Ok(Some(upd)) =
-            tokio::time::timeout(Duration::from_millis(100), worker.update_rx.recv()).await
-        {
-            app.apply_worker_update(upd);
-        }
-    }
+    wait_for_app(&mut app, &mut worker, |app| {
+        app.active_namespace == ns_work && !app.chats.dialogs.is_empty()
+    })
+    .await;
     assert_eq!(
         app.active_namespace, ns_work,
         "failed namespace switch must revert TuiApp active_namespace"
@@ -509,14 +425,10 @@ async fn switch_namespace_clears_stale_dialogs_and_rebinds_worker_engine() {
         .send(UiCommand::RefreshNetworkDiagnostics)
         .await
         .expect("refresh net");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while app.network.doctor_report.is_none() && tokio::time::Instant::now() < deadline {
-        if let Ok(Some(upd)) =
-            tokio::time::timeout(Duration::from_millis(100), worker.update_rx.recv()).await
-        {
-            app.apply_worker_update(upd);
-        }
-    }
+    wait_for_app(&mut app, &mut worker, |app| {
+        app.network.doctor_report.is_some()
+    })
+    .await;
     assert_eq!(
         app.network
             .doctor_report
@@ -532,20 +444,7 @@ async fn switch_namespace_clears_stale_dialogs_and_rebinds_worker_engine() {
         .send(UiCommand::Logout(None))
         .await
         .expect("send logout");
-    let mut saw_logout = false;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while !saw_logout && tokio::time::Instant::now() < deadline {
-        if let Ok(Some(upd)) =
-            tokio::time::timeout(Duration::from_millis(100), worker.update_rx.recv()).await
-        {
-            if let WorkerUpdate::LoggedOut(ref summary) = upd {
-                assert_eq!(summary.namespace, ns_work);
-                saw_logout = true;
-            }
-            app.apply_worker_update(upd);
-        }
-    }
-    assert!(saw_logout, "expected LoggedOut for work namespace");
+    wait_for_logout(&mut app, &mut worker, &ns_work).await;
     assert!(
         app.chats.dialogs.is_empty(),
         "LoggedOut must purge active namespace private dialogs"
@@ -553,14 +452,24 @@ async fn switch_namespace_clears_stale_dialogs_and_rebinds_worker_engine() {
     assert!(app.transfers.persisted_tasks.is_empty());
     assert!(app.transfers.live_snapshots.is_empty());
 
-    // Drain any follow-up worker updates (AccountsLoaded, TasksLoaded) and confirm dialogs stay empty.
-    while let Ok(Some(upd)) =
-        tokio::time::timeout(Duration::from_millis(80), worker.update_rx.recv()).await
-    {
-        app.apply_worker_update(upd);
-    }
-    assert!(app.chats.dialogs.is_empty());
+    // The worker refreshes accounts, tasks and finally history after logout.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let update = worker.update_rx.recv().await.expect("post-logout refresh");
+            let refreshed = matches!(
+                &update,
+                WorkerUpdate::HistoryLoaded { namespace, .. } if namespace == &ns_work
+            );
+            app.apply_worker_update(update);
+            assert!(app.chats.dialogs.is_empty(), "stale dialogs after logout");
+            if refreshed {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("history refreshed after logout");
 
     cancel.cancel();
-    let _ = worker.join_handle.await;
+    worker.join_handle.await.expect("worker exit");
 }

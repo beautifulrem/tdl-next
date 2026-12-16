@@ -141,6 +141,11 @@ fn managed_copies_see_their_command_and_can_skip_the_release() {
         Some(UiCommand::SkipUpdate { version }) if version == "0.1.7"
     ));
     assert!(app.update.is_none() && !app.show_update);
+    assert!(screen(&mut app, (80, 24))[23].contains("Saving update preference"));
+    app.apply_worker_update(WorkerUpdate::UpdateSkipFinished {
+        version: "0.1.7".into(),
+        result: Ok(()),
+    });
     let lines = screen(&mut app, (80, 24));
     assert!(
         lines[23].contains("Not offering tdln 0.1.7 again"),

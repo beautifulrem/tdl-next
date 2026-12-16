@@ -167,10 +167,7 @@ impl Worker {
         match import_res {
             Ok(out) => {
                 let ns = self.ctx.ns.clone();
-                let reconnect_err = match self.reconnect_namespace(&ns, true).await {
-                    ControlFlow::Break(()) => return ControlFlow::Break(()),
-                    ControlFlow::Continue(res) => res.err(),
-                };
+                let reconnect_err = self.reconnect_namespace(&ns, true).await?.err();
                 self.ctx
                     .send(WorkerUpdate::TdataImported {
                         req_id,
@@ -247,10 +244,7 @@ impl Worker {
             Ok(summary) => {
                 let reconnect_err = if target_is_active {
                     let cur_ns = self.ctx.ns.clone();
-                    match self.reconnect_namespace(&cur_ns, false).await {
-                        ControlFlow::Break(()) => return ControlFlow::Break(()),
-                        ControlFlow::Continue(res) => res.err(),
-                    }
+                    self.reconnect_namespace(&cur_ns, false).await?.err()
                 } else {
                     None
                 };

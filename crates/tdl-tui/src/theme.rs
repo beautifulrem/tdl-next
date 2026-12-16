@@ -4,15 +4,6 @@ use tdl_core::brand::{self, Named};
 
 use crate::config::TuiColorMode;
 
-/// How brand gradients render: not at all in mono, as named colors, or as 24-bit color
-/// when the terminal advertises it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Gradient {
-    Off,
-    Named,
-    Rgb,
-}
-
 /// Semantic styles shared by every TUI widget.
 ///
 /// Color mode uses only named ANSI colors on the terminal's own background, so
@@ -35,7 +26,6 @@ pub struct TuiTheme {
     pub ok: Style,
     pub warn: Style,
     pub err: Style,
-    pub(crate) gradient: Gradient,
     /// Whether the terminal advertises 24-bit color; kept across color toggles.
     truecolor: bool,
     /// Whether the terminal background is light, so faded borders blend toward white.
@@ -81,11 +71,6 @@ impl TuiTheme {
             ok: fg(Color::Green),
             warn: fg(Color::Yellow),
             err: fg(Color::Red).add_modifier(Modifier::BOLD),
-            gradient: if color {
-                Gradient::Named
-            } else {
-                Gradient::Off
-            },
             truecolor: false,
             light: false,
         }
@@ -114,36 +99,37 @@ impl TuiTheme {
     #[must_use]
     pub fn with_truecolor(mut self, truecolor: bool) -> Self {
         self.truecolor = truecolor;
-        if truecolor && self.gradient == Gradient::Named {
-            self.gradient = Gradient::Rgb;
-        }
         self
+    }
+
+    pub(crate) fn uses_truecolor(&self) -> bool {
+        self.truecolor && self.color_mode == TuiColorMode::Color
     }
 
     /// [`Self::ink`] brightened toward white by `strength` in `0..=1`, for light sweeps.
     pub(crate) fn shine(&self, t: f32, strength: f32) -> Style {
         let s = strength.clamp(0.0, 1.0);
-        match self.gradient {
-            Gradient::Off => Style::new().add_modifier(Modifier::BOLD),
-            Gradient::Rgb => {
-                let (r, g, b) = brand::gradient(t);
-                let far = if self.light { 0.0 } else { 255.0 };
-                let lift = |c: u8| (f32::from(c) + (far - f32::from(c)) * s * 0.7) as u8;
-                Style::new().fg(Color::Rgb(lift(r), lift(g), lift(b)))
-            }
-            Gradient::Named => Style::new().fg(match brand::gradient_named(t) {
+        if self.color_mode == TuiColorMode::Mono {
+            Style::new().add_modifier(Modifier::BOLD)
+        } else if self.truecolor {
+            let (r, g, b) = brand::gradient(t);
+            let far = if self.light { 0.0 } else { 255.0 };
+            let lift = |c: u8| (f32::from(c) + (far - f32::from(c)) * s * 0.7) as u8;
+            Style::new().fg(Color::Rgb(lift(r), lift(g), lift(b)))
+        } else {
+            Style::new().fg(match brand::gradient_named(t) {
                 Named::Cyan => Color::LightCyan,
                 Named::Blue => Color::LightBlue,
                 Named::Magenta => Color::LightMagenta,
                 Named::Red => Color::LightRed,
-            }),
+            })
         }
     }
 
     /// [`Self::ink`] at brightness `k`: below `1` it fades toward the backdrop, above `1`
     /// it lifts away from it. Without 24-bit color the fade is `DIM` and the lift `BOLD`.
     pub(crate) fn glow(&self, t: f32, k: f32) -> Style {
-        if self.gradient == Gradient::Rgb {
+        if self.uses_truecolor() {
             let (from, to, a) = if k <= 1.0 {
                 (self.backdrop(), brand::gradient(t), k.max(0.0))
             } else {
@@ -169,18 +155,18 @@ impl TuiTheme {
 
     /// Foreground style at `t` along the Telegram-blue-to-Rust-orange gradient.
     pub(crate) fn ink(&self, t: f32) -> Style {
-        match self.gradient {
-            Gradient::Off => Style::new(),
-            Gradient::Rgb => {
-                let (r, g, b) = brand::gradient(t);
-                Style::new().fg(Color::Rgb(r, g, b))
-            }
-            Gradient::Named => Style::new().fg(match brand::gradient_named(t) {
+        if self.color_mode == TuiColorMode::Mono {
+            Style::new()
+        } else if self.truecolor {
+            let (r, g, b) = brand::gradient(t);
+            Style::new().fg(Color::Rgb(r, g, b))
+        } else {
+            Style::new().fg(match brand::gradient_named(t) {
                 Named::Cyan => Color::Cyan,
                 Named::Blue => Color::Blue,
                 Named::Magenta => Color::Magenta,
                 Named::Red => Color::Red,
-            }),
+            })
         }
     }
 

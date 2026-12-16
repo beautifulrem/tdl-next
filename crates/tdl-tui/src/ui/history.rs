@@ -1,12 +1,12 @@
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::text::{Line, Span};
+use ratatui::text::Line;
 use tdl_core::{TransferKind, format_binary_bytes};
 use tdl_storage::TransferHistoryEntry;
 
 use crate::state::{TuiApp, task_label};
 use crate::text::{format_duration_secs, sanitize_single_line, truncate_to_width};
-use crate::ui::kit::{self, Align, ListRender};
+use crate::ui::kit::{self, Align};
 
 fn entry_name(item: &TransferHistoryEntry) -> String {
     item.destination
@@ -35,21 +35,10 @@ const fn direction(kind: TransferKind) -> &'static str {
 /// Draws the view and returns the clickable rows area with its first visible index.
 pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>, usize) {
     let entries = app.filtered_history();
-    let (list_area, detail_area) =
-        kit::split_detail(area, app.transfers.show_detail && !entries.is_empty(), 5);
-
-    let theme = &app.theme;
-    let Some(inner) = kit::render_panel(
-        frame,
-        theme,
-        list_area,
-        "History",
-        Some(entries.len()),
-        true,
-    ) else {
+    let (Some(inner), detail_area) = kit::transfer_panel(frame, app, area, entries.len()) else {
         return (None, 0);
     };
-
+    let theme = &app.theme;
     if entries.is_empty() {
         let hint = Line::styled(
             "Completed, failed and canceled transfers land here.",
@@ -82,16 +71,15 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<R
         ],
     );
 
-    let (rows_area, start) = ListRender {
-        header: Some(header),
-        total: entries.len(),
-        selected: app.transfers.history_selected,
-        highlight: Some(theme.selection),
+    let (rows_area, start) = kit::render_table(
+        frame,
+        inner,
         theme,
-        row: |idx: usize| history_row(app, entries[idx], wide, name_w),
-    }
-    .render(frame, inner);
-    let hit = (Some(rows_area), start);
+        header,
+        app.transfers.history_selected,
+        entries.iter(),
+        |entry| history_row(app, entry, wide, name_w),
+    );
 
     if let (Some(d_area), Some(item)) = (detail_area, entries.get(app.transfers.history_selected)) {
         kit::render_detail_panel(frame, theme, d_area, |dw| {
@@ -118,7 +106,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<R
             ]
         });
     }
-    hit
+    (Some(rows_area), start)
 }
 
 fn history_row(
@@ -131,12 +119,9 @@ fn history_row(
     let name = entry_name(item);
     let size = wide.then(|| format_binary_bytes(item.total_bytes));
     let took = wide.then(|| duration(item));
-    let mut spans = vec![
+    kit::state_row(
         kit::state_glyph(theme, item.final_state, 0),
-        Span::raw("  "),
-    ];
-    spans.extend(
-        kit::row(&[
+        &[
             (direction(item.kind), 1, Align::Left, theme.muted),
             (&name, name_w, Align::Left, theme.base),
             (
@@ -151,8 +136,6 @@ fn history_row(
                 Align::Right,
                 theme.muted,
             ),
-        ])
-        .spans,
-    );
-    Line::from(spans)
+        ],
+    )
 }

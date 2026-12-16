@@ -93,15 +93,10 @@ impl TuiApp {
             KeyCode::Esc => {
                 self.filter_active = false;
                 self.active_filter_mut().clear();
-                self.clamp_active_selection();
             }
-            KeyCode::Enter => {
-                self.filter_active = false;
-                self.clamp_active_selection();
-            }
+            KeyCode::Enter => self.filter_active = false,
             KeyCode::Backspace => {
                 self.active_filter_mut().pop();
-                self.clamp_active_selection();
             }
             KeyCode::Char(ch)
                 if !key
@@ -109,10 +104,10 @@ impl TuiApp {
                     .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
                 self.active_filter_mut().push(ch);
-                self.clamp_active_selection();
             }
-            _ => {}
+            _ => return,
         }
+        self.clamp_active_selection();
     }
 
     fn handle_normal_key(&mut self, key: KeyEvent) -> Option<UiCommand> {
@@ -144,12 +139,10 @@ impl TuiApp {
                 }
                 None
             }
-            KeyCode::Char('1') => self.set_view(TuiView::Transfers),
-            KeyCode::Char('2') => self.set_view(TuiView::Queue),
-            KeyCode::Char('3') => self.set_view(TuiView::History),
-            KeyCode::Char('4') => self.set_view(TuiView::Chats),
-            KeyCode::Char('5') => self.set_view(TuiView::Network),
-            KeyCode::Char('6') => self.set_view(TuiView::Accounts),
+            KeyCode::Char(digit @ '1'..='9') => {
+                let index = digit as usize - '1' as usize;
+                self.set_view(*TuiView::ALL.get(index)?)
+            }
             KeyCode::Tab => self.set_view(self.active_view.next()),
             KeyCode::BackTab => self.set_view(self.active_view.prev()),
             KeyCode::Char('j') | KeyCode::Down => self.scroll_rows(1),
@@ -197,17 +190,10 @@ impl TuiApp {
             KeyCode::Char('d') => self.trigger_selected_chat_download(),
             KeyCode::Enter => self.handle_enter(),
             // Release notice: `u` opens it, `U` puts the banner away for this session.
-            KeyCode::Char('u') => {
-                if let Some(update) = self.update.as_mut() {
-                    update.dismissed = false;
-                    self.show_update = true;
-                }
-                None
-            }
-            KeyCode::Char('U') => {
-                if let Some(update) = self.update.as_mut() {
-                    update.dismissed = true;
-                }
+            KeyCode::Char(ch @ ('u' | 'U')) => {
+                let update = self.update.as_mut()?;
+                update.dismissed = ch == 'U';
+                self.show_update = !update.dismissed;
                 None
             }
             code => self.account_shortcut(code),
@@ -243,22 +229,24 @@ impl TuiApp {
             self.show_update = false;
             return None;
         };
-        let can_install = update.installs_itself()
-            && matches!(update.phase, UpdatePhase::Offered | UpdatePhase::Failed(_));
         let can_skip = matches!(update.phase, UpdatePhase::Offered | UpdatePhase::Failed(_));
         match key.code {
             KeyCode::Char('q') => Some(UiCommand::Quit),
-            KeyCode::Enter | KeyCode::Char('y') if can_install => {
+            KeyCode::Enter | KeyCode::Char('y') if can_skip && update.installs_itself() => {
                 update.phase = UpdatePhase::Installing;
                 Some(UiCommand::InstallUpdate {
                     version: update.offer.latest.clone(),
                 })
             }
             KeyCode::Char('s') if can_skip => {
+                if self.pending_skip.is_some() {
+                    self.set_status(false, "Still saving the previous choice");
+                    return None;
+                }
                 let version = update.offer.latest.clone();
-                self.update = None;
+                self.pending_skip = self.update.take();
                 self.show_update = false;
-                self.set_status(false, &format!("Not offering tdln {version} again"));
+                self.set_status(false, "Saving update preference…");
                 Some(UiCommand::SkipUpdate { version })
             }
             KeyCode::Esc | KeyCode::Enter | KeyCode::Char('u') => {

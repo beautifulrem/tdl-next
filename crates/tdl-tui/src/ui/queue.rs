@@ -1,25 +1,20 @@
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::text::{Line, Span};
+use ratatui::text::Line;
 use tdl_core::text::percent;
 use tdl_core::{TransferState, format_binary_bytes};
 
 use crate::state::{TuiApp, task_name};
 use crate::text::truncate_to_width;
-use crate::ui::kit::{self, Align, ListRender};
+use crate::ui::kit::{self, Align};
 
 /// Draws the view and returns the clickable rows area with its first visible index.
 pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>, usize) {
     let tasks = app.filtered_queue_tasks();
-    let (list_area, detail_area) =
-        kit::split_detail(area, app.transfers.show_detail && !tasks.is_empty(), 5);
-
-    let theme = &app.theme;
-    let Some(inner) = kit::render_panel(frame, theme, list_area, "Queue", Some(tasks.len()), true)
-    else {
+    let (Some(inner), detail_area) = kit::transfer_panel(frame, app, area, tasks.len()) else {
         return (None, 0);
     };
-
+    let theme = &app.theme;
     if tasks.is_empty() {
         let hint = kit::key_hints(
             theme,
@@ -46,16 +41,15 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<R
         ],
     );
 
-    let (rows_area, start) = ListRender {
-        header: Some(header),
-        total: tasks.len(),
-        selected: app.transfers.queue_selected,
-        highlight: Some(theme.selection),
+    let (rows_area, start) = kit::render_table(
+        frame,
+        inner,
         theme,
-        row: |idx: usize| queue_row(app, tasks[idx], wide, name_w),
-    }
-    .render(frame, inner);
-    let hit = (Some(rows_area), start);
+        header,
+        app.transfers.queue_selected,
+        tasks.iter(),
+        |task| queue_row(app, task, wide, name_w),
+    );
 
     if let (Some(d_area), Some(task)) = (detail_area, tasks.get(app.transfers.queue_selected)) {
         kit::render_detail_panel(frame, theme, d_area, |dw| {
@@ -88,7 +82,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<R
             ]
         });
     }
-    hit
+    (Some(rows_area), start)
 }
 
 fn queue_row(
@@ -112,12 +106,9 @@ fn queue_row(
         )
     });
     let size = wide.then(|| format_binary_bytes(total));
-    let mut spans = vec![
+    kit::state_row(
         kit::state_glyph(theme, task.state, app.ticks),
-        Span::raw("  "),
-    ];
-    spans.extend(
-        kit::row(&[
+        &[
             (&name, name_w, Align::Left, theme.base),
             (kit::state_label(task.state), 12, Align::Left, state_style),
             (
@@ -132,8 +123,6 @@ fn queue_row(
                 Align::Right,
                 theme.muted,
             ),
-        ])
-        .spans,
-    );
-    Line::from(spans)
+        ],
+    )
 }

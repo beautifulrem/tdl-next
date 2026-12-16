@@ -96,6 +96,166 @@ const GOLDEN: &[&str] = &[
     "truecolor/transition-toast-fireworks=7aba01eaeeaab8c8",
 ];
 
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+
+fn view_hash(theme: &TuiTheme, view: TuiView) -> u64 {
+    let mut hash = FNV_OFFSET;
+    for size in GOLDEN_SIZES {
+        let mut app = seed_golden_app(theme.clone());
+        app.active_view = view;
+        draw_into(&mut hash, &mut app, size);
+
+        app.transfers.show_detail = true;
+        app.chats.focus = tdl_tui::ChatsPaneFocus::MediaList;
+        app.move_selection(1);
+        draw_into(&mut hash, &mut app, size);
+
+        app.chats.focus = tdl_tui::ChatsPaneFocus::ChatsList;
+        app.filter_active = true;
+        app.filter_query = "te".to_string();
+        app.status = Some(tdl_tui::StatusBanner {
+            is_error: true,
+            message: "Download failed: disk full".to_string(),
+        });
+        draw_into(&mut hash, &mut app, size);
+    }
+    hash
+}
+
+fn overlays_hash(theme: &TuiTheme) -> u64 {
+    let mut hash = FNV_OFFSET;
+    let modals = [
+        tdl_tui::AuthModal::PhoneInput {
+            phone: "+1 555 0100".to_string(),
+        },
+        tdl_tui::AuthModal::CodeInput {
+            token: tdl_protocol::CodeToken {
+                phone: "+1".to_string(),
+                phone_code_hash: "h".to_string(),
+            },
+            code: tdl_tui::Redacted::new("12345".to_string()),
+        },
+        tdl_tui::AuthModal::TdataImport {
+            path: "/home/me/tdata".to_string(),
+            passcode: tdl_tui::Redacted::new("secret".to_string()),
+            editing_passcode: true,
+            inspection: None,
+            selected_account: 0,
+        },
+        tdl_tui::AuthModal::ConfirmLogout {
+            namespace: Namespace::default(),
+            revision: None,
+        },
+    ];
+    for modal in modals {
+        for size in GOLDEN_SIZES {
+            let mut app = seed_golden_app(theme.clone());
+            app.active_view = TuiView::Accounts;
+            app.auth.modal = Some(modal.clone());
+            draw_into(&mut hash, &mut app, size);
+        }
+    }
+    for size in GOLDEN_SIZES {
+        let mut app = seed_golden_app(theme.clone());
+        app.show_help = true;
+        draw_into(&mut hash, &mut app, size);
+    }
+    hash
+}
+
+fn update_hash(theme: &TuiTheme) -> u64 {
+    let mut hash = FNV_OFFSET;
+    for command in [None, Some(CARGO_UPDATE)] {
+        for size in GOLDEN_SIZES {
+            let mut app = seed_golden_app(theme.clone());
+            app.apply_worker_update(WorkerUpdate::UpdateAvailable(update_offer(command)));
+            draw_into(&mut hash, &mut app, size);
+            app.handle_key(key(KeyCode::Char('u')));
+            draw_into(&mut hash, &mut app, size);
+            if command.is_none() {
+                app.handle_key(key(KeyCode::Enter));
+                draw_into(&mut hash, &mut app, size);
+                app.apply_worker_update(WorkerUpdate::UpdateFailed {
+                    version: "0.1.7".to_string(),
+                    message: "checksum mismatch".to_string(),
+                });
+                draw_into(&mut hash, &mut app, size);
+                app.handle_key(key(KeyCode::Enter));
+                app.apply_worker_update(WorkerUpdate::UpdateInstalled {
+                    version: "0.1.7".to_string(),
+                });
+                draw_into(&mut hash, &mut app, size);
+                app.handle_key(key(KeyCode::Esc));
+                draw_into(&mut hash, &mut app, size);
+            }
+        }
+    }
+    hash
+}
+
+fn splash_hash(theme: &TuiTheme) -> u64 {
+    let mut hash = FNV_OFFSET;
+    let mut app = TuiApp::new(TuiConfig::default(), theme.clone());
+    app.enable_effects();
+    // A fixed version, so a release bump does not change the frames.
+    app.start_splash("v0.1.6");
+    let mut at = 0;
+    for ms in [
+        0, 60, 200, 300, 450, 600, 760, 900, 1_000, 1_150, 1_230, 1_320, 1_450, 1_590,
+    ] {
+        app.advance_effects(std::time::Duration::from_millis(ms - at));
+        at = ms;
+        draw_into(&mut hash, &mut app, (100, 30));
+    }
+    hash
+}
+
+fn plasma_hash(theme: &TuiTheme) -> u64 {
+    let mut hash = FNV_OFFSET;
+    let mut app = TuiApp::new(TuiConfig::default(), theme.clone());
+    app.enable_effects();
+    draw_into(&mut hash, &mut app, (100, 30));
+    for step in [250, 700, 1_300] {
+        app.advance_effects(std::time::Duration::from_millis(step));
+        draw_into(&mut hash, &mut app, (100, 30));
+        draw_into(&mut hash, &mut app, (50, 16));
+    }
+    hash
+}
+
+fn transition_hash(theme: &TuiTheme) -> u64 {
+    let mut hash = FNV_OFFSET;
+    let mut app = seed_golden_app(theme.clone());
+    app.enable_effects();
+    draw_into(&mut hash, &mut app, (100, 30));
+    app.handle_key(key(KeyCode::Char('2')));
+    app.status = Some(tdl_tui::StatusBanner {
+        is_error: false,
+        message: "Queued 'clip.mp4'".to_string(),
+    });
+    for step in [0, 90, 120, 100] {
+        app.advance_effects(std::time::Duration::from_millis(step));
+        draw_into(&mut hash, &mut app, (100, 30));
+    }
+    app.apply_engine_event(EngineEvent::TaskStateChanged {
+        task_id: fixed_id(1),
+        from: Some(TransferState::Running),
+        to: TransferState::Completed,
+        reason: None,
+        at_ms: 2_000,
+    });
+    assert_eq!(
+        app.transfers.live_snapshots[&fixed_id(1)].state,
+        TransferState::Completed
+    );
+    app.on_tick();
+    for step in [0, 300, 500, 600] {
+        app.advance_effects(std::time::Duration::from_millis(step));
+        draw_into(&mut hash, &mut app, (100, 30));
+    }
+    hash
+}
+
 #[test]
 fn every_view_dialog_and_effect_draws_the_same_cells() {
     let modes = [
@@ -109,151 +269,18 @@ fn every_view_dialog_and_effect_draws_the_same_cells() {
     let mut actual = Vec::new();
     for (mode, theme) in &modes {
         for view in TuiView::ALL {
-            let mut hash = 0xcbf2_9ce4_8422_2325;
-            for size in GOLDEN_SIZES {
-                let mut app = seed_golden_app(theme.clone());
-                app.active_view = view;
-                draw_into(&mut hash, &mut app, size);
-
-                app.transfers.show_detail = true;
-                app.chats.focus = tdl_tui::ChatsPaneFocus::MediaList;
-                app.move_selection(1);
-                draw_into(&mut hash, &mut app, size);
-
-                app.chats.focus = tdl_tui::ChatsPaneFocus::ChatsList;
-                app.filter_active = true;
-                app.filter_query = "te".to_string();
-                app.status = Some(tdl_tui::StatusBanner {
-                    is_error: true,
-                    message: "Download failed: disk full".to_string(),
-                });
-                draw_into(&mut hash, &mut app, size);
-            }
+            let hash = view_hash(theme, view);
             actual.push(format!("{mode}/{view:?}={hash:016x}"));
         }
-
-        let mut hash = 0xcbf2_9ce4_8422_2325;
-        let modals = [
-            tdl_tui::AuthModal::PhoneInput {
-                phone: "+1 555 0100".to_string(),
-            },
-            tdl_tui::AuthModal::CodeInput {
-                token: tdl_protocol::CodeToken {
-                    phone: "+1".to_string(),
-                    phone_code_hash: "h".to_string(),
-                },
-                code: tdl_tui::Redacted::new("12345".to_string()),
-            },
-            tdl_tui::AuthModal::TdataImport {
-                path: "/home/me/tdata".to_string(),
-                passcode: tdl_tui::Redacted::new("secret".to_string()),
-                editing_passcode: true,
-                inspection: None,
-                selected_account: 0,
-            },
-            tdl_tui::AuthModal::ConfirmLogout {
-                namespace: Namespace::default(),
-                revision: None,
-            },
-        ];
-        for modal in modals {
-            for size in GOLDEN_SIZES {
-                let mut app = seed_golden_app(theme.clone());
-                app.active_view = TuiView::Accounts;
-                app.auth.modal = Some(modal.clone());
-                draw_into(&mut hash, &mut app, size);
-            }
-        }
-        for size in GOLDEN_SIZES {
-            let mut app = seed_golden_app(theme.clone());
-            app.show_help = true;
-            draw_into(&mut hash, &mut app, size);
-        }
-        actual.push(format!("{mode}/overlays={hash:016x}"));
-
-        let mut hash = 0xcbf2_9ce4_8422_2325;
-        for command in [None, Some(CARGO_UPDATE)] {
-            for size in GOLDEN_SIZES {
-                let mut app = seed_golden_app(theme.clone());
-                app.apply_worker_update(WorkerUpdate::UpdateAvailable(update_offer(command)));
-                draw_into(&mut hash, &mut app, size);
-                app.handle_key(key(KeyCode::Char('u')));
-                draw_into(&mut hash, &mut app, size);
-                if command.is_none() {
-                    app.handle_key(key(KeyCode::Enter));
-                    draw_into(&mut hash, &mut app, size);
-                    app.apply_worker_update(WorkerUpdate::UpdateFailed {
-                        version: "0.1.7".to_string(),
-                        message: "checksum mismatch".to_string(),
-                    });
-                    draw_into(&mut hash, &mut app, size);
-                    app.handle_key(key(KeyCode::Enter));
-                    app.apply_worker_update(WorkerUpdate::UpdateInstalled {
-                        version: "0.1.7".to_string(),
-                    });
-                    draw_into(&mut hash, &mut app, size);
-                    app.handle_key(key(KeyCode::Esc));
-                    draw_into(&mut hash, &mut app, size);
-                }
-            }
-        }
-        actual.push(format!("{mode}/update={hash:016x}"));
-
-        let mut hash = 0xcbf2_9ce4_8422_2325;
-        let mut app = TuiApp::new(TuiConfig::default(), theme.clone());
-        app.enable_effects();
-        // A fixed version, so a release bump does not change the frames.
-        app.start_splash("v0.1.6");
-        let mut at = 0;
-        for ms in [
-            0, 60, 200, 300, 450, 600, 760, 900, 1_000, 1_150, 1_230, 1_320, 1_450, 1_590,
+        for (name, hash) in [
+            ("overlays", overlays_hash(theme)),
+            ("update", update_hash(theme)),
+            ("splash", splash_hash(theme)),
+            ("plasma", plasma_hash(theme)),
+            ("transition-toast-fireworks", transition_hash(theme)),
         ] {
-            app.advance_effects(std::time::Duration::from_millis(ms - at));
-            at = ms;
-            draw_into(&mut hash, &mut app, (100, 30));
+            actual.push(format!("{mode}/{name}={hash:016x}"));
         }
-        actual.push(format!("{mode}/splash={hash:016x}"));
-
-        let mut hash = 0xcbf2_9ce4_8422_2325;
-        let mut app = TuiApp::new(TuiConfig::default(), theme.clone());
-        app.enable_effects();
-        draw_into(&mut hash, &mut app, (100, 30));
-        for step in [250, 700, 1_300] {
-            app.advance_effects(std::time::Duration::from_millis(step));
-            draw_into(&mut hash, &mut app, (100, 30));
-            draw_into(&mut hash, &mut app, (50, 16));
-        }
-        actual.push(format!("{mode}/plasma={hash:016x}"));
-
-        let mut hash = 0xcbf2_9ce4_8422_2325;
-        let mut app = seed_golden_app(theme.clone());
-        app.enable_effects();
-        draw_into(&mut hash, &mut app, (100, 30));
-        app.handle_key(key(KeyCode::Char('2')));
-        app.status = Some(tdl_tui::StatusBanner {
-            is_error: false,
-            message: "Queued 'clip.mp4'".to_string(),
-        });
-        for step in [0, 90, 120, 100] {
-            app.advance_effects(std::time::Duration::from_millis(step));
-            draw_into(&mut hash, &mut app, (100, 30));
-        }
-        app.apply_engine_event(EngineEvent::TaskStateChanged {
-            task_id: fixed_id(1),
-            from: Some(TransferState::Running),
-            to: TransferState::Completed,
-            reason: None,
-            at_ms: 2_000,
-        });
-        if let Some(snap) = app.transfers.live_snapshots.get_mut(&fixed_id(1)) {
-            snap.state = TransferState::Completed;
-        }
-        app.on_tick();
-        for step in [0, 300, 500, 600] {
-            app.advance_effects(std::time::Duration::from_millis(step));
-            draw_into(&mut hash, &mut app, (100, 30));
-        }
-        actual.push(format!("{mode}/transition-toast-fireworks={hash:016x}"));
     }
     assert_eq!(actual, GOLDEN, "actual:\n{actual:#?}");
 }

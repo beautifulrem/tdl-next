@@ -6,16 +6,28 @@ use tdl_core::Namespace;
 use tdl_engine::{TdataAccountSummary, TdataInspection};
 
 use super::*;
-use crate::config::{TuiColorMode, TuiConfig};
 use crate::state::WorkerUpdate;
-use crate::theme::TuiTheme;
+use crate::tests::mono_app;
+
+#[test]
+fn number_keys_follow_the_visible_tabs_and_ignore_unknown_numbers() {
+    let mut app = mono_app();
+    app.set_view(TuiView::History);
+    let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+    for (digit, view) in ('1'..='9').zip(TuiView::ALL) {
+        app.handle_key(key(digit));
+        assert_eq!(app.active_view, view);
+    }
+    let before = app.active_view;
+    for digit in ('1'..='9').skip(TuiView::ALL.len()).chain(['0']) {
+        assert!(app.handle_key(key(digit)).is_none());
+        assert_eq!(app.active_view, before);
+    }
+}
 
 #[test]
 fn switching_views_drops_the_list_filter() {
-    let mut app = TuiApp::new(
-        TuiConfig::default(),
-        TuiTheme::from_mode(TuiColorMode::Mono),
-    );
+    let mut app = mono_app();
     let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
     app.handle_key(key('4'));
     for c in "/remi".chars() {
@@ -30,10 +42,7 @@ fn switching_views_drops_the_list_filter() {
 
 #[test]
 fn authenticated_accounts_keys_do_not_start_login_flows() {
-    let mut app = TuiApp::new(
-        TuiConfig::default(),
-        TuiTheme::from_mode(TuiColorMode::Mono),
-    );
+    let mut app = mono_app();
     app.set_view(TuiView::Accounts);
     app.accounts.entries[0].authenticated = true;
 
@@ -57,10 +66,7 @@ fn sign_in_keys_work_from_any_view() {
         TuiView::Chats,
         TuiView::Network,
     ] {
-        let mut app = TuiApp::new(
-            TuiConfig::default(),
-            TuiTheme::from_mode(TuiColorMode::Mono),
-        );
+        let mut app = mono_app();
         app.set_view(view);
         app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
         assert_eq!(app.active_view, TuiView::Accounts);
@@ -84,10 +90,7 @@ fn sign_in_keys_work_from_any_view() {
 
 #[test]
 fn logout_does_not_target_a_hidden_account() {
-    let mut app = TuiApp::new(
-        TuiConfig::default(),
-        TuiTheme::from_mode(TuiColorMode::Mono),
-    );
+    let mut app = mono_app();
     app.set_view(TuiView::Accounts);
     app.accounts.entries[0].authenticated = true;
     app.filter_query = "absent".into();
@@ -101,10 +104,7 @@ fn logout_does_not_target_a_hidden_account() {
 
 #[test]
 fn metadata_only_account_explains_why_login_is_blocked() {
-    let mut app = TuiApp::new(
-        TuiConfig::default(),
-        TuiTheme::from_mode(TuiColorMode::Mono),
-    );
+    let mut app = mono_app();
     app.set_view(TuiView::Accounts);
     app.accounts.entries[0].user_id = Some(42);
     for c in ['c', 'Q', 'i'] {
@@ -117,10 +117,7 @@ fn metadata_only_account_explains_why_login_is_blocked() {
 
 #[test]
 fn logout_requires_y_confirmation() {
-    let mut app = TuiApp::new(
-        TuiConfig::default(),
-        TuiTheme::from_mode(TuiColorMode::Mono),
-    );
+    let mut app = mono_app();
     app.set_view(TuiView::Accounts);
     let ns = app.active_namespace.clone();
     assert!(
@@ -149,10 +146,7 @@ fn enter_on_active_namespace_is_noop_with_banner() {
     use crate::state::AccountEntry;
     use tdl_core::Namespace;
 
-    let mut app = TuiApp::new(
-        TuiConfig::default(),
-        TuiTheme::from_mode(TuiColorMode::Mono),
-    );
+    let mut app = mono_app();
     app.set_view(TuiView::Accounts);
     let cmd = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert!(cmd.is_none());
@@ -178,10 +172,7 @@ fn enter_on_active_namespace_is_noop_with_banner() {
 fn enter_waits_for_a_pending_switch_before_starting_another() {
     use crate::state::AccountEntry;
 
-    let mut app = TuiApp::new(
-        TuiConfig::default(),
-        TuiTheme::from_mode(TuiColorMode::Mono),
-    );
+    let mut app = mono_app();
     app.set_view(TuiView::Accounts);
     for name in ["b", "c"] {
         app.accounts.entries.push(AccountEntry {
@@ -225,10 +216,7 @@ fn enter_waits_for_a_pending_switch_before_starting_another() {
 
 #[test]
 fn chats_reload_key_reloads_media_when_media_pane_focused_and_dialogs_otherwise() {
-    let mut app = TuiApp::new(
-        TuiConfig::default(),
-        TuiTheme::from_mode(TuiColorMode::Mono),
-    );
+    let mut app = mono_app();
     app.active_view = TuiView::Chats;
     let peer = tdl_protocol::PeerRefData {
         id: 2001,
@@ -271,10 +259,7 @@ fn chats_reload_key_reloads_media_when_media_pane_focused_and_dialogs_otherwise(
 
 #[test]
 fn uppercase_ctrl_c_quits_and_slash_is_ignored_on_network_view() {
-    let mut app = TuiApp::new(
-        TuiConfig::default(),
-        TuiTheme::from_mode(TuiColorMode::Mono),
-    );
+    let mut app = mono_app();
     assert!(matches!(
         app.handle_key(KeyEvent::new(
             KeyCode::Char('C'),

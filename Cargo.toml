@@ -123,7 +123,8 @@ subtle = "2.6"
 clap = { version = "4.6", features = ["derive", "env", "wrap_help"] }
 clap_complete = "4.6"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "layout-cache"] }
-crossterm = { version = "0.29.0", default-features = false, features = ["bracketed-paste", "events", "windows"] }
+# On Unix, poll the terminal directly so a simultaneous resize cannot strand a keystroke.
+crossterm = { version = "0.29.0", default-features = false, features = ["bracketed-paste", "events", "use-dev-tty", "windows"] }
 terminal_size = "0.4.4"
 unicode-width = "0.2.3"
 unicode-segmentation = "1.13.3"

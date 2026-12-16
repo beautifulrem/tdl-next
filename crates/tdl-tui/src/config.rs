@@ -29,14 +29,7 @@ impl TuiView {
 
     /// 0-based index of this view (`0..6`).
     pub const fn index(self) -> usize {
-        match self {
-            Self::Transfers => 0,
-            Self::Queue => 1,
-            Self::History => 2,
-            Self::Chats => 3,
-            Self::Network => 4,
-            Self::Accounts => 5,
-        }
+        self as usize
     }
 
     /// 1-based tab number (`1..=6`).
@@ -164,29 +157,32 @@ impl Default for TuiConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::TuiColorMode;
+    use super::{TuiColorMode, TuiView};
+
+    #[test]
+    fn view_numbers_and_navigation_follow_tab_order() {
+        for (index, view) in TuiView::ALL.into_iter().enumerate() {
+            assert_eq!(view.number(), index + 1);
+            assert_eq!(view.next().prev(), view);
+        }
+    }
 
     #[test]
     fn detect_from_env_only_drops_color_for_non_empty_no_color() {
-        let env = |pairs: &'static [(&'static str, &'static str)]| {
-            move |k: &str| {
-                pairs
-                    .iter()
-                    .find(|(key, _)| *key == k)
-                    .map(|(_, v)| (*v).to_string())
-            }
-        };
-        assert_eq!(
-            TuiColorMode::detect_from_env(env(&[("TERM", "vt100")])),
-            TuiColorMode::Color
-        );
-        assert_eq!(
-            TuiColorMode::detect_from_env(env(&[("NO_COLOR", "")])),
-            TuiColorMode::Color
-        );
-        assert_eq!(
-            TuiColorMode::detect_from_env(env(&[("NO_COLOR", "1"), ("COLORTERM", "truecolor")])),
-            TuiColorMode::Mono
-        );
+        for (env, expected) in [
+            (&[("TERM", "vt100")][..], TuiColorMode::Color),
+            (&[("NO_COLOR", "")][..], TuiColorMode::Color),
+            (
+                &[("NO_COLOR", "1"), ("COLORTERM", "truecolor")][..],
+                TuiColorMode::Mono,
+            ),
+        ] {
+            let mode = TuiColorMode::detect_from_env(|key| {
+                env.iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| (*v).into())
+            });
+            assert_eq!(mode, expected, "{env:?}");
+        }
     }
 }

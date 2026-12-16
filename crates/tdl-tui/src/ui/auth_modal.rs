@@ -88,6 +88,12 @@ pub(super) fn render_auth_modal(frame: &mut Frame<'_>, app: &mut TuiApp, area: R
     kit::render_modal(frame, theme, area, modal_w, title, &ns, lines);
 }
 
+type ModalBody = (
+    &'static str,
+    Vec<Line<'static>>,
+    &'static [(&'static str, &'static str)],
+);
+
 fn build_modal_body(
     app: &TuiApp,
     modal_state: &AuthModal,
@@ -95,11 +101,7 @@ fn build_modal_body(
     qr_fits: bool,
     w: usize,
     area_height: u16,
-) -> (
-    &'static str,
-    Vec<Line<'static>>,
-    &'static [(&'static str, &'static str)],
-) {
+) -> ModalBody {
     let theme = &app.theme;
     let text = |s: &str, style| Line::styled(truncate_to_width(s, w), style);
 
@@ -189,11 +191,7 @@ fn build_qr_modal_body(
     qr_rows: &[String],
     qr_fits: bool,
     w: usize,
-) -> (
-    &'static str,
-    Vec<Line<'static>>,
-    &'static [(&'static str, &'static str)],
-) {
+) -> ModalBody {
     let theme = &app.theme;
     let text = |s: &str, style| Line::styled(truncate_to_width(s, w), style);
     let mut lines = vec![text(&sanitize_single_line(status), theme.base)];
@@ -221,11 +219,8 @@ fn build_qr_modal_body(
                 .map(|chunk| Line::styled(chunk, theme.key)),
         );
     }
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64);
-    let remaining = i64::from(expires_unix).saturating_sub(now).max(0);
     if !login_url.is_empty() {
+        let remaining = crate::qr_seconds_remaining(expires_unix);
         lines.push(text(&format!("expires in {remaining}s"), theme.muted));
     }
     let hints: &[(&str, &str)] = if login_url.is_empty() {
@@ -244,11 +239,7 @@ fn build_tdata_modal_body(
     inspection: Option<&tdl_engine::TdataInspection>,
     selected_account: usize,
     (w, max_accounts): (usize, usize),
-) -> (
-    &'static str,
-    Vec<Line<'static>>,
-    &'static [(&'static str, &'static str)],
-) {
+) -> ModalBody {
     let theme = &app.theme;
     let text = |s: &str, style| Line::styled(truncate_to_width(s, w), style);
     let mut lines = vec![
@@ -324,18 +315,14 @@ mod tests {
     use ratatui::backend::TestBackend;
     use tdl_core::Namespace;
 
-    use crate::config::{TuiColorMode, TuiConfig};
-    use crate::state::{AuthModal, TuiApp};
-    use crate::theme::TuiTheme;
+    use crate::state::AuthModal;
+    use crate::tests::mono_app;
 
     use super::render_auth_modal;
 
     #[test]
     fn confirm_logout_modal_header_shows_target_namespace_not_active() {
-        let mut app = TuiApp::new(
-            TuiConfig::default(),
-            TuiTheme::from_mode(TuiColorMode::Mono),
-        );
+        let mut app = mono_app();
         app.active_namespace = Namespace::new("default").expect("default");
         app.auth.modal = Some(AuthModal::ConfirmLogout {
             namespace: Namespace::new("work").expect("work"),

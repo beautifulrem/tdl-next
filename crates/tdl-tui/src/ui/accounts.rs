@@ -5,7 +5,7 @@ use ratatui::widgets::Paragraph;
 
 use crate::state::TuiApp;
 use crate::text::{sanitize_single_line, truncate_to_width};
-use crate::ui::kit::{self, Align, ListRender};
+use crate::ui::kit::{self, Align};
 
 /// Draws the view and returns the clickable rows area with its first visible index.
 pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<Rect>, usize) {
@@ -62,15 +62,15 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<R
                     ("App", if wide { 8 } else { 0 }, Align::Left),
                 ],
             );
-            let (rows, start) = ListRender {
-                header: Some(header),
-                total: accounts.len(),
-                selected: app.accounts.selected,
-                highlight: Some(theme.selection),
+            let (rows, start) = kit::render_table(
+                frame,
+                inner,
                 theme,
-                row: |idx: usize| account_row(app, accounts[idx], wide, user_w),
-            }
-            .render(frame, inner);
+                header,
+                app.accounts.selected,
+                accounts.into_iter(),
+                |account| account_row(app, account, wide, user_w),
+            );
             (Some(rows), start)
         }
     } else {

@@ -20,6 +20,25 @@ use tdl_tui::{
 };
 use tempfile::tempdir;
 
+async fn wait_for_app(
+    app: &mut TuiApp,
+    worker: &mut tdl_tui::WorkerHandle,
+    ready: impl Fn(&TuiApp) -> bool,
+) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !ready(app) {
+            // Publication on disk can finish without another UI update.
+            if let Ok(update) =
+                tokio::time::timeout(Duration::from_millis(100), worker.update_rx.recv()).await
+            {
+                app.apply_worker_update(update.expect("worker closed before expected state"));
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for the worker to update the app");
+}
+
 async fn setup_test_engine_with_backend(
     cluster: Option<&MockTelegramCluster>,
 ) -> (
@@ -97,442 +116,6 @@ async fn setup_test_engine(
 ) -> (tempfile::TempDir, Arc<EngineHandle>, StorageHandle) {
     let (tmp, engine, _backend, storage) = setup_test_engine_with_backend(cluster).await;
     (tmp, engine, storage)
-}
-
-/// Seeds a channel with one media file, spawns a worker, loads dialogs + media,
-/// and starts the download. Returns the pieces tests need to drive or observe it.
-async fn setup_stalled_download_worker(
-    cluster: &MockTelegramCluster,
-    file_id: i64,
-    payload: &[u8],
-    file_name: &str,
-    chunk_delay: Option<Duration>,
-) -> (
-    tempfile::TempDir,
-    Arc<EngineHandle>,
-    StorageHandle,
-    tdl_tui::WorkerHandle,
-    TuiApp,
-    CancelToken,
-) {
-    cluster
-        .seed_channel(MockChannelSpec {
-            id: 2001,
-            access_hash: 555,
-            title: "Test Channel 测试频道".to_string(),
-            username: Some("testchannel".to_string()),
-            broadcast: true,
-            megagroup: false,
-            forum: false,
-            noforwards: false,
-            photo_id: None,
-        })
-        .await;
-    cluster.seed_file(file_id, payload.to_vec()).await;
-    cluster
-        .seed_message(MockMessageSpec {
-            id: 1,
-            peer_id: 2001,
-            grouped_id: None,
-            text: "sample".to_string(),
-            file_id,
-            file_name: file_name.to_string(),
-            dc_id: 1,
-        })
-        .await;
-    if let Some(d) = chunk_delay {
-        cluster.faults.update(|f| f.chunk_delay = Some(d)).await;
-    }
-
-    let (tmp, engine, storage) = setup_test_engine(Some(cluster)).await;
-    let cfg = TuiConfig {
-        download_dir: tmp.path().join("downloads"),
-        ..TuiConfig::default()
-    };
-    let cancel = CancelToken::new();
-    let mut worker = spawn_worker(
-        Arc::clone(&engine),
-        storage.clone(),
-        cfg.clone(),
-        cancel.clone(),
-    );
-    let mut app = TuiApp::new(cfg, TuiTheme::from_mode(TuiColorMode::Color));
-
-    async fn pump(app: &mut TuiApp, worker: &mut tdl_tui::WorkerHandle, ms: u64) {
-        while let Ok(Some(upd)) =
-            tokio::time::timeout(Duration::from_millis(ms), worker.update_rx.recv()).await
-        {
-            app.apply_worker_update(upd);
-        }
-    }
-
-    worker
-        .cmd_tx
-        .send(UiCommand::LoadDialogs)
-        .await
-        .expect("send");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while app.chats.dialogs.is_empty() && tokio::time::Instant::now() < deadline {
-        pump(&mut app, &mut worker, 200).await;
-    }
-    assert_eq!(app.chats.dialogs.len(), 1);
-
-    let peer = PeerRefData {
-        id: 2001,
-        kind: PeerIdKind::Channel,
-        access_hash: Some(555),
-    };
-    worker
-        .cmd_tx
-        .send(UiCommand::LoadChatMedia {
-            before: 0,
-            peer,
-            is_forum: false,
-        })
-        .await
-        .expect("send load media");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while !app.chats.dialogs[0].loaded && tokio::time::Instant::now() < deadline {
-        pump(&mut app, &mut worker, 200).await;
-    }
-    assert_eq!(app.chats.dialogs[0].messages.len(), 1);
-    app.set_view(TuiView::Chats);
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
-    let cmd = app
-        .handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE))
-        .expect("download selected media");
-    assert!(matches!(cmd, UiCommand::StartMediaDownload { .. }));
-    worker.cmd_tx.send(cmd).await.expect("send start dl");
-    (tmp, engine, storage, worker, app, cancel)
-}
-
-#[tokio::test]
-async fn worker_chats_lazy_load_download_and_pause_resume_lifecycle() {
-    let cluster = MockTelegramCluster::start().await;
-    let payload = MockTelegramCluster::deterministic_bytes(64 * 1024, 0xAB);
-    let (tmp, engine, storage, mut worker, mut app, cancel) =
-        setup_stalled_download_worker(&cluster, 9001, &payload, "中文媒體_テスト.bin", None).await;
-    let dl_dir = tmp.path().join("downloads");
-    let peer = PeerRefData {
-        id: 2001,
-        kind: PeerIdKind::Channel,
-        access_hash: Some(555),
-    };
-
-    let expected_path = dl_dir.join("中文媒體_テスト.bin");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while !expected_path.exists() && tokio::time::Instant::now() < deadline {
-        if let Ok(Some(upd)) =
-            tokio::time::timeout(Duration::from_millis(100), worker.update_rx.recv()).await
-        {
-            app.apply_worker_update(upd);
-        }
-    }
-    assert!(expected_path.exists(), "downloaded CJK file missing");
-    assert_eq!(std::fs::read(&expected_path).expect("read"), payload);
-
-    let loc = match &app.chats.dialogs[0].messages[0].media {
-        Some(m) => m.location.clone(),
-        None => panic!("media missing"),
-    };
-
-    // Test ResumeTask re-dispatch from a persisted Paused download task.
-    let mut paused_task = TransferTask::new(
-        Namespace::default(),
-        TransferKind::Download,
-        payload.len() as u64,
-        1_700_000_010,
-    );
-    paused_task.state = TransferState::Paused;
-    let resume_dest = dl_dir.join("resumed_file.bin");
-    paused_task.destination = Some(resume_dest.clone());
-    paused_task.media = Some(MediaDescriptor {
-        file_name: Some("resumed_file.bin".to_string()),
-        mime_type: Some("application/octet-stream".to_string()),
-        size: Some(payload.len() as u64),
-        location: loc,
-        origin: OriginRef::Message {
-            peer,
-            message_id: 1,
-        },
-    });
-    storage
-        .upsert_task(&paused_task)
-        .await
-        .expect("upsert paused");
-
-    worker
-        .cmd_tx
-        .send(UiCommand::ResumeTask(paused_task.id))
-        .await
-        .expect("send resume");
-
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while !resume_dest.exists() && tokio::time::Instant::now() < deadline {
-        if let Ok(Some(upd)) =
-            tokio::time::timeout(Duration::from_millis(100), worker.update_rx.recv()).await
-        {
-            app.apply_worker_update(upd);
-        }
-    }
-    assert!(resume_dest.exists(), "resumed download did not complete");
-
-    // Verify rendering works cleanly with live worker state.
-    let backend = TestBackend::new(100, 30);
-    let mut terminal = Terminal::new(backend).expect("term");
-    terminal.draw(|f| render(f, &mut app)).expect("draw");
-
-    // Verify run_download + pause/cancel still works cleanly.
-    let dl_req = KernelDownloadRequest {
-        task_id: None,
-        namespace: Namespace::default(),
-        media: paused_task.media.expect("media"),
-        base_dir: dl_dir,
-        relative_path: PathBuf::from("extra.bin"),
-        create_base_dir: true,
-        overwrite: true,
-        restart: false,
-        pause_on_cancel: true,
-        takeout: None,
-    };
-    let res = engine.run_download(dl_req, cancel.child_token()).await;
-    assert!(res.is_ok());
-
-    cancel.cancel();
-    let _ = worker.join_handle.await;
-}
-
-/// Waits until the started download is `Running`, applying worker updates meanwhile.
-async fn wait_for_running_task(
-    storage: &StorageHandle,
-    worker: &mut tdl_tui::WorkerHandle,
-    app: &mut TuiApp,
-) -> tdl_core::TransferId {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
-    loop {
-        let tasks = storage.list_tasks(None, None).await.expect("list tasks");
-        if let Some(t) = tasks.iter().find(|t| t.state == TransferState::Running) {
-            return t.id;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "download never reached Running state: {tasks:?}"
-        );
-        while let Ok(Some(upd)) =
-            tokio::time::timeout(Duration::from_millis(30), worker.update_rx.recv()).await
-        {
-            app.apply_worker_update(upd);
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-}
-
-async fn wait_for_state(
-    storage: &StorageHandle,
-    worker: &mut tdl_tui::WorkerHandle,
-    app: &mut TuiApp,
-    id: tdl_core::TransferId,
-    want: TransferState,
-) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
-    loop {
-        while let Ok(Some(upd)) =
-            tokio::time::timeout(Duration::from_millis(100), worker.update_rx.recv()).await
-        {
-            app.apply_worker_update(upd);
-        }
-        let task = storage.get_task(id).await.expect("get").expect("row");
-        if task.state == want {
-            return;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "task stuck in {:?}, wanted {want:?}",
-            task.state
-        );
-    }
-}
-
-async fn wait_for_part_file(
-    part: &std::path::Path,
-    worker: &mut tdl_tui::WorkerHandle,
-    app: &mut TuiApp,
-) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
-    loop {
-        if part.exists() {
-            return;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "running download never created .part file {}",
-            part.display()
-        );
-        while let Ok(Some(upd)) =
-            tokio::time::timeout(Duration::from_millis(30), worker.update_rx.recv()).await
-        {
-            app.apply_worker_update(upd);
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-}
-
-// A cancellation commits its terminal row before the runner checks path
-// ownership and removes the staging file. A quiet UI is not a cleanup fence.
-async fn wait_for_part_removal(part: &std::path::Path) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while !matches!(part.try_exists(), Ok(false)) {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "canceled download left {}",
-            part.display()
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-}
-
-#[tokio::test]
-async fn canceling_a_running_download_discards_its_part_file() {
-    let cluster = MockTelegramCluster::start().await;
-    let payload = MockTelegramCluster::deterministic_bytes(4 * 1024 * 1024, 0xCF);
-    let (_tmp, _engine, storage, mut worker, mut app, cancel) = setup_stalled_download_worker(
-        &cluster,
-        9004,
-        &payload,
-        "doomed.bin",
-        Some(Duration::from_millis(300)),
-    )
-    .await;
-    let task_id = wait_for_running_task(&storage, &mut worker, &mut app).await;
-    let part = storage
-        .get_task(task_id)
-        .await
-        .expect("get task")
-        .expect("row")
-        .staging_path
-        .expect("staging path");
-    wait_for_part_file(&part, &mut worker, &mut app).await;
-
-    worker
-        .cmd_tx
-        .send(UiCommand::CancelTask(task_id))
-        .await
-        .expect("send cancel");
-    wait_for_state(
-        &storage,
-        &mut worker,
-        &mut app,
-        task_id,
-        TransferState::Canceled,
-    )
-    .await;
-    wait_for_part_removal(&part).await;
-
-    cancel.cancel();
-    let _ = worker.join_handle.await;
-}
-
-#[tokio::test]
-async fn pausing_a_running_download_reports_paused_not_failed() {
-    let cluster = MockTelegramCluster::start().await;
-    let payload = MockTelegramCluster::deterministic_bytes(4 * 1024 * 1024, 0xCE);
-    let (_tmp, _engine, storage, mut worker, mut app, cancel) = setup_stalled_download_worker(
-        &cluster,
-        9003,
-        &payload,
-        "slow.bin",
-        Some(Duration::from_millis(300)),
-    )
-    .await;
-    let task_id = wait_for_running_task(&storage, &mut worker, &mut app).await;
-    let part = storage
-        .get_task(task_id)
-        .await
-        .expect("get task")
-        .expect("row")
-        .staging_path
-        .expect("staging path");
-    wait_for_part_file(&part, &mut worker, &mut app).await;
-
-    worker
-        .cmd_tx
-        .send(UiCommand::PauseTask(task_id))
-        .await
-        .expect("send pause");
-    wait_for_state(
-        &storage,
-        &mut worker,
-        &mut app,
-        task_id,
-        TransferState::Paused,
-    )
-    .await;
-    // Let the stopped download report back before checking the final banner.
-    while let Ok(Some(upd)) =
-        tokio::time::timeout(Duration::from_millis(500), worker.update_rx.recv()).await
-    {
-        app.apply_worker_update(upd);
-    }
-    let banner = app.status.as_ref().expect("status banner");
-    assert!(
-        !banner.is_error && banner.message == "Paused 'slow.bin'",
-        "pause must not be reported as a failure: {banner:?}"
-    );
-    assert!(part.exists(), "pause must keep the .part for resume");
-
-    // Canceling the paused task discards its staging file.
-    worker
-        .cmd_tx
-        .send(UiCommand::CancelTask(task_id))
-        .await
-        .expect("send cancel");
-    wait_for_state(
-        &storage,
-        &mut worker,
-        &mut app,
-        task_id,
-        TransferState::Canceled,
-    )
-    .await;
-    wait_for_part_removal(&part).await;
-
-    cancel.cancel();
-    let _ = worker.join_handle.await;
-}
-
-#[tokio::test]
-async fn worker_exit_during_stalled_download_persists_paused_not_running() {
-    let cluster = MockTelegramCluster::start().await;
-    let payload = MockTelegramCluster::deterministic_bytes(4 * 1024 * 1024, 0xCD);
-    let (_tmp, _engine, storage, mut worker, mut app, cancel) = setup_stalled_download_worker(
-        &cluster,
-        9002,
-        &payload,
-        "big.bin",
-        Some(Duration::from_millis(300)),
-    )
-    .await;
-
-    let task_id = wait_for_running_task(&storage, &mut worker, &mut app).await;
-
-    cancel.cancel();
-    let join = &mut worker.join_handle;
-    let _ = tokio::time::timeout(Duration::from_secs(10), &mut *join)
-        .await
-        .expect("worker must exit within bounded time");
-
-    let task = storage
-        .get_task(task_id)
-        .await
-        .expect("get task")
-        .expect("task row");
-    assert_eq!(
-        task.state,
-        TransferState::Paused,
-        "cancelled download must persist Paused, not {:?}",
-        task.state
-    );
 }
 
 #[tokio::test]
@@ -629,14 +212,10 @@ async fn offline_closed_endpoint_degrades_gracefully_across_all_views() {
         .await
         .expect("send");
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while app.chats.dialogs_error.is_none() && tokio::time::Instant::now() < deadline {
-        if let Ok(Some(upd)) =
-            tokio::time::timeout(Duration::from_millis(100), worker.update_rx.recv()).await
-        {
-            app.apply_worker_update(upd);
-        }
-    }
+    wait_for_app(&mut app, &mut worker, |app| {
+        app.chats.dialogs_error.is_some()
+    })
+    .await;
 
     let backend = TestBackend::new(80, 24);
     let mut terminal = Terminal::new(backend).expect("term");
@@ -748,17 +327,14 @@ async fn refresh_tasks_updates_tasks_without_reloading_accounts() {
     let cfg = TuiConfig::default();
     let mut worker = spawn_worker(Arc::clone(&engine), storage, cfg, cancel.clone());
 
-    let mut saw_initial_accounts = false;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while !saw_initial_accounts && tokio::time::Instant::now() < deadline {
-        if let Ok(Some(upd)) =
-            tokio::time::timeout(Duration::from_millis(100), worker.update_rx.recv()).await
-            && matches!(upd, WorkerUpdate::AccountsLoaded { .. })
-        {
-            saw_initial_accounts = true;
-        }
-    }
-    assert!(saw_initial_accounts, "expected startup AccountsLoaded");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !matches!(
+            worker.update_rx.recv().await.expect("startup"),
+            WorkerUpdate::AccountsLoaded { .. }
+        ) {}
+    })
+    .await
+    .expect("startup AccountsLoaded");
     while tokio::time::timeout(Duration::from_millis(50), worker.update_rx.recv())
         .await
         .is_ok_and(|o| o.is_some())
@@ -847,4 +423,5 @@ async fn worker_exit_flushes_storage_without_managed_backend() {
 }
 
 mod accounts;
+mod downloads;
 mod resume;

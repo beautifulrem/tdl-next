@@ -28,12 +28,4 @@ pub enum TuiError {
     Io(#[from] std::io::Error),
 }
 
-#[cfg(test)]
-mod tests {
-    use super::TuiError;
-
-    #[test]
-    fn tui_error_fits_clippy_result_large_err_limit() {
-        assert!(std::mem::size_of::<TuiError>() <= 128);
-    }
-}
+const _: () = assert!(std::mem::size_of::<TuiError>() <= 128);

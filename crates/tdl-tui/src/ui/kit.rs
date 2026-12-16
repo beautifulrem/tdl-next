@@ -14,7 +14,7 @@ use tdl_core::brand;
 
 use crate::fx::Fx;
 use crate::text::{display_width, sanitize_single_line, truncate_to_width};
-use crate::theme::{Gradient, TuiTheme};
+use crate::theme::TuiTheme;
 use crate::ui::{centered_rect, visible_window};
 
 /// Gap between table columns.
@@ -101,6 +101,25 @@ pub(crate) fn split_detail(area: Rect, want: bool, height: u16) -> (Rect, Option
     }
 }
 
+/// Reserve the same detail pane in Transfers, Queue and History.
+pub(super) fn transfer_panel(
+    frame: &mut Frame<'_>,
+    app: &crate::TuiApp,
+    area: Rect,
+    count: usize,
+) -> (Option<Rect>, Option<Rect>) {
+    let (list, detail) = split_detail(area, app.transfers.show_detail && count > 0, 5);
+    let inner = render_panel(
+        frame,
+        &app.theme,
+        list,
+        app.active_view.title(),
+        Some(count),
+        true,
+    );
+    (inner, detail)
+}
+
 /// Renders a standard bordered panel and returns its non-empty inner area.
 pub(crate) fn render_panel(
     frame: &mut Frame<'_>,
@@ -157,6 +176,16 @@ pub(crate) fn row(cells: &[(&str, usize, Align, Style)]) -> Line<'static> {
     Line::from(spans)
 }
 
+/// Prefix a table row with its single-cell state indicator.
+pub(super) fn state_row(
+    glyph: Span<'static>,
+    cells: &[(&str, usize, Align, Style)],
+) -> Line<'static> {
+    let mut spans = vec![glyph, Span::raw(" ".repeat(GAP))];
+    spans.extend(row(cells).spans);
+    Line::from(spans)
+}
+
 /// Dim table header row laid out with the same widths and alignments as [`row`].
 pub(crate) fn header(theme: &TuiTheme, cols: &[(&str, usize, Align)]) -> Line<'static> {
     let cells: Vec<_> = cols
@@ -172,62 +201,65 @@ pub(crate) fn flex_width(total: usize, fixed: &[usize]) -> usize {
     total.saturating_sub(used)
 }
 
-/// Renders an optional dim header row and a scrolled window of rows with the selection
-/// drawn as a full-width reversed bar. Records the row area for mouse hit-testing.
-pub(crate) struct ListRender<'a, F> {
-    pub header: Option<Line<'static>>,
-    pub total: usize,
-    pub selected: usize,
-    /// Style laid over the selected row; `None` hides the selection.
-    pub highlight: Option<Style>,
-    pub row: F,
-    pub theme: &'a TuiTheme,
+/// Tables share a dim header when there is room for at least two rows.
+pub(super) fn render_table<T>(
+    frame: &mut Frame<'_>,
+    mut area: Rect,
+    theme: &TuiTheme,
+    header: Line<'static>,
+    selected: usize,
+    rows: impl ExactSizeIterator<Item = T>,
+    format_row: impl FnMut(T) -> Line<'static>,
+) -> (Rect, usize) {
+    if area.height >= 3 {
+        let head = Rect { height: 1, ..area };
+        frame.render_widget(Paragraph::new(header).style(theme.muted), head);
+        area.y += 1;
+        area.height -= 1;
+    }
+    render_list(
+        frame,
+        area,
+        selected,
+        0,
+        Some(theme.selection),
+        rows,
+        format_row,
+    )
 }
 
-impl<F: Fn(usize) -> Line<'static>> ListRender<'_, F> {
-    /// Returns the rows area and the first visible index.
-    pub(crate) fn render(self, frame: &mut Frame<'_>, inner: Rect) -> (Rect, usize) {
-        self.render_from(frame, inner, 0)
-    }
-
-    /// Keep the preferred first row while the selection still fits onscreen.
-    pub(crate) fn render_from(
-        self,
-        frame: &mut Frame<'_>,
-        inner: Rect,
-        first: usize,
-    ) -> (Rect, usize) {
-        let mut area = inner;
-        if let Some(header) = self.header
-            && inner.height >= 3
+/// Keep the preferred first row while the selection fits. Return the visible
+/// area and its first index for mouse hit-testing.
+pub(super) fn render_list<T>(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    selected: usize,
+    first: usize,
+    highlight: Option<Style>,
+    rows: impl ExactSizeIterator<Item = T>,
+    format_row: impl FnMut(T) -> Line<'static>,
+) -> (Rect, usize) {
+    let height = usize::from(area.height);
+    let total = rows.len();
+    let (minimum, _) = visible_window(selected, total, height);
+    let start = first
+        .min(selected)
+        .min(total.saturating_sub(height))
+        .max(minimum);
+    for (offset, line) in rows.skip(start).take(height).map(format_row).enumerate() {
+        let rect = Rect {
+            y: area.y + offset as u16,
+            height: 1,
+            ..area
+        };
+        frame.render_widget(Paragraph::new(line), rect);
+        if let Some(style) = highlight
+            && start + offset == selected
         {
-            let head = Rect { height: 1, ..inner };
-            frame.render_widget(Paragraph::new(header).style(self.theme.muted), head);
-            area.y += 1;
-            area.height -= 1;
+            frame.buffer_mut().set_style(rect, style);
         }
-        let height = usize::from(area.height);
-        let (minimum, _) = visible_window(self.selected, self.total, height);
-        let start = first
-            .min(self.selected)
-            .min(self.total.saturating_sub(height))
-            .max(minimum);
-        let end = (start + height).min(self.total);
-        for (offset, idx) in (start..end).enumerate() {
-            let rect = Rect {
-                y: area.y + u16::try_from(offset).unwrap_or(u16::MAX),
-                height: 1,
-                ..area
-            };
-            frame.render_widget(Paragraph::new((self.row)(idx)), rect);
-            if let Some(style) = self.highlight
-                && idx == self.selected
-            {
-                frame.buffer_mut().set_style(rect, style);
-            }
-        }
-        (area, start)
     }
+    (area, start)
 }
 
 /// Thick progress line with half-cell resolution: `━━━━╸────`. On truecolor terminals the
@@ -239,7 +271,7 @@ pub(crate) fn bar(theme: &TuiTheme, ratio: f64, width: usize) -> Vec<Span<'stati
     let filled = (0..full)
         .map(|_| brand::BAR_FULL)
         .chain(half.then_some(brand::BAR_HALF));
-    if theme.gradient == Gradient::Rgb {
+    if theme.uses_truecolor() {
         let span = width.saturating_sub(1).max(1) as f32;
         spans.extend(
             filled
@@ -392,6 +424,35 @@ pub(crate) fn render_modal(
 mod tests {
     use super::*;
     use crate::config::TuiColorMode;
+
+    #[test]
+    fn scrolled_table_formats_only_visible_rows_and_highlights_the_selected_one() {
+        let theme = TuiTheme::from_mode(TuiColorMode::Mono);
+        let mut term =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(8, 4)).expect("terminal");
+        let mut formatted = Vec::new();
+        term.draw(|frame| {
+            let area = frame.area();
+            let hit = render_table(
+                frame,
+                area,
+                &theme,
+                "Name".into(),
+                9999,
+                0..10_000usize,
+                |index| {
+                    formatted.push(index);
+                    Line::from(index.to_string())
+                },
+            );
+            assert_eq!(hit, (Rect::new(0, 1, 8, 3), 9997));
+        })
+        .expect("draw");
+        assert_eq!(formatted, [9997, 9998, 9999]);
+        let buffer = term.backend().buffer();
+        assert!(!buffer[(7, 2)].modifier.contains(Modifier::REVERSED));
+        assert!(buffer[(7, 3)].modifier.contains(Modifier::REVERSED));
+    }
 
     #[test]
     fn glyphs_are_single_cell_text_presentation() {

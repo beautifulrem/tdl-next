@@ -6,7 +6,7 @@ use tdl_core::format_binary_bytes;
 
 use crate::state::{ChatEntry, ChatsPaneFocus, TuiApp, message_media_name};
 use crate::text::{sanitize_single_line, truncate_to_width};
-use crate::ui::kit::{self, Align, ListRender};
+use crate::ui::kit::{self, Align};
 
 pub(super) fn render(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     let dialogs = app.filtered_dialogs();
@@ -107,14 +107,14 @@ fn draw_chats(
     let kind_w = if w >= 34 { 7 } else { 0 };
     let fixed: &[usize] = if kind_w > 0 { &[kind_w] } else { &[] };
     let name_w = kit::flex_width(w, fixed);
-    let (rows, start) = ListRender {
-        header: None,
-        total: dialogs.len(),
-        selected: app.chats.selected,
-        highlight: Some(if focused { theme.selection } else { theme.key }),
-        theme,
-        row: |idx: usize| {
-            let entry = dialogs[idx];
+    let (rows, start) = kit::render_list(
+        frame,
+        inner,
+        app.chats.selected,
+        app.chats.top,
+        Some(if focused { theme.selection } else { theme.key }),
+        dialogs.iter().copied(),
+        |entry| {
             let title = sanitize_single_line(&entry.dialog.title);
             let handle = entry
                 .dialog
@@ -136,8 +136,7 @@ fn draw_chats(
             }
             Line::from(spans)
         },
-    }
-    .render_from(frame, inner, app.chats.top);
+    );
     (Some(rows), start)
 }
 
@@ -218,14 +217,14 @@ fn draw_media(
     let wide = w >= 40;
     let fixed: &[usize] = if wide { &[id_w, 9] } else { &[id_w] };
     let name_w = kit::flex_width(w, fixed);
-    let (rows, start) = ListRender {
-        header: None,
-        total: media.len(),
-        selected: app.chats.media_selected,
-        highlight: focused.then_some(theme.selection),
-        theme,
-        row: |idx: usize| {
-            let msg = media.clone().nth(idx).expect("visible media row");
+    let (rows, start) = kit::render_list(
+        frame,
+        list_area,
+        app.chats.media_selected,
+        app.chats.media_top,
+        focused.then_some(theme.selection),
+        media,
+        |msg| {
             let id = format!("#{}", msg.id);
             let name = message_media_name(msg);
             let size = wide.then(|| {
@@ -245,8 +244,7 @@ fn draw_media(
                 ),
             ])
         },
-    }
-    .render_from(frame, list_area, app.chats.media_top);
+    );
     (Some(rows), start)
 }
 

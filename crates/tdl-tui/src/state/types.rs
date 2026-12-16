@@ -9,9 +9,7 @@ use tdl_engine::{
     LogoutSummary, QrStepOutcome, RateLimitKind, TaskProgressSnapshot, TdataImportOutcome,
     TdataInspection, TwoFactorChallenge,
 };
-use tdl_protocol::{
-    CodeToken, DialogSummary, FileLocation, ForumTopicSummary, MessageSummary, PeerRefData,
-};
+use tdl_protocol::{CodeToken, DialogSummary, ForumTopicSummary, MessageSummary, PeerRefData};
 use tdl_storage::{NamespaceRecord, SessionRevision, TransferHistoryEntry};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -239,7 +237,7 @@ impl UpdateState {
 /// Recorded widget hitboxes from the most recent [`crate::render`] pass for mouse handling.
 #[derive(Debug, Clone, Default)]
 pub struct RenderHitboxes {
-    pub header_tabs: [Option<(Rect, TuiView)>; 6],
+    pub header_tabs: [Option<(Rect, TuiView)>; TuiView::ALL.len()],
     pub primary_list_area: Option<Rect>,
     pub primary_list_offset: usize,
     pub secondary_list_area: Option<Rect>,
@@ -440,6 +438,11 @@ pub enum WorkerUpdate {
     },
     /// A newer stable release is out.
     UpdateAvailable(UpdateOffer),
+    /// Outcome of saving a skipped release, independent of the active account.
+    UpdateSkipFinished {
+        version: String,
+        result: Result<(), &'static str>,
+    },
     /// Release `version` replaced this binary.
     UpdateInstalled {
         version: String,
@@ -481,6 +484,7 @@ impl WorkerUpdate {
             | Self::AccountsLoaded { .. }
             | Self::LoggedOut(_)
             | Self::UpdateAvailable(_)
+            | Self::UpdateSkipFinished { .. }
             | Self::UpdateInstalled { .. }
             | Self::UpdateFailed { .. } => None,
         }
@@ -538,17 +542,5 @@ pub(crate) fn message_media_name(msg: &MessageSummary) -> String {
     {
         return sanitize_single_line(name);
     }
-    match &media.location {
-        FileLocation::Photo { id, .. } => format!("photo_{id}.jpg"),
-        FileLocation::Document { id, .. } => {
-            let ext = media
-                .mime_type
-                .as_deref()
-                .map(tdl_engine::ext_for_mime)
-                .filter(|ext| !ext.is_empty())
-                .unwrap_or(".bin");
-            format!("{id}{ext}")
-        }
-        FileLocation::PeerPhoto { photo_id, .. } => format!("peer_photo_{photo_id}.jpg"),
-    }
+    tdl_engine::fallback_media_name(media, ".bin")
 }

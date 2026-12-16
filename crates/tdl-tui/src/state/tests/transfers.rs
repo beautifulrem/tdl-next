@@ -4,10 +4,7 @@ use super::*;
 fn vanished_stored_transfer_does_not_leave_an_active_row() {
     use tdl_core::TransferKind;
 
-    let mut app = TuiApp::new(
-        TuiConfig::default(),
-        TuiTheme::from_mode(TuiColorMode::Mono),
-    );
+    let mut app = mono_app();
     let now = Instant::now();
     let mut external = TransferTask::new(Namespace::default(), TransferKind::Download, 8192, 100);
     external.state = TransferState::Running;
@@ -38,10 +35,7 @@ fn vanished_stored_transfer_does_not_leave_an_active_row() {
 
 #[test]
 fn tasks_loaded_prunes_terminal_live_snapshots_unless_storage_lags_active() {
-    let mut app = TuiApp::new(
-        TuiConfig::default(),
-        TuiTheme::from_mode(TuiColorMode::Mono),
-    );
+    let mut app = mono_app();
     let now = Instant::now();
     let mut lagging = TransferTask::new(Namespace::default(), TransferKind::Download, 1024, 100);
     lagging.state = TransferState::Running;
@@ -92,10 +86,7 @@ fn external_transfer_rates_use_local_receipt_time_and_leave_engine_stats_untouch
 
     use tdl_core::TransferKind;
 
-    let mut app = TuiApp::new(
-        TuiConfig::default(),
-        TuiTheme::from_mode(TuiColorMode::Mono),
-    );
+    let mut app = mono_app();
     let ns = Namespace::default();
     let total = 40 * 1024 * 1024;
     let ten_mib = 10 * 1024 * 1024;
@@ -184,10 +175,7 @@ fn external_transfer_rates_use_local_receipt_time_and_leave_engine_stats_untouch
 
 #[test]
 fn live_snapshots_clear_eta_ignore_stale_paused_polls_and_prune_settled_paused() {
-    let mut app = TuiApp::new(
-        TuiConfig::default(),
-        TuiTheme::from_mode(TuiColorMode::Mono),
-    );
+    let mut app = mono_app();
     let ns = Namespace::default();
     let task_id = TransferId::new();
     let now = Instant::now();
@@ -249,10 +237,7 @@ fn live_snapshots_clear_eta_ignore_stale_paused_polls_and_prune_settled_paused()
 
 #[test]
 fn lag_recovery_removes_evicted_local_work_but_preserves_other_processes() {
-    let mut app = TuiApp::new(
-        TuiConfig::default(),
-        TuiTheme::from_mode(TuiColorMode::Mono),
-    );
+    let mut app = mono_app();
     let namespace = Namespace::default();
     let mut local = TransferTask::new(namespace.clone(), TransferKind::Download, 4096, 1);
     local.state = TransferState::Running;
@@ -291,37 +276,43 @@ fn lag_recovery_removes_evicted_local_work_but_preserves_other_processes() {
     assert!(!app.transfers.live_snapshots.contains_key(&local.id));
 }
 
-#[test]
-fn engine_snapshot_normalizes_non_running_tasks_ignores_stale_and_unblocks_external_resume() {
-    let mut app = TuiApp::new(
-        TuiConfig::default(),
-        TuiTheme::from_mode(TuiColorMode::Mono),
-    );
-    let ns = Namespace::default();
-    let id_wait = TransferId::new();
-    let id_ext = TransferId::new();
+fn paused_progress(task_id: TransferId, updated_at_ms: i64) -> TaskProgressSnapshot {
+    TaskProgressSnapshot {
+        task_id,
+        namespace: Namespace::default(),
+        kind: TransferKind::Download,
+        state: TransferState::Paused,
+        bytes_done: 512,
+        total_bytes: 4096,
+        chunks_done: 1,
+        total_chunks: 8,
+        bytes_per_sec: 0,
+        eta_seconds: None,
+        active_workers: 0,
+        target_workers: 0,
+        updated_at_ms,
+    }
+}
 
-    // 1. WaitingRateLimit snapshot with stale speed/ETA/workers is normalized and excluded from total_speed.
-    app.apply_worker_update(WorkerUpdate::EngineSnapshot(Box::new(
-        tdl_engine::EngineSnapshot {
-            tasks: vec![TaskProgressSnapshot {
-                task_id: id_wait,
-                namespace: ns.clone(),
-                kind: TransferKind::Download,
-                state: TransferState::WaitingRateLimit,
-                bytes_done: 512,
-                total_bytes: 4096,
-                chunks_done: 1,
-                total_chunks: 8,
-                bytes_per_sec: 900_000,
-                eta_seconds: Some(10),
-                active_workers: 4,
-                target_workers: 4,
-                updated_at_ms: 1_000,
-            }],
-            pool: DcPoolTelemetry::default(),
-        },
-    )));
+fn snapshot(progress: TaskProgressSnapshot) -> WorkerUpdate {
+    WorkerUpdate::EngineSnapshot(Box::new(tdl_engine::EngineSnapshot {
+        tasks: vec![progress],
+        pool: DcPoolTelemetry::default(),
+    }))
+}
+
+#[test]
+fn waiting_snapshot_clears_live_rates_and_older_snapshots_cannot_override_running() {
+    let mut app = mono_app();
+    let id_wait = TransferId::new();
+    app.apply_worker_update(snapshot(TaskProgressSnapshot {
+        state: TransferState::WaitingRateLimit,
+        bytes_per_sec: 900_000,
+        eta_seconds: Some(10),
+        active_workers: 4,
+        target_workers: 4,
+        ..paused_progress(id_wait, 1_000)
+    }));
     let wait_snap = app
         .transfers
         .live_snapshots
@@ -340,35 +331,18 @@ fn engine_snapshot_normalizes_non_running_tasks_ignores_stale_and_unblocks_exter
         reason: None,
         at_ms: 2_000,
     });
-    app.apply_worker_update(WorkerUpdate::EngineSnapshot(Box::new(
-        tdl_engine::EngineSnapshot {
-            tasks: vec![TaskProgressSnapshot {
-                task_id: id_wait,
-                namespace: ns.clone(),
-                kind: TransferKind::Download,
-                state: TransferState::Paused,
-                bytes_done: 512,
-                total_bytes: 4096,
-                chunks_done: 1,
-                total_chunks: 8,
-                bytes_per_sec: 0,
-                eta_seconds: None,
-                active_workers: 0,
-                target_workers: 0,
-                updated_at_ms: 1_500,
-            }],
-            pool: DcPoolTelemetry::default(),
-        },
-    )));
+    app.apply_worker_update(snapshot(paused_progress(id_wait, 1_500)));
     assert_eq!(
         app.transfers.live_snapshots.get(&id_wait).map(|s| s.state),
         Some(TransferState::Running)
     );
+}
 
-    // 2. Stale Paused engine cache entry (t=1000, workers>0) does not freeze an externally
-    //    resumed Running task persisted in SQLite at t=2000.
-    let mut ext_task = TransferTask::new(ns.clone(), TransferKind::Download, 4096, 1_000);
-    ext_task.id = id_ext;
+#[test]
+fn external_resume_ignores_stale_snapshots_progress_and_state_changes() {
+    let mut app = mono_app();
+    let mut ext_task = TransferTask::new(Namespace::default(), TransferKind::Download, 4096, 1_000);
+    let id_ext = ext_task.id;
     ext_task.state = TransferState::Running;
     ext_task.updated_at_ms = 2_000;
     ext_task.bitmap.mark_range_done(0, 1024);
@@ -376,26 +350,13 @@ fn engine_snapshot_normalizes_non_running_tasks_ignores_stale_and_unblocks_exter
     app.transfers
         .apply_tasks_loaded_at(vec![ext_task.clone()], t0);
 
-    app.apply_worker_update(WorkerUpdate::EngineSnapshot(Box::new(
-        tdl_engine::EngineSnapshot {
-            tasks: vec![TaskProgressSnapshot {
-                task_id: id_ext,
-                namespace: ns,
-                kind: TransferKind::Download,
-                state: TransferState::Paused,
-                bytes_done: 512,
-                total_bytes: 4096,
-                chunks_done: 1,
-                total_chunks: 8,
-                bytes_per_sec: 50_000,
-                eta_seconds: Some(5),
-                active_workers: 2,
-                target_workers: 4,
-                updated_at_ms: 1_000,
-            }],
-            pool: DcPoolTelemetry::default(),
-        },
-    )));
+    app.apply_worker_update(snapshot(TaskProgressSnapshot {
+        bytes_per_sec: 50_000,
+        eta_seconds: Some(5),
+        active_workers: 2,
+        target_workers: 4,
+        ..paused_progress(id_ext, 1_000)
+    }));
 
     ext_task.bitmap.mark_range_done(1024, 1024);
     ext_task.updated_at_ms = 3_000;
@@ -410,23 +371,9 @@ fn engine_snapshot_normalizes_non_running_tasks_ignores_stale_and_unblocks_exter
     assert_eq!(ext_snap.bytes_done, 2048);
     assert!(ext_snap.bytes_per_sec > 0);
 
-    // 3. Stale broadcast TransferProgress and TaskStateChanged must not regress newer state,
-    //    and trailing TransferProgress(Completed) after persisted completion does not re-arm fx.
-    app.apply_engine_event(EngineEvent::TransferProgress(TaskProgressSnapshot {
-        task_id: id_ext,
-        namespace: Namespace::default(),
-        kind: TransferKind::Download,
-        state: TransferState::Paused,
-        bytes_done: 512,
-        total_bytes: 4096,
-        chunks_done: 1,
-        total_chunks: 8,
-        bytes_per_sec: 0,
-        eta_seconds: None,
-        active_workers: 0,
-        target_workers: 0,
-        updated_at_ms: 2_500,
-    }));
+    app.apply_engine_event(EngineEvent::TransferProgress(paused_progress(
+        id_ext, 2_500,
+    )));
     app.apply_engine_event(EngineEvent::TaskStateChanged {
         task_id: id_ext,
         from: Some(TransferState::Running),
@@ -442,15 +389,18 @@ fn engine_snapshot_normalizes_non_running_tasks_ignores_stale_and_unblocks_exter
         app.transfers.persisted_tasks[&id_ext].state,
         TransferState::Running
     );
+}
 
-    let id_done = TransferId::new();
+#[test]
+fn trailing_progress_cannot_restart_completion_effects_or_regress_a_completed_task() {
+    let mut app = mono_app();
     let mut done_task =
         TransferTask::new(Namespace::default(), TransferKind::Download, 1024, 1_000);
-    done_task.id = id_done;
+    let id_done = done_task.id;
     done_task.state = TransferState::Completed;
     done_task.updated_at_ms = 5_000;
     app.transfers
-        .apply_tasks_loaded_at(vec![done_task], t0 + std::time::Duration::from_secs(2));
+        .apply_tasks_loaded_at(vec![done_task], Instant::now());
     app.transfers.fx_completed = false;
     app.apply_engine_event(EngineEvent::TransferProgress(TaskProgressSnapshot {
         task_id: id_done,
@@ -476,8 +426,6 @@ fn engine_snapshot_normalizes_non_running_tasks_ignores_stale_and_unblocks_exter
         "trailing Completed progress for already-settled task must not re-insert live_snapshot"
     );
 
-    // 4. Same-ms Running TransferProgress must not regress Completed or Paused,
-    //    and stale TasksLoaded poll must neither regress persisted_tasks nor rewind live bytes.
     app.apply_engine_event(EngineEvent::TransferProgress(TaskProgressSnapshot {
         task_id: id_done,
         namespace: Namespace::default(),
@@ -497,9 +445,13 @@ fn engine_snapshot_normalizes_non_running_tasks_ignores_stale_and_unblocks_exter
         app.transfers.persisted_tasks[&id_done].state,
         TransferState::Completed
     );
+}
 
+#[test]
+fn same_time_progress_and_older_storage_polls_cannot_undo_a_pause() {
+    let mut app = mono_app();
     let id_paused = TransferId::new();
-    app.apply_engine_event(EngineEvent::TransferProgress(TaskProgressSnapshot {
+    let running = EngineEvent::TransferProgress(TaskProgressSnapshot {
         task_id: id_paused,
         namespace: Namespace::default(),
         kind: TransferKind::Download,
@@ -513,7 +465,8 @@ fn engine_snapshot_normalizes_non_running_tasks_ignores_stale_and_unblocks_exter
         active_workers: 1,
         target_workers: 2,
         updated_at_ms: 6_000,
-    }));
+    });
+    app.apply_engine_event(running.clone());
     app.apply_engine_event(EngineEvent::TaskStateChanged {
         task_id: id_paused,
         from: Some(TransferState::Running),
@@ -522,21 +475,7 @@ fn engine_snapshot_normalizes_non_running_tasks_ignores_stale_and_unblocks_exter
         at_ms: 6_000,
     });
     // Same-ms TransferProgress(Running) must not undo Paused.
-    app.apply_engine_event(EngineEvent::TransferProgress(TaskProgressSnapshot {
-        task_id: id_paused,
-        namespace: Namespace::default(),
-        kind: TransferKind::Download,
-        state: TransferState::Running,
-        bytes_done: 500,
-        total_bytes: 1000,
-        chunks_done: 1,
-        total_chunks: 2,
-        bytes_per_sec: 100,
-        eta_seconds: Some(5),
-        active_workers: 1,
-        target_workers: 2,
-        updated_at_ms: 6_000,
-    }));
+    app.apply_engine_event(running);
     assert_eq!(
         app.transfers.live_snapshots[&id_paused].state,
         TransferState::Paused
@@ -549,7 +488,7 @@ fn engine_snapshot_normalizes_non_running_tasks_ignores_stale_and_unblocks_exter
     stale_row.state = TransferState::Running;
     stale_row.bitmap.mark_range_done(0, 100);
     app.transfers
-        .apply_tasks_loaded_at(vec![stale_row], t0 + std::time::Duration::from_secs(3));
+        .apply_tasks_loaded_at(vec![stale_row], Instant::now());
     assert_eq!(
         app.transfers.live_snapshots[&id_paused].state,
         TransferState::Paused
@@ -563,10 +502,7 @@ fn engine_snapshot_normalizes_non_running_tasks_ignores_stale_and_unblocks_exter
 
 #[test]
 fn stale_storage_poll_keeps_settled_queue_details_and_rate_baseline() {
-    let mut app = TuiApp::new(
-        TuiConfig::default(),
-        TuiTheme::from_mode(TuiColorMode::Mono),
-    );
+    let mut app = mono_app();
     let now = Instant::now();
     let mut old = TransferTask::new(Namespace::default(), TransferKind::Download, 1000, 100);
     old.state = TransferState::Running;

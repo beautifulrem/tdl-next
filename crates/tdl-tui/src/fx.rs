@@ -163,7 +163,7 @@ impl Fx {
 /// Dimmed borders fade with their distance along the frame from a lit one, so an
 /// unfocused panel brightens into the joint it shares with the focused panel.
 pub(crate) fn rim_light(buf: &mut Buffer, theme: &TuiTheme) {
-    if theme.gradient != crate::theme::Gradient::Rgb {
+    if !theme.uses_truecolor() {
         return;
     }
     let glow = border_glow(buf);

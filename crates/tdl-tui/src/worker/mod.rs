@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tdl_core::{AppProfile, Namespace, TransferId};
-use tdl_engine::{CancelToken, EngineEvent, EngineHandle, UpdateNotifier, UpdateRoute};
+use tdl_engine::{CancelToken, EngineEvent, EngineHandle, UpdateNotifier};
 use tdl_protocol::GrammersBackend;
 use tdl_storage::StorageHandle;
 use tokio::sync::{Notify, broadcast, mpsc};
@@ -408,48 +408,6 @@ impl Worker {
             });
         }
     }
-    fn skip_update(&mut self, version: String) {
-        if let Some(notifier) = self.update_notifier.clone() {
-            self.update_tasks.spawn(async move {
-                let _ = tokio::task::spawn_blocking(move || notifier.skip(&version)).await;
-            });
-        }
-    }
-
-    /// Installs release `version` in the background, when this copy replaces itself.
-    fn install_update(&mut self, version: String) {
-        let Some(notifier) = &self.update_notifier else {
-            self.spawn_update_failure(version, "self-update is unavailable in this session");
-            return;
-        };
-        if notifier.channel().route(&version) != UpdateRoute::SelfUpdate {
-            self.spawn_update_failure(
-                version,
-                "this installation is managed externally; update via its package manager",
-            );
-            return;
-        }
-        self.update_tasks.spawn(update::install_update(
-            notifier.app().clone(),
-            notifier.current().to_string(),
-            version,
-            self.ctx.tx.clone(),
-            self.cancel.child_token(),
-        ));
-    }
-
-    fn spawn_update_failure(&mut self, version: String, message: &'static str) {
-        let tx = self.ctx.tx.clone();
-        self.update_tasks.spawn(async move {
-            let _ = tx
-                .send(WorkerUpdate::UpdateFailed {
-                    version,
-                    message: message.to_string(),
-                })
-                .await;
-        });
-    }
-
     fn spawn_task_control(&mut self, id: TransferId, action: TaskControlAction) {
         let ticket = self.ctx.task_ops.enqueue(id);
         self.spawn(move |c| async move {
@@ -479,98 +437,6 @@ impl Worker {
         });
     }
 
-    /// Full data reload after a namespace switch (or a failed switch back to the current one).
-    fn spawn_namespace_refresh(&mut self) {
-        self.spawn(|c| async move {
-            refresh_tasks_and_history(&c).await;
-            refresh_network_metrics(&c).await;
-            c.send_snapshot().await;
-            refresh_accounts(&c).await;
-            load_dialogs(&c).await;
-        });
-    }
-
-    async fn swap_engine_backend(
-        &mut self,
-        new_eng: Arc<EngineHandle>,
-        new_backend: Arc<GrammersBackend>,
-    ) {
-        if let Some(prev_backend) = self.managed_backend.replace(new_backend) {
-            prev_backend.shutdown().await;
-        }
-        self.events = new_eng.subscribe();
-        self.ctx.engine = new_eng;
-    }
-
-    /// Rebuilds the engine/backend for `ns` and swaps it in, optionally flushing resolved peers
-    /// and quiescing in-flight tasks before the swap.
-    pub(super) async fn reconnect_namespace(
-        &mut self,
-        ns: &Namespace,
-        flush_and_quiesce: bool,
-    ) -> ControlFlow<(), Result<(), String>> {
-        if flush_and_quiesce {
-            self.ctx.engine.persist_resolved_peers().await;
-            let _ = self.ctx.storage.flush().await;
-        }
-        match self.build_engine_for(ns).await {
-            Ok((new_eng, new_backend)) => {
-                if flush_and_quiesce {
-                    self.quiesce().await;
-                    if self.cancel.is_cancelled() {
-                        new_backend.shutdown().await;
-                        return ControlFlow::Break(());
-                    }
-                }
-                self.swap_engine_backend(new_eng, new_backend).await;
-                ControlFlow::Continue(Ok(()))
-            }
-            Err(_) if self.cancel.is_cancelled() => ControlFlow::Break(()),
-            Err(err) => ControlFlow::Continue(Err(err)),
-        }
-    }
-
-    async fn switch_namespace(&mut self, ns: Namespace) -> ControlFlow<()> {
-        match self.reconnect_namespace(&ns, true).await {
-            ControlFlow::Break(()) => return ControlFlow::Break(()),
-            ControlFlow::Continue(Ok(())) => {
-                self.ctx.ns = ns;
-                self.ctx
-                    .send(WorkerUpdate::SessionOpened {
-                        namespace: self.ctx.ns.clone(),
-                    })
-                    .await;
-                self.spawn_namespace_refresh();
-            }
-            ControlFlow::Continue(Err(err)) => {
-                self.ctx
-                    .send(WorkerUpdate::NamespaceSwitchFailed {
-                        active_namespace: self.ctx.ns.clone(),
-                        message: format!("Failed to switch engine to '{ns}': {err}"),
-                        requested: ns,
-                    })
-                    .await;
-                self.spawn_namespace_refresh();
-            }
-        }
-        ControlFlow::Continue(())
-    }
-
-    /// Winds down this engine's background work before the engine is replaced.
-    pub(super) async fn quiesce(&mut self) {
-        std::mem::replace(&mut self.ctx.ns_cancel, self.cancel.child_token()).cancel();
-        quiesce_worker_tasks(
-            &mut self.tasks,
-            &self.ctx.engine,
-            &self.ctx.storage,
-            QUIESCE_DRAIN,
-            Some(&self.cancel),
-        )
-        .await;
-    }
-}
-
-impl Worker {
     async fn run(mut self, mut cmd_rx: mpsc::Receiver<UiCommand>, initial_view: TuiView) {
         // Initial startup reconciliation + data load in background so first frame never blocks.
         {
@@ -599,17 +465,19 @@ impl Worker {
         }
 
         loop {
-            tokio::select! {
+            let result = tokio::select! {
                 _ = self.cancel.cancelled() => {
                     break;
                 }
                 _ = self.ctx.session_recheck.notified() => {
                     self.ctx.confirm_session_change().await;
+                    continue;
                 }
                 ev_res = self.events.recv() => {
                     if self.on_event(ev_res).await.is_break() {
                         break;
                     }
+                    continue;
                 }
                 maybe_cmd = cmd_rx.recv() => {
                     match maybe_cmd {
@@ -620,21 +488,20 @@ impl Worker {
                             }
                         }
                     }
+                    continue;
                 }
-                Some(_) = self.tasks.join_next(), if !self.tasks.is_empty() => {}
-                Some(_) = self.update_tasks.join_next(), if !self.update_tasks.is_empty() => {}
+                Some(result) = self.tasks.join_next(), if !self.tasks.is_empty() => result,
+                Some(result) = self.update_tasks.join_next(), if !self.update_tasks.is_empty() => result,
+            };
+            if result.is_err() {
+                self.ctx
+                    .banner(true, "A background task stopped unexpectedly.".into())
+                    .await;
             }
         }
 
         self.ctx.ns_cancel.cancel();
-        quiesce_worker_tasks(
-            &mut self.tasks,
-            &self.ctx.engine,
-            &self.ctx.storage,
-            EXIT_DRAIN,
-            None,
-        )
-        .await;
+        quiesce_worker_tasks(&mut self.tasks, &self.ctx, EXIT_DRAIN, None).await;
         if let Some(sb) = self.managed_backend {
             sb.shutdown().await;
         }
@@ -646,22 +513,18 @@ enum TaskControlAction {
     Cancel,
 }
 
-/// Bounded wait for in-flight tasks to wind down after cancellation before
-/// remaining tasks are aborted during a namespace switch or logout.
-const QUIESCE_DRAIN: Duration = Duration::from_secs(2);
-/// The same wait when the worker exits. A cancelled download settles within milliseconds;
+/// How long to drain background tasks when the worker exits. A cancelled download settles within milliseconds;
 /// a hung Telegram read would otherwise hold quitting up for the whole drain.
 pub(crate) const EXIT_DRAIN: Duration = Duration::from_millis(200);
 
 async fn quiesce_worker_tasks(
     bg_tasks: &mut JoinSet<()>,
-    engine: &EngineHandle,
-    storage: &StorageHandle,
+    ctx: &Ctx,
     drain: Duration,
     cancel: Option<&CancelToken>,
 ) {
-    engine.persist_resolved_peers().await;
-    engine.cancel_all();
+    ctx.engine.persist_resolved_peers().await;
+    ctx.engine.cancel_all();
     let drain_tasks = async { while bg_tasks.join_next().await.is_some() {} };
     if let Some(cancel) = cancel {
         let _ = tokio::time::timeout(drain, async {
@@ -676,7 +539,12 @@ async fn quiesce_worker_tasks(
         let _ = tokio::time::timeout(drain, drain_tasks).await;
     }
     bg_tasks.shutdown().await;
-    let _ = storage.flush().await;
+    if let Err(err) = ctx.storage.flush().await
+        && !ctx.tx.is_closed()
+    {
+        ctx.banner(true, format!("Could not save pending changes: {err}"))
+            .await;
+    }
 }
 
 #[cfg(test)]
