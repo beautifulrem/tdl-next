@@ -168,6 +168,10 @@ For a known-size file, `resumed_bytes` counts previously completed bytes accepte
 
 Before resuming a known-size download, `tdln` reads back chunks with recorded CRC32 checksums. Damaged chunks are downloaded again and excluded from `resumed_bytes`. This adds local reads for large partial files. Older partial files without chunk checksums retain their length and header checks.
 
+If a refresh changes the size or content of a known-size file, `tdln` saves the replacement metadata and clears the old progress and checksums in one transaction. It resizes the staging file only after the transaction commits. If the transaction fails, the previous progress and staging file remain available for retry. The first chunk of a replacement file downloads before the remaining chunks run in parallel.
+
+When canceling a paused download, `tdln` checks the staging path saved in the cancellation transaction. If another process moved the task, the previous path is left alone.
+
 Legacy `<filename>.part` files can share a name with an unrelated download. To reuse or remove one, `tdln` requires a complete header with a matching recorded checksum and checks for other owners. If ownership cannot be verified, it leaves the old file in place. A new attempt starts from zero under a task-specific name.
 
 ### tdln upload
@@ -195,7 +199,9 @@ For `--chat` and `--to`, a positive numeric ID must identify a single peer type.
 
 Audio uploads include the duration rounded to the nearest second, with a minimum of one second. If the duration is unknown, `tdln` sends the file as a document. MP4 uploads advertise streaming only when the movie metadata (`moov`) precedes the first media payload (`mdat`).
 
-Uploads and forwards require a distinct positive message ID for each item in the batch. If the confirmation is incomplete, check the destination before retrying. An upload records a pending receipt before sending. If delivery is interrupted, the final receipt cannot be saved, or an existing receipt cannot be decoded, `tdln` keeps local files and blocks automatic resending of that batch. A confirmed rejection allows an ordinary retry. Use `--restart` only if you intend to resend the whole batch.
+Uploads and forwards require a distinct positive message ID for each item in the batch. An upload writes a pending receipt before sending. A confirmed rejection restores the previous receipt, if any. If a newer receipt has already been written, it stays in place.
+
+If confirmation is incomplete or saving, reading or restoring a receipt fails, check the destination chat before retrying. An unresolved pending receipt blocks automatic resending and keeps local files in place. Use `--restart` only if you intend to resend the whole batch.
 
 ### tdln forward
 
@@ -234,6 +240,8 @@ tdln chat users -c CHAT [OPTIONS]
   - Each exported message record always contains `id`, `type`, and `file`; `--with-content` adds `date` (unix timestamp) and `text`; `--raw` adds selected message metadata (IDs, timestamps, text, counters and flags), not the full Telegram object, media descriptors or formatting entities. The root object carries `"id"` plus a `"type"` of `user`, `chat`, or `channel` (the linked discussion group's kind for `--topic`), which `tdln dl -f`/`fwd --from` honor on re-import.
 - **`chat users`**: Exports participant buckets (`users`, `admins`, `kicked`, `banned`, `bots`) to `-o, --output <FILE>` (default `tdln-users.json`), with optional `--raw`. For basic groups, the export lists members, administrators (including the creator) and bots. Telegram does not provide kicked or banned lists for these groups. If Telegram withholds a basic group’s member list, the command reports `users`, `admins` and `bots` in `skipped_buckets`. A visible group with no bots has `bots_count` zero and its bot list is complete.
 
+`chat export` and `chat users` write a temporary file beside the destination. If the final check detects cancellation after flushing the data, any existing output stays in place.
+
 ### tdln backup and tdln recover
 
 ```text
@@ -247,6 +255,8 @@ If an automatic name already exists, `backup` appends a sequence number before t
 
 Finish or pause transfers before running `recover`. Restoring a different account into a namespace clears that namespace's old transfer records, history and resume metadata. Files on disk stay in place. Restoring the same account keeps its tasks and history.
 
+If recovery fails after changing stored credentials, `tdln` attempts to restore them in reverse order. If that rollback also fails, keep the backup and check the affected accounts with `tdln account ls` before retrying.
+
 ### tdln update
 
 ```text
@@ -257,6 +267,8 @@ tdln update --notify on|off
 Checks or installs verified releases from `beautifulrem/tdl-next` (`--dry-run`, `-y`/`--yes`, `-v`/`--version <TAG>`, `-f`/`--force`). A copy installed by npm, pnpm, Bun, Yarn, Cargo, Homebrew, or Docker uses its own update procedure. `tdln update` prints the command unless you use `--force` to replace the binary. An explicit `-v` selects the matching Docker tag. For a pinned Homebrew version or an npm prerelease, use the release archive. `--notify off` turns [release notices](#release-notices) off for the data directory and `--notify on` turns them back on (`--json` prints `{"notify": true|false}`). The earliest supported `tdln` tag is `v0.1.1`. See the [installation guide](installation.md#install-script) for legacy `tdl` releases.
 
 The updater rejects draft releases and verifies that the returned tag matches the version you selected before downloading any assets. A leading `v` is optional. Prereleases are not published to npm. Container users can pull the exact `v`-prefixed prerelease tag.
+
+The updater requires a single matching checksum for the selected archive. Canceling during extraction leaves the installed executable in place. Once replacement starts, the updater finishes the swap or attempts to restore the old executable.
 
 #### Release notices
 

@@ -99,7 +99,8 @@ tdln -n work tui --view chats --color mono
 
 TUI 启动时会在后台查找更新的稳定版，与 CLI 的[新版本提示](cli.md#新版本提示)一样每天最多一次。有新版本时，页脚上方会出现一行横幅 `↑ tdln X.Y.Z is available · you have A.B.C`：
 
-- `u` 打开 **Update tdln** 对话框。发布归档安装的副本按 `Enter` 即可下载、校验并安装该版本，传输照常进行；完成后横幅显示 `✓ tdln X.Y.Z installed · restart tdln to use it`，因为当前会话在退出前仍运行旧的二进制。通过 npm、Cargo、Homebrew 等工具安装的副本则显示该工具的更新命令。`s` 不再提示该版本，`Esc` 关闭对话框。
+- `u` 打开 **Update tdln** 对话框。通过发布归档安装时，按 `Enter` 即可下载、校验并安装该版本，传输照常进行。完成后横幅显示 `✓ tdln X.Y.Z installed · restart tdln to use it`。通过 npm、Cargo、Homebrew 等工具安装时，界面会显示对应的更新命令。按 `Esc` 关闭对话框。
+- 在对话框按 `s` 跳过该版本。等页脚确认已保存后再退出。若保存失败，按 `u` 重新打开提示即可重试。
 - `U` 在本次会话中隐藏横幅。
 
 终端不足 14 行时不显示横幅行，但 `u` 仍可打开对话框。`TDLN_NO_UPDATE_CHECK`、`CI` 和 `tdln update --notify off` 会关闭检查，容器镜像从不显示。没有新版本时界面与原来完全一致。

@@ -66,6 +66,10 @@ Target a single crate with `cargo test -p <crate> --locked` (for example `cargo 
 
 `tdl-cli`, `tdl-core`, `tdl-engine`, `tdl-serve`, `tdl-storage`, `tdl-testkit`, and `tdl-tui` each aggregate their integration tests into a single `tests/integration/main.rs` binary (one `mod` file per suite) so test builds link the dependency tree once per crate instead of once per file. Harness-isolated or opt-in suites keep their own binaries: `tdl-tui/tests/pty_restore.rs` (`harness = false`), and `tdl-protocol/tests/live_poc.rs` and `tarpit_timeout.rs`.
 
+On Unix, the Rust terminal tests run `python3 -E -B` with the drivers under `crates/tdl-cli/tests/pty/` and `crates/tdl-tui/tests/pty_restore.py`. Keep `python3` on `PATH` when running these tests.
+
+When changing terminal input handling, run `tests/e2e/run_e2e.sh tests/e2e/tier3/test_t3_12_tui_pty_ns_chats_cjk_resize.py`. The test sends Tab immediately after resizing and waits for the new view. A delay between those actions can hide a missed keystroke.
+
 ## Rust crate suites
 
 | Crate | Coverage focus |

@@ -68,6 +68,10 @@ export TDLN_BIN="$PWD/target/debug/tdln" TDLN_MOCK_DC_BIN="$PWD/target/debug/tdl
 
 `tdl-cli`、`tdl-core`、`tdl-engine`、`tdl-serve`、`tdl-storage`、`tdl-testkit` 和 `tdl-tui` 都把各自的集成测试汇总到单个 `tests/integration/main.rs` 二进制中（每个套件一个 `mod` 文件），这样构建测试时每个 crate 只链接一次依赖树，而不是每个文件链接一次。测试框架隔离或需手动开启的套件保留各自的二进制：`tdl-tui/tests/pty_restore.rs`（`harness = false`），以及 `tdl-protocol/tests/live_poc.rs` 和 `tarpit_timeout.rs`。
 
+在 Unix 上，Rust 终端测试通过 `python3 -E -B` 运行 `crates/tdl-cli/tests/pty/` 下的脚本和 `crates/tdl-tui/tests/pty_restore.py`。运行这些测试时，`PATH` 中需要有 `python3`。
+
+调整终端输入处理时，运行 `tests/e2e/run_e2e.sh tests/e2e/tier3/test_t3_12_tui_pty_ns_chats_cjk_resize.py`。这个测试在缩放后立即发送 Tab，随后等待切换到目标视图。在两个动作之间加入延迟可能掩盖按键遗漏。
+
 ## Rust crate 测试套件
 
 | Crate | 覆盖重点 |

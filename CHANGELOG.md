@@ -12,6 +12,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Downloads keep the new data center after a migration, even when an older CDN request finishes late. Startup recovery leaves tasks alone when another process has changed them.
+- Canceling a paused download uses the staging path recorded when the cancellation commits, preserving the old path if another process moved the task.
+- When a refreshed download changes size or content, the new file gets its own initial request before parallel downloads resume. If SQLite rejects the replacement, the previous staging file, progress and checksums remain available for retry.
+- Downloads and chat exports check for cancellation again after flushing their output. Self-updates also check before replacing the executable if the caller stops during extraction.
+- Uploads preserve newer delivery receipts when an earlier request finishes late. A failed rollback reports both the delivery error and the receipt error.
+- Backup recovery reports failed credential rollback. The CLI reports unreadable backup headers before requesting a passphrase.
+- Terminal prompts redraw in place. The TUI repaints an expired QR countdown at zero and restores the selected palette when true color is disabled.
+- On Unix, a key pressed while resizing the terminal no longer has to wait for another keypress to take effect.
+- The TUI confirms a skipped release after saving the choice. If the worker queue is full or the file cannot be written, the offer stays available for retry.
+- Linux memory reporting uses the system page size when reading resident memory from `/proc/self/statm`.
+- The installers and updater reject ambiguous checksums for the selected archive.
 - Account lists keep readable profiles visible and warn when another account’s credential store is unavailable. A failed keyring rollback now reports both errors.
 - Refreshing chat media in the TUI keeps the previous selection and page cursor if the request fails.
 - Audio uploads now include the measured duration when available. MP4 uploads only advertise streaming when movie metadata precedes the media data.

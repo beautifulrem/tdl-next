@@ -97,7 +97,8 @@ The throughput chart is a photon trace: a one-dot braille curve with one dot col
 
 When the TUI starts it looks for a newer stable release in the background, at most once a day like the CLI's [release notices](cli.md#release-notices). When one is out, a banner row above the footer reads `↑ tdln X.Y.Z is available · you have A.B.C`:
 
-- `u` opens the **Update tdln** dialog. For a release-archive install, `Enter` downloads, verifies, and installs that release while transfers keep running; the banner then reads `✓ tdln X.Y.Z installed · restart tdln to use it`, because this session runs the old binary until you quit. A copy installed by npm, Cargo, Homebrew, or a similar tool shows that tool's update command instead. `s` stops offering that release and `Esc` closes the dialog.
+- `u` opens the **Update tdln** dialog. For a release-archive install, `Enter` downloads, verifies, and installs that release while transfers keep running. The banner then reads `✓ tdln X.Y.Z installed · restart tdln to use it`. A copy installed by npm, Cargo, Homebrew, or a similar tool shows that tool's update command. `Esc` closes the dialog.
+- Press `s` in the dialog to skip that release. Wait for the footer to confirm the choice before quitting. If saving fails, press `u` to reopen the offer and try again.
 - `U` hides the banner for this session.
 
 Terminals shorter than 14 rows skip the banner row; `u` still opens the dialog. `TDLN_NO_UPDATE_CHECK`, `CI`, and `tdln update --notify off` turn the check off, and container images never show it. Without a release on offer the screen is unchanged.
