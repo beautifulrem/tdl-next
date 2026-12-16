@@ -11,7 +11,11 @@ from harness.mock_dc_client import (
     MockUser,
     MultiDcMockCluster,
 )
-from helpers_cluster import bootstrap_authenticated_cluster, seed_file
+from helpers_cluster import (
+    authenticated_cluster,
+    bootstrap_authenticated_cluster,
+    seed_file,
+)
 
 if TYPE_CHECKING:
     from conftest import Sandbox
@@ -150,46 +154,30 @@ def test_export_reflects_mock_message_removals(
         assert exported("second") == {11}
 
 
+@pytest.mark.parametrize(
+    ("selection", "value", "expected"),
+    [
+        ("id", "11,12", [11, 12]),
+        ("time", "1700000150,1700000250", [12]),
+        ("last", "2", [12, 13]),
+        ("time", "1700000500,1700000600", []),
+    ],
+)
 def test_f22_t1_chat_export_types_id_time_and_last(
-    runner: TdlRunner, sandbox: Sandbox
+    runner: TdlRunner, sandbox: Sandbox, selection: str, value: str, expected: list[int]
 ) -> None:
-    """`chat export` supports -T id, -T time, and -T last modes."""
-    out_id = sandbox.workdir / "export_id.json"
-    out_time = sandbox.workdir / "export_time.json"
-    out_last = sandbox.workdir / "export_last.json"
-
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster)
-        seed_file(
-            cluster,
-            file_id=22001,
-            dc_id=2,
-            size=16_384,
-            seed=240,
-            msg_id=11,
-            file_name="f11.bin",
-            date=1700000100,
-        )
-        seed_file(
-            cluster,
-            file_id=22002,
-            dc_id=2,
-            size=16_384,
-            seed=241,
-            msg_id=12,
-            file_name="f12.bin",
-            date=1700000200,
-        )
-        seed_file(
-            cluster,
-            file_id=22003,
-            dc_id=2,
-            size=16_384,
-            seed=242,
-            msg_id=13,
-            file_name="f13.bin",
-            date=1700000300,
-        )
+    output = sandbox.workdir / f"export_{selection}.json"
+    with authenticated_cluster(runner) as (cluster, env):
+        for index, msg_id in enumerate((11, 12, 13)):
+            seed_file(
+                cluster,
+                file_id=22001 + index,
+                size=16_384,
+                seed=240 + index,
+                msg_id=msg_id,
+                file_name=f"f{msg_id}.bin",
+                date=1700000100 + 100 * index,
+            )
 
         runner.run(
             [
@@ -198,55 +186,17 @@ def test_f22_t1_chat_export_types_id_time_and_last(
                 "-c",
                 "testchannel",
                 "-T",
-                "id",
+                selection,
                 "-i",
-                "11,12",
+                value,
                 "-o",
-                str(out_id),
+                str(output),
             ],
             env=env,
             check=True,
         )
-        data_id = json.loads(out_id.read_text(encoding="utf-8"))
-        assert {m["id"] for m in data_id["messages"]} == {11, 12}
-
-        runner.run(
-            [
-                "chat",
-                "export",
-                "-c",
-                "testchannel",
-                "-T",
-                "time",
-                "-i",
-                "1700000150,1700000250",
-                "-o",
-                str(out_time),
-            ],
-            env=env,
-            check=True,
-        )
-        data_time = json.loads(out_time.read_text(encoding="utf-8"))
-        assert {m["id"] for m in data_time["messages"]} == {12}
-
-        runner.run(
-            [
-                "chat",
-                "export",
-                "-c",
-                "testchannel",
-                "-T",
-                "last",
-                "-i",
-                "2",
-                "-o",
-                str(out_last),
-            ],
-            env=env,
-            check=True,
-        )
-        data_last = json.loads(out_last.read_text(encoding="utf-8"))
-        assert len(data_last["messages"]) == 2
+        data = json.loads(output.read_text(encoding="utf-8"))
+        assert sorted(m["id"] for m in data["messages"]) == expected
 
 
 def test_f22_t1_chat_export_with_content_raw_all_and_topic(
@@ -277,7 +227,6 @@ def test_f22_t1_chat_export_with_content_raw_all_and_topic(
         seed_file(
             cluster,
             file_id=22004,
-            dc_id=2,
             size=16_384,
             seed=243,
             msg_id=11,
@@ -320,7 +269,6 @@ def test_f22_t1_chat_export_with_content_raw_all_and_topic(
         seed_file(
             cluster,
             file_id=22005,
-            dc_id=2,
             size=16_384,
             seed=244,
             chat_id=2002,
@@ -333,7 +281,7 @@ def test_f22_t1_chat_export_with_content_raw_all_and_topic(
 
         # Mock DC must honor peer/offset_id/limit/msg_id and
         # serialize reply_to_msg_id for --all / --topic pagination to advance.
-        cluster.state.audit_log.clear()
+        cluster.clear_audit()
         runner.run(
             [
                 "chat",
@@ -355,7 +303,7 @@ def test_f22_t1_chat_export_with_content_raw_all_and_topic(
         )
         topic_data = json.loads(out_topic.read_text(encoding="utf-8"))
         assert topic_data["messages"]
-        assert any(e.rpc_name == "messages.getReplies" for e in cluster.state.audit_log)
+        assert "messages.getReplies" in cluster.state.rpc_names
 
 
 def test_f22_t1_chat_users_exports_participants_json(

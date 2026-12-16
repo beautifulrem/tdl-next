@@ -140,9 +140,8 @@ def test_f26_t1_json_and_jsonl_stdout_machine_parseable(runner, sandbox) -> None
         ).assert_ok()
         assert not has_ansi_csi(res_jsonl.stdout)
         rows = res_jsonl.jsonl()
-        assert len(rows) >= 2
-        assert all(isinstance(row, dict) and "id" in row for row in rows)
-        assert any(row.get("id") == 2001 for row in rows)
+        assert rows == chats
+        assert all("id" in row for row in rows)
 
 
 def test_f26_t1_doctor_human_and_json_diagnostics(runner, sandbox) -> None:
@@ -163,8 +162,10 @@ def test_f26_t1_doctor_human_and_json_diagnostics(runner, sandbox) -> None:
         ).assert_ok()
         assert not has_ansi_csi(res_json.stdout)
         doc = res_json.json()
-        assert isinstance(doc, dict)
-        assert len(doc) > 0
+        probes = doc["network_probe"]
+        assert probes["mtproto_endpoint"]["reachable"] is True
+        assert probes["mtproto_endpoint"]["error"] is None
+        assert probes["proxy_endpoint"] is None
         assert not any(t in res_json.stdout or t in res_json.stderr for t in key_texts)
 
 
@@ -181,4 +182,5 @@ def test_f26_t1_no_color_and_non_tty_stdout_stderr_separation(runner) -> None:
         )
         if args == ["doctor", "--json"]:
             parsed = res.json()
-            assert isinstance(parsed, dict)
+            assert parsed["healthy"] is False
+            assert parsed["network_probe"]["mtproto_endpoint"]["reachable"] is False

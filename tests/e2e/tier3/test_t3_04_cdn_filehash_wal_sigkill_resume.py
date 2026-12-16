@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
-import signal
 from typing import TYPE_CHECKING
 
 import pytest
 
-from harness.mock_dc_client import MultiDcMockCluster
-from helpers_cluster import bootstrap_authenticated_cluster, seed_file, sha256_file
+from helpers_cluster import (
+    assert_cdn_route,
+    authenticated_cluster,
+    download_seeded_file,
+    seed_file,
+    sha256_file,
+)
 from helpers_media import non_part_files, part_files
 from helpers_state import (
-    find_sqlite_dbs,
-    inspect_sqlite_wal_and_integrity,
-    wait_chunks_committed,
+    assert_healthy_databases,
+    interrupt_download_after_commit,
 )
 
 if TYPE_CHECKING:
@@ -32,8 +35,7 @@ def test_t3_cdn_encrypted_sigkill_mid_transfer_wal_bitmap_continue_resume(
     out_dir.mkdir(parents=True, exist_ok=True)
     explicit_iv = b"\x22" * 12 + b"\xaa\xbb\xcc\xdd"
 
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster)
+    with authenticated_cluster(runner) as (cluster, env):
         _, expected_sha = seed_file(
             cluster,
             file_id=30401,
@@ -45,55 +47,29 @@ def test_t3_cdn_encrypted_sigkill_mid_transfer_wal_bitmap_continue_resume(
             cdn_enabled=True,
             cdn_iv=explicit_iv,
         )
-        # Allow 1st CDN chunk cleanly, then stall on 2nd so SIGKILL lands mid-transfer.
-        cluster.faults.inject_stall(
-            "upload.getCdnFile", stall_seconds=0.0, dc_id=203, times=1
+        args = ["dl", "-u", "https://t.me/c/2001/11", "-t", "1", "-d", str(out_dir)]
+        committed = interrupt_download_after_commit(
+            runner,
+            cluster,
+            args,
+            env,
+            out_dir,
+            rpc="upload.getCdnFile",
+            dc_id=203,
+            timeout=12,
         )
-        cluster.faults.inject_stall(
-            "upload.getCdnFile", stall_seconds=5.0, dc_id=203, times=2
-        )
+        assert part_files(out_dir)
+        assert not non_part_files(out_dir)
+        assert_healthy_databases(sandbox)
+        pre_resume_cdn = cluster.state.rpc_names.count("upload.getCdnFile")
 
-        proc = runner.spawn(
-            ["dl", "-u", "https://t.me/c/2001/11", "-t", "1", "-d", str(out_dir)],
-            env=env,
-        )
-        wait_chunks_committed(sandbox, out_dir, timeout=12.0)
-        runner.kill_and_collect(proc, signal.SIGKILL, timeout=5.0)
+        result = runner.run(
+            [*args, "--continue", "--json"], env=env, timeout=25
+        ).assert_ok()
+        (completed,) = result.json()["completed"]
+        assert completed["resumed_bytes"] == committed
 
-        assert part_files(out_dir), "Expected .part file after SIGKILL mid-CDN download"
-        assert not non_part_files(out_dir), "Incomplete CDN .part must not finalize"
-
-        dbs = find_sqlite_dbs(sandbox)
-        assert dbs, "Expected SQLite DB after CDN transfer"
-        for db in dbs:
-            journal_mode, integrity = inspect_sqlite_wal_and_integrity(db)
-            assert journal_mode == "wal"
-            assert integrity == "ok"
-
-        cluster.faults.clear()
-        pre_resume_cdn = sum(
-            1 for e in cluster.state.audit_log if e.rpc_name == "upload.getCdnFile"
-        )
-
-        runner.run(
-            [
-                "dl",
-                "-u",
-                "https://t.me/c/2001/11",
-                "-t",
-                "1",
-                "-d",
-                str(out_dir),
-                "--continue",
-            ],
-            env=env,
-            timeout=25.0,
-            check=True,
-        )
-
-        post_resume_cdn = sum(
-            1 for e in cluster.state.audit_log if e.rpc_name == "upload.getCdnFile"
-        )
+        post_resume_cdn = cluster.state.rpc_names.count("upload.getCdnFile")
         resumed_chunks = post_resume_cdn - pre_resume_cdn
         assert 1 <= resumed_chunks < 8, (
             f"Expected < 8 remaining CDN chunks on resume of 4 MiB file, got {resumed_chunks}"
@@ -114,8 +90,7 @@ def test_t3_cdn_reupload_needed_and_corrupted_hash_master_fallback(
     out_reup.mkdir(parents=True, exist_ok=True)
     out_fb.mkdir(parents=True, exist_ok=True)
 
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster)
+    with authenticated_cluster(runner) as (cluster, env):
         _, sha_reup = seed_file(
             cluster,
             file_id=30402,
@@ -139,33 +114,12 @@ def test_t3_cdn_reupload_needed_and_corrupted_hash_master_fallback(
         )
 
         cluster.faults.inject_cdn_reupload_needed(times=1)
-        cluster.state.audit_log.clear()
-        runner.run(
-            ["dl", "-u", "https://t.me/c/2001/11", "-d", str(out_reup)],
-            env=env,
-            check=True,
-        )
-        reup_files = non_part_files(out_reup)
-        assert len(reup_files) == 1
-        assert sha256_file(reup_files[0]) == sha_reup
-        assert any(
-            e.rpc_name == "upload.reuploadCdnFile" for e in cluster.state.audit_log
-        )
+        cluster.clear_audit()
+        download_seeded_file(runner, env, sha_reup, out=out_reup)
+        assert not part_files(out_reup)
+        assert "upload.reuploadCdnFile" in cluster.state.rpc_names
 
-        cluster.state.audit_log.clear()
-        runner.run(
-            ["dl", "-u", "https://t.me/c/2001/12", "-d", str(out_fb)],
-            env=env,
-            check=True,
-        )
-        fb_files = non_part_files(out_fb)
-        assert len(fb_files) == 1
-        assert sha256_file(fb_files[0]) == sha_corrupt
+        cluster.clear_audit()
+        download_seeded_file(runner, env, sha_corrupt, msg_id=12, out=out_fb)
         assert not part_files(out_fb)
-        rpcs = [e.rpc_name for e in cluster.state.audit_log]
-        assert "upload.getCdnFile" in rpcs
-        first_cdn_idx = rpcs.index("upload.getCdnFile")
-        assert any(
-            e.rpc_name == "upload.getFile" and e.dc_id == 2
-            for e in cluster.state.audit_log[first_cdn_idx + 1 :]
-        )
+        assert_cdn_route(cluster, fallback=True)

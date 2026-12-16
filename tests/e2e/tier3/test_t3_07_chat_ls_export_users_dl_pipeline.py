@@ -13,7 +13,11 @@ from harness.mock_dc_client import (
     MockUser,
     MultiDcMockCluster,
 )
-from helpers_cluster import bootstrap_authenticated_cluster, seed_file, sha256_file
+from helpers_cluster import (
+    assert_file_hashes,
+    bootstrap_authenticated_cluster,
+    seed_file,
+)
 from helpers_media import non_part_files
 from helpers_pty import seed_m4_channels
 
@@ -38,12 +42,11 @@ def test_t3_chat_ls_to_short_batch_topic_export_to_dl_f(
         cluster.state.channels[2003].topics.append(
             MockForumTopic(id=10, title="Release Artifacts", top_message=13)
         )
-        expected_shas: set[str] = set()
+        expected_shas: list[str] = []
         for idx, mid in enumerate((11, 12, 13)):
             _, sha = seed_file(
                 cluster,
                 file_id=30701 + idx,
-                dc_id=2,
                 size=16_384,
                 seed=350 + idx,
                 chat_id=2003,
@@ -53,12 +56,11 @@ def test_t3_chat_ls_to_short_batch_topic_export_to_dl_f(
                 text=f"topic artifact {mid}",
                 reply_to_msg_id=10,
             )
-            expected_shas.add(sha)
+            expected_shas.append(sha)
 
         seed_file(
             cluster,
             file_id=30710,
-            dc_id=2,
             size=16_384,
             seed=359,
             chat_id=2003,
@@ -78,7 +80,7 @@ def test_t3_chat_ls_to_short_batch_topic_export_to_dl_f(
         assert {2002, 2003}.issubset(group_ids)
         assert 2001 not in group_ids
 
-        cluster.state.audit_log.clear()
+        cluster.clear_audit()
         runner.run(
             [
                 "chat",
@@ -100,7 +102,7 @@ def test_t3_chat_ls_to_short_batch_topic_export_to_dl_f(
             timeout=15.0,
             check=True,
         )
-        assert any(e.rpc_name == "messages.getReplies" for e in cluster.state.audit_log)
+        assert "messages.getReplies" in cluster.state.rpc_names
         exported = json.loads(topic_json.read_text(encoding="utf-8"))
         assert {m["id"] for m in exported["messages"]} == {11, 12, 13}
 
@@ -111,7 +113,7 @@ def test_t3_chat_ls_to_short_batch_topic_export_to_dl_f(
         )
         files = non_part_files(out_dir)
         assert len(files) == 3
-        assert {sha256_file(p) for p in files} == expected_shas
+        assert_file_hashes(files, expected_shas)
 
 
 def test_t3_chat_users_admin_required_partial_skip_and_reply_export(
@@ -155,34 +157,23 @@ def test_t3_chat_users_admin_required_partial_skip_and_reply_export(
             participants=[cluster.state.self_user],
         )
 
-        _, hash11 = seed_file(
-            cluster,
-            file_id=30720,
-            dc_id=2,
-            size=8192,
-            seed=360,
-            chat_id=2002,
-            msg_id=11,
-            file_name="rep11.bin",
-            date=1700000110,
-            reply_to_msg_id=10,
-        )
-        _, hash12 = seed_file(
-            cluster,
-            file_id=30721,
-            dc_id=2,
-            size=8192,
-            seed=361,
-            chat_id=2002,
-            msg_id=12,
-            file_name="rep12.bin",
-            date=1700000120,
-            reply_to_msg_id=10,
-        )
+        reply_hashes = []
+        for offset, mid in enumerate([11, 12]):
+            _, digest = seed_file(
+                cluster,
+                file_id=30720 + offset,
+                size=8192,
+                seed=360 + offset,
+                chat_id=2002,
+                msg_id=mid,
+                file_name=f"rep{mid}.bin",
+                date=1700000000 + 10 * mid,
+                reply_to_msg_id=10,
+            )
+            reply_hashes.append(digest)
         seed_file(
             cluster,
             file_id=30722,
-            dc_id=2,
             size=8192,
             seed=362,
             chat_id=2001,
@@ -194,7 +185,7 @@ def test_t3_chat_users_admin_required_partial_skip_and_reply_export(
         env = bootstrap_authenticated_cluster(runner, cluster)
         cluster.faults.inject_chat_admin_required(times=1)
 
-        runner.run(
+        result = runner.run(
             ["chat", "users", "-c", "testchannel", "-o", str(users_path)],
             env=env,
             timeout=15.0,
@@ -202,13 +193,10 @@ def test_t3_chat_users_admin_required_partial_skip_and_reply_export(
         )
         assert any("CHAT_ADMIN_REQUIRED" in h for h in cluster.faults.triggered_history)
         users_data = json.loads(users_path.read_text(encoding="utf-8"))
-        all_ids = {
-            u["id"]
-            for bucket in ("users", "admins", "kicked", "banned", "bots")
-            if isinstance(users_data.get(bucket), list)
-            for u in users_data[bucket]
-        }
-        assert {1001, 1002, 1003}.issubset(all_ids)
+        assert "skipped buckets: admins" in result.stdout
+        assert sorted(u["id"] for u in users_data["users"]) == [1001, 1002, 1003]
+        for bucket in ("admins", "kicked", "banned", "bots"):
+            assert users_data[bucket] == []
 
         runner.run(
             [
@@ -236,4 +224,4 @@ def test_t3_chat_users_admin_required_partial_skip_and_reply_export(
         runner.run(["dl", "-f", str(replies_path), "-d", str(out)], env=env, check=True)
         files = non_part_files(out)
         assert len(files) == 2
-        assert {sha256_file(f) for f in files} == {hash11, hash12}
+        assert_file_hashes(files, reply_hashes)

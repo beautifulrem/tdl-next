@@ -10,8 +10,8 @@ import pytest
 from harness.mock_dc_client import MockUser, MultiDcMockCluster
 from helpers_cluster import (
     bootstrap_authenticated_cluster,
-    reassemble_uploaded_parts,
     sha256_bytes,
+    uploaded_hashes,
 )
 from helpers_media import make_minimal_h264_mp4, make_minimal_jpeg
 
@@ -50,7 +50,7 @@ def test_t4_s04_multi_ns_concurrent_album_upload_thumb_topic_caption_rm(
     pers_dir = sandbox.workdir / "album_personal"
     expected_work = _create_album_dir(work_dir, tag_base=10)
     expected_pers = _create_album_dir(pers_dir, tag_base=100)
-    all_expected_shas = expected_work | expected_pers
+    all_expected_shas = sorted([*expected_work, *expected_pers])
 
     with MultiDcMockCluster() as cluster:
         cluster.state.self_user = MockUser(
@@ -66,63 +66,30 @@ def test_t4_s04_multi_ns_concurrent_album_upload_thumb_topic_caption_rm(
             runner, cluster, ns="personal", phone="+8613800001002"
         )
 
-        cluster.state.audit_log.clear()
+        cluster.clear_audit()
 
-        proc_work = runner.spawn(
-            [
-                "-n",
-                "work",
-                "up",
-                "-p",
-                str(work_dir),
-                "--group",
-                "--photo",
-                "-c",
-                "testchannel",
-                "--topic",
-                "3",
-                "--caption",
-                "album item",
-                "--rm",
-            ],
-            env=env_work,
-        )
-        proc_pers = runner.spawn(
-            [
-                "-n",
-                "personal",
-                "up",
-                "-p",
-                str(pers_dir),
-                "--group",
-                "--photo",
-                "-c",
-                "testchannel",
-                "--topic",
-                "3",
-                "--caption",
-                "album item",
-                "--rm",
-            ],
-            env=env_pers,
-        )
+        flags = [
+            "--group",
+            "--photo",
+            "-c",
+            "testchannel",
+            "--topic",
+            "3",
+            "--caption",
+            "album item",
+            "--rm",
+        ]
+        jobs = [
+            runner.spawn(["-n", ns, "up", "-p", str(folder), *flags], env=env)
+            for ns, folder, env in (
+                ("work", work_dir, env_work),
+                ("personal", pers_dir, env_pers),
+            )
+        ]
+        for proc in jobs:
+            runner.collect(proc, timeout=30).assert_ok()
 
-        out_w, err_w = proc_work.communicate(timeout=30.0)
-        out_p, err_p = proc_pers.communicate(timeout=30.0)
-        assert proc_work.returncode == 0, (
-            f"work upload failed ({proc_work.returncode}):\n"
-            f"{out_w.decode('utf-8', errors='replace')}\n{err_w.decode('utf-8', errors='replace')}"
-        )
-        assert proc_pers.returncode == 0, (
-            f"personal upload failed ({proc_pers.returncode}):\n"
-            f"{out_p.decode('utf-8', errors='replace')}\n{err_p.decode('utf-8', errors='replace')}"
-        )
-
-        uploaded_shas = {
-            sha256_bytes(reassemble_uploaded_parts(cluster, fid))
-            for fid in cluster.state.uploaded_parts
-        }
-        assert uploaded_shas == all_expected_shas
+        assert uploaded_hashes(cluster) == all_expected_shas
 
         sent = cluster.state.sent_media
         assert len(sent) == 2

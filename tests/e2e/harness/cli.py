@@ -6,6 +6,7 @@ import signal
 import subprocess
 import time
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self
@@ -26,20 +27,10 @@ class CliResult:
         return json.loads(self.stdout)
 
     def jsonl(self) -> list[dict[str, Any]]:
-        out: list[dict[str, Any]] = []
-        for line in self.stdout.splitlines():
-            stripped = line.strip()
-            if stripped:
-                out.append(json.loads(stripped))
-        return out
+        return [json.loads(line) for line in self.stdout.splitlines() if line.strip()]
 
     def assert_ok(self) -> CliResult:
-        if self.returncode != 0:
-            raise AssertionError(
-                f"Expected exit code 0, got {self.returncode} for {self.args!r}\n"
-                f"stdout:\n{self.stdout}\nstderr:\n{self.stderr}"
-            )
-        return self
+        return self.assert_exit(0)
 
     def assert_exit(self, code: int) -> CliResult:
         if self.returncode != code:
@@ -101,48 +92,13 @@ class TdlRunner:
         timeout: float = 30.0,
         check: bool = False,
     ) -> CliResult:
-        argv = [str(self.bin_path), *args]
-        run_cwd = str(cwd if cwd is not None else self.sandbox.workdir)
-        run_env = self._build_env(env, replace_env=replace_env)
-        t0 = time.monotonic()
-        proc = subprocess.Popen(
-            argv,
-            stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            cwd=run_cwd,
-            env=run_env,
-            start_new_session=True,
+        data = input_text.encode("utf-8") if input_text is not None else None
+        start = time.monotonic()
+        proc = self.spawn(
+            args, env=env, replace_env=replace_env, cwd=cwd, stdin_pipe=data is not None
         )
-        self._spawned.append(proc)
-        try:
-            try:
-                stdout_b, stderr_b = proc.communicate(
-                    input=input_text.encode("utf-8")
-                    if input_text is not None
-                    else None,
-                    timeout=timeout,
-                )
-            except subprocess.TimeoutExpired as exc:
-                self._signal_group(proc, signal.SIGKILL)
-                stdout_b, stderr_b = proc.communicate(timeout=5.0)
-                raise subprocess.TimeoutExpired(
-                    argv, timeout, output=stdout_b, stderr=stderr_b
-                ) from exc
-        finally:
-            if proc in self._spawned:
-                self._spawned.remove(proc)
-        duration = time.monotonic() - t0
-        res = CliResult(
-            args=argv,
-            returncode=proc.returncode,
-            stdout=stdout_b.decode("utf-8", errors="replace"),
-            stderr=stderr_b.decode("utf-8", errors="replace"),
-            duration_s=duration,
-        )
-        if check:
-            res.assert_ok()
-        return res
+        result = self.collect(proc, timeout=timeout, data=data, start=start)
+        return result.assert_ok() if check else result
 
     def spawn(
         self,
@@ -168,67 +124,88 @@ class TdlRunner:
         self._spawned.append(proc)
         return proc
 
-    def kill_and_collect(
+    def collect(
         self,
         proc: subprocess.Popen[bytes],
-        sig: int = signal.SIGKILL,
+        sig: int | None = None,
         timeout: float = 10.0,
         *,
         allow_timeout: bool = False,
+        data: bytes | None = None,
+        start: float | None = None,
     ) -> CliResult:
-        t0 = time.monotonic()
-        if proc.poll() is None:
-            self._signal_group(proc, sig)
-
-        timed_out = False
+        """Optionally signal the child, then drain it and unregister it from cleanup."""
+        if start is None:
+            start = time.monotonic()
+        expired = None
         try:
-            stdout_b, stderr_b = proc.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            self._signal_group(proc, signal.SIGKILL)
-            stdout_b, stderr_b = proc.communicate(timeout=5.0)
+            if sig is not None and proc.poll() is None:
+                self._signal_group(proc, sig)
+            try:
+                stdout, stderr = proc.communicate(input=data, timeout=timeout)
+            except subprocess.TimeoutExpired as exc:
+                expired = exc
+                self._signal_group(proc, signal.SIGKILL)
+                stdout, stderr = proc.communicate(timeout=5.0)
+        except BaseException as error:
+            try:
+                self._reap(proc)
+            except (OSError, subprocess.TimeoutExpired) as cleanup:
+                error.add_note(f"Failed to reap child {proc.pid}: {cleanup}")
+            raise
 
-        duration = time.monotonic() - t0
         if proc in self._spawned:
             self._spawned.remove(proc)
-        if timed_out and sig != signal.SIGKILL and not allow_timeout:
-            raise TimeoutError(
-                f"Process {proc.pid} did not exit within {timeout}s after signal {sig} "
-                f"(force-killed with SIGKILL)\n"
-                f"stdout:\n{stdout_b.decode('utf-8', errors='replace')}\n"
-                f"stderr:\n{stderr_b.decode('utf-8', errors='replace')}"
-            )
-        args = (
-            list(proc.args)
-            if isinstance(proc.args, (list, tuple))
-            else [str(proc.args)]
-        )
-        return CliResult(
+        if expired is not None and sig is None:
+            raise subprocess.TimeoutExpired(
+                proc.args, timeout, output=stdout, stderr=stderr
+            ) from expired
+
+        args = proc.args if isinstance(proc.args, (list, tuple)) else [proc.args]
+        result = CliResult(
             args=[str(a) for a in args],
             returncode=proc.returncode if proc.returncode is not None else -1,
-            stdout=stdout_b.decode("utf-8", errors="replace"),
-            stderr=stderr_b.decode("utf-8", errors="replace"),
-            duration_s=duration,
+            stdout=stdout.decode("utf-8", errors="replace"),
+            stderr=stderr.decode("utf-8", errors="replace"),
+            duration_s=time.monotonic() - start,
         )
+        if expired is not None and sig != signal.SIGKILL and not allow_timeout:
+            raise TimeoutError(
+                f"Process {proc.pid} did not exit within {timeout}s after signal {sig} "
+                f"(force-killed with SIGKILL)\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+            ) from expired
+        return result
 
-    def cleanup(self) -> None:
-        for proc in list(self._spawned):
+    def _reap(self, proc: subprocess.Popen[bytes]) -> None:
+        try:
             if proc.poll() is None:
                 self._signal_group(proc, signal.SIGKILL)
-            try:
-                proc.wait(timeout=3.0)
-            except subprocess.TimeoutExpired:
-                pass
+            proc.wait(timeout=3.0)
+        finally:
             for stream in (proc.stdin, proc.stdout, proc.stderr):
                 if stream is not None:
-                    try:
+                    with suppress(OSError):
                         stream.close()
-                    except OSError:
-                        pass
-        self._spawned.clear()
+        if proc in self._spawned:
+            self._spawned.remove(proc)
+
+    def cleanup(self) -> None:
+        failures = []
+        for proc in self._spawned.copy():
+            try:
+                self._reap(proc)
+            except (OSError, subprocess.TimeoutExpired) as error:
+                failures.append(error)
+        if failures:
+            raise ExceptionGroup("Could not reap CLI processes", failures)
 
     def __enter__(self) -> Self:
         return self
 
-    def __exit__(self, *exc: object) -> None:
-        self.cleanup()
+    def __exit__(self, exc_type, exc, tb) -> None:
+        try:
+            self.cleanup()
+        except ExceptionGroup as cleanup:
+            if exc is None:
+                raise
+            exc.add_note(f"Child process cleanup failed: {cleanup.exceptions!r}")

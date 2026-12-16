@@ -11,6 +11,7 @@ import pytest
 
 from harness.fixtures import TdataAccount, tdesktop_file_key, write_tdata
 from harness.pty_driver import PtySession
+from helpers_pty import finish_desktop_import
 from helpers_state import assert_no_secrets_in_tree
 
 if TYPE_CHECKING:
@@ -39,14 +40,7 @@ def test_f07_t1_import_unencrypted_tdata_explicit_dir(
     ) as pty_sess:
         pty_sess.read_until("112233", timeout=10.0)
         pty_sess.drain(idle_ms=80.0, max_s=0.4)
-        pty_sess.send_key("Enter")
-        pty_sess.read_until(re.compile(r"logout", re.IGNORECASE), timeout=10.0)
-        pty_sess.drain(idle_ms=80.0, max_s=0.4)
-        pty_sess.send("n\r")
-        rc = pty_sess.wait(timeout=10.0)
-        output = pty_sess.raw_output.decode("utf-8", errors="replace")
-        assert rc == 0, f"tdata import failed ({rc}):\n{output}"
-        assert pty_sess.slave_termios_is_canonical_echo() is True
+        output = finish_desktop_import(pty_sess)
 
     assert "112233" in output
     assert (tdata_dir / f"{tdesktop_file_key('data')}s").is_file()
@@ -73,13 +67,7 @@ def test_f07_t1_import_passcode_protected_tdata(
     ) as pty_sess:
         pty_sess.read_until("445566", timeout=10.0)
         pty_sess.drain(idle_ms=80.0, max_s=0.4)
-        pty_sess.send_key("Enter")
-        pty_sess.read_until(re.compile(r"logout", re.IGNORECASE), timeout=10.0)
-        pty_sess.drain(idle_ms=80.0, max_s=0.4)
-        pty_sess.send("n\r")
-        rc = pty_sess.wait(timeout=10.0)
-        output = pty_sess.raw_output.decode("utf-8", errors="replace")
-        assert rc == 0, f"passcode tdata import failed ({rc}):\n{output}"
+        output = finish_desktop_import(pty_sess)
 
     assert passcode not in output
     assert_no_secrets_in_tree(sandbox.root, [passcode])
@@ -110,12 +98,7 @@ def test_f07_t1_import_tdata_direct_tdata_path_and_binary_path(
         ) as pty_sess:
             pty_sess.read_until("334455", timeout=10.0)
             pty_sess.drain(idle_ms=80.0, max_s=0.4)
-            pty_sess.send_key("Enter")
-            pty_sess.read_until(re.compile(r"logout", re.IGNORECASE), timeout=10.0)
-            pty_sess.drain(idle_ms=80.0, max_s=0.4)
-            pty_sess.send("n\r")
-            rc = pty_sess.wait(timeout=10.0)
-            assert rc == 0
+            finish_desktop_import(pty_sess)
 
 
 def test_f07_t1_import_tdata_multi_account_selection(
@@ -145,13 +128,8 @@ def test_f07_t1_import_tdata_multi_account_selection(
         pty_sess.read_until("10001", timeout=10.0)
         pty_sess.drain(idle_ms=80.0, max_s=0.4)
         pty_sess.send_key("Down")
-        pty_sess.send_key("Enter")
-        pty_sess.read_until(re.compile(r"logout", re.IGNORECASE), timeout=10.0)
-        pty_sess.drain(idle_ms=80.0, max_s=0.4)
-        pty_sess.send("n\r")
-        rc = pty_sess.wait(timeout=10.0)
-        output = pty_sess.raw_output.decode("utf-8", errors="replace")
-        assert rc == 0, f"multi-account tdata selection failed ({rc}):\n{output}"
+        finish_desktop_import(pty_sess)
+        assert pty_sess.screen.text().count("Select Telegram Desktop account") == 1
 
     accounts = runner.run(["account", "ls", "--json"]).assert_ok().json()
     assert isinstance(accounts, list) and len(accounts) == 1, f"accounts={accounts!r}"
@@ -223,13 +201,7 @@ def test_f07_t1_import_tdata_with_desktop_logout_removes_key_file(
     ) as pty_sess:
         pty_sess.read_until("998877", timeout=10.0)
         pty_sess.drain(idle_ms=80.0, max_s=0.4)
-        pty_sess.send_key("Enter")
-        pty_sess.read_until(re.compile(r"logout", re.IGNORECASE), timeout=10.0)
-        pty_sess.drain(idle_ms=80.0, max_s=0.4)
-        pty_sess.send("y\r")
-        rc = pty_sess.wait(timeout=10.0)
-        output = pty_sess.raw_output.decode("utf-8", errors="replace")
-        assert rc == 0, f"tdata import + logout failed ({rc}):\n{output}"
+        finish_desktop_import(pty_sess, logout=True)
 
     assert not key_file.exists(), f"Expected desktop key file {key_file} to be removed"
     acct_res = runner.run(["account", "ls", "--json"]).assert_ok()

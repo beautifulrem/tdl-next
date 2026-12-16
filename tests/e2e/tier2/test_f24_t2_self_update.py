@@ -180,67 +180,32 @@ def _run_update_unwritable(
         os.chmod(ro_dir, 0o755)
 
 
-def test_f24_t2_tampered_archive_rejected_binary_preserved(
-    runner: TdlRunner, sandbox: Sandbox
+@pytest.mark.parametrize(
+    ("fault", "diagnostic"),
+    [
+        ("tamper_archive", "sha-256 mismatch"),
+        ("tamper_checksum", "sha-256 mismatch"),
+        ("return_404", "not found"),
+    ],
+)
+def test_f24_t2_rejected_update_preserves_binary(
+    runner: TdlRunner, fault: str, diagnostic: str
 ) -> None:
-    """Tampered release archive fails checksum verification and preserves existing binary."""
-    local_bin, local_runner = copy_tdl_to_sandbox(runner, "tamper_arc")
+    local_bin, local_runner = copy_tdl_to_sandbox(runner, fault)
     orig_sha = sha256_file(local_bin)
     try:
-        with MockUpdateServer(tag_name="v9.9.9", tamper_archive=True) as srv:
+        with MockUpdateServer(
+            tamper_archive=fault == "tamper_archive",
+            tamper_checksum=fault == "tamper_checksum",
+            return_404=fault == "return_404",
+        ) as srv:
             res = local_runner.run(
                 ["update", "--yes"],
                 env={"TDLN_UPDATE_BASE_URL": srv.base_url},
             )
             res.assert_exit(6)
             assert "panicked at" not in res.stderr
-            assert "sha-256 mismatch" in res.stderr.lower(), (
-                f"Expected SHA-256 mismatch rejection before extraction, got:\n{res.stderr}"
-            )
-            assert sha256_file(local_bin) == orig_sha
-    finally:
-        local_runner.cleanup()
-
-
-def test_f24_t2_tampered_checksum_rejected_binary_preserved(
-    runner: TdlRunner, sandbox: Sandbox
-) -> None:
-    """Tampered `tdln_checksums.txt` fails verification and preserves existing binary."""
-    local_bin, local_runner = copy_tdl_to_sandbox(runner, "tamper_sum")
-    orig_sha = sha256_file(local_bin)
-    try:
-        with MockUpdateServer(tag_name="v9.9.9", tamper_checksum=True) as srv:
-            res = local_runner.run(
-                ["update", "--yes"],
-                env={"TDLN_UPDATE_BASE_URL": srv.base_url},
-            )
-            res.assert_exit(6)
-            assert "panicked at" not in res.stderr
-            assert "sha-256 mismatch" in res.stderr.lower(), (
-                f"Expected SHA-256 mismatch rejection, got:\n{res.stderr}"
-            )
-            assert sha256_file(local_bin) == orig_sha
-    finally:
-        local_runner.cleanup()
-
-
-def test_f24_t2_http_404_release_fails_cleanly_binary_preserved(
-    runner: TdlRunner, sandbox: Sandbox
-) -> None:
-    """HTTP 404 from update server fails cleanly with non-zero exit and intact binary."""
-    local_bin, local_runner = copy_tdl_to_sandbox(runner, "err_404")
-    orig_sha = sha256_file(local_bin)
-    try:
-        with MockUpdateServer(return_404=True) as srv:
-            res = local_runner.run(
-                ["update", "--yes"],
-                env={"TDLN_UPDATE_BASE_URL": srv.base_url},
-            )
-            res.assert_exit(6)
-            assert "panicked at" not in res.stderr
-            assert "not found" in res.stderr.lower(), (
-                f"Expected HTTP 404 not-found diagnostic, got:\n{res.stderr}"
-            )
+            assert diagnostic in res.stderr.lower(), res.stderr
             assert sha256_file(local_bin) == orig_sha
     finally:
         local_runner.cleanup()

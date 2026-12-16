@@ -9,7 +9,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
-import zstandard as zstd
 
 from harness.fixtures import (
     TdataAccount,
@@ -22,6 +21,7 @@ from harness.pty_driver import PtySession
 from helpers_cluster import bootstrap_authenticated_cluster
 from helpers_state import (
     assert_mode_secure,
+    backup_namespaces,
     write_custom_zstd_backup,
     write_zstd_bomb_backup_tdl,
 )
@@ -72,8 +72,7 @@ def test_recovered_session_without_user_id_blocks_relogin(
             assert "already signed in" in denied.stderr
         copy = sandbox.workdir / "copy.backup.tdln"
         runner.run(["backup", "-d", str(copy)], env=env, check=True)
-        data = json.loads(zstd.ZstdDecompressor().decompress(copy.read_bytes()))
-        saved = data["namespaces"]["default"]
+        saved = backup_namespaces(copy)["default"]
         assert saved.get("user_id") is None
         assert saved["dc_auth_keys_b64"] == profile["dc_auth_keys_b64"]
 
@@ -132,8 +131,7 @@ def test_configuration_without_home_dc_key_stays_signed_out(
         assert not cluster.state.audit_log
         copy = sandbox.workdir / "copy.backup.tdln"
         runner.run(["backup", "-d", str(copy)], env=env, check=True)
-        data = json.loads(zstd.ZstdDecompressor().decompress(copy.read_bytes()))
-        saved = data["namespaces"]["default"]
+        saved = backup_namespaces(copy)["default"]
         assert saved["app_hash"] == profile["app_hash"]
         assert saved.get("dc_auth_keys_b64", {}) == keys
 
@@ -159,90 +157,52 @@ def test_configuration_without_home_dc_key_stays_signed_out(
         assert accounts[0]["user_id"] == cluster.state.self_user.id
 
 
-def _seed_good_namespace(runner: TdlRunner, sandbox: Sandbox) -> None:
+def _seed_good_namespace(runner: TdlRunner) -> None:
     with MultiDcMockCluster() as cluster:
         bootstrap_authenticated_cluster(runner, cluster, ns="good")
 
 
-def test_f11_t2_recover_rejects_zstd_decompression_bomb(
-    runner: TdlRunner,
-    sandbox: Sandbox,
+@pytest.mark.parametrize(
+    "damage", ["oversized", "truncated", "garbage", "non-json", "bad-schema"]
+)
+def test_f11_t2_recover_rejects_invalid_archive_without_changing_accounts(
+    runner: TdlRunner, sandbox: Sandbox, damage: str
 ) -> None:
-    _seed_good_namespace(runner, sandbox)
+    _seed_good_namespace(runner)
 
-    bomb_path = write_zstd_bomb_backup_tdl(
-        sandbox.workdir / "bomb.backup.tdln",
-        uncompressed_bytes=128 * 1024 * 1024,
-    )
-    assert bomb_path.stat().st_size < 256 * 1024
+    def snapshot(name: str) -> dict[str, dict[str, object]]:
+        path = sandbox.workdir / f"{name}.backup.tdln"
+        runner.run(["backup", "-d", str(path)], check=True)
+        return backup_namespaces(path)
 
-    res = runner.run(["recover", "-f", str(bomb_path)], env=sandbox.env(), timeout=15.0)
+    before = snapshot("before")
+    assert set(before) == {"good"}
+    bad = sandbox.workdir / "invalid.backup.tdln"
+    if damage == "oversized":
+        write_zstd_bomb_backup_tdl(bad, uncompressed_bytes=128 * 1024 * 1024)
+        assert bad.stat().st_size < 256 * 1024
+    elif damage == "truncated":
+        valid = write_backup_tdl(
+            sandbox.workdir / "valid.backup.tdln", {"evil": {"app": b"desktop"}}
+        ).read_bytes()
+        write_corrupted_file(bad, valid[: max(1, len(valid) // 2)])
+    elif damage == "garbage":
+        write_corrupted_file(bad, b"NOT_A_ZSTD_FRAME_" * 16)
+    else:
+        raw = (
+            b"this is definitely not json"
+            if damage == "non-json"
+            else b'{"default":{"k":12345}}'
+        )
+        write_custom_zstd_backup(bad, raw)
+
+    res = runner.run(["recover", "-f", str(bad)], timeout=15.0)
     res.assert_exit(5)
     combined = (res.stdout + res.stderr).lower()
     assert "panicked at" not in combined
-    assert "maximum uncompressed limit" in combined, (
-        f"Expected bounded zstd decompression rejection, got:\n{combined}"
-    )
-
-    # Existing state must remain uncorrupted
-    verify_path = sandbox.workdir / "after_bomb.backup.tdln"
-    runner.run(["backup", "-d", str(verify_path)], env=sandbox.env()).assert_ok()
-    roundtrip = json.loads(zstd.ZstdDecompressor().decompress(verify_path.read_bytes()))
-    assert "good" in json.dumps(roundtrip)
-
-
-def test_f11_t2_recover_rejects_corrupt_and_truncated_zstd_archive(
-    runner: TdlRunner,
-    sandbox: Sandbox,
-) -> None:
-    _seed_good_namespace(runner, sandbox)
-
-    valid_path = write_backup_tdl(
-        sandbox.workdir / "valid.backup.tdln",
-        {"evil": {"app": b"desktop"}},
-    )
-    valid_bytes = valid_path.read_bytes()
-    truncated = write_corrupted_file(
-        sandbox.workdir / "truncated.backup.tdln",
-        valid_bytes[: max(1, len(valid_bytes) // 2)],
-    )
-    garbage = write_corrupted_file(
-        sandbox.workdir / "garbage.backup.tdln",
-        b"NOT_A_ZSTD_FRAME_" * 16,
-    )
-
-    for bad in (truncated, garbage):
-        res = runner.run(["recover", "-f", str(bad)], env=sandbox.env())
-        assert res.returncode != 0, f"Expected failure recovering {bad}"
-        assert "panicked at" not in (res.stdout + res.stderr).lower()
-
-    verify_path = sandbox.workdir / "after_corrupt.backup.tdln"
-    runner.run(["backup", "-d", str(verify_path)], env=sandbox.env()).assert_ok()
-    roundtrip = json.loads(zstd.ZstdDecompressor().decompress(verify_path.read_bytes()))
-    serialized = json.dumps(roundtrip)
-    assert "good" in serialized
-    assert "evil" not in serialized
-
-
-def test_f11_t2_recover_rejects_non_json_or_malformed_schema_inside_valid_zstd(
-    runner: TdlRunner,
-    sandbox: Sandbox,
-) -> None:
-    _seed_good_namespace(runner, sandbox)
-
-    non_json = write_custom_zstd_backup(
-        sandbox.workdir / "non_json.backup.tdln",
-        b"this is definitely not json",
-    )
-    bad_schema = write_custom_zstd_backup(
-        sandbox.workdir / "bad_schema.backup.tdln",
-        b'{"default":{"k":12345}}',
-    )
-
-    for bad in (non_json, bad_schema):
-        res = runner.run(["recover", "-f", str(bad)], env=sandbox.env())
-        assert res.returncode != 0, f"Expected schema/JSON error on {bad}"
-        assert "panicked at" not in (res.stdout + res.stderr).lower()
+    if damage == "oversized":
+        assert "maximum uncompressed limit" in combined
+    assert snapshot("after") == before
 
 
 def test_f11_t2_recover_requires_file_flag_and_rejects_missing_file(
@@ -250,12 +210,12 @@ def test_f11_t2_recover_requires_file_flag_and_rejects_missing_file(
     sandbox: Sandbox,
 ) -> None:
     res_no_flag = runner.run(["recover"], env=sandbox.env())
-    assert res_no_flag.returncode != 0
+    assert res_no_flag.returncode == 2
     assert (res_no_flag.stdout + res_no_flag.stderr).strip()
 
     missing = sandbox.workdir / "does_not_exist.backup.tdln"
     res_missing = runner.run(["recover", "-f", str(missing)], env=sandbox.env())
-    assert res_missing.returncode != 0
+    assert res_missing.returncode == 5
     assert "panicked at" not in (res_missing.stdout + res_missing.stderr).lower()
 
 
@@ -264,7 +224,7 @@ def test_f11_t2_backup_file_permissions_are_strict_0600(
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
-    _seed_good_namespace(runner, sandbox)
+    _seed_good_namespace(runner)
 
     dst = sandbox.workdir / "strict_perm.backup.tdln"
     # Even under permissive umask 0000, Rust `tdl backup` must enforce 0600 on backup file

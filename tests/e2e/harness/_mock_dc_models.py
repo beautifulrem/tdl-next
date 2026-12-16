@@ -5,36 +5,14 @@ import http.client
 import json
 import secrets
 import threading
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Self, SupportsIndex
 from urllib.parse import urlsplit
 
 if TYPE_CHECKING:
     from harness._mock_dc_state import _MockClusterState
-
-_ACTION_MAP: dict[str, str] = {
-    "rpc_error": "RpcError",
-    "RpcError": "RpcError",
-    "tcp_reset": "TcpReset",
-    "TcpReset": "TcpReset",
-    "stall": "Stall",
-    "Stall": "Stall",
-    "cdn_reupload_needed": "CdnReuploadNeeded",
-    "CdnReuploadNeeded": "CdnReuploadNeeded",
-    "pass": "Pass",
-    "Pass": "Pass",
-}
-
-_PARTICIPANT_FILTER_INT_TO_NAME: dict[int, str] = {
-    0xB4608969: "admins",
-    0xA3B54985: "kicked",
-    0x1427A5E1: "banned",
-    0xB0D1865B: "bots",
-    0xDE3F3C79: "recent",
-    0x0656AC47: "search",
-    0x0656AC4B: "search",
-}
 
 _MEDIA_RPCS = frozenset(
     {
@@ -76,12 +54,6 @@ def _decode_bytes(val: Any) -> bytes:
 
 def _encode_b64(data: bytes) -> str:
     return base64.b64encode(data).decode("ascii")
-
-
-def _normalize_action(action: str) -> str:
-    if action in _ACTION_MAP:
-        return _ACTION_MAP[action]
-    raise ValueError(f"Unsupported fault action {action!r}")
 
 
 def _parse_dc_ports(raw: Mapping[str, Any]) -> dict[tuple[int, bool], int]:
@@ -159,6 +131,18 @@ class _ControlHttpClient:
         )
 
 
+@contextmanager
+def _edit_field(model: object, name: str, value: Any) -> Generator[None]:
+    """Expose the proposed value to the serializer and undo a rejected edit."""
+    previous = getattr(model, name, None)
+    object.__setattr__(model, name, value)
+    try:
+        yield
+    except BaseException:
+        object.__setattr__(model, name, previous)
+        raise
+
+
 class _TrackedList(list[Any]):
     """List that notifies a callback after in-place mutations."""
 
@@ -180,16 +164,19 @@ class _TrackedList(list[Any]):
         self._on_change = None
         self._on_items = None
 
-    def _notify(self) -> None:
-        if self._on_change is not None:
-            self._on_change()
-
     def _replace(self, items: list[Any]) -> None:
-        # Validate the complete proposed list before changing the live one.
         if self._on_items is not None:
             self._on_items(items)
+        previous = self.copy()
         super().__setitem__(slice(None), items)
-        self._notify()
+        try:
+            if self._on_change is not None:
+                self._on_change()
+        except BaseException:
+            super().__setitem__(slice(None), previous)
+            if self._on_items is not None:
+                self._on_items(previous)
+            raise
 
     def append(self, item: Any) -> None:
         self._replace([*self, item])
@@ -203,17 +190,18 @@ class _TrackedList(list[Any]):
         self._replace(items)
 
     def pop(self, index: SupportsIndex = -1) -> Any:
-        val = super().pop(index)
-        self._notify()
+        items = self.copy()
+        val = items.pop(index)
+        self._replace(items)
         return val
 
     def remove(self, value: Any) -> None:
-        super().remove(value)
-        self._notify()
+        items = self.copy()
+        items.remove(value)
+        self._replace(items)
 
     def clear(self) -> None:
-        super().clear()
-        self._notify()
+        self._replace([])
 
     def __setitem__(self, index: Any, value: Any) -> None:
         items = self.copy()
@@ -221,8 +209,9 @@ class _TrackedList(list[Any]):
         self._replace(items)
 
     def __delitem__(self, index: Any) -> None:
-        super().__delitem__(index)
-        self._notify()
+        items = self.copy()
+        del items[index]
+        self._replace(items)
 
     def __iadd__(self, values: Iterable[Any]) -> Self:
         self.extend(values)
@@ -307,62 +296,41 @@ class MockChannel:
     _state: _MockClusterState | None = field(
         default=None, init=False, repr=False, compare=False
     )
-    _sync_suspended: bool = field(default=False, init=False, repr=False, compare=False)
-
-    def __post_init__(self) -> None:
-        self._wrap_collections()
-
-    def _wrap_collections(self) -> None:
-        object.__setattr__(
-            self,
-            "participants",
-            _TrackedList(self.participants, on_change=self._on_participants_change),
-        )
-        object.__setattr__(
-            self,
-            "topics",
-            _TrackedList(self.topics, on_change=self._on_topics_change),
-        )
-        for bucket in ("admins", "kicked", "banned", "bots"):
-            val = getattr(self, bucket)
-            if val is not None:
-                object.__setattr__(
-                    self,
-                    bucket,
-                    _TrackedList(val, on_change=self._on_participants_change),
-                )
 
     def _on_participants_change(self) -> None:
-        if self._state is not None and not self._sync_suspended:
+        if self._state is not None:
             self._state._sync_channel_participants(self)
 
     def _on_topics_change(self) -> None:
-        if self._state is not None and not self._sync_suspended:
+        if self._state is not None:
             self._state._sync_channel_topics(self)
 
     def __setattr__(self, name: str, value: Any) -> None:
         state = getattr(self, "_state", None)
         if name == "id" and state is not None and value != self.id:
             raise ValueError("register a new channel to change a bound channel ID")
+        old = getattr(self, name, None)
+        if isinstance(old, _TrackedList) and old is value:
+            # Augmented assignment already triggered the in-place callback.
+            return
         if name == "participants":
             value = _TrackedList(value or [], on_change=self._on_participants_change)
         elif name == "topics":
             value = _TrackedList(value or [], on_change=self._on_topics_change)
         elif name in ("admins", "kicked", "banned", "bots") and value is not None:
             value = _TrackedList(value, on_change=self._on_participants_change)
-
-        object.__setattr__(self, name, value)
-
-        if name in ("_state", "_sync_suspended"):
-            return
-        if state is None or getattr(self, "_sync_suspended", False):
-            return
-        if name in ("participants", "admins", "kicked", "banned", "bots"):
-            state._sync_channel_participants(self)
-        elif name == "topics":
-            state._sync_channel_topics(self)
+        if name == "_state" or state is None:
+            object.__setattr__(self, name, value)
         else:
-            state._sync_channel(self)
+            with _edit_field(self, name, value):
+                if name in ("participants", "admins", "kicked", "banned", "bots"):
+                    state._sync_channel_participants(self)
+                elif name == "topics":
+                    state._sync_channel_topics(self)
+                else:
+                    state._sync_channel(self)
+        if isinstance(old, _TrackedList):
+            old.detach()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -402,10 +370,10 @@ class MockFile:
         state = getattr(self, "_state", None)
         if name == "file_id" and state is not None and value != self.file_id:
             raise ValueError("register a new file to change a bound file_id")
-        object.__setattr__(self, name, value)
-        if name == "_state":
+        if name == "_state" or state is None:
+            object.__setattr__(self, name, value)
             return
-        if state is not None:
+        with _edit_field(self, name, value):
             if name in ("file_name", "mime_type", "media_kind"):
                 state._sync_messages_for_file(self)
             else:
@@ -455,11 +423,11 @@ class MockMessage:
             return
         if name in ("peer_channel_id", "peer_user_id") and getattr(self, name) != value:
             raise ValueError("replace the message to change its bound peer")
-        object.__setattr__(self, name, value)
-        if name == "id":
-            state._sync_messages_for_chat(chat)
-        else:
-            state._sync_message(self)
+        with _edit_field(self, name, value):
+            if name == "id":
+                state._sync_messages_for_chat(chat)
+            else:
+                state._sync_message(self)
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -511,192 +479,4 @@ class _AuditEntry:
             ),
             layer=int(data.get("layer", 0)),
             without_updates=bool(data.get("without_updates", False)),
-        )
-
-
-@dataclass
-class FaultRule:
-    rpc_name: str
-    action: str = "rpc_error"
-    error_code: int = 400
-    error_message: str = ""
-    dc_id: int | None = None
-    remaining: int | None = 1
-    stall_seconds: float = 0.0
-    participant_filter: str | int | None = None
-    file_id: int | None = None
-
-    def to_payload(self) -> dict[str, Any]:
-        payload: dict[str, Any] = {
-            "rpc_name": self.rpc_name,
-            "action": _normalize_action(self.action),
-            "code": int(self.error_code),
-            "message": self.error_message,
-            "remaining": self.remaining,
-            "stall_ms": max(0, round(self.stall_seconds * 1000)),
-        }
-        if self.dc_id is not None:
-            payload["dc_id"] = int(self.dc_id)
-        if self.participant_filter is not None:
-            if isinstance(self.participant_filter, int):
-                payload["participant_filter"] = _PARTICIPANT_FILTER_INT_TO_NAME.get(
-                    self.participant_filter, str(self.participant_filter)
-                )
-            else:
-                payload["participant_filter"] = str(self.participant_filter)
-        if self.file_id is not None:
-            payload["file_id"] = int(self.file_id)
-        return payload
-
-
-class FaultInjector:
-    """HTTP-backed fault injection controller for `tdl-mock-dc`."""
-
-    def __init__(self, http: _ControlHttpClient) -> None:
-        self._http = http
-
-    def add_rule(self, rule: FaultRule) -> None:
-        self._http.post("/v1/faults/add", rule.to_payload())
-
-    def clear(self) -> None:
-        self._http.post("/v1/faults/clear", {})
-
-    @property
-    def triggered_history(self) -> list[str]:
-        state = self._http.get("/v1/state")
-        raw = state.get("triggered_history", [])
-        return [str(x) for x in raw]
-
-    def inject_flood_wait(
-        self, rpc_name: str, seconds: int = 1, times: int = 1
-    ) -> None:
-        self.add_rule(
-            FaultRule(
-                rpc_name=rpc_name,
-                action="rpc_error",
-                error_code=420,
-                error_message=f"FLOOD_WAIT_{seconds}",
-                remaining=times,
-            )
-        )
-
-    def inject_flood_premium_wait(
-        self, rpc_name: str, seconds: int = 1, times: int = 1
-    ) -> None:
-        self.add_rule(
-            FaultRule(
-                rpc_name=rpc_name,
-                action="rpc_error",
-                error_code=420,
-                error_message=f"FLOOD_PREMIUM_WAIT_{seconds}",
-                remaining=times,
-            )
-        )
-
-    def inject_takeout_init_delay(self, seconds: int = 1, times: int = 1) -> None:
-        self.add_rule(
-            FaultRule(
-                rpc_name="account.initTakeoutSession",
-                action="rpc_error",
-                error_code=420,
-                error_message=f"TAKEOUT_INIT_DELAY_{seconds}",
-                remaining=times,
-            )
-        )
-
-    def inject_file_reference_expired(self, times: int = 1) -> None:
-        self.add_rule(
-            FaultRule(
-                rpc_name="upload.getFile",
-                action="rpc_error",
-                error_code=400,
-                error_message="FILE_REFERENCE_EXPIRED",
-                remaining=times,
-            )
-        )
-
-    def inject_file_migrate(
-        self, target_dc: int, times: int = 1, file_id: int | None = None
-    ) -> None:
-        self.add_rule(
-            FaultRule(
-                rpc_name="upload.getFile",
-                action="rpc_error",
-                error_code=303,
-                error_message=f"FILE_MIGRATE_{target_dc}",
-                remaining=times,
-                file_id=file_id,
-            )
-        )
-
-    def inject_cdn_reupload_needed(self, times: int = 1) -> None:
-        self.add_rule(
-            FaultRule(
-                rpc_name="upload.getCdnFile",
-                action="cdn_reupload_needed",
-                remaining=times,
-            )
-        )
-
-    def inject_chat_admin_required(
-        self,
-        times: int = 1,
-        *,
-        filters: Sequence[int | str] | None = ("admins", "kicked", "banned"),
-    ) -> None:
-        if filters is None:
-            filter_str: str | None = None
-        else:
-            names = [
-                _PARTICIPANT_FILTER_INT_TO_NAME.get(f, str(f))
-                if isinstance(f, int)
-                else str(f)
-                for f in filters
-            ]
-            filter_str = ",".join(names) if names else None
-        self.add_rule(
-            FaultRule(
-                rpc_name="channels.getParticipants",
-                action="rpc_error",
-                error_code=403,
-                error_message="CHAT_ADMIN_REQUIRED",
-                remaining=times,
-                participant_filter=filter_str,
-            )
-        )
-
-    def inject_tcp_reset(
-        self, rpc_name: str, *, dc_id: int | None = None, times: int = 1
-    ) -> None:
-        self.add_rule(
-            FaultRule(
-                rpc_name=rpc_name,
-                action="tcp_reset",
-                dc_id=dc_id,
-                remaining=times,
-            )
-        )
-
-    def inject_stall(
-        self,
-        rpc_name: str,
-        *,
-        stall_seconds: float = 2.0,
-        dc_id: int | None = None,
-        times: int = 1,
-    ) -> None:
-        self.add_rule(
-            FaultRule(
-                rpc_name=rpc_name,
-                action="stall",
-                dc_id=dc_id,
-                stall_seconds=stall_seconds,
-                remaining=times,
-            )
-        )
-
-    def set_partial_cdn_hashes_max_blocks(self, max_blocks: int) -> None:
-        self._http.post(
-            "/v1/faults/add",
-            {"partial_cdn_hashes_max_blocks": int(max_blocks)},
         )

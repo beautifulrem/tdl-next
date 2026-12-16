@@ -11,6 +11,7 @@ import pytest
 from harness.fixtures import TdataAccount, make_deterministic_bytes, write_tdata
 from harness.mock_dc_client import MockUser, MultiDcMockCluster
 from harness.pty_driver import PtySession
+from helpers_pty import finish_desktop_import, finish_login
 from helpers_state import (
     assert_mode_secure,
     assert_no_secrets_in_tree,
@@ -55,13 +56,11 @@ def test_t4_s11_qr_2fa_and_tdata_passcode_account_lifecycle(
             )
             pty_qr.drain(idle_ms=50.0, max_s=0.3)
             pty_qr.send(f"{qr_2fa_secret}\r")
-            rc_qr = pty_qr.wait(timeout=15.0)
-            out_qr = pty_qr.raw_output.decode("utf-8", errors="replace")
-            assert rc_qr == 0, f"QR + 2FA login failed ({rc_qr}):\n{out_qr}"
+            out_qr = finish_login(pty_qr, 0)
 
         assert any(ch in out_qr for ch in ("▀", "▄", "█"))
         assert qr_2fa_secret not in out_qr
-        qr_rpcs = [e.rpc_name for e in cluster.state.audit_log]
+        qr_rpcs = cluster.state.rpc_names
         assert "auth.exportLoginToken" in qr_rpcs
         assert "auth.importLoginToken" in qr_rpcs
         assert "account.getPassword" in qr_rpcs
@@ -109,20 +108,15 @@ def test_t4_s11_qr_2fa_and_tdata_passcode_account_lifecycle(
         ) as pty_desk:
             pty_desk.read_until("2002", timeout=10.0)
             pty_desk.drain(idle_ms=80.0, max_s=0.4)
-            pty_desk.send_key("Enter")
-            pty_desk.read_until(re.compile(r"logout", re.IGNORECASE), timeout=10.0)
-            pty_desk.drain(idle_ms=80.0, max_s=0.4)
-            pty_desk.send("n\r")
-            rc_desk = pty_desk.wait(timeout=10.0)
-            out_desk = pty_desk.raw_output.decode("utf-8", errors="replace")
-            assert rc_desk == 0, f"tdata import failed ({rc_desk}):\n{out_desk}"
+            out_desk = finish_desktop_import(pty_desk)
 
         assert tdata_passcode not in out_desk
 
         # 3. Verify account ls lists both accounts and storage permissions are strict 0600.
         acct_res = runner.run(["account", "ls", "--json"], env=qr_env, check=True)
-        assert "qr_acc" in acct_res.stdout
-        assert "desk_acc" in acct_res.stdout
+        assert sorted(
+            (row["namespace"], row["user_id"]) for row in acct_res.json()
+        ) == [("desk_acc", 2002), ("qr_acc", 1001)]
 
         dbs = find_sqlite_dbs(sandbox)
         assert dbs
@@ -130,9 +124,9 @@ def test_t4_s11_qr_2fa_and_tdata_passcode_account_lifecycle(
             assert_mode_secure(db, expected_file_mode=0o600, expected_dir_mode=0o700)
 
         # 4. Logout qr_acc and verify desk_acc remains operational while qr_acc is revoked.
-        cluster.state.audit_log.clear()
+        cluster.clear_audit()
         runner.run(["-n", "qr_acc", "logout"], env=qr_env, check=True)
-        assert any(e.rpc_name == "auth.logOut" for e in cluster.state.audit_log)
+        assert "auth.logOut" in cluster.state.rpc_names
 
         runner.run(
             ["-n", "desk_acc", "chat", "ls", "-o", "json"], env=qr_env, check=True
@@ -140,6 +134,6 @@ def test_t4_s11_qr_2fa_and_tdata_passcode_account_lifecycle(
         res_revoked = runner.run(
             ["-n", "qr_acc", "chat", "ls", "-o", "json"], env=qr_env
         )
-        assert res_revoked.returncode != 0
+        res_revoked.assert_exit(3)
 
     assert_no_secrets_in_tree(sandbox.root, [qr_2fa_secret, tdata_passcode])

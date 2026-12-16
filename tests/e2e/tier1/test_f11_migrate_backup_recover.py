@@ -2,29 +2,30 @@
 
 from __future__ import annotations
 
-import json
 import re
 import sqlite3
 from contextlib import closing
 from pathlib import Path
 
 import pytest
-import zstandard as zstd
 
 from conftest import Sandbox
 from harness.cli import TdlRunner
 from harness.mock_dc_client import MockUser, MultiDcMockCluster
-from helpers_cluster import bootstrap_authenticated_cluster, seed_file, sha256_file
-from helpers_state import assert_mode_secure, find_sqlite_dbs
+from helpers_cluster import (
+    authenticated_cluster,
+    bootstrap_authenticated_cluster,
+    seed_file,
+    sha256_file,
+)
+from helpers_state import (
+    assert_mode_secure,
+    backup_namespaces,
+    find_sqlite_dbs,
+    tdln_db,
+)
 
 pytestmark = pytest.mark.tier1
-
-
-def _decode_backup(path: Path) -> dict[str, object]:
-    raw = zstd.ZstdDecompressor().decompress(path.read_bytes())
-    parsed = json.loads(raw.decode("utf-8"))
-    assert isinstance(parsed, dict)
-    return parsed
 
 
 def test_f11_t1_backup_creates_valid_archive_at_custom_dst(
@@ -41,8 +42,7 @@ def test_f11_t1_backup_creates_valid_archive_at_custom_dst(
     assert out_path.is_file()
     assert_mode_secure(out_path, expected_file_mode=0o600, expected_dir_mode=None)
 
-    decoded = _decode_backup(out_path)
-    assert "default" in json.dumps(decoded)
+    assert set(backup_namespaces(out_path)) == {"default"}
 
 
 def test_f11_t1_backup_default_filename_in_workdir(
@@ -59,16 +59,14 @@ def test_f11_t1_backup_default_filename_in_workdir(
     assert re.match(
         r"^\d{4}-\d{2}-\d{2}-\d{2}_\d{2}_\d{2}\.backup\.tdln$", backups[0].name
     )
-    decoded = _decode_backup(backups[0])
-    assert "default" in json.dumps(decoded)
+    assert set(backup_namespaces(backups[0])) == {"default"}
 
 
 @pytest.mark.parametrize("use_directory", [False, True])
 def test_concurrent_automatic_backups_get_distinct_names(
     runner: TdlRunner, sandbox: Sandbox, use_directory: bool
 ) -> None:
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster)
+    with authenticated_cluster(runner) as (_cluster, env):
         out = sandbox.workdir / "backups" if use_directory else sandbox.workdir
         out.mkdir(exist_ok=True)
         args = ["backup", "--json"]
@@ -77,31 +75,28 @@ def test_concurrent_automatic_backups_get_distinct_names(
         jobs = [runner.spawn(args, env=env) for _ in range(4)]
         outputs = set()
         for proc in jobs:
-            stdout, stderr = proc.communicate(timeout=25)
-            assert proc.returncode == 0, stderr
-            path = Path(json.loads(stdout)["output_path"])
+            path = Path(
+                runner.collect(proc, timeout=25).assert_ok().json()["output_path"]
+            )
             assert path.parent.resolve() == out.resolve()
             assert path.name.endswith(".backup.tdln")
-            namespaces = _decode_backup(path)["namespaces"]
-            assert isinstance(namespaces, dict) and "default" in namespaces
+            assert set(backup_namespaces(path)) == {"default"}
             outputs.add(path)
         assert len(outputs) == len(jobs)
 
         explicit = out / "named.backup.tdln"
         explicit.write_bytes(b"replace me")
         runner.run(["backup", "-d", str(explicit)], env=env, check=True)
-        namespaces = _decode_backup(explicit)["namespaces"]
-        assert isinstance(namespaces, dict) and "default" in namespaces
+        assert set(backup_namespaces(explicit)) == {"default"}
 
 
 def test_recover_replaces_an_unreadable_session(
     runner: TdlRunner, sandbox: Sandbox
 ) -> None:
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster)
+    with authenticated_cluster(runner) as (_cluster, env):
         archive = sandbox.workdir / "before.backup.tdln"
         runner.run(["backup", "-d", str(archive)], env=env, check=True)
-        (database,) = [p for p in find_sqlite_dbs(sandbox) if p.name == "tdln.sqlite"]
+        database = tdln_db(sandbox)
         with closing(sqlite3.connect(database)) as db:
             db.execute(
                 "INSERT INTO dc_endpoints (namespace, dc_id, ipv4, ipv6, updated_at_ms) "
@@ -117,8 +112,7 @@ def test_recover_replaces_an_unreadable_session(
 def test_recover_replaces_the_owner_of_an_existing_namespace(
     runner: TdlRunner, sandbox: Sandbox
 ) -> None:
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster)
+    with authenticated_cluster(runner) as (cluster, env):
         _, expected = seed_file(cluster, file_id=12001, size=4096, seed=94, msg_id=11)
         runner.run(
             ["dl", "-u", "https://t.me/c/2001/11", "-d", str(sandbox.workdir / "out")],
@@ -128,7 +122,7 @@ def test_recover_replaces_the_owner_of_an_existing_namespace(
         own = sandbox.workdir / "own.backup.tdln"
         runner.run(["backup", "-d", str(own)], env=env, check=True)
         runner.run(["recover", "-f", str(own)], env=env, check=True)
-        with sqlite3.connect(find_sqlite_dbs(sandbox)[0]) as db:
+        with closing(sqlite3.connect(tdln_db(sandbox))) as db:
             assert db.execute("SELECT state FROM tasks").fetchall() == [("completed",)]
             assert db.execute("SELECT 1 FROM transfer_history").fetchall() == [(1,)]
 
@@ -139,7 +133,7 @@ def test_recover_replaces_the_owner_of_an_existing_namespace(
         archive = other.workdir / "other.backup.tdln"
         second.run(["backup", "-d", str(archive)], env=other_env, check=True)
         runner.run(["recover", "-f", str(archive)], env=env, check=True)
-        with sqlite3.connect(find_sqlite_dbs(sandbox)[0]) as db:
+        with closing(sqlite3.connect(tdln_db(sandbox))) as db:
             assert db.execute("SELECT user_id FROM namespaces").fetchall() == [(2002,)]
             assert db.execute("SELECT peer_id FROM peer_cache").fetchall() == [(2002,)]
             assert db.execute("SELECT 1 FROM tasks").fetchone() is None
@@ -177,7 +171,7 @@ def test_f11_t1_recover_restores_multiple_namespaces_from_backup(
             env=clean_env,
             cwd=clean_sb.workdir,
         ).assert_ok()
-        assert "default" in acct.stdout and "alt" in acct.stdout
+        assert {row["namespace"] for row in acct.json()} == {"default", "alt"}
 
         # Recovered session can authenticate RPCs cleanly against mock DC.
         runner.run(
@@ -192,6 +186,4 @@ def test_f11_t1_recover_restores_multiple_namespaces_from_backup(
             env=clean_env,
             cwd=clean_sb.workdir,
         ).assert_ok()
-        decoded = _decode_backup(verify_backup)
-        serialized = json.dumps(decoded)
-        assert "default" in serialized and "alt" in serialized
+        assert set(backup_namespaces(verify_backup)) == {"default", "alt"}

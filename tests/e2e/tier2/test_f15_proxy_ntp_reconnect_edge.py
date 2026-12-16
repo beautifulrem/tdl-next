@@ -13,8 +13,13 @@ from harness.mock_dc_client import (
     MockSocks5Server,
     MultiDcMockCluster,
 )
-from helpers_cluster import bootstrap_authenticated_cluster, free_tcp_port
-from helpers_state import assert_no_secrets_in_tree, seed_mock_media
+from helpers_cluster import (
+    authenticated_cluster,
+    bootstrap_authenticated_cluster,
+    free_tcp_port,
+    seed_file,
+)
+from helpers_state import assert_no_secrets_in_tree
 
 if TYPE_CHECKING:
     from conftest import Sandbox
@@ -40,8 +45,13 @@ def test_f15_t2_https_proxy_strict_tls_rejects_self_signed_cert(
         ) as https_proxy,
     ):
         env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
-        seed_mock_media(
-            cluster, file_id=15201, file_name="tls_reject.bin", size=4096, msg_id=11
+        seed_file(
+            cluster,
+            dc_id=1,
+            file_id=15201,
+            file_name="tls_reject.bin",
+            size=4096,
+            msg_id=11,
         )
 
         dl_dir = sandbox.workdir / "dl_tls_reject"
@@ -71,73 +81,38 @@ def test_f15_t2_https_proxy_strict_tls_rejects_self_signed_cert(
     assert_no_secrets_in_tree(sandbox.root, ["pxsecret99"])
 
 
-def test_f15_t2_socks5_auth_failure_rejected_cleanly(
-    runner: TdlRunner,
-    sandbox: Sandbox,
+@pytest.mark.parametrize(
+    "server", [MockSocks5Server, MockHttpProxyServer], ids=["socks5", "http-407"]
+)
+def test_f15_t2_proxy_auth_failure_is_rejected(
+    runner: TdlRunner, sandbox: Sandbox, server
 ) -> None:
     with (
-        MultiDcMockCluster() as cluster,
-        MockSocks5Server(auth_credentials=("alice", "correct")) as socks,
+        authenticated_cluster(runner, pty=True) as (cluster, env),
+        server(auth_credentials=("alice", "correct")) as proxy,
     ):
-        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
-        seed_mock_media(
-            cluster, file_id=15202, file_name="socks_bad_auth.bin", size=4096, msg_id=11
-        )
-
-        bad_url = f"socks5://alice:wrong@127.0.0.1:{socks.port}"
-        res = runner.run(
+        seed_file(cluster, file_id=15202, file_name="bad_auth.bin", size=4096)
+        dest = sandbox.workdir / "rejected"
+        dest.mkdir()
+        runner.run(
             [
                 "dl",
                 "-u",
                 "https://t.me/testchannel/11",
                 "--proxy",
-                bad_url,
+                proxy.url.replace(":correct@", ":wrong@"),
                 "--reconnect-timeout",
                 "2s",
                 "-d",
-                str(sandbox.workdir / "dl_socks_bad"),
+                str(dest),
             ],
             env=env,
-            timeout=15.0,
-        )
-        assert res.returncode != 0
-        assert ("alice", "wrong", False) in socks.auth_attempts
-        assert len(socks.accepted_targets) == 0
-
-
-def test_f15_t2_http_connect_proxy_407_auth_failure_rejected(
-    runner: TdlRunner,
-    sandbox: Sandbox,
-) -> None:
-    with (
-        MultiDcMockCluster() as cluster,
-        MockHttpProxyServer(
-            auth_credentials=("u1", "secret"), use_tls=False
-        ) as http_proxy,
-    ):
-        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
-        seed_mock_media(
-            cluster, file_id=15203, file_name="http_407.bin", size=4096, msg_id=11
-        )
-
-        bad_url = f"http://u1:badpass@127.0.0.1:{http_proxy.port}"
-        res = runner.run(
-            [
-                "dl",
-                "-u",
-                "https://t.me/testchannel/11",
-                "--proxy",
-                bad_url,
-                "--reconnect-timeout",
-                "2s",
-                "-d",
-                str(sandbox.workdir / "dl_http_407"),
-            ],
-            env=env,
-            timeout=15.0,
-        )
-        assert res.returncode != 0
-        assert len(http_proxy.accepted_targets) == 0
+            timeout=15,
+        ).assert_exit(4)
+        if isinstance(proxy, MockSocks5Server):
+            assert ("alice", "wrong", False) in proxy.auth_attempts
+        assert not proxy.accepted_targets
+        assert not list(dest.iterdir())
 
 
 def test_f15_t2_unreachable_proxy_and_unsupported_scheme_fail_fast(
@@ -145,10 +120,14 @@ def test_f15_t2_unreachable_proxy_and_unsupported_scheme_fail_fast(
     sandbox: Sandbox,
 ) -> None:
     closed_port = free_tcp_port()
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
-        seed_mock_media(
-            cluster, file_id=15204, file_name="unreach.bin", size=4096, msg_id=11
+    with authenticated_cluster(runner, pty=True) as (cluster, env):
+        seed_file(
+            cluster,
+            dc_id=1,
+            file_id=15204,
+            file_name="unreach.bin",
+            size=4096,
+            msg_id=11,
         )
 
         for proxy_url in (
@@ -180,10 +159,14 @@ def test_f15_t2_unreachable_ntp_server_fails_without_hanging(
     sandbox: Sandbox,
 ) -> None:
     closed_udp = _closed_udp_port()
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
-        seed_mock_media(
-            cluster, file_id=15205, file_name="ntp_unreach.bin", size=4096, msg_id=11
+    with authenticated_cluster(runner, pty=True) as (cluster, env):
+        seed_file(
+            cluster,
+            dc_id=1,
+            file_id=15205,
+            file_name="ntp_unreach.bin",
+            size=4096,
+            msg_id=11,
         )
 
         res = runner.run(
@@ -209,10 +192,10 @@ def test_f15_t2_reconnect_timeout_expires_on_persistent_stall_or_disconnect(
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
-        seed_mock_media(
+    with authenticated_cluster(runner, pty=True) as (cluster, env):
+        seed_file(
             cluster,
+            dc_id=1,
             file_id=15206,
             file_name="stall_forever.bin",
             size=1024 * 1024,

@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from harness.mock_dc_client import FaultRule, MultiDcMockCluster
-from harness.pty_driver import PtySession
+from helpers_pty import finish_login, login_terminal
 from helpers_state import assert_no_secrets_in_tree
 
 if TYPE_CHECKING:
@@ -25,14 +25,7 @@ def test_f05_t2_invalid_phone_code_rejected_non_zero(
 ) -> None:
     with MultiDcMockCluster() as cluster:
         cluster.state.expected_phone_code = "12345"
-        argv = [str(tdl_bin), "login", "-T", "code"]
-        with PtySession(
-            argv,
-            env=sandbox.env(cluster.dc_map_env()),
-            cwd=sandbox.workdir,
-            cols=100,
-            rows=30,
-        ) as pty_sess:
+        with login_terminal(tdl_bin, sandbox, cluster, "code") as pty_sess:
             pty_sess.read_until(re.compile(r"phone", re.IGNORECASE), timeout=15.0)
             pty_sess.drain(idle_ms=50.0, max_s=0.3)
             pty_sess.send("+8613858528382\r")
@@ -41,10 +34,7 @@ def test_f05_t2_invalid_phone_code_rejected_non_zero(
             pty_sess.drain(idle_ms=50.0, max_s=0.3)
             pty_sess.send("99999\r")
 
-            rc = pty_sess.wait(timeout=15.0)
-            output = pty_sess.raw_output.decode("utf-8", errors="replace")
-            assert rc != 0, f"Expected non-zero exit for invalid phone code:\n{output}"
-            assert pty_sess.slave_termios_is_canonical_echo() is True
+            finish_login(pty_sess, 3)
 
         assert len(cluster.state.authorized_keys) == 0
         assert_no_secrets_in_tree(sandbox.root, ["99999"])
@@ -59,14 +49,7 @@ def test_f05_t2_wrong_2fa_password_rejected_no_secret_leak(
         cluster.state.require_2fa = True
         cluster.state.expected_password = "correct-2fa-pass"
 
-        argv = [str(tdl_bin), "login", "-T", "code"]
-        with PtySession(
-            argv,
-            env=sandbox.env(cluster.dc_map_env()),
-            cwd=sandbox.workdir,
-            cols=100,
-            rows=30,
-        ) as pty_sess:
+        with login_terminal(tdl_bin, sandbox, cluster, "code") as pty_sess:
             pty_sess.read_until(re.compile(r"phone", re.IGNORECASE), timeout=15.0)
             pty_sess.drain(idle_ms=50.0, max_s=0.3)
             pty_sess.send("+8613858528382\r")
@@ -81,15 +64,10 @@ def test_f05_t2_wrong_2fa_password_rejected_no_secret_leak(
             pty_sess.drain(idle_ms=50.0, max_s=0.3)
             pty_sess.send(f"{wrong_pwd}\r")
 
-            rc = pty_sess.wait(timeout=15.0)
-            output = pty_sess.raw_output.decode("utf-8", errors="replace")
-            assert rc == 3, (
-                f"Expected Auth exit code 3 for wrong 2FA password, got {rc}:\n{output}"
-            )
+            output = finish_login(pty_sess, 3)
             assert "invalid 2fa password" in output.lower(), (
                 f"Expected invalid 2FA password diagnostic, got:\n{output}"
             )
-            assert pty_sess.slave_termios_is_canonical_echo() is True
 
         assert len(cluster.state.authorized_keys) == 0
         assert wrong_pwd not in output
@@ -111,14 +89,7 @@ def test_f05_t2_expired_phone_code_error_surfaced(
             )
         )
 
-        argv = [str(tdl_bin), "login", "-T", "code"]
-        with PtySession(
-            argv,
-            env=sandbox.env(cluster.dc_map_env()),
-            cwd=sandbox.workdir,
-            cols=100,
-            rows=30,
-        ) as pty_sess:
+        with login_terminal(tdl_bin, sandbox, cluster, "code") as pty_sess:
             pty_sess.read_until(re.compile(r"phone", re.IGNORECASE), timeout=15.0)
             pty_sess.drain(idle_ms=50.0, max_s=0.3)
             pty_sess.send("+8613858528382\r")
@@ -164,14 +135,7 @@ def test_f05_t2_ctrl_c_interrupt_restores_termios_and_no_partial_session(
     sandbox: Sandbox,
 ) -> None:
     with MultiDcMockCluster() as cluster:
-        argv = [str(tdl_bin), "login", "-T", "code"]
-        with PtySession(
-            argv,
-            env=sandbox.env(cluster.dc_map_env()),
-            cwd=sandbox.workdir,
-            cols=100,
-            rows=30,
-        ) as pty_sess:
+        with login_terminal(tdl_bin, sandbox, cluster, "code") as pty_sess:
             pty_sess.read_until(re.compile(r"phone", re.IGNORECASE), timeout=15.0)
             pty_sess.drain(idle_ms=50.0, max_s=0.3)
             pty_sess.send_key("Ctrl-C")

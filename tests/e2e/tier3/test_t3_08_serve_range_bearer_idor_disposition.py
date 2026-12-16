@@ -6,10 +6,9 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from harness.mock_dc_client import MultiDcMockCluster
 from helpers_cluster import (
     ServeHandle,
-    bootstrap_authenticated_cluster,
+    authenticated_cluster,
     http_request,
     seed_file,
     sha256_bytes,
@@ -29,19 +28,15 @@ def test_t3_serve_sanitizes_content_disposition_with_takeout_stream(
     """`dl --serve --takeout` sanitizes CR/LF header injection in Content-Disposition and completes takeout."""
     evil_name = 'evil"\r\nX-Injected: pwn\r\n.bin'
 
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster)
+    with authenticated_cluster(runner) as (cluster, env):
         _, expected_sha = seed_file(
             cluster,
             file_id=30803,
-            dc_id=2,
             size=128 * 1024,
             seed=372,
-            chat_id=2001,
-            msg_id=11,
             file_name=evil_name,
         )
-        cluster.state.audit_log.clear()
+        cluster.clear_audit()
 
         with ServeHandle(
             runner, ["-u", "https://t.me/c/2001/11", "--takeout"], env=env
@@ -57,14 +52,8 @@ def test_t3_serve_sanitizes_content_disposition_with_takeout_stream(
             assert "\r" not in cd and "\n" not in cd
             assert "x-injected" not in cd.lower()
 
+        assert "account.initTakeoutSession" in cluster.state.rpc_names
         assert any(
-            e.rpc_name == "account.initTakeoutSession" for e in cluster.state.audit_log
+            e.takeout_id is not None for e in cluster.state.rpc_calls("upload.getFile")
         )
-        assert any(
-            e.rpc_name == "upload.getFile" and e.takeout_id is not None
-            for e in cluster.state.audit_log
-        )
-        assert any(
-            e.rpc_name == "account.finishTakeoutSession"
-            for e in cluster.state.audit_log
-        )
+        assert "account.finishTakeoutSession" in cluster.state.rpc_names

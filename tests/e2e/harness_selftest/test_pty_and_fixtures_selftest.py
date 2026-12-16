@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import pty
 import secrets
 import struct
 import sys
@@ -25,8 +27,39 @@ from harness.fixtures import (
     write_tdata,
 )
 from harness.pty_driver import PtySession, VirtualScreen, str_display_width
+from helpers_pty import finish_desktop_import
 
 pytestmark = pytest.mark.selftest
+
+
+@pytest.mark.parametrize("fail_after_spawn", [False, True])
+def test_pty_start_failure_releases_descriptors_and_child(
+    monkeypatch, fail_after_spawn
+):
+    fds = pty.openpty()
+    monkeypatch.setattr(pty, "openpty", lambda: fds)
+    session = PtySession(
+        [sys.executable, "-c", "import time; time.sleep(10)"], split_stdout=True
+    )
+    children = []
+
+    def fail_setup(fd, blocking):
+        if fail_after_spawn and fd == fds[0]:
+            return
+        if session._proc is not None:
+            children.append(session._proc)
+        raise OSError("injected setup failure")
+
+    monkeypatch.setattr(os, "set_blocking", fail_setup)
+    with pytest.raises(OSError, match="injected setup failure"):
+        session.start()
+    for fd in fds:
+        with pytest.raises(OSError):
+            os.fstat(fd)
+    assert len(children) == int(fail_after_spawn)
+    for proc in children:
+        assert proc.poll() is not None
+        assert proc.stdout is not None and proc.stdout.closed
 
 
 def test_pty_resize_cjk_screen_and_termios_check(sandbox) -> None:
@@ -70,8 +103,9 @@ def test_pty_resize_cjk_screen_and_termios_check(sandbox) -> None:
         assert rc == 0
         assert pty_sess.screen.exited_alt_screen_cleanly is True
         assert pty_sess.screen.showed_cursor_cleanly is True
-        assert pty_sess.slave_termios_is_canonical_echo() is True
 
+
+def test_pty_detects_unrestored_termios(sandbox) -> None:
     # Negative check: child exits without restoring raw mode -> MUST detect False!
     leaked_script = (
         "import sys, tty\n"
@@ -88,6 +122,8 @@ def test_pty_resize_cjk_screen_and_termios_check(sandbox) -> None:
         assert rc == 1
         assert pty_bad.slave_termios_is_canonical_echo() is False
 
+
+def test_pty_split_stdout_drains_beyond_pipe_capacity(sandbox) -> None:
     # split_stdout: only stderr is the terminal, and stdout larger than a pipe buffer
     # is collected whole instead of blocking the child.
     split_script = (
@@ -107,19 +143,22 @@ def test_pty_resize_cjk_screen_and_termios_check(sandbox) -> None:
     assert b"END" not in pty_split.raw_output
     assert pty_split.stdout == "x" * 200000 + "\nEND\n"
 
+
+def test_virtual_screen_consumes_vt100_charset_designators() -> None:
     # VT100 charset designation sequences (\x1b(B, \x1b)0, \x1b*A, \x1b+2) must not leak designator bytes
     vs = VirtualScreen(cols=40, rows=5)
     vs.feed(b"\x1b(BHello\x1b)0 \x1b*AWorld\x1b+2!")
     assert vs.text() == "Hello World!"
 
-    # Saved cursor is clamped on resize and reset on ESC c, and restoring clears _wrap_pending.
-    vs2 = VirtualScreen(cols=40, rows=12)
-    vs2.feed(b"\x1b[10;36H\x1b7")
-    vs2.resize(10, 4)
-    vs2.feed(b"\x1b8X\x1b[uY")
-    assert vs2.lines()[3][9] == "Y"
-    vs2.feed(b"\x1b[4;10HZ\x1b[s\x1bc\x1b8A")
-    assert vs2.lines()[0].startswith("A")
+
+def test_virtual_screen_clamps_and_resets_saved_cursor() -> None:
+    vs = VirtualScreen(cols=40, rows=12)
+    vs.feed(b"\x1b[10;36H\x1b7")
+    vs.resize(10, 4)
+    vs.feed(b"\x1b8X\x1b[uY")
+    assert vs.lines()[3][9] == "Y"
+    vs.feed(b"\x1b[4;10HZ\x1b[s\x1bc\x1b8A")
+    assert vs.lines()[0].startswith("A")
 
 
 def _decrypt_tdf_file(path: Path) -> bytes:
@@ -149,8 +188,7 @@ def _decrypt_local(enc: bytes, key256: bytes) -> bytes:
     return dec
 
 
-def test_fixtures_media_json_kv_and_tdata_roundtrip(tmp_path: Path) -> None:
-    # 1. Deterministic media + symlink escape + chat export JSON
+def test_media_and_json_fixtures(tmp_path: Path) -> None:
     b1 = make_deterministic_bytes(4096, seed=7)
     b2 = make_deterministic_bytes(4096, seed=7)
     assert b1 == b2 and len(b1) == 4096
@@ -172,16 +210,19 @@ def test_fixtures_media_json_kv_and_tdata_roundtrip(tmp_path: Path) -> None:
     )
     assert json.loads(exp_path.read_text())["id"] == 123456
 
-    # 2. AES-256-IGE roundtrip + .backup.tdln zstd roundtrip
-    auth_key = make_deterministic_bytes(256, seed=99)
-    ige_key = make_deterministic_bytes(32, seed=101)
-    ige_iv = make_deterministic_bytes(32, seed=102)
-    ige_pt = make_deterministic_bytes(64, seed=103)
-    assert (
-        aes_ige_decrypt(aes_ige_encrypt(ige_pt, ige_key, ige_iv), ige_key, ige_iv)
-        == ige_pt
-    )
 
+def test_synthetic_ige_fixture_matches_the_existing_byte_format() -> None:
+    key = make_deterministic_bytes(32, seed=101)
+    iv = make_deterministic_bytes(32, seed=102)
+    data = make_deterministic_bytes(64, seed=103)
+    encoded = aes_ige_encrypt(data, key, iv)
+    assert hashlib.sha256(encoded).hexdigest() == (
+        "e696faea0510ba69ba431baed0d88b9988822f8db3ed11ea285b69590fdc535a"
+    )
+    assert aes_ige_decrypt(encoded, key, iv) == data
+
+
+def test_backup_fixture_roundtrip(tmp_path: Path) -> None:
     meta = {"default": {"app": b"tdl", "payload": b"native-backup-fixture"}}
     backup_tdl = write_backup_tdl(tmp_path / "test.backup.tdln", meta)
     decompressed = json.loads(
@@ -189,7 +230,9 @@ def test_fixtures_media_json_kv_and_tdata_roundtrip(tmp_path: Path) -> None:
     )
     assert "default" in decompressed and "payload" in decompressed["default"]
 
-    # 3. tdata empty passcode & encrypted passcode roundtrip
+
+def test_tdata_fixture_roundtrip(tmp_path: Path) -> None:
+    auth_key = make_deterministic_bytes(256, seed=99)
     assert tdesktop_file_key("data") == "D877F783D5D3EF8C"
     for passcode in (b"", b"secret-passcode"):
         tdata_dir = tmp_path / ("tdata_empty" if not passcode else "tdata_pass")
@@ -249,8 +292,4 @@ def test_python_generated_tdata_imports_via_pty(tdl_bin: Path, sandbox) -> None:
     ) as pty_sess:
         pty_sess.read_until("778899", timeout=10.0)
         pty_sess.drain(idle_ms=100.0, max_s=0.5)
-        pty_sess.send_key("Enter")
-        pty_sess.read_until(r"(?i)logout", timeout=10.0)
-        pty_sess.drain(idle_ms=100.0, max_s=0.5)
-        pty_sess.send("n\r")
-        assert pty_sess.wait(timeout=10.0) == 0
+        finish_desktop_import(pty_sess)

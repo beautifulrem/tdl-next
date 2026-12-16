@@ -9,8 +9,13 @@ from typing import TYPE_CHECKING
 import pytest
 
 from harness.mock_dc_client import FaultRule, MockChannel, MultiDcMockCluster
-from helpers_cluster import bootstrap_authenticated_cluster, seed_file
-from helpers_state import find_sqlite_dbs
+from helpers_cluster import (
+    authenticated_cluster,
+    bootstrap_authenticated_cluster,
+    seed_file,
+    seed_forward_target,
+)
+from helpers_state import tdln_db
 
 if TYPE_CHECKING:
     from conftest import Sandbox
@@ -60,8 +65,7 @@ def test_sending_to_a_forum_topic_root_uses_the_correct_reply_fields(
 def test_direct_caption_removal_requires_explicit_author_choice(
     runner: TdlRunner,
 ) -> None:
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster)
+    with authenticated_cluster(runner) as (cluster, env):
         seed_file(cluster, file_id=21110, msg_id=10, noforwards=True)
         seed_file(cluster, file_id=21111, msg_id=11, text="keep private")
         first = ["fwd", "--drop-captions", "--from", "https://t.me/c/2001/10"]
@@ -85,16 +89,12 @@ def test_f21_t2_thread_zero_does_not_crash_or_send_invalid_reply_to(
     runner: TdlRunner, sandbox: Sandbox
 ) -> None:
     """`--to me` (Saved Messages, thread=0) omits ReplyToMsgID=0 instead of crashing (Go forwarder.go fix)."""
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster)
+    with authenticated_cluster(runner) as (cluster, env):
         seed_file(
             cluster,
             file_id=21101,
-            dc_id=2,
             size=32_768,
             seed=230,
-            chat_id=2001,
-            msg_id=11,
             file_name="t0.bin",
         )
 
@@ -176,7 +176,7 @@ def test_interrupted_clone_retires_its_staging_task(
             ],
             env=env,
         )
-        (db,) = [p for p in find_sqlite_dbs(sandbox) if p.name == "tdln.sqlite"]
+        db = tdln_db(sandbox)
         root = db.parent / "staging"
         deadline = time.monotonic() + 10
         with closing(sqlite3.connect(db)) as conn:
@@ -185,7 +185,7 @@ def test_interrupted_clone_retires_its_staging_task(
             ).fetchone() or not any(root.glob("clone_*/*")):
                 assert proc.poll() is None and time.monotonic() < deadline
                 time.sleep(0.02)
-            runner.kill_and_collect(proc, sig=signal.SIGKILL, timeout=5)
+            runner.collect(proc, sig=signal.SIGKILL, timeout=5)
             (staged,) = [p for p in root.glob("clone_*/*") if p.is_file()]
             if kind == "upload":
                 assert staged.stat().st_size == 65536
@@ -231,21 +231,13 @@ def test_f21_t2_clone_failure_exits_nonzero(
 ) -> None:
     """CHAT_WRITE_FORBIDDEN during `forward --mode clone` exits non-zero (fixing swallowed Go error)."""
     with MultiDcMockCluster() as cluster:
-        cluster.state.channels[2002] = MockChannel(
-            id=2002,
-            access_hash=333344445555,
-            title="Target Channel",
-            username="targetchan",
-        )
+        seed_forward_target(cluster)
         env = bootstrap_authenticated_cluster(runner, cluster)
         seed_file(
             cluster,
             file_id=21102,
-            dc_id=2,
             size=65_536,
             seed=231,
-            chat_id=2001,
-            msg_id=11,
             file_name="fail_clone.bin",
         )
         cluster.faults.add_rule(
@@ -279,12 +271,7 @@ def test_f21_t2_private_c_url_and_comment_link_parsing(
     """Private `/c/<id>/<msg>` links resolve channel `<id>` (and `?comment=` never resolves username 'c')."""
     with MultiDcMockCluster() as cluster:
         cluster.state.channels[2001].linked_chat_id = 2003
-        cluster.state.channels[2002] = MockChannel(
-            id=2002,
-            access_hash=333344445555,
-            title="Target Channel",
-            username="targetchan",
-        )
+        seed_forward_target(cluster)
         cluster.state.channels[2003] = MockChannel(
             id=2003,
             access_hash=444455556666,
@@ -298,7 +285,6 @@ def test_f21_t2_private_c_url_and_comment_link_parsing(
         seed_file(
             cluster,
             file_id=21103,
-            dc_id=2,
             size=32_768,
             seed=232,
             chat_id=2001,
@@ -308,7 +294,6 @@ def test_f21_t2_private_c_url_and_comment_link_parsing(
         seed_file(
             cluster,
             file_id=21104,
-            dc_id=2,
             size=32_768,
             seed=233,
             chat_id=2003,
@@ -327,7 +312,7 @@ def test_f21_t2_private_c_url_and_comment_link_parsing(
 
         # Private /c/2001/11?comment=12 resolves linked discussion 2003 and forwards msg 12
         # without triggering Go tutil.go:44 bug ("c" as username).
-        cluster.state.audit_log.clear()
+        cluster.clear_audit()
         res_comment = runner.run(
             [
                 "forward",
@@ -345,11 +330,7 @@ def test_f21_t2_private_c_url_and_comment_link_parsing(
         assert cluster.state.forwarded_messages[1]["source_msg_ids"] == [12]
         assert cluster.state.forwarded_messages[1]["from_peer_id"] == 2003
         # Only `--to targetchan` resolves a username; `/c/2001/11?comment=12` must never resolve "c".
-        resolve_count = sum(
-            1
-            for entry in cluster.state.audit_log
-            if entry.rpc_name == "contacts.resolveUsername"
-        )
+        resolve_count = cluster.state.rpc_names.count("contacts.resolveUsername")
         assert resolve_count == 1, (
             f"Expected only --to username lookup, got {resolve_count}"
         )
@@ -377,16 +358,12 @@ def test_f21_t2_invalid_mode_and_bad_to_rejected(
     runner: TdlRunner, sandbox: Sandbox
 ) -> None:
     """Invalid --mode and unresolvable --to reject before sending."""
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster)
+    with authenticated_cluster(runner) as (cluster, env):
         seed_file(
             cluster,
             file_id=21105,
-            dc_id=2,
             size=32_768,
             seed=234,
-            chat_id=2001,
-            msg_id=11,
             file_name="bad_opts.bin",
         )
 
@@ -413,22 +390,14 @@ def test_f21_t2_flood_wait_retry_and_no_temp_file_leak_on_clone_error(
     tmp_probe.mkdir(parents=True, exist_ok=True)
 
     with MultiDcMockCluster() as cluster:
-        cluster.state.channels[2002] = MockChannel(
-            id=2002,
-            access_hash=333344445555,
-            title="Target Channel",
-            username="targetchan",
-        )
+        seed_forward_target(cluster)
         env = bootstrap_authenticated_cluster(runner, cluster)
         env["TMPDIR"] = str(tmp_probe)
         seed_file(
             cluster,
             file_id=21106,
-            dc_id=2,
             size=65_536,
             seed=235,
-            chat_id=2001,
-            msg_id=11,
             file_name="fw_fwd.bin",
         )
 

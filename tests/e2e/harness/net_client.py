@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import http.client
 import tempfile
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol, Self
+from typing import Any, ClassVar, Protocol, Self
 
 NTP_EPOCH_OFFSET = 2_208_988_800
+_CONTROL_ERRORS = (OSError, RuntimeError, ValueError, http.client.HTTPException)
 
 
 class _NetControlHttp(Protocol):
@@ -42,81 +45,89 @@ def _get_http() -> _NetControlHttp:
     return _HTTP_PROVIDER()
 
 
-class MockSocks5Server:
-    """Loopback SOCKS5 proxy backed by `tdl-mock-dc` `/v1/net/proxy`."""
+@dataclass(eq=False, repr=False)
+class _NetServer:
+    """Own a loopback server from its start reply through the final state snapshot."""
 
-    def __init__(
-        self,
-        host: str = "127.0.0.1",
-        port: int = 0,
-        auth_credentials: tuple[str, str] | None = None,
-    ) -> None:
-        self.host = host
-        self.requested_port = port
-        self.port: int = 0
-        self.auth_credentials = auth_credentials
+    host: str = "127.0.0.1"
+    port: int = 0
+    _endpoint: ClassVar[str]
+    _timeout: ClassVar[float] = 15.0
+
+    def __post_init__(self) -> None:
+        self.requested_port = self.port
+        self.port = 0
         self._http: _NetControlHttp | None = None
         self._id: int | None = None
-        self._cached_targets: list[tuple[str, int]] = []
-        self._cached_auth_attempts: list[tuple[str, str, bool]] = []
+        self._state: dict[str, Any] = {}
+        self.cert_path: Path | None = None
+        self._ca_cert_pem: str | None = None
+        self._tmp_dir: tempfile.TemporaryDirectory[str] | None = None
 
-    @property
-    def url(self) -> str:
-        authority = _format_host_port(self.host, self.port)
-        if self.auth_credentials is not None:
-            u, p = self.auth_credentials
-            return f"socks5://{u}:{p}@{authority}"
-        return f"socks5://{authority}"
-
-    def _refresh_state(self) -> None:
-        if self._http is None or self._id is None:
-            return
-        resp = self._http.post("/v1/net/proxy", {"action": "state", "id": self._id})
-        self._cached_targets = [
-            (str(item[0]), int(item[1])) for item in resp.get("accepted_targets", [])
-        ]
-        self._cached_auth_attempts = [
-            (str(item[0]), str(item[1]), bool(item[2]))
-            for item in resp.get("auth_attempts", [])
-        ]
-
-    @property
-    def accepted_targets(self) -> list[tuple[str, int]]:
-        self._refresh_state()
-        return list(self._cached_targets)
-
-    @property
-    def auth_attempts(self) -> list[tuple[str, str, bool]]:
-        self._refresh_state()
-        return list(self._cached_auth_attempts)
+    def _options(self) -> dict[str, Any]:
+        raise NotImplementedError
 
     def start(self) -> Self:
         if self._id is not None:
             return self
         http = _get_http()
-        payload: dict[str, Any] = {
+        payload = {
             "action": "start",
-            "kind": "socks5",
             "host": self.host,
             "port": self.requested_port,
+            **self._options(),
         }
-        if self.auth_credentials is not None:
-            payload["username"] = self.auth_credentials[0]
-            payload["password"] = self.auth_credentials[1]
-        resp = http.post("/v1/net/proxy", payload)
-        self._http = http
+        resp = http.post(self._endpoint, payload, timeout=self._timeout)
         self._id = int(resp["id"])
-        self.port = int(resp["port"])
+        self._http = http
+        self._state = {}
+        self._ca_cert_pem = None
+        try:
+            self.port = int(resp["port"])
+            self._configure(resp)
+        except BaseException:
+            self.stop()
+            raise
         return self
 
-    def stop(self) -> None:
+    def _configure(self, resp: dict[str, Any]) -> None:
+        ca_pem = resp.get("ca_cert_pem")
+        if isinstance(ca_pem, str) and ca_pem:
+            self._tmp_dir = tempfile.TemporaryDirectory(prefix="tdl_mock_tls_")
+            cert_file = Path(self._tmp_dir.name) / "ca.pem"
+            cert_file.write_text(ca_pem, encoding="utf-8")
+            self._ca_cert_pem = ca_pem
+            self.cert_path = cert_file
+
+    @property
+    def ca_cert_pem(self) -> str:
+        if not self._ca_cert_pem:
+            raise RuntimeError(
+                f"{type(self).__name__} has no TLS certificate (use_tls=False or not started)"
+            )
+        return self._ca_cert_pem
+
+    def _snapshot(self) -> dict[str, Any]:
         if self._http is not None and self._id is not None:
-            with contextlib.suppress(OSError, RuntimeError):
-                self._refresh_state()
-            with contextlib.suppress(OSError, RuntimeError):
-                self._http.post("/v1/net/proxy", {"action": "stop", "id": self._id})
-        self._id = None
-        self._http = None
+            self._state = self._http.post(
+                self._endpoint, {"action": "state", "id": self._id}
+            )
+        return self._state
+
+    def stop(self) -> None:
+        try:
+            if self._http is not None and self._id is not None:
+                with contextlib.suppress(*_CONTROL_ERRORS):
+                    self._snapshot()
+                with contextlib.suppress(*_CONTROL_ERRORS):
+                    self._http.post(self._endpoint, {"action": "stop", "id": self._id})
+        finally:
+            self._id = None
+            self._http = None
+            if self._tmp_dir is not None:
+                tmp, self._tmp_dir = self._tmp_dir, None
+                self.cert_path = None
+                tmp.cleanup()
 
     def __enter__(self) -> Self:
         return self.start()
@@ -125,249 +136,120 @@ class MockSocks5Server:
         self.stop()
 
 
-class MockHttpProxyServer:
-    """Loopback HTTP/HTTPS `CONNECT` proxy backed by `tdl-mock-dc` `/v1/net/proxy`."""
+@dataclass(eq=False, repr=False)
+class _Proxy(_NetServer):
+    _endpoint = "/v1/net/proxy"
+    auth_credentials: tuple[str, str] | None = None
 
-    def __init__(
-        self,
-        host: str = "127.0.0.1",
-        port: int = 0,
-        auth_credentials: tuple[str, str] | None = None,
-        use_tls: bool = False,
-    ) -> None:
-        self.host = host
-        self.requested_port = port
-        self.port: int = 0
-        self.auth_credentials = auth_credentials
-        self.use_tls = use_tls
-        self.cert_path: Path | None = None
-        self._ca_cert_pem: str | None = None
-        self._tmp_dir: tempfile.TemporaryDirectory[str] | None = None
-        self._http: _NetControlHttp | None = None
-        self._id: int | None = None
-        self._cached_targets: list[tuple[str, int]] = []
+    @property
+    def _scheme(self) -> str:
+        raise NotImplementedError
 
     @property
     def url(self) -> str:
-        scheme = "https" if self.use_tls else "http"
         authority = _format_host_port(self.host, self.port)
         if self.auth_credentials is not None:
-            u, p = self.auth_credentials
-            return f"{scheme}://{u}:{p}@{authority}"
-        return f"{scheme}://{authority}"
+            username, password = self.auth_credentials
+            authority = f"{username}:{password}@{authority}"
+        return f"{self._scheme}://{authority}"
+
+    def _options(self) -> dict[str, Any]:
+        opts = {"kind": self._scheme}
+        if self.auth_credentials is not None:
+            opts["username"], opts["password"] = self.auth_credentials
+        return opts
 
     @property
-    def ca_cert_pem(self) -> str:
-        if not self.use_tls or not self._ca_cert_pem:
-            raise RuntimeError(
-                "MockHttpProxyServer has no TLS certificate (use_tls=False or not started)"
-            )
-        return self._ca_cert_pem
+    def accepted_targets(self) -> list[tuple[str, int]]:
+        return [
+            (str(host), int(port))
+            for host, port in self._snapshot().get("accepted_targets", [])
+        ]
+
+
+class MockSocks5Server(_Proxy):
+    """Loopback SOCKS5 proxy backed by `tdl-mock-dc`."""
+
+    @property
+    def _scheme(self) -> str:
+        return "socks5"
+
+    @property
+    def auth_attempts(self) -> list[tuple[str, str, bool]]:
+        return [
+            (str(user), str(password), bool(ok))
+            for user, password, ok in self._snapshot().get("auth_attempts", [])
+        ]
+
+
+@dataclass(eq=False, repr=False)
+class MockHttpProxyServer(_Proxy):
+    """Loopback HTTP/HTTPS CONNECT proxy backed by `tdl-mock-dc`."""
+
+    use_tls: bool = False
+
+    @property
+    def _scheme(self) -> str:
+        return "https" if self.use_tls else "http"
 
     def proxy_ca_env(self) -> dict[str, str]:
         if self.use_tls and self.cert_path is not None:
             return {"TDLN_PROXY_CA": str(self.cert_path)}
         return {}
 
-    def _refresh_state(self) -> None:
-        if self._http is None or self._id is None:
-            return
-        resp = self._http.post("/v1/net/proxy", {"action": "state", "id": self._id})
-        self._cached_targets = [
-            (str(item[0]), int(item[1])) for item in resp.get("accepted_targets", [])
-        ]
 
-    @property
-    def accepted_targets(self) -> list[tuple[str, int]]:
-        self._refresh_state()
-        return list(self._cached_targets)
+@dataclass(eq=False, repr=False)
+class MockNtpServer(_NetServer):
+    """Loopback UDP SNTP v4 server backed by `tdl-mock-dc`."""
 
-    def start(self) -> Self:
-        if self._id is not None:
-            return self
-        http = _get_http()
-        payload: dict[str, Any] = {
-            "action": "start",
-            "kind": "https" if self.use_tls else "http",
-            "host": self.host,
-            "port": self.requested_port,
-        }
-        if self.auth_credentials is not None:
-            payload["username"] = self.auth_credentials[0]
-            payload["password"] = self.auth_credentials[1]
-        resp = http.post("/v1/net/proxy", payload)
-        self._http = http
-        self._id = int(resp["id"])
-        self.port = int(resp["port"])
-        ca_pem = resp.get("ca_cert_pem")
-        if self.use_tls and isinstance(ca_pem, str):
-            self._ca_cert_pem = ca_pem
-            self._tmp_dir = tempfile.TemporaryDirectory(prefix="tdl_mock_https_proxy_")
-            cert_file = Path(self._tmp_dir.name) / "ca.pem"
-            cert_file.write_text(ca_pem, encoding="utf-8")
-            self.cert_path = cert_file
-        return self
+    _endpoint = "/v1/net/ntp"
+    clock_skew_seconds: float = 0.0
 
-    def stop(self) -> None:
-        if self._http is not None and self._id is not None:
-            with contextlib.suppress(OSError, RuntimeError):
-                self._refresh_state()
-            with contextlib.suppress(OSError, RuntimeError):
-                self._http.post("/v1/net/proxy", {"action": "stop", "id": self._id})
-        self._id = None
-        self._http = None
-        if self._tmp_dir is not None:
-            self._tmp_dir.cleanup()
-            self._tmp_dir = None
-            self.cert_path = None
-
-    def __enter__(self) -> Self:
-        return self.start()
-
-    def __exit__(self, *exc: object) -> None:
-        self.stop()
-
-
-class MockNtpServer:
-    """Loopback UDP SNTP v4 server backed by `tdl-mock-dc` `/v1/net/ntp`."""
-
-    def __init__(
-        self,
-        host: str = "127.0.0.1",
-        port: int = 0,
-        clock_skew_seconds: float = 0.0,
-    ) -> None:
-        self.host = host
-        self.requested_port = port
-        self.port: int = 0
-        self.clock_skew_seconds = clock_skew_seconds
-        self._http: _NetControlHttp | None = None
-        self._id: int | None = None
-        self._cached_count: int = 0
+    def _options(self) -> dict[str, Any]:
+        return {"skew_ms": round(self.clock_skew_seconds * 1000.0)}
 
     @property
     def addr(self) -> str:
         return _format_host_port(self.host, self.port)
 
-    def _refresh_state(self) -> None:
-        if self._http is None or self._id is None:
-            return
-        resp = self._http.post("/v1/net/ntp", {"action": "state", "id": self._id})
-        self._cached_count = int(resp.get("requests_received", 0))
-
     @property
     def requests_received(self) -> list[bytes]:
-        self._refresh_state()
-        return [b"\x00" * 48] * self._cached_count
-
-    def start(self) -> Self:
-        if self._id is not None:
-            return self
-        http = _get_http()
-        resp = http.post(
-            "/v1/net/ntp",
-            {
-                "action": "start",
-                "host": self.host,
-                "port": self.requested_port,
-                "skew_ms": round(self.clock_skew_seconds * 1000.0),
-            },
-        )
-        self._http = http
-        self._id = int(resp["id"])
-        self.port = int(resp["port"])
-        return self
-
-    def stop(self) -> None:
-        if self._http is not None and self._id is not None:
-            with contextlib.suppress(OSError, RuntimeError):
-                self._refresh_state()
-            with contextlib.suppress(OSError, RuntimeError):
-                self._http.post("/v1/net/ntp", {"action": "stop", "id": self._id})
-        self._id = None
-        self._http = None
-
-    def __enter__(self) -> Self:
-        return self.start()
-
-    def __exit__(self, *exc: object) -> None:
-        self.stop()
+        return [b"\x00" * 48] * int(self._snapshot().get("requests_received", 0))
 
 
-class MockUpdateServer:
-    """Loopback GitHub Releases + Ed25519 asset server backed by `tdl-mock-dc` `/v1/net/update`."""
+@dataclass(eq=False, repr=False)
+class MockUpdateServer(_NetServer):
+    """Loopback GitHub Releases + Ed25519 asset server backed by `tdl-mock-dc`."""
 
-    def __init__(
-        self,
-        host: str = "127.0.0.1",
-        port: int = 0,
-        tag_name: str = "v9.9.9",
-        payload_bytes: bytes = b"#!/bin/sh\necho mock-tdln-v9.9.9\n",
-        tamper_checksum: bool = False,
-        tamper_archive: bool = False,
-        include_signature: bool = False,
-        use_asc_only: bool = False,
-        tamper_signature: bool = False,
-        return_404: bool = False,
-        prerelease_only: bool = False,
-        traversal_entry_name: str | None = None,
-        symlink_entry: bool = False,
-        use_tls: bool = False,
-    ) -> None:
-        self.host = host
-        self.requested_port = port
-        self.port: int = 0
-        self.tag_name = tag_name
-        self.payload_bytes = payload_bytes
-        self.tamper_checksum = tamper_checksum
-        self.tamper_archive = tamper_archive
-        self.include_signature = include_signature
-        self.use_asc_only = use_asc_only
-        self.tamper_signature = tamper_signature
-        self.return_404 = return_404
-        self.prerelease_only = prerelease_only
-        self.traversal_entry_name = traversal_entry_name
-        self.symlink_entry = symlink_entry
-        self.use_tls = use_tls
+    _endpoint = "/v1/net/update"
+    _timeout = 30.0
+    tag_name: str = "v9.9.9"
+    payload_bytes: bytes = b"#!/bin/sh\necho mock-tdln-v9.9.9\n"
+    tamper_checksum: bool = False
+    tamper_archive: bool = False
+    include_signature: bool = False
+    use_asc_only: bool = False
+    tamper_signature: bool = False
+    return_404: bool = False
+    prerelease_only: bool = False
+    traversal_entry_name: str | None = None
+    symlink_entry: bool = False
+    use_tls: bool = False
 
-        self.base_url: str = ""
-        self.cert_path: Path | None = None
-        self._ca_cert_pem: str | None = None
-        self._tmp_dir: tempfile.TemporaryDirectory[str] | None = None
-        self.signature_public_key_b64: str = ""
-        self.signature_public_key_bytes: bytes = b""
-
-        self._http: _NetControlHttp | None = None
-        self._id: int | None = None
-        self._cached_paths: list[str] = []
-
-    @property
-    def ca_cert_pem(self) -> str:
-        if not self.use_tls or not self._ca_cert_pem:
-            raise RuntimeError(
-                "MockUpdateServer has no TLS certificate (use_tls=False or not started)"
-            )
-        return self._ca_cert_pem
-
-    def _refresh_state(self) -> None:
-        if self._http is None or self._id is None:
-            return
-        resp = self._http.post("/v1/net/update", {"action": "state", "id": self._id})
-        self._cached_paths = [str(p) for p in resp.get("requested_paths", [])]
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        self.base_url = ""
+        self.signature_public_key_b64 = ""
+        self.signature_public_key_bytes = b""
 
     @property
     def requests(self) -> list[tuple[str, str]]:
-        self._refresh_state()
-        return [("GET", p) for p in self._cached_paths]
+        return [
+            ("GET", str(path)) for path in self._snapshot().get("requested_paths", [])
+        ]
 
-    def start(self) -> Self:
-        if self._id is not None:
-            return self
-        http = _get_http()
+    def _options(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
-            "action": "start",
-            "host": self.host,
-            "port": self.requested_port,
             "tls": self.use_tls,
             "tag_name": self.tag_name,
             "payload_b64": base64.b64encode(self.payload_bytes).decode("ascii"),
@@ -383,43 +265,15 @@ class MockUpdateServer:
         if self.traversal_entry_name is not None:
             payload["traversal_entry_name"] = self.traversal_entry_name
 
-        resp = http.post("/v1/net/update", payload, timeout=30.0)
-        self._http = http
-        self._id = int(resp["id"])
-        self.port = int(resp["port"])
+        return payload
+
+    def _configure(self, resp: dict[str, Any]) -> None:
+        super()._configure(resp)
         self.base_url = str(resp["base_url"])
         self.signature_public_key_b64 = str(resp["public_key_b64"])
         self.signature_public_key_bytes = base64.b64decode(
             self.signature_public_key_b64
         )
-
-        ca_pem = resp.get("ca_cert_pem")
-        if self.use_tls and isinstance(ca_pem, str):
-            self._ca_cert_pem = ca_pem
-            self._tmp_dir = tempfile.TemporaryDirectory(prefix="tdl_mock_update_tls_")
-            cert_file = Path(self._tmp_dir.name) / "ca.pem"
-            cert_file.write_text(ca_pem, encoding="utf-8")
-            self.cert_path = cert_file
-        return self
-
-    def stop(self) -> None:
-        if self._http is not None and self._id is not None:
-            with contextlib.suppress(OSError, RuntimeError):
-                self._refresh_state()
-            with contextlib.suppress(OSError, RuntimeError):
-                self._http.post("/v1/net/update", {"action": "stop", "id": self._id})
-        self._id = None
-        self._http = None
-        if self._tmp_dir is not None:
-            self._tmp_dir.cleanup()
-            self._tmp_dir = None
-            self.cert_path = None
-
-    def __enter__(self) -> Self:
-        return self.start()
-
-    def __exit__(self, *exc: object) -> None:
-        self.stop()
 
 
 __all__ = [

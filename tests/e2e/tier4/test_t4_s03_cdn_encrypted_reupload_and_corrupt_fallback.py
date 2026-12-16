@@ -6,8 +6,13 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from harness.mock_dc_client import FaultRule, MultiDcMockCluster
-from helpers_cluster import bootstrap_authenticated_cluster, seed_file, sha256_file
+from harness.mock_dc_client import FaultRule
+from helpers_cluster import (
+    assert_cdn_route,
+    authenticated_cluster,
+    download_seeded_file,
+    seed_file,
+)
 from helpers_media import non_part_files, part_files
 
 if TYPE_CHECKING:
@@ -30,8 +35,7 @@ def test_t4_s03_cdn_encrypted_reupload_and_corrupt_hash_fallback(
 
     nonzero_tail_iv = b"\x22" * 12 + b"\xaa\xbb\xcc\xdd"
 
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster)
+    with authenticated_cluster(runner) as (cluster, env):
         _, sha_valid = seed_file(
             cluster,
             file_id=40301,
@@ -58,47 +62,23 @@ def test_t4_s03_cdn_encrypted_reupload_and_corrupt_hash_fallback(
         # 1. Valid encrypted CDN download with reuploadCdnFile recovery.
         cluster.faults.set_partial_cdn_hashes_max_blocks(8)
         cluster.faults.inject_cdn_reupload_needed(times=1)
-        cluster.state.audit_log.clear()
-        runner.run(
-            ["dl", "-u", "https://t.me/c/2001/11", "-d", str(out_valid)],
-            env=env,
-            timeout=20.0,
-            check=True,
-        )
-
-        valid_files = non_part_files(out_valid)
-        assert len(valid_files) == 1
-        assert sha256_file(valid_files[0]) == sha_valid
+        cluster.clear_audit()
+        download_seeded_file(runner, env, sha_valid, out=out_valid, timeout=20)
         assert not part_files(out_valid)
-        rpcs_valid = {e.rpc_name for e in cluster.state.audit_log}
+        rpcs_valid = set(cluster.state.rpc_names)
         assert "help.getCdnConfig" in rpcs_valid
         assert "upload.reuploadCdnFile" in rpcs_valid
         assert "upload.getCdnFileHashes" in rpcs_valid
-        assert any(
-            e.rpc_name == "upload.getCdnFile" and e.dc_id == 203
-            for e in cluster.state.audit_log
-        )
+        assert any(e.dc_id == 203 for e in cluster.state.rpc_calls("upload.getCdnFile"))
 
         # 2. Corrupted CDN FileHash triggers master DC2 upload.getFile fallback cleanly.
         cluster.faults.clear()
-        cluster.state.audit_log.clear()
-        runner.run(
-            ["dl", "-u", "https://t.me/c/2001/12", "-d", str(out_corrupt_fb)],
-            env=env,
-            timeout=20.0,
-            check=True,
+        cluster.clear_audit()
+        download_seeded_file(
+            runner, env, sha_corrupt, msg_id=12, out=out_corrupt_fb, timeout=20
         )
-
-        fb_files = non_part_files(out_corrupt_fb)
-        assert len(fb_files) == 1
-        assert sha256_file(fb_files[0]) == sha_corrupt
-        rpc_seq = [e.rpc_name for e in cluster.state.audit_log]
-        assert "upload.getCdnFile" in rpc_seq
-        first_cdn = rpc_seq.index("upload.getCdnFile")
-        assert any(
-            e.rpc_name == "upload.getFile" and e.dc_id == 2
-            for e in cluster.state.audit_log[first_cdn + 1 :]
-        )
+        assert not part_files(out_corrupt_fb)
+        assert_cdn_route(cluster, fallback=True)
 
         # 3. Corrupted CDN FileHash when master fallback is unavailable fails cleanly without finalizing .part.
         cluster.faults.add_rule(
@@ -123,5 +103,9 @@ def test_t4_s03_cdn_encrypted_reupload_and_corrupt_hash_fallback(
             env=env,
             timeout=20.0,
         )
-        assert fail_res.returncode != 0
+        fail_res.assert_exit(2)
+        assert "FILE_ID_INVALID" in fail_res.stderr
+        assert any(
+            "FILE_ID_INVALID" in item for item in cluster.faults.triggered_history
+        )
         assert not non_part_files(out_corrupt_nofb)

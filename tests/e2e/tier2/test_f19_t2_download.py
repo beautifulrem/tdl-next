@@ -1,20 +1,20 @@
 from __future__ import annotations
 
-import json
 import os
-import signal
-import sqlite3
-import time
-from contextlib import closing
 from typing import TYPE_CHECKING
 
 import pytest
 
 from harness.fixtures import create_symlink_escape_fixture, write_corrupted_file
 from harness.mock_dc_client import FaultRule, MockFile, MockMessage, MultiDcMockCluster
-from helpers_cluster import bootstrap_authenticated_cluster, seed_file, sha256_file
+from helpers_cluster import (
+    assert_file_hashes,
+    authenticated_cluster,
+    bootstrap_authenticated_cluster,
+    seed_file,
+    sha256_file,
+)
 from helpers_media import non_part_files, part_files
-from helpers_state import find_sqlite_dbs, wait_chunks_committed
 
 if TYPE_CHECKING:
     from conftest import Sandbox
@@ -54,8 +54,7 @@ def test_registered_file_keeps_its_id_until_replaced(
 def test_rejected_history_replacement_preserves_downloaded_bytes(
     runner: TdlRunner, sandbox: Sandbox
 ) -> None:
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster)
+    with authenticated_cluster(runner) as (cluster, env):
         original = MockFile(file_id=9001, data=b"original")
         cluster.state.register_file(original)
         bad = MockMessage(
@@ -152,15 +151,12 @@ def test_f19_t2_skip_same_post_rewrite_ext_order(
     out_dir.mkdir(parents=True, exist_ok=True)
     png_magic = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
 
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster)
+    with authenticated_cluster(runner) as (cluster, env):
         _, expected_sha = seed_file(
             cluster,
             file_id=19101,
-            dc_id=2,
             size=65_536,
             seed=140,
-            msg_id=11,
             file_name="photo.bin",
             magic_prefix=png_magic,
         )
@@ -176,7 +172,7 @@ def test_f19_t2_skip_same_post_rewrite_ext_order(
         assert sha256_file(first_files[0]) == expected_sha
         assert f"done: {first_files[0].name} (" in first.stderr
 
-        cluster.state.audit_log.clear()
+        cluster.clear_audit()
         runner.run(
             [
                 "dl",
@@ -191,157 +187,9 @@ def test_f19_t2_skip_same_post_rewrite_ext_order(
             check=True,
         )
 
-        assert not any(
-            e.rpc_name == "upload.getFile" for e in cluster.state.audit_log
-        ), (
+        assert "upload.getFile" not in cluster.state.rpc_names, (
             "Expected --skip-same to skip already-downloaded post-rewrite .png without upload.getFile"
         )
-
-
-def test_resume_refetches_only_the_corrupt_middle_chunk(
-    runner: TdlRunner, sandbox: Sandbox
-) -> None:
-    block = 128 * 1024
-    out_dir = sandbox.workdir / "out"
-    out_dir.mkdir()
-    target = out_dir / "photo.png"
-    target.write_bytes(b"occupied")
-    args = [
-        "dl",
-        "-u",
-        "https://t.me/c/2001/11",
-        "-d",
-        str(out_dir),
-        "--template",
-        "photo.bin",
-        "--rewrite-ext",
-        "--size",
-        str(block),
-        "--json",
-    ]
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster)
-        _, expected_sha = seed_file(
-            cluster,
-            file_id=19102,
-            dc_id=2,
-            size=3 * block,
-            seed=141,
-            msg_id=11,
-            file_name="photo.bin",
-            magic_prefix=b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR",
-        )
-        runner.run(args, env=env).assert_exit(2)
-        (staged,) = part_files(out_dir)
-        # Keep the length, the first 4 KiB and the tail intact.
-        with staged.open("r+b") as f:
-            f.seek(block)
-            f.write(bytes(block))
-        cluster.state.audit_log.clear()
-        receipt = runner.run([*args, "--overwrite"], env=env, check=True).json()
-        assert sha256_file(target) == expected_sha
-        assert receipt["completed"][0]["resumed_bytes"] == 2 * block
-        assert sum(e.rpc_name == "upload.getFile" for e in cluster.state.audit_log) == 1
-        assert not staged.exists()
-
-
-def test_rewrite_conflict_reuses_staging(runner: TdlRunner, sandbox: Sandbox) -> None:
-    """A --rewrite-ext name conflict keeps staged bytes; --overwrite reuses them offline."""
-    out_dir = sandbox.workdir / "out"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    png_magic = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
-    args = [
-        "dl",
-        "-u",
-        "https://t.me/c/2001/11",
-        "-d",
-        str(out_dir),
-        "--template",
-        "file.bin",
-        "--rewrite-ext",
-        "--json",
-    ]
-
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster)
-        _, expected_sha = seed_file(
-            cluster,
-            file_id=19101,
-            dc_id=2,
-            size=65_536,
-            seed=140,
-            msg_id=11,
-            file_name="photo.bin",
-            magic_prefix=png_magic,
-        )
-        target = out_dir / "file.png"
-        target.write_bytes(b"old")
-
-        for expected_chunks in (1, 0):
-            cluster.state.audit_log.clear()
-            failed = runner.run([*args, "--progress-jsonl"], env=env)
-            failed.assert_exit(2)
-            terminal = [
-                evt
-                for evt in map(json.loads, failed.stderr.splitlines())
-                if evt.get("type") == "progress" and evt.get("state") == "failed"
-            ]
-            assert terminal and all(
-                e["bytes_done"] == e["total_bytes"] == 65_536
-                and e["active_workers"] == 0
-                and e["chunks_done"] == e["total_chunks"] == expected_chunks
-                for e in terminal
-            ), terminal
-            assert not (out_dir / "file.bin").exists() and target.read_bytes() == b"old"
-            assert len(part_files(out_dir)) == 1
-            if not expected_chunks:
-                assert not any(
-                    e.rpc_name == "upload.getFile" for e in cluster.state.audit_log
-                )
-
-        if os.name == "posix" and os.geteuid() != 0:
-            # The new process can verify the staged bytes, but cannot open
-            # them for writing. The failure still reports the verified count.
-            (staging,) = part_files(out_dir)
-            staging.chmod(0o444)
-            try:
-                read_only = runner.run(
-                    [*args, "--overwrite", "--progress-jsonl"], env=env
-                )
-            finally:
-                staging.chmod(0o600)
-            assert read_only.returncode != 0
-            failed_events = [
-                event
-                for event in map(json.loads, read_only.stderr.splitlines())
-                if event.get("type") == "progress" and event.get("state") == "failed"
-            ]
-            assert failed_events and all(
-                e["bytes_done"] == e["total_bytes"] == 65_536 for e in failed_events
-            ), failed_events
-            assert target.read_bytes() == b"old"
-
-        original = out_dir / "file.bin"
-        original.write_bytes(b"keep this file")
-        cluster.state.audit_log.clear()
-        retry = runner.run(
-            [*args, "--overwrite", "--progress-jsonl"], env=env, check=True
-        )
-        r = retry.json()
-        terminal = [
-            evt
-            for evt in map(json.loads, retry.stderr.splitlines())
-            if evt.get("type") == "progress" and evt.get("state") == "completed"
-        ]
-        assert terminal and all(
-            e["chunks_done"] == e["total_chunks"] == 0
-            and e["bytes_done"] == e["total_bytes"] == 65_536
-            for e in terminal
-        )
-        assert original.read_bytes() == b"keep this file"
-        assert r["completed"][0]["resumed_bytes"] == 65_536
-        assert sha256_file(target) == expected_sha and not part_files(out_dir)
-        assert not any(e.rpc_name == "upload.getFile" for e in cluster.state.audit_log)
 
 
 @pytest.mark.parametrize("nested_first", [True, False])
@@ -354,8 +202,7 @@ def test_batch_file_directory_conflict_follows_plan_order(
     descending: bool,
     limit: int,
 ) -> None:
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster)
+    with authenticated_cluster(runner) as (cluster, env):
         out = sandbox.workdir / "batch"
         args = [
             "dl",
@@ -437,12 +284,10 @@ def test_rewrite_batch_collisions(
         "--json",
     ]
 
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster)
+    with authenticated_cluster(runner) as (cluster, env):
         _, first_sha = seed_file(
             cluster,
             file_id=19101,
-            dc_id=2,
             size=65_536,
             seed=140,
             msg_id=11,
@@ -452,7 +297,6 @@ def test_rewrite_batch_collisions(
         seed_file(
             cluster,
             file_id=19102,
-            dc_id=2,
             size=second_size,
             seed=141,
             msg_id=12,
@@ -471,15 +315,13 @@ def test_rewrite_batch_collisions(
             # Retry with --skip-same: a.bin is skipped via existing a.png, and the
             # second item must fail instead of overwriting that skipped target —
             # whether it plans a.png itself or only reaches it via the staged rewrite.
-            cluster.state.audit_log.clear()
+            cluster.clear_audit()
             retry = runner.run([*args, "--skip-same"], env=env)
             assert retry.returncode != 0
             assert "duplicate destination" in retry.stderr
             assert sha256_file(out_dir / "a.png") == first_sha
             assert len(part_files(out_dir)) == 1
-            assert not any(
-                e.rpc_name == "upload.getFile" for e in cluster.state.audit_log
-            )
+            assert "upload.getFile" not in cluster.state.rpc_names
 
             # Same guarantee without --rewrite-ext, in dry-run and real planning.
             plain_args = [arg for arg in args if arg != "--rewrite-ext"]
@@ -501,21 +343,19 @@ def test_f19_t2_group_exceeding_10_items_no_deadlock(
     out_dir = sandbox.workdir / "out"
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster)
-        expected_shas: set[str] = set()
+    with authenticated_cluster(runner) as (cluster, env):
+        expected_shas: list[str] = []
         for idx in range(12):
             _, sha = seed_file(
                 cluster,
                 file_id=19110 + idx,
-                dc_id=2,
                 size=32_768,
                 seed=150 + idx,
                 msg_id=11 + idx,
                 file_name=f"album12_{idx}.bin",
                 grouped_id=9002,
             )
-            expected_shas.add(sha)
+            expected_shas.append(sha)
 
         runner.run(
             ["dl", "-u", "https://t.me/c/2001/11", "--group", "-d", str(out_dir)],
@@ -526,7 +366,7 @@ def test_f19_t2_group_exceeding_10_items_no_deadlock(
 
         files = non_part_files(out_dir, recursive=False)
         assert len(files) == 12
-        assert {sha256_file(p) for p in files} == expected_shas
+        assert_file_hashes(files, expected_shas)
 
 
 def test_f19_t2_deleted_message_summary_and_nonzero_on_failed_transfer(
@@ -538,15 +378,12 @@ def test_f19_t2_deleted_message_summary_and_nonzero_on_failed_transfer(
     out_del.mkdir(parents=True, exist_ok=True)
     out_fail.mkdir(parents=True, exist_ok=True)
 
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster)
+    with authenticated_cluster(runner) as (cluster, env):
         _, sha11 = seed_file(
             cluster,
             file_id=19130,
-            dc_id=2,
             size=65_536,
             seed=170,
-            msg_id=11,
             file_name="ok11.bin",
         )
 
@@ -603,15 +440,12 @@ def test_f19_t2_template_path_traversal_and_symlink_escape_blocked(
     out_dir = sandbox.workdir / "downloads"
     secret_file, _escape_link = create_symlink_escape_fixture(out_dir)
 
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster)
+    with authenticated_cluster(runner) as (cluster, env):
         seed_file(
             cluster,
             file_id=19140,
-            dc_id=2,
             size=65_536,
             seed=180,
-            msg_id=11,
             file_name="../../evil.bin",
         )
 
@@ -641,175 +475,6 @@ def test_f19_t2_template_path_traversal_and_symlink_escape_blocked(
         assert not non_part_files(out_dir, recursive=True)
 
 
-def test_queued_download_reuses_a_retry_paused_by_another_process(
-    runner: TdlRunner, sandbox: Sandbox
-) -> None:
-    out = sandbox.workdir / "queued"
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster)
-        seed_file(cluster, file_id=19601, msg_id=11, file_name="first.bin")
-        _, expected = seed_file(
-            cluster, file_id=19602, msg_id=12, file_name="retry.bin", size=2 << 20
-        )
-        first = "https://t.me/c/2001/11"
-        retry = "https://t.me/c/2001/12"
-        args = ["dl", "-d", str(out), "-t", "1", "--template", "{{ .FileName }}"]
-        runner.run([*args, "-u", retry], env=env, check=True)
-        (out / "retry.bin").unlink()
-        (database,) = [p for p in find_sqlite_dbs(sandbox) if p.name == "tdln.sqlite"]
-
-        with closing(sqlite3.connect(database)) as db:
-            batch = runner.spawn(
-                [*args, "-u", first, "-u", retry, "-l", "1", "--delay", "2s", "--json"],
-                env=env,
-            )
-            deadline = time.monotonic() + 10
-            while db.execute(
-                "SELECT count(*) FROM tasks WHERE state='completed'"
-            ).fetchone() != (2,):
-                assert batch.poll() is None and time.monotonic() < deadline
-                time.sleep(0.02)
-            # Hold the batch between items until the independent retry is paused.
-            batch.send_signal(signal.SIGSTOP)
-            try:
-                cluster.faults.inject_stall("upload.getFile", stall_seconds=0, times=1)
-                cluster.faults.inject_stall("upload.getFile", stall_seconds=10, times=1)
-                other = runner.spawn([*args, "-u", retry], env=env)
-                wait_chunks_committed(sandbox, out)
-                runner.kill_and_collect(
-                    other, sig=signal.SIGINT, timeout=15
-                ).assert_exit(130)
-                (paused,) = db.execute(
-                    "SELECT id FROM tasks WHERE state='paused'"
-                ).fetchall()
-                committed = wait_chunks_committed(sandbox, out)
-                cluster.faults.clear()
-            finally:
-                batch.send_signal(signal.SIGCONT)
-            stdout, stderr = batch.communicate(timeout=20)
-            assert batch.returncode == 0, stderr
-            completed = json.loads(stdout)["completed"]
-            assert [item["resumed_bytes"] for item in completed] == [0, committed]
-            assert sha256_file(out / "retry.bin") == expected
-            assert db.execute(
-                "SELECT state FROM tasks WHERE id=?", paused
-            ).fetchone() == ("completed",)
-            assert not part_files(out)
-            assert not db.execute(
-                "SELECT 1 FROM app_metadata WHERE key GLOB 'dl_retry:*'"
-            ).fetchone()
-
-
-def test_f19_t2_sigkill_continue_and_restart_resume(
-    runner: TdlRunner, sandbox: Sandbox
-) -> None:
-    """SIGKILL mid-download leaves partial state; --continue resumes and --restart redownloads."""
-    out_dir = sandbox.workdir / "out"
-    out_dir.mkdir(parents=True, exist_ok=True)
-
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster)
-        _, expected_sha = seed_file(
-            cluster,
-            file_id=19150,
-            dc_id=2,
-            size=2 * 1024 * 1024,
-            seed=190,
-            msg_id=11,
-            file_name="resume.bin",
-        )
-        cluster.faults.inject_stall(
-            "upload.getFile", stall_seconds=0.5, dc_id=2, times=8
-        )
-
-        proc1 = runner.spawn(
-            ["dl", "-u", "https://t.me/c/2001/11", "-d", str(out_dir), "-t", "1"],
-            env=env,
-        )
-        wait_chunks_committed(sandbox, out_dir)
-        runner.kill_and_collect(proc1, sig=signal.SIGKILL, timeout=5.0)
-        assert not non_part_files(out_dir, recursive=False)
-
-        # A --continue whose first missing chunk never succeeds must still report the
-        # validated resumed bytes instead of starting at zero progress.
-        committed = wait_chunks_committed(sandbox, out_dir)
-        cluster.faults.clear()
-        cluster.faults.add_rule(
-            FaultRule(
-                rpc_name="upload.getFile",
-                action="rpc_error",
-                error_code=500,
-                error_message="RPC_CALL_FAIL",
-                remaining=None,
-            )
-        )
-        failed = runner.run(
-            [
-                "dl",
-                "-u",
-                "https://t.me/c/2001/11",
-                "-d",
-                str(out_dir),
-                "--continue",
-                "-t",
-                "1",
-                "--progress-jsonl",
-                "--reconnect-timeout",
-                "2s",
-            ],
-            env=env,
-            timeout=20.0,
-        )
-        assert failed.returncode != 0
-        terminal = [
-            evt
-            for evt in map(json.loads, failed.stderr.splitlines())
-            if evt.get("type") == "progress" and evt.get("state") == "failed"
-        ]
-        assert terminal and all(
-            e["bytes_done"] == committed
-            and committed > 0
-            and e["chunks_done"] == 0
-            and e["total_chunks"] > 0
-            and e["active_workers"] == 0
-            for e in terminal
-        ), terminal
-
-        cluster.faults.clear()
-        runner.run(
-            ["dl", "-u", "https://t.me/c/2001/11", "-d", str(out_dir), "--continue"],
-            env=env,
-            check=True,
-        )
-        files = non_part_files(out_dir, recursive=False)
-        assert len(files) == 1
-        assert sha256_file(files[0]) == expected_sha
-        assert not part_files(out_dir, recursive=False)
-
-        # Remove finalized file, kill a second run mid-way, then verify --restart completes cleanly.
-        files[0].unlink()
-        cluster.faults.inject_stall(
-            "upload.getFile", stall_seconds=0.5, dc_id=2, times=8
-        )
-        proc2 = runner.spawn(
-            ["dl", "-u", "https://t.me/c/2001/11", "-d", str(out_dir), "-t", "1"],
-            env=env,
-        )
-        wait_chunks_committed(sandbox, out_dir)
-        runner.kill_and_collect(proc2, sig=signal.SIGKILL, timeout=5.0)
-
-        cluster.faults.clear()
-        runner.run(
-            ["dl", "-u", "https://t.me/c/2001/11", "-d", str(out_dir), "--restart"],
-            env=env,
-            check=True,
-        )
-        restarted = non_part_files(out_dir, recursive=False)
-        assert len(restarted) == 1
-        assert sha256_file(restarted[0]) == expected_sha
-        assert not part_files(out_dir, recursive=False)
-
-
 def test_f19_t2_mutually_exclusive_flags_corrupt_json_and_unwritable_dir(
     runner: TdlRunner, sandbox: Sandbox
 ) -> None:
@@ -820,8 +485,7 @@ def test_f19_t2_mutually_exclusive_flags_corrupt_json_and_unwritable_dir(
     ro_dir = sandbox.workdir / "ro_out"
     ro_dir.mkdir(parents=True, exist_ok=True)
 
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster)
+    with authenticated_cluster(runner) as (cluster, env):
         seed_file(
             cluster, file_id=19160, dc_id=2, size=32_768, seed=195, file_name="x.bin"
         )

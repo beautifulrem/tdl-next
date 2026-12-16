@@ -74,7 +74,6 @@ def test_t4_s15_concurrent_chat_users_admin_skip_and_forum_topic_short_batch_pag
             seed_file(
                 cluster,
                 file_id=41500 + mid,
-                dc_id=2,
                 size=8_192,
                 seed=1500 + mid,
                 chat_id=2003,
@@ -88,7 +87,6 @@ def test_t4_s15_concurrent_chat_users_admin_skip_and_forum_topic_short_batch_pag
         seed_file(
             cluster,
             file_id=41599,
-            dc_id=2,
             size=8_192,
             seed=1599,
             chat_id=2003,
@@ -125,33 +123,28 @@ def test_t4_s15_concurrent_chat_users_admin_skip_and_forum_topic_short_batch_pag
             env=env,
         )
 
-        out_u, err_u = proc_users.communicate(timeout=20.0)
-        out_t, err_t = proc_topic.communicate(timeout=20.0)
-        assert proc_users.returncode == 0, (
-            f"chat users failed ({proc_users.returncode}):\n"
-            f"{out_u.decode('utf-8', errors='replace')}\n{err_u.decode('utf-8', errors='replace')}"
-        )
-        assert proc_topic.returncode == 0, (
-            f"chat export --topic failed ({proc_topic.returncode}):\n"
-            f"{out_t.decode('utf-8', errors='replace')}\n{err_t.decode('utf-8', errors='replace')}"
-        )
+        users = runner.collect(proc_users, timeout=20).assert_ok()
+        runner.collect(proc_topic, timeout=20).assert_ok()
 
         assert any(
             "CHAT_ADMIN_REQUIRED" in item for item in cluster.faults.triggered_history
         )
+        assert "skipped buckets: admins" in users.stdout
         users_data = json.loads(users_path.read_text(encoding="utf-8"))
-        assert users_data["id"] in (2001, -1002001)
-        all_user_ids = {
-            u["id"]
-            for bucket in ("users", "admins", "kicked", "banned", "bots")
-            if isinstance(users_data.get(bucket), list)
-            for u in users_data[bucket]
-        }
-        assert {1001, 1002}.issubset(all_user_ids)
+        assert users_data["id"] == 2001
+        assert sorted(user["id"] for user in users_data["users"]) == [
+            1001,
+            1002,
+            1003,
+            1004,
+        ]
+        assert users_data["admins"] == []
+        assert [user["id"] for user in users_data["bots"]] == [1004]
 
         topic_data = json.loads(topic_path.read_text(encoding="utf-8"))
-        assert {m["id"] for m in topic_data["messages"]} == expected_topic_ids
-        assert 60 not in {m["id"] for m in topic_data["messages"]}
+        assert sorted(m["id"] for m in topic_data["messages"]) == sorted(
+            expected_topic_ids
+        )
 
         # Also verify --reply 10 short-batch pagination exports the exact 15 reply messages.
         runner.run(
@@ -175,4 +168,6 @@ def test_t4_s15_concurrent_chat_users_admin_skip_and_forum_topic_short_batch_pag
             check=True,
         )
         reply_data = json.loads(reply_path.read_text(encoding="utf-8"))
-        assert {m["id"] for m in reply_data["messages"]} == expected_topic_ids
+        assert sorted(m["id"] for m in reply_data["messages"]) == sorted(
+            expected_topic_ids
+        )

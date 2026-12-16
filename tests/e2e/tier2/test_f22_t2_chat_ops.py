@@ -13,7 +13,11 @@ from harness.mock_dc_client import (
     MockUser,
     MultiDcMockCluster,
 )
-from helpers_cluster import bootstrap_authenticated_cluster, seed_file
+from helpers_cluster import (
+    authenticated_cluster,
+    bootstrap_authenticated_cluster,
+    seed_file,
+)
 
 if TYPE_CHECKING:
     from conftest import Sandbox
@@ -105,8 +109,7 @@ def test_channel_fixture_resets_members_and_topics(
 def test_private_history_and_same_numbered_channel_stay_separate(
     runner: TdlRunner, sandbox: Sandbox, remove: str
 ) -> None:
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster)
+    with authenticated_cluster(runner) as (cluster, env):
         cluster.state.channels[2001].participants.append(
             MockUser(id=2001, username="samepeer", is_self=False)
         )
@@ -203,13 +206,11 @@ def test_f22_t2_chat_export_short_batch_pagination_completes_without_drop_or_han
     """`chat export` handles short batches (<100 messages) cleanly without early stop or stall."""
     out_path = sandbox.workdir / "short_batch.json"
 
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster)
+    with authenticated_cluster(runner) as (cluster, env):
         for mid in range(11, 16):
             seed_file(
                 cluster,
                 file_id=22100 + mid,
-                dc_id=2,
                 size=8_192,
                 seed=250 + mid,
                 msg_id=mid,
@@ -240,8 +241,11 @@ def test_f22_t2_chat_export_short_batch_pagination_completes_without_drop_or_han
         assert {m["id"] for m in data["messages"]} == {11, 12, 13, 14, 15}
 
 
+@pytest.mark.parametrize(
+    "filters", [("admins", "kicked", "banned"), (0xB4608969, "kicked")]
+)
 def test_f22_t2_chat_users_partial_skip_on_chat_admin_required(
-    runner: TdlRunner, sandbox: Sandbox
+    runner: TdlRunner, sandbox: Sandbox, filters: tuple[int | str, ...]
 ) -> None:
     """`chat users` skips admin-restricted participant buckets on CHAT_ADMIN_REQUIRED."""
     users_path = sandbox.workdir / "users_partial.json"
@@ -259,7 +263,7 @@ def test_f22_t2_chat_users_partial_skip_on_chat_admin_required(
             )
         )
         env = bootstrap_authenticated_cluster(runner, cluster)
-        cluster.faults.inject_chat_admin_required(times=1)
+        cluster.faults.inject_chat_admin_required(times=1, filters=filters)
 
         runner.run(
             ["chat", "users", "-c", "testchannel", "-o", str(users_path)],
@@ -286,9 +290,7 @@ def test_f22_t2_chat_export_invalid_type_and_input_counts_rejected(
     runner: TdlRunner, sandbox: Sandbox
 ) -> None:
     """Invalid `chat export -T` or wrong `-i` argument counts exit non-zero cleanly."""
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster)
-
+    with authenticated_cluster(runner) as (_cluster, env):
         bad_invocations = (
             [
                 "chat",
@@ -328,9 +330,7 @@ def test_f22_t2_chat_users_missing_chat_and_nonexistent_peer_rejected(
     runner: TdlRunner, sandbox: Sandbox
 ) -> None:
     """Missing `-c` and nonexistent peer in `chat users` exit non-zero."""
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster)
-
+    with authenticated_cluster(runner) as (_cluster, env):
         res_no_chat = runner.run(
             ["chat", "users", "-o", str(sandbox.workdir / "u1.json")],
             env=env,

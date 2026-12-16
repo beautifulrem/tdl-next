@@ -10,9 +10,8 @@ import pytest
 from harness.mock_dc_client import MockChannel, MultiDcMockCluster
 from helpers_cluster import (
     bootstrap_authenticated_cluster,
-    reassemble_uploaded_parts,
     seed_file,
-    sha256_bytes,
+    uploaded_hashes,
 )
 
 if TYPE_CHECKING:
@@ -42,7 +41,6 @@ def test_t4_s06_channel_mirror_export_direct_fallback_clone_edit_silent(
         _, sha_a = seed_file(
             cluster,
             file_id=40601,
-            dc_id=2,
             size=65_536,
             seed=601,
             msg_id=11,
@@ -53,7 +51,6 @@ def test_t4_s06_channel_mirror_export_direct_fallback_clone_edit_silent(
         _, sha_b = seed_file(
             cluster,
             file_id=40602,
-            dc_id=2,
             size=65_536,
             seed=602,
             msg_id=12,
@@ -80,62 +77,36 @@ def test_t4_s06_channel_mirror_export_direct_fallback_clone_edit_silent(
             check=True,
         )
         exported = json.loads(mirror_json.read_text(encoding="utf-8"))
-        assert {m["id"] for m in exported["messages"]} == {11, 12}
+        assert sorted(m["id"] for m in exported["messages"]) == [11, 12]
 
-        # 1. Direct forward against noforwards=True source automatically falls back to clone.
-        cluster.state.audit_log.clear()
-        runner.run(
-            [
-                "forward",
-                "--from",
-                str(mirror_json),
-                "--to",
-                "targetchan",
-                "--mode",
-                "direct",
-                "--silent",
-            ],
-            env=env,
-            check=True,
-        )
-        assert not cluster.state.forwarded_messages
-        assert len(cluster.state.sent_media) == 2
-        assert all(m.get("silent") is True for m in cluster.state.sent_media)
-        assert {
-            sha256_bytes(reassemble_uploaded_parts(cluster, fid))
-            for fid in cluster.state.uploaded_parts
-        } == {sha_a, sha_b}
-
-        # 2. --mode direct with literal --edit HTML clones with edited caption and --silent.
-        cluster.state.sent_media.clear()
-        cluster.state.uploaded_parts.clear()
-        cluster.state.forwarded_messages.clear()
-
-        runner.run(
-            [
-                "forward",
-                "--from",
-                str(mirror_json),
-                "--to",
-                "targetchan",
-                "--mode",
-                "direct",
-                "--edit",
-                "<b>[mirrored]</b>",
-                "--silent",
-            ],
-            env=env,
-            check=True,
-        )
-        assert not cluster.state.forwarded_messages
-        assert len(cluster.state.sent_media) == 2
-        assert all(m.get("silent") is True for m in cluster.state.sent_media)
-        for m in cluster.state.sent_media:
-            assert m.get("caption") == "[mirrored]"
-            assert {"kind": "bold", "offset": 0, "length": len("[mirrored]")} in m.get(
-                "entities", []
-            )
-        assert {
-            sha256_bytes(reassemble_uploaded_parts(cluster, fid))
-            for fid in cluster.state.uploaded_parts
-        } == {sha_a, sha_b}
+        # Run both the automatic clone fallback and an explicit caption edit.
+        args = [
+            "forward",
+            "--from",
+            str(mirror_json),
+            "--to",
+            "targetchan",
+            "--mode",
+            "direct",
+            "--silent",
+        ]
+        cluster.clear_audit()
+        for edit in ([], ["--edit", "<b>[mirrored]</b>"]):
+            if edit:
+                cluster.state.sent_media.clear()
+                cluster.clear_uploaded()
+                cluster.state.forwarded_messages.clear()
+            runner.run([*args, *edit], env=env, check=True)
+            assert not cluster.state.forwarded_messages
+            sent = cluster.state.sent_media
+            assert len(sent) == 2
+            assert all(message["silent"] is True for message in sent)
+            assert uploaded_hashes(cluster) == sorted([sha_a, sha_b])
+            if edit:
+                for message in sent:
+                    assert message["caption"] == "[mirrored]"
+                    assert {
+                        "kind": "bold",
+                        "offset": 0,
+                        "length": len("[mirrored]"),
+                    } in message["entities"]

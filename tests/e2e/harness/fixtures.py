@@ -18,55 +18,36 @@ _BLK_STRUCT = struct.Struct("<QQ")
 
 
 def aes_ige_encrypt(plaintext: bytes, key: bytes, iv: bytes) -> bytes:
-    if len(key) != 32 or len(iv) != 32:
-        raise ValueError("AES-256-IGE requires 32-byte key and 32-byte iv")
-    if len(plaintext) % 16 != 0:
-        raise ValueError("AES-IGE plaintext length must be multiple of 16")
-    ecb = Cipher(algorithms.AES(key), modes.ECB()).encryptor()
-    blk = _BLK_STRUCT
-    unpack_from = blk.unpack_from
-    unpack = blk.unpack
-    pack = blk.pack
-    pack_into = blk.pack_into
-    update = ecb.update
-    c0, c1 = unpack_from(iv, 0)
-    m0, m1 = unpack_from(iv, 16)
-    out = bytearray(len(plaintext))
-    for i in range(0, len(plaintext), 16):
-        mi0, mi1 = unpack_from(plaintext, i)
-        e0, e1 = unpack(update(pack(mi0 ^ c0, mi1 ^ c1)))
-        ci0, ci1 = e0 ^ m0, e1 ^ m1
-        pack_into(out, i, ci0, ci1)
-        c0, c1 = ci0, ci1
-        m0, m1 = mi0, mi1
-    ecb.finalize()
-    return bytes(out)
+    return _fixture_ige(plaintext, key, iv, decrypt=False)
 
 
 def aes_ige_decrypt(ciphertext: bytes, key: bytes, iv: bytes) -> bytes:
+    return _fixture_ige(ciphertext, key, iv, decrypt=True)
+
+
+def _fixture_ige(data: bytes, key: bytes, iv: bytes, *, decrypt: bool) -> bytes:
     if len(key) != 32 or len(iv) != 32:
         raise ValueError("AES-256-IGE requires 32-byte key and 32-byte iv")
-    if len(ciphertext) % 16 != 0:
-        raise ValueError("AES-IGE ciphertext length must be multiple of 16")
-    ecb = Cipher(algorithms.AES(key), modes.ECB()).decryptor()
-    blk = _BLK_STRUCT
-    unpack_from = blk.unpack_from
-    unpack = blk.unpack
-    pack = blk.pack
-    pack_into = blk.pack_into
-    update = ecb.update
-    c0, c1 = unpack_from(iv, 0)
-    m0, m1 = unpack_from(iv, 16)
-    out = bytearray(len(ciphertext))
-    for i in range(0, len(ciphertext), 16):
-        ci0, ci1 = unpack_from(ciphertext, i)
-        d0, d1 = unpack(update(pack(ci0 ^ m0, ci1 ^ m1)))
-        mi0, mi1 = d0 ^ c0, d1 ^ c1
-        pack_into(out, i, mi0, mi1)
-        c0, c1 = ci0, ci1
-        m0, m1 = mi0, mi1
-    ecb.finalize()
-    return bytes(out)
+    if len(data) % 16:
+        kind = "ciphertext" if decrypt else "plaintext"
+        raise ValueError(f"AES-IGE {kind} length must be multiple of 16")
+
+    cipher = Cipher(algorithms.AES(key), modes.ECB())
+    ctx = cipher.decryptor() if decrypt else cipher.encryptor()
+    # The IV holds the initial ciphertext block, then the initial plaintext block.
+    block = _BLK_STRUCT
+    prev_out = block.unpack_from(iv, 16 if decrypt else 0)
+    prev_in = block.unpack_from(iv, 0 if decrypt else 16)
+    result = bytearray(len(data))
+    for pos in range(0, len(data), block.size):
+        incoming = block.unpack_from(data, pos)
+        mixed = block.pack(incoming[0] ^ prev_out[0], incoming[1] ^ prev_out[1])
+        lo, hi = block.unpack(ctx.update(mixed))
+        prev_out = lo ^ prev_in[0], hi ^ prev_in[1]
+        prev_in = incoming
+        block.pack_into(result, pos, *prev_out)
+    ctx.finalize()
+    return bytes(result)
 
 
 def make_deterministic_bytes(size: int, seed: int = 0) -> bytes:

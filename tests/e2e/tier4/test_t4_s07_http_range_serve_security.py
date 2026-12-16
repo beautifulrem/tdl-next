@@ -40,7 +40,6 @@ def test_t4_s07_http_range_serve_auth_idor_sanitized_disposition_and_sigterm(
         mock_file, expected_sha = seed_file(
             cluster,
             file_id=40701,
-            dc_id=2,
             size=512 * 1024,
             seed=701,
             chat_id=2001,
@@ -50,7 +49,6 @@ def test_t4_s07_http_range_serve_auth_idor_sanitized_disposition_and_sigterm(
         seed_file(
             cluster,
             file_id=40702,
-            dc_id=2,
             size=64 * 1024,
             seed=702,
             chat_id=2001,
@@ -60,7 +58,6 @@ def test_t4_s07_http_range_serve_auth_idor_sanitized_disposition_and_sigterm(
         seed_file(
             cluster,
             file_id=40703,
-            dc_id=2,
             size=64 * 1024,
             seed=703,
             chat_id=9999,

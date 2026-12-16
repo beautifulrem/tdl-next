@@ -7,6 +7,7 @@ import pytest
 from harness.mock_dc_client import MockChannel, MultiDcMockCluster
 from helpers_cluster import (
     ServeHandle,
+    authenticated_cluster,
     bootstrap_authenticated_cluster,
     http_request,
     seed_file,
@@ -23,8 +24,7 @@ pytestmark = pytest.mark.tier1
 def test_serve_holds_the_account_until_shutdown(
     runner: TdlRunner, sandbox: Sandbox
 ) -> None:
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster)
+    with authenticated_cluster(runner) as (cluster, env):
         media, _ = seed_file(cluster, file_id=23000, msg_id=11)
         backup = sandbox.workdir / "serve.backup.tdln"
         runner.run(["backup", "-d", str(backup)], env=env, check=True)
@@ -45,16 +45,12 @@ def test_f23_t1_serve_binds_localhost_and_authenticates_root(
     runner: TdlRunner, sandbox: Sandbox
 ) -> None:
     """`dl --serve` binds 127.0.0.1 and serves root index with bearer authentication."""
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster)
+    with authenticated_cluster(runner) as (cluster, env):
         seed_file(
             cluster,
             file_id=23001,
-            dc_id=2,
             size=65_536,
             seed=270,
-            chat_id=2001,
-            msg_id=11,
             file_name="serve_root.bin",
         )
 
@@ -76,16 +72,12 @@ def test_f23_t1_serve_full_file_download_and_accept_ranges(
     runner: TdlRunner, sandbox: Sandbox
 ) -> None:
     """Authenticated `GET /{peer}/{msg}` returns 200, Accept-Ranges: bytes, and exact SHA-256."""
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster)
+    with authenticated_cluster(runner) as (cluster, env):
         _, expected_sha = seed_file(
             cluster,
             file_id=23002,
-            dc_id=2,
             size=256 * 1024,
             seed=271,
-            chat_id=2001,
-            msg_id=11,
             file_name="serve_full.bin",
         )
 
@@ -99,79 +91,49 @@ def test_f23_t1_serve_full_file_download_and_accept_ranges(
             assert sha256_bytes(body) == expected_sha
 
 
-def test_f23_t1_serve_single_byte_range_206_partial_content(
-    runner: TdlRunner, sandbox: Sandbox
+@pytest.mark.parametrize(
+    ("size", "start", "end"),
+    [
+        pytest.param(128 * 1024, 0, 4095, id="initial"),
+        pytest.param(1_572_864, 500_000, 1_048_575, id="crosses-512KiB"),
+        pytest.param(8192, 8191, 8191, id="last-byte"),
+    ],
+)
+def test_f23_t1_serve_single_range(
+    runner: TdlRunner, size: int, start: int, end: int
 ) -> None:
-    """`Range: bytes=0-4095` returns 206 Partial Content with accurate Content-Range and slice."""
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster)
-        mock_file, _ = seed_file(
+    with authenticated_cluster(runner) as (cluster, env):
+        media, _ = seed_file(
             cluster,
             file_id=23003,
-            dc_id=2,
-            size=128 * 1024,
+            size=size,
             seed=272,
-            chat_id=2001,
-            msg_id=11,
             file_name="serve_range.bin",
         )
-
         with ServeHandle(runner, ["-u", "https://t.me/c/2001/11"], env=env) as srv:
             status, headers, body = http_request(
                 f"{srv.base_url}/2001/11",
-                headers=srv.auth_headers({"Range": "bytes=0-4095"}),
+                headers=srv.auth_headers({"Range": f"bytes={start}-{end}"}),
             )
             assert status == 206
-            assert headers.get("content-range") == f"bytes 0-4095/{len(mock_file.data)}"
-            assert headers.get("content-length") == "4096"
-            assert body == mock_file.data[:4096]
-
-
-def test_f23_t1_serve_multi_chunk_range_across_512kib_boundary(
-    runner: TdlRunner, sandbox: Sandbox
-) -> None:
-    """Multi-chunk `Range` spanning across 512 KiB boundary returns exact byte slice."""
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster)
-        mock_file, _ = seed_file(
-            cluster,
-            file_id=23004,
-            dc_id=2,
-            size=1_572_864,
-            seed=273,
-            chat_id=2001,
-            msg_id=11,
-            file_name="serve_multichunk.bin",
-        )
-
-        with ServeHandle(runner, ["-u", "https://t.me/c/2001/11"], env=env) as srv:
-            status, headers, body = http_request(
-                f"{srv.base_url}/2001/11",
-                headers=srv.auth_headers({"Range": "bytes=500000-1048575"}),
-            )
-            assert status == 206
-            assert headers.get("content-range") == "bytes 500000-1048575/1572864"
-            assert len(body) == 548_576
-            assert body == mock_file.data[500_000:1_048_576]
+            assert headers.get("content-range") == f"bytes {start}-{end}/{size}"
+            assert headers.get("content-length") == str(end - start + 1)
+            assert body == media.data[start : end + 1]
 
 
 def test_f23_t1_serve_with_takeout_clean_sigterm_and_audit_takeout_id(
     runner: TdlRunner, sandbox: Sandbox
 ) -> None:
     """`dl --serve --takeout` streams via takeout_id and shuts down cleanly on SIGTERM."""
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster)
+    with authenticated_cluster(runner) as (cluster, env):
         _, expected_sha = seed_file(
             cluster,
             file_id=23005,
-            dc_id=2,
             size=128 * 1024,
             seed=274,
-            chat_id=2001,
-            msg_id=11,
             file_name="serve_takeout.bin",
         )
-        cluster.state.audit_log.clear()
+        cluster.clear_audit()
 
         with ServeHandle(
             runner, ["-u", "https://t.me/c/2001/11", "--takeout"], env=env
@@ -185,17 +147,11 @@ def test_f23_t1_serve_with_takeout_clean_sigterm_and_audit_takeout_id(
 
         assert srv.result is not None
         assert srv.result.returncode == 143
+        assert "account.initTakeoutSession" in cluster.state.rpc_names
         assert any(
-            e.rpc_name == "account.initTakeoutSession" for e in cluster.state.audit_log
+            e.takeout_id is not None for e in cluster.state.rpc_calls("upload.getFile")
         )
-        assert any(
-            e.rpc_name == "upload.getFile" and e.takeout_id is not None
-            for e in cluster.state.audit_log
-        )
-        assert any(
-            e.rpc_name == "account.finishTakeoutSession"
-            for e in cluster.state.audit_log
-        )
+        assert "account.finishTakeoutSession" in cluster.state.rpc_names
 
 
 def test_f23_t1_cache_key_peer_msg_no_collision(
@@ -213,7 +169,6 @@ def test_f23_t1_cache_key_peer_msg_no_collision(
         _, sha_200 = seed_file(
             cluster,
             file_id=23106,
-            dc_id=2,
             size=32_768,
             seed=285,
             chat_id=200,
@@ -223,7 +178,6 @@ def test_f23_t1_cache_key_peer_msg_no_collision(
         _, sha_2001 = seed_file(
             cluster,
             file_id=23107,
-            dc_id=2,
             size=32_768,
             seed=286,
             chat_id=2001,

@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
-import hashlib
 from typing import TYPE_CHECKING
 
 import pytest
 
 from harness.fixtures import write_chat_export_json, write_corrupted_file
-from harness.mock_dc_client import MultiDcMockCluster
-from helpers_cluster import bootstrap_authenticated_cluster
-from helpers_state import seed_mock_media
+from helpers_cluster import (
+    assert_file_hashes,
+    authenticated_cluster,
+    seed_file,
+    sha256_file,
+)
 
 if TYPE_CHECKING:
     from conftest import Sandbox
@@ -32,47 +34,26 @@ def test_f14_t2_rejects_malformed_and_non_telegram_urls(
         "https://t.me/testchannel/notanint",
         "tg://resolve?domain=user",
     ]
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
+    with authenticated_cluster(runner, pty=True) as (_cluster, env):
         dl_dir = sandbox.workdir / "bad_urls"
         dl_dir.mkdir(parents=True, exist_ok=True)
 
         for url in bad_urls:
             res = runner.run(["dl", "-u", url, "-d", str(dl_dir)], env=env)
-            assert res.returncode != 0, f"Expected invalid URL {url!r} to fail"
+            res.assert_exit(2)
             assert "panicked at" not in (res.stdout + res.stderr).lower()
 
         assert list(dl_dir.iterdir()) == []
 
 
-def test_f14_t2_rejects_truncated_and_corrupt_json_export_files(
-    runner: TdlRunner,
-    sandbox: Sandbox,
-) -> None:
-    truncated = write_corrupted_file(
-        sandbox.workdir / "truncated.json",
-        b'{"id": 2001, "messages": [{"id": 11, "type": "message", "file": "a.bin"',
-    )
-    corrupt = write_corrupted_file(
-        sandbox.workdir / "corrupt.json",
-        b"{corrupt\xff\xfe",
-    )
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
-        for bad_file in (truncated, corrupt):
-            res = runner.run(
-                ["dl", "-f", str(bad_file), "-d", str(sandbox.workdir / "out")],
-                env=env,
-            )
-            assert res.returncode != 0, f"Expected failure on {bad_file}"
-            assert "panicked at" not in (res.stdout + res.stderr).lower()
-
-
-def test_f14_t2_rejects_json_with_missing_or_wrong_type_chat_id_without_panic(
-    runner: TdlRunner,
-    sandbox: Sandbox,
-) -> None:
-    payloads = [
+@pytest.mark.parametrize(
+    ("name", "content"),
+    [
+        (
+            "truncated.json",
+            b'{"id": 2001, "messages": [{"id": 11, "type": "message", "file": "a.bin"',
+        ),
+        ("corrupt.json", b"{corrupt\xff\xfe"),
         (
             "missing_id.json",
             b'{"messages": [{"id": 11, "type": "message", "file": "a.bin"}]}',
@@ -82,35 +63,36 @@ def test_f14_t2_rejects_json_with_missing_or_wrong_type_chat_id_without_panic(
             "string_id.json",
             b'{"id": "not_an_int", "messages": [{"id": 11, "type": "message", "file": "a.bin"}]}',
         ),
-    ]
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
-        for name, content in payloads:
-            bad = write_corrupted_file(sandbox.workdir / name, content)
-            res = runner.run(
-                ["dl", "-f", str(bad), "-d", str(sandbox.workdir / "out_bad_id")],
-                env=env,
-            )
-            assert res.returncode != 0, f"Expected error for {name}"
-            assert "panicked at" not in (res.stdout + res.stderr).lower()
+    ],
+)
+def test_f14_t2_rejects_invalid_chat_export(
+    runner: TdlRunner, sandbox: Sandbox, name: str, content: bytes
+) -> None:
+    bad = write_corrupted_file(sandbox.workdir / name, content)
+    out = sandbox.workdir / "out"
+    with authenticated_cluster(runner, pty=True) as (_cluster, env):
+        res = runner.run(["dl", "-f", str(bad), "-d", str(out)], env=env).assert_exit(2)
+        assert res.stderr.strip()
+        assert not any(out.rglob("*"))
 
 
 def test_f14_t2_streams_large_2500_message_desktop_export(
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
-        _, _, h_first = seed_mock_media(
+    with authenticated_cluster(runner, pty=True) as (cluster, env):
+        _, h_first = seed_file(
             cluster,
+            dc_id=1,
             file_id=14201,
             file_name="first.bin",
             size=2048,
             seed=121,
             msg_id=11,
         )
-        _, _, h_last = seed_mock_media(
+        _, h_last = seed_file(
             cluster,
+            dc_id=1,
             file_id=14202,
             file_name="last.bin",
             size=2048,
@@ -149,21 +131,26 @@ def test_f14_t2_streams_large_2500_message_desktop_export(
         ).assert_ok()
 
         files = [p for p in dl_dir.rglob("*") if p.is_file()]
-        actual_hashes = {hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
-        assert actual_hashes == {h_first, h_last}
+        assert_file_hashes(files, [h_first, h_last])
 
 
 def test_f14_t2_skips_negative_message_ids_and_non_message_types_in_json(
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
-        _, _, h_ok = seed_mock_media(
-            cluster, file_id=14203, file_name="ok.bin", size=2048, seed=123, msg_id=11
-        )
-        seed_mock_media(
+    with authenticated_cluster(runner, pty=True) as (cluster, env):
+        _, h_ok = seed_file(
             cluster,
+            dc_id=1,
+            file_id=14203,
+            file_name="ok.bin",
+            size=2048,
+            seed=123,
+            msg_id=11,
+        )
+        seed_file(
+            cluster,
+            dc_id=1,
             file_id=14204,
             file_name="service_ignored.bin",
             size=2048,
@@ -190,21 +177,19 @@ def test_f14_t2_skips_negative_message_ids_and_non_message_types_in_json(
 
         files = [p for p in dl_dir.rglob("*") if p.is_file()]
         assert len(files) == 1
-        assert hashlib.sha256(files[0].read_bytes()).hexdigest() == h_ok
+        assert sha256_file(files[0]) == h_ok
 
 
 def test_f14_t2_rejects_nonexistent_json_file_and_empty_inputs(
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
-
+    with authenticated_cluster(runner, pty=True) as (_cluster, env):
         missing_json = sandbox.workdir / "does_not_exist.json"
         res_missing = runner.run(["dl", "-f", str(missing_json)], env=env)
-        assert res_missing.returncode != 0
+        res_missing.assert_exit(5)
         assert "panicked at" not in (res_missing.stdout + res_missing.stderr).lower()
 
         res_empty = runner.run(["dl"], env=env)
-        assert res_empty.returncode != 0
+        res_empty.assert_exit(2)
         assert "panicked at" not in (res_empty.stdout + res_empty.stderr).lower()

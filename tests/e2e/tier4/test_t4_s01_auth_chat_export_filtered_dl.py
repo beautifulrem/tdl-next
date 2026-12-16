@@ -7,13 +7,11 @@ from typing import TYPE_CHECKING
 import pytest
 
 from harness.mock_dc_client import MultiDcMockCluster
-from helpers_cluster import login, seed_file, sha256_file
+from helpers_cluster import assert_file_hashes, login, seed_file
 from helpers_media import non_part_files, part_files
 from helpers_state import (
-    assert_mode_secure,
+    assert_healthy_databases,
     assert_no_secrets_in_tree,
-    find_sqlite_dbs,
-    inspect_sqlite_wal_and_integrity,
 )
 
 if TYPE_CHECKING:
@@ -41,7 +39,6 @@ def test_t4_s01_phone_2fa_login_chat_ls_export_filtered_dl_and_checksum(
         seed_file(
             cluster,
             file_id=40101,
-            dc_id=2,
             size=8192,
             seed=11,
             msg_id=11,
@@ -51,7 +48,6 @@ def test_t4_s01_phone_2fa_login_chat_ls_export_filtered_dl_and_checksum(
         _, sha_12 = seed_file(
             cluster,
             file_id=40102,
-            dc_id=2,
             size=65_536,
             seed=12,
             msg_id=12,
@@ -63,7 +59,6 @@ def test_t4_s01_phone_2fa_login_chat_ls_export_filtered_dl_and_checksum(
         _, sha_13 = seed_file(
             cluster,
             file_id=40103,
-            dc_id=2,
             size=65_536,
             seed=13,
             msg_id=13,
@@ -145,14 +140,7 @@ def test_t4_s01_phone_2fa_login_chat_ls_export_filtered_dl_and_checksum(
             assert path.suffix.lower() == ".png"
             for forbidden in (":", "?", "/"):
                 assert forbidden not in path.name
-        assert {sha256_file(p) for p in downloaded} == {sha_12, sha_13}
+        assert_file_hashes(downloaded, [sha_12, sha_13])
 
-    dbs = find_sqlite_dbs(sandbox)
-    assert dbs, "Expected SQLite DB under headless sandbox"
-    for db in dbs:
-        assert_mode_secure(db, expected_file_mode=0o600, expected_dir_mode=0o700)
-        journal, integrity = inspect_sqlite_wal_and_integrity(db)
-        assert journal == "wal"
-        assert integrity == "ok"
-
+    assert_healthy_databases(sandbox)
     assert_no_secrets_in_tree(sandbox.root, [secret_2fa])

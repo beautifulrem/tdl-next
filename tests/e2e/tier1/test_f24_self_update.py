@@ -288,10 +288,10 @@ def test_f24_t1_install_scripts_syntax_and_f24_contract() -> None:
 
 
 @pytest.mark.parametrize(
-    "target_is_directory", [False, True], ids=["replace-file", "reject-directory"]
+    "case", ["replace-file", "reject-directory", "duplicate", "wrong-name"]
 )
 def test_f24_t1_unix_installer_replaces_only_a_file(
-    sandbox: Sandbox, target_is_directory: bool
+    sandbox: Sandbox, case: str
 ) -> None:
     os_name = {"Darwin": "MacOS", "Linux": "Linux"}.get(platform.system())
     machine = platform.machine()
@@ -317,14 +317,19 @@ def test_f24_t1_unix_installer_replaces_only_a_file(
         member.mode = 0o755
         tar.addfile(member, io.BytesIO(payload))
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-    (assets / "tdln_checksums.txt").write_text(
-        f"{digest}  {archive.name}\n", encoding="ascii"
-    )
+    checksums = f"{digest}  {archive.name}\n"
+    if case == "duplicate":
+        checksums += f"{'0' * 64} *./{archive.name}\n"
+    elif case == "wrong-name":
+        checksums = f"{digest}  {archive.name} copy\n"
+    (assets / "tdln_checksums.txt").write_text(checksums, encoding="ascii")
 
+    staging = sandbox.root / "installer temp"
+    staging.mkdir()
     install_dir = sandbox.root / "install directory"
     install_dir.mkdir()
     target = install_dir / "tdln"
-    if target_is_directory:
+    if case == "reject-directory":
         target.mkdir()
     else:
         target.write_bytes(b"previous executable")
@@ -337,22 +342,29 @@ def test_f24_t1_unix_installer_replaces_only_a_file(
             "--dir",
             str(install_dir),
         ],
-        env=sandbox.env({"TDLN_DOWNLOAD_BASE_URL": remote.as_uri()}),
+        env=sandbox.env(
+            {"TDLN_DOWNLOAD_BASE_URL": remote.as_uri(), "TMPDIR": str(staging)}
+        ),
         capture_output=True,
         check=False,
         text=True,
         timeout=15,
     )
-    if target_is_directory:
+    if case == "reject-directory":
         assert result.returncode != 0, result.stdout
         assert "is a directory" in result.stderr
         assert target.is_dir()
         assert not list(target.iterdir())
+    elif case in {"duplicate", "wrong-name"}:
+        assert result.returncode == 1
+        assert "Checksum entry" in result.stderr
+        assert target.read_bytes() == b"previous executable"
     else:
         assert result.returncode == 0, result.stdout + result.stderr
         assert target.read_bytes() == payload
         assert target.stat().st_mode & 0o777 == 0o755
     assert list(install_dir.iterdir()) == [target]
+    assert not list(staging.iterdir())
 
 
 def test_f24_t1_notice_after_a_command_offers_the_release_and_installs_it(

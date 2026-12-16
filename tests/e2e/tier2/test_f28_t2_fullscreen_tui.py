@@ -4,80 +4,77 @@ import re
 import signal
 import sqlite3
 import time
-from contextlib import closing
+from collections.abc import Generator
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 import pytest
 
+from harness.cli import TdlRunner
 from harness.fixtures import TdataAccount, make_deterministic_bytes, write_tdata
 from harness.mock_dc_client import MockMessage, MultiDcMockCluster
 from harness.pty_driver import PtySession
 from helpers_cluster import bootstrap_authenticated_cluster, free_tcp_port, sha256_file
 from helpers_media import non_part_files
 from helpers_pty import (
+    assert_tui_clean_exit,
+    assert_tui_frame,
     has_high_color_sgr,
     has_sgr_color,
     make_clean_pty_env,
+    open_tui,
     seed_download_files,
     seed_m4_channels,
 )
-from helpers_state import find_sqlite_dbs
+from helpers_state import tdln_db
 
 pytestmark = pytest.mark.tier2
 
-_TUI_READY_RE = re.compile(r"(?i)(transfers|queue|history|chats|network|accounts)")
-_VIEW_KEYWORDS = ("transfers", "queue", "history", "chats", "network", "accounts")
-_ORPHAN_BORDER_CHARS = ("│", "║", "╮", "╯", "┐", "┘", "├", "┤")
 
-
-def _assert_tui_frame_layout_intact(
-    pty_sess: PtySession,
-    _rows: int | None = None,
+@contextmanager
+def _open_media(
+    runner: TdlRunner,
+    cluster: MultiDcMockCluster,
+    visible: str,
+    output: Path | None = None,
     *,
-    require_view_header: bool = True,
-) -> list[str]:
-    assert pty_sess.screen.alt_screen_active is True
-    lines = pty_sess.screen.lines()
-    non_empty = [ln for ln in lines if ln]
-    assert len(non_empty) >= 1, "Expected at least 1 non-empty row in TUI frame"
-    txt = "\n".join(non_empty)
-    assert "\ufffd" not in txt
-    assert "panicked at" not in txt
-    assert not any(ln.strip() in _ORPHAN_BORDER_CHARS for ln in non_empty), (
-        f"Detected orphan wrapped box-drawing border in frame:\n{txt}"
-    )
-    for ln in non_empty:
-        stripped = ln.strip()
-        if stripped.startswith("│"):
-            assert len(stripped) >= 2 and stripped.endswith("│"), (
-                f"Detected truncated/unclosed boxed row in frame:\n{txt}"
-            )
-    if require_view_header:
-        assert any(kw in ln.lower() for ln in non_empty for kw in _VIEW_KEYWORDS), (
-            f"Expected intact view header/tab on a single row:\n{txt}"
-        )
-    return lines
+    cols: int = 120,
+    rows: int = 24,
+) -> Generator[PtySession]:
+    env = bootstrap_authenticated_cluster(runner, cluster)
+    args = ["--view", "chats", "--no-animation"]
+    if output is not None:
+        args.extend(["-d", str(output)])
+    with open_tui(
+        runner.bin_path,
+        runner.sandbox,
+        make_clean_pty_env(runner.sandbox, env),
+        *args,
+        cols=cols,
+        rows=rows,
+        ready="Not loaded yet.",
+    ) as tui:
+        tui.send_key("Enter")
+        tui.read_until(re.escape(visible), on_screen=True)
+        yield tui
+        assert_tui_clean_exit(tui)
 
 
-def test_media_scroll_crosses_text_only_pages_and_stops_at_history_end(
-    tdl_bin: Path, runner, sandbox
-) -> None:
+def _download_selected(tui: PtySession, output: Path, timeout: float) -> None:
+    tui.send_key("d")
+    deadline = time.monotonic() + timeout
+    while not non_part_files(output):
+        assert time.monotonic() < deadline, tui.screen.text()
+        tui.drain(idle_ms=50, max_s=0.2)
+
+
+def test_media_scroll_crosses_text_only_pages_and_stops_at_history_end(runner) -> None:
     with MultiDcMockCluster() as cluster:
         seed_download_files(
             cluster, [(11, "older.bin", 1024, 11), (115, "recent.bin", 1024, 115)]
         )
         cluster.state.messages[2001].extend(MockMessage(id=i) for i in range(12, 115))
-        env = bootstrap_authenticated_cluster(runner, cluster)
-        with PtySession(
-            [str(tdl_bin), "tui", "--view", "chats", "--no-animation"],
-            env=make_clean_pty_env(sandbox, env),
-            cwd=sandbox.workdir,
-            cols=120,
-            rows=24,
-        ) as tui:
-            tui.read_until("Not loaded yet.", timeout=10, on_screen=True)
-            tui.send_key("Enter")
-            tui.read_until("recent.bin", timeout=10, on_screen=True)
+        with _open_media(runner, cluster, "recent.bin") as tui:
             assert "older.bin" not in tui.screen.text()
             cluster.faults.inject_stall(
                 "messages.getHistory", stall_seconds=0.3, times=1
@@ -87,52 +84,24 @@ def test_media_scroll_crosses_text_only_pages_and_stops_at_history_end(
             assert "recent.bin" in tui.screen.text()
             tui.read_until("older.bin", timeout=10, on_screen=True)
             tui.read_until("End of history", timeout=10, on_screen=True)
-            count = sum(
-                e.rpc_name == "messages.getHistory" for e in cluster.state.audit_log
-            )
-            assert count == 4
+            assert cluster.state.rpc_names.count("messages.getHistory") == 4
             tui.send("jjj")
             tui.drain(idle_ms=100, max_s=0.5)
-            tui.send_key("q")
-            assert tui.wait(timeout=5) == 0
-            assert (
-                sum(
-                    e.rpc_name == "messages.getHistory" for e in cluster.state.audit_log
-                )
-                == count
-            )
+        assert cluster.state.rpc_names.count("messages.getHistory") == 4
 
 
 @pytest.mark.parametrize("query", ["needle", "#37"])
 def test_media_search_finds_and_downloads_matches_beyond_the_first_page(
-    tdl_bin: Path, runner, sandbox, query: str
+    runner, query: str
 ) -> None:
-    output = sandbox.workdir / "matched"
+    output = runner.sandbox.workdir / "matched"
     with MultiDcMockCluster() as cluster:
         older, _ = seed_download_files(
             cluster,
             [(37, "old-NEEDLE.mp4", 4096, 37), (189, "new-needle.mp4", 4096, 189)],
         )
         cluster.state.messages[2001].extend(MockMessage(id=i) for i in range(38, 189))
-        env = bootstrap_authenticated_cluster(runner, cluster)
-        with PtySession(
-            [
-                str(tdl_bin),
-                "tui",
-                "--view",
-                "chats",
-                "--no-animation",
-                "-d",
-                str(output),
-            ],
-            env=make_clean_pty_env(sandbox, env),
-            cwd=sandbox.workdir,
-            cols=120,
-            rows=24,
-        ) as tui:
-            tui.read_until("Not loaded yet.", timeout=10, on_screen=True)
-            tui.send_key("Enter")
-            tui.read_until("new-needle.mp4", timeout=10, on_screen=True)
+        with _open_media(runner, cluster, "new-needle.mp4", output) as tui:
             tui.send("l/" + query)
             tui.read_until(query + "▏", timeout=5, on_screen=True)
             assert "old-NEEDLE.mp4" not in tui.screen.text()
@@ -146,36 +115,18 @@ def test_media_search_finds_and_downloads_matches_beyond_the_first_page(
                 tui.send_key("Down")
             else:
                 assert "new-needle.mp4" not in tui.screen.text()
-            tui.send_key("d")
-            deadline = time.monotonic() + 8
-            while not non_part_files(output):
-                assert time.monotonic() < deadline, tui.screen.text()
-                tui.drain(idle_ms=50, max_s=0.2)
-            tui.send_key("q")
-            assert tui.wait(timeout=5) == 0
+            _download_selected(tui, output, timeout=8)
         (downloaded,) = non_part_files(output)
         assert sha256_file(downloaded) == older.sha256
 
 
-def test_media_escape_stops_search_after_the_pending_page(
-    tdl_bin: Path, runner, sandbox
-) -> None:
+def test_media_escape_stops_search_after_the_pending_page(runner) -> None:
     with MultiDcMockCluster() as cluster:
         seed_download_files(
             cluster, [(11, "old.bin", 1024, 11), (180, "recent.bin", 1024, 180)]
         )
         cluster.state.messages[2001].extend(MockMessage(id=i) for i in range(12, 180))
-        env = bootstrap_authenticated_cluster(runner, cluster)
-        with PtySession(
-            [str(tdl_bin), "tui", "--view", "chats", "--no-animation"],
-            env=make_clean_pty_env(sandbox, env),
-            cwd=sandbox.workdir,
-            cols=120,
-            rows=24,
-        ) as tui:
-            tui.read_until("Not loaded yet.", timeout=10, on_screen=True)
-            tui.send_key("Enter")
-            tui.read_until("recent.bin", timeout=10, on_screen=True)
+        with _open_media(runner, cluster, "recent.bin") as tui:
             cluster.faults.inject_stall(
                 "messages.getHistory", stall_seconds=0.6, times=1
             )
@@ -185,46 +136,21 @@ def test_media_escape_stops_search_after_the_pending_page(
             tui.send_key("Esc")
             tui.read_until("100 messages checked", timeout=5, on_screen=True)
             assert "recent.bin" in tui.screen.text()
-            assert (
-                sum(
-                    e.rpc_name == "messages.getHistory" for e in cluster.state.audit_log
-                )
-                == 2
-            )
+            assert cluster.state.rpc_names.count("messages.getHistory") == 2
             tui.send_key("PageDown")
             tui.read_until("old.bin", timeout=10, on_screen=True)
             tui.read_until("End of history", timeout=5, on_screen=True)
-            tui.send_key("q")
-            assert tui.wait(timeout=5) == 0
 
 
-def test_media_filter_downloads_only_the_matching_file(
-    tdl_bin: Path, runner, sandbox
-) -> None:
-    output = sandbox.workdir / "filtered"
+def test_media_filter_downloads_only_the_matching_file(runner) -> None:
+    output = runner.sandbox.workdir / "filtered"
     with MultiDcMockCluster() as cluster:
         wanted, _ = seed_download_files(
             cluster, [(11, "keep.MP4", 8192, 2801), (12, "other.pdf", 4096, 2802)]
         )
-        env = bootstrap_authenticated_cluster(runner, cluster)
-        with PtySession(
-            [
-                str(tdl_bin),
-                "tui",
-                "--view",
-                "chats",
-                "--no-animation",
-                "-d",
-                str(output),
-            ],
-            env=make_clean_pty_env(sandbox, env),
-            cwd=sandbox.workdir,
-            cols=130,
-            rows=30,
+        with _open_media(
+            runner, cluster, "other.pdf", output, cols=130, rows=30
         ) as tui:
-            tui.read_until("Not loaded yet.", timeout=10, on_screen=True)
-            tui.send_key("Enter")
-            tui.read_until("other.pdf", timeout=10, on_screen=True)
             tui.send_key("l")
             tui.read_until(r"d\s+download", timeout=5, on_screen=True)
             tui.send("/mp4")
@@ -233,13 +159,7 @@ def test_media_filter_downloads_only_the_matching_file(
             tui.read_until(r"d\s+download", timeout=5, on_screen=True)
             frame = tui.screen.text()
             assert "keep.MP4" in frame and "other.pdf" not in frame
-            tui.send_key("d")
-            deadline = time.monotonic() + 10
-            while not non_part_files(output):
-                assert time.monotonic() < deadline, tui.screen.text()
-                tui.drain(idle_ms=50, max_s=0.2)
-            tui.send_key("q")
-            assert tui.wait(timeout=5) == 0
+            _download_selected(tui, output, timeout=10)
         (downloaded,) = non_part_files(output)
         assert sha256_file(downloaded) == wanted.sha256
 
@@ -251,15 +171,15 @@ def test_chat_loading_can_retry_after_a_session_read_error(
     with MultiDcMockCluster() as cluster:
         seed_download_files(cluster, [(11, "retry.bin", 4096, 2822)])
         env = bootstrap_authenticated_cluster(runner, cluster)
-        database = next(p for p in find_sqlite_dbs(sandbox) if p.name == "tdln.sqlite")
-        with PtySession(
-            [str(tdl_bin), "tui", "--no-animation"],
-            env=make_clean_pty_env(sandbox, env),
-            cwd=sandbox.workdir,
+        database = tdln_db(sandbox)
+        with open_tui(
+            tdl_bin,
+            sandbox,
+            make_clean_pty_env(sandbox, env),
+            "--no-animation",
             cols=130,
-            rows=30,
+            ready="Transfers",
         ) as tui:
-            tui.read_until("Transfers", timeout=10, on_screen=True)
             if media:
                 tui.send_key("4")
                 tui.read_until("Not loaded yet.", timeout=10, on_screen=True)
@@ -286,8 +206,7 @@ def test_chat_loading_can_retry_after_a_session_read_error(
                 tui.read_until("Not loaded yet.", timeout=5, on_screen=True)
             tui.send_key("Enter")
             tui.read_until("retry.bin", timeout=5, on_screen=True)
-            tui.send_key("q")
-            assert tui.wait(timeout=5) == 0
+            assert_tui_clean_exit(tui)
 
 
 def test_f28_t2_desktop_import_reopens_the_session_in_place(
@@ -301,14 +220,9 @@ def test_f28_t2_desktop_import_reopens_the_session_in_place(
             sandbox.workdir / "desktop" / "tdata",
             accounts=[TdataAccount(user_id=2802, main_dc=1, dc_keys={1: key})],
         )
-        with PtySession(
-            [str(tdl_bin), "tui"],
-            env=make_clean_pty_env(sandbox, cluster.dc_map_env()),
-            cwd=sandbox.workdir,
-            cols=100,
-            rows=30,
+        with open_tui(
+            tdl_bin, sandbox, make_clean_pty_env(sandbox, cluster.dc_map_env())
         ) as tui:
-            tui.read_until(_TUI_READY_RE, timeout=10, on_screen=True)
             tui.send_key("i")
             tui.read_until("Import Telegram Desktop", timeout=5, on_screen=True)
             tui.send("desktop")
@@ -322,8 +236,7 @@ def test_f28_t2_desktop_import_reopens_the_session_in_place(
             tui.send_key("6")
             tui.read_until(signed_in, timeout=5, on_screen=True)
             assert b"Session changed" not in tui.raw_output
-            tui.send_key("q")
-            assert tui.wait(timeout=5) == 0
+            assert_tui_clean_exit(tui)
 
 
 def test_f28_t2_cjk_and_unicode_wide_char_layout_bounds(
@@ -345,22 +258,15 @@ def test_f28_t2_cjk_and_unicode_wide_char_layout_bounds(
 
         env = make_clean_pty_env(sandbox, cluster.dc_map_env())
         for cols, rows in ((80, 24), (48, 20)):
-            with PtySession(
-                [str(tdl_bin), "tui"],
-                env=env,
-                cwd=sandbox.workdir,
-                cols=cols,
-                rows=rows,
-            ) as pty_sess:
-                pty_sess.read_until(_TUI_READY_RE, timeout=10.0, on_screen=True)
+            with open_tui(tdl_bin, sandbox, env, cols=cols, rows=rows) as pty_sess:
                 pty_sess.drain(idle_ms=150.0, max_s=1.0)
-                frame_lines = _assert_tui_frame_layout_intact(pty_sess, rows)
+                frame_lines = assert_tui_frame(pty_sess)
                 all_lines: list[str] = list(frame_lines)
 
                 for _ in range(5):
                     pty_sess.send_key("Tab")
                     pty_sess.drain(idle_ms=180.0, max_s=1.0)
-                    frame_lines = _assert_tui_frame_layout_intact(pty_sess, rows)
+                    frame_lines = assert_tui_frame(pty_sess)
                     all_lines.extend(frame_lines)
 
                 assert any(
@@ -369,15 +275,10 @@ def test_f28_t2_cjk_and_unicode_wide_char_layout_bounds(
                     for tok in ("测试频道", "日本語テスト", "中文文件")
                 ), "Expected intact single-row CJK channel or filename in TUI frames"
 
-                pty_sess.send_key("q")
-                rc = pty_sess.wait(timeout=5.0)
+                assert_tui_clean_exit(pty_sess)
                 raw_text = pty_sess.raw_output.decode("utf-8", errors="replace")
-                assert rc == 0
-                assert "panicked at" not in raw_text
                 assert "underflow" not in raw_text.lower()
                 assert "overflow" not in raw_text.lower()
-                assert pty_sess.screen.exited_alt_screen_cleanly is True
-                assert pty_sess.slave_termios_is_canonical_echo() is True
 
 
 def test_f28_t2_live_resize_narrow_wide_narrow(runner, tdl_bin: Path, sandbox) -> None:
@@ -385,15 +286,8 @@ def test_f28_t2_live_resize_narrow_wide_narrow(runner, tdl_bin: Path, sandbox) -
         seed_m4_channels(cluster)
         bootstrap_authenticated_cluster(runner, cluster)
         env = make_clean_pty_env(sandbox, cluster.dc_map_env())
-        with PtySession(
-            [str(tdl_bin), "tui"],
-            env=env,
-            cwd=sandbox.workdir,
-            cols=80,
-            rows=24,
-        ) as pty_sess:
-            pty_sess.read_until(_TUI_READY_RE, timeout=10.0, on_screen=True)
-            _assert_tui_frame_layout_intact(pty_sess, 24)
+        with open_tui(tdl_bin, sandbox, env, cols=80, rows=24) as pty_sess:
+            assert_tui_frame(pty_sess)
 
             steps = (
                 (30, 12, "j"),
@@ -405,22 +299,15 @@ def test_f28_t2_live_resize_narrow_wide_narrow(runner, tdl_bin: Path, sandbox) -
                 pty_sess.drain(idle_ms=150.0, max_s=1.0)
                 pty_sess.send_key(key)
                 pty_sess.drain(idle_ms=150.0, max_s=1.0)
-                _assert_tui_frame_layout_intact(
+                assert_tui_frame(
                     pty_sess,
-                    rows,
                     require_view_header=(_cols >= 30),
                 )
 
-            pty_sess.send_key("q")
-            rc = pty_sess.wait(timeout=5.0)
+            assert_tui_clean_exit(pty_sess)
             raw_text = pty_sess.raw_output.decode("utf-8", errors="replace")
-            assert rc == 0
-            assert "panicked at" not in raw_text
             assert "underflow" not in raw_text.lower()
             assert "overflow" not in raw_text.lower()
-            assert pty_sess.screen.exited_alt_screen_cleanly is True
-            assert pty_sess.screen.showed_cursor_cleanly is True
-            assert pty_sess.slave_termios_is_canonical_echo() is True
 
 
 def test_f28_t2_no_color_and_low_color_term_compat(
@@ -436,24 +323,13 @@ def test_f28_t2_no_color_and_low_color_term_compat(
                 "COLORTERM": "",
             }
         )
-        with PtySession(
-            [str(tdl_bin), "tui"],
-            env=env,
-            cwd=sandbox.workdir,
-            cols=80,
-            rows=24,
-        ) as pty_sess:
-            pty_sess.read_until(_TUI_READY_RE, timeout=10.0, on_screen=True)
+        with open_tui(tdl_bin, sandbox, env, cols=80, rows=24) as pty_sess:
             assert pty_sess.screen.alt_screen_active is True
             pty_sess.send_key("Tab")
             pty_sess.drain(idle_ms=150.0, max_s=1.0)
-            pty_sess.send_key("q")
-            rc = pty_sess.wait(timeout=5.0)
-            assert rc == 0
+            assert_tui_clean_exit(pty_sess)
             assert not has_high_color_sgr(pty_sess.raw_output)
             assert not has_sgr_color(pty_sess.raw_output)
-            assert pty_sess.screen.exited_alt_screen_cleanly is True
-            assert pty_sess.slave_termios_is_canonical_echo() is True
 
 
 @pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM])
@@ -463,14 +339,7 @@ def test_f28_t2_sigint_and_sigterm_restore_raw_mode_and_alt_screen(
     with MultiDcMockCluster() as cluster:
         bootstrap_authenticated_cluster(runner, cluster)
         env = make_clean_pty_env(sandbox, cluster.dc_map_env())
-        with PtySession(
-            [str(tdl_bin), "tui"],
-            env=env,
-            cwd=sandbox.workdir,
-            cols=80,
-            rows=24,
-        ) as pty_sess:
-            pty_sess.read_until(_TUI_READY_RE, timeout=10.0, on_screen=True)
+        with open_tui(tdl_bin, sandbox, env, cols=80, rows=24) as pty_sess:
             assert pty_sess.screen.alt_screen_active is True
 
             pty_sess.signal(sig)
@@ -489,27 +358,13 @@ def test_f28_t2_offline_or_unauthenticated_tui_graceful_degradation(
         sandbox,
         {"TDLN_MTPROTO_ENDPOINT": f"127.0.0.1:{closed_port}"},
     )
-    with PtySession(
-        [str(tdl_bin), "tui"],
-        env=env,
-        cwd=sandbox.workdir,
-        cols=80,
-        rows=24,
-    ) as pty_sess:
-        pty_sess.read_until(_TUI_READY_RE, timeout=10.0, on_screen=True)
+    with open_tui(tdl_bin, sandbox, env, cols=80, rows=24) as pty_sess:
         assert pty_sess.screen.alt_screen_active is True
         for _ in range(5):
             pty_sess.send_key("Tab")
             pty_sess.drain(idle_ms=120.0, max_s=0.8)
         assert pty_sess.screen.alt_screen_active is True
-        pty_sess.send_key("q")
-        rc = pty_sess.wait(timeout=5.0)
-        raw_text = pty_sess.raw_output.decode("utf-8", errors="replace")
-        assert rc == 0
-        assert "panicked at" not in raw_text
-        assert pty_sess.screen.exited_alt_screen_cleanly is True
-        assert pty_sess.screen.showed_cursor_cleanly is True
-        assert pty_sess.slave_termios_is_canonical_echo() is True
+        assert_tui_clean_exit(pty_sess)
 
 
 def test_f28_t2_rapid_key_burst_across_views(runner, tdl_bin: Path, sandbox) -> None:
@@ -517,14 +372,7 @@ def test_f28_t2_rapid_key_burst_across_views(runner, tdl_bin: Path, sandbox) -> 
         seed_m4_channels(cluster)
         bootstrap_authenticated_cluster(runner, cluster)
         env = make_clean_pty_env(sandbox, cluster.dc_map_env())
-        with PtySession(
-            [str(tdl_bin), "tui"],
-            env=env,
-            cwd=sandbox.workdir,
-            cols=90,
-            rows=26,
-        ) as pty_sess:
-            pty_sess.read_until(_TUI_READY_RE, timeout=10.0, on_screen=True)
+        with open_tui(tdl_bin, sandbox, env, cols=90, rows=26) as pty_sess:
             assert pty_sess.screen.alt_screen_active is True
             for key in (
                 "Tab",
@@ -559,14 +407,9 @@ def test_f28_t2_namespace_switch_keeps_tui_alive(
         for ns in ("default", "zzzz"):
             bootstrap_authenticated_cluster(runner, cluster, ns=ns)
         env = make_clean_pty_env(sandbox, cluster.dc_map_env())
-        with PtySession(
-            [str(tdl_bin), "tui", "--view", "accounts"],
-            env=env,
-            cwd=sandbox.workdir,
-            cols=100,
-            rows=30,
+        with open_tui(
+            tdl_bin, sandbox, env, "--view", "accounts", ready=re.compile(r"zzzz")
         ) as pty_sess:
-            pty_sess.read_until(re.compile(r"zzzz"), timeout=10.0, on_screen=True)
             pty_sess.drain(idle_ms=150.0, max_s=1.0)
             assert "default" in pty_sess.screen.text(), (
                 "Accounts view must list every namespace"
@@ -585,9 +428,5 @@ def test_f28_t2_namespace_switch_keeps_tui_alive(
                 "TUI process exited during namespace switch"
             )
             assert "ns:zzzz" in pty_sess.screen.text()
-            _assert_tui_frame_layout_intact(pty_sess, 30)
-            pty_sess.send_key("q")
-            rc = pty_sess.wait(timeout=5.0)
-            assert rc == 0
-            assert pty_sess.screen.exited_alt_screen_cleanly is True
-            assert pty_sess.slave_termios_is_canonical_echo() is True
+            assert_tui_frame(pty_sess)
+            assert_tui_clean_exit(pty_sess)

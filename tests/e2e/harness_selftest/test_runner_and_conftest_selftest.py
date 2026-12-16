@@ -7,19 +7,21 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 import pytest
 
 from conftest import _resolve_rust_binary
 from harness.cli import TdlRunner
 from harness.pty_driver import PtySession
+from helpers_cluster import ServeHandle
 from helpers_media import (
-    assert_tui_clean_exit,
     make_minimal_h264_mp4,
     make_minimal_jpeg,
     non_part_files,
     part_files,
 )
+from helpers_pty import assert_tui_clean_exit
 
 pytestmark = pytest.mark.selftest
 
@@ -92,11 +94,21 @@ def test_sandbox_non_hermetic_env_keeps_host_settings(sandbox, monkeypatch) -> N
     assert replaced["HTTPS_PROXY"] == "http://127.0.0.1:3128"
 
 
-def test_binary_resolution_rejects_wrapper_scripts(tmp_path: Path, monkeypatch) -> None:
-    wrapper = tmp_path / "tdln"
+@pytest.mark.parametrize("explicit", [False, True])
+def test_binary_resolution_rejects_wrapper_scripts(
+    tmp_path: Path, monkeypatch, explicit: bool
+) -> None:
+    monkeypatch.setattr("conftest.REPO_ROOT", tmp_path)
+    wrapper = (
+        tmp_path / "target" / "debug" / ("tdln.exe" if os.name == "nt" else "tdln")
+    )
+    wrapper.parent.mkdir(parents=True)
     wrapper.write_text('#!/bin/sh\nexec /usr/bin/true "$@"\n', encoding="utf-8")
     os.chmod(wrapper, 0o755)
-    monkeypatch.setenv("TDLN_BIN", str(wrapper))
+    if explicit:
+        monkeypatch.setenv("TDLN_BIN", str(wrapper))
+    else:
+        monkeypatch.delenv("TDLN_BIN", raising=False)
     with pytest.raises(pytest.fail.Exception, match="not a compiled executable"):
         _resolve_rust_binary("TDLN_BIN", "tdln")
 
@@ -104,74 +116,99 @@ def test_binary_resolution_rejects_wrapper_scripts(tmp_path: Path, monkeypatch) 
     assert _resolve_rust_binary("TDLN_BIN", "tdln") == Path(sys.executable).resolve()
 
 
-def test_tdl_runner_json_jsonl_and_spawn_kill_cleanup(sandbox, tmp_path: Path) -> None:
-    # Small Python script acting as a CLI executable
-    fake_cli = tmp_path / "fake_tdl.py"
-    fake_cli.write_text(
-        "#!/usr/bin/env python3\n"
-        "import json, os, subprocess, sys, time\n"
-        "from pathlib import Path\n"
-        "cmd = sys.argv[1] if len(sys.argv) > 1 else ''\n"
-        "if cmd == 'json':\n"
-        "    print(json.dumps({'ok': True, 'home': os.environ['HOME']}))\n"
-        "elif cmd == 'jsonl':\n"
-        "    print(json.dumps({'step': 1}))\n"
-        "    print(json.dumps({'step': 2}))\n"
-        "elif cmd == 'fail2':\n"
-        "    sys.stderr.write('boom\\n')\n"
-        "    sys.exit(2)\n"
-        "elif cmd == 'sleep':\n"
-        "    time.sleep(60)\n"
-        "elif cmd == 'tree_sleep':\n"
-        "    child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
-        "    Path(os.environ['TDLN_TREE_CHILD_PID']).write_text(str(child.pid))\n"
-        "    time.sleep(60)\n"
-        "elif cmd == 'stdin':\n"
-        "    print(repr(sys.stdin.read()))\n",
-        encoding="utf-8",
-    )
-    os.chmod(fake_cli, 0o755)
+@pytest.mark.parametrize("error", [OSError, KeyboardInterrupt])
+def test_serve_setup_failure_collects_child(error) -> None:
+    runner = Mock(spec=TdlRunner)
+    serve = ServeHandle(runner, [], port=1234)
+    with (
+        patch("helpers_cluster.os.set_blocking", side_effect=[error, None, None]),
+        pytest.raises(error),
+        serve,
+    ):
+        pytest.fail("setup unexpectedly succeeded")
+    runner.collect.assert_called_once()
+    assert serve.proc is None
 
-    with TdlRunner(fake_cli, sandbox) as r:
-        res_json = r.run(["json"]).assert_ok()
-        assert res_json.json() == {"ok": True, "home": str(sandbox.home)}
 
-        res_jsonl = r.run(["jsonl"]).assert_ok()
-        assert res_jsonl.jsonl() == [{"step": 1}, {"step": 2}]
+def test_tdl_runner_streams_and_exit_status(sandbox) -> None:
+    with TdlRunner(Path(sys.executable), sandbox) as runner:
+        code = "import json, os; print(json.dumps({'ok': True, 'home': os.environ['HOME']}))"
+        assert runner.run(["-c", code]).assert_ok().json() == {
+            "ok": True,
+            "home": str(sandbox.home),
+        }
+        lines = runner.run(["-c", """print('{"step":1}'); print('{"step":2}')"""])
+        assert lines.assert_ok().jsonl() == [{"step": 1}, {"step": 2}]
+        fail = runner.run(
+            ["-c", "import sys; print('boom', file=sys.stderr); sys.exit(2)"]
+        )
+        assert "boom" in fail.assert_exit(2).stderr
 
-        res_fail = r.run(["fail2"]).assert_exit(2)
-        assert "boom" in res_fail.stderr
+        # Unspecified stdin must not inherit the caller's terminal.
+        read = ["-c", "import sys; print(repr(sys.stdin.read()))"]
+        assert runner.run(read, timeout=10).assert_ok().stdout == "''\n"
+        assert runner.run(read, input_text="hi").assert_ok().stdout == "'hi'\n"
 
-        # Without input_text the child reads an empty stdin, never the caller's terminal.
-        assert r.run(["stdin"], timeout=10.0).assert_ok().stdout == "''\n"
-        assert r.run(["stdin"], input_text="hi").assert_ok().stdout == "'hi'\n"
 
-        if os.name == "posix":
-            child_pid_file = tmp_path / "tree_child.pid"
-            with pytest.raises(subprocess.TimeoutExpired):
-                r.run(
-                    ["tree_sleep"],
-                    env={"TDLN_TREE_CHILD_PID": str(child_pid_file)},
-                    timeout=1.0,
-                )
-            child_pid = int(child_pid_file.read_text(encoding="utf-8"))
-            deadline = time.monotonic() + 5.0
-            while time.monotonic() < deadline:
-                try:
-                    os.kill(child_pid, 0)
-                except ProcessLookupError:
-                    break
-                time.sleep(0.05)
-            else:
-                pytest.fail(f"timed-out CLI left descendant {child_pid} running")
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process groups")
+def test_tdl_runner_timeout_reaps_descendants(sandbox, tmp_path: Path) -> None:
+    child_pid_file = tmp_path / "tree_child.pid"
+    spawn_child = """
+import subprocess, sys, time
+from pathlib import Path
+child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
+Path(sys.argv[1]).write_text(str(child.pid))
+time.sleep(60)
+"""
+    with (
+        TdlRunner(Path(sys.executable), sandbox) as runner,
+        pytest.raises(subprocess.TimeoutExpired),
+    ):
+        runner.run(["-c", spawn_child, str(child_pid_file)], timeout=1.0)
+    child_pid = int(child_pid_file.read_text(encoding="utf-8"))
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            os.kill(child_pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.05)
+    pytest.fail(f"timed-out CLI left descendant {child_pid} running")
 
-        proc = r.spawn(["sleep"])
+
+@pytest.mark.parametrize("error", [OSError, KeyboardInterrupt])
+def test_tdl_runner_interrupted_communication_reaps_child(sandbox, error) -> None:
+    children = []
+
+    def interrupt(proc, *args, **kwargs):
+        children.append(proc)
+        raise error()
+
+    try:
+        with TdlRunner(Path(sys.executable), sandbox) as runner:
+            with (
+                patch.object(subprocess.Popen, "communicate", interrupt),
+                pytest.raises(error),
+            ):
+                runner.run(["-c", "import time; time.sleep(60)"])
+            child = children[0]
+            assert child.poll() is not None
+            assert child.stdout.closed and child.stderr.closed
+    finally:
+        for proc in children:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=3)
+
+
+def test_tdl_runner_explicit_and_context_cleanup(sandbox) -> None:
+    sleep = ["-c", "import time; time.sleep(60)"]
+    with TdlRunner(Path(sys.executable), sandbox) as runner:
+        proc = runner.spawn(sleep)
         assert proc.poll() is None
-        killed = r.kill_and_collect(proc, sig=signal.SIGKILL, timeout=5.0)
+        killed = runner.collect(proc, sig=signal.SIGKILL, timeout=5)
         assert killed.returncode != 0
-
-        # Spawn another process and verify cleanup() reaps it cleanly
-        leaked = r.spawn(["sleep"])
+        leaked = runner.spawn(sleep)
         assert leaked.poll() is None
     assert leaked.poll() is not None
 
@@ -215,9 +252,7 @@ def test_live_telegram_marker_reports_not_run_blocked(tmp_path: Path) -> None:
     assert "LIVE_TELEGRAM: Not Run / Blocked (1 test(s))" in proc.stdout
 
 
-def test_helpers_media_generators_part_filters_and_tui_exit(
-    sandbox, tmp_path: Path
-) -> None:
+def test_media_generators() -> None:
     j1 = make_minimal_jpeg(1)
     j2 = make_minimal_jpeg(2)
     assert j1.startswith(b"\xff\xd8") and j1.endswith(b"\xff\xd9")
@@ -227,6 +262,8 @@ def test_helpers_media_generators_part_filters_and_tui_exit(
     assert b"ftyp" in mp4[:16]
     assert b"moov" in mp4 and b"mdat" in mp4
 
+
+def test_part_filters(tmp_path: Path) -> None:
     sub = tmp_path / "nested"
     sub.mkdir()
     (tmp_path / "done.bin").write_bytes(b"ok")
@@ -237,6 +274,8 @@ def test_helpers_media_generators_part_filters_and_tui_exit(
     assert [p.name for p in non_part_files(tmp_path, recursive=False)] == ["done.bin"]
     assert [p.name for p in part_files(tmp_path)] == ["wip2.bin.tmp", "wip.bin.part"]
 
+
+def test_tui_clean_exit(sandbox) -> None:
     tui_script = (
         "import sys, termios, tty\n"
         "fd = sys.stdin.fileno()\n"

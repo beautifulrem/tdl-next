@@ -2,13 +2,8 @@ from __future__ import annotations
 
 import struct
 from pathlib import Path
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from harness.pty_driver import PtySession
 
 __all__ = [
-    "assert_tui_clean_exit",
     "make_minimal_h264_mp4",
     "make_minimal_jpeg",
     "non_part_files",
@@ -124,34 +119,20 @@ def make_minimal_h264_mp4() -> bytes:
     return _assemble(mdat_offset)
 
 
-def non_part_files(directory: Path, *, recursive: bool = True) -> list[Path]:
-    """Return sorted regular finalized files under `directory` (excluding `.part`/`.tmp`)."""
+def _transfer_files(directory: Path, recursive: bool, *, staging: bool) -> list[Path]:
     if not directory.exists():
         return []
-    it = directory.rglob("*") if recursive else directory.iterdir()
+    paths = directory.rglob("*") if recursive else directory.iterdir()
     return sorted(
-        p for p in it if p.is_file() and not p.name.endswith((".part", ".tmp"))
+        p
+        for p in paths
+        if p.is_file() and p.name.endswith((".part", ".tmp")) == staging
     )
 
 
+def non_part_files(directory: Path, *, recursive: bool = True) -> list[Path]:
+    return _transfer_files(directory, recursive, staging=False)
+
+
 def part_files(directory: Path, *, recursive: bool = True) -> list[Path]:
-    """Return sorted `.part`/`.tmp` staging files under `directory`."""
-    if not directory.exists():
-        return []
-    it = directory.rglob("*") if recursive else directory.iterdir()
-    return sorted(p for p in it if p.is_file() and p.name.endswith((".part", ".tmp")))
-
-
-def assert_tui_clean_exit(
-    pty_sess: PtySession,
-    *,
-    key: str = "q",
-    timeout: float = 5.0,
-) -> None:
-    """Send quit key to an active TUI PTY session and assert clean alt-screen/cursor/termios restore."""
-    pty_sess.send_key(key)
-    rc = pty_sess.wait(timeout=timeout)
-    assert rc == 0, f"Expected TUI exit code 0, got {rc}"
-    assert pty_sess.screen.exited_alt_screen_cleanly is True
-    assert pty_sess.screen.showed_cursor_cleanly is True
-    assert pty_sess.slave_termios_is_canonical_echo() is True
+    return _transfer_files(directory, recursive, staging=True)

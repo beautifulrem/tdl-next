@@ -9,11 +9,10 @@ import pytest
 from harness.fixtures import write_media_file
 from harness.mock_dc_client import MockNtpServer, MockSocks5Server, MultiDcMockCluster
 from helpers_cluster import (
+    assert_file_hashes,
     bootstrap_authenticated_cluster,
-    reassemble_uploaded_parts,
     seed_file,
-    sha256_bytes,
-    sha256_file,
+    uploaded_hashes,
 )
 from helpers_media import non_part_files
 
@@ -87,7 +86,7 @@ def test_t4_s12_socks5_auth_ntp_skew_and_tcp_rst_resilience_dl_and_up(
 
         dl_files = non_part_files(dl_dir)
         assert len(dl_files) == 2
-        assert {sha256_file(p) for p in dl_files} == {dl_sha_1, dl_sha_2}
+        assert_file_hashes(dl_files, [dl_sha_1, dl_sha_2])
         assert ("proxyu", "proxyp", True) in socks.auth_attempts
         assert len(socks.accepted_targets) >= 1
         assert len(ntp.requests_received) >= 1
@@ -126,9 +125,5 @@ def test_t4_s12_socks5_auth_ntp_skew_and_tcp_rst_resilience_dl_and_up(
             "upload.saveFilePart" in h and "tcp_reset" in h
             for h in cluster.faults.triggered_history
         )
-        uploaded_shas = {
-            sha256_bytes(reassemble_uploaded_parts(cluster, fid))
-            for fid in cluster.state.uploaded_parts
-        }
-        assert uploaded_shas == {up_sha_a, up_sha_b}
+        assert uploaded_hashes(cluster) == sorted([up_sha_a, up_sha_b])
         assert len(cluster.state.sent_media) == 2

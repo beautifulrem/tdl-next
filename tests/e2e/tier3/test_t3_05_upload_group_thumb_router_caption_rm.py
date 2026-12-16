@@ -9,10 +9,11 @@ import pytest
 from harness.fixtures import write_media_file
 from harness.mock_dc_client import FaultRule, MultiDcMockCluster
 from helpers_cluster import (
+    authenticated_cluster,
     bootstrap_authenticated_cluster,
-    reassemble_uploaded_parts,
     sha256_bytes,
     sha256_file,
+    uploaded_hashes,
 )
 from helpers_media import make_minimal_h264_mp4, make_minimal_jpeg
 from helpers_pty import seed_m4_channels
@@ -32,101 +33,50 @@ def test_t3_upload_group_album_thumb_mp4_photo_topic_caption_rm(
     pkg_dir = sandbox.workdir / "upload_pkg"
     pkg_dir.mkdir(parents=True, exist_ok=True)
 
-    img1 = pkg_dir / "img1.jpg"
-    img2 = pkg_dir / "img2.jpg"
-    mp4 = pkg_dir / "clip.mp4"
-    thumb = pkg_dir / "clip.thumb"
-
-    img1_bytes = make_minimal_jpeg(1)
-    img2_bytes = make_minimal_jpeg(2)
-    mp4_bytes = make_minimal_h264_mp4()
-    thumb_bytes = make_minimal_jpeg(99)
-
-    img1.write_bytes(img1_bytes)
-    img2.write_bytes(img2_bytes)
-    mp4.write_bytes(mp4_bytes)
-    thumb.write_bytes(thumb_bytes)
-
-    expected_shas = {
-        sha256_bytes(img1_bytes),
-        sha256_bytes(img2_bytes),
-        sha256_bytes(mp4_bytes),
-        sha256_bytes(thumb_bytes),
+    media = {
+        "img1.jpg": make_minimal_jpeg(1),
+        "img2.jpg": make_minimal_jpeg(2),
+        "clip.mp4": make_minimal_h264_mp4(),
+        "clip.thumb": make_minimal_jpeg(99),
     }
+    for name, data in media.items():
+        (pkg_dir / name).write_bytes(data)
 
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster)
-        cluster.state.audit_log.clear()
-
-        runner.run(
-            [
-                "up",
-                "-p",
-                str(pkg_dir),
-                "-i",
-                "mp4",
-                "--photo",
-                "--rm",
-                "-c",
-                "testchannel",
-                "--topic",
-                "7",
-                "--caption",
-                "CLIP video/mp4",
-            ],
-            env=env,
-            timeout=25.0,
-            check=True,
-        )
-        runner.run(
-            [
-                "up",
-                "-p",
-                str(pkg_dir),
-                "-i",
-                "jpg",
-                "--group",
-                "--photo",
-                "--rm",
-                "-c",
-                "testchannel",
-                "--caption",
-                "IMG1 image/jpeg",
-            ],
-            env=env,
-            timeout=25.0,
-            check=True,
-        )
-
-        assert cluster.state.sent_media, "Expected sendMedia/sendMultiMedia RPCs"
-        assert any(
-            m["rpc"] == "messages.sendMultiMedia" for m in cluster.state.sent_media
-        )
-        mp4_sends = [
-            m
-            for m in cluster.state.sent_media
-            if m.get("reply_to_top_id") == 7 or m.get("reply_to_msg_id") == 7
-        ]
-        assert mp4_sends, (
-            f"Expected MP4 routed to Thread 7, got {cluster.state.sent_media}"
-        )
-
-        all_captions = " ".join(
-            [str(m.get("caption", "")) for m in cluster.state.sent_media]
-            + [c for m in cluster.state.sent_media for c in m.get("captions", [])]
-        )
-        assert "CLIP video/mp4" in all_captions and "IMG1 image/jpeg" in all_captions
-
-        uploaded_shas = {
-            sha256_bytes(reassemble_uploaded_parts(cluster, fid))
-            for fid in cluster.state.uploaded_parts
-        }
-        assert uploaded_shas == expected_shas
-
-        for local_file in (img1, img2, mp4, thumb):
-            assert not local_file.exists(), (
-                f"Expected {local_file.name} removed after confirmed send"
+    with authenticated_cluster(runner) as (cluster, env):
+        for ext, options, caption in (
+            ("mp4", ["--topic", "7"], "CLIP video/mp4"),
+            ("jpg", ["--group"], "IMG1 image/jpeg"),
+        ):
+            runner.run(
+                [
+                    "up",
+                    "-p",
+                    str(pkg_dir),
+                    "-i",
+                    ext,
+                    "--photo",
+                    "--rm",
+                    "-c",
+                    "testchannel",
+                    *options,
+                    "--caption",
+                    caption,
+                ],
+                env=env,
+                timeout=25,
+                check=True,
             )
+
+        video, album = cluster.state.sent_media
+        assert video["rpc"] == "messages.sendMedia"
+        assert video["reply_to_msg_id"] == 7
+        assert video["has_thumb"] and video["has_video_meta"]
+        assert video["caption"] == "CLIP video/mp4"
+        assert album["rpc"] == "messages.sendMultiMedia"
+        assert "IMG1 image/jpeg" in album["captions"]
+        assert uploaded_hashes(cluster) == sorted(map(sha256_bytes, media.values()))
+        for name in media:
+            assert not (pkg_dir / name).exists()
 
 
 def test_t3_upload_rm_preserves_files_and_thumbs_on_send_failure(
@@ -137,20 +87,15 @@ def test_t3_upload_rm_preserves_files_and_thumbs_on_send_failure(
     pkg_dir = sandbox.workdir / "fail_pkg"
     pkg_dir.mkdir(parents=True, exist_ok=True)
 
-    img1 = pkg_dir / "img1.jpg"
-    mp4 = pkg_dir / "clip.mp4"
-    thumb = pkg_dir / "clip.thumb"
+    media = {
+        "img1.jpg": make_minimal_jpeg(10),
+        "clip.mp4": make_minimal_h264_mp4(),
+        "clip.thumb": make_minimal_jpeg(11),
+    }
+    for name, data in media.items():
+        (pkg_dir / name).write_bytes(data)
 
-    img1.write_bytes(make_minimal_jpeg(10))
-    mp4.write_bytes(make_minimal_h264_mp4())
-    thumb.write_bytes(make_minimal_jpeg(11))
-
-    sha_img1 = sha256_file(img1)
-    sha_mp4 = sha256_file(mp4)
-    sha_thumb = sha256_file(thumb)
-
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster)
+    with authenticated_cluster(runner) as (cluster, env):
         for rpc in ("messages.sendMultiMedia", "messages.sendMedia"):
             cluster.faults.add_rule(
                 FaultRule(
@@ -178,9 +123,10 @@ def test_t3_upload_rm_preserves_files_and_thumbs_on_send_failure(
             timeout=20.0,
         )
         assert res.returncode != 0
-        assert img1.is_file() and sha256_file(img1) == sha_img1
-        assert mp4.is_file() and sha256_file(mp4) == sha_mp4
-        assert thumb.is_file() and sha256_file(thumb) == sha_thumb
+        assert any("RPC_CALL_FAIL" in item for item in cluster.faults.triggered_history)
+        assert not cluster.state.sent_media
+        for name, data in media.items():
+            assert (pkg_dir / name).read_bytes() == data
 
 
 def test_t3_upload_thumb_sidecar_not_uploaded_standalone_and_ext_filter_routing(
@@ -209,45 +155,18 @@ def test_t3_upload_thumb_sidecar_not_uploaded_standalone_and_ext_filter_routing(
         seed_m4_channels(cluster)
         env = bootstrap_authenticated_cluster(runner, cluster)
 
-        runner.run(
-            [
-                "up",
-                "-p",
-                str(pkg_dir),
-                "-i",
-                "jpg",
-                "-c",
-                "testchannel",
-            ],
-            env=env,
-            timeout=25.0,
-            check=True,
-        )
-        runner.run(
-            [
-                "up",
-                "-p",
-                str(pkg_dir),
-                "-i",
-                "mp4",
-                "-c",
-                "cjkchannel",
-            ],
-            env=env,
-            timeout=25.0,
-            check=True,
-        )
+        for ext, channel in [("jpg", "testchannel"), ("mp4", "cjkchannel")]:
+            runner.run(
+                ["up", "-p", str(pkg_dir), "-i", ext, "-c", channel],
+                env=env,
+                timeout=25,
+                check=True,
+            )
 
-        assert len(cluster.state.sent_media) == 2
-        peer_ids = {m["peer_id"] for m in cluster.state.sent_media}
-        assert peer_ids == {2001, 2002}, (
-            f"Expected routing to 2001 & 2002, got {cluster.state.sent_media}"
-        )
-
-        uploaded_shas = {
-            sha256_bytes(reassemble_uploaded_parts(cluster, fid))
-            for fid in cluster.state.uploaded_parts
-        }
-        assert sha256_bytes(jpg_bytes) in uploaded_shas
-        assert sha256_bytes(mp4_bytes) in uploaded_shas
-        assert skip_sha not in uploaded_shas
+        image, video = cluster.state.sent_media
+        assert (image["peer_id"], video["peer_id"]) == (2001, 2002)
+        assert image["has_thumb"] and not video["has_thumb"]
+        hashes = uploaded_hashes(cluster)
+        assert hashes == sorted(map(sha256_bytes, (jpg_bytes, mp4_bytes, thumb_bytes)))
+        assert skip_sha not in hashes
+        assert sha256_file(skip_path) == skip_sha

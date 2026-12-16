@@ -14,9 +14,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Any, Self
 
+from harness._mock_dc_faults import FaultInjector, FaultRule
 from harness._mock_dc_models import (
-    FaultInjector,
-    FaultRule,
     MockChannel,
     MockFile,
     MockForumTopic,
@@ -133,42 +132,34 @@ class MultiDcMockCluster:
             if reuse is None
             else bool(reuse)
         )
-        self._leased_daemon: _PooledMockDaemon | None = None
-        self._proc: subprocess.Popen[bytes] | None = None
-        self._http: _ControlHttpClient | None = None
+        self._daemon: _PooledMockDaemon | None = None
         self._state: _MockClusterState | None = None
-        self._dc1_endpoint = ""
-        self._public_key_pem = ""
-        self._cdn_public_key_pem = ""
-        self._control_url = ""
 
     @property
     def host(self) -> str:
         return self._host
 
     @property
-    def control_url(self) -> str:
-        if not self._control_url:
+    def _active(self) -> _PooledMockDaemon:
+        if self._daemon is None:
             raise RuntimeError("MultiDcMockCluster has not been started")
-        return self._control_url
+        return self._daemon
+
+    @property
+    def control_url(self) -> str:
+        return self._active.control_url
 
     @property
     def dc1_endpoint(self) -> str:
-        if not self._dc1_endpoint:
-            raise RuntimeError("MultiDcMockCluster has not been started")
-        return self._dc1_endpoint
+        return self._active.dc1_endpoint
 
     @property
     def public_key_pem(self) -> str:
-        if not self._public_key_pem:
-            raise RuntimeError("MultiDcMockCluster has not been started")
-        return self._public_key_pem
+        return self._active.public_key_pem
 
     @property
     def cdn_public_key_pem(self) -> str:
-        if not self._cdn_public_key_pem:
-            raise RuntimeError("MultiDcMockCluster has not been started")
-        return self._cdn_public_key_pem
+        return self._active.cdn_public_key_pem
 
     @property
     def state(self) -> _MockClusterState:
@@ -187,20 +178,15 @@ class MultiDcMockCluster:
             "TDLN_TEST_CDN_PUBKEY": self.cdn_public_key_pem,
         }
 
-    def _attach_daemon(self, daemon: _PooledMockDaemon, *, leased: bool) -> None:
-        self._leased_daemon = daemon if leased else None
-        self._proc = daemon.proc
-        self._control_url = daemon.control_url
-        self._dc1_endpoint = daemon.dc1_endpoint
-        self._public_key_pem = daemon.public_key_pem
-        self._cdn_public_key_pem = daemon.cdn_public_key_pem
-        self._http = daemon.http
+    def _attach_daemon(self, daemon: _PooledMockDaemon) -> None:
         self._state = _MockClusterState(daemon.http, daemon.dc_ports)
-        self._state._populate_local_defaults()
+        self._daemon = daemon
 
     def start(self, *, startup_timeout: float = 10.0) -> Self:
-        if self._proc is not None:
-            return self
+        if self._daemon is not None:
+            if self._daemon.proc.poll() is None:
+                return self
+            self.stop()
 
         bin_path = resolve_mock_dc_bin(self._binary_path)
         if self._reuse:
@@ -213,14 +199,16 @@ class MultiDcMockCluster:
                             break
                 if candidate is None:
                     break
-                if candidate.proc.poll() is None:
-                    try:
+                try:
+                    if candidate.proc.poll() is None:
                         candidate.http.post("/v1/reset", {}, timeout=5.0)
-                        self._attach_daemon(candidate, leased=True)
+                        self._attach_daemon(candidate)
                         return self
-                    except (OSError, RuntimeError):
-                        pass
-                _terminate_proc(candidate.proc)
+                except (OSError, RuntimeError):
+                    pass
+                finally:
+                    if self._daemon is None:
+                        _terminate_proc(candidate.proc)
 
         control_host = (
             f"[{self._host}]"
@@ -240,8 +228,6 @@ class MultiDcMockCluster:
                 stderr=stderr_file,
                 start_new_session=True,
             )
-            self._proc = proc
-
             try:
                 handshake = self._read_startup_handshake(
                     proc, stderr_file=stderr_file, timeout=startup_timeout
@@ -270,11 +256,11 @@ class MultiDcMockCluster:
                     dc_ports=dc_ports,
                     http=http,
                 )
-                self._attach_daemon(daemon, leased=self._reuse)
+                self._attach_daemon(daemon)
                 return self
-            except Exception:
-                self.stop()
-                raise
+            finally:
+                if self._daemon is None:
+                    _terminate_proc(proc)
 
     @staticmethod
     def _read_startup_handshake(
@@ -347,39 +333,29 @@ class MultiDcMockCluster:
     def stop(self) -> None:
         if self._state is not None:
             self._state._detach_models()
-        leased = self._leased_daemon
-        self._leased_daemon = None
-        proc = self._proc
-        self._proc = None
-        self._http = None
+        daemon = self._daemon
+        self._daemon = None
         self._state = None
-        if leased is not None and proc is not None and proc.poll() is None:
-            with _POOL_LOCK:
-                _IDLE_DAEMONS.append(leased)
+        if daemon is None:
             return
-        if proc is not None:
-            _terminate_proc(proc)
+        if self._reuse and daemon.proc.poll() is None:
+            with _POOL_LOCK:
+                _IDLE_DAEMONS.append(daemon)
+        else:
+            _terminate_proc(daemon.proc)
 
     def reset(self) -> None:
-        if self._http is None or self._state is None:
-            raise RuntimeError("MultiDcMockCluster has not been started")
-        self._http.post("/v1/reset", {})
-        self._state._reset_local_and_seed_defaults()
+        self._active.http.post("/v1/reset", {})
+        self.state._reset_local_and_seed_defaults()
 
     def clear_audit(self) -> None:
-        if self._http is None:
-            raise RuntimeError("MultiDcMockCluster has not been started")
-        self._http.post("/v1/audit/clear", {})
+        self._active.http.post("/v1/audit/clear", {})
 
     def clear_sent(self) -> None:
-        if self._http is None:
-            raise RuntimeError("MultiDcMockCluster has not been started")
-        self._http.post("/v1/sent/clear", {})
+        self._active.http.post("/v1/sent/clear", {})
 
     def clear_uploaded(self) -> None:
-        if self._http is None:
-            raise RuntimeError("MultiDcMockCluster has not been started")
-        self._http.post("/v1/uploaded/clear", {})
+        self._active.http.post("/v1/uploaded/clear", {})
 
     def seed_auth_key(
         self,
@@ -429,19 +405,9 @@ atexit.register(shutdown_mock_dc_pool)
 def _get_shared_net_http() -> _ControlHttpClient:
     global _SHARED_NET_CLUSTER
     with _SHARED_NET_LOCK:
-        if (
-            _SHARED_NET_CLUSTER is None
-            or _SHARED_NET_CLUSTER._proc is None
-            or _SHARED_NET_CLUSTER._proc.poll() is not None
-            or _SHARED_NET_CLUSTER._http is None
-        ):
-            if _SHARED_NET_CLUSTER is not None:
-                _SHARED_NET_CLUSTER.stop()
-            cluster = MultiDcMockCluster(reuse=False)
-            cluster.start()
-            _SHARED_NET_CLUSTER = cluster
-        assert _SHARED_NET_CLUSTER._http is not None
-        return _SHARED_NET_CLUSTER._http
+        if _SHARED_NET_CLUSTER is None:
+            _SHARED_NET_CLUSTER = MultiDcMockCluster(reuse=False)
+        return _SHARED_NET_CLUSTER.start()._active.http
 
 
 register_net_http_provider(_get_shared_net_http)

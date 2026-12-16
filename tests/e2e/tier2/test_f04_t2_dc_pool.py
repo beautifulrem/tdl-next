@@ -5,8 +5,12 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from harness.mock_dc_client import FaultRule, MultiDcMockCluster
-from helpers_cluster import bootstrap_authenticated_cluster, seed_file, sha256_file
+from harness.mock_dc_client import FaultRule
+from helpers_cluster import (
+    authenticated_cluster,
+    download_seeded_file,
+    seed_file,
+)
 from helpers_media import non_part_files
 from helpers_pty import wait_for_cluster_rpc
 
@@ -24,8 +28,7 @@ def test_f04_t2_takeout_init_error_no_deadlock(
     out_dir = sandbox.workdir / "out"
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster)
+    with authenticated_cluster(runner) as (cluster, env):
         seed_file(
             cluster,
             file_id=4101,
@@ -50,19 +53,18 @@ def test_f04_t2_takeout_init_error_no_deadlock(
             timeout=15.0,
         )
 
-        assert res.returncode != 0
+        res.assert_exit(2)
+        assert "TAKEOUT_INVALID" in res.stderr
+        assert any(
+            "TAKEOUT_INVALID" in event for event in cluster.faults.triggered_history
+        )
         assert not non_part_files(out_dir, recursive=False)
 
 
-def test_f04_t2_pool_1_still_isolates_rpc_from_media(
-    runner: TdlRunner, sandbox: Sandbox
-) -> None:
+def test_f04_t2_pool_1_still_isolates_rpc_from_media(runner: TdlRunner) -> None:
     """Even with --pool 1, media transfers use an isolated media session_id separate from RPC."""
-    out_dir = sandbox.workdir / "out"
-    out_dir.mkdir(parents=True, exist_ok=True)
 
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster)
+    with authenticated_cluster(runner) as (cluster, env):
         _, expected_sha = seed_file(
             cluster,
             file_id=4102,
@@ -71,27 +73,9 @@ def test_f04_t2_pool_1_still_isolates_rpc_from_media(
             seed=102,
             file_name="pool1.bin",
         )
-        cluster.state.audit_log.clear()
+        cluster.clear_audit()
 
-        runner.run(
-            [
-                "dl",
-                "-u",
-                "https://t.me/c/2001/11",
-                "-d",
-                str(out_dir),
-                "--pool",
-                "1",
-                "-t",
-                "1",
-            ],
-            env=env,
-            check=True,
-        )
-
-        files = non_part_files(out_dir, recursive=False)
-        assert len(files) == 1
-        assert sha256_file(files[0]) == expected_sha
+        download_seeded_file(runner, env, expected_sha, "--pool", "1", "-t", "1")
         assert len(cluster.state.media_session_ids(dc_id=2)) == 1
         assert cluster.state.has_isolated_media_sessions()
 
@@ -113,15 +97,10 @@ def test_f04_t2_pool_zero_clamped_or_rejected_safely(
     assert "pool_size" in combined
 
 
-def test_f04_t2_mid_transfer_tcp_reset_recovers_lane(
-    runner: TdlRunner, sandbox: Sandbox
-) -> None:
+def test_f04_t2_mid_transfer_tcp_reset_recovers_lane(runner: TdlRunner) -> None:
     """A mid-transfer TCP reset on a media lane triggers reconnect/re-acquire and succeeds."""
-    out_dir = sandbox.workdir / "out"
-    out_dir.mkdir(parents=True, exist_ok=True)
 
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster)
+    with authenticated_cluster(runner) as (cluster, env):
         _, expected_sha = seed_file(
             cluster,
             file_id=4104,
@@ -132,25 +111,7 @@ def test_f04_t2_mid_transfer_tcp_reset_recovers_lane(
         )
         cluster.faults.inject_tcp_reset("upload.getFile", dc_id=2, times=1)
 
-        runner.run(
-            [
-                "dl",
-                "-u",
-                "https://t.me/c/2001/11",
-                "-d",
-                str(out_dir),
-                "--pool",
-                "2",
-                "-t",
-                "2",
-            ],
-            env=env,
-            check=True,
-        )
-
-        files = non_part_files(out_dir, recursive=False)
-        assert len(files) == 1
-        assert sha256_file(files[0]) == expected_sha
+        download_seeded_file(runner, env, expected_sha, "--pool", "2", "-t", "2")
         assert any("tcp_reset" in item for item in cluster.faults.triggered_history)
 
 
@@ -161,8 +122,7 @@ def test_f04_t2_cancellation_via_sigint_leaves_no_orphan_or_deadlock(
     out_dir = sandbox.workdir / "out"
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster)
+    with authenticated_cluster(runner) as (cluster, env):
         seed_file(
             cluster,
             file_id=4105,
@@ -174,7 +134,7 @@ def test_f04_t2_cancellation_via_sigint_leaves_no_orphan_or_deadlock(
         cluster.faults.inject_stall(
             "upload.getFile", stall_seconds=10.0, dc_id=2, times=4
         )
-        cluster.state.audit_log.clear()
+        cluster.clear_audit()
 
         proc = runner.spawn(
             ["dl", "-u", "https://t.me/c/2001/11", "-d", str(out_dir), "--pool", "2"],
@@ -185,7 +145,7 @@ def test_f04_t2_cancellation_via_sigint_leaves_no_orphan_or_deadlock(
         )
         assert proc.poll() is None, f"Process exited prematurely with {proc.returncode}"
 
-        res = runner.kill_and_collect(proc, sig=signal.SIGINT, timeout=5.0)
+        res = runner.collect(proc, sig=signal.SIGINT, timeout=5.0)
         assert res.returncode == 130, (
             f"Expected SIGINT exit 130, got {res.returncode}:\n{res.stderr}"
         )

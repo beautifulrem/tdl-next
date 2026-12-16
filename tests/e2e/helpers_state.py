@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 import os
+import signal
 import sqlite3
 import time
 from collections.abc import Sequence
@@ -13,19 +15,24 @@ from harness.fixtures import (
     TdataAccount,
     write_tdata,
 )
-from harness.mock_dc_client import MockMessage, MultiDcMockCluster
-from helpers_cluster import seed_file
+from harness.mock_dc_client import MultiDcMockCluster
 from helpers_media import part_files
 
 if TYPE_CHECKING:
     from conftest import Sandbox
+    from harness.cli import TdlRunner
 
 __all__ = [
+    "assert_healthy_databases",
     "assert_mode_secure",
     "assert_no_secrets_in_tree",
+    "assert_storage_modes",
+    "backup_namespaces",
     "find_sqlite_dbs",
     "inspect_sqlite_wal_and_integrity",
-    "seed_mock_media",
+    "interrupt_download_after_commit",
+    "storage_files",
+    "tdln_db",
     "wait_chunks_committed",
     "write_corrupted_tdata",
     "write_custom_zstd_backup",
@@ -87,6 +94,38 @@ def assert_mode_secure(
             )
 
 
+def storage_files(sandbox: Sandbox) -> list[Path]:
+    roots = (
+        sandbox.xdg_data,
+        sandbox.xdg_config,
+        sandbox.xdg_state,
+        sandbox.home / ".tdl-next",
+    )
+    return sorted(
+        {
+            path
+            for root in roots
+            for path in root.rglob("*")
+            if not path.is_symlink() and path.is_file()
+        }
+    )
+
+
+def assert_storage_modes(sandbox: Sandbox) -> None:
+    dbs = find_sqlite_dbs(sandbox)
+    assert dbs, "Expected a database after login"
+    for path in sorted(set(dbs).union(storage_files(sandbox))):
+        assert_mode_secure(path)
+
+
+def assert_healthy_databases(sandbox: Sandbox) -> None:
+    dbs = find_sqlite_dbs(sandbox)
+    assert dbs, "Expected a database in the test sandbox"
+    for db in dbs:
+        assert_mode_secure(db)
+        assert inspect_sqlite_wal_and_integrity(db) == ("wal", "ok"), db
+
+
 def find_sqlite_dbs(sandbox: Sandbox) -> list[Path]:
     """Discover SQLite database files across all sandbox storage locations."""
     roots = (
@@ -120,6 +159,12 @@ def find_sqlite_dbs(sandbox: Sandbox) -> list[Path]:
                 seen.add(resolved)
                 found.append(path)
     return sorted(found)
+
+
+def tdln_db(sandbox: Sandbox) -> Path:
+    """Require exactly one application database in the sandbox."""
+    (db,) = [p for p in find_sqlite_dbs(sandbox) if p.name == "tdln.sqlite"]
+    return db
 
 
 def _sqlite_read_only_uri(db_path: Path) -> str:
@@ -193,6 +238,36 @@ def wait_chunks_committed(
         time.sleep(0.02)
 
 
+def interrupt_download_after_commit(
+    runner: TdlRunner,
+    cluster: MultiDcMockCluster,
+    args: Sequence[str],
+    env: dict[str, str],
+    out_dir: Path,
+    *,
+    min_bytes: int = 1,
+    rpc: str = "upload.getFile",
+    dc_id: int | None = None,
+    timeout: float = 10.0,
+) -> int:
+    """Let one read complete and block subsequent reads until the process is killed."""
+    try:
+        cluster.faults.inject_stall(rpc, stall_seconds=0, dc_id=dc_id)
+        cluster.faults.inject_stall(rpc, stall_seconds=timeout, dc_id=dc_id, times=None)
+        proc = runner.spawn(args, env=env)
+        try:
+            wait_chunks_committed(
+                runner.sandbox, out_dir, min_bytes=min_bytes, timeout=timeout
+            )
+        finally:
+            result = runner.collect(proc, signal.SIGKILL)
+    finally:
+        cluster.faults.clear()
+    if os.name == "posix":
+        result.assert_exit(-signal.SIGKILL)
+    return wait_chunks_committed(runner.sandbox, out_dir, min_bytes=min_bytes)
+
+
 def write_corrupted_tdata(root_dir: Path, mode: str) -> Path:
     """Create a corrupted Telegram Desktop `tdata` directory for negative testing.
 
@@ -231,6 +306,15 @@ def write_corrupted_tdata(root_dir: Path, mode: str) -> Path:
     return root_dir
 
 
+def backup_namespaces(path: Path) -> dict[str, dict[str, object]]:
+    """Read a small unencrypted archive produced by a test command."""
+    data = json.loads(zstd.ZstdDecompressor().decompress(path.read_bytes()))
+    assert isinstance(data, dict) and data["version"] == 1
+    namespaces = data["namespaces"]
+    assert isinstance(namespaces, dict)
+    return namespaces
+
+
 def write_custom_zstd_backup(path: Path, payload: bytes) -> Path:
     """Compress arbitrary raw bytes into a `.backup.tdln` zstd archive."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -265,35 +349,3 @@ def write_zstd_bomb_backup_tdl(
             remaining -= len(piece)
         writer.write(suffix)
     return path
-
-
-def seed_mock_media(
-    cluster: MultiDcMockCluster,
-    *,
-    file_id: int,
-    file_name: str,
-    size: int,
-    seed: int = 0,
-    chat_id: int = 2001,
-    msg_id: int = 11,
-    date: int = 1700000100,
-    text: str = "",
-    dc_id: int = 1,
-    mime_type: str = "application/octet-stream",
-) -> tuple[MockMessage, bytes, str]:
-    """Seed deterministic media bytes into `cluster` and return `(msg, data, sha256_hex)`."""
-    mock_file, sha256_hex = seed_file(
-        cluster,
-        file_id=file_id,
-        dc_id=dc_id,
-        size=size,
-        seed=seed,
-        file_name=file_name,
-        mime_type=mime_type,
-        chat_id=chat_id,
-        msg_id=msg_id,
-        date=date,
-        text=text,
-    )
-    msg = cluster.state.messages[chat_id][-1]
-    return msg, mock_file.data, sha256_hex

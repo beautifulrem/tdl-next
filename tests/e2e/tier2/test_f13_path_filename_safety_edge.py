@@ -2,16 +2,13 @@
 
 from __future__ import annotations
 
-import hashlib
 import os
 from typing import TYPE_CHECKING
 
 import pytest
 
 from harness.fixtures import create_symlink_escape_fixture
-from harness.mock_dc_client import MultiDcMockCluster
-from helpers_cluster import bootstrap_authenticated_cluster
-from helpers_state import seed_mock_media
+from helpers_cluster import authenticated_cluster, seed_file, sha256_file
 
 if TYPE_CHECKING:
     from conftest import Sandbox
@@ -24,10 +21,9 @@ def test_f13_t2_rejects_dotdot_traversal_in_template(
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
-        seed_mock_media(
-            cluster, file_id=13201, file_name="doc.bin", size=4096, msg_id=11
+    with authenticated_cluster(runner, pty=True) as (cluster, env):
+        seed_file(
+            cluster, dc_id=1, file_id=13201, file_name="doc.bin", size=4096, msg_id=11
         )
 
         dl_dir = sandbox.workdir / "contained"
@@ -56,22 +52,21 @@ def test_f13_t2_rejects_dotdot_traversal_in_template(
             assert not (sandbox.workdir / "outside").exists()
 
 
-def test_f13_t2_rejects_dotdot_and_slash_in_raw_filename_template(
-    runner: TdlRunner,
-    sandbox: Sandbox,
+@pytest.mark.parametrize(
+    ("file_id", "name", "template"),
+    [
+        pytest.param(13202, "../../escaped.bin", "{{ .FileName }}", id="raw-name"),
+        pytest.param(13203, "abs.bin", None, id="absolute-path"),
+    ],
+)
+def test_f13_t2_rejects_template_output_outside_download_root(
+    runner: TdlRunner, sandbox: Sandbox, file_id: int, name: str, template: str | None
 ) -> None:
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
-        seed_mock_media(
-            cluster,
-            file_id=13202,
-            file_name="../../escaped.bin",
-            size=4096,
-            msg_id=11,
-        )
-
+    with authenticated_cluster(runner, pty=True) as (cluster, env):
+        seed_file(cluster, dc_id=1, file_id=file_id, file_name=name, size=4096)
         dl_dir = sandbox.workdir / "sub" / "contained"
-        dl_dir.mkdir(parents=True, exist_ok=True)
+        dl_dir.mkdir(parents=True)
+        absolute_target = sandbox.workdir / "abs_pwn.bin"
         res = runner.run(
             [
                 "dl",
@@ -80,47 +75,16 @@ def test_f13_t2_rejects_dotdot_and_slash_in_raw_filename_template(
                 "-d",
                 str(dl_dir),
                 "--template",
-                "{{ .FileName }}",
+                template or str(absolute_target),
             ],
             env=env,
         )
         res.assert_exit(5)
         assert "panicked at" not in (res.stdout + res.stderr).lower()
+        assert not absolute_target.exists()
         assert not (sandbox.workdir / "escaped.bin").exists()
         assert not (sandbox.workdir / "sub" / "escaped.bin").exists()
         assert not list(sandbox.workdir.glob("*.part"))
-        assert not list(dl_dir.rglob("*"))
-
-
-def test_f13_t2_rejects_absolute_path_in_template_output(
-    runner: TdlRunner,
-    sandbox: Sandbox,
-) -> None:
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
-        seed_mock_media(
-            cluster, file_id=13203, file_name="abs.bin", size=4096, msg_id=11
-        )
-
-        dl_dir = sandbox.workdir / "abs_contained"
-        dl_dir.mkdir(parents=True, exist_ok=True)
-        abs_target = sandbox.workdir / "abs_pwn.bin"
-
-        res = runner.run(
-            [
-                "dl",
-                "-u",
-                "https://t.me/testchannel/11",
-                "-d",
-                str(dl_dir),
-                "--template",
-                str(abs_target),
-            ],
-            env=env,
-        )
-        res.assert_exit(5)
-        assert "panicked at" not in (res.stdout + res.stderr).lower()
-        assert not abs_target.exists(), "Absolute path template escaped --dir"
         assert not list(dl_dir.rglob("*"))
 
 
@@ -128,10 +92,9 @@ def test_f13_t2_rejects_symlink_escape_directory_and_file(
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
-        seed_mock_media(
-            cluster, file_id=13204, file_name="evil.bin", size=4096, msg_id=11
+    with authenticated_cluster(runner, pty=True) as (cluster, env):
+        seed_file(
+            cluster, dc_id=1, file_id=13204, file_name="evil.bin", size=4096, msg_id=11
         )
 
         dl_dir = sandbox.workdir / "sym_dl"
@@ -190,12 +153,17 @@ def test_f13_t2_sanitizes_windows_reserved_chars_and_device_names(
         (13, 13207, "NUL", 103),
         (14, 13208, "PRN", 104),
     ]
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
+    with authenticated_cluster(runner, pty=True) as (cluster, env):
         expected: dict[int, str] = {}
         for mid, fid, fname, seed in cases:
-            _, _, sha = seed_mock_media(
-                cluster, file_id=fid, file_name=fname, size=2048, seed=seed, msg_id=mid
+            _, sha = seed_file(
+                cluster,
+                dc_id=1,
+                file_id=fid,
+                file_name=fname,
+                size=2048,
+                seed=seed,
+                msg_id=mid,
             )
             expected[mid] = sha
 
@@ -229,7 +197,7 @@ def test_f13_t2_sanitizes_windows_reserved_chars_and_device_names(
                 "COM1",
                 "LPT1",
             }, f"Reserved device name not sanitized: {name!r}"
-            assert hashlib.sha256(files[0].read_bytes()).hexdigest() == expected_sha
+            assert sha256_file(files[0]) == expected_sha
 
 
 def test_f13_t2_handles_null_bytes_trailing_dots_and_overlong_filenames(
@@ -242,12 +210,17 @@ def test_f13_t2_handles_null_bytes_trailing_dots_and_overlong_filenames(
         (13, 13210, ("x" * 320) + ".bin", 113),
         (14, 13211, ("中" * 82) + ".bin", 114),
     ]
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
+    with authenticated_cluster(runner, pty=True) as (cluster, env):
         expected_hashes: dict[int, str] = {}
         for mid, fid, fname, seed in cases:
-            _, _, sha = seed_mock_media(
-                cluster, file_id=fid, file_name=fname, size=2048, seed=seed, msg_id=mid
+            _, sha = seed_file(
+                cluster,
+                dc_id=1,
+                file_id=fid,
+                file_name=fname,
+                size=2048,
+                seed=seed,
+                msg_id=mid,
             )
             expected_hashes[mid] = sha
 
@@ -294,10 +267,7 @@ def test_f13_t2_handles_null_bytes_trailing_dots_and_overlong_filenames(
             if mid == 14:
                 # The default template's numeric prefix must survive the 255-byte clamp.
                 assert fname.startswith("2001_14_") and fname.endswith(".bin")
-            assert (
-                hashlib.sha256(downloaded[0].read_bytes()).hexdigest()
-                == expected_hashes[mid]
-            )
+            assert sha256_file(downloaded[0]) == expected_hashes[mid]
 
         raw_dir = sandbox.workdir / "edge_fn_raw_nul"
         raw_dir.mkdir(parents=True, exist_ok=True)
@@ -322,10 +292,14 @@ def test_f13_t2_rejects_malformed_template_syntax(
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
-        seed_mock_media(
-            cluster, file_id=12201, file_name="bad_tmpl.bin", size=4096, msg_id=11
+    with authenticated_cluster(runner, pty=True) as (cluster, env):
+        seed_file(
+            cluster,
+            dc_id=1,
+            file_id=12201,
+            file_name="bad_tmpl.bin",
+            size=4096,
+            msg_id=11,
         )
 
         out_dir = sandbox.workdir / "bad_tmpl_out"
@@ -358,16 +332,33 @@ def test_f13_t2_template_filenamify_edge_cases(
     runner: TdlRunner,
     sandbox: Sandbox,
 ) -> None:
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster, pty=True)
-        _, _, h_dots = seed_mock_media(
-            cluster, file_id=12204, file_name="...", size=2048, seed=91, msg_id=11
+    with authenticated_cluster(runner, pty=True) as (cluster, env):
+        _, h_dots = seed_file(
+            cluster,
+            dc_id=1,
+            file_id=12204,
+            file_name="...",
+            size=2048,
+            seed=91,
+            msg_id=11,
         )
-        _, _, h_spaces = seed_mock_media(
-            cluster, file_id=12205, file_name="   ", size=2048, seed=92, msg_id=12
+        _, h_spaces = seed_file(
+            cluster,
+            dc_id=1,
+            file_id=12205,
+            file_name="   ",
+            size=2048,
+            seed=92,
+            msg_id=12,
         )
-        _, _, h_long = seed_mock_media(
-            cluster, file_id=12206, file_name="a" * 100, size=2048, seed=93, msg_id=13
+        _, h_long = seed_file(
+            cluster,
+            dc_id=1,
+            file_id=12206,
+            file_name="a" * 100,
+            size=2048,
+            seed=93,
+            msg_id=13,
         )
 
         for mid, expected_sha in ((11, h_dots), (12, h_spaces), (13, h_long)):
@@ -388,4 +379,4 @@ def test_f13_t2_template_filenamify_edge_cases(
             files = [p for p in dl_dir.iterdir() if p.is_file()]
             assert len(files) == 1
             assert files[0].name not in {"", ".", ".."}
-            assert hashlib.sha256(files[0].read_bytes()).hexdigest() == expected_sha
+            assert sha256_file(files[0]) == expected_sha

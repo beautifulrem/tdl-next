@@ -9,10 +9,18 @@ import pytest
 
 from harness.fixtures import create_symlink_escape_fixture, write_chat_export_json
 from harness.mock_dc_client import MockChannel, MockMessage, MultiDcMockCluster
-from helpers_cluster import bootstrap_authenticated_cluster, seed_file, sha256_file
+from helpers_cluster import (
+    assert_file_hashes,
+    authenticated_cluster,
+    bootstrap_authenticated_cluster,
+    seed_file,
+    sha256_file,
+)
 from helpers_media import non_part_files
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from conftest import Sandbox
     from harness.cli import TdlRunner
 
@@ -29,15 +37,13 @@ def test_t3_desktop_result_json_and_chat_export_filtered_to_template_dl(
     out_desktop.mkdir(parents=True, exist_ok=True)
     out_export.mkdir(parents=True, exist_ok=True)
 
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster)
+    with authenticated_cluster(runner) as (cluster, env):
         env["TZ"] = "UTC"
 
         # 1700000100 UTC -> 2023-11-14
         _, sha_keep = seed_file(
             cluster,
             file_id=30201,
-            dc_id=2,
             size=8192,
             seed=302,
             msg_id=11,
@@ -48,7 +54,6 @@ def test_t3_desktop_result_json_and_chat_export_filtered_to_template_dl(
         seed_file(
             cluster,
             file_id=30202,
-            dc_id=2,
             size=1024,
             seed=303,
             msg_id=12,
@@ -59,7 +64,6 @@ def test_t3_desktop_result_json_and_chat_export_filtered_to_template_dl(
         seed_file(
             cluster,
             file_id=30203,
-            dc_id=2,
             size=8192,
             seed=304,
             msg_id=13,
@@ -89,17 +93,18 @@ def test_t3_desktop_result_json_and_chat_export_filtered_to_template_dl(
         )
         tmpl = "{{ .MessageDate }}/{{ filenamify .FileName }}"
 
-        runner.run(
-            ["dl", "-f", str(desktop_json), "-d", str(out_desktop), "--template", tmpl],
-            env=env,
-            check=True,
-        )
-        desktop_files = non_part_files(out_desktop)
-        assert len(desktop_files) == 1
-        assert desktop_files[0].parent.name == "1700000100"
-        assert desktop_files[0].resolve().is_relative_to(out_desktop.resolve())
-        assert sha256_file(desktop_files[0]) == sha_keep
+        def verify_download(source: Path, out: Path, *filters: str) -> None:
+            runner.run(
+                ["dl", "-f", str(source), "-d", str(out), *filters, "--template", tmpl],
+                env=env,
+                check=True,
+            )
+            (file,) = non_part_files(out)
+            assert file.parent.name == "1700000100"
+            assert file.resolve().is_relative_to(out.resolve())
+            assert sha256_file(file) == sha_keep
 
+        verify_download(desktop_json, out_desktop)
         exported_json = sandbox.workdir / "filtered_export.json"
         runner.run(
             [
@@ -121,28 +126,7 @@ def test_t3_desktop_result_json_and_chat_export_filtered_to_template_dl(
         exported_payload = json.loads(exported_json.read_text(encoding="utf-8"))
         assert {m["id"] for m in exported_payload["messages"]} == {11, 12, 13}
 
-        runner.run(
-            [
-                "dl",
-                "-f",
-                str(exported_json),
-                "-d",
-                str(out_export),
-                "--min-size",
-                "4096",
-                "-e",
-                "txt",
-                "--template",
-                tmpl,
-            ],
-            env=env,
-            check=True,
-        )
-        export_files = non_part_files(out_export)
-        assert len(export_files) == 1
-        assert export_files[0].parent.name == "1700000100"
-        assert export_files[0].resolve().is_relative_to(out_export.resolve())
-        assert sha256_file(export_files[0]) == sha_keep
+        verify_download(exported_json, out_export, "--min-size", "4096", "-e", "txt")
 
 
 def test_t3_malicious_filename_and_symlink_escape_contained_with_template(
@@ -153,15 +137,12 @@ def test_t3_malicious_filename_and_symlink_escape_contained_with_template(
     out_dir = sandbox.workdir / "contained_dl"
     secret_file, _escape_link = create_symlink_escape_fixture(out_dir)
 
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster)
+    with authenticated_cluster(runner) as (cluster, env):
         seed_file(
             cluster,
             file_id=30204,
-            dc_id=2,
             size=32_768,
             seed=305,
-            msg_id=11,
             file_name="../../evil:?.bin",
         )
 
@@ -250,7 +231,6 @@ def test_t3_comment_and_c_urls_with_rewrite_ext_and_skip_same(
         _, sha_comment = seed_file(
             cluster,
             file_id=30205,
-            dc_id=2,
             size=65_536,
             seed=306,
             chat_id=2002,
@@ -262,7 +242,6 @@ def test_t3_comment_and_c_urls_with_rewrite_ext_and_skip_same(
         _, sha_c = seed_file(
             cluster,
             file_id=30206,
-            dc_id=2,
             size=65_536,
             seed=307,
             chat_id=2001,
@@ -271,7 +250,7 @@ def test_t3_comment_and_c_urls_with_rewrite_ext_and_skip_same(
             magic_prefix=png_magic,
         )
         env = bootstrap_authenticated_cluster(runner, cluster)
-        cluster.state.audit_log.clear()
+        cluster.clear_audit()
 
         urls = [
             "-u",
@@ -285,20 +264,18 @@ def test_t3_comment_and_c_urls_with_rewrite_ext_and_skip_same(
             check=True,
         )
 
-        assert any(
-            e.rpc_name == "channels.getFullChannel" for e in cluster.state.audit_log
-        )
+        assert "channels.getFullChannel" in cluster.state.rpc_names
         files = non_part_files(out_dir)
         assert len(files) == 2
         assert all(p.suffix.lower() == ".png" for p in files)
-        assert {sha256_file(p) for p in files} == {sha_comment, sha_c}
+        assert_file_hashes(files, [sha_comment, sha_c])
 
-        cluster.state.audit_log.clear()
+        cluster.clear_audit()
         runner.run(
             ["dl", *urls, "--rewrite-ext", "--skip-same", "-d", str(out_dir)],
             env=env,
             check=True,
         )
-        assert not any(
-            e.rpc_name == "upload.getFile" for e in cluster.state.audit_log
-        ), "Expected --skip-same to skip re-downloading post-rewrite .png files"
+        assert "upload.getFile" not in cluster.state.rpc_names, (
+            "Expected --skip-same to skip re-downloading post-rewrite .png files"
+        )

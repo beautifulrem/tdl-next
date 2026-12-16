@@ -1,44 +1,28 @@
 from __future__ import annotations
 
-import base64
 import hashlib
 import http.client
-import io
 import json
 import secrets
-import socket
-import ssl
 import struct
-import tarfile
-import threading
-import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from cryptography import x509
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives.asymmetric import ed25519
 
 from harness.mock_dc_client import (
-    NTP_EPOCH_OFFSET,
     FaultRule,
     MockChannel,
     MockFile,
     MockForumTopic,
-    MockHttpProxyServer,
     MockMessage,
-    MockNtpServer,
-    MockSocks5Server,
-    MockUpdateServer,
     MockUser,
     MultiDcMockCluster,
     _decode_bytes,
     _parse_dc_ports,
     resolve_mock_dc_bin,
 )
+from helpers_cluster import seed_file, uploaded_hashes
 
 pytestmark = pytest.mark.selftest
 
@@ -98,14 +82,150 @@ def test_mock_dc_client_dto_and_helpers_unit(
         resolve_mock_dc_bin()
 
 
+def test_interrupted_start_releases_child(tdl_mock_dc_bin: Path) -> None:
+    cluster = MultiDcMockCluster(binary_path=tdl_mock_dc_bin)
+    with (
+        patch("harness.mock_dc_client.subprocess.Popen") as spawn,
+        patch.object(cluster, "_read_startup_handshake", side_effect=KeyboardInterrupt),
+        patch("harness.mock_dc_client._terminate_proc") as terminate,
+        pytest.raises(KeyboardInterrupt),
+    ):
+        cluster.start()
+    terminate.assert_called_once_with(spawn.return_value)
+
+
 def test_mock_dc_exits_when_the_runner_pipe_closes(tdl_mock_dc_bin: Path) -> None:
     with MultiDcMockCluster(binary_path=tdl_mock_dc_bin, reuse=False) as cluster:
-        proc = cluster._proc
-        assert proc is not None and proc.stdin is not None
+        proc = cluster._active.proc
+        assert proc.stdin is not None
         assert proc.poll() is None
         # An abrupt runner exit closes the pipe without running atexit or sending SIGTERM.
         proc.stdin.close()
         assert proc.wait(timeout=5) == 0
+    with pytest.raises(RuntimeError, match="not been started"):
+        cluster.dc_map_env()
+
+
+def test_rpc_log_keeps_order_retries_and_dc_changes(tdl_mock_dc_bin: Path) -> None:
+    with MultiDcMockCluster(binary_path=tdl_mock_dc_bin) as cluster:
+        state = cluster.state
+        log = [
+            {"rpc_name": "upload.getFile", "dc_id": 1},
+            {"rpc_name": "upload.getFileHashes", "dc_id": 1},
+            {"rpc_name": "upload.getFile", "dc_id": 2},
+        ]
+        with patch.object(
+            state, "_fetch_state", return_value={"audit_log": log}
+        ) as fetch:
+            assert state.rpc_names == [call["rpc_name"] for call in log]
+            assert [call.dc_id for call in state.rpc_calls("upload.getFile")] == [1, 2]
+            fetch.return_value = {"audit_log": []}
+            assert state.rpc_calls("upload.getFile") == []
+            assert fetch.call_count == 3
+
+
+def test_uploaded_hashes_reads_one_snapshot_and_preserves_duplicates(
+    tdl_mock_dc_bin: Path,
+) -> None:
+    with MultiDcMockCluster(binary_path=tdl_mock_dc_bin) as cluster:
+        state = cluster.state
+        with patch.object(state, "_fetch_state") as fetch:
+            fetch.return_value = {
+                "uploaded_parts": {"8": {"1": [98], "0": [97]}, "9": {"0": [97, 98]}}
+            }
+            assert uploaded_hashes(cluster) == [hashlib.sha256(b"ab").hexdigest()] * 2
+            fetch.assert_called_once()
+            for incomplete in ({}, {"0": [1], "2": [3]}):
+                fetch.return_value = {"uploaded_parts": {"10": incomplete}}
+                with pytest.raises(AssertionError, match="file_id=10"):
+                    uploaded_hashes(cluster)
+
+
+def test_seed_file_sends_one_complete_message(tdl_mock_dc_bin: Path) -> None:
+    with MultiDcMockCluster(binary_path=tdl_mock_dc_bin) as cluster:
+        state = cluster.state
+        with patch.object(state._http, "post", wraps=state._http.post) as post:
+            seed_file(
+                cluster,
+                file_id=9020,
+                size=16,
+                text="caption",
+                grouped_id=42,
+                reply_to_msg_id=10,
+                date=1700000200,
+                noforwards=True,
+            )
+        messages = [
+            c.args[1] for c in post.call_args_list if c.args[0] == "/v1/seed/message"
+        ]
+        assert len(messages) == 1
+        for key, value in {
+            "text": "caption",
+            "grouped_id": 42,
+            "reply_to_msg_id": 10,
+            "date": 1700000200,
+            "noforwards": True,
+        }.items():
+            assert messages[0][key] == value
+        seed_file(cluster, file_id=9021, msg_id=12, size=16)
+        replacement, _ = seed_file(
+            cluster, dc_id=1, file_id=9022, file_name="new", size=16, msg_id=11
+        )
+        (replaced,) = [m for m in state.messages[2001] if m.id == 11]
+        assert replaced.file is state.files[9022] is replacement
+
+
+def test_failed_control_writes_do_not_replace_local_state(
+    tdl_mock_dc_bin: Path,
+) -> None:
+    with MultiDcMockCluster(binary_path=tdl_mock_dc_bin) as cluster:
+        state = cluster.state
+        original = MockFile(file_id=9001, data=b"old")
+        message = state.register_file(original)
+        replacement = MockFile(file_id=9001, data=b"new")
+        with patch.object(state._http, "post", side_effect=RuntimeError("rejected")):
+            with pytest.raises(RuntimeError, match="rejected"):
+                state.register_file(replacement)
+            assert original is state.files[9001] is message.file
+            assert replacement._state is None
+            assert original._state is state
+            with pytest.raises(RuntimeError, match="rejected"):
+                state.register_file(original)
+            assert state.messages[2001][-1] is message
+            assert message._state is state
+            channel = state.channels[2001]
+            for model, field, value in [
+                (message, "text", "pending"),
+                (channel, "title", "pending"),
+                (original, "data", b"pending"),
+            ]:
+                before = getattr(model, field)
+                with pytest.raises(RuntimeError, match="rejected"):
+                    setattr(model, field, value)
+                assert getattr(model, field) == before
+            history = state.messages[2001]
+            before_items = list(history)
+            with pytest.raises(RuntimeError, match="rejected"):
+                history.pop()
+            assert history == before_items
+            with pytest.raises(RuntimeError, match="rejected"):
+                channel.participants.append(MockUser(id=2005))
+            assert all(user.id != 2005 for user in channel.participants)
+            with pytest.raises(RuntimeError, match="rejected"):
+                state.messages[2001] = []
+            assert state.messages[2001] is history
+            for name, value in [
+                ("self_user", MockUser(id=1002)),
+                ("expected_phone_code", "changed"),
+                ("require_2fa", True),
+                ("expected_password", "changed"),
+                ("qr_polls_before_success", 50),
+                ("qr_migrate_dc", 2),
+            ]:
+                previous = getattr(state, name)
+                with pytest.raises(RuntimeError, match="rejected"):
+                    setattr(state, name, value)
+                assert getattr(state, name) == previous
 
 
 def test_invalid_history_edits_leave_all_bindings_untouched(
@@ -177,6 +297,26 @@ def test_in_place_history_and_participant_edits_sync_through_local_references(
             assert not state.messages[2001]
 
 
+def test_augmented_assignments_sync_once_and_keep_live_references(
+    tdl_mock_dc_bin: Path,
+) -> None:
+    with MultiDcMockCluster(binary_path=tdl_mock_dc_bin) as cluster:
+        state = cluster.state
+        channel = state.channels[2001]
+        members = channel.participants
+        history = state.messages[2001]
+        with patch.object(state._http, "post") as post:
+            channel.participants += [MockUser(id=1002)]
+            state.messages[2001] *= 0
+            assert post.call_count == 2
+            assert members is channel.participants
+            assert history is state.messages[2001]
+            channel.participants = []
+            post.reset_mock()
+            members.append(MockUser(id=1003))
+            post.assert_not_called()
+
+
 def test_bound_channel_and_message_keep_their_peer_keys(tdl_mock_dc_bin: Path) -> None:
     with MultiDcMockCluster(binary_path=tdl_mock_dc_bin) as cluster:
         state = cluster.state
@@ -228,8 +368,7 @@ def test_old_fixtures_stop_writing_after_reset_or_release(
 
 def test_mock_dc_cluster_lifecycle_health_env_and_reset(tdl_mock_dc_bin: Path) -> None:
     with MultiDcMockCluster(binary_path=tdl_mock_dc_bin) as cluster:
-        proc = cluster._proc
-        assert proc is not None
+        proc = cluster._active.proc
         assert proc.poll() is None
 
         # Startup handshake fields and dc_map_env()
@@ -281,15 +420,13 @@ def test_mock_dc_cluster_lifecycle_health_env_and_reset(tdl_mock_dc_bin: Path) -
     assert proc.poll() is not None
 
     with MultiDcMockCluster() as c1:
-        assert c1._proc is not None
-        pid1 = c1._proc.pid
+        pid1 = c1._active.proc.pid
         c1.state.expected_phone_code = "99999"
         c1.state.channels[2999] = MockChannel(
             id=2999, access_hash=2999111, title="Ephemeral"
         )
     with MultiDcMockCluster() as c2:
-        assert c2._proc is not None
-        assert c2._proc.pid == pid1
+        assert c2._active.proc.pid == pid1
         assert c2.state.expected_phone_code == "12345"
         assert 2001 in c2.state.channels
         assert 2999 not in c2.state.channels
@@ -409,189 +546,3 @@ def test_mock_dc_cluster_seeding_reactive_mutations_faults_and_inspection(
         cluster.clear_audit()
         cluster.clear_sent()
         cluster.clear_uploaded()
-
-
-def _start_echo_server() -> tuple[socket.socket, int]:
-    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    srv.bind(("127.0.0.1", 0))
-    srv.listen(8)
-    port = srv.getsockname()[1]
-
-    def _run() -> None:
-        while True:
-            try:
-                conn, _ = srv.accept()
-            except OSError:
-                break
-            with conn:
-                data = conn.recv(1024)
-                if data:
-                    conn.sendall(b"ECHO:" + data)
-
-    threading.Thread(target=_run, daemon=True).start()
-    return srv, port
-
-
-def test_net_proxy_socks5_http_and_https_tls_pinning() -> None:
-    echo_srv, echo_port = _start_echo_server()
-    try:
-        with MockSocks5Server(auth_credentials=("alice", "s3cr3t")) as socks:
-            with socket.create_connection(("127.0.0.1", socks.port), timeout=5) as s:
-                s.sendall(b"\x05\x01\x02")
-                assert s.recv(2) == b"\x05\x02"
-                s.sendall(b"\x01\x05alice\x05wrong")
-                assert s.recv(2) == b"\x01\x01"
-            with socket.create_connection(("127.0.0.1", socks.port), timeout=5) as s:
-                s.sendall(b"\x05\x01\x02")
-                assert s.recv(2) == b"\x05\x02"
-                s.sendall(b"\x01\x05alice\x06s3cr3t")
-                assert s.recv(2) == b"\x01\x00"
-                host_b = b"localhost"
-                s.sendall(
-                    b"\x05\x01\x00\x03"
-                    + bytes([len(host_b)])
-                    + host_b
-                    + struct.pack("!H", echo_port)
-                )
-                assert s.recv(10)[:2] == b"\x05\x00"
-                s.sendall(b"hello")
-                assert s.recv(64) == b"ECHO:hello"
-            assert ("alice", "wrong", False) in socks.auth_attempts
-            assert ("alice", "s3cr3t", True) in socks.auth_attempts
-            assert ("localhost", echo_port) in socks.accepted_targets
-
-        with MockHttpProxyServer(auth_credentials=("u1", "p1")) as http_proxy:
-            with socket.create_connection(
-                ("127.0.0.1", http_proxy.port), timeout=5
-            ) as s:
-                s.sendall(
-                    f"CONNECT 127.0.0.1:{echo_port} HTTP/1.1\r\n"
-                    f"Host: 127.0.0.1:{echo_port}\r\n\r\n".encode()
-                )
-                assert b"407 Proxy Authentication Required" in s.recv(1024)
-            tok = base64.b64encode(b"u1:p1").decode("ascii")
-            with socket.create_connection(
-                ("127.0.0.1", http_proxy.port), timeout=5
-            ) as s:
-                s.sendall(
-                    f"CONNECT 127.0.0.1:{echo_port} HTTP/1.1\r\n"
-                    f"Host: 127.0.0.1:{echo_port}\r\n"
-                    f"Proxy-Authorization: Basic {tok}\r\n\r\n".encode()
-                )
-                assert b"200 Connection Established" in s.recv(1024)
-                s.sendall(b"http-ok")
-                assert s.recv(64) == b"ECHO:http-ok"
-
-        with MockHttpProxyServer(use_tls=True) as https_proxy:
-            assert https_proxy.cert_path is not None
-            assert https_proxy.proxy_ca_env() == {
-                "TDLN_PROXY_CA": str(https_proxy.cert_path)
-            }
-            cert = x509.load_pem_x509_certificate(
-                https_proxy.ca_cert_pem.encode("ascii")
-            )
-            bc_ext = cert.extensions.get_extension_for_class(x509.BasicConstraints)
-            assert bc_ext.critical is True and bc_ext.value.ca is True
-            ku_ext = cert.extensions.get_extension_for_class(x509.KeyUsage)
-            assert ku_ext.critical is True and ku_ext.value.key_cert_sign is True
-
-            strict_ctx = ssl.create_default_context()
-            with (
-                pytest.raises(ssl.SSLCertVerificationError),
-                socket.create_connection(
-                    ("127.0.0.1", https_proxy.port), timeout=5
-                ) as raw,
-            ):
-                strict_ctx.wrap_socket(raw, server_hostname="localhost")
-
-            pinned_ctx = ssl.create_default_context(cafile=str(https_proxy.cert_path))
-            with (
-                socket.create_connection(
-                    ("127.0.0.1", https_proxy.port), timeout=5
-                ) as raw,
-                pinned_ctx.wrap_socket(raw, server_hostname="localhost") as tls_sock,
-            ):
-                tls_sock.sendall(
-                    f"CONNECT 127.0.0.1:{echo_port} HTTP/1.1\r\n"
-                    f"Host: 127.0.0.1:{echo_port}\r\n\r\n".encode()
-                )
-                assert b"200 Connection Established" in tls_sock.recv(1024)
-    finally:
-        echo_srv.close()
-
-
-def test_net_ntp_and_update_ed25519_endpoints() -> None:
-    with MockNtpServer(clock_skew_seconds=360.0) as ntp:
-        req = bytearray(48)
-        req[0] = (4 << 3) | 3
-        req[40:48] = b"\x01\x02\x03\x04\x05\x06\x07\x08"
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
-            udp.settimeout(5.0)
-            udp.sendto(bytes(req), ("127.0.0.1", ntp.port))
-            resp, _ = udp.recvfrom(48)
-        assert len(resp) == 48
-        assert resp[12:16] == b"LOCL"
-        assert resp[24:32] == req[40:48]
-        tx_sec, _ = struct.unpack("!II", resp[40:48])
-        assert 358.0 <= (tx_sec - NTP_EPOCH_OFFSET - time.time()) <= 362.0
-        assert len(ntp.requests_received) == 1
-
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    payload = b"#!/bin/sh\necho tdln-v9.9.9\n"
-    with MockUpdateServer(tag_name="v9.9.9", payload_bytes=payload) as plain_srv:
-        with pytest.raises(urllib.error.HTTPError) as exc_info:
-            opener.open(
-                f"{plain_srv.base_url}/downloads/tdln_checksums.txt.sig", timeout=5
-            )
-        assert exc_info.value.code == 404
-
-    with MockUpdateServer(
-        tag_name="v9.9.9", payload_bytes=payload, include_signature=True
-    ) as sig_srv:
-        with opener.open(
-            f"{sig_srv.base_url}/repos/beautifulrem/tdl-next/releases/latest", timeout=5
-        ) as r_meta:
-            meta = json.loads(r_meta.read().decode("utf-8"))
-        assets = {a["name"]: a["browser_download_url"] for a in meta["assets"]}
-        with opener.open(assets["tdln_MacOS_arm64.tar.gz"], timeout=5) as r_tar:
-            tar_bytes = r_tar.read()
-        with opener.open(assets["tdln_checksums.txt"], timeout=5) as r_cs:
-            cs_bytes = r_cs.read()
-        with opener.open(assets["tdln_checksums.txt.sig"], timeout=5) as r_sig:
-            sig_bytes = r_sig.read()
-
-        expected_sha = {
-            parts[1]: parts[0]
-            for line in cs_bytes.decode("utf-8").strip().splitlines()
-            for parts in [line.split()]
-        }["tdln_MacOS_arm64.tar.gz"]
-        assert hashlib.sha256(tar_bytes).hexdigest() == expected_sha
-        with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:gz") as tf:
-            extracted = tf.extractfile("tdln")
-            assert extracted is not None and extracted.read() == payload
-
-        pub = ed25519.Ed25519PublicKey.from_public_bytes(
-            sig_srv.signature_public_key_bytes
-        )
-        pub.verify(sig_bytes, cs_bytes)
-        assert (
-            "GET",
-            "/repos/beautifulrem/tdl-next/releases/latest",
-        ) in sig_srv.requests
-
-    with MockUpdateServer(
-        tag_name="v9.9.9", include_signature=True, tamper_signature=True
-    ) as bad_srv:
-        with opener.open(
-            f"{bad_srv.base_url}/downloads/tdln_checksums.txt", timeout=5
-        ) as r_cs:
-            cs_bytes = r_cs.read()
-        with opener.open(
-            f"{bad_srv.base_url}/downloads/tdln_checksums.txt.sig", timeout=5
-        ) as r_sig:
-            bad_sig = r_sig.read()
-        pub = ed25519.Ed25519PublicKey.from_public_bytes(
-            bad_srv.signature_public_key_bytes
-        )
-        with pytest.raises(InvalidSignature):
-            pub.verify(bad_sig, cs_bytes)

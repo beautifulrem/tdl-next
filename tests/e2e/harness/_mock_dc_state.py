@@ -3,13 +3,13 @@ from __future__ import annotations
 import hashlib
 import struct
 from collections import UserDict
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
+from harness._mock_dc_faults import FaultInjector
 from harness._mock_dc_models import (
     _MEDIA_RPCS,
     _NON_CONTROL_RPC_EXCLUSIONS,
-    FaultInjector,
     MockChannel,
     MockFile,
     MockMessage,
@@ -22,37 +22,15 @@ from harness._mock_dc_models import (
 )
 
 
-class _AuditLogProxy(list[_AuditEntry]):
-    def __init__(self, state: _MockClusterState, items: Iterable[_AuditEntry]) -> None:
+class _SnapshotList[T](list[T]):
+    """Clear the remote log before discarding its local snapshot."""
+
+    def __init__(self, items: Iterable[T], clear_remote: Callable[[], object]) -> None:
         super().__init__(items)
-        self._state = state
+        self._clear_remote = clear_remote
 
     def clear(self) -> None:
-        self._state._http.post("/v1/audit/clear", {})
-        super().clear()
-
-
-class _SentMediaProxy(list[dict[str, Any]]):
-    def __init__(
-        self, state: _MockClusterState, items: Iterable[dict[str, Any]]
-    ) -> None:
-        super().__init__(items)
-        self._state = state
-
-    def clear(self) -> None:
-        self._state._http.post("/v1/sent/clear", {"kind": "sent_media"})
-        super().clear()
-
-
-class _ForwardedMessagesProxy(list[dict[str, Any]]):
-    def __init__(
-        self, state: _MockClusterState, items: Iterable[dict[str, Any]]
-    ) -> None:
-        super().__init__(items)
-        self._state = state
-
-    def clear(self) -> None:
-        self._state._http.post("/v1/forwarded/clear", {})
+        self._clear_remote()
         super().clear()
 
 
@@ -120,10 +98,12 @@ class _ChannelDictProxy(UserDict[int, MockChannel]):
 
     def __setitem__(self, key: int, item: MockChannel) -> None:
         cid = int(key)
-        self.set_local(cid, item)
+        if cid != item.id:
+            raise ValueError("channel ID must match the channel index")
         self._state._sync_channel(item)
         self._state._sync_channel_participants(item)
         self._state._sync_channel_topics(item)
+        self.set_local(cid, item)
 
 
 class _MessageDictProxy(UserDict[int, _TrackedList]):
@@ -180,6 +160,7 @@ class _MessageDictProxy(UserDict[int, _TrackedList]):
     def add_channel_message(self, chat_id: int, msg: MockMessage) -> None:
         # Registration sends a single message. Never replay a same-numbered
         # user's history as part of a channel update.
+        self._state._sync_message(msg)
         bucket = self.data.get(chat_id)
         if bucket is None or self.peer_field(chat_id) != "peer_channel_id":
             self.set_local(chat_id, [msg])
@@ -192,16 +173,30 @@ class _MessageDictProxy(UserDict[int, _TrackedList]):
                     break
             else:
                 list.append(bucket, msg)
-        self._state._sync_message(msg)
 
     def __setitem__(self, key: int, item: Iterable[MockMessage] | None) -> None:
         cid = int(key)
-        self.set_local(cid, item or ())
-        self._state._sync_messages_for_chat(cid)
+        if item is not None and self.data.get(cid) is item:
+            return  # Already synced by _TrackedList.__iadd__ or __imul__.
+        previous = self._peer_fields.get(cid)
+        replacement = self._wrap_messages(cid, item or ())
+        try:
+            self._state._sync_messages_for_chat(cid, replacement)
+        except BaseException:
+            if previous is None:
+                self._peer_fields.pop(cid, None)
+            else:
+                self._peer_fields[cid] = previous
+            raise
+        if (old := self.data.get(cid)) is not None:
+            old.detach()
+        self.data[cid] = replacement
 
     def __delitem__(self, key: int) -> None:
-        self.data.pop(key).detach()
-        self._state._sync_messages_for_chat(key)
+        old = self.data[key]
+        self._state._sync_messages_for_chat(key, [])
+        del self.data[key]
+        old.detach()
         self._peer_fields.pop(key, None)
 
 
@@ -239,46 +234,29 @@ class _MockClusterState:
         self.faults = FaultInjector(http)
         self.dc_ports: dict[tuple[int, bool], int] = dict(dc_ports)
 
+        self._local_auth_keys: dict[int, bytes] = {}
+        self.files: dict[int, MockFile] = {}
+        self.channels = _ChannelDictProxy(self)
+        self.messages = _MessageDictProxy(self)
+        self._reset_local_and_seed_defaults()
+
+    def _reset_local_and_seed_defaults(self) -> None:
         self._self_user = MockUser()
         self._expected_phone_code = "12345"
         self._require_2fa = False
         self._expected_password: str | None = None
         self._qr_polls_before_success = 1
         self._qr_migrate_dc: int | None = None
-
-        self._local_auth_keys: dict[int, bytes] = {}
-        self.files: dict[int, MockFile] = {}
-        self.channels = _ChannelDictProxy(self)
-        self.messages = _MessageDictProxy(self)
-
-    def _reset_local_and_seed_defaults(self) -> None:
-        self._self_user = MockUser()
-        self._expected_phone_code = "12345"
-        self._require_2fa = False
-        self._expected_password = None
-        self._qr_polls_before_success = 1
-        self._qr_migrate_dc = None
         self._local_auth_keys.clear()
         self._detach_models()
-        self._populate_local_defaults()
 
-    def _detach_models(self) -> None:
-        for f in self.files.values():
-            f._state = None
-        self.files.clear()
-        self.channels.reset_local()
-        self.messages.reset_local()
-
-    def _populate_local_defaults(self) -> None:
-        """Mirror default user 1001, channel 2001, and msg 10 already seeded by `tdl-mock-dc`."""
-        default_user = MockUser()
-        self._self_user = default_user
+        # Mirror the initial channel, message and participant seeded by the mock DC.
         default_ch = MockChannel(
             id=2001,
             access_hash=222233334444,
             title="Test Channel 测试频道",
             username="testchannel",
-            participants=[default_user],
+            participants=[self._self_user],
         )
         default_msg = MockMessage(
             id=10,
@@ -289,6 +267,13 @@ class _MockClusterState:
         )
         self.channels.set_local(2001, default_ch)
         self.messages.set_local(2001, [default_msg])
+
+    def _detach_models(self) -> None:
+        for f in self.files.values():
+            f._state = None
+        self.files.clear()
+        self.channels.reset_local()
+        self.messages.reset_local()
 
     def _fetch_state(self) -> dict[str, Any]:
         return self._http.get("/v1/state")
@@ -341,11 +326,11 @@ class _MockClusterState:
         previous = self.files.get(f.file_id)
         if previous is f:
             return
+        self._sync_file(f)
         if previous is not None:
             previous._state = None
         f._state = self
         self.files[f.file_id] = f
-        self._sync_file(f)
         if previous is not None:
             self._sync_messages_for_file(f, batch_chat=batch_chat)
 
@@ -354,20 +339,25 @@ class _MockClusterState:
             self._bind_file(msg.file)
         self._http.post("/v1/seed/message", msg.to_dict())
 
-    def _sync_messages_for_chat(self, chat_id: int) -> None:
-        messages = self.messages.get(chat_id, [])
+    def _sync_messages_for_chat(
+        self, chat_id: int, messages: list[MockMessage] | None = None
+    ) -> None:
+        if messages is None:
+            messages = self.messages.get(chat_id, [])
         # The server keeps the last entry for each message in a typed history.
         # Mirror that choice locally without triggering another list callback.
         by_id = {
             (m.peer_channel_id, m.peer_user_id, m.id): i for i, m in enumerate(messages)
         }
-        if len(by_id) != len(messages):
-            kept = [messages[i] for i in sorted(by_id.values())]
-            list.__setitem__(messages, slice(None), kept)
+        kept = (
+            messages
+            if len(by_id) == len(messages)
+            else [messages[i] for i in sorted(by_id.values())]
+        )
         # Resolve the whole batch before rebinding existing file IDs. Otherwise
         # an earlier definition can rewrite a later one while it is still pending.
         files: dict[int, MockFile] = {}
-        for msg in reversed(messages):
+        for msg in reversed(kept):
             if msg.file is not None:
                 current = files.setdefault(msg.file.file_id, msg.file)
                 object.__setattr__(msg, "file", current)
@@ -377,9 +367,11 @@ class _MockClusterState:
             "/v1/seed/messages",
             {
                 self.messages.peer_field(chat_id): chat_id,
-                "messages": [msg.to_dict() for msg in messages],
+                "messages": [msg.to_dict() for msg in kept],
             },
         )
+        if kept is not messages:
+            list.__setitem__(messages, slice(None), kept)
 
     def _seed_auth_key_remote(
         self,
@@ -407,8 +399,8 @@ class _MockClusterState:
 
     @self_user.setter
     def self_user(self, user: MockUser) -> None:
-        self._self_user = user
         self._http.post("/v1/auth_config", {"self_user": user.to_dict()})
+        self._self_user = user
 
     @property
     def expected_phone_code(self) -> str:
@@ -416,10 +408,9 @@ class _MockClusterState:
 
     @expected_phone_code.setter
     def expected_phone_code(self, code: str) -> None:
-        self._expected_phone_code = str(code)
-        self._http.post(
-            "/v1/auth_config", {"expected_phone_code": self._expected_phone_code}
-        )
+        code = str(code)
+        self._http.post("/v1/auth_config", {"expected_phone_code": code})
+        self._expected_phone_code = code
 
     @property
     def require_2fa(self) -> bool:
@@ -427,8 +418,9 @@ class _MockClusterState:
 
     @require_2fa.setter
     def require_2fa(self, enabled: bool) -> None:
-        self._require_2fa = bool(enabled)
-        self._http.post("/v1/auth_config", {"require_2fa": self._require_2fa})
+        enabled = bool(enabled)
+        self._http.post("/v1/auth_config", {"require_2fa": enabled})
+        self._require_2fa = enabled
 
     @property
     def expected_password(self) -> str | None:
@@ -436,8 +428,8 @@ class _MockClusterState:
 
     @expected_password.setter
     def expected_password(self, password: str | None) -> None:
-        self._expected_password = password
         self._http.post("/v1/auth_config", {"expected_password": password})
+        self._expected_password = password
 
     @property
     def qr_polls_before_success(self) -> int:
@@ -445,11 +437,9 @@ class _MockClusterState:
 
     @qr_polls_before_success.setter
     def qr_polls_before_success(self, count: int) -> None:
-        self._qr_polls_before_success = int(count)
-        self._http.post(
-            "/v1/auth_config",
-            {"qr_polls_before_success": self._qr_polls_before_success},
-        )
+        count = int(count)
+        self._http.post("/v1/auth_config", {"qr_polls_before_success": count})
+        self._qr_polls_before_success = count
 
     @property
     def qr_migrate_dc(self) -> int | None:
@@ -457,72 +447,94 @@ class _MockClusterState:
 
     @qr_migrate_dc.setter
     def qr_migrate_dc(self, dc_id: int | None) -> None:
-        self._qr_migrate_dc = int(dc_id) if dc_id is not None else None
-        self._http.post("/v1/auth_config", {"qr_migrate_dc": self._qr_migrate_dc})
+        dc_id = int(dc_id) if dc_id is not None else None
+        self._http.post("/v1/auth_config", {"qr_migrate_dc": dc_id})
+        self._qr_migrate_dc = dc_id
 
     def register_file(
-        self, f: MockFile, *, chat_id: int = 2001, msg_id: int = 11
+        self,
+        f: MockFile,
+        *,
+        chat_id: int = 2001,
+        msg_id: int = 11,
+        date: int = 1700000100,
+        text: str = "",
+        grouped_id: int | None = None,
+        reply_to_msg_id: int | None = None,
+        noforwards: bool = False,
     ) -> MockMessage:
-        self._bind_file(f)
         msg = MockMessage(
             id=msg_id,
             peer_channel_id=chat_id,
-            peer_user_id=None,
-            date=1700000100,
-            text=f"File {f.file_name}",
+            date=date,
+            text=text or f"File {f.file_name}",
+            grouped_id=grouped_id,
+            reply_to_msg_id=reply_to_msg_id,
+            noforwards=noforwards,
             file=f,
         )
         self.messages.add_channel_message(chat_id, msg)
         return msg
 
     @property
-    def audit_log(self) -> _AuditLogProxy:
+    def audit_log(self) -> list[_AuditEntry]:
         data = self._fetch_state()
         entries = [_AuditEntry.from_dict(item) for item in data.get("audit_log", [])]
-        return _AuditLogProxy(self, entries)
+        return _SnapshotList(entries, lambda: self._http.post("/v1/audit/clear", {}))
+
+    @property
+    def rpc_names(self) -> list[str]:
+        return [entry.rpc_name for entry in self.audit_log]
+
+    def rpc_calls(self, name: str) -> list[_AuditEntry]:
+        return [entry for entry in self.audit_log if entry.rpc_name == name]
+
+    def _session_ids(self, dc_id: int | None) -> tuple[set[int], set[int]]:
+        data = self._fetch_state()
+        rpc: set[int] = set()
+        media: set[int] = set()
+        for item in data.get("audit_log", []):
+            entry = _AuditEntry.from_dict(item)
+            if dc_id is not None and entry.dc_id != dc_id:
+                continue
+            if entry.rpc_name in _MEDIA_RPCS:
+                media.add(entry.session_id)
+            elif (
+                not entry.is_media_only
+                and entry.rpc_name not in _NON_CONTROL_RPC_EXCLUSIONS
+            ):
+                rpc.add(entry.session_id)
+        if dc_id is None:
+            rpc = rpc or set(map(int, data.get("rpc_session_ids", [])))
+            media = media or set(map(int, data.get("media_session_ids", [])))
+        return rpc, media
 
     def rpc_session_ids(self, dc_id: int | None = None) -> set[int]:
-        data = self._fetch_state()
-        entries = [_AuditEntry.from_dict(item) for item in data.get("audit_log", [])]
-        ids = {
-            e.session_id
-            for e in entries
-            if not e.is_media_only
-            and e.rpc_name not in _NON_CONTROL_RPC_EXCLUSIONS
-            and (dc_id is None or e.dc_id == dc_id)
-        }
-        if not ids and dc_id is None:
-            return {int(x) for x in data.get("rpc_session_ids", [])}
-        return ids
+        return self._session_ids(dc_id)[0]
 
     def media_session_ids(self, dc_id: int | None = None) -> set[int]:
-        data = self._fetch_state()
-        entries = [_AuditEntry.from_dict(item) for item in data.get("audit_log", [])]
-        ids = {
-            e.session_id
-            for e in entries
-            if e.rpc_name in _MEDIA_RPCS and (dc_id is None or e.dc_id == dc_id)
-        }
-        if not ids and dc_id is None:
-            return {int(x) for x in data.get("media_session_ids", [])}
-        return ids
+        return self._session_ids(dc_id)[1]
 
     def has_isolated_media_sessions(self) -> bool:
-        media = self.media_session_ids()
-        rpc = self.rpc_session_ids()
+        rpc, media = self._session_ids(None)
         return bool(media) and bool(rpc) and media.isdisjoint(rpc)
 
     @property
-    def sent_media(self) -> _SentMediaProxy:
+    def sent_media(self) -> list[dict[str, Any]]:
         data = self._fetch_state()
         raw = data.get("sent_records", data.get("sent_media", []))
-        return _SentMediaProxy(self, [_normalize_sent_record(r) for r in raw])
+        return _SnapshotList(
+            (_normalize_sent_record(r) for r in raw),
+            lambda: self._http.post("/v1/sent/clear", {"kind": "sent_media"}),
+        )
 
     @property
-    def forwarded_messages(self) -> _ForwardedMessagesProxy:
+    def forwarded_messages(self) -> list[dict[str, Any]]:
         data = self._fetch_state()
         raw = data.get("forwarded_messages", [])
-        return _ForwardedMessagesProxy(self, [dict(r) for r in raw])
+        return _SnapshotList(
+            (dict(r) for r in raw), lambda: self._http.post("/v1/forwarded/clear", {})
+        )
 
     @property
     def uploaded_parts(self) -> _UploadedPartsProxy:

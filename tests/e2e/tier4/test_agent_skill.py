@@ -14,8 +14,8 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from harness.mock_dc_client import FaultRule, MultiDcMockCluster
-from helpers_cluster import bootstrap_authenticated_cluster, seed_file
+from harness.mock_dc_client import FaultRule
+from helpers_cluster import authenticated_cluster, seed_file
 from helpers_state import find_sqlite_dbs, wait_chunks_committed
 
 if TYPE_CHECKING:
@@ -41,8 +41,7 @@ def test_agent_skill_export_filter_and_resume(
     runner: TdlRunner, sandbox: Sandbox
 ) -> None:
     """The documented account/export/filtered-dl/rerun examples work verbatim on a mock DC."""
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster)
+    with authenticated_cluster(runner) as (cluster, env):
         assert any(
             a["namespace"] == "default"
             for a in runner.run(example("account ls "), env=env, check=True).json()
@@ -85,10 +84,10 @@ def test_agent_skill_export_filter_and_resume(
         args = example("dl -f out.json -d ./out ")
         *items, summary = runner.run(args, env=env, check=True).jsonl()
         assert summary["completed"] == items and len(items) >= 3
-        cluster.state.audit_log.clear()
+        cluster.clear_audit()
         (again,) = runner.run(args, env=env, check=True).jsonl()
         assert again["skipped_existing"] == len(items) and not again["failed"]
-        assert not any(e.rpc_name == "upload.getFile" for e in cluster.state.audit_log)
+        assert "upload.getFile" not in cluster.state.rpc_names
 
 
 def _assert_no_transfer_rows(sandbox: Sandbox) -> None:
@@ -104,8 +103,7 @@ def _assert_no_transfer_rows(sandbox: Sandbox) -> None:
 
 def test_agent_download_preview(runner: TdlRunner, sandbox: Sandbox) -> None:
     """dl --dry-run resolves destinations without creating dirs, tasks, or chunk RPCs."""
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster)
+    with authenticated_cluster(runner) as (cluster, env):
         for fid, mid, name in (
             (48111, 11, "one.bin"),
             (48112, 12, "other.txt"),
@@ -126,7 +124,7 @@ def test_agent_download_preview(runner: TdlRunner, sandbox: Sandbox) -> None:
             "./missing/deep",
             "--restart",
         ]
-        cluster.state.audit_log.clear()
+        cluster.clear_audit()
         (plan,) = runner.run(
             [*base, "--dry-run", "--jsonl"], env=env, check=True
         ).jsonl()
@@ -139,7 +137,7 @@ def test_agent_download_preview(runner: TdlRunner, sandbox: Sandbox) -> None:
             "dry_run_items"
         ][0]["destination"].endswith("one.bin")
         assert not (sandbox.workdir / "missing").exists()
-        assert not any(e.rpc_name == "upload.getFile" for e in cluster.state.audit_log)
+        assert "upload.getFile" not in cluster.state.rpc_names
         _assert_no_transfer_rows(sandbox)
 
         bad = runner.run(
@@ -183,8 +181,7 @@ def test_agent_upload_preview(runner: TdlRunner, sandbox: Sandbox) -> None:
     for name in ("a.bin", "b.bin", "c.txt"):
         payload = b"\x5a" * 8192 if name.endswith(".bin") else b"text"
         (videos / name).write_bytes(payload)
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster)
+    with authenticated_cluster(runner) as (cluster, env):
         base = [
             "up",
             "-p",
@@ -196,7 +193,7 @@ def test_agent_upload_preview(runner: TdlRunner, sandbox: Sandbox) -> None:
             "bin",
             "--json",
         ]
-        cluster.state.audit_log.clear()
+        cluster.clear_audit()
         plan = runner.run(
             [*example("up --dry-run "), "--rm"], env=env, check=True
         ).json()
@@ -211,14 +208,14 @@ def test_agent_upload_preview(runner: TdlRunner, sandbox: Sandbox) -> None:
         assert {Path(p).name for p in plan["would_remove_files"]} == {"a.bin", "b.bin"}
         assert {it["batch"] for it in plan["dry_run_items"]} == {1}
         assert not any(
-            e.rpc_name.startswith(("upload.", "messages.send", "messages.upload"))
-            for e in cluster.state.audit_log
+            rpc.startswith(("upload.", "messages.send", "messages.upload"))
+            for rpc in cluster.state.rpc_names
         )
         _assert_no_transfer_rows(sandbox)
         assert (videos / "a.bin").exists() and (videos / "b.bin").exists()
 
         runner.run(base, env=env, check=True)
-        cluster.state.audit_log.clear()
+        cluster.clear_audit()
         again = runner.run([*base, "--rm", "--dry-run"], env=env, check=True).json()
         assert again["skipped_idempotent"] == 2 and again["dry_run_count"] == 0
         restart = runner.run(
@@ -228,8 +225,8 @@ def test_agent_upload_preview(runner: TdlRunner, sandbox: Sandbox) -> None:
         plain = runner.run([*base, "--dry-run"], env=env, check=True).json()
         assert plain["skipped_idempotent"] == 2 and plain["dry_run_count"] == 0
         assert not any(
-            e.rpc_name.startswith(("upload.", "messages.send", "messages.upload"))
-            for e in cluster.state.audit_log
+            rpc.startswith(("upload.", "messages.send", "messages.upload"))
+            for rpc in cluster.state.rpc_names
         )
         assert (videos / "a.bin").exists() and (videos / "b.bin").exists()
         assert plain["would_remove_files"] == [] and plain["would_remove_count"] == 0
@@ -244,8 +241,7 @@ def test_agent_upload_preview(runner: TdlRunner, sandbox: Sandbox) -> None:
 
 def test_agent_progress_while_running(runner: TdlRunner, sandbox: Sandbox) -> None:
     """--progress-jsonl streams JSONL progress on stderr while --jsonl stays on stdout."""
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster)
+    with authenticated_cluster(runner) as (cluster, env):
         size = 2 * 1024 * 1024
         seed_file(cluster, file_id=48601, msg_id=11, file_name="live.bin", size=size)
         cluster.faults.inject_stall("upload.getFile", stall_seconds=0.0, times=1)
@@ -350,8 +346,7 @@ def test_agent_signal_then_preview_does_not_restart(
     runner: TdlRunner, sandbox: Sandbox
 ) -> None:
     """SIGINT mid-download commits a resumable .part; --dry-run plans without side effects."""
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster)
+    with authenticated_cluster(runner) as (cluster, env):
         seed_file(
             cluster,
             file_id=48688,
@@ -365,9 +360,7 @@ def test_agent_signal_then_preview_does_not_restart(
         proc = runner.spawn([*args, "--progress-jsonl"], env=env)
         out = sandbox.workdir / "paused"
         wait_chunks_committed(sandbox, out)
-        result = runner.kill_and_collect(
-            proc, sig=signal.SIGINT, timeout=15
-        ).assert_exit(130)
+        result = runner.collect(proc, sig=signal.SIGINT, timeout=15).assert_exit(130)
         events = [json.loads(line) for line in result.stderr.splitlines()]
         assert (
             events[-1]["type"] == "error"
@@ -379,12 +372,12 @@ def test_agent_signal_then_preview_does_not_restart(
         assert any(e.get("state") == "running" for e in events)
         committed = wait_chunks_committed(sandbox, out)
         cluster.faults.clear()
-        cluster.state.audit_log.clear()
+        cluster.clear_audit()
         plan = runner.run(
             [*args, "--restart", "--dry-run", "--json"], env=env, check=True
         ).json()
         assert plan["dry_run_count"] == 1
-        assert not any(e.rpc_name == "upload.getFile" for e in cluster.state.audit_log)
+        assert "upload.getFile" not in cluster.state.rpc_names
         finished = runner.run(
             [*args, "--continue", "--json"], env=env, check=True
         ).json()["completed"][0]
@@ -395,8 +388,7 @@ def test_agent_read_only_commands_do_not_reconcile(
     runner: TdlRunner, sandbox: Sandbox
 ) -> None:
     """chat ls and dl/fwd --dry-run leave an interrupted task's state untouched."""
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster)
+    with authenticated_cluster(runner) as (cluster, env):
         seed_file(
             cluster,
             file_id=48699,
@@ -413,7 +405,7 @@ def test_agent_read_only_commands_do_not_reconcile(
             env=env,
         )
         wait_chunks_committed(sandbox, out)
-        runner.kill_and_collect(proc, sig=signal.SIGKILL, timeout=15)
+        runner.collect(proc, sig=signal.SIGKILL, timeout=15)
         cluster.faults.clear()
 
         def states() -> list[tuple[str, str | None]]:

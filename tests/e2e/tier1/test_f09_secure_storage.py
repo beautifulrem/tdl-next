@@ -11,7 +11,8 @@ from harness.fixtures import TdataAccount, write_tdata
 from harness.mock_dc_client import MultiDcMockCluster
 from harness.pty_driver import PtySession
 from helpers_cluster import bootstrap_authenticated_cluster, login
-from helpers_state import assert_mode_secure, assert_no_secrets_in_tree, find_sqlite_dbs
+from helpers_pty import finish_desktop_import
+from helpers_state import assert_no_secrets_in_tree, assert_storage_modes
 
 if TYPE_CHECKING:
     from conftest import Sandbox
@@ -27,27 +28,7 @@ def test_f09_t1_headless_fallback_creates_0700_dir_and_0600_files(
     with MultiDcMockCluster() as cluster:
         login(runner, cluster, pty=True).assert_ok()
 
-        dbs = find_sqlite_dbs(sandbox)
-        created_files: list[Path] = []
-        for root in (
-            sandbox.xdg_data,
-            sandbox.xdg_config,
-            sandbox.xdg_state,
-            sandbox.home / ".tdl-next",
-        ):
-            if not root.exists():
-                continue
-            for p in root.rglob("*"):
-                if p.is_file() and not p.is_symlink():
-                    created_files.append(p)
-
-        assert dbs or created_files, (
-            "Expected storage/credential files to be created in sandbox"
-        )
-        for db in dbs:
-            assert_mode_secure(db, expected_file_mode=0o600, expected_dir_mode=0o700)
-        for fpath in created_files:
-            assert_mode_secure(fpath, expected_file_mode=0o600, expected_dir_mode=0o700)
+        assert_storage_modes(sandbox)
 
 
 def test_f09_t1_session_persists_and_authenticates_across_process_restart(
@@ -61,8 +42,11 @@ def test_f09_t1_session_persists_and_authenticates_across_process_restart(
             ["-n", "sec_ns", "chat", "ls", "-o", "json"],
             env=sandbox.env(env),
         ).assert_ok()
-        assert "testchannel" in chat_res.stdout or "2001" in chat_res.stdout
-        assert any(e.rpc_name == "messages.getDialogs" for e in cluster.state.audit_log)
+        assert any(
+            row["id"] == 2001 and row["username"] == "testchannel"
+            for row in chat_res.json()
+        )
+        assert "messages.getDialogs" in cluster.state.rpc_names
 
 
 def test_f09_t1_zero_secrets_in_stdout_stderr_and_debug_logs(
@@ -111,13 +95,7 @@ def test_f09_t1_zero_secrets_in_stdout_stderr_and_debug_logs(
     with PtySession(argv, env=sandbox.env(), cwd=sandbox.workdir) as pty_sess:
         pty_sess.read_until("665544", timeout=10.0)
         pty_sess.drain(idle_ms=80.0, max_s=0.4)
-        pty_sess.send_key("Enter")
-        pty_sess.read_until("logout", timeout=10.0)
-        pty_sess.drain(idle_ms=80.0, max_s=0.4)
-        pty_sess.send("n\r")
-        rc2 = pty_sess.wait(timeout=10.0)
-        desk_out = pty_sess.raw_output.decode("utf-8", errors="replace")
-        assert rc2 == 0, f"desktop --debug failed:\n{desk_out}"
+        desk_out = finish_desktop_import(pty_sess)
 
     for leaked in (secret_2fa, tdata_pass, *auth_key_hexes):
         assert leaked not in code_out
@@ -143,28 +121,10 @@ def test_f09_t1_logout_purges_stored_credentials(
         runner.run(["-n", "purge_ns", "logout"], env=env).assert_ok()
 
         after_res = runner.run(["-n", "purge_ns", "chat", "ls", "-o", "json"], env=env)
-        assert after_res.returncode != 0
-        after_err = (after_res.stdout + after_res.stderr).lower()
-        for parse_err in (
-            "unknown flag",
-            "unexpected argument",
-            "unrecognized",
-            "usage:",
-        ):
-            assert parse_err not in after_err, (
-                f"Unexpected CLI parse failure: {after_err}"
-            )
-        assert any(
-            w in after_err
-            for w in (
-                "auth",
-                "login",
-                "session",
-                "account",
-                "unauthorized",
-                "not logged",
-            )
-        ), f"Expected auth/session error after credential purge, got:\n{after_err}"
+        after_res.assert_exit(3)
+        assert after_res.stdout == ""
+        assert after_res.stderr.strip()
+        assert runner.run(["account", "ls", "--json"]).assert_ok().json() == []
 
         auth_key_hexes = [ak.hex() for ak in cluster.state.auth_keys.values()]
         assert_no_secrets_in_tree(sandbox.root, auth_key_hexes)
@@ -178,6 +138,9 @@ def test_f09_t1_doctor_reports_storage_and_keyring_status(
     env = sandbox.env({"TDLN_MTPROTO_ENDPOINT": "127.0.0.1:9"})
     res = runner.run(["doctor", "--json"], env=env).assert_ok()
     payload = res.json()
-    assert isinstance(payload, (dict, list))
-    lower_out = res.stdout.lower()
-    assert "storage" in lower_out or "keyring" in lower_out or "sqlite" in lower_out
+    assert payload["storage"]["integrity_check"].lower() == "ok"
+    assert payload["storage"]["journal_mode"].lower() == "wal"
+    assert payload["storage"]["db_strict_perms_ok"] is True
+    assert payload["secrets"]["active_backend"] == "encrypted_file"
+    assert payload["secrets"]["stored_accounts_count"] == 0
+    assert payload["secrets"]["store_error"] is None

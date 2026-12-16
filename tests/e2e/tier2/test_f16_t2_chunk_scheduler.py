@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import time
 from typing import TYPE_CHECKING
 
 import pytest
 
-from harness.mock_dc_client import FaultRule, MultiDcMockCluster
-from helpers_cluster import bootstrap_authenticated_cluster, seed_file, sha256_file
+from harness.mock_dc_client import FaultRule
+from helpers_cluster import (
+    authenticated_cluster,
+    download_seeded_file,
+    seed_file,
+)
 from helpers_media import non_part_files
 
 if TYPE_CHECKING:
@@ -15,85 +20,44 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.tier2
 
 
-def test_f16_t2_flood_wait_recovers_and_succeeds(
-    runner: TdlRunner, sandbox: Sandbox
+@pytest.mark.parametrize(
+    ("premium", "message"),
+    [(False, "FLOOD_WAIT_1"), (True, "FLOOD_PREMIUM_WAIT_1")],
+)
+def test_f16_t2_flood_wait_delays_the_retry(
+    runner: TdlRunner, premium: bool, message: str
 ) -> None:
-    """FLOOD_WAIT_1 on upload.getFile honors wait/backoff and completes with valid SHA-256."""
-    out_dir = sandbox.workdir / "out"
-    out_dir.mkdir(parents=True, exist_ok=True)
-
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster)
+    with authenticated_cluster(runner) as (cluster, env):
         _, expected_sha = seed_file(
-            cluster,
-            file_id=16101,
-            dc_id=2,
-            size=512 * 1024,
-            seed=110,
-            file_name="fw.bin",
+            cluster, file_id=16101, size=512 * 1024, seed=110, file_name="fw.bin"
         )
-        cluster.faults.inject_flood_wait("upload.getFile", seconds=1, times=1)
-
-        runner.run(
-            ["dl", "-u", "https://t.me/c/2001/11", "-d", str(out_dir)],
-            env=env,
-            timeout=20.0,
-            check=True,
+        inject = (
+            cluster.faults.inject_flood_premium_wait
+            if premium
+            else cluster.faults.inject_flood_wait
         )
+        inject("upload.getFile", seconds=1, times=1)
+        started = time.monotonic()
+        download_seeded_file(runner, env, expected_sha, timeout=20)
+        assert time.monotonic() - started >= 0.95
+        assert any(message in item for item in cluster.faults.triggered_history)
 
-        files = non_part_files(out_dir, recursive=False)
-        assert len(files) == 1
-        assert sha256_file(files[0]) == expected_sha
-        assert any("FLOOD_WAIT_1" in item for item in cluster.faults.triggered_history)
 
-
-def test_f16_t2_flood_premium_wait_recovers(
-    runner: TdlRunner, sandbox: Sandbox
+@pytest.mark.parametrize(
+    ("code", "message", "attempts"),
+    [(500, "RPC_CALL_FAIL", 1), (420, "FLOOD_WAIT_1", 6)],
+    ids=["non-retryable-rpc", "five-flood-retries"],
+)
+def test_f16_t2_permanent_failure_never_finalizes_output(
+    runner: TdlRunner, sandbox: Sandbox, code: int, message: str, attempts: int
 ) -> None:
-    """FLOOD_PREMIUM_WAIT_1 is honored without bypass and completes with valid SHA-256."""
     out_dir = sandbox.workdir / "out"
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster)
-        _, expected_sha = seed_file(
-            cluster,
-            file_id=16102,
-            dc_id=2,
-            size=512 * 1024,
-            seed=111,
-            file_name="fpw.bin",
-        )
-        cluster.faults.inject_flood_premium_wait("upload.getFile", seconds=1, times=1)
-
-        runner.run(
-            ["dl", "-u", "https://t.me/c/2001/11", "-d", str(out_dir)],
-            env=env,
-            timeout=20.0,
-            check=True,
-        )
-
-        files = non_part_files(out_dir, recursive=False)
-        assert len(files) == 1
-        assert sha256_file(files[0]) == expected_sha
-        assert any(
-            "FLOOD_PREMIUM_WAIT_1" in item for item in cluster.faults.triggered_history
-        )
-
-
-def test_f16_t2_retry_exhaustion_exits_nonzero(
-    runner: TdlRunner, sandbox: Sandbox
-) -> None:
-    """Permanent RPC failure exhausts retries, exits non-zero, and never finalizes output."""
-    out_dir = sandbox.workdir / "out"
-    out_dir.mkdir(parents=True, exist_ok=True)
-
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster)
+    with authenticated_cluster(runner) as (cluster, env):
         seed_file(
             cluster,
             file_id=16105,
-            dc_id=2,
             size=256 * 1024,
             seed=114,
             file_name="exhaust.bin",
@@ -102,8 +66,8 @@ def test_f16_t2_retry_exhaustion_exits_nonzero(
             FaultRule(
                 rpc_name="upload.getFile",
                 action="rpc_error",
-                error_code=500,
-                error_message="RPC_CALL_FAIL",
+                error_code=code,
+                error_message=message,
                 remaining=None,
             )
         )
@@ -122,5 +86,9 @@ def test_f16_t2_retry_exhaustion_exits_nonzero(
             timeout=20.0,
         )
 
-        assert res.returncode != 0
+        res.assert_exit(4)
+        assert (
+            sum(message in item for item in cluster.faults.triggered_history)
+            == attempts
+        )
         assert not non_part_files(out_dir, recursive=False)

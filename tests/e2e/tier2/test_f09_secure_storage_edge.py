@@ -21,9 +21,14 @@ from harness.fixtures import (
 )
 from harness.mock_dc_client import MultiDcMockCluster
 from harness.pty_driver import PtySession
-from helpers_cluster import bootstrap_authenticated_cluster, login, seed_file
+from helpers_cluster import (
+    authenticated_cluster,
+    bootstrap_authenticated_cluster,
+    login,
+    seed_file,
+)
 from helpers_pty import wait_for_cluster_rpc
-from helpers_state import assert_mode_secure, find_sqlite_dbs
+from helpers_state import assert_storage_modes, find_sqlite_dbs, storage_files
 
 if TYPE_CHECKING:
     from conftest import Sandbox
@@ -89,8 +94,7 @@ def test_serve_signal_interrupts_token_lock_wait(
 ) -> None:
     fcntl = pytest.importorskip("fcntl")
     sig = getattr(signal, name)
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster)
+    with authenticated_cluster(runner) as (cluster, env):
         seed_file(cluster, file_id=9091)
         (path,) = sandbox.root.rglob("vault.lock")
         with path.open("r+b") as lock:
@@ -103,16 +107,13 @@ def test_serve_signal_interrupts_token_lock_wait(
             assert wait_for_cluster_rpc(cluster, "channels.getMessages")
             with pytest.raises(subprocess.TimeoutExpired):
                 proc.wait(timeout=0.15)
-            res = runner.kill_and_collect(proc, sig=sig, timeout=3)
+            res = runner.collect(proc, sig=sig, timeout=3)
             res.assert_exit(128 + sig)
             assert not res.stdout
             event = json.loads(res.stderr.splitlines()[-1])
             assert event["category"] == "signal" and event["exit_code"] == 128 + sig
             if name == "SIGTERM":
-                assert any(
-                    e.rpc_name == "account.finishTakeoutSession"
-                    for e in cluster.state.audit_log
-                )
+                assert "account.finishTakeoutSession" in cluster.state.rpc_names
 
 
 def test_f09_t2_loose_umask_does_not_leak_world_readable_secrets(
@@ -139,43 +140,11 @@ def test_f09_t2_loose_umask_does_not_leak_world_readable_secrets(
             rc = pty_sess.wait(timeout=15.0)
             assert rc == 0
 
-        dbs = find_sqlite_dbs(sandbox)
-        assert dbs
-        for db in dbs:
-            assert_mode_secure(db, expected_file_mode=0o600, expected_dir_mode=0o700)
-        for root in (
-            sandbox.xdg_data,
-            sandbox.xdg_config,
-            sandbox.xdg_state,
-            sandbox.home / ".tdl-next",
-        ):
-            if not root.exists():
-                continue
-            for p in root.rglob("*"):
-                if p.is_file() and not p.is_symlink():
-                    assert (p.stat().st_mode & 0o077) == 0, (
-                        f"World/group readable file: {p}"
-                    )
+        assert_storage_modes(sandbox)
 
 
 def _find_vault_files(sandbox: Sandbox, names: frozenset[str]) -> list[Path]:
-    found: list[Path] = []
-    for root in (
-        sandbox.xdg_data,
-        sandbox.xdg_config,
-        sandbox.xdg_state,
-        sandbox.home / ".tdl-next",
-    ):
-        if root.exists():
-            for p in root.rglob("*"):
-                if (
-                    p.name in names
-                    and p.is_file()
-                    and not p.is_symlink()
-                    and p not in found
-                ):
-                    found.append(p)
-    return found
+    return [path for path in storage_files(sandbox) if path.name in names]
 
 
 def test_f09_t2_rejects_or_warns_symlink_credential_file(

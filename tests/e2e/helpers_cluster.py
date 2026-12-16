@@ -12,26 +12,32 @@ import subprocess
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Mapping, Sequence
+from collections.abc import Generator, Iterable, Mapping, Sequence
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Self
+from typing import Self
 
 from harness.cli import CliResult, TdlRunner
 from harness.fixtures import make_deterministic_bytes
-from harness.mock_dc_client import MockFile, MultiDcMockCluster
+from harness.mock_dc_client import MockChannel, MockFile, MultiDcMockCluster
 from harness.pty_driver import PtySession
+from helpers_media import non_part_files
 
 __all__ = [
     "ServeHandle",
+    "assert_cdn_route",
+    "assert_file_hashes",
+    "authenticated_cluster",
     "bootstrap_authenticated_cluster",
     "copy_tdl_to_sandbox",
+    "download_seeded_file",
     "free_tcp_port",
     "http_request",
     "login",
-    "reassemble_uploaded_parts",
     "seed_file",
     "sha256_bytes",
     "sha256_file",
+    "uploaded_hashes",
 ]
 
 _URL_RE = re.compile(r"https?://(?:\[[0-9A-Fa-f:]+\]|[^\s/\"':]+):\d+")
@@ -65,6 +71,13 @@ def sha256_file(path: Path) -> str:
     """Return lowercase hex SHA-256 digest of ``path`` streamed from disk."""
     with path.open("rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def assert_file_hashes(files: Iterable[Path], expected: Iterable[str]) -> None:
+    """Check every output, including duplicate contents, independently of order."""
+    actual = sorted(map(sha256_file, files))
+    wanted = sorted(expected)
+    assert actual == wanted, f"Expected file hashes {wanted}, got {actual}"
 
 
 def copy_tdl_to_sandbox(runner: TdlRunner, subdir: str) -> tuple[Path, TdlRunner]:
@@ -161,6 +174,25 @@ def bootstrap_authenticated_cluster(
     return env
 
 
+@contextmanager
+def authenticated_cluster(
+    runner: TdlRunner, *, pty: bool = False
+) -> Generator[tuple[MultiDcMockCluster, dict[str, str]]]:
+    """Start a fresh cluster and close it even if the initial login fails."""
+    with MultiDcMockCluster() as cluster:
+        yield cluster, bootstrap_authenticated_cluster(runner, cluster, pty=pty)
+
+
+def seed_forward_target(cluster: MultiDcMockCluster, *, forum: bool = False) -> None:
+    cluster.state.channels[2002] = MockChannel(
+        id=2002,
+        access_hash=333344445555,
+        title="Forum Target" if forum else "Target Channel",
+        username="targetchan",
+        forum=forum,
+    )
+
+
 def seed_file(
     cluster: MultiDcMockCluster,
     *,
@@ -184,51 +216,96 @@ def seed_file(
 ) -> tuple[MockFile, str]:
     """Create a deterministic ``MockFile``, register it in ``cluster``, and return ``(file, sha256)``."""
     raw = make_deterministic_bytes(size, seed=seed)
-    if magic_prefix:
-        if len(magic_prefix) >= len(raw):
-            data = magic_prefix[: len(raw)]
-        else:
-            data = magic_prefix + raw[len(magic_prefix) :]
-    else:
-        data = raw
+    data = magic_prefix[: len(raw)] + raw[len(magic_prefix) :]
 
-    file_kwargs: dict[str, Any] = {
-        "file_id": file_id,
-        "dc_id": dc_id,
-        "data": data,
-        "file_name": file_name,
-        "mime_type": mime_type,
-        "cdn_enabled": cdn_enabled,
-        "cdn_corrupt_hash": cdn_corrupt_hash,
-    }
+    mock_file = MockFile(
+        file_id=file_id,
+        dc_id=dc_id,
+        data=data,
+        file_name=file_name,
+        mime_type=mime_type,
+        cdn_enabled=cdn_enabled,
+        cdn_corrupt_hash=cdn_corrupt_hash,
+    )
     if cdn_iv is not None:
-        file_kwargs["cdn_iv"] = cdn_iv
-
-    mock_file = MockFile(**file_kwargs)
-    msg = cluster.state.register_file(mock_file, chat_id=chat_id, msg_id=msg_id)
-    msg.grouped_id = grouped_id
-    msg.reply_to_msg_id = reply_to_msg_id
-    msg.noforwards = noforwards
-    msg.date = date
-    if text:
-        msg.text = text
+        mock_file.cdn_iv = cdn_iv
+    cluster.state.register_file(
+        mock_file,
+        chat_id=chat_id,
+        msg_id=msg_id,
+        date=date,
+        text=text,
+        grouped_id=grouped_id,
+        reply_to_msg_id=reply_to_msg_id,
+        noforwards=noforwards,
+    )
 
     return mock_file, sha256_bytes(data)
 
 
-def reassemble_uploaded_parts(cluster: MultiDcMockCluster, file_id: int) -> bytes:
-    """Reassemble uploaded chunks ``0..N-1`` for ``file_id`` from ``cluster.state.uploaded_parts``."""
-    parts = cluster.state.uploaded_parts.get(file_id)
-    if not parts:
-        raise AssertionError(f"No uploaded parts recorded for file_id={file_id}")
-    sorted_indices = sorted(parts.keys())
-    expected_indices = list(range(len(sorted_indices)))
-    if sorted_indices != expected_indices:
-        raise AssertionError(
-            f"Non-contiguous uploaded parts for file_id={file_id}: "
-            f"got {sorted_indices}, expected {expected_indices}"
+def download_seeded_file(
+    runner: TdlRunner,
+    env: Mapping[str, str],
+    expected_sha: str,
+    *flags: str,
+    timeout: float = 30,
+    msg_id: int = 11,
+    out: Path | None = None,
+) -> Path:
+    """Download a seeded message and verify the only completed file."""
+    if out is None:
+        out = runner.sandbox.workdir / "out"
+    out.mkdir(parents=True, exist_ok=True)
+    runner.run(
+        ["dl", "-u", f"https://t.me/c/2001/{msg_id}", "-d", str(out), *flags],
+        env=env,
+        timeout=timeout,
+        check=True,
+    )
+    (download,) = non_part_files(out, recursive=False)
+    assert sha256_file(download) == expected_sha
+    return download
+
+
+def assert_cdn_route(
+    cluster: MultiDcMockCluster,
+    *,
+    fallback: bool,
+    takeout: bool = False,
+    reuploads: int = 0,
+) -> None:
+    audit = cluster.state.audit_log
+    calls = [(entry.rpc_name, entry.dc_id) for entry in audit]
+    cdn = ("upload.getCdnFile", 203)
+    master = ("upload.getFile", 2)
+    assert cdn in calls
+    assert (master in calls[calls.index(cdn) + 1 :]) == fallback
+    if not fallback:
+        assert calls.count(cdn) >= 3, (
+            "expected two transient errors and a successful retry"
         )
-    return b"".join(parts[idx] for idx in sorted_indices)
+    if reuploads:
+        assert (
+            sum(entry.rpc_name == "upload.reuploadCdnFile" for entry in audit)
+            >= reuploads
+        )
+    ids = {entry.takeout_id for entry in audit if entry.rpc_name == "upload.getFile"}
+    assert len(ids) == 1 and (None not in ids) == takeout
+
+
+def uploaded_hashes(cluster: MultiDcMockCluster) -> list[str]:
+    """Hash one upload snapshot in part order, preserving duplicate files."""
+    digests = []
+    for file_id, parts in cluster.state.uploaded_parts.items():
+        if not parts or sorted(parts) != list(range(len(parts))):
+            raise AssertionError(
+                f"Missing upload parts for file_id={file_id}: {sorted(parts)}"
+            )
+        digest = hashlib.sha256()
+        for index in range(len(parts)):
+            digest.update(parts[index])
+        digests.append(digest.hexdigest())
+    return sorted(digests)
 
 
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -328,91 +405,74 @@ class ServeHandle:
         return headers
 
     def __enter__(self) -> Self:
+        if self.proc is not None:
+            raise RuntimeError("ServeHandle is already running")
         args = ["dl", *self.dl_args, "--serve", "--port", str(self.port)]
+        self.base_url = f"http://127.0.0.1:{self.port}"
+        self.token = None
+        self.result = None
         self.proc = self.runner.spawn(args, env=self.env, cwd=self.cwd)
-        stdout_buf = bytearray()
-        stderr_buf = bytearray()
+        try:
+            self._wait_for_startup(self.proc)
+        except BaseException:
+            self.close(allow_timeout=True)
+            raise
+        return self
 
-        fds: list[int] = []
-        for stream in (self.proc.stdout, self.proc.stderr):
+    def _wait_for_startup(self, proc: subprocess.Popen[bytes]) -> None:
+        stdout, stderr = bytearray(), bytearray()
+        buffers: dict[int, bytearray] = {}
+        for stream, target in ((proc.stdout, stdout), (proc.stderr, stderr)):
             if stream is not None:
                 fd = stream.fileno()
                 os.set_blocking(fd, False)
-                fds.append(fd)
+                buffers[fd] = target
 
         deadline = time.monotonic() + self.startup_timeout
         port_open = False
-
-        try:
-            while time.monotonic() < deadline:
-                if fds:
-                    readable, _, _ = select.select(fds, [], [], 0.05)
-                    for fd in readable:
-                        try:
-                            chunk = os.read(fd, 8192)
-                        except BlockingIOError:
-                            continue
-                        except OSError:
-                            fds.remove(fd)
-                            continue
-                        if not chunk:
-                            fds.remove(fd)
-                            continue
-                        if (
-                            self.proc.stdout is not None
-                            and fd == self.proc.stdout.fileno()
-                        ):
-                            stdout_buf.extend(chunk)
-                        else:
-                            stderr_buf.extend(chunk)
-                else:
-                    time.sleep(0.05)
-
-                combined = (
-                    stdout_buf.decode("utf-8", errors="replace")
-                    + "\n"
-                    + stderr_buf.decode("utf-8", errors="replace")
-                )
-                parsed_url, parsed_tok = _parse_serve_output(combined)
-                if parsed_url:
-                    self.base_url = parsed_url
-                if parsed_tok:
-                    self.token = parsed_tok
-
-                if not port_open:
+        while time.monotonic() < deadline:
+            if not buffers:
+                time.sleep(0.05)
+            else:
+                readable, _, _ = select.select(list(buffers), [], [], 0.05)
+                for fd in readable:
                     try:
-                        with socket.create_connection(
-                            ("127.0.0.1", self.port), timeout=0.15
-                        ):
-                            port_open = True
+                        chunk = os.read(fd, 8192)
+                    except BlockingIOError:
+                        continue
                     except OSError:
-                        port_open = False
+                        chunk = b""
+                    if chunk:
+                        buffers[fd].extend(chunk)
+                    else:
+                        del buffers[fd]
 
-                if self.proc.poll() is not None:
-                    self.stdout_text = stdout_buf.decode("utf-8", errors="replace")
-                    self.stderr_text = stderr_buf.decode("utf-8", errors="replace")
-                    raise RuntimeError(
-                        f"tdl dl --serve exited prematurely ({self.proc.returncode}):\n"
-                        f"stdout:\n{self.stdout_text}\nstderr:\n{self.stderr_text}"
-                    )
+            self.stdout_text = stdout.decode("utf-8", errors="replace")
+            self.stderr_text = stderr.decode("utf-8", errors="replace")
+            if proc.poll() is not None:
+                raise RuntimeError(
+                    f"tdl dl --serve exited prematurely ({proc.returncode}):\n"
+                    f"stdout:\n{self.stdout_text}\nstderr:\n{self.stderr_text}"
+                )
+            url, token = _parse_serve_output(f"{self.stdout_text}\n{self.stderr_text}")
+            self.base_url = url or self.base_url
+            self.token = token or self.token
+            if not port_open:
+                try:
+                    with socket.create_connection(
+                        ("127.0.0.1", self.port), timeout=0.15
+                    ):
+                        port_open = True
+                except OSError:
+                    continue
+            if self.token is not None:
+                return
 
-                if port_open and self.token is not None:
-                    break
-        except Exception:
-            self.close(allow_timeout=True)
-            raise
-
-        self.stdout_text = stdout_buf.decode("utf-8", errors="replace")
-        self.stderr_text = stderr_buf.decode("utf-8", errors="replace")
-
-        if not port_open or self.token is None:
-            self.close(allow_timeout=True)
-            raise TimeoutError(
-                f"ServeHandle timed out waiting for 127.0.0.1:{self.port} after {self.startup_timeout}s "
-                f"(port_open={port_open}, token_parsed={self.token is not None})\n"
-                f"stdout:\n{self.stdout_text}\nstderr:\n{self.stderr_text}"
-            )
-        return self
+        raise TimeoutError(
+            f"ServeHandle timed out waiting for 127.0.0.1:{self.port} after {self.startup_timeout}s "
+            f"(port_open={port_open}, token_parsed={self.token is not None})\n"
+            f"stdout:\n{self.stdout_text}\nstderr:\n{self.stderr_text}"
+        )
 
     def close(self, *, allow_timeout: bool = False) -> CliResult | None:
         if self.proc is not None:
@@ -424,7 +484,7 @@ class ServeHandle:
                     except OSError:
                         pass
             try:
-                self.result = self.runner.kill_and_collect(
+                self.result = self.runner.collect(
                     proc,
                     sig=signal.SIGTERM,
                     timeout=5.0,

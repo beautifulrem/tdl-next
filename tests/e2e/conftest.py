@@ -156,30 +156,27 @@ _NATIVE_EXECUTABLE_MAGIC = (
 
 def _resolve_rust_binary(var: str, bin_name: str) -> Path:
     explicit = os.environ.get(var)
-    if explicit:
-        p = Path(explicit).expanduser().resolve()
-        if not (p.is_file() and os.access(p, os.X_OK)):
-            pytest.fail(f"{var}={explicit!r} does not exist or is not executable")
-        # Self-update tests copy the binary under test and let `tdln update`
-        # overwrite the copy; a wrapper script would point them at the build output.
-        with p.open("rb") as fh:
+    exe_name = f"{bin_name}.exe" if os.name == "nt" else bin_name
+    candidates = (
+        [Path(explicit).expanduser().resolve()]
+        if explicit
+        else [REPO_ROOT / "target" / kind / exe_name for kind in ("debug", "release")]
+    )
+    for path in candidates:
+        if not (path.is_file() and os.access(path, os.X_OK)):
+            continue
+        # Self-update tests must copy the binary itself, never a wrapper pointing back to the build.
+        with path.open("rb") as fh:
             head = fh.read(4)
         if not head.startswith(_NATIVE_EXECUTABLE_MAGIC):
             pytest.fail(
-                f"{var}={explicit!r} is not a compiled executable (starts with {head!r}); "
+                f"{var}={str(path)!r} is not a compiled executable (starts with {head!r}); "
                 f"point it at the {bin_name} binary itself, not a wrapper script"
             )
-        return p
+        return path
 
-    exe_name = f"{bin_name}.exe" if os.name == "nt" else bin_name
-    candidates = [
-        REPO_ROOT / "target" / "debug" / exe_name,
-        REPO_ROOT / "target" / "release" / exe_name,
-    ]
-    for cand in candidates:
-        if cand.is_file() and os.access(cand, os.X_OK):
-            return cand
-
+    if explicit:
+        pytest.fail(f"{var}={explicit!r} does not exist or is not executable")
     pytest.fail(
         f"{var} is not set and no binary was found at "
         f"{candidates[0]} or {candidates[1]}. "
@@ -199,11 +196,8 @@ def tdl_mock_dc_bin() -> Path:
 
 @pytest.fixture
 def runner(tdl_bin: Path, sandbox: Sandbox) -> Iterator[TdlRunner]:
-    r = TdlRunner(tdl_bin, sandbox)
-    try:
-        yield r
-    finally:
-        r.cleanup()
+    with TdlRunner(tdl_bin, sandbox) as runner:
+        yield runner
 
 
 @pytest.hookimpl

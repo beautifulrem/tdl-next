@@ -10,9 +10,9 @@ from harness.fixtures import write_chat_export_json
 from harness.mock_dc_client import MockChannel, MultiDcMockCluster
 from helpers_cluster import (
     bootstrap_authenticated_cluster,
-    reassemble_uploaded_parts,
     seed_file,
-    sha256_bytes,
+    seed_forward_target,
+    uploaded_hashes,
 )
 
 if TYPE_CHECKING:
@@ -46,7 +46,6 @@ def test_t3_forward_noforwards_clone_fallback_and_edit_silent_desc(
         _, sha21 = seed_file(
             cluster,
             file_id=30601,
-            dc_id=2,
             size=32_768,
             seed=340,
             chat_id=2002,
@@ -58,7 +57,6 @@ def test_t3_forward_noforwards_clone_fallback_and_edit_silent_desc(
         _, sha22 = seed_file(
             cluster,
             file_id=30602,
-            dc_id=2,
             size=32_768,
             seed=341,
             chat_id=2002,
@@ -70,7 +68,6 @@ def test_t3_forward_noforwards_clone_fallback_and_edit_silent_desc(
         _, sha23 = seed_file(
             cluster,
             file_id=30603,
-            dc_id=2,
             size=32_768,
             seed=342,
             chat_id=2002,
@@ -103,21 +100,17 @@ def test_t3_forward_noforwards_clone_fallback_and_edit_silent_desc(
         )
 
         assert not cluster.state.forwarded_messages
-        assert len(cluster.state.sent_media) == 3
-        assert all(m["peer_id"] == 2003 for m in cluster.state.sent_media)
-        assert all(m["silent"] is True for m in cluster.state.sent_media)
-        sent_captions = [m["caption"] for m in cluster.state.sent_media]
+        sent = cluster.state.sent_media
+        assert len(sent) == 3
+        assert all(m["peer_id"] == 2003 and m["silent"] is True for m in sent)
+        sent_captions = [m["caption"] for m in sent]
         assert sent_captions == ["third post", "second post", "first post"]
 
-        uploaded_shas = {
-            sha256_bytes(reassemble_uploaded_parts(cluster, fid))
-            for fid in cluster.state.uploaded_parts
-        }
-        assert uploaded_shas == {sha21, sha22, sha23}
+        assert uploaded_hashes(cluster) == sorted({sha21, sha22, sha23})
 
         # 2. --edit forces clone with literal HTML caption and --silent.
         cluster.state.sent_media.clear()
-        cluster.state.uploaded_parts.clear()
+        cluster.clear_uploaded()
         runner.run(
             [
                 "forward",
@@ -137,16 +130,15 @@ def test_t3_forward_noforwards_clone_fallback_and_edit_silent_desc(
             check=True,
         )
         assert not cluster.state.forwarded_messages
-        assert len(cluster.state.sent_media) == 1
-        assert cluster.state.sent_media[0]["silent"] is True
-        assert cluster.state.sent_media[0]["caption"] == "first post copy"
+        (edited,) = cluster.state.sent_media
+        assert edited["silent"] is True
+        assert edited["caption"] == "first post copy"
         assert {
             "kind": "italic",
             "offset": 11,
             "length": 4,
-        } in cluster.state.sent_media[0]["entities"]
-        fid = next(iter(cluster.state.uploaded_parts))
-        assert sha256_bytes(reassemble_uploaded_parts(cluster, fid)) == sha21
+        } in edited["entities"]
+        assert uploaded_hashes(cluster) == [sha21]
 
 
 def test_t3_forward_to_topic_and_dry_run_no_rpc_mutation(
@@ -155,21 +147,13 @@ def test_t3_forward_to_topic_and_dry_run_no_rpc_mutation(
 ) -> None:
     """`forward --from export.json --to targetchan --topic 5 --edit ... --silent --dry-run` performs zero mutations."""
     with MultiDcMockCluster() as cluster:
-        cluster.state.channels[2002] = MockChannel(
-            id=2002,
-            access_hash=333344445555,
-            title="Forum Target",
-            username="targetchan",
-            forum=True,
-        )
+        seed_forward_target(cluster, forum=True)
         env = bootstrap_authenticated_cluster(runner, cluster)
         seed_file(
             cluster,
             file_id=30604,
-            dc_id=2,
             size=16_384,
             seed=343,
-            chat_id=2001,
             msg_id=11,
             file_name="dry11.bin",
             text="skip route",
@@ -177,10 +161,8 @@ def test_t3_forward_to_topic_and_dry_run_no_rpc_mutation(
         seed_file(
             cluster,
             file_id=30605,
-            dc_id=2,
             size=16_384,
             seed=344,
-            chat_id=2001,
             msg_id=12,
             file_name="dry12.bin",
             text="thread route",
@@ -193,7 +175,7 @@ def test_t3_forward_to_topic_and_dry_run_no_rpc_mutation(
                 {"id": 12, "type": "message", "file": "dry12.bin"},
             ],
         )
-        cluster.state.audit_log.clear()
+        cluster.clear_audit()
 
         res = runner.run(
             [
@@ -216,9 +198,16 @@ def test_t3_forward_to_topic_and_dry_run_no_rpc_mutation(
         assert not cluster.state.forwarded_messages
         assert not cluster.state.sent_media
         assert not cluster.state.uploaded_parts
-        rpcs = {e.rpc_name for e in cluster.state.audit_log}
+        rpcs = set(cluster.state.rpc_names)
         assert "messages.forwardMessages" not in rpcs
         assert "messages.sendMedia" not in rpcs
         assert "messages.sendMultiMedia" not in rpcs
-        combined = res.stdout + res.stderr
-        assert "targetchan" in combined or "12" in combined
+        lines = [
+            line for line in res.stdout.splitlines() if line.startswith("dry-run:")
+        ]
+        assert len(lines) == 2
+        assert all(
+            "peer=2002, thread=5" in line and "silent=true" in line for line in lines
+        )
+        for mid in (11, 12):
+            assert any(f"from=2001 msgs=[{mid}]" in line for line in lines)

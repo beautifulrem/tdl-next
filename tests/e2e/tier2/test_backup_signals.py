@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import os
 import re
 import signal
@@ -56,37 +55,15 @@ def test_backup_encrypt_sigterm_at_prompt_exits_143(
         ["backup", "--encrypt", "-d", str(out_file)],
         stdin_pipe=True,
     )
-    try:
-        prefix = _read_stderr_until(proc, b"passphrase", timeout=10.0)
-        # Keep stdin open until the process handles SIGTERM so proc.communicate()
-        # does not race an EOF on the stdin pipe against signal delivery.
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        except PermissionError:
-            with contextlib.suppress(ProcessLookupError):
-                proc.send_signal(signal.SIGTERM)
-        rc = proc.wait(timeout=10.0)
-        stderr_rest = proc.stderr.read() if proc.stderr is not None else b""
-        stderr_text = (prefix + stderr_rest).decode("utf-8", errors="replace")
-    finally:
-        for stream in (proc.stdin, proc.stdout, proc.stderr):
-            if stream is not None:
-                with contextlib.suppress(OSError):
-                    stream.close()
-        if proc.poll() is None:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            except PermissionError:
-                with contextlib.suppress(ProcessLookupError):
-                    proc.kill()
-            with contextlib.suppress(subprocess.TimeoutExpired):
-                proc.wait(timeout=5.0)
-    assert rc == 143, f"expected rc 143, got {rc}; stderr={stderr_text!r}"
-    assert "interrupted by signal" in stderr_text.lower()
+    prefix = _read_stderr_until(proc, b"passphrase")
+    # Let the signal reach the prompt before communicate closes stdin.
+    proc.send_signal(signal.SIGTERM)
+    proc.wait(timeout=10.0)
+    result = runner.collect(proc).assert_exit(143)
+    assert (
+        "interrupted by signal"
+        in (prefix.decode(errors="replace") + result.stderr).lower()
+    )
     assert not out_file.exists()
 
 

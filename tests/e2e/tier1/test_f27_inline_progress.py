@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import json
 from pathlib import Path
 
@@ -9,12 +8,16 @@ import pytest
 from harness.fixtures import write_media_file
 from harness.mock_dc_client import MultiDcMockCluster
 from harness.pty_driver import PtySession
-from helpers_cluster import bootstrap_authenticated_cluster
+from helpers_cluster import (
+    bootstrap_authenticated_cluster,
+    uploaded_hashes,
+)
 from helpers_pty import (
     has_ansi_csi,
     make_clean_pty_env,
     seed_download_files,
     strip_ansi,
+    wait_for_inline_success,
 )
 
 pytestmark = pytest.mark.tier1
@@ -35,27 +38,13 @@ def test_f27_t1_inline_progress_renders_during_pty_download(
 
         env = make_clean_pty_env(sandbox, cluster.dc_map_env())
         with PtySession(
-            [
-                str(tdl_bin),
-                "dl",
-                "-u",
-                seeded.url,
-                "-d",
-                str(out_dir),
-                "--template",
-                "{{ .FileName }}",
-            ],
+            [str(tdl_bin), *seeded.download_args(out_dir)],
             env=env,
             cwd=sandbox.workdir,
             cols=100,
-            rows=24,
         ) as pty_sess:
-            rc = pty_sess.wait(timeout=20.0)
-            assert rc == 0
-            assert pty_sess.screen.showed_cursor_cleanly is True
-            assert pty_sess.slave_termios_is_canonical_echo() is True
             rendered = (
-                strip_ansi(pty_sess.raw_output.decode("utf-8", errors="replace"))
+                strip_ansi(wait_for_inline_success(pty_sess))
                 + "\n"
                 + pty_sess.screen.text()
             )
@@ -64,9 +53,7 @@ def test_f27_t1_inline_progress_renders_during_pty_download(
                 for tok in ("%", "KiB", "MiB", "KB", "MB", seeded.file_name)
             )
 
-    dest = out_dir / seeded.file_name
-    assert dest.is_file()
-    assert hashlib.sha256(dest.read_bytes()).hexdigest() == seeded.sha256
+    seeded.assert_downloaded(out_dir)
 
 
 def test_f27_t1_stdout_json_clean_while_stderr_pty_shows_progress(
@@ -83,29 +70,21 @@ def test_f27_t1_stdout_json_clean_while_stderr_pty_shows_progress(
         cluster.faults.inject_stall("upload.getFile", stall_seconds=0.06, times=2)
 
         env = make_clean_pty_env(sandbox, cluster.dc_map_env())
-        argv = [str(tdl_bin), "dl", "-u", seeded.url, "-d", str(out_dir)]
-        argv += ["--template", "{{ .FileName }}", "--json"]
+        argv = [str(tdl_bin), *seeded.download_args(out_dir), "--json"]
         with PtySession(
             argv, env=env, cwd=sandbox.workdir, cols=100, rows=24, split_stdout=True
         ) as pty_sess:
-            rc = pty_sess.wait(timeout=20.0)
+            wait_for_inline_success(pty_sess)
 
-        assert rc == 0
         stdout_text = pty_sess.stdout.strip()
         assert stdout_text != ""
         assert not has_ansi_csi(stdout_text)
-        try:
-            parsed: object = json.loads(stdout_text)
-        except json.JSONDecodeError:
-            parsed = [
-                json.loads(line) for line in stdout_text.splitlines() if line.strip()
-            ]
-        assert parsed is not None
+        parsed = json.loads(stdout_text)
+        assert len(parsed["completed"]) == 1
+        assert parsed["failed"] == []
         assert len(pty_sess.raw_output) > 0
 
-    dest = out_dir / seeded.file_name
-    assert dest.is_file()
-    assert hashlib.sha256(dest.read_bytes()).hexdigest() == seeded.sha256
+    seeded.assert_downloaded(out_dir)
 
 
 def test_f27_t1_disable_progress_ps_omits_process_stats(
@@ -123,35 +102,20 @@ def test_f27_t1_disable_progress_ps_omits_process_stats(
 
         env = make_clean_pty_env(sandbox, cluster.dc_map_env())
         with PtySession(
-            [
-                str(tdl_bin),
-                "dl",
-                "--disable-progress-ps",
-                "-u",
-                seeded.url,
-                "-d",
-                str(out_dir),
-                "--template",
-                "{{ .FileName }}",
-            ],
+            [str(tdl_bin), *seeded.download_args(out_dir, "--disable-progress-ps")],
             env=env,
             cwd=sandbox.workdir,
             cols=100,
-            rows=24,
         ) as pty_sess:
-            rc = pty_sess.wait(timeout=20.0)
-            assert rc == 0
             clean_text = (
-                strip_ansi(pty_sess.raw_output.decode("utf-8", errors="replace"))
+                strip_ansi(wait_for_inline_success(pty_sess))
                 + "\n"
                 + pty_sess.screen.text()
             )
             for ps_tok in ("CPU:", "Memory:", "Goroutines:", "RSS:"):
                 assert ps_tok not in clean_text
 
-    dest = out_dir / seeded.file_name
-    assert dest.is_file()
-    assert hashlib.sha256(dest.read_bytes()).hexdigest() == seeded.sha256
+    seeded.assert_downloaded(out_dir)
 
 
 def test_f27_t1_normal_vs_diagnostic_mode_separation(
@@ -169,45 +133,17 @@ def test_f27_t1_normal_vs_diagnostic_mode_separation(
         bootstrap_authenticated_cluster(runner, cluster)
         env = make_clean_pty_env(sandbox, cluster.dc_map_env())
 
-        with PtySession(
-            [
-                str(tdl_bin),
-                "dl",
-                "-u",
-                seeded.url,
-                "-d",
-                str(out1),
-                "--template",
-                "{{ .FileName }}",
-            ],
-            env=env,
-            cwd=sandbox.workdir,
-            cols=100,
-            rows=24,
-        ) as p_norm:
-            assert p_norm.wait(timeout=20.0) == 0
-            norm_text = strip_ansi(p_norm.raw_output.decode("utf-8", errors="replace"))
+        def output(out: Path, *options: str) -> str:
+            with PtySession(
+                [str(tdl_bin), *seeded.download_args(out, *options)],
+                env=env,
+                cwd=sandbox.workdir,
+                cols=100,
+            ) as session:
+                return strip_ansi(wait_for_inline_success(session))
 
-        with PtySession(
-            [
-                str(tdl_bin),
-                "dl",
-                "--debug",
-                "-u",
-                seeded.url,
-                "-d",
-                str(out2),
-                "--template",
-                "{{ .FileName }}",
-            ],
-            env=env,
-            cwd=sandbox.workdir,
-            cols=100,
-            rows=24,
-        ) as p_diag:
-            assert p_diag.wait(timeout=20.0) == 0
-            diag_text = strip_ansi(p_diag.raw_output.decode("utf-8", errors="replace"))
-
+        norm_text = output(out1)
+        diag_text = output(out2, "--debug")
         assert "upload.getFile" not in norm_text
         assert "TRACE" not in norm_text
         assert "DEBUG" not in norm_text
@@ -224,14 +160,8 @@ def test_f27_t1_normal_vs_diagnostic_mode_separation(
             )
         )
 
-    assert (
-        hashlib.sha256((out1 / seeded.file_name).read_bytes()).hexdigest()
-        == seeded.sha256
-    )
-    assert (
-        hashlib.sha256((out2 / seeded.file_name).read_bytes()).hexdigest()
-        == seeded.sha256
-    )
+    seeded.assert_downloaded(out1)
+    seeded.assert_downloaded(out2)
 
 
 def test_f27_t1_upload_inline_progress_completes(
@@ -250,14 +180,9 @@ def test_f27_t1_upload_inline_progress_completes(
             env=env,
             cwd=sandbox.workdir,
             cols=100,
-            rows=24,
         ) as pty_sess:
-            rc = pty_sess.wait(timeout=20.0)
-            assert rc == 0
-            assert pty_sess.screen.showed_cursor_cleanly is True
-            assert pty_sess.slave_termios_is_canonical_echo() is True
             rendered = (
-                strip_ansi(pty_sess.raw_output.decode("utf-8", errors="replace"))
+                strip_ansi(wait_for_inline_success(pty_sess))
                 + "\n"
                 + pty_sess.screen.text()
             )
@@ -267,12 +192,6 @@ def test_f27_t1_upload_inline_progress_completes(
             )
 
         assert len(cluster.state.sent_media) >= 1
-        matched = False
-        for parts in cluster.state.uploaded_parts.values():
-            assembled = b"".join(parts[idx] for idx in sorted(parts))
-            if hashlib.sha256(assembled).hexdigest() == up_sha:
-                matched = True
-                break
-        assert matched, (
+        assert up_sha in uploaded_hashes(cluster), (
             "Expected uploaded parts on mock cluster to match local file SHA-256"
         )

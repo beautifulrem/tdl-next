@@ -25,7 +25,7 @@ def test_f08_t2_empty_and_path_traversal_namespace_names_rejected(
 
     for bad_ns in ("", "../escape_ns", "a/b\\c"):
         res = runner.run(["-n", bad_ns, "account", "ls"], input_text="")
-        assert res.returncode != 0, f"Expected bad namespace {bad_ns!r} to be rejected"
+        res.assert_exit(2)
         assert not sentinel.exists()
 
 
@@ -34,7 +34,8 @@ def test_f08_t2_logout_unauthenticated_namespace_returns_clean_error(
     sandbox: Sandbox,
 ) -> None:
     res = runner.run(["-n", "ghost", "logout"], input_text="")
-    assert res.returncode != 0
+    res.assert_exit(6)
+    assert "ghost" in res.stderr and "not found" in res.stderr.lower()
     combined = (res.stdout + res.stderr).lower()
     assert "panicked at" not in combined
     assert len(combined.strip()) > 0
@@ -93,18 +94,10 @@ def test_f08_t2_namespace_relogin_rejected_while_signed_in(
         assert "phone number" not in relogin.stdout.lower()
 
         res = runner.run(["account", "ls", "--json"]).assert_ok()
-        parsed = res.json()
-        assert "user1" in res.stdout or "1001" in res.stdout
-        assert "user2" not in res.stdout and "2002" not in res.stdout
-        if isinstance(parsed, list):
-            reuse_rows = [
-                row
-                for row in parsed
-                if isinstance(row, dict)
-                and (row.get("namespace") or row.get("ns") or row.get("name"))
-                == "reuse"
-            ]
-            assert len(reuse_rows) == 1
+        (saved,) = res.json()
+        assert saved["namespace"] == "reuse"
+        assert saved["user_id"] == 1001
+        assert saved["username"] == "user1"
 
 
 def test_f08_t2_concurrent_operations_across_distinct_namespaces(
@@ -124,10 +117,6 @@ def test_f08_t2_concurrent_operations_across_distinct_namespaces(
         p1 = runner.spawn(["-n", "ns1", "chat", "ls", "-o", "json"], env=env)
         p2 = runner.spawn(["-n", "ns2", "chat", "ls", "-o", "json"], env=env)
 
-        out1, err1 = p1.communicate(timeout=15.0)
-        out2, err2 = p2.communicate(timeout=15.0)
-
-        assert p1.returncode == 0, f"ns1 failed: {err1.decode(errors='replace')}"
-        assert p2.returncode == 0, f"ns2 failed: {err2.decode(errors='replace')}"
-        assert "testchannel" in out1.decode("utf-8", errors="replace")
-        assert "testchannel" in out2.decode("utf-8", errors="replace")
+        for proc in (p1, p2):
+            result = runner.collect(proc, timeout=15).assert_ok()
+            assert "testchannel" in result.stdout

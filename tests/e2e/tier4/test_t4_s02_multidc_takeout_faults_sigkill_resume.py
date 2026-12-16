@@ -2,18 +2,16 @@
 
 from __future__ import annotations
 
-import signal
 from typing import TYPE_CHECKING
 
 import pytest
 
-from harness.mock_dc_client import FaultRule, MultiDcMockCluster
-from helpers_cluster import bootstrap_authenticated_cluster, seed_file, sha256_file
+from harness.mock_dc_client import FaultRule
+from helpers_cluster import authenticated_cluster, seed_file, sha256_file
 from helpers_media import non_part_files, part_files
 from helpers_state import (
-    find_sqlite_dbs,
-    inspect_sqlite_wal_and_integrity,
-    wait_chunks_committed,
+    assert_healthy_databases,
+    interrupt_download_after_commit,
 )
 
 if TYPE_CHECKING:
@@ -31,8 +29,7 @@ def test_t4_s02_multidc_takeout_faults_sigkill_and_atomic_continue(
     out_dir = sandbox.workdir / "s02_dl"
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    with MultiDcMockCluster() as cluster:
-        env = bootstrap_authenticated_cluster(runner, cluster)
+    with authenticated_cluster(runner) as (cluster, env):
         _, expected_sha = seed_file(
             cluster,
             file_id=40201,
@@ -68,62 +65,26 @@ def test_t4_s02_multidc_takeout_faults_sigkill_and_atomic_continue(
                 remaining=1,
             )
         )
-        cluster.faults.inject_stall(
-            "upload.getFile", stall_seconds=0.0, dc_id=4, times=1
+        cluster.clear_audit()
+        args = [
+            "dl",
+            "-u",
+            "https://t.me/c/2001/11",
+            "--takeout",
+            "-t",
+            "4",
+            "-d",
+            str(out_dir),
+        ]
+        committed = interrupt_download_after_commit(
+            runner, cluster, args, env, out_dir, dc_id=4, timeout=25
         )
-        cluster.faults.inject_stall(
-            "upload.getFile", stall_seconds=8.0, dc_id=4, times=8
-        )
-
-        cluster.state.audit_log.clear()
-        proc = runner.spawn(
-            [
-                "dl",
-                "-u",
-                "https://t.me/c/2001/11",
-                "--takeout",
-                "-t",
-                "4",
-                "-d",
-                str(out_dir),
-            ],
-            env=env,
-        )
-
-        # Chunk 0 is the one DC4 serves after the expired reference and the flood wait.
-        wait_chunks_committed(sandbox, out_dir, timeout=25.0)
-        runner.kill_and_collect(proc, sig=signal.SIGKILL, timeout=5.0)
-        cluster.faults.clear()
-
-        assert part_files(out_dir), "Expected .part staging file after SIGKILL"
-        assert not non_part_files(out_dir), (
-            "Incomplete download must not finalize before completion"
-        )
-
-        dbs = find_sqlite_dbs(sandbox)
-        assert dbs
-        for db in dbs:
-            journal, integrity = inspect_sqlite_wal_and_integrity(db)
-            assert journal == "wal"
-            assert integrity == "ok"
-
-        runner.run(
-            [
-                "dl",
-                "-u",
-                "https://t.me/c/2001/11",
-                "--takeout",
-                "--continue",
-                "-t",
-                "4",
-                "-d",
-                str(out_dir),
-            ],
-            env=env,
-            timeout=30.0,
-            check=True,
-        )
-
+        assert part_files(out_dir)
+        assert not non_part_files(out_dir)
+        assert_healthy_databases(sandbox)
+        result = runner.run([*args, "--continue", "--json"], env=env).assert_ok()
+        (completed,) = result.json()["completed"]
+        assert completed["resumed_bytes"] == committed
         assert not part_files(out_dir), (
             "Expected .part removed after atomic finalization"
         )
@@ -137,14 +98,12 @@ def test_t4_s02_multidc_takeout_faults_sigkill_and_atomic_continue(
         assert "FILE_REFERENCE_EXPIRED" in history
         assert "FLOOD_WAIT_1" in history
 
-        rpcs = [e.rpc_name for e in cluster.state.audit_log]
+        rpcs = cluster.state.rpc_names
         assert "account.initTakeoutSession" in rpcs
         assert "account.finishTakeoutSession" in rpcs
         assert "messages.getMessages" in rpcs or "channels.getMessages" in rpcs
 
-        get_entries = [
-            e for e in cluster.state.audit_log if e.rpc_name == "upload.getFile"
-        ]
+        get_entries = cluster.state.rpc_calls("upload.getFile")
         assert get_entries and all(e.takeout_id is not None for e in get_entries)
         assert cluster.state.has_isolated_media_sessions()
         assert all(e.is_media_only for e in get_entries if e.dc_id in (2, 4)), (
