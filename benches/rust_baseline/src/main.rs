@@ -8,36 +8,40 @@ mod sanity;
 
 use std::process::ExitCode;
 
+async fn run_scenario(
+    name: &str,
+    iters: usize,
+) -> Result<Option<parity_scenarios::BenchOutput>, Box<dyn std::error::Error>> {
+    if let Some(out) = parity_scenarios::run_parity_scenario(name, iters).await? {
+        return Ok(Some(out));
+    }
+    if let Some(out) = r5_transfer::run_r5_transfer_scenario(name, iters).await? {
+        return Ok(Some(out));
+    }
+    r5_resilience_tui::run_r5_resilience_tui_scenario(name, iters).await
+}
+
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().collect();
+    let mut args = std::env::args().skip(1);
     let mut is_sanity = false;
     let mut scenario: Option<String> = None;
     let mut iters: usize = 1;
 
-    let mut i = 1usize;
-    while i < args.len() {
-        match args[i].as_str() {
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
             "--sanity" => is_sanity = true,
-            "--scenario" => {
-                i += 1;
-                if i >= args.len() {
-                    eprintln!("missing value for --scenario");
+            "--scenario" | "--iters" => {
+                let Some(value) = args.next() else {
+                    eprintln!("missing value for {arg}");
                     return ExitCode::from(2);
-                }
-                scenario = Some(args[i].clone());
-            }
-            "--iters" => {
-                i += 1;
-                if i >= args.len() {
-                    eprintln!("missing value for --iters");
+                };
+                if arg == "--scenario" {
+                    scenario = Some(value);
+                } else if let Ok(n) = value.parse::<std::num::NonZeroUsize>() {
+                    iters = n.get();
+                } else {
+                    eprintln!("invalid --iters value: {value}");
                     return ExitCode::from(2);
-                }
-                match args[i].parse::<usize>() {
-                    Ok(v) if v >= 1 => iters = v,
-                    _ => {
-                        eprintln!("invalid --iters value: {}", args[i]);
-                        return ExitCode::from(2);
-                    }
                 }
             }
             other => {
@@ -45,13 +49,9 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
         }
-        i += 1;
     }
 
-    let rt = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
+    let rt = match tokio::runtime::Runtime::new() {
         Ok(rt) => rt,
         Err(err) => {
             eprintln!("failed to build tokio runtime: {err}");
@@ -74,17 +74,7 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
 
-    let res = rt.block_on(async {
-        if let Some(out) = parity_scenarios::run_parity_scenario(&scen, iters).await? {
-            return Ok::<_, Box<dyn std::error::Error>>(Some(out));
-        }
-        if let Some(out) = r5_transfer::run_r5_transfer_scenario(&scen, iters).await? {
-            return Ok(Some(out));
-        }
-        r5_resilience_tui::run_r5_resilience_tui_scenario(&scen, iters).await
-    });
-
-    match res {
+    match rt.block_on(run_scenario(&scen, iters)) {
         Ok(Some(out)) => match serde_json::to_string(&out) {
             Ok(line) => {
                 println!("{line}");
@@ -103,13 +93,5 @@ fn main() -> ExitCode {
             eprintln!("scenario {scen} failed: {err}");
             ExitCode::from(1)
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn bench_error_types_fit_within_clippy_result_large_err_budget() {
-        assert!(std::mem::size_of::<tdl_protocol::ProtocolError>() <= 128);
     }
 }

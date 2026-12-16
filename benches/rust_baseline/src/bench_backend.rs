@@ -50,6 +50,12 @@ pub fn sha256_file_stream(path: &Path) -> std::io::Result<[u8; 32]> {
     Ok(hasher.finalize().into())
 }
 
+pub fn transfer_dirs(root: &Path) -> std::io::Result<(PathBuf, PathBuf)> {
+    let out = root.join("out");
+    std::fs::create_dir_all(&out)?;
+    Ok((root.join("state"), out))
+}
+
 /// Opens an isolated `EngineHandle` using `EncryptedFileOnly` `SecretStore` (never touching OS Keychain).
 pub async fn open_bench_engine(
     data_dir: &Path,
@@ -69,6 +75,18 @@ pub async fn open_bench_engine(
     )
     .await?;
     Ok(engine)
+}
+
+/// Seed a synthetic download together with the digest used to verify its output.
+pub async fn seed_checked_file(
+    cluster: &tdl_testkit::MockTelegramCluster,
+    id: i64,
+    size: u64,
+    seed: u8,
+) -> (FileLocation, [u8; 32]) {
+    let bytes = tdl_testkit::MockTelegramCluster::deterministic_bytes(size as usize, seed);
+    let hash = Sha256::digest(&bytes).into();
+    (cluster.seed_file(id, bytes).await, hash)
 }
 
 /// Seeds `specs` (`(size, file_name)`) on the standard benchmark channel (`https://t.me/bench/{id}`)

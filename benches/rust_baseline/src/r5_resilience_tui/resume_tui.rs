@@ -3,18 +3,49 @@ use std::time::{Duration, Instant};
 
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
-use sha2::{Digest as _, Sha256};
 use tdl_core::{AppConfig, TransferId, TransferKind, TransferState, TransferTask};
-use tdl_engine::{EngineEvent, TaskProgressSnapshot};
+use tdl_engine::{
+    EngineError, EngineEvent, EngineHandle, KernelDownloadRequest, TaskProgressSnapshot,
+};
 use tdl_protocol::ProxyConfig;
 use tdl_storage::TransferHistoryEntry;
 use tdl_testkit::MockTelegramCluster;
 use tdl_tui::{TuiApp, TuiColorMode, TuiConfig, TuiTheme, TuiView, WorkerUpdate, render};
 use tempfile::tempdir;
 
-use crate::bench_backend::{bench_download_request, default_ns, sha256_file_stream};
+use crate::bench_backend::{
+    bench_download_request, default_ns, seed_checked_file, sha256_file_stream, transfer_dirs,
+};
 use crate::parity_scenarios::BenchOutput;
 use crate::r5_transfer::open_mtproto_engine_in;
+
+async fn interrupt_download(
+    engine: &EngineHandle,
+    request: KernelDownloadRequest,
+    after_bytes: u64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let cancel = engine.cancel_token();
+    let mut rx = engine.subscribe();
+    let mut download = std::pin::pin!(engine.run_download(request, cancel.clone()));
+    let result = loop {
+        tokio::select! {
+            result = &mut download => break result,
+            event = rx.recv() => match event {
+                Ok(EngineEvent::TransferProgress(snap)) if snap.bytes_done >= after_bytes => {
+                    cancel.cancel();
+                    break download.await;
+                }
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break download.await,
+            }
+        }
+    };
+    match result {
+        Err(EngineError::Canceled) => Ok(()),
+        Err(err) => Err(err.into()),
+        Ok(_) => Err("download completed before the interruption".into()),
+    }
+}
 
 pub(super) async fn run_fault_crash_resume(
     scenario: &str,
@@ -22,26 +53,31 @@ pub(super) async fn run_fault_crash_resume(
 ) -> Result<BenchOutput, Box<dyn std::error::Error>> {
     const SIZE: u64 = 16 << 20;
     let cluster = MockTelegramCluster::start().await;
-    let payload = MockTelegramCluster::deterministic_bytes(SIZE as usize, 0x78);
-    let expected_hash: [u8; 32] = Sha256::digest(&payload).into();
-    let loc = cluster.seed_file(53_005, payload).await;
+    let (loc, expected_hash) = seed_checked_file(&cluster, 53_005, SIZE, 0x78).await;
 
     let mut total_ns = 0u128;
     let mut total_resumed = 0u128;
     for i in 0..iters {
         let tmp = tempdir()?;
-        let state_dir = tmp.path().join("state");
-        let out_dir = tmp.path().join("out");
-        std::fs::create_dir_all(&out_dir)?;
-        let task_id = TransferId::new();
-        let name = format!("resume_{i}.bin");
+        let (state_dir, out_dir) = transfer_dirs(tmp.path())?;
+        let mut request =
+            bench_download_request(out_dir, format!("resume_{i}.bin"), SIZE, loc.clone());
+        request.task_id = Some(TransferId::new());
+        request.media.mime_type = None;
+        request.restart = false;
 
-        let make_resume_req = || {
-            let mut req = bench_download_request(out_dir.clone(), name.clone(), SIZE, loc.clone());
-            req.task_id = Some(task_id);
-            req.media.mime_type = None;
-            req.restart = false;
-            req
+        let open = |interval| {
+            open_mtproto_engine_in(
+                &cluster,
+                &state_dir,
+                AppConfig {
+                    threads: 4,
+                    pool_size: 4,
+                    ..AppConfig::default()
+                },
+                ProxyConfig::Direct,
+                interval,
+            )
         };
 
         cluster
@@ -49,63 +85,26 @@ pub(super) async fn run_fault_crash_resume(
             .update(|f| f.chunk_delay = Some(Duration::from_millis(20)))
             .await;
         {
-            let (engine, backend) = open_mtproto_engine_in(
-                &cluster,
-                &state_dir,
-                AppConfig {
-                    threads: 4,
-                    pool_size: 4,
-                    ..AppConfig::default()
-                },
-                ProxyConfig::Direct,
-                Some(Duration::ZERO),
-            )
-            .await?;
-
-            let cancel = engine.cancel_token();
-            let cancel_trigger = cancel.clone();
-            let mut rx = engine.subscribe();
-            tokio::spawn(async move {
-                loop {
-                    match rx.recv().await {
-                        Ok(EngineEvent::TransferProgress(snap)) if snap.bytes_done >= SIZE / 4 => {
-                            cancel_trigger.cancel();
-                            break;
-                        }
-                        Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                    }
-                }
-            });
-
-            let _ = engine.run_download(make_resume_req(), cancel).await;
+            let (engine, backend) = open(Some(Duration::ZERO)).await?;
+            let result = interrupt_download(&engine, request.clone(), SIZE / 4).await;
             engine.shutdown().await?;
             backend.shutdown().await;
+            result?;
         }
 
         cluster.faults.update(|f| f.chunk_delay = None).await;
         let t0 = Instant::now();
         {
-            let (engine, backend) = open_mtproto_engine_in(
-                &cluster,
-                &state_dir,
-                AppConfig {
-                    threads: 4,
-                    pool_size: 4,
-                    ..AppConfig::default()
-                },
-                ProxyConfig::Direct,
-                None,
-            )
-            .await?;
+            let (engine, backend) = open(None).await?;
             engine.reconcile_on_startup().await?;
 
-            let res = engine
-                .run_download(make_resume_req(), engine.cancel_token())
-                .await?;
+            let res = engine.run_download(request, engine.cancel_token()).await?;
             total_ns += t0.elapsed().as_nanos();
             total_resumed += u128::from(res.resumed_bytes);
-            assert!(res.resumed_bytes > 0, "expected resumed_bytes > 0");
+            assert!(
+                (1..SIZE).contains(&res.resumed_bytes),
+                "expected a partial resume"
+            );
             assert_eq!(sha256_file_stream(&res.destination)?, expected_hash);
             engine.shutdown().await?;
             backend.shutdown().await;
@@ -114,12 +113,9 @@ pub(super) async fn run_fault_crash_resume(
 
     let resumed_bytes = (total_resumed / iters as u128) as u64;
     Ok(BenchOutput {
-        scenario: scenario.to_string(),
-        iters,
-        ns_per_op: total_ns as f64 / iters as f64,
         bytes_per_op: SIZE - resumed_bytes,
-        ops_per_iter: 1,
         extra: serde_json::json!({ "resumed_bytes": resumed_bytes }),
+        ..BenchOutput::measured(scenario, iters, total_ns)
     })
 }
 
@@ -235,9 +231,6 @@ pub(super) fn run_tui_burst(
     let max_frame_ms = frame_ns_samples.last().copied().unwrap_or(0.0) / 1e6;
 
     Ok(BenchOutput {
-        scenario: scenario.to_string(),
-        iters,
-        ns_per_op: elapsed.as_nanos() as f64 / iters as f64,
         bytes_per_op: 0,
         ops_per_iter: (PROGRESS_EVENTS + FRAMES) as u64,
         extra: serde_json::json!({
@@ -250,6 +243,7 @@ pub(super) fn run_tui_burst(
             "frame_p95_ms": percentile_ms(0.95),
             "frame_max_ms": max_frame_ms,
         }),
+        ..BenchOutput::measured(scenario, iters, elapsed.as_nanos())
     })
 }
 

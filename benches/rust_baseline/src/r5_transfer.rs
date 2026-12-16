@@ -14,40 +14,40 @@ use tempfile::tempdir;
 use tokio::task::JoinSet;
 
 use crate::bench_backend::{
-    BenchInMemBackend, bench_download_options, bench_download_request, default_ns,
-    deterministic_byte, fill_deterministic, open_bench_engine, seed_bench_messages,
-    sha256_file_stream,
+    BenchInMemBackend, bench_download_request, default_ns, deterministic_byte, fill_deterministic,
+    open_bench_engine, seed_checked_file, sha256_file_stream, transfer_dirs,
 };
-use crate::parity_scenarios::{BenchOutput, run_batch_dl, run_serve_ranges};
+use crate::parity_scenarios::{
+    BenchOutput, measure_batch_downloads, run_batch_dl, run_serve_ranges,
+};
 
 pub async fn run_r5_transfer_scenario(
     scenario: &str,
     iters: usize,
 ) -> Result<Option<BenchOutput>, Box<dyn std::error::Error>> {
+    let direct = |size| run_mtproto_dl(scenario, size, ProxyConfig::Direct, iters);
     let out = match scenario {
         "S8b_mid_range_16x256kib" => {
-            run_serve_ranges(scenario, 16 << 20, 256 << 10, 16, iters, true).await?
+            run_serve_ranges(scenario, 16 << 20, 256 << 10, 16, iters, true).await
         }
-        "R5_1a_mtproto_1mib" => run_mtproto_dl(scenario, 1 << 20, 4, 4, iters).await?,
-        "R5_1a_mtproto_16mib" => run_mtproto_dl(scenario, 16 << 20, 4, 4, iters).await?,
-        "R5_1a_mtproto_64mib" => run_mtproto_dl(scenario, 64 << 20, 4, 4, iters).await?,
-        "R5_1a_mtproto_256mib" => run_mtproto_dl(scenario, 256 << 20, 4, 4, iters).await?,
-        "R5_1b_dl_1gib" => run_large_inmem_dl(scenario, 1u64 << 30, 4, iters, true).await?,
-        "R5_1b_ul_1gib" => run_large_inmem_ul(scenario, 1u64 << 30, 4, iters).await?,
-        "R5_1c_dl_4gib" => run_large_inmem_dl(scenario, 4u64 << 30, 8, iters, false).await?,
-        "R5_2a_small_50x64kib" => run_batch_dl(scenario, 50, 64 * 1024, 4, 2, iters, true).await?,
-        "R5_2b_small_100x64kib" => {
-            run_batch_dl(scenario, 100, 64 * 1024, 4, 4, iters, true).await?
-        }
+        "R5_1a_mtproto_1mib" => direct(1 << 20).await,
+        "R5_1a_mtproto_16mib" => direct(16 << 20).await,
+        "R5_1a_mtproto_64mib" => direct(64 << 20).await,
+        "R5_1a_mtproto_256mib" => direct(256 << 20).await,
+        "R5_1b_dl_1gib" => run_large_inmem_dl(scenario, 1u64 << 30, 4, iters, true).await,
+        "R5_1b_ul_1gib" => run_large_inmem_ul(scenario, 1u64 << 30, 4, iters).await,
+        "R5_1c_dl_4gib" => run_large_inmem_dl(scenario, 4u64 << 30, 8, iters, false).await,
+        "R5_2a_small_50x64kib" => run_batch_dl(scenario, 50, 64 * 1024, 4, 2, iters, true).await,
+        "R5_2b_small_100x64kib" => run_batch_dl(scenario, 100, 64 * 1024, 4, 4, iters, true).await,
         "R5_2c_small_100x128kib" => {
-            run_batch_dl(scenario, 100, 128 * 1024, 4, 8, iters, true).await?
+            run_batch_dl(scenario, 100, 128 * 1024, 4, 8, iters, true).await
         }
-        "R5_3_mixed_sizes" => run_mixed_sizes(scenario, iters).await?,
-        "R5_4a_multi_dc" => run_multi_dc(scenario, iters).await?,
-        "R5_4b_multi_ns" => run_multi_ns(scenario, iters).await?,
+        "R5_3_mixed_sizes" => run_mixed_sizes(scenario, iters).await,
+        "R5_4a_multi_dc" => run_multi_dc(scenario, iters).await,
+        "R5_4b_multi_ns" => run_multi_ns(scenario, iters).await,
         _ => return Ok(None),
     };
-    Ok(Some(out))
+    out.map(Some)
 }
 
 pub(crate) async fn open_mtproto_engine_in(
@@ -97,29 +97,26 @@ pub(crate) async fn setup_mtproto_engine(
     Ok((tmp, engine, backend))
 }
 
-async fn run_mtproto_dl(
+pub(crate) async fn run_mtproto_dl(
     scenario: &str,
     size: u64,
-    threads: usize,
-    pool_size: usize,
+    proxy: ProxyConfig,
     iters: usize,
 ) -> Result<BenchOutput, Box<dyn std::error::Error>> {
+    let (file_id, seed, prefix) = match proxy {
+        ProxyConfig::Direct => (91_000 + size as i64, 0x5c, "mtp"),
+        _ => (52_001, 0x73, "proxy"),
+    };
     let cluster = MockTelegramCluster::start().await;
-    let payload = MockTelegramCluster::deterministic_bytes(size as usize, 0x5c);
-    let expected_hash: [u8; 32] = Sha256::digest(&payload).into();
-    let loc = cluster.seed_file(91_000 + size as i64, payload).await;
-
-    let (tmp, engine, backend) = setup_mtproto_engine(
-        &cluster,
-        AppConfig {
-            threads,
-            pool_size,
-            limit: 2,
-            ..AppConfig::default()
-        },
-        ProxyConfig::Direct,
-    )
-    .await?;
+    let (loc, expected_hash) = seed_checked_file(&cluster, file_id, size, seed).await;
+    let app = AppConfig {
+        threads: 4,
+        pool_size: 4,
+        limit: 2,
+        ..AppConfig::default()
+    };
+    let extra = serde_json::json!({ "threads": app.threads, "pool_size": app.pool_size });
+    let (tmp, engine, backend) = setup_mtproto_engine(&cluster, app, proxy).await?;
     let out_dir = tmp.path().join("out");
     std::fs::create_dir_all(&out_dir)?;
 
@@ -128,7 +125,12 @@ async fn run_mtproto_dl(
         let iter_start = Instant::now();
         let res = engine
             .run_download(
-                bench_download_request(out_dir.clone(), format!("mtp_{i}.bin"), size, loc.clone()),
+                bench_download_request(
+                    out_dir.clone(),
+                    format!("{prefix}_{i}.bin"),
+                    size,
+                    loc.clone(),
+                ),
                 engine.cancel_token(),
             )
             .await?;
@@ -143,12 +145,9 @@ async fn run_mtproto_dl(
     backend.shutdown().await;
 
     Ok(BenchOutput {
-        scenario: scenario.to_string(),
-        iters,
-        ns_per_op: total_ns as f64 / iters as f64,
         bytes_per_op: size,
-        ops_per_iter: 1,
-        extra: serde_json::json!({ "threads": threads, "pool_size": pool_size }),
+        extra,
+        ..BenchOutput::measured(scenario, iters, total_ns)
     })
 }
 
@@ -160,9 +159,7 @@ async fn run_large_inmem_dl(
     full_sha256_verify: bool,
 ) -> Result<BenchOutput, Box<dyn std::error::Error>> {
     let tmp = tempdir()?;
-    let state_dir = tmp.path().join("state");
-    let out_dir = tmp.path().join("out");
-    std::fs::create_dir_all(&out_dir)?;
+    let (state_dir, out_dir) = transfer_dirs(tmp.path())?;
 
     let backend = Arc::new(BenchInMemBackend::new(size));
     let engine = open_bench_engine(
@@ -234,12 +231,9 @@ async fn run_large_inmem_dl(
     engine.shutdown().await?;
 
     Ok(BenchOutput {
-        scenario: scenario.to_string(),
-        iters,
-        ns_per_op: total_ns as f64 / iters as f64,
         bytes_per_op: size,
-        ops_per_iter: 1,
         extra: serde_json::json!({ "threads": threads, "full_sha256": full_sha256_verify }),
+        ..BenchOutput::measured(scenario, iters, total_ns)
     })
 }
 
@@ -304,12 +298,9 @@ async fn run_large_inmem_ul(
     std::fs::remove_file(&src_path)?;
 
     Ok(BenchOutput {
-        scenario: scenario.to_string(),
-        iters,
-        ns_per_op: elapsed.as_nanos() as f64 / iters as f64,
         bytes_per_op: size,
-        ops_per_iter: 1,
         extra: serde_json::json!({ "threads": threads, "parts_uploaded": backend.uploaded_parts() }),
+        ..BenchOutput::measured(scenario, iters, elapsed.as_nanos())
     })
 }
 
@@ -329,48 +320,24 @@ async fn run_mixed_sizes(
     }
     let total_bytes: u64 = specs.iter().map(|(s, _)| *s).sum();
 
-    let tmp = tempdir()?;
-    let state_dir = tmp.path().join("state");
-    let out_dir = tmp.path().join("out");
-    std::fs::create_dir_all(&out_dir)?;
-
-    let mut backend_inner = BenchInMemBackend::new(0);
-    let sources = seed_bench_messages(&mut backend_inner, &specs);
-    let engine = open_bench_engine(
-        &state_dir,
+    let total_ns = measure_batch_downloads(
+        BenchInMemBackend::new(0),
+        &specs,
         AppConfig {
             threads: 4,
             limit: 4,
             ..AppConfig::default()
         },
-        Arc::new(backend_inner),
+        None,
+        iters,
     )
     .await?;
 
-    let mut total_ns = 0u128;
-    for i in 0..iters {
-        let iter_dir = out_dir.join(format!("iter_{i}"));
-        std::fs::create_dir_all(&iter_dir)?;
-        let iter_start = Instant::now();
-        let summary = engine
-            .submit_download(
-                bench_download_options(iter_dir.clone(), sources.clone()),
-                engine.cancel_token(),
-            )
-            .await?;
-        total_ns += iter_start.elapsed().as_nanos();
-        assert_eq!(summary.completed.len(), specs.len());
-        std::fs::remove_dir_all(&iter_dir)?;
-    }
-    engine.shutdown().await?;
-
     Ok(BenchOutput {
-        scenario: scenario.to_string(),
-        iters,
-        ns_per_op: total_ns as f64 / iters as f64,
         bytes_per_op: total_bytes,
         ops_per_iter: specs.len() as u64,
         extra: serde_json::json!({ "files": specs.len() }),
+        ..BenchOutput::measured(scenario, iters, total_ns)
     })
 }
 
@@ -435,15 +402,13 @@ async fn run_multi_dc(
     backend.shutdown().await;
 
     Ok(BenchOutput {
-        scenario: scenario.to_string(),
-        iters,
-        ns_per_op: total_ns as f64 / iters as f64,
         bytes_per_op: SIZE * 2,
         ops_per_iter: 2,
         extra: serde_json::json!({
             "dc1_media_sessions": m1.distinct_session_ids.len(),
             "dc2_media_sessions": m2.distinct_session_ids.len(),
         }),
+        ..BenchOutput::measured(scenario, iters, total_ns)
     })
 }
 
@@ -453,9 +418,7 @@ async fn run_multi_ns(
 ) -> Result<BenchOutput, Box<dyn std::error::Error>> {
     const SIZE: u64 = 16 << 20;
     let cluster = MockTelegramCluster::start().await;
-    let payload = MockTelegramCluster::deterministic_bytes(SIZE as usize, 0x72);
-    let expected_hash: [u8; 32] = Sha256::digest(&payload).into();
-    let loc = cluster.seed_file(51_001, payload).await;
+    let (loc, expected_hash) = seed_checked_file(&cluster, 51_001, SIZE, 0x72).await;
     let namespaces = ["ns_a", "ns_b", "ns_c"];
 
     let mut handles = Vec::new();
@@ -512,11 +475,9 @@ async fn run_multi_ns(
     }
 
     Ok(BenchOutput {
-        scenario: scenario.to_string(),
-        iters,
-        ns_per_op: total_ns as f64 / iters as f64,
         bytes_per_op: SIZE * namespaces.len() as u64,
         ops_per_iter: namespaces.len() as u64,
         extra: serde_json::json!({ "namespaces": namespaces.len() }),
+        ..BenchOutput::measured(scenario, iters, total_ns)
     })
 }

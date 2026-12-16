@@ -13,7 +13,7 @@ use tempfile::tempdir;
 use crate::bench_backend::{
     BenchInMemBackend, bench_download_options, bench_download_request, fill_deterministic,
     make_synthetic_messages, open_bench_engine, seed_bench_messages, sha256_file_stream,
-    start_bench_serve, write_synthetic_desktop_export,
+    start_bench_serve, transfer_dirs, write_synthetic_desktop_export,
 };
 
 use fault_sqlite::{
@@ -29,6 +29,19 @@ pub struct BenchOutput {
     pub bytes_per_op: u64,
     pub ops_per_iter: u64,
     pub extra: serde_json::Value,
+}
+
+impl BenchOutput {
+    pub(crate) fn measured(scenario: &str, iters: usize, elapsed_ns: u128) -> Self {
+        Self {
+            scenario: scenario.to_owned(),
+            iters,
+            ns_per_op: elapsed_ns as f64 / iters as f64,
+            bytes_per_op: 0,
+            ops_per_iter: 1,
+            extra: serde_json::json!({}),
+        }
+    }
 }
 
 pub async fn run_parity_scenario(
@@ -73,6 +86,12 @@ pub async fn run_parity_scenario(
     Ok(Some(out))
 }
 
+fn deterministic_backend(size: u64) -> BenchInMemBackend {
+    let mut payload = vec![0u8; size as usize];
+    fill_deterministic(&mut payload, 0);
+    BenchInMemBackend::new(size).with_shared_payload(Arc::new(payload))
+}
+
 async fn run_single_dl(
     scenario: &str,
     file_size: u64,
@@ -81,14 +100,8 @@ async fn run_single_dl(
     iters: usize,
 ) -> Result<BenchOutput, Box<dyn std::error::Error>> {
     let tmp = tempdir()?;
-    let state_dir = tmp.path().join("state");
-    let out_dir = tmp.path().join("out");
-    std::fs::create_dir_all(&out_dir)?;
-
-    let mut payload = vec![0u8; file_size as usize];
-    fill_deterministic(&mut payload, 0);
-    let backend =
-        Arc::new(BenchInMemBackend::new(file_size).with_shared_payload(Arc::new(payload)));
+    let (state_dir, out_dir) = transfer_dirs(tmp.path())?;
+    let backend = Arc::new(deterministic_backend(file_size));
     let engine = open_bench_engine(
         &state_dir,
         AppConfig {
@@ -121,49 +134,25 @@ async fn run_single_dl(
     engine.shutdown().await?;
 
     Ok(BenchOutput {
-        scenario: scenario.to_string(),
-        iters,
-        ns_per_op: total_ns as f64 / iters as f64,
         bytes_per_op: file_size,
-        ops_per_iter: 1,
         extra: serde_json::json!({ "threads": threads, "limit": limit }),
+        ..BenchOutput::measured(scenario, iters, total_ns)
     })
 }
 
-pub async fn run_batch_dl(
-    scenario: &str,
-    num_files: usize,
-    file_size: u64,
-    threads: usize,
-    limit: usize,
+/// Time only the download, leaving setup, optional digest checks and cleanup outside.
+pub(crate) async fn measure_batch_downloads(
+    mut backend: BenchInMemBackend,
+    specs: &[(u64, String)],
+    app: AppConfig,
+    expected_hash: Option<[u8; 32]>,
     iters: usize,
-    verify_sha256: bool,
-) -> Result<BenchOutput, Box<dyn std::error::Error>> {
+) -> Result<u128, Box<dyn std::error::Error>> {
     let tmp = tempdir()?;
-    let state_dir = tmp.path().join("state");
-    let out_dir = tmp.path().join("out");
-    std::fs::create_dir_all(&out_dir)?;
+    let (state_dir, out_dir) = transfer_dirs(tmp.path())?;
 
-    let mut payload = vec![0u8; file_size as usize];
-    fill_deterministic(&mut payload, 0);
-    let expected_hash: Option<[u8; 32]> = verify_sha256.then(|| Sha256::digest(&payload).into());
-    let mut backend_inner =
-        BenchInMemBackend::new(file_size).with_shared_payload(Arc::new(payload));
-    let specs: Vec<(u64, String)> = (0..num_files)
-        .map(|j| (file_size, format!("small_{j:03}.bin")))
-        .collect();
-    let sources = seed_bench_messages(&mut backend_inner, &specs);
-    let engine = open_bench_engine(
-        &state_dir,
-        AppConfig {
-            threads,
-            limit,
-            ..AppConfig::default()
-        },
-        Arc::new(backend_inner),
-    )
-    .await?;
-
+    let sources = seed_bench_messages(&mut backend, specs);
+    let engine = open_bench_engine(&state_dir, app, Arc::new(backend)).await?;
     let mut total_ns = 0u128;
     for i in 0..iters {
         let iter_dir = out_dir.join(format!("iter_{i}"));
@@ -176,7 +165,7 @@ pub async fn run_batch_dl(
             )
             .await?;
         total_ns += iter_start.elapsed().as_nanos();
-        assert_eq!(summary.completed.len(), num_files);
+        assert_eq!(summary.completed.len(), sources.len());
         if let Some(expected) = expected_hash {
             for item in &summary.completed {
                 assert_eq!(sha256_file_stream(&item.destination)?, expected);
@@ -184,15 +173,45 @@ pub async fn run_batch_dl(
         }
         std::fs::remove_dir_all(&iter_dir)?;
     }
+
     engine.shutdown().await?;
+    Ok(total_ns)
+}
+
+pub async fn run_batch_dl(
+    scenario: &str,
+    num_files: usize,
+    file_size: u64,
+    threads: usize,
+    limit: usize,
+    iters: usize,
+    verify_sha256: bool,
+) -> Result<BenchOutput, Box<dyn std::error::Error>> {
+    let mut payload = vec![0u8; file_size as usize];
+    fill_deterministic(&mut payload, 0);
+    let expected_hash: Option<[u8; 32]> = verify_sha256.then(|| Sha256::digest(&payload).into());
+    let backend = BenchInMemBackend::new(file_size).with_shared_payload(Arc::new(payload));
+    let specs: Vec<(u64, String)> = (0..num_files)
+        .map(|j| (file_size, format!("small_{j:03}.bin")))
+        .collect();
+    let total_ns = measure_batch_downloads(
+        backend,
+        &specs,
+        AppConfig {
+            threads,
+            limit,
+            ..AppConfig::default()
+        },
+        expected_hash,
+        iters,
+    )
+    .await?;
 
     Ok(BenchOutput {
-        scenario: scenario.to_string(),
-        iters,
-        ns_per_op: total_ns as f64 / iters as f64,
         bytes_per_op: num_files as u64 * file_size,
         ops_per_iter: num_files as u64,
         extra: serde_json::json!({ "num_files": num_files, "threads": threads, "limit": limit }),
+        ..BenchOutput::measured(scenario, iters, total_ns)
     })
 }
 
@@ -202,9 +221,7 @@ async fn run_serve_full(
     iters: usize,
 ) -> Result<BenchOutput, Box<dyn std::error::Error>> {
     let tmp = tempdir()?;
-    let mut payload = vec![0u8; size as usize];
-    fill_deterministic(&mut payload, 0);
-    let backend = Arc::new(BenchInMemBackend::new(size).with_shared_payload(Arc::new(payload)));
+    let backend = Arc::new(deterministic_backend(size));
     let (engine, srv, url, token, client) =
         start_bench_serve(tmp.path(), backend, 1, 1, "bench_16m.bin", 1, size).await?;
 
@@ -221,12 +238,8 @@ async fn run_serve_full(
     engine.shutdown().await?;
 
     Ok(BenchOutput {
-        scenario: scenario.to_string(),
-        iters,
-        ns_per_op: elapsed.as_nanos() as f64 / iters as f64,
         bytes_per_op: size,
-        ops_per_iter: 1,
-        extra: serde_json::json!({}),
+        ..BenchOutput::measured(scenario, iters, elapsed.as_nanos())
     })
 }
 
@@ -239,10 +252,7 @@ pub async fn run_serve_ranges(
     mid_file_closed_ranges: bool,
 ) -> Result<BenchOutput, Box<dyn std::error::Error>> {
     let tmp = tempdir()?;
-    let mut payload = vec![0u8; total_size as usize];
-    fill_deterministic(&mut payload, 0);
-    let backend =
-        Arc::new(BenchInMemBackend::new(total_size).with_shared_payload(Arc::new(payload)));
+    let backend = Arc::new(deterministic_backend(total_size));
     let (engine, srv, url, token, client) =
         start_bench_serve(tmp.path(), backend, 1, 1, "bench_range.bin", 1, total_size).await?;
 
@@ -277,12 +287,10 @@ pub async fn run_serve_ranges(
     engine.shutdown().await?;
 
     Ok(BenchOutput {
-        scenario: scenario.to_string(),
-        iters,
-        ns_per_op: elapsed.as_nanos() as f64 / iters as f64,
         bytes_per_op: num_ranges as u64 * range_size,
         ops_per_iter: num_ranges as u64,
         extra: serde_json::json!({ "mid_file_closed_ranges": mid_file_closed_ranges }),
+        ..BenchOutput::measured(scenario, iters, elapsed.as_nanos())
     })
 }
 
@@ -305,12 +313,10 @@ fn run_export_parse(
     let elapsed = start.elapsed();
 
     Ok(BenchOutput {
-        scenario: scenario.to_string(),
-        iters,
-        ns_per_op: elapsed.as_nanos() as f64 / iters as f64,
         bytes_per_op: file_bytes,
         ops_per_iter: count as u64,
         extra: serde_json::json!({ "file_bytes": file_bytes }),
+        ..BenchOutput::measured(scenario, iters, elapsed.as_nanos())
     })
 }
 
@@ -350,12 +356,9 @@ fn run_template_render_1000(
     assert!(last_len > 0);
 
     Ok(BenchOutput {
-        scenario: scenario.to_string(),
-        iters,
-        ns_per_op: elapsed.as_nanos() as f64 / iters as f64,
         bytes_per_op: 0,
         ops_per_iter: 1000,
-        extra: serde_json::json!({}),
+        ..BenchOutput::measured(scenario, iters, elapsed.as_nanos())
     })
 }
 
@@ -406,11 +409,8 @@ fn run_chat_export_encode_5000(
     let elapsed = start.elapsed();
 
     Ok(BenchOutput {
-        scenario: scenario.to_string(),
-        iters,
-        ns_per_op: elapsed.as_nanos() as f64 / iters as f64,
         bytes_per_op: 0,
         ops_per_iter: 5000,
-        extra: serde_json::json!({}),
+        ..BenchOutput::measured(scenario, iters, elapsed.as_nanos())
     })
 }

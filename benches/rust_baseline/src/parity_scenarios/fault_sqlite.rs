@@ -1,17 +1,17 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tdl_core::{AppConfig, TransferId, TransferKind, TransferState, TransferTask};
+use tdl_core::{AppConfig, TransferKind, TransferState, TransferTask};
 use tdl_storage::StorageHandle;
 use tempfile::tempdir;
 use tokio::task::JoinSet;
 
 use crate::bench_backend::{
-    BenchFaultConfig, BenchInMemBackend, bench_download_options, bench_download_request,
-    default_ns, fill_deterministic, open_bench_engine, seed_bench_messages,
+    BenchFaultConfig, bench_download_options, bench_download_request, default_ns,
+    open_bench_engine, seed_bench_messages, transfer_dirs,
 };
 
-use super::BenchOutput;
+use super::{BenchOutput, deterministic_backend};
 
 pub(super) async fn run_sqlite_kv_200(
     scenario: &str,
@@ -39,12 +39,9 @@ pub(super) async fn run_sqlite_kv_200(
     }
 
     Ok(BenchOutput {
-        scenario: scenario.to_string(),
-        iters,
-        ns_per_op: total_ns as f64 / iters as f64,
         bytes_per_op: (OPS * 512 * 2) as u64,
         ops_per_iter: (OPS * 2) as u64,
-        extra: serde_json::json!({}),
+        ..BenchOutput::measured(scenario, iters, total_ns)
     })
 }
 
@@ -60,14 +57,13 @@ pub(super) async fn run_sqlite_bitmap_200(
     for _ in 0..iters {
         let dir = tempdir()?;
         let st = StorageHandle::open_in_dir(dir.path()).await?;
-        let task_id = TransferId::new();
         let mut task = TransferTask::new(
             default_ns(),
             TransferKind::Download,
             TOTAL_SIZE,
             1_700_000_000_000,
         );
-        task.id = task_id;
+        let task_id = task.id;
         task.state = TransferState::Running;
         task.destination = Some(dir.path().join("bm.bin"));
         task.staging_path = Some(dir.path().join("bm.bin.part"));
@@ -96,12 +92,9 @@ pub(super) async fn run_sqlite_bitmap_200(
     }
 
     Ok(BenchOutput {
-        scenario: scenario.to_string(),
-        iters,
-        ns_per_op: total_ns as f64 / iters as f64,
         bytes_per_op: TOTAL_SIZE,
         ops_per_iter: OPS as u64,
-        extra: serde_json::json!({}),
+        ..BenchOutput::measured(scenario, iters, total_ns)
     })
 }
 
@@ -113,19 +106,13 @@ pub(super) async fn run_f1_error_propagation(
     const FILE_SIZE: u64 = 1 << 20;
 
     let tmp = tempdir()?;
-    let state_dir = tmp.path().join("state");
-    let out_dir = tmp.path().join("out");
-    std::fs::create_dir_all(&out_dir)?;
+    let (state_dir, out_dir) = transfer_dirs(tmp.path())?;
 
-    let mut payload = vec![0u8; FILE_SIZE as usize];
-    fill_deterministic(&mut payload, 0);
-    let mut backend_inner = BenchInMemBackend::new(FILE_SIZE)
-        .with_shared_payload(Arc::new(payload))
-        .with_faults(BenchFaultConfig {
-            fail_file_id: Some(3),
-            fail_offset: 0,
-            ..BenchFaultConfig::default()
-        });
+    let mut backend_inner = deterministic_backend(FILE_SIZE).with_faults(BenchFaultConfig {
+        fail_file_id: Some(3),
+        fail_offset: 0,
+        ..BenchFaultConfig::default()
+    });
     let specs: Vec<(u64, String)> = (0..NUM_FILES)
         .map(|j| (FILE_SIZE, format!("f1_{j:02}.bin")))
         .collect();
@@ -178,12 +165,10 @@ pub(super) async fn run_f1_error_propagation(
     engine.shutdown().await?;
 
     Ok(BenchOutput {
-        scenario: scenario.to_string(),
-        iters,
-        ns_per_op: elapsed.as_nanos() as f64 / iters as f64,
         bytes_per_op: (completed_bytes / iters as u128) as u64,
         ops_per_iter: NUM_FILES as u64,
         extra: serde_json::json!({ "error_propagated": true, "attempted_bytes": NUM_FILES as u64 * FILE_SIZE }),
+        ..BenchOutput::measured(scenario, iters, elapsed.as_nanos())
     })
 }
 
@@ -194,21 +179,15 @@ pub(super) async fn run_f2_stalled(
 ) -> Result<BenchOutput, Box<dyn std::error::Error>> {
     const FILE_SIZE: u64 = 8 << 20;
     let tmp = tempdir()?;
-    let state_dir = tmp.path().join("state");
-    let out_dir = tmp.path().join("out");
-    std::fs::create_dir_all(&out_dir)?;
+    let (state_dir, out_dir) = transfer_dirs(tmp.path())?;
 
-    let mut payload = vec![0u8; FILE_SIZE as usize];
-    fill_deterministic(&mut payload, 0);
     let backend = Arc::new(
-        BenchInMemBackend::new(FILE_SIZE)
-            .with_shared_payload(Arc::new(payload))
-            .with_faults(BenchFaultConfig {
-                chunk_delay: Some(Duration::from_millis(50)),
-                stall_every_n: 4,
-                stall_delay: Some(Duration::from_millis(150)),
-                ..BenchFaultConfig::default()
-            }),
+        deterministic_backend(FILE_SIZE).with_faults(BenchFaultConfig {
+            chunk_delay: Some(Duration::from_millis(50)),
+            stall_every_n: 4,
+            stall_delay: Some(Duration::from_millis(150)),
+            ..BenchFaultConfig::default()
+        }),
     );
     let engine = open_bench_engine(
         &state_dir,
@@ -241,12 +220,9 @@ pub(super) async fn run_f2_stalled(
     engine.shutdown().await?;
 
     Ok(BenchOutput {
-        scenario: scenario.to_string(),
-        iters,
-        ns_per_op: elapsed.as_nanos() as f64 / iters as f64,
         bytes_per_op: FILE_SIZE,
-        ops_per_iter: 1,
         extra: serde_json::json!({ "threads": threads }),
+        ..BenchOutput::measured(scenario, iters, elapsed.as_nanos())
     })
 }
 
@@ -282,12 +258,9 @@ pub(super) async fn run_sqlite_overwrite_at_keys(
     st.shutdown().await?;
 
     Ok(BenchOutput {
-        scenario: scenario.to_string(),
-        iters,
-        ns_per_op: elapsed.as_nanos() as f64 / iters as f64,
         bytes_per_op: 512,
-        ops_per_iter: 1,
         extra: serde_json::json!({ "existing_keys": existing_keys, "alternating_values": true }),
+        ..BenchOutput::measured(scenario, iters, elapsed.as_nanos())
     })
 }
 
@@ -327,12 +300,10 @@ pub(super) async fn run_sqlite_concurrent8(
     }
 
     Ok(BenchOutput {
-        scenario: scenario.to_string(),
-        iters,
-        ns_per_op: total_ns as f64 / iters as f64,
         bytes_per_op: (TASKS * 256) as u64,
         ops_per_iter: TASKS as u64,
         extra: serde_json::json!({ "zero_lost_updates": true }),
+        ..BenchOutput::measured(scenario, iters, total_ns)
     })
 }
 

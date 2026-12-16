@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import os
 import platform
 import re
@@ -27,15 +26,16 @@ except ImportError:
     resource = None  # Windows does not provide Unix `resource`
 import shlex
 import shutil
-import statistics
 import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import asdict, replace
+from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from bench_report import format_markdown_table, format_median, measure_sample, summarize
 from bench_scenarios import SCENARIOS, BenchSpec
 
 TIME_BSD_REAL_USER_SYS_RE = re.compile(
@@ -60,40 +60,6 @@ TIME_GNU_SYS_RE = re.compile(
 TIME_GNU_MAX_RSS_KIB_RE = re.compile(
     r"^\s*Maximum resident set size \(kbytes\):\s*(\d+)\s*$", re.MULTILINE
 )
-
-
-def percentile(values: list[float], pct: float) -> float:
-    if not values:
-        return 0.0
-    s = sorted(values)
-    if len(s) == 1:
-        return s[0]
-    k = (len(s) - 1) * (pct / 100.0)
-    f = math.floor(k)
-    c = math.ceil(k)
-    if f == c:
-        return s[int(k)]
-    return s[f] + (k - f) * (s[c] - s[f])
-
-
-def stats_summary(values: list[float]) -> dict[str, float]:
-    if not values:
-        return {
-            "median": 0.0,
-            "p95": 0.0,
-            "mean": 0.0,
-            "stddev": 0.0,
-            "min": 0.0,
-            "max": 0.0,
-        }
-    return {
-        "median": statistics.median(values),
-        "p95": percentile(values, 95.0),
-        "mean": statistics.mean(values),
-        "stddev": statistics.stdev(values) if len(values) > 1 else 0.0,
-        "min": min(values),
-        "max": max(values),
-    }
 
 
 def parse_bsd_time(stderr_text: str) -> dict[str, float | None] | None:
@@ -225,6 +191,16 @@ def make_clean_env(home_dir: Path) -> dict[str, str]:
     return env
 
 
+def prime_cli(binary: Path, home: Path) -> None:
+    subprocess.run(
+        [str(binary), "version"],
+        env=make_clean_env(home),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=True,
+    )
+
+
 def run_rust_scenario(
     spec: BenchSpec,
     tdl_bin: Path,
@@ -232,131 +208,38 @@ def run_rust_scenario(
     repo_root: Path,
     base_tmp: Path,
 ) -> dict[str, Any]:
-    warm_home = base_tmp / f"rust_warm_{spec.id}"
-    warm_home.mkdir(parents=True, exist_ok=True)
-    if spec.kind == "cli_warm":
-        subprocess.run(
-            [str(tdl_bin), "version"],
-            env=make_clean_env(warm_home),
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=True,
-        )
+    warm = spec.kind == "cli_warm"
+    if spec.kind == "rust_bench":
+        cmd = [
+            str(bench_bin),
+            "--scenario",
+            spec.rust_target,
+            "--iters",
+            str(spec.iters),
+        ]
+    else:
+        cmd = [str(tdl_bin), *spec.rust_target.split()]
+    samples = []
+    extras = []
 
-    total_runs = spec.warmup + spec.runs
-    samples: list[dict[str, float | None]] = []
-    last_extra: dict[str, Any] = {}
-    resumed_samples: list[int] = []
-    frame_samples_ms: list[float] = []
-    events_delivered = 0
-
-    for idx in range(total_runs):
-        run_home: Path | None = None
-        if spec.kind == "cli_warm":
-            env = make_clean_env(warm_home)
-        else:
-            run_home = base_tmp / f"rust_run_{spec.id}_{idx}"
-            run_home.mkdir(parents=True, exist_ok=True)
-            env = make_clean_env(run_home)
-
-        if spec.kind in ("cli_cold", "cli_warm"):
-            cmd = [str(tdl_bin), *spec.rust_target.split()]
-            res = run_timed_subprocess(cmd, env, repo_root)
-            op_ms = res["wall_ms"]
-            sec_per_op = op_ms / 1000.0
-            tp_mib_s = 0.0
-            ops_s = 1.0 / sec_per_op if sec_per_op > 0 else 0.0
-            payload_bytes = 0
-            iterations = 1
-        else:
-            iterations = spec.iters
-            cmd = [
-                str(bench_bin),
-                "--scenario",
-                spec.rust_target,
-                "--iters",
-                str(spec.iters),
-            ]
-            res = run_timed_subprocess(cmd, env, repo_root)
-            data = json.loads(res["stdout"].strip().splitlines()[-1])
-            last_extra = data.get("extra", {})
-            if "frames" in last_extra:
-                frame_ns = last_extra.pop("frame_ns_samples", [])
-                if not frame_ns or len(frame_ns) != last_extra["frames"]:
-                    raise ValueError("Incomplete TUI frame samples. Rebuild tdl-bench.")
-                if idx >= spec.warmup:
-                    frame_samples_ms.extend(ns / 1e6 for ns in frame_ns)
-                    events_delivered += last_extra["events_delivered"]
-            # The benchmark measures one iteration, which can contain a batch
-            # of operations or a generated input whose size isn't fixed.
-            payload_bytes = int(data["bytes_per_op"])
-            if "resumed_bytes" in last_extra:
-                if payload_bytes + last_extra["resumed_bytes"] != spec.payload_bytes:
-                    raise ValueError("Resume byte counts disagree with the file size")
-                if idx >= spec.warmup:
-                    resumed_samples.append(last_extra["resumed_bytes"])
-            elif spec.payload_bytes and payload_bytes != spec.payload_bytes:
-                raise ValueError("Completed bytes disagree with the scenario")
-            op_ms = float(data["ns_per_op"]) / 1e6
-            sec_per_op = float(data["ns_per_op"]) / 1e9
-            tp_mib_s = (
-                (payload_bytes / (1024.0 * 1024.0)) / sec_per_op
-                if (payload_bytes > 0 and sec_per_op > 0)
-                else 0.0
+    with tempfile.TemporaryDirectory(dir=base_tmp) as scenario_home:
+        if warm:
+            prime_cli(tdl_bin, Path(scenario_home))
+        for idx in range(spec.warmup + spec.runs):
+            # Only warm CLI runs share HOME. Clean up on subprocess and parsing errors too.
+            home = (
+                nullcontext(scenario_home)
+                if warm
+                else tempfile.TemporaryDirectory(dir=scenario_home)
             )
-            ops_s = (spec.ops_per_iter / sec_per_op) if sec_per_op > 0 else 0.0
-        cpu_per_op_ms = cpu_per_gib_s = None
-        if res["cpu_total_s"] is not None:
-            cpu_per_iter_s = res["cpu_total_s"] / iterations
-            cpu_per_op_ms = cpu_per_iter_s * 1000.0 / spec.ops_per_iter
-            if payload_bytes > 0:
-                cpu_per_gib_s = cpu_per_iter_s / (payload_bytes / (1024.0**3))
+            with home as path:
+                res = run_timed_subprocess(cmd, make_clean_env(Path(path)), repo_root)
+            sample, extra = measure_sample(spec, res)
+            if idx >= spec.warmup:
+                samples.append(sample)
+                extras.append(extra)
 
-        if run_home is not None:
-            shutil.rmtree(run_home, ignore_errors=True)
-
-        if idx >= spec.warmup:
-            samples.append(
-                {
-                    "op_ms": op_ms,
-                    "subproc_wall_ms": res["wall_ms"],
-                    "throughput_mib_s": tp_mib_s,
-                    "ops_per_s": ops_s,
-                    "cpu_total_s": res["cpu_total_s"],
-                    "cpu_per_op_ms": cpu_per_op_ms,
-                    "cpu_per_gib_s": cpu_per_gib_s,
-                    "peak_rss_mib": res["peak_rss_mib"],
-                    "footprint_mib": res["footprint_mib"],
-                    "instructions": res["instructions"],
-                    "cycles": res["cycles"],
-                }
-            )
-
-    shutil.rmtree(warm_home, ignore_errors=True)
-    if resumed_samples:
-        last_extra["resumed_bytes"] = statistics.median(resumed_samples)
-    if frame_samples_ms:
-        frames = stats_summary(frame_samples_ms)
-        last_extra.update(
-            frames=len(frame_samples_ms),
-            events_delivered=events_delivered,
-            frame_median_ms=frames["median"],
-            frame_p95_ms=frames["p95"],
-            frame_max_ms=frames["max"],
-        )
-
-    result: dict[str, Any] = {
-        "spec": asdict(spec),
-        "runs": len(samples),
-        "extra": last_extra,
-    }
-    for key in samples[0]:
-        values = [v for sample in samples if (v := sample[key]) is not None]
-        if key in ("instructions", "cycles"):
-            result[f"{key}_median"] = statistics.median(values) if values else None
-        else:
-            result[key] = stats_summary(values) if values else None
-    return result
+    return summarize(spec, samples, extras)
 
 
 def run_hyperfine_cli_check(
@@ -370,13 +253,7 @@ def run_hyperfine_cli_check(
     out: dict[str, Any] = {}
     warm_home = base_tmp / "hf_warm_home"
     warm_home.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
-        [str(rust_tdl), "version"],
-        env=make_clean_env(warm_home),
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=True,
-    )
+    prime_cli(rust_tdl, warm_home)
 
     quoted_bin = (
         subprocess.list2cmdline([str(rust_tdl)])
@@ -499,50 +376,20 @@ def collect_metadata(repo_root: Path) -> dict[str, str]:
     }
 
 
-def format_median(stats: dict[str, float] | None, decimals: int, unit: str = "") -> str:
-    return "-" if stats is None else f"{stats['median']:.{decimals}f}{unit}"
-
-
-def format_markdown_table(rust_results: list[dict[str, Any]], tier: str) -> str:
-    rows = [r for r in rust_results if r["spec"]["tier"] == tier]
-    if not rows:
-        return ""
-    lines = [
-        "| Scenario | Runs | Median (ms/iter) | P95 (ms/iter) | Stddev (ms/iter) | Throughput | CPU/op (ms) | CPU/GiB (s) | Peak RSS (MiB) | Notes |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---|",
-    ]
-    for r in rows:
-        spec = r["spec"]
-        tp_mib = r["throughput_mib_s"]["median"]
-        ops_s = r["ops_per_s"]["median"]
-        tp_str = (
-            f"{tp_mib:.2f} MiB/s"
-            if spec["payload_bytes"] and tp_mib > 0
-            else (f"{ops_s:.0f} ops/s" if ops_s > 0 else "-")
-        )
-        cpu_gib = format_median(r["cpu_per_gib_s"], 3)
-        extra = r.get("extra", {})
-        note_bits = []
-        if "frame_median_ms" in extra:
-            note_bits.append(
-                f"{extra['frames']} frames, med={extra['frame_median_ms']:.3f}ms "
-                f"p95={extra['frame_p95_ms']:.3f}ms max={extra['frame_max_ms']:.3f}ms"
+def parse_iterations(value: str) -> dict[str, int]:
+    overrides = {}
+    known = {s.id for s in SCENARIOS}
+    for pair in value.split(","):
+        key, _, count = pair.strip().partition("=")
+        if key.strip() not in known or not count.strip().isdecimal() or int(count) < 1:
+            raise argparse.ArgumentTypeError(
+                f"expected scenario ID=N with N >= 1, got {pair!r}"
             )
-        if "tunneled_connections" in extra:
-            note_bits.append(f"tunneled={extra['tunneled_connections']}")
-        if "resumed_bytes" in extra:
-            note_bits.append(f"resumed={extra['resumed_bytes'] / (1024 * 1024):.1f}MiB")
-        notes = "; ".join(note_bits) if note_bits else spec["description"]
-        lines.append(
-            f"| `{spec['id']}` | {r['runs']} | {r['op_ms']['median']:.2f} | "
-            f"{r['op_ms']['p95']:.2f} | {r['op_ms']['stddev']:.2f} | {tp_str} | "
-            f"{format_median(r['cpu_per_op_ms'], 3)} | {cpu_gib} | "
-            f"{format_median(r['peak_rss_mib'], 2)} | {notes} |"
-        )
-    return "\n".join(lines)
+        overrides[key.strip()] = int(count)
+    return overrides
 
 
-def main() -> int:
+def parse_args() -> tuple[argparse.Namespace, list[BenchSpec]]:
     parser = argparse.ArgumentParser(description="Run TDL Next Rust benchmark suite.")
     parser.add_argument("--filter", default="", help="Regex filter on scenario id")
     parser.add_argument("--track", choices=["all", "parity", "r5"], default="all")
@@ -551,7 +398,8 @@ def main() -> int:
     )
     parser.add_argument(
         "--rust-iters-override",
-        default="",
+        default={},
+        type=parse_iterations,
         help="Comma-separated ID=N overrides for Rust iters (e.g. S12_tplfunc_render_1000=1)",
     )
     parser.add_argument("--json-out", default="", help="Write JSON results")
@@ -560,62 +408,57 @@ def main() -> int:
         "--no-hyperfine", action="store_true", help="Skip hyperfine CLI check"
     )
     args = parser.parse_args()
+    try:
+        pattern = re.compile(args.filter)
+    except re.error as err:
+        parser.error(f"invalid --filter: {err}")
+    tiers = {"parity": ("synthetic", "fault"), "r5": ("r5",)}
+    selected = []
+    for spec in SCENARIOS:
+        if args.track != "all" and spec.tier not in tiers[args.track]:
+            continue
+        if pattern.search(spec.id):
+            if spec.id in args.rust_iters_override:
+                spec = replace(spec, iters=args.rust_iters_override[spec.id])
+            selected.append(spec)
+    return args, selected
 
-    iters_overrides: dict[str, int] = {}
-    if args.rust_iters_override:
-        for pair in args.rust_iters_override.split(","):
-            pair = pair.strip()
-            if "=" in pair:
-                k, v = pair.split("=", 1)
-                iters_overrides[k.strip()] = int(v.strip())
 
-    repo_root = Path(__file__).resolve().parents[2]
-    meta = collect_metadata(repo_root)
+def build_binaries(repo_root: Path, target_dir: Path) -> None:
+    print(
+        "[build] Building release binaries: tdln + tdl-bench",
+        file=sys.stderr,
+        flush=True,
+    )
+    build = ["cargo", "build", "--release", "--locked", "--target-dir", str(target_dir)]
+    subprocess.run([*build, "--bin", "tdln"], cwd=repo_root, check=True)
+    subprocess.run(
+        [
+            *build,
+            "--manifest-path",
+            "benches/rust_baseline/Cargo.toml",
+            "--bin",
+            "tdl-bench",
+        ],
+        cwd=repo_root,
+        check=True,
+    )
 
-    selected = [
-        s
-        for s in SCENARIOS
-        if (not args.filter or re.search(args.filter, s.id))
-        and (
-            args.track == "all"
-            or (args.track == "parity" and s.tier in ("synthetic", "fault"))
-            or (args.track == "r5" and s.tier == "r5")
-        )
-    ]
+
+def main() -> int:
+    args, selected = parse_args()
     if not selected:
         print(f"No scenarios matched --filter={args.filter!r}", file=sys.stderr)
         return 1
 
+    repo_root = Path(__file__).resolve().parents[2]
+    meta = collect_metadata(repo_root)
     exe_ext = ".exe" if os.name == "nt" else ""
     target_dir = repo_root / "target"
     rust_tdl = target_dir / "release" / f"tdln{exe_ext}"
     rust_bench = target_dir / "release" / f"tdl-bench{exe_ext}"
     if not args.skip_build:
-        print(
-            "[build] Building release binaries: tdln + tdl-bench",
-            file=sys.stderr,
-            flush=True,
-        )
-        build = [
-            "cargo",
-            "build",
-            "--release",
-            "--locked",
-            "--target-dir",
-            str(target_dir),
-        ]
-        subprocess.run([*build, "--bin", "tdln"], cwd=repo_root, check=True)
-        subprocess.run(
-            [
-                *build,
-                "--manifest-path",
-                "benches/rust_baseline/Cargo.toml",
-                "--bin",
-                "tdl-bench",
-            ],
-            cwd=repo_root,
-            check=True,
-        )
+        build_binaries(repo_root, target_dir)
 
     if not rust_tdl.exists() or not rust_bench.exists():
         print(f"Missing release binaries: {rust_tdl} / {rust_bench}", file=sys.stderr)
@@ -628,15 +471,13 @@ def main() -> int:
         tmp_dir = Path(tmp_str)
 
         print("[sanity] Running tdl-bench --sanity", file=sys.stderr, flush=True)
-        sanity_home = tmp_dir / "rust_sanity_home"
-        sanity_home.mkdir(parents=True, exist_ok=True)
-        subprocess.run(
-            [str(rust_bench), "--sanity"],
-            cwd=repo_root,
-            env=make_clean_env(sanity_home),
-            check=True,
-        )
-        shutil.rmtree(sanity_home, ignore_errors=True)
+        with tempfile.TemporaryDirectory(dir=tmp_dir) as sanity_home:
+            subprocess.run(
+                [str(rust_bench), "--sanity"],
+                cwd=repo_root,
+                env=make_clean_env(Path(sanity_home)),
+                check=True,
+            )
 
         warm_cli = [s for s in selected if s.kind == "cli_warm"]
         if not args.no_hyperfine and warm_cli:
@@ -648,8 +489,6 @@ def main() -> int:
             )
 
         for idx, s in enumerate(selected, 1):
-            if s.id in iters_overrides:
-                s = replace(s, iters=iters_overrides[s.id])
             print(
                 f"[rust {idx}/{len(selected)}] {s.id} "
                 f"(iters={s.iters}, warmup={s.warmup}, runs={s.runs})...",
@@ -674,15 +513,13 @@ def main() -> int:
     }
 
     md_parts = []
-    syn_md = format_markdown_table(rust_results, "synthetic")
-    if syn_md:
-        md_parts.append("### Synthetic Scenarios\n\n" + syn_md)
-    flt_md = format_markdown_table(rust_results, "fault")
-    if flt_md:
-        md_parts.append("### Fault-Injection Scenarios\n\n" + flt_md)
-    r5_md = format_markdown_table(rust_results, "r5")
-    if r5_md:
-        md_parts.append("### Extended Scenarios\n\n" + r5_md)
+    for tier, name in [
+        ("synthetic", "Synthetic"),
+        ("fault", "Fault-Injection"),
+        ("r5", "Extended"),
+    ]:
+        if table := format_markdown_table(rust_results, tier):
+            md_parts.append(f"### {name} Scenarios\n\n{table}")
     md_summary = "\n\n".join(md_parts) + "\n"
 
     if args.json_out:

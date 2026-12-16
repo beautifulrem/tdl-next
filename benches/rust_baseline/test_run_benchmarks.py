@@ -1,5 +1,7 @@
 """Exercise report calculations with deterministic subprocess measurements."""
 
+import argparse
+import io
 import json
 import subprocess
 import unittest
@@ -40,6 +42,38 @@ def measure(scenario, *outputs, metrics=None):
 
 
 class ReportTests(unittest.TestCase):
+    def test_invalid_filter_fails_before_running_commands(self):
+        with (
+            patch.object(runner.sys, "argv", ["bench", "--filter", "["]),
+            patch.object(runner.sys, "stderr", new_callable=io.StringIO) as err,
+            patch.object(runner, "collect_metadata") as collect,
+            self.assertRaises(SystemExit) as exit_info,
+        ):
+            runner.main()
+        self.assertEqual(exit_info.exception.code, 2)
+        self.assertIn("--filter", err.getvalue())
+        collect.assert_not_called()
+
+    def test_iteration_overrides_validate_before_build(self):
+        name = "S4_dl_1mib"
+        self.assertEqual(runner.parse_iterations(f"{name} = 2"), {name: 2})
+        for bad in [name, "unknown=1", f"{name}=0", f"{name}=abc"]:
+            with self.subTest(bad=bad), self.assertRaises(argparse.ArgumentTypeError):
+                runner.parse_iterations(bad)
+
+    def test_failed_measurement_cleans_its_run_directories(self):
+        spec = next(s for s in runner.SCENARIOS if s.kind == "cli_cold")
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with (
+                patch.object(
+                    runner, "run_timed_subprocess", side_effect=RuntimeError("failed")
+                ),
+                self.assertRaisesRegex(RuntimeError, "failed"),
+            ):
+                runner.run_rust_scenario(spec, root, root, root, root)
+            self.assertEqual(list(root.iterdir()), [])
+
     def test_unavailable_metrics_do_not_appear_as_zero(self):
         with (
             patch.object(Path, "is_file", return_value=False),

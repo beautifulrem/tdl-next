@@ -1,10 +1,12 @@
 use std::fs::File;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use sha2::{Digest as _, Sha256};
 use tdl_core::{AppConfig, ExportStreamParser, FileTemplateContext, TemplateRenderer};
 use tdl_core::{Namespace, TransferKind, TransferTask};
+use tdl_engine::{EngineHandle, KernelDownloadRequest};
 use tdl_protocol::ProxyConfig;
 use tdl_storage::StorageHandle;
 use tdl_testkit::MockTelegramCluster;
@@ -12,73 +14,79 @@ use tempfile::tempdir;
 
 use crate::bench_backend::{
     BenchInMemBackend, bench_download_request, deterministic_byte, open_bench_engine,
-    sha256_deterministic_stream, sha256_file_stream, start_bench_serve,
-    write_synthetic_desktop_export,
+    seed_checked_file, sha256_deterministic_stream, sha256_file_stream, start_bench_serve,
+    transfer_dirs, write_synthetic_desktop_export,
 };
 use crate::r5_transfer::open_mtproto_engine_in;
 
-pub async fn run_sanity() -> Result<(), Box<dyn std::error::Error>> {
-    let tmp = tempdir()?;
+type Check = Result<(), Box<dyn std::error::Error>>;
 
-    // 1. Byte-identical SHA-256 checks across <1 MiB, 1 MiB, and 5 MiB+tail via EngineHandle
-    for (idx, size) in [64 * 1024usize, 1 << 20, 5 * 1024 * 1024 + 12345]
+pub async fn run_sanity() -> Check {
+    let tmp = tempdir()?;
+    let root = tmp.path();
+    check_downloads(root).await?;
+    check_serve(root).await?;
+    check_wal(root).await?;
+    check_export_and_template(root)?;
+    check_mtproto(root).await?;
+
+    println!(
+        "SANITY OK: all SHA-256, HTTP 206 mid-range, SQLite WAL, export, template, and MTProto checks passed"
+    );
+    Ok(())
+}
+
+async fn check_download(
+    engine: EngineHandle,
+    req: KernelDownloadRequest,
+    expected: [u8; 32],
+) -> Check {
+    let size = req.media.size.expect("known benchmark size");
+    let download = engine.run_download(req, engine.cancel_token()).await;
+    let shutdown = engine.shutdown().await;
+    let result = download?;
+    shutdown?;
+    assert_eq!(result.total_bytes, size);
+    assert_eq!(
+        sha256_file_stream(&result.destination)?,
+        expected,
+        "SHA-256 mismatch for size={size}"
+    );
+    Ok(())
+}
+
+async fn check_downloads(root: &Path) -> Check {
+    // Independent expected bytes on either side of the 4 GiB boundary.
+    assert_eq!(deterministic_byte((1 << 32) - 1), 232);
+    assert_eq!(deterministic_byte(1 << 32), 7);
+    for (idx, size) in [64 * 1024u64, 1 << 20, 5 * 1024 * 1024 + 12345]
         .into_iter()
         .enumerate()
     {
-        let dir = tmp.path().join(format!("dl_sanity_{idx}"));
-        let state_dir = dir.join("state");
-        let out_dir = dir.join("out");
-        std::fs::create_dir_all(&out_dir)?;
+        let dir = root.join(format!("dl_sanity_{idx}"));
+        let (state_dir, out_dir) = transfer_dirs(&dir)?;
 
-        let backend = Arc::new(BenchInMemBackend::new(size as u64));
+        let backend = Arc::new(BenchInMemBackend::new(size));
         let app = AppConfig {
             threads: 4,
             limit: 2,
             ..AppConfig::default()
         };
-        let engine = open_bench_engine(&state_dir, app, Arc::clone(&backend)).await?;
         let loc = backend.doc_location((idx + 1) as i64);
-
-        let res = engine
-            .run_download(
-                bench_download_request(
-                    out_dir.clone(),
-                    format!("sanity_{size}.bin"),
-                    size as u64,
-                    loc,
-                ),
-                engine.cancel_token(),
-            )
-            .await?;
-
-        assert_eq!(res.total_bytes, size as u64);
-        let got_hash = sha256_file_stream(&res.destination)?;
-        let expected_hash = sha256_deterministic_stream(size as u64);
-        assert_eq!(got_hash, expected_hash, "SHA-256 mismatch for size={size}");
-        engine.shutdown().await?;
+        let engine = open_bench_engine(&state_dir, app, backend).await?;
+        let req = bench_download_request(out_dir, format!("sanity_{size}.bin"), size, loc);
+        check_download(engine, req, sha256_deterministic_stream(size)).await?;
     }
+    Ok(())
+}
 
-    // 2. Deterministic 4 GiB boundary continuity check (offset across u32::MAX)
-    {
-        let boundary = u64::from(u32::MAX);
-        assert_eq!(
-            deterministic_byte(boundary),
-            ((boundary.wrapping_mul(31).wrapping_add(7)) & 0xff) as u8
-        );
-        assert_eq!(
-            deterministic_byte(boundary + 1),
-            (((boundary + 1).wrapping_mul(31).wrapping_add(7)) & 0xff) as u8
-        );
-    }
-
-    // 3. tdl-serve full + tail 206 Range + mid-file closed-end 206 Range (SHA-256 verified)
-    {
-        let serve_size = 2 * 1024 * 1024u64;
-        let dir = tmp.path().join("serve_sanity");
-        let backend = Arc::new(BenchInMemBackend::new(serve_size));
-        let (engine, srv, url, token, client) =
-            start_bench_serve(&dir, backend, 100, 1, "serve_test.bin", 77, serve_size).await?;
-
+async fn check_serve(root: &Path) -> Check {
+    let serve_size = 2 * 1024 * 1024u64;
+    let dir = root.join("serve_sanity");
+    let backend = Arc::new(BenchInMemBackend::new(serve_size));
+    let (engine, srv, url, token, client) =
+        start_bench_serve(&dir, backend, 100, 1, "serve_test.bin", 77, serve_size).await?;
+    let check: Check = async {
         // Full GET
         let full_resp = client.get(&url).bearer_auth(&token).send().await?;
         assert_eq!(full_resp.status(), reqwest::StatusCode::OK);
@@ -87,140 +95,115 @@ pub async fn run_sanity() -> Result<(), Box<dyn std::error::Error>> {
         let full_hash: [u8; 32] = Sha256::digest(&full_bytes).into();
         assert_eq!(full_hash, sha256_deterministic_stream(serve_size));
 
-        // Tail-aligned Range (bytes=1835008-2097151)
-        let tail_resp = client
-            .get(&url)
-            .bearer_auth(&token)
-            .header(reqwest::header::RANGE, "bytes=1835008-2097151")
-            .send()
-            .await?;
-        assert_eq!(tail_resp.status(), reqwest::StatusCode::PARTIAL_CONTENT);
-        let tail_bytes = tail_resp.bytes().await?;
-        assert_eq!(tail_bytes.len(), 262_144);
-        assert_eq!(&tail_bytes[..], &full_bytes[1_835_008..2_097_152]);
-
-        // Mid-file closed-end Range (bytes=262144-524287) — fixed vs Go http_io bug
-        let mid_resp = client
-            .get(&url)
-            .bearer_auth(&token)
-            .header(reqwest::header::RANGE, "bytes=262144-524287")
-            .send()
-            .await?;
-        assert_eq!(mid_resp.status(), reqwest::StatusCode::PARTIAL_CONTENT);
-        let mid_bytes = mid_resp.bytes().await?;
-        assert_eq!(mid_bytes.len(), 262_144);
-        assert_eq!(&mid_bytes[..], &full_bytes[262_144..524_288]);
-
-        srv.shutdown().await?;
-        engine.shutdown().await?;
+        // End-aligned and mid-file closed ranges must both be byte-exact.
+        for range in [1_835_008..2_097_152, 262_144..524_288] {
+            let response = client
+                .get(&url)
+                .bearer_auth(&token)
+                .header(
+                    reqwest::header::RANGE,
+                    format!("bytes={}-{}", range.start, range.end - 1),
+                )
+                .send()
+                .await?;
+            assert_eq!(response.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+            assert_eq!(&response.bytes().await?[..], &full_bytes[range]);
+        }
+        Ok(())
     }
+    .await;
+    let stopped = srv.shutdown().await;
+    let closed = engine.shutdown().await;
+    check?;
+    stopped?;
+    closed?;
+    Ok(())
+}
 
-    // 4. StorageHandle SQLite WAL S9 roundtrip
-    {
-        let dir = tmp.path().join("sqlite_sanity");
-        let st = StorageHandle::open_in_dir(&dir).await?;
-        let task = TransferTask::new(Namespace::default(), TransferKind::Download, 12_288, 100);
-        st.upsert_task(&task).await?;
-        for offset in [8192, 0] {
-            st.mark_chunk_done(task.id, 12_288, offset, 4096, None, 101)
-                .await?;
-        }
-        let val = "x".repeat(512);
-        for i in 0..200 {
-            st.save_app_metadata(&format!("resume_key_{i:03}"), &val, 1_700_000_000_000)
-                .await?;
-        }
-        for i in 0..200 {
-            let got = st
-                .get_app_metadata(&format!("resume_key_{i:03}"))
-                .await?
-                .ok_or("missing sqlite metadata key")?;
-            assert_eq!(got.len(), 512);
-        }
-        st.shutdown().await?;
-        let reopened = StorageHandle::open_in_dir(&dir).await?;
-        let bitmap = reopened
-            .get_resume_bitmap(task.id)
+async fn check_wal(root: &Path) -> Check {
+    let dir = root.join("sqlite_sanity");
+    let st = StorageHandle::open_in_dir(&dir).await?;
+    let task = TransferTask::new(Namespace::default(), TransferKind::Download, 12_288, 100);
+    st.upsert_task(&task).await?;
+    for offset in [8192, 0] {
+        st.mark_chunk_done(task.id, 12_288, offset, 4096, None, 101)
+            .await?;
+    }
+    let val = "x".repeat(512);
+    for i in 0..200 {
+        st.save_app_metadata(&format!("resume_key_{i:03}"), &val, 1_700_000_000_000)
+            .await?;
+    }
+    for i in 0..200 {
+        let got = st
+            .get_app_metadata(&format!("resume_key_{i:03}"))
             .await?
-            .ok_or("missing persisted bitmap")?;
-        assert_eq!(bitmap.completed_bytes(), 8192);
-        assert!(bitmap.contains_range(0, 4096));
-        assert!(!bitmap.contains_range(4096, 4096));
-        assert!(bitmap.contains_range(8192, 4096));
-        reopened.shutdown().await?;
+            .ok_or("missing sqlite metadata key")?;
+        assert_eq!(got, val);
     }
+    st.shutdown().await?;
+    let reopened = StorageHandle::open_in_dir(&dir).await?;
+    let bitmap = reopened
+        .get_resume_bitmap(task.id)
+        .await?
+        .ok_or("missing persisted bitmap")?;
+    assert_eq!(bitmap.completed_bytes(), 8192);
+    assert!(bitmap.contains_range(0, 4096));
+    assert!(!bitmap.contains_range(4096, 4096));
+    assert!(bitmap.contains_range(8192, 4096));
+    reopened.shutdown().await?;
+    Ok(())
+}
 
-    // 5. ExportStreamParser S10 sanity
-    {
-        let json_path = tmp.path().join("result_sanity.json");
-        write_synthetic_desktop_export(&json_path, 12345, 200)?;
-        let file = File::open(&json_path)?;
-        let (chat_id, ids) = ExportStreamParser::collect_message_ids(file, true)?;
-        assert_eq!(chat_id, 12345);
-        assert_eq!(ids.len(), 200);
-    }
+fn check_export_and_template(root: &Path) -> Check {
+    let json_path = root.join("result_sanity.json");
+    write_synthetic_desktop_export(&json_path, 12345, 200)?;
+    let file = File::open(&json_path)?;
+    let (chat_id, ids) = ExportStreamParser::collect_message_ids(file, true)?;
+    assert_eq!(chat_id, 12345);
+    assert!(ids.into_iter().eq(1..=200));
 
-    // 6. TemplateRenderer S12 sanity
-    {
-        let tpl = TemplateRenderer::compile(
-            "{{ .DialogID }}_{{ .MessageID }}_{{ filenamify .FileName }}",
-        )?;
-        let ctx = FileTemplateContext::from_raw(
-            10000,
-            1,
-            1_704_110_400,
-            "测试中文文件名：报告(2026)/v1?.pdf",
-            "",
-            1024,
-            1_704_110_400,
-        );
-        let rendered = tpl.render(&ctx);
-        assert!(
-            !rendered.contains('/'),
-            "filenamify must strip slash: {rendered}"
-        );
-    }
-
-    // 7. Encrypted MTProto 2.0 loopback (MockTelegramCluster) 1 MiB sanity
-    {
-        let cluster = MockTelegramCluster::start().await;
-        let payload = MockTelegramCluster::deterministic_bytes(1 << 20, 0x3a);
-        let expected_hash: [u8; 32] = Sha256::digest(&payload).into();
-        let loc = cluster.seed_file(88_001, payload).await;
-
-        let dir = tmp.path().join("mtproto_sanity");
-        let state_dir = dir.join("state");
-        let out_dir = dir.join("out");
-        std::fs::create_dir_all(&out_dir)?;
-
-        let (engine, backend) = open_mtproto_engine_in(
-            &cluster,
-            &state_dir,
-            AppConfig {
-                threads: 4,
-                pool_size: 4,
-                ..AppConfig::default()
-            },
-            ProxyConfig::Direct,
-            Some(Duration::from_millis(50)),
-        )
-        .await?;
-
-        let res = engine
-            .run_download(
-                bench_download_request(out_dir, "mtproto_sanity.bin", 1 << 20, loc),
-                engine.cancel_token(),
-            )
-            .await?;
-
-        let got_hash = sha256_file_stream(&res.destination)?;
-        assert_eq!(got_hash, expected_hash);
-        engine.shutdown().await?;
-        backend.shutdown().await;
-    }
-
-    println!(
-        "SANITY OK: all SHA-256, HTTP 206 mid-range, SQLite WAL, export, template, and MTProto checks passed"
+    let tpl =
+        TemplateRenderer::compile("{{ .DialogID }}_{{ .MessageID }}_{{ filenamify .FileName }}")?;
+    let ctx = FileTemplateContext::from_raw(
+        10000,
+        1,
+        1_704_110_400,
+        "测试中文文件名：报告(2026)/v1?.pdf",
+        "",
+        1024,
+        1_704_110_400,
+    );
+    let rendered = tpl.render(&ctx);
+    assert!(
+        !rendered.contains('/'),
+        "filenamify must strip slash: {rendered}"
     );
     Ok(())
+}
+
+async fn check_mtproto(root: &Path) -> Check {
+    let cluster = MockTelegramCluster::start().await;
+    let (loc, expected_hash) = seed_checked_file(&cluster, 88_001, 1 << 20, 0x3a).await;
+
+    let dir = root.join("mtproto_sanity");
+    let (state_dir, out_dir) = transfer_dirs(&dir)?;
+
+    let (engine, backend) = open_mtproto_engine_in(
+        &cluster,
+        &state_dir,
+        AppConfig {
+            threads: 4,
+            pool_size: 4,
+            ..AppConfig::default()
+        },
+        ProxyConfig::Direct,
+        Some(Duration::from_millis(50)),
+    )
+    .await?;
+
+    let req = bench_download_request(out_dir, "mtproto_sanity.bin", 1 << 20, loc);
+    let result = check_download(engine, req, expected_hash).await;
+    backend.shutdown().await;
+    result
 }
