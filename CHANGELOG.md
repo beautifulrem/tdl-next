@@ -6,29 +6,43 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-16
+
+### Highlights
+
+- **Sign in on headless Linux.** If Secret Service has no writable default collection, a new login can use the encrypted `vault.enc` file. Existing accounts keep their original credential store ([#6](https://github.com/beautifulrem/tdl-next/issues/6)).
+- **Keep partial downloads after a failed refresh.** When a file changes during a download, `tdln` saves the new metadata and clears the old progress and checksums in one transaction. If the transaction fails, the original `.part` file and progress remain available for retry.
+- **Download a search result right away.** In the TUI’s Chats view, press `d` on a visible match while the search continues through older messages. A failed refresh preserves the list, selection and position in the chat history.
+
 ### Changed
 
-- The npm launcher now supports Node.js 22 and later. Standalone binaries are unaffected.
+- The npm launcher now requires **Node.js 22 or later**. Standalone binaries and Docker images have no Node.js dependency.
+- Audio uploads include the measured duration, rounded to the nearest second with a one-second minimum. If the duration is unknown, `tdln` sends the file as a document. MP4 uploads advertise streaming only when the movie metadata (`moov`) precedes the first media payload (`mdat`).
 
 ### Fixed
 
-- Downloads keep the new data center after a migration, even when an older CDN request finishes late. Startup recovery leaves tasks alone when another process has changed them.
-- Canceling a paused download uses the staging path recorded when the cancellation commits, preserving the old path if another process moved the task.
-- When a refreshed download changes size or content, the new file gets its own initial request before parallel downloads resume. If SQLite rejects the replacement, the previous staging file, progress and checksums remain available for retry.
-- Downloads and chat exports check for cancellation again after flushing their output. Self-updates also check before replacing the executable if the caller stops during extraction.
-- Uploads preserve newer delivery receipts when an earlier request finishes late. A failed rollback reports both the delivery error and the receipt error.
-- Backup recovery reports failed credential rollback. The CLI reports unreadable backup headers before requesting a passphrase.
-- Terminal prompts redraw in place. The TUI repaints an expired QR countdown at zero and restores the selected palette when true color is disabled.
-- On Unix, a key pressed while resizing the terminal no longer has to wait for another keypress to take effect.
-- The TUI confirms a skipped release after saving the choice. If the worker queue is full or the file cannot be written, the offer stays available for retry.
-- Linux memory reporting uses the system page size when reading resident memory from `/proc/self/statm`.
-- The installers and updater reject ambiguous checksums for the selected archive.
-- Account lists keep readable profiles visible and warn when another account’s credential store is unavailable. A failed keyring rollback now reports both errors.
-- Refreshing chat media in the TUI keeps the previous selection and page cursor if the request fails.
-- Audio uploads now include the measured duration when available. MP4 uploads only advertise streaming when movie metadata precedes the media data.
-- Downloads and chat exports report a warning if Telegram fails to close a Takeout session. Completed files keep their original result.
-- Account listing, TUI switching and backups honor each account’s saved keychain or vault binding in a shared data directory.
-- Login now falls back to the encrypted vault when Linux Secret Service has no default collection ([#6](https://github.com/beautifulrem/tdl-next/issues/6)).
+#### Transfers and exports
+
+- Downloads start a replacement file with a fresh first chunk before fetching the rest in parallel, even if the new file has the same size. Late CDN responses no longer undo a data center migration.
+- Startup recovery skips tasks another process has changed. Canceling a paused download uses the staging path recorded at cancellation and leaves the old path alone if the task moved.
+- Downloads, `chat export` and `chat users` check for cancellation after the final flush and before replacing the destination.
+- If Telegram fails to close a Takeout session, `tdln` shows a warning and keeps the original download or export result.
+- Uploads and forwards check that Telegram returned a distinct positive message ID for every item. An unresolved upload receipt keeps the source files in place, even with `--rm`, and blocks automatic resending. Check the destination chat before using `--restart` to resend the entire batch.
+- A late upload failure can no longer overwrite a newer receipt. If restoring the previous receipt also fails, the error includes both failures.
+- Concurrent `dl --serve` requests for the same block share the read. A failure or cancellation releases waiting clients so they can retry.
+
+#### Accounts and backups
+
+- `tdln account ls`, account switching in the TUI and backups use each account’s saved keychain or vault binding. The CLI lists readable accounts and warns on `stderr` about inaccessible ones. Backups still require access to every account.
+- `tdln recover` reports an unreadable backup header before asking for a passphrase. If recovery fails after changing credentials, it attempts to restore them in reverse order and reports any rollback failure alongside the original error.
+
+#### Configuration, terminal and updates
+
+- Invalid environment settings and unreadable proxy CA files leave the active configuration intact.
+- On Unix, a key pressed during a resize takes effect without an extra keystroke. Prompts redraw in place, expired QR codes show zero seconds remaining, and disabling true color restores the selected palette.
+- The TUI confirms `s` to skip a release only after the choice is saved. If the worker queue is full or the write fails, press `u` to reopen the offer and try again.
+- Linux memory statistics use the system page size when reading `/proc/self/statm`.
+- The installers and `tdln update` require a single checksum for the selected archive. Canceling an update during extraction leaves the installed executable in place.
 
 ## [0.2.1] - 2026-12-13
 

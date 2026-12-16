@@ -1,6 +1,6 @@
 {
   "name": "tdl-next",
-  "version": "0.2.1",
+  "version": "0.2.4",
   "description": "A fast, resumable Telegram downloader, uploader and exporter, written in Rust.",
   "keywords": [
     "telegram",
@@ -37,10 +37,10 @@
     "NOTICE"
   ],
   "optionalDependencies": {
-    "tdl-next-darwin-arm64": "0.2.1",
-    "tdl-next-darwin-x64": "0.2.1",
-    "tdl-next-linux-x64-gnu": "0.2.1",
-    "tdl-next-linux-arm64-gnu": "0.2.1",
-    "tdl-next-windows-x64": "0.2.1"
+    "tdl-next-darwin-arm64": "0.2.4",
+    "tdl-next-darwin-x64": "0.2.4",
+    "tdl-next-linux-x64-gnu": "0.2.4",
+    "tdl-next-linux-arm64-gnu": "0.2.4",
+    "tdl-next-windows-x64": "0.2.4"
   }
 }
