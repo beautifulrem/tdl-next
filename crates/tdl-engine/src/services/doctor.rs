@@ -271,50 +271,37 @@ async fn probe_storage_diagnostics(
 }
 
 fn redact_proxy_report(app: &AppConfig, custom_ca_readable: Option<bool>) -> RedactedProxyReport {
-    let base = RedactedProxyReport {
-        kind: "direct".to_string(),
-        host: None,
-        port: None,
-        has_auth: false,
+    let (host, port) = app.proxy.host_port().unzip();
+    let mut report = RedactedProxyReport {
+        kind: app.proxy.scheme().into(),
+        host: host.map(str::to_owned),
+        port,
+        has_auth: match &app.proxy {
+            ProxyConfig::Direct => false,
+            ProxyConfig::Socks5 {
+                username, password, ..
+            }
+            | ProxyConfig::HttpConnect {
+                username, password, ..
+            } => username.is_some() || password.is_some(),
+        },
         tls: false,
         tls_verify: true,
         custom_ca_configured: app.custom_ca_pem_path.is_some(),
         custom_ca_readable,
     };
-    match &app.proxy {
-        ProxyConfig::Direct => base,
-        ProxyConfig::Socks5 {
-            host,
-            port,
-            username,
-            password,
-            remote_dns,
-        } => RedactedProxyReport {
-            kind: if *remote_dns { "socks5h" } else { "socks5" }.to_string(),
-            host: Some(host.clone()),
-            port: Some(*port),
-            has_auth: username.is_some() || password.is_some(),
-            ..base
-        },
-        ProxyConfig::HttpConnect {
-            host,
-            port,
-            username,
-            password,
-            tls,
-            tls_verify,
-            custom_ca_pem,
-        } => RedactedProxyReport {
-            kind: if *tls { "https" } else { "http" }.to_string(),
-            host: Some(host.clone()),
-            port: Some(*port),
-            has_auth: username.is_some() || password.is_some(),
-            tls: *tls,
-            tls_verify: *tls_verify,
-            custom_ca_configured: base.custom_ca_configured || custom_ca_pem.is_some(),
-            ..base
-        },
+    if let ProxyConfig::HttpConnect {
+        tls,
+        tls_verify,
+        custom_ca_pem,
+        ..
+    } = &app.proxy
+    {
+        report.tls = *tls;
+        report.tls_verify = *tls_verify;
+        report.custom_ca_configured |= custom_ca_pem.is_some();
     }
+    report
 }
 
 async fn probe_ntp_diagnostics(engine: &EngineHandle, ntp_probe: Option<&str>) -> NtpDiagnostics {

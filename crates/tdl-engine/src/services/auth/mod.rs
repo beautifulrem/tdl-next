@@ -16,7 +16,6 @@ use zeroize::Zeroizing;
 
 use crate::engine::EngineHandle;
 use crate::error::EngineError;
-use crate::scheduler::now_unix_ms;
 
 /// Opaque 2FA SRP password challenge returned when `SESSION_PASSWORD_NEEDED` occurs.
 #[derive(Debug, Clone)]
@@ -276,7 +275,7 @@ async fn persist_auth_session(
     let snapshot = engine.backend().snapshot_session().await?;
     let ns = &engine.config().app.namespace;
     let profile = &engine.config().app.app_profile;
-    let now_ms = now_unix_ms();
+    let now_ms = tdl_core::now_unix_ms();
 
     let _login = engine.begin_login_commit().await;
     let revision =

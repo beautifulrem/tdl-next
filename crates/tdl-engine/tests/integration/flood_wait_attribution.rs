@@ -5,143 +5,66 @@ use std::time::Duration;
 use sha2::{Digest as _, Sha256};
 use tdl_core::{AppConfig, MediaDescriptor, OriginRef};
 use tdl_engine::{
-    CancelToken, ChatExportOptions, ChatExportType, ChatUsersOptions, DownloadOptions,
-    EngineConfig, EngineError, EngineEvent, ServeMediaEntry,
+    CancelToken, ChatExportOptions, ChatExportType, ChatUsersOptions, DcCooldownInfo,
+    DownloadOptions, EngineConfig, EngineError, EngineEvent, RateLimitKind,
 };
-use tdl_protocol::{FileLocation, ProtocolError};
+use tdl_protocol::ProtocolError;
 use tempfile::tempdir;
 use tokio::sync::Mutex as TokioMutex;
 
-use crate::adversarial_mock::{AdversarialMock, MutexFloodMode, open_mock_engine};
-use crate::common::{download_request, open_engine};
+use crate::adversarial_mock::{AdversarialMock, FLOOD_WAIT, dc_flood_wait, open_mock_engine};
+use crate::common::{download_request, file_media, open_engine};
+
+fn cdn_media(name: &str, id: i64, size: usize) -> MediaDescriptor {
+    file_media(name, size as u64, AdversarialMock::document(id))
+}
+
+async fn check_cdn_flood(
+    error: ProtocolError,
+    expected_dc: i32,
+    media: MediaDescriptor,
+    payload: &[u8],
+) {
+    let mock = Arc::new(AdversarialMock {
+        payload: payload.to_vec(),
+        cdn_errors: TokioMutex::new(vec![error]),
+        ..AdversarialMock::default()
+    });
+    let (tmp, engine) = open_mock_engine(mock).await;
+    let mut events = engine.subscribe();
+    let req = download_request(tmp.path().join("dl"), media);
+    let res = engine
+        .run_download(req, engine.cancel_token())
+        .await
+        .expect("recover after flood wait");
+    assert_eq!(std::fs::read(&res.destination).expect("read"), payload);
+    crate::common::assert_cooldown_dcs(&mut events, &[expected_dc]);
+    // Only the affected DC's AIMD window should shrink.
+    for dc in [2, 203] {
+        let workers = if dc == expected_dc { 1 } else { 2 };
+        assert_eq!(
+            engine.pool().adaptive().target_workers(dc, 4),
+            workers,
+            "DC {dc}"
+        );
+    }
+    engine.shutdown().await.expect("shutdown");
+}
 
 #[tokio::test]
 async fn g02_scheduler_cdn_flood_wait_attributes_cooldown_and_aimd_to_redirect_dc() {
-    for mode in [
-        MutexFloodMode::CdnDc203Tagged,
-        MutexFloodMode::CdnPlainFlood,
-    ] {
-        let payload = vec![0x5Au8; 65_536];
-        let mock = Arc::new(AdversarialMock {
-            payload: payload.clone(),
-            cdn_flood_dc: mode,
-            ..AdversarialMock::default()
-        });
-        let (tmp, engine) = open_mock_engine(Arc::clone(&mock)).await;
-        let mut events = engine.subscribe();
-
-        let dl_dir = tmp.path().join("dl");
-        let req = download_request(
-            dl_dir,
-            MediaDescriptor {
-                file_name: Some("cdn_flood.bin".into()),
-                mime_type: Some("application/octet-stream".into()),
-                size: Some(payload.len() as u64),
-                location: FileLocation::Document {
-                    dc_id: 2,
-                    id: 9901,
-                    access_hash: 555_555,
-                    file_reference: vec![1, 2, 3],
-                    thumb_size: None,
-                },
-                origin: OriginRef::Unknown,
-            },
-        );
-
-        let res = engine
-            .run_download(req, engine.cancel_token())
-            .await
-            .expect("CDN download should recover after 1s flood wait");
-        assert_eq!(std::fs::read(&res.destination).expect("read"), payload);
-
-        let mut saw_203 = false;
-        let mut saw_2 = false;
-        while let Ok(ev) = events.try_recv() {
-            if let EngineEvent::RateLimitWait {
-                dc_id: Some(dc), ..
-            } = ev
-            {
-                if dc == 203 {
-                    saw_203 = true;
-                }
-                if dc == 2 {
-                    saw_2 = true;
-                }
-            }
-        }
-        assert!(saw_203, "expected RateLimitWait on CDN DC 203 ({mode:?})");
-        assert!(
-            !saw_2,
-            "master DC 2 must NOT receive CDN getCdnFile RateLimitWait ({mode:?})"
-        );
-        // AIMD cwnd reduced on 203 (2 -> 1), untouched on 2 (still 2)
-        assert_eq!(engine.pool().adaptive().target_workers(203, 4), 1);
-        assert_eq!(engine.pool().adaptive().target_workers(2, 4), 2);
-
-        engine.shutdown().await.expect("shutdown");
+    let payload = vec![0x5A; 65_536];
+    for error in [dc_flood_wait(203), FLOOD_WAIT] {
+        let media = cdn_media("cdn_flood.bin", 9901, payload.len());
+        check_cdn_flood(error, 203, media, &payload).await;
     }
 }
 
 #[tokio::test]
 async fn g02_scheduler_master_dc_hash_or_reupload_flood_targets_master_dc() {
-    let payload = vec![0x7Bu8; 16_384];
-    let mock = Arc::new(AdversarialMock {
-        payload: payload.clone(),
-        cdn_flood_dc: MutexFloodMode::MasterDc2Tagged,
-        ..AdversarialMock::default()
-    });
-    let (tmp, engine) = open_mock_engine(Arc::clone(&mock)).await;
-    let mut events = engine.subscribe();
-
-    let req = download_request(
-        tmp.path().join("dl"),
-        MediaDescriptor {
-            file_name: Some("cdn_master_flood.bin".into()),
-            mime_type: Some("application/octet-stream".into()),
-            size: Some(payload.len() as u64),
-            location: FileLocation::Document {
-                dc_id: 2,
-                id: 9902,
-                access_hash: 555_555,
-                file_reference: vec![1, 2, 3],
-                thumb_size: None,
-            },
-            origin: OriginRef::Unknown,
-        },
-    );
-
-    let res = engine
-        .run_download(req, engine.cancel_token())
-        .await
-        .expect("should recover after master DC flood wait");
-    assert_eq!(std::fs::read(&res.destination).expect("read"), payload);
-
-    let mut saw_2 = false;
-    let mut saw_203 = false;
-    while let Ok(ev) = events.try_recv() {
-        if let EngineEvent::RateLimitWait {
-            dc_id: Some(dc), ..
-        } = ev
-        {
-            if dc == 2 {
-                saw_2 = true;
-            }
-            if dc == 203 {
-                saw_203 = true;
-            }
-        }
-    }
-    assert!(
-        saw_2,
-        "master DC 2 should receive hash/reupload RateLimitWait"
-    );
-    assert!(
-        !saw_203,
-        "CDN DC 203 should NOT receive master DC RateLimitWait"
-    );
-    assert_eq!(engine.pool().adaptive().target_workers(2, 4), 1);
-
-    engine.shutdown().await.expect("shutdown");
+    let payload = vec![0x7B; 16_384];
+    let media = cdn_media("cdn_master_flood.bin", 9902, payload.len());
+    check_cdn_flood(dc_flood_wait(2), 2, media, &payload).await;
 }
 
 #[tokio::test]
@@ -149,33 +72,14 @@ async fn g02_serve_range_reader_cdn_flood_attributes_cooldown_to_redirect_dc() {
     let payload = vec![0x3Cu8; 32_768];
     let mock = Arc::new(AdversarialMock {
         payload: payload.clone(),
-        cdn_flood_dc: MutexFloodMode::CdnDc203Tagged,
+        cdn_errors: TokioMutex::new(vec![dc_flood_wait(203)]),
         ..AdversarialMock::default()
     });
-    let (_tmp, engine) = open_mock_engine(Arc::clone(&mock)).await;
+    let (_tmp, engine) = open_mock_engine(mock).await;
     let mut events = engine.subscribe();
 
-    let entry = ServeMediaEntry {
-        dialog_id: 2001,
-        message_id: 11,
-        file_name: "serve_cdn.bin".into(),
-        mime_type: "application/octet-stream".into(),
-        total_size: payload.len() as u64,
-        mtime: None,
-        media: MediaDescriptor {
-            file_name: Some("serve_cdn.bin".into()),
-            mime_type: Some("application/octet-stream".into()),
-            size: Some(payload.len() as u64),
-            location: FileLocation::Document {
-                dc_id: 2,
-                id: 9903,
-                access_hash: 555_555,
-                file_reference: vec![1, 2, 3],
-                thumb_size: None,
-            },
-            origin: OriginRef::Unknown,
-        },
-    };
+    let entry =
+        crate::common::serve_entry(2001, 11, cdn_media("serve_cdn.bin", 9903, payload.len()));
     let reader = engine.open_serve_reader_with_options(entry, None);
     let data = reader
         .read_range(0, payload.len(), &engine.cancel_token())
@@ -183,23 +87,7 @@ async fn g02_serve_range_reader_cdn_flood_attributes_cooldown_to_redirect_dc() {
         .expect("serve range read should recover after CDN flood wait");
     assert_eq!(data.as_ref(), payload.as_slice());
 
-    let mut saw_203 = false;
-    let mut saw_2 = false;
-    while let Ok(ev) = events.try_recv() {
-        if let EngineEvent::RateLimitWait {
-            dc_id: Some(dc), ..
-        } = ev
-        {
-            if dc == 203 {
-                saw_203 = true;
-            }
-            if dc == 2 {
-                saw_2 = true;
-            }
-        }
-    }
-    assert!(saw_203, "ServeMediaRangeReader must wait on CDN DC 203");
-    assert!(!saw_2, "ServeMediaRangeReader must NOT cool master DC 2");
+    crate::common::assert_cooldown_dcs(&mut events, &[203]);
 
     engine.shutdown().await.expect("shutdown");
 }
@@ -210,7 +98,6 @@ async fn g06_dl_and_chat_metadata_rpcs_retry_on_flood_and_preserve_permission_sk
     let expected_sha = Sha256::digest(&payload);
     let mock = Arc::new(AdversarialMock {
         payload: payload.clone(),
-        cdn_flood_dc: MutexFloodMode::None,
         ..AdversarialMock::default()
     });
     let (tmp, engine) = open_mock_engine(Arc::clone(&mock)).await;
@@ -308,33 +195,29 @@ async fn g07_file_ref_refresh_flood_wait_recovers_without_burning_refresh_budget
         peer: AdversarialMock::channel_peer(),
         message_id: 11,
     };
-    let loc = FileLocation::Document {
-        dc_id: 2,
-        id: 9911,
-        access_hash: 555_555,
-        file_reference: vec![9, 9, 9],
-        thumb_size: None,
+    let loc = AdversarialMock::document(9911).with_file_reference(vec![9, 9, 9]);
+
+    let flooded = |waits: usize| {
+        Arc::new(AdversarialMock {
+            payload: payload.clone(),
+            disable_cdn_redirect: true,
+            get_file_errors: TokioMutex::new(vec![ProtocolError::FileReferenceExpired]),
+            refresh_file_ref_errors: TokioMutex::new(vec![FLOOD_WAIT; waits]),
+            ..AdversarialMock::default()
+        })
+    };
+    let media = |name: &str, size| MediaDescriptor {
+        file_name: Some(name.into()),
+        mime_type: Some("application/octet-stream".into()),
+        size,
+        location: loc.clone(),
+        origin: origin.clone(),
     };
 
     // 1. Known-size download: FILE_REFERENCE_EXPIRED + 2x untagged FloodWait(1) on refresh
     //    must succeed even with max_file_ref_refreshes = 1 and record cooldown on home_dc (1).
     {
-        let mock = Arc::new(AdversarialMock {
-            payload: payload.clone(),
-            disable_cdn_redirect: true,
-            get_file_errors: TokioMutex::new(vec![ProtocolError::FileReferenceExpired]),
-            refresh_file_ref_errors: TokioMutex::new(vec![
-                ProtocolError::FloodWait {
-                    seconds: 1,
-                    premium: false,
-                },
-                ProtocolError::FloodWait {
-                    seconds: 1,
-                    premium: false,
-                },
-            ]),
-            ..AdversarialMock::default()
-        });
+        let mock = flooded(2);
         let tmp = tempdir().expect("tempdir");
         let data_dir = tmp.path().join("state");
         let app = AppConfig {
@@ -351,13 +234,7 @@ async fn g07_file_ref_refresh_flood_wait_recovers_without_burning_refresh_budget
             .run_download(
                 download_request(
                     tmp.path().join("dl"),
-                    MediaDescriptor {
-                        file_name: Some("fr_flood.bin".into()),
-                        mime_type: Some("application/octet-stream".into()),
-                        size: Some(payload.len() as u64),
-                        location: loc.clone(),
-                        origin: origin.clone(),
-                    },
+                    media("fr_flood.bin", Some(payload.len() as u64)),
                 ),
                 engine.cancel_token(),
             )
@@ -366,44 +243,16 @@ async fn g07_file_ref_refresh_flood_wait_recovers_without_burning_refresh_budget
         assert_eq!(std::fs::read(&res.destination).expect("read"), payload);
         assert_eq!(mock.refresh_file_ref_calls.load(Ordering::Acquire), 3);
 
-        let mut saw_home_dc_1 = false;
-        while let Ok(ev) = events.try_recv() {
-            if let EngineEvent::RateLimitWait { dc_id: Some(1), .. } = ev {
-                saw_home_dc_1 = true;
-            }
-        }
-        assert!(
-            saw_home_dc_1,
-            "refresh_file_reference FloodWait must attribute cooldown to home_dc (1)"
-        );
+        crate::common::assert_cooldown_dcs(&mut events, &[1]);
         engine.shutdown().await.expect("shutdown");
     }
 
     // 2. Unknown-size download (`size: None`): FILE_REFERENCE_EXPIRED + FloodWait(1)
     {
-        let mock = Arc::new(AdversarialMock {
-            payload: payload.clone(),
-            disable_cdn_redirect: true,
-            get_file_errors: TokioMutex::new(vec![ProtocolError::FileReferenceExpired]),
-            refresh_file_ref_errors: TokioMutex::new(vec![ProtocolError::FloodWait {
-                seconds: 1,
-                premium: false,
-            }]),
-            ..AdversarialMock::default()
-        });
-        let (tmp, engine) = open_mock_engine(Arc::clone(&mock)).await;
+        let (tmp, engine) = open_mock_engine(flooded(1)).await;
         let res = engine
             .run_download(
-                download_request(
-                    tmp.path().join("dl_unk"),
-                    MediaDescriptor {
-                        file_name: Some("fr_unknown.bin".into()),
-                        mime_type: Some("application/octet-stream".into()),
-                        size: None,
-                        location: loc.clone(),
-                        origin: origin.clone(),
-                    },
-                ),
+                download_request(tmp.path().join("dl_unk"), media("fr_unknown.bin", None)),
                 engine.cancel_token(),
             )
             .await
@@ -414,32 +263,9 @@ async fn g07_file_ref_refresh_flood_wait_recovers_without_burning_refresh_budget
 
     // 3. ServeMediaRangeReader: FILE_REFERENCE_EXPIRED + FloodWait(1) on refresh
     {
-        let mock = Arc::new(AdversarialMock {
-            payload: payload.clone(),
-            disable_cdn_redirect: true,
-            get_file_errors: TokioMutex::new(vec![ProtocolError::FileReferenceExpired]),
-            refresh_file_ref_errors: TokioMutex::new(vec![ProtocolError::FloodWait {
-                seconds: 1,
-                premium: false,
-            }]),
-            ..AdversarialMock::default()
-        });
-        let (_tmp, engine) = open_mock_engine(Arc::clone(&mock)).await;
-        let entry = ServeMediaEntry {
-            dialog_id: 2001,
-            message_id: 11,
-            file_name: "fr_serve.bin".into(),
-            mime_type: "application/octet-stream".into(),
-            total_size: payload.len() as u64,
-            mtime: None,
-            media: MediaDescriptor {
-                file_name: Some("fr_serve.bin".into()),
-                mime_type: Some("application/octet-stream".into()),
-                size: Some(payload.len() as u64),
-                location: loc,
-                origin,
-            },
-        };
+        let (_tmp, engine) = open_mock_engine(flooded(1)).await;
+        let entry =
+            crate::common::serve_entry(2001, 11, media("fr_serve.bin", Some(payload.len() as u64)));
         let reader = engine.open_serve_reader_with_options(entry, None);
         let got = reader
             .read_range(0, payload.len(), &engine.cancel_token())
@@ -450,25 +276,19 @@ async fn g07_file_ref_refresh_flood_wait_recovers_without_burning_refresh_budget
     }
 }
 
-/// Downloads a one-chunk file whose `upload.getFile` first answers with `floods` consecutive
-/// flood errors under a chunk retry budget of 3. The final ordinary wait is
-/// long enough to inspect its deadline after the task returns.
-async fn download_through_chunk_floods(
-    premium: bool,
-    floods: usize,
-) -> (Vec<u8>, Result<Vec<u8>, EngineError>, Vec<EngineEvent>) {
-    let payload = vec![0x3Cu8; 65_536];
+/// A single chunk succeeds as soon as the ordered list of waits runs out.
+async fn download_through_chunk_waits(
+    retries: u32,
+    errors: Vec<ProtocolError>,
+) -> (
+    Result<(), EngineError>,
+    Vec<EngineEvent>,
+    Vec<DcCooldownInfo>,
+) {
     let mock = Arc::new(AdversarialMock {
-        payload: payload.clone(),
+        payload: vec![0x3C; 65_536],
         disable_cdn_redirect: true,
-        get_file_errors: TokioMutex::new(
-            (0..floods)
-                .map(|i| ProtocolError::FloodWait {
-                    seconds: if !premium && i == 3 { 60 } else { 1 },
-                    premium,
-                })
-                .collect(),
-        ),
+        get_file_errors: TokioMutex::new(errors),
         ..AdversarialMock::default()
     });
     let tmp = tempdir().expect("tempdir");
@@ -479,60 +299,132 @@ async fn download_through_chunk_floods(
     };
     let mut cfg = EngineConfig::from_app_config(app).expect("cfg");
     cfg.disk.progress_emit_interval = Duration::ZERO;
-    cfg.max_chunk_retries = 3;
+    cfg.max_chunk_retries = retries;
     let engine = open_engine(&data_dir, cfg, &mock.as_backend()).await;
     let mut events = engine.subscribe();
 
+    let req = download_request(
+        tmp.path().join("dl"),
+        cdn_media("chunk_flood.bin", 9921, mock.payload.len()),
+    );
     let res = engine
-        .run_download(
-            download_request(
-                tmp.path().join("dl"),
-                MediaDescriptor {
-                    file_name: Some("chunk_flood.bin".into()),
-                    mime_type: Some("application/octet-stream".into()),
-                    size: Some(payload.len() as u64),
-                    location: FileLocation::Document {
-                        dc_id: 2,
-                        id: 9921,
-                        access_hash: 555_555,
-                        file_reference: vec![1, 2, 3],
-                        thumb_size: None,
-                    },
-                    origin: OriginRef::Unknown,
-                },
-            ),
-            engine.cancel_token(),
-        )
+        .run_download(req, engine.cancel_token())
         .await
-        .map(|res| std::fs::read(&res.destination).expect("read download"));
+        .map(|result| {
+            assert_eq!(
+                std::fs::read(&result.destination).expect("download"),
+                mock.payload
+            );
+        });
     assert!(
         mock.get_file_errors.lock().await.is_empty(),
-        "every injected flood wait must have been answered"
+        "missed an injected wait"
     );
-    if !premium && floods > 3 {
-        let cooldowns = engine.pool_metrics().await.active_cooldowns;
-        assert!(
-            cooldowns
-                .iter()
-                .any(|c| c.dc_id == Some(2) && c.remaining_seconds > 1),
-            "{cooldowns:?}"
-        );
-    }
+    let cooldowns = engine.pool_metrics().await.active_cooldowns;
     let mut seen = Vec::new();
-    while let Ok(ev) = events.try_recv() {
-        seen.push(ev);
+    while !events.is_empty() {
+        seen.push(events.try_recv().expect("event"));
     }
     engine.shutdown().await.expect("shutdown");
-    (payload, res, seen)
+    (res, seen, cooldowns)
+}
+
+#[tokio::test]
+async fn persistent_slowmode_wait_on_download_chunk_is_bounded() {
+    for retries in [0, 1] {
+        let errors = vec![ProtocolError::SlowmodeWait { seconds: 0 }; retries as usize + 1];
+        let (result, events, cooldowns) = tokio::time::timeout(
+            Duration::from_secs(5),
+            download_through_chunk_waits(retries, errors),
+        )
+        .await
+        .expect("persistent slowmode must terminate");
+        assert!(
+            matches!(result, Err(EngineError::RateLimited { seconds: 0, .. })),
+            "{result:?}"
+        );
+        assert!(cooldowns.is_empty());
+        let waits = events
+            .iter()
+            .filter(|event| matches!(event, EngineEvent::RateLimitWait { .. }))
+            .count();
+        assert_eq!(waits, retries as usize);
+    }
+}
+
+#[tokio::test]
+async fn a_task_local_slowmode_wait_retries_and_clears_the_wait_state() {
+    let (result, events, cooldowns) =
+        download_through_chunk_waits(1, vec![ProtocolError::SlowmodeWait { seconds: 0 }]).await;
+    result.expect("retried chunk");
+    assert!(cooldowns.is_empty());
+    assert!(events.iter().any(|event| matches!(
+        event,
+        EngineEvent::RateLimitWait {
+            kind: RateLimitKind::SlowmodeWait,
+            task_id: Some(_),
+            wait_seconds: 1,
+            dc_id: None,
+            peer_id: None,
+            ..
+        }
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        EngineEvent::TaskStateChanged {
+            from: Some(tdl_core::TransferState::WaitingRateLimit),
+            to: tdl_core::TransferState::Running,
+            ..
+        }
+    )));
+}
+
+#[tokio::test]
+async fn cancel_during_chunk_slowmode_pauses_without_waiting_for_the_deadline() {
+    let (tmp, engine) = open_mock_engine(Arc::new(AdversarialMock {
+        disable_cdn_redirect: true,
+        get_file_errors: TokioMutex::new(vec![ProtocolError::SlowmodeWait { seconds: 60 }]),
+        ..AdversarialMock::default()
+    }))
+    .await;
+    let req = download_request(tmp.path().join("dl"), cdn_media("slow.bin", 9922, 4096));
+    let cancel = engine.cancel_token();
+    let mut events = engine.subscribe();
+    let interrupt = async {
+        loop {
+            if let EngineEvent::RateLimitWait {
+                task_id: Some(id),
+                kind: RateLimitKind::SlowmodeWait,
+                ..
+            } = events.recv().await.expect("event")
+            {
+                cancel.cancel();
+                break id;
+            }
+        }
+    };
+    let (result, id) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(engine.run_download(req, cancel.clone()), interrupt)
+    })
+    .await
+    .expect("cancellation must interrupt the wait");
+    assert!(matches!(result, Err(EngineError::Canceled)), "{result:?}");
+    let task = engine.get_task(id).await.expect("task").expect("row");
+    assert_eq!(task.state, tdl_core::TransferState::Paused);
+    assert_eq!(task.rate_limit_until_ms, None);
+    engine.shutdown().await.expect("shutdown");
 }
 
 #[tokio::test]
 async fn flood_premium_wait_on_one_chunk_never_exhausts_the_retry_budget() {
     // Telegram's FLOOD_PREMIUM_WAIT_X throttles accounts without Premium and must be repeated
     // after X seconds, so more consecutive waits than the budget allows still finish the file.
-    let (payload, res, events) = download_through_chunk_floods(true, 4).await;
-    let got = res.expect("FLOOD_PREMIUM_WAIT must be waited out, not charged to the budget");
-    assert_eq!(got, payload);
+    let premium = ProtocolError::FloodWait {
+        seconds: 1,
+        premium: true,
+    };
+    let (res, events, _) = download_through_chunk_waits(3, vec![premium; 4]).await;
+    res.expect("FLOOD_PREMIUM_WAIT must be waited out, not charged to the budget");
     assert!(
         events.iter().any(|ev| matches!(
             ev,
@@ -548,7 +440,19 @@ async fn flood_premium_wait_on_one_chunk_never_exhausts_the_retry_budget() {
 
 #[tokio::test]
 async fn plain_flood_wait_on_one_chunk_still_exhausts_the_retry_budget() {
-    let (_payload, res, _events) = download_through_chunk_floods(false, 4).await;
+    let mut waits = vec![FLOOD_WAIT; 3];
+    // The final deadline must still apply to other transfers after this one fails.
+    waits.push(ProtocolError::FloodWait {
+        seconds: 60,
+        premium: false,
+    });
+    let (res, _, cooldowns) = download_through_chunk_waits(3, waits).await;
+    assert!(
+        cooldowns
+            .iter()
+            .any(|c| c.dc_id == Some(2) && c.remaining_seconds > 1),
+        "{cooldowns:?}"
+    );
     let err = res.expect_err("a fourth FLOOD_WAIT on one chunk must exceed a budget of 3");
     assert!(
         matches!(

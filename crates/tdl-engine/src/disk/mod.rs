@@ -33,49 +33,53 @@ pub(crate) fn open_regular_file(path: &Path, label: &str) -> Result<File, Engine
 
 /// Moves `src` to `dst`, replacing an existing destination only when `overwrite` is `true`.
 ///
-/// When `overwrite` is `false`, uses atomic `hard_link` + `remove_file` so concurrent writers
-/// cannot slip between an existence check and `rename(2)` / `MoveFileExW`. If hard links are
-/// unavailable, uses an atomic no-replace rename where supported and fails closed elsewhere.
+/// Prefer a single no-replace rename. On filesystems without it, a hard link
+/// still claims the destination atomically before the staging name is removed.
 pub(crate) fn move_file_checked(
     src: &Path,
     dst: &Path,
     overwrite: bool,
     exists_msg: impl FnOnce() -> String,
 ) -> Result<(), EngineError> {
-    let dst_str = dst.display().to_string();
-    if overwrite {
-        return std::fs::rename(src, dst).map_err(|e| EngineError::from_io_with_path(&dst_str, e));
-    }
+    use std::io::ErrorKind;
 
-    match std::fs::hard_link(src, dst) {
-        Ok(()) => {
-            if let Err(e) = std::fs::remove_file(src)
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                return Err(EngineError::from_io_with_path(src.display().to_string(), e));
-            }
-            Ok(())
+    let result = if overwrite {
+        std::fs::rename(src, dst)
+    } else {
+        match rename_noreplace(src, dst) {
+            Err(err) if err.kind() == ErrorKind::Unsupported => std::fs::hard_link(src, dst)
+                .and_then(|()| match std::fs::remove_file(src) {
+                    Ok(()) => Ok(()),
+                    Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+                    Err(err) => Err(std::io::Error::other(format!(
+                        "published file but could not remove staging name '{}': {err}",
+                        src.display()
+                    ))),
+                }),
+            result => result,
         }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            Err(EngineError::InvalidInput(exists_msg()))
+    };
+    result.map_err(|err| {
+        if !overwrite && err.kind() == ErrorKind::AlreadyExists {
+            EngineError::InvalidInput(exists_msg())
+        } else {
+            EngineError::from_io_with_path(dst.display().to_string(), err)
         }
-        Err(e) if is_hard_link_unsupported(&e) => match rename_noreplace(src, dst) {
-            Ok(()) => Ok(()),
-            Err(re) if re.kind() == std::io::ErrorKind::AlreadyExists => {
-                Err(EngineError::InvalidInput(exists_msg()))
-            }
-            Err(re) => Err(EngineError::from_io_with_path(&dst_str, re)),
-        },
-        Err(e) => Err(EngineError::from_io_with_path(&dst_str, e)),
-    }
+    })
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn rename_noreplace(src: &Path, dst: &Path) -> std::io::Result<()> {
-    use rustix::fs::{RenameFlags, renameat_with};
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    use rustix::io::Errno;
 
-    let cwd = File::open(".")?;
-    Ok(renameat_with(&cwd, src, &cwd, dst, RenameFlags::NOREPLACE)?)
+    match renameat_with(CWD, src, CWD, dst, RenameFlags::NOREPLACE) {
+        // Linux can report EINVAL when the filesystem does not support this flag.
+        Err(e @ (Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP)) => {
+            Err(std::io::Error::new(std::io::ErrorKind::Unsupported, e))
+        }
+        result => result.map_err(Into::into),
+    }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -84,24 +88,6 @@ pub(crate) fn rename_noreplace(_src: &Path, _dst: &Path) -> std::io::Result<()> 
         std::io::ErrorKind::Unsupported,
         "atomic no-replace rename is unavailable on this platform",
     ))
-}
-
-fn is_hard_link_unsupported(err: &std::io::Error) -> bool {
-    if matches!(
-        err.kind(),
-        std::io::ErrorKind::Unsupported
-            | std::io::ErrorKind::PermissionDenied
-            | std::io::ErrorKind::CrossesDevices
-    ) {
-        return true;
-    }
-    // On Windows FAT32/exFAT/SMB/WebDAV volumes, CreateHardLinkW returns ERROR_INVALID_FUNCTION (1)
-    // or ERROR_NOT_SUPPORTED (50), which std maps to ErrorKind::Uncategorized.
-    #[cfg(windows)]
-    if matches!(err.raw_os_error(), Some(1 | 50)) {
-        return true;
-    }
-    false
 }
 
 /// Reserved `--rewrite-ext` destination: the resolved target plus the active-path guard and

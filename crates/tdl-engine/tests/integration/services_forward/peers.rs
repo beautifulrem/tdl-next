@@ -1,52 +1,45 @@
 use super::*;
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn peer_url_resolution_and_rejection_in_forward_up_and_chat() {
+async fn peer_url_cluster() -> MockTelegramCluster {
     let cluster = MockTelegramCluster::start().await;
     cluster
-        .seed_channel(MockChannelSpec {
-            id: 2001,
-            access_hash: 200_111,
-            title: "Source Channel".into(),
-            username: Some("srcchan".into()),
-            broadcast: true,
-            megagroup: false,
-            forum: false,
-            noforwards: false,
-            photo_id: None,
-        })
+        .seed_channel(MockChannelSpec::broadcast(
+            2001,
+            200_111,
+            "Source Channel",
+            Some("srcchan"),
+        ))
         .await;
     cluster
         .seed_channel(MockChannelSpec {
-            id: 2002,
-            access_hash: 200_222,
-            title: "Target Channel".into(),
-            username: Some("targetchan".into()),
-            broadcast: false,
-            megagroup: true,
             forum: true,
-            noforwards: false,
-            photo_id: None,
+            ..MockChannelSpec::megagroup(2002, 200_222, "Target Channel", Some("targetchan"))
         })
         .await;
     cluster
-        .seed_message_rich(
-            MockMessageSpec {
-                id: 11,
-                peer_id: 2001,
-                grouped_id: None,
-                text: "hello from source".into(),
-                file_id: 0,
-                file_name: String::new(),
-                dc_id: 1,
-            },
-            MockMessageExtras::default(),
-        )
+        .seed_message(MockMessageSpec::new(2001, 11, "hello from source"))
         .await;
+    cluster
+}
 
-    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn peer_urls_in_forward_resolve_topics_and_reject_invalid_targets() {
+    let cluster = peer_url_cluster().await;
+    let (_tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let forward = |target: &str, topic_id| {
+        engine.submit_forward(
+            ForwardOptions {
+                from: vec!["https://t.me/c/2001/11".into()],
+                to: Some(target.into()),
+                topic_id,
+                mode: ForwardMode::Direct,
+                ..Default::default()
+            },
+            engine.cancel_token(),
+        )
+    };
 
-    // 1. Valid single-segment peer URLs and message-link targets in forward --to
+    // Valid single-segment peer URLs and message-link targets in forward --to
     for target in [
         "t.me/targetchan",
         "https://t.me/targetchan",
@@ -59,16 +52,7 @@ async fn peer_url_resolution_and_rejection_in_forward_up_and_chat() {
         "https://t.me/targetchan/1",
     ] {
         cluster.clear_sent_records().await;
-        let res = engine
-            .submit_forward(
-                ForwardOptions {
-                    from: vec!["https://t.me/c/2001/11".into()],
-                    to: Some(target.to_string()),
-                    mode: ForwardMode::Direct,
-                    ..Default::default()
-                },
-                engine.cancel_token(),
-            )
+        let res = forward(target, None)
             .await
             .unwrap_or_else(|e| panic!("forward --to '{target}' should succeed: {e}"));
         assert_eq!(res.forwarded_count, 1);
@@ -77,19 +61,9 @@ async fn peer_url_resolution_and_rejection_in_forward_up_and_chat() {
         assert_eq!(fwd[0].to_peer_id, Some(2002), "target '{target}'");
     }
 
-    // 2. Peer URL with explicit --topic
+    // Peer URL with explicit --topic
     cluster.clear_sent_records().await;
-    let route_res = engine
-        .submit_forward(
-            ForwardOptions {
-                from: vec!["https://t.me/c/2001/11".into()],
-                to: Some("t.me/targetchan".into()),
-                topic_id: Some(42),
-                mode: ForwardMode::Direct,
-                ..Default::default()
-            },
-            engine.cancel_token(),
-        )
+    let route_res = forward("t.me/targetchan", Some(42))
         .await
         .expect("forward with peer URL and topic");
     assert_eq!(route_res.forwarded_count, 1);
@@ -97,7 +71,7 @@ async fn peer_url_resolution_and_rejection_in_forward_up_and_chat() {
     assert_eq!(fwd[0].to_peer_id, Some(2002));
     assert_eq!(fwd[0].reply_to_top_id, Some(42));
 
-    // 3. Invalid targets MUST still fail with InvalidInput (CLI exit 2),
+    // Invalid targets MUST still fail with InvalidInput (CLI exit 2),
     //    and unknown numeric/username peer targets fail with NotFound (CLI exit 6).
     for invalid in [
         "1 + ",
@@ -107,16 +81,7 @@ async fn peer_url_resolution_and_rejection_in_forward_up_and_chat() {
         "https://t.me/c/2002",
         "t.me/+invitehash",
     ] {
-        let err = engine
-            .submit_forward(
-                ForwardOptions {
-                    from: vec!["https://t.me/c/2001/11".into()],
-                    to: Some(invalid.to_string()),
-                    mode: ForwardMode::Direct,
-                    ..Default::default()
-                },
-                engine.cancel_token(),
-            )
+        let err = forward(invalid, None)
             .await
             .expect_err("invalid forward target must fail");
         assert!(
@@ -125,16 +90,7 @@ async fn peer_url_resolution_and_rejection_in_forward_up_and_chat() {
         );
     }
     for unknown_peer in ["12345", "nonexistent_peer_xyz"] {
-        let err = engine
-            .submit_forward(
-                ForwardOptions {
-                    from: vec!["https://t.me/c/2001/11".into()],
-                    to: Some(unknown_peer.to_string()),
-                    mode: ForwardMode::Direct,
-                    ..Default::default()
-                },
-                engine.cancel_token(),
-            )
+        let err = forward(unknown_peer, None)
             .await
             .expect_err("unknown forward peer must fail");
         assert!(
@@ -143,41 +99,39 @@ async fn peer_url_resolution_and_rejection_in_forward_up_and_chat() {
         );
     }
 
-    // 4. Upload --chat + chat export/users with peer URLs
-    let sample_file = tmp.path().join("sample.txt");
-    std::fs::write(&sample_file, b"peer url upload").expect("write");
-    let sample_file_2 = tmp.path().join("sample2.txt");
-    std::fs::write(&sample_file_2, b"peer url upload via chat").expect("write");
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
 
-    cluster.clear_sent_records().await;
-    let up_chat_rel = engine
-        .submit_upload(
-            UploadOptions {
-                paths: vec![sample_file],
-                chat: Some("t.me/targetchan".into()),
-                ..Default::default()
-            },
-            engine.cancel_token(),
-        )
-        .await
-        .expect("upload --chat t.me/targetchan");
-    assert_eq!(up_chat_rel.uploaded.len(), 1);
-    assert_eq!(cluster.sent_records().await[0].to_peer_id, Some(2002));
-
-    cluster.clear_sent_records().await;
-    let up_chat = engine
-        .submit_upload(
-            UploadOptions {
-                paths: vec![sample_file_2],
-                chat: Some("https://t.me/targetchan".into()),
-                ..Default::default()
-            },
-            engine.cancel_token(),
-        )
-        .await
-        .expect("upload --chat https://t.me/targetchan");
-    assert_eq!(up_chat.uploaded.len(), 1);
-    assert_eq!(cluster.sent_records().await[0].to_peer_id, Some(2002));
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn peer_urls_in_upload_and_chat_export() {
+    let cluster = peer_url_cluster().await;
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    for (chat, name, payload) in [
+        ("t.me/targetchan", "sample.txt", "peer url upload"),
+        (
+            "https://t.me/targetchan",
+            "sample2.txt",
+            "peer url upload via chat",
+        ),
+    ] {
+        let file = tmp.path().join(name);
+        std::fs::write(&file, payload).expect("write");
+        cluster.clear_sent_records().await;
+        let result = engine
+            .submit_upload(
+                UploadOptions {
+                    paths: vec![file],
+                    chat: Some(chat.into()),
+                    ..Default::default()
+                },
+                engine.cancel_token(),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("upload --chat {chat}: {e}"));
+        assert_eq!(result.uploaded.len(), 1);
+        assert_eq!(cluster.sent_records().await[0].to_peer_id, Some(2002));
+    }
 
     let exp = engine
         .export_chat(
@@ -233,33 +187,17 @@ async fn peer_url_resolution_and_rejection_in_forward_up_and_chat() {
 async fn shutdown_persisted_resolved_peers_allow_fresh_engine_forward_from_export() {
     let cluster = MockTelegramCluster::start().await;
     cluster
-        .seed_channel(MockChannelSpec {
-            id: 8101,
-            access_hash: 810_111,
-            title: "Persisted Source".into(),
-            username: Some("persistchan".into()),
-            broadcast: true,
-            megagroup: false,
-            forum: false,
-            noforwards: false,
-            photo_id: None,
-        })
+        .seed_channel(MockChannelSpec::broadcast(
+            8101,
+            810_111,
+            "Persisted Source",
+            Some("persistchan"),
+        ))
         .await;
     let payload = MockTelegramCluster::deterministic_bytes(512, 0x42);
     cluster.seed_file(9101, payload).await;
     cluster
-        .seed_message_rich(
-            MockMessageSpec {
-                id: 11,
-                peer_id: 8101,
-                grouped_id: None,
-                text: "hello".into(),
-                file_id: 9101,
-                file_name: "persist.bin".into(),
-                dc_id: 1,
-            },
-            MockMessageExtras::default(),
-        )
+        .seed_message(MockMessageSpec::new(8101, 11, "hello").with_file(9101, "persist.bin"))
         .await;
 
     let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
@@ -374,4 +312,74 @@ async fn shutdown_persisted_resolved_peers_allow_fresh_engine_forward_from_expor
 
     engine2.shutdown().await.expect("shutdown fresh");
     backend2.shutdown().await;
+}
+
+#[tokio::test]
+async fn forward_and_export_chat_avoid_get_dialogs_and_get_blocked_storm() {
+    let cluster = MockTelegramCluster::start().await;
+    cluster
+        .seed_channel(MockChannelSpec::broadcast(
+            2001,
+            200_111,
+            "Src 2001",
+            Some("src2001"),
+        ))
+        .await;
+    cluster
+        .seed_channel(MockChannelSpec::broadcast(
+            2002,
+            200_222,
+            "Dst 2002",
+            Some("dst2002"),
+        ))
+        .await;
+    let payload = MockTelegramCluster::deterministic_bytes(8192, 0x61);
+    cluster.seed_file(9601, payload).await;
+    cluster
+        .seed_message(MockMessageSpec::new(2001, 61, "forward me").with_file(9601, "doc.bin"))
+        .await;
+
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    cluster.clear_audit_log().await;
+
+    let fwd = engine
+        .submit_forward(
+            ForwardOptions {
+                from: vec!["https://t.me/c/2001/61".into()],
+                to: Some("2002".into()),
+                mode: ForwardMode::Direct,
+                ..ForwardOptions::default()
+            },
+            engine.cancel_token(),
+        )
+        .await
+        .expect("submit_forward");
+    assert_eq!(fwd.forwarded_count, 1);
+
+    let exp = engine
+        .export_chat(
+            ChatExportOptions {
+                chat: Some("2001".into()),
+                export_type: ChatExportType::Last { count: 5 },
+                output: tmp.path().join("export.json"),
+                ..ChatExportOptions::default()
+            },
+            engine.cancel_token(),
+        )
+        .await
+        .expect("export_chat");
+    assert_eq!(exp.exported_count, 1);
+
+    let audit = cluster.audit_log().await;
+    assert!(
+        !audit.iter().any(|e| e.rpc_name == "messages.getDialogs"),
+        "forward/export_chat must not walk full account dialogs: {audit:?}"
+    );
+    assert!(
+        !audit.iter().any(|e| e.rpc_name == "contacts.getBlocked"),
+        "forward/export_chat must not call contacts.getBlocked: {audit:?}"
+    );
+
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
 }

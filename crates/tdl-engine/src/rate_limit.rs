@@ -4,11 +4,24 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use tdl_core::TransferId;
-use tdl_protocol::{PeerIdKind, PeerRefData};
+use tdl_protocol::{PeerIdKind, PeerRefData, ProtocolError};
 
 use crate::CancelToken;
 use crate::error::EngineError;
 use crate::events::{DcCooldownInfo, EngineEvent, EngineEventBus, RateLimitKind};
+
+/// Extracts `(flood_dc, seconds, premium)` from either `DcFloodWait` or `FloodWait`.
+pub(crate) fn extract_flood_wait(err: &ProtocolError, default_dc: i32) -> Option<(i32, u32, bool)> {
+    match *err {
+        ProtocolError::DcFloodWait {
+            dc_id,
+            seconds,
+            premium,
+        } => Some((dc_id, seconds, premium)),
+        ProtocolError::FloodWait { seconds, premium } => Some((default_dc, seconds, premium)),
+        _ => None,
+    }
+}
 
 fn remaining_seconds(duration: Duration) -> u64 {
     duration
@@ -223,7 +236,7 @@ pub(crate) fn clamp_cooldown_secs(seconds: u32) -> u32 {
 /// Computes the Unix-ms deadline corresponding to waiting `seconds` from now without overflow.
 pub(crate) fn cooldown_until_unix_ms(seconds: u32) -> i64 {
     let wait_secs = i64::from(clamp_cooldown_secs(seconds));
-    crate::scheduler::now_unix_ms().saturating_add(wait_secs.saturating_mul(1_000))
+    tdl_core::now_unix_ms().saturating_add(wait_secs.saturating_mul(1_000))
 }
 
 fn insert_monotonic<K: Eq + std::hash::Hash>(
@@ -275,8 +288,11 @@ pub(crate) fn flood_retry_budget_exhausted(attempts: &mut u32, max: u32, premium
     if premium {
         return false;
     }
+    if *attempts >= max {
+        return true;
+    }
     *attempts += 1;
-    *attempts > max
+    false
 }
 
 #[cfg(test)]
@@ -312,6 +328,18 @@ mod tests {
         }
         assert!(flood_retry_budget_exhausted(&mut attempts, 3, false));
 
+        let mut exhausted = u32::MAX;
+        assert!(flood_retry_budget_exhausted(
+            &mut exhausted,
+            u32::MAX,
+            false
+        ));
+        assert!(!flood_retry_budget_exhausted(
+            &mut exhausted,
+            u32::MAX,
+            true
+        ));
+
         let mut mixed = 0;
         for premium in [false, true, false, true, true, false] {
             assert!(!flood_retry_budget_exhausted(&mut mixed, 3, premium));
@@ -322,7 +350,7 @@ mod tests {
     #[test]
     fn premium_flood_wait_cooldown_lasts_at_least_one_second() {
         let reg = CooldownRegistry::new();
-        let before = crate::scheduler::now_unix_ms();
+        let before = tdl_core::now_unix_ms();
         let until = reg.record_dc_flood(4, 0, true);
         assert!(
             until - before >= 1_000,
@@ -371,7 +399,7 @@ mod tests {
     fn huge_cooldown_seconds_clamps_without_overflow() {
         let reg = CooldownRegistry::new();
         let until = reg.record_dc_flood(3, u32::MAX, false);
-        assert!(until > crate::scheduler::now_unix_ms());
+        assert!(until > tdl_core::now_unix_ms());
         let active = reg.active_cooldowns();
         assert_eq!(active.len(), 1);
         assert!(active[0].remaining_seconds <= u64::from(MAX_COOLDOWN_SECONDS));

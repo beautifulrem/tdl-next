@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use tdl_core::{
     AppProfile, TdataAccount, TdataReader, account_data_prefix, discover_tdata_paths,
-    open_dir_nofollow_deletable, open_tdf_file, parse_key_data, tdesktop_file_key,
+    open_tdf_file, parse_key_data, tdesktop_file_key,
 };
 use tdl_protocol::{SessionSnapshot, SnapshotDcOption, SnapshotUpdatesState, encode_hex_lower};
 use zeroize::Zeroizing;
@@ -18,7 +18,9 @@ use super::{
 };
 use crate::engine::EngineHandle;
 use crate::error::EngineError;
-use crate::scheduler::now_unix_ms;
+
+mod cleanup;
+use cleanup::remove_tdata_account_files_safe;
 
 /// Inspects a Telegram Desktop `tdata` directory and returns non-secret account summaries.
 pub fn inspect_tdata(
@@ -78,7 +80,7 @@ pub(crate) async fn import_tdata(
         custom @ AppProfile::Custom { .. } => custom.clone(),
         _ => AppProfile::desktop(),
     };
-    let now_ms = now_unix_ms();
+    let now_ms = tdl_core::now_unix_ms();
 
     persist_snapshot_and_profile(
         engine,
@@ -378,106 +380,6 @@ fn read_tdata_accounts_safe(
     }
 
     Ok(TdataReader::read_dir_with_key_data(tdata_dir, &key_data)?)
-}
-
-fn remove_tdata_account_files_safe(tdata_dir: &Path, file_key: &str) -> Result<(), EngineError> {
-    reject_tdata_symlinks(tdata_dir)?;
-    verify_tdf_suffixes_non_symlink(tdata_dir, file_key)?;
-    let root = open_tdata_root(tdata_dir)?;
-
-    for suffix in ['0', '1', 's'] {
-        remove_non_symlink_path_at(&root, Path::new(&format!("{file_key}{suffix}")), false)?;
-    }
-    remove_non_symlink_path_at(&root, Path::new(file_key), true)
-}
-
-fn open_tdata_root(tdata_dir: &Path) -> Result<cap_std::fs::Dir, EngineError> {
-    let path = crate::disk::strip_trailing_for_lstat(tdata_dir);
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let name = path.file_name().ok_or_else(|| {
-        EngineError::UnsafePath(format!(
-            "tdata path '{}' has no directory name",
-            path.display()
-        ))
-    })?;
-    let parent_dir = cap_std::fs::Dir::open_ambient_dir(parent, cap_std::ambient_authority())
-        .map_err(|e| EngineError::from_io_with_path(parent.display().to_string(), e))?;
-    open_dir_nofollow_deletable(&parent_dir, Path::new(name))
-        .map_err(|e| EngineError::from_io_with_path(path.display().to_string(), e))
-}
-
-fn remove_non_symlink_path_at(
-    dir: &cap_std::fs::Dir,
-    name: &Path,
-    allow_dir: bool,
-) -> Result<(), EngineError> {
-    match dir.symlink_metadata(name) {
-        Ok(m) if m.file_type().is_symlink() => Err(EngineError::UnsafePath(format!(
-            "refusing to delete symlink '{}'",
-            name.display()
-        ))),
-        Ok(m) if allow_dir && m.is_dir() => remove_dir_no_symlinks_at(dir, name, 0),
-        Ok(m) if m.is_file() => dir
-            .remove_file(name)
-            .map_err(|e| EngineError::from_io_with_path(name.display().to_string(), e)),
-        Ok(_) => Ok(()),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(EngineError::from_io_with_path(
-            name.display().to_string(),
-            e,
-        )),
-    }
-}
-
-const MAX_TDATA_DIR_DEPTH: usize = 32;
-
-fn remove_dir_no_symlinks_at(
-    parent: &cap_std::fs::Dir,
-    name: &Path,
-    depth: usize,
-) -> Result<(), EngineError> {
-    if depth > MAX_TDATA_DIR_DEPTH {
-        return Err(EngineError::UnsafePath(format!(
-            "tdata directory nesting exceeded limit ({MAX_TDATA_DIR_DEPTH}) at '{}'",
-            name.display()
-        )));
-    }
-    let dir = open_dir_nofollow_deletable(parent, name)
-        .map_err(|e| EngineError::from_io_with_path(name.display().to_string(), e))?;
-    let entries = dir
-        .entries()
-        .map_err(|e| EngineError::from_io_with_path(name.display().to_string(), e))?;
-    let mut children = Vec::new();
-    for entry in entries {
-        let entry =
-            entry.map_err(|e| EngineError::from_io_with_path(name.display().to_string(), e))?;
-        let child_name = PathBuf::from(entry.file_name());
-        let meta = entry
-            .file_type()
-            .map_err(|e| EngineError::from_io_with_path(child_name.display().to_string(), e))?;
-        if meta.is_symlink() {
-            return Err(EngineError::UnsafePath(format!(
-                "refusing to delete symlink inside tdata '{}'",
-                child_name.display()
-            )));
-        }
-        children.push((child_name, meta));
-    }
-    for (child_name, meta) in children {
-        if meta.is_dir() {
-            remove_dir_no_symlinks_at(&dir, &child_name, depth + 1)?;
-        } else {
-            dir.remove_file(&child_name)
-                .map_err(|e| EngineError::from_io_with_path(child_name.display().to_string(), e))?;
-        }
-    }
-    parent
-        .remove_dir(name)
-        .map_err(|e| EngineError::from_io_with_path(name.display().to_string(), e))?;
-    Ok(())
 }
 
 fn normalize_tdata_dc_addr(ip: IpAddr, port: u16) -> Option<SocketAddr> {

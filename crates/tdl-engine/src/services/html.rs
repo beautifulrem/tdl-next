@@ -288,83 +288,35 @@ fn finalize_frame(
     ));
 }
 
+fn quoted_value(raw: &str) -> Option<(&str, &str)> {
+    let quote = raw.chars().next()?;
+    if !matches!(quote, '"' | '\'') {
+        return None;
+    }
+    let body = &raw[1..];
+    Some(body.split_once(quote).unwrap_or((body, "")))
+}
+
 fn strip_self_closing_slash(trimmed: &str) -> (&str, bool) {
-    if !trimmed.ends_with('/') {
+    let Some(body) = trimmed.strip_suffix('/') else {
         return (trimmed, false);
-    }
-    let bytes = trimmed.as_bytes();
-    let last_slash = bytes.len() - 1;
-    let mut i = 0usize;
-
-    // 1. Tag name (stops at whitespace or '/')
-    while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'/' {
-        i += 1;
-    }
-    if i == last_slash {
-        return (trimmed[..last_slash].trim_end(), true);
-    }
-    if i < bytes.len() && bytes[i] == b'/' {
-        i += 1;
-    }
-
-    // 2. Scan attributes; '/' inside quoted or unquoted attribute values is NOT self-closing.
-    // Every iteration must strictly advance `i` or return.
-    while i < bytes.len() {
-        if i == last_slash {
-            return (trimmed[..last_slash].trim_end(), true);
-        }
-        if bytes[i].is_ascii_whitespace() || bytes[i] == b'/' {
-            i += 1;
-            continue;
-        }
-
-        let start = i;
-        while i < bytes.len()
-            && !bytes[i].is_ascii_whitespace()
-            && bytes[i] != b'='
-            && bytes[i] != b'/'
-        {
-            i += 1;
-        }
-        if i == last_slash {
-            return (trimmed[..last_slash].trim_end(), true);
-        }
-
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i == last_slash {
-            return (trimmed[..last_slash].trim_end(), true);
-        }
-
-        if i < bytes.len() && bytes[i] == b'=' {
-            i += 1;
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
-                let q = bytes[i];
-                i += 1;
-                while i < bytes.len() && bytes[i] != q {
-                    i += 1;
-                }
-                if i < bytes.len() {
-                    i += 1;
-                }
-                if i == last_slash {
-                    return (trimmed[..last_slash].trim_end(), true);
-                }
-            } else {
-                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-                    i += 1;
-                }
-            }
-        } else if i == start {
-            i += 1;
+    };
+    // Skip the tag name, then consume complete values so an '=' in a URL
+    // never starts a new attribute. A final '/' inside the value belongs to it.
+    let mut attrs = trimmed
+        .split_once(|c: char| c.is_ascii_whitespace() || c == '/')
+        .map_or("", |(_, attrs)| attrs);
+    while let Some((_, after_eq)) = attrs.split_once('=') {
+        let raw = after_eq.trim_ascii_start();
+        attrs = match quoted_value(raw) {
+            Some((_, rest)) => rest,
+            None => raw.trim_start_matches(|c: char| !c.is_ascii_whitespace()),
+        };
+        if attrs.is_empty() {
+            return (trimmed, false);
         }
     }
-
-    (trimmed, false)
+    (body.trim_end(), true)
 }
 
 fn split_tag_name_attrs(s: &str) -> (&str, &str) {
@@ -392,16 +344,8 @@ fn parse_attributes(raw: &str) -> Vec<(&str, &str)> {
         }
         if let Some(after_eq) = rest.strip_prefix('=') {
             rest = after_eq.trim_start();
-            let (val, next_rest) = if let Some(q_rest) = rest.strip_prefix('"') {
-                match q_rest.find('"') {
-                    Some(end) => (&q_rest[..end], &q_rest[end + 1..]),
-                    None => (q_rest, ""),
-                }
-            } else if let Some(q_rest) = rest.strip_prefix('\'') {
-                match q_rest.find('\'') {
-                    Some(end) => (&q_rest[..end], &q_rest[end + 1..]),
-                    None => (q_rest, ""),
-                }
+            let (val, next_rest) = if let Some(pair) = quoted_value(rest) {
+                pair
             } else {
                 let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
                 (&rest[..end], &rest[end..])

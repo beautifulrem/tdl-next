@@ -1,5 +1,13 @@
 use super::*;
-use tdl_testkit::InMemHooks;
+use tdl_testkit::{InMemBackend, InMemHooks};
+
+fn manager(backend: Arc<InMemBackend>) -> TakeoutManager {
+    TakeoutManager::new(
+        backend,
+        TakeoutConfig::default(),
+        EngineEventBus::new(32, Duration::ZERO),
+    )
+}
 
 #[tokio::test]
 async fn shared_takeout_reports_failure_if_any_lease_failed_or_was_dropped() {
@@ -19,11 +27,7 @@ async fn shared_takeout_reports_failure_if_any_lease_failed_or_was_dropped() {
     }
 
     let outcomes = Arc::new(Outcomes::default());
-    let manager = TakeoutManager::new(
-        Arc::new(tdl_testkit::InMemBackend::with_hooks(1, outcomes.clone())),
-        TakeoutConfig::default(),
-        EngineEventBus::new(32, Duration::ZERO),
-    );
+    let manager = manager(Arc::new(InMemBackend::with_hooks(1, outcomes.clone())));
     let cancel = CancelToken::new();
     for (first, last) in [
         (Some(false), Some(true)),
@@ -54,6 +58,7 @@ async fn shared_takeout_reports_failure_if_any_lease_failed_or_was_dropped() {
     );
 }
 
+#[derive(Default)]
 struct CanceledInitHooks {
     started: tokio::sync::Notify,
     release: tokio::sync::Notify,
@@ -89,19 +94,12 @@ impl InMemHooks for CanceledInitHooks {
 
 #[tokio::test]
 async fn canceling_inflight_takeout_init_finishes_the_created_session() {
-    let hooks = Arc::new(CanceledInitHooks {
-        started: tokio::sync::Notify::new(),
-        release: tokio::sync::Notify::new(),
-        finished: tokio::sync::Notify::new(),
-        init_calls: AtomicUsize::new(0),
-        finish_calls: AtomicUsize::new(0),
-    });
-    let manager = TakeoutManager::new(
-        Arc::new(tdl_testkit::InMemBackend::with_hooks(0, hooks.clone()))
-            as Arc<dyn TakeoutBackend>,
-        TakeoutConfig::default(),
-        EngineEventBus::new(32, Duration::ZERO),
-    );
+    check_interrupted_init(false).await;
+}
+
+async fn check_interrupted_init(drop_future: bool) {
+    let hooks = Arc::new(CanceledInitHooks::default());
+    let manager = manager(Arc::new(InMemBackend::with_hooks(0, hooks.clone())));
     let cancel = CancelToken::new();
     let mut acquire = Box::pin(manager.acquire(&cancel));
     tokio::time::timeout(Duration::from_secs(1), async {
@@ -113,12 +111,21 @@ async fn canceling_inflight_takeout_init_finishes_the_created_session() {
     .await
     .expect("init must start");
 
-    cancel.cancel();
-    let err = tokio::time::timeout(Duration::from_secs(1), acquire.as_mut())
-        .await
-        .expect("canceled acquire must return promptly")
-        .expect_err("acquire canceled");
-    assert!(err.is_canceled());
+    if drop_future {
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), acquire.as_mut())
+                .await
+                .is_err()
+        );
+        drop(acquire);
+    } else {
+        cancel.cancel();
+        let err = tokio::time::timeout(Duration::from_secs(1), acquire.as_mut())
+            .await
+            .expect("canceled acquire must return promptly")
+            .expect_err("acquire canceled");
+        assert!(err.is_canceled());
+    }
     assert_eq!(hooks.init_calls.load(Ordering::Relaxed), 1);
     assert_eq!(hooks.finish_calls.load(Ordering::Relaxed), 0);
 
@@ -136,54 +143,12 @@ async fn canceling_inflight_takeout_init_finishes_the_created_session() {
 
 #[tokio::test]
 async fn dropping_inflight_takeout_init_finishes_the_created_session() {
-    let hooks = Arc::new(CanceledInitHooks {
-        started: tokio::sync::Notify::new(),
-        release: tokio::sync::Notify::new(),
-        finished: tokio::sync::Notify::new(),
-        init_calls: AtomicUsize::new(0),
-        finish_calls: AtomicUsize::new(0),
-    });
-    let manager = TakeoutManager::new(
-        Arc::new(tdl_testkit::InMemBackend::with_hooks(0, hooks.clone()))
-            as Arc<dyn TakeoutBackend>,
-        TakeoutConfig::default(),
-        EngineEventBus::new(32, Duration::ZERO),
-    );
-    let cancel = CancelToken::new();
-    let mut acquire = Box::pin(manager.acquire(&cancel));
-    tokio::time::timeout(Duration::from_secs(1), async {
-        tokio::select! {
-            _ = hooks.started.notified() => {}
-            res = acquire.as_mut() => panic!("acquire finished before init started: {res:?}"),
-        }
-    })
-    .await
-    .expect("init must start");
-
-    assert!(
-        tokio::time::timeout(Duration::from_millis(20), acquire.as_mut())
-            .await
-            .is_err()
-    );
-    drop(acquire);
-    hooks.release.notify_one();
-    tokio::time::timeout(Duration::from_secs(1), hooks.finished.notified())
-        .await
-        .expect("dropped acquire must finish late init result");
-    assert_eq!(hooks.finish_calls.load(Ordering::Relaxed), 1);
-    manager
-        .finish(true)
-        .await
-        .expect("drain dropped init cleanup");
+    check_interrupted_init(true).await;
 }
 
 #[tokio::test]
 async fn queued_takeout_acquire_returns_when_canceled() {
-    let manager = TakeoutManager::new(
-        Arc::new(tdl_testkit::InMemBackend::new(0)),
-        TakeoutConfig::default(),
-        EngineEventBus::new(32, Duration::ZERO),
-    );
+    let manager = manager(Arc::new(InMemBackend::new(0)));
     let _initializing = manager.slot.lock().await;
     let cancel = CancelToken::new();
     let mut queued = std::pin::pin!(manager.acquire(&cancel));
@@ -201,12 +166,31 @@ async fn queued_takeout_acquire_returns_when_canceled() {
 }
 
 #[tokio::test]
-async fn dropping_acquire_or_finish_mid_drain_restores_pending_cleanup_handles() {
-    let manager = TakeoutManager::new(
-        Arc::new(tdl_testkit::InMemBackend::new(0)),
-        TakeoutConfig::default(),
-        EngineEventBus::new(32, Duration::ZERO),
-    );
+async fn cancel_during_drain_preserves_current_and_queued_cleanup() {
+    let pending = CleanupTasks::default();
+    let release = CancelToken::new();
+    let handles = (0..2)
+        .map(|_| {
+            let release = release.clone();
+            tokio::spawn(async move { release.cancelled().await })
+        })
+        .collect();
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    let error = PendingCleanupGuard::new(&pending, handles)
+        .drain(Some(&cancel))
+        .await
+        .expect_err("drain should observe cancellation");
+    assert!(error.is_canceled());
+    let restored = std::mem::take(&mut *pending.lock().expect("cleanup queue"));
+    assert_eq!(restored.len(), 2);
+    release.cancel();
+    for handle in restored {
+        handle.await.expect("cleanup completed");
+    }
+}
+
+fn block_cleanup(manager: &TakeoutManager) -> (Arc<tokio::sync::Notify>, Arc<AtomicBool>) {
     let release = Arc::new(tokio::sync::Notify::new());
     let completed = Arc::new(AtomicBool::new(false));
     let release_bg = Arc::clone(&release);
@@ -220,41 +204,32 @@ async fn dropping_acquire_or_finish_mid_drain_restores_pending_cleanup_handles()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .push(bg);
+    (release, completed)
+}
 
-    // Externally drop `acquire` mid-drain (without firing its CancelToken).
+fn drop_during_cleanup(manager: &TakeoutManager, operation: impl Future) {
+    let pending = || manager.cleanup_task.lock().expect("cleanup queue").len();
+    {
+        let mut op = std::pin::pin!(operation);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(op.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(pending(), 0, "operation must own the handle while draining");
+    }
+    assert_eq!(
+        pending(),
+        1,
+        "dropping the operation must restore the handle"
+    );
+}
+
+#[tokio::test]
+async fn dropping_acquire_or_finish_mid_drain_restores_pending_cleanup_handles() {
+    let manager = manager(Arc::new(InMemBackend::new(0)));
+    let (release, completed) = block_cleanup(&manager);
     let cancel = CancelToken::new();
-    assert!(
-        tokio::time::timeout(Duration::from_millis(20), manager.acquire(&cancel))
-            .await
-            .is_err()
-    );
-    assert_eq!(
-        manager
-            .cleanup_task
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .len(),
-        1,
-        "dropping acquire mid-drain must restore uncompleted cleanup handle"
-    );
+    drop_during_cleanup(&manager, manager.acquire(&cancel));
+    drop_during_cleanup(&manager, manager.finish(true));
 
-    // Externally drop `finish` mid-drain as well.
-    assert!(
-        tokio::time::timeout(Duration::from_millis(20), manager.finish(true))
-            .await
-            .is_err()
-    );
-    assert_eq!(
-        manager
-            .cleanup_task
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .len(),
-        1,
-        "dropping finish mid-drain must restore uncompleted cleanup handle"
-    );
-
-    // Once the background cleanup completes, a subsequent `finish` must await it cleanly.
     release.notify_one();
     manager.finish(true).await.expect("finish drains cleanup");
     assert!(completed.load(Ordering::Acquire));
@@ -262,38 +237,19 @@ async fn dropping_acquire_or_finish_mid_drain_restores_pending_cleanup_handles()
 
 #[tokio::test]
 async fn dropping_finish_mid_drain_preserves_active_takeout_session_for_later_finish() {
-    let backend = Arc::new(tdl_testkit::InMemBackend::new(0));
-    let manager = TakeoutManager::new(
-        Arc::clone(&backend) as Arc<dyn TakeoutBackend>,
-        TakeoutConfig::default(),
-        EngineEventBus::new(32, Duration::ZERO),
-    );
+    let backend = Arc::new(InMemBackend::new(0));
+    let manager = manager(Arc::clone(&backend));
     let cancel = CancelToken::new();
     let lease = manager.acquire(&cancel).await.expect("acquire");
     let id = lease.id();
 
-    let release = Arc::new(tokio::sync::Notify::new());
-    let release_bg = Arc::clone(&release);
-    let bg = tokio::spawn(async move {
-        release_bg.notified().await;
-    });
-    manager
-        .cleanup_task
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .push(bg);
-
-    // Cancel `finish` while blocked draining the prior cleanup task.
-    assert!(
-        tokio::time::timeout(Duration::from_millis(20), manager.finish(true))
-            .await
-            .is_err()
-    );
-    // Active session must still be intact because `finish` was cancelled before claiming it.
+    let (release, completed) = block_cleanup(&manager);
+    drop_during_cleanup(&manager, manager.finish(true));
     assert_eq!(manager.slot.lock().await.id, Some(id));
 
     release.notify_one();
     manager.finish(true).await.expect("subsequent finish");
+    assert!(completed.load(Ordering::Acquire));
     assert!(manager.slot.lock().await.id.is_none());
     drop(lease);
 }

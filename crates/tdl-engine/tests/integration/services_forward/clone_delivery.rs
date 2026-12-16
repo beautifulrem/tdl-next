@@ -1,7 +1,6 @@
 use super::*;
 
-#[tokio::test]
-async fn canceling_a_clone_forward_mid_upload_leaves_no_resumable_upload() {
+async fn protected_album_source() -> MockTelegramCluster {
     let cluster = MockTelegramCluster::start().await;
     for (id, title, username, noforwards) in [
         (4101, "Protected", "protected4101", true),
@@ -9,15 +8,8 @@ async fn canceling_a_clone_forward_mid_upload_leaves_no_resumable_upload() {
     ] {
         cluster
             .seed_channel(MockChannelSpec {
-                id,
-                access_hash: id * 100,
-                title: title.into(),
-                username: Some(username.into()),
-                broadcast: true,
-                megagroup: false,
-                forum: false,
                 noforwards,
-                photo_id: None,
+                ..MockChannelSpec::broadcast(id, id * 100, title, Some(username))
             })
             .await;
     }
@@ -25,15 +17,7 @@ async fn canceling_a_clone_forward_mid_upload_leaves_no_resumable_upload() {
     cluster.seed_file(8101, payload).await;
     cluster
         .seed_message_rich(
-            MockMessageSpec {
-                id: 1,
-                peer_id: 4101,
-                grouped_id: None,
-                text: "protected".into(),
-                file_id: 8101,
-                file_name: "staged.bin".into(),
-                dc_id: 1,
-            },
+            MockMessageSpec::new(4101, 1, "protected").with_file(8101, "staged.bin"),
             MockMessageExtras {
                 noforwards: true,
                 ..Default::default()
@@ -41,14 +25,39 @@ async fn canceling_a_clone_forward_mid_upload_leaves_no_resumable_upload() {
         )
         .await;
     cluster
+}
+
+fn staged_clone() -> ForwardOptions {
+    ForwardOptions {
+        from: vec!["https://t.me/c/4101/1".into()],
+        to: Some("dest4102".into()),
+        mode: ForwardMode::Clone,
+        ..Default::default()
+    }
+}
+
+async fn fail_clone_rpc(cluster: &MockTelegramCluster, rpc: &str, code: i32, message: &str) {
+    cluster
+        .faults
+        .update(|f| {
+            f.generic_rules = vec![GenericFaultRule {
+                code,
+                message: message.into(),
+                remaining: None,
+                ..GenericFaultRule::new(rpc, GenericFaultAction::RpcError)
+            }];
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn canceling_a_clone_forward_mid_upload_leaves_no_resumable_upload() {
+    let cluster = protected_album_source().await;
+    cluster
         .faults
         .update(|f| f.upload_delay = Some(Duration::from_millis(80)))
         .await;
-    let app = AppConfig {
-        threads: 1,
-        ..AppConfig::default()
-    };
-    let (tmp, engine, backend) = setup_engine(&cluster, app).await;
+    let (tmp, engine, backend) = setup_engine(&cluster, crate::common::single_worker()).await;
 
     let cancel = CancelToken::new();
     let mut rx = engine.subscribe();
@@ -63,15 +72,7 @@ async fn canceling_a_clone_forward_mid_upload_leaves_no_resumable_upload() {
         }
     };
     let (res, ()) = tokio::join!(
-        engine.submit_forward(
-            ForwardOptions {
-                from: vec!["https://t.me/c/4101/1".to_string()],
-                to: Some("dest4102".to_string()),
-                mode: ForwardMode::Clone,
-                ..Default::default()
-            },
-            cancel.clone(),
-        ),
+        engine.submit_forward(staged_clone(), cancel.clone(),),
         wait_for_upload,
     );
     assert!(matches!(res, Err(EngineError::Canceled)), "got {res:?}");
@@ -97,37 +98,103 @@ async fn canceling_a_clone_forward_mid_upload_leaves_no_resumable_upload() {
     if staging_dir.exists() {
         assert_eq!(std::fs::read_dir(&staging_dir).expect("read").count(), 0);
     }
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
 
-    // A clone whose part upload fails (not just is canceled) must also settle its staging
-    // upload: the temp source is deleted, so the row must go terminal, not stay resumable.
-    cluster
-        .faults
-        .update(|f| {
-            f.upload_delay = None;
-            f.generic_rules.push(GenericFaultRule {
-                rpc_name: "upload.saveFilePart".into(),
-                dc_id: None,
-                file_id: None,
-                participant_filter: None,
-                action: GenericFaultAction::RpcError,
-                remaining: None,
-                code: 403,
-                message: "CHAT_WRITE_FORBIDDEN".into(),
-                stall_ms: 0,
-                then_rules: Vec::new(),
-            });
-        })
-        .await;
+#[tokio::test]
+async fn failed_clone_journal_update_cleans_the_file_before_returning() {
+    let cluster = protected_album_source().await;
+    let (_tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let db = engine.storage();
+    let conn = rusqlite::Connection::open(db.db_path()).expect("open");
+    conn.execute_batch(
+        "CREATE TRIGGER reject_identity BEFORE UPDATE ON app_metadata
+         WHEN NEW.key GLOB 'clone_staging:*'
+         BEGIN SELECT RAISE(ABORT, 'forced journal failure'); END;",
+    )
+    .expect("block the update after staging");
+    let err = engine
+        .submit_forward(staged_clone(), engine.cancel_token())
+        .await
+        .expect_err("recording the downloaded file failed");
+    assert!(err.to_string().contains("forced journal failure"), "{err}");
+    let root = engine.config().app.data_dir.join("staging");
+    assert!(std::fs::read_dir(root).expect("staging").next().is_none());
+    assert!(
+        db.list_app_metadata_prefix("clone_staging:")
+            .await
+            .expect("journal")
+            .is_empty()
+    );
+    let tasks = db.list_tasks(None, None).await.expect("tasks");
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].kind, TransferKind::Download);
+    assert_eq!(tasks[0].state, TransferState::Completed);
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
+async fn interrupted_clone_cleanup_preserves_the_record_until_reconciliation() {
+    let cluster = protected_album_source().await;
+    let (_tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    fail_clone_rpc(&cluster, "upload.saveFilePart", 403, "CHAT_WRITE_FORBIDDEN").await;
+    let db = engine.storage();
+    let conn = rusqlite::Connection::open(db.db_path()).expect("open");
+    conn.execute_batch(
+        "CREATE TRIGGER reject_cancel BEFORE UPDATE OF state ON tasks
+        WHEN NEW.state = 'canceled' BEGIN SELECT RAISE(ABORT, 'forced cleanup failure'); END;",
+    )
+    .expect("block cleanup");
+    let err = engine
+        .submit_forward(staged_clone(), engine.cancel_token())
+        .await
+        .expect_err("upload failure");
+    assert!(!err.to_string().contains("forced cleanup failure"), "{err}");
+    let upload = db
+        .list_tasks(None, None)
+        .await
+        .expect("tasks")
+        .into_iter()
+        .find(|t| t.kind == TransferKind::Upload)
+        .expect("staging upload");
+    assert_eq!(upload.state, TransferState::Failed);
+    assert_eq!(
+        db.list_app_metadata_prefix("clone_staging:")
+            .await
+            .expect("journal")
+            .len(),
+        1
+    );
+    conn.execute_batch("DROP TRIGGER reject_cancel")
+        .expect("unblock cleanup");
+    engine.reconcile_on_startup().await.expect("reconcile");
+    assert_eq!(
+        db.get_task(upload.id)
+            .await
+            .expect("task")
+            .expect("upload")
+            .state,
+        TransferState::Canceled
+    );
+    assert!(
+        db.list_app_metadata_prefix("clone_staging:")
+            .await
+            .expect("journal")
+            .is_empty()
+    );
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
+async fn failed_clone_transfers_are_terminal_and_keep_their_history() {
+    let cluster = protected_album_source().await;
+    let (_tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    fail_clone_rpc(&cluster, "upload.saveFilePart", 403, "CHAT_WRITE_FORBIDDEN").await;
     engine
-        .submit_forward(
-            ForwardOptions {
-                from: vec!["https://t.me/c/4101/1".into()],
-                to: Some("dest4102".into()),
-                mode: ForwardMode::Clone,
-                ..Default::default()
-            },
-            engine.cancel_token(),
-        )
+        .submit_forward(staged_clone(), engine.cancel_token())
         .await
         .expect_err("clone part upload failed");
     let failed = engine
@@ -136,7 +203,7 @@ async fn canceling_a_clone_forward_mid_upload_leaves_no_resumable_upload() {
         .await
         .expect("tasks")
         .into_iter()
-        .find(|t| t.kind == TransferKind::Upload && t.id != uploads[0].id)
+        .find(|t| t.kind == TransferKind::Upload)
         .expect("failed upload");
     assert_eq!(failed.state, TransferState::Canceled);
     assert!(
@@ -148,35 +215,9 @@ async fn canceling_a_clone_forward_mid_upload_leaves_no_resumable_upload() {
             .is_none()
     );
 
-    // Same for a failed staging download: terminal row, failure preserved in history.
-    cluster
-        .faults
-        .update(|f| {
-            f.generic_rules.clear();
-            f.generic_rules.push(GenericFaultRule {
-                rpc_name: "upload.getFile".into(),
-                dc_id: None,
-                file_id: None,
-                participant_filter: None,
-                action: GenericFaultAction::RpcError,
-                remaining: None,
-                code: 500,
-                message: "RPC_CALL_FAIL".into(),
-                stall_ms: 0,
-                then_rules: Vec::new(),
-            });
-        })
-        .await;
+    fail_clone_rpc(&cluster, "upload.getFile", 500, "RPC_CALL_FAIL").await;
     engine
-        .submit_forward(
-            ForwardOptions {
-                from: vec!["https://t.me/c/4101/1".into()],
-                to: Some("dest4102".into()),
-                mode: ForwardMode::Clone,
-                ..Default::default()
-            },
-            engine.cancel_token(),
-        )
+        .submit_forward(staged_clone(), engine.cancel_token())
         .await
         .expect_err("clone staging download failed");
     let downloads = engine
@@ -206,29 +247,22 @@ async fn clone_protected_document_album_sets_force_file() {
     let cluster = MockTelegramCluster::start().await;
     cluster
         .seed_channel(MockChannelSpec {
-            id: 4201,
-            access_hash: 420_101,
-            title: "Protected Album Src".into(),
-            username: Some("prot_album_src".into()),
-            broadcast: true,
-            megagroup: false,
-            forum: false,
             noforwards: true,
-            photo_id: None,
+            ..MockChannelSpec::broadcast(
+                4201,
+                420_101,
+                "Protected Album Src",
+                Some("prot_album_src"),
+            )
         })
         .await;
     cluster
-        .seed_channel(MockChannelSpec {
-            id: 4202,
-            access_hash: 420_202,
-            title: "Protected Album Dest".into(),
-            username: Some("prot_album_dest".into()),
-            broadcast: true,
-            megagroup: false,
-            forum: false,
-            noforwards: false,
-            photo_id: None,
-        })
+        .seed_channel(MockChannelSpec::broadcast(
+            4202,
+            420_202,
+            "Protected Album Dest",
+            Some("prot_album_dest"),
+        ))
         .await;
     cluster
         .seed_file(8201, MockTelegramCluster::deterministic_bytes(8192, 0xA1))
@@ -240,17 +274,13 @@ async fn clone_protected_document_album_sets_force_file() {
         cluster
             .seed_message_rich(
                 MockMessageSpec {
-                    id: msg_id,
-                    peer_id: 4201,
                     grouped_id: Some(77_700),
-                    text: if msg_id == 1 {
-                        "album caption".into()
-                    } else {
-                        String::new()
-                    },
-                    file_id,
-                    file_name: name.into(),
-                    dc_id: 1,
+                    ..MockMessageSpec::new(
+                        4201,
+                        msg_id,
+                        if msg_id == 1 { "album caption" } else { "" },
+                    )
+                    .with_file(file_id, name)
                 },
                 MockMessageExtras {
                     noforwards: true,
@@ -294,43 +324,31 @@ async fn clone_protected_document_album_sets_force_file() {
 async fn drop_captions_in_clone_mode_preserves_plain_text_and_strips_media_captions() {
     let cluster = MockTelegramCluster::start().await;
     cluster
-        .seed_channel(MockChannelSpec {
-            id: 4301,
-            access_hash: 430_101,
-            title: "Drop Cap Open Src".into(),
-            username: Some("dropcap_open_src".into()),
-            broadcast: true,
-            megagroup: false,
-            forum: false,
-            noforwards: false,
-            photo_id: None,
-        })
+        .seed_channel(MockChannelSpec::broadcast(
+            4301,
+            430_101,
+            "Drop Cap Open Src",
+            Some("dropcap_open_src"),
+        ))
         .await;
     cluster
         .seed_channel(MockChannelSpec {
-            id: 4302,
-            access_hash: 430_202,
-            title: "Drop Cap Protected Src".into(),
-            username: Some("dropcap_prot_src".into()),
-            broadcast: true,
-            megagroup: false,
-            forum: false,
             noforwards: true,
-            photo_id: None,
+            ..MockChannelSpec::broadcast(
+                4302,
+                430_202,
+                "Drop Cap Protected Src",
+                Some("dropcap_prot_src"),
+            )
         })
         .await;
     cluster
-        .seed_channel(MockChannelSpec {
-            id: 4303,
-            access_hash: 430_303,
-            title: "Drop Cap Dest".into(),
-            username: Some("dropcap_dest".into()),
-            broadcast: true,
-            megagroup: false,
-            forum: false,
-            noforwards: false,
-            photo_id: None,
-        })
+        .seed_channel(MockChannelSpec::broadcast(
+            4303,
+            430_303,
+            "Drop Cap Dest",
+            Some("dropcap_dest"),
+        ))
         .await;
     cluster
         .seed_file(8301, MockTelegramCluster::deterministic_bytes(4096, 0x55))
@@ -339,15 +357,7 @@ async fn drop_captions_in_clone_mode_preserves_plain_text_and_strips_media_capti
     // Open source: 1 plain text message + 1 captioned media message.
     cluster
         .seed_message_rich(
-            MockMessageSpec {
-                id: 1,
-                peer_id: 4301,
-                grouped_id: None,
-                text: "plain text must survive".into(),
-                file_id: 0,
-                file_name: String::new(),
-                dc_id: 1,
-            },
+            MockMessageSpec::new(4301, 1, "plain text must survive"),
             MockMessageExtras {
                 has_media: false,
                 ..Default::default()
@@ -355,29 +365,15 @@ async fn drop_captions_in_clone_mode_preserves_plain_text_and_strips_media_capti
         )
         .await;
     cluster
-        .seed_message(MockMessageSpec {
-            id: 2,
-            peer_id: 4301,
-            grouped_id: None,
-            text: "media caption must drop".into(),
-            file_id: 8301,
-            file_name: "clip.bin".into(),
-            dc_id: 1,
-        })
+        .seed_message(
+            MockMessageSpec::new(4301, 2, "media caption must drop").with_file(8301, "clip.bin"),
+        )
         .await;
 
     // Protected source: 1 plain text message + 1 captioned media message (exercises staged fallback).
     cluster
         .seed_message_rich(
-            MockMessageSpec {
-                id: 1,
-                peer_id: 4302,
-                grouped_id: None,
-                text: "protected plain text must survive".into(),
-                file_id: 0,
-                file_name: String::new(),
-                dc_id: 1,
-            },
+            MockMessageSpec::new(4302, 1, "protected plain text must survive"),
             MockMessageExtras {
                 has_media: false,
                 noforwards: true,
@@ -387,15 +383,8 @@ async fn drop_captions_in_clone_mode_preserves_plain_text_and_strips_media_capti
         .await;
     cluster
         .seed_message_rich(
-            MockMessageSpec {
-                id: 2,
-                peer_id: 4302,
-                grouped_id: None,
-                text: "protected media caption must drop".into(),
-                file_id: 8301,
-                file_name: "secret.bin".into(),
-                dc_id: 1,
-            },
+            MockMessageSpec::new(4302, 2, "protected media caption must drop")
+                .with_file(8301, "secret.bin"),
             MockMessageExtras {
                 noforwards: true,
                 ..Default::default()

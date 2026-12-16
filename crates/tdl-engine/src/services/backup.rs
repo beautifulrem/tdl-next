@@ -11,7 +11,6 @@ use zeroize::Zeroizing;
 use crate::config::EngineConfig;
 use crate::engine::EngineHandle;
 use crate::error::EngineError;
-use crate::scheduler::now_unix_ms;
 use crate::transfer_lock::{
     ExclusiveTransferLock, transfer_lock_path, try_exclusive_transfer_lock,
 };
@@ -135,7 +134,7 @@ pub async fn recover_backup(
     let secrets = secrets.clone();
     tokio::spawn(async move {
         let _guard = guard;
-        BackupManager::import_bundle(&storage, &secrets, &bundle, now_unix_ms()).await
+        BackupManager::import_bundle(&storage, &secrets, &bundle, tdl_core::now_unix_ms()).await
     })
     .await
     .map_err(|e| EngineError::Io(format!("backup import task panicked: {e}")))?
@@ -175,10 +174,7 @@ fn resolve_backup_dst(raw: &Path) -> Result<PathBuf, EngineError> {
 }
 
 fn default_backup_filename(encrypted: bool) -> PathBuf {
-    let unix_secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
+    let unix_secs = tdl_core::unix_time().as_secs();
     let stamp = format_utc_backup_stamp(unix_secs);
     let ext = if encrypted {
         "backup.tdln.enc"

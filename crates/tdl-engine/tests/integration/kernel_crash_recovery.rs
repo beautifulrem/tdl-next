@@ -53,14 +53,7 @@ async fn disk_full_and_finalize_rename_failure_preserve_part_and_surface_error()
         .faults
         .update(|f| f.chunk_delay = Some(Duration::from_millis(80)))
         .await;
-    let (tmp, engine, backend) = setup_engine(
-        &cluster,
-        AppConfig {
-            threads: 1,
-            ..AppConfig::default()
-        },
-    )
-    .await;
+    let (tmp, engine, backend) = setup_engine(&cluster, crate::common::single_worker()).await;
 
     let out_dir = tmp.path().join("finalize_fail_out");
     std::fs::create_dir_all(&out_dir).expect("mkdir out");
@@ -190,14 +183,7 @@ async fn cancellation_cleans_staging_and_releases_pool_slots() {
         .update(|f| f.chunk_delay = Some(Duration::from_millis(80)))
         .await;
 
-    let (tmp, engine, backend) = setup_engine(
-        &cluster,
-        AppConfig {
-            threads: 1,
-            ..AppConfig::default()
-        },
-    )
-    .await;
+    let (tmp, engine, backend) = setup_engine(&cluster, crate::common::single_worker()).await;
     let out_dir = tmp.path().join("cancel_out");
     std::fs::create_dir_all(&out_dir).expect("mkdir");
 
@@ -234,44 +220,34 @@ async fn cancellation_cleans_staging_and_releases_pool_slots() {
     // 2. Forward clone cancellation cleans up data_dir/staging completely.
     cluster
         .seed_channel(tdl_testkit::MockChannelSpec {
-            id: 7703,
-            access_hash: 770_333,
-            title: "Restricted Src".into(),
-            username: Some("restr7703".into()),
-            broadcast: true,
-            megagroup: false,
-            forum: false,
             noforwards: true,
-            photo_id: None,
+            ..tdl_testkit::MockChannelSpec::broadcast(
+                7703,
+                770_333,
+                "Restricted Src",
+                Some("restr7703"),
+            )
         })
         .await;
     cluster
-        .seed_channel(tdl_testkit::MockChannelSpec {
-            id: 7704,
-            access_hash: 770_444,
-            title: "Dst".into(),
-            username: Some("dst7704".into()),
-            broadcast: true,
-            megagroup: false,
-            forum: false,
-            noforwards: false,
-            photo_id: None,
-        })
+        .seed_channel(tdl_testkit::MockChannelSpec::broadcast(
+            7704,
+            770_444,
+            "Dst",
+            Some("dst7704"),
+        ))
         .await;
     let fwd_loc = cluster.seed_file(7705, payload.clone()).await;
     cluster
-        .seed_message(tdl_testkit::MockMessageSpec {
-            id: 1,
-            peer_id: 7703,
-            grouped_id: None,
-            text: "restricted media".into(),
-            file_id: match fwd_loc {
-                FileLocation::Document { id, .. } => id,
-                _ => unreachable!(),
-            },
-            file_name: "restricted.bin".into(),
-            dc_id: 1,
-        })
+        .seed_message(
+            tdl_testkit::MockMessageSpec::new(7703, 1, "restricted media").with_file(
+                match fwd_loc {
+                    FileLocation::Document { id, .. } => id,
+                    _ => unreachable!(),
+                },
+                "restricted.bin",
+            ),
+        )
         .await;
 
     let fwd_cancel = engine.cancel_token();
@@ -350,28 +326,16 @@ async fn real_sigkill_mid_transfer_reconciles_wal_and_resumes_cleanly() {
             // Let chunk 0 complete promptly so READY_FOR_SIGKILL fires, then stall chunk 1
             // so the parent has a wide deterministic window to deliver SIGKILL.
             f.generic_rules.push(GenericFaultRule {
-                rpc_name: "upload.getFile".to_string(),
-                dc_id: None,
-                file_id: None,
-                participant_filter: None,
-                action: GenericFaultAction::Pass,
-                remaining: Some(1),
                 code: 0,
                 message: String::new(),
-                stall_ms: 0,
-                then_rules: Vec::new(),
+                ..GenericFaultRule::new("upload.getFile", GenericFaultAction::Pass)
             });
             f.generic_rules.push(GenericFaultRule {
-                rpc_name: "upload.getFile".to_string(),
-                dc_id: None,
-                file_id: None,
-                participant_filter: None,
-                action: GenericFaultAction::Stall,
                 remaining: None,
                 code: 0,
                 message: String::new(),
                 stall_ms: 15_000,
-                then_rules: Vec::new(),
+                ..GenericFaultRule::new("upload.getFile", GenericFaultAction::Stall)
             });
         })
         .await;

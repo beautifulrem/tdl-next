@@ -59,6 +59,12 @@ pub enum EngineError {
 }
 
 impl EngineError {
+    pub(crate) fn transfer_in_progress(id: TransferId) -> Self {
+        Self::InvalidInput(format!(
+            "task {id} already has an active transfer in progress"
+        ))
+    }
+
     /// Returns true if the operation was cooperatively canceled.
     pub fn is_canceled(&self) -> bool {
         matches!(self, Self::Canceled)
@@ -82,15 +88,23 @@ impl EngineError {
 
     /// Maps an `std::io::Error` with explicit path context, preserving `DiskFull` (`ENOSPC`).
     pub fn from_io_with_path(path: impl Into<String>, err: std::io::Error) -> Self {
+        Self::classify_io(err, Some(path.into()))
+    }
+
+    fn classify_io(err: std::io::Error, path: Option<String>) -> Self {
         if is_disk_full_io(&err) {
-            Self::DiskFull {
-                path: path.into(),
+            return Self::DiskFull {
+                path: path.unwrap_or_else(|| "<unknown>".into()),
                 detail: err.to_string(),
-            }
-        } else if err.kind() == std::io::ErrorKind::PermissionDenied {
-            Self::PermissionDenied(format!("{}: {err}", path.into()))
-        } else {
-            Self::Io(format!("{}: {err}", path.into()))
+            };
+        }
+        let message = match path {
+            Some(path) => format!("{path}: {err}"),
+            None => err.to_string(),
+        };
+        match err.kind() {
+            std::io::ErrorKind::PermissionDenied => Self::PermissionDenied(message),
+            _ => Self::Io(message),
         }
     }
 }
@@ -112,16 +126,7 @@ fn is_disk_full_io(err: &std::io::Error) -> bool {
 
 impl From<std::io::Error> for EngineError {
     fn from(err: std::io::Error) -> Self {
-        if is_disk_full_io(&err) {
-            Self::DiskFull {
-                path: "<unknown>".to_string(),
-                detail: err.to_string(),
-            }
-        } else if err.kind() == std::io::ErrorKind::PermissionDenied {
-            Self::PermissionDenied(err.to_string())
-        } else {
-            Self::Io(err.to_string())
-        }
+        Self::classify_io(err, None)
     }
 }
 

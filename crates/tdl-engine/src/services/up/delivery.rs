@@ -1,11 +1,72 @@
-use super::{
-    PreparedUploadItem, UploadBatchCtx, UploadIdemRecord, UploadKind, now_unix_ms,
-    upload_single_file,
-};
-use crate::services::{retry_on_flood_and_slowmode, verify_delivery};
-use crate::{CancelToken, EngineError, EngineHandle, KernelUploadRequest};
 use std::sync::atomic::{AtomicBool, Ordering};
+
+use tdl_core::TransferKind;
 use tdl_protocol::{ProtocolError, SendMediaRequest, UploadedFileDescriptor, encode_hex_lower};
+
+use super::discover::{PreparedUploadItem, UploadFile, UploadKind};
+use super::{UploadBatchCtx, UploadIdemRecord};
+use crate::services::{deterministic_transfer_id, retry_rpc, verify_delivery};
+use crate::{CancelToken, EngineError, EngineHandle, KernelUploadRequest};
+
+// Both a main file and its sidecar are bound to the exact bytes and part size.
+// Keep the seed format stable so interrupted uploads still resume.
+async fn upload_single_file(
+    engine: &EngineHandle,
+    ctx: &UploadBatchCtx<'_>,
+    seed: &str,
+    file: &mut UploadFile,
+    is_photo: bool,
+    caption: &str,
+    cancel: &CancelToken,
+) -> Result<UploadedFileDescriptor, EngineError> {
+    let digest = file
+        .identity
+        .sha256
+        .ok_or_else(|| EngineError::Integrity("missing upload fingerprint".into()))?;
+    let checks = file
+        .checks
+        .take()
+        .ok_or_else(|| EngineError::Integrity("missing upload checks".into()))?;
+    // The chunk size participates in the deterministic id so a different part layout never
+    // collides with stale resume state, while an unchanged file keeps reusing it.
+    let det_id = deterministic_transfer_id(
+        format!("{seed}|{}|{}", encode_hex_lower(&digest), checks.part_size).as_bytes(),
+    );
+    let guard = engine.acquire_retry_key(format!("upload_retry:{det_id}"), det_id)?;
+    let task_id = if ctx.restart {
+        guard
+            .prepare_restart(ctx.namespace, TransferKind::Upload, None)
+            .await?;
+        det_id
+    } else if engine
+        .storage()
+        .get_task(det_id)
+        .await?
+        .is_some_and(|t| t.state.is_terminal())
+    {
+        guard
+            .retry_id(ctx.namespace, TransferKind::Upload, |_| true)
+            .await?
+    } else {
+        det_id
+    };
+    let req = KernelUploadRequest {
+        task_id: Some(task_id),
+        namespace: ctx.namespace.clone(),
+        source_path: file.canon_path.clone(),
+        upload_name: file.upload_name.clone(),
+        mime_type: file.mime_type.to_owned(),
+        is_photo,
+        caption: caption.to_owned(),
+        restart: ctx.restart,
+        pause_on_cancel: true,
+    };
+    let res = engine
+        .run_checked_upload(req, Some(checks), cancel.child_token())
+        .await?;
+    guard.completed(task_id).await;
+    Ok(res.descriptor)
+}
 
 async fn upload_descriptors(
     engine: &EngineHandle,
@@ -18,80 +79,40 @@ async fn upload_descriptors(
     let mut descriptors = Vec::with_capacity(batch.len());
 
     for (idx, item) in batch.iter_mut().enumerate() {
-        // Bind the upload-task seed to the actual digest so stale interrupted tasks cannot
-        // be resumed for same-sized changed bytes.
-        let main_digest = item
-            .file
-            .identity
-            .sha256
-            .ok_or_else(|| EngineError::Integrity("missing upload fingerprint".into()))?;
         let mut descriptor = upload_single_file(
             engine,
-            &format!("{idem_key}|main|{idx}|{}", encode_hex_lower(&main_digest)),
-            item.file.checks.take(),
-            ctx.restart,
-            KernelUploadRequest {
-                task_id: None,
-                namespace: ctx.namespace.clone(),
-                source_path: item.file.canon_path.clone(),
-                upload_name: item.upload_name.clone(),
-                mime_type: item.mime_type.clone(),
-                is_photo: item.kind.is_photo(),
-                caption: if idx == 0 {
-                    ctx.caption.to_string()
-                } else {
-                    String::new()
-                },
-                restart: false,
-                pause_on_cancel: true,
-            },
+            ctx,
+            &format!("{idem_key}|main|{idx}"),
+            &mut item.file,
+            item.kind.is_photo(),
+            if idx == 0 { ctx.caption } else { "" },
             cancel,
         )
         .await?;
-
-        if let Some(ref mut thumb) = item.thumb {
-            let thumb_name = thumb
-                .path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("thumb.jpg")
-                .to_string();
-            let thumb_digest = thumb
-                .identity
-                .sha256
-                .ok_or_else(|| EngineError::Integrity("missing upload fingerprint".into()))?;
-            let thumb_desc = upload_single_file(
+        if let Some(thumb) = &mut item.thumb {
+            let uploaded = upload_single_file(
                 engine,
-                &format!("{idem_key}|thumb|{idx}|{}", encode_hex_lower(&thumb_digest)),
-                thumb.checks.take(),
-                ctx.restart,
-                KernelUploadRequest {
-                    task_id: None,
-                    namespace: ctx.namespace.clone(),
-                    source_path: thumb.canon_path.clone(),
-                    upload_name: thumb_name,
-                    mime_type: thumb.mime.to_string(),
-                    is_photo: false,
-                    caption: String::new(),
-                    restart: false,
-                    pause_on_cancel: true,
-                },
+                ctx,
+                &format!("{idem_key}|thumb|{idx}"),
+                thumb,
+                false,
+                "",
                 cancel,
             )
             .await?;
-            descriptor.thumb = Some(Box::new(thumb_desc));
+            descriptor.thumb = Some(Box::new(uploaded));
         }
 
         if idx == 0 {
             descriptor.caption_entities = ctx.caption_entities.to_vec();
         }
-        match item.kind {
+        match &item.kind {
             UploadKind::Photo => {}
             UploadKind::Video(vm) => {
-                descriptor.video_meta = Some(vm);
+                descriptor.video_meta = Some(*vm);
             }
-            UploadKind::Audio => {
-                descriptor.audio_meta = item.audio_meta.clone();
+            UploadKind::Audio(meta) => {
+                descriptor.audio_meta = Some(meta.clone());
             }
             UploadKind::Document => {
                 descriptor.force_file = in_album;
@@ -100,6 +121,28 @@ async fn upload_descriptors(
         descriptors.push(descriptor);
     }
     Ok(descriptors)
+}
+
+// Only a definitive server rejection lets us restore the old receipt. A
+// disconnected or canceled send may have reached its destination.
+fn delivery_rejected(err: &ProtocolError) -> bool {
+    matches!(
+        err,
+        ProtocolError::PermissionDenied(_)
+            | ProtocolError::AuthKeyDuplicated
+            | ProtocolError::PasswordRequired
+            | ProtocolError::SignUpRequired
+            | ProtocolError::InvalidCode
+            | ProtocolError::InvalidPassword { .. }
+            | ProtocolError::InvalidInput(_)
+            | ProtocolError::NotFound(_)
+            | ProtocolError::FloodWait { .. }
+            | ProtocolError::DcFloodWait { .. }
+            | ProtocolError::SlowmodeWait { .. }
+            | ProtocolError::FileReferenceExpired
+            | ProtocolError::ForwardsRestricted
+            | ProtocolError::DropAuthorForbidden
+    )
 }
 
 pub(super) async fn upload_and_send_batch(
@@ -120,7 +163,7 @@ pub(super) async fn upload_and_send_batch(
     // Preparing the hosted media cannot deliver an album. A failure or
     // interruption here is safe to retry without a pending delivery record.
     let album = if in_album {
-        retry_on_flood_and_slowmode(engine, ctx.target_peer, cancel, || {
+        retry_rpc(engine, Some(ctx.target_peer), cancel, || {
             engine.backend().prepare_media_album(&send_req)
         })
         .await?
@@ -142,33 +185,17 @@ pub(super) async fn upload_and_send_batch(
     let pending = serde_json::to_string(&record).map_err(|e| EngineError::Io(e.to_string()))?;
     engine
         .storage()
-        .save_app_metadata(idem_key, &pending, now_unix_ms())
+        .save_app_metadata(idem_key, &pending, tdl_core::now_unix_ms())
         .await?;
 
     let uncertain = AtomicBool::new(false);
-    let send = retry_on_flood_and_slowmode(engine, ctx.target_peer, cancel, || async {
+    let send = retry_rpc(engine, Some(ctx.target_peer), cancel, || async {
         uncertain.store(true, Ordering::Relaxed);
         let result = match &album {
             Some(req) => engine.backend().send_existing_media(req.clone()).await,
             None => engine.backend().send_media(send_req.clone()).await,
         };
-        if matches!(
-            &result,
-            Err(ProtocolError::PermissionDenied(_)
-                | ProtocolError::AuthKeyDuplicated
-                | ProtocolError::PasswordRequired
-                | ProtocolError::SignUpRequired
-                | ProtocolError::InvalidCode
-                | ProtocolError::InvalidPassword { .. }
-                | ProtocolError::InvalidInput(_)
-                | ProtocolError::NotFound(_)
-                | ProtocolError::FloodWait { .. }
-                | ProtocolError::DcFloodWait { .. }
-                | ProtocolError::SlowmodeWait { .. }
-                | ProtocolError::FileReferenceExpired
-                | ProtocolError::ForwardsRestricted
-                | ProtocolError::DropAuthorForbidden)
-        ) {
+        if result.as_ref().is_err_and(delivery_rejected) {
             uncertain.store(false, Ordering::Relaxed);
         }
         result
@@ -177,7 +204,13 @@ pub(super) async fn upload_and_send_batch(
     let sent_ids = match send {
         Ok(ids) => ids,
         Err(err) if !uncertain.load(Ordering::Relaxed) => {
-            restore_receipt(engine, idem_key, previous, &pending).await?;
+            if let Err(rollback) =
+                settle_receipt(engine, idem_key, &pending, previous.as_deref()).await
+            {
+                return Err(EngineError::Storage(format!(
+                    "{err}. Could not roll back upload receipt ({rollback}). Check the destination before using --restart"
+                )));
+            }
             return Err(err);
         }
         Err(EngineError::Canceled) => return Err(EngineError::Canceled),
@@ -189,38 +222,37 @@ pub(super) async fn upload_and_send_batch(
     };
     let delivery = verify_delivery(&sent_ids, batch.len());
     record.completed = delivery.is_ok();
-    record.sent_message_ids.clone_from(&sent_ids);
+    record.sent_message_ids = sent_ids;
     let rec_json = serde_json::to_string(&record).map_err(|e| EngineError::Io(e.to_string()))?;
-    engine
-        .storage()
-        .save_app_metadata(idem_key, &rec_json, now_unix_ms())
+    settle_receipt(engine, idem_key, &pending, Some(&rec_json))
         .await
         .map_err(|err| EngineError::Storage(format!(
             "could not save the delivery receipt ({err}). Check the destination before using --restart"
         )))?;
 
     delivery?;
-    Ok(sent_ids)
+    Ok(record.sent_message_ids)
 }
 
-async fn restore_receipt(
+async fn settle_receipt(
     engine: &EngineHandle,
-    idem_key: &str,
-    previous: Option<String>,
+    key: &str,
     pending: &str,
+    replacement: Option<&str>,
 ) -> Result<(), EngineError> {
-    // No send started or the server explicitly rejected it. A failed
-    // --restart must not erase the previous attempt's receipt.
-    if let Some(raw) = previous {
-        engine
-            .storage()
-            .save_app_metadata(idem_key, &raw, now_unix_ms())
-            .await?;
-    } else {
-        engine
-            .storage()
-            .delete_app_metadata_if(idem_key, pending)
-            .await?;
+    let storage = engine.storage();
+    let changed = match replacement {
+        Some(value) => {
+            storage
+                .replace_app_metadata_if(key, pending, value, tdl_core::now_unix_ms())
+                .await?
+        }
+        None => storage.delete_app_metadata_if(key, pending).await?,
+    };
+    if !changed {
+        return Err(EngineError::Storage(
+            "pending upload receipt changed or was not written".into(),
+        ));
     }
     Ok(())
 }

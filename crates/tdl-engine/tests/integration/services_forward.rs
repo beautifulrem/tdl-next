@@ -29,15 +29,7 @@ async fn forward_preview_accounts_for_group_wide_restrictions() {
         .await;
     cluster
         .seed_message_rich(
-            MockMessageSpec {
-                id: 1,
-                peer_id: 3101,
-                text: "hello".into(),
-                grouped_id: None,
-                file_id: 0,
-                file_name: String::new(),
-                dc_id: 1,
-            },
+            MockMessageSpec::new(3101, 1, "hello"),
             MockMessageExtras {
                 has_media: false,
                 noforwards: false,
@@ -93,69 +85,34 @@ async fn forward_preview_accounts_for_group_wide_restrictions() {
 async fn forward_direct_clone_fallback_edit_thread_zero_and_zero_staging_leak() {
     let cluster = MockTelegramCluster::start().await;
     cluster
-        .seed_channel(MockChannelSpec {
-            id: 4001,
-            access_hash: 400_111,
-            title: "Open Source".into(),
-            username: Some("opensource".into()),
-            broadcast: true,
-            megagroup: false,
-            forum: false,
-            noforwards: false,
-            photo_id: None,
-        })
+        .seed_channel(MockChannelSpec::broadcast(
+            4001,
+            400_111,
+            "Open Source",
+            Some("opensource"),
+        ))
         .await;
     cluster
         .seed_channel(MockChannelSpec {
-            id: 4002,
-            access_hash: 400_222,
-            title: "Protected Source".into(),
-            username: Some("protectedsrc".into()),
-            broadcast: true,
-            megagroup: false,
-            forum: false,
             noforwards: true,
-            photo_id: None,
+            ..MockChannelSpec::broadcast(4002, 400_222, "Protected Source", Some("protectedsrc"))
         })
         .await;
     cluster
         .seed_channel(MockChannelSpec {
-            id: 4003,
-            access_hash: 400_333,
-            title: "Dest Forum".into(),
-            username: Some("destforum".into()),
-            broadcast: false,
-            megagroup: true,
             forum: true,
-            noforwards: false,
-            photo_id: None,
+            ..MockChannelSpec::megagroup(4003, 400_333, "Dest Forum", Some("destforum"))
         })
         .await;
 
     let payload = MockTelegramCluster::deterministic_bytes(8192, 0x42);
     cluster.seed_file(8001, payload.clone()).await;
     cluster
-        .seed_message(MockMessageSpec {
-            id: 10,
-            peer_id: 4001,
-            grouped_id: None,
-            text: "open msg".into(),
-            file_id: 8001,
-            file_name: "open.bin".into(),
-            dc_id: 1,
-        })
+        .seed_message(MockMessageSpec::new(4001, 10, "open msg").with_file(8001, "open.bin"))
         .await;
     cluster
         .seed_message_rich(
-            MockMessageSpec {
-                id: 20,
-                peer_id: 4002,
-                grouped_id: None,
-                text: "protected msg".into(),
-                file_id: 8001,
-                file_name: "secret.bin".into(),
-                dc_id: 1,
-            },
+            MockMessageSpec::new(4002, 20, "protected msg").with_file(8001, "secret.bin"),
             MockMessageExtras {
                 noforwards: true,
                 ..Default::default()
@@ -321,43 +278,26 @@ async fn forward_direct_clone_fallback_edit_thread_zero_and_zero_staging_leak() 
 async fn r2_regression_forward_clone_12_album_batches_and_staging_cleanup() {
     let cluster = MockTelegramCluster::start().await;
     cluster
-        .seed_channel(MockChannelSpec {
-            id: 7001,
-            access_hash: 700_111,
-            title: "Open Album".into(),
-            username: Some("openalb7001".into()),
-            broadcast: true,
-            megagroup: false,
-            forum: false,
-            noforwards: false,
-            photo_id: None,
-        })
+        .seed_channel(MockChannelSpec::broadcast(
+            7001,
+            700_111,
+            "Open Album",
+            Some("openalb7001"),
+        ))
         .await;
     cluster
         .seed_channel(MockChannelSpec {
-            id: 7002,
-            access_hash: 700_222,
-            title: "Protected Album".into(),
-            username: Some("protalb7002".into()),
-            broadcast: true,
-            megagroup: false,
-            forum: false,
             noforwards: true,
-            photo_id: None,
+            ..MockChannelSpec::broadcast(7002, 700_222, "Protected Album", Some("protalb7002"))
         })
         .await;
     cluster
-        .seed_channel(MockChannelSpec {
-            id: 7003,
-            access_hash: 700_333,
-            title: "Dest Album".into(),
-            username: Some("destalb7003".into()),
-            broadcast: false,
-            megagroup: true,
-            forum: false,
-            noforwards: false,
-            photo_id: None,
-        })
+        .seed_channel(MockChannelSpec::megagroup(
+            7003,
+            700_333,
+            "Dest Album",
+            Some("destalb7003"),
+        ))
         .await;
 
     for i in 1..=12i32 {
@@ -365,25 +305,17 @@ async fn r2_regression_forward_clone_12_album_batches_and_staging_cleanup() {
         cluster.seed_file(7100 + i64::from(i), payload).await;
         cluster
             .seed_message(MockMessageSpec {
-                id: i,
-                peer_id: 7001,
                 grouped_id: Some(777_001),
-                text: format!("open item {i}"),
-                file_id: 7100 + i64::from(i),
-                file_name: format!("open_{i}.bin"),
-                dc_id: 1,
+                ..MockMessageSpec::new(7001, i, format!("open item {i}"))
+                    .with_file(7100 + i64::from(i), format!("open_{i}.bin"))
             })
             .await;
         cluster
             .seed_message_rich(
                 MockMessageSpec {
-                    id: i,
-                    peer_id: 7002,
                     grouped_id: Some(777_002),
-                    text: format!("prot item {i}"),
-                    file_id: 7100 + i64::from(i),
-                    file_name: format!("prot_{i}.bin"),
-                    dc_id: 1,
+                    ..MockMessageSpec::new(7002, i, format!("prot item {i}"))
+                        .with_file(7100 + i64::from(i), format!("prot_{i}.bin"))
                 },
                 MockMessageExtras {
                     noforwards: true,
@@ -395,62 +327,38 @@ async fn r2_regression_forward_clone_12_album_batches_and_staging_cleanup() {
 
     let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
 
-    // 1. Unprotected 12-item album in ForwardMode::Clone -> 2 SendMultiMedia calls (10 + 2)
-    let res_open = engine
-        .submit_forward(
-            ForwardOptions {
-                from: vec!["https://t.me/c/7001/1".to_string()],
-                to: Some("destalb7003".to_string()),
-                mode: ForwardMode::Clone,
-                ..Default::default()
-            },
-            engine.cancel_token(),
-        )
-        .await
-        .expect("clone 12-item open album");
-    assert_eq!(res_open.cloned_count, 12);
-    let recs = cluster.sent_records().await;
-    assert_eq!(recs.len(), 2);
-    assert_eq!(recs[0].album_captions.len(), 10);
-    assert_eq!(recs[1].album_captions.len(), 2);
-    assert!(
-        recs.iter()
-            .flat_map(|r| &r.album_captions)
-            .map(String::as_str)
-            .eq((1..=12).map(|i| format!("open item {i}")))
-    );
-    assert!(recs.iter().all(|r| r.existing_media));
+    // Both source modes split 12 items into 10 + 2. The protected source also stages them.
+    for (source, label) in [(7001, "open"), (7002, "prot")] {
+        cluster.clear_sent_records().await;
+        let result = engine
+            .submit_forward(
+                ForwardOptions {
+                    from: vec![format!("https://t.me/c/{source}/1")],
+                    to: Some("destalb7003".to_string()),
+                    mode: ForwardMode::Clone,
+                    ..Default::default()
+                },
+                engine.cancel_token(),
+            )
+            .await
+            .expect("clone 12-item album");
+        assert_eq!(result.cloned_count, 12);
+        let recs = cluster.sent_records().await;
+        assert_eq!(recs.len(), 2);
+        assert_eq!(recs[0].album_captions.len(), 10);
+        assert_eq!(recs[1].album_captions.len(), 2);
+        assert!(
+            recs.iter()
+                .flat_map(|r| &r.album_captions)
+                .map(String::as_str)
+                .eq((1..=12).map(|i| format!("{label} item {i}")))
+        );
+        assert!(recs.iter().all(|r| r.existing_media));
 
-    // 2. Protected 12-item album in ForwardMode::Clone -> staged 10 + 2 and zero staging leak
-    cluster.clear_sent_records().await;
-    let res_prot = engine
-        .submit_forward(
-            ForwardOptions {
-                from: vec!["https://t.me/c/7002/1".to_string()],
-                to: Some("destalb7003".to_string()),
-                mode: ForwardMode::Clone,
-                ..Default::default()
-            },
-            engine.cancel_token(),
-        )
-        .await
-        .expect("clone 12-item protected album");
-    assert_eq!(res_prot.cloned_count, 12);
-    let recs = cluster.sent_records().await;
-    assert_eq!(recs.len(), 2);
-    assert_eq!(recs[0].album_captions.len(), 10);
-    assert_eq!(recs[1].album_captions.len(), 2);
-    assert!(
-        recs.iter()
-            .flat_map(|r| &r.album_captions)
-            .map(String::as_str)
-            .eq((1..=12).map(|i| format!("prot item {i}")))
-    );
-    assert!(recs.iter().all(|r| r.existing_media));
-
-    let staging_dir = tmp.path().join("state").join("staging");
-    if staging_dir.exists() {
-        assert_eq!(std::fs::read_dir(&staging_dir).expect("read").count(), 0);
+        let staging_dir = tmp.path().join("state").join("staging");
+        if staging_dir.exists() {
+            assert_eq!(std::fs::read_dir(&staging_dir).expect("read").count(), 0);
+        }
     }
 
     engine.shutdown().await.expect("shutdown");
@@ -461,44 +369,26 @@ async fn r2_regression_forward_clone_12_album_batches_and_staging_cleanup() {
 async fn forward_edit_skips_empty_unsupported_messages_and_ignores_tag_only_html() {
     let cluster = MockTelegramCluster::start().await;
     cluster
-        .seed_channel(MockChannelSpec {
-            id: 4401,
-            access_hash: 440_101,
-            title: "Edit Edge Src".into(),
-            username: Some("edit_edge_src".into()),
-            broadcast: true,
-            megagroup: false,
-            forum: false,
-            noforwards: false,
-            photo_id: None,
-        })
+        .seed_channel(MockChannelSpec::broadcast(
+            4401,
+            440_101,
+            "Edit Edge Src",
+            Some("edit_edge_src"),
+        ))
         .await;
     cluster
-        .seed_channel(MockChannelSpec {
-            id: 4402,
-            access_hash: 440_202,
-            title: "Edit Edge Dest".into(),
-            username: Some("edit_edge_dest".into()),
-            broadcast: true,
-            megagroup: false,
-            forum: false,
-            noforwards: false,
-            photo_id: None,
-        })
+        .seed_channel(MockChannelSpec::broadcast(
+            4402,
+            440_202,
+            "Edit Edge Dest",
+            Some("edit_edge_dest"),
+        ))
         .await;
 
     // Message 1: empty/unsupported non-media message (e.g. poll/location/contact extracts to media=None, text="").
     cluster
         .seed_message_rich(
-            MockMessageSpec {
-                id: 1,
-                peer_id: 4401,
-                grouped_id: None,
-                text: String::new(),
-                file_id: 0,
-                file_name: String::new(),
-                dc_id: 1,
-            },
+            MockMessageSpec::new(4401, 1, String::new()),
             MockMessageExtras {
                 has_media: false,
                 ..Default::default()
@@ -508,15 +398,7 @@ async fn forward_edit_skips_empty_unsupported_messages_and_ignores_tag_only_html
     // Message 2: ordinary plain text message.
     cluster
         .seed_message_rich(
-            MockMessageSpec {
-                id: 2,
-                peer_id: 4401,
-                grouped_id: None,
-                text: "original text".into(),
-                file_id: 0,
-                file_name: String::new(),
-                dc_id: 1,
-            },
+            MockMessageSpec::new(4401, 2, "original text"),
             MockMessageExtras {
                 has_media: false,
                 ..Default::default()

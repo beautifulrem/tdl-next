@@ -1,8 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use serde::{Deserialize, Serialize};
 use tdl_core::{ChunkAlign, MediaDescriptor, ONE_MIB, validate_download_chunk};
 use tdl_protocol::{MAX_DOWNLOAD_CHUNK_SIZE, TakeoutSessionId};
@@ -12,9 +11,9 @@ use crate::error::EngineError;
 use crate::pool::DcPoolCoordinator;
 use crate::scheduler::download_common::{
     ChunkEndpointState, ChunkRequest, ChunkRetryCounters, ChunkRetryPolicy, FetchAttempt,
-    FloodHandler, fetch_chunk_resilient, refresh_file_reference_with_flood_retry,
+    fetch_chunk_resilient, refresh_file_reference_with_flood_retry,
 };
-use crate::scheduler::same_download_payload;
+use crate::scheduler::retry::FloodHandler;
 
 const SERVE_CHUNK_SIZE: i32 = MAX_DOWNLOAD_CHUNK_SIZE; // 512 KiB
 const MAX_SERVE_FLOOD_RETRIES: u32 = 5;
@@ -133,7 +132,7 @@ impl ServeMediaRangeReader {
         }
 
         let target_end = offset.saturating_add(len as u64).min(self.entry.total_size);
-        let mut out: Option<Vec<u8>> = None;
+        let mut out = Vec::new();
         let mut cursor = offset;
 
         while cursor < target_end {
@@ -141,41 +140,31 @@ impl ServeMediaRangeReader {
                 return Err(EngineError::Canceled);
             }
             let block_start = (cursor / SERVE_CHUNK_SIZE as u64) * (SERVE_CHUNK_SIZE as u64);
-            let block_bytes = self.fetch_aligned_block(block_start, cancel).await?;
-            if block_bytes.is_empty() {
-                break;
+            let mut block_bytes = self.fetch_aligned_block(block_start, cancel).await?;
+            let start = (cursor - block_start) as usize;
+            let take = block_bytes
+                .len()
+                .saturating_sub(start)
+                .min((target_end - cursor) as usize);
+            if take == 0 {
+                return Err(EngineError::Integrity(format!(
+                    "short block at offset {cursor}"
+                )));
             }
-
-            let rel_start = (cursor - block_start) as usize;
-            if rel_start >= block_bytes.len() {
-                break;
+            if cursor == offset {
+                let requested = (target_end - offset) as usize;
+                if take == requested {
+                    block_bytes.advance(start);
+                    return Ok(block_bytes.split_to(take));
+                }
+                out.try_reserve_exact(requested).map_err(|e| {
+                    EngineError::InvalidInput(format!("cannot buffer {requested} bytes: {e}"))
+                })?;
             }
-            let avail = block_bytes.len() - rel_start;
-            let take = avail.min((target_end - cursor) as usize);
-            if out.is_none() && cursor + take as u64 >= target_end {
-                return Ok(if rel_start == 0 && take == block_bytes.len() {
-                    block_bytes
-                } else {
-                    block_bytes.slice(rel_start..rel_start + take)
-                });
-            }
-            let buf = out.get_or_insert_with(|| Vec::with_capacity((target_end - offset) as usize));
-            buf.extend_from_slice(&block_bytes[rel_start..rel_start + take]);
+            out.extend_from_slice(&block_bytes[start..start + take]);
             cursor += take as u64;
         }
-
-        Ok(out.map_or_else(Bytes::new, Bytes::from))
-    }
-
-    fn block_retry_policy(&self) -> ChunkRetryPolicy<'_> {
-        ChunkRetryPolicy {
-            takeout_id: self.takeout_id,
-            max_retries: 5,
-            max_flood_retries: MAX_SERVE_FLOOD_RETRIES,
-            overwrite_cdn: true,
-            notify_migrate: false,
-            probe_settled: None,
-        }
+        Ok(out.into())
     }
 
     async fn fetch_aligned_block(
@@ -186,9 +175,14 @@ impl ServeMediaRangeReader {
         let block_end = block_start
             .saturating_add(SERVE_CHUNK_SIZE as u64)
             .min(self.entry.total_size);
-        let policy = self.block_retry_policy();
+        let policy = ChunkRetryPolicy {
+            takeout_id: self.takeout_id,
+            max_retries: 5,
+            max_flood_retries: MAX_SERVE_FLOOD_RETRIES,
+            overwrite_cdn: true,
+        };
         let mut flood_handler = FloodHandler::Serve;
-        let mut assembled: Option<Vec<u8>> = None;
+        let mut assembled = Vec::new();
         let mut cur = block_start;
         let mut refreshes = 0u32;
         let mut total_expirations = 0u32;
@@ -197,16 +191,11 @@ impl ServeMediaRangeReader {
         let align_bytes = ChunkAlign::Standard4KiB.bytes();
 
         while cur < block_end {
-            let (req_off, req_lim) = aligned_request_for(cur, block_end)?;
+            let req = aligned_request_for(cur, block_end, force_master)?;
             match fetch_chunk_resilient(
                 &self.pool,
                 &self.endpoint,
-                ChunkRequest {
-                    offset: req_off,
-                    limit: req_lim,
-                    precise: false,
-                    force_master,
-                },
+                req,
                 &policy,
                 &mut counters,
                 &mut flood_handler,
@@ -215,20 +204,16 @@ impl ServeMediaRangeReader {
             .await?
             {
                 FetchAttempt::Chunk { chunk, used_cdn } => {
-                    if chunk.offset != req_off {
+                    if chunk.offset != req.offset {
                         return Err(EngineError::Protocol(format!(
-                            "chunk offset mismatch: requested {req_off}, got {}",
-                            chunk.offset
+                            "chunk offset mismatch: requested {}, got {}",
+                            req.offset, chunk.offset
                         )));
                     }
-                    let chunk_end = chunk.offset.saturating_add(chunk.bytes.len() as u64);
-                    let slice_start = cur.saturating_sub(chunk.offset) as usize;
-                    if chunk.bytes.is_empty()
-                        || cur < chunk.offset
-                        || slice_start >= chunk.bytes.len()
-                        || chunk_end <= cur
-                    {
-                        if used_cdn && !force_master {
+                    // The request starts at or before the cursor on a 4 KiB boundary.
+                    let slice_start = (cur - req.offset) as usize;
+                    if slice_start >= chunk.bytes.len() {
+                        if used_cdn {
                             force_master = true;
                             continue;
                         }
@@ -241,24 +226,18 @@ impl ServeMediaRangeReader {
                     }
                     let remaining = (block_end - cur) as usize;
                     let take = remaining.min(chunk.bytes.len() - slice_start);
-                    if assembled.is_none() && take == remaining {
-                        return Ok(if slice_start == 0 && take == chunk.bytes.len() {
-                            Bytes::from(chunk.bytes)
-                        } else {
-                            Bytes::from(chunk.bytes).slice(slice_start..slice_start + take)
-                        });
+                    if assembled.is_empty() {
+                        if take == remaining {
+                            let mut bytes = Bytes::from(chunk.bytes);
+                            bytes.advance(slice_start);
+                            return Ok(bytes.split_to(take));
+                        }
+                        assembled.reserve_exact(remaining);
                     }
-                    let buf = assembled.get_or_insert_with(|| {
-                        Vec::with_capacity((block_end - block_start) as usize)
-                    });
-                    buf.extend_from_slice(&chunk.bytes[slice_start..slice_start + take]);
+                    assembled.extend_from_slice(&chunk.bytes[slice_start..slice_start + take]);
                     cur += take as u64;
                     counters = ChunkRetryCounters::default();
-                    if cur < block_end
-                        && used_cdn
-                        && !force_master
-                        && !cur.is_multiple_of(align_bytes)
-                    {
+                    if used_cdn && !cur.is_multiple_of(align_bytes) {
                         force_master = true;
                     }
                 }
@@ -275,7 +254,7 @@ impl ServeMediaRangeReader {
             }
         }
 
-        Ok(assembled.map_or_else(Bytes::new, Bytes::from))
+        Ok(assembled.into())
     }
 
     async fn refresh_serve_file_ref(
@@ -291,10 +270,9 @@ impl ServeMediaRangeReader {
                 "file reference expired repeatedly during serve stream".into(),
             ));
         }
-        let _rl = self.endpoint.lock_refresh(cancel).await?;
-        if self.endpoint.refresh_epoch.load(Ordering::Acquire) != attempt_epoch {
+        let Some(_guard) = self.endpoint.lock_refresh(attempt_epoch, cancel).await? else {
             return Ok(());
-        }
+        };
         *refreshes += 1;
         if *refreshes > 3 {
             return Err(EngineError::Protocol(
@@ -310,12 +288,12 @@ impl ServeMediaRangeReader {
             cancel,
         )
         .await?;
-        let current_loc = self.endpoint.location.read().await.clone();
+        let current_loc = self.endpoint.location().await;
         let chosen =
             crate::scheduler::select_matching_media(&refreshed, &current_loc).ok_or_else(|| {
                 EngineError::NotFound("refreshed origin returned no matching media".into())
             })?;
-        if !same_download_payload(&current_loc, &chosen.location)
+        if current_loc.payload_id() != chosen.location.payload_id()
             || chosen.size.is_some_and(|sz| sz != self.entry.total_size)
         {
             return Err(EngineError::Integrity(
@@ -329,7 +307,11 @@ impl ServeMediaRangeReader {
     }
 }
 
-fn aligned_request_for(cur: u64, block_end: u64) -> Result<(u64, i32), EngineError> {
+fn aligned_request_for(
+    cur: u64,
+    block_end: u64,
+    force_master: bool,
+) -> Result<ChunkRequest, EngineError> {
     let align_unit = ChunkAlign::Standard4KiB.bytes();
     let req_off = (cur / align_unit) * align_unit;
     let remaining_from_off = block_end.saturating_sub(req_off);
@@ -341,7 +323,8 @@ fn aligned_request_for(cur: u64, block_end: u64) -> Result<(u64, i32), EngineErr
     {
         limit /= 2;
     }
-    let limit_i32 = limit as i32;
-    validate_download_chunk(req_off, limit_i32, false)?;
-    Ok((req_off, limit_i32))
+    Ok(ChunkRequest {
+        force_master,
+        ..validate_download_chunk(req_off, limit as i32, false)?.into()
+    })
 }

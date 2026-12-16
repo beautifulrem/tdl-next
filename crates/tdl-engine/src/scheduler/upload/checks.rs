@@ -36,10 +36,7 @@ impl UploadChecks {
         threads: usize,
         cancel: &CancelToken,
     ) -> Result<Self, EngineError> {
-        validate_upload_part(part_size, false)?;
-        let count = i32::try_from(size.div_ceil(part_size as u64))
-            .map_err(|_| EngineError::InvalidInput("upload exceeds maximum part count".into()))?
-            as usize;
+        let count = part_count(size, part_size)? as usize;
         let width = count.div_ceil(threads.max(1)).max(1);
         let mut workers = JoinSet::new();
         for start in (0..count).step_by(width) {
@@ -75,6 +72,12 @@ impl UploadChecks {
             hashes: ranges.into_iter().flat_map(|(_, hashes)| hashes).collect(),
         })
     }
+}
+
+pub(super) fn part_count(size: u64, part_size: i32) -> Result<i32, EngineError> {
+    validate_upload_part(part_size, false)?;
+    i32::try_from(size.div_ceil(part_size as u64))
+        .map_err(|_| EngineError::InvalidInput("upload exceeds maximum part count".into()))
 }
 
 pub(crate) fn select_upload_part_size(configured: i32, total_size: u64) -> i32 {

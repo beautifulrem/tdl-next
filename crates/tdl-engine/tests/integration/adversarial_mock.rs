@@ -14,13 +14,16 @@ use tdl_testkit::{InMemBackend, InMemHooks};
 use tempfile::tempdir;
 use tokio::sync::Mutex as TokioMutex;
 
-use crate::common::open_engine;
+use crate::common::{open_engine, payload_chunk};
+
+pub(crate) const FLOOD_WAIT: ProtocolError = ProtocolError::FloodWait {
+    seconds: 1,
+    premium: false,
+};
 
 #[derive(Debug, Default)]
 pub(crate) struct AdversarialMock {
     pub payload: Vec<u8>,
-    pub cdn_calls: AtomicUsize,
-    pub cdn_flood_dc: MutexFloodMode,
 
     // fault counters (first call returns FloodWait(1), subsequent calls succeed)
     pub resolve_peer_calls: AtomicUsize,
@@ -35,6 +38,7 @@ pub(crate) struct AdversarialMock {
     // fault injection queues
     pub disable_cdn_redirect: bool,
     pub acquire_lane_errors: TokioMutex<Vec<ProtocolError>>,
+    pub cdn_errors: TokioMutex<Vec<ProtocolError>>,
     pub get_file_errors: TokioMutex<Vec<ProtocolError>>,
     pub refresh_file_ref_errors: TokioMutex<Vec<ProtocolError>>,
     pub refresh_file_ref_calls: AtomicUsize,
@@ -45,19 +49,25 @@ pub(crate) struct AdversarialMock {
     pub resolve_peer_targets: TokioMutex<Vec<LinkTarget>>,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) enum MutexFloodMode {
-    #[default]
-    None,
-    /// `get_cdn_file_chunk` emits `DcFloodWait { dc_id: 203 }` once.
-    CdnDc203Tagged,
-    /// `get_cdn_file_chunk` emits plain `FloodWait` once (simulating non-tagged MediaPool).
-    CdnPlainFlood,
-    /// `get_cdn_file_chunk` emits `DcFloodWait { dc_id: 2 }` once (master DC hashes/reupload).
-    MasterDc2Tagged,
+pub(crate) fn dc_flood_wait(dc_id: i32) -> ProtocolError {
+    ProtocolError::DcFloodWait {
+        dc_id,
+        seconds: 1,
+        premium: false,
+    }
 }
 
 impl AdversarialMock {
+    pub(crate) fn document(id: i64) -> FileLocation {
+        FileLocation::Document {
+            dc_id: 2,
+            id,
+            access_hash: 555_555,
+            file_reference: vec![1, 2, 3],
+            thumb_size: None,
+        }
+    }
+
     pub(crate) fn channel_peer() -> ProtoPeerRef {
         ProtoPeerRef {
             id: 2001,
@@ -88,13 +98,7 @@ impl AdversarialMock {
                 file_name: Some(format!("file_{id}.bin")),
                 mime_type: Some("application/octet-stream".to_string()),
                 size: Some(self.payload.len() as u64),
-                location: FileLocation::Document {
-                    dc_id: 2,
-                    id: 9900 + i64::from(id),
-                    access_hash: 555_555,
-                    file_reference: vec![1, 2, 3],
-                    thumb_size: None,
-                },
+                location: Self::document(9900 + i64::from(id)),
                 origin: OriginRef::Message {
                     peer: peer.clone(),
                     message_id: id,
@@ -135,10 +139,7 @@ impl InMemHooks for AdversarialMock {
         self.resolve_peer_targets.lock().await.push(target.clone());
         let call_idx = self.resolve_peer_calls.fetch_add(1, Ordering::AcqRel);
         if !self.skip_initial_faults && call_idx == 0 {
-            return Some(Err(ProtocolError::FloodWait {
-                seconds: 1,
-                premium: false,
-            }));
+            return Some(Err(FLOOD_WAIT));
         }
         if let Some(err) = AdversarialMock::pop_error(&self.resolve_peer_errors).await {
             return Some(Err(err));
@@ -156,10 +157,7 @@ impl InMemHooks for AdversarialMock {
     ) -> Option<Result<Vec<MessageSummary>, ProtocolError>> {
         if !self.skip_initial_faults && self.get_messages_calls.fetch_add(1, Ordering::AcqRel) == 0
         {
-            return Some(Err(ProtocolError::FloodWait {
-                seconds: 1,
-                premium: false,
-            }));
+            return Some(Err(FLOOD_WAIT));
         }
         Some(Ok(ids
             .iter()
@@ -173,10 +171,7 @@ impl InMemHooks for AdversarialMock {
         query: &HistoryQuery,
     ) -> Option<Result<Vec<MessageSummary>, ProtocolError>> {
         if self.get_history_calls.fetch_add(1, Ordering::AcqRel) == 0 {
-            return Some(Err(ProtocolError::FloodWait {
-                seconds: 1,
-                premium: false,
-            }));
+            return Some(Err(FLOOD_WAIT));
         }
         Some(if query.offset_id == 0 {
             Ok(vec![self.sample_message(peer, 11)])
@@ -192,10 +187,7 @@ impl InMemHooks for AdversarialMock {
         query: &HistoryQuery,
     ) -> Option<Result<Vec<MessageSummary>, ProtocolError>> {
         if self.get_replies_calls.fetch_add(1, Ordering::AcqRel) == 0 {
-            return Some(Err(ProtocolError::FloodWait {
-                seconds: 1,
-                premium: false,
-            }));
+            return Some(Err(FLOOD_WAIT));
         }
         Some(if query.offset_id == 0 {
             Ok(vec![self.sample_message(peer, 21)])
@@ -209,10 +201,7 @@ impl InMemHooks for AdversarialMock {
         _peer: &ProtoPeerRef,
     ) -> Option<Result<Option<ProtoPeerRef>, ProtocolError>> {
         if self.get_linked_chat_calls.fetch_add(1, Ordering::AcqRel) == 0 {
-            return Some(Err(ProtocolError::FloodWait {
-                seconds: 1,
-                premium: false,
-            }));
+            return Some(Err(FLOOD_WAIT));
         }
         Some(Ok(Some(AdversarialMock::linked_peer())))
     }
@@ -254,10 +243,7 @@ impl InMemHooks for AdversarialMock {
     async fn on_list_dialogs(&self) -> Option<Result<Vec<DialogSummary>, ProtocolError>> {
         if !self.skip_initial_faults && self.list_dialogs_calls.fetch_add(1, Ordering::AcqRel) == 0
         {
-            return Some(Err(ProtocolError::FloodWait {
-                seconds: 1,
-                premium: false,
-            }));
+            return Some(Err(FLOOD_WAIT));
         }
         Some(Ok(vec![DialogSummary {
             peer: AdversarialMock::channel_peer(),
@@ -275,10 +261,7 @@ impl InMemHooks for AdversarialMock {
         _peer: &ProtoPeerRef,
     ) -> Option<Result<Vec<ForumTopicSummary>, ProtocolError>> {
         if self.list_topics_calls.fetch_add(1, Ordering::AcqRel) == 0 {
-            return Some(Err(ProtocolError::FloodWait {
-                seconds: 1,
-                premium: false,
-            }));
+            return Some(Err(FLOOD_WAIT));
         }
         Some(Ok(vec![ForumTopicSummary {
             id: 1,
@@ -292,10 +275,7 @@ impl InMemHooks for AdversarialMock {
         filter: &ParticipantFilter,
     ) -> Option<Result<Vec<UserSummary>, ProtocolError>> {
         if self.list_participants_calls.fetch_add(1, Ordering::AcqRel) == 0 {
-            return Some(Err(ProtocolError::FloodWait {
-                seconds: 1,
-                premium: false,
-            }));
+            return Some(Err(FLOOD_WAIT));
         }
         if matches!(filter, ParticipantFilter::Kicked { .. }) {
             return Some(Err(ProtocolError::PermissionDenied(
@@ -357,20 +337,12 @@ impl InMemHooks for AdversarialMock {
                 takeout_id,
             }))));
         }
-        let start = offset as usize;
-        if start >= self.payload.len() {
-            return Some(Ok(DownloadChunk {
-                offset,
-                bytes: Vec::new(),
-                mtime: 1_700_000_000,
-            }));
-        }
-        let end = (start + limit as usize).min(self.payload.len());
-        Some(Ok(DownloadChunk {
+        Some(Ok(payload_chunk(
+            &self.payload,
             offset,
-            bytes: self.payload[start..end].to_vec(),
-            mtime: 1_700_000_000,
-        }))
+            limit,
+            1_700_000_000,
+        )))
     }
 
     async fn on_get_cdn_file_chunk(
@@ -381,38 +353,10 @@ impl InMemHooks for AdversarialMock {
         limit: i32,
         _precise: bool,
     ) -> Option<Result<DownloadChunk, ProtocolError>> {
-        if self.cdn_calls.fetch_add(1, Ordering::AcqRel) == 0 {
-            match self.cdn_flood_dc {
-                MutexFloodMode::None => {}
-                MutexFloodMode::CdnDc203Tagged => {
-                    return Some(Err(ProtocolError::DcFloodWait {
-                        dc_id: 203,
-                        seconds: 1,
-                        premium: false,
-                    }));
-                }
-                MutexFloodMode::CdnPlainFlood => {
-                    return Some(Err(ProtocolError::FloodWait {
-                        seconds: 1,
-                        premium: false,
-                    }));
-                }
-                MutexFloodMode::MasterDc2Tagged => {
-                    return Some(Err(ProtocolError::DcFloodWait {
-                        dc_id: 2,
-                        seconds: 1,
-                        premium: false,
-                    }));
-                }
-            }
+        if let Some(err) = Self::pop_error(&self.cdn_errors).await {
+            return Some(Err(err));
         }
-        let start = offset as usize;
-        let end = (start + limit as usize).min(self.payload.len());
-        Some(Ok(DownloadChunk {
-            offset,
-            bytes: self.payload[start..end].to_vec(),
-            mtime: 0,
-        }))
+        Some(Ok(payload_chunk(&self.payload, offset, limit, 0)))
     }
 }
 

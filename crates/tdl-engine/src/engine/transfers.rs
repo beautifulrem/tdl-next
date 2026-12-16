@@ -573,74 +573,39 @@ impl EngineHandle {
         pause_on_cancel: bool,
         held_keys: &[DestCollisionKey],
     ) -> Result<ClaimPhase, EngineError> {
-        match phase {
-            ClaimPhase::Unclaimed | ClaimPhase::Settled(TransferState::Completed) => Ok(phase),
+        let from = match phase {
             ClaimPhase::Settled(TransferState::Canceled) => {
-                if let Some(t) = self.inner.storage.get_task(task_id).await?
-                    && t.state == TransferState::Canceled
-                {
-                    self.discard_staging(&t, held_keys).await;
+                if let Some(task) = self.inner.storage.get_task(task_id).await? {
+                    self.discard_canceled_staging(&task, held_keys).await;
                 }
-                Ok(phase)
+                return Ok(phase);
             }
-            ClaimPhase::Settled(settled) => {
-                if !forced {
-                    return Ok(phase);
-                }
-                let via: &[TransferState] = if settled == TransferState::Failed {
-                    &[TransferState::Queued]
-                } else {
-                    &[]
-                };
-                if let TaskStateUpdateOutcome::Updated(updated) = self
-                    .inner
-                    .kernel
-                    .persist_transition_if(
-                        task_id,
-                        settled,
-                        via,
-                        TransferState::Canceled,
-                        Some("canceled".into()),
-                        None,
-                    )
-                    .await?
-                {
-                    self.discard_staging(&updated, held_keys).await;
-                    return Ok(ClaimPhase::Settled(TransferState::Canceled));
-                }
-                Ok(phase)
+            ClaimPhase::Settled(state @ (TransferState::Paused | TransferState::Failed))
+                if forced =>
+            {
+                state
             }
-            ClaimPhase::Active => {
-                let Some(t) = self.inner.storage.get_task(task_id).await? else {
+            ClaimPhase::Active if forced || is_canceled_err => {
+                let Some(task) = self.inner.storage.get_task(task_id).await? else {
                     return Ok(phase);
                 };
-                if !t.state.is_active() {
+                if !task.state.is_active() {
                     return Ok(phase);
                 }
-                let (target, reason) = if forced {
-                    (TransferState::Canceled, "canceled")
-                } else if is_canceled_err {
-                    if pause_on_cancel {
-                        (TransferState::Paused, "paused by cancellation")
-                    } else {
-                        (TransferState::Canceled, "canceled")
-                    }
-                } else {
-                    return Ok(phase);
-                };
-                if let TaskStateUpdateOutcome::Updated(updated) = self
-                    .inner
-                    .kernel
-                    .persist_transition_if(task_id, t.state, &[], target, Some(reason.into()), None)
-                    .await?
-                {
-                    if target == TransferState::Canceled {
-                        self.discard_staging(&updated, held_keys).await;
-                    }
-                    return Ok(ClaimPhase::Settled(target));
-                }
-                Ok(phase)
+                task.state
             }
-        }
+            _ => return Ok(phase),
+        };
+        let (target, reason) = crate::scheduler::cancellation_target(pause_on_cancel);
+        let outcome = self
+            .inner
+            .kernel
+            .persist_transition_if(task_id, from, target, Some(reason.into()))
+            .await?;
+        let TaskStateUpdateOutcome::Updated(updated) = outcome else {
+            return Ok(phase);
+        };
+        self.discard_canceled_staging(&updated, held_keys).await;
+        Ok(ClaimPhase::Settled(target))
     }
 }

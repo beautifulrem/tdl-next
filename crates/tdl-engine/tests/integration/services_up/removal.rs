@@ -95,17 +95,12 @@ async fn up_continues_when_a_removal_journal_needs_manual_recovery() {
 async fn up_remove_keeps_a_shared_thumb_until_a_batch_of_this_run_sends_it() {
     let cluster = MockTelegramCluster::start().await;
     cluster
-        .seed_channel(MockChannelSpec {
-            id: 7601,
-            access_hash: 760_111,
-            title: "Up Skip".into(),
-            username: Some("upskip7601".into()),
-            broadcast: false,
-            megagroup: true,
-            forum: false,
-            noforwards: false,
-            photo_id: None,
-        })
+        .seed_channel(MockChannelSpec::megagroup(
+            7601,
+            760_111,
+            "Up Skip",
+            Some("upskip7601"),
+        ))
         .await;
     let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
     let upload = |dir: std::path::PathBuf, remove: bool| {
@@ -181,17 +176,12 @@ async fn up_remove_keeps_a_shared_thumb_until_a_batch_of_this_run_sends_it() {
 async fn photo_upload_with_rm_ignores_and_preserves_sibling_thumb() {
     let cluster = MockTelegramCluster::start().await;
     cluster
-        .seed_channel(MockChannelSpec {
-            id: 5201,
-            access_hash: 6201,
-            title: "Photo Thumb Channel".into(),
-            username: Some("photothumb".into()),
-            broadcast: true,
-            megagroup: false,
-            forum: false,
-            noforwards: false,
-            photo_id: None,
-        })
+        .seed_channel(MockChannelSpec::broadcast(
+            5201,
+            6201,
+            "Photo Thumb Channel",
+            Some("photothumb"),
+        ))
         .await;
     let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
 

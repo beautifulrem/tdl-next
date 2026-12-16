@@ -2,6 +2,62 @@ use super::*;
 use crate::disk::resolve_download_paths;
 use tdl_core::TransferId;
 
+#[test]
+fn final_stream_header_distinguishes_empty_input_from_a_short_read() {
+    let mut file = tempfile::tempfile().expect("file");
+    let mut tracker = HeaderTracker::new(0);
+    assert_eq!(
+        tracker
+            .reconfigure_from_file(&mut file, "stream", 0)
+            .expect("empty"),
+        None
+    );
+    assert!(
+        tracker
+            .reconfigure_from_file(&mut file, "stream", 1)
+            .is_err()
+    );
+    assert_eq!(tracker.header_len, 0);
+    file.set_len(1).expect("extend");
+    assert_eq!(
+        tracker
+            .reconfigure_from_file(&mut file, "stream", 1)
+            .expect("header"),
+        Some(compute_part_header_crc32(&[0])),
+    );
+}
+
+#[tokio::test]
+async fn finalize_waits_for_writer_exit_even_when_the_reply_is_lost() {
+    let (tx, mut rx) = mpsc::channel(1);
+    let (dropped, reply_lost) = oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let join = std::thread::spawn(move || {
+        drop(rx.blocking_recv().expect("finalize request"));
+        dropped.send(()).expect("notify test");
+        wait.recv_timeout(Duration::from_secs(5))
+            .expect("release writer");
+    });
+    let writer = BoundedDiskWriter {
+        tx,
+        join,
+        bytes_sem: Arc::new(Semaphore::new(1)),
+        max_buffered_bytes: 1,
+    };
+    let mut finalize = tokio::spawn(writer.finalize(false, None));
+    reply_lost.await.expect("writer took request");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), &mut finalize)
+            .await
+            .is_err()
+    );
+    release.send(()).expect("release");
+    assert!(matches!(
+        finalize.await.expect("finalize"),
+        Err(EngineError::Io(_))
+    ));
+}
+
 #[tokio::test]
 async fn oversized_disk_capacities_are_rejected_before_staging() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -29,6 +85,33 @@ async fn oversized_disk_capacities_are_rejected_before_staging() {
         assert!(matches!(err, EngineError::InvalidInput(message) if message.contains(name)));
         assert!(!paths.part_path.as_path().exists());
     }
+}
+
+#[tokio::test]
+async fn cancel_before_publication_preserves_existing_file_and_staged_bytes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = resolve_download_paths(dir.path(), Path::new("out.bin"), TransferId::new(), false)
+        .expect("paths");
+    std::fs::write(paths.final_path.as_path(), b"old").expect("original");
+    let writer = BoundedDiskWriter::open(paths.clone(), 3, false, &DiskIoConfig::default())
+        .await
+        .expect("open");
+    writer
+        .write_chunk(0, Bytes::from_static(b"new"))
+        .await
+        .expect("write");
+    let cancel = crate::CancelToken::new();
+    cancel.cancel();
+    let result = writer.finalize_to(true, None, None, Some(cancel)).await;
+    assert!(matches!(result, Err(EngineError::Canceled)), "{result:?}");
+    assert_eq!(
+        std::fs::read(paths.final_path.as_path()).expect("original"),
+        b"old"
+    );
+    assert_eq!(
+        std::fs::read(paths.part_path.as_path()).expect("staging"),
+        b"new"
+    );
 }
 
 #[tokio::test]

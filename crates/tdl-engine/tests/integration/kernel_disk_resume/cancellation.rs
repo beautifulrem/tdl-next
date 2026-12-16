@@ -1,12 +1,9 @@
 use super::*;
 
-#[tokio::test]
-#[cfg(unix)]
-async fn cancel_preserves_staging_under_a_replaced_parent() {
-    let tmp = tempdir().expect("tempdir");
+async fn idle_engine(tmp: &tempfile::TempDir) -> EngineHandle {
     let data_dir = tmp.path().join("state");
     let backend = Arc::new(tdl_testkit::InMemBackend::new(1));
-    let engine = open_engine(
+    open_engine(
         &data_dir,
         EngineConfig::from_app_config(AppConfig {
             data_dir: data_dir.clone(),
@@ -15,7 +12,14 @@ async fn cancel_preserves_staging_under_a_replaced_parent() {
         .expect("cfg"),
         &backend,
     )
-    .await;
+    .await
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn cancel_preserves_staging_under_a_replaced_parent() {
+    let tmp = tempdir().expect("tempdir");
+    let engine = idle_engine(&tmp).await;
     let mut task = TransferTask::new(Namespace::default(), TransferKind::Download, 4096, 100);
     let paths = tdl_engine::resolve_download_paths(
         tmp.path(),
@@ -48,18 +52,7 @@ async fn cancel_preserves_staging_under_a_replaced_parent() {
 #[tokio::test]
 async fn cancel_task_cancels_idle_failed_task_and_cleans_staging() {
     let tmp = tempdir().expect("tempdir");
-    let data_dir = tmp.path().join("state");
-    let backend = Arc::new(tdl_testkit::InMemBackend::new(1));
-    let engine = open_engine(
-        &data_dir,
-        EngineConfig::from_app_config(AppConfig {
-            data_dir: data_dir.clone(),
-            ..AppConfig::default()
-        })
-        .expect("cfg"),
-        &backend,
-    )
-    .await;
+    let engine = idle_engine(&tmp).await;
 
     let mut task = TransferTask::new(Namespace::default(), TransferKind::Download, 8192, 100);
     let paths = tdl_engine::resolve_download_paths(
@@ -95,6 +88,59 @@ async fn cancel_task_cancels_idle_failed_task_and_cleans_staging() {
 }
 
 #[tokio::test]
+async fn idle_cancel_cleans_the_staging_path_committed_with_the_transition() {
+    let tmp = tempdir().expect("tempdir");
+    let engine = idle_engine(&tmp).await;
+    let mut task = TransferTask::new(Namespace::default(), TransferKind::Download, 4096, 100);
+    let stage = |dir: &str| {
+        let paths = tdl_engine::resolve_download_paths(
+            &tmp.path().join(dir),
+            std::path::Path::new("out.bin"),
+            task.id,
+            true,
+        )
+        .expect("paths");
+        let part = paths.part_path.as_path().to_owned();
+        std::fs::write(&part, dir).expect("write partial");
+        (paths.final_path.as_path().to_owned(), part)
+    };
+    let (dest, old) = stage("old");
+    let (new_dest, current) = stage("current");
+    task.state = TransferState::Paused;
+    task.destination = Some(dest);
+    task.staging_path = Some(old.clone());
+    engine.storage().upsert_task(&task).await.expect("seed");
+
+    // Another writer changes paths without changing the state. WAL readers
+    // still see "old" while the conditional cancel waits for the write lock.
+    let mut db = rusqlite::Connection::open(engine.storage().db_path()).expect("database");
+    let tx = db.transaction().expect("transaction");
+    tx.execute(
+        "UPDATE tasks SET destination=?1, staging_path=?2 WHERE id=?3",
+        rusqlite::params![
+            tdl_storage::encode_path(&new_dest),
+            tdl_storage::encode_path(&current),
+            task.id.to_string()
+        ],
+    )
+    .expect("move staged task");
+    let mut cancel = Box::pin(engine.cancel_task(task.id));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut cancel)
+            .await
+            .is_err()
+    );
+    tx.commit().expect("commit new paths");
+    cancel.await.expect("cancel");
+    assert_eq!(std::fs::read(&old).expect("old path must remain"), b"old");
+    assert!(
+        !current.exists(),
+        "canceled task's current file should be removed"
+    );
+    engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
 async fn resume_task_rejects_active_tasks_and_preserves_completion() {
     let cluster = MockTelegramCluster::start().await;
     let payload = vec![0x6a; 16 * 1024];
@@ -111,28 +157,8 @@ async fn resume_task_rejects_active_tasks_and_preserves_completion() {
         true,
         true,
     );
-    let mut events = engine.subscribe();
     let mut running = Box::pin(engine.run_download(req, engine.cancel_token()));
-    let entered_running = async {
-        loop {
-            if matches!(
-                events.recv().await.expect("engine event"),
-                EngineEvent::TaskStateChanged {
-                    task_id,
-                    to: TransferState::Running,
-                    ..
-                } if task_id == id
-            ) {
-                break;
-            }
-        }
-    };
-    tokio::select! {
-        res = &mut running => panic!("download completed before resume check: {res:?}"),
-        res = tokio::time::timeout(Duration::from_secs(10), entered_running) => {
-            res.expect("download entered Running")
-        }
-    }
+    events::wait_for_running(&engine, id, &mut running).await;
 
     let err = engine
         .resume_task(id)
@@ -329,53 +355,20 @@ async fn pre_canceled_run_download_returns_canceled_without_creating_dir_or_coll
 
     // 2) Pre-canceled download sharing an active `task_id` must return Canceled, not InvalidInput.
     let active_id = TransferId::new();
-    let mut events = engine.subscribe();
-    let mut running = Box::pin(engine.run_download(
-        download_request_for_file(
-            Some(active_id),
-            tmp.path().to_path_buf(),
-            "live.bin",
-            payload.len() as u64,
-            loc.clone(),
-            true,
-            true,
-        ),
-        engine.cancel_token(),
-    ));
-    let entered_running = async {
-        loop {
-            if matches!(
-                events.recv().await.expect("event"),
-                EngineEvent::TaskStateChanged {
-                    task_id,
-                    to: TransferState::Running,
-                    ..
-                } if task_id == active_id
-            ) {
-                break;
-            }
-        }
-    };
-    tokio::select! {
-        res = &mut running => panic!("download finished before overlap check: {res:?}"),
-        res = tokio::time::timeout(Duration::from_secs(10), entered_running) => {
-            res.expect("entered Running")
-        }
-    }
+    let req = download_request_for_file(
+        Some(active_id),
+        tmp.path().to_path_buf(),
+        "live.bin",
+        payload.len() as u64,
+        loc,
+        true,
+        true,
+    );
+    let mut running = Box::pin(engine.run_download(req.clone(), engine.cancel_token()));
+    events::wait_for_running(&engine, active_id, &mut running).await;
 
     let overlap_err = engine
-        .run_download(
-            download_request_for_file(
-                Some(active_id),
-                tmp.path().to_path_buf(),
-                "live.bin",
-                payload.len() as u64,
-                loc,
-                true,
-                true,
-            ),
-            pre_cancel,
-        )
+        .run_download(req, pre_cancel)
         .await
         .expect_err("pre-canceled overlap must return Canceled");
     assert!(
@@ -494,15 +487,8 @@ async fn persisted_active_task_is_rejected_without_unlinking_part_or_mutating_st
         let err = engine
             .run_upload(
                 KernelUploadRequest {
-                    task_id: Some(up_id),
-                    namespace: Namespace::default(),
-                    source_path: src_path.clone(),
-                    upload_name: "up.bin".into(),
-                    mime_type: "application/octet-stream".into(),
-                    is_photo: false,
-                    caption: String::new(),
                     restart,
-                    pause_on_cancel: true,
+                    ..upload_request(Some(up_id), src_path.clone(), "up.bin")
                 },
                 engine.cancel_token(),
             )
@@ -538,42 +524,29 @@ async fn pause_task_pauses_running_transfer_even_when_pause_on_cancel_is_false()
             f.upload_delay = Some(Duration::from_millis(80));
         })
         .await;
-    let (tmp, engine, backend) = setup_engine(
-        &cluster,
-        AppConfig {
-            threads: 1,
-            ..AppConfig::default()
-        },
-    )
-    .await;
+    let (tmp, engine, backend) = setup_engine(&cluster, crate::common::single_worker()).await;
 
     // 1. Download with `pause_on_cancel: false` paused via `pause_task` must settle to Paused
     //    and preserve `.part` so it can be resumed.
     let dl_id = TransferId::new();
     let dl_dir = tmp.path().join("pause_dl");
     std::fs::create_dir_all(&dl_dir).expect("mkdir");
-    let mut dl_req = download_request_for_file(
+    let dl_req = download_request_for_file(
         Some(dl_id),
-        dl_dir.clone(),
+        dl_dir,
         "keep_part.bin",
         payload.len() as u64,
         loc,
         true,
         false,
     );
-    dl_req.pause_on_cancel = false;
 
-    let mut rx = engine.subscribe();
+    let progress = events::first_progress(engine.subscribe(), dl_id);
     let dl_handle = tokio::spawn({
         let eng = engine.clone();
         async move { eng.run_download(dl_req, eng.cancel_token()).await }
     });
-    while let Ok(ev) = rx.recv().await {
-        if matches!(ev, EngineEvent::TransferProgress(ref p) if p.task_id == dl_id && p.bytes_done > 0)
-        {
-            break;
-        }
-    }
+    progress.await;
     engine.pause_task(dl_id).await.expect("pause download");
     assert!(matches!(
         dl_handle.await.expect("join dl"),
@@ -599,26 +572,15 @@ async fn pause_task_pauses_running_transfer_even_when_pause_on_cancel_is_false()
     let src_path = tmp.path().join("keep_upload.bin");
     std::fs::write(&src_path, &payload).expect("write src");
     let up_req = KernelUploadRequest {
-        task_id: Some(up_id),
-        namespace: Namespace::default(),
-        source_path: src_path,
-        upload_name: "keep_upload.bin".into(),
-        mime_type: "application/octet-stream".into(),
-        is_photo: false,
-        caption: String::new(),
-        restart: false,
         pause_on_cancel: false,
+        ..upload_request(Some(up_id), src_path, "keep_upload.bin")
     };
+    let progress = events::first_progress(engine.subscribe(), up_id);
     let up_handle = tokio::spawn({
         let eng = engine.clone();
         async move { eng.run_upload(up_req, eng.cancel_token()).await }
     });
-    while let Ok(ev) = rx.recv().await {
-        if matches!(ev, EngineEvent::TransferProgress(ref p) if p.task_id == up_id && p.bytes_done > 0)
-        {
-            break;
-        }
-    }
+    progress.await;
     engine.pause_task(up_id).await.expect("pause upload");
     assert!(matches!(
         up_handle.await.expect("join up"),

@@ -20,7 +20,7 @@ use tokio::task::JoinSet;
 
 use crate::common::{
     download_request_for_file, open_engine, open_engine_in_dir, open_engine_with_config_in_dir,
-    setup_engine, spawn_cancel_after_bytes,
+    setup_engine, spawn_cancel_after_bytes, upload_request,
 };
 
 #[tokio::test]
@@ -42,15 +42,8 @@ async fn crash_resume_part_header_crc32_mismatch_and_mtime() {
 
     // Phase 1: Start download with threads=1 and cancel mid-transfer after >=1 chunk finishes.
     {
-        let (engine, backend) = open_engine_in_dir(
-            &cluster,
-            &data_dir,
-            AppConfig {
-                threads: 1,
-                ..AppConfig::default()
-            },
-        )
-        .await;
+        let (engine, backend) =
+            open_engine_in_dir(&cluster, &data_dir, crate::common::single_worker()).await;
 
         let cancel = engine.cancel_token();
         spawn_cancel_after_bytes(&engine, task_id, 524_288, cancel.clone());
@@ -196,98 +189,6 @@ async fn crash_resume_part_header_crc32_mismatch_and_mtime() {
 }
 
 #[tokio::test]
-async fn resuming_upload_with_a_different_path_sends_every_part() {
-    check_discarded_upload_state("original.bin", true).await;
-}
-
-#[tokio::test]
-async fn resuming_a_legacy_upload_without_a_source_digest_sends_every_part() {
-    check_discarded_upload_state("replacement.bin", false).await;
-}
-
-async fn check_discarded_upload_state(saved_name: &str, has_digest: bool) {
-    use tdl_core::{TransferKind, TransferTask};
-
-    let cluster = MockTelegramCluster::start().await;
-    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
-    let replacement = tmp.path().join("replacement.bin");
-    let payload = vec![0x94; 1_048_576];
-    std::fs::write(&replacement, &payload).expect("write source");
-    let mut task = TransferTask::new(
-        Namespace::default(),
-        TransferKind::Upload,
-        payload.len() as u64,
-        100,
-    );
-    task.destination = Some(tmp.path().join(saved_name));
-    task.bitmap.mark_range_done(0, 524_288);
-    engine
-        .storage()
-        .upsert_task(&task)
-        .await
-        .expect("upsert task");
-    let mtime_secs = std::fs::metadata(&replacement)
-        .expect("metadata")
-        .modified()
-        .expect("mtime")
-        .duration_since(UNIX_EPOCH)
-        .expect("after epoch")
-        .as_secs();
-    let mut resume_state =
-        serde_json::json!({ "file_id": 42, "part_size": 524_288, "mtime_secs": mtime_secs });
-    if has_digest {
-        let mut digest = Sha256::new();
-        for part in payload.chunks(524_288) {
-            digest.update(Sha256::digest(part));
-        }
-        resume_state["parts_sha256"] = serde_json::json!(digest.finalize().to_vec());
-    }
-    engine
-        .storage()
-        .save_app_metadata(
-            &format!("upload_state:{}", task.id),
-            &resume_state.to_string(),
-            101,
-        )
-        .await
-        .expect("save resume state");
-    let uploaded = engine
-        .run_upload(
-            KernelUploadRequest {
-                task_id: Some(task.id),
-                namespace: Namespace::default(),
-                source_path: replacement.clone(),
-                upload_name: "replacement.bin".into(),
-                mime_type: "application/octet-stream".into(),
-                is_photo: false,
-                caption: String::new(),
-                restart: false,
-                pause_on_cancel: true,
-            },
-            engine.cancel_token(),
-        )
-        .await
-        .expect("upload replacement");
-    let (data, _) = cluster
-        .get_uploaded_file(uploaded.descriptor.file_id)
-        .await
-        .expect("uploaded source");
-    assert_eq!(data.len(), payload.len());
-    assert_eq!(data, payload);
-    assert_eq!(
-        engine
-            .get_task(task.id)
-            .await
-            .expect("load task")
-            .expect("task")
-            .destination,
-        Some(replacement)
-    );
-    engine.shutdown().await.expect("shutdown");
-    backend.shutdown().await;
-}
-
-#[tokio::test]
 async fn paused_upload_reports_a_part_queued_during_a_flood_transition() {
     check_paused_chunk_progress(TransferKind::Upload).await;
 }
@@ -378,17 +279,7 @@ async fn check_paused_chunk_progress(kind: TransferKind) {
         }
         let source = tmp.path().join("parts.bin");
         std::fs::write(&source, bytes.as_slice()).expect("source");
-        let req = KernelUploadRequest {
-            task_id: Some(id),
-            namespace: Namespace::default(),
-            source_path: source,
-            upload_name: "parts.bin".into(),
-            mime_type: "application/octet-stream".into(),
-            is_photo: false,
-            caption: String::new(),
-            restart: false,
-            pause_on_cancel: true,
-        };
+        let req = upload_request(Some(id), source, "parts.bin");
         engine.run_upload(req, cancel.clone()).await.map(drop)
     });
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -442,252 +333,6 @@ async fn check_paused_chunk_progress(kind: TransferKind) {
 }
 
 #[tokio::test]
-async fn restarted_upload_failed_on_first_part_has_fresh_progress() {
-    let cluster = MockTelegramCluster::start().await;
-    let tmp = tempdir().expect("tempdir");
-    let data_dir = tmp.path().join("state");
-    let cfg = EngineConfig {
-        app: AppConfig {
-            data_dir: data_dir.clone(),
-            threads: 1,
-            ..AppConfig::default()
-        },
-        max_chunk_retries: 0,
-        ..EngineConfig::default()
-    };
-    let (engine, backend) = open_engine_with_config_in_dir(&cluster, &data_dir, cfg).await;
-    let path = tmp.path().join("restart.bin");
-    let id = TransferId::new();
-    let mut req = KernelUploadRequest {
-        task_id: Some(id),
-        namespace: Namespace::default(),
-        source_path: path.clone(),
-        upload_name: "restart.bin".into(),
-        mime_type: "application/octet-stream".into(),
-        is_photo: false,
-        caption: String::new(),
-        restart: false,
-        pause_on_cancel: true,
-    };
-    std::fs::write(&path, [1; 4096]).expect("first upload");
-    engine
-        .run_upload(req.clone(), engine.cancel_token())
-        .await
-        .expect("complete first attempt");
-    std::fs::write(&path, [2; 8192]).expect("replacement source");
-    cluster
-        .faults
-        .update(|f| f.drop_tcp_after_save_part_requests = Some(0))
-        .await;
-    req.restart = true;
-    engine
-        .run_upload(req, engine.cancel_token())
-        .await
-        .expect_err("first chunk must fail");
-    let task = engine.get_task(id).await.expect("read").expect("task");
-    assert_eq!(task.state, TransferState::Failed);
-    let live = engine
-        .snapshot()
-        .await
-        .tasks
-        .into_iter()
-        .find(|s| s.task_id == id)
-        .expect("snapshot");
-    assert_eq!(live.state, task.state);
-    assert_eq!((live.bytes_done, live.total_bytes), (0, 8192));
-    assert_eq!(live.chunks_done, 0);
-    engine.shutdown().await.expect("shutdown");
-    backend.shutdown().await;
-}
-
-#[tokio::test]
-async fn resuming_upload_restarts_after_same_second_source_change() {
-    check_upload_source_replacement(900, 2 * 524_288).await;
-}
-
-#[tokio::test]
-async fn resuming_upload_restarts_when_replacement_preserves_the_exact_timestamp() {
-    check_upload_source_replacement(100, 2 * 524_288).await;
-    check_upload_source_replacement(100, 11 * 1024 * 1024).await;
-}
-
-async fn check_upload_source_replacement(new_millis: u64, size: usize) {
-    let cluster = MockTelegramCluster::start().await;
-    let tmp = tempdir().expect("tempdir");
-    let data_dir = tmp.path().join("state");
-    let cfg = EngineConfig {
-        app: AppConfig {
-            data_dir: data_dir.clone(),
-            threads: 1,
-            ..AppConfig::default()
-        },
-        max_chunk_retries: 0,
-        ..EngineConfig::default()
-    };
-    let (engine, backend) = open_engine_with_config_in_dir(&cluster, &data_dir, cfg).await;
-    let path = tmp.path().join("same-second.bin");
-    let write_source = |payload: &[u8], millis| {
-        let mut file = std::fs::File::create(&path).expect("open source for writing");
-        file.write_all(payload).expect("write source");
-        let mtime = UNIX_EPOCH + Duration::from_secs(1_700_000_000) + Duration::from_millis(millis);
-        file.set_times(std::fs::FileTimes::new().set_modified(mtime))
-            .expect("set source mtime");
-        file.metadata()
-            .expect("source metadata")
-            .modified()
-            .expect("source mtime")
-            .duration_since(UNIX_EPOCH)
-            .expect("after epoch")
-    };
-    let old = vec![0x21; size];
-    let new = vec![0x79; old.len()];
-    let old_time = write_source(&old, 100);
-    let task_id = TransferId::new();
-    let req = KernelUploadRequest {
-        task_id: Some(task_id),
-        namespace: Namespace::default(),
-        source_path: path.clone(),
-        upload_name: "same-second.bin".into(),
-        mime_type: "application/octet-stream".into(),
-        is_photo: false,
-        caption: String::new(),
-        restart: false,
-        pause_on_cancel: true,
-    };
-    cluster
-        .faults
-        .update(|f| f.drop_tcp_after_save_part_requests = Some(1))
-        .await;
-    let err = engine
-        .run_upload(req.clone(), engine.cancel_token())
-        .await
-        .expect_err("interrupt upload");
-    assert!(matches!(err, EngineError::Protocol(_)));
-    let task = engine
-        .get_task(task_id)
-        .await
-        .expect("load task")
-        .expect("persisted task");
-    assert_eq!(task.bitmap.completed_bytes(), 524_288);
-    let new_time = write_source(&new, new_millis);
-    assert_eq!(old_time.as_secs(), new_time.as_secs());
-    assert_eq!(old_time == new_time, new_millis == 100);
-    let uploaded = engine
-        .run_upload(req, engine.cancel_token())
-        .await
-        .expect("upload edited source");
-    let (payload, _) = cluster
-        .get_uploaded_file(uploaded.descriptor.file_id)
-        .await
-        .expect("uploaded file");
-    assert_eq!(
-        Sha256::digest(payload),
-        Sha256::digest(&new),
-        "old parts must not survive"
-    );
-    engine.shutdown().await.expect("shutdown");
-    backend.shutdown().await;
-}
-
-#[tokio::test]
-async fn upload_rejects_source_edited_during_transfer() {
-    struct EditOnFirstLane {
-        path: PathBuf,
-        edited: AtomicBool,
-    }
-
-    #[async_trait]
-    impl InMemHooks for EditOnFirstLane {
-        async fn on_acquire_lane(&self, _dc_id: i32) -> Option<Result<LaneLease, ProtocolError>> {
-            if !self.edited.swap(true, Ordering::AcqRel) {
-                let mut file = std::fs::File::create(&self.path).expect("open source for editing");
-                file.write_all(b"replacement").expect("replace contents");
-                file.set_times(
-                    std::fs::FileTimes::new()
-                        .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_002)),
-                )
-                .expect("set modified time");
-            }
-            None
-        }
-    }
-
-    let tmp = tempdir().expect("tempdir");
-    let data_dir = tmp.path().join("state");
-    let path = tmp.path().join("source.bin");
-    {
-        let mut file = std::fs::File::create(&path).expect("write initial source");
-        file.write_all(b"old payload")
-            .expect("write initial source");
-        file.set_times(
-            std::fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
-        )
-        .expect("set modified time");
-    }
-    // "old payload" and "replacement" must be equal-length fixtures.
-    assert_eq!(b"old payload".len(), b"replacement".len());
-    let mock = Arc::new(InMemBackend::with_hooks(
-        1,
-        Arc::new(EditOnFirstLane {
-            path: path.clone(),
-            edited: AtomicBool::new(false),
-        }),
-    ));
-    let cfg = EngineConfig {
-        app: AppConfig {
-            data_dir: data_dir.clone(),
-            threads: 1,
-            ..AppConfig::default()
-        },
-        ..EngineConfig::default()
-    };
-    let engine = open_engine(&data_dir, cfg, &mock).await;
-    let task_id = TransferId::new();
-    let req = KernelUploadRequest {
-        task_id: Some(task_id),
-        namespace: Namespace::default(),
-        source_path: path,
-        upload_name: "source.bin".into(),
-        mime_type: "application/octet-stream".into(),
-        is_photo: false,
-        caption: String::new(),
-        restart: false,
-        pause_on_cancel: true,
-    };
-    let err = engine
-        .run_upload(req.clone(), engine.cancel_token())
-        .await
-        .expect_err("must not finalize an upload from a changed file");
-    assert!(
-        matches!(err, EngineError::Integrity(ref msg) if msg.contains("changed during upload")),
-        "got {err:?}"
-    );
-    assert_eq!(
-        engine
-            .get_task(task_id)
-            .await
-            .expect("load task")
-            .expect("task")
-            .state,
-        TransferState::Failed
-    );
-    let retry = engine
-        .run_upload(req, engine.cancel_token())
-        .await
-        .expect("upload replacement");
-    assert_eq!(
-        retry.descriptor.md5_checksum,
-        format!("{:x}", md5::compute(b"replacement"))
-    );
-    assert_eq!(
-        mock.uploaded_parts(),
-        2,
-        "retry must resend the previously recorded part"
-    );
-    engine.shutdown().await.expect("shutdown");
-}
-
-#[tokio::test]
 async fn disk_error_not_swallowed_and_upload_small_and_big() {
     let cluster = MockTelegramCluster::start().await;
     let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
@@ -714,15 +359,8 @@ async fn disk_error_not_swallowed_and_upload_small_and_big() {
     let up_small = engine
         .run_upload(
             KernelUploadRequest {
-                task_id: None,
-                namespace: Namespace::default(),
-                source_path: small_src,
-                upload_name: "small_up.bin".into(),
-                mime_type: "application/octet-stream".into(),
-                is_photo: false,
                 caption: "small".into(),
-                restart: false,
-                pause_on_cancel: true,
+                ..upload_request(None, small_src, "small_up.bin")
             },
             engine.cancel_token(),
         )
@@ -746,15 +384,8 @@ async fn disk_error_not_swallowed_and_upload_small_and_big() {
     let up_big = engine
         .run_upload(
             KernelUploadRequest {
-                task_id: None,
-                namespace: Namespace::default(),
-                source_path: big_src,
-                upload_name: "big_up.bin".into(),
-                mime_type: "application/octet-stream".into(),
-                is_photo: false,
                 caption: "big".into(),
-                restart: false,
-                pause_on_cancel: true,
+                ..upload_request(None, big_src, "big_up.bin")
             },
             engine.cancel_token(),
         )
@@ -883,17 +514,7 @@ async fn bounded_disk_writer_backpressure_and_upload_fault_resume() {
         let (eng1, backend1) = open_engine_with_config_in_dir(&cluster, &data_dir, cfg1).await;
         let err = eng1
             .run_upload(
-                KernelUploadRequest {
-                    task_id: Some(up_id),
-                    namespace: Namespace::default(),
-                    source_path: up_src.clone(),
-                    upload_name: "resume_up.bin".into(),
-                    mime_type: "application/octet-stream".into(),
-                    is_photo: false,
-                    caption: String::new(),
-                    restart: false,
-                    pause_on_cancel: true,
-                },
+                upload_request(Some(up_id), up_src.clone(), "resume_up.bin"),
                 eng1.cancel_token(),
             )
             .await
@@ -923,17 +544,7 @@ async fn bounded_disk_writer_backpressure_and_upload_fault_resume() {
         let (eng2, backend2) = open_engine_in_dir(&cluster, &data_dir, AppConfig::default()).await;
         let up_res = eng2
             .run_upload(
-                KernelUploadRequest {
-                    task_id: Some(up_id),
-                    namespace: Namespace::default(),
-                    source_path: up_src,
-                    upload_name: "resume_up.bin".into(),
-                    mime_type: "application/octet-stream".into(),
-                    is_photo: false,
-                    caption: String::new(),
-                    restart: false,
-                    pause_on_cancel: true,
-                },
+                upload_request(Some(up_id), up_src, "resume_up.bin"),
                 eng2.cancel_token(),
             )
             .await
@@ -1016,4 +627,6 @@ async fn paused_download_does_not_reuse_progress_for_replaced_attachment() {
 
 mod active_transfers;
 mod cancellation;
+mod events;
 mod legacy_staging;
+mod upload;

@@ -3,10 +3,11 @@ pub(crate) mod download_common;
 mod download_known;
 mod download_stream;
 mod resume;
+pub(crate) mod retry;
 mod upload;
 
 pub use resume::plan_gap_chunks;
-pub(crate) use resume::{now_unix_ms, same_download_payload, select_matching_media};
+pub(crate) use resume::select_matching_media;
 pub(crate) use upload::{UploadChecks, select_upload_part_size};
 
 use std::path::PathBuf;
@@ -15,7 +16,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use tdl_core::{MediaDescriptor, Namespace, TransferId, TransferKind, TransferState, TransferTask};
 use tdl_protocol::UploadedFileDescriptor;
-use tdl_storage::{StorageHandle, TaskClaimOutcome, TaskClaimSpec, TaskStateUpdateOutcome};
+use tdl_storage::{
+    StorageHandle, TaskClaimOutcome, TaskClaimPrecondition, TaskClaimSpec, TaskStateUpdateOutcome,
+};
 
 use crate::config::EngineConfig;
 use crate::engine::{ClaimTracker, TaskControl};
@@ -23,6 +26,23 @@ use crate::error::EngineError;
 use crate::events::{EngineEvent, TaskProgressSnapshot};
 use crate::pool::{DcPoolCoordinator, TaskSlotPermit};
 use crate::takeout::TakeoutLease;
+
+/// Transfer rate and ETA excluding bytes that were already present when the transfer
+/// started: `bps` counts only bytes moved since `started_at`, so resumed transfers report
+/// their real rate instead of an inflated average. ETA is `None` once done or when the
+/// rate is zero.
+fn rate_and_eta(
+    bytes_done: u64,
+    resumed_bytes: u64,
+    total_bytes: u64,
+    elapsed_secs: f64,
+) -> (u64, Option<u64>) {
+    let elapsed_secs = elapsed_secs.max(0.001);
+    let newly_transferred = bytes_done.saturating_sub(resumed_bytes);
+    let bps = (newly_transferred as f64 / elapsed_secs) as u64;
+    let eta = (bps > 0 && bytes_done < total_bytes).then(|| (total_bytes - bytes_done) / bps);
+    (bps, eta)
+}
 
 /// Kernel download execution request.
 #[derive(Debug, Clone)]
@@ -95,31 +115,35 @@ impl Drop for ActiveWorkerGuard<'_> {
     }
 }
 
-pub(super) fn validate_existing_for_start(
+/// Validate ownership even on restart, then pin a resume to the row we just read.
+fn claim_precondition(
     existing: Option<&TransferTask>,
     kind: TransferKind,
     namespace: &Namespace,
     restart: bool,
-) -> Result<(), EngineError> {
-    let Some(task) = existing else {
-        return Ok(());
-    };
-    if task.kind != kind || &task.namespace != namespace {
-        return Err(EngineError::InvalidInput(format!(
-            "task {} is not a {kind} task in namespace '{namespace}'",
-            task.id
-        )));
+) -> Result<TaskClaimPrecondition, EngineError> {
+    if let Some(task) = existing {
+        if task.kind != kind || &task.namespace != namespace {
+            return Err(EngineError::InvalidInput(format!(
+                "task {} is not a {kind} task in namespace '{namespace}'",
+                task.id
+            )));
+        }
+        if task.state.is_active() {
+            return Err(EngineError::InvalidInput(format!(
+                "task {} already has an active transfer in progress",
+                task.id
+            )));
+        }
+        if !restart && task.state.is_terminal() {
+            return Err(EngineError::InvalidState(task.id, task.state));
+        }
     }
-    if task.state.is_active() {
-        return Err(EngineError::InvalidInput(format!(
-            "task {} already has an active transfer in progress",
-            task.id
-        )));
-    }
-    if !restart && task.state.is_terminal() {
-        return Err(EngineError::InvalidState(task.id, task.state));
-    }
-    Ok(())
+    Ok(if restart {
+        TaskClaimPrecondition::Any
+    } else {
+        TaskClaimPrecondition::for_resume(existing)
+    })
 }
 
 pub(super) fn sync_task_state_fields(dst: &mut TransferTask, src: &TransferTask) {
@@ -128,6 +152,24 @@ pub(super) fn sync_task_state_fields(dst: &mut TransferTask, src: &TransferTask)
     dst.rate_limit_until_ms = src.rate_limit_until_ms;
     dst.updated_at_ms = src.updated_at_ms;
     dst.last_error.clone_from(&src.last_error);
+}
+
+pub(crate) fn cancellation_target(pause: bool) -> (TransferState, &'static str) {
+    if pause {
+        (TransferState::Paused, "paused by cancellation")
+    } else {
+        (TransferState::Canceled, "canceled")
+    }
+}
+
+// These pairs have no direct edge. The queued hop stays in the transaction
+// so observers only see the final state.
+fn intermediate_states(from: TransferState, to: TransferState) -> &'static [TransferState] {
+    use TransferState::{Canceled, Failed, Paused, Queued};
+    match (from, to) {
+        (Failed, Paused | Canceled) | (Paused, Failed) => &[Queued],
+        _ => &[],
+    }
 }
 
 fn last_error_for_transition(to: TransferState, reason: &Option<String>) -> Option<String> {
@@ -190,7 +232,7 @@ impl TransferKernel {
             return Err(EngineError::Canceled);
         }
         let existing_precheck = self.storage.get_task(claim.initial_id).await?;
-        validate_existing_for_start(
+        claim_precondition(
             existing_precheck.as_ref(),
             claim.kind,
             claim.namespace,
@@ -247,24 +289,29 @@ impl TransferKernel {
         Ok((slot, task, meta))
     }
 
-    /// Stores `task_id` moving from `from` to `to`, walking through `via` in the same
-    /// transaction, and announces the change with `reason`. A task that ends up paused, canceled
-    /// or failed also keeps `reason` as its last error; `rate_limit_until_ms` only applies to
-    /// `WaitingRateLimit`. An upload that ends for good drops its resume state.
+    /// Stores a transition in one transaction, then announces the change with `reason`.
+    /// Paused, canceled and failed tasks keep `reason` as their last error.
+    /// Only `WaitingRateLimit` has a deadline. Terminal uploads drop their resume state.
     pub(crate) async fn persist_transition(
         &self,
         task_id: TransferId,
         from: TransferState,
-        via: &[TransferState],
         to: TransferState,
         reason: Option<String>,
         rate_limit_until_ms: Option<i64>,
     ) -> Result<TransferTask, EngineError> {
         let last_error = last_error_for_transition(to, &reason);
-        let now_ms = now_unix_ms();
+        let now_ms = tdl_core::now_unix_ms();
         let task = self
             .storage
-            .update_task_state_via(task_id, via, to, last_error, rate_limit_until_ms, now_ms)
+            .update_task_state_via(
+                task_id,
+                intermediate_states(from, to),
+                to,
+                last_error,
+                rate_limit_until_ms,
+                now_ms,
+            )
             .await?;
         self.emit_state_changed(task_id, from, to, reason, now_ms);
         Ok(task)
@@ -277,22 +324,20 @@ impl TransferKernel {
         &self,
         task_id: TransferId,
         expected_from: TransferState,
-        via: &[TransferState],
         to: TransferState,
         reason: Option<String>,
-        rate_limit_until_ms: Option<i64>,
     ) -> Result<TaskStateUpdateOutcome, EngineError> {
         let last_error = last_error_for_transition(to, &reason);
-        let now_ms = now_unix_ms();
+        let now_ms = tdl_core::now_unix_ms();
         let outcome = self
             .storage
             .update_task_state_if(
                 task_id,
                 expected_from,
-                via,
+                intermediate_states(expected_from, to),
                 to,
                 last_error,
-                rate_limit_until_ms,
+                None,
                 now_ms,
             )
             .await?;
@@ -363,6 +408,14 @@ impl TransferKernel {
         }
     }
 
+    // The following task transition also flushes pending chunks. Preserve the
+    // original failure or cancellation while making a failed first attempt visible.
+    async fn flush_interrupted_progress(&self, task_id: TransferId) {
+        if let Err(error) = self.storage.flush().await {
+            tracing::warn!(%task_id, %error, "could not flush interrupted transfer progress");
+        }
+    }
+
     pub(super) async fn clear_rate_limit_and_flush(
         &self,
         task: &mut TransferTask,
@@ -371,9 +424,7 @@ impl TransferKernel {
             .persist_transition_if(
                 task.id,
                 TransferState::WaitingRateLimit,
-                &[],
                 TransferState::Running,
-                None,
                 None,
             )
             .await?
@@ -420,20 +471,11 @@ impl TransferKernel {
         pause_on_cancel: bool,
         claim_tracker: &ClaimTracker,
     ) -> Result<T, EngineError> {
-        let (target, reason) = if pause_on_cancel {
-            (TransferState::Paused, "paused by cancellation")
-        } else {
-            (TransferState::Canceled, "canceled")
-        };
+        let (target, reason) = cancellation_target(pause_on_cancel);
         let prev = task.state;
-        let via: &[TransferState] = if prev == TransferState::Failed {
-            &[TransferState::Queued]
-        } else {
-            &[]
-        };
         if !prev.is_terminal() && prev != target {
             match self
-                .persist_transition(task.id, prev, via, target, Some(reason.to_string()), None)
+                .persist_transition(task.id, prev, target, Some(reason.to_string()), None)
                 .await
             {
                 Ok(updated) => *task = updated,
@@ -459,17 +501,10 @@ impl TransferKernel {
         if prev.is_terminal() || prev == TransferState::Failed {
             return Ok(());
         }
-        // A paused task cannot fail directly; it goes through Queued.
-        let via: &[TransferState] = if prev == TransferState::Paused {
-            &[TransferState::Queued]
-        } else {
-            &[]
-        };
         *task = self
             .persist_transition(
                 task.id,
                 prev,
-                via,
                 TransferState::Failed,
                 Some(reason.to_string()),
                 None,

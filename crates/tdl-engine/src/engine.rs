@@ -14,13 +14,14 @@ use crate::config::EngineConfig;
 use crate::error::EngineError;
 use crate::events::{DcPoolTelemetry, EngineEvent, EngineEventBus, EngineSnapshot};
 use crate::pool::DcPoolCoordinator;
-use crate::scheduler::{TransferKernel, now_unix_ms};
+use crate::scheduler::TransferKernel;
 use crate::serve_stream::{ServeMediaEntry, ServeMediaRangeReader};
 use crate::takeout::{TakeoutLease, TakeoutManager};
 use crate::transfer_lock::{
     ExclusiveTransferLock, transfer_lock_path, try_exclusive_transfer_lock,
 };
 mod control;
+mod retry;
 mod services;
 mod staging;
 #[cfg(test)]
@@ -28,6 +29,7 @@ mod tests;
 mod transfers;
 
 pub(crate) use crate::disk::{DestCollisionKey, dest_collision_key};
+pub(crate) use retry::RetryKeyGuard;
 pub(crate) use transfers::ActiveDownloadPathsGuard;
 
 const CTRL_NONE: u8 = 0;
@@ -138,30 +140,6 @@ impl Drop for TaskTransitionGuard {
             .remove(&self.task_id);
         // Drop the sender AFTER removing from `active_tasks` so woken waiters observe the vacancy.
         drop(self.done.take());
-    }
-}
-
-pub(crate) struct RetryKeyGuard {
-    inner: Arc<EngineInner>,
-    key: String,
-}
-
-impl std::fmt::Debug for RetryKeyGuard {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RetryKeyGuard")
-            .field("key", &self.key)
-            .finish()
-    }
-}
-
-impl Drop for RetryKeyGuard {
-    fn drop(&mut self) {
-        self.inner
-            .transfers
-            .active_retry_keys
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.key);
     }
 }
 
@@ -467,7 +445,7 @@ impl EngineHandle {
         let report = self
             .inner
             .storage
-            .reconcile_on_startup(now_unix_ms())
+            .reconcile_on_startup(tdl_core::now_unix_ms())
             .await?;
         crate::services::forward::recover_interrupted_clones(self).await?;
         Ok(report)
@@ -595,7 +573,7 @@ impl EngineHandle {
         if let Err(err) = self
             .inner
             .storage
-            .upsert_peers_for_account(ns, owner, peers, now_unix_ms())
+            .upsert_peers_for_account(ns, owner, peers, tdl_core::now_unix_ms())
             .await
         {
             tracing::debug!(error = %err, "failed to persist resolved peers");
@@ -624,18 +602,31 @@ impl EngineHandle {
         }
 
         let takeout_mgrs = std::mem::take(&mut *self.inner.takeout_managers.lock().await);
+        let mut takeout = Ok(());
         for (_, mgr) in takeout_mgrs {
-            let _ = mgr.finish(false).await;
+            if let Err(err) = mgr.finish(false).await {
+                tracing::warn!(error = %err, "could not finish Takeout during shutdown");
+                takeout = takeout.and(Err(err));
+            }
         }
-        self.inner.storage.flush().await?;
+        // A failed flush must not skip the final writer drain. Report storage
+        // failures first, even if a remote cleanup also failed.
+        let flush = self.inner.storage.flush().await;
         if let Some(inner) = Arc::into_inner(self.inner) {
             // Drop the kernel's own storage clone before checking whether an
             // independent engine or its caller still owns the shared store.
             let storage = inner.storage.clone();
             drop(inner);
-            storage.shutdown_if_last().await?;
+            let close = storage.shutdown_if_last().await;
+            if let (Err(first), Err(last)) = (&flush, &close) {
+                return Err(EngineError::Storage(format!(
+                    "{first}; shutdown failed: {last}"
+                )));
+            }
+            close?;
         }
-        Ok(())
+        flush?;
+        takeout
     }
 
     /// Acquires an RAII [`TakeoutLease`] for `config`, cooperatively handling `TAKEOUT_INIT_DELAY_X`.

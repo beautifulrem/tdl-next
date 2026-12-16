@@ -1,20 +1,20 @@
 use tdl_protocol::{PeerRefData, ProtocolError};
 
-use crate::rate_limit::flood_retry_budget_exhausted;
-use crate::scheduler::download_common::extract_flood_wait;
+use crate::rate_limit::{extract_flood_wait, flood_retry_budget_exhausted};
 use crate::{CancelToken, EngineError, EngineHandle};
 
-async fn retry_rpc_raw<F, Fut, T>(
+/// Keep the protocol error available to callers that can recover from it.
+/// A peer enables its slow-mode budget in addition to the DC flood budget.
+pub(crate) async fn retry_rpc_raw<Fut, T>(
     engine: &EngineHandle,
     slowmode_peer: Option<&PeerRefData>,
     cancel: &CancelToken,
-    mut op: F,
+    mut op: impl FnMut() -> Fut,
 ) -> Result<Result<T, ProtocolError>, EngineError>
 where
-    F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<T, ProtocolError>>,
 {
-    let max_retries = engine.config().max_chunk_retries.max(3);
+    let max_retries = engine.config().max_flood_retries();
     let mut flood_attempts: u32 = 0;
     let mut slowmode_attempts: u32 = 0;
     let home_dc = engine.backend().home_dc();
@@ -43,10 +43,10 @@ where
         };
         if let (Some(peer), ProtocolError::SlowmodeWait { seconds }) = (slowmode_peer, &err) {
             cooldowns.record_slowmode(peer, *seconds);
-            slowmode_attempts += 1;
-            if slowmode_attempts > max_retries {
+            if slowmode_attempts >= max_retries {
                 return Ok(Err(err));
             }
+            slowmode_attempts += 1;
             continue;
         }
         let Some((dc_id, seconds, premium)) = extract_flood_wait(&err, home_dc) else {
@@ -62,65 +62,17 @@ where
     }
 }
 
-/// Retries a home-DC RPC on `ProtocolError::FloodWait` using the engine's `CooldownRegistry`,
-/// returning non-`FloodWait` protocol errors (or `FloodWait` once retries are exhausted) intact.
-/// `FLOOD_PREMIUM_WAIT` never exhausts the retries; see [`flood_retry_budget_exhausted`].
-pub(crate) async fn retry_on_flood_raw<F, Fut, T>(
+/// Retries a home-DC RPC and converts any final protocol error to an engine error.
+pub(crate) async fn retry_rpc<Fut, T>(
     engine: &EngineHandle,
+    slowmode_peer: Option<&PeerRefData>,
     cancel: &CancelToken,
-    op: F,
-) -> Result<Result<T, ProtocolError>, EngineError>
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<T, ProtocolError>>,
-{
-    retry_rpc_raw(engine, None, cancel, op).await
-}
-
-/// Retries a home-DC RPC on `ProtocolError::FloodWait` and converts remaining protocol errors into [`EngineError`].
-pub(crate) async fn retry_on_flood<F, Fut, T>(
-    engine: &EngineHandle,
-    cancel: &CancelToken,
-    op: F,
+    op: impl FnMut() -> Fut,
 ) -> Result<T, EngineError>
 where
-    F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<T, ProtocolError>>,
 {
-    match retry_on_flood_raw(engine, cancel, op).await? {
-        Ok(val) => Ok(val),
-        Err(err) => Err(EngineError::from(err)),
-    }
-}
-
-/// Retries a peer-targeted send/forward RPC on both DC `FloodWait` and per-peer `SlowmodeWait`.
-pub(crate) async fn retry_on_flood_and_slowmode_raw<F, Fut, T>(
-    engine: &EngineHandle,
-    peer: &PeerRefData,
-    cancel: &CancelToken,
-    op: F,
-) -> Result<Result<T, ProtocolError>, EngineError>
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<T, ProtocolError>>,
-{
-    retry_rpc_raw(engine, Some(peer), cancel, op).await
-}
-
-/// Retries a peer-targeted send/forward RPC on DC `FloodWait` and per-peer `SlowmodeWait`,
-/// converting remaining protocol errors into [`EngineError`].
-pub(crate) async fn retry_on_flood_and_slowmode<F, Fut, T>(
-    engine: &EngineHandle,
-    peer: &PeerRefData,
-    cancel: &CancelToken,
-    op: F,
-) -> Result<T, EngineError>
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<T, ProtocolError>>,
-{
-    match retry_on_flood_and_slowmode_raw(engine, peer, cancel, op).await? {
-        Ok(val) => Ok(val),
-        Err(err) => Err(EngineError::from(err)),
-    }
+    retry_rpc_raw(engine, slowmode_peer, cancel, op)
+        .await?
+        .map_err(EngineError::from)
 }

@@ -3,39 +3,60 @@ use std::path::Path;
 
 use tempfile::{Builder, TempPath};
 
-use crate::error::EngineError;
+use crate::{CancelToken, EngineError};
 
-pub(super) fn open_atomic_json_part(output: &Path) -> Result<(File, TempPath), EngineError> {
-    tdl_storage::validate_file_target_path(output)?;
-    let dir = output
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    if !dir.exists() {
-        std::fs::create_dir_all(dir)
-            .map_err(|e| EngineError::from_io_with_path(dir.display().to_string(), e))?;
-    }
-    let prefix = format!(".export-{}", tdl_core::TransferId::new().as_uuid().simple());
-    Builder::new()
-        .prefix(&prefix)
-        .rand_bytes(0)
-        .suffix(".part")
-        .tempfile_in(dir)
-        .map(|temp| temp.into_parts())
-        .map_err(|e| EngineError::from_io_with_path(output.display().to_string(), e))
+pub(super) async fn validate_output(output: &Path) -> Result<(), EngineError> {
+    let output = output.to_path_buf();
+    tokio::task::spawn_blocking(move || tdl_storage::validate_file_target_path(&output))
+        .await
+        .map_err(|e| EngineError::Io(format!("validate export output task panicked: {e}")))??;
+    Ok(())
 }
 
-pub(super) fn finalize_atomic_json_file(
-    file: File,
-    part: TempPath,
-    output: &Path,
-) -> Result<(), EngineError> {
-    let sync_res = file.sync_all();
-    // Always close `file` before `part` can drop on error so Windows does not fail unlink.
-    drop(file);
-    sync_res.map_err(|e| EngineError::from_io_with_path(part.display().to_string(), e))?;
-    part.persist(output)
-        .map_err(|e| EngineError::from_io_with_path(output.display().to_string(), e.error))
+// Field order closes the file before TempPath unlinks it on Windows. Keep
+// both in the same blocking task even if the async caller goes away.
+#[derive(Debug)]
+pub(super) struct JsonPart {
+    pub(super) file: File,
+    path: TempPath,
+}
+
+impl JsonPart {
+    pub(super) fn open(output: &Path) -> Result<Self, EngineError> {
+        tdl_storage::validate_file_target_path(output)?;
+        let dir = output
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if !dir.exists() {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| EngineError::from_io_with_path(dir.display().to_string(), e))?;
+        }
+        let prefix = format!(".export-{}", tdl_core::TransferId::new().as_uuid().simple());
+        Builder::new()
+            .prefix(&prefix)
+            .rand_bytes(0)
+            .suffix(".part")
+            .tempfile_in(dir)
+            .map(|temp| {
+                let (file, path) = temp.into_parts();
+                Self { file, path }
+            })
+            .map_err(|e| EngineError::from_io_with_path(output.display().to_string(), e))
+    }
+
+    pub(super) fn publish(self, output: &Path, cancel: &CancelToken) -> Result<(), EngineError> {
+        self.file
+            .sync_all()
+            .map_err(|e| EngineError::from_io_with_path(self.path.display().to_string(), e))?;
+        drop(self.file);
+        if cancel.is_cancelled() {
+            return Err(EngineError::Canceled);
+        }
+        self.path
+            .persist(output)
+            .map_err(|e| EngineError::from_io_with_path(output.display().to_string(), e.error))
+    }
 }
 
 #[cfg(test)]
@@ -47,10 +68,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let output = dir.path().join("export.json");
         std::fs::write(&output, b"previous output").expect("old output");
-        let (file, part) = open_atomic_json_part(&output).expect("stage export");
-        let stage = part.to_path_buf();
+        let part = JsonPart::open(&output).expect("stage export");
+        let stage = part.path.to_path_buf();
         assert!(stage.is_file());
-        drop(file);
         drop(part);
         assert!(!stage.exists());
         assert_eq!(
@@ -63,17 +83,18 @@ mod tests {
     fn failed_export_rename_removes_stage() {
         let dir = tempfile::tempdir().expect("tempdir");
         let output = dir.path().join("export.json");
-        let (file, part) = open_atomic_json_part(&output).expect("stage export");
-        let stage = part.to_path_buf();
+        let part = JsonPart::open(&output).expect("stage export");
+        let stage = part.path.to_path_buf();
         // Create a conflicting directory after staging to exercise persist-failure cleanup.
         std::fs::create_dir(&output).expect("directory at output path");
-        finalize_atomic_json_file(file, part, &output).expect_err("cannot replace directory");
+        part.publish(&output, &CancelToken::new())
+            .expect_err("cannot replace directory");
         assert!(output.is_dir());
         assert!(!stage.exists());
 
         // Upfront staging must also reject an existing directory before creating a stage file.
         assert!(matches!(
-            open_atomic_json_part(&output),
+            JsonPart::open(&output),
             Err(EngineError::UnsafePath(_))
         ));
     }
@@ -87,7 +108,7 @@ mod tests {
         let trailing_dot = missing_parent.join("out.json").join(".");
         for bad in [&trailing_slash, &trailing_dot] {
             assert!(
-                matches!(open_atomic_json_part(bad), Err(EngineError::UnsafePath(_))),
+                matches!(JsonPart::open(bad), Err(EngineError::UnsafePath(_))),
                 "expected UnsafePath for {}",
                 bad.display()
             );
@@ -108,9 +129,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let bad_name = OsString::from_vec(b"export_\xff.json".to_vec());
         let output = dir.path().join(bad_name);
-        let (file, part) =
-            open_atomic_json_part(&output).expect("non-UTF-8 filename must still stage");
-        drop((file, part));
+        let part = JsonPart::open(&output).expect("non-UTF-8 filename must still stage");
+        drop(part);
 
         let non_utf8 = PathBuf::from(OsString::from_vec(b"/tmp/tdln_\xff/state".to_vec()));
         let backup = crate::services::backup::BackupSummary {
@@ -209,7 +229,7 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let missing_parent = tmp.path().join("must_not_be_created");
         let bad_output = missing_parent.join("..");
-        let err = open_atomic_json_part(&bad_output).expect_err("missing filename must fail");
+        let err = JsonPart::open(&bad_output).expect_err("missing filename must fail");
         assert!(matches!(err, EngineError::UnsafePath(_)));
         assert!(!missing_parent.exists());
     }
@@ -234,7 +254,7 @@ mod tests {
             std::path::PathBuf::from(format!("{}/", sym_dir.display())),
             sym_file.join("."),
         ] {
-            let err = open_atomic_json_part(&bad).expect_err("symlink output must fail upfront");
+            let err = JsonPart::open(&bad).expect_err("symlink output must fail upfront");
             assert!(
                 matches!(err, EngineError::UnsafePath(_)),
                 "expected UnsafePath for {}, got {err:?}",

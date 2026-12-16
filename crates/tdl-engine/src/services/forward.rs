@@ -1,30 +1,20 @@
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 
 mod staging;
 pub(crate) use staging::recover_interrupted_clones;
 
 use serde::Serialize;
-use tdl_core::{
-    MediaDescriptor, Namespace, TransferId, TransferState, sanitize_filename_component,
-};
+use tdl_core::Namespace;
 use tdl_protocol::{
     ForwardRequest, MessageEntityData, MessageSummary, PeerIdKind, PeerRefData, ProtocolError,
-    SendExistingMediaItem, SendExistingMediaRequest, SendMediaRequest, SendTextRequest,
+    SendExistingMediaItem, SendExistingMediaRequest, SendTextRequest,
 };
 
 use crate::CancelToken;
 use crate::engine::EngineHandle;
 use crate::error::EngineError;
-use crate::events::{EngineEvent, NoticeLevel};
-use crate::scheduler::{KernelDownloadRequest, KernelUploadRequest};
 use crate::services::dl::sources::{collect_message_sources, fetch_dialog_message_groups};
-use crate::services::{
-    html, media_display_name, resolve_peer_str, retry_on_flood, retry_on_flood_and_slowmode,
-    retry_on_flood_and_slowmode_raw,
-};
-
-const MAX_GROUP_SIZE: usize = 10;
+use crate::services::{MAX_GROUP_SIZE, html, resolve_peer_str, retry_rpc, retry_rpc_raw};
 
 /// Forwarding strategy (`direct` vs `clone`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
@@ -164,7 +154,7 @@ async fn try_direct_forward(
         silent: opts.silent,
         reply_to_topic_id: target.topic_id,
     };
-    match retry_on_flood_and_slowmode_raw(engine, target.peer, cancel, || {
+    match retry_rpc_raw(engine, Some(target.peer), cancel, || {
         engine.backend().forward_messages(req.clone())
     })
     .await?
@@ -286,9 +276,8 @@ pub(crate) async fn submit_forward(
             continue;
         }
 
-        let (cloned_ids, cloned_count) =
-            clone_unit(engine, &opts, &unit, target, has_protected, &cancel).await?;
-        summary.cloned_count += cloned_count;
+        let cloned_ids = clone_unit(engine, &opts, &unit, target, has_protected, &cancel).await?;
+        summary.cloned_count += cloned_ids.len();
         summary.sent_message_ids.extend(cloned_ids);
     }
 
@@ -315,7 +304,7 @@ async fn collect_forward_units(
             if let Some(&nf) = channel_noforwards.get(&spec.peer.id) {
                 nf
             } else {
-                let fetched = retry_on_flood(engine, cancel, || {
+                let fetched = retry_rpc(engine, None, cancel, || {
                     engine.backend().get_channel_summary(&spec.peer)
                 })
                 .await?;
@@ -373,13 +362,12 @@ async fn clone_unit(
     target: ForwardTarget<'_>,
     has_protected: bool,
     cancel: &CancelToken,
-) -> Result<(Vec<i32>, usize), EngineError> {
-    let (mut sent_ids, text_cloned_count) =
-        clone_text_messages(engine, opts, unit, target, cancel).await?;
+) -> Result<Vec<i32>, EngineError> {
+    let mut sent_ids = clone_text_messages(engine, opts, unit, target, cancel).await?;
 
     let media_msgs: Vec<&MessageSummary> = unit.msgs.iter().filter(|m| m.media.is_some()).collect();
     if media_msgs.is_empty() {
-        return Ok((sent_ids, text_cloned_count));
+        return Ok(sent_ids);
     }
 
     let remaining_start_idx = if !has_protected
@@ -395,14 +383,14 @@ async fn clone_unit(
         match try_clone_existing_media(engine, opts, &media_msgs, target, &mut sent_ids, cancel)
             .await?
         {
-            None => return Ok((sent_ids, text_cloned_count + media_msgs.len())),
+            None => return Ok(sent_ids),
             Some(resume_idx) => resume_idx,
         }
     } else {
         0
     };
 
-    clone_media_via_staging(
+    staging::clone_media_via_staging(
         engine,
         opts,
         &media_msgs[remaining_start_idx..],
@@ -413,17 +401,13 @@ async fn clone_unit(
     )
     .await?;
 
-    Ok((sent_ids, text_cloned_count + media_msgs.len()))
+    Ok(sent_ids)
 }
 
 fn emit_skip_empty_clone_notice(engine: &EngineHandle, from_peer_id: i64, msg_id: i32) {
-    engine.bus().emit(EngineEvent::LogNotice {
-        level: NoticeLevel::Warn,
-        task_id: None,
-        message: format!(
-            "skipping unsupported empty/service message {from_peer_id}/{msg_id} during clone"
-        ),
-    });
+    engine.bus().warn(format!(
+        "skipping unsupported empty/service message {from_peer_id}/{msg_id} during clone"
+    ));
 }
 
 async fn clone_text_messages(
@@ -432,9 +416,8 @@ async fn clone_text_messages(
     unit: &ForwardUnit,
     target: ForwardTarget<'_>,
     cancel: &CancelToken,
-) -> Result<(Vec<i32>, usize), EngineError> {
+) -> Result<Vec<i32>, EngineError> {
     let mut sent_ids = Vec::new();
-    let mut cloned_count = 0usize;
     for m in unit.msgs.iter().filter(|m| m.media.is_none()) {
         if m.text.is_empty() {
             emit_skip_empty_clone_notice(engine, unit.from_peer.id, m.id);
@@ -449,15 +432,14 @@ async fn clone_text_messages(
             reply_to_topic_id: target.topic_id,
             silent: opts.silent,
         };
-        let ids = retry_on_flood_and_slowmode(engine, target.peer, cancel, || {
+        let ids = retry_rpc(engine, Some(target.peer), cancel, || {
             engine.backend().send_text_message(req.clone())
         })
         .await?;
         super::verify_delivery(&ids, 1)?;
-        cloned_count += 1;
         sent_ids.extend(ids);
     }
-    Ok((sent_ids, cloned_count))
+    Ok(sent_ids)
 }
 
 /// Attempts server-side copy of existing photo/document media. Returns `Ok(None)` when all
@@ -495,7 +477,7 @@ async fn try_clone_existing_media(
             silent: opts.silent,
             items,
         };
-        match retry_on_flood_and_slowmode_raw(engine, target.peer, cancel, || {
+        match retry_rpc_raw(engine, Some(target.peer), cancel, || {
             engine.backend().send_existing_media(req.clone())
         })
         .await?
@@ -511,187 +493,6 @@ async fn try_clone_existing_media(
         }
     }
     Ok(None)
-}
-
-/// A failed or paused staging task must not linger as resumable — its temp inputs are gone,
-/// so cancel the idle row to make it terminal while the failure stays in history.
-async fn cancel_failed_staging(engine: &EngineHandle, id: TransferId) {
-    if let Ok(Some(task)) = engine.get_task(id).await
-        && matches!(task.state, TransferState::Failed | TransferState::Paused)
-    {
-        let _ = engine.cancel_idle_task(id).await;
-    }
-}
-
-async fn stage_and_upload_item(
-    engine: &EngineHandle,
-    opts: &ForwardOptions,
-    msg: &MessageSummary,
-    idx: usize,
-    run_dir: &std::path::Path,
-    (caption, caption_entities): (String, Vec<MessageEntityData>),
-    cancel: &CancelToken,
-) -> Result<tdl_protocol::UploadedFileDescriptor, EngineError> {
-    let media_desc = MediaDescriptor::try_from(msg.clone())?;
-    let raw_name = media_display_name(msg);
-    let safe_name = sanitize_filename_component(&raw_name, 200)
-        .unwrap_or_else(|_| format!("clone_{}_{}.bin", msg.id, idx));
-    let mime_type = media_desc
-        .mime_type
-        .clone()
-        .unwrap_or_else(|| "application/octet-stream".to_string());
-    let is_photo = matches!(
-        &media_desc.location,
-        tdl_protocol::FileLocation::Photo { .. }
-    );
-
-    let dl_id = TransferId::new();
-    let up_id = TransferId::new();
-    let name = format!("{idx}_{safe_name}");
-    let mut stage = staging::CloneStage::new(engine, run_dir, &name, dl_id, up_id).await?;
-    let dl_res = match engine
-        .run_download(
-            KernelDownloadRequest {
-                task_id: Some(dl_id),
-                namespace: opts.namespace.clone(),
-                media: media_desc,
-                base_dir: run_dir.to_path_buf(),
-                relative_path: PathBuf::from(name),
-                create_base_dir: false,
-                overwrite: true,
-                restart: false,
-                pause_on_cancel: false,
-                takeout: None,
-            },
-            cancel.child_token(),
-        )
-        .await
-    {
-        Ok(result) => result,
-        Err(err) => {
-            // A staged clone download that fails or pauses must not linger as a resumable
-            // task (the TUI could resurrect a temp file).
-            cancel_failed_staging(engine, dl_id).await;
-            return Err(err);
-        }
-    };
-
-    let staged_path = dl_res.destination;
-    stage.record_file(engine, &staged_path).await?;
-    let up_res = engine
-        .run_upload(
-            KernelUploadRequest {
-                task_id: Some(up_id),
-                namespace: opts.namespace.clone(),
-                source_path: staged_path.clone(),
-                upload_name: raw_name,
-                mime_type,
-                is_photo,
-                caption,
-                restart: false,
-                pause_on_cancel: false,
-            },
-            cancel.child_token(),
-        )
-        .await;
-    if up_res.is_err() {
-        cancel_failed_staging(engine, up_id).await;
-    }
-    // Release each staging file immediately after its upload completes so multi-item
-    // albums do not retain up to 10x file size in the staging directory.
-    if matches!(
-        tokio::task::spawn_blocking(move || std::fs::remove_file(staged_path)).await,
-        Ok(Ok(()))
-    ) {
-        stage.forget(engine).await?;
-    }
-    let mut up_handle = up_res?;
-
-    up_handle.descriptor.caption_entities = caption_entities;
-    if let Some(ref med) = msg.media {
-        up_handle.descriptor.video_meta = med.video_meta;
-        up_handle.descriptor.audio_meta = med.audio_meta.clone();
-    }
-    Ok(up_handle.descriptor)
-}
-
-async fn clone_media_via_staging(
-    engine: &EngineHandle,
-    opts: &ForwardOptions,
-    media_msgs: &[&MessageSummary],
-    start_index: usize,
-    target: ForwardTarget<'_>,
-    sent_ids: &mut Vec<i32>,
-    cancel: &CancelToken,
-) -> Result<(), EngineError> {
-    // Protected or re-upload fallback: stage inside `config.app.data_dir/staging` with RAII Drop cleanup.
-    let data_dir = engine.config().app.data_dir.clone();
-    let staging_root = data_dir.join("staging");
-    let staging = tokio::task::spawn_blocking(move || -> Result<tempfile::TempDir, EngineError> {
-        tdl_storage::ensure_secure_dir(&data_dir)?;
-        tdl_storage::ensure_secure_dir(&staging_root)?;
-        let mut builder = tempfile::Builder::new();
-        builder.prefix("clone_");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            builder.permissions(std::fs::Permissions::from_mode(0o700));
-        }
-        builder
-            .tempdir_in(&staging_root)
-            .map_err(|e| EngineError::from_io_with_path(staging_root.display().to_string(), e))
-    })
-    .await
-    .map_err(|e| EngineError::Io(format!("create clone staging dir task panicked: {e}")))??;
-
-    let res: Result<(), EngineError> = async {
-        for (chunk_offset, chunk) in media_msgs.chunks(MAX_GROUP_SIZE).enumerate() {
-            let in_album = chunk.len() > 1;
-            let mut descriptors = Vec::with_capacity(chunk.len());
-            for (local_idx, m) in chunk.iter().enumerate() {
-                if cancel.is_cancelled() {
-                    return Err(EngineError::Canceled);
-                }
-                let idx = start_index + chunk_offset * MAX_GROUP_SIZE + local_idx;
-                let mut desc = stage_and_upload_item(
-                    engine,
-                    opts,
-                    m,
-                    idx,
-                    staging.path(),
-                    resolve_cloned_text(m, target.edited_caption, opts.drop_captions, local_idx),
-                    cancel,
-                )
-                .await?;
-                if in_album
-                    && !desc.is_photo
-                    && desc.video_meta.is_none()
-                    && desc.audio_meta.is_none()
-                {
-                    desc.force_file = true;
-                }
-                descriptors.push(desc);
-            }
-
-            let req = SendMediaRequest {
-                target: target.peer.clone(),
-                reply_to_topic_id: target.topic_id,
-                silent: opts.silent,
-                items: descriptors,
-            };
-            let batch_ids = retry_on_flood_and_slowmode(engine, target.peer, cancel, || {
-                engine.backend().send_media(req.clone())
-            })
-            .await?;
-            super::verify_delivery(&batch_ids, req.items.len())?;
-            sent_ids.extend(batch_ids);
-        }
-        Ok(())
-    }
-    .await;
-
-    let _ = tokio::task::spawn_blocking(move || drop(staging)).await;
-    res
 }
 
 fn resolve_cloned_text(

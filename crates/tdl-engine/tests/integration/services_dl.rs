@@ -1,32 +1,30 @@
 use std::time::Duration;
 
-use crate::common::{minimal_png_bytes, setup_engine};
+use crate::common::{ActiveDownload, minimal_png_bytes, setup_engine};
 use sha2::{Digest as _, Sha256};
 use tdl_core::AppConfig;
 use tdl_engine::{
-    CancelToken, ChatExportOptions, ChatExportType, DownloadOptions, EngineError, EngineEvent,
-    ForwardMode, ForwardOptions, UploadOptions,
+    ChatExportOptions, ChatExportType, DownloadOptions, EngineError, EngineEvent, ForwardMode,
+    ForwardOptions, UploadOptions,
 };
 use tdl_testkit::{MockChannelSpec, MockMessageExtras, MockMessageSpec, MockTelegramCluster};
 
-#[tokio::test]
-async fn dl_grouped_12_items_deadlock_free_post_rewrite_skip_same_deleted_and_serve_allowlist() {
+async fn download_channel() -> MockTelegramCluster {
     let cluster = MockTelegramCluster::start().await;
     cluster
-        .seed_channel(MockChannelSpec {
-            id: 2001,
-            access_hash: 200_111,
-            title: "DL Channel".into(),
-            username: Some("dlchan".into()),
-            broadcast: true,
-            megagroup: false,
-            forum: false,
-            noforwards: false,
-            photo_id: None,
-        })
+        .seed_channel(MockChannelSpec::broadcast(
+            2001,
+            200_111,
+            "DL Channel",
+            Some("dlchan"),
+        ))
         .await;
+    cluster
+}
 
-    // Seed 12-item album (> 10 to prove zero Go chan(10) deadlock)
+#[tokio::test]
+async fn grouped_takeout_download_finishes_all_twelve_items() {
+    let cluster = download_channel().await;
     let mut expected_hashes = Vec::new();
     for i in 1..=12i32 {
         let payload = MockTelegramCluster::deterministic_bytes(16_384, i as u8);
@@ -34,44 +32,15 @@ async fn dl_grouped_12_items_deadlock_free_post_rewrite_skip_same_deleted_and_se
         cluster.seed_file(5000 + i64::from(i), payload).await;
         cluster
             .seed_message(MockMessageSpec {
-                id: i,
-                peer_id: 2001,
                 grouped_id: Some(77_001),
-                text: format!("album {i}"),
-                file_id: 5000 + i64::from(i),
-                file_name: format!("item_{i}.bin"),
-                dc_id: 1,
+                ..MockMessageSpec::new(2001, i, format!("album {i}"))
+                    .with_file(5000 + i64::from(i), format!("item_{i}.bin"))
             })
             .await;
     }
 
-    // Seed a PNG disguised as photo.bin (msg 50) for --rewrite-ext + --skip-same
-    let png = minimal_png_bytes();
-    let png_hash = Sha256::digest(&png).to_vec();
-    cluster.seed_file(6050, png).await;
-    cluster
-        .seed_message_rich(
-            MockMessageSpec {
-                id: 50,
-                peer_id: 2001,
-                grouped_id: None,
-                text: "png item".into(),
-                file_id: 6050,
-                file_name: "photo.bin".into(),
-                dc_id: 1,
-            },
-            MockMessageExtras {
-                mime_type: Some("image/png".into()),
-                ..Default::default()
-            },
-        )
-        .await;
-
     let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
     let dl_dir = tmp.path().join("downloads");
-    let mut rx = engine.subscribe();
-
-    // 1. Download 12-item album via --group from item #1
     let sum_album = engine
         .submit_download(
             DownloadOptions {
@@ -98,7 +67,33 @@ async fn dl_grouped_12_items_deadlock_free_post_rewrite_skip_same_deleted_and_se
     let rpc_log = cluster.dc1_media.metrics().await.request_log;
     assert!(rpc_log.iter().any(|r| r.takeout_id.is_some()));
 
-    // 2. --rewrite-ext + --skip-same + deleted message 999
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
+async fn channel_with_png() -> MockTelegramCluster {
+    let cluster = download_channel().await;
+    cluster.seed_file(6050, minimal_png_bytes()).await;
+    cluster
+        .seed_message_rich(
+            MockMessageSpec::new(2001, 50, "png item").with_file(6050, "photo.bin"),
+            MockMessageExtras {
+                mime_type: Some("image/png".into()),
+                ..Default::default()
+            },
+        )
+        .await;
+    cluster
+}
+
+#[tokio::test]
+async fn rewritten_download_preserves_timestamp_notifies_deletions_and_skips_matching_content() {
+    let cluster = channel_with_png().await;
+    let png_hash = Sha256::digest(minimal_png_bytes()).to_vec();
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let dl_dir = tmp.path().join("downloads");
+    let mut rx = engine.subscribe();
+
     let sum_rewrite = engine
         .submit_download(
             DownloadOptions {
@@ -144,14 +139,17 @@ async fn dl_grouped_12_items_deadlock_free_post_rewrite_skip_same_deleted_and_se
     assert!(saw_deleted_notice);
 
     // Repeat with --rewrite-ext --skip-same: must skip with zero upload.getFile RPCs!
-    let before_get_file = cluster
-        .dc1_media
-        .metrics()
-        .await
-        .request_log
-        .iter()
-        .filter(|r| r.constructor_id == 0xbe53_35be)
-        .count();
+    let get_file_calls = async || {
+        cluster
+            .dc1_media
+            .metrics()
+            .await
+            .request_log
+            .iter()
+            .filter(|r| r.constructor_id == 0xbe53_35be)
+            .count()
+    };
+    let before_get_file = get_file_calls().await;
     let sum_skip = engine
         .submit_download(
             DownloadOptions {
@@ -167,17 +165,17 @@ async fn dl_grouped_12_items_deadlock_free_post_rewrite_skip_same_deleted_and_se
         .expect("skip same post rewrite");
     assert_eq!(sum_skip.skipped_existing, 1);
     assert_eq!(sum_skip.completed.len(), 0);
-    let after_get_file = cluster
-        .dc1_media
-        .metrics()
-        .await
-        .request_log
-        .iter()
-        .filter(|r| r.constructor_id == 0xbe53_35be)
-        .count();
-    assert_eq!(before_get_file, after_get_file);
+    assert_eq!(before_get_file, get_file_calls().await);
 
-    // 3. Path traversal in --template must fail with UnsafePath
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
+async fn unsafe_templates_and_missing_files_fail_without_publication() {
+    let cluster = channel_with_png().await;
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let dl_dir = tmp.path().join("downloads");
     let trav = engine
         .submit_download(
             DownloadOptions {
@@ -191,17 +189,11 @@ async fn dl_grouped_12_items_deadlock_free_post_rewrite_skip_same_deleted_and_se
         .await;
     assert!(matches!(trav, Err(EngineError::UnsafePath(_))));
 
-    // 4. Real transfer failure must NOT be swallowed
+    // Deliberately point to an unseeded file.
     cluster
-        .seed_message(MockMessageSpec {
-            id: 60,
-            peer_id: 2001,
-            grouped_id: None,
-            text: "missing file".into(),
-            file_id: 999_999, // unseeded -> LOCATION_INVALID
-            file_name: "broken.bin".into(),
-            dc_id: 1,
-        })
+        .seed_message(
+            MockMessageSpec::new(2001, 60, "missing file").with_file(999_999, "broken.bin"),
+        )
         .await;
     let err_dl = engine
         .submit_download(
@@ -215,8 +207,14 @@ async fn dl_grouped_12_items_deadlock_free_post_rewrite_skip_same_deleted_and_se
         .await;
     assert!(err_dl.is_err());
     assert!(!dl_dir.join("2001_60_broken.bin").exists());
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
 
-    // 5. prepare_serve_session builds allowlist + readable range stream
+#[tokio::test]
+async fn serving_a_single_message_only_allows_its_own_bytes() {
+    let cluster = channel_with_png().await;
+    let (_tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
     let session = engine
         .prepare_serve_session(
             &["https://t.me/c/2001/50".to_string()],
@@ -244,169 +242,68 @@ async fn dl_grouped_12_items_deadlock_free_post_rewrite_skip_same_deleted_and_se
     backend.shutdown().await;
 }
 
-#[tokio::test]
-async fn dl_continue_restart_comment_link_export_json_and_up_forward_edge_cases() {
+async fn linked_chats() -> MockTelegramCluster {
     let cluster = MockTelegramCluster::start().await;
     cluster
-        .seed_channel(MockChannelSpec {
-            id: 6001,
-            access_hash: 600_111,
-            title: "Main Chan".into(),
-            username: Some("main6001".into()),
-            broadcast: true,
-            megagroup: false,
-            forum: false,
-            noforwards: false,
-            photo_id: None,
-        })
+        .seed_channel(MockChannelSpec::broadcast(
+            6001,
+            600_111,
+            "Main Chan",
+            Some("main6001"),
+        ))
         .await;
     cluster
         .seed_channel(MockChannelSpec {
-            id: 6002,
-            access_hash: 600_222,
-            title: "Discuss Group".into(),
-            username: Some("disc6002".into()),
-            broadcast: false,
-            megagroup: true,
             forum: true,
-            noforwards: false,
-            photo_id: None,
+            ..MockChannelSpec::megagroup(6002, 600_222, "Discuss Group", Some("disc6002"))
         })
         .await;
     cluster.set_channel_linked_chat(6001, 6002).await;
+    cluster
+}
 
-    // 1 MiB file for --continue / --restart testing + comment message in 6002 + text-only msg
+async fn seed_post(cluster: &MockTelegramCluster) -> Vec<u8> {
     let big_payload = MockTelegramCluster::deterministic_bytes(1_048_576, 0x7a);
     let big_hash = Sha256::digest(&big_payload).to_vec();
     cluster.seed_file(9100, big_payload).await;
     cluster
         .seed_message_rich(
-            MockMessageSpec {
-                id: 11,
-                peer_id: 6001,
-                grouped_id: None,
-                text: "big post".into(),
-                file_id: 9100,
-                file_name: "big_file.bin".into(),
-                dc_id: 1,
-            },
+            MockMessageSpec::new(6001, 11, "big post").with_file(9100, "big_file.bin"),
             MockMessageExtras {
                 date: Some(1_700_000_100),
                 ..Default::default()
             },
         )
         .await;
-    cluster
-        .seed_message_rich(
-            MockMessageSpec {
-                id: 12,
-                peer_id: 6002,
-                grouped_id: None,
-                text: "comment file".into(),
-                file_id: 9100,
-                file_name: "comment.bin".into(),
-                dc_id: 1,
-            },
-            MockMessageExtras {
-                date: Some(1_700_000_200),
-                ..Default::default()
-            },
-        )
-        .await;
-    // Text-only message for forward export JSON
-    cluster
-        .seed_message_rich(
-            MockMessageSpec {
-                id: 13,
-                peer_id: 6001,
-                grouped_id: None,
-                text: "pure text message".into(),
-                file_id: 0,
-                file_name: String::new(),
-                dc_id: 1,
-            },
-            MockMessageExtras {
-                has_media: false,
-                date: Some(1_700_000_300),
-                ..Default::default()
-            },
-        )
-        .await;
-    // 2-item album for forward --single --desc (newer timestamps monotonic with ID)
-    for idx in 1..=2i32 {
-        cluster
-            .seed_message_rich(
-                MockMessageSpec {
-                    id: 20 + idx,
-                    peer_id: 6001,
-                    grouped_id: Some(888),
-                    text: format!("alb {idx}"),
-                    file_id: 9100,
-                    file_name: format!("alb_{idx}.bin"),
-                    dc_id: 1,
-                },
-                MockMessageExtras {
-                    date: Some(1_700_000_400 + idx * 10),
-                    ..Default::default()
-                },
-            )
-            .await;
-    }
+    big_hash
+}
 
-    let (tmp, engine, backend) = setup_engine(
-        &cluster,
-        AppConfig {
-            threads: 1,
-            ..AppConfig::default()
-        },
-    )
-    .await;
+#[tokio::test]
+async fn continue_preserves_partial_bytes_while_restart_starts_from_zero() {
+    let cluster = linked_chats().await;
+    let big_hash = seed_post(&cluster).await;
+    let (tmp, engine, backend) = setup_engine(&cluster, crate::common::single_worker()).await;
     let dl_dir = tmp.path().join("dl_resume");
 
-    // 1. --continue after mid-transfer cancellation, then --restart
     cluster
         .faults
         .update(|f| f.chunk_delay = Some(Duration::from_millis(120)))
         .await;
-    let cancel = CancelToken::new();
-    let mut rx = engine.subscribe();
-    let c2 = cancel.clone();
-    let waiter = tokio::spawn(async move {
-        while let Ok(ev) = rx.recv().await {
-            if matches!(ev, EngineEvent::TransferProgress(ref p) if p.bytes_done >= 524_288) {
-                c2.cancel();
-                return;
-            }
-        }
-    });
-    let canceled_res = engine
-        .submit_download(
-            DownloadOptions {
-                dir: dl_dir.clone(),
-                sources: vec!["https://t.me/c/6001/11".to_string()],
-                continue_resume: true,
-                ..Default::default()
-            },
-            cancel,
-        )
-        .await;
-    waiter.abort();
-    assert!(matches!(canceled_res, Err(EngineError::Canceled)));
+    let opts = DownloadOptions {
+        dir: dl_dir.clone(),
+        sources: vec!["https://t.me/c/6001/11".to_string()],
+        continue_resume: true,
+        ..Default::default()
+    };
+    let paused = ActiveDownload::start(&engine, &opts).await.pause().await;
 
     cluster.faults.update(|f| f.chunk_delay = None).await;
     let resumed = engine
-        .submit_download(
-            DownloadOptions {
-                dir: dl_dir.clone(),
-                sources: vec!["https://t.me/c/6001/11".to_string()],
-                continue_resume: true,
-                ..Default::default()
-            },
-            engine.cancel_token(),
-        )
+        .submit_download(opts, engine.cancel_token())
         .await
         .expect("continue resume succeeds");
     assert_eq!(resumed.completed.len(), 1);
+    assert_eq!(resumed.completed[0].task_id, paused);
     assert!(
         resumed.completed[0].resumed_bytes >= 524_288,
         "expected --continue to resume persisted bytes, got {}",
@@ -433,12 +330,28 @@ async fn dl_continue_restart_comment_link_export_json_and_up_forward_edge_cases(
         .expect("restart succeeds");
     assert_eq!(restarted.completed.len(), 1);
     assert_eq!(restarted.completed[0].resumed_bytes, 0);
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
 
-    // 2. ?comment=12 on /c/6001/11 resolves linked discussion chat 6002
+#[tokio::test]
+async fn comment_download_resolves_the_linked_discussion() {
+    let cluster = linked_chats().await;
+    seed_post(&cluster).await;
+    cluster
+        .seed_message_rich(
+            MockMessageSpec::new(6002, 12, "comment file").with_file(9100, "comment.bin"),
+            MockMessageExtras {
+                date: Some(1_700_000_200),
+                ..Default::default()
+            },
+        )
+        .await;
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
     let comment_dl = engine
         .submit_download(
             DownloadOptions {
-                dir: dl_dir.clone(),
+                dir: tmp.path().join("comments"),
                 sources: vec!["https://t.me/c/6001/11?comment=12".to_string()],
                 ..Default::default()
             },
@@ -455,8 +368,43 @@ async fn dl_continue_restart_comment_link_export_json_and_up_forward_edge_cases(
             .expect("test")
             .starts_with("6002_12_")
     );
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
 
-    // 3. Export JSON with --all + Time range -> download from export JSON (-i .bin) & forward text-only
+#[tokio::test]
+async fn exported_messages_feed_media_download_and_text_forwarding() {
+    let cluster = linked_chats().await;
+    seed_post(&cluster).await;
+    // Text-only message for forward export JSON
+    cluster
+        .seed_message_rich(
+            MockMessageSpec::new(6001, 13, "pure text message"),
+            MockMessageExtras {
+                has_media: false,
+                date: Some(1_700_000_300),
+                ..Default::default()
+            },
+        )
+        .await;
+    // 2-item album for forward --single --desc (newer timestamps monotonic with ID)
+    for idx in 1..=2i32 {
+        cluster
+            .seed_message_rich(
+                MockMessageSpec {
+                    grouped_id: Some(888),
+                    ..MockMessageSpec::new(6001, 20 + idx, format!("alb {idx}"))
+                        .with_file(9100, format!("alb_{idx}.bin"))
+                },
+                MockMessageExtras {
+                    date: Some(1_700_000_400 + idx * 10),
+                    ..Default::default()
+                },
+            )
+            .await;
+    }
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+
     let exp_json_path = tmp.path().join("chat_6001.json");
     engine
         .export_chat(
@@ -492,7 +440,6 @@ async fn dl_continue_restart_comment_link_export_json_and_up_forward_edge_cases(
     assert_eq!(dl_from_file.completed.len(), 1);
 
     // Forward from export JSON (msg 11 media + msg 13 text-only) in Clone mode
-    cluster.clear_sent_records().await;
     let fwd_exp = engine
         .submit_forward(
             ForwardOptions {
@@ -535,8 +482,14 @@ async fn dl_continue_restart_comment_link_export_json_and_up_forward_edge_cases(
     assert_eq!(recs[0].forwarded_msg_ids, vec![22]);
     assert_eq!(recs[1].forwarded_msg_ids, vec![21]);
     assert_eq!(recs[0].reply_to_top_id, Some(42));
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
 
-    // 4. up: 0-byte file error, corrupt .mp4 fallback to Document, and --chat/--topic
+#[tokio::test]
+async fn upload_rejects_empty_input_and_sends_invalid_mp4_as_a_document_in_topic() {
+    let cluster = linked_chats().await;
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
     let up_edge_dir = tmp.path().join("up_edge");
     std::fs::create_dir_all(&up_edge_dir).expect("test");
     let empty_file = up_edge_dir.join("empty.bin");
@@ -558,7 +511,6 @@ async fn dl_continue_restart_comment_link_export_json_and_up_forward_edge_cases(
     // Corrupt MP4 (ftypmp42 without moov) falls back to Document without error
     let fake_mp4 = up_edge_dir.join("broken.mp4");
     std::fs::write(&fake_mp4, b"\x00\x00\x00\x14ftypisom\x00\x00\x02\x00isom").expect("test");
-    cluster.clear_sent_records().await;
     let up_fallback = engine
         .submit_upload(
             UploadOptions {

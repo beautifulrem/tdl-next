@@ -5,16 +5,15 @@ use tdl_core::{ChunkBitmap, TransferKind, TransferState, TransferTask};
 
 use super::download_common::{
     ChunkEndpointState, ChunkRequest, ChunkRetryCounters, ChunkRetryPolicy, FetchAttempt,
-    FloodHandler, FloodStateTarget, ProgressParams, build_progress_snapshot, fetch_chunk_resilient,
-    refresh_file_reference_with_flood_retry,
+    fetch_chunk_resilient, refresh_file_reference_with_flood_retry,
 };
-use super::resume::{
-    clamp_unknown_size_limit, now_unix_ms, same_download_payload, select_matching_media,
-};
+use super::resume::{clamp_unknown_size_limit, select_matching_media};
 use super::{KernelDownloadRequest, StagedDownload, TransferKernel};
 use crate::CancelToken;
 use crate::disk::{BoundedDiskWriter, StagingPaths};
 use crate::error::EngineError;
+use crate::events::TaskProgressSnapshot;
+use crate::scheduler::retry::FloodHandler;
 
 struct StreamState {
     offset: u64,
@@ -27,6 +26,36 @@ struct StreamState {
 }
 
 impl StreamState {
+    fn snapshot(&self, task: &TransferTask, state: TransferState) -> TaskProgressSnapshot {
+        let completed = state == TransferState::Completed;
+        let total_bytes = if completed {
+            self.offset
+        } else {
+            task.media.as_ref().and_then(|m| m.size).unwrap_or_default()
+        };
+        let (bytes_per_sec, eta_seconds) = super::rate_and_eta(
+            self.offset,
+            0,
+            total_bytes,
+            self.started_at.elapsed().as_secs_f64(),
+        );
+        TaskProgressSnapshot {
+            task_id: task.id,
+            namespace: task.namespace.clone(),
+            kind: TransferKind::Download,
+            state,
+            bytes_done: self.offset,
+            total_bytes,
+            chunks_done: self.chunks_done,
+            total_chunks: self.chunks_done,
+            bytes_per_sec,
+            eta_seconds,
+            active_workers: usize::from(!completed),
+            target_workers: 1,
+            updated_at_ms: tdl_core::now_unix_ms(),
+        }
+    }
+
     fn new(initial_refreshes: u32) -> Self {
         Self {
             offset: 0,
@@ -125,22 +154,15 @@ impl TransferKernel {
         let policy = ChunkRetryPolicy {
             takeout_id: req.takeout.as_ref().map(|t| t.id()),
             max_retries: self.config.max_chunk_retries,
-            max_flood_retries: self.config.max_chunk_retries.max(3),
+            max_flood_retries: self.config.max_flood_retries(),
             overwrite_cdn: true,
-            notify_migrate: true,
-            probe_settled: None,
         };
         let part_size = self.config.app.part_size;
         let mut state = StreamState::new(initial_refreshes);
 
         loop {
             let req_limit = clamp_unknown_size_limit(state.offset, part_size)?;
-            let task_id = task.id;
-            let mut flood_handler = FloodHandler::Kernel {
-                kernel: self,
-                task_id,
-                target: FloodStateTarget::Task(task),
-            };
+            let mut flood_handler = FloodHandler::Task { kernel: self, task };
             match fetch_chunk_resilient(
                 &self.pool,
                 &endpoint,
@@ -181,15 +203,15 @@ impl TransferKernel {
                     }
                     if eof {
                         return self
-                            .finalize_unknown_size_download(req, task, writer_opt, &state)
+                            .finalize_unknown_size_download(task, writer_opt, &state)
                             .await;
                     }
                 }
                 FetchAttempt::FileMigrated => {
                     if let Some(media) = task.media.as_mut() {
-                        media.location = endpoint.location.read().await.clone();
+                        media.location = endpoint.location().await;
                         self.storage
-                            .update_task_media(task.id, media, 0, None, now_unix_ms())
+                            .update_task_media(task.id, media, 0, None, tdl_core::now_unix_ms())
                             .await?;
                     }
                 }
@@ -223,13 +245,8 @@ impl TransferKernel {
                 "file reference expired too many times".into(),
             ));
         }
-        let task_id = task.id;
-        let max_flood_retries = self.config.max_chunk_retries.max(3);
-        let mut flood_handler = FloodHandler::Kernel {
-            kernel: self,
-            task_id,
-            target: FloodStateTarget::Task(task),
-        };
+        let max_flood_retries = self.config.max_flood_retries();
+        let mut flood_handler = FloodHandler::Task { kernel: self, task };
         let refreshed = refresh_file_reference_with_flood_retry(
             &self.pool,
             origin,
@@ -238,11 +255,11 @@ impl TransferKernel {
             cancel,
         )
         .await?;
-        let cur_loc = endpoint.location.read().await.clone();
+        let cur_loc = endpoint.location().await;
         let chosen = select_matching_media(&refreshed, &cur_loc).ok_or_else(|| {
             EngineError::NotFound("refreshed origin returned no matching media".into())
         })?;
-        let payload_changed = !same_download_payload(&cur_loc, &chosen.location);
+        let payload_changed = cur_loc.payload_id() != chosen.location.payload_id();
         let previous_size = task.media.as_ref().and_then(|m| m.size);
         if let Some(media) = task.media.as_mut() {
             // A later refresh can omit the size; retain it only for the same payload.
@@ -251,7 +268,7 @@ impl TransferKernel {
             }
             media.location = chosen.location.clone();
             self.storage
-                .update_task_media(task.id, media, 0, None, now_unix_ms())
+                .update_task_media(task.id, media, 0, None, tdl_core::now_unix_ms())
                 .await?;
         }
         endpoint.apply_refreshed_location(chosen.location).await;
@@ -268,26 +285,13 @@ impl TransferKernel {
     }
 
     fn emit_stream_progress(&self, task: &TransferTask, state: &StreamState, force: bool) {
-        self.emit_progress(ProgressParams {
-            task_id: task.id,
-            namespace: &task.namespace,
-            kind: TransferKind::Download,
-            state: task.state,
-            bytes_done: state.offset,
-            resumed_bytes: 0,
-            total_bytes: task.media.as_ref().and_then(|m| m.size).unwrap_or_default(),
-            chunks_done: state.chunks_done,
-            total_chunks: state.chunks_done,
-            started_at: state.started_at,
-            active_workers: 1,
-            target_workers: 1,
-            force,
-        });
+        self.pool
+            .bus()
+            .emit_progress(state.snapshot(task, task.state), force);
     }
 
     async fn finalize_unknown_size_download(
         &self,
-        req: &KernelDownloadRequest,
         task: &mut TransferTask,
         writer_opt: &mut Option<BoundedDiskWriter>,
         state: &StreamState,
@@ -301,7 +305,7 @@ impl TransferKernel {
             .await?;
         task.bitmap = ChunkBitmap::new(offset);
         task.bitmap.mark_range_done(0, offset);
-        task.updated_at_ms = now_unix_ms();
+        task.updated_at_ms = tdl_core::now_unix_ms();
         if offset == 0
             && let Some(media) = task.media.as_mut()
         {
@@ -312,21 +316,7 @@ impl TransferKernel {
         let writer = writer_opt
             .take()
             .ok_or_else(|| EngineError::Io("disk writer closed".into()))?;
-        let final_progress = build_progress_snapshot(ProgressParams {
-            task_id: task.id,
-            namespace: &req.namespace,
-            kind: TransferKind::Download,
-            state: TransferState::Completed,
-            bytes_done: offset,
-            resumed_bytes: 0,
-            total_bytes: offset,
-            chunks_done: state.chunks_done,
-            total_chunks: state.chunks_done,
-            started_at: state.started_at,
-            active_workers: 0,
-            target_workers: 1,
-            force: true,
-        });
+        let final_progress = state.snapshot(task, TransferState::Completed);
         Ok(StagedDownload {
             writer,
             final_progress,

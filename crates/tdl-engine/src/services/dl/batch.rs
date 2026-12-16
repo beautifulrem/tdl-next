@@ -3,8 +3,7 @@ use super::{
     record_failure, rewrite,
 };
 use crate::engine::RetryKeyGuard;
-use crate::scheduler::{KernelDownloadRequest, KernelDownloadResult, same_download_payload};
-use crate::services::{prepare_restart_for_det_id, resolve_tracked_retry_id};
+use crate::scheduler::{KernelDownloadRequest, KernelDownloadResult};
 use crate::takeout::TakeoutLease;
 use crate::transfer_lock::{transfer_lock_path, try_item_lock};
 use crate::{CancelToken, EngineError, EngineHandle};
@@ -12,24 +11,23 @@ use std::{collections::VecDeque, path::PathBuf, sync::Arc};
 use tdl_core::{Namespace, TransferId, TransferKind};
 use tokio::task::JoinSet;
 
-fn dl_retry_key(det_id: TransferId) -> String {
-    format!("dl_retry:{det_id}")
-}
-
 async fn resolve_planned_task_id(
     shared: &DownloadBatchShared,
     cand: &CandidateItem,
-    meta_key: &str,
-    retry_guard: &RetryKeyGuard,
-) -> Result<(TransferId, bool), EngineError> {
-    let engine = &shared.engine;
-    let terminal_existing = !shared.restart
-        && engine
+    guard: &RetryKeyGuard<'_>,
+) -> Result<TransferId, EngineError> {
+    // A new or unfinished transfer already has the correct deterministic ID.
+    if !shared.restart
+        && shared
+            .engine
             .storage()
             .get_task(cand.det_id)
             .await?
-            .is_some_and(|task| task.state.is_terminal());
-    if (shared.restart || terminal_existing) && !shared.overwrite {
+            .is_none_or(|task| !task.state.is_terminal())
+    {
+        return Ok(cand.det_id);
+    }
+    if !shared.overwrite {
         let path = cand.final_path.clone();
         let exists = tokio::task::spawn_blocking(move || std::fs::symlink_metadata(path))
             .await
@@ -41,42 +39,29 @@ async fn resolve_planned_task_id(
         }
     }
     if shared.restart {
-        prepare_restart_for_det_id(
-            engine,
-            meta_key,
-            cand.det_id,
-            &shared.namespace,
-            TransferKind::Download,
-            Some(cand.final_path.as_path()),
-            retry_guard,
-        )
-        .await?;
-        Ok((cand.det_id, true))
-    } else if terminal_existing {
-        let dest_path = cand.final_path.as_path();
-        let id = resolve_tracked_retry_id(
-            engine,
-            meta_key,
-            &shared.namespace,
-            TransferKind::Download,
-            |t| {
-                t.destination.as_deref().is_none_or(|d| {
-                    d == dest_path
-                        || (shared.rewrite.is_some()
-                            && t.bitmap.is_complete()
-                            && rewrite::is_rewritten_destination(dest_path, d))
-                }) && t.media.as_ref().is_some_and(|m| {
-                    m.origin == cand.media.origin
-                        && same_download_payload(&m.location, &cand.media.location)
-                })
-            },
-            retry_guard,
-        )
-        .await?;
-        Ok((id, false))
-    } else {
-        Ok((cand.det_id, false))
+        guard
+            .prepare_restart(
+                &shared.namespace,
+                TransferKind::Download,
+                Some(&cand.final_path),
+            )
+            .await?;
+        return Ok(cand.det_id);
     }
+    let dest_path = cand.final_path.as_path();
+    guard
+        .retry_id(&shared.namespace, TransferKind::Download, |t| {
+            t.destination.as_deref().is_none_or(|d| {
+                d == dest_path
+                    || (shared.rewrite.is_some()
+                        && t.bitmap.is_complete()
+                        && rewrite::is_rewritten_destination(dest_path, d))
+            }) && t.media.as_ref().is_some_and(|m| {
+                m.origin == cand.media.origin
+                    && m.location.payload_id() == cand.media.location.payload_id()
+            })
+        })
+        .await
 }
 
 struct DownloadBatchShared {
@@ -210,26 +195,20 @@ async fn run_download_item(
     // Another process may have started or paused this retry while the item
     // was queued. Resolve it only now and hold one key through cleanup.
     let engine = &shared.engine;
-    let meta_key = dl_retry_key(item.det_id);
-    let guard = engine.acquire_retry_key(meta_key.clone(), item.det_id)?;
+    let guard = engine.acquire_retry_key(format!("dl_retry:{}", item.det_id), item.det_id)?;
     let _lock = if let Some(base) = transfer_lock_path(engine.storage(), engine.config()) {
         let path = base.with_file_name(format!("tdln.retry.{}.lock", item.det_id));
         let lock = tokio::task::spawn_blocking(move || try_item_lock(&path))
             .await
             .map_err(|e| EngineError::Io(e.to_string()))??;
-        Some(lock.ok_or_else(|| {
-            EngineError::InvalidInput(format!(
-                "task {} already has an active transfer in progress",
-                item.det_id
-            ))
-        })?)
+        Some(lock.ok_or_else(|| EngineError::transfer_in_progress(item.det_id))?)
     } else {
         None
     };
     if item_cancel.is_cancelled() {
         return Err(EngineError::Canceled);
     }
-    let (task_id, restart) = resolve_planned_task_id(&shared, &item, &meta_key, &guard).await?;
+    let task_id = resolve_planned_task_id(&shared, &item, &guard).await?;
     let req = KernelDownloadRequest {
         task_id: Some(task_id),
         namespace: shared.namespace.clone(),
@@ -238,22 +217,15 @@ async fn run_download_item(
         relative_path: item.rel_path,
         create_base_dir: true,
         overwrite: shared.overwrite,
-        restart,
+        restart: shared.restart,
         pause_on_cancel: true,
         takeout: shared.takeout.clone(),
     };
-    let res = shared
-        .engine
+    let result = engine
         .run_download_with_rewrite(req, shared.rewrite.as_ref(), item_cancel)
-        .await;
-    if res.is_ok() && task_id != item.det_id {
-        let _ = shared
-            .engine
-            .storage()
-            .delete_app_metadata_if(&meta_key, &task_id.to_string())
-            .await;
-    }
-    res
+        .await?;
+    guard.completed(task_id).await;
+    Ok(result)
 }
 
 /// Cancels the items still running and waits for each to persist its paused state, instead of

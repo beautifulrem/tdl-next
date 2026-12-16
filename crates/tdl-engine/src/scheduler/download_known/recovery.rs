@@ -3,16 +3,15 @@ use std::sync::atomic::Ordering;
 use tdl_core::{ChunkBitmap, MediaDescriptor, TransferKind, TransferState};
 use tdl_storage::TaskStateUpdateOutcome;
 
-use super::{DownloadSharedState, QueuedChunk};
+use super::{ChunkRequest, DownloadSharedState};
 use crate::CancelToken;
 use crate::disk::BoundedDiskWriter;
 use crate::error::EngineError;
+use crate::events::TaskProgressSnapshot;
 use crate::events::{EngineEvent, NoticeLevel};
-use crate::scheduler::download_common::{
-    FloodHandler, FloodStateTarget, ProgressParams, refresh_file_reference_with_flood_retry,
-};
-use crate::scheduler::resume::same_download_payload;
-use crate::scheduler::{TransferKernel, now_unix_ms, select_matching_media};
+use crate::scheduler::download_common::refresh_file_reference_with_flood_retry;
+use crate::scheduler::retry::FloodHandler;
+use crate::scheduler::{TransferKernel, select_matching_media};
 
 impl TransferKernel {
     pub(super) async fn refresh_file_ref_single_flight(
@@ -23,25 +22,29 @@ impl TransferKernel {
         epoch_cancel: &CancelToken,
         outer_cancel: &CancelToken,
     ) -> Result<(), EngineError> {
-        let _guard = shared.endpoint.lock_refresh(epoch_cancel).await?;
-        if shared.endpoint.refresh_epoch.load(Ordering::Acquire) != observed_epoch
-            || epoch_cancel.is_cancelled()
-        {
+        let Some(_guard) = shared
+            .endpoint
+            .lock_refresh(observed_epoch, epoch_cancel)
+            .await?
+        else {
+            return Ok(());
+        };
+        if epoch_cancel.is_cancelled() {
             return Ok(());
         }
         let count = shared.refresh_count.fetch_add(1, Ordering::AcqRel) + 1;
-        if count > shared.max_file_ref_refreshes {
+        if count > self.config.max_file_ref_refreshes {
             return Err(EngineError::Protocol(format!(
                 "file reference expired more than {} times",
-                shared.max_file_ref_refreshes
+                self.config.max_file_ref_refreshes
             )));
         }
 
-        let max_flood_retries = shared.max_chunk_retries.max(3);
-        let mut flood_handler = FloodHandler::Kernel {
+        let max_flood_retries = self.config.max_flood_retries();
+        let mut flood_handler = FloodHandler::Shared {
             kernel: self,
             task_id: shared.task_id,
-            target: FloodStateTarget::Shared(&shared.task_state),
+            state: &shared.task_state,
         };
         let refreshed = refresh_file_reference_with_flood_retry(
             &self.pool,
@@ -51,13 +54,13 @@ impl TransferKernel {
             outer_cancel,
         )
         .await?;
-        let current_loc = shared.endpoint.location.read().await.clone();
+        let current_loc = shared.endpoint.location().await;
         let chosen = select_matching_media(&refreshed, &current_loc).ok_or_else(|| {
             EngineError::NotFound("refreshed origin returned no matching media".into())
         })?;
 
         let old_total = shared.total_size.load(Ordering::Acquire);
-        let payload_changed = !same_download_payload(&current_loc, &chosen.location);
+        let payload_changed = current_loc.payload_id() != chosen.location.payload_id();
         if payload_changed && chosen.size.is_none() {
             self.reset_download_epoch(shared, writer, chosen.location, None, outer_cancel)
                 .await?;
@@ -108,20 +111,28 @@ impl TransferKernel {
     ) -> Result<(), EngineError> {
         let _size_write = shared.size_epoch_lock.write().await;
         let mut bm_guard = shared.bitmap.lock().await;
-        let mut q_guard = shared.queue.lock().await;
+        let mut queue = shared.queue.lock().await;
         let total = new_size.unwrap_or(0);
         let new_bm = ChunkBitmap::new(total);
-        let replan = if new_size.is_some() {
-            let plan = new_bm.missing_aligned_chunks(shared.part_size, shared.align)?;
-            writer.reset_total_size(total).await?;
-            plan
-        } else {
-            Vec::new()
-        };
+        let replan = new_bm.missing_aligned_chunks(shared.part_size, shared.align)?;
         // Advance `reset_epoch` before publishing the replacement location so any sibling
         // reading the new endpoint (or failing on the old one during SQLite awaits) observes
         // the epoch transition.
-        let new_epoch = shared.reset_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        queue.pending.clear();
+        shared.reset_epoch.fetch_add(1, Ordering::AcqRel);
+        let media = MediaDescriptor {
+            size: new_size,
+            location: new_location.clone(),
+            ..shared.media.clone()
+        };
+        // A failed commit must leave the old file intact. Once committed, no old
+        // ranges can be reused, even if resizing fails or the process exits.
+        self.storage
+            .replace_download_payload(shared.task_id, media, tdl_core::now_unix_ms())
+            .await?;
+        if new_size.is_some() {
+            writer.reset_total_size(total).await?;
+        }
         shared
             .endpoint
             .apply_refreshed_location(new_location.clone())
@@ -129,42 +140,23 @@ impl TransferKernel {
         shared.total_size.store(total, Ordering::Release);
         shared.progress.resumed_bytes.store(0, Ordering::Release);
         shared.mtime.store(0, Ordering::Release);
-        let now_ms = now_unix_ms();
-        self.storage
-            .reset_bitmap(shared.task_id, total, now_ms)
-            .await?;
-        let media = MediaDescriptor {
-            size: new_size,
-            location: new_location.clone(),
-            ..shared.media.clone()
-        };
-        self.storage
-            .update_task_media(shared.task_id, &media, total, None, now_ms)
-            .await?;
         *bm_guard = new_bm;
-        q_guard.clear();
         shared.progress.chunks_done.store(0, Ordering::Release);
         shared.header_flushed.store(false, Ordering::Release);
         if new_size.is_none() {
             *shared.switch_to_stream.lock().await = Some(new_location);
-        } else {
-            q_guard.extend(replan.into_iter().map(|spec| QueuedChunk {
-                spec,
-                force_master: false,
-                epoch: new_epoch,
-            }));
         }
+        queue
+            .pending
+            .extend(replan.into_iter().map(ChunkRequest::from));
         shared
             .progress
             .total_chunks
-            .store(q_guard.len() as u64, Ordering::Release);
-        let old_tok = {
-            let mut cancel_guard = shared.epoch_cancel.lock().await;
-            std::mem::replace(&mut *cancel_guard, (new_epoch, outer_cancel.child_token())).1
-        };
-        old_tok.cancel();
+            .store(queue.pending.len() as u64, Ordering::Release);
+        queue.cancel.cancel();
+        queue.cancel = outer_cancel.child_token();
         if new_size.is_some() {
-            // Reconcile while `q_guard` is still held so replacement-epoch workers cannot
+            // Reconcile while the queue is locked so replacement-epoch workers cannot
             // spawn and enter `WaitingRateLimit` before superseded rate-limit state is cleared.
             self.reconcile_shared_rate_limit(shared, outer_cancel)
                 .await?;
@@ -190,9 +182,7 @@ impl TransferKernel {
             .persist_transition_if(
                 shared.task_id,
                 TransferState::WaitingRateLimit,
-                &[],
                 TransferState::Running,
-                None,
                 None,
             )
             .await?;
@@ -213,11 +203,17 @@ impl TransferKernel {
         let total_size = shared.total_size.load(Ordering::Acquire);
         let media = MediaDescriptor {
             size: Some(total_size),
-            location: shared.endpoint.location.read().await.clone(),
+            location: shared.endpoint.location().await,
             ..shared.media.clone()
         };
         self.storage
-            .update_task_media(shared.task_id, &media, total_size, None, now_unix_ms())
+            .update_task_media(
+                shared.task_id,
+                &media,
+                total_size,
+                None,
+                tdl_core::now_unix_ms(),
+            )
             .await?;
         Ok(())
     }
@@ -228,26 +224,45 @@ impl TransferKernel {
         bytes_done: u64,
         force: bool,
     ) {
-        let total_bytes = shared.total_size.load(Ordering::Acquire);
         let dc_id = shared.endpoint.effective_dc().await;
-        let state_guard = shared.task_state.lock().await;
-        self.emit_progress(ProgressParams {
-            task_id: shared.task_id,
-            namespace: &shared.namespace,
-            kind: TransferKind::Download,
-            state: *state_guard,
+        let state = shared.task_state.lock().await;
+        self.pool.bus().emit_progress(
+            self.download_progress(shared, bytes_done, dc_id, *state),
+            force,
+        );
+    }
+
+    pub(super) fn download_progress(
+        &self,
+        shared: &DownloadSharedState,
+        bytes_done: u64,
+        dc_id: i32,
+        state: TransferState,
+    ) -> TaskProgressSnapshot {
+        let total_bytes = shared.total_size.load(Ordering::Acquire);
+        let (bytes_per_sec, eta_seconds) = crate::scheduler::rate_and_eta(
             bytes_done,
-            resumed_bytes: shared.progress.resumed_bytes.load(Ordering::Acquire),
+            shared.progress.resumed_bytes.load(Ordering::Acquire),
+            total_bytes,
+            shared.progress.started_at.elapsed().as_secs_f64(),
+        );
+        TaskProgressSnapshot {
+            task_id: shared.task_id,
+            namespace: shared.namespace.clone(),
+            kind: TransferKind::Download,
+            state,
+            bytes_done,
             total_bytes,
             chunks_done: shared.progress.chunks_done.load(Ordering::Acquire),
             total_chunks: shared.progress.total_chunks.load(Ordering::Acquire),
-            started_at: shared.progress.started_at,
+            bytes_per_sec,
+            eta_seconds,
             active_workers: shared.progress.active_workers.load(Ordering::Acquire) as usize,
             target_workers: self
                 .pool
                 .adaptive()
                 .target_workers(dc_id, self.config.app.threads),
-            force,
-        });
+            updated_at_ms: tdl_core::now_unix_ms(),
+        }
     }
 }

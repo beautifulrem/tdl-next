@@ -5,85 +5,55 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest as _, Sha256};
-use tdl_core::{
-    ChunkBitmap, Namespace, TransferId, TransferKind, TransferState, TransferTask,
-    validate_upload_part,
-};
-use tdl_protocol::{ProtocolError, UploadedFileDescriptor, should_use_big_file};
-use tdl_storage::{TaskClaimPrecondition, TaskClaimSpec};
+use tdl_core::{ChunkBitmap, Namespace, TransferId, TransferKind, TransferState, TransferTask};
+use tdl_protocol::{ProtocolError, UploadedFileDescriptor};
 use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 
-use super::download_common::{
-    FloodHandler, FloodStateTarget, ProgressParams, backoff_transient_disconnect,
-    extract_flood_wait,
-};
-use super::resume::now_unix_ms;
+use super::retry::{FloodHandler, backoff_transient_disconnect};
 use super::{
     ActiveWorkerGuard, ClaimRequest, KernelUploadRequest, TransferKernel, UploadedFileHandle,
-    validate_existing_for_start,
 };
 use crate::CancelToken;
 use crate::disk::{open_regular_file, read_part_at_file, stream_md5_hex};
 use crate::engine::{ClaimTracker, TaskControl};
 use crate::error::EngineError;
+use crate::events::TaskProgressSnapshot;
 
 mod checks;
+mod resume;
 pub(crate) use checks::{UploadChecks, select_upload_part_size};
-
-/// The `app_metadata` key of an upload's [`UploadResumeState`].
-fn upload_state_key(id: TransferId) -> String {
-    format!("upload_state:{id}")
-}
-
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
-struct UploadResumeState {
-    file_id: i64,
-    part_size: i32,
-    // Old records without a content digest cannot safely reuse remote parts.
-    parts_sha256: [u8; 32],
-    #[serde(default)]
-    mtime_secs: Option<i64>,
-    #[serde(default)]
-    mtime_subsec_nanos: Option<u32>,
-}
 
 struct UploadSharedState {
     task_id: TransferId,
     namespace: Namespace,
     source_path: PathBuf,
     source_file: Arc<std::fs::File>,
-    file_id: i64,
-    total_parts: i32,
-    is_big: bool,
-    total_size: u64,
+    plan: UploadPlan,
     /// Bytes sent so far, including `resumed_bytes`; parts never overlap.
     bytes_done: AtomicU64,
     chunks_done: AtomicU64,
-    total_chunks: u64,
     active_workers: AtomicU64,
     started_at: Instant,
     /// Bytes already present in the bitmap when this upload started; excluded from the
     /// reported rate so resumed uploads do not inflate it.
     resumed_bytes: u64,
     task_state: Mutex<TransferState>,
-    max_chunk_retries: u32,
     checks: UploadChecks,
 }
 
 struct OpenedUploadSource {
     source_file: Arc<std::fs::File>,
     source_modified: Option<std::time::SystemTime>,
-    mtime: (Option<i64>, Option<u32>),
     total_size: u64,
 }
 
+#[derive(Clone, Copy)]
 struct UploadPlan {
     is_big: bool,
     file_id: i64,
     part_size: i32,
     total_parts: i32,
-    total_parts_u64: u64,
 }
 
 impl UploadPlan {
@@ -96,6 +66,7 @@ impl UploadPlan {
             })
             .collect()
     }
+
     fn into_handle(
         self,
         req: KernelUploadRequest,
@@ -130,68 +101,29 @@ impl UploadSharedState {
         task: &TransferTask,
         req: &KernelUploadRequest,
         source_file: Arc<std::fs::File>,
-        plan: &UploadPlan,
+        plan: UploadPlan,
         checks: UploadChecks,
         pending: usize,
-        max_chunk_retries: u32,
     ) -> Self {
-        let completed_chunks = plan.total_parts_u64.saturating_sub(pending as u64);
+        let resumed_bytes = task.bitmap.completed_bytes();
         Self {
             task_id: task.id,
             namespace: req.namespace.clone(),
             source_path: req.source_path.clone(),
             source_file,
-            file_id: plan.file_id,
-            total_parts: plan.total_parts,
-            is_big: plan.is_big,
-            total_size: checks.size,
-            bytes_done: AtomicU64::new(task.bitmap.completed_bytes()),
-            chunks_done: AtomicU64::new(completed_chunks),
-            total_chunks: plan.total_parts_u64,
+            plan,
+            bytes_done: AtomicU64::new(resumed_bytes),
+            chunks_done: AtomicU64::new((plan.total_parts as u64).saturating_sub(pending as u64)),
             active_workers: AtomicU64::new(0),
             started_at: Instant::now(),
-            resumed_bytes: task.bitmap.completed_bytes(),
+            resumed_bytes,
             task_state: Mutex::new(task.state),
-            max_chunk_retries,
             checks,
         }
     }
 }
 
 impl TransferKernel {
-    async fn load_upload_resume_state(
-        &self,
-        existing: Option<&TransferTask>,
-        meta_key: &str,
-        req: &KernelUploadRequest,
-        checks: &UploadChecks,
-        mtime: (Option<i64>, Option<u32>),
-    ) -> Result<Option<UploadResumeState>, EngineError> {
-        let Some(task) = existing else {
-            return Ok(None);
-        };
-        if task.state.is_terminal() {
-            return Err(EngineError::InvalidState(task.id, task.state));
-        }
-        Ok(self
-            .storage
-            .get_app_metadata(meta_key)
-            .await?
-            .and_then(|raw| serde_json::from_str::<UploadResumeState>(&raw).ok())
-            .filter(|state| {
-                task.destination.as_deref() == Some(req.source_path.as_path())
-                    && task.bitmap.total_size() == checks.size
-                    && state.part_size == checks.part_size
-                    && state.parts_sha256 == checks.parts_digest()
-                    && state.mtime_secs.is_none_or(|m| Some(m) == mtime.0)
-                    && state
-                        .mtime_subsec_nanos
-                        .is_none_or(|ns| Some(ns) == mtime.1)
-                    && state.file_id > 0
-                    && validate_upload_part(state.part_size, false).is_ok()
-            }))
-    }
-
     async fn open_upload_source(
         req: &KernelUploadRequest,
     ) -> Result<OpenedUploadSource, EngineError> {
@@ -211,108 +143,11 @@ impl TransferKernel {
                 "cannot upload empty 0-byte file".to_string(),
             ));
         }
-        let source_modified = meta.modified().ok();
-        let src_mtime = source_modified.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
-        let mtime = (
-            src_mtime.map(|d| d.as_secs() as i64),
-            src_mtime.map(|d| d.subsec_nanos()),
-        );
         Ok(OpenedUploadSource {
             source_file,
-            source_modified,
-            mtime,
+            source_modified: meta.modified().ok(),
             total_size,
         })
-    }
-
-    async fn prepare_upload_claim(
-        &self,
-        req: &KernelUploadRequest,
-        initial_id: TransferId,
-        checks: &UploadChecks,
-        mtime: (Option<i64>, Option<u32>),
-    ) -> Result<(TaskClaimSpec, UploadPlan), EngineError> {
-        let now_ms = now_unix_ms();
-        let total_size = checks.size;
-        let meta_key = upload_state_key(initial_id);
-
-        let existing = self.storage.get_task(initial_id).await?;
-        validate_existing_for_start(
-            existing.as_ref(),
-            TransferKind::Upload,
-            &req.namespace,
-            req.restart,
-        )?;
-        let existing = existing.filter(|_| !req.restart);
-        let precondition = if req.restart {
-            TaskClaimPrecondition::Any
-        } else {
-            match existing.as_ref() {
-                Some(row) => TaskClaimPrecondition::Matches {
-                    state: row.state,
-                    attempt: row.attempt,
-                    updated_at_ms: row.updated_at_ms,
-                },
-                None => TaskClaimPrecondition::Absent,
-            }
-        };
-        let saved = self
-            .load_upload_resume_state(existing.as_ref(), &meta_key, req, checks, mtime)
-            .await?;
-
-        let mut task = existing.unwrap_or_else(|| {
-            let mut task = TransferTask::new(
-                req.namespace.clone(),
-                TransferKind::Upload,
-                total_size,
-                now_ms,
-            );
-            task.id = initial_id;
-            task
-        });
-        let (state, metadata_update) = match saved {
-            Some(state) => (state, None),
-            None => {
-                let state = UploadResumeState {
-                    // The v4 version nibble keeps the low 63 bits of the LE value nonzero.
-                    file_id: TransferId::new().as_uuid().to_u128_le() as i64 & i64::MAX,
-                    part_size: checks.part_size,
-                    parts_sha256: checks.parts_digest(),
-                    mtime_secs: mtime.0,
-                    mtime_subsec_nanos: mtime.1,
-                };
-                let json =
-                    serde_json::to_string(&state).map_err(|e| EngineError::Io(e.to_string()))?;
-                task.bitmap = ChunkBitmap::new(total_size);
-                task.destination = Some(req.source_path.clone());
-                task.updated_at_ms = now_ms;
-                // Persisted atomically with `tasks` + `chunk_bitmaps` in `claim_task_running`
-                // so a crash or concurrent process cannot pair stale `upload_state` with a new bitmap.
-                (state, Some((meta_key, Some(json))))
-            }
-        };
-
-        let total_parts_u64 = total_size.div_ceil(state.part_size as u64);
-        let total_parts = i32::try_from(total_parts_u64)
-            .map_err(|_| EngineError::InvalidInput("upload exceeds maximum part count".into()))?;
-
-        Ok((
-            TaskClaimSpec {
-                task,
-                restart: req.restart,
-                precondition,
-                part_header_crc32: None,
-                metadata_update,
-                now_ms,
-            },
-            UploadPlan {
-                is_big: should_use_big_file(total_size),
-                file_id: state.file_id,
-                part_size: state.part_size,
-                total_parts,
-                total_parts_u64,
-            },
-        ))
     }
 
     async fn finalize_upload_task(
@@ -325,8 +160,8 @@ impl TransferKernel {
     ) -> Result<String, EngineError> {
         let source_file = Arc::clone(&shared.source_file);
         let source_path = shared.source_path.clone();
-        let total_size = shared.total_size;
-        let checksum = if shared.is_big {
+        let total_size = shared.checks.size;
+        let checksum = if shared.plan.is_big {
             String::new()
         } else {
             stream_md5_hex(Arc::clone(&source_file), source_path.clone(), total_size).await?
@@ -350,31 +185,16 @@ impl TransferKernel {
         self.persist_transition(
             task.id,
             TransferState::Running,
-            &[],
             TransferState::Completed,
             None,
             None,
         )
         .await?;
         claim_tracker.mark_settled(TransferState::Completed);
-        self.emit_progress(ProgressParams {
-            task_id: shared.task_id,
-            namespace: &shared.namespace,
-            kind: TransferKind::Upload,
-            state: TransferState::Completed,
-            bytes_done: total_size,
-            resumed_bytes: shared.resumed_bytes,
-            total_bytes: total_size,
-            chunks_done: shared.total_chunks,
-            total_chunks: shared.total_chunks.max(1),
-            started_at: shared.started_at,
-            active_workers: 0,
-            target_workers: self
-                .pool
-                .adaptive()
-                .target_workers(home_dc, self.config.app.threads),
-            force: true,
-        });
+        self.pool.bus().emit_progress(
+            self.upload_progress(shared, home_dc, TransferState::Completed),
+            true,
+        );
         Ok(checksum)
     }
 
@@ -426,7 +246,7 @@ impl TransferKernel {
         }
         if first_err.is_some() {
             workers.shutdown().await;
-            let _ = self.storage.flush().await;
+            self.flush_interrupted_progress(shared.task_id).await;
             // A worker can commit a part and then be stopped while waiting
             // for a rate-limit transition to release the progress lock.
             self.emit_upload_progress(shared, home_dc, true).await;
@@ -450,7 +270,6 @@ impl TransferKernel {
         let OpenedUploadSource {
             source_file,
             source_modified,
-            mtime,
             total_size,
         } = Self::open_upload_source(&req).await?;
         let checks = self
@@ -470,20 +289,17 @@ impl TransferKernel {
                 },
                 &ctrl,
                 &claim_tracker,
-                || self.prepare_upload_claim(&req, initial_id, &checks, mtime),
+                || self.prepare_upload_claim(&req, initial_id, &checks, source_modified),
             )
             .await?;
-        let task_id = task.id;
-
         let pending_parts = plan.pending_parts(&task.bitmap, total_size);
         let upload_shared = Arc::new(UploadSharedState::new(
             &task,
             &req,
             source_file,
-            &plan,
+            plan,
             checks,
             pending_parts.len(),
-            self.config.max_chunk_retries,
         ));
 
         let home_dc = self.pool.backend().home_dc();
@@ -528,7 +344,7 @@ impl TransferKernel {
             }
         };
 
-        Ok(plan.into_handle(req, task_id, md5_checksum, total_size))
+        Ok(plan.into_handle(req, task.id, md5_checksum, total_size))
     }
 
     async fn source_checks(
@@ -540,13 +356,11 @@ impl TransferKernel {
         cancel: &CancelToken,
     ) -> Result<UploadChecks, EngineError> {
         let part_size = select_upload_part_size(self.config.app.part_size, total_size);
-        let checks = match checks {
-            Some(c) if c.size == total_size && c.part_size == part_size => c,
-            Some(_) => {
-                return Err(EngineError::Integrity(
-                    "upload input changed after inspection".into(),
-                ));
-            }
+        match checks {
+            Some(c) if c.size == total_size && c.part_size == part_size => Ok(c),
+            Some(_) => Err(EngineError::Integrity(
+                "upload input changed after inspection".into(),
+            )),
             None => {
                 UploadChecks::inspect(
                     source_file,
@@ -556,11 +370,9 @@ impl TransferKernel {
                     self.config.app.threads,
                     cancel,
                 )
-                .await?
+                .await
             }
-        };
-
-        Ok(checks)
+        }
     }
 
     async fn send_upload_part(
@@ -581,21 +393,21 @@ impl TransferKernel {
         };
         let started = Instant::now();
         let send = async {
-            if shared.is_big {
+            if shared.plan.is_big {
                 self.pool
                     .media_pool()
                     .save_big_file_part(
                         &lease,
-                        shared.file_id,
+                        shared.plan.file_id,
                         part_index,
-                        shared.total_parts,
+                        shared.plan.total_parts,
                         payload,
                     )
                     .await
             } else {
                 self.pool
                     .media_pool()
-                    .save_file_part(&lease, shared.file_id, part_index, payload)
+                    .save_file_part(&lease, shared.plan.file_id, part_index, payload)
                     .await
             }
         };
@@ -617,11 +429,11 @@ impl TransferKernel {
         self.storage
             .mark_chunk_done(
                 shared.task_id,
-                shared.total_size,
+                shared.checks.size,
                 offset,
                 len as u64,
                 None,
-                now_unix_ms(),
+                tdl_core::now_unix_ms(),
             )
             .await?;
         shared.bytes_done.fetch_add(len as u64, Ordering::Relaxed);
@@ -631,25 +443,51 @@ impl TransferKernel {
     }
 
     async fn emit_upload_progress(&self, shared: &UploadSharedState, dc_id: i32, force: bool) {
-        let state_guard = shared.task_state.lock().await;
-        self.emit_progress(ProgressParams {
+        let state = shared.task_state.lock().await;
+        self.pool
+            .bus()
+            .emit_progress(self.upload_progress(shared, dc_id, *state), force);
+    }
+
+    fn upload_progress(
+        &self,
+        shared: &UploadSharedState,
+        dc_id: i32,
+        state: TransferState,
+    ) -> TaskProgressSnapshot {
+        let (bytes_done, chunks_done, active_workers) = if state == TransferState::Completed {
+            (shared.checks.size, shared.plan.total_parts as u64, 0)
+        } else {
+            (
+                shared.bytes_done.load(Ordering::Acquire),
+                shared.chunks_done.load(Ordering::Acquire),
+                shared.active_workers.load(Ordering::Acquire) as usize,
+            )
+        };
+        let (bytes_per_sec, eta_seconds) = super::rate_and_eta(
+            bytes_done,
+            shared.resumed_bytes,
+            shared.checks.size,
+            shared.started_at.elapsed().as_secs_f64(),
+        );
+        TaskProgressSnapshot {
             task_id: shared.task_id,
-            namespace: &shared.namespace,
+            namespace: shared.namespace.clone(),
             kind: TransferKind::Upload,
-            state: *state_guard,
-            bytes_done: shared.bytes_done.load(Ordering::Acquire),
-            resumed_bytes: shared.resumed_bytes,
-            total_bytes: shared.total_size,
-            chunks_done: shared.chunks_done.load(Ordering::Acquire),
-            total_chunks: shared.total_chunks,
-            started_at: shared.started_at,
-            active_workers: shared.active_workers.load(Ordering::Acquire) as usize,
+            state,
+            bytes_done,
+            total_bytes: shared.checks.size,
+            chunks_done,
+            total_chunks: shared.plan.total_parts as u64,
+            bytes_per_sec,
+            eta_seconds,
+            active_workers,
             target_workers: self
                 .pool
                 .adaptive()
                 .target_workers(dc_id, self.config.app.threads),
-            force,
-        });
+            updated_at_ms: tdl_core::now_unix_ms(),
+        }
     }
 
     async fn process_upload_part(
@@ -666,8 +504,8 @@ impl TransferKernel {
 
         let mut retries = 0u32;
         let mut flood_retries = 0u32;
-        let max_flood_retries = shared.max_chunk_retries.max(3);
-
+        let max_retries = self.config.max_chunk_retries;
+        let max_flood_retries = self.config.max_flood_retries();
         loop {
             if cancel.is_cancelled() {
                 return Err(EngineError::Canceled);
@@ -702,11 +540,10 @@ impl TransferKernel {
                         dc_id,
                         true,
                         &mut retries,
-                        shared.max_chunk_retries,
+                        max_retries,
                         || {
                             format!(
-                                "upload part {part_index} failed after {} retries: {msg}",
-                                shared.max_chunk_retries
+                                "upload part {part_index} failed after {max_retries} retries: {msg}"
                             )
                         },
                         &cancel,
@@ -714,23 +551,20 @@ impl TransferKernel {
                     .await?;
                 }
                 Err(err) => {
-                    let Some(flood) = extract_flood_wait(&err, dc_id) else {
-                        return Err(EngineError::from(err));
-                    };
-                    let mut flood_handler = FloodHandler::Kernel {
+                    FloodHandler::Shared {
                         kernel: self,
                         task_id: shared.task_id,
-                        target: FloodStateTarget::Shared(&shared.task_state),
-                    };
-                    flood_handler
-                        .handle_flood(
-                            &self.pool,
-                            &mut flood_retries,
-                            max_flood_retries,
-                            flood,
-                            &cancel,
-                        )
-                        .await?;
+                        state: &shared.task_state,
+                    }
+                    .retry_flood(
+                        &self.pool,
+                        &mut flood_retries,
+                        max_flood_retries,
+                        dc_id,
+                        err,
+                        &cancel,
+                    )
+                    .await?;
                 }
             }
         }

@@ -36,14 +36,14 @@ async fn backup_and_recover_roundtrip_and_safety() {
     )
     .await;
 
-    // 1. Seed a stored namespace session + credentials via QR login so backup/recover has real state.
+    // Seed a stored namespace session + credentials via QR login for the round trip.
     let step1 = engine.login_qr_step(&[]).await.expect("qr start");
     assert!(matches!(step1, QrStepOutcome::Token { .. }));
     let step2 = engine.login_qr_step(&[]).await.expect("qr step");
     assert!(matches!(step2, QrStepOutcome::Success(_)));
     assert!(!engine.list_accounts().await.expect("list").is_empty());
 
-    // 2. Encrypted backup + recover (wrong passphrase rejected, right passphrase restores)
+    // Encrypted backup + recover (wrong passphrase rejected, right passphrase restores)
     let enc_bak = tmp.path().join("archive.backup.tdln.enc");
     let bak_sum = engine
         .backup(BackupOptions {
@@ -95,15 +95,14 @@ async fn backup_and_recover_roundtrip_and_safety() {
     assert_eq!(dir_sum.output_path.parent(), Some(dir_dst.as_path()));
     assert!(dir_sum.output_path.is_file());
 
-    // Wrong passphrase fails
-    let bad_rec = engine
-        .recover(RecoverOptions {
+    let recover = |pass: &str| {
+        engine.recover(RecoverOptions {
             file: enc_bak.clone(),
-            passphrase: Some(Zeroizing::new("wrong-pass".to_string())),
+            passphrase: Some(Zeroizing::new(pass.to_owned())),
             max_uncompressed_bytes: None,
         })
-        .await
-        .expect_err("wrong passphrase");
+    };
+    let bad_rec = recover("wrong-pass").await.expect_err("wrong passphrase");
     assert!(matches!(bad_rec, EngineError::Storage(_)));
 
     let lock = tdl_storage::open_secure_rw(
@@ -114,29 +113,26 @@ async fn backup_and_recover_roundtrip_and_safety() {
     )
     .expect("transfer lock");
     lock.lock_shared().expect("simulate active transfer");
-    let busy = engine
-        .recover(RecoverOptions {
-            file: enc_bak.clone(),
-            passphrase: Some(Zeroizing::new("bak-pass-123".to_string())),
-            max_uncompressed_bytes: None,
-        })
+    let busy = recover("bak-pass-123")
         .await
         .expect_err("recovery must not replace an active transfer's account");
     assert!(matches!(busy, EngineError::InvalidInput(msg) if msg.contains("transfer")));
     lock.unlock().expect("release transfer lock");
+    assert_eq!(
+        engine
+            .list_accounts()
+            .await
+            .expect("account untouched")
+            .len(),
+        1
+    );
 
     // Purge then recover with right passphrase
     for acc in engine.list_accounts().await.expect("list") {
-        let _ = engine.logout(Some(&acc.namespace)).await;
+        engine.logout(Some(&acc.namespace)).await.expect("purge");
     }
     assert!(engine.list_accounts().await.expect("list empty").is_empty());
-
-    let rec_rep = engine
-        .recover(RecoverOptions {
-            file: enc_bak,
-            passphrase: Some(Zeroizing::new("bak-pass-123".to_string())),
-            max_uncompressed_bytes: None,
-        })
+    let rec_rep = recover("bak-pass-123")
         .await
         .expect("recover encrypted backup");
     assert_eq!(rec_rep.namespaces_imported, vec![Namespace::default()]);
@@ -146,7 +142,12 @@ async fn backup_and_recover_roundtrip_and_safety() {
         1
     );
 
-    // 3. Verify bare relative dst backup in an isolated CWD subprocess (no parent() ENOENT!)
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
+#[test]
+fn backup_supports_a_bare_relative_destination() {
     let rel_tmp = tempdir().expect("rel tempdir");
     let exe = std::env::current_exe().expect("current_exe");
     let status = Command::new(exe)
@@ -161,9 +162,6 @@ async fn backup_and_recover_roundtrip_and_safety() {
         .expect("spawn relative backup worker");
     assert!(status.success(), "bare relative backup child failed");
     assert!(rel_tmp.path().join("bare_rel.backup.tdln").exists());
-
-    engine.shutdown().await.expect("shutdown");
-    backend.shutdown().await;
 }
 
 #[tokio::test]
@@ -192,48 +190,47 @@ async fn backup_bare_relative_child_worker() {
 }
 
 #[tokio::test]
+async fn unreachable_ntp_fails_before_opening_the_engine() {
+    let cluster = MockTelegramCluster::start().await;
+    let tmp = tempdir().expect("tempdir");
+    let data_dir = tmp.path().join("bad_ntp");
+    let storage = StorageHandle::open(StorageOptions::in_data_dir(&data_dir))
+        .await
+        .expect("storage");
+    let secrets =
+        SecretStore::open(&data_dir, SecretBackendMode::EncryptedFileOnly).expect("secrets");
+    let backend = Arc::new(
+        GrammersBackend::connect(cluster.build_client_session(), BackendConfig::default())
+            .await
+            .expect("connect"),
+    );
+    let cfg = EngineConfig::from_app_config(AppConfig {
+        data_dir,
+        ntp_server: Some("127.0.0.1:1".to_string()),
+        ..AppConfig::default()
+    })
+    .expect("cfg");
+    let err = tokio::time::timeout(
+        Duration::from_secs(6),
+        EngineHandle::open(
+            cfg,
+            storage,
+            secrets,
+            Arc::clone(&backend) as Arc<dyn MtprotoBackend>,
+            Arc::clone(&backend) as Arc<dyn MediaPool>,
+        ),
+    )
+    .await
+    .expect("must not hang on unreachable NTP")
+    .expect_err("unreachable NTP must fail");
+    assert!(matches!(err, EngineError::Protocol(_)));
+    backend.shutdown().await;
+}
+
+#[tokio::test]
 async fn doctor_diagnostics_redacts_secrets_and_reports_ntp_offsets() {
     let cluster = MockTelegramCluster::start().await;
     let ntp = MockNtpServer::start(4_200).await;
-
-    // 1. EngineHandle::open with unreachable NTP fails fast without hanging
-    {
-        let tmp = tempdir().expect("tempdir");
-        let data_dir = tmp.path().join("bad_ntp");
-        let storage = StorageHandle::open(StorageOptions::in_data_dir(&data_dir))
-            .await
-            .expect("storage");
-        let secrets =
-            SecretStore::open(&data_dir, SecretBackendMode::EncryptedFileOnly).expect("secrets");
-        let backend = Arc::new(
-            GrammersBackend::connect(cluster.build_client_session(), BackendConfig::default())
-                .await
-                .expect("connect"),
-        );
-        let cfg = EngineConfig::from_app_config(AppConfig {
-            data_dir,
-            ntp_server: Some("127.0.0.1:1".to_string()),
-            ..AppConfig::default()
-        })
-        .expect("cfg");
-        let err = tokio::time::timeout(
-            Duration::from_secs(6),
-            EngineHandle::open(
-                cfg,
-                storage,
-                secrets,
-                Arc::clone(&backend) as Arc<dyn MtprotoBackend>,
-                Arc::clone(&backend) as Arc<dyn MediaPool>,
-            ),
-        )
-        .await
-        .expect("must not hang on unreachable NTP")
-        .expect_err("unreachable NTP must fail");
-        assert!(matches!(err, EngineError::Protocol(_)));
-        backend.shutdown().await;
-    }
-
-    // 2. A reachable server gives the engine a cached offset for diagnostics.
     let (_tmp, engine, backend) = setup_engine_with_session(
         cluster.build_client_session(),
         &cluster,

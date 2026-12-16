@@ -1,8 +1,44 @@
-use super::rate_and_eta;
+use crate::scheduler::rate_and_eta;
+
+#[tokio::test]
+async fn late_replies_cannot_redirect_a_migrated_file_back_to_the_old_route() {
+    use super::{CancelToken, CdnRedirectInfo, ChunkEndpointState};
+    let original = tdl_testkit::InMemBackend::new(4096).doc_location(11);
+    let endpoint = ChunkEndpointState::new(original.clone());
+    let cancel = CancelToken::new();
+    // Three workers started on the same route. The first reply moved the file.
+    assert!(
+        endpoint
+            .apply_file_migrate(0, 4, &cancel)
+            .await
+            .expect("migrate")
+    );
+    let stale = CdnRedirectInfo {
+        dc_id: 203,
+        file_token: vec![1],
+        encryption_key: [1; 32],
+        encryption_iv: [2; 16],
+        file_hashes: Vec::new(),
+        location: Some(original),
+        takeout_id: None,
+    };
+    endpoint
+        .set_cdn_redirect(0, stale, true, &cancel)
+        .await
+        .expect("late CDN reply");
+    assert_eq!(endpoint.effective_dc().await, 4);
+    assert!(
+        !endpoint
+            .apply_file_migrate(0, 2, &cancel)
+            .await
+            .expect("late migration")
+    );
+    assert_eq!(endpoint.effective_dc().await, 4);
+}
 
 #[tokio::test]
 async fn cdn_subrequests_respect_the_master_dc_cooldown() {
-    use super::{ChunkFetchParams, DcPoolCoordinator, fetch_pool_chunk};
+    use super::{ChunkRequest, ChunkRoute, DcPoolCoordinator, fetch_pool_chunk};
     use crate::events::{EngineEvent, EngineEventBus};
     use crate::{CancelToken, EngineConfig};
     use std::sync::Arc;
@@ -53,20 +89,18 @@ async fn cdn_subrequests_respect_the_master_dc_cooldown() {
         cluster.clear_audit_log().await;
         pool.cooldowns().record_dc_flood(2, 60, false);
         let cancel = CancelToken::new();
-        let fetch = fetch_pool_chunk(
-            &pool,
-            ChunkFetchParams {
-                task_id: None,
-                location: &loc,
-                cdn_redirect: Some(&redirect),
-                offset: 0,
-                limit: 131_072,
-                precise: false,
-                force_master: false,
-                takeout_id: None,
-            },
-            &cancel,
-        );
+        let route = ChunkRoute {
+            location: loc,
+            redirect: Some(redirect.into()),
+            epoch: 0,
+        };
+        let req = ChunkRequest {
+            offset: 0,
+            limit: 131_072,
+            precise: false,
+            force_master: false,
+        };
+        let fetch = fetch_pool_chunk(&pool, &route, req, None, None, &cancel);
         tokio::pin!(fetch);
         tokio::time::timeout(Duration::from_secs(10), async {
             tokio::select! {

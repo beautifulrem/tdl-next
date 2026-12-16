@@ -6,7 +6,6 @@ use tdl_storage::NamespaceRecord;
 
 use crate::engine::EngineHandle;
 use crate::error::EngineError;
-use crate::events::{EngineEvent, NoticeLevel};
 use crate::transfer_lock::{ExclusiveTransferLock, account_lock_path, try_exclusive_transfer_lock};
 
 /// Non-secret persisted account summary for a namespace.
@@ -133,7 +132,7 @@ pub(crate) async fn backfill_profile(engine: &EngineHandle) -> Result<(), Engine
     };
     engine
         .storage()
-        .backfill_profile(ns, user, crate::scheduler::now_unix_ms())
+        .backfill_profile(ns, user, tdl_core::now_unix_ms())
         .await?;
     Ok(())
 }
@@ -193,33 +192,21 @@ pub(crate) async fn logout(
                 remote_logged_out = true;
             }
             Ok(Err(err)) => {
-                engine.bus().emit(EngineEvent::LogNotice {
-                    level: NoticeLevel::Warn,
-                    task_id: None,
-                    message: format!(
+                engine.bus().warn(format!(
                         "remote auth.logOut failed for namespace '{target_ns}': {err}; purging local state"
-                    ),
-                });
+                    ));
             }
             Err(_) => {
-                engine.bus().emit(EngineEvent::LogNotice {
-                    level: NoticeLevel::Warn,
-                    task_id: None,
-                    message: format!(
+                engine.bus().warn(format!(
                         "remote auth.logOut timed out after {}ms for namespace '{target_ns}'; purging local state",
                         timeout.as_millis()
-                    ),
-                });
+                    ));
             }
         }
     } else {
-        engine.bus().emit(EngineEvent::LogNotice {
-            level: NoticeLevel::Warn,
-            task_id: None,
-            message: format!(
-                "remote session for namespace '{target_ns}' was not revoked; purging local state"
-            ),
-        });
+        engine.bus().warn(format!(
+            "remote session for namespace '{target_ns}' was not revoked; purging local state"
+        ));
     }
 
     let engine = engine.clone();

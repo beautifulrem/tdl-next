@@ -1,0 +1,170 @@
+use std::io::Read as _;
+use std::path::Path;
+use std::time::UNIX_EPOCH;
+
+use crate::CancelToken;
+use crate::error::EngineError;
+use crate::scheduler::UploadChecks;
+use sha2::{Digest as _, Sha256};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+enum OsIdentity {
+    Pair((u64, u64)),
+    Hash(u64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct FileIdentity {
+    os: Option<OsIdentity>,
+    pub(super) size: u64,
+    mtime_secs: i64,
+    mtime_subsec_nanos: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) sha256: Option<[u8; 32]>,
+}
+
+impl FileIdentity {
+    pub(super) fn from_path(_path: &Path, meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        let os = {
+            use std::os::unix::fs::MetadataExt;
+            Some(OsIdentity::Pair((meta.dev(), meta.ino())))
+        };
+        #[cfg(windows)]
+        let os = same_file::Handle::from_path(_path).ok().map(|handle| {
+            use std::hash::{Hash as _, Hasher as _};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            handle.hash(&mut hasher);
+            OsIdentity::Hash(hasher.finish())
+        });
+        #[cfg(not(any(unix, windows)))]
+        let os = None;
+        let (mtime_secs, mtime_subsec_nanos) = modified_parts(meta);
+        Self {
+            os,
+            size: meta.len(),
+            mtime_secs,
+            mtime_subsec_nanos,
+            sha256: None,
+        }
+    }
+
+    /// The upload receipt key predates content digests. Keep its field order
+    /// stable so a retry can find confirmations written by earlier releases.
+    pub(super) fn hash_metadata(&self, hasher: &mut Sha256) {
+        hasher.update(self.size.to_le_bytes());
+        hasher.update(self.mtime_secs.to_le_bytes());
+        hasher.update(self.mtime_subsec_nanos.to_le_bytes());
+    }
+
+    /// Hashes the file's current contents into `sha256`, failing if the metadata captured in
+    /// `self` no longer describes the file when the read finishes. When `part_size` is given,
+    /// the same single pass also records a per-part digest so wire payloads can be verified
+    /// before every send without a second read.
+    pub(super) fn fingerprint(
+        &mut self,
+        path: &Path,
+        cancel: Option<&CancelToken>,
+        part_size: Option<i32>,
+    ) -> Result<Option<UploadChecks>, EngineError> {
+        let mut checks = part_size.map(|part_size| UploadChecks {
+            size: self.size,
+            part_size,
+            hashes: Vec::new(),
+        });
+        let mut f = crate::disk::open_regular_file(path, "upload input")?;
+        let mut h = Sha256::new();
+        let mut buf = vec![0_u8; part_size.unwrap_or(128 * 1024) as usize];
+        let mut remaining = self.size;
+        while remaining > 0 {
+            if cancel.is_some_and(CancelToken::is_cancelled) {
+                return Err(EngineError::Canceled);
+            }
+            let n = remaining.min(buf.len() as u64) as usize;
+            f.read_exact(&mut buf[..n])
+                .map_err(|e| EngineError::from_io_with_path(path.display().to_string(), e))?;
+            h.update(&buf[..n]);
+            if let Some(c) = checks.as_mut() {
+                c.hashes.push(Sha256::digest(&buf[..n]).into());
+            }
+            remaining -= n as u64;
+        }
+        let meta = f.metadata()?;
+        if Self::from_path(path, &meta)
+            != (Self {
+                sha256: None,
+                ..*self
+            })
+        {
+            return Err(EngineError::Integrity(format!(
+                "upload input '{}' changed during inspection",
+                path.display()
+            )));
+        }
+        self.sha256 = Some(h.finalize().into());
+        Ok(checks)
+    }
+
+    /// A changed identity is conclusive. Failed reads must leave removal
+    /// pending so recovery can retry without losing the delivery record.
+    pub(super) fn matches(
+        &self,
+        path: &Path,
+        meta: &std::fs::Metadata,
+    ) -> Result<bool, EngineError> {
+        if self.sha256.is_none() {
+            return Ok(false);
+        }
+        let mut current = Self::from_path(path, meta);
+        if self.os.is_some() && current.os.is_none() {
+            return Err(EngineError::Io(format!(
+                "cannot verify upload file identity at '{}'",
+                path.display()
+            )));
+        }
+        if current
+            != (Self {
+                sha256: None,
+                ..*self
+            })
+        {
+            return Ok(false);
+        }
+        current.fingerprint(path, None, None)?;
+        Ok(self == &current)
+    }
+}
+
+fn modified_parts(meta: &std::fs::Metadata) -> (i64, u32) {
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .unwrap_or_default();
+    (mtime.as_secs() as i64, mtime.subsec_nanos())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn file_identity_accepts_legacy_pair_records() {
+        let legacy: FileIdentity = serde_json::from_value(serde_json::json!({
+            "os": [1, 2],
+            "size": 3,
+            "mtime_secs": 4,
+            "mtime_subsec_nanos": 5
+        }))
+        .expect("legacy identity");
+        assert_eq!(legacy.os, Some(OsIdentity::Pair((1, 2))));
+        let hashed: FileIdentity = serde_json::from_value(serde_json::json!({
+            "os": 99,
+            "size": 3,
+            "mtime_secs": 4,
+            "mtime_subsec_nanos": 5
+        }))
+        .expect("hashed identity");
+        assert_eq!(hashed.os, Some(OsIdentity::Hash(99)));
+    }
+}

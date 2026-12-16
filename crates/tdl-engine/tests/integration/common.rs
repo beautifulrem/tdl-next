@@ -3,9 +3,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tdl_core::{AppConfig, MediaDescriptor, Namespace, OriginRef, TransferId};
-use tdl_engine::{CancelToken, EngineConfig, EngineEvent, EngineHandle, KernelDownloadRequest};
+use tdl_engine::{
+    CancelToken, DownloadOptions, DownloadSummary, EngineConfig, EngineError, EngineEvent,
+    EngineHandle, KernelDownloadRequest, KernelUploadRequest, ServeMediaEntry,
+};
 use tdl_protocol::{
-    BackendConfig, FileLocation, GrammersBackend, MediaPool, MtprotoBackend, TdlSession,
+    BackendConfig, DownloadChunk, FileLocation, GrammersBackend, MediaPool, MtprotoBackend,
+    TdlSession,
 };
 use tdl_storage::{SecretBackendMode, SecretStore, StorageHandle, StorageOptions};
 use tdl_testkit::MockTelegramCluster;
@@ -68,6 +72,13 @@ pub(crate) async fn open_engine_in_dir(
     open_engine_with_config_in_dir(cluster, data_dir, cfg).await
 }
 
+pub(crate) fn single_worker() -> AppConfig {
+    AppConfig {
+        threads: 1,
+        ..AppConfig::default()
+    }
+}
+
 pub(crate) async fn setup_engine(
     cluster: &MockTelegramCluster,
     app: AppConfig,
@@ -97,6 +108,85 @@ pub(crate) fn download_request(base_dir: PathBuf, media: MediaDescriptor) -> Ker
     }
 }
 
+pub(crate) fn assert_cooldown_dcs(
+    events: &mut tokio::sync::broadcast::Receiver<EngineEvent>,
+    expected: &[i32],
+) {
+    let mut observed = std::collections::BTreeSet::new();
+    while !events.is_empty() {
+        if let EngineEvent::RateLimitWait {
+            dc_id: Some(dc), ..
+        } = events.try_recv().expect("event")
+        {
+            observed.insert(dc);
+        }
+    }
+    assert_eq!(
+        observed,
+        expected.iter().copied().collect(),
+        "cooldown datacenters"
+    );
+}
+
+pub(crate) fn serve_entry(
+    dialog_id: i64,
+    message_id: i32,
+    media: MediaDescriptor,
+) -> ServeMediaEntry {
+    ServeMediaEntry {
+        dialog_id,
+        message_id,
+        file_name: media.file_name.clone().expect("fixture name"),
+        mime_type: media.mime_type.clone().expect("fixture MIME type"),
+        total_size: media.size.expect("fixture size"),
+        mtime: None,
+        media,
+    }
+}
+
+pub(crate) fn payload_chunk(payload: &[u8], offset: u64, limit: i32, mtime: i32) -> DownloadChunk {
+    let start = (offset as usize).min(payload.len());
+    let end = (start + limit as usize).min(payload.len());
+    DownloadChunk {
+        offset,
+        bytes: payload[start..end].to_vec(),
+        mtime,
+    }
+}
+
+pub(crate) fn file_media(name: &str, size: u64, location: FileLocation) -> MediaDescriptor {
+    MediaDescriptor {
+        file_name: Some(name.into()),
+        mime_type: Some("application/octet-stream".into()),
+        size: Some(size),
+        location,
+        origin: OriginRef::Unknown,
+    }
+}
+
+pub(crate) async fn seed_partial_cdn(
+    cluster: &MockTelegramCluster,
+    id: i64,
+) -> (Vec<u8>, FileLocation) {
+    use sha2::{Digest as _, Sha256};
+
+    let payload = MockTelegramCluster::deterministic_bytes(20_000, 0x51);
+    let loc = cluster.seed_file(id, payload.clone()).await;
+    let hashes = [(0, 4096), (4096, 10_000)].map(|(start, end)| tdl_protocol::FileHashEntry {
+        offset: start as u64,
+        limit: (end - start) as i32,
+        hash: Sha256::digest(&payload[start..end]).into(),
+    });
+    cluster
+        .faults
+        .update(|f| {
+            f.cdn_redirect_files.insert(id);
+            f.custom_cdn_hashes = Some(hashes.into());
+        })
+        .await;
+    (payload, loc)
+}
+
 pub(crate) fn download_request_for_file(
     task_id: Option<TransferId>,
     base_dir: PathBuf,
@@ -111,16 +201,74 @@ pub(crate) fn download_request_for_file(
         create_base_dir: false,
         overwrite,
         pause_on_cancel,
-        ..download_request(
-            base_dir,
-            MediaDescriptor {
-                file_name: Some(file_name.to_string()),
-                mime_type: Some("application/octet-stream".to_string()),
-                size: Some(size),
-                location,
-                origin: OriginRef::Unknown,
-            },
-        )
+        ..download_request(base_dir, file_media(file_name, size, location))
+    }
+}
+
+pub(crate) fn upload_request(
+    task_id: Option<TransferId>,
+    source_path: PathBuf,
+    name: &str,
+) -> KernelUploadRequest {
+    KernelUploadRequest {
+        task_id,
+        namespace: Namespace::default(),
+        source_path,
+        upload_name: name.into(),
+        mime_type: "application/octet-stream".into(),
+        is_photo: false,
+        caption: String::new(),
+        restart: false,
+        pause_on_cancel: true,
+    }
+}
+
+pub(crate) struct ActiveDownload {
+    pub(crate) id: TransferId,
+    cancel: CancelToken,
+    task: tokio::task::JoinHandle<Result<DownloadSummary, EngineError>>,
+}
+
+impl ActiveDownload {
+    pub(crate) async fn start(engine: &EngineHandle, opts: &DownloadOptions) -> Self {
+        // Subscribe for just this attempt. A previous task's final events must not
+        // satisfy the next attempt's first-progress assertion.
+        let mut events = engine.subscribe();
+        let cancel = engine.cancel_token().child_token();
+        let mut task = tokio::spawn({
+            let engine = engine.clone();
+            let opts = opts.clone();
+            let token = cancel.clone();
+            async move { engine.submit_download(opts, token).await }
+        });
+        let progress = async {
+            loop {
+                if let EngineEvent::TransferProgress(p) = events.recv().await.expect("progress")
+                    && p.bytes_done > 0
+                {
+                    break p.task_id;
+                }
+            }
+        };
+        let id = tokio::select! {
+            id = progress => id,
+            result = &mut task => panic!("download exited before first chunk: {result:?}"),
+            _ = tokio::time::sleep(Duration::from_secs(10)) => {
+                cancel.cancel();
+                panic!("no progress after 10s");
+            }
+        };
+        Self { id, cancel, task }
+    }
+
+    pub(crate) async fn pause(self) -> TransferId {
+        self.cancel.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(10), self.task)
+            .await
+            .expect("pause timed out")
+            .expect("download task");
+        assert!(matches!(result, Err(EngineError::Canceled)), "{result:?}");
+        self.id
     }
 }
 
@@ -188,43 +336,5 @@ pub(crate) fn synthetic_mp4_bytes(
     timescale: u32,
     duration: u32,
 ) -> Vec<u8> {
-    let make_box = |tag: &[u8; 4], payload: &[u8]| -> Vec<u8> {
-        let len = (8 + payload.len()) as u32;
-        let mut out = Vec::with_capacity(8 + payload.len());
-        out.extend_from_slice(&len.to_be_bytes());
-        out.extend_from_slice(tag);
-        out.extend_from_slice(payload);
-        out
-    };
-    let ftyp = make_box(b"ftyp", b"isom\x00\x00\x02\x00isomiso2avc1mp41");
-    let mut mvhd_p = vec![0u8; 100];
-    mvhd_p[12..16].copy_from_slice(&timescale.to_be_bytes());
-    mvhd_p[16..20].copy_from_slice(&duration.to_be_bytes());
-    let mvhd = make_box(b"mvhd", &mvhd_p);
-
-    let mut tkhd_p = vec![0u8; 84];
-    tkhd_p[76..80].copy_from_slice(&u32::from(width).wrapping_shl(16).to_be_bytes());
-    tkhd_p[80..84].copy_from_slice(&u32::from(height).wrapping_shl(16).to_be_bytes());
-    let tkhd = make_box(b"tkhd", &tkhd_p);
-
-    let mut hdlr_p = vec![0u8; 24];
-    hdlr_p[8..12].copy_from_slice(b"vide");
-    let hdlr = make_box(b"hdlr", &hdlr_p);
-
-    let mut sample_entry = vec![0u8; 78];
-    sample_entry[24..26].copy_from_slice(&width.to_be_bytes());
-    sample_entry[26..28].copy_from_slice(&height.to_be_bytes());
-    let sample = make_box(b"avc1", &sample_entry);
-    let mut stsd_p = vec![0u8; 8];
-    stsd_p[4..8].copy_from_slice(&1u32.to_be_bytes());
-    stsd_p.extend_from_slice(&sample);
-    let stsd = make_box(b"stsd", &stsd_p);
-    let mdia = make_box(
-        b"mdia",
-        &[hdlr, make_box(b"minf", &make_box(b"stbl", &stsd))].concat(),
-    );
-    let trak = make_box(b"trak", &[tkhd, mdia].concat());
-    let moov = make_box(b"moov", &[mvhd, trak].concat());
-    let mdat = make_box(b"mdat", &[0xde, 0xad, 0xbe, 0xef]);
-    [ftyp, mdat, moov].concat()
+    tdl_testkit::mp4::synthetic_mp4(width, height, timescale, duration, b"avc1", false)
 }

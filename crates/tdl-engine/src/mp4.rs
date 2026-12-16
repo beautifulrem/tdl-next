@@ -21,36 +21,18 @@ pub(crate) struct Mp4Info {
 
 #[derive(Debug, Default)]
 struct TrackAccum {
-    tkhd_width: i32,
-    tkhd_height: i32,
-    stsd_width: i32,
-    stsd_height: i32,
-    is_video_handler: bool,
-    has_visual_codec: bool,
+    track_dimensions: Option<(i32, i32)>,
+    sample_dimensions: Option<(i32, i32)>,
+    video: bool,
     mdhd_duration_ms: Option<u64>,
-}
-
-impl TrackAccum {
-    fn resolved_dims(&self) -> Option<(i32, i32)> {
-        if self.tkhd_width > 0 && self.tkhd_height > 0 {
-            Some((self.tkhd_width, self.tkhd_height))
-        } else if self.stsd_width > 0 && self.stsd_height > 0 {
-            Some((self.stsd_width, self.stsd_height))
-        } else {
-            None
-        }
-    }
-
-    fn is_video(&self) -> bool {
-        self.is_video_handler || self.has_visual_codec
-    }
 }
 
 #[derive(Debug, Default)]
 struct Mp4ParseState {
     boxes_visited: usize,
     mvhd_duration_ms: Option<u64>,
-    tracks: Vec<TrackAccum>,
+    /// Width, height and media duration of the first usable video track.
+    first_video: Option<(i32, i32, u64)>,
 }
 
 impl Mp4ParseState {
@@ -120,19 +102,13 @@ pub(crate) fn parse_mp4_info<R: Read + Seek>(reader: &mut R) -> Result<Mp4Info, 
         ));
     }
 
-    let (video_track, (width, height)) = state
-        .tracks
-        .iter()
-        .filter(|t| t.is_video())
-        .find_map(|t| t.resolved_dims().map(|dims| (t, dims)))
-        .ok_or_else(|| {
-            EngineError::InvalidInput("MP4 container has no valid video track".to_string())
-        })?;
+    let (width, height, track_duration_ms) = state.first_video.ok_or_else(|| {
+        EngineError::InvalidInput("MP4 container has no valid video track".to_string())
+    })?;
     let duration_ms = state
         .mvhd_duration_ms
         .filter(|&d| d > 0)
-        .or(video_track.mdhd_duration_ms)
-        .unwrap_or(0);
+        .unwrap_or(track_duration_ms);
 
     Ok(Mp4Info {
         duration_ms,
@@ -235,9 +211,8 @@ fn walk_child_boxes<R: Read + Seek>(
             break;
         };
         state.step_box()?;
-        let box_end = hdr.box_end;
         on_box(reader, hdr, state)?;
-        pos = box_end;
+        pos = hdr.box_end;
     }
     Ok(())
 }
@@ -257,219 +232,119 @@ fn parse_moov<R: Read + Seek>(
             }
             b"trak" => {
                 let mut track = TrackAccum::default();
-                parse_trak(reader, hdr, state, &mut track)?;
-                state.tracks.push(track);
-            }
-            _ => {}
-        }
-        Ok(())
-    })
-}
-
-fn parse_trak<R: Read + Seek>(
-    reader: &mut R,
-    parent: BoxHeader,
-    state: &mut Mp4ParseState,
-    track: &mut TrackAccum,
-) -> Result<(), EngineError> {
-    walk_child_boxes(reader, parent, state, |reader, hdr, state| {
-        match &hdr.box_type {
-            b"tkhd" => {
-                let payload = read_box_payload(reader, &hdr)?;
-                if let Some((w, h)) = parse_tkhd_dimensions(&payload) {
-                    track.tkhd_width = w;
-                    track.tkhd_height = h;
+                parse_track(reader, hdr, state, &mut track)?;
+                if state.first_video.is_none()
+                    && track.video
+                    && let Some((w, h)) = track.track_dimensions.or(track.sample_dimensions)
+                {
+                    state.first_video = Some((w, h, track.mdhd_duration_ms.unwrap_or(0)));
                 }
             }
-            b"mdia" => {
-                parse_mdia(reader, hdr, state, track)?;
-            }
             _ => {}
         }
         Ok(())
     })
 }
 
-fn parse_mdia<R: Read + Seek>(
+/// Descend only along trak / mdia / minf / stbl. The accepted parent-child
+/// pairs bound recursion and prevent unrelated boxes from contributing metadata.
+fn parse_track<R: Read + Seek>(
     reader: &mut R,
     parent: BoxHeader,
     state: &mut Mp4ParseState,
     track: &mut TrackAccum,
 ) -> Result<(), EngineError> {
     walk_child_boxes(reader, parent, state, |reader, hdr, state| {
-        match &hdr.box_type {
-            b"mdhd" => {
-                let payload = read_box_payload(reader, &hdr)?;
-                if let Some(ms) = parse_mvhd_duration_ms(&payload) {
+        match (&parent.box_type, &hdr.box_type) {
+            (b"trak", b"mdia") | (b"mdia", b"minf") | (b"minf", b"stbl") => {
+                parse_track(reader, hdr, state, track)?;
+            }
+            (b"trak", b"tkhd") => {
+                let data = read_box_payload(reader, &hdr)?;
+                if let Some(dims) = parse_tkhd_dimensions(&data) {
+                    track.track_dimensions = Some(dims);
+                }
+            }
+            (b"mdia", b"mdhd") => {
+                let data = read_box_payload(reader, &hdr)?;
+                if let Some(ms) = parse_mvhd_duration_ms(&data) {
                     track.mdhd_duration_ms = Some(ms);
                 }
             }
-            b"hdlr" => {
-                let payload = read_box_payload(reader, &hdr)?;
-                if payload.len() >= 12 && &payload[8..12] == b"vide" {
-                    track.is_video_handler = true;
-                }
+            (b"mdia", b"hdlr") => {
+                let data = read_box_payload(reader, &hdr)?;
+                track.video |= data.get(8..12) == Some(b"vide");
             }
-            b"minf" => {
-                parse_minf(reader, hdr, state, track)?;
-            }
+            (b"stbl", b"stsd") => parse_stsd(&read_box_payload(reader, &hdr)?, track),
             _ => {}
-        }
-        Ok(())
-    })
-}
-
-fn parse_minf<R: Read + Seek>(
-    reader: &mut R,
-    parent: BoxHeader,
-    state: &mut Mp4ParseState,
-    track: &mut TrackAccum,
-) -> Result<(), EngineError> {
-    walk_child_boxes(reader, parent, state, |reader, hdr, state| {
-        if &hdr.box_type == b"stbl" {
-            parse_stbl(reader, hdr, state, track)?;
-        }
-        Ok(())
-    })
-}
-
-fn parse_stbl<R: Read + Seek>(
-    reader: &mut R,
-    parent: BoxHeader,
-    state: &mut Mp4ParseState,
-    track: &mut TrackAccum,
-) -> Result<(), EngineError> {
-    walk_child_boxes(reader, parent, state, |reader, hdr, _state| {
-        if &hdr.box_type == b"stsd" {
-            let payload = read_box_payload(reader, &hdr)?;
-            parse_stsd(&payload, track);
         }
         Ok(())
     })
 }
 
 fn parse_mvhd_duration_ms(payload: &[u8]) -> Option<u64> {
-    if payload.len() < 4 {
-        return None;
-    }
-    let version = payload[0];
-    let (timescale, duration) = match version {
+    let (timescale, duration) = match payload.first()? {
         0 => {
-            if payload.len() < 20 {
+            let ts = u32::from_be_bytes(payload.get(12..16)?.try_into().ok()?);
+            let ticks = u32::from_be_bytes(payload.get(16..20)?.try_into().ok()?);
+            if ticks == u32::MAX {
                 return None;
             }
-            let ts = u32::from_be_bytes([payload[12], payload[13], payload[14], payload[15]]);
-            let dur = u32::from_be_bytes([payload[16], payload[17], payload[18], payload[19]]);
-            if dur == u32::MAX {
-                return None;
-            }
-            (u64::from(ts), u64::from(dur))
+            (ts, u64::from(ticks))
         }
         1 => {
-            if payload.len() < 32 {
+            let ts = u32::from_be_bytes(payload.get(20..24)?.try_into().ok()?);
+            let ticks = u64::from_be_bytes(payload.get(24..32)?.try_into().ok()?);
+            if ticks == u64::MAX {
                 return None;
             }
-            let ts = u32::from_be_bytes([payload[20], payload[21], payload[22], payload[23]]);
-            let dur = u64::from_be_bytes([
-                payload[24],
-                payload[25],
-                payload[26],
-                payload[27],
-                payload[28],
-                payload[29],
-                payload[30],
-                payload[31],
-            ]);
-            if dur == u64::MAX {
-                return None;
-            }
-            (u64::from(ts), dur)
+            (ts, ticks)
         }
         _ => return None,
     };
-
-    if timescale == 0 {
-        return None;
-    }
-    let ms = duration
-        .checked_mul(1000)
-        .map(|v| v / timescale)
-        .unwrap_or_else(|| (duration / timescale).saturating_mul(1000));
-    Some(ms)
+    let ms = (u128::from(duration) * 1_000).checked_div(u128::from(timescale))?;
+    Some(u64::try_from(ms).unwrap_or(u64::MAX))
 }
 
-fn parse_tkhd_dimensions(payload: &[u8]) -> Option<(i32, i32)> {
-    if payload.len() < 4 {
-        return None;
-    }
-    let version = payload[0];
-    let offset = match version {
-        0 => 76usize,
-        1 => 88usize,
-        _ => return None,
-    };
-    if payload.len() < offset + 8 {
-        return None;
-    }
-    let w_fixed = u32::from_be_bytes([
-        payload[offset],
-        payload[offset + 1],
-        payload[offset + 2],
-        payload[offset + 3],
-    ]);
-    let h_fixed = u32::from_be_bytes([
-        payload[offset + 4],
-        payload[offset + 5],
-        payload[offset + 6],
-        payload[offset + 7],
-    ]);
-    let w = i32::try_from(w_fixed >> 16).unwrap_or(0);
-    let h = i32::try_from(h_fixed >> 16).unwrap_or(0);
+fn dimensions(width: [u8; 2], height: [u8; 2]) -> Option<(i32, i32)> {
+    let w = i32::from(u16::from_be_bytes(width));
+    let h = i32::from(u16::from_be_bytes(height));
     (w > 0 && h > 0).then_some((w, h))
 }
 
+fn parse_tkhd_dimensions(payload: &[u8]) -> Option<(i32, i32)> {
+    // Read the integer halves of two complete 16.16 fixed-point fields.
+    let fields = match payload.first()? {
+        0 => payload.get(76..84)?,
+        1 => payload.get(88..96)?,
+        _ => return None,
+    };
+    dimensions([fields[0], fields[1]], [fields[4], fields[5]])
+}
+
 fn parse_stsd(payload: &[u8], track: &mut TrackAccum) {
-    if payload.len() < 16 {
+    let Some((header, mut entries)) = payload.split_first_chunk::<8>() else {
         return;
-    }
-    let entry_count = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
-    if entry_count == 0 {
-        return;
-    }
-    let mut pos = 8usize;
-    let max_entries = entry_count.min(16);
-    for _ in 0..max_entries {
-        if pos + 8 > payload.len() {
+    };
+    let entry_count = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
+    for _ in 0..entry_count.min(16) {
+        let Some(header) = entries.first_chunk::<8>() else {
+            break;
+        };
+        let size = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
+        if size < 8 || size > entries.len() {
             break;
         }
-        let entry_size = u32::from_be_bytes([
-            payload[pos],
-            payload[pos + 1],
-            payload[pos + 2],
-            payload[pos + 3],
-        ]) as usize;
-        if entry_size < 8 || pos.saturating_add(entry_size) > payload.len() {
-            break;
-        }
-        let fourcc = [
-            payload[pos + 4],
-            payload[pos + 5],
-            payload[pos + 6],
-            payload[pos + 7],
-        ];
-        if VISUAL_FOURCCS.contains(&fourcc) {
-            track.has_visual_codec = true;
-            if entry_size >= 36 && pos + 36 <= payload.len() {
-                let w = u16::from_be_bytes([payload[pos + 32], payload[pos + 33]]);
-                let h = u16::from_be_bytes([payload[pos + 34], payload[pos + 35]]);
-                if w > 0 && h > 0 {
-                    track.stsd_width = i32::from(w);
-                    track.stsd_height = i32::from(h);
-                }
+        if VISUAL_FOURCCS.iter().any(|codec| codec == &header[4..]) {
+            track.video = true;
+            if let Some(&[w1, w2, h1, h2]) = entries[..size].get(32..36)
+                && let Some(dims) = dimensions([w1, w2], [h1, h2])
+            {
+                track.sample_dimensions = Some(dims);
             }
             break;
         }
-        pos += entry_size;
+        entries = &entries[size..];
     }
 }
 
@@ -478,114 +353,61 @@ mod tests {
     use std::io::Cursor;
 
     use proptest::prelude::*;
+    use tdl_testkit::mp4::{make_box, synthetic_mp4};
 
     use super::*;
 
-    fn make_box(tag: &[u8; 4], payload: &[u8]) -> Vec<u8> {
-        let len = (8 + payload.len()) as u32;
-        let mut out = Vec::with_capacity(8 + payload.len());
-        out.extend_from_slice(&len.to_be_bytes());
-        out.extend_from_slice(tag);
-        out.extend_from_slice(payload);
-        out
+    #[test]
+    fn duration_scales_before_saturating_and_preserves_unknown_values() {
+        let mut header = [0; 32];
+        header[0] = 1;
+        for (scale, duration, expected) in [
+            (1000_u32, u64::MAX / 1000 + 1, Some(u64::MAX / 1000 + 1)),
+            (1, u64::MAX - 1, Some(u64::MAX)),
+            (1000, u64::MAX, None),
+            (0, 10, None),
+        ] {
+            header[20..24].copy_from_slice(&scale.to_be_bytes());
+            header[24..32].copy_from_slice(&duration.to_be_bytes());
+            assert_eq!(parse_mvhd_duration_ms(&header), expected);
+        }
     }
 
-    pub(crate) fn build_synthetic_mp4(
-        width: u16,
-        height: u16,
-        timescale: u32,
-        duration: u32,
-        fourcc: &[u8; 4],
-    ) -> Vec<u8> {
-        let ftyp = make_box(b"ftyp", b"isom\x00\x00\x02\x00isomiso2avc1mp41");
-
-        // mvhd v0
-        let mut mvhd_payload = vec![0u8; 100];
-        mvhd_payload[12..16].copy_from_slice(&timescale.to_be_bytes());
-        mvhd_payload[16..20].copy_from_slice(&duration.to_be_bytes());
-        let mvhd = make_box(b"mvhd", &mvhd_payload);
-
-        // tkhd v0
-        let mut tkhd_payload = vec![0u8; 84];
-        tkhd_payload[76..80].copy_from_slice(&u32::from(width).wrapping_shl(16).to_be_bytes());
-        tkhd_payload[80..84].copy_from_slice(&u32::from(height).wrapping_shl(16).to_be_bytes());
-        let tkhd = make_box(b"tkhd", &tkhd_payload);
-
-        // mdhd v0
-        let mut mdhd_payload = vec![0u8; 24];
-        mdhd_payload[12..16].copy_from_slice(&timescale.to_be_bytes());
-        mdhd_payload[16..20].copy_from_slice(&duration.to_be_bytes());
-        let mdhd = make_box(b"mdhd", &mdhd_payload);
-
-        // hdlr
-        let mut hdlr_payload = vec![0u8; 24];
-        hdlr_payload[8..12].copy_from_slice(b"vide");
-        let hdlr = make_box(b"hdlr", &hdlr_payload);
-
-        // stsd visual sample entry
-        let mut sample_entry = vec![0u8; 78];
-        sample_entry[24..26].copy_from_slice(&width.to_be_bytes());
-        sample_entry[26..28].copy_from_slice(&height.to_be_bytes());
-        let sample_box = make_box(fourcc, &sample_entry);
-        let mut stsd_payload = vec![0u8; 8];
-        stsd_payload[4..8].copy_from_slice(&1u32.to_be_bytes());
-        stsd_payload.extend_from_slice(&sample_box);
-        let stsd = make_box(b"stsd", &stsd_payload);
-
-        let stbl = make_box(b"stbl", &stsd);
-        let minf = make_box(b"minf", &stbl);
-        let mut mdia_inner = Vec::new();
-        mdia_inner.extend_from_slice(&mdhd);
-        mdia_inner.extend_from_slice(&hdlr);
-        mdia_inner.extend_from_slice(&minf);
-        let mdia = make_box(b"mdia", &mdia_inner);
-
-        let mut trak_inner = Vec::new();
-        trak_inner.extend_from_slice(&tkhd);
-        trak_inner.extend_from_slice(&mdia);
-        let trak = make_box(b"trak", &trak_inner);
-
-        let mut moov_inner = Vec::new();
-        moov_inner.extend_from_slice(&mvhd);
-        moov_inner.extend_from_slice(&trak);
-        let moov = make_box(b"moov", &moov_inner);
-
-        let mdat = make_box(b"mdat", &[0xde, 0xad, 0xbe, 0xef]);
-
-        let mut full = Vec::new();
-        full.extend_from_slice(&ftyp);
-        full.extend_from_slice(&mdat);
-        full.extend_from_slice(&moov);
-        full
+    #[test]
+    fn missing_track_dimensions_use_the_visual_sample_in_the_correct_container() {
+        let mut data = synthetic_mp4(640, 360, 1_000, 7_500, b"avc1", true);
+        for (tag, len) in [(b"tkhd", 84), (b"mvhd", 100)] {
+            let start = data.windows(4).position(|s| s == tag).expect("box") + 4;
+            data[start..start + len].fill(0);
+        }
+        let info = parse_mp4_info(&mut Cursor::new(&data)).expect("stsd and mdhd");
+        assert_eq!(
+            (info.width, info.height, info.duration_ms),
+            (640, 360, 7_500)
+        );
+        let pos = data.windows(4).position(|s| s == b"stbl").expect("stbl");
+        data[pos..pos + 4].copy_from_slice(b"free");
+        assert!(parse_mp4_info(&mut Cursor::new(data)).is_err());
     }
 
     #[test]
     fn parses_synthetic_h264_and_hevc_mp4_metadata() {
-        let mp4 = build_synthetic_mp4(1920, 1080, 1000, 12_500, b"avc1");
-        let mut cur = Cursor::new(mp4);
-        let info = parse_mp4_info(&mut cur).expect("parse h264");
-        assert_eq!(
-            info,
-            Mp4Info {
-                supports_streaming: false,
-                duration_ms: 12_500,
-                width: 1920,
-                height: 1080,
-            }
-        );
-
-        let hevc = build_synthetic_mp4(1280, 720, 90_000, 270_000, b"hvc1");
-        let mut cur2 = Cursor::new(hevc);
-        let info2 = parse_mp4_info(&mut cur2).expect("parse hevc");
-        assert_eq!(
-            info2,
-            Mp4Info {
-                supports_streaming: false,
-                duration_ms: 3000,
-                width: 1280,
-                height: 720,
-            }
-        );
+        for (width, height, timescale, duration, codec, duration_ms) in [
+            (1920, 1080, 1000, 12_500, b"avc1", 12_500),
+            (1280, 720, 90_000, 270_000, b"hvc1", 3000),
+        ] {
+            let data = synthetic_mp4(width, height, timescale, duration, codec, true);
+            let info = parse_mp4_info(&mut Cursor::new(data)).expect("video");
+            assert_eq!(
+                info,
+                Mp4Info {
+                    supports_streaming: false,
+                    duration_ms,
+                    width: width.into(),
+                    height: height.into(),
+                }
+            );
+        }
     }
 
     #[test]
@@ -657,7 +479,7 @@ mod tests {
             h in 16u16..2160,
             secs in 1u32..3600,
         ) {
-            let bytes = build_synthetic_mp4(w, h, 1000, secs * 1000, b"avc1");
+            let bytes = synthetic_mp4(w, h, 1000, secs * 1000, b"avc1", true);
             let info = parse_mp4_info(&mut Cursor::new(bytes)).expect("valid mp4");
             prop_assert_eq!(info.width, i32::from(w));
             prop_assert_eq!(info.height, i32::from(h));

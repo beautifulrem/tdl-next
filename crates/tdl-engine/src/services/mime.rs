@@ -8,20 +8,33 @@ const SNIFF_LIMIT: usize = 4096;
 /// Reads up to 4096 prefix bytes from `path` after verifying it is a regular non-symlink file.
 pub(crate) fn sniff_file_prefix(path: &Path) -> Result<Vec<u8>, EngineError> {
     let p_str = path.display().to_string();
-    let mut file = crate::disk::open_regular_file(path, "source")?;
-    let mut buf = vec![0u8; SNIFF_LIMIT];
-    let mut total = 0usize;
-    while total < SNIFF_LIMIT {
-        let n = match file.read(&mut buf[total..]) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(EngineError::from_io_with_path(&p_str, e)),
-        };
-        total += n;
-    }
-    buf.truncate(total);
+    let file = crate::disk::open_regular_file(path, "source")?;
+    let mut buf = Vec::with_capacity(SNIFF_LIMIT);
+    file.take(SNIFF_LIMIT as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
     Ok(buf)
+}
+
+/// Name an attachment without a usable filename. The caller chooses the extension
+/// for a document whose MIME type is absent or unknown.
+pub fn fallback_media_name(media: &tdl_protocol::MediaSummary, unknown_ext: &str) -> String {
+    use tdl_protocol::FileLocation;
+    match &media.location {
+        FileLocation::Photo { id, .. } => format!("photo_{id}.jpg"),
+        FileLocation::Document { id, .. } => {
+            let ext = media
+                .mime_type
+                .as_deref()
+                .map(ext_for_mime)
+                .filter(|e| !e.is_empty())
+                .unwrap_or(unknown_ext);
+            format!("{id}{ext}")
+        }
+        FileLocation::PeerPhoto { photo_id, .. } => {
+            format!("peer_photo_{photo_id}.jpg")
+        }
+    }
 }
 
 const MAGIC_PREFIXES: &[(&[u8], (&str, &str))] = &[
@@ -130,92 +143,45 @@ pub(super) fn text_type(
     ("text/plain", ".txt")
 }
 
+/// Preferred extensions for named MIME types, including aliases and formats
+/// that require more than a fixed prefix to recognize.
+fn mime_extensions() -> impl Iterator<Item = (&'static str, &'static str)> {
+    MAGIC_PREFIXES.iter().map(|&(_, pair)| pair).chain([
+        ("image/jpg", ".jpg"),
+        ("image/webp", ".webp"),
+        ("image/bmp", ".bmp"),
+        ("image/avif", ".avif"),
+        ("image/heic", ".heic"),
+        ("image/svg+xml", ".svg"),
+        ("video/mp4", ".mp4"),
+        ("video/quicktime", ".mov"),
+        ("video/webm", ".webm"),
+        ("video/x-matroska", ".mkv"),
+        ("video/x-msvideo", ".avi"),
+        ("audio/mp4", ".m4a"),
+        ("audio/x-m4a", ".m4a"),
+        ("audio/wav", ".wav"),
+        ("audio/x-wav", ".wav"),
+        ("audio/aac", ".aac"),
+        ("application/json", ".json"),
+        ("text/plain", ".txt"),
+        ("text/html", ".html"),
+    ])
+}
+
 /// Extensions that `detect_mime_and_ext` can produce, excluding the leading dot.
 pub(super) fn is_rewrite_extension(ext: &str) -> bool {
-    matches!(
-        ext,
-        "webp"
-            | "avi"
-            | "wav"
-            | "bmp"
-            | "avif"
-            | "heic"
-            | "mov"
-            | "m4a"
-            | "m4v"
-            | "mp4"
-            | "webm"
-            | "mkv"
-            | "aac"
-            | "json"
-            | "txt"
-            | "log"
-            | "md"
-            | "html"
-            | "svg"
-    ) || MAGIC_PREFIXES
-        .iter()
-        .any(|(_, (_, suffix))| suffix.strip_prefix('.') == Some(ext))
+    // These spellings come from a brand or filename hint, not a preferred MIME extension.
+    matches!(ext, "m4v" | "log" | "md")
+        || mime_extensions().any(|(_, suffix)| suffix.strip_prefix('.') == Some(ext))
 }
 
 /// Maps a known MIME type to a preferred leading-dot extension.
 pub fn ext_for_mime(mime: &str) -> &'static str {
     let base = mime.split(';').next().unwrap_or(mime).trim();
-    match base.to_ascii_lowercase().as_str() {
-        "image/jpeg" | "image/jpg" => ".jpg",
-        "image/png" => ".png",
-        "image/gif" => ".gif",
-        "image/webp" => ".webp",
-        "image/bmp" => ".bmp",
-        "image/tiff" => ".tiff",
-        "image/avif" => ".avif",
-        "image/heic" => ".heic",
-        "image/svg+xml" => ".svg",
-        "video/mp4" => ".mp4",
-        "video/quicktime" => ".mov",
-        "video/webm" => ".webm",
-        "video/x-matroska" => ".mkv",
-        "video/x-msvideo" => ".avi",
-        "video/x-flv" => ".flv",
-        "audio/mp4" | "audio/x-m4a" => ".m4a",
-        "audio/mpeg" => ".mp3",
-        "audio/ogg" => ".ogg",
-        "audio/flac" => ".flac",
-        "audio/wav" | "audio/x-wav" => ".wav",
-        "audio/aac" => ".aac",
-        "application/pdf" => ".pdf",
-        "application/zip" => ".zip",
-        "application/gzip" => ".gz",
-        "application/zstd" => ".zst",
-        "application/x-xz" => ".xz",
-        "application/x-7z-compressed" => ".7z",
-        "application/vnd.rar" => ".rar",
-        "application/json" => ".json",
-        "text/plain" => ".txt",
-        "text/html" => ".html",
-        _ => "",
-    }
-}
-
-fn mime_has_prefix(mime: &str, prefix: &str) -> bool {
-    mime.split(';')
-        .next()
-        .unwrap_or(mime)
-        .trim()
-        .to_ascii_lowercase()
-        .starts_with(prefix)
-}
-
-pub(crate) fn is_image_mime(mime: &str) -> bool {
-    mime_has_prefix(mime, "image/")
-}
-
-pub(crate) fn is_video_mime(mime: &str) -> bool {
-    mime_has_prefix(mime, "video/")
-}
-
-pub(crate) fn is_audio_mime(mime: &str) -> bool {
-    mime_has_prefix(mime, "audio/")
+    mime_extensions()
+        .find(|(name, _)| name.eq_ignore_ascii_case(base))
+        .map_or("", |(_, ext)| ext)
 }
 
 fn is_plausible_bmp(prefix: &[u8]) -> bool {
@@ -257,45 +223,67 @@ mod tests {
 
     #[test]
     fn detects_common_media_and_archive_signatures() {
-        assert_eq!(
-            detect_mime_and_ext(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10], Some("photo.bin")),
-            ("image/jpeg", ".jpg")
-        );
-        assert_eq!(
-            detect_mime_and_ext(
-                &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0],
-                Some("photo.bin")
+        for (prefix, hint, mime, ext) in [
+            (
+                &b"\xff\xd8\xff\xe0\x00\x10"[..],
+                Some("photo.bin"),
+                "image/jpeg",
+                ".jpg",
             ),
-            ("image/png", ".png")
-        );
-        assert_eq!(
-            detect_mime_and_ext(b"RIFF\x24\x00\x00\x00WEBP", None),
-            ("image/webp", ".webp")
-        );
-        assert_eq!(
-            detect_mime_and_ext(b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00", None),
-            ("video/mp4", ".mp4")
-        );
-        assert_eq!(
-            detect_mime_and_ext(b"\x00\x00\x00\x18ftypM4A \x00\x00\x00\x00", None),
-            ("audio/mp4", ".m4a")
-        );
-        assert_eq!(
-            detect_mime_and_ext(b"%PDF-1.7\n", None),
-            ("application/pdf", ".pdf")
-        );
-        assert_eq!(
-            detect_mime_and_ext(b"ID3\x04\x00\x00", None),
-            ("audio/mpeg", ".mp3")
-        );
-        assert_eq!(
-            detect_mime_and_ext(b"hello world\n", Some("note.txt")),
-            ("text/plain", ".txt")
-        );
-        assert_eq!(
-            detect_mime_and_ext(&[0x00, 0x01, 0x02, 0x03], None),
-            ("application/octet-stream", "")
-        );
+            (
+                b"\x89PNG\r\n\x1a\n\0\0",
+                Some("photo.bin"),
+                "image/png",
+                ".png",
+            ),
+            (b"RIFF\x24\0\0\0WEBP", None, "image/webp", ".webp"),
+            (b"RIFF\0\0\0\0AVI ", None, "video/x-msvideo", ".avi"),
+            (b"RIFF\0\0\0\0WAVE", None, "audio/wav", ".wav"),
+            (b"BM\0\0\0\0\0\0\0\0\x36\0\0\0", None, "image/bmp", ".bmp"),
+            (b"\0\0\0\x18ftypisom\0\0\x02\0", None, "video/mp4", ".mp4"),
+            (b"\0\0\0\x18ftypM4A \0\0\0\0", None, "audio/mp4", ".m4a"),
+            (b"\0\0\0\x18ftypavif", None, "image/avif", ".avif"),
+            (b"\0\0\0\x18ftypheix", None, "image/heic", ".heic"),
+            (b"\0\0\0\x18ftypqt  ", None, "video/quicktime", ".mov"),
+            (b"\x1a\x45\xdf\xa3webm", None, "video/webm", ".webm"),
+            (b"\x1a\x45\xdf\xa3", None, "video/x-matroska", ".mkv"),
+            (b"\xff\xf1", None, "audio/aac", ".aac"),
+            (b"%PDF-1.7\n", None, "application/pdf", ".pdf"),
+            (b"ID3\x04\0\0", None, "audio/mpeg", ".mp3"),
+            (b"hello world\n", Some("note.txt"), "text/plain", ".txt"),
+            (b"\0\x01\x02\x03", None, "application/octet-stream", ""),
+        ] {
+            assert_eq!(detect_mime_and_ext(prefix, hint), (mime, ext));
+            assert_eq!(ext_for_mime(mime), ext);
+            assert_eq!(
+                is_rewrite_extension(ext.trim_start_matches('.')),
+                !ext.is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn aliases_parameters_and_hint_specific_extensions() {
+        for (mime, ext) in [
+            (" IMAGE/JPG; encoding=binary", ".jpg"),
+            ("audio/x-wav", ".wav"),
+            ("AUDIO/x-m4a", ".m4a"),
+            ("video/mp4", ".mp4"),
+            ("text/plain; charset=utf-8", ".txt"),
+            ("unknown/binary", ""),
+        ] {
+            assert_eq!(ext_for_mime(mime), ext);
+        }
+        for (data, name, ext) in [
+            (&b"\0\0\0\x18ftypM4V "[..], "a.mp4", ".m4v"),
+            (b"text", "a.log", ".log"),
+            (b"text", "a.md", ".md"),
+            (b"<svg/>", "a.svg", ".svg"),
+            (b"text", "a.htm", ".html"),
+        ] {
+            assert_eq!(detect_mime_and_ext(data, Some(name)).1, ext);
+            assert!(is_rewrite_extension(&ext[1..]));
+        }
     }
 
     #[test]

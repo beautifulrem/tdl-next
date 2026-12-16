@@ -1,7 +1,7 @@
 use super::download_known::KnownDownloadOutcome;
 use super::{
     ClaimRequest, FinalizedDownload, KernelDownloadRequest, KernelDownloadResult, StagedDownload,
-    TransferKernel, now_unix_ms, resume, validate_existing_for_start,
+    TransferKernel, claim_precondition,
 };
 use crate::disk::StagingPaths;
 use crate::engine::{ClaimTracker, EngineHandle, TaskControl};
@@ -73,7 +73,7 @@ impl TransferKernel {
                 &claim_tracker,
                 || async {
                     let mut spec = self
-                        .prepare_download_claim(&req, task_id, &paths, now_unix_ms())
+                        .prepare_download_claim(&req, task_id, &paths, tdl_core::now_unix_ms())
                         .await?;
                     // Persist the --rewrite-ext decision with the claim so a later resume
                     // re-applies it; a retry without rewrite clears the flag in the same
@@ -109,7 +109,6 @@ impl TransferKernel {
                     .persist_transition(
                         task_id,
                         TransferState::Running,
-                        &[],
                         TransferState::Completed,
                         None,
                         None,
@@ -174,7 +173,7 @@ impl TransferKernel {
         let mut pre_complete = staged.final_progress.clone();
         pre_complete.state = TransferState::Running;
         self.pool.bus().emit_progress(pre_complete, true);
-        self.publish_download(staged, rewrite_engine, paths, req.overwrite, task)
+        self.publish_download(staged, rewrite_engine, paths, req.overwrite, task, cancel)
             .await
     }
 
@@ -188,6 +187,7 @@ impl TransferKernel {
         paths: &StagingPaths,
         overwrite: bool,
         task: &mut TransferTask,
+        cancel: &crate::CancelToken,
     ) -> Result<FinalizedDownload, EngineError> {
         // Sniff the complete .part, never publish a temporary file at the unrewritten name.
         let target = if let Some((engine, batch)) = engine {
@@ -220,9 +220,9 @@ impl TransferKernel {
             None
         };
         // Hold the reservation and OS lock until the disk writer publishes the new name.
-        let dest = if let Some(target) = target {
+        if let Some(target) = &target {
             let dest = target.0.as_path().to_owned();
-            task.updated_at_ms = now_unix_ms();
+            task.updated_at_ms = tdl_core::now_unix_ms();
             if let Err(err) = self
                 .storage
                 .update_task_destination(task.id, Some(&dest), false, task.updated_at_ms)
@@ -232,13 +232,16 @@ impl TransferKernel {
                 return Err(err.into());
             }
             task.destination = Some(dest);
-            staged
-                .writer
-                .finalize_to(overwrite, staged.mtime, Some(Box::new(target)))
-                .await?
-        } else {
-            staged.writer.finalize(overwrite, staged.mtime).await?
-        };
+        }
+        let dest = staged
+            .writer
+            .finalize_to(
+                overwrite,
+                staged.mtime,
+                target.map(Box::new),
+                Some(cancel.clone()),
+            )
+            .await?;
         Ok(FinalizedDownload {
             result: KernelDownloadResult {
                 task_id: task.id,
@@ -282,7 +285,7 @@ impl TransferKernel {
     ) -> Result<TaskClaimSpec, EngineError> {
         let known_size = req.media.size.unwrap_or(0);
         let existing = self.storage.get_task(id).await?;
-        validate_existing_for_start(
+        let precondition = claim_precondition(
             existing.as_ref(),
             TransferKind::Download,
             &req.namespace,
@@ -302,69 +305,56 @@ impl TransferKernel {
                 part.display()
             )));
         }
-        if !req.restart
-            && let Some(existing) = existing
-        {
-            return self
-                .resume_download_claim(req, existing, paths, legacy, now_ms)
-                .await;
-        }
-
-        let mut task = TransferTask::new(
-            req.namespace.clone(),
-            TransferKind::Download,
-            known_size,
-            now_ms,
-        );
-        task.id = id;
+        let (mut task, part_header_crc32) =
+            if let Some(mut task) = existing.filter(|_| !req.restart) {
+                let crc = self
+                    .resume_download_progress(&mut task, req, part, legacy)
+                    .await?;
+                (task, crc)
+            } else {
+                let mut task = TransferTask::new(
+                    req.namespace.clone(),
+                    TransferKind::Download,
+                    known_size,
+                    now_ms,
+                );
+                task.id = id;
+                (task, None)
+            };
         task.media = Some(req.media.clone());
         task.destination = Some(paths.final_path.as_path().to_path_buf());
-        task.staging_path = Some(paths.part_path.as_path().to_path_buf());
+        task.staging_path = Some(part.to_owned());
+        task.updated_at_ms = now_ms;
         Ok(TaskClaimSpec {
             task,
             restart: req.restart,
-            precondition: if req.restart {
-                TaskClaimPrecondition::Any
-            } else {
-                TaskClaimPrecondition::Absent
-            },
-            part_header_crc32: None,
+            precondition,
+            part_header_crc32,
             metadata_update: None,
             now_ms,
         })
     }
 
-    async fn resume_download_claim(
+    async fn resume_download_progress(
         &self,
+        existing: &mut TransferTask,
         req: &KernelDownloadRequest,
-        mut existing: TransferTask,
-        paths: &StagingPaths,
+        part: &Path,
         legacy: bool,
-        now_ms: i64,
-    ) -> Result<TaskClaimSpec, EngineError> {
+    ) -> Result<Option<u32>, EngineError> {
         let id = existing.id;
         let known_size = req.media.size.unwrap_or(0);
-        let precondition = TaskClaimPrecondition::Matches {
-            state: existing.state,
-            attempt: existing.attempt,
-            updated_at_ms: existing.updated_at_ms,
-        };
         let (stored_bm, stored_crc) = self
             .storage
             .get_bitmap_with_crc(id)
             .await?
             .unwrap_or_else(|| (existing.bitmap.clone(), None));
 
-        let same_payload = existing.media.as_ref().is_some_and(|media| {
-            resume::same_download_payload(&media.location, &req.media.location)
-        });
-        let same_staging = existing.staging_path.as_deref() == Some(paths.part_path.as_path());
-
-        existing.media = Some(req.media.clone());
-        existing.destination = Some(paths.final_path.as_path().to_path_buf());
-        existing.staging_path = Some(paths.part_path.as_path().to_path_buf());
-        existing.updated_at_ms = now_ms;
-
+        let same_payload = existing
+            .media
+            .as_ref()
+            .is_some_and(|media| media.location.payload_id() == req.media.location.payload_id());
+        let same_staging = existing.staging_path.as_deref() == Some(part);
         let resume_valid = if known_size == 0
             || !same_payload
             || !same_staging
@@ -374,7 +364,7 @@ impl TransferKernel {
         } else if legacy {
             true
         } else {
-            let part_path = paths.part_path.as_path().to_path_buf();
+            let part_path = part.to_owned();
             let bm_check = stored_bm.clone();
             tokio::task::spawn_blocking(move || {
                 tdl_storage::try_validate_part_for_resume(&part_path, &bm_check, stored_crc)
@@ -390,23 +380,15 @@ impl TransferKernel {
             .map_err(|e| EngineError::Io(format!("validate part task panicked: {e}")))??
         };
 
-        let part_header_crc32 = if resume_valid {
+        if resume_valid {
             existing.bitmap = self
                 .storage
-                .verify_download_chunks(id, paths.part_path.as_path().to_owned(), stored_bm)
+                .verify_download_chunks(id, part.to_owned(), stored_bm)
                 .await?;
-            stored_crc
+            Ok(stored_crc)
         } else {
             existing.bitmap = ChunkBitmap::new(known_size);
-            None
-        };
-        Ok(TaskClaimSpec {
-            task: existing,
-            restart: false,
-            precondition,
-            part_header_crc32,
-            metadata_update: None,
-            now_ms,
-        })
+            Ok(None)
+        }
     }
 }

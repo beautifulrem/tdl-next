@@ -78,18 +78,16 @@ fn scan_extensions(parent: &Path) -> ExtensionsBySize {
     cache
 }
 
+fn rewrite_stem(path: &Path) -> Option<&str> {
+    let name = path.file_name()?.to_str()?;
+    Path::new(name).file_stem()?.to_str()
+}
+
 fn clamped_rewrite_name(raw_stem: &str, detected_ext: &str) -> Option<String> {
     let budget = MAX_REWRITE_FILENAME_BYTES.saturating_sub(detected_ext.len());
-    if budget == 0 {
-        return None;
-    }
-    let truncated = if raw_stem.len() > budget {
-        &raw_stem[..raw_stem.floor_char_boundary(budget)]
-    } else {
-        raw_stem
-    };
+    let truncated = &raw_stem[..raw_stem.floor_char_boundary(budget)];
     let stem = truncated.trim_end_matches([' ', '.']);
-    if stem.is_empty() || stem == "." || stem == ".." {
+    if stem.is_empty() {
         return None;
     }
     Some(format!("{stem}{detected_ext}"))
@@ -141,21 +139,14 @@ pub(super) fn existing_post_rewrite(
     dir_index: &mut RewriteIndex,
 ) -> Option<PathBuf> {
     let expected_size = expected_size?;
+    let exact = || file_matches_size(exact_path, expected_size).then(|| exact_path.to_owned());
     if !rewrite_ext {
-        return file_matches_size(exact_path, expected_size).then(|| exact_path.to_owned());
+        return exact();
     }
-
-    let Some(file_name) = exact_path.file_name().and_then(|s| s.to_str()) else {
-        return file_matches_size(exact_path, expected_size).then(|| exact_path.to_owned());
+    let Some(stem) = rewrite_stem(exact_path) else {
+        return exact();
     };
-    let stem = Path::new(file_name)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(file_name);
-
-    let Some(parent) = exact_path.parent() else {
-        return file_matches_size(exact_path, expected_size).then(|| exact_path.to_owned());
-    };
+    let parent = exact_path.parent()?;
     if !parent.exists() {
         return None;
     }
@@ -173,11 +164,7 @@ pub(super) fn existing_post_rewrite(
         }
     }
 
-    if file_matches_size(exact_path, expected_size) {
-        return Some(exact_path.to_owned());
-    }
-
-    dir_index.lookup(exact_path, stem, expected_size)
+    exact().or_else(|| dir_index.lookup(exact_path, stem, expected_size))
 }
 
 fn file_matches_size(path: &Path, expected_size: u64) -> bool {
@@ -206,31 +193,21 @@ pub(crate) fn prepare_rewrite(
         return Ok(None);
     }
 
-    let current_ext = downloaded_path
+    if downloaded_path
         .extension()
         .and_then(|s| s.to_str())
-        .map(|e| format!(".{}", e.to_ascii_lowercase()))
-        .unwrap_or_default();
-    if current_ext == detected_ext {
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(detected_ext.trim_start_matches('.')))
+    {
         return Ok(None);
     }
 
     let rel = final_safe.relative_path();
-    let old_name = rel
-        .file_name()
-        .and_then(|s| s.to_str())
+    let raw_stem = rewrite_stem(rel)
         .ok_or_else(|| EngineError::UnsafePath("invalid destination file name".into()))?;
-    let raw_stem = Path::new(old_name)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(old_name);
     let Some(new_name) = clamped_rewrite_name(raw_stem, detected_ext) else {
         return Ok(None);
     };
-    let new_rel = match rel.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p.join(&new_name),
-        _ => PathBuf::from(&new_name),
-    };
+    let new_rel = rel.with_file_name(new_name);
 
     let target_safe = SafePath::resolve_contained(final_safe.base_dir(), &new_rel)?;
     target_safe.reverify()?;

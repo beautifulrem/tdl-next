@@ -2,47 +2,33 @@ use std::sync::Arc;
 
 use tdl_core::{AppConfig, LinkTarget, MediaDescriptor, Namespace, OriginRef, PeerIdKind};
 use tdl_engine::{
-    CancelToken, ChatExportOptions, ChatExportType, DownloadOptions, EngineError, EngineEvent,
-    ForwardMode, ForwardOptions, KernelUploadRequest, ServeMediaEntry, UploadOptions,
+    CancelToken, ChatExportOptions, ChatExportType, DownloadOptions, EngineError, ForwardMode,
+    ForwardOptions, UploadOptions,
 };
-use tdl_protocol::{FileLocation, PeerRefData as ProtoPeerRef, ProtocolError};
+use tdl_protocol::{PeerRefData as ProtoPeerRef, ProtocolError};
 use tdl_testkit::{MockChannelSpec, MockMessageSpec, MockTelegramCluster};
 use tokio::sync::Mutex as TokioMutex;
 
-use crate::adversarial_mock::{AdversarialMock, open_mock_engine};
-use crate::common::{download_request, setup_engine_with_session};
+use crate::adversarial_mock::{AdversarialMock, dc_flood_wait, open_mock_engine};
+use crate::common::{download_request, setup_engine_with_session, upload_request};
 
 #[tokio::test]
 async fn g07_acquire_lane_dc_flood_wait_recovers_in_download_upload_and_serve() {
     let payload = vec![0x33u8; 16_384];
-    let loc = FileLocation::Document {
-        dc_id: 2,
-        id: 9912,
-        access_hash: 555_555,
-        file_reference: vec![1, 2, 3],
-        thumb_size: None,
+    let loc = AdversarialMock::document(9912);
+
+    let flooded = |dcs: &[i32]| {
+        Arc::new(AdversarialMock {
+            payload: payload.clone(),
+            disable_cdn_redirect: true,
+            acquire_lane_errors: TokioMutex::new(dcs.iter().copied().map(dc_flood_wait).collect()),
+            ..AdversarialMock::default()
+        })
     };
 
     // 1. Download (known-size) with home_dc (1) exportAuthorization + foreign dc (2) importAuthorization floods
     {
-        let mock = Arc::new(AdversarialMock {
-            payload: payload.clone(),
-            disable_cdn_redirect: true,
-            acquire_lane_errors: TokioMutex::new(vec![
-                ProtocolError::DcFloodWait {
-                    dc_id: 1,
-                    seconds: 1,
-                    premium: false,
-                },
-                ProtocolError::DcFloodWait {
-                    dc_id: 2,
-                    seconds: 1,
-                    premium: false,
-                },
-            ]),
-            ..AdversarialMock::default()
-        });
-        let (tmp, engine) = open_mock_engine(Arc::clone(&mock)).await;
+        let (tmp, engine) = open_mock_engine(flooded(&[1, 2])).await;
         let mut events = engine.subscribe();
         let res = engine
             .run_download(
@@ -62,54 +48,18 @@ async fn g07_acquire_lane_dc_flood_wait_recovers_in_download_upload_and_serve() 
             .expect("download should retry acquire_lane DcFloodWait");
         assert_eq!(std::fs::read(&res.destination).expect("read"), payload);
 
-        let mut saw_dc1 = false;
-        let mut saw_dc2 = false;
-        while let Ok(ev) = events.try_recv() {
-            if let EngineEvent::RateLimitWait {
-                dc_id: Some(dc), ..
-            } = ev
-            {
-                if dc == 1 {
-                    saw_dc1 = true;
-                }
-                if dc == 2 {
-                    saw_dc2 = true;
-                }
-            }
-        }
-        assert!(saw_dc1, "expected RateLimitWait on home DC 1");
-        assert!(saw_dc2, "expected RateLimitWait on foreign DC 2");
+        crate::common::assert_cooldown_dcs(&mut events, &[1, 2]);
         engine.shutdown().await.expect("shutdown");
     }
 
     // 2. Upload with acquire_lane DcFloodWait
     {
-        let mock = Arc::new(AdversarialMock {
-            payload: payload.clone(),
-            disable_cdn_redirect: true,
-            acquire_lane_errors: TokioMutex::new(vec![ProtocolError::DcFloodWait {
-                dc_id: 1,
-                seconds: 1,
-                premium: false,
-            }]),
-            ..AdversarialMock::default()
-        });
-        let (tmp, engine) = open_mock_engine(Arc::clone(&mock)).await;
+        let (tmp, engine) = open_mock_engine(flooded(&[1])).await;
         let up_src = tmp.path().join("up_acq.bin");
         std::fs::write(&up_src, &payload).expect("write upload src");
         let up_res = engine
             .run_upload(
-                KernelUploadRequest {
-                    task_id: None,
-                    namespace: Namespace::default(),
-                    source_path: up_src,
-                    upload_name: "up_acq.bin".into(),
-                    mime_type: "application/octet-stream".into(),
-                    is_photo: false,
-                    caption: String::new(),
-                    restart: false,
-                    pause_on_cancel: true,
-                },
+                upload_request(None, up_src, "up_acq.bin"),
                 engine.cancel_token(),
             )
             .await
@@ -120,39 +70,12 @@ async fn g07_acquire_lane_dc_flood_wait_recovers_in_download_upload_and_serve() 
 
     // 3. ServeMediaRangeReader with acquire_lane DcFloodWait
     {
-        let mock = Arc::new(AdversarialMock {
-            payload: payload.clone(),
-            disable_cdn_redirect: true,
-            acquire_lane_errors: TokioMutex::new(vec![
-                ProtocolError::DcFloodWait {
-                    dc_id: 1,
-                    seconds: 1,
-                    premium: false,
-                },
-                ProtocolError::DcFloodWait {
-                    dc_id: 2,
-                    seconds: 1,
-                    premium: false,
-                },
-            ]),
-            ..AdversarialMock::default()
-        });
-        let (_tmp, engine) = open_mock_engine(Arc::clone(&mock)).await;
-        let entry = ServeMediaEntry {
-            dialog_id: 2001,
-            message_id: 11,
-            file_name: "acq_serve.bin".into(),
-            mime_type: "application/octet-stream".into(),
-            total_size: payload.len() as u64,
-            mtime: None,
-            media: MediaDescriptor {
-                file_name: Some("acq_serve.bin".into()),
-                mime_type: Some("application/octet-stream".into()),
-                size: Some(payload.len() as u64),
-                location: loc,
-                origin: OriginRef::Unknown,
-            },
-        };
+        let (_tmp, engine) = open_mock_engine(flooded(&[1, 2])).await;
+        let entry = crate::common::serve_entry(
+            2001,
+            11,
+            crate::common::file_media("acq_serve.bin", payload.len() as u64, loc),
+        );
         let reader = engine.open_serve_reader_with_options(entry, None);
         let got = reader
             .read_range(0, payload.len(), &engine.cancel_token())
@@ -178,26 +101,14 @@ async fn g07_and_g08_real_cluster_protocol_tagging_numeric_resolve_and_noforward
         .with_dc_id(2);
     cluster
         .seed_channel(MockChannelSpec {
-            id: 2001,
-            access_hash: 200_111,
-            title: "Restricted Channel".into(),
-            username: Some("restr2001".into()),
-            broadcast: true,
-            megagroup: false,
             noforwards: true,
-            forum: false,
-            photo_id: None,
+            ..MockChannelSpec::broadcast(2001, 200_111, "Restricted Channel", Some("restr2001"))
         })
         .await;
     cluster
         .seed_message(MockMessageSpec {
-            id: 11,
-            peer_id: 2001,
-            grouped_id: None,
-            text: "restricted media".into(),
-            file_id: 50_701,
-            file_name: "g07_g08.bin".into(),
             dc_id: 2,
+            ..MockMessageSpec::new(2001, 11, "restricted media").with_file(50_701, "g07_g08.bin")
         })
         .await;
 
@@ -244,29 +155,7 @@ async fn g07_and_g08_real_cluster_protocol_tagging_numeric_resolve_and_noforward
         .expect("foreign-DC download should recover across help.getConfig, exportAuthorization, importAuthorization FloodWaits");
     assert_eq!(std::fs::read(&dl_res.destination).expect("read"), payload);
 
-    let mut saw_dc1 = false;
-    let mut saw_dc2 = false;
-    while let Ok(ev) = events.try_recv() {
-        if let EngineEvent::RateLimitWait {
-            dc_id: Some(dc), ..
-        } = ev
-        {
-            if dc == 1 {
-                saw_dc1 = true;
-            }
-            if dc == 2 {
-                saw_dc2 = true;
-            }
-        }
-    }
-    assert!(
-        saw_dc1,
-        "expected home DC 1 RateLimitWait for getConfig/exportAuthorization"
-    );
-    assert!(
-        saw_dc2,
-        "expected foreign DC 2 RateLimitWait for importAuthorization"
-    );
+    crate::common::assert_cooldown_dcs(&mut events, &[1, 2]);
 
     // 2. resolve_peer(NumericId(2001)) must propagate FloodWait instead of returning NotFound,
     //    so export_chat -c 2001 retries and succeeds.

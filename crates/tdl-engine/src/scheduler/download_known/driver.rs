@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 use tdl_protocol::FileLocation;
 use tokio::task::JoinSet;
 
-use super::{DownloadSharedState, QueuedChunk, WorkerError};
+use super::{ChunkRequest, DownloadSharedState, WorkerError};
 use crate::CancelToken;
 use crate::disk::BoundedDiskWriter;
 use crate::error::EngineError;
@@ -89,30 +89,27 @@ impl TransferKernel {
             .pool
             .adaptive()
             .target_workers(cur_dc, self.config.app.threads);
-        let spawn_cap = if shared.probe_settled.load(Ordering::Acquire) {
+        let mut queue = shared.queue.lock().await;
+        let epoch = shared.reset_epoch.load(Ordering::Acquire);
+        // Probe the route once for each new payload before starting siblings.
+        let spawn_cap = if shared.progress.chunks_done.load(Ordering::Acquire) > 0 {
             desired
         } else {
             desired.min(1)
         };
 
         while workers.len() < spawn_cap {
-            let Some(spec) = shared.queue.lock().await.pop_front() else {
+            let Some(req) = queue.pending.pop_front() else {
                 break;
             };
-            let epoch_tok = {
-                let guard = shared.epoch_cancel.lock().await;
-                if guard.0 != spec.epoch {
-                    continue;
-                }
-                guard.1.clone()
-            };
+            let epoch_cancel = queue.cancel.clone();
             let kernel = self.clone();
             let s = Arc::clone(shared);
             let w = Arc::clone(writer);
             let outer = cancel.clone();
             workers.spawn(async move {
                 kernel
-                    .process_chunk_spec(s, w, spec, epoch_tok, outer)
+                    .process_chunk_spec(s, w, req, epoch, epoch_cancel, outer)
                     .await
             });
         }
@@ -129,16 +126,12 @@ impl TransferKernel {
         if replan.is_empty() {
             return Ok(false);
         }
-        let epoch = shared.reset_epoch.load(Ordering::Acquire);
         shared
             .queue
             .lock()
             .await
-            .extend(replan.into_iter().map(|spec| QueuedChunk {
-                spec,
-                force_master: false,
-                epoch,
-            }));
+            .pending
+            .extend(replan.into_iter().map(ChunkRequest::from));
 
         Ok(true)
     }

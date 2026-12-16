@@ -10,7 +10,6 @@ use tdl_core::{
 };
 use tdl_engine::{
     CancelToken, EngineConfig, EngineError, EngineEvent, EngineHandle, KernelDownloadRequest,
-    ServeMediaEntry,
 };
 use tdl_protocol::{
     DownloadChunk, FileLocation, LaneLease, MediaSummary, ProtocolError, TakeoutSessionId,
@@ -19,7 +18,7 @@ use tdl_testkit::{InMemBackend, InMemHooks, MockTelegramCluster};
 use tempfile::tempdir;
 use tokio::sync::{Barrier, Notify};
 
-use crate::common::{download_request, open_engine};
+use crate::common::{download_request, open_engine, payload_chunk};
 
 #[derive(Clone)]
 enum ChunkFaultMode {
@@ -68,17 +67,11 @@ impl InMemHooks for FaultChunkHook {
     ) -> Option<Result<DownloadChunk, ProtocolError>> {
         let res = match &self.mode {
             ChunkFaultMode::PadTrailing { real_bytes, pad_to } => {
-                let start = (offset as usize).min(real_bytes.len());
-                let end = (start + limit as usize).min(real_bytes.len());
-                let mut out = real_bytes[start..end].to_vec();
-                if out.len() < *pad_to {
-                    out.resize(*pad_to, 0xEE);
+                let mut chunk = payload_chunk(real_bytes, offset, limit, 0);
+                if chunk.bytes.len() < *pad_to {
+                    chunk.bytes.resize(*pad_to, 0xEE);
                 }
-                Ok(DownloadChunk {
-                    offset,
-                    bytes: out,
-                    mtime: 0,
-                })
+                Ok(chunk)
             }
             ChunkFaultMode::WrongOffset { wrong_offset } => Ok(DownloadChunk {
                 offset: *wrong_offset,
@@ -92,13 +85,7 @@ impl InMemHooks for FaultChunkHook {
             } => {
                 reached.notify_one();
                 barrier.wait().await;
-                let start = (offset as usize).min(bytes.len());
-                let end = (start + limit as usize).min(bytes.len());
-                Ok(DownloadChunk {
-                    offset,
-                    bytes: bytes[start..end].to_vec(),
-                    mtime: 0,
-                })
+                Ok(payload_chunk(bytes, offset, limit, 0))
             }
             ChunkFaultMode::Empty => Ok(DownloadChunk {
                 offset,
@@ -138,6 +125,28 @@ async fn setup_hooked_engine(hook: impl InMemHooks + 'static) -> (tempfile::Temp
     let mock = Arc::new(InMemBackend::with_hooks(1, Arc::new(hook)));
     let engine = open_engine(&data_dir, cfg, &mock).await;
     (tmp, engine)
+}
+
+fn refreshed_avatar(origin: &OriginRef, photo_id: i64, size: Option<u64>) -> MediaSummary {
+    let peer = tdl_core::PeerRefData {
+        id: 42,
+        kind: tdl_core::PeerIdKind::User,
+        access_hash: Some(99),
+    };
+    MediaSummary {
+        file_name: Some("avatar.jpg".into()),
+        mime_type: Some("image/jpeg".into()),
+        size,
+        location: FileLocation::PeerPhoto {
+            peer,
+            photo_id,
+            big: true,
+            dc_id: 1,
+        },
+        origin: origin.clone(),
+        video_meta: None,
+        audio_meta: None,
+    }
 }
 
 fn dummy_media(size: Option<u64>, name: &str) -> MediaDescriptor {
@@ -186,18 +195,13 @@ impl InMemHooks for RecordingDownload {
             .lock()
             .expect("requests")
             .push((offset, limit));
-        let start = offset as usize;
+        assert!(offset <= self.payload.len() as u64);
         let len = if self.short_first && offset == 0 {
             131_072
         } else {
-            limit as usize
+            limit
         };
-        let end = (start + len).min(self.payload.len());
-        Some(Ok(DownloadChunk {
-            offset,
-            bytes: self.payload[start..end].to_vec(),
-            mtime: 0,
-        }))
+        Some(Ok(payload_chunk(&self.payload, offset, len, 0)))
     }
 }
 
@@ -366,15 +370,7 @@ async fn known_and_stream_downloads_clamp_padded_chunks_and_reject_wrong_offsets
     // chunk.offset < cur && chunk_end > cur would otherwise cover the requested byte).
     let (tmp_srv, eng_srv) =
         setup_fault_engine(ChunkFaultMode::WrongOffset { wrong_offset: 0 }).await;
-    let serve_entry = tdl_engine::ServeMediaEntry {
-        dialog_id: 90,
-        message_id: 1,
-        file_name: "bad_serve.bin".to_string(),
-        mime_type: "application/octet-stream".to_string(),
-        total_size: 16_384,
-        mtime: None,
-        media: dummy_media(Some(16_384), "bad_serve.bin"),
-    };
+    let serve_entry = crate::common::serve_entry(90, 1, dummy_media(Some(16_384), "bad_serve.bin"));
     let reader = eng_srv.open_serve_reader_with_options(serve_entry, None);
     let serve_err = reader
         .read_range(4096, 4096, &eng_srv.cancel_token())
@@ -442,156 +438,6 @@ async fn premature_eof_and_short_master_chunks_are_integrity_errors() {
     eng_short.shutdown().await.expect("shutdown");
 }
 
-/// Redirects the first request on DC 1 to DC 4 with `FILE_MIGRATE_4`, then serves `bytes` from
-/// DC 4 once `release` is notified.
-struct MigrateOnceHook {
-    bytes: Vec<u8>,
-    release: Arc<tokio::sync::Notify>,
-}
-
-#[async_trait]
-impl InMemHooks for MigrateOnceHook {
-    async fn on_get_file_chunk(
-        &self,
-        _lease: &LaneLease,
-        location: &FileLocation,
-        offset: u64,
-        limit: i32,
-        _precise: bool,
-        _cdn_supported: bool,
-        _takeout_id: Option<TakeoutSessionId>,
-    ) -> Option<Result<DownloadChunk, ProtocolError>> {
-        if location.dc_id() != 4 {
-            return Some(Err(ProtocolError::FileMigrate { dc_id: 4 }));
-        }
-        self.release.notified().await;
-        self.release.notify_one();
-        let start = (offset as usize).min(self.bytes.len());
-        let end = (start + limit as usize).min(self.bytes.len());
-        Some(Ok(DownloadChunk {
-            offset,
-            bytes: self.bytes[start..end].to_vec(),
-            mtime: 0,
-        }))
-    }
-}
-
-#[tokio::test]
-async fn file_migrate_persists_the_new_dc_without_touching_the_state() {
-    let payload = MockTelegramCluster::deterministic_bytes(8_192, 0x2D);
-    let release = Arc::new(tokio::sync::Notify::new());
-    let (tmp, engine) = setup_hooked_engine(MigrateOnceHook {
-        bytes: payload.clone(),
-        release: Arc::clone(&release),
-    })
-    .await;
-    let task_id = tdl_core::TransferId::new();
-    let req = KernelDownloadRequest {
-        task_id: Some(task_id),
-        ..download_request(
-            tmp.path().join("out"),
-            dummy_media(Some(payload.len() as u64), "migrated.bin"),
-        )
-    };
-    let eng = engine.clone();
-    let download = tokio::spawn(async move { eng.run_download(req, eng.cancel_token()).await });
-
-    // The worker is parked on DC 4, after persisting the migration.
-    let migrated = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            if let Ok(Some(task)) = engine.get_task(task_id).await
-                && task.media.as_ref().is_some_and(|m| m.location.dc_id() == 4)
-            {
-                return task;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("the migrated location is persisted");
-    assert_eq!(migrated.state, TransferState::Running);
-    assert_eq!(migrated.attempt, 1);
-    assert_eq!(
-        migrated.media.as_ref().and_then(|m| m.size),
-        Some(payload.len() as u64)
-    );
-
-    release.notify_one();
-    let res = download
-        .await
-        .expect("join")
-        .expect("download completes on DC 4");
-    assert_eq!(
-        Sha256::digest(std::fs::read(&res.destination).expect("read")),
-        Sha256::digest(&payload)
-    );
-    let done = engine.get_task(task_id).await.expect("get").expect("task");
-    assert_eq!(done.state, TransferState::Completed);
-    assert_eq!(done.media.as_ref().map(|m| m.location.dc_id()), Some(4));
-
-    engine.shutdown().await.expect("shutdown");
-}
-
-/// Awaits `op` on the runtime, canceling `cancel` and failing if it has not finished in time.
-async fn finish_or_cancel<T: Send + 'static>(
-    what: &str,
-    cancel: &CancelToken,
-    op: impl std::future::Future<Output = T> + Send + 'static,
-) -> T {
-    let handle = tokio::spawn(op);
-    match tokio::time::timeout(Duration::from_secs(10), handle).await {
-        Ok(joined) => joined.expect("join"),
-        Err(_) => {
-            cancel.cancel();
-            panic!("{what} kept following FILE_MIGRATE instead of failing");
-        }
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn endless_file_migrate_fails_instead_of_looping() {
-    let (tmp, engine) = setup_fault_engine(ChunkFaultMode::Migrate { dc_id: 1 }).await;
-    let out_dir = tmp.path().join("out");
-
-    for (name, size) in [("known.bin", Some(8_192)), ("stream.bin", None)] {
-        let cancel = engine.cancel_token();
-        let eng = engine.clone();
-        let req = download_request(out_dir.clone(), dummy_media(size, name));
-        let op_cancel = cancel.clone();
-        let res = finish_or_cancel(name, &cancel, async move {
-            eng.run_download(req, op_cancel).await
-        })
-        .await;
-        assert!(
-            matches!(res, Err(EngineError::Protocol(ref msg)) if msg.contains("FILE_MIGRATE")),
-            "{name}: got {res:?}"
-        );
-    }
-
-    let entry = ServeMediaEntry {
-        dialog_id: 2001,
-        message_id: 1,
-        file_name: "serve.bin".into(),
-        mime_type: "application/octet-stream".into(),
-        total_size: 8_192,
-        mtime: None,
-        media: dummy_media(Some(8_192), "serve.bin"),
-    };
-    let reader = engine.open_serve_reader_with_options(entry, None);
-    let cancel = engine.cancel_token();
-    let op_cancel = cancel.clone();
-    let res = finish_or_cancel("serve reader", &cancel, async move {
-        reader.read_range(0, 4_096, &op_cancel).await
-    })
-    .await;
-    assert!(
-        matches!(res, Err(EngineError::Protocol(ref msg)) if msg.contains("FILE_MIGRATE")),
-        "serve: got {res:?}"
-    );
-
-    engine.shutdown().await.expect("shutdown");
-}
-
 #[tokio::test]
 async fn concurrent_active_destination_guard_and_case_folded_batch_collision() {
     let reached = Arc::new(Notify::new());
@@ -652,41 +498,20 @@ async fn concurrent_active_destination_guard_and_case_folded_batch_collision() {
         let cluster = MockTelegramCluster::start().await;
 
         cluster
-            .seed_channel(MockChannelSpec {
-                id: 2001,
-                access_hash: 200_111,
-                title: "Case DL".into(),
-                username: Some("casedl2001".into()),
-                broadcast: true,
-                megagroup: false,
-                forum: false,
-                noforwards: false,
-                photo_id: None,
-            })
+            .seed_channel(MockChannelSpec::broadcast(
+                2001,
+                200_111,
+                "Case DL",
+                Some("casedl2001"),
+            ))
             .await;
         cluster.seed_file(9501, payload.clone()).await;
         cluster.seed_file(9502, payload.clone()).await;
         cluster
-            .seed_message(MockMessageSpec {
-                id: 71,
-                peer_id: 2001,
-                grouped_id: None,
-                text: "upper".into(),
-                file_id: 9501,
-                file_name: "Report.bin".into(),
-                dc_id: 1,
-            })
+            .seed_message(MockMessageSpec::new(2001, 71, "upper").with_file(9501, "Report.bin"))
             .await;
         cluster
-            .seed_message(MockMessageSpec {
-                id: 72,
-                peer_id: 2001,
-                grouped_id: None,
-                text: "lower".into(),
-                file_id: 9502,
-                file_name: "report.bin".into(),
-                dc_id: 1,
-            })
+            .seed_message(MockMessageSpec::new(2001, 72, "lower").with_file(9502, "report.bin"))
             .await;
 
         let (tmp_ci, eng_ci, back_ci) = setup_engine(&cluster, AppConfig::default()).await;
@@ -714,134 +539,6 @@ async fn concurrent_active_destination_guard_and_case_folded_batch_collision() {
     }
 }
 
-struct StreamMigrateHook {
-    payload: Vec<u8>,
-}
-
-#[async_trait]
-impl InMemHooks for StreamMigrateHook {
-    async fn on_get_file_chunk(
-        &self,
-        lease: &LaneLease,
-        _location: &FileLocation,
-        offset: u64,
-        limit: i32,
-        _precise: bool,
-        _cdn_supported: bool,
-        _takeout_id: Option<TakeoutSessionId>,
-    ) -> Option<Result<DownloadChunk, ProtocolError>> {
-        if lease.dc_id == 1 {
-            return Some(Err(ProtocolError::FileMigrate { dc_id: 2 }));
-        }
-        let start = (offset as usize).min(self.payload.len());
-        let end = (start + limit as usize).min(self.payload.len());
-        Some(Ok(DownloadChunk {
-            offset,
-            bytes: self.payload[start..end].to_vec(),
-            mtime: 1_700_000_888,
-        }))
-    }
-}
-
-#[tokio::test]
-async fn stream_file_migrate_persists_migrated_dc_in_storage() {
-    let payload: Vec<u8> = (0..5_000usize).map(|i| ((i * 17) % 251) as u8).collect();
-    let tmp = tempdir().expect("tempdir");
-    let data_dir = tmp.path().join("state");
-    let app = AppConfig {
-        data_dir: data_dir.clone(),
-        threads: 2,
-        part_size: 4096,
-        ..AppConfig::default()
-    };
-    let hook = Arc::new(StreamMigrateHook {
-        payload: payload.clone(),
-    });
-    let backend = Arc::new(InMemBackend::with_hooks(1, hook));
-    let engine = open_engine(
-        &data_dir,
-        EngineConfig::from_app_config(app).expect("cfg"),
-        &backend,
-    )
-    .await;
-
-    let res = engine
-        .run_download(
-            KernelDownloadRequest {
-                task_id: None,
-                namespace: Namespace::default(),
-                media: dummy_media(None, "migrated.bin"),
-                base_dir: tmp.path().to_path_buf(),
-                relative_path: std::path::PathBuf::from("migrated.bin"),
-                create_base_dir: true,
-                overwrite: true,
-                restart: false,
-                pause_on_cancel: false,
-                takeout: None,
-            },
-            engine.cancel_token(),
-        )
-        .await
-        .expect("stream download must follow FILE_MIGRATE");
-    assert_eq!(std::fs::read(&res.destination).expect("read"), payload);
-    let stored = engine
-        .storage()
-        .get_task(res.task_id)
-        .await
-        .expect("get_task")
-        .expect("task present");
-    assert_eq!(
-        stored.media.as_ref().map(|m| m.location.dc_id()),
-        Some(2),
-        "stream FILE_MIGRATE must persist migrated DC 2 in SQLite"
-    );
-    engine.shutdown().await.expect("shutdown");
-}
-
-struct PersistentSlowmodeHook {
-    attempts: Arc<std::sync::atomic::AtomicUsize>,
-}
-
-#[async_trait]
-impl InMemHooks for PersistentSlowmodeHook {
-    async fn on_get_file_chunk(
-        &self,
-        _lease: &LaneLease,
-        _location: &FileLocation,
-        _offset: u64,
-        _limit: i32,
-        _precise: bool,
-        _cdn_supported: bool,
-        _takeout_id: Option<TakeoutSessionId>,
-    ) -> Option<Result<DownloadChunk, ProtocolError>> {
-        self.attempts.fetch_add(1, Ordering::AcqRel);
-        Some(Err(ProtocolError::SlowmodeWait { seconds: 0 }))
-    }
-}
-
-#[tokio::test]
-async fn persistent_slowmode_wait_on_download_chunk_is_bounded() {
-    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let (tmp, engine) = setup_hooked_engine(PersistentSlowmodeHook {
-        attempts: Arc::clone(&attempts),
-    })
-    .await;
-    let req = download_request(tmp.path().join("out"), dummy_media(Some(4_096), "slow.bin"));
-    let err = tokio::time::timeout(
-        Duration::from_secs(5),
-        engine.run_download(req, engine.cancel_token()),
-    )
-    .await
-    .expect("persistent SlowmodeWait must terminate instead of looping forever")
-    .expect_err("persistent SlowmodeWait must fail after retry budget");
-    assert!(
-        matches!(err, EngineError::RateLimited { seconds: 0, .. }),
-        "expected RateLimited, got {err:?}"
-    );
-    let expected_attempts = (engine.config().max_chunk_retries + 1) as usize;
-    assert_eq!(attempts.load(Ordering::Acquire), expected_attempts);
-    engine.shutdown().await.expect("shutdown");
-}
-
+mod migration;
 mod refresh;
 mod stream_races;

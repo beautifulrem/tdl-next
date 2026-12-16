@@ -169,9 +169,8 @@ async fn upload_checksum_uses_the_open_file_after_path_replacement() {
     assert_eq!(checksum, format!("{:x}", md5::compute(b"original")));
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn rename_noreplace_is_atomic_under_concurrency() {
+fn non_overwriting_move_is_atomic_under_concurrency() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let dir = tempfile::tempdir().expect("tempdir");
@@ -185,8 +184,21 @@ fn rename_noreplace_is_atomic_under_concurrency() {
                 let dst = &dst;
                 let successes = &successes;
                 scope.spawn(move || {
-                    if rename_noreplace(&src, dst).is_ok() {
-                        successes.fetch_add(1, Ordering::Relaxed);
+                    match move_file_checked(&src, dst, false, || "already exists".into()) {
+                        Ok(()) => {
+                            successes.fetch_add(1, Ordering::Relaxed);
+                            assert_eq!(
+                                std::fs::read_to_string(dst).expect("winner"),
+                                format!("payload-{index}")
+                            );
+                        }
+                        Err(EngineError::InvalidInput(_)) => {
+                            assert_eq!(
+                                std::fs::read_to_string(src).expect("loser"),
+                                format!("payload-{index}")
+                            );
+                        }
+                        Err(err) => panic!("unexpected publication error: {err}"),
                     }
                 })
             })

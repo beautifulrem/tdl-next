@@ -16,13 +16,14 @@ use tokio::sync::{Mutex, RwLock};
 
 use super::download_common::{
     ChunkEndpointState, ChunkRequest, ChunkRetryCounters, ChunkRetryPolicy, FetchAttempt,
-    FloodHandler, FloodStateTarget, ProgressParams, build_progress_snapshot, fetch_chunk_resilient,
+    fetch_chunk_resilient,
 };
-use super::resume::{now_unix_ms, plan_gap_in_file};
+use super::resume::plan_gap_in_file;
 use super::{ActiveWorkerGuard, KernelDownloadRequest, StagedDownload, TransferKernel};
 use crate::CancelToken;
 use crate::disk::{BoundedDiskWriter, StagingOpenMode, StagingPaths};
 use crate::error::EngineError;
+use crate::scheduler::retry::FloodHandler;
 
 pub(super) enum KnownDownloadOutcome {
     Staged(StagedDownload),
@@ -45,11 +46,11 @@ enum KnownInnerOutcome {
     },
 }
 
-#[derive(Debug, Clone, Copy)]
-struct QueuedChunk {
-    spec: ChunkSpec,
-    force_master: bool,
-    epoch: u64,
+/// A payload's requests and their cancellation token are replaced together.
+/// The driver reads the epoch while holding the same lock.
+struct ChunkQueue {
+    pending: VecDeque<ChunkRequest>,
+    cancel: CancelToken,
 }
 
 struct WorkerError {
@@ -75,17 +76,6 @@ struct DownloadProgress {
     active_workers: AtomicU64,
     started_at: Instant,
     resumed_bytes: AtomicU64,
-}
-
-impl QueuedChunk {
-    fn request(self) -> ChunkRequest {
-        ChunkRequest {
-            offset: self.spec.offset,
-            limit: self.spec.limit,
-            precise: self.spec.precise,
-            force_master: self.force_master,
-        }
-    }
 }
 
 fn staging_mode(
@@ -123,7 +113,7 @@ fn staging_mode(
 /// Shared concurrent state for a multi-worker known-size download.
 ///
 /// Lock acquisition order (strictly preserved to prevent deadlocks):
-/// 1. `endpoint.refresh_lock` -> `size_epoch_lock` -> `bitmap` -> `queue` -> `epoch_cancel` -> `task_state`
+/// 1. `endpoint.refresh_lock` -> `size_epoch_lock` -> `bitmap` -> `queue` -> `task_state`
 ///    (`task_state` is always released before awaiting DC cooldowns)
 struct DownloadSharedState {
     task_id: TransferId,
@@ -135,49 +125,31 @@ struct DownloadSharedState {
     media: MediaDescriptor,
     endpoint: ChunkEndpointState,
     bitmap: Mutex<ChunkBitmap>,
-    queue: Mutex<VecDeque<QueuedChunk>>,
+    queue: Mutex<ChunkQueue>,
     size_epoch_lock: RwLock<()>,
     reset_epoch: AtomicU64,
-    /// Per-epoch child token of the download's cancel token; swapped and canceled on payload swaps
-    /// so obsolete epoch workers sleeping in flood/retry waits exit promptly.
-    epoch_cancel: Mutex<(u64, CancelToken)>,
     refresh_count: AtomicU32,
     progress: DownloadProgress,
     /// The first non-zero server mtime seen in the current payload epoch (`0` = unset).
     mtime: AtomicI32,
     task_state: Mutex<TransferState>,
     header_flushed: AtomicBool,
-    probe_settled: AtomicBool,
     /// Set by `refresh_file_ref_single_flight` when a payload swap produces an unknown size.
     switch_to_stream: Mutex<Option<tdl_protocol::FileLocation>>,
     takeout_id: Option<tdl_core::TakeoutSessionId>,
-    max_file_ref_refreshes: u32,
-    max_chunk_retries: u32,
 }
 
 impl DownloadSharedState {
-    fn retry_policy(&self) -> ChunkRetryPolicy<'_> {
-        ChunkRetryPolicy {
-            takeout_id: self.takeout_id,
-            max_retries: self.max_chunk_retries,
-            max_flood_retries: self.max_chunk_retries.max(3),
-            overwrite_cdn: false,
-            notify_migrate: true,
-            probe_settled: Some(&self.probe_settled),
-        }
-    }
-
     async fn requeue_short_read(
         &self,
-        qchunk: QueuedChunk,
+        spec: ChunkRequest,
         covered_end: u64,
         spec_end: u64,
         total_size: u64,
     ) -> Result<(), EngineError> {
-        let spec = qchunk.spec;
         let need_master_fallback =
             !covered_end.is_multiple_of(self.align.bytes()) || covered_end <= spec.offset;
-        if need_master_fallback && qchunk.force_master {
+        if need_master_fallback && spec.force_master {
             return Err(EngineError::Integrity(format!(
                 "master DC returned short chunk at offset {} (covered_end={covered_end}, spec_end={spec_end})",
                 spec.offset
@@ -194,12 +166,11 @@ impl DownloadSharedState {
             self.progress
                 .total_chunks
                 .fetch_add(rem_specs.len() as u64, Ordering::Relaxed);
-            let mut q = self.queue.lock().await;
-            for s in rem_specs.into_iter().rev() {
-                q.push_front(QueuedChunk {
-                    spec: s,
+            let mut queue = self.queue.lock().await;
+            for spec in rem_specs.into_iter().rev() {
+                queue.pending.push_front(ChunkRequest {
                     force_master: need_master_fallback,
-                    epoch: qchunk.epoch,
+                    ..spec.into()
                 });
             }
         }
@@ -226,19 +197,12 @@ impl DownloadSharedState {
             media: req.media.clone(),
             endpoint: ChunkEndpointState::new(req.media.location.clone()),
             bitmap: Mutex::new(task.bitmap.clone()),
-            queue: Mutex::new(
-                initial_chunks
-                    .into_iter()
-                    .map(|spec| QueuedChunk {
-                        spec,
-                        force_master: false,
-                        epoch: 0,
-                    })
-                    .collect(),
-            ),
+            queue: Mutex::new(ChunkQueue {
+                pending: initial_chunks.into_iter().map(ChunkRequest::from).collect(),
+                cancel: cancel.child_token(),
+            }),
             size_epoch_lock: RwLock::new(()),
             reset_epoch: AtomicU64::new(0),
-            epoch_cancel: Mutex::new((0, cancel.child_token())),
             refresh_count: AtomicU32::new(0),
             progress: DownloadProgress {
                 chunks_done: AtomicU64::new(0),
@@ -250,11 +214,8 @@ impl DownloadSharedState {
             mtime: AtomicI32::new(0),
             task_state: Mutex::new(task.state),
             header_flushed: AtomicBool::new(false),
-            probe_settled: AtomicBool::new(false),
             switch_to_stream: Mutex::new(None),
             takeout_id: req.takeout.as_ref().map(|t| t.id()),
-            max_file_ref_refreshes: kernel.config.max_file_ref_refreshes,
-            max_chunk_retries: kernel.config.max_chunk_retries,
         }
     }
 }
@@ -295,32 +256,14 @@ impl TransferKernel {
                 })?;
                 let final_progress = if let Some(shared) = shared {
                     let dc_id = shared.endpoint.effective_dc().await;
-                    build_progress_snapshot(ProgressParams {
-                        task_id: shared.task_id,
-                        namespace: &shared.namespace,
-                        kind: tdl_core::TransferKind::Download,
-                        state: TransferState::Completed,
-                        bytes_done: final_total,
-                        resumed_bytes: shared.progress.resumed_bytes.load(Ordering::Acquire),
-                        total_bytes: shared.total_size.load(Ordering::Acquire),
-                        chunks_done: shared.progress.chunks_done.load(Ordering::Acquire),
-                        total_chunks: shared.progress.total_chunks.load(Ordering::Acquire),
-                        started_at: shared.progress.started_at,
-                        active_workers: shared.progress.active_workers.load(Ordering::Acquire)
-                            as usize,
-                        target_workers: self
-                            .pool
-                            .adaptive()
-                            .target_workers(dc_id, self.config.app.threads),
-                        force: true,
-                    })
+                    self.download_progress(&shared, final_total, dc_id, TransferState::Completed)
                 } else {
                     let mut snap = crate::events::TaskProgressSnapshot::queued(
                         task.id,
                         req.namespace.clone(),
                         tdl_core::TransferKind::Download,
                         0,
-                        now_unix_ms(),
+                        tdl_core::now_unix_ms(),
                     );
                     snap.state = TransferState::Completed;
                     snap
@@ -405,12 +348,15 @@ impl TransferKernel {
             }
 
             Err(err) => {
-                let _ = self.storage.flush().await;
-                // Prefer the persisted bitmap so chunks committed during the final flush are
-                // not dropped from the row if a worker was cut off mid-commit.
+                self.flush_interrupted_progress(task.id).await;
+                // The storage overlay also includes chunks from a worker cut off mid-commit.
                 task.bitmap = match self.storage.get_resume_bitmap(task.id).await {
                     Ok(Some(bitmap)) => bitmap,
-                    _ => shared.bitmap.lock().await.clone(),
+                    Ok(None) => shared.bitmap.lock().await.clone(),
+                    Err(error) => {
+                        tracing::warn!(task_id = %task.id, %error, "using in-memory download progress");
+                        shared.bitmap.lock().await.clone()
+                    }
                 };
                 task.state = *shared.task_state.lock().await;
                 // Publish the final committed bitmap before the failure transition so no
@@ -445,30 +391,32 @@ impl TransferKernel {
         &self,
         shared: Arc<DownloadSharedState>,
         writer: Arc<BoundedDiskWriter>,
-        qchunk: QueuedChunk,
+        req: ChunkRequest,
+        epoch: u64,
         epoch_cancel: CancelToken,
         outer_cancel: CancelToken,
     ) -> Result<(), WorkerError> {
-        let initial_reset_epoch = qchunk.epoch;
+        let superseded = || shared.reset_epoch.load(Ordering::Acquire) != epoch;
         shared
             .progress
             .active_workers
             .fetch_add(1, Ordering::AcqRel);
         let _guard = ActiveWorkerGuard(&shared.progress.active_workers);
 
-        let policy = shared.retry_policy();
-        let mut flood_handler = FloodHandler::Kernel {
+        let policy = ChunkRetryPolicy {
+            takeout_id: shared.takeout_id,
+            max_retries: self.config.max_chunk_retries,
+            max_flood_retries: self.config.max_flood_retries(),
+            overwrite_cdn: false,
+        };
+        let mut flood_handler = FloodHandler::Shared {
             kernel: self,
             task_id: shared.task_id,
-            target: FloodStateTarget::Shared(&shared.task_state),
+            state: &shared.task_state,
         };
         let mut counters = ChunkRetryCounters::default();
-        let req = qchunk.request();
-        loop {
-            if shared.reset_epoch.load(Ordering::Acquire) != initial_reset_epoch {
-                return Ok(());
-            }
-            let attempt = match fetch_chunk_resilient(
+        while !superseded() {
+            match fetch_chunk_resilient(
                 &self.pool,
                 &shared.endpoint,
                 req,
@@ -479,40 +427,35 @@ impl TransferKernel {
             )
             .await
             {
-                Ok(attempt) => attempt,
                 Err(err @ (EngineError::Storage(_) | EngineError::Io(_))) => {
                     return Err(err.into());
                 }
                 Err(err) => {
-                    if !outer_cancel.is_cancelled()
-                        && shared.reset_epoch.load(Ordering::Acquire) != initial_reset_epoch
-                    {
+                    if !outer_cancel.is_cancelled() && superseded() {
                         return Ok(());
                     }
-                    let stale_fetch_epoch = (!err.is_canceled()).then_some(initial_reset_epoch);
+                    let stale_fetch_epoch = (!err.is_canceled()).then_some(epoch);
                     return Err(WorkerError {
                         err,
                         stale_fetch_epoch,
                     });
                 }
-            };
-            match attempt {
-                FetchAttempt::Chunk { chunk, .. } => {
+                Ok(FetchAttempt::Chunk { chunk, .. }) => {
                     return self
-                        .commit_known_chunk(&shared, &writer, qchunk, chunk)
+                        .commit_known_chunk(&shared, &writer, req, epoch, chunk)
                         .await
                         .map_err(WorkerError::from);
                 }
-                FetchAttempt::FileMigrated => {
+                Ok(FetchAttempt::FileMigrated) => {
                     // Serializes with a file reference refresh persisting its own location.
                     let _bm = shared.bitmap.lock().await;
-                    if shared.reset_epoch.load(Ordering::Acquire) != initial_reset_epoch {
+                    if superseded() {
                         return Ok(());
                     }
                     self.persist_download_media(&shared).await?;
                 }
-                FetchAttempt::FileReferenceExpired { attempt_epoch } => {
-                    if shared.reset_epoch.load(Ordering::Acquire) != initial_reset_epoch {
+                Ok(FetchAttempt::FileReferenceExpired { attempt_epoch }) => {
+                    if superseded() {
                         return Ok(());
                     }
                     if let Err(err) = self
@@ -525,10 +468,7 @@ impl TransferKernel {
                         )
                         .await
                     {
-                        if err.is_canceled()
-                            && !outer_cancel.is_cancelled()
-                            && shared.reset_epoch.load(Ordering::Acquire) != initial_reset_epoch
-                        {
+                        if err.is_canceled() && !outer_cancel.is_cancelled() && superseded() {
                             return Ok(());
                         }
                         return Err(err.into());
@@ -536,19 +476,20 @@ impl TransferKernel {
                 }
             }
         }
+        Ok(())
     }
 
     async fn commit_known_chunk(
         &self,
         shared: &DownloadSharedState,
         writer: &BoundedDiskWriter,
-        qchunk: QueuedChunk,
+        spec: ChunkRequest,
+        epoch: u64,
         chunk: DownloadChunk,
     ) -> Result<(), EngineError> {
-        let spec = qchunk.spec;
         {
             let _size_guard = shared.size_epoch_lock.read().await;
-            if shared.reset_epoch.load(Ordering::Acquire) != qchunk.epoch {
+            if shared.reset_epoch.load(Ordering::Acquire) != epoch {
                 return Ok(());
             }
             let total_size = shared.total_size.load(Ordering::Acquire);
@@ -604,7 +545,7 @@ impl TransferKernel {
                     spec.offset,
                     &payload,
                     crc_opt,
-                    now_unix_ms(),
+                    tdl_core::now_unix_ms(),
                 )
                 .await?;
             bm.mark_range_done(spec.offset, written_len);
@@ -616,7 +557,7 @@ impl TransferKernel {
             let covered_end = spec.offset.saturating_add(written_len);
             if covered_end < spec_end {
                 shared
-                    .requeue_short_read(qchunk, covered_end, spec_end, total_size)
+                    .requeue_short_read(spec, covered_end, spec_end, total_size)
                     .await?;
             }
             self.emit_progress_snapshot(shared, bm.completed_bytes(), false)

@@ -153,30 +153,17 @@ async fn album_expansion_handles_short_descending_pages_and_the_last_message_id(
 async fn skip_same_uses_filesystem_case_rules_for_sniffed_extensions() {
     let cluster = MockTelegramCluster::start().await;
     cluster
-        .seed_channel(MockChannelSpec {
-            id: 7203,
-            access_hash: 720_333,
-            title: "Rewritten files".into(),
-            username: None,
-            broadcast: true,
-            megagroup: false,
-            forum: false,
-            noforwards: false,
-            photo_id: None,
-        })
+        .seed_channel(MockChannelSpec::broadcast(
+            7203,
+            720_333,
+            "Rewritten files",
+            None,
+        ))
         .await;
     let png = minimal_png_bytes();
     cluster.seed_file(7251, png.clone()).await;
     cluster
-        .seed_message(MockMessageSpec {
-            id: 51,
-            peer_id: 7203,
-            grouped_id: None,
-            text: String::new(),
-            file_id: 7251,
-            file_name: "photo.bin".into(),
-            dc_id: 1,
-        })
+        .seed_message(MockMessageSpec::new(7203, 51, String::new()).with_file(7251, "photo.bin"))
         .await;
     let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
     let existing = tmp.path().join("Photo.PNG");
@@ -217,81 +204,35 @@ async fn skip_same_uses_filesystem_case_rules_for_sniffed_extensions() {
     backend.shutdown().await;
 }
 
-#[tokio::test]
-async fn r2_regression_dl_rewrite_ext_orphan_cleanup_and_20_item_group_from_anchor_1() {
-    let cluster = MockTelegramCluster::start().await;
+async fn seed_disguised_png(cluster: &MockTelegramCluster) {
     cluster
-        .seed_channel(MockChannelSpec {
-            id: 7201,
-            access_hash: 720_111,
-            title: "DL Reg Chan".into(),
-            username: Some("dlreg7201".into()),
-            broadcast: true,
-            megagroup: false,
-            forum: false,
-            noforwards: false,
-            photo_id: None,
-        })
+        .seed_channel(MockChannelSpec::broadcast(
+            7201,
+            720_111,
+            "DL Reg Chan",
+            Some("dlreg7201"),
+        ))
         .await;
-
-    // Seed PNG disguised as media.bin (msg 50)
-    let png = minimal_png_bytes();
-    let png_hash = Sha256::digest(&png).to_vec();
-    cluster.seed_file(7250, png).await;
+    cluster.seed_file(7250, minimal_png_bytes()).await;
     cluster
         .seed_message_rich(
-            MockMessageSpec {
-                id: 50,
-                peer_id: 7201,
-                grouped_id: None,
-                text: "png".into(),
-                file_id: 7250,
-                file_name: "media.bin".into(),
-                dc_id: 1,
-            },
+            MockMessageSpec::new(7201, 50, "png").with_file(7250, "media.bin"),
             MockMessageExtras {
                 mime_type: Some("image/png".into()),
                 ..Default::default()
             },
         )
         .await;
+}
 
-    // Seed 20-item album (1..=20) in separate channel 7202 to test anchor #1 >16 discovery
-    cluster
-        .seed_channel(MockChannelSpec {
-            id: 7202,
-            access_hash: 720_222,
-            title: "DL Album 20".into(),
-            username: Some("dlalb20".into()),
-            broadcast: true,
-            megagroup: false,
-            forum: false,
-            noforwards: false,
-            photo_id: None,
-        })
-        .await;
-    for i in 1..=20i32 {
-        let payload = MockTelegramCluster::deterministic_bytes(2048, i as u8);
-        cluster.seed_file(7300 + i64::from(i), payload).await;
-        cluster
-            .seed_message(MockMessageSpec {
-                id: i,
-                peer_id: 7202,
-                grouped_id: Some(720_220),
-                text: format!("alb20 {i}"),
-                file_id: 7300 + i64::from(i),
-                file_name: format!("alb_{i}.bin"),
-                dc_id: 1,
-            })
-            .await;
-    }
-
+#[tokio::test]
+async fn personal_export_never_falls_back_to_a_channel_with_the_same_id() {
+    let cluster = MockTelegramCluster::start().await;
+    seed_disguised_png(&cluster).await;
     let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
     let dl_dir = tmp.path().join("dl_reg");
     std::fs::create_dir_all(&dl_dir).expect("mkdir");
 
-    // 0. Typed export for a *user* must not fall back to the same-numbered channel 7201
-    //    (peer-id sequences overlap between peer kinds).
     let user_export = tmp.path().join("user.json");
     std::fs::write(
         &user_export,
@@ -301,7 +242,7 @@ async fn r2_regression_dl_rewrite_ext_orphan_cleanup_and_20_item_group_from_anch
     let wrong = engine
         .preview_download(
             DownloadOptions {
-                dir: dl_dir.clone(),
+                dir: dl_dir,
                 sources: vec![user_export.display().to_string()],
                 ..Default::default()
             },
@@ -312,24 +253,33 @@ async fn r2_regression_dl_rewrite_ext_orphan_cleanup_and_20_item_group_from_anch
         matches!(wrong, Err(EngineError::NotFound(_))),
         "typed user export must not resolve the same-numbered channel: {wrong:?}"
     );
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
 
-    // 1. Pre-populate mismatched 7-byte rewritten target 7201_50_media.png
+#[tokio::test]
+async fn rewrite_conflict_preserves_staged_bytes_and_history_through_retries() {
+    let cluster = MockTelegramCluster::start().await;
+    seed_disguised_png(&cluster).await;
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let dl_dir = tmp.path().join("dl_reg");
+    std::fs::create_dir_all(&dl_dir).expect("mkdir");
     let target_png = dl_dir.join("7201_50_media.png");
     let orphan_bin = dl_dir.join("7201_50_media.bin");
     std::fs::write(&target_png, b"corrupt").expect("write corrupt");
-    // Run --rewrite-ext --skip-same with overwrite=false: must fail with InvalidInput AND clean orphan
+    let retry_opts = DownloadOptions {
+        dir: dl_dir,
+        sources: vec!["https://t.me/c/7201/50".to_string()],
+        rewrite_ext: true,
+        ..Default::default()
+    };
+    let skip_same = DownloadOptions {
+        skip_same: true,
+        overwrite: false,
+        ..retry_opts.clone()
+    };
     let err = engine
-        .submit_download(
-            DownloadOptions {
-                dir: dl_dir.clone(),
-                sources: vec!["https://t.me/c/7201/50".to_string()],
-                rewrite_ext: true,
-                skip_same: true,
-                overwrite: false,
-                ..Default::default()
-            },
-            engine.cancel_token(),
-        )
+        .submit_download(skip_same.clone(), engine.cancel_token())
         .await;
     assert!(
         matches!(err, Err(EngineError::InvalidInput(_))),
@@ -352,16 +302,11 @@ async fn r2_regression_dl_rewrite_ext_orphan_cleanup_and_20_item_group_from_anch
         "failed --rewrite-ext must not record a Completed history entry: {failed_history:?}"
     );
 
-    // Subsequent run with overwrite=true must reuse the staged bytes and replace stale .png!
     let ok = engine
         .submit_download(
             DownloadOptions {
-                dir: dl_dir.clone(),
-                sources: vec!["https://t.me/c/7201/50".to_string()],
-                rewrite_ext: true,
-                skip_same: true,
                 overwrite: true,
-                ..Default::default()
+                ..skip_same
             },
             engine.cancel_token(),
         )
@@ -372,8 +317,8 @@ async fn r2_regression_dl_rewrite_ext_orphan_cleanup_and_20_item_group_from_anch
     assert_eq!(ok.skipped_existing, 0);
     assert!(!orphan_bin.exists());
     assert_eq!(
-        Sha256::digest(std::fs::read(&target_png).expect("read")).to_vec(),
-        png_hash
+        std::fs::read(&target_png).expect("read"),
+        minimal_png_bytes()
     );
     let ok_history = engine
         .storage()
@@ -396,12 +341,6 @@ async fn r2_regression_dl_rewrite_ext_orphan_cleanup_and_20_item_group_from_anch
     // A tracked retry whose stored destination is the sniffed rewritten name (persisted
     // before publication, e.g. by an interrupted attempt) must keep its fully staged
     // bitmap instead of being superseded: the recovered run resumes the same task id.
-    let retry_opts = DownloadOptions {
-        dir: dl_dir.clone(),
-        sources: vec!["https://t.me/c/7201/50".to_string()],
-        rewrite_ext: true,
-        ..Default::default()
-    };
     engine
         .submit_download(retry_opts.clone(), engine.cancel_token())
         .await
@@ -444,11 +383,37 @@ async fn r2_regression_dl_rewrite_ext_orphan_cleanup_and_20_item_group_from_anch
     assert_eq!(item.task_id, retry.id);
     assert_eq!(item.resumed_bytes, item.total_bytes);
     assert_eq!(
-        Sha256::digest(std::fs::read(&target_png).expect("read")).to_vec(),
-        png_hash
+        std::fs::read(&target_png).expect("read"),
+        minimal_png_bytes()
     );
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
 
-    // 2. 20-item --group from anchor #1 discovers all 20 items and passes takeout_id on get_history
+#[tokio::test]
+async fn first_album_anchor_finds_all_twenty_items_and_propagates_takeout() {
+    let cluster = MockTelegramCluster::start().await;
+    cluster
+        .seed_channel(MockChannelSpec::broadcast(
+            7202,
+            720_222,
+            "DL Album 20",
+            Some("dlalb20"),
+        ))
+        .await;
+    for i in 1..=20i32 {
+        let payload = MockTelegramCluster::deterministic_bytes(2048, i as u8);
+        cluster.seed_file(7300 + i64::from(i), payload).await;
+        cluster
+            .seed_message(MockMessageSpec {
+                grouped_id: Some(720_220),
+                ..MockMessageSpec::new(7202, i, format!("alb20 {i}"))
+                    .with_file(7300 + i64::from(i), format!("alb_{i}.bin"))
+            })
+            .await;
+    }
+
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
     let alb_dir = tmp.path().join("dl_alb20");
     let sum20 = engine
         .submit_download(
@@ -465,7 +430,10 @@ async fn r2_regression_dl_rewrite_ext_orphan_cleanup_and_20_item_group_from_anch
         .expect("20-item album from anchor #1");
     assert_eq!(sum20.completed.len(), 20);
     for i in 1..=20 {
-        assert!(alb_dir.join(format!("7202_{i}_alb_{i}.bin")).exists());
+        assert_eq!(
+            std::fs::read(alb_dir.join(format!("7202_{i}_alb_{i}.bin"))).expect("read album item"),
+            MockTelegramCluster::deterministic_bytes(2048, i as u8)
+        );
     }
     // messages.getHistory constructor_id = 0x4423e6c5
     let rpc_log = cluster.dc1_primary.metrics().await.request_log;

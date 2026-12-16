@@ -10,6 +10,91 @@ use tdl_testkit::{
     MockTelegramCluster, MockUserSpec,
 };
 
+#[track_caller]
+fn read_export(path: impl AsRef<std::path::Path>) -> serde_json::Value {
+    let data = std::fs::read(path).expect("exported file");
+    serde_json::from_slice(&data).expect("valid JSON export")
+}
+
+#[tokio::test]
+async fn canceling_on_the_last_export_page_preserves_existing_files() {
+    use std::sync::Arc;
+    use tdl_engine::{CancelToken, EngineConfig};
+    use tdl_protocol::{
+        HistoryQuery, MessageSummary, ParticipantFilter, PeerRefData, ProtocolError, UserSummary,
+    };
+    use tdl_testkit::{InMemBackend, InMemHooks};
+
+    struct CancelOnLastPage(CancelToken, CancelToken);
+    #[async_trait::async_trait]
+    impl InMemHooks for CancelOnLastPage {
+        async fn on_get_history(
+            &self,
+            _: &PeerRefData,
+            _: &HistoryQuery,
+        ) -> Option<Result<Vec<MessageSummary>, ProtocolError>> {
+            self.0.cancel();
+            Some(Ok(Vec::new()))
+        }
+        async fn on_list_participants(
+            &self,
+            _: &PeerRefData,
+            filter: &ParticipantFilter,
+        ) -> Option<Result<Vec<UserSummary>, ProtocolError>> {
+            if matches!(filter, ParticipantFilter::Bots) {
+                self.1.cancel();
+            }
+            Some(Ok(Vec::new()))
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = dir.path().join("state");
+    let cfg = EngineConfig::from_app_config(AppConfig {
+        data_dir: state.clone(),
+        ..Default::default()
+    })
+    .expect("config");
+    let hooks = Arc::new(CancelOnLastPage(CancelToken::new(), CancelToken::new()));
+    let backend = Arc::new(InMemBackend::with_hooks(1, hooks.clone()));
+    let engine = crate::common::open_engine(&state, cfg, &backend).await;
+    let out_dir = dir.path().join("exports");
+    std::fs::create_dir(&out_dir).expect("mkdir");
+    let output = out_dir.join("data.json");
+    std::fs::write(&output, b"previous export").expect("seed");
+    let chat = engine
+        .export_chat(
+            ChatExportOptions {
+                chat: Some("bench".into()),
+                output: output.clone(),
+                ..Default::default()
+            },
+            hooks.0.clone(),
+        )
+        .await;
+    let users = engine
+        .export_users(
+            ChatUsersOptions {
+                chat: "bench".into(),
+                output: output.clone(),
+                raw: false,
+            },
+            hooks.1.clone(),
+        )
+        .await;
+    assert!(
+        hooks.0.is_cancelled() && hooks.1.is_cancelled(),
+        "chat={chat:?}, users={users:?}"
+    );
+    assert!(
+        matches!(chat, Err(EngineError::Canceled)) && matches!(users, Err(EngineError::Canceled)),
+        "chat={chat:?}, users={users:?}"
+    );
+    assert_eq!(std::fs::read(output).expect("read"), b"previous export");
+    assert_eq!(std::fs::read_dir(out_dir).expect("exports").count(), 1);
+    engine.shutdown().await.expect("shutdown");
+}
+
 #[tokio::test]
 async fn typed_export_previews_find_same_numbered_dialogs_in_memory() {
     use std::sync::Arc;
@@ -98,31 +183,40 @@ async fn basic_group_exports_creator_and_bot_buckets() {
         .await;
     cluster.seed_chat_participants(3101, vec![1001, 4201]).await;
     let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
-    let output = tmp.path().join("group.json");
-    let summary = engine
-        .export_users(
-            ChatUsersOptions {
-                chat: "-3101".into(),
-                output: output.clone(),
-                raw: false,
-            },
-            engine.cancel_token(),
-        )
-        .await
-        .expect("export");
-    assert_eq!(summary.users_count, 2);
-    assert_eq!(summary.bots_count, 1);
-    assert_eq!(summary.admins_count, 1);
-    let json: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(output).expect("read")).expect("json");
-    assert_eq!(json["bots"][0]["id"], 4201);
-    assert_eq!(json["admins"][0]["id"], 1001);
-
     let users = |name: &str| ChatUsersOptions {
         chat: "-3101".into(),
         output: tmp.path().join(name),
         raw: false,
     };
+    for raw in [false, true] {
+        let opts = ChatUsersOptions {
+            raw,
+            ..users("group.json")
+        };
+        let summary = engine
+            .export_users(opts, engine.cancel_token())
+            .await
+            .expect("export");
+        assert_eq!(summary.users_count, 2);
+        assert_eq!(summary.bots_count, 1);
+        assert_eq!(summary.admins_count, 1);
+        let json = read_export(summary.output_path);
+        assert_eq!(json["admins"][0]["id"], 1001);
+        let bot = &json["bots"][0];
+        if raw {
+            assert_eq!(bot["id"], 4201);
+            assert_eq!(bot["access_hash"], 420_111);
+            assert_eq!(bot["is_bot"], true);
+            assert!(bot.get("phone").is_some_and(serde_json::Value::is_null));
+        } else {
+            assert_eq!(
+                bot,
+                &serde_json::json!({
+                    "id": 4201, "username": "helperbot", "first_name": "Helper", "bot": true
+                })
+            );
+        }
+    }
     cluster.hide_chat_participants(3101).await;
     let hidden = engine
         .export_users(users("hidden.json"), engine.cancel_token())
@@ -144,17 +238,12 @@ async fn basic_group_exports_creator_and_bot_buckets() {
 
 async fn seed_overlapping_recipients(cluster: &MockTelegramCluster) {
     cluster
-        .seed_channel(MockChannelSpec {
-            id: 7201,
-            access_hash: 720_001,
-            title: "Channel".into(),
-            username: Some("channel7201".into()),
-            broadcast: true,
-            megagroup: false,
-            forum: false,
-            noforwards: false,
-            photo_id: None,
-        })
+        .seed_channel(MockChannelSpec::broadcast(
+            7201,
+            720_001,
+            "Channel",
+            Some("channel7201"),
+        ))
         .await;
     cluster
         .seed_user(MockUserSpec {
@@ -280,28 +369,10 @@ async fn chat_list_identifies_same_numbered_basic_groups_and_supergroups() {
         })
         .await;
     cluster
-        .seed_channel(MockChannelSpec {
-            id: 7301,
-            access_hash: 73001,
-            title: "Super".into(),
-            username: None,
-            broadcast: false,
-            megagroup: true,
-            forum: false,
-            noforwards: false,
-            photo_id: None,
-        })
+        .seed_channel(MockChannelSpec::megagroup(7301, 73001, "Super", None))
         .await;
     cluster
-        .seed_message(MockMessageSpec {
-            id: 11,
-            peer_id: 7301,
-            grouped_id: None,
-            text: "source".into(),
-            file_id: 0,
-            file_name: String::new(),
-            dc_id: 1,
-        })
+        .seed_message(MockMessageSpec::new(7301, 11, "source"))
         .await;
     let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
     let source = tmp.path().join("sample.bin");
@@ -365,17 +436,12 @@ async fn chat_list_identifies_same_numbered_basic_groups_and_supergroups() {
 async fn protocol_numeric_peer_resolution_bot_api_and_caching() {
     let cluster = MockTelegramCluster::start().await;
     cluster
-        .seed_channel(MockChannelSpec {
-            id: 2001,
-            access_hash: 555_001,
-            title: "Chan 2001".into(),
-            username: Some("chan2001".into()),
-            broadcast: true,
-            megagroup: false,
-            forum: false,
-            noforwards: false,
-            photo_id: None,
-        })
+        .seed_channel(MockChannelSpec::broadcast(
+            2001,
+            555_001,
+            "Chan 2001",
+            Some("chan2001"),
+        ))
         .await;
     cluster
         .seed_chat(MockChatSpec {
@@ -475,503 +541,85 @@ async fn protocol_numeric_peer_resolution_bot_api_and_caching() {
     backend.shutdown().await;
 }
 
+mod export;
+
 #[tokio::test]
-async fn chat_ls_export_short_batch_replies_and_users_admin_skip() {
+async fn unjoined_broadcast_threads_use_discussion_chat_but_group_backlinks_do_not() {
     let cluster = MockTelegramCluster::start().await;
     cluster
-        .seed_channel(MockChannelSpec {
-            id: 5001,
-            access_hash: 500_111,
-            title: "Broadcast News".into(),
-            username: Some("news5001".into()),
-            broadcast: true,
-            megagroup: false,
-            forum: false,
-            noforwards: false,
-            photo_id: None,
-        })
+        .seed_channel(MockChannelSpec::broadcast(
+            7501,
+            750_111,
+            "Unjoined Broadcast",
+            Some("unjoined7501"),
+        ))
         .await;
     cluster
         .seed_channel(MockChannelSpec {
-            id: 5002,
-            access_hash: 500_222,
-            title: "Forum Group".into(),
-            username: Some("forum5002".into()),
-            broadcast: false,
-            megagroup: true,
             forum: true,
-            noforwards: false,
-            photo_id: None,
+            ..MockChannelSpec::megagroup(7502, 750_222, "Linked Discuss", Some("linked7502"))
         })
         .await;
-    cluster.set_channel_linked_chat(5001, 5002).await;
+    cluster.set_channel_linked_chat(7501, 7502).await;
+    cluster.seed_blocked_peer(3, 7501).await; // omitted from list_dialogs()
     cluster
-        .seed_forum_topics(
-            5002,
-            vec![MockForumTopicSpec {
-                id: 77,
-                title: "Topic 77".into(),
-                top_message: 15,
-                date: 1_700_000_050,
-                closed: false,
-                pinned: false,
-                hidden: false,
-            }],
-        )
-        .await;
-    cluster
-        .seed_channel(MockChannelSpec {
-            id: 5003,
-            access_hash: 500_333,
-            title: "Blocked Channel".into(),
-            username: None,
-            broadcast: true,
-            megagroup: false,
-            forum: false,
-            noforwards: false,
-            photo_id: None,
+        .seed_unjoined_channel(MockChannelSpec {
+            forum: true,
+            ..MockChannelSpec::megagroup(
+                7503,
+                750_333,
+                "Unjoined Megagroup",
+                Some("unjoinedmg7503"),
+            )
         })
         .await;
-    cluster.seed_blocked_peer(3, 5003).await;
-    cluster.seed_forbidden_channel(5004, "Forbidden").await;
-
-    cluster
-        .seed_user(MockUserSpec {
-            id: 9001,
-            access_hash: 91,
-            username: Some("u1".into()),
-            first_name: Some("User".into()),
-            last_name: Some("One".into()),
-            phone: Some("+1001".into()),
-            photo_id: None,
-        })
-        .await;
-    cluster
-        .seed_user(MockUserSpec {
-            id: 9002,
-            access_hash: 92,
-            username: Some("bot1".into()),
-            first_name: Some("Bot".into()),
-            last_name: None,
-            phone: None,
-            photo_id: None,
-        })
-        .await;
-    cluster
-        .seed_channel_participants(5002, "recent", vec![9001, 9002])
-        .await;
-    cluster
-        .seed_channel_participants(5002, "bots", vec![9002])
-        .await;
-
-    // The post and its replies have independent message IDs in different peers.
-    for (peer_id, i) in (1..=12i32)
-        .map(|i| (5001, i))
-        .chain((10..=12).map(|i| (5002, i)))
-    {
-        let has_media = i % 2 == 0;
-        let reply_top = (peer_id == 5002).then_some(77);
+    cluster.set_channel_linked_chat(7503, 7501).await;
+    for (channel, message, topic) in [(7502, 5, 77), (7503, 9, 88)] {
         cluster
             .seed_message_rich(
-                MockMessageSpec {
-                    id: i,
-                    peer_id,
-                    grouped_id: None,
-                    text: format!("msg {i}"),
-                    file_id: 7000 + i64::from(i),
-                    file_name: format!("file_{i}.bin"),
-                    dc_id: 1,
-                },
+                MockMessageSpec::new(channel, message, "reply"),
                 MockMessageExtras {
-                    date: Some(1_700_000_000 + i * 10),
-                    has_media,
-                    reply_to_top_id: reply_top,
+                    has_media: false,
+                    reply_to_top_id: Some(topic),
                     ..Default::default()
                 },
             )
             .await;
     }
-
     let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
-
-    // 1. chat ls: skips blocked (5003) and forbidden (5004), populates forum topics
-    let all_chats = engine
-        .list_chats(&engine.cancel_token())
+    let mg_linked = backend
+        .get_linked_chat(&tdl_protocol::PeerRefData {
+            id: 7503,
+            kind: PeerIdKind::Channel,
+            access_hash: Some(750_333),
+        })
         .await
-        .expect("list chats");
-    assert!(!all_chats.iter().any(|c| c.id == 5003 || c.id == 5004));
+        .expect("get_linked_chat");
     assert!(
-        all_chats
-            .iter()
-            .any(|c| c.id == 5001 && c.dialog_type == "channel")
+        mg_linked.is_none(),
+        "megagroup back-link must not be treated as discussion group"
     );
-    let forum = all_chats.iter().find(|c| c.id == 5002).expect("forum");
-    assert_eq!(forum.dialog_type, "group");
-    assert_eq!(forum.topics.len(), 1);
-    assert_eq!(forum.topics[0].title, "Topic 77");
-    let tbl = format_chats_table(&all_chats);
-    assert!(tbl.contains("Topic 77"));
-    let wide = format_chats_table(&[tdl_engine::ChatDialogRecord {
-        id: 1,
-        target: "-1".into(),
-        dialog_type: "group".into(),
-        visible_name: "中文群组\n名称".into(),
-        username: String::new(),
-        topics: Vec::new(),
-        topics_error: None,
-    }]);
-    let row = wide.lines().nth(1).expect("row");
-    assert_eq!(
-        tdl_core::text::display_width(row),
-        12 + 1 + 8 + 1 + 20 + 1 + 20 + 1 + 20 + 1 + 1
-    );
-    assert!(row.contains("中文群组 名称"));
-    assert!(format_chats_json(&all_chats).is_ok());
-    assert!(format_chats_jsonl(&all_chats).is_ok());
-
-    // 2. chat export: short-batch (<100), --all, --with-content, --raw, --topic (linked_chat_id)
-    let export_all_path = tmp.path().join("export_all.json");
-    let exp_all = engine
-        .export_chat(
-            ChatExportOptions {
-                chat: Some("5001".into()),
-                export_type: ChatExportType::Id {
-                    min_id: Some(3),
-                    max_id: Some(10),
-                },
-                all: true,
-                with_content: true,
-                raw: true,
-                output: export_all_path.clone(),
-                ..Default::default()
-            },
-            engine.cancel_token(),
-        )
-        .await
-        .expect("export all");
-    assert_eq!(exp_all.chat_id, 5001);
-    assert_eq!(exp_all.exported_count, 8);
-    let parsed: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&export_all_path).expect("test"))
-            .expect("test");
-    assert_eq!(parsed["id"], 5001);
-    assert_eq!(parsed["type"], "channel");
-    assert_eq!(parsed["messages"].as_array().expect("test").len(), 8);
-    assert!(parsed["messages"][0]["raw"].is_object());
-    assert!(parsed["messages"][0]["text"].is_string());
-
-    let export_topic_path = tmp.path().join("export_topic.json");
-    let exp_topic = engine
-        .export_chat(
-            ChatExportOptions {
-                chat: Some("5001".into()),
-                export_type: ChatExportType::Last { count: 2 },
-                thread: Some(77),
-                all: true,
-                output: export_topic_path.clone(),
-                ..Default::default()
-            },
-            engine.cancel_token(),
-        )
-        .await
-        .expect("export topic");
-    assert_eq!(exp_topic.chat_id, 5002); // linked_chat_id!
-    assert_eq!(exp_topic.exported_count, 2);
-    let parsed_topic: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&export_topic_path).expect("test"))
-            .expect("test");
-    assert_eq!(parsed_topic["type"], "channel"); // linked megagroup exports as channel kind
-
-    // 3. chat users: partial-skip on CHAT_ADMIN_REQUIRED for admins/kicked/banned
-    cluster
-        .faults
-        .update(|f| {
-            f.chat_admin_required_filters
-                .extend(["admins", "kicked", "banned"].map(str::to_string));
-        })
-        .await;
-    let users_out = tmp.path().join("users.json");
-    let u_sum = engine
-        .export_users(
-            ChatUsersOptions {
-                chat: "5002".into(),
-                output: users_out.clone(),
-                raw: false,
-            },
-            engine.cancel_token(),
-        )
-        .await
-        .expect("export users partial skip");
-    assert_eq!(u_sum.users_count, 2);
-    assert_eq!(u_sum.bots_count, 1);
-    assert_eq!(u_sum.skipped_buckets, vec!["admins", "kicked", "banned"]);
-    let u_json: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&users_out).expect("test")).expect("test");
-    assert_eq!(u_json["id"], 5002);
-    assert_eq!(u_json["users"].as_array().expect("test").len(), 2);
-    assert_eq!(u_json["admins"].as_array().expect("test").len(), 0);
-
-    // Reject User peer in export_users
-    let user_err = engine
-        .export_users(
-            ChatUsersOptions {
-                chat: "9001".into(),
-                output: tmp.path().join("bad_users.json"),
-                raw: false,
-            },
-            engine.cancel_token(),
-        )
-        .await;
-    assert!(matches!(user_err, Err(EngineError::InvalidInput(_))));
-
-    engine.shutdown().await.expect("shutdown");
-    backend.shutdown().await;
-}
-
-#[tokio::test]
-async fn negative_topic_id_is_rejected_while_zero_preserves_omission_compat() {
-    let cluster = MockTelegramCluster::start().await;
-    cluster
-        .seed_channel(MockChannelSpec {
-            id: 7601,
-            access_hash: 760_111,
-            title: "Topic Validation Forum".into(),
-            username: Some("topicval7601".into()),
-            broadcast: false,
-            megagroup: true,
-            forum: true,
-            noforwards: false,
-            photo_id: None,
-        })
-        .await;
-    cluster
-        .seed_message_rich(
-            MockMessageSpec {
-                id: 10,
-                peer_id: 7601,
-                grouped_id: None,
-                text: "forum root msg".into(),
-                file_id: 0,
-                file_name: String::new(),
-                dc_id: 1,
-            },
-            MockMessageExtras {
-                has_media: false,
-                ..Default::default()
-            },
-        )
-        .await;
-
-    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
-    let sample_file = tmp.path().join("topic_test.txt");
-    std::fs::write(&sample_file, b"payload").expect("write");
-
-    for bad_topic in [-1, -42, i32::MIN] {
-        let up_err = engine
-            .submit_upload(
-                UploadOptions {
-                    paths: vec![sample_file.clone()],
-                    chat: Some("topicval7601".into()),
-                    topic_id: Some(bad_topic),
-                    ..Default::default()
-                },
-                engine.cancel_token(),
-            )
-            .await
-            .expect_err("negative topic_id on upload must fail");
-        assert!(
-            matches!(up_err, EngineError::InvalidInput(_)),
-            "expected InvalidInput for upload topic_id={bad_topic}, got {up_err:?}"
-        );
-
-        let fwd_err = engine
-            .submit_forward(
-                ForwardOptions {
-                    from: vec!["https://t.me/topicval7601/10".into()],
-                    to: Some("topicval7601".into()),
-                    topic_id: Some(bad_topic),
-                    dry_run: true,
-                    ..Default::default()
-                },
-                engine.cancel_token(),
-            )
-            .await
-            .expect_err("negative topic_id on forward must fail");
-        assert!(
-            matches!(fwd_err, EngineError::InvalidInput(_)),
-            "expected InvalidInput for forward topic_id={bad_topic}, got {fwd_err:?}"
-        );
-
-        let exp_err = engine
+    for (target, thread, expected_chat) in [("7501", 77, 7502), ("unjoinedmg7503", 88, 7503)] {
+        let output = tmp.path().join(format!("topic_{thread}.json"));
+        let summary = engine
             .export_chat(
                 ChatExportOptions {
-                    chat: Some("topicval7601".into()),
-                    export_type: ChatExportType::Last { count: 10 },
-                    thread: Some(bad_topic),
+                    chat: Some(target.into()),
+                    export_type: ChatExportType::Last { count: 5 },
+                    thread: Some(thread),
                     all: true,
-                    output: tmp.path().join("neg_topic_export.json"),
+                    output: output.clone(),
                     ..Default::default()
                 },
                 engine.cancel_token(),
             )
             .await
-            .expect_err("negative thread on export_chat must fail");
-        assert!(
-            matches!(exp_err, EngineError::InvalidInput(_)),
-            "expected InvalidInput for export_chat thread={bad_topic}, got {exp_err:?}"
-        );
-    }
-
-    // Preserve Go-compat Some(0) -> None omission on forward and upload.
-    let fwd_zero = engine
-        .submit_forward(
-            ForwardOptions {
-                from: vec!["https://t.me/topicval7601/10".into()],
-                to: Some("topicval7601".into()),
-                topic_id: Some(0),
-                mode: ForwardMode::Direct,
-                ..Default::default()
-            },
-            engine.cancel_token(),
-        )
-        .await
-        .expect("topic_id=Some(0) on forward preserves Go-compat omission");
-    assert_eq!(fwd_zero.forwarded_count, 1);
-    let recs = cluster.sent_records().await;
-    assert_eq!(recs.len(), 1);
-    assert!(!recs[0].has_reply_to, "topic_id=0 must omit ReplyTo");
-
-    cluster.clear_sent_records().await;
-    let up_zero_no_chat = engine
-        .submit_upload(
-            UploadOptions {
-                paths: vec![sample_file],
-                chat: None,
-                topic_id: Some(0),
-                ..Default::default()
-            },
-            engine.cancel_token(),
-        )
-        .await
-        .expect("topic_id=Some(0) with chat=None omits topic consistently");
-    assert_eq!(up_zero_no_chat.uploaded.len(), 1);
-    let up_recs = cluster.sent_records().await;
-    assert_eq!(up_recs.len(), 1);
-    assert!(!up_recs[0].has_reply_to);
-
-    engine.shutdown().await.expect("shutdown");
-    backend.shutdown().await;
-}
-
-#[tokio::test]
-async fn chat_users_hidden_participant_list_marks_buckets_skipped() {
-    let cluster = MockTelegramCluster::start().await;
-    cluster
-        .seed_channel(MockChannelSpec {
-            id: 5003,
-            access_hash: 500_333,
-            title: "Hidden Broadcast".into(),
-            username: Some("hidden5003".into()),
-            broadcast: true,
-            megagroup: false,
-            forum: false,
-            noforwards: false,
-            photo_id: None,
-        })
-        .await;
-
-    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
-    let users_out = tmp.path().join("users_hidden.json");
-    let u_sum = engine
-        .export_users(
-            ChatUsersOptions {
-                chat: "5003".into(),
-                output: users_out,
-                raw: false,
-            },
-            engine.cancel_token(),
-        )
-        .await
-        .expect("export users hidden");
-    assert_eq!(u_sum.users_count, 0);
-    assert_eq!(u_sum.admins_count, 0);
-    assert_eq!(
-        u_sum.skipped_buckets,
-        vec!["users", "admins"],
-        "empty broadcast buckets must be marked skipped, got {:?}",
-        u_sum.skipped_buckets
-    );
-
-    engine.shutdown().await.expect("shutdown");
-    backend.shutdown().await;
-}
-
-#[tokio::test]
-async fn export_skips_service_only_page() {
-    let cluster = MockTelegramCluster::start().await;
-    cluster.seed_default_e2e().await;
-    // Megagroup for the GetReplies path (broadcast channels require a linked group).
-    cluster
-        .seed_channel(MockChannelSpec {
-            id: 2101,
-            access_hash: 210_111,
-            title: "Thread Group".into(),
-            username: Some("thread2101".into()),
-            broadcast: false,
-            megagroup: true,
-            forum: false,
-            noforwards: false,
-            photo_id: None,
-        })
-        .await;
-    // One real message (51) followed by a full page of service-only entries:
-    // a page that filters down to nothing is not EOF.
-    for peer_id in [2001i64, 2101] {
-        for i in 51..=151i32 {
-            cluster
-                .seed_message_rich(
-                    MockMessageSpec {
-                        id: i,
-                        peer_id,
-                        grouped_id: None,
-                        text: format!("m{i}"),
-                        file_id: 0,
-                        file_name: String::new(),
-                        dc_id: 1,
-                    },
-                    MockMessageExtras {
-                        service: i > 51,
-                        has_media: false,
-                        reply_to_top_id: Some(42),
-                        ..Default::default()
-                    },
-                )
-                .await;
-        }
-    }
-    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
-    for (chat, thread) in [("testchannel", None), ("thread2101", Some(42))] {
-        let out = tmp
-            .path()
-            .join(format!("export_service_{}.json", thread.unwrap_or(0)));
-        let res = engine
-            .export_chat(
-                ChatExportOptions {
-                    chat: Some(chat.into()),
-                    export_type: ChatExportType::Last { count: 1 },
-                    all: true,
-                    thread,
-                    output: out.clone(),
-                    ..Default::default()
-                },
-                engine.cancel_token(),
-            )
-            .await
-            .expect("export");
-        assert_eq!(res.exported_count, 1, "chat {chat} thread {thread:?}");
-        let parsed: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&out).expect("read")).expect("json");
-        assert_eq!(parsed["messages"][0]["id"], 51);
+            .expect("export topic");
+        assert_eq!(summary.chat_id, expected_chat);
+        assert_eq!(summary.exported_count, 1);
+        let json = read_export(output);
+        assert_eq!(json["id"], expected_chat);
+        assert_eq!(json["type"], "channel");
     }
     engine.shutdown().await.expect("shutdown");
     backend.shutdown().await;

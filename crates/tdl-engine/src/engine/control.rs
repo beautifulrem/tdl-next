@@ -1,6 +1,6 @@
 use super::{
-    ActiveTaskEntry, CTRL_CANCEL, CTRL_PAUSE, EngineHandle, RetryKeyGuard, TaskControl,
-    TaskTransitionGuard, dest_collision_key,
+    ActiveTaskEntry, CTRL_CANCEL, CTRL_PAUSE, EngineHandle, TaskControl, TaskTransitionGuard,
+    dest_collision_key,
 };
 use crate::EngineError;
 use std::collections::hash_map::Entry;
@@ -193,31 +193,21 @@ impl EngineHandle {
             if task.state == to {
                 return Ok(());
             }
-            if task.state.is_active() {
+            let cancel_failed =
+                (task.state, to) == (TransferState::Failed, TransferState::Canceled);
+            if task.state.is_active() || !(cancel_failed || task.can_transition_to(to)) {
                 return Err(EngineError::InvalidState(id, task.state));
             }
-            let via: &[TransferState] =
-                if task.state == TransferState::Failed && to == TransferState::Canceled {
-                    &[TransferState::Queued]
-                } else if task.can_transition_to(to) {
-                    &[]
-                } else {
-                    return Err(EngineError::InvalidState(id, task.state));
-                };
             match self
                 .inner
                 .kernel
-                .persist_transition_if(id, task.state, via, to, Some(reason.to_string()), None)
+                .persist_transition_if(id, task.state, to, Some(reason.to_string()))
                 .await?
             {
-                TaskStateUpdateOutcome::Updated(_) => {
-                    // Hold `guard` across `discard_staging` so concurrent restarts, cancellations,
-                    // and `shutdown()` wait until `.part` removal and path reservation finish.
-                    // The CAS above only ever transitions a non-active row to terminal Canceled,
-                    // so it is safe to release staging here.
-                    if to == TransferState::Canceled {
-                        self.discard_staging(&task, &[]).await;
-                    }
+                TaskStateUpdateOutcome::Updated(updated) => {
+                    // Another writer can move a paused task without changing its state.
+                    // Clean up the committed path while we still hold the transition guard.
+                    self.discard_canceled_staging(&updated, &[]).await;
                     drop(guard);
                     return Ok(());
                 }
@@ -238,28 +228,6 @@ impl EngineHandle {
             .await?
             .map_or(TransferState::Canceled, |t| t.state);
         Err(EngineError::InvalidState(id, current))
-    }
-
-    pub(crate) fn acquire_retry_key(
-        &self,
-        key: String,
-        det_id: TransferId,
-    ) -> Result<RetryKeyGuard, EngineError> {
-        let mut keys = self
-            .inner
-            .transfers
-            .active_retry_keys
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if !keys.insert(key.clone()) {
-            return Err(EngineError::InvalidInput(format!(
-                "task {det_id} already has an active transfer in progress"
-            )));
-        }
-        Ok(RetryKeyGuard {
-            inner: Arc::clone(&self.inner),
-            key,
-        })
     }
 
     pub(crate) fn is_task_active_in_process(&self, task_id: TransferId) -> bool {

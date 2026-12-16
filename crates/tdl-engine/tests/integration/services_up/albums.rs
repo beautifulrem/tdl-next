@@ -1,27 +1,26 @@
 use super::*;
+use std::path::{Path, PathBuf};
+use tdl_core::{Namespace, TransferKind, TransferState};
 
-#[tokio::test]
-async fn up_thumb_mp4_group_11_album_idempotency_and_post_confirm_rm() {
+async fn upload_target() -> MockTelegramCluster {
     let cluster = MockTelegramCluster::start().await;
     cluster
         .seed_channel(MockChannelSpec {
-            id: 3001,
-            access_hash: 300_111,
-            title: "Upload Target".into(),
-            username: Some("upchan".into()),
-            broadcast: false,
-            megagroup: true,
             forum: true,
-            noforwards: false,
-            photo_id: None,
+            ..MockChannelSpec::megagroup(3001, 300_111, "Upload Target", Some("upchan"))
         })
         .await;
+    cluster
+}
 
+#[tokio::test]
+async fn video_and_thumbnail_are_only_removed_after_confirmed_delivery() {
+    let cluster = upload_target().await;
     let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
     let src_dir = tmp.path().join("up_src");
     std::fs::create_dir_all(&src_dir).expect("mkdir");
 
-    // 1. Flag validation
+    // A topic requires a target chat.
     assert!(matches!(
         engine
             .submit_upload(
@@ -37,7 +36,7 @@ async fn up_thumb_mp4_group_11_album_idempotency_and_post_confirm_rm() {
         Err(EngineError::InvalidInput(_))
     ));
 
-    // 2. Non-image .thumb MUST fail explicitly without sending media
+    // Reject an invalid thumbnail before sending anything.
     let clip_path = src_dir.join("clip.mp4");
     let thumb_path = src_dir.join("clip.thumb");
     std::fs::write(&clip_path, synthetic_mp4_bytes(1280, 720, 1000, 4000)).expect("test");
@@ -55,45 +54,32 @@ async fn up_thumb_mp4_group_11_album_idempotency_and_post_confirm_rm() {
     assert!(matches!(bad_thumb_err, Err(EngineError::InvalidInput(_))));
     assert!(cluster.sent_records().await.is_empty());
 
-    // 3. Valid JPEG .thumb + MP4 metadata + --rm preserves on sendMedia failure!
+    // A failed delivery must keep both inputs.
     std::fs::write(&thumb_path, minimal_jpeg_bytes()).expect("test");
     cluster
         .faults
         .update(|f| f.chat_write_forbidden = true)
         .await;
+    let mut upload = UploadOptions {
+        paths: vec![clip_path.clone()],
+        chat: Some("upchan".into()),
+        topic_id: Some(7),
+        remove: true,
+        ..Default::default()
+    };
     let rm_fail = engine
-        .submit_upload(
-            UploadOptions {
-                paths: vec![clip_path.clone()],
-                chat: Some("upchan".into()),
-                topic_id: Some(7),
-                remove: true,
-                ..Default::default()
-            },
-            engine.cancel_token(),
-        )
+        .submit_upload(upload.clone(), engine.cancel_token())
         .await;
     assert!(matches!(rm_fail, Err(EngineError::PermissionDenied(_))));
     assert!(clip_path.exists(), "must preserve media on send failure");
     assert!(thumb_path.exists(), "must preserve .thumb on send failure");
-
-    // 4. Clear fault -> upload succeeds, MP4 metadata + thumb sent, BOTH files deleted post-confirm!
     cluster
         .faults
         .update(|f| f.chat_write_forbidden = false)
         .await;
+    upload.caption = Some("<b>clip</b> - video/mp4".into());
     let up_ok = engine
-        .submit_upload(
-            UploadOptions {
-                paths: vec![clip_path.clone()],
-                chat: Some("upchan".into()),
-                topic_id: Some(7),
-                caption: Some("<b>clip</b> - video/mp4".into()),
-                remove: true,
-                ..Default::default()
-            },
-            engine.cancel_token(),
-        )
+        .submit_upload(upload, engine.cancel_token())
         .await
         .expect("upload ok");
     assert_eq!(up_ok.uploaded.len(), 1);
@@ -108,9 +94,14 @@ async fn up_thumb_mp4_group_11_album_idempotency_and_post_confirm_rm() {
     assert_eq!(recs[0].reply_to_msg_id, Some(7));
     assert_eq!(recs[0].reply_to_top_id, None);
     assert_eq!(recs[0].message.as_deref(), Some("clip - video/mp4"));
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
 
-    // 5. 11-item --group --photo splits into 10 + 1, clears captions on [1..], and tests idempotency
-    cluster.clear_sent_records().await;
+#[tokio::test]
+async fn eleven_photos_split_into_two_batches_and_retry_skips_all_items() {
+    let cluster = upload_target().await;
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
     let album_dir = tmp.path().join("album11");
     std::fs::create_dir_all(&album_dir).expect("test");
     for i in 1..=11 {
@@ -120,18 +111,16 @@ async fn up_thumb_mp4_group_11_album_idempotency_and_post_confirm_rm() {
         )
         .expect("test");
     }
+    let opts = UploadOptions {
+        paths: vec![album_dir],
+        chat: Some("upchan".into()),
+        caption: Some("album caption".into()),
+        photo: true,
+        group: true,
+        ..Default::default()
+    };
     let alb_res = engine
-        .submit_upload(
-            UploadOptions {
-                paths: vec![album_dir.clone()],
-                chat: Some("upchan".into()),
-                caption: Some("album caption".into()),
-                photo: true,
-                group: true,
-                ..Default::default()
-            },
-            engine.cancel_token(),
-        )
+        .submit_upload(opts.clone(), engine.cancel_token())
         .await
         .expect("11-item album");
     assert_eq!(alb_res.uploaded.len(), 11);
@@ -141,20 +130,8 @@ async fn up_thumb_mp4_group_11_album_idempotency_and_post_confirm_rm() {
     assert_eq!(recs[0].album_captions[0], "album caption");
     assert!(recs[0].album_captions[1..].iter().all(|c| c.is_empty()));
     assert_eq!(recs[1].message.as_deref(), Some("album caption"));
-
-    // Repeat without restart -> skipped_idempotent == 11
     let idem_res = engine
-        .submit_upload(
-            UploadOptions {
-                paths: vec![album_dir],
-                chat: Some("upchan".into()),
-                caption: Some("album caption".into()),
-                photo: true,
-                group: true,
-                ..Default::default()
-            },
-            engine.cancel_token(),
-        )
+        .submit_upload(opts, engine.cancel_token())
         .await
         .expect("idempotent skip");
     assert_eq!(idem_res.skipped_idempotent, 11);
@@ -164,89 +141,59 @@ async fn up_thumb_mp4_group_11_album_idempotency_and_post_confirm_rm() {
     backend.shutdown().await;
 }
 
-#[tokio::test]
-async fn r2_regression_up_shared_thumb_refcount_remove_and_preserve_on_batch2_failure() {
+fn shared_thumbnail(dir: &Path, stem: &str, data: &[u8]) -> (UploadOptions, [PathBuf; 3]) {
+    std::fs::create_dir_all(dir).expect("mkdir");
+    let bin = dir.join(format!("{stem}.bin"));
+    let mp4 = dir.join(format!("{stem}.mp4"));
+    let thumb = dir.join(format!("{stem}.thumb"));
+    std::fs::write(&bin, data).expect("write bin");
+    std::fs::write(&mp4, synthetic_mp4_bytes(640, 360, 1000, 2000)).expect("write mp4");
+    std::fs::write(&thumb, minimal_jpeg_bytes()).expect("write thumb");
+    let opts = UploadOptions {
+        paths: vec![dir.to_owned()],
+        chat: Some("upok7401".into()),
+        remove: true,
+        ..Default::default()
+    };
+    (opts, [bin, mp4, thumb])
+}
+
+async fn shared_target() -> MockTelegramCluster {
     let cluster = MockTelegramCluster::start().await;
     cluster
-        .seed_channel(MockChannelSpec {
-            id: 7401,
-            access_hash: 740_111,
-            title: "Up OK".into(),
-            username: Some("upok7401".into()),
-            broadcast: false,
-            megagroup: true,
-            forum: false,
-            noforwards: false,
-            photo_id: None,
-        })
+        .seed_channel(MockChannelSpec::megagroup(
+            7401,
+            740_111,
+            "Up OK",
+            Some("upok7401"),
+        ))
         .await;
     cluster
-        .seed_channel(MockChannelSpec {
-            id: 7402,
-            access_hash: 740_222,
-            title: "Up Fail".into(),
-            username: Some("upfail7402".into()),
-            broadcast: false,
-            megagroup: true,
-            forum: false,
-            noforwards: false,
-            photo_id: None,
-        })
-        .await;
+}
 
+#[tokio::test]
+async fn shared_thumbnail_survives_failure_of_the_second_batch_until_retry() {
+    let cluster = shared_target().await;
     let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
-
-    // Case 1: a.bin (batch 1) + a.mp4 (batch 2) share a.thumb with remove=true.
-    // Batch 1 succeeds, batch 2 fails via FIFO fault -> a.bin is deleted, a.mp4 AND a.thumb MUST be preserved!
-    let dir1 = tmp.path().join("shared_fail");
-    std::fs::create_dir_all(&dir1).expect("mkdir");
-    let a_bin = dir1.join("a.bin");
-    let a_mp4 = dir1.join("a.mp4");
-    let a_thumb = dir1.join("a.thumb");
-    std::fs::write(&a_bin, b"binary payload").expect("write bin");
-    std::fs::write(&a_mp4, synthetic_mp4_bytes(640, 360, 1000, 2000)).expect("write mp4");
-    std::fs::write(&a_thumb, minimal_jpeg_bytes()).expect("write thumb");
-
+    let (opts, [a_bin, a_mp4, a_thumb]) =
+        shared_thumbnail(&tmp.path().join("shared_fail"), "a", b"binary payload");
     cluster
         .faults
         .update(|f| {
             f.generic_rules.push(GenericFaultRule {
-                rpc_name: "messages.sendMedia".to_string(),
-                dc_id: None,
-                file_id: None,
-                participant_filter: None,
-                action: GenericFaultAction::Pass,
-                remaining: Some(1),
                 code: 0,
                 message: String::new(),
-                stall_ms: 0,
-                then_rules: Vec::new(),
+                ..GenericFaultRule::new("messages.sendMedia", GenericFaultAction::Pass)
             });
             f.generic_rules.push(GenericFaultRule {
-                rpc_name: "messages.sendMedia".to_string(),
-                dc_id: None,
-                file_id: None,
-                participant_filter: None,
-                action: GenericFaultAction::RpcError,
-                remaining: Some(1),
                 code: 403,
                 message: "CHAT_WRITE_FORBIDDEN".to_string(),
-                stall_ms: 0,
-                then_rules: Vec::new(),
+                ..GenericFaultRule::new("messages.sendMedia", GenericFaultAction::RpcError)
             });
         })
         .await;
-
     let fail_res = engine
-        .submit_upload(
-            UploadOptions {
-                paths: vec![dir1.clone()],
-                chat: Some("upok7401".to_string()),
-                remove: true,
-                ..Default::default()
-            },
-            engine.cancel_token(),
-        )
+        .submit_upload(opts.clone(), engine.cancel_token())
         .await;
     assert!(
         matches!(fail_res, Err(EngineError::PermissionDenied(_))),
@@ -261,43 +208,25 @@ async fn r2_regression_up_shared_thumb_refcount_remove_and_preserve_on_batch2_fa
 
     // Retry without --restart (FIFO rules already consumed): batch 2 uploads a.mp4+a.thumb and deletes both!
     let retry_ok = engine
-        .submit_upload(
-            UploadOptions {
-                paths: vec![dir1.clone()],
-                chat: Some("upok7401".to_string()),
-                remove: true,
-                ..Default::default()
-            },
-            engine.cancel_token(),
-        )
+        .submit_upload(opts, engine.cancel_token())
         .await
         .expect("retry succeeds");
     assert_eq!(retry_ok.skipped_idempotent, 0);
     assert_eq!(retry_ok.uploaded.len(), 1);
     assert!(!a_mp4.exists());
     assert!(!a_thumb.exists());
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
 
-    // Case 2: Clean two-batch run sharing b.thumb (b.bin + b.mp4) with remove=true succeeds and deletes b.thumb after batch 2!
-    cluster.clear_sent_records().await;
-    let dir2 = tmp.path().join("shared_ok");
-    std::fs::create_dir_all(&dir2).expect("mkdir");
-    let b_bin = dir2.join("b.bin");
-    let b_mp4 = dir2.join("b.mp4");
-    let b_thumb = dir2.join("b.thumb");
-    std::fs::write(&b_bin, b"binary payload 2").expect("write bin");
-    std::fs::write(&b_mp4, synthetic_mp4_bytes(640, 360, 1000, 2000)).expect("write mp4");
-    std::fs::write(&b_thumb, minimal_jpeg_bytes()).expect("write thumb");
-
+#[tokio::test]
+async fn shared_thumbnail_is_previewed_once_and_removed_after_both_batches() {
+    let cluster = shared_target().await;
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let (opts, [b_bin, b_mp4, b_thumb]) =
+        shared_thumbnail(&tmp.path().join("shared_ok"), "b", b"binary payload 2");
     let (preview_items, preview_summary) = engine
-        .preview_upload(
-            UploadOptions {
-                paths: vec![dir2.clone()],
-                chat: Some("upok7401".to_string()),
-                remove: true,
-                ..Default::default()
-            },
-            engine.cancel_token(),
-        )
+        .preview_upload(opts.clone(), engine.cancel_token())
         .await
         .expect("preview ok");
     assert_eq!(preview_items.len(), 2);
@@ -314,17 +243,8 @@ async fn r2_regression_up_shared_thumb_refcount_remove_and_preserve_on_batch2_fa
         b_bin.exists() && b_mp4.exists() && b_thumb.exists(),
         "preview must not remove sources"
     );
-
     let ok_res = engine
-        .submit_upload(
-            UploadOptions {
-                paths: vec![dir2],
-                chat: Some("upok7401".to_string()),
-                remove: true,
-                ..Default::default()
-            },
-            engine.cancel_token(),
-        )
+        .submit_upload(opts, engine.cancel_token())
         .await
         .expect("both batches sharing thumb succeed");
     assert_eq!(ok_res.uploaded.len(), 2);
@@ -334,136 +254,6 @@ async fn r2_regression_up_shared_thumb_refcount_remove_and_preserve_on_batch2_fa
     let recs = cluster.sent_records().await;
     assert_eq!(recs.len(), 2);
     assert!(recs[0].has_thumb && recs[1].has_thumb);
-
-    // Case 3: export_chat with --thread when broadcast channel is not in list_dialogs()
-    cluster
-        .seed_channel(MockChannelSpec {
-            id: 7501,
-            access_hash: 750_111,
-            title: "Unjoined Broadcast".into(),
-            username: Some("unjoined7501".into()),
-            broadcast: true,
-            megagroup: false,
-            forum: false,
-            noforwards: false,
-            photo_id: None,
-        })
-        .await;
-    cluster
-        .seed_channel(MockChannelSpec {
-            id: 7502,
-            access_hash: 750_222,
-            title: "Linked Discuss".into(),
-            username: Some("linked7502".into()),
-            broadcast: false,
-            megagroup: true,
-            forum: true,
-            noforwards: false,
-            photo_id: None,
-        })
-        .await;
-    cluster.set_channel_linked_chat(7501, 7502).await;
-    cluster.seed_blocked_peer(3, 7501).await; // omitted from list_dialogs()
-    cluster
-        .seed_message_rich(
-            MockMessageSpec {
-                id: 5,
-                peer_id: 7502,
-                grouped_id: None,
-                text: "reply".into(),
-                file_id: 0,
-                file_name: String::new(),
-                dc_id: 1,
-            },
-            MockMessageExtras {
-                has_media: false,
-                reply_to_top_id: Some(77),
-                ..Default::default()
-            },
-        )
-        .await;
-    let exp_unjoined = engine
-        .export_chat(
-            ChatExportOptions {
-                chat: Some("7501".into()),
-                export_type: ChatExportType::Last { count: 5 },
-                thread: Some(77),
-                all: true,
-                output: tmp.path().join("unjoined_topic.json"),
-                ..Default::default()
-            },
-            engine.cancel_token(),
-        )
-        .await
-        .expect("export unjoined broadcast topic");
-    assert_eq!(exp_unjoined.chat_id, 7502);
-    assert_eq!(exp_unjoined.exported_count, 1);
-
-    // Case 4: export_chat with --thread on an unjoined megagroup that has a back-link
-    // to a broadcast channel MUST keep json_chat_id == megagroup_id (not overwrite with broadcast).
-    cluster
-        .seed_unjoined_channel(MockChannelSpec {
-            id: 7503,
-            access_hash: 750_333,
-            title: "Unjoined Megagroup".into(),
-            username: Some("unjoinedmg7503".into()),
-            broadcast: false,
-            megagroup: true,
-            forum: true,
-            noforwards: false,
-            photo_id: None,
-        })
-        .await;
-    cluster.set_channel_linked_chat(7503, 7501).await;
-    cluster
-        .seed_message_rich(
-            MockMessageSpec {
-                id: 9,
-                peer_id: 7503,
-                grouped_id: None,
-                text: "mg topic reply".into(),
-                file_id: 0,
-                file_name: String::new(),
-                dc_id: 1,
-            },
-            MockMessageExtras {
-                has_media: false,
-                reply_to_top_id: Some(88),
-                ..Default::default()
-            },
-        )
-        .await;
-
-    let mg_linked = backend
-        .get_linked_chat(&tdl_protocol::PeerRefData {
-            id: 7503,
-            kind: PeerIdKind::Channel,
-            access_hash: Some(750_333),
-        })
-        .await
-        .expect("get_linked_chat");
-    assert!(
-        mg_linked.is_none(),
-        "megagroup back-link must not be treated as discussion group"
-    );
-
-    let exp_unjoined_mg = engine
-        .export_chat(
-            ChatExportOptions {
-                chat: Some("unjoinedmg7503".into()),
-                export_type: ChatExportType::Last { count: 5 },
-                thread: Some(88),
-                all: true,
-                output: tmp.path().join("unjoined_mg_topic.json"),
-                ..Default::default()
-            },
-            engine.cancel_token(),
-        )
-        .await
-        .expect("export unjoined megagroup topic");
-    assert_eq!(exp_unjoined_mg.chat_id, 7503);
-    assert_eq!(exp_unjoined_mg.exported_count, 1);
-
     engine.shutdown().await.expect("shutdown");
     backend.shutdown().await;
 }
@@ -472,11 +262,7 @@ async fn r2_regression_up_shared_thumb_refcount_remove_and_preserve_on_batch2_fa
 async fn upload_rejects_changed_second_group_member_before_send() {
     let cluster = MockTelegramCluster::start().await;
     cluster.seed_default_e2e().await;
-    let app = AppConfig {
-        threads: 1,
-        ..AppConfig::default()
-    };
-    let (tmp, engine, backend) = setup_engine(&cluster, app).await;
+    let (tmp, engine, backend) = setup_engine(&cluster, crate::common::single_worker()).await;
 
     // First file is large enough that the second is still pending when it gets replaced.
     let first = tmp.path().join("a.bin");
@@ -531,5 +317,77 @@ async fn upload_rejects_changed_second_group_member_before_send() {
     assert_eq!(std::fs::read(&second).expect("read second"), b"other");
 
     engine.shutdown().await.expect("shutdown engine");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
+async fn grouped_video_album_upload_preserves_sound_and_records_history() {
+    let cluster = MockTelegramCluster::start().await;
+    cluster
+        .seed_channel(MockChannelSpec::broadcast(
+            2001,
+            200_111,
+            "Album Up",
+            Some("albumup2001"),
+        ))
+        .await;
+
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let src_dir = tmp.path().join("videos");
+    std::fs::create_dir_all(&src_dir).expect("mkdir");
+    let v1 = src_dir.join("clip1.mp4");
+    let v2 = src_dir.join("clip2.mp4");
+    std::fs::write(&v1, synthetic_mp4_bytes(1280, 720, 1000, 3000)).expect("write v1");
+    std::fs::write(&v2, synthetic_mp4_bytes(1920, 1080, 1000, 5000)).expect("write v2");
+
+    let summary = engine
+        .submit_upload(
+            UploadOptions {
+                paths: vec![v1, v2],
+                chat: Some("2001".into()),
+                group: true,
+                ..UploadOptions::default()
+            },
+            engine.cancel_token(),
+        )
+        .await
+        .expect("grouped video upload");
+    assert_eq!(summary.uploaded.len(), 2);
+
+    let sent = cluster.sent_records().await;
+    assert_eq!(sent.len(), 1, "grouped upload must emit one SendMultiMedia");
+    assert!(
+        !sent[0].nosound_video,
+        "grouped album video upload must NOT set nosound_video = true"
+    );
+
+    let ns = Namespace::default();
+    let history = engine
+        .storage()
+        .query_history(&ns, 10)
+        .await
+        .expect("query_history");
+    assert_eq!(history.len(), 2);
+    assert!(history.iter().all(|h| h.kind == TransferKind::Upload));
+
+    let tasks = engine
+        .storage()
+        .list_tasks(Some(&ns), Some(TransferState::Completed))
+        .await
+        .expect("list completed upload tasks");
+    assert_eq!(tasks.len(), 2);
+    for t in tasks {
+        let kv = engine
+            .storage()
+            .get_app_metadata(&format!("upload_state:{}", t.id))
+            .await
+            .expect("get_app_metadata");
+        assert_eq!(
+            kv, None,
+            "completed upload must drop its upload_state metadata"
+        );
+    }
+
+    engine.shutdown().await.expect("shutdown");
     backend.shutdown().await;
 }

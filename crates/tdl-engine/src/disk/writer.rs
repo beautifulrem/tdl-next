@@ -10,6 +10,7 @@ use tdl_storage::compute_part_header_crc32;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
 use super::{RewriteTarget, StagingPaths};
+use crate::CancelToken;
 use crate::config::DiskIoConfig;
 use crate::error::EngineError;
 
@@ -29,6 +30,7 @@ enum DiskCmd {
         overwrite: bool,
         mtime_unix: Option<i32>,
         target: Option<Box<RewriteTarget>>,
+        cancel: Option<CancelToken>,
         reply: oneshot::Sender<Result<PathBuf, EngineError>>,
     },
 }
@@ -48,24 +50,6 @@ impl HeaderTracker {
             buf: vec![0u8; header_len],
             bitmap: ChunkBitmap::new(header_len as u64),
             computed_crc: None,
-        }
-    }
-
-    fn seed_from_existing(&mut self, file: &mut File) {
-        if self.header_len == 0 {
-            return;
-        }
-        let Ok(meta) = file.metadata() else {
-            return;
-        };
-        if meta.len() < self.header_len as u64 {
-            return;
-        }
-        if file.seek(SeekFrom::Start(0)).is_ok()
-            && file.read_exact(&mut self.buf[..self.header_len]).is_ok()
-        {
-            self.bitmap.mark_range_done(0, self.header_len as u64);
-            self.computed_crc = Some(compute_part_header_crc32(&self.buf));
         }
     }
 
@@ -112,16 +96,29 @@ impl HeaderTracker {
         self.computed_crc
     }
 
-    fn reconfigure_from_file(&mut self, file: &mut File, new_total: u64) -> Option<u32> {
+    fn reconfigure_from_file(
+        &mut self,
+        file: &mut File,
+        part: &str,
+        total: u64,
+    ) -> Result<Option<u32>, EngineError> {
         debug_assert_eq!(
             self.header_len, 0,
-            "set_total_size is only used for unknown-size downloads"
+            "only unknown-size downloads need a final header"
         );
-        let mut next = Self::new(new_total);
-        // Unknown-size download: chunks were written while header_len was 0, so seed from disk.
-        next.seed_from_existing(file);
+        let mut next = Self::new(total);
+        // The complete stream is on disk. A header read error must not be
+        // mistaken for an empty stream when persisting its resume record.
+        next.seed_ranges_from_existing(
+            file,
+            part,
+            &[ByteRange {
+                start: 0,
+                end: total,
+            }],
+        )?;
         *self = next;
-        self.computed_crc
+        Ok(self.computed_crc)
     }
 }
 
@@ -285,7 +282,11 @@ impl BoundedDiskWriter {
     pub async fn close(self) {
         let Self { tx, join, .. } = self;
         drop(tx);
-        let _ = tokio::task::spawn_blocking(move || join.join()).await;
+        match tokio::task::spawn_blocking(move || join.join()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => tracing::warn!("disk writer thread panicked"),
+            Err(error) => tracing::warn!(%error, "could not join disk writer thread"),
+        }
     }
 
     /// Finalizes the `.part` file (`fsync`, `mtime`, TOCTOU `reverify`, atomic `rename`).
@@ -294,7 +295,7 @@ impl BoundedDiskWriter {
         overwrite: bool,
         mtime_unix: Option<i32>,
     ) -> Result<PathBuf, EngineError> {
-        self.finalize_to(overwrite, mtime_unix, None).await
+        self.finalize_to(overwrite, mtime_unix, None, None).await
     }
 
     /// Like [`Self::finalize`], but publishes the staged bytes under a reserved `target`
@@ -305,23 +306,19 @@ impl BoundedDiskWriter {
         overwrite: bool,
         mtime_unix: Option<i32>,
         target: Option<Box<RewriteTarget>>,
+        cancel: Option<CancelToken>,
     ) -> Result<PathBuf, EngineError> {
-        let Self { tx, join, .. } = self;
-        let (reply, rx) = oneshot::channel();
-        tx.send(DiskCmd::Finalize {
-            overwrite,
-            mtime_unix,
-            target,
-            reply,
-        })
-        .await
-        .map_err(|_| EngineError::Io("disk writer channel closed".into()))?;
-        drop(tx);
-        let res = rx
-            .await
-            .map_err(|_| EngineError::Io("disk writer actor dropped finalize reply".into()))?;
-        let _ = tokio::task::spawn_blocking(move || join.join()).await;
-        res
+        let result = self
+            .request(|reply| DiskCmd::Finalize {
+                overwrite,
+                mtime_unix,
+                target,
+                cancel,
+                reply,
+            })
+            .await;
+        self.close().await;
+        result
     }
 }
 
@@ -387,7 +384,7 @@ fn disk_writer_actor(
                         header = HeaderTracker::new(total_size);
                         Ok(None)
                     } else {
-                        Ok(header.reconfigure_from_file(&mut file, total_size))
+                        header.reconfigure_from_file(&mut file, &part_display, total_size)
                     }
                 })();
                 let _ = reply.send(res);
@@ -396,6 +393,7 @@ fn disk_writer_actor(
                 overwrite,
                 mtime_unix,
                 target,
+                cancel,
                 reply,
             } => {
                 let mut paths = paths;
@@ -404,7 +402,14 @@ fn disk_writer_actor(
                     paths.final_path = dest;
                     (guard, lock)
                 });
-                let res = finalize_file(file, &paths, expected_len, overwrite, mtime_unix);
+                let res = finalize_file(
+                    file,
+                    &paths,
+                    expected_len,
+                    overwrite,
+                    mtime_unix,
+                    cancel.as_ref(),
+                );
                 let _ = reply.send(res);
                 return;
             }
@@ -446,12 +451,15 @@ fn create_and_preallocate_staging(
         if let Some(expected) = created_identity
             && let Ok(actual) = same_file::Handle::from_path(paths.part_path.as_path())
             && actual == expected
+            && let Err(error) = paths.part_path.remove_existing_file_checked()
         {
-            let _ = paths.part_path.remove_existing_file_checked();
+            tracing::warn!(%error, "could not clean up staging file after preallocation failed");
         }
         #[cfg(not(windows))]
-        if let Some(meta) = created_meta {
-            let _ = paths.part_path.remove_existing_file_if_same(&meta);
+        if let Some(meta) = created_meta
+            && let Err(error) = paths.part_path.remove_existing_file_if_same(&meta)
+        {
+            tracing::warn!(%error, "could not clean up staging file after preallocation failed");
         }
         return Err(EngineError::from_io_with_path(part_str, e));
     }
@@ -535,6 +543,7 @@ fn finalize_file(
     expected_len: u64,
     overwrite: bool,
     mtime_unix: Option<i32>,
+    cancel: Option<&CancelToken>,
 ) -> Result<PathBuf, EngineError> {
     let part_p = paths.part_path.as_path();
     let final_p = paths.final_path.as_path();
@@ -579,6 +588,11 @@ fn finalize_file(
     }
     drop(file);
 
+    // A pause or cancellation can arrive during sync_all. Once the rename
+    // succeeds, return the published path even if the caller cancels later.
+    if cancel.is_some_and(CancelToken::is_cancelled) {
+        return Err(EngineError::Canceled);
+    }
     crate::disk::move_file_checked(part_p, final_p, overwrite, || {
         format!(
             "destination '{}' already exists and overwrite is disabled",

@@ -55,9 +55,7 @@ struct TaskSnapshotCache {
 
 impl TaskSnapshotCache {
     fn record_idle(&mut self, task_id: TransferId) {
-        if let Some(pos) = self.idle_order.iter().position(|id| *id == task_id) {
-            self.idle_order.remove(pos);
-        }
+        self.clear_idle(task_id);
         self.idle_order.push_back(task_id);
         while self.idle_order.len() > MAX_IDLE_TASK_SNAPSHOTS {
             let Some(evicted_id) = self.idle_order.pop_front() else {
@@ -125,6 +123,25 @@ pub struct TaskProgressSnapshot {
 }
 
 impl TaskProgressSnapshot {
+    /// Clears inactive telemetry and reconciles known or observed sizes on completion.
+    pub fn normalize_for_state(&mut self) {
+        if self.state == TransferState::Completed {
+            if self.total_bytes > 0 {
+                self.bytes_done = self.total_bytes;
+            } else if self.bytes_done > 0 {
+                self.total_bytes = self.bytes_done;
+            }
+        }
+        if self.state != TransferState::Running {
+            self.bytes_per_sec = 0;
+            self.eta_seconds = None;
+            self.active_workers = 0;
+        }
+        if !self.state.is_active() {
+            self.target_workers = 0;
+        }
+    }
+
     /// Builds an initial zeroed [`TransferState::Queued`] snapshot for a newly added task.
     pub fn queued(
         task_id: TransferId,
@@ -306,6 +323,14 @@ impl EngineEventBus {
         }
     }
 
+    pub(crate) fn warn(&self, message: String) {
+        self.emit(EngineEvent::LogNotice {
+            level: NoticeLevel::Warn,
+            task_id: None,
+            message,
+        });
+    }
+
     /// Emits a non-progress event immediately (updating cached task state if applicable).
     pub fn emit(&self, event: EngineEvent) {
         let mut pending = None;
@@ -327,7 +352,7 @@ impl EngineEventBus {
                             namespace.clone(),
                             *kind,
                             *total_bytes,
-                            crate::scheduler::now_unix_ms(),
+                            tdl_core::now_unix_ms(),
                         ),
                         last_sent: None,
                         pending: false,
@@ -347,12 +372,7 @@ impl EngineEventBus {
                     }
                     cached.snapshot.state = *to;
                     cached.snapshot.updated_at_ms = *at_ms;
-                    if is_idle_task_state(*to) {
-                        cached.snapshot.active_workers = 0;
-                        cached.snapshot.target_workers = 0;
-                        cached.snapshot.bytes_per_sec = 0;
-                        cached.snapshot.eta_seconds = None;
-                    }
+                    cached.snapshot.normalize_for_state();
                     if is_finished_task_state(*to) {
                         cached.last_sent = None;
                     }
@@ -373,15 +393,31 @@ impl EngineEventBus {
 
     /// Records a progress snapshot in the state cache and broadcasts it if the coalescing
     /// interval has elapsed (or `force` is true, e.g., on completion).
-    pub(crate) fn emit_progress(&self, snapshot: TaskProgressSnapshot, force: bool) {
+    pub(crate) fn emit_progress(&self, mut snapshot: TaskProgressSnapshot, force: bool) {
         let task_id = snapshot.task_id;
         let finished = is_finished_task_state(snapshot.state);
         let idle = is_idle_task_state(snapshot.state);
         let now = Instant::now();
         let mut cache = self.lock_tasks();
-        let (was_idle, prev_sent) = cache.entries.get(&task_id).map_or((false, None), |c| {
-            (is_idle_task_state(c.snapshot.state), c.last_sent)
-        });
+        let previous = cache.entries.get(&task_id);
+        let prev_sent = previous.and_then(|c| c.last_sent);
+        let previous_idle = previous
+            .map(|c| &c.snapshot)
+            .filter(|s| is_idle_task_state(s.state));
+        if let Some(prior) = previous_idle {
+            // The final sample may predate publication. Keep the commit time in that case.
+            if prior.state == snapshot.state {
+                snapshot.updated_at_ms = snapshot.updated_at_ms.max(prior.updated_at_ms);
+            } else if is_stale_transfer_update(
+                prior.updated_at_ms,
+                prior.state,
+                snapshot.updated_at_ms,
+                snapshot.state,
+                true,
+            ) {
+                return;
+            }
+        }
         let should_send = finished
             || force
             || self.emit_interval.is_zero()
@@ -394,6 +430,8 @@ impl EngineEventBus {
             prev_sent
         };
         let event = should_send.then(|| EngineEvent::TransferProgress(snapshot.clone()));
+        let was_idle = previous_idle.is_some();
+        snapshot.normalize_for_state();
         cache.entries.insert(
             task_id,
             CachedTask {
@@ -434,278 +472,4 @@ impl EngineEventBus {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn sample_progress(task_id: TransferId, bytes_done: u64) -> TaskProgressSnapshot {
-        TaskProgressSnapshot {
-            task_id,
-            namespace: Namespace::default(),
-            kind: TransferKind::Download,
-            state: TransferState::Running,
-            bytes_done,
-            total_bytes: 1000,
-            chunks_done: bytes_done / 100,
-            total_chunks: 10,
-            bytes_per_sec: 1000,
-            eta_seconds: Some(1),
-            active_workers: 2,
-            target_workers: 4,
-            updated_at_ms: bytes_done as i64,
-        }
-    }
-
-    #[test]
-    fn resumed_claim_announces_verified_bytes_before_the_first_worker_update() {
-        let bus = EngineEventBus::new(16, Duration::from_secs(60));
-        let mut task = TransferTask::new(Namespace::default(), TransferKind::Download, 8192, 100);
-        task.state = TransferState::Running;
-        task.bitmap.mark_range_done(0, 4096);
-        for previous in [TransferState::Paused, TransferState::Failed] {
-            let mut rx = bus.subscribe();
-            bus.begin_attempt(&task, previous, 8192, None);
-            bus.emit(EngineEvent::TaskStateChanged {
-                task_id: task.id,
-                from: Some(TransferState::Running),
-                to: TransferState::Failed,
-                reason: None,
-                at_ms: task.updated_at_ms + 1,
-            });
-            assert!(matches!(rx.try_recv(), Ok(EngineEvent::TaskAdded { .. })));
-            assert!(matches!(
-                rx.try_recv(),
-                Ok(EngineEvent::TaskStateChanged {
-                    to: TransferState::Running,
-                    ..
-                })
-            ));
-            assert!(matches!(rx.try_recv(), Ok(EngineEvent::TransferProgress(p))
-                if p.bytes_done == 4096 && p.total_bytes == 8192 && p.active_workers == 0));
-            assert!(matches!(
-                rx.try_recv(),
-                Ok(EngineEvent::TaskStateChanged {
-                    to: TransferState::Failed,
-                    ..
-                })
-            ));
-            task.updated_at_ms += 2;
-        }
-    }
-
-    #[test]
-    fn flushes_coalesced_progress_before_failure() {
-        let bus = EngineEventBus::new(16, Duration::from_secs(60));
-        let mut rx = bus.subscribe();
-        let id = TransferId::new();
-        bus.emit_progress(sample_progress(id, 100), true);
-        let _ = rx.try_recv().expect("resume");
-        bus.emit_progress(sample_progress(id, 200), false);
-        assert!(rx.try_recv().is_err());
-        bus.emit(EngineEvent::TaskStateChanged {
-            task_id: id,
-            from: Some(TransferState::Running),
-            to: TransferState::Failed,
-            at_ms: 201,
-            reason: None,
-        });
-        assert!(matches!(
-            rx.try_recv(),
-            Ok(EngineEvent::TransferProgress(p)) if p.bytes_done == 200 && p.chunks_done == 2
-        ));
-        assert!(matches!(
-            rx.try_recv(),
-            Ok(EngineEvent::TaskStateChanged {
-                to: TransferState::Failed,
-                ..
-            })
-        ));
-        assert!(rx.try_recv().is_err());
-    }
-
-    #[test]
-    fn coalesces_progress_and_recovers_via_snapshot_on_lag() {
-        let bus = EngineEventBus::new(16, Duration::from_secs(10));
-        let mut rx = bus.subscribe();
-        let tid = TransferId::new();
-
-        // First emit goes through; second within interval is coalesced; forced goes through.
-        bus.emit_progress(sample_progress(tid, 100), false);
-        bus.emit_progress(sample_progress(tid, 200), false);
-        bus.emit_progress(sample_progress(tid, 300), true);
-
-        let ev1 = rx.try_recv().expect("first progress");
-        let ev2 = rx.try_recv().expect("forced progress");
-        assert!(rx.try_recv().is_err(), "intermediate should be coalesced");
-        assert!(matches!(
-            ev1,
-            EngineEvent::TransferProgress(ref p) if p.bytes_done == 100
-        ));
-        assert!(matches!(
-            ev2,
-            EngineEvent::TransferProgress(ref p) if p.bytes_done == 300
-        ));
-
-        // Flood channel > capacity (16) to verify lag + snapshot recovery.
-        for i in 0..40 {
-            bus.emit(EngineEvent::LogNotice {
-                level: NoticeLevel::Info,
-                task_id: Some(tid),
-                message: format!("msg {i}"),
-            });
-        }
-        assert!(matches!(
-            rx.try_recv(),
-            Err(broadcast::error::TryRecvError::Lagged(_))
-        ));
-        let snaps = bus.task_snapshots();
-        assert_eq!(snaps.len(), 1);
-        assert_eq!(snaps[0].bytes_done, 300);
-    }
-
-    #[test]
-    fn caps_finished_snapshots_fifo_while_preserving_active_and_pruning_failed() {
-        let bus = EngineEventBus::new(16, Duration::from_secs(60));
-        let active_id = TransferId::new();
-        bus.emit_progress(sample_progress(active_id, 50), false);
-
-        let failed_id = TransferId::new();
-        bus.emit_progress(sample_progress(failed_id, 10), false);
-        let last_sent = |id: TransferId| {
-            bus.lock_tasks()
-                .entries
-                .get(&id)
-                .and_then(|cached| cached.last_sent)
-        };
-        assert!(last_sent(failed_id).is_some());
-        bus.emit(EngineEvent::TaskStateChanged {
-            task_id: failed_id,
-            from: Some(TransferState::Running),
-            to: TransferState::Failed,
-            reason: Some("io err".into()),
-            at_ms: 99,
-        });
-        assert!(
-            last_sent(failed_id).is_none(),
-            "Failed transition must clear the last progress send time"
-        );
-
-        let mut first_completed = None;
-        for i in 0..(MAX_IDLE_TASK_SNAPSHOTS + 20) {
-            let tid = TransferId::new();
-            if i == 0 {
-                first_completed = Some(tid);
-            }
-            let mut snap = sample_progress(tid, 1000);
-            snap.state = TransferState::Completed;
-            snap.updated_at_ms = 100 + i as i64;
-            bus.emit_progress(snap, true);
-        }
-
-        let snaps = bus.task_snapshots();
-        assert_eq!(snaps.len(), 1 + MAX_IDLE_TASK_SNAPSHOTS);
-        assert!(snaps.iter().any(|s| s.task_id == active_id));
-        assert!(!snaps.iter().any(|s| s.task_id == failed_id));
-        assert!(
-            !snaps.iter().any(|s| Some(s.task_id) == first_completed),
-            "oldest finished snapshot must be FIFO-evicted"
-        );
-    }
-
-    #[test]
-    fn caps_paused_snapshots_and_keeps_a_resumed_one() {
-        let bus = EngineEventBus::new(16, Duration::from_secs(60));
-        let pause = |task_id: TransferId, at_ms: i64| {
-            bus.emit(EngineEvent::TaskStateChanged {
-                task_id,
-                from: Some(TransferState::Running),
-                to: TransferState::Paused,
-                reason: Some("paused".into()),
-                at_ms,
-            });
-        };
-
-        let resumed_id = TransferId::new();
-        bus.emit_progress(sample_progress(resumed_id, 10), false);
-        pause(resumed_id, 1);
-        bus.emit(EngineEvent::TaskStateChanged {
-            task_id: resumed_id,
-            from: Some(TransferState::Paused),
-            to: TransferState::Queued,
-            reason: None,
-            at_ms: 2,
-        });
-
-        let mut first_paused = None;
-        for i in 0..(MAX_IDLE_TASK_SNAPSHOTS + 20) {
-            let tid = TransferId::new();
-            first_paused.get_or_insert(tid);
-            bus.emit_progress(sample_progress(tid, 10), false);
-            pause(tid, 100 + i as i64);
-        }
-
-        let snaps = bus.task_snapshots();
-        assert_eq!(snaps.len(), 1 + MAX_IDLE_TASK_SNAPSHOTS);
-        assert!(snaps.iter().any(|s| s.task_id == resumed_id));
-        assert!(
-            !snaps.iter().any(|s| Some(s.task_id) == first_paused),
-            "oldest paused snapshot must be FIFO-evicted"
-        );
-    }
-
-    #[test]
-    fn duplicate_task_added_preserves_idle_eviction_tracking() {
-        let bus = EngineEventBus::new(16, Duration::from_secs(60));
-        let paused_id = TransferId::new();
-        bus.emit_progress(sample_progress(paused_id, 10), false);
-        bus.emit(EngineEvent::TaskStateChanged {
-            task_id: paused_id,
-            from: Some(TransferState::Running),
-            to: TransferState::Paused,
-            reason: Some("paused".into()),
-            at_ms: 1,
-        });
-
-        // A duplicate TaskAdded on an already-idle entry must not drop it from `idle_order`.
-        bus.emit(EngineEvent::TaskAdded {
-            task_id: paused_id,
-            namespace: Namespace::default(),
-            kind: TransferKind::Download,
-            total_bytes: 1000,
-            destination: None,
-        });
-
-        for i in 0..(MAX_IDLE_TASK_SNAPSHOTS + 5) {
-            let tid = TransferId::new();
-            let mut snap = sample_progress(tid, 1000);
-            snap.state = TransferState::Completed;
-            snap.updated_at_ms = 100 + i as i64;
-            bus.emit_progress(snap, true);
-        }
-
-        let snaps = bus.task_snapshots();
-        assert_eq!(snaps.len(), MAX_IDLE_TASK_SNAPSHOTS);
-        assert!(
-            !snaps.iter().any(|s| s.task_id == paused_id),
-            "idle entry must remain eligible for FIFO eviction after duplicate TaskAdded"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn task_added_serializes_non_utf8_unix_destination() {
-        use std::ffi::OsString;
-        use std::os::unix::ffi::OsStringExt;
-
-        let ev = EngineEvent::TaskAdded {
-            task_id: TransferId::new(),
-            namespace: Namespace::default(),
-            kind: TransferKind::Download,
-            total_bytes: 128,
-            destination: Some(PathBuf::from(OsString::from_vec(
-                b"/tmp/tdln_\xff/file.bin".to_vec(),
-            ))),
-        };
-        let json = serde_json::to_string(&ev).expect("non-UTF-8 destination must serialize");
-        assert!(json.contains("file.bin"), "json={json}");
-    }
-}
+mod tests;

@@ -1,27 +1,25 @@
 mod delivery;
 mod discover;
+mod plan;
 mod remove;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use tdl_core::{Namespace, TransferId};
-use tdl_protocol::{MessageEntityData, PeerRefData, encode_hex_lower};
+use serde::Serialize;
+use tdl_core::Namespace;
+use tdl_protocol::{MessageEntityData, PeerRefData};
 
 use crate::CancelToken;
 use crate::engine::EngineHandle;
 use crate::error::EngineError;
-use crate::scheduler::{KernelUploadRequest, UploadChecks, now_unix_ms, select_upload_part_size};
-use crate::services::{deterministic_transfer_id, ext_filters, html, resolve_peer_str};
-use crate::transfer_lock::{ItemLock, acquire_item_lock, transfer_lock_path};
+use crate::services::file_identity::FileIdentity;
+use crate::services::{ExtensionFilter, html, resolve_peer_str};
 use delivery::upload_and_send_batch;
-pub(super) use discover::FileIdentity;
 use discover::{
-    PreparedUploadItem, UploadKind, collect_upload_files, compute_upload_idem_key,
-    group_upload_batches, prepare_upload_item,
+    PreparedUploadItem, UploadKind, collect_upload_files, group_upload_batches, prepare_upload_item,
 };
+use plan::{UploadIdemRecord, plan_batch};
 use remove::{Removal, pending_sources, remove_batch};
 
 /// Headless options for `EngineHandle::submit_upload`.
@@ -74,77 +72,6 @@ pub struct UploadPreviewItem {
     pub thumb_path: Option<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct UploadIdemRecord {
-    completed: bool,
-    sent_message_ids: Vec<i32>,
-    #[serde(default)]
-    source_identities: Vec<FileIdentity>,
-    #[serde(default)]
-    thumb_digests: Vec<Option<[u8; 32]>>,
-}
-
-impl UploadIdemRecord {
-    fn matching(
-        receipts: [Option<String>; 2],
-        batch: &[PreparedUploadItem],
-    ) -> Result<Option<Self>, EngineError> {
-        // A new attempt (including --restart) supersedes the old General
-        // receipt for these bytes, even while the new send is pending.
-        for raw in receipts.into_iter().flatten() {
-            let record = Self::decode(&raw, batch)?;
-            if record.matches_content(batch) {
-                return Ok(Some(record));
-            }
-        }
-        Ok(None)
-    }
-
-    fn decode(raw: &str, batch: &[PreparedUploadItem]) -> Result<Self, EngineError> {
-        let invalid = || {
-            EngineError::Storage(
-                "invalid saved upload receipt. Check the destination before using --restart".into(),
-            )
-        };
-        let receipt: Self = serde_json::from_str(raw).map_err(|_| invalid())?;
-        let sources = &receipt.source_identities;
-        if !sources.is_empty() && sources.len() != batch.len() {
-            return Err(invalid());
-        }
-        // Older receipts predate both sets of digests. A partial set cannot
-        // tell us whether the content actually changed.
-        if receipt.thumb_digests.is_empty() && sources.iter().all(|id| id.sha256.is_none()) {
-            return Ok(receipt);
-        }
-        let thumbnails_match = receipt
-            .thumb_digests
-            .iter()
-            .map(Option::is_some)
-            .eq(batch.iter().map(|item| item.thumb.is_some()));
-        if sources.is_empty() || sources.iter().any(|id| id.sha256.is_none()) || !thumbnails_match {
-            return Err(invalid());
-        }
-        Ok(receipt)
-    }
-
-    /// Whether this confirmed receipt describes `batch`'s current bytes. Old confirmations
-    /// suppress duplicate sends, but cannot authorize deleting unverified files.
-    fn matches_content(&self, batch: &[PreparedUploadItem]) -> bool {
-        if self.source_identities.iter().all(|id| id.sha256.is_none()) {
-            return true;
-        }
-        self.source_identities.len() == batch.len()
-            && self
-                .source_identities
-                .iter()
-                .zip(batch)
-                .all(|(id, i)| id.sha256.is_some() && id.sha256 == i.file.identity.sha256)
-            && self.thumb_digests.iter().copied().eq(batch
-                .iter()
-                .map(|i| i.thumb.as_ref().and_then(|t| t.identity.sha256)))
-    }
-}
-
 pub(crate) async fn submit_upload(
     engine: &EngineHandle,
     opts: UploadOptions,
@@ -167,15 +94,14 @@ pub(crate) async fn submit_upload(
             "--chat should be set when --topic is set".to_string(),
         ));
     }
-    let (include_exts, exclude_exts) = ext_filters(&opts.include_exts, &opts.exclude_exts)?;
+    let extensions = ExtensionFilter::new(&opts.include_exts, &opts.exclude_exts)?;
     let pending = pending_sources(engine, preview.is_none(), &cancel).await?;
 
     let paths_for_scan = opts.paths;
-    let discovered = tokio::task::spawn_blocking(move || {
-        collect_upload_files(&paths_for_scan, &include_exts, &exclude_exts)
-    })
-    .await
-    .map_err(|e| EngineError::Io(format!("upload file discovery task panicked: {e}")))??;
+    let discovered =
+        tokio::task::spawn_blocking(move || collect_upload_files(&paths_for_scan, &extensions))
+            .await
+            .map_err(|e| EngineError::Io(format!("upload file discovery task panicked: {e}")))??;
     if discovered.is_empty() {
         return Err(EngineError::InvalidInput(
             "no eligible files found to upload".to_string(),
@@ -227,12 +153,11 @@ pub(crate) async fn submit_upload(
         if cancel.is_cancelled() {
             return Err(EngineError::Canceled);
         }
-        let planned = plan_batch(engine, &batch_ctx, batch, preview.is_none(), &cancel).await?;
         let preview = preview.as_deref_mut().map(|items| (items, batch_index));
         process_batch(
             engine,
             &batch_ctx,
-            planned,
+            batch,
             &mut thumbs,
             &mut summary,
             preview,
@@ -242,19 +167,6 @@ pub(crate) async fn submit_upload(
     }
 
     Ok(summary)
-}
-
-async fn acquire_upload_idem_lock(
-    engine: &EngineHandle,
-    idem_key: &str,
-    cancel: &CancelToken,
-) -> Result<Option<ItemLock>, EngineError> {
-    let Some(base) = transfer_lock_path(engine.storage(), engine.config()) else {
-        return Ok(None);
-    };
-    let digest = Sha256::digest(idem_key.as_bytes());
-    let lock_path = base.with_file_name(format!("tdln.upload.{}.lock", encode_hex_lower(&digest)));
-    acquire_item_lock(&lock_path, cancel).await.map(Some)
 }
 
 struct UploadBatchCtx<'a> {
@@ -320,179 +232,46 @@ fn preview_removals(
     );
 }
 
-async fn upload_single_file(
-    engine: &EngineHandle,
-    seed: &str,
-    checks: Option<UploadChecks>,
-    restart_flag: bool,
-    mut req: KernelUploadRequest,
-    cancel: &CancelToken,
-) -> Result<tdl_protocol::UploadedFileDescriptor, EngineError> {
-    let checks = checks.ok_or_else(|| EngineError::Integrity("missing upload checks".into()))?;
-    // The chunk size participates in the deterministic id so a different part layout never
-    // collides with stale resume state, while an unchanged file keeps reusing it.
-    let det_id = deterministic_transfer_id(format!("{seed}|{}", checks.part_size).as_bytes());
-    let (task_id, restart, _retry_guard) =
-        resolve_upload_task_id(engine, &req.namespace, det_id, restart_flag).await?;
-    req.task_id = Some(task_id);
-    req.restart = restart;
-    let res = engine
-        .run_checked_upload(req, Some(checks), cancel.child_token())
-        .await?;
-    if task_id != det_id {
-        let _ = engine
-            .storage()
-            .delete_app_metadata_if(&upload_retry_key(det_id), &task_id.to_string())
-            .await;
-    }
-    Ok(res.descriptor)
-}
-
-struct PlannedBatch {
-    files: Vec<PreparedUploadItem>,
-    idem_key: String,
-    receipt: Option<UploadIdemRecord>,
-    // Keep the lock until both the receipt and any removals are settled.
-    _lock: Option<ItemLock>,
-}
-
-async fn plan_batch(
-    engine: &EngineHandle,
-    ctx: &UploadBatchCtx<'_>,
-    batch: Vec<PreparedUploadItem>,
-    verifying: bool,
-    cancel: &CancelToken,
-) -> Result<PlannedBatch, EngineError> {
-    // General is an ordinary group post. Use the same batch lock,
-    // transfer IDs and receipt regardless of how it was selected.
-    let key_for = |topic| {
-        compute_upload_idem_key(
-            ctx.namespace,
-            ctx.target_peer,
-            topic,
-            ctx.raw_caption,
-            &batch,
-        )
-    };
-    let effective_topic = ctx.topic_id.filter(|&id| id > 1);
-    let idem_key = key_for(effective_topic);
-    let lock = if verifying {
-        acquire_upload_idem_lock(engine, &idem_key, cancel).await?
-    } else {
-        None
-    };
-    let mut receipts = [None, None];
-    if !ctx.restart {
-        receipts[0] = engine.storage().get_app_metadata(&idem_key).await?;
-        if effective_topic.is_none() {
-            // Older versions stored explicit --topic 1 under its own key.
-            receipts[1] = engine.storage().get_app_metadata(&key_for(Some(1))).await?;
-        }
-    }
-    let pending = ctx.pending;
-    // Hash sources once per batch so idempotent skips, post-send removals, and wire
-    // payloads all bind the inspected bytes, not just metadata. Real runs also record
-    // per-part digests in the same pass; fresh previews stay hash-free.
-    let configured = engine.config().app.part_size;
-
-    let has_pending = !ctx.restart
-        && !pending.is_empty()
-        && batch
-            .iter()
-            .any(|item| pending.contains_key(&item.file.canon_path));
-    let batch = if verifying || receipts.iter().any(Option::is_some) || has_pending {
-        let cancel = cancel.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut batch = batch;
-            let part_size =
-                |size: u64| verifying.then(|| select_upload_part_size(configured, size));
-            for item in &mut batch {
-                item.file.checks = item.file.identity.fingerprint(
-                    &item.file.canon_path,
-                    Some(&cancel),
-                    part_size(item.file.size),
-                )?;
-                if let Some(t) = &mut item.thumb {
-                    t.checks = t.identity.fingerprint(
-                        &t.canon_path,
-                        Some(&cancel),
-                        part_size(t.identity.size),
-                    )?;
-                }
-            }
-            Ok::<_, EngineError>(batch)
-        })
-        .await
-        .map_err(|e| EngineError::Io(format!("upload fingerprint task failed: {e}")))??
-    } else {
-        batch
-    };
-    if has_pending
-        && batch.iter().any(|item| {
-            pending
-                .get(&item.file.canon_path)
-                .is_some_and(|ids| ids.contains(&item.file.identity))
-        })
-    {
-        return Err(EngineError::InvalidInput(
-                "a previous upload was delivered but source cleanup is pending. Resolve the cleanup error or use --restart to resend".into()
-            ));
-    }
-    let receipt = UploadIdemRecord::matching(receipts, &batch)?;
-    if let Some(rec) = &receipt
-        && (!rec.completed || super::verify_delivery(&rec.sent_message_ids, batch.len()).is_err())
-    {
-        return Err(EngineError::InvalidResponse(
-                    "previous upload has incomplete delivery confirmation; check the destination before using --restart".into(),
-                ));
-    }
-    Ok(PlannedBatch {
-        files: batch,
-        idem_key,
-        receipt,
-        _lock: lock,
-    })
-}
-
 async fn process_batch(
     engine: &EngineHandle,
     ctx: &UploadBatchCtx<'_>,
-    planned: PlannedBatch,
+    batch: Vec<PreparedUploadItem>,
     thumbs: &mut ThumbRefs,
     summary: &mut UploadSummary,
     preview: Option<(&mut Vec<UploadPreviewItem>, usize)>,
     cancel: &CancelToken,
 ) -> Result<(), EngineError> {
-    let PlannedBatch {
-        mut files,
-        idem_key,
-        receipt,
-        _lock,
-    } = planned;
-    if let Some(rec) = receipt {
-        if ctx.remove {
-            if preview.is_some() {
-                preview_removals(&files, Some(&rec), thumbs, &mut summary.would_remove_files);
-            } else {
-                remove_batch(
-                    engine,
-                    batch_removals(&files, Some(&rec), thumbs, false),
-                    &mut summary.removed_files,
-                    cancel,
-                )
-                .await?;
-            }
-        }
-        summary.skipped_idempotent += files.len();
-        return Ok(());
+    let mut plan = plan_batch(engine, ctx, batch, preview.is_none(), cancel).await?;
+    let prior = plan.receipt.as_ref();
+    if prior.is_some() {
+        summary.skipped_idempotent += plan.files.len();
+    } else if preview.is_none() {
+        let sent_ids =
+            upload_and_send_batch(engine, ctx, &plan.idem_key, &mut plan.files, cancel).await?;
+        summary
+            .uploaded
+            .extend(plan.files.iter().map(|item| UploadedItemResult {
+                source_path: item.file.path.clone(),
+                thumb_path: item.thumb.as_ref().map(|t| t.path.clone()),
+                target: ctx.target_peer.clone(),
+                sent_message_ids: sent_ids.clone(),
+            }));
     }
-    if let Some((items, batch_index)) = preview {
-        if ctx.remove {
-            preview_removals(&files, None, thumbs, &mut summary.would_remove_files);
+
+    if ctx.remove {
+        if preview.is_some() {
+            preview_removals(&plan.files, prior, thumbs, &mut summary.would_remove_files);
+        } else {
+            let removals = batch_removals(&plan.files, prior, thumbs, false);
+            remove_batch(engine, removals, &mut summary.removed_files, cancel).await?;
         }
-        items.extend(files.into_iter().map(|item| UploadPreviewItem {
+    }
+    if prior.is_none()
+        && let Some((items, batch_index)) = preview
+    {
+        items.extend(plan.files.into_iter().map(|item| UploadPreviewItem {
             source_path: item.file.path,
-            total_bytes: item.file.size,
+            total_bytes: item.file.identity.size,
             target_peer_id: ctx.target_peer.id,
             target_peer_kind: ctx.target_peer.kind.as_str(),
             topic_id: ctx.topic_id,
@@ -500,30 +279,11 @@ async fn process_batch(
             kind: match item.kind {
                 UploadKind::Photo => "photo",
                 UploadKind::Video(_) => "video",
-                UploadKind::Audio => "audio",
+                UploadKind::Audio(_) => "audio",
                 UploadKind::Document => "document",
             },
             thumb_path: item.thumb.map(|t| t.path.display().to_string()),
         }));
-        return Ok(());
-    }
-    let sent_ids = upload_and_send_batch(engine, ctx, &idem_key, &mut files, cancel).await?;
-    summary
-        .uploaded
-        .extend(files.iter().map(|item| UploadedItemResult {
-            source_path: item.file.path.clone(),
-            thumb_path: item.thumb.as_ref().map(|t| t.path.clone()),
-            target: ctx.target_peer.clone(),
-            sent_message_ids: sent_ids.clone(),
-        }));
-    if ctx.remove {
-        remove_batch(
-            engine,
-            batch_removals(&files, None, thumbs, false),
-            &mut summary.removed_files,
-            cancel,
-        )
-        .await?;
     }
     Ok(())
 }
@@ -567,72 +327,9 @@ impl ThumbRefs {
     }
 }
 
-fn upload_retry_key(det_id: TransferId) -> String {
-    format!("upload_retry:{det_id}")
-}
-
-async fn resolve_upload_task_id(
-    engine: &EngineHandle,
-    namespace: &Namespace,
-    det_id: TransferId,
-    restart: bool,
-) -> Result<(TransferId, bool, crate::engine::RetryKeyGuard), EngineError> {
-    let meta_key = upload_retry_key(det_id);
-    // Acquire the RetryKeyGuard BEFORE reading `det_id` state to close the check-then-lock gap.
-    let guard = engine.acquire_retry_key(meta_key.clone(), det_id)?;
-    if restart {
-        super::prepare_restart_for_det_id(
-            engine,
-            &meta_key,
-            det_id,
-            namespace,
-            tdl_core::TransferKind::Upload,
-            None,
-            &guard,
-        )
-        .await?;
-        return Ok((det_id, true, guard));
-    }
-    if let Some(existing) = engine.storage().get_task(det_id).await?
-        && existing.state.is_terminal()
-    {
-        let retry_id = super::resolve_tracked_retry_id(
-            engine,
-            &meta_key,
-            namespace,
-            tdl_core::TransferKind::Upload,
-            |_| true,
-            &guard,
-        )
-        .await?;
-        return Ok((retry_id, false, guard));
-    }
-    Ok((det_id, false, guard))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn general_receipt_fallback_respects_the_latest_attempt() {
-        let complete = r#"{"completed":true,"sent_message_ids":[17]}"#;
-        let pending = r#"{"completed":false,"sent_message_ids":[]}"#;
-        for (current, old, completed) in [
-            (None, complete, true),
-            (None, pending, false),
-            (Some(pending), complete, false),
-            (Some(complete), pending, true),
-            (Some(complete), "{", true),
-        ] {
-            let record =
-                UploadIdemRecord::matching([current.map(String::from), Some(old.into())], &[])
-                    .expect("valid receipt")
-                    .expect("matching receipt");
-            assert_eq!(record.completed, completed);
-        }
-        assert!(UploadIdemRecord::matching([None, Some("{".into())], &[]).is_err());
-    }
 
     /// Receipts written before content fingerprints existed keep suppressing duplicate sends
     /// but must never authorize `--rm` on bytes that were never hashed.
@@ -642,7 +339,7 @@ mod tests {
         let file_path = tmp.path().join("clip.bin");
         std::fs::write(&file_path, b"payload").expect("write");
         let mut item = prepare_upload_item(
-            collect_upload_files(&[file_path], &[], &[])
+            collect_upload_files(&[file_path], &ExtensionFilter::All)
                 .expect("collect")
                 .pop()
                 .expect("file"),
@@ -682,11 +379,12 @@ mod tests {
         let thumb_path = tmp.path().join("d.thumb");
         let original_thumb = [0xff, 0xd8, 0xff, 0xe0, 0, 16, 0xff, 0xd9];
         std::fs::write(&thumb_path, original_thumb).expect("write thumb");
-        let mut batches: Vec<Vec<_>> = collect_upload_files(&[tmp.path().into()], &[], &[])
-            .expect("discover")
-            .into_iter()
-            .map(|f| vec![prepare_upload_item(f, false).expect("prepare")])
-            .collect();
+        let mut batches: Vec<Vec<_>> =
+            collect_upload_files(&[tmp.path().into()], &ExtensionFilter::All)
+                .expect("discover")
+                .into_iter()
+                .map(|f| vec![prepare_upload_item(f, false).expect("prepare")])
+                .collect();
         assert_eq!(batches.len(), 2);
         let mut refs = ThumbRefs::from_batches(&batches);
 

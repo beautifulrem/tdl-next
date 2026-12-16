@@ -1,35 +1,23 @@
 use super::*;
+use tdl_core::{Namespace, TransferKind};
 
 #[tokio::test]
 async fn dl_mixed_partial_batch_returns_summary_while_total_failure_errors() {
     let cluster = MockTelegramCluster::start().await;
     cluster
-        .seed_channel(MockChannelSpec {
-            id: 7301,
-            access_hash: 730_111,
-            title: "Partial Batch".into(),
-            username: Some("partialbatch".into()),
-            broadcast: true,
-            megagroup: false,
-            forum: false,
-            noforwards: false,
-            photo_id: None,
-        })
+        .seed_channel(MockChannelSpec::broadcast(
+            7301,
+            730_111,
+            "Partial Batch",
+            Some("partialbatch"),
+        ))
         .await;
 
     let ok_bytes = MockTelegramCluster::deterministic_bytes(64 * 1024, 0x33);
     let ok_hash = Sha256::digest(&ok_bytes).to_vec();
     cluster.seed_file(73_010, ok_bytes).await;
     cluster
-        .seed_message(MockMessageSpec {
-            id: 10,
-            peer_id: 7301,
-            grouped_id: None,
-            text: "ok item".into(),
-            file_id: 73_010,
-            file_name: "ok.bin".into(),
-            dc_id: 1,
-        })
+        .seed_message(MockMessageSpec::new(7301, 10, "ok item").with_file(73_010, "ok.bin"))
         .await;
     cluster
         .seed_message(MockMessageSpec {
@@ -194,17 +182,12 @@ async fn saturated_large_queue_does_not_block_a_later_small_download() {
 async fn stopping_a_batch_pauses_every_running_item() {
     let cluster = MockTelegramCluster::start().await;
     cluster
-        .seed_channel(MockChannelSpec {
-            id: 7401,
-            access_hash: 740_111,
-            title: "Batch Pause".into(),
-            username: Some("batchpause".into()),
-            broadcast: true,
-            megagroup: false,
-            forum: false,
-            noforwards: false,
-            photo_id: None,
-        })
+        .seed_channel(MockChannelSpec::broadcast(
+            7401,
+            740_111,
+            "Batch Pause",
+            Some("batchpause"),
+        ))
         .await;
     for i in 1..=8i32 {
         let file_id = 74_000 + i64::from(i);
@@ -215,15 +198,10 @@ async fn stopping_a_batch_pauses_every_running_item() {
             )
             .await;
         cluster
-            .seed_message(MockMessageSpec {
-                id: i,
-                peer_id: 7401,
-                grouped_id: None,
-                text: format!("item {i}"),
-                file_id,
-                file_name: format!("item_{i}.bin"),
-                dc_id: 1,
-            })
+            .seed_message(
+                MockMessageSpec::new(7401, i, format!("item {i}"))
+                    .with_file(file_id, format!("item_{i}.bin")),
+            )
             .await;
     }
     cluster
@@ -287,6 +265,104 @@ async fn stopping_a_batch_pauses_every_running_item() {
             assert_eq!(task.state, TransferState::Canceled, "task {id}");
         }
     }
+
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
+async fn batch_download_duplicate_template_and_missing_item_do_not_corrupt_or_abort() {
+    let cluster = MockTelegramCluster::start().await;
+    cluster
+        .seed_channel(MockChannelSpec::broadcast(
+            2001,
+            200_111,
+            "Batch DL",
+            Some("batchdl2001"),
+        ))
+        .await;
+
+    let p1 = MockTelegramCluster::deterministic_bytes(32_768, 0x31);
+    let p2 = MockTelegramCluster::deterministic_bytes(32_768, 0x32);
+    cluster.seed_file(9201, p1.clone()).await;
+    cluster.seed_file(9202, p2.clone()).await;
+    cluster
+        .seed_message(MockMessageSpec::new(2001, 51, "m51").with_file(9201, "a.bin"))
+        .await;
+    cluster
+        .seed_message(MockMessageSpec::new(2001, 52, "m52").with_file(9202, "b.bin"))
+        .await;
+
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+
+    // 1. Colliding fixed template path records per-item failure instead of racing on `.part`.
+    let dup_dir = tmp.path().join("dup_out");
+    let dup_summary = engine
+        .submit_download(
+            DownloadOptions {
+                sources: vec![
+                    "https://t.me/c/2001/51".into(),
+                    "https://t.me/c/2001/52".into(),
+                ],
+                dir: dup_dir.clone(),
+                template: "fixed_collision.bin".into(),
+                ..DownloadOptions::default()
+            },
+            engine.cancel_token(),
+        )
+        .await
+        .expect("submit_download collision batch");
+
+    assert_eq!(dup_summary.completed.len(), 1);
+    assert_eq!(dup_summary.failed.len(), 1);
+    assert!(
+        dup_summary.failed[0].1.contains("duplicate destination"),
+        "unexpected failure reason: {}",
+        dup_summary.failed[0].1
+    );
+    let saved = std::fs::read(dup_dir.join("fixed_collision.bin")).expect("saved file");
+    assert_eq!(Sha256::digest(&saved), Sha256::digest(&p1));
+
+    // 2. Mixed batch with inaccessible channel + deleted message does not abort valid sibling URL.
+    let mix_dir = tmp.path().join("mix_out");
+    let mix_summary = engine
+        .submit_download(
+            DownloadOptions {
+                sources: vec![
+                    "https://t.me/c/9999999/1".into(),
+                    "https://t.me/c/2001/999".into(),
+                    "https://t.me/c/2001/52".into(),
+                ],
+                dir: mix_dir.clone(),
+                template: "{{ .FileName }}".into(),
+                ..DownloadOptions::default()
+            },
+            engine.cancel_token(),
+        )
+        .await
+        .expect("mixed batch must complete valid items");
+
+    assert_eq!(mix_summary.completed.len(), 1);
+    assert_eq!(mix_summary.failed.len(), 1);
+    assert_eq!(mix_summary.skipped_deleted, 1);
+    let saved_mix = std::fs::read(mix_dir.join("b.bin")).expect("b.bin");
+    assert_eq!(Sha256::digest(&saved_mix), Sha256::digest(&p2));
+
+    let dl_history = engine
+        .storage()
+        .query_history(&Namespace::default(), 10)
+        .await
+        .expect("query download history");
+    assert_eq!(
+        dl_history.len(),
+        2,
+        "each completed download must record exactly one transfer_history row"
+    );
+    assert!(
+        dl_history
+            .iter()
+            .all(|h| h.kind == TransferKind::Download && h.final_state == TransferState::Completed)
+    );
 
     engine.shutdown().await.expect("shutdown");
     backend.shutdown().await;

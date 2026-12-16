@@ -10,8 +10,7 @@ use crate::adaptive::AdaptiveConcurrencyController;
 use crate::config::EngineConfig;
 use crate::error::EngineError;
 use crate::events::{DcPoolTelemetry, EngineEventBus};
-use crate::rate_limit::CooldownRegistry;
-use crate::scheduler::download_common::extract_flood_wait;
+use crate::rate_limit::{CooldownRegistry, extract_flood_wait};
 
 /// Dynamic bounded concurrency gate supporting runtime resizing from `appConfig` hints.
 #[derive(Debug)]

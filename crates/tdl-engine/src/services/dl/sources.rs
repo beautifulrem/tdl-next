@@ -7,7 +7,9 @@ use tdl_protocol::{MessageSummary, PeerIdKind, PeerRefData, TakeoutSessionId};
 use crate::CancelToken;
 use crate::engine::EngineHandle;
 use crate::error::EngineError;
-use crate::services::{peer_kind_tag, retry_on_flood};
+use crate::services::{linked_discussion, peer_kind_tag, resolve_target, retry_rpc};
+
+pub(super) const MESSAGE_BATCH_SIZE: usize = 100;
 
 #[derive(Debug, Clone)]
 pub(crate) struct DialogSourceSpec {
@@ -20,51 +22,16 @@ pub(crate) struct FetchedDialogGroups {
     pub(crate) deleted_ids: Vec<String>,
 }
 
-type GroupedDialogSources = BTreeMap<(i64, u8), (PeerRefData, Vec<(i32, bool)>)>;
-
-fn record_or_fail_source(
-    err: EngineError,
-    raw: &str,
-    partial: bool,
-    failed_sources: &mut Vec<(String, String)>,
-    first_recoverable_err: &mut Option<EngineError>,
-) -> Result<(), EngineError> {
-    if partial
-        && matches!(
-            err,
-            EngineError::NotFound(_) | EngineError::PermissionDenied(_)
-        )
-    {
-        failed_sources.push((raw.to_string(), err.to_string()));
-        if first_recoverable_err.is_none() {
-            *first_recoverable_err = Some(err);
-        }
-        Ok(())
-    } else {
-        Err(err)
-    }
-}
-
 async fn resolve_link_source(
     engine: &EngineHandle,
-    target: &LinkTarget,
-    message_id: i32,
-    comment_id: Option<i32>,
+    link: &tdl_protocol::ParsedLink,
     cancel: &CancelToken,
 ) -> Result<(PeerRefData, i32), EngineError> {
-    let mut peer = retry_on_flood(engine, cancel, || engine.backend().resolve_peer(target)).await?;
-    let msg_id = if let Some(comment_id) = comment_id {
-        let linked = retry_on_flood(engine, cancel, || engine.backend().get_linked_chat(&peer))
-            .await?
-            .ok_or_else(|| {
-                EngineError::NotFound("channel has no linked discussion group".to_string())
-            })?;
-        peer = linked;
-        comment_id
-    } else {
-        message_id
-    };
-    Ok((peer, msg_id))
+    let peer = resolve_target(engine, &link.target, cancel).await?;
+    match link.comment_id {
+        Some(id) => Ok((linked_discussion(engine, &peer, cancel).await?, id)),
+        None => Ok((peer, link.message_id)),
+    }
 }
 
 async fn resolve_export_source(
@@ -102,10 +69,9 @@ async fn resolve_export_source(
             PeerIdKind::Chat => LinkTarget::NumericId(-id),
             PeerIdKind::User => LinkTarget::UserId(id),
         };
-        let mut peer =
-            retry_on_flood(engine, cancel, || engine.backend().resolve_peer(&target)).await?;
+        let mut peer = resolve_target(engine, &target, cancel).await?;
         if peer.id != id || peer.kind != kind {
-            peer = retry_on_flood(engine, cancel, || engine.backend().list_dialogs())
+            peer = retry_rpc(engine, None, cancel, || engine.backend().list_dialogs())
                 .await?
                 .into_iter()
                 .map(|d| d.peer)
@@ -118,19 +84,10 @@ async fn resolve_export_source(
         }
         return Ok(Some((peer, ids)));
     }
-    let channel_target = LinkTarget::ChannelId(chat_id);
-    let peer = match retry_on_flood(engine, cancel, || {
-        engine.backend().resolve_peer(&channel_target)
-    })
-    .await
-    {
+    let peer = match resolve_target(engine, &LinkTarget::ChannelId(chat_id), cancel).await {
         Ok(p) => p,
         Err(EngineError::NotFound(_) | EngineError::PermissionDenied(_)) => {
-            let numeric_target = LinkTarget::NumericId(chat_id);
-            retry_on_flood(engine, cancel, || {
-                engine.backend().resolve_peer(&numeric_target)
-            })
-            .await?
+            resolve_target(engine, &LinkTarget::NumericId(chat_id), cancel).await?
         }
         Err(err) => return Err(err),
     };
@@ -145,65 +102,48 @@ pub(crate) async fn collect_message_sources(
     bare_peer_verb: &str,
     cancel: &CancelToken,
 ) -> Result<(Vec<DialogSourceSpec>, Vec<(String, String)>), EngineError> {
-    let mut grouped: GroupedDialogSources = BTreeMap::new();
-    let mut failed_sources: Vec<(String, String)> = Vec::new();
-    let mut first_recoverable_err: Option<EngineError> = None;
+    let mut grouped = BTreeMap::new();
+    let mut add = |peer: PeerRefData, ids: &[i32], single| {
+        let key = (peer.id, peer_kind_tag(peer.kind));
+        let dialog = grouped.entry(key).or_insert_with(|| DialogSourceSpec {
+            peer,
+            items: Vec::new(),
+        });
+        dialog.items.extend(ids.iter().map(|&id| (id, single)));
+    };
+    let mut failed_sources = Vec::new();
+    let mut first_recoverable_err = None;
     let partial = allow_partial && sources.len() > 1;
 
     for raw in sources {
         if cancel.is_cancelled() {
             return Err(EngineError::Canceled);
         }
-        match parse_message_source(raw)? {
-            MessageSourceInput::Link(link) => {
-                match resolve_link_source(
-                    engine,
-                    &link.target,
-                    link.message_id,
-                    link.comment_id,
-                    cancel,
-                )
+        let result = match parse_message_source(raw)? {
+            MessageSourceInput::Link(link) => resolve_link_source(engine, &link, cancel)
                 .await
-                {
-                    Ok((peer, msg_id)) => {
-                        let key = (peer.id, peer_kind_tag(peer.kind));
-                        grouped
-                            .entry(key)
-                            .or_insert_with(|| (peer, Vec::new()))
-                            .1
-                            .push((msg_id, link.single));
-                    }
-                    Err(err) => record_or_fail_source(
-                        err,
-                        raw,
-                        partial,
-                        &mut failed_sources,
-                        &mut first_recoverable_err,
-                    )?,
-                }
-            }
+                .map(|(peer, id)| add(peer, &[id], link.single)),
             MessageSourceInput::ExportFile(path) => {
-                match resolve_export_source(engine, path, export_media_only, cancel).await {
-                    Ok(Some((peer, ids))) => {
-                        let key = (peer.id, peer_kind_tag(peer.kind));
-                        let entry = grouped.entry(key).or_insert_with(|| (peer, Vec::new()));
-                        entry.1.extend(ids.into_iter().map(|id| (id, false)));
-                    }
-                    Ok(None) => {}
-                    Err(err) => record_or_fail_source(
-                        err,
-                        raw,
-                        partial,
-                        &mut failed_sources,
-                        &mut first_recoverable_err,
-                    )?,
-                }
+                resolve_export_source(engine, path, export_media_only, cancel)
+                    .await
+                    .map(|source| {
+                        if let Some((peer, ids)) = source {
+                            add(peer, &ids, false);
+                        }
+                    })
             }
             MessageSourceInput::Peer(p) => {
                 return Err(EngineError::InvalidInput(format!(
                     "bare peer '@{p}' without a message ID cannot be {bare_peer_verb} directly"
                 )));
             }
+        };
+        match result {
+            Err(err @ (EngineError::NotFound(_) | EngineError::PermissionDenied(_))) if partial => {
+                failed_sources.push((raw.clone(), err.to_string()));
+                first_recoverable_err.get_or_insert(err);
+            }
+            other => other?,
         }
     }
 
@@ -212,14 +152,7 @@ pub(crate) async fn collect_message_sources(
     {
         return Err(err);
     }
-
-    Ok((
-        grouped
-            .into_values()
-            .map(|(peer, items)| DialogSourceSpec { peer, items })
-            .collect(),
-        failed_sources,
-    ))
+    Ok((grouped.into_values().collect(), failed_sources))
 }
 
 pub(crate) async fn fetch_dialog_message_groups(
@@ -235,7 +168,7 @@ pub(crate) async fn fetch_dialog_message_groups(
     for &(id, single) in &spec.items {
         single_by_id
             .entry(id)
-            .and_modify(|s| *s = *s && single)
+            .and_modify(|s| *s &= single)
             .or_insert(single);
     }
     let mut req_ids: Vec<i32> = single_by_id.keys().copied().collect();
@@ -247,35 +180,31 @@ pub(crate) async fn fetch_dialog_message_groups(
     let mut single_links = Vec::new();
     let mut deleted_ids = Vec::new();
 
-    for chunk in req_ids.chunks(100) {
-        if cancel.is_cancelled() {
-            return Err(EngineError::Canceled);
-        }
-        let fetched = retry_on_flood(engine, cancel, || {
+    for chunk in req_ids.chunks(MESSAGE_BATCH_SIZE) {
+        let fetched = retry_rpc(engine, None, cancel, || {
             engine.backend().get_messages(&spec.peer, chunk)
         })
         .await?;
-        let by_id: BTreeMap<i32, MessageSummary> = fetched.into_iter().map(|m| (m.id, m)).collect();
+        let mut by_id: BTreeMap<_, _> = fetched.into_iter().map(|m| (m.id, m)).collect();
 
         for &req_id in chunk {
             if seen_messages.contains(&(spec.peer.kind, spec.peer.id, req_id)) {
                 continue;
             }
-            let Some(msg) = by_id.get(&req_id).cloned() else {
+            let Some(msg) = by_id.remove(&req_id) else {
                 deleted_ids.push(format!("{}/{}", spec.peer.id, req_id));
                 continue;
             };
 
-            let link_single = single_by_id.get(&req_id).copied().unwrap_or(false);
-            // A normal link can still select this item as part of its album,
-            // even if the anchor appears in a later page of requested IDs.
-            if expand_groups && link_single && msg.grouped_id.is_some() {
-                single_links.push(msg);
-                continue;
-            }
-            let mut group_msgs = if expand_groups && msg.grouped_id.is_some() {
+            let mut group_msgs = if expand_groups && let Some(gid) = msg.grouped_id {
+                // A normal link on a later page can still select this album.
+                if single_by_id.get(&req_id) == Some(&true) {
+                    single_links.push(msg);
+                    continue;
+                }
                 let mut expanded =
-                    expand_grouped_messages(engine, &spec.peer, &msg, takeout_id, cancel).await?;
+                    expand_grouped_messages(engine, &spec.peer, msg, gid, takeout_id, cancel)
+                        .await?;
                 if desc {
                     expanded.reverse();
                 }
@@ -312,20 +241,17 @@ pub(crate) async fn fetch_dialog_message_groups(
 async fn expand_grouped_messages(
     engine: &EngineHandle,
     peer: &PeerRefData,
-    anchor: &MessageSummary,
+    anchor: MessageSummary,
+    gid: i64,
     takeout_id: Option<TakeoutSessionId>,
     cancel: &CancelToken,
 ) -> Result<Vec<MessageSummary>, EngineError> {
-    let Some(gid) = anchor.grouped_id else {
-        return Ok(vec![anchor.clone()]);
-    };
-
-    let mut by_id: BTreeMap<i32, MessageSummary> = BTreeMap::new();
-    by_id.insert(anchor.id, anchor.clone());
+    let anchor_id = anchor.id;
+    let mut by_id = BTreeMap::from([(anchor_id, anchor)]);
 
     const STEP: i32 = 30;
     for upward in [true, false] {
-        let mut cursor = anchor.id;
+        let mut cursor = anchor_id;
         for _ in 0..16 {
             if (upward && cursor == i32::MAX) || (!upward && cursor <= 1) {
                 break;
@@ -376,8 +302,10 @@ async fn album_history_window(
         if cancel.is_cancelled() {
             return Err(EngineError::Canceled);
         }
-        let mut page =
-            retry_on_flood(engine, cancel, || engine.backend().get_history(peer, query)).await?;
+        let mut page = retry_rpc(engine, None, cancel, || {
+            engine.backend().get_history(peer, query)
+        })
+        .await?;
         page.retain(|m| m.id > query.min_id && (query.add_offset < 0 || m.id < query.offset_id));
         let Some(oldest) = page.iter().map(|m| m.id).min() else {
             break;

@@ -4,12 +4,11 @@ use std::path::PathBuf;
 use serde::Serialize;
 use tdl_protocol::{ParticipantFilter, PeerIdKind, ProtocolError, UserSummary};
 
-use super::atomic_json::{finalize_atomic_json_file, open_atomic_json_part};
+use super::atomic_json::{JsonPart, validate_output};
 use crate::CancelToken;
 use crate::engine::EngineHandle;
 use crate::error::EngineError;
-use crate::events::{EngineEvent, NoticeLevel};
-use crate::services::{resolve_peer_str, retry_on_flood_raw};
+use crate::services::{resolve_peer_str, retry_rpc_raw};
 
 /// Headless options for `EngineHandle::export_users`.
 #[derive(Debug, Clone)]
@@ -66,28 +65,27 @@ async fn fetch_participant_buckets(
     peer: &tdl_protocol::PeerRefData,
     cancel: &CancelToken,
 ) -> Result<([Vec<UserSummary>; 5], Vec<String>), EngineError> {
-    let mut buckets: [(&'static str, ParticipantFilter, Vec<UserSummary>); 5] = [
-        ("users", ParticipantFilter::Default, Vec::new()),
-        ("admins", ParticipantFilter::Admins, Vec::new()),
+    let filters = [
+        ("users", ParticipantFilter::Default),
+        ("admins", ParticipantFilter::Admins),
         (
             "kicked",
             ParticipantFilter::Kicked {
                 query: String::new(),
             },
-            Vec::new(),
         ),
         (
             "banned",
             ParticipantFilter::Banned {
                 query: String::new(),
             },
-            Vec::new(),
         ),
-        ("bots", ParticipantFilter::Bots, Vec::new()),
+        ("bots", ParticipantFilter::Bots),
     ];
-
-    let mut skipped = [false; 5];
-    for (idx, (bucket_name, filter, dest)) in buckets.iter_mut().enumerate() {
+    let mut buckets = std::array::from_fn(|_| Vec::new());
+    let mut skipped = Vec::new();
+    let mut hidden = false;
+    for ((name, filter), dest) in filters.into_iter().zip(&mut buckets) {
         if cancel.is_cancelled() {
             return Err(EngineError::Canceled);
         }
@@ -99,59 +97,41 @@ async fn fetch_participant_buckets(
         {
             continue;
         }
-        match retry_on_flood_raw(engine, cancel, || {
+        match retry_rpc_raw(engine, None, cancel, || {
             engine.backend().list_participants(peer, filter.clone())
         })
         .await?
         {
+            // Channels with a hidden list can return success but no users or admins.
+            Ok(users)
+                if users.is_empty()
+                    && peer.kind == PeerIdKind::Channel
+                    && matches!(
+                        filter,
+                        ParticipantFilter::Default | ParticipantFilter::Admins
+                    ) =>
+            {
+                hidden = true;
+                skipped.push(name.to_owned());
+            }
             Ok(users) => *dest = users,
             Err(ProtocolError::PermissionDenied(msg)) => {
-                skipped[idx] = true;
-                engine.bus().emit(EngineEvent::LogNotice {
-                    level: NoticeLevel::Warn,
-                    task_id: None,
-                    message: format!(
-                        "skipped participant bucket '{bucket_name}' for chat {}: {msg}",
-                        peer.id
-                    ),
-                });
+                skipped.push(name.to_owned());
+                engine.bus().warn(format!(
+                    "skipped participant bucket '{name}' for chat {}: {msg}",
+                    peer.id
+                ));
             }
             Err(err) => return Err(EngineError::from(err)),
         }
     }
-
-    // Telegram answers participant queries with empty lists (no error) when the
-    // list is hidden from us, e.g. broadcast channels where we are not admin.
-    // Every channel or group has at least one admin, so an empty admins bucket
-    // without a permission error means the list is not visible.
-    if peer.kind == PeerIdKind::Channel {
-        let mut any_hidden = false;
-        for idx in [0usize, 1usize] {
-            if buckets[idx].2.is_empty() && !skipped[idx] {
-                skipped[idx] = true;
-                any_hidden = true;
-            }
-        }
-        if any_hidden {
-            engine.bus().emit(EngineEvent::LogNotice {
-                level: NoticeLevel::Warn,
-                task_id: None,
-                message: format!(
-                    "participant list for chat {} is not visible (empty response without error); exported buckets may be incomplete",
-                    peer.id
-                ),
-            });
-        }
+    if hidden {
+        engine.bus().warn(format!(
+            "participant list for chat {} is not visible (empty response without error); exported buckets may be incomplete",
+            peer.id
+        ));
     }
-
-    let skipped_buckets = buckets
-        .iter()
-        .zip(skipped)
-        .filter(|&(_, is_skipped)| is_skipped)
-        .map(|((name, _, _), _)| (*name).to_string())
-        .collect();
-    let [(_, _, u), (_, _, a), (_, _, k), (_, _, b), (_, _, bots)] = buckets;
-    Ok(([u, a, k, b, bots], skipped_buckets))
+    Ok((buckets, skipped))
 }
 
 pub(crate) async fn export_users(
@@ -162,10 +142,7 @@ pub(crate) async fn export_users(
     if opts.chat.trim().is_empty() {
         return Err(EngineError::InvalidInput("missing chat target".to_string()));
     }
-    let output_check = opts.output.clone();
-    tokio::task::spawn_blocking(move || tdl_storage::validate_file_target_path(&output_check))
-        .await
-        .map_err(|e| EngineError::Io(format!("validate users output task panicked: {e}")))??;
+    validate_output(&opts.output).await?;
     let peer = resolve_peer_str(engine, &opts.chat, cancel).await?;
     if peer.kind == PeerIdKind::User {
         return Err(EngineError::InvalidInput(
@@ -173,29 +150,28 @@ pub(crate) async fn export_users(
         ));
     }
 
-    let ([users, admins, kicked, banned, bots], skipped_buckets) =
-        fetch_participant_buckets(engine, &peer, cancel).await?;
+    let (buckets, skipped_buckets) = fetch_participant_buckets(engine, &peer, cancel).await?;
+    let [
+        users_count,
+        admins_count,
+        kicked_count,
+        banned_count,
+        bots_count,
+    ] = buckets.each_ref().map(Vec::len);
     let summary = ChatUsersSummary {
         chat_id: peer.id,
         output_path: opts.output.clone(),
-        users_count: users.len(),
-        admins_count: admins.len(),
-        kicked_count: kicked.len(),
-        banned_count: banned.len(),
-        bots_count: bots.len(),
+        users_count,
+        admins_count,
+        kicked_count,
+        banned_count,
+        bots_count,
         skipped_buckets,
     };
 
-    let target_out = opts.output;
-    let raw = opts.raw;
-    let peer_id = peer.id;
+    let cancel = cancel.clone();
     tokio::task::spawn_blocking(move || {
-        write_users_json(
-            &target_out,
-            peer_id,
-            raw,
-            [&users, &admins, &kicked, &banned, &bots],
-        )
+        write_users_json(&opts.output, peer.id, opts.raw, &buckets, &cancel)
     })
     .await
     .map_err(|e| EngineError::Io(format!("export users write task panicked: {e}")))??;
@@ -203,19 +179,17 @@ pub(crate) async fn export_users(
     Ok(summary)
 }
 
-#[derive(Serialize)]
-#[serde(untagged)]
-enum UserBucket<'a> {
-    Raw(&'a [UserSummary]),
-    Compact(Vec<ExportedUserRecord<'a>>),
+struct UserBucket<'a> {
+    users: &'a [UserSummary],
+    raw: bool,
 }
 
-impl<'a> UserBucket<'a> {
-    fn new(users: &'a [UserSummary], raw: bool) -> Self {
-        if raw {
-            Self::Raw(users)
+impl Serialize for UserBucket<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.raw {
+            self.users.serialize(serializer)
         } else {
-            Self::Compact(users.iter().map(ExportedUserRecord::from).collect())
+            serializer.collect_seq(self.users.iter().map(ExportedUserRecord::from))
         }
     }
 }
@@ -234,26 +208,30 @@ fn write_users_json(
     target_out: &std::path::Path,
     peer_id: i64,
     raw: bool,
-    buckets: [&[UserSummary]; 5],
+    buckets: &[Vec<UserSummary>; 5],
+    cancel: &CancelToken,
 ) -> Result<(), EngineError> {
+    let [users, admins, kicked, banned, bots] =
+        buckets.each_ref().map(|users| UserBucket { users, raw });
     let payload = ExportedUsersPayload {
         id: peer_id,
-        users: UserBucket::new(buckets[0], raw),
-        admins: UserBucket::new(buckets[1], raw),
-        kicked: UserBucket::new(buckets[2], raw),
-        banned: UserBucket::new(buckets[3], raw),
-        bots: UserBucket::new(buckets[4], raw),
+        users,
+        admins,
+        kicked,
+        banned,
+        bots,
     };
-    let (file, part) = open_atomic_json_part(target_out)?;
-    let mut writer = BufWriter::new(file);
+    let mut part = JsonPart::open(target_out)?;
+    let mut writer = BufWriter::new(&mut part.file);
     let out_str = target_out.display().to_string();
     serde_json::to_writer_pretty(&mut writer, &payload)
         .map_err(|e| EngineError::Io(format!("serialize users JSON: {e}")))?;
     writer
         .write_all(b"\n")
         .map_err(|e| EngineError::from_io_with_path(&out_str, e))?;
-    let file = writer
-        .into_inner()
-        .map_err(|e| EngineError::from_io_with_path(part.display().to_string(), e.into_error()))?;
-    finalize_atomic_json_file(file, part, target_out)
+    writer
+        .flush()
+        .map_err(|e| EngineError::from_io_with_path(out_str, e))?;
+    drop(writer);
+    part.publish(target_out, cancel)
 }

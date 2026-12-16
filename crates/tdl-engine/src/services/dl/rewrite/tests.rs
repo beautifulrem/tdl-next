@@ -1,15 +1,5 @@
 use super::*;
 
-fn matches_existing_post_rewrite(
-    exact_path: &Path,
-    mime_hint: Option<&str>,
-    expected_size: Option<u64>,
-    rewrite_ext: bool,
-    dir_index: &mut RewriteIndex,
-) -> bool {
-    existing_post_rewrite(exact_path, mime_hint, expected_size, rewrite_ext, dir_index).is_some()
-}
-
 #[test]
 fn is_rewritten_destination_requires_same_dir_stem_and_rewrite_ext() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -53,13 +43,14 @@ fn rewrite_dotfile_candidate_matches_actual_text_detection() {
     assert_eq!(suffix, ".json");
     let target = base.join(".json.json");
     std::fs::write(&target, b"{}").expect("target");
-    assert!(matches_existing_post_rewrite(
+    let found = existing_post_rewrite(
         &base.join(".json"),
         None,
         Some(2),
         true,
-        &mut RewriteIndex::default()
-    ));
+        &mut RewriteIndex::default(),
+    );
+    assert_eq!(found.as_ref(), Some(&target));
     assert!(is_rewritten_destination(&base.join(".json"), &target));
 }
 
@@ -70,13 +61,14 @@ fn rewrite_index_rejects_untrimmed_siblings() {
     for (planned, wrong) in [("report .bin", "report .pdf"), ("v1..bin", "v1..pdf")] {
         std::fs::write(base.join(wrong), vec![0u8; 64]).expect("write sibling");
         assert!(
-            !matches_existing_post_rewrite(
+            existing_post_rewrite(
                 &base.join(planned),
                 Some("application/pdf"),
                 Some(64),
                 true,
                 &mut RewriteIndex::default()
-            ),
+            )
+            .is_none(),
             "untrimmed sibling {wrong} must not match planned {planned}"
         );
     }
@@ -103,44 +95,22 @@ fn rewrite_candidates_require_compatible_filename_hints() {
         Some("image/svg+xml"),
     ] {
         assert!(
-            !matches_existing_post_rewrite(
-                &base.join("sample.bin"),
-                hint,
-                Some(64),
-                true,
-                &mut idx
-            ),
+            existing_post_rewrite(&base.join("sample.bin"), hint, Some(64), true, &mut idx)
+                .is_none(),
             "hint {hint:?} must not treat an impossible sibling as a rewrite"
         );
     }
 
-    // `.htm` is the one source that legitimately rewrites to `.html`.
-    assert!(matches_existing_post_rewrite(
-        &base.join("sample.htm"),
-        None,
-        Some(64),
-        true,
-        &mut idx
-    ));
-    // The exact path still matches, even for a hint-only extension.
-    assert!(matches_existing_post_rewrite(
-        &base.join("sample.log"),
-        None,
-        Some(64),
-        true,
-        &mut idx
-    ));
+    for (name, expected) in [("sample.htm", "sample.html"), ("sample.log", "sample.log")] {
+        let found = existing_post_rewrite(&base.join(name), None, Some(64), true, &mut idx);
+        assert_eq!(found, Some(base.join(expected)));
+    }
 
     // An ordinary rewritten extension keeps matching (fresh index sees the new file).
     std::fs::write(base.join("sample.png"), vec![0u8; 64]).expect("write png");
     let mut idx2 = RewriteIndex::default();
-    assert!(matches_existing_post_rewrite(
-        &base.join("sample.bin"),
-        None,
-        Some(64),
-        true,
-        &mut idx2
-    ));
+    let found = existing_post_rewrite(&base.join("sample.bin"), None, Some(64), true, &mut idx2);
+    assert_eq!(found, Some(base.join("sample.png")));
 }
 
 #[test]
@@ -171,46 +141,30 @@ fn matches_existing_post_rewrite_finds_clamped_and_trimmed_stems_without_mime_hi
 
     let safe_long = SafePath::resolve_contained(base, Path::new(&original_255)).expect("safe long");
     let mut idx = RewriteIndex::default();
-    assert!(matches_existing_post_rewrite(
-        safe_long.as_path(),
-        None,
-        Some(64),
-        true,
-        &mut idx,
-    ));
-    assert!(matches_existing_post_rewrite(
-        safe_long.as_path(),
-        Some("application/octet-stream"),
-        Some(64),
-        true,
-        &mut idx,
-    ));
+    for hint in [None, Some("application/octet-stream")] {
+        let found = existing_post_rewrite(safe_long.as_path(), hint, Some(64), true, &mut idx);
+        assert_eq!(
+            found,
+            Some(safe_long.as_path().with_file_name(&rewritten_255))
+        );
+    }
     assert!(
-        !matches_existing_post_rewrite(safe_long.as_path(), None, Some(128), true, &mut idx),
+        existing_post_rewrite(safe_long.as_path(), None, Some(128), true, &mut idx).is_none(),
         "mismatched size must not match"
     );
 
     // 2. Stems with trailing spaces/dots (`report .bin` -> `report.pdf`, `v1..bin` -> `v1.pdf`).
     std::fs::write(base.join("report.pdf"), vec![1u8; 32]).expect("write report.pdf");
     std::fs::write(base.join("v1.pdf"), vec![2u8; 48]).expect("write v1.pdf");
-    let safe_space =
-        SafePath::resolve_contained(base, Path::new("report .bin")).expect("safe space");
-    let safe_dot = SafePath::resolve_contained(base, Path::new("v1..bin")).expect("safe dot");
     let mut idx2 = RewriteIndex::default();
-    assert!(matches_existing_post_rewrite(
-        safe_space.as_path(),
-        None,
-        Some(32),
-        true,
-        &mut idx2,
-    ));
-    assert!(matches_existing_post_rewrite(
-        safe_dot.as_path(),
-        Some("application/octet-stream"),
-        Some(48),
-        true,
-        &mut idx2,
-    ));
+    for (name, expected, hint, size) in [
+        ("report .bin", "report.pdf", None, 32),
+        ("v1..bin", "v1.pdf", Some("application/octet-stream"), 48),
+    ] {
+        let planned = SafePath::resolve_contained(base, Path::new(name)).expect("safe path");
+        let found = existing_post_rewrite(planned.as_path(), hint, Some(size), true, &mut idx2);
+        assert_eq!(found, Some(planned.as_path().with_file_name(expected)));
+    }
 }
 
 #[test]
@@ -223,46 +177,28 @@ fn matches_existing_post_rewrite_ignores_extensionless_and_trailing_dot_collisio
     std::fs::write(base.join("backup.bak"), [0u8; 64]).expect("write backup");
 
     let mut idx = RewriteIndex::default();
-    let photo_jpg = SafePath::resolve_contained(base, Path::new("photo.jpg")).expect("safe");
-    let archive_gz = SafePath::resolve_contained(base, Path::new("archive.tar.gz")).expect("safe");
-    assert!(
-        !matches_existing_post_rewrite(photo_jpg.as_path(), None, Some(64), true, &mut idx),
-        "extensionless 'photo' must not falsely skip 'photo.jpg'"
-    );
-    assert!(
-        !matches_existing_post_rewrite(photo_jpg.as_path(), None, None, true, &mut idx),
-        "extensionless 'photo' must not falsely skip unknown-size 'photo.jpg'"
-    );
-    assert!(
-        !matches_existing_post_rewrite(archive_gz.as_path(), None, Some(64), true, &mut idx),
-        "'archive.tar' must not falsely skip 'archive.tar.gz'"
-    );
+    for (name, size) in [
+        ("photo.jpg", Some(64)),
+        ("photo.jpg", None),
+        ("archive.tar.gz", Some(64)),
+        ("backup.bin", Some(64)),
+    ] {
+        let original = SafePath::resolve_contained(base, Path::new(name)).expect("safe");
+        let found = existing_post_rewrite(original.as_path(), None, size, true, &mut idx);
+        assert_eq!(found, None, "unrelated sibling for {name} ({size:?})");
+    }
 
-    // Exact-path match still skips when downloading extensionless 'photo' itself.
-    let photo_exact = SafePath::resolve_contained(base, Path::new("photo")).expect("safe");
-    assert!(matches_existing_post_rewrite(
-        photo_exact.as_path(),
-        None,
-        Some(64),
-        true,
-        &mut idx
-    ));
-
-    let original = SafePath::resolve_contained(base, Path::new("backup.bin")).expect("safe");
-    assert!(
-        !matches_existing_post_rewrite(original.as_path(), None, Some(64), true, &mut idx),
-        ".bak is never a rewritten extension"
-    );
+    let exact = SafePath::resolve_contained(base, Path::new("photo")).expect("safe");
+    let found = existing_post_rewrite(exact.as_path(), None, Some(64), true, &mut idx);
+    assert_eq!(found.as_deref(), Some(exact.as_path()));
 
     #[cfg(unix)]
     {
         std::fs::write(base.join("foo."), vec![0u8; 64]).expect("write trailing dot");
         let mut idx_dot = RewriteIndex::default();
-        let foo_jpg = SafePath::resolve_contained(base, Path::new("foo.jpg")).expect("safe");
-        assert!(
-            !matches_existing_post_rewrite(foo_jpg.as_path(), None, Some(64), true, &mut idx_dot),
-            "trailing-dot 'foo.' must not falsely skip 'foo.jpg'"
-        );
+        let planned = SafePath::resolve_contained(base, Path::new("foo.jpg")).expect("safe");
+        let found = existing_post_rewrite(planned.as_path(), None, Some(64), true, &mut idx_dot);
+        assert_eq!(found, None, "trailing-dot 'foo.' must not skip 'foo.jpg'");
     }
 }
 
@@ -278,27 +214,11 @@ fn skip_same_requires_a_known_size_even_after_rewriting() {
     ] {
         let path =
             SafePath::resolve_contained(dir.path(), Path::new(name)).expect("safe destination");
-        assert!(!matches_existing_post_rewrite(
-            path.as_path(),
-            mime,
-            None,
-            rewrite,
-            &mut index
-        ));
-        assert!(matches_existing_post_rewrite(
-            path.as_path(),
-            mime,
-            Some(3),
-            rewrite,
-            &mut index
-        ));
-        assert!(!matches_existing_post_rewrite(
-            path.as_path(),
-            mime,
-            Some(4),
-            rewrite,
-            &mut index
-        ));
+        for size in [None, Some(3), Some(4)] {
+            let found = existing_post_rewrite(path.as_path(), mime, size, rewrite, &mut index);
+            let expected = (size == Some(3)).then(|| path.as_path().with_file_name("image.png"));
+            assert_eq!(found, expected, "{name}, hint {mime:?}, size {size:?}");
+        }
     }
 }
 

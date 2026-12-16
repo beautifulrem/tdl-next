@@ -3,13 +3,12 @@ use std::collections::{HashMap, HashSet};
 use tdl_core::MediaDescriptor;
 use tdl_protocol::PeerIdKind;
 
-use super::sources::collect_message_sources;
+use super::sources::{MESSAGE_BATCH_SIZE, collect_message_sources};
 use crate::CancelToken;
 use crate::engine::EngineHandle;
 use crate::error::EngineError;
-use crate::events::{EngineEvent, NoticeLevel};
 use crate::serve_stream::{ServeAllowlist, ServeMediaEntry};
-use crate::services::{media_display_name, retry_on_flood};
+use crate::services::{media_display_name, retry_rpc};
 use crate::takeout::TakeoutLease;
 
 /// Resolved HTTP serve session containing allowlisted entries and an optional active takeout lease.
@@ -74,12 +73,11 @@ pub(crate) async fn prepare_serve_session(
 
     let takeout_lease = engine.acquire_optional_takeout(takeout, cancel).await?;
 
-    let entries_res = collect_serve_entries(engine, &dialog_specs, cancel).await;
-    let entries = match entries_res {
+    let entries = match collect_serve_entries(engine, &dialog_specs, cancel).await {
         Ok(entries) => entries,
         Err(err) => {
             if let Some(lease) = takeout_lease {
-                let _ = lease.finish(false).await;
+                lease.finish_with_notice(false, engine.bus()).await;
             }
             return Err(err);
         }
@@ -105,11 +103,8 @@ async fn collect_serve_entries(
 
     for spec in dialog_specs {
         let ids: Vec<i32> = spec.items.iter().map(|(id, _)| *id).collect();
-        for chunk in ids.chunks(100) {
-            if cancel.is_cancelled() {
-                return Err(EngineError::Canceled);
-            }
-            let msgs = retry_on_flood(engine, cancel, || {
+        for chunk in ids.chunks(MESSAGE_BATCH_SIZE) {
+            let msgs = retry_rpc(engine, None, cancel, || {
                 engine.backend().get_messages(&spec.peer, chunk)
             })
             .await?;
@@ -119,14 +114,10 @@ async fn collect_serve_entries(
                 }
                 let Some(total_size) = msg.media.as_ref().and_then(|m| m.size) else {
                     skipped_unknown_size += 1;
-                    engine.bus().emit(EngineEvent::LogNotice {
-                        level: NoticeLevel::Warn,
-                        task_id: None,
-                        message: format!(
-                            "skipping message {}/{} in serve because media byte size is unknown",
-                            spec.peer.id, msg.id
-                        ),
-                    });
+                    engine.bus().warn(format!(
+                        "skipping message {}/{} in serve because media byte size is unknown",
+                        spec.peer.id, msg.id
+                    ));
                     continue;
                 };
                 if let Some(&prev_kind) = route_kinds.get(&(spec.peer.id, msg.id))

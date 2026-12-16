@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use tdl_protocol::{ProtocolError, TakeoutBackend, TakeoutConfig, TakeoutSessionId};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::CancelToken;
@@ -24,63 +24,67 @@ struct TakeoutUsage {
     failed: AtomicBool,
 }
 
+type CleanupTasks = StdMutex<Vec<JoinHandle<()>>>;
+
 /// Cancel-safe drain guard for pending `finish_takeout` tasks: restores any uncompleted handles
 /// back into `cleanup_task` on drop (whether via `CancelToken` or external future drop).
-struct PendingCleanupGuard {
-    cleanup_task: Arc<StdMutex<Vec<JoinHandle<()>>>>,
-    current: Option<JoinHandle<()>>,
+struct PendingCleanupGuard<'a> {
+    cleanup_task: &'a CleanupTasks,
     remaining: VecDeque<JoinHandle<()>>,
 }
 
-impl PendingCleanupGuard {
-    fn new(cleanup_task: Arc<StdMutex<Vec<JoinHandle<()>>>>, handles: Vec<JoinHandle<()>>) -> Self {
+impl<'a> PendingCleanupGuard<'a> {
+    fn new(cleanup_task: &'a CleanupTasks, handles: Vec<JoinHandle<()>>) -> Self {
         Self {
             cleanup_task,
-            current: None,
             remaining: handles.into(),
         }
     }
 
-    async fn drain(&mut self, cancel: Option<&CancelToken>) -> Result<(), EngineError> {
-        while let Some(handle) = self.remaining.pop_front() {
-            let current = self.current.insert(handle);
-            if let Some(cancel) = cancel {
+    async fn drain(mut self, cancel: Option<&CancelToken>) -> Result<(), EngineError> {
+        // Keep the current handle in the queue across both cancellation paths.
+        while let Some(current) = self.remaining.front_mut() {
+            let result = if let Some(cancel) = cancel {
                 tokio::select! {
-                    _ = current => {
-                        self.current = None;
-                    }
-                    () = cancel.cancelled() => {
-                        return Err(EngineError::Canceled);
-                    }
+                    result = current => result,
+                    () = cancel.cancelled() => return Err(EngineError::Canceled),
                 }
             } else {
-                let _ = current.await;
-                self.current = None;
+                current.await
+            };
+            self.remaining.pop_front();
+            if let Err(err) = result {
+                tracing::warn!(error = %err, "takeout cleanup task failed");
             }
         }
         Ok(())
     }
 }
 
-impl Drop for PendingCleanupGuard {
+impl Drop for PendingCleanupGuard<'_> {
     fn drop(&mut self) {
-        if self.current.is_none() && self.remaining.is_empty() {
-            return;
+        if !self.remaining.is_empty() {
+            self.cleanup_task
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .extend(self.remaining.drain(..));
         }
-        let mut tasks = self
-            .cleanup_task
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(handle) = self.current.take() {
-            tasks.push(handle);
-        }
-        tasks.extend(self.remaining.drain(..));
     }
 }
 
-async fn finish_takeout_after_cancel(backend: Arc<dyn TakeoutBackend>, id: TakeoutSessionId) {
-    if let Err(err) = backend.finish_takeout(id, false).await {
-        tracing::warn!(takeout_id = id.0, error = %err, "failed to finish canceled takeout init");
+async fn finish_takeout(
+    backend: Arc<dyn TakeoutBackend>,
+    id: TakeoutSessionId,
+    success: bool,
+    tx: Option<oneshot::Sender<Result<(), ProtocolError>>>,
+) {
+    let result = backend.finish_takeout(id, success).await;
+    let undelivered = match tx {
+        Some(tx) => tx.send(result).err(),
+        None => Some(result),
+    };
+    if let Some(Err(err)) = undelivered {
+        tracing::warn!(takeout_id = id.0, error = %err, "detached finish_takeout failed");
     }
 }
 
@@ -89,7 +93,7 @@ async fn finish_canceled_takeout_init(
     init: JoinHandle<Result<TakeoutSessionId, ProtocolError>>,
 ) {
     match init.await {
-        Ok(Ok(id)) => finish_takeout_after_cancel(backend, id).await,
+        Ok(Ok(id)) => finish_takeout(backend, id, false, None).await,
         Ok(Err(err)) => {
             tracing::warn!(error = %err, "takeout init failed after cancellation");
         }
@@ -102,7 +106,7 @@ async fn finish_canceled_takeout_init(
 struct InflightTakeoutInit {
     task: Option<JoinHandle<Result<TakeoutSessionId, ProtocolError>>>,
     backend: Arc<dyn TakeoutBackend>,
-    cleanup_task: Arc<StdMutex<Vec<JoinHandle<()>>>>,
+    cleanup_task: Arc<CleanupTasks>,
     rt: tokio::runtime::Handle,
 }
 
@@ -110,7 +114,7 @@ impl InflightTakeoutInit {
     fn new(
         backend: Arc<dyn TakeoutBackend>,
         config: TakeoutConfig,
-        cleanup_task: Arc<StdMutex<Vec<JoinHandle<()>>>>,
+        cleanup_task: Arc<CleanupTasks>,
         rt: tokio::runtime::Handle,
     ) -> Self {
         let task_backend = Arc::clone(&backend);
@@ -149,7 +153,7 @@ pub struct TakeoutLease {
     id: TakeoutSessionId,
     backend: Arc<dyn TakeoutBackend>,
     usage: Arc<TakeoutUsage>,
-    cleanup_task: Arc<StdMutex<Vec<JoinHandle<()>>>>,
+    cleanup_task: Arc<CleanupTasks>,
     rt: tokio::runtime::Handle,
     explicitly_finished: bool,
 }
@@ -194,11 +198,7 @@ impl TakeoutLease {
         let err = self.finish(success).await.err()?;
         let warning = "Could not close the Telegram Takeout session";
         tracing::warn!(error = %err, "{warning}");
-        bus.emit(EngineEvent::LogNotice {
-            level: crate::NoticeLevel::Warn,
-            task_id: None,
-            message: warning.to_owned(),
-        });
+        bus.warn(warning.to_owned());
         Some(warning)
     }
 
@@ -208,7 +208,7 @@ impl TakeoutLease {
     fn release(
         &self,
         success: Option<bool>,
-    ) -> Option<tokio::sync::oneshot::Receiver<Result<(), ProtocolError>>> {
+    ) -> Option<oneshot::Receiver<Result<(), ProtocolError>>> {
         let mut guard = self.cleanup_task.lock().unwrap_or_else(|p| p.into_inner());
         if success != Some(true) {
             self.usage.failed.store(true, Ordering::Release);
@@ -219,23 +219,13 @@ impl TakeoutLease {
         if self.usage.finished.swap(true, Ordering::AcqRel) {
             return None;
         }
-        let (tx, rx) = if success.is_some() {
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            (Some(tx), Some(rx))
-        } else {
-            (None, None)
-        };
-        let id = self.id;
-        let backend = Arc::clone(&self.backend);
-        let all_succeeded = !self.usage.failed.load(Ordering::Acquire);
-        let task = self.rt.spawn(async move {
-            let res = backend.finish_takeout(id, all_succeeded).await;
-            if let Some(tx) = tx {
-                let _ = tx.send(res);
-            } else if let Err(err) = res {
-                tracing::warn!(takeout_id = id.0, error = %err, "fallback finish_takeout failed");
-            }
-        });
+        let (tx, rx) = success.map(|_| oneshot::channel()).unzip();
+        let task = self.rt.spawn(finish_takeout(
+            Arc::clone(&self.backend),
+            self.id,
+            !self.usage.failed.load(Ordering::Acquire),
+            tx,
+        ));
         guard.retain(|h| !h.is_finished());
         guard.push(task);
         rx
@@ -261,7 +251,7 @@ pub struct TakeoutManager {
     config: TakeoutConfig,
     bus: EngineEventBus,
     slot: Mutex<TakeoutSlot>,
-    cleanup_task: Arc<StdMutex<Vec<JoinHandle<()>>>>,
+    cleanup_task: Arc<CleanupTasks>,
 }
 
 impl std::fmt::Debug for TakeoutManager {
@@ -270,22 +260,6 @@ impl std::fmt::Debug for TakeoutManager {
             .field("config", &self.config)
             .finish()
     }
-}
-
-fn try_increment_nonzero(counter: &AtomicUsize) -> bool {
-    let mut current = counter.load(Ordering::Acquire);
-    while current > 0 {
-        match counter.compare_exchange_weak(
-            current,
-            current + 1,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => return true,
-            Err(actual) => current = actual,
-        }
-    }
-    false
 }
 
 impl TakeoutManager {
@@ -308,6 +282,14 @@ impl TakeoutManager {
     /// and cooperatively retrying `TAKEOUT_INIT_DELAY_X`.
     pub async fn acquire(&self, cancel: &CancelToken) -> Result<TakeoutLease, EngineError> {
         let rt = tokio::runtime::Handle::current();
+        let lease = |id, usage| TakeoutLease {
+            id,
+            backend: Arc::clone(&self.backend),
+            usage,
+            cleanup_task: Arc::clone(&self.cleanup_task),
+            rt: rt.clone(),
+            explicitly_finished: false,
+        };
         loop {
             let delay_secs = {
                 let mut guard = tokio::select! {
@@ -325,22 +307,16 @@ impl TakeoutManager {
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     if let Some(id) = guard.id
                         && !guard.usage.finished.load(Ordering::Acquire)
-                        && try_increment_nonzero(&guard.usage.active_users)
                     {
-                        return Ok(TakeoutLease {
-                            id,
-                            backend: Arc::clone(&self.backend),
-                            usage: Arc::clone(&guard.usage),
-                            cleanup_task: Arc::clone(&self.cleanup_task),
-                            rt: rt.clone(),
-                            explicitly_finished: false,
-                        });
+                        // release() marks the last user finished under the same lock.
+                        guard.usage.active_users.fetch_add(1, Ordering::AcqRel);
+                        return Ok(lease(id, Arc::clone(&guard.usage)));
                     }
                     std::mem::take(&mut *tasks)
                 };
-                let mut cleanup_guard =
-                    PendingCleanupGuard::new(Arc::clone(&self.cleanup_task), pending_cleanups);
-                cleanup_guard.drain(Some(cancel)).await?;
+                PendingCleanupGuard::new(&self.cleanup_task, pending_cleanups)
+                    .drain(Some(cancel))
+                    .await?;
 
                 let mut init = InflightTakeoutInit::new(
                     Arc::clone(&self.backend),
@@ -360,7 +336,7 @@ impl TakeoutManager {
                     Ok(id) => {
                         if cancel.is_cancelled() {
                             let backend = Arc::clone(&self.backend);
-                            let handle = tokio::spawn(finish_takeout_after_cancel(backend, id));
+                            let handle = tokio::spawn(finish_takeout(backend, id, false, None));
                             self.cleanup_task
                                 .lock()
                                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -373,14 +349,7 @@ impl TakeoutManager {
                         });
                         guard.id = Some(id);
                         guard.usage = Arc::clone(&usage);
-                        return Ok(TakeoutLease {
-                            id,
-                            backend: Arc::clone(&self.backend),
-                            usage,
-                            cleanup_task: Arc::clone(&self.cleanup_task),
-                            rt: rt.clone(),
-                            explicitly_finished: false,
-                        });
+                        return Ok(lease(id, usage));
                     }
                     Err(ProtocolError::TakeoutInitDelay { seconds }) => seconds,
                     Err(err) => return Err(EngineError::from(err)),
@@ -417,9 +386,9 @@ impl TakeoutManager {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             std::mem::take(&mut *tasks)
         };
-        let mut initial_guard =
-            PendingCleanupGuard::new(Arc::clone(&self.cleanup_task), initial_handles);
-        initial_guard.drain(None).await?;
+        PendingCleanupGuard::new(&self.cleanup_task, initial_handles)
+            .drain(None)
+            .await?;
 
         let (pending_handles, rx) = {
             let mut tasks = self
@@ -430,28 +399,22 @@ impl TakeoutManager {
             let rx = match guard.id.take() {
                 Some(id) if !guard.usage.finished.swap(true, Ordering::AcqRel) => {
                     let success = success && !guard.usage.failed.load(Ordering::Acquire);
-                    let (tx, rx) = tokio::sync::oneshot::channel();
-                    let backend = Arc::clone(&self.backend);
-                    let handle = tokio::runtime::Handle::current().spawn(async move {
-                        let res = backend.finish_takeout(id, success).await;
-                        if let Err(Err(err)) = tx.send(res) {
-                            tracing::warn!(
-                                takeout_id = id.0,
-                                error = %err,
-                                "detached finish_takeout failed"
-                            );
-                        }
-                    });
-                    handles.push(handle);
+                    let (tx, rx) = oneshot::channel();
+                    handles.push(tokio::spawn(finish_takeout(
+                        Arc::clone(&self.backend),
+                        id,
+                        success,
+                        Some(tx),
+                    )));
                     Some(rx)
                 }
                 _ => None,
             };
             (handles, rx)
         };
-        let mut cleanup_guard =
-            PendingCleanupGuard::new(Arc::clone(&self.cleanup_task), pending_handles);
-        cleanup_guard.drain(None).await?;
+        PendingCleanupGuard::new(&self.cleanup_task, pending_handles)
+            .drain(None)
+            .await?;
         if let Some(rx) = rx {
             rx.await.map_err(|_| EngineError::Canceled)??;
         }

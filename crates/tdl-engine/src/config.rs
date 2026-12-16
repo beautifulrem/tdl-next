@@ -60,7 +60,12 @@ pub struct EngineConfig {
 
 impl Default for EngineConfig {
     fn default() -> Self {
-        let app = AppConfig::default();
+        Self::with_app(AppConfig::default())
+    }
+}
+
+impl EngineConfig {
+    fn with_app(app: AppConfig) -> Self {
         let adaptive = AdaptiveConfig {
             max_workers: app.threads,
             ..AdaptiveConfig::default()
@@ -76,20 +81,15 @@ impl Default for EngineConfig {
             max_chunk_retries: 5,
         }
     }
-}
 
-impl EngineConfig {
+    pub(crate) fn max_flood_retries(&self) -> u32 {
+        self.max_chunk_retries.max(3)
+    }
+
     /// Builds an [`EngineConfig`] synchronized with a validated [`AppConfig`].
     pub fn from_app_config(app: AppConfig) -> Result<Self, CoreError> {
         app.validate()?;
-        Ok(Self {
-            adaptive: AdaptiveConfig {
-                max_workers: app.threads,
-                ..AdaptiveConfig::default()
-            },
-            app,
-            ..Self::default()
-        })
+        Ok(Self::with_app(app))
     }
 
     /// Builds a [`BackendConfig`] wired with `app.app_profile.api_id()`, proxy, and harness overrides.

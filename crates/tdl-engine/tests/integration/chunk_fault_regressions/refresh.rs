@@ -25,13 +25,7 @@ impl InMemHooks for RefreshFloodHook {
         if !self.expired_once.swap(true, Ordering::AcqRel) {
             return Some(Err(ProtocolError::FileReferenceExpired));
         }
-        let start = (offset as usize).min(self.payload.len());
-        let end = (start + limit as usize).min(self.payload.len());
-        Some(Ok(DownloadChunk {
-            offset,
-            bytes: self.payload[start..end].to_vec(),
-            mtime: 0,
-        }))
+        Some(Ok(payload_chunk(&self.payload, offset, limit, 0)))
     }
 
     async fn on_refresh_file_reference(
@@ -89,15 +83,11 @@ async fn serve_read_through_refresh_floods(
     )
     .await;
 
-    let entry = ServeMediaEntry {
-        dialog_id: 2001,
-        message_id: 1,
-        file_name: "serve.bin".into(),
-        mime_type: "application/octet-stream".into(),
-        total_size: payload.len() as u64,
-        mtime: None,
-        media: dummy_media(Some(payload.len() as u64), "serve.bin"),
-    };
+    let entry = crate::common::serve_entry(
+        2001,
+        1,
+        dummy_media(Some(payload.len() as u64), "serve.bin"),
+    );
     let reader = engine.open_serve_reader_with_options(entry, None);
     let res = reader
         .read_range(0, payload.len(), &engine.cancel_token())
@@ -129,14 +119,15 @@ async fn serve_reader_waits_out_refresh_flood_waits_within_its_budget() {
     assert_eq!(capped_refreshes, 6);
 }
 
-struct SameSizePayloadSwapHook {
+struct PayloadSwapHook {
+    replacement_probed: AtomicBool,
     old_payload: Vec<u8>,
     new_payload: Vec<u8>,
     expired_once: AtomicBool,
 }
 
 #[async_trait]
-impl InMemHooks for SameSizePayloadSwapHook {
+impl InMemHooks for PayloadSwapHook {
     async fn on_get_file_chunk(
         &self,
         _lease: &LaneLease,
@@ -149,8 +140,6 @@ impl InMemHooks for SameSizePayloadSwapHook {
     ) -> Option<Result<DownloadChunk, ProtocolError>> {
         let is_old = matches!(location, FileLocation::PeerPhoto { photo_id: 1001, .. });
         if is_old && offset == 4096 && !self.expired_once.swap(true, Ordering::AcqRel) {
-            // Give offset 0 time to commit the old payload's mtime before triggering refresh.
-            tokio::time::sleep(Duration::from_millis(25)).await;
             return Some(Err(ProtocolError::FileReferenceExpired));
         }
         if is_old && offset >= 8192 {
@@ -160,39 +149,29 @@ impl InMemHooks for SameSizePayloadSwapHook {
         let (src, mtime) = if is_old {
             (&self.old_payload, 1_700_000_111)
         } else {
+            if offset == 0 {
+                // Give premature sibling requests a chance to run during the new probe.
+                tokio::task::yield_now().await;
+                self.replacement_probed.store(true, Ordering::Release);
+            } else {
+                assert!(
+                    self.replacement_probed.load(Ordering::Acquire),
+                    "replacement chunk at {offset} raced the initial probe"
+                );
+            }
             (&self.new_payload, 1_700_000_222)
         };
-        let start = (offset as usize).min(src.len());
-        let end = (start + limit as usize).min(src.len());
-        Some(Ok(DownloadChunk {
-            offset,
-            bytes: src[start..end].to_vec(),
-            mtime,
-        }))
+        Some(Ok(payload_chunk(src, offset, limit, mtime)))
     }
 
     async fn on_refresh_file_reference(
         &self,
         origin: &OriginRef,
     ) -> Option<Result<Vec<MediaSummary>, ProtocolError>> {
-        let peer = tdl_core::PeerRefData {
-            id: 42,
-            kind: tdl_core::PeerIdKind::User,
-            access_hash: Some(99),
-        };
         Some(Ok(vec![MediaSummary {
             file_name: Some("swap.bin".into()),
             mime_type: Some("application/octet-stream".into()),
-            size: Some(self.new_payload.len() as u64),
-            location: FileLocation::PeerPhoto {
-                peer,
-                photo_id: 2002,
-                big: true,
-                dc_id: 1,
-            },
-            origin: origin.clone(),
-            video_meta: None,
-            audio_meta: None,
+            ..refreshed_avatar(origin, 2002, Some(self.new_payload.len() as u64))
         }]))
     }
 }
@@ -207,15 +186,18 @@ async fn stream_reset_reports_refreshed_size() {
     check_payload_swap(None).await;
 }
 
-async fn check_payload_swap(initial_size: Option<u64>) {
+async fn payload_swap(
+    tmp: &tempfile::TempDir,
+    initial_size: Option<u64>,
+    new_payload: Vec<u8>,
+) -> (EngineHandle, KernelDownloadRequest) {
     let old_payload = vec![0xAAu8; 16_384];
-    let new_payload = vec![0x55u8; 16_384];
-    let hook = Arc::new(SameSizePayloadSwapHook {
+    let hook = Arc::new(PayloadSwapHook {
+        replacement_probed: AtomicBool::new(false),
         old_payload,
-        new_payload: new_payload.clone(),
+        new_payload,
         expired_once: AtomicBool::new(false),
     });
-    let tmp = tempdir().expect("tempdir");
     let data_dir = tmp.path().join("state");
     let app = AppConfig {
         data_dir: data_dir.clone(),
@@ -229,35 +211,79 @@ async fn check_payload_swap(initial_size: Option<u64>) {
     let backend = Arc::new(InMemBackend::with_hooks(1, hook));
     let engine = open_engine(&data_dir, engine_cfg, &backend).await;
 
-    let peer = tdl_core::PeerRefData {
-        id: 42,
-        kind: tdl_core::PeerIdKind::User,
-        access_hash: Some(99),
-    };
     let mut media = dummy_media(initial_size, "swap.bin");
-    media.location = FileLocation::PeerPhoto {
-        peer,
-        photo_id: 1001,
-        big: true,
-        dc_id: 1,
+    media.location = refreshed_avatar(&media.origin, 1001, initial_size).location;
+    let request = KernelDownloadRequest {
+        pause_on_cancel: false,
+        ..download_request(tmp.path().to_path_buf(), media)
     };
+    (engine, request)
+}
+
+#[tokio::test]
+async fn rejected_payload_replacement_preserves_progress_and_staging() {
+    for (reject, size) in [
+        (
+            "UPDATE OF media_json ON tasks WHEN OLD.state = 'running'",
+            2048,
+        ),
+        (
+            "UPDATE ON chunk_bitmaps WHEN OLD.completed_bytes > 0 AND NEW.completed_bytes = 0",
+            8192,
+        ),
+    ] {
+        let tmp = tempdir().expect("tempdir");
+        let (engine, mut request) = payload_swap(&tmp, Some(8192), vec![0x55; size]).await;
+        let db = rusqlite::Connection::open(engine.storage().db_path()).expect("storage");
+        db.execute_batch(&format!(
+            "CREATE TRIGGER reject_refresh BEFORE {reject}
+             BEGIN SELECT RAISE(ABORT, 'reject replacement'); END;"
+        ))
+        .expect("trigger");
+        let id = tdl_core::TransferId::new();
+        request.task_id = Some(id);
+        let err = engine
+            .run_download(request.clone(), engine.cancel_token())
+            .await
+            .expect_err("reject refresh");
+        assert!(err.to_string().contains("reject replacement"), "{err}");
+        let task = engine
+            .storage()
+            .get_task(id)
+            .await
+            .expect("task")
+            .expect("persisted");
+        assert_eq!(task.state, TransferState::Failed);
+        assert_eq!(task.media.as_ref(), Some(&request.media));
+        let staged = std::fs::read(task.staging_path.expect("staging")).expect("part");
+        assert_eq!(task.bitmap.total_size(), 8192);
+        assert_eq!(task.bitmap.completed_bytes(), 4096);
+        assert_eq!(staged.len(), 8192);
+        assert_eq!(&staged[..4096], &[0xAA; 4096]);
+        assert!(!tmp.path().join("swap.bin").exists());
+
+        db.execute_batch("DROP TRIGGER reject_refresh")
+            .expect("allow writes");
+        let result = engine
+            .resume_download(request, engine.cancel_token())
+            .await
+            .expect("resume");
+        assert_eq!(result.resumed_bytes, 4096);
+        assert_eq!(
+            std::fs::read(result.destination).expect("download"),
+            vec![0xAA; 8192]
+        );
+        engine.shutdown().await.expect("shutdown");
+    }
+}
+
+async fn check_payload_swap(initial_size: Option<u64>) {
+    let tmp = tempdir().expect("tempdir");
+    let new_payload = vec![0x55; 16_384];
+    let (engine, request) = payload_swap(&tmp, initial_size, new_payload.clone()).await;
     let mut events = engine.subscribe();
     let res = engine
-        .run_download(
-            KernelDownloadRequest {
-                task_id: None,
-                namespace: Namespace::default(),
-                media,
-                base_dir: tmp.path().to_path_buf(),
-                relative_path: std::path::PathBuf::from("swap.bin"),
-                create_base_dir: true,
-                overwrite: true,
-                restart: false,
-                pause_on_cancel: false,
-                takeout: None,
-            },
-            engine.cancel_token(),
-        )
+        .run_download(request, engine.cancel_token())
         .await
         .expect("same-size payload swap download");
     assert_eq!(std::fs::read(&res.destination).expect("read"), new_payload);
@@ -343,38 +369,19 @@ impl InMemHooks for UnknownSizeSwapHook {
         } else {
             &self.new_payload
         };
-        let start = (offset as usize).min(src.len());
-        let end = (start + limit as usize).min(src.len());
-        Some(Ok(DownloadChunk {
+        Some(Ok(payload_chunk(
+            src,
             offset,
-            bytes: src[start..end].to_vec(),
-            mtime: if is_old { 1_700_000_333 } else { 1_700_000_444 },
-        }))
+            limit,
+            if is_old { 1_700_000_333 } else { 1_700_000_444 },
+        )))
     }
 
     async fn on_refresh_file_reference(
         &self,
         origin: &OriginRef,
     ) -> Option<Result<Vec<MediaSummary>, ProtocolError>> {
-        let peer = tdl_core::PeerRefData {
-            id: 42,
-            kind: tdl_core::PeerIdKind::User,
-            access_hash: Some(99),
-        };
-        Some(Ok(vec![MediaSummary {
-            file_name: Some("avatar.jpg".into()),
-            mime_type: Some("image/jpeg".into()),
-            size: None,
-            location: FileLocation::PeerPhoto {
-                peer,
-                photo_id: 3002,
-                big: true,
-                dc_id: 1,
-            },
-            origin: origin.clone(),
-            video_meta: None,
-            audio_meta: None,
-        }]))
+        Some(Ok(vec![refreshed_avatar(origin, 3002, None)]))
     }
 }
 

@@ -168,7 +168,7 @@ impl EngineHandle {
         self.run_service(cancel, |cancel| async move {
             // A different process may replace the account during a flood wait.
             // Check after each wait and only retry errors from the protocol.
-            let result = crate::services::retry_on_flood(self, &cancel, || async {
+            let result = crate::services::retry_rpc(self, None, &cancel, || async {
                 if let Err(err) = self.ensure_current_session().await {
                     return Ok(Err(err));
                 }

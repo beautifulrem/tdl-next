@@ -8,8 +8,8 @@ use tdl_core::{
     validate_download_chunk,
 };
 use tdl_engine::{
-    EngineError, EngineEvent, KernelDownloadRequest, ServeAllowlist, ServeMediaEntry,
-    ServeMediaRangeReader, plan_gap_chunks,
+    EngineError, EngineEvent, KernelDownloadRequest, ServeAllowlist, ServeMediaRangeReader,
+    plan_gap_chunks,
 };
 use tdl_testkit::MockTelegramCluster;
 
@@ -125,29 +125,7 @@ async fn unknown_size_download_persists_completion_metadata() {
 #[tokio::test]
 async fn non_4kib_aligned_hash_coverage_partial_falls_back_cleanly() {
     let cluster = MockTelegramCluster::start().await;
-    let payload = MockTelegramCluster::deterministic_bytes(20_000, 0x51);
-    let loc = cluster.seed_file(9400, payload.clone()).await;
-
-    let h0: [u8; 32] = Sha256::digest(&payload[0..4096]).into();
-    let h1: [u8; 32] = Sha256::digest(&payload[4096..10_000]).into();
-    cluster
-        .faults
-        .update(|f| {
-            f.cdn_redirect_files.insert(9400);
-            f.custom_cdn_hashes = Some(vec![
-                tdl_protocol::FileHashEntry {
-                    offset: 0,
-                    limit: 4096,
-                    hash: h0,
-                },
-                tdl_protocol::FileHashEntry {
-                    offset: 4096,
-                    limit: 5904,
-                    hash: h1,
-                },
-            ]);
-        })
-        .await;
+    let (payload, loc) = crate::common::seed_partial_cdn(&cluster, 9400).await;
 
     let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
     let out_dir = tmp.path().join("unaligned_partial");
@@ -201,21 +179,11 @@ async fn serve_reader_rejects_untrusted_cdn_empty_eof_and_truncated_master_strea
         .await;
 
     let (_tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
-    let entry = ServeMediaEntry {
-        dialog_id: 50,
-        message_id: 1,
-        file_name: "cdn_lie.bin".into(),
-        mime_type: "application/octet-stream".into(),
-        total_size: payload.len() as u64,
-        mtime: None,
-        media: MediaDescriptor {
-            file_name: Some("cdn_lie.bin".into()),
-            mime_type: Some("application/octet-stream".into()),
-            size: Some(payload.len() as u64),
-            location: loc,
-            origin: OriginRef::Unknown,
-        },
-    };
+    let entry = crate::common::serve_entry(
+        50,
+        1,
+        crate::common::file_media("cdn_lie.bin", payload.len() as u64, loc),
+    );
     let reader = engine.open_serve_reader_with_options(entry, None);
     let full = reader
         .read_range(0, 262_144, &engine.cancel_token())
@@ -226,21 +194,11 @@ async fn serve_reader_rejects_untrusted_cdn_empty_eof_and_truncated_master_strea
 
     // 2. Direct ServeMediaRangeReader integrity check: if master DC prematurely returns EOF before entry.total_size, fail with EngineError::Integrity.
     let short_loc = cluster.seed_file(9501, payload[..131_072].to_vec()).await;
-    let bad_entry = ServeMediaEntry {
-        dialog_id: 50,
-        message_id: 2,
-        file_name: "short_master.bin".into(),
-        mime_type: "application/octet-stream".into(),
-        total_size: 262_144,
-        mtime: None,
-        media: MediaDescriptor {
-            file_name: Some("short_master.bin".into()),
-            mime_type: Some("application/octet-stream".into()),
-            size: Some(262_144),
-            location: short_loc,
-            origin: OriginRef::Unknown,
-        },
-    };
+    let bad_entry = crate::common::serve_entry(
+        50,
+        2,
+        crate::common::file_media("short_master.bin", 262_144, short_loc),
+    );
     let bad_reader = engine.open_serve_reader_with_options(bad_entry, None);
     let err = bad_reader
         .read_range(0, 262_144, &engine.cancel_token())
@@ -282,13 +240,7 @@ async fn cdn_15mib_single_probe_deterministically_queries_remaining_hashes() {
                 create_base_dir: false,
                 ..download_request(
                     out_dir,
-                    MediaDescriptor {
-                        file_name: Some("cdn_15mib.bin".into()),
-                        mime_type: Some("application/octet-stream".into()),
-                        size: Some(payload.len() as u64),
-                        location: loc,
-                        origin: OriginRef::Unknown,
-                    },
+                    crate::common::file_media("cdn_15mib.bin", payload.len() as u64, loc),
                 )
             },
             engine.cancel_token(),
@@ -320,47 +272,56 @@ async fn cdn_15mib_single_probe_deterministically_queries_remaining_hashes() {
 }
 
 #[tokio::test]
-async fn serve_allowlist_range_reads_and_task_lifecycle_controls() {
+async fn serve_allowlist_range_bounds_and_allocation_errors() {
     let cluster = MockTelegramCluster::start().await;
     let payload = MockTelegramCluster::deterministic_bytes(1_500_000, 0x45);
     let loc = cluster.seed_file(7100, payload.clone()).await;
 
-    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let (_tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
 
     // ServeAllowlist + ServeMediaRangeReader unaligned multi-chunk range reads
-    let entry = ServeMediaEntry {
-        dialog_id: 99,
-        message_id: 7,
-        file_name: "stream.bin".into(),
-        mime_type: "application/octet-stream".into(),
-        total_size: payload.len() as u64,
-        mtime: Some(1_700_000_000),
-        media: MediaDescriptor {
-            file_name: Some("stream.bin".into()),
-            mime_type: Some("application/octet-stream".into()),
-            size: Some(payload.len() as u64),
-            location: loc,
-            origin: OriginRef::Unknown,
-        },
-    };
+    let mut entry = crate::common::serve_entry(
+        99,
+        7,
+        crate::common::file_media("stream.bin", payload.len() as u64, loc),
+    );
+    entry.mtime = Some(1_700_000_000);
     let allowlist = ServeAllowlist::new([entry.clone()]);
     assert!(allowlist.get(99, 7).is_some());
     assert!(allowlist.get(99, 8).is_none());
 
     let reader: ServeMediaRangeReader = engine.open_serve_reader_with_options(entry, None);
-    // Read spanning across 512 KiB boundary with unaligned start/len
-    let slice = reader
-        .read_range(500_000, 100_000, &engine.cancel_token())
-        .await
-        .expect("read_range");
-    assert_eq!(slice.as_ref(), &payload[500_000..600_000]);
+    for (offset, len, expected) in [
+        (500_000, 100_000, 500_000..600_000),
+        (1_490_000, 50_000, 1_490_000..payload.len()),
+        (1_490_000, usize::MAX, 1_490_000..payload.len()),
+        (0, 0, 0..0),
+        (u64::MAX, 1, 0..0),
+    ] {
+        let actual = reader
+            .read_range(offset, len, &engine.cancel_token())
+            .await
+            .expect("read range");
+        assert_eq!(actual.as_ref(), &payload[expected], "{offset}+{len}");
+    }
 
-    // Read tail past EOF clamps cleanly
-    let tail = reader
-        .read_range(1_490_000, 50_000, &engine.cancel_token())
-        .await
-        .expect("read tail");
-    assert_eq!(tail.as_ref(), &payload[1_490_000..]);
+    let mut huge = reader.entry().clone();
+    huge.total_size = u64::MAX;
+    let reader = engine.open_serve_reader_with_options(huge, None);
+    assert!(matches!(
+        reader
+            .read_range(0, usize::MAX, &engine.cancel_token())
+            .await,
+        Err(EngineError::InvalidInput(_))
+    ));
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
+async fn task_lifecycle_preserves_shared_staging_until_last_cancel() {
+    let cluster = MockTelegramCluster::start().await;
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
 
     // Task lifecycle control: pause_task -> resume_task -> cancel_task
     let mut task = tdl_core::TransferTask::new(
@@ -380,26 +341,18 @@ async fn serve_allowlist_range_reads_and_task_lifecycle_controls() {
         .upsert_task_with_crc(&task, crc)
         .await
         .expect("upsert");
+    let state = async || {
+        engine
+            .get_task(ctrl_id)
+            .await
+            .expect("get")
+            .expect("task")
+            .state
+    };
     engine.pause_task(ctrl_id).await.expect("pause");
-    assert_eq!(
-        engine
-            .get_task(ctrl_id)
-            .await
-            .expect("get")
-            .expect("some")
-            .state,
-        TransferState::Paused
-    );
+    assert_eq!(state().await, TransferState::Paused);
     engine.resume_task(ctrl_id).await.expect("resume");
-    assert_eq!(
-        engine
-            .get_task(ctrl_id)
-            .await
-            .expect("get")
-            .expect("some")
-            .state,
-        TransferState::Queued
-    );
+    assert_eq!(state().await, TransferState::Queued);
     // Two task records sharing a staging path model an ownership edge case: canceling the
     // older task must leave the file alone, and canceling the last owner deletes it.
     let part = tmp.path().join("ctrl.bin.part");
@@ -412,15 +365,7 @@ async fn serve_allowlist_range_reads_and_task_lifecycle_controls() {
         .await
         .expect("upsert sibling");
     engine.cancel_task(ctrl_id).await.expect("cancel");
-    assert_eq!(
-        engine
-            .get_task(ctrl_id)
-            .await
-            .expect("get")
-            .expect("some")
-            .state,
-        TransferState::Canceled
-    );
+    assert_eq!(state().await, TransferState::Canceled);
     assert!(
         part.exists(),
         "cancel deleted a .part another task still uses"
@@ -474,47 +419,34 @@ proptest! {
     }
 }
 
-#[test]
-fn prop_serve_range_reader_matches_ground_truth_for_arbitrary_ranges() {
-    let rt = tokio::runtime::Runtime::new().expect("rt");
-    rt.block_on(async {
-        let cluster = MockTelegramCluster::start().await;
-        let file_size = 1_200_000usize;
-        let payload = MockTelegramCluster::deterministic_bytes(file_size, 0xAB);
-        let loc = cluster.seed_file(8100, payload.clone()).await;
-        let (_tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prop_serve_range_reader_matches_ground_truth_for_arbitrary_ranges() {
+    let cluster = MockTelegramCluster::start().await;
+    let file_size = 1_200_000usize;
+    let payload = MockTelegramCluster::deterministic_bytes(file_size, 0xAB);
+    let loc = cluster.seed_file(8100, payload.clone()).await;
+    let (_tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
 
-        let entry = ServeMediaEntry {
-            dialog_id: 1,
-            message_id: 1,
-            file_name: "prop.bin".into(),
-            mime_type: "application/octet-stream".into(),
-            total_size: file_size as u64,
-            mtime: None,
-            media: MediaDescriptor {
-                file_name: Some("prop.bin".into()),
-                mime_type: Some("application/octet-stream".into()),
-                size: Some(file_size as u64),
-                location: loc,
-                origin: OriginRef::Unknown,
-            },
-        };
-        let reader = engine.open_serve_reader_with_options(entry, None);
+    let entry = crate::common::serve_entry(
+        1,
+        1,
+        crate::common::file_media("prop.bin", file_size as u64, loc),
+    );
+    let reader = engine.open_serve_reader_with_options(entry, None);
 
-        let mut runner = proptest::test_runner::TestRunner::default();
-        let strat = (0u64..(file_size as u64 + 1000), 0usize..700_000);
-        for _ in 0..24 {
-            let (off, len) = strat.new_tree(&mut runner).expect("tree").current();
-            let got = reader
-                .read_range(off, len, &engine.cancel_token())
-                .await
-                .expect("read_range");
-            let start = (off as usize).min(file_size);
-            let end = start.saturating_add(len).min(file_size);
-            assert_eq!(got.as_ref(), &payload[start..end]);
-        }
+    let mut runner = proptest::test_runner::TestRunner::default();
+    let strat = (0u64..(file_size as u64 + 1000), 0usize..700_000);
+    for _ in 0..24 {
+        let (off, len) = strat.new_tree(&mut runner).expect("tree").current();
+        let got = reader
+            .read_range(off, len, &engine.cancel_token())
+            .await
+            .expect("read_range");
+        let start = (off as usize).min(file_size);
+        let end = start.saturating_add(len).min(file_size);
+        assert_eq!(got.as_ref(), &payload[start..end]);
+    }
 
-        engine.shutdown().await.expect("shutdown");
-        backend.shutdown().await;
-    });
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
 }

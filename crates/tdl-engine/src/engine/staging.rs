@@ -1,21 +1,16 @@
 use super::{ActiveDownloadPathsGuard, EngineHandle};
 use crate::EngineError;
 use crate::disk::{DestCollisionKey, StagingPaths, dest_collision_key, is_private_staging};
+use crate::transfer_lock::ItemLock;
 use std::path::Path;
-use tdl_core::{TransferId, TransferKind, TransferTask};
+use tdl_core::{SafePath, TransferId, TransferKind, TransferState, TransferTask};
 
 impl EngineHandle {
     pub(super) async fn reserve_existing_partial(
         &self,
         id: TransferId,
         paths: &mut StagingPaths,
-    ) -> Result<
-        (
-            crate::transfer_lock::ItemLock,
-            Option<ActiveDownloadPathsGuard>,
-        ),
-        EngineError,
-    > {
+    ) -> Result<(ItemLock, Option<ActiveDownloadPathsGuard>), EngineError> {
         let part = paths.part_path.as_path().to_owned();
         let lock = tokio::task::spawn_blocking(move || {
             crate::disk::try_acquire_destination_lock(&part)?.ok_or_else(|| {
@@ -58,23 +53,32 @@ impl EngineHandle {
         id: TransferId,
         path: &Path,
     ) -> Result<bool, EngineError> {
-        let key = dest_collision_key(path);
         if self
-            .storage()
-            .list_unfinished_tasks(None)
+            .staging_in_use(&dest_collision_key(path), Some(id))
             .await?
-            .iter()
-            .any(|other| {
-                other.id != id
-                    && other
-                        .staging_path
-                        .as_deref()
-                        .is_some_and(|p| dest_collision_key(p) == key)
-            })
         {
             return Ok(false);
         }
         self.inner.kernel.legacy_partial_matches(id, path).await
+    }
+
+    async fn staging_in_use(
+        &self,
+        key: &DestCollisionKey,
+        except: Option<TransferId>,
+    ) -> Result<bool, EngineError> {
+        Ok(self
+            .storage()
+            .list_unfinished_tasks(None)
+            .await?
+            .iter()
+            .any(|task| {
+                Some(task.id) != except
+                    && task
+                        .staging_path
+                        .as_deref()
+                        .is_some_and(|p| &dest_collision_key(p) == key)
+            }))
     }
 
     async fn is_another_output(&self, id: TransferId, path: &Path) -> Result<bool, EngineError> {
@@ -87,15 +91,14 @@ impl EngineHandle {
             .any(|dest| dest_collision_key(dest) == key))
     }
 
-    /// Deletes a canceled download's `.part`: a terminal task can never resume it, and startup
-    /// reconciliation skips terminal tasks, so the (possibly preallocated) file would stay forever.
-    /// Kept when another unfinished task or active in-process download stages into it.
-    pub(super) async fn discard_staging(
+    /// Only canceled downloads can release their partial file. Check the committed
+    /// task and keep any staging path still in use by another transfer.
+    pub(super) async fn discard_canceled_staging(
         &self,
         task: &TransferTask,
         held_keys: &[DestCollisionKey],
     ) {
-        if task.kind != TransferKind::Download {
+        if task.state != TransferState::Canceled || task.kind != TransferKind::Download {
             return;
         }
         let Some(part) = task.staging_path.as_deref() else {
@@ -112,29 +115,29 @@ impl EngineHandle {
             };
             Some(guard)
         };
+        if let Err(error) = self.remove_unused_partial(task, part, &part_key).await {
+            tracing::warn!(task_id = %task.id, %error, "could not clean up canceled download");
+        }
+    }
+
+    async fn remove_unused_partial(
+        &self,
+        task: &TransferTask,
+        part: &Path,
+        part_key: &DestCollisionKey,
+    ) -> Result<(), EngineError> {
         // A previously paused transfer can have lost its partial file to a
         // later download with that exact final name. Check under its path lock.
         let path = part.to_path_buf();
-        let Ok(Some((safe, lock))) = tokio::task::spawn_blocking(move || {
-            let parent = path.parent()?;
-            let safe =
-                tdl_core::SafePath::resolve_contained(parent, Path::new(path.file_name()?)).ok()?;
-            if !staging_parent_matches(parent, safe.base_dir()) {
-                return None;
-            }
-            let lock = crate::disk::try_acquire_destination_lock(safe.as_path()).ok()??;
-            Some((safe, lock))
-        })
-        .await
+        let Some((safe, lock)) =
+            tokio::task::spawn_blocking(move || lock_partial_for_removal(&path))
+                .await
+                .map_err(|e| EngineError::Io(e.to_string()))??
         else {
-            return;
+            return Ok(());
         };
-        if self
-            .is_another_output(task.id, safe.as_path())
-            .await
-            .unwrap_or(true)
-        {
-            return;
+        if self.is_another_output(task.id, safe.as_path()).await? {
+            return Ok(());
         }
         if !is_private_staging(task.id, part) {
             let legacy = task.destination.as_deref().is_some_and(|dest| {
@@ -149,32 +152,32 @@ impl EngineHandle {
                     .inner
                     .kernel
                     .legacy_partial_matches(task.id, safe.as_path())
-                    .await
-                    .unwrap_or(false)
+                    .await?
             {
-                return;
+                return Ok(());
             }
         }
-        let shared = self
-            .inner
-            .storage
-            .list_unfinished_tasks(None)
-            .await
-            .map_or(true, |tasks| {
-                tasks.iter().any(|t| {
-                    t.staging_path
-                        .as_deref()
-                        .is_some_and(|p| dest_collision_key(p) == part_key)
-                })
-            });
-        if !shared {
-            let _ = tokio::task::spawn_blocking(move || {
+        if !self.staging_in_use(part_key, None).await? {
+            tokio::task::spawn_blocking(move || {
                 let _guard = lock;
                 safe.remove_existing_file_checked()
             })
-            .await;
+            .await
+            .map_err(|e| EngineError::Io(e.to_string()))??;
         }
+        Ok(())
     }
+}
+
+fn lock_partial_for_removal(part: &Path) -> Result<Option<(SafePath, ItemLock)>, EngineError> {
+    let (Some(parent), Some(name)) = (part.parent(), part.file_name()) else {
+        return Ok(None);
+    };
+    let safe = SafePath::resolve_contained(parent, Path::new(name))?;
+    if !staging_parent_matches(parent, safe.base_dir()) {
+        return Ok(None);
+    }
+    Ok(crate::disk::try_acquire_destination_lock(safe.as_path())?.map(|lock| (safe, lock)))
 }
 
 /// New tasks store canonical paths. Legacy paths may use the system temp directory's
@@ -196,13 +199,13 @@ fn staging_parent_matches(recorded: &Path, resolved: &Path) -> bool {
         // canonicalize may expand short names and add the verbatim path prefix.
         // Check every component for reparse points before accepting that spelling.
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        return recorded.is_absolute()
+        recorded.is_absolute()
             && recorded.ancestors().all(|component| {
                 std::fs::symlink_metadata(component).is_ok_and(|meta| {
                     meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
                 })
             })
-            && std::fs::canonicalize(recorded).is_ok_and(|p| p == resolved);
+            && std::fs::canonicalize(recorded).is_ok_and(|p| p == resolved)
     }
     #[cfg(not(windows))]
     false

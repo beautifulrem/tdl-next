@@ -2,9 +2,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::common::setup_engine;
-use sha2::{Digest as _, Sha256};
 use tdl_core::{AppConfig, MediaDescriptor, OriginRef, PeerIdKind, PeerRefData};
-use tdl_engine::{EngineError, ServeMediaEntry};
+use tdl_engine::EngineError;
 use tdl_protocol::FileLocation;
 use tdl_testkit::{MockChannelSpec, MockMessageSpec, MockTelegramCluster};
 use tokio::task::JoinSet;
@@ -12,46 +11,14 @@ use tokio::task::JoinSet;
 #[tokio::test]
 async fn serve_reader_non_4kib_hash_coverage_partial_falls_back_to_master_dc() {
     let cluster = MockTelegramCluster::start().await;
-    let payload = MockTelegramCluster::deterministic_bytes(20_000, 0x51);
-    let loc = cluster.seed_file(9600, payload.clone()).await;
-
-    let h0: [u8; 32] = Sha256::digest(&payload[0..4096]).into();
-    let h1: [u8; 32] = Sha256::digest(&payload[4096..10_000]).into();
-    cluster
-        .faults
-        .update(|f| {
-            f.cdn_redirect_files.insert(9600);
-            f.custom_cdn_hashes = Some(vec![
-                tdl_protocol::FileHashEntry {
-                    offset: 0,
-                    limit: 4096,
-                    hash: h0,
-                },
-                tdl_protocol::FileHashEntry {
-                    offset: 4096,
-                    limit: 5904,
-                    hash: h1,
-                },
-            ]);
-        })
-        .await;
+    let (payload, loc) = crate::common::seed_partial_cdn(&cluster, 9600).await;
 
     let (_tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
-    let entry = ServeMediaEntry {
-        dialog_id: 90,
-        message_id: 1,
-        file_name: "unaligned.bin".into(),
-        mime_type: "application/octet-stream".into(),
-        total_size: payload.len() as u64,
-        mtime: None,
-        media: MediaDescriptor {
-            file_name: Some("unaligned.bin".into()),
-            mime_type: Some("application/octet-stream".into()),
-            size: Some(payload.len() as u64),
-            location: loc,
-            origin: OriginRef::Unknown,
-        },
-    };
+    let entry = crate::common::serve_entry(
+        90,
+        1,
+        crate::common::file_media("unaligned.bin", payload.len() as u64, loc),
+    );
     let reader = engine.open_serve_reader_with_options(entry, None);
 
     let full = tokio::time::timeout(
@@ -95,28 +62,15 @@ async fn serve_reader_concurrent_file_reference_expired_single_flight_and_empty_
         access_hash: Some(200_111),
     };
     cluster
-        .seed_channel(MockChannelSpec {
-            id: 2001,
-            access_hash: 200_111,
-            title: "Serve Chan".into(),
-            username: Some("servechan".into()),
-            broadcast: true,
-            megagroup: false,
-            forum: false,
-            noforwards: false,
-            photo_id: None,
-        })
+        .seed_channel(MockChannelSpec::broadcast(
+            2001,
+            200_111,
+            "Serve Chan",
+            Some("servechan"),
+        ))
         .await;
     cluster
-        .seed_message(MockMessageSpec {
-            id: 11,
-            peer_id: 2001,
-            grouped_id: None,
-            text: "serve item".into(),
-            file_id: 9700,
-            file_name: "movie.bin".into(),
-            dc_id: 1,
-        })
+        .seed_message(MockMessageSpec::new(2001, 11, "serve item").with_file(9700, "movie.bin"))
         .await;
     cluster
         .faults
@@ -126,14 +80,10 @@ async fn serve_reader_concurrent_file_reference_expired_single_flight_and_empty_
         .await;
 
     let (_tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
-    let entry = ServeMediaEntry {
-        dialog_id: 2001,
-        message_id: 11,
-        file_name: "movie.bin".into(),
-        mime_type: "application/octet-stream".into(),
-        total_size: payload.len() as u64,
-        mtime: None,
-        media: MediaDescriptor {
+    let entry = crate::common::serve_entry(
+        2001,
+        11,
+        MediaDescriptor {
             file_name: Some("movie.bin".into()),
             mime_type: Some("application/octet-stream".into()),
             size: Some(payload.len() as u64),
@@ -149,7 +99,7 @@ async fn serve_reader_concurrent_file_reference_expired_single_flight_and_empty_
                 message_id: 11,
             },
         },
-    };
+    );
     let reader = Arc::new(engine.open_serve_reader_with_options(entry, None));
 
     let mut set = JoinSet::new();
@@ -179,14 +129,10 @@ async fn serve_reader_concurrent_file_reference_expired_single_flight_and_empty_
     );
 
     // Empty refresh (deleted message) must fail immediately with EngineError::NotFound.
-    let missing_entry = ServeMediaEntry {
-        dialog_id: 2001,
-        message_id: 999,
-        file_name: "deleted.bin".into(),
-        mime_type: "application/octet-stream".into(),
-        total_size: 4096,
-        mtime: None,
-        media: MediaDescriptor {
+    let missing_entry = crate::common::serve_entry(
+        2001,
+        999,
+        MediaDescriptor {
             file_name: Some("deleted.bin".into()),
             mime_type: Some("application/octet-stream".into()),
             size: Some(4096),
@@ -202,7 +148,7 @@ async fn serve_reader_concurrent_file_reference_expired_single_flight_and_empty_
                 message_id: 999,
             },
         },
-    };
+    );
     let missing_reader = engine.open_serve_reader_with_options(missing_entry, None);
     let err = missing_reader
         .read_range(0, 4096, &engine.cancel_token())
@@ -220,28 +166,17 @@ async fn prepare_serve_session_retains_takeout_lease_and_propagates_takeout_id()
     let payload = MockTelegramCluster::deterministic_bytes(65_536, 0x39);
     cluster.seed_file(9800, payload.clone()).await;
     cluster
-        .seed_channel(MockChannelSpec {
-            id: 2001,
-            access_hash: 200_111,
-            title: "Takeout Serve".into(),
-            username: Some("takeoutserve".into()),
-            broadcast: true,
-            megagroup: false,
-            forum: false,
-            noforwards: false,
-            photo_id: None,
-        })
+        .seed_channel(MockChannelSpec::broadcast(
+            2001,
+            200_111,
+            "Takeout Serve",
+            Some("takeoutserve"),
+        ))
         .await;
     cluster
-        .seed_message(MockMessageSpec {
-            id: 15,
-            peer_id: 2001,
-            grouped_id: None,
-            text: "takeout media".into(),
-            file_id: 9800,
-            file_name: "takeout.bin".into(),
-            dc_id: 1,
-        })
+        .seed_message(
+            MockMessageSpec::new(2001, 15, "takeout media").with_file(9800, "takeout.bin"),
+        )
         .await;
 
     let (_tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
@@ -303,32 +238,61 @@ async fn prepare_serve_session_retains_takeout_lease_and_propagates_takeout_id()
 async fn prepare_serve_session_rejects_when_no_downloadable_media_matches() {
     let cluster = MockTelegramCluster::start().await;
     cluster
-        .seed_channel(MockChannelSpec {
-            id: 2001,
-            access_hash: 999_001,
-            title: "Serve Empty Test".into(),
-            username: Some("serve_empty".into()),
-            broadcast: true,
-            megagroup: false,
-            forum: false,
-            noforwards: false,
-            photo_id: None,
-        })
+        .seed_channel(MockChannelSpec::broadcast(
+            2001,
+            999_001,
+            "Serve Empty Test",
+            Some("serve_empty"),
+        ))
         .await;
 
     let (_tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
-    let err = engine
-        .prepare_serve_session(
-            &["https://t.me/c/2001/999".to_string()],
-            false,
-            &engine.cancel_token(),
-        )
-        .await
-        .expect_err("empty allowlist must return InvalidInput instead of starting an empty server");
-    assert!(
-        matches!(err, EngineError::InvalidInput(ref msg) if msg.contains("no downloadable media")),
-        "unexpected error: {err:?}"
-    );
+    let mut events = engine.subscribe();
+    cluster
+        .faults
+        .update(|faults| {
+            faults.generic_rules.push(tdl_testkit::GenericFaultRule {
+                code: 400,
+                message: "TAKEOUT_INVALID".into(),
+                ..tdl_testkit::GenericFaultRule::new(
+                    "account.finishTakeoutSession",
+                    tdl_testkit::GenericFaultAction::RpcError,
+                )
+            });
+        })
+        .await;
+    for takeout in [false, true] {
+        let err = engine
+            .prepare_serve_session(
+                &["https://t.me/c/2001/999".to_string()],
+                takeout,
+                &engine.cancel_token(),
+            )
+            .await
+            .expect_err(
+                "empty allowlist must return InvalidInput instead of starting an empty server",
+            );
+        assert!(
+            matches!(err, EngineError::InvalidInput(ref msg) if msg.contains("no downloadable media")),
+            "unexpected error: {err:?}"
+        );
+
+        let mut warned = false;
+        while let Ok(event) = events.try_recv() {
+            if let tdl_engine::EngineEvent::LogNotice {
+                message,
+                level: tdl_engine::NoticeLevel::Warn,
+                ..
+            } = event
+            {
+                warned |= message.contains("Could not close the Telegram Takeout session");
+            }
+        }
+        assert_eq!(
+            warned, takeout,
+            "report cleanup failure without hiding the original error"
+        );
+    }
 
     engine.shutdown().await.expect("shutdown");
     backend.shutdown().await;

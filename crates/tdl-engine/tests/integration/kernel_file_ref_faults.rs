@@ -8,7 +8,7 @@ use tdl_engine::{EngineEvent, KernelDownloadRequest};
 use tdl_protocol::FileLocation;
 use tdl_testkit::{MockChannelSpec, MockMessageSpec, MockTelegramCluster, MockUserSpec};
 
-use crate::common::{download_request, setup_engine};
+use crate::common::{download_request, setup_engine, spawn_cancel_after_bytes};
 
 #[tokio::test]
 async fn single_flight_file_reference_refresh_for_message_user_and_chat_photos() {
@@ -25,15 +25,7 @@ async fn single_flight_file_reference_refresh_for_message_user_and_chat_photos()
         access_hash: Some(888),
     };
     cluster
-        .seed_message(MockMessageSpec {
-            id: 12,
-            peer_id: 777,
-            grouped_id: None,
-            text: "msg".into(),
-            file_id: 3100,
-            file_name: "big.bin".into(),
-            dc_id: 1,
-        })
+        .seed_message(MockMessageSpec::new(777, 12, "msg").with_file(3100, "big.bin"))
         .await;
     cluster
         .faults
@@ -147,15 +139,8 @@ async fn single_flight_file_reference_refresh_for_message_user_and_chat_photos()
     cluster.seed_peer_photo(6002, chat_photo.clone()).await;
     cluster
         .seed_channel(MockChannelSpec {
-            id: 602,
-            access_hash: 222,
-            title: "Chan".into(),
-            username: None,
-            broadcast: true,
-            megagroup: false,
-            forum: false,
-            noforwards: false,
             photo_id: Some((6002, 1)),
+            ..MockChannelSpec::broadcast(602, 222, "Chan", None)
         })
         .await;
     cluster
@@ -401,15 +386,7 @@ async fn file_reference_expired_total_size_shrink_and_grow() {
     cluster.seed_file(9301, shrink_payload.clone()).await;
     cluster.set_fresh_file_ref(fresh_ref.clone()).await;
     cluster
-        .seed_message(MockMessageSpec {
-            id: 1,
-            peer_id: 930,
-            grouped_id: None,
-            text: "shrink".into(),
-            file_id: 9301,
-            file_name: "shrink.bin".into(),
-            dc_id: 1,
-        })
+        .seed_message(MockMessageSpec::new(930, 1, "shrink").with_file(9301, "shrink.bin"))
         .await;
     cluster
         .faults
@@ -478,15 +455,7 @@ async fn file_reference_expired_total_size_shrink_and_grow() {
     let stale_grow = vec![2, 2, 2, 2];
     cluster.seed_file(9302, grow_payload.clone()).await;
     cluster
-        .seed_message(MockMessageSpec {
-            id: 2,
-            peer_id: 930,
-            grouped_id: None,
-            text: "grow".into(),
-            file_id: 9302,
-            file_name: "grow.bin".into(),
-            dc_id: 1,
-        })
+        .seed_message(MockMessageSpec::new(930, 2, "grow").with_file(9302, "grow.bin"))
         .await;
     cluster
         .faults
@@ -497,47 +466,32 @@ async fn file_reference_expired_total_size_shrink_and_grow() {
         .await;
 
     let grow_id = TransferId::new();
-    let mut rx = engine.subscribe();
     let cancel = engine.cancel_token();
-    let c_wait = cancel.clone();
-    tokio::spawn(async move {
-        while let Ok(ev) = rx.recv().await {
-            if let EngineEvent::TransferProgress(snap) = ev
-                && snap.task_id == grow_id
-                && snap.bytes_done >= 524_288
-            {
-                c_wait.cancel();
-                break;
-            }
-        }
-    });
-
-    let err = engine
-        .run_download(
-            KernelDownloadRequest {
-                task_id: Some(grow_id),
-                ..download_request(
-                    out_dir.clone(),
-                    MediaDescriptor {
-                        file_name: Some("grow.bin".into()),
-                        mime_type: None,
-                        size: Some(1000),
-                        location: FileLocation::Document {
-                            dc_id: 1,
-                            id: 9302,
-                            access_hash: 9302 * 111,
-                            file_reference: stale_grow,
-                            thumb_size: None,
-                        },
-                        origin: OriginRef::Message {
-                            peer: peer.clone(),
-                            message_id: 2,
-                        },
-                    },
-                )
+    spawn_cancel_after_bytes(&engine, grow_id, 524_288, cancel.clone());
+    let grow_request = |size, file_reference| KernelDownloadRequest {
+        task_id: Some(grow_id),
+        ..download_request(
+            out_dir.clone(),
+            MediaDescriptor {
+                file_name: Some("grow.bin".into()),
+                mime_type: None,
+                size: Some(size),
+                location: FileLocation::Document {
+                    dc_id: 1,
+                    id: 9302,
+                    access_hash: 9302 * 111,
+                    file_reference,
+                    thumb_size: None,
+                },
+                origin: OriginRef::Message {
+                    peer: peer.clone(),
+                    message_id: 2,
+                },
             },
-            cancel,
         )
+    };
+    let err = engine
+        .run_download(grow_request(1000, stale_grow), cancel)
         .await
         .expect_err("canceled mid-grow");
     assert!(err.is_canceled());
@@ -565,31 +519,7 @@ async fn file_reference_expired_total_size_shrink_and_grow() {
         "grow task must survive reconcile_on_startup without CRC mismatch: {report:?}"
     );
     let res_grow = engine
-        .run_download(
-            KernelDownloadRequest {
-                task_id: Some(grow_id),
-                ..download_request(
-                    out_dir,
-                    MediaDescriptor {
-                        file_name: Some("grow.bin".into()),
-                        mime_type: None,
-                        size: Some(1_048_576),
-                        location: FileLocation::Document {
-                            dc_id: 1,
-                            id: 9302,
-                            access_hash: 9302 * 111,
-                            file_reference: fresh_ref,
-                            thumb_size: None,
-                        },
-                        origin: OriginRef::Message {
-                            peer,
-                            message_id: 2,
-                        },
-                    },
-                )
-            },
-            engine.cancel_token(),
-        )
+        .run_download(grow_request(1_048_576, fresh_ref), engine.cancel_token())
         .await
         .expect("resume grow download");
     assert_eq!(res_grow.total_bytes, 1_048_576);
