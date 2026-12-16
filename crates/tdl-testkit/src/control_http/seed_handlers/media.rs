@@ -1,13 +1,12 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use http::{Response, StatusCode};
-use http_body_util::Full;
-use hyper::body::Bytes;
 use serde::Deserialize;
 use serde_json::json;
 use tdl_protocol::PeerIdKind;
 
-use crate::control_http::{bad_request, decode_fixed_bytes, json_resp, parse_json};
+use crate::control_http::{
+    ControlError::BadRequest, ControlResult, decode_fixed_bytes, parse_json,
+};
 use crate::mock_dc::{
     MockFileSeedOptions, MockMessageExtras, MockMessageSpec, MockTelegramCluster, SeededMessage,
 };
@@ -69,45 +68,29 @@ struct SeedMessageRequest {
 pub(in crate::control_http) async fn handle_seed_message(
     bytes: &[u8],
     cluster: &MockTelegramCluster,
-) -> Response<Full<Bytes>> {
-    let req: SeedMessageRequest = match parse_json(bytes) {
-        Ok(r) => r,
-        Err(e) => return bad_request(e),
-    };
-    let message = match message_parts(req) {
-        Ok(parts) => parts,
-        Err(err) => return bad_request(err),
-    };
+) -> ControlResult {
+    let message = message_parts(parse_json(bytes)?)?;
     cluster.seed_dialog_message(message).await;
-    json_resp(StatusCode::OK, &json!({ "ok": true }))
+    Ok(json!({ "ok": true }))
 }
 
 pub(in crate::control_http) async fn handle_seed_messages(
     bytes: &[u8],
     cluster: &MockTelegramCluster,
-) -> Response<Full<Bytes>> {
+) -> ControlResult {
     #[derive(Deserialize)]
     struct ChatMessages {
         #[serde(flatten)]
         peer: MessagePeer,
         messages: Vec<SeedMessageRequest>,
     }
-    let req: ChatMessages = match parse_json(bytes) {
-        Ok(req) => req,
-        Err(err) => return bad_request(err),
-    };
-    let (mut kind, peer_id) = match req.peer.resolve() {
-        Ok(peer) => peer,
-        Err(err) => return bad_request(err),
-    };
+    let req: ChatMessages = parse_json(bytes)?;
+    let (mut kind, peer_id) = req.peer.resolve()?;
     let mut messages = Vec::with_capacity(req.messages.len());
     for msg in req.messages {
-        let message = match message_parts(msg) {
-            Ok(message) => message,
-            Err(err) => return bad_request(err),
-        };
+        let message = message_parts(msg)?;
         if message.spec.peer_id != peer_id || kind.zip(message.kind).is_some_and(|(a, b)| a != b) {
-            return bad_request("message belongs to a different chat".into());
+            return Err(BadRequest("message belongs to a different chat".into()));
         }
         kind = kind.or(message.kind);
         messages.push(message);
@@ -116,7 +99,7 @@ pub(in crate::control_http) async fn handle_seed_messages(
         message.kind = kind;
     }
     cluster.replace_chat_messages(peer_id, kind, messages).await;
-    json_resp(StatusCode::OK, &json!({ "ok": true }))
+    Ok(json!({ "ok": true }))
 }
 
 fn message_parts(req: SeedMessageRequest) -> Result<SeededMessage, String> {
@@ -170,71 +153,41 @@ struct SeedFileRequest {
     ref_expired: Option<bool>,
 }
 
+impl SeedFileRequest {
+    fn decode(self) -> Result<(i64, Vec<u8>, MockFileSeedOptions), String> {
+        let data = decode_opt_b64(self.data_b64.as_deref(), "data_b64")?.unwrap_or_default();
+        let options = MockFileSeedOptions {
+            dc_id: self.dc_id,
+            cdn_enabled: self.cdn_enabled.unwrap_or(false),
+            cdn_corrupt_hash: self.cdn_corrupt_hash.unwrap_or(false),
+            cdn_iv: self
+                .cdn_iv_b64
+                .as_deref()
+                .map(|v| decode_fixed_bytes(v, "cdn_iv_b64"))
+                .transpose()?,
+            cdn_key: self
+                .cdn_key_b64
+                .as_deref()
+                .map(|v| decode_fixed_bytes(v, "cdn_key_b64"))
+                .transpose()?,
+            file_token: decode_opt_b64(self.cdn_file_token_b64.as_deref(), "cdn_file_token_b64")?,
+            file_ref: decode_opt_b64(self.file_reference_b64.as_deref(), "file_reference_b64")?,
+            refreshed_ref: decode_opt_b64(
+                self.refreshed_reference_b64.as_deref(),
+                "refreshed_reference_b64",
+            )?,
+            ref_expired: self.ref_expired.unwrap_or(false),
+        };
+        Ok((self.file_id, data, options))
+    }
+}
+
 pub(in crate::control_http) async fn handle_seed_file(
     bytes: &[u8],
     cluster: &MockTelegramCluster,
-) -> Response<Full<Bytes>> {
-    let req: SeedFileRequest = match parse_json(bytes) {
-        Ok(r) => r,
-        Err(e) => return bad_request(e),
-    };
-
-    let data = if let Some(ref b64) = req.data_b64 {
-        match STANDARD.decode(b64) {
-            Ok(v) => v,
-            Err(e) => return bad_request(format!("invalid data_b64: {e}")),
-        }
-    } else {
-        Vec::new()
-    };
-
-    let cdn_iv = match req.cdn_iv_b64 {
-        Some(ref b64) => match decode_fixed_bytes::<16>(b64, "cdn_iv_b64") {
-            Ok(iv) => Some(iv),
-            Err(e) => return bad_request(e),
-        },
-        None => None,
-    };
-    let cdn_key = match req.cdn_key_b64 {
-        Some(ref b64) => match decode_fixed_bytes::<32>(b64, "cdn_key_b64") {
-            Ok(k) => Some(k),
-            Err(e) => return bad_request(e),
-        },
-        None => None,
-    };
-    let file_token = match decode_opt_b64(req.cdn_file_token_b64.as_deref(), "cdn_file_token_b64") {
-        Ok(v) => v,
-        Err(e) => return bad_request(e),
-    };
-    let file_ref = match decode_opt_b64(req.file_reference_b64.as_deref(), "file_reference_b64") {
-        Ok(v) => v,
-        Err(e) => return bad_request(e),
-    };
-    let refreshed_ref = match decode_opt_b64(
-        req.refreshed_reference_b64.as_deref(),
-        "refreshed_reference_b64",
-    ) {
-        Ok(v) => v,
-        Err(e) => return bad_request(e),
-    };
-
-    let loc = cluster
-        .seed_file_with_options(
-            req.file_id,
-            data,
-            MockFileSeedOptions {
-                dc_id: req.dc_id,
-                cdn_enabled: req.cdn_enabled.unwrap_or(false),
-                cdn_corrupt_hash: req.cdn_corrupt_hash.unwrap_or(false),
-                cdn_key,
-                cdn_iv,
-                file_token,
-                file_ref,
-                refreshed_ref,
-                ref_expired: req.ref_expired.unwrap_or(false),
-            },
-        )
-        .await;
+) -> ControlResult {
+    let (file_id, data, options) = parse_json::<SeedFileRequest>(bytes)?.decode()?;
+    let loc = cluster.seed_file_with_options(file_id, data, options).await;
 
     match loc {
         tdl_protocol::FileLocation::Document {
@@ -243,20 +196,17 @@ pub(in crate::control_http) async fn handle_seed_file(
             access_hash,
             file_reference,
             ..
-        } => json_resp(
-            StatusCode::OK,
-            &json!({
-                "ok": true,
-                "location": {
-                    "kind": "document",
-                    "dc_id": dc_id,
-                    "id": id,
-                    "access_hash": access_hash,
-                    "file_reference_b64": STANDARD.encode(file_reference),
-                }
-            }),
-        ),
-        _ => json_resp(StatusCode::OK, &json!({ "ok": true })),
+        } => Ok(json!({
+            "ok": true,
+            "location": {
+                "kind": "document",
+                "dc_id": dc_id,
+                "id": id,
+                "access_hash": access_hash,
+                "file_reference_b64": STANDARD.encode(file_reference),
+            }
+        })),
+        _ => Ok(json!({ "ok": true })),
     }
 }
 

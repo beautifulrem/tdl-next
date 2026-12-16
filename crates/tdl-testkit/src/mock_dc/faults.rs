@@ -69,6 +69,24 @@ pub struct GenericFaultRule {
     pub then_rules: Vec<GenericFaultRule>,
 }
 
+impl GenericFaultRule {
+    /// Apply one action to the next matching RPC, using the wire format defaults.
+    pub fn new(rpc_name: &str, action: GenericFaultAction) -> Self {
+        Self {
+            rpc_name: rpc_name.into(),
+            action,
+            dc_id: None,
+            file_id: None,
+            participant_filter: None,
+            remaining: default_generic_remaining(),
+            code: default_generic_code(),
+            message: default_generic_message(),
+            stall_ms: 0,
+            then_rules: Vec::new(),
+        }
+    }
+}
+
 /// Fault-injection rules applied by [`super::MockTelegramCluster`].
 #[derive(Debug, Clone, Default)]
 pub struct FaultRule {
@@ -161,24 +179,22 @@ impl FaultScript {
                 })
         })?;
 
-        let mut rule = faults.generic_rules[match_idx].clone();
-        let remove = if let Some(ref mut rem) = faults.generic_rules[match_idx].remaining {
-            *rem = rem.saturating_sub(1);
-            *rem == 0
-        } else {
-            false
+        // A chained rule is queued once, when a finite rule expires or an
+        // unlimited rule first fires. Keep the chain out of the returned clone.
+        let rules = &mut faults.generic_rules;
+        let current = &mut rules[match_idx];
+        let mut follow_up = std::mem::take(&mut current.then_rules);
+        let rule = match current.remaining {
+            Some(0 | 1) => rules.remove(match_idx),
+            Some(n) => {
+                let fired = current.clone();
+                current.remaining = Some(n - 1);
+                current.then_rules = std::mem::take(&mut follow_up);
+                fired
+            }
+            None => current.clone(),
         };
-        let enqueue_then = if remove {
-            faults.generic_rules.remove(match_idx).then_rules
-        } else if faults.generic_rules[match_idx].remaining.is_none() {
-            std::mem::take(&mut faults.generic_rules[match_idx].then_rules)
-        } else {
-            Vec::new()
-        };
-        rule.then_rules.clear();
-        if !enqueue_then.is_empty() {
-            faults.generic_rules.extend(enqueue_then);
-        }
+        rules.extend(follow_up);
         faults.triggered_history.push(format!(
             "{rpc_name}@{dc_id}:{}:{}",
             rule.action.as_str(),

@@ -10,6 +10,8 @@ use tdl_testkit::mock_dc::MockMessageSpec;
 use tdl_testkit::{MockHttpProxy, MockHttpsProxy, MockSocks5Proxy, MockTelegramCluster};
 use tokio::task::JoinSet;
 
+use crate::common::connect;
+
 #[tokio::test]
 async fn poc_1_true_multi_connection_same_dc_prefers_media_only() {
     let cluster = MockTelegramCluster::start().await;
@@ -20,12 +22,7 @@ async fn poc_1_true_multi_connection_same_dc_prefers_media_only() {
         .update(|f| f.chunk_delay = Some(Duration::from_millis(60)))
         .await;
 
-    let session = cluster.build_client_session();
-    let backend = Arc::new(
-        tdl_protocol::GrammersBackend::connect(session, BackendConfig::default())
-            .await
-            .expect("connect"),
-    );
+    let backend = Arc::new(connect(&cluster).await);
 
     let mut set = JoinSet::new();
     for chunk_idx in 0..4u64 {
@@ -90,10 +87,7 @@ async fn poc_2_multi_dc_file_migrate_exports_and_imports_auth() {
         })
         .await;
 
-    let session = cluster.build_client_session();
-    let backend = tdl_protocol::GrammersBackend::connect(session, BackendConfig::default())
-        .await
-        .expect("connect");
+    let backend = connect(&cluster).await;
 
     let lease_dc1 = backend.acquire_lane(1).await.expect("dc1 lane");
     let err = backend
@@ -128,12 +122,7 @@ async fn poc_4_pipelined_uploads_small_and_big_files() {
         .update(|f| f.upload_delay = Some(Duration::from_millis(40)))
         .await;
 
-    let session = cluster.build_client_session();
-    let backend = Arc::new(
-        tdl_protocol::GrammersBackend::connect(session, BackendConfig::default())
-            .await
-            .expect("connect"),
-    );
+    let backend = Arc::new(connect(&cluster).await);
 
     // 4a. Small file (2 MiB <= 10 MiB) pipelined >= 2 in-flight parts on 1 lane via saveFilePart
     let small_data = MockTelegramCluster::deterministic_bytes(2 * 1024 * 1024, 0x33);
@@ -213,24 +202,15 @@ async fn poc_5_media_groups_concurrent_without_deadlock() {
         cluster.seed_file(fid, data.clone()).await;
         cluster
             .seed_message(MockMessageSpec {
-                id: 100 + i,
-                peer_id: 500,
                 grouped_id: Some(777),
-                text: format!("item {i}"),
-                file_id: fid,
-                file_name: format!("album_{i}.bin"),
-                dc_id: 1,
+                ..MockMessageSpec::new(500, 100 + i, format!("item {i}"))
+                    .with_file(fid, format!("album_{i}.bin"))
             })
             .await;
         expected.push((100 + i, data));
     }
 
-    let session = cluster.build_client_session();
-    let backend = Arc::new(
-        tdl_protocol::GrammersBackend::connect(session, BackendConfig::default())
-            .await
-            .expect("connect"),
-    );
+    let backend = Arc::new(connect(&cluster).await);
 
     let msgs = backend
         .get_messages(&peer, &[100, 101, 102, 103])
@@ -374,15 +354,7 @@ async fn poc_8_file_reference_expired_refreshes_and_succeeds() {
         access_hash: Some(888),
     };
     cluster
-        .seed_message(MockMessageSpec {
-            id: 801,
-            peer_id: 800,
-            grouped_id: None,
-            text: "refresh test".into(),
-            file_id: 8001,
-            file_name: "ref.bin".into(),
-            dc_id: 1,
-        })
+        .seed_message(MockMessageSpec::new(800, 801, "refresh test").with_file(8001, "ref.bin"))
         .await;
     cluster
         .faults
@@ -391,10 +363,7 @@ async fn poc_8_file_reference_expired_refreshes_and_succeeds() {
         })
         .await;
 
-    let session = cluster.build_client_session();
-    let backend = tdl_protocol::GrammersBackend::connect(session, BackendConfig::default())
-        .await
-        .expect("connect");
+    let backend = connect(&cluster).await;
 
     let stale_loc = FileLocation::Document {
         dc_id: 1,
@@ -449,21 +418,12 @@ async fn poc_10_invoke_with_takeout_wraps_history_and_get_file() {
         access_hash: Some(1111),
     };
     cluster
-        .seed_message(MockMessageSpec {
-            id: 1,
-            peer_id: 1000,
-            grouped_id: None,
-            text: "takeout item".into(),
-            file_id: 10_001,
-            file_name: "takeout.bin".into(),
-            dc_id: 1,
-        })
+        .seed_message(
+            MockMessageSpec::new(1000, 1, "takeout item").with_file(10_001, "takeout.bin"),
+        )
         .await;
 
-    let session = cluster.build_client_session();
-    let backend = tdl_protocol::GrammersBackend::connect(session, BackendConfig::default())
-        .await
-        .expect("connect");
+    let backend = connect(&cluster).await;
 
     let tid = backend
         .init_takeout(&TakeoutConfig::default())

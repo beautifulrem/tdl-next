@@ -96,9 +96,8 @@ impl ControlServer {
                                 let cl_inner = Arc::clone(&cl);
                                 let nr_inner = Arc::clone(&nr);
                                 async move {
-                                    Ok::<_, std::convert::Infallible>(
-                                        handle_http(req, cl_inner, nr_inner).await,
-                                    )
+                                    let reply = handle_http(req, cl_inner, nr_inner).await;
+                                    Ok::<_, std::convert::Infallible>(json_resp(reply))
                                 }
                             });
                             let io = TokioIo::new(stream);
@@ -162,87 +161,57 @@ async fn handle_http(
     req: Request<Incoming>,
     cluster: Arc<MockTelegramCluster>,
     net_registry: Arc<NetServerRegistry>,
-) -> Response<Full<Bytes>> {
-    let method = req.method().clone();
-    let path = req.uri().path().to_string();
-
-    if path == "/v1/health" {
-        if method != Method::GET {
-            return method_not_allowed();
+) -> ControlResult {
+    let (parts, body) = req.into_parts();
+    let path = parts.uri.path();
+    match path {
+        "/v1/health" | "/v1/state" if parts.method != Method::GET => {
+            return Err(ControlError::MethodNotAllowed);
         }
-        return json_resp(StatusCode::OK, &json!({ "ok": true }));
+        "/v1/health" => return Ok(json!({ "ok": true })),
+        "/v1/state" => return Ok(snapshot_to_json(cluster.state_snapshot().await)),
+        _ => {}
     }
 
-    if path == "/v1/state" {
-        if method != Method::GET {
-            return method_not_allowed();
-        }
-        let snap = cluster.state_snapshot().await;
-        return json_resp(StatusCode::OK, &snapshot_to_json(snap));
-    }
-
-    let body_bytes = match collect_bounded_body(req.into_body(), MAX_CONTROL_BODY_BYTES).await {
-        Ok(bytes) => bytes,
-        Err(err) => return err.into_response(),
-    };
-
-    if method != Method::POST {
-        return match path.as_str() {
-            "/v1/reset"
-            | "/v1/seed/user"
-            | "/v1/seed/channel"
-            | "/v1/seed/message"
-            | "/v1/seed/messages"
-            | "/v1/seed/file"
-            | "/v1/seed/forum_topics"
-            | "/v1/seed/participants"
-            | "/v1/seed/blocked_peer"
-            | "/v1/seed/auth_key"
-            | "/v1/auth_config"
-            | "/v1/faults/add"
-            | "/v1/faults/clear"
-            | "/v1/audit/clear"
-            | "/v1/sent/clear"
-            | "/v1/forwarded/clear"
-            | "/v1/uploaded/clear"
-            | "/v1/net/proxy"
-            | "/v1/net/ntp"
-            | "/v1/net/update" => method_not_allowed(),
-            _ => not_found(),
-        };
-    }
-
-    match path.as_str() {
-        "/v1/reset" => handle_reset(&body_bytes, &cluster).await,
-        "/v1/seed/user" => handle_seed_user(&body_bytes, &cluster).await,
-        "/v1/seed/channel" => handle_seed_channel(&body_bytes, &cluster).await,
-        "/v1/seed/message" => handle_seed_message(&body_bytes, &cluster).await,
-        "/v1/seed/messages" => handle_seed_messages(&body_bytes, &cluster).await,
-        "/v1/seed/file" => handle_seed_file(&body_bytes, &cluster).await,
-        "/v1/seed/forum_topics" => handle_seed_forum_topics(&body_bytes, &cluster).await,
-        "/v1/seed/participants" => handle_seed_participants(&body_bytes, &cluster).await,
-        "/v1/seed/blocked_peer" => handle_seed_blocked_peer(&body_bytes, &cluster).await,
-        "/v1/seed/auth_key" => handle_seed_auth_key(&body_bytes, &cluster).await,
-        "/v1/auth_config" => handle_auth_config(&body_bytes, &cluster).await,
-        "/v1/faults/add" => handle_faults_add(&body_bytes, &cluster).await,
-        "/v1/faults/clear" => handle_faults_clear(&body_bytes, &cluster).await,
+    let bytes = collect_bounded_body(body, MAX_CONTROL_BODY_BYTES).await?;
+    // Check the method only for a known route. Unknown paths always return 404.
+    let post_body = (parts.method == Method::POST)
+        .then_some(bytes)
+        .ok_or(ControlError::MethodNotAllowed);
+    match path {
+        "/v1/reset" => handle_reset(&post_body?, &cluster).await,
+        "/v1/seed/user" => handle_seed_user(&post_body?, &cluster).await,
+        "/v1/seed/channel" => handle_seed_channel(&post_body?, &cluster).await,
+        "/v1/seed/message" => handle_seed_message(&post_body?, &cluster).await,
+        "/v1/seed/messages" => handle_seed_messages(&post_body?, &cluster).await,
+        "/v1/seed/file" => handle_seed_file(&post_body?, &cluster).await,
+        "/v1/seed/forum_topics" => handle_seed_forum_topics(&post_body?, &cluster).await,
+        "/v1/seed/participants" => handle_seed_participants(&post_body?, &cluster).await,
+        "/v1/seed/blocked_peer" => handle_seed_blocked_peer(&post_body?, &cluster).await,
+        "/v1/seed/auth_key" => handle_seed_auth_key(&post_body?, &cluster).await,
+        "/v1/auth_config" => handle_auth_config(&post_body?, &cluster).await,
+        "/v1/faults/add" => handle_faults_add(&post_body?, &cluster).await,
+        "/v1/faults/clear" => handle_faults_clear(&post_body?, &cluster).await,
         "/v1/audit/clear" => {
+            post_body?;
             cluster.clear_audit_log().await;
-            json_resp(StatusCode::OK, &json!({ "ok": true }))
+            Ok(json!({ "ok": true }))
         }
-        "/v1/sent/clear" => handle_sent_clear(&body_bytes, &cluster).await,
+        "/v1/sent/clear" => handle_sent_clear(&post_body?, &cluster).await,
         "/v1/forwarded/clear" => {
+            post_body?;
             cluster.clear_forwarded().await;
-            json_resp(StatusCode::OK, &json!({ "ok": true }))
+            Ok(json!({ "ok": true }))
         }
         "/v1/uploaded/clear" => {
+            post_body?;
             cluster.clear_uploaded().await;
-            json_resp(StatusCode::OK, &json!({ "ok": true }))
+            Ok(json!({ "ok": true }))
         }
-        "/v1/net/proxy" => handle_net_proxy(&body_bytes, &net_registry).await,
-        "/v1/net/ntp" => handle_net_ntp(&body_bytes, &net_registry).await,
-        "/v1/net/update" => handle_net_update(&body_bytes, &net_registry).await,
-        _ => not_found(),
+        "/v1/net/proxy" => handle_net_proxy(&post_body?, &net_registry).await,
+        "/v1/net/ntp" => handle_net_ntp(&post_body?, &net_registry).await,
+        "/v1/net/update" => handle_net_update(&post_body?, &net_registry).await,
+        _ => Err(ControlError::NotFound),
     }
 }
 
@@ -252,22 +221,21 @@ pub(super) fn parse_optional_json<T: for<'de> Deserialize<'de> + Default>(
     if bytes.iter().all(|b| b.is_ascii_whitespace()) {
         return Ok(T::default());
     }
-    serde_json::from_slice(bytes).map_err(|e| format!("invalid JSON: {e}"))
+    parse_json(bytes)
 }
 
 pub(super) fn parse_json<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T, String> {
     serde_json::from_slice(bytes).map_err(|e| format!("invalid JSON: {e}"))
 }
 
-pub(super) fn parse_json_value_or_empty_obj(bytes: &[u8]) -> Result<Value, String> {
+pub(super) fn parse_json_object(bytes: &[u8]) -> Result<serde_json::Map<String, Value>, String> {
     if bytes.iter().all(|b| b.is_ascii_whitespace()) {
-        return Ok(Value::Object(serde_json::Map::new()));
+        return Ok(serde_json::Map::new());
     }
-    let val: Value = serde_json::from_slice(bytes).map_err(|e| format!("invalid JSON: {e}"))?;
-    if !val.is_object() {
-        return Err("expected JSON object".to_string());
+    match parse_json(bytes)? {
+        Value::Object(map) => Ok(map),
+        _ => Err("expected JSON object".into()),
     }
-    Ok(val)
 }
 
 pub(super) fn decode_fixed_bytes<const N: usize>(
@@ -283,57 +251,61 @@ pub(super) fn decode_fixed_bytes<const N: usize>(
     Ok(arr)
 }
 
-pub(super) fn json_resp(status: StatusCode, val: &Value) -> Response<Full<Bytes>> {
-    Response::builder()
-        .status(status)
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .body(Full::new(Bytes::from(val.to_string())))
-        .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())))
-}
-
-pub(super) fn bad_request(msg: String) -> Response<Full<Bytes>> {
-    json_resp(StatusCode::BAD_REQUEST, &json!({ "error": msg }))
-}
+type ControlResult = Result<Value, ControlError>;
 
 #[derive(Debug)]
-struct ControlBodyError {
-    status: StatusCode,
-    message: String,
+enum ControlError {
+    BadRequest(String),
+    MethodNotAllowed,
+    NotFound,
+    PayloadTooLarge(usize),
 }
 
-impl ControlBodyError {
-    fn into_response(self) -> Response<Full<Bytes>> {
-        json_resp(self.status, &json!({ "error": self.message }))
+impl From<String> for ControlError {
+    fn from(message: String) -> Self {
+        Self::BadRequest(message)
     }
 }
 
-pub(super) fn not_found() -> Response<Full<Bytes>> {
-    json_resp(StatusCode::NOT_FOUND, &json!({ "error": "not found" }))
+fn json_resp(reply: ControlResult) -> Response<Full<Bytes>> {
+    let (status, body) = match reply {
+        Ok(value) => (StatusCode::OK, value),
+        Err(ControlError::BadRequest(message)) => {
+            (StatusCode::BAD_REQUEST, json!({ "error": message }))
+        }
+        Err(ControlError::MethodNotAllowed) => (
+            StatusCode::METHOD_NOT_ALLOWED,
+            json!({ "error": "method not allowed" }),
+        ),
+        Err(ControlError::NotFound) => (StatusCode::NOT_FOUND, json!({ "error": "not found" })),
+        Err(ControlError::PayloadTooLarge(limit)) => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            json!({ "error": format!("request body exceeds {limit} bytes") }),
+        ),
+    };
+    let mut response = Response::new(Full::new(Bytes::from(body.to_string())));
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        http::header::CONTENT_TYPE,
+        http::HeaderValue::from_static("application/json"),
+    );
+    response
 }
 
-async fn collect_bounded_body<B>(body: B, max_bytes: usize) -> Result<Bytes, ControlBodyError>
+async fn collect_bounded_body<B>(body: B, max_bytes: usize) -> Result<Bytes, ControlError>
 where
     B: hyper::body::Body<Data = Bytes>,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     match Limited::new(body, max_bytes).collect().await {
         Ok(collected) => Ok(collected.to_bytes()),
-        Err(e) if e.downcast_ref::<LengthLimitError>().is_some() => Err(ControlBodyError {
-            status: StatusCode::PAYLOAD_TOO_LARGE,
-            message: format!("request body exceeds {max_bytes} bytes"),
-        }),
-        Err(e) => Err(ControlBodyError {
-            status: StatusCode::BAD_REQUEST,
-            message: format!("failed to read body: {e}"),
-        }),
+        Err(e) if e.downcast_ref::<LengthLimitError>().is_some() => {
+            Err(ControlError::PayloadTooLarge(max_bytes))
+        }
+        Err(e) => Err(ControlError::BadRequest(format!(
+            "failed to read body: {e}"
+        ))),
     }
-}
-
-pub(super) fn method_not_allowed() -> Response<Full<Bytes>> {
-    json_resp(
-        StatusCode::METHOD_NOT_ALLOWED,
-        &json!({ "error": "method not allowed" }),
-    )
 }
 
 #[cfg(test)]
@@ -342,7 +314,7 @@ mod tests {
 
     #[test]
     fn error_types_fit_within_clippy_result_large_err_budget() {
-        assert!(std::mem::size_of::<ControlBodyError>() <= 32);
+        assert!(std::mem::size_of::<ControlError>() <= 32);
     }
 
     #[tokio::test]
@@ -352,11 +324,10 @@ mod tests {
             .expect("within limit");
         assert_eq!(&ok[..], b"{}");
 
-        let err_resp = collect_bounded_body(Full::new(Bytes::from(vec![b'x'; 32])), 16)
+        let err = collect_bounded_body(Full::new(Bytes::from(vec![b'x'; 32])), 16)
             .await
-            .expect_err("exceeds limit")
-            .into_response();
-        assert_eq!(err_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+            .expect_err("exceeds limit");
+        assert_eq!(json_resp(Err(err)).status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 
     #[tokio::test]

@@ -1,6 +1,5 @@
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use grammers_tl_types::{self as tl, Cursor, Deserializable, Identifiable, Serializable};
@@ -21,7 +20,7 @@ pub(super) async fn try_dispatch_auth(
     auth_key_id: i64,
     req_msg_id: i64,
     takeout_id: Option<i64>,
-    shared: &Arc<MockClusterShared>,
+    shared: &MockClusterShared,
 ) -> Option<RpcDispatchOutcome> {
     let out = match cid {
         tl::functions::help::GetConfig::CONSTRUCTOR_ID => {
@@ -182,7 +181,7 @@ async fn handle_sign_in(
     req: tl::functions::auth::SignIn,
     auth_key_id: i64,
     req_msg_id: i64,
-    shared: &Arc<MockClusterShared>,
+    shared: &MockClusterShared,
 ) -> RpcDispatchOutcome {
     let auth_cfg = shared.auth_cfg.read().await.clone();
     if req.phone_code_hash != "mock_code_hash" {
@@ -203,10 +202,7 @@ async fn handle_sign_in(
     RpcDispatchOutcome::Reply(encode_rpc_result(req_msg_id, &auth.to_bytes()))
 }
 
-async fn handle_get_password(
-    req_msg_id: i64,
-    shared: &Arc<MockClusterShared>,
-) -> RpcDispatchOutcome {
+async fn handle_get_password(req_msg_id: i64, shared: &MockClusterShared) -> RpcDispatchOutcome {
     let auth_cfg = shared.auth_cfg.read().await.clone();
     let pwd = auth_cfg.srp_password.as_deref().unwrap_or(b"");
     let g_b = srp_compute_g_b(
@@ -247,7 +243,7 @@ async fn handle_check_password(
     req: tl::functions::auth::CheckPassword,
     auth_key_id: i64,
     req_msg_id: i64,
-    shared: &Arc<MockClusterShared>,
+    shared: &MockClusterShared,
 ) -> RpcDispatchOutcome {
     let auth_cfg = shared.auth_cfg.read().await.clone();
     let tl::enums::InputCheckPasswordSrp::Srp(srp) = req.password else {
@@ -288,7 +284,7 @@ async fn handle_export_login_token(
     dc_id: i32,
     auth_key_id: i64,
     req_msg_id: i64,
-    shared: &Arc<MockClusterShared>,
+    shared: &MockClusterShared,
 ) -> RpcDispatchOutcome {
     let auth_cfg = shared.auth_cfg.read().await.clone();
     let poll_idx = shared.qr_poll_counts.fetch_add(1, Ordering::AcqRel);
@@ -315,7 +311,7 @@ async fn handle_finish_takeout_session(
     auth_key_id: i64,
     takeout_id: Option<i64>,
     req_msg_id: i64,
-    shared: &Arc<MockClusterShared>,
+    shared: &MockClusterShared,
 ) -> RpcDispatchOutcome {
     if let Some(tid) = takeout_id {
         shared.active_takeouts.write().await.remove(&tid);
@@ -536,7 +532,7 @@ fn srp_verify_m1(
 }
 
 async fn finish_qr_login_token(
-    shared: &Arc<MockClusterShared>,
+    shared: &MockClusterShared,
     auth_cfg: &MockAuthConfig,
     auth_key_id: i64,
     req_msg_id: i64,

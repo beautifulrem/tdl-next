@@ -16,6 +16,8 @@ use tdl_testkit::{GenericFaultAction, GenericFaultRule, MockForumTopicSpec, Mock
 use tokio::io::AsyncWriteExt as _;
 use tokio::net::TcpStream;
 
+use crate::common::connect;
+
 fn client_encrypt_v2(
     auth_key: &AuthKey,
     salt: i64,
@@ -289,35 +291,20 @@ async fn generic_fault_fifo_pass_then_rules_and_clear_preserves_history() {
         .faults
         .update(|f| {
             f.generic_rules.push(GenericFaultRule {
-                rpc_name: "upload.getFile".to_string(),
                 dc_id: Some(1),
-                file_id: None,
-                participant_filter: None,
-                action: GenericFaultAction::Pass,
-                remaining: Some(1),
                 code: 0,
                 message: "first_pass".to_string(),
-                stall_ms: 0,
                 then_rules: vec![GenericFaultRule {
-                    rpc_name: "upload.getFile".to_string(),
                     dc_id: Some(1),
-                    file_id: None,
-                    participant_filter: None,
-                    action: GenericFaultAction::RpcError,
-                    remaining: Some(1),
-                    code: 420,
                     message: "FLOOD_WAIT_2".to_string(),
-                    stall_ms: 0,
-                    then_rules: Vec::new(),
+                    ..GenericFaultRule::new("upload.getFile", GenericFaultAction::RpcError)
                 }],
+                ..GenericFaultRule::new("upload.getFile", GenericFaultAction::Pass)
             });
         })
         .await;
 
-    let session = cluster.build_client_session();
-    let backend = GrammersBackend::connect(session, BackendConfig::default())
-        .await
-        .expect("connect");
+    let backend = connect(&cluster).await;
     let lease = backend.acquire_lane(1).await.expect("lease");
 
     // 1st call hits Pass -> succeeds AND enqueues FLOOD_WAIT_2
@@ -619,12 +606,7 @@ async fn cluster_reset_unwinds_delayed_upload_rpcs_and_clears_in_flight_metrics(
         })
         .await;
 
-    let session = cluster.build_client_session();
-    let backend = Arc::new(
-        GrammersBackend::connect(session, BackendConfig::default())
-            .await
-            .expect("connect"),
-    );
+    let backend = Arc::new(connect(&cluster).await);
     let lease = backend.acquire_lane(1).await.expect("acquire dc1 lane");
     let target_dc = if lease.is_media_only {
         &cluster.dc1_media

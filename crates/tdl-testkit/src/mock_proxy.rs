@@ -417,11 +417,7 @@ async fn handle_socks5(
         _ => return Err("bad atyp".into()),
     };
     let port = client.read_u16().await.map_err(|e| e.to_string())?;
-    let target = if host.contains(':') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    };
+    let target = tdl_protocol::format_authority(&host, port);
 
     let mut upstream = match TcpStream::connect(&target).await {
         Ok(s) => s,
@@ -581,11 +577,7 @@ where
             return Err(e);
         }
     };
-    let connect_addr = if host.contains(':') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    };
+    let connect_addr = tdl_protocol::format_authority(&host, port);
 
     let mut upstream = match TcpStream::connect(&connect_addr).await {
         Ok(s) => s,

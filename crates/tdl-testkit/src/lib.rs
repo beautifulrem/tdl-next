@@ -8,6 +8,7 @@ pub mod mock_dc;
 pub mod mock_ntp;
 pub mod mock_proxy;
 pub mod mock_update;
+pub mod mp4;
 
 pub use control_http::{ControlServer, ControlStartupInfo};
 pub use in_mem_backend::{

@@ -67,6 +67,30 @@ pub struct MockChannelSpec {
     pub photo_id: Option<(i64, i32)>,
 }
 
+impl MockChannelSpec {
+    pub fn broadcast(id: i64, access_hash: i64, title: &str, username: Option<&str>) -> Self {
+        Self {
+            id,
+            access_hash,
+            title: title.into(),
+            username: username.map(str::to_owned),
+            broadcast: true,
+            megagroup: false,
+            forum: false,
+            noforwards: false,
+            photo_id: None,
+        }
+    }
+
+    pub fn megagroup(id: i64, access_hash: i64, title: &str, username: Option<&str>) -> Self {
+        Self {
+            broadcast: false,
+            megagroup: true,
+            ..Self::broadcast(id, access_hash, title, username)
+        }
+    }
+}
+
 /// Parsed Telegram `MessageEntity` metadata captured in [`MockSentRecord`].
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MockSentEntity {
@@ -172,6 +196,26 @@ pub struct MockMessageSpec {
     pub file_id: i64,
     pub file_name: String,
     pub dc_id: i32,
+}
+
+impl MockMessageSpec {
+    pub fn new(peer_id: i64, id: i32, text: impl Into<String>) -> Self {
+        Self {
+            peer_id,
+            id,
+            text: text.into(),
+            grouped_id: None,
+            file_id: 0,
+            file_name: String::new(),
+            dc_id: 1,
+        }
+    }
+
+    pub fn with_file(mut self, id: i64, name: impl Into<String>) -> Self {
+        self.file_id = id;
+        self.file_name = name.into();
+        self
+    }
 }
 
 /// Synthetic auth / 2FA / QR / logout configuration for [`super::MockTelegramCluster`].

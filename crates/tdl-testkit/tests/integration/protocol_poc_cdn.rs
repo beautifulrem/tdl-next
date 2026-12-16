@@ -4,6 +4,23 @@ use tdl_protocol::{
 };
 use tdl_testkit::{MockChannelSpec, MockSocks5Proxy, MockTelegramCluster};
 
+use crate::common::connect;
+
+async fn redirect_for(
+    backend: &tdl_protocol::GrammersBackend,
+    location: &tdl_protocol::FileLocation,
+    limit: i32,
+) -> Box<tdl_protocol::CdnRedirectInfo> {
+    let lease = backend.acquire_lane(1).await.expect("master lane");
+    match backend
+        .get_file_chunk(&lease, location, 0, limit, false, true, None)
+        .await
+    {
+        Err(ProtocolError::CdnRedirect(redirect)) => redirect,
+        result => panic!("expected CDN redirect, got {result:?}"),
+    }
+}
+
 #[tokio::test]
 async fn poc_11_cdn_aes_ctr_file_hash_tamper_and_master_fallback() {
     let cluster = MockTelegramCluster::start().await;
@@ -17,20 +34,8 @@ async fn poc_11_cdn_aes_ctr_file_hash_tamper_and_master_fallback() {
         })
         .await;
 
-    let session = cluster.build_client_session();
-    let backend = tdl_protocol::GrammersBackend::connect(session, BackendConfig::default())
-        .await
-        .expect("connect");
-    let lease = backend.acquire_lane(1).await.expect("lane");
-
-    // 11a. Redirect from master DC
-    let err = backend
-        .get_file_chunk(&lease, &loc, 0, 524_288, false, true, None)
-        .await
-        .expect_err("expected CdnRedirect");
-    let ProtocolError::CdnRedirect(redirect) = err else {
-        panic!("expected CdnRedirect, got {err:?}");
-    };
+    let backend = connect(&cluster).await;
+    let redirect = redirect_for(&backend, &loc, 524_288).await;
     assert_eq!(redirect.dc_id, 203);
 
     // 11b. Download second half (offset 262_144 > 0 to prove non-zero iv[12..16] replacement!)
@@ -78,19 +83,8 @@ async fn poc_12_cdn_sub_block_and_straddling_verify_tamper_and_fallback() {
         })
         .await;
 
-    let session = cluster.build_client_session();
-    let backend = tdl_protocol::GrammersBackend::connect(session, BackendConfig::default())
-        .await
-        .expect("connect");
-    let lease = backend.acquire_lane(1).await.expect("lane");
-
-    let err = backend
-        .get_file_chunk(&lease, &loc, 0, 524_288, false, true, None)
-        .await
-        .expect_err("expected CdnRedirect");
-    let ProtocolError::CdnRedirect(redirect) = err else {
-        panic!("expected CdnRedirect, got {err:?}");
-    };
+    let backend = connect(&cluster).await;
+    let redirect = redirect_for(&backend, &loc, 524_288).await;
 
     // 12a. Sub-128 KiB (64 KiB) and boundary-straddling (offset=65_536, limit=131_072) succeed cleanly
     // without issuing redundant upload.getCdnFileHashes calls when redirect.file_hashes covers them.
@@ -190,10 +184,7 @@ async fn poc_13_set_proxy_updates_media_lane_pool_main_handle_for_foreign_dc() {
     let payload = MockTelegramCluster::deterministic_bytes(65_536, 0xdd);
     let loc = cluster.seed_file(13_001, payload.clone()).await;
 
-    let session = cluster.build_client_session();
-    let backend = tdl_protocol::GrammersBackend::connect(session, BackendConfig::default())
-        .await
-        .expect("connect direct");
+    let backend = connect(&cluster).await;
     let _cfg = backend
         .refresh_dc_config()
         .await
@@ -286,46 +277,41 @@ async fn poc_14_resolve_peer_channel_cache_and_upload_part_validation() {
         "cached channel peer should not call channels.getChannels"
     );
 
-    let lease = backend.acquire_lane(1).await.expect("upload lane");
+    let memory = tdl_testkit::InMemBackend::new(0);
+    for backend in [&memory as &dyn MediaPool, &backend] {
+        let lease = backend.acquire_lane(1).await.expect("upload lane");
 
-    let err_small = backend
-        .save_file_part(&lease, 9001, -1, vec![1u8; 1024])
-        .await
-        .expect_err("negative part_index must fail");
-    assert!(matches!(err_small, ProtocolError::InvalidChunkSpec(_)));
+        cluster.clear_audit_log().await;
+        for (part_index, size) in [(-1, 1024), (0, 0), (0, 524_289)] {
+            let err = backend
+                .save_file_part(&lease, 9001, part_index, vec![1; size])
+                .await
+                .expect_err("invalid small upload part");
+            assert!(matches!(err, ProtocolError::InvalidChunkSpec(_)));
+        }
 
-    let err_big_neg = backend
-        .save_big_file_part(&lease, 9002, -1, 2, vec![1u8; 4096])
-        .await
-        .expect_err("negative big part_index must fail");
-    assert!(matches!(err_big_neg, ProtocolError::InvalidChunkSpec(_)));
-
-    let err_big_zero_total = backend
-        .save_big_file_part(&lease, 9002, 0, 0, vec![1u8; 4096])
-        .await
-        .expect_err("zero total_parts must fail");
-    assert!(matches!(
-        err_big_zero_total,
-        ProtocolError::InvalidChunkSpec(_)
-    ));
-
-    let err_big_oob = backend
-        .save_big_file_part(&lease, 9002, 2, 2, vec![1u8; 4096])
-        .await
-        .expect_err("part_index >= total_parts must fail");
-    assert!(matches!(err_big_oob, ProtocolError::InvalidChunkSpec(_)));
-
-    cluster.clear_audit_log().await;
-    let bad_part = backend
-        .save_big_file_part(&lease, 9002, 0, 2, vec![1; 98_304])
-        .await
-        .expect_err("a non-final 96 KiB part cannot divide 512 KiB");
-    assert!(matches!(bad_part, ProtocolError::InvalidChunkSpec(_)));
-    assert!(cluster.audit_log().await.is_empty());
-    backend
-        .save_big_file_part(&lease, 9002, 1, 2, vec![1; 98_304])
-        .await
-        .expect("a final 96 KiB part is allowed");
+        // Out-of-range indices and non-final sizes that don't divide 512 KiB fail locally.
+        for (part_index, total_parts, size) in [
+            (-1, 2, 4096),
+            (0, 0, 4096),
+            (2, 2, 4096),
+            (0, 2, 98_304),
+            (0, 2, 0),
+        ] {
+            let err = backend
+                .save_big_file_part(&lease, 9002, part_index, total_parts, vec![1; size])
+                .await
+                .expect_err("invalid big upload part");
+            assert!(matches!(err, ProtocolError::InvalidChunkSpec(_)));
+        }
+        assert!(cluster.audit_log().await.is_empty());
+        backend
+            .save_big_file_part(&lease, 9002, 1, 2, vec![1; 98_304])
+            .await
+            .expect("a final 96 KiB part is allowed");
+    }
+    assert_eq!(memory.uploaded_parts(), 1);
+    assert_eq!(memory.uploaded_bytes(), 98_304);
 
     backend.shutdown().await;
 }
@@ -334,24 +320,9 @@ async fn poc_14_resolve_peer_channel_cache_and_upload_part_validation() {
 async fn resolve_peer_channel_id_fetches_and_caches_an_uncached_channel() {
     let cluster = MockTelegramCluster::start().await;
     cluster
-        .seed_channel(MockChannelSpec {
-            id: 777_001,
-            access_hash: 7_770,
-            title: "Probe".into(),
-            username: None,
-            broadcast: true,
-            megagroup: false,
-            forum: false,
-            noforwards: false,
-            photo_id: None,
-        })
+        .seed_channel(MockChannelSpec::broadcast(777_001, 7_770, "Probe", None))
         .await;
-    let backend = tdl_protocol::GrammersBackend::connect(
-        cluster.build_client_session(),
-        BackendConfig::default(),
-    )
-    .await
-    .expect("connect");
+    let backend = connect(&cluster).await;
     let get_channels_calls = || async {
         let audit = cluster.audit_log().await;
         audit
@@ -412,19 +383,8 @@ async fn poc_15_cdn_empty_and_block_aligned_truncation_fallback() {
         })
         .await;
 
-    let session = cluster.build_client_session();
-    let backend = tdl_protocol::GrammersBackend::connect(session, BackendConfig::default())
-        .await
-        .expect("connect");
-    let lease = backend.acquire_lane(1).await.expect("lane");
-
-    let err = backend
-        .get_file_chunk(&lease, &loc, 0, 262_144, false, true, None)
-        .await
-        .expect_err("expected CdnRedirect");
-    let ProtocolError::CdnRedirect(redirect) = err else {
-        panic!("expected CdnRedirect, got {err:?}");
-    };
+    let backend = connect(&cluster).await;
+    let redirect = redirect_for(&backend, &loc, 262_144).await;
     let mut redirect_no_fallback = (*redirect).clone();
     redirect_no_fallback.location = None;
 
@@ -501,13 +461,7 @@ async fn poc_15_cdn_empty_and_block_aligned_truncation_fallback() {
     assert!(past_eof.bytes.is_empty());
 
     // 15d. Legitimate non-128KiB-aligned final partial FileHash block (200_000 bytes) succeeds via CDN.
-    let odd_err = backend
-        .get_file_chunk(&lease, &odd_loc, 0, 262_144, false, true, None)
-        .await
-        .expect_err("expected CdnRedirect for odd file");
-    let ProtocolError::CdnRedirect(odd_redirect) = odd_err else {
-        panic!("expected CdnRedirect, got {odd_err:?}");
-    };
+    let odd_redirect = redirect_for(&backend, &odd_loc, 262_144).await;
     let mut odd_no_fallback = (*odd_redirect).clone();
     odd_no_fallback.location = None;
     let odd_chunk = backend
@@ -534,19 +488,8 @@ async fn poc_16_cdn_missing_hashes_empty_response_fallback() {
         })
         .await;
 
-    let session = cluster.build_client_session();
-    let backend = tdl_protocol::GrammersBackend::connect(session, BackendConfig::default())
-        .await
-        .expect("connect");
-    let lease = backend.acquire_lane(1).await.expect("lane");
-
-    let err = backend
-        .get_file_chunk(&lease, &loc, 0, 65_536, false, true, None)
-        .await
-        .expect_err("expected CdnRedirect");
-    let ProtocolError::CdnRedirect(redirect) = err else {
-        panic!("expected CdnRedirect, got {err:?}");
-    };
+    let backend = connect(&cluster).await;
+    let redirect = redirect_for(&backend, &loc, 65_536).await;
     assert!(
         redirect.file_hashes.is_empty(),
         "expected empty redirect.file_hashes"
@@ -611,25 +554,19 @@ async fn cdn_pooled_socket_timeout_evicts_and_forces_fresh_retry() {
         })
         .await;
 
+    // The initial connection also runs a key exchange. Allow for it on busy CI hosts.
+    let timeout = std::time::Duration::from_secs(2);
     let session = cluster.build_client_session();
     let backend = tdl_protocol::GrammersBackend::connect(
         session,
         BackendConfig {
-            reconnect_timeout: Some(std::time::Duration::from_millis(800)),
+            reconnect_timeout: Some(timeout),
             ..BackendConfig::default()
         },
     )
     .await
     .expect("connect");
-    let lease = backend.acquire_lane(1).await.expect("lane");
-
-    let err = backend
-        .get_file_chunk(&lease, &loc, 0, 524_288, false, true, None)
-        .await
-        .expect_err("expected CdnRedirect");
-    let ProtocolError::CdnRedirect(redirect) = err else {
-        panic!("expected CdnRedirect, got {err:?}");
-    };
+    let redirect = redirect_for(&backend, &loc, 524_288).await;
 
     // Concurrent CDN fetches place 2 reusable sockets into `cdn_senders`.
     let (c0, c1) = tokio::join!(
@@ -641,13 +578,15 @@ async fn cdn_pooled_socket_timeout_evicts_and_forces_fresh_retry() {
 
     let conns_before = cluster.dc203_cdn.metrics().await.total_connections;
 
-    // Stall the next CDN request past `reconnect_timeout` (800 ms).
-    // `try_cdn_fetch` pops 1 pooled socket, times out, evicts it, and sets `force_fresh = true`
-    // so the retry skips the 2nd pooled socket and opens a fresh `connect_with_auth` connection.
+    assert!(
+        conns_before >= 2,
+        "need a spare pooled socket to test forced reconnect"
+    );
+    // The retry must skip the spare pooled socket after the first one times out.
     cluster
         .faults
         .update(|f| {
-            f.stall_next_cdn_get_file = Some(std::time::Duration::from_millis(2000));
+            f.stall_next_cdn_get_file = Some(timeout * 2);
         })
         .await;
 

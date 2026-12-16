@@ -48,22 +48,18 @@ async fn wait_for_shutdown_signal() {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
-        let mut sigterm = signal(SignalKind::terminate()).ok();
-        let mut sigint = signal(SignalKind::interrupt()).ok();
-        match (sigterm.as_mut(), sigint.as_mut()) {
-            (Some(t), Some(i)) => {
-                tokio::select! {
-                    _ = t.recv() => {}
-                    _ = i.recv() => {}
-                }
+        match (
+            signal(SignalKind::terminate()),
+            signal(SignalKind::interrupt()),
+        ) {
+            (Ok(mut term), Ok(mut interrupt)) => tokio::select! {
+                _ = term.recv() => {}
+                _ = interrupt.recv() => {}
+            },
+            (Ok(mut listener), Err(_)) | (Err(_), Ok(mut listener)) => {
+                let _ = listener.recv().await;
             }
-            (Some(t), None) => {
-                let _ = t.recv().await;
-            }
-            (None, Some(i)) => {
-                let _ = i.recv().await;
-            }
-            (None, None) => {
+            (Err(_), Err(_)) => {
                 let _ = tokio::signal::ctrl_c().await;
             }
         }

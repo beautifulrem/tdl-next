@@ -1,4 +1,5 @@
 use super::*;
+use tdl_protocol::MediaPool;
 
 #[tokio::test]
 async fn seeded_messages_use_the_peer_kind_and_id() {

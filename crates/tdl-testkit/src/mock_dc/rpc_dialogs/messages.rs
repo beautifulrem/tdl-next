@@ -1,5 +1,4 @@
 use std::collections::HashSet;
-use std::sync::Arc;
 
 use grammers_tl_types::{self as tl, Serializable};
 use tdl_protocol::PeerIdKind;
@@ -49,7 +48,7 @@ pub(super) async fn handle_history_or_replies(
     limit: i32,
     max_id: i32,
     min_id: i32,
-    shared: &Arc<MockClusterShared>,
+    shared: &MockClusterShared,
 ) -> RpcDispatchOutcome {
     refresh_expired_file_refs(shared).await;
     let self_uid = shared.auth_cfg.read().await.user_id;
@@ -117,7 +116,7 @@ pub(super) async fn handle_history_or_replies(
 pub(super) async fn build_mock_messages(
     peer_id: Option<i64>,
     input_ids: &[tl::enums::InputMessage],
-    shared: &Arc<MockClusterShared>,
+    shared: &MockClusterShared,
 ) -> (
     Vec<tl::enums::Message>,
     Vec<tl::enums::Chat>,
@@ -193,7 +192,7 @@ async fn query_mock_history(
     limit: i32,
     max_id: i32,
     min_id: i32,
-    shared: &Arc<MockClusterShared>,
+    shared: &MockClusterShared,
 ) -> (
     Vec<tl::enums::Message>,
     usize,
@@ -347,7 +346,7 @@ fn build_mock_message_media(
 
 async fn render_mock_messages_with_peers(
     specs: &[SeededMessage],
-    shared: &Arc<MockClusterShared>,
+    shared: &MockClusterShared,
 ) -> (
     Vec<tl::enums::Message>,
     Vec<tl::enums::Chat>,

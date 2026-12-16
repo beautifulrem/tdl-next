@@ -3,7 +3,6 @@ mod messages;
 mod tl_builders;
 
 use std::collections::HashSet;
-use std::sync::Arc;
 
 use grammers_tl_types::{self as tl, Cursor, Identifiable, Serializable};
 
@@ -27,7 +26,7 @@ pub(super) async fn try_dispatch_dialogs(
     cur: &mut Cursor<'_>,
     auth_key_id: i64,
     req_msg_id: i64,
-    shared: &Arc<MockClusterShared>,
+    shared: &MockClusterShared,
 ) -> Option<RpcDispatchOutcome> {
     let out = match cid {
         tl::functions::contacts::ResolveUsername::CONSTRUCTOR_ID => {
@@ -183,7 +182,7 @@ pub(super) async fn try_dispatch_dialogs(
 async fn handle_resolve_username(
     username: &str,
     req_msg_id: i64,
-    shared: &Arc<MockClusterShared>,
+    shared: &MockClusterShared,
 ) -> RpcDispatchOutcome {
     let target = username.trim_start_matches('@').to_ascii_lowercase();
     let ch_map = shared.channels.read().await;
@@ -225,7 +224,7 @@ async fn handle_resolve_username(
 async fn handle_get_blocked(
     req: tl::functions::contacts::GetBlocked,
     req_msg_id: i64,
-    shared: &Arc<MockClusterShared>,
+    shared: &MockClusterShared,
 ) -> RpcDispatchOutcome {
     let list = shared.blocked_peers.read().await;
     let total = list.len();
@@ -267,7 +266,7 @@ async fn handle_get_blocked(
 async fn handle_get_full_channel(
     req: tl::functions::channels::GetFullChannel,
     req_msg_id: i64,
-    shared: &Arc<MockClusterShared>,
+    shared: &MockClusterShared,
 ) -> RpcDispatchOutcome {
     let ch_id = match req.channel {
         tl::enums::InputChannel::Channel(c) => c.channel_id,
@@ -370,7 +369,7 @@ async fn handle_get_full_channel(
 async fn handle_get_full_chat(
     req: tl::functions::messages::GetFullChat,
     req_msg_id: i64,
-    shared: &Arc<MockClusterShared>,
+    shared: &MockClusterShared,
 ) -> RpcDispatchOutcome {
     let chats_map = shared.chats.read().await;
     let Some(chat_spec) = chats_map.get(&req.chat_id) else {
@@ -460,7 +459,7 @@ async fn handle_get_users(
     req: tl::functions::users::GetUsers,
     auth_key_id: i64,
     req_msg_id: i64,
-    shared: &Arc<MockClusterShared>,
+    shared: &MockClusterShared,
 ) -> RpcDispatchOutcome {
     let users_map = shared.users.read().await;
     let bot_ids = shared.bot_user_ids.read().await;

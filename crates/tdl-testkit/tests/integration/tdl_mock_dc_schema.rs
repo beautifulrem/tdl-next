@@ -1,232 +1,239 @@
-use std::sync::Arc;
-
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::json;
 use tdl_protocol::{
-    BackendConfig, ChatBackend, FileLocation, GrammersBackend, HistoryQuery, MediaPool, OriginRef,
-    ParticipantFilter, PeerIdKind, PeerRefData, ProtocolError, TdlSession,
+    ChatBackend, FileLocation, GrammersBackend, HistoryQuery, MediaPool, OriginRef,
+    ParticipantFilter, PeerIdKind, PeerRefData, ProtocolError,
 };
 
-use crate::common::{http_request, spawn_mock_dc_control};
+use crate::common::{MockDcChildGuard, loc_file_ref, spawn_mock_dc_control};
 
-fn loc_file_ref(loc: &FileLocation) -> &[u8] {
-    match loc {
-        FileLocation::Document { file_reference, .. }
-        | FileLocation::Photo { file_reference, .. } => file_reference,
-        FileLocation::PeerPhoto { .. } => &[],
-    }
-}
-
-async fn connect_backend(ready: &serde_json::Value, control_url: &str) -> GrammersBackend {
-    let dc1_addr: std::net::SocketAddr = ready["dc1_endpoint"]
-        .as_str()
-        .expect("dc1_endpoint")
-        .parse()
-        .expect("dc1 addr");
-    let dc_pubkey_pem = ready["dc_pubkey_pem"]
-        .as_str()
-        .expect("dc_pubkey")
-        .to_string();
-    let cdn_pubkey_pem = ready["cdn_pubkey_pem"]
-        .as_str()
-        .expect("cdn_pubkey")
-        .to_string();
+async fn connect_backend(child: &MockDcChildGuard) -> GrammersBackend {
     // Register auth key across DCs so GrammersBackend can talk to DC 1, 2, 4
     let auth_key = [0x99u8; 256];
-    let (st, _) = http_request(
-        control_url,
-        "POST",
-        "/v1/seed/auth_key",
-        Some(&json!({
-            "auth_key_b64": STANDARD.encode(auth_key),
-            "authorized": true
-        })),
-    )
-    .await;
-    assert_eq!(st, 200);
-    let session = TdlSession::new(1);
-    session.clear_unauthed_default_endpoints();
-    session.set_dc_endpoint(1, dc1_addr, Some(auth_key), false, false);
-    let backend = GrammersBackend::connect(
-        Arc::new(session),
-        BackendConfig {
-            endpoint_override: Some((1, dc1_addr)),
-            test_dc_pubkey_pem: Some(dc_pubkey_pem),
-            test_cdn_pubkey_pem: Some(cdn_pubkey_pem),
-            ..BackendConfig::default()
-        },
-    )
-    .await
-    .expect("connect");
+    child
+        .post(
+            "/v1/seed/auth_key",
+            json!({
+                "auth_key_b64": STANDARD.encode(auth_key),
+                "authorized": true
+            }),
+        )
+        .await;
+    let backend = child.connect(Some(auth_key)).await;
     let _ = backend.refresh_dc_config().await.expect("refresh dc");
     backend
 }
 
 #[tokio::test]
 async fn mock_dc_control_auth_config_accepts_nested_self_user() {
-    let (mut child, ready) = spawn_mock_dc_control();
-    let control_url = ready["control_url"].as_str().expect("control_url");
-    let (st, _) = http_request(
-        control_url,
-        "POST",
-        "/v1/auth_config",
-        Some(&json!({
-            "self_user": {
-                "id": 7777,
-                "access_hash": 777_888,
-                "username": "custom_self",
-                "first_name": "Custom",
-                "last_name": "Self",
-                "phone": "19998887777"
-            }
-        })),
-    )
-    .await;
-    assert_eq!(st, 200);
-    let (st, state_su) = http_request(control_url, "GET", "/v1/state", None).await;
-    assert_eq!(st, 200);
+    let mut child = spawn_mock_dc_control().await;
+    child
+        .post(
+            "/v1/auth_config",
+            json!({
+                "self_user": {
+                    "id": 7777,
+                    "access_hash": 777_888,
+                    "username": "custom_self",
+                    "first_name": "Custom",
+                    "last_name": "Self",
+                    "phone": "19998887777"
+                }
+            }),
+        )
+        .await;
+    let state_su = child.state().await;
     assert_eq!(state_su["self_user"]["id"], json!(7777));
     assert_eq!(state_su["self_user"]["username"], json!("custom_self"));
     assert_eq!(state_su["self_user"]["phone"], json!("19998887777"));
     child.shutdown_graceful().await;
 }
 
-#[tokio::test]
-async fn mock_dc_control_typed_history_file_refresh_and_participant_filters() {
-    let (mut child, ready) = spawn_mock_dc_control();
-    let control_url = ready["control_url"].as_str().expect("control_url");
-    // /v1/seed/participants accepts mock_dc_client.py shape (user objects + multi-bucket)
-    let (st, _) = http_request(
-        control_url,
-        "POST",
-        "/v1/seed/channel",
-        Some(&json!({
-            "id": 3001,
-            "access_hash": 300_111,
-            "title": "Py Compat Chan",
-            "username": "pycompat",
-            "megagroup": true,
-            "broadcast": false
-        })),
-    )
-    .await;
-    assert_eq!(st, 200);
-    let (st, _) = http_request(
-        control_url,
-        "POST",
-        "/v1/seed/participants",
-        Some(&json!({
-            "channel_id": 3001,
-            "participants": [
-                {
-                    "id": 3101,
-                    "access_hash": 31010,
-                    "first_name": "Alice",
-                    "last_name": "Py",
-                    "username": "alice_py",
-                    "phone": "10001",
-                    "is_self": false,
-                    "is_bot": false
-                },
-                {
-                    "id": 3102,
-                    "access_hash": 31020,
-                    "first_name": "Bot",
-                    "last_name": "Py",
-                    "username": "bot_py",
-                    "phone": "10002",
-                    "is_self": false,
-                    "is_bot": true
-                }
-            ],
-            "admins": [{"id": 3101}],
-            "kicked": [],
-            "banned": [],
-            "bots": [{"id": 3102}]
-        })),
-    )
-    .await;
-    assert_eq!(st, 200);
+async fn seed_channel(child: &MockDcChildGuard) -> PeerRefData {
+    child
+        .post(
+            "/v1/seed/channel",
+            json!({
+                "id": 3001,
+                "access_hash": 300_111,
+                "title": "Py Compat Chan",
+                "username": "pycompat",
+                "megagroup": true,
+                "broadcast": false
+            }),
+        )
+        .await;
+    PeerRefData {
+        id: 3001,
+        kind: PeerIdKind::Channel,
+        access_hash: Some(300_111),
+    }
+}
 
+#[tokio::test]
+async fn mock_dc_control_participant_filters_apply_to_the_selected_bucket_once() {
+    let mut child = spawn_mock_dc_control().await;
+    let chan_peer = seed_channel(&child).await;
+    // /v1/seed/participants accepts mock_dc_client.py shape (user objects + multi-bucket)
+    child
+        .post(
+            "/v1/seed/participants",
+            json!({
+                "channel_id": 3001,
+                "participants": [
+                    {
+                        "id": 3101,
+                        "access_hash": 31010,
+                        "first_name": "Alice",
+                        "last_name": "Py",
+                        "username": "alice_py",
+                        "phone": "10001",
+                        "is_self": false,
+                        "is_bot": false
+                    },
+                    {
+                        "id": 3102,
+                        "access_hash": 31020,
+                        "first_name": "Bot",
+                        "last_name": "Py",
+                        "username": "bot_py",
+                        "phone": "10002",
+                        "is_self": false,
+                        "is_bot": true
+                    }
+                ],
+                "admins": [{"id": 3101}],
+                "kicked": [],
+                "banned": [],
+                "bots": [{"id": 3102}]
+            }),
+        )
+        .await;
+    // Add participant_filters including 0x0656ac47 alias for search
+    child
+        .post(
+            "/v1/faults/add",
+            json!({
+                "rpc_name": "channels.getParticipants",
+                "action": "RpcError",
+                "code": 403,
+                "message": "CHAT_ADMIN_REQUIRED",
+                "remaining": 1,
+                "participant_filters": ["admins", 0x0656_ac47]
+            }),
+        )
+        .await;
+    let backend = connect_backend(&child).await;
+    // Verify participant_filters 0x0656ac47 alias blocked Search once, and Bots bucket still works
+    let search_err = backend
+        .list_participants(
+            &chan_peer,
+            ParticipantFilter::Search {
+                query: "alice".to_string(),
+            },
+        )
+        .await
+        .expect_err("0x0656ac47 search blocked");
+    assert!(matches!(search_err, ProtocolError::PermissionDenied(_)));
+    let bots = backend
+        .list_participants(&chan_peer, ParticipantFilter::Bots)
+        .await
+        .expect("bots participants");
+    assert_eq!(bots.len(), 1);
+    assert_eq!(bots[0].id, 3102);
+    let users = backend
+        .list_participants(
+            &chan_peer,
+            ParticipantFilter::Search {
+                query: "alice".into(),
+            },
+        )
+        .await
+        .expect("one-shot fault consumed");
+    assert_eq!(users.len(), 1);
+    assert_eq!(users[0].id, 3101);
+    backend.shutdown().await;
+    child.shutdown_graceful().await;
+}
+
+async fn seed_expired_photo(child: &MockDcChildGuard) -> Vec<u8> {
     // /v1/seed/file accepts Python field names (file_reference_b64, refreshed_reference_b64, cdn_file_token_b64)
     let file_bytes_expired = vec![0x4au8; 8192];
-    let (st, _) = http_request(
-        control_url,
-        "POST",
-        "/v1/seed/file",
-        Some(&json!({
-            "file_id": 40_101,
-            "dc_id": 1,
-            "data_b64": STANDARD.encode(&file_bytes_expired),
-            "file_reference_b64": STANDARD.encode(b"ref_v1"),
-            "refreshed_reference_b64": STANDARD.encode(b"ref_v2"),
-            "ref_expired": true,
-            "cdn_enabled": false,
-            "cdn_file_token_b64": STANDARD.encode(b"py_cdn_tok")
-        })),
-    )
-    .await;
-    assert_eq!(st, 200);
-    let (st, _) = http_request(
-        control_url,
-        "POST",
-        "/v1/seed/file",
-        Some(&json!({
-            "file_id": 40_101,
-            "unknown_seed_field": true
-        })),
-    )
-    .await;
-    assert_eq!(
-        st, 400,
-        "unknown /v1/seed/file field must fail fast with 400"
-    );
+    child
+        .post(
+            "/v1/seed/file",
+            json!({
+                "file_id": 40_101,
+                "dc_id": 1,
+                "data_b64": STANDARD.encode(&file_bytes_expired),
+                "file_reference_b64": STANDARD.encode(b"ref_v1"),
+                "refreshed_reference_b64": STANDARD.encode(b"ref_v2"),
+                "ref_expired": true,
+                "cdn_enabled": false,
+                "cdn_file_token_b64": STANDARD.encode(b"py_cdn_tok")
+            }),
+        )
+        .await;
+    child
+        .request(
+            "POST",
+            "/v1/seed/file",
+            Some(&json!({
+                "file_id": 40_101,
+                "unknown_seed_field": true
+            })),
+            400,
+        )
+        .await;
 
     // /v1/seed/message accepts peer_channel_id / peer_user_id + media_kind + forum_topic, rejects missing all peers
-    let (st, _) = http_request(
-        control_url,
-        "POST",
-        "/v1/seed/message",
-        Some(&json!({
-            "id": 50,
-            "peer_channel_id": 3001,
-            "peer_user_id": null,
-            "date": 1_700_000_500,
-            "text": "photo msg",
-            "file_id": 40_101,
-            "file_name": "photo.jpg",
-            "dc_id": 1,
-            "mime_type": "image/jpeg",
-            "media_kind": "photo",
-            "forum_topic": true
-        })),
-    )
-    .await;
-    assert_eq!(st, 200);
+    child
+        .post(
+            "/v1/seed/message",
+            json!({
+                "id": 50,
+                "peer_channel_id": 3001,
+                "peer_user_id": null,
+                "date": 1_700_000_500,
+                "text": "photo msg",
+                "file_id": 40_101,
+                "file_name": "photo.jpg",
+                "dc_id": 1,
+                "mime_type": "image/jpeg",
+                "media_kind": "photo",
+                "forum_topic": true
+            }),
+        )
+        .await;
+    file_bytes_expired
+}
 
-    let (st, _) = http_request(
-        control_url,
-        "POST",
-        "/v1/seed/message",
-        Some(&json!({
-            "id": 51,
-            "peer_channel_id": null,
-            "peer_user_id": 3101,
-            "text": "dm msg"
-        })),
-    )
-    .await;
-    assert_eq!(st, 200);
+#[tokio::test]
+async fn mock_dc_control_typed_history_replacement_preserves_channel_media_and_refresh() {
+    let mut child = spawn_mock_dc_control().await;
+    let chan_peer = seed_channel(&child).await;
+    let file_bytes_expired = seed_expired_photo(&child).await;
+    child
+        .post(
+            "/v1/seed/message",
+            json!({
+                "id": 51,
+                "peer_channel_id": null,
+                "peer_user_id": 3101,
+                "text": "dm msg"
+            }),
+        )
+        .await;
 
-    let (st, _) = http_request(
-        control_url,
-        "POST",
-        "/v1/seed/message",
-        Some(&json!({"id": 52, "text": "missing peer"})),
-    )
-    .await;
-    assert_eq!(st, 400);
+    child
+        .request(
+            "POST",
+            "/v1/seed/message",
+            Some(&json!({"id": 52, "text": "missing peer"})),
+            400,
+        )
+        .await;
 
     // A private message can share both numeric IDs with a channel post.
     for (route, payload) in [
@@ -243,26 +250,9 @@ async fn mock_dc_control_typed_history_file_refresh_and_participant_filters() {
             json!({"id": 53, "peer_chat_id": 3001, "text": "group"}),
         ),
     ] {
-        let (status, _) = http_request(control_url, "POST", route, Some(&payload)).await;
-        assert_eq!(status, 200);
+        child.post(route, payload).await;
     }
-    // Add participant_filters including 0x0656ac47 alias for search
-    let (st, _) = http_request(
-        control_url,
-        "POST",
-        "/v1/faults/add",
-        Some(&json!({
-            "rpc_name": "channels.getParticipants",
-            "action": "RpcError",
-            "code": 403,
-            "message": "CHAT_ADMIN_REQUIRED",
-            "remaining": 1,
-            "participant_filters": ["admins", 0x0656_ac47]
-        })),
-    )
-    .await;
-    assert_eq!(st, 200);
-    let backend = connect_backend(&ready, control_url).await;
+    let backend = connect_backend(&child).await;
     for (kind, id, expected) in [
         (PeerIdKind::User, 50, "same ID"),
         (PeerIdKind::Chat, 53, "group"),
@@ -304,9 +294,9 @@ async fn mock_dc_control_typed_history_file_refresh_and_participant_filters() {
             400,
         ),
     ] {
-        let (actual, _) =
-            http_request(control_url, "POST", "/v1/seed/messages", Some(&batch)).await;
-        assert_eq!(actual, status);
+        child
+            .request("POST", "/v1/seed/messages", Some(&batch), status)
+            .await;
         let rows = backend
             .get_history(&private, HistoryQuery::default())
             .await
@@ -314,14 +304,12 @@ async fn mock_dc_control_typed_history_file_refresh_and_participant_filters() {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].text, "replacement");
     }
-    let (status, _) = http_request(
-        control_url,
-        "POST",
-        "/v1/seed/messages",
-        Some(&json!({"peer_user_id":3001,"messages":[]})),
-    )
-    .await;
-    assert_eq!(status, 200);
+    child
+        .post(
+            "/v1/seed/messages",
+            json!({"peer_user_id":3001,"messages":[]}),
+        )
+        .await;
     assert!(
         backend
             .get_history(&private, HistoryQuery::default())
@@ -331,11 +319,6 @@ async fn mock_dc_control_typed_history_file_refresh_and_participant_filters() {
     );
 
     // Verify media_kind: "photo" + ref_expired persistence on initial get_history
-    let chan_peer = PeerRefData {
-        id: 3001,
-        kind: PeerIdKind::Channel,
-        access_hash: Some(300_111),
-    };
     let hist = backend
         .get_history(&chan_peer, HistoryQuery::default())
         .await
@@ -373,128 +356,119 @@ async fn mock_dc_control_typed_history_file_refresh_and_participant_filters() {
         .await
         .expect("download ref_v2");
     assert_eq!(chunk.bytes, file_bytes_expired);
-
-    // Verify participant_filters 0x0656ac47 alias blocked Search once, and Bots bucket still works
-    let search_err = backend
-        .list_participants(
-            &chan_peer,
-            ParticipantFilter::Search {
-                query: "alice".to_string(),
-            },
-        )
-        .await
-        .expect_err("0x0656ac47 search blocked");
-    assert!(matches!(search_err, ProtocolError::PermissionDenied(_)));
-    let bots = backend
-        .list_participants(&chan_peer, ParticipantFilter::Bots)
-        .await
-        .expect("bots participants");
-    assert_eq!(bots.len(), 1);
-    assert_eq!(bots[0].id, 3102);
     backend.shutdown().await;
     child.shutdown_graceful().await;
 }
 
 #[tokio::test]
 async fn mock_dc_control_scopes_fault_counts_and_migrations_by_file() {
-    let (mut child, ready) = spawn_mock_dc_control();
-    let control_url = ready["control_url"].as_str().expect("control_url");
-    // /v1/faults/add validation + PascalCase + remaining:2 then_rules + file_id + FILE_MIGRATE_4
-    for bad_rem in [json!(-1), json!(0), json!(1.5), json!("bad")] {
-        let (st, _) = http_request(
-            control_url,
+    let mut child = spawn_mock_dc_control().await;
+    for mut input in [
+        json!({"remaining": -1}),
+        json!({"remaining": 0}),
+        json!({"remaining": 1.5}),
+        json!({"remaining": "bad"}),
+        json!({"dc_id": 4_294_967_297_i64}),
+        json!({"file_id": "not a number"}),
+        json!({"error_code": 4_294_967_599_i64}),
+        json!({"action": "unsupported"}),
+        json!({"then_rules": 5}),
+        json!({"participant_filters": [0x1_0656_ac47_i64]}),
+        json!({"then_rules": [{"rpc_name": "upload.getFile", "dc_id": 1.5}]}),
+    ] {
+        input["rpc_name"] = json!("help.getConfig");
+        input["message"] = json!("INVALID_TEST_RULE");
+        child
+            .request("POST", "/v1/faults/add", Some(&input), 400)
+            .await;
+    }
+    child
+        .request(
             "POST",
             "/v1/faults/add",
-            Some(&json!({
-                "rpc_name": "help.getConfig",
-                "action": "RpcError",
-                "code": 500,
-                "message": "BAD_REM",
-                "remaining": bad_rem
-            })),
+            Some(&json!({"unknown_fault_patch_key": true})),
+            400,
         )
         .await;
-        assert_eq!(st, 400, "remaining={bad_rem} must be rejected with 400");
+
+    // Reject malformed file fields before publishing any part of the seed.
+    for field in [
+        "data_b64",
+        "cdn_iv_b64",
+        "cdn_key_b64",
+        "cdn_file_token_b64",
+        "file_reference_b64",
+        "refreshed_reference_b64",
+    ] {
+        let mut input = json!({"file_id": 40_201});
+        input[field] = json!("!");
+        child
+            .request("POST", "/v1/seed/file", Some(&input), 400)
+            .await;
     }
-    let (st, _) = http_request(
-        control_url,
-        "POST",
-        "/v1/faults/add",
-        Some(&json!({"unknown_fault_patch_key": true})),
-    )
-    .await;
-    assert_eq!(st, 400, "unknown fault patch key must fail fast with 400");
 
     // Seed file 40201 on DC 2 and file 40202 on DC 1 to test file_id scoping + FILE_MIGRATE_4
     let dc2_bytes = vec![0x7bu8; 4096];
     let dc1_bytes = vec![0x8cu8; 4096];
-    let (st, _) = http_request(
-        control_url,
-        "POST",
-        "/v1/seed/file",
-        Some(&json!({
-            "file_id": 40_201,
-            "dc_id": 2,
-            "data_b64": STANDARD.encode(&dc2_bytes),
-            "file_reference_b64": STANDARD.encode(b"ok_ref")
-        })),
-    )
-    .await;
-    assert_eq!(st, 200);
-    let (st, _) = http_request(
-        control_url,
-        "POST",
-        "/v1/seed/file",
-        Some(&json!({
-            "file_id": 40_202,
-            "dc_id": 1,
-            "data_b64": STANDARD.encode(&dc1_bytes),
-            "file_reference_b64": STANDARD.encode(b"ok_ref")
-        })),
-    )
-    .await;
-    assert_eq!(st, 200);
-    // Add PascalCase Pass(remaining=2) -> then_rules RpcError(FLOOD_WAIT_2, remaining=1) scoped to file_id=40202
-    let (st, _) = http_request(
-        control_url,
-        "POST",
-        "/v1/faults/add",
-        Some(&json!({
-            "rpc_name": "upload.getFile",
-            "action": "Pass",
-            "remaining": 2,
-            "file_id": 40_202,
-            "message": "pass_2",
-            "then_rules": [{
-                "rpc_name": "upload.getFile",
-                "action": "RpcError",
-                "code": 420,
+    child
+        .post(
+            "/v1/seed/file",
+            json!({
+                "file_id": 40_201,
+                "dc_id": 2,
+                "data_b64": STANDARD.encode(&dc2_bytes),
+                "file_reference_b64": STANDARD.encode(b"ok_ref")
+            }),
+        )
+        .await;
+    child
+        .post(
+            "/v1/seed/file",
+            json!({
                 "file_id": 40_202,
-                "message": "FLOOD_WAIT_2",
-                "remaining": 1
-            }]
-        })),
-    )
-    .await;
-    assert_eq!(st, 200);
+                "dc_id": 1,
+                "data_b64": STANDARD.encode(&dc1_bytes),
+                "file_reference_b64": STANDARD.encode(b"ok_ref")
+            }),
+        )
+        .await;
+    // Add PascalCase Pass(remaining=2) -> then_rules RpcError(FLOOD_WAIT_2, remaining=1) scoped to file_id=40202
+    child
+        .post(
+            "/v1/faults/add",
+            json!({
+                "rpc_name": "upload.getFile",
+                "action": "Pass",
+                "remaining": 2,
+                "file_id": 40_202,
+                "message": "pass_2",
+                "then_rules": [{
+                    "rpc_name": "upload.getFile",
+                    "action": "RpcError",
+                    "code": 420,
+                    "file_id": 40_202,
+                    "message": "FLOOD_WAIT_2",
+                    "remaining": 1
+                }]
+            }),
+        )
+        .await;
 
     // Add file_id-scoped FILE_MIGRATE_4 on file 40201 (PascalCase RpcError)
-    let (st, _) = http_request(
-        control_url,
-        "POST",
-        "/v1/faults/add",
-        Some(&json!({
-            "rpc_name": "upload.getFile",
-            "action": "RpcError",
-            "code": 303,
-            "message": "FILE_MIGRATE_4",
-            "remaining": 1,
-            "file_id": 40_201
-        })),
-    )
-    .await;
-    assert_eq!(st, 200);
-    let backend = connect_backend(&ready, control_url).await;
+    child
+        .post(
+            "/v1/faults/add",
+            json!({
+                "rpc_name": "upload.getFile",
+                "action": "RpcError",
+                "code": 303,
+                "message": "FILE_MIGRATE_4",
+                "remaining": 1,
+                "file_id": 40_201
+            }),
+        )
+        .await;
+    let backend = connect_backend(&child).await;
     let dc1_lease = backend.acquire_lane(1).await.expect("dc1 lease");
     // Verify file_id=40202 on DC 1 does NOT trigger 40201's FILE_MIGRATE_4,
     // and exercises remaining=2 Pass -> then_rules FLOOD_WAIT_2 non-duplication
@@ -554,8 +528,7 @@ async fn mock_dc_control_scopes_fault_counts_and_migrations_by_file() {
         .expect("DC 4 must serve migrated file 40201 without bouncing back to DC 2");
     assert_eq!(migrated_chunk.bytes, dc2_bytes);
 
-    let (st, final_state) = http_request(control_url, "GET", "/v1/state", None).await;
-    assert_eq!(st, 200);
+    let final_state = child.state().await;
     let hist: Vec<String> = serde_json::from_value(final_state["triggered_history"].clone())
         .expect("triggered_history array");
     assert_eq!(
@@ -572,72 +545,45 @@ async fn mock_dc_control_scopes_fault_counts_and_migrations_by_file() {
 
 #[tokio::test]
 async fn mock_dc_control_network_endpoints_start_and_stop() {
-    let (mut child, ready) = spawn_mock_dc_control();
-    let control_url = ready["control_url"].as_str().expect("control_url");
-    let (st, socks_start) = http_request(
-        control_url,
-        "POST",
-        "/v1/net/proxy",
-        Some(&json!({
-            "action": "start",
-            "kind": "socks5",
-            "username": "u1",
-            "password": "p1"
-        })),
-    )
-    .await;
-    assert_eq!(st, 200);
+    let mut child = spawn_mock_dc_control().await;
+    let socks_start = child
+        .post(
+            "/v1/net/proxy",
+            json!({
+                "action": "start",
+                "kind": "socks5",
+                "username": "u1",
+                "password": "p1"
+            }),
+        )
+        .await;
     let socks_id = socks_start["id"].as_u64().expect("socks id");
     assert!(socks_start["port"].as_u64().unwrap_or(0) > 0);
-    let (st, _) = http_request(
-        control_url,
-        "POST",
-        "/v1/net/proxy",
-        Some(&json!({"action": "stop", "id": socks_id})),
-    )
-    .await;
-    assert_eq!(st, 200);
 
-    let (st, ntp_start) = http_request(
-        control_url,
-        "POST",
-        "/v1/net/ntp",
-        Some(&json!({"action": "start", "skew_ms": 120_000})),
-    )
-    .await;
-    assert_eq!(st, 200);
+    let ntp_start = child
+        .post(
+            "/v1/net/ntp",
+            json!({"action": "start", "skew_ms": 120_000}),
+        )
+        .await;
     let ntp_id = ntp_start["id"].as_u64().expect("ntp id");
-    let (st, ntp_state) = http_request(
-        control_url,
-        "POST",
-        "/v1/net/ntp",
-        Some(&json!({"action": "state", "id": ntp_id})),
-    )
-    .await;
-    assert_eq!(st, 200);
+    let ntp_state = child
+        .post("/v1/net/ntp", json!({"action": "state", "id": ntp_id}))
+        .await;
     assert_eq!(ntp_state["requests_received"], json!(0));
-    let (st, _) = http_request(
-        control_url,
-        "POST",
-        "/v1/net/ntp",
-        Some(&json!({"action": "stop", "id": ntp_id})),
-    )
-    .await;
-    assert_eq!(st, 200);
 
-    let (st, upd_start) = http_request(
-        control_url,
-        "POST",
-        "/v1/net/update",
-        Some(&json!({
-            "action": "start",
-            "tls": true,
-            "tag_name": "v2.0.0",
-            "include_signature": true
-        })),
-    )
-    .await;
-    assert_eq!(st, 200);
+    let upd_start = child
+        .post(
+            "/v1/net/update",
+            json!({
+                "action": "start",
+                "tls": true,
+                "tag_name": "v2.0.0",
+                "include_signature": true,
+                "tamper_archive": null
+            }),
+        )
+        .await;
     let upd_id = upd_start["id"].as_u64().expect("upd id");
     assert!(
         upd_start["ca_cert_pem"]
@@ -649,13 +595,24 @@ async fn mock_dc_control_network_endpoints_start_and_stop() {
             .as_str()
             .is_some_and(|s| s.contains("BEGIN PUBLIC KEY"))
     );
-    let (st, _) = http_request(
-        control_url,
-        "POST",
-        "/v1/net/update",
-        Some(&json!({"action": "stop", "id": upd_id})),
-    )
-    .await;
-    assert_eq!(st, 200);
+    for (path, id) in [
+        ("/v1/net/proxy", socks_id),
+        ("/v1/net/ntp", ntp_id),
+        ("/v1/net/update", upd_id),
+    ] {
+        let state = json!({"action": "state", "id": id});
+        assert_eq!(child.post(path, state.clone()).await["id"], id);
+        for _ in 0..2 {
+            let reply = child.post(path, json!({"action": "stop", "id": id})).await;
+            assert_eq!(reply, json!({"ok": true}));
+        }
+        child.request("POST", path, Some(&state), 404).await;
+        for invalid in [
+            json!({"action":"stop"}),
+            json!({"action":"state","id":"oops"}),
+        ] {
+            child.request("POST", path, Some(&invalid), 400).await;
+        }
+    }
     child.shutdown_graceful().await;
 }

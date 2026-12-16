@@ -1,13 +1,10 @@
 use grammers_tl_types::{self as tl, Identifiable};
-use http::{Response, StatusCode};
-use http_body_util::Full;
-use hyper::body::Bytes;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::mock_dc::{GenericFaultAction, GenericFaultRule, MockTelegramCluster};
 
-use super::{bad_request, json_resp, parse_json_value_or_empty_obj, parse_optional_json};
+use super::{ControlError::BadRequest, ControlResult, parse_json_object, parse_optional_json};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -18,28 +15,16 @@ struct FaultPatchRequest {
 pub(super) async fn handle_faults_add(
     bytes: &[u8],
     cluster: &MockTelegramCluster,
-) -> Response<Full<Bytes>> {
-    let obj = match parse_json_value_or_empty_obj(bytes) {
-        Ok(v) => v,
-        Err(e) => return bad_request(e),
-    };
-    let Some(map) = obj.as_object() else {
-        return bad_request("expected JSON object".to_string());
-    };
-
-    if map.contains_key("rpc_name") {
-        let rule = match parse_generic_rule(&obj) {
-            Ok(r) => r,
-            Err(e) => return bad_request(e),
-        };
-        push_generic_rule(cluster, rule).await;
-        return json_resp(StatusCode::OK, &json!({ "ok": true }));
+) -> ControlResult {
+    let obj = Value::Object(parse_json_object(bytes)?);
+    if obj.get("rpc_name").is_some() {
+        let rule = parse_generic_rule(&obj)?;
+        cluster.faults.update(|f| f.generic_rules.push(rule)).await;
+        return Ok(json!({ "ok": true }));
     }
 
-    let patch: FaultPatchRequest = match serde_json::from_value(obj) {
-        Ok(p) => p,
-        Err(e) => return bad_request(format!("invalid fault patch: {e}")),
-    };
+    let patch: FaultPatchRequest =
+        serde_json::from_value(obj).map_err(|e| format!("invalid fault patch: {e}"))?;
 
     cluster
         .faults
@@ -48,106 +33,57 @@ pub(super) async fn handle_faults_add(
         })
         .await;
 
-    json_resp(StatusCode::OK, &json!({ "ok": true }))
-}
-
-async fn push_generic_rule(cluster: &MockTelegramCluster, rule: GenericFaultRule) {
-    cluster
-        .faults
-        .update(|f| {
-            f.generic_rules.push(rule);
-        })
-        .await;
-}
-
-fn parse_positive_remaining(val: Option<&Value>) -> Result<Option<usize>, String> {
-    match val {
-        None => Ok(Some(1)),
-        Some(Value::Null) => Ok(None),
-        Some(v) => {
-            let n = v.as_u64().ok_or_else(|| {
-                format!("invalid remaining value: expected positive integer or null, got {v}")
-            })?;
-            if n == 0 {
-                return Err("invalid remaining value: must be >= 1 or null".to_string());
-            }
-            Ok(Some(n as usize))
-        }
-    }
-}
-
-fn parse_optional_file_id(val: Option<&Value>) -> Result<Option<i64>, String> {
-    match val {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) => v
-            .as_i64()
-            .map(Some)
-            .ok_or_else(|| format!("invalid file_id: expected integer or null, got {v}")),
-    }
+    Ok(json!({ "ok": true }))
 }
 
 fn parse_generic_rule(val: &Value) -> Result<GenericFaultRule, String> {
     let Some(map) = val.as_object() else {
         return Err("rule must be a JSON object".to_string());
     };
-    let rpc_name = map
-        .get("rpc_name")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "missing rpc_name".to_string())?
-        .to_string();
-    let action_str = map
-        .get("action")
-        .and_then(Value::as_str)
-        .unwrap_or("rpc_error");
-    let action = match action_str {
-        "rpc_error" | "RpcError" => GenericFaultAction::RpcError,
-        "tcp_reset" | "TcpReset" => GenericFaultAction::TcpReset,
-        "stall" | "Stall" => GenericFaultAction::Stall,
-        "cdn_reupload_needed" | "CdnReuploadNeeded" => GenericFaultAction::CdnReuploadNeeded,
-        "pass" | "Pass" => GenericFaultAction::Pass,
-        other => return Err(format!("unknown action: {other}")),
-    };
-    let dc_id = map.get("dc_id").and_then(Value::as_i64).map(|n| n as i32);
-    let file_id = parse_optional_file_id(map.get("file_id"))?;
-    let participant_filter = normalize_participant_filter(
+    let rpc_name = val["rpc_name"]
+        .as_str()
+        .ok_or_else(|| "missing rpc_name".to_string())?;
+    let action = Option::<GenericFaultAction>::deserialize(&val["action"])
+        .map_err(|e| format!("invalid action: {e}"))?
+        .unwrap_or(GenericFaultAction::RpcError);
+    let mut rule = GenericFaultRule::new(rpc_name, action);
+    rule.dc_id = Option::deserialize(&val["dc_id"]).map_err(|e| format!("invalid dc_id: {e}"))?;
+    rule.file_id =
+        Option::deserialize(&val["file_id"]).map_err(|e| format!("invalid file_id: {e}"))?;
+    rule.participant_filter = normalize_participant_filter(
         map.get("participant_filter")
             .or_else(|| map.get("participant_filters")),
-    );
-    let remaining = parse_positive_remaining(map.get("remaining"))?;
-    let code = map
-        .get("code")
-        .or_else(|| map.get("error_code"))
-        .and_then(Value::as_i64)
-        .unwrap_or(420) as i32;
-    let message = map
+    )?;
+    if let Some(value) = map.get("remaining") {
+        rule.remaining =
+            Option::deserialize(value).map_err(|e| format!("invalid remaining value: {e}"))?;
+        if rule.remaining == Some(0) {
+            return Err("invalid remaining value: must be >= 1 or null".into());
+        }
+    }
+    if let Some(code) = map.get("code").or_else(|| map.get("error_code"))
+        && !code.is_null()
+    {
+        rule.code = i32::deserialize(code).map_err(|e| format!("invalid error code: {e}"))?;
+    }
+    if let Some(message) = map
         .get("message")
         .or_else(|| map.get("error_message"))
         .and_then(Value::as_str)
-        .unwrap_or(if action == GenericFaultAction::Pass {
-            ""
-        } else {
-            "FLOOD_WAIT_1"
-        })
-        .to_string();
-    let stall_ms = extract_stall_ms(map);
-    let mut then_rules = Vec::new();
-    if let Some(arr) = map.get("then_rules").and_then(Value::as_array) {
-        for item in arr {
-            then_rules.push(parse_generic_rule(item)?);
-        }
+    {
+        message.clone_into(&mut rule.message);
+    } else if action == GenericFaultAction::Pass {
+        rule.message.clear();
     }
-    Ok(GenericFaultRule {
-        rpc_name,
-        dc_id,
-        file_id,
-        participant_filter,
-        action,
-        remaining,
-        code,
-        message,
-        stall_ms,
-        then_rules,
-    })
+    rule.stall_ms = extract_stall_ms(map);
+    if let Some(children) = map.get("then_rules").filter(|v| !v.is_null()) {
+        let list = children.as_array().ok_or("then_rules must be an array")?;
+        rule.then_rules = list
+            .iter()
+            .map(parse_generic_rule)
+            .collect::<Result<_, _>>()?;
+    }
+    Ok(rule)
 }
 
 fn extract_stall_ms(map: &serde_json::Map<String, Value>) -> u64 {
@@ -160,76 +96,68 @@ fn extract_stall_ms(map: &serde_json::Map<String, Value>) -> u64 {
     0
 }
 
-fn normalize_participant_filter_str(s: &str) -> String {
-    if let Some(hex_str) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X"))
-        && let Ok(cid) = u32::from_str_radix(hex_str, 16)
-        && let Some(name) = map_filter_cid(cid)
-    {
-        return name.to_string();
+fn normalize_participant_filter(value: Option<&Value>) -> Result<Option<String>, String> {
+    let Some(value) = value.filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let values = value
+        .as_array()
+        .map_or_else(|| std::slice::from_ref(value), Vec::as_slice);
+    let mut parts = Vec::new();
+    for item in values {
+        if let Some(text) = item.as_str() {
+            for part in text.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+                let cid = match part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+                    Some(hex) => u32::from_str_radix(hex, 16),
+                    None => part.parse(),
+                };
+                let name = cid.ok().and_then(map_filter_cid);
+                parts.push(name.unwrap_or(part));
+            }
+        } else {
+            let name = u32::deserialize(item)
+                .ok()
+                .and_then(map_filter_cid)
+                .ok_or_else(|| format!("invalid participant filter: {item}"))?;
+            parts.push(name);
+        }
     }
-    if let Ok(cid) = s.parse::<u32>()
-        && let Some(name) = map_filter_cid(cid)
-    {
-        return name.to_string();
-    }
-    s.to_string()
+    Ok((!parts.is_empty()).then(|| parts.join(",")))
 }
 
-fn normalize_participant_filter(val: Option<&Value>) -> Option<String> {
-    let v = val?;
-    match v {
-        Value::Null => None,
-        Value::String(s) => {
-            let parts: Vec<String> = s
-                .split(',')
-                .map(|part| normalize_participant_filter_str(part.trim()))
-                .filter(|part| !part.is_empty())
-                .collect();
-            (!parts.is_empty()).then(|| parts.join(","))
-        }
-        Value::Array(arr) => {
-            let parts: Vec<String> = arr
-                .iter()
-                .filter_map(|item| {
-                    if let Some(s) = item.as_str() {
-                        Some(normalize_participant_filter_str(s.trim()))
-                    } else if let Some(cid) = item.as_u64() {
-                        map_filter_cid(cid as u32).map(ToString::to_string)
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            (!parts.is_empty()).then(|| parts.join(","))
-        }
-        Value::Number(n) => n
-            .as_u64()
-            .and_then(|cid| map_filter_cid(cid as u32))
-            .map(ToString::to_string),
+fn map_filter_cid(cid: u32) -> Option<&'static str> {
+    use tl::types::*;
+    match cid {
+        ChannelParticipantsAdmins::CONSTRUCTOR_ID => Some("admins"),
+        ChannelParticipantsKicked::CONSTRUCTOR_ID => Some("kicked"),
+        ChannelParticipantsBanned::CONSTRUCTOR_ID => Some("banned"),
+        ChannelParticipantsBots::CONSTRUCTOR_ID => Some("bots"),
+        ChannelParticipantsSearch::CONSTRUCTOR_ID | 0x0656_ac47 => Some("search"),
+        ChannelParticipantsContacts::CONSTRUCTOR_ID => Some("contacts"),
+        ChannelParticipantsMentions::CONSTRUCTOR_ID => Some("mentions"),
+        ChannelParticipantsRecent::CONSTRUCTOR_ID => Some("recent"),
         _ => None,
     }
 }
 
-fn map_filter_cid(cid: u32) -> Option<&'static str> {
-    if cid == tl::types::ChannelParticipantsAdmins::CONSTRUCTOR_ID {
-        Some("admins")
-    } else if cid == tl::types::ChannelParticipantsKicked::CONSTRUCTOR_ID {
-        Some("kicked")
-    } else if cid == tl::types::ChannelParticipantsBanned::CONSTRUCTOR_ID {
-        Some("banned")
-    } else if cid == tl::types::ChannelParticipantsBots::CONSTRUCTOR_ID {
-        Some("bots")
-    } else if cid == tl::types::ChannelParticipantsSearch::CONSTRUCTOR_ID || cid == 0x0656_ac47 {
-        Some("search")
-    } else if cid == tl::types::ChannelParticipantsContacts::CONSTRUCTOR_ID {
-        Some("contacts")
-    } else if cid == tl::types::ChannelParticipantsMentions::CONSTRUCTOR_ID {
-        Some("mentions")
-    } else if cid == tl::types::ChannelParticipantsRecent::CONSTRUCTOR_ID {
-        Some("recent")
-    } else {
-        None
+#[cfg(test)]
+#[test]
+fn numeric_and_named_participant_filters_match_the_same_buckets() {
+    for value in [
+        json!("admins, 0x0656AC47"),
+        json!(["admins", 0x0656_ac4b]),
+        json!([0xb460_8969_u32, "search"]),
+        json!(format!("{},{}", 0xb460_8969_u32, 0x0656_ac47)),
+    ] {
+        let filter = normalize_participant_filter(Some(&value)).expect("valid filter");
+        assert_eq!(filter.as_deref(), Some("admins,search"));
     }
+    assert_eq!(
+        normalize_participant_filter(Some(&json!(0x0656_ac47)))
+            .expect("legacy")
+            .as_deref(),
+        Some("search")
+    );
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -240,16 +168,13 @@ struct ClearFaultsRequest {
 pub(super) async fn handle_faults_clear(
     bytes: &[u8],
     cluster: &MockTelegramCluster,
-) -> Response<Full<Bytes>> {
-    let req: ClearFaultsRequest = match parse_optional_json(bytes) {
-        Ok(r) => r,
-        Err(e) => return bad_request(e),
-    };
+) -> ControlResult {
+    let req: ClearFaultsRequest = parse_optional_json(bytes)?;
     cluster
         .faults
         .clear_rules(req.clear_history.unwrap_or(false))
         .await;
-    json_resp(StatusCode::OK, &json!({ "ok": true }))
+    Ok(json!({ "ok": true }))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -260,16 +185,13 @@ struct ClearSentRequest {
 pub(super) async fn handle_sent_clear(
     bytes: &[u8],
     cluster: &MockTelegramCluster,
-) -> Response<Full<Bytes>> {
-    let req: ClearSentRequest = match parse_optional_json(bytes) {
-        Ok(r) => r,
-        Err(e) => return bad_request(e),
-    };
+) -> ControlResult {
+    let req: ClearSentRequest = parse_optional_json(bytes)?;
     match req.kind.as_deref().unwrap_or("all") {
         "all" => cluster.clear_sent_records_kind(true, true).await,
         "sent" | "sent_media" => cluster.clear_sent_records_kind(true, false).await,
         "forwarded" => cluster.clear_sent_records_kind(false, true).await,
-        other => return bad_request(format!("unknown sent clear kind: {other}")),
+        other => return Err(BadRequest(format!("unknown sent clear kind: {other}"))),
     }
-    json_resp(StatusCode::OK, &json!({ "ok": true }))
+    Ok(json!({ "ok": true }))
 }

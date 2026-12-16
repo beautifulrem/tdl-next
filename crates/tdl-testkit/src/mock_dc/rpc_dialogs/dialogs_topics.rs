@@ -1,5 +1,4 @@
 use std::collections::HashSet;
-use std::sync::Arc;
 
 use grammers_tl_types::{self as tl, Serializable};
 use tdl_protocol::PeerIdKind;
@@ -17,7 +16,7 @@ use super::tl_builders::{
 pub(super) async fn handle_get_participants(
     req: tl::functions::channels::GetParticipants,
     req_msg_id: i64,
-    shared: &Arc<MockClusterShared>,
+    shared: &MockClusterShared,
 ) -> RpcDispatchOutcome {
     let bucket = participant_bucket_for_filter(&req.filter);
     let query = match &req.filter {
@@ -153,7 +152,7 @@ pub(super) async fn handle_forum_topics_query(
     topic_ids: Option<&HashSet<i32>>,
     offset_topic: i32,
     limit: i32,
-    shared: &Arc<MockClusterShared>,
+    shared: &MockClusterShared,
 ) -> tl::enums::messages::ForumTopics {
     let page = |count, topics, chats| {
         tl::enums::messages::ForumTopics::Topics(tl::types::messages::ForumTopics {
@@ -237,7 +236,7 @@ pub(super) async fn handle_forum_topics_query(
 
 pub(super) async fn handle_get_dialogs(
     req: tl::functions::messages::GetDialogs,
-    shared: &Arc<MockClusterShared>,
+    shared: &MockClusterShared,
 ) -> tl::enums::messages::Dialogs {
     let msgs_map = shared.messages.read().await;
     let channels = shared.channels.read().await;

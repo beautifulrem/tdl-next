@@ -7,6 +7,8 @@ use tdl_protocol::{
 };
 use tdl_testkit::{MockChannelSpec, MockChatSpec, MockTelegramCluster, MockUserSpec};
 
+use crate::common::connect;
+
 #[tokio::test]
 async fn concurrent_lane_and_import_auth_generate_one_key_per_dc() {
     let cluster = MockTelegramCluster::start().await;
@@ -80,22 +82,12 @@ async fn user_profile_and_chat_photo_refresh_and_download() {
         .await;
     cluster
         .seed_channel(MockChannelSpec {
-            id: 303,
-            access_hash: 777,
-            title: "Supergroup".into(),
-            username: Some("sg303".into()),
-            broadcast: false,
-            megagroup: true,
-            forum: false,
-            noforwards: false,
             photo_id: Some((7003, 1)),
+            ..MockChannelSpec::megagroup(303, 777, "Supergroup", Some("sg303"))
         })
         .await;
 
-    let session = cluster.build_client_session();
-    let backend = GrammersBackend::connect(session, BackendConfig::default())
-        .await
-        .expect("connect");
+    let backend = connect(&cluster).await;
 
     let user_media = backend
         .refresh_file_reference(&OriginRef::UserProfile {
@@ -186,10 +178,7 @@ async fn user_profile_and_chat_photo_refresh_and_download() {
 #[tokio::test]
 async fn thread_zero_reply_to_guard_and_m4_rpcs() {
     let cluster = MockTelegramCluster::start().await;
-    let session = cluster.build_client_session();
-    let backend = GrammersBackend::connect(session, BackendConfig::default())
-        .await
-        .expect("connect");
+    let backend = connect(&cluster).await;
 
     let target = PeerRefData {
         id: 500,
@@ -461,6 +450,17 @@ async fn concurrent_config_refresh_coalesces_across_lanes_and_missing_cdn_dcs() 
     };
     let missing_cdn_98 = make_missing_cdn(98);
     let missing_cdn_99 = make_missing_cdn(99);
+    assert!(matches!(
+        backend
+            .get_cdn_file_chunk(&missing_cdn_98, 1, 1, 4096, true)
+            .await,
+        Err(ProtocolError::InvalidChunkSpec(_))
+    ));
+    assert_eq!(
+        count_get_config().await,
+        after_lanes,
+        "invalid chunks must not refresh or cache missing CDN addresses"
+    );
     let cdn_barrier = Arc::new(tokio::sync::Barrier::new(workers));
     let mut cdn_handles = Vec::with_capacity(workers);
     for idx in 0..workers {

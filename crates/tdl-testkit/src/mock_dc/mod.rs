@@ -20,7 +20,7 @@ mod state;
 mod transport;
 mod types;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -54,9 +54,6 @@ pub struct MockTelegramCluster {
     pub dc203_cdn: MockDcHandle,
     pub faults: FaultScript,
     shared: Arc<MockClusterShared>,
-    dc1_key_bytes: [u8; 256],
-    dc2_key_bytes: [u8; 256],
-    dc4_key_bytes: [u8; 256],
 }
 
 impl std::fmt::Debug for MockTelegramCluster {
@@ -92,29 +89,17 @@ impl MockTelegramCluster {
         let dc4_media_addr = l4_m.local_addr().expect("dc4m addr");
         let cdn203_addr = l_cdn.local_addr().expect("cdn addr");
 
-        let mut dc1_key_bytes = [0u8; 256];
-        let mut dc2_key_bytes = [0u8; 256];
-        let mut dc4_key_bytes = [0u8; 256];
-        for (i, b) in dc1_key_bytes.iter_mut().enumerate() {
-            *b = ((i * 13 + 7) & 0xff) as u8;
-        }
-        for (i, b) in dc2_key_bytes.iter_mut().enumerate() {
-            *b = ((i * 29 + 3) & 0xff) as u8;
-        }
-        for (i, b) in dc4_key_bytes.iter_mut().enumerate() {
-            *b = ((i * 43 + 11) & 0xff) as u8;
-        }
-        let mut dc_auth_keys = HashMap::new();
-        let ak1 = AuthKey::from_bytes(dc1_key_bytes);
-        let ak2 = AuthKey::from_bytes(dc2_key_bytes);
-        let ak4 = AuthKey::from_bytes(dc4_key_bytes);
-        let mut initial_authorized = HashSet::new();
-        initial_authorized.insert(i64::from_le_bytes(ak1.key_id()));
-        initial_authorized.insert(i64::from_le_bytes(ak2.key_id()));
-        initial_authorized.insert(i64::from_le_bytes(ak4.key_id()));
-        dc_auth_keys.insert(1, ak1);
-        dc_auth_keys.insert(2, ak2);
-        dc_auth_keys.insert(4, ak4);
+        let dc_auth_keys: HashMap<_, _> = [(1, 13, 7), (2, 29, 3), (4, 43, 11)]
+            .into_iter()
+            .map(|(id, multiplier, seed)| {
+                let bytes = std::array::from_fn(|index| (index * multiplier + seed) as u8);
+                (id, AuthKey::from_bytes(bytes))
+            })
+            .collect();
+        let initial_authorized = dc_auth_keys
+            .values()
+            .map(|key| i64::from_le_bytes(key.key_id()))
+            .collect();
 
         let faults = FaultScript::new();
         let shared = Arc::new(MockClusterShared::new(
@@ -148,9 +133,6 @@ impl MockTelegramCluster {
             dc203_cdn,
             faults,
             shared,
-            dc1_key_bytes,
-            dc2_key_bytes,
-            dc4_key_bytes,
         }
     }
 
@@ -492,15 +474,15 @@ impl MockTelegramCluster {
     /// (CDN DC203 has NO pre-seeded key so real RSA+DH runs over the wire).
     pub fn build_client_session(&self) -> Arc<TdlSession> {
         let session = TdlSession::new(1);
-        for (h, key) in [
-            (&self.dc1_primary, Some(self.dc1_key_bytes)),
-            (&self.dc1_media, None),
-            (&self.dc2_primary, Some(self.dc2_key_bytes)),
-            (&self.dc2_media, None),
-            (&self.dc4_primary, Some(self.dc4_key_bytes)),
-            (&self.dc4_media, None),
-            (&self.dc203_cdn, None),
-        ] {
+        for h in self.all_handles() {
+            let key = if h.is_media_only || h.is_cdn {
+                None
+            } else {
+                self.shared
+                    .dc_auth_keys
+                    .get(&h.dc_id)
+                    .map(AuthKey::to_bytes)
+            };
             session.set_dc_endpoint(h.dc_id, h.addr, key, h.is_media_only, h.is_cdn);
         }
         Arc::new(session)
@@ -613,30 +595,17 @@ impl MockTelegramCluster {
             true,
         )
         .await;
-        self.seed_channel(MockChannelSpec {
-            id: 2001,
-            access_hash: 222_233_334_444,
-            title: "Test Channel 测试频道".to_string(),
-            username: Some("testchannel".to_string()),
-            broadcast: true,
-            megagroup: false,
-            forum: false,
-            noforwards: false,
-            photo_id: None,
-        })
+        self.seed_channel(MockChannelSpec::broadcast(
+            2001,
+            222_233_334_444,
+            "Test Channel 测试频道",
+            Some("testchannel"),
+        ))
         .await;
         self.seed_channel_participants(2001, "recent", vec![1001])
             .await;
         self.seed_message_rich(
-            MockMessageSpec {
-                id: 10,
-                peer_id: 2001,
-                grouped_id: None,
-                text: "Hello from mock channel".to_string(),
-                file_id: 0,
-                file_name: String::new(),
-                dc_id: 1,
-            },
+            MockMessageSpec::new(2001, 10, "Hello from mock channel"),
             MockMessageExtras {
                 date: Some(1_700_000_000),
                 has_media: false,

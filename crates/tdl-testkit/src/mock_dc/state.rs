@@ -89,7 +89,8 @@ impl DcMetricsInner {
     pub(super) fn on_connect(&self) {
         self.total_connections.fetch_add(1, Ordering::Relaxed);
         let active = self.active_connections.fetch_add(1, Ordering::AcqRel) + 1;
-        update_max(&self.max_concurrent_connections, active);
+        self.max_concurrent_connections
+            .fetch_max(active, Ordering::AcqRel);
     }
 
     pub(super) fn on_disconnect(&self) {
@@ -106,16 +107,6 @@ impl DcMetricsInner {
             request_log: self.request_log.lock().await.clone(),
             get_file_offsets: self.get_file_offsets.lock().await.clone(),
             get_cdn_file_hashes_offsets: self.get_cdn_file_hashes_offsets.lock().await.clone(),
-        }
-    }
-}
-
-pub(super) fn update_max(target: &AtomicUsize, val: usize) {
-    let mut cur = target.load(Ordering::Acquire);
-    while val > cur {
-        match target.compare_exchange_weak(cur, val, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => break,
-            Err(next) => cur = next,
         }
     }
 }

@@ -18,24 +18,10 @@ pub(super) fn snapshot_to_json(snap: MockClusterStateSnapshot) -> Value {
         }
     }
 
-    let mut uploaded_parts: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
-    for (fid, parts) in snap.uploaded_parts {
-        let mut inner = BTreeMap::new();
-        for (pidx, bytes) in parts {
-            inner.insert(pidx.to_string(), STANDARD.encode(bytes));
-        }
-        uploaded_parts.insert(fid.to_string(), inner);
-    }
-
-    let mut uploaded_big_flags: BTreeMap<String, bool> = BTreeMap::new();
-    for (fid, is_big) in snap.uploaded_big_flags {
-        uploaded_big_flags.insert(fid.to_string(), is_big);
-    }
-
     let mut media_sessions = BTreeSet::new();
-    let mut media_sessions_by_dc: BTreeMap<String, BTreeSet<i64>> = BTreeMap::new();
+    let mut media_sessions_by_dc: BTreeMap<i32, BTreeSet<i64>> = BTreeMap::new();
     let mut rpc_sessions = BTreeSet::new();
-    let mut rpc_sessions_by_dc: BTreeMap<String, BTreeSet<i64>> = BTreeMap::new();
+    let mut rpc_sessions_by_dc: BTreeMap<i32, BTreeSet<i64>> = BTreeMap::new();
 
     for entry in &snap.audit_log {
         let is_upload_rpc = matches!(
@@ -45,58 +31,51 @@ pub(super) fn snapshot_to_json(snap: MockClusterStateSnapshot) -> Value {
                 | "upload.saveFilePart"
                 | "upload.saveBigFilePart"
         );
-        if is_upload_rpc {
-            media_sessions.insert(entry.session_id);
-            media_sessions_by_dc
-                .entry(entry.dc_id.to_string())
-                .or_default()
-                .insert(entry.session_id);
+        let (sessions, by_dc) = if is_upload_rpc {
+            (&mut media_sessions, &mut media_sessions_by_dc)
         } else if !entry.is_media_only && entry.rpc_name != "help.getConfig" {
-            rpc_sessions.insert(entry.session_id);
-            rpc_sessions_by_dc
-                .entry(entry.dc_id.to_string())
-                .or_default()
-                .insert(entry.session_id);
-        }
+            (&mut rpc_sessions, &mut rpc_sessions_by_dc)
+        } else {
+            continue;
+        };
+        sessions.insert(entry.session_id);
+        by_dc
+            .entry(entry.dc_id)
+            .or_default()
+            .insert(entry.session_id);
     }
 
-    let mut auth_keys_b64: BTreeMap<String, String> = BTreeMap::new();
-    for (kid, bytes) in snap.auth_keys {
-        auth_keys_b64.insert(kid.to_string(), STANDARD.encode(bytes));
-    }
-
-    let mut channels_json: BTreeMap<String, Value> = BTreeMap::new();
-    for (cid, ch) in snap.channels {
-        channels_json.insert(
-            cid.to_string(),
-            serde_json::to_value(ch).unwrap_or(Value::Null),
-        );
-    }
-
-    json!({
+    let mut state = json!({
         "dc_ports": snap.dc_ports,
         "audit_log": snap.audit_log,
-        "sent_records": sent_records,
-        "forwarded_messages": forwarded_messages,
-        "uploaded_parts": uploaded_parts,
-        "uploaded_big_flags": uploaded_big_flags,
+        "uploaded_big_flags": snap.uploaded_big_flags,
         "active_takeouts": snap.active_takeouts,
         "triggered_history": snap.triggered_history,
-        "media_session_ids": media_sessions.into_iter().collect::<Vec<_>>(),
-        "media_session_ids_by_dc": media_sessions_by_dc
-            .into_iter()
-            .map(|(k, s)| (k, s.into_iter().collect::<Vec<_>>()))
-            .collect::<BTreeMap<_, _>>(),
-        "rpc_session_ids": rpc_sessions.into_iter().collect::<Vec<_>>(),
-        "rpc_session_ids_by_dc": rpc_sessions_by_dc
-            .into_iter()
-            .map(|(k, s)| (k, s.into_iter().collect::<Vec<_>>()))
-            .collect::<BTreeMap<_, _>>(),
+        "media_session_ids": media_sessions,
+        "media_session_ids_by_dc": media_sessions_by_dc,
+        "rpc_session_ids": rpc_sessions,
+        "rpc_session_ids_by_dc": rpc_sessions_by_dc,
         "authorized_key_ids": snap.authorized_key_ids,
-        "auth_keys": auth_keys_b64,
-        "channels": channels_json,
+        "channels": snap.channels,
         "self_user": snap.self_user,
-    })
+    });
+    // Move large values directly into the snapshot instead of serializing them twice.
+    state["sent_records"] = Value::Array(sent_records);
+    state["forwarded_messages"] = Value::Array(forwarded_messages);
+    state["auth_keys"] = base64_map(snap.auth_keys);
+    state["uploaded_parts"] = snap
+        .uploaded_parts
+        .into_iter()
+        .map(|(fid, parts)| (fid.to_string(), base64_map(parts)))
+        .collect();
+    state
+}
+
+fn base64_map<K: ToString>(entries: impl IntoIterator<Item = (K, Vec<u8>)>) -> Value {
+    entries
+        .into_iter()
+        .map(|(id, data)| (id.to_string(), STANDARD.encode(data)))
+        .collect()
 }
 
 fn sent_record_to_json(rec: &MockSentRecord) -> Value {

@@ -1,4 +1,3 @@
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use aes::cipher::{KeyIvInit, StreamCipher};
@@ -9,7 +8,7 @@ use tdl_protocol::FileHashEntry;
 use crate::crypto_server::{encode_rpc_error, encode_rpc_result, sha256_bytes};
 
 use super::faults::format_flood_wait_message;
-use super::state::{DcMetricsInner, MockClusterShared, update_max};
+use super::state::{DcMetricsInner, MockClusterShared};
 use super::transport::RpcDispatchOutcome;
 
 type Aes256Ctr = ctr::Ctr128BE<aes::Aes256>;
@@ -19,8 +18,8 @@ pub(super) async fn try_dispatch_media(
     cur: &mut Cursor<'_>,
     dc_id: i32,
     req_msg_id: i64,
-    shared: &Arc<MockClusterShared>,
-    metrics: &Arc<DcMetricsInner>,
+    shared: &MockClusterShared,
+    metrics: &DcMetricsInner,
 ) -> Option<RpcDispatchOutcome> {
     let out = match cid {
         tl::functions::upload::GetFile::CONSTRUCTOR_ID => {
@@ -89,7 +88,9 @@ struct InFlightUploadGuard<'a>(&'a DcMetricsInner);
 impl<'a> InFlightUploadGuard<'a> {
     fn new(metrics: &'a DcMetricsInner) -> Self {
         let in_flight = metrics.in_flight_uploads.fetch_add(1, Ordering::AcqRel) + 1;
-        update_max(&metrics.max_concurrent_uploads, in_flight);
+        metrics
+            .max_concurrent_uploads
+            .fetch_max(in_flight, Ordering::AcqRel);
         Self(metrics)
     }
 }
@@ -106,8 +107,8 @@ async fn handle_save_upload_part(
     file_part: i32,
     bytes: Vec<u8>,
     is_big: bool,
-    shared: &Arc<MockClusterShared>,
-    metrics: &Arc<DcMetricsInner>,
+    shared: &MockClusterShared,
+    metrics: &DcMetricsInner,
 ) -> RpcDispatchOutcome {
     let should_drop = {
         let mut faults = shared.faults.inner.lock().await;
@@ -147,7 +148,7 @@ async fn handle_save_upload_part(
 async fn resolve_cdn_hashes(
     file_token: &[u8],
     min_offset: Option<i64>,
-    shared: &Arc<MockClusterShared>,
+    shared: &MockClusterShared,
 ) -> Vec<tl::enums::FileHash> {
     let faults = shared.faults.snapshot().await;
     if faults.omit_cdn_hashes
@@ -181,7 +182,7 @@ async fn handle_get_peer_photo(
     photo_id: i64,
     offset: i64,
     limit: i32,
-    shared: &Arc<MockClusterShared>,
+    shared: &MockClusterShared,
 ) -> RpcDispatchOutcome {
     let expired = {
         let mut faults = shared.faults.inner.lock().await;
@@ -222,7 +223,7 @@ async fn try_build_cdn_redirect(
     offset: i64,
     meta_corrupt_hash: bool,
     plan: CdnRedirectPlan,
-    shared: &Arc<MockClusterShared>,
+    shared: &MockClusterShared,
 ) -> Option<RpcDispatchOutcome> {
     let (token_key, mock) = {
         let tokens = shared.cdn_tokens.read().await;
@@ -274,7 +275,7 @@ async fn handle_get_file(
     dc_id: i32,
     req_msg_id: i64,
     req: tl::functions::upload::GetFile,
-    shared: &Arc<MockClusterShared>,
+    shared: &MockClusterShared,
 ) -> RpcDispatchOutcome {
     {
         let mut faults = shared.faults.inner.lock().await;
@@ -398,7 +399,7 @@ async fn handle_get_file(
 async fn handle_get_cdn_file(
     req_msg_id: i64,
     req: tl::functions::upload::GetCdnFile,
-    shared: &Arc<MockClusterShared>,
+    shared: &MockClusterShared,
 ) -> Vec<u8> {
     let tokens = shared.cdn_tokens.read().await;
     let Some(mock) = tokens.get(&req.file_token).cloned() else {
@@ -462,7 +463,7 @@ async fn handle_get_cdn_file(
 
 async fn build_cdn_hashes_for_token(
     token: &[u8],
-    shared: &Arc<MockClusterShared>,
+    shared: &MockClusterShared,
 ) -> Vec<tl::enums::FileHash> {
     let tokens = shared.cdn_tokens.read().await;
     let Some(mock) = tokens.get(token).cloned() else {
@@ -524,7 +525,7 @@ fn compute_file_hashes(data: &[u8]) -> Vec<FileHashEntry> {
     out
 }
 
-pub(super) async fn refresh_expired_file_refs(shared: &Arc<MockClusterShared>) {
+pub(super) async fn refresh_expired_file_refs(shared: &MockClusterShared) {
     let mut meta_map = shared.per_file_meta.write().await;
     for meta in meta_map.values_mut() {
         if meta.ref_expired && meta.rejected_expired_once {

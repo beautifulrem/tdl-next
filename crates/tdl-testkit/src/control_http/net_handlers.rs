@@ -3,9 +3,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use http::{Response, StatusCode};
-use http_body_util::Full;
-use hyper::body::Bytes;
 use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::Mutex;
@@ -14,7 +11,14 @@ use crate::mock_ntp::MockNtpServer;
 use crate::mock_proxy::{MockHttpProxy, MockHttpsProxy, MockSocks5Proxy};
 use crate::mock_update::MockUpdateServer;
 
-use super::{bad_request, json_resp, not_found, parse_json};
+use super::{
+    ControlError::{BadRequest, NotFound},
+    ControlResult, parse_json,
+};
+
+fn bind_address(host: Option<&str>, port: Option<u16>) -> String {
+    tdl_protocol::format_authority(host.unwrap_or("127.0.0.1"), port.unwrap_or(0))
+}
 
 enum ManagedProxy {
     Socks5(MockSocks5Proxy),
@@ -42,94 +46,87 @@ impl NetServerRegistry {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
-enum ProxyControlRequest {
-    Start {
-        kind: String,
-        host: Option<String>,
-        port: Option<u16>,
-        username: Option<String>,
-        password: Option<String>,
-    },
-    State {
-        id: u64,
-    },
-    Stop {
-        id: u64,
-    },
+enum NetRequest<Start, State> {
+    Start(Start),
+    State(State),
+    Stop { id: u64 },
 }
 
-pub(super) async fn handle_net_proxy(
-    bytes: &[u8],
-    registry: &NetServerRegistry,
-) -> Response<Full<Bytes>> {
-    let req: ProxyControlRequest = match parse_json(bytes) {
-        Ok(r) => r,
-        Err(e) => return bad_request(e),
-    };
-    match req {
-        ProxyControlRequest::Start {
-            kind,
-            host,
-            port,
-            username,
-            password,
-        } => {
-            let bind_host = host.unwrap_or_else(|| "127.0.0.1".to_string());
-            let bind_addr = format_host_port(&bind_host, port.unwrap_or(0));
-            let creds = match (username, password) {
+#[derive(Deserialize)]
+struct ServerId {
+    id: u64,
+}
+
+async fn stop_server<T>(servers: &Mutex<HashMap<u64, T>>, id: u64) -> ControlResult {
+    let removed = servers.lock().await.remove(&id);
+    drop(removed);
+    Ok(json!({ "ok": true }))
+}
+
+#[derive(Deserialize)]
+struct ProxyStart {
+    kind: String,
+    host: Option<String>,
+    port: Option<u16>,
+    username: Option<String>,
+    password: Option<String>,
+}
+
+pub(super) async fn handle_net_proxy(bytes: &[u8], registry: &NetServerRegistry) -> ControlResult {
+    match parse_json::<NetRequest<ProxyStart, ServerId>>(bytes)? {
+        NetRequest::Start(opts) => {
+            let bind_addr = bind_address(opts.host.as_deref(), opts.port);
+            let creds = match (opts.username, opts.password) {
                 (Some(u), Some(p)) => Some((u, p)),
                 (None, None) => None,
                 _ => {
-                    return bad_request(
+                    return Err(BadRequest(
                         "username and password must be provided together".to_string(),
-                    );
+                    ));
                 }
             };
-            let (managed, addr, ca_pem) = match kind.to_ascii_lowercase().as_str() {
-                "socks5" => match MockSocks5Proxy::start_on(&bind_addr, creds).await {
-                    Ok(p) => {
-                        let a = p.addr();
-                        (ManagedProxy::Socks5(p), a, None)
-                    }
-                    Err(e) => return bad_request(format!("failed to bind socks5 proxy: {e}")),
-                },
-                "http" => match MockHttpProxy::start_with_options(&bind_addr, creds).await {
-                    Ok(p) => {
-                        let a = p.addr();
-                        (ManagedProxy::Http(p), a, None)
-                    }
-                    Err(e) => return bad_request(format!("failed to bind http proxy: {e}")),
-                },
-                "https" => match MockHttpsProxy::start_with_options(&bind_addr, creds).await {
-                    Ok(p) => {
-                        let a = p.addr();
-                        let pem = String::from_utf8_lossy(p.ca_cert_pem()).into_owned();
-                        (ManagedProxy::Https(p), a, Some(pem))
-                    }
-                    Err(e) => return bad_request(format!("failed to bind https proxy: {e}")),
-                },
-                other => return bad_request(format!("unsupported proxy kind: {other}")),
+            let kind = opts.kind.to_ascii_lowercase();
+            let bind_error = |e| format!("failed to bind {kind} proxy: {e}");
+            let (managed, addr, ca_pem) = match kind.as_str() {
+                "socks5" => {
+                    let p = MockSocks5Proxy::start_on(&bind_addr, creds)
+                        .await
+                        .map_err(bind_error)?;
+                    let addr = p.addr();
+                    (ManagedProxy::Socks5(p), addr, None)
+                }
+                "http" => {
+                    let p = MockHttpProxy::start_with_options(&bind_addr, creds)
+                        .await
+                        .map_err(bind_error)?;
+                    let addr = p.addr();
+                    (ManagedProxy::Http(p), addr, None)
+                }
+                "https" => {
+                    let p = MockHttpsProxy::start_with_options(&bind_addr, creds)
+                        .await
+                        .map_err(bind_error)?;
+                    let addr = p.addr();
+                    let pem = String::from_utf8_lossy(p.ca_cert_pem()).into_owned();
+                    (ManagedProxy::Https(p), addr, Some(pem))
+                }
+                other => return Err(BadRequest(format!("unsupported proxy kind: {other}"))),
             };
             let id = registry.alloc_id();
             registry.proxies.lock().await.insert(id, managed);
-            json_resp(
-                StatusCode::OK,
-                &json!({
-                    "id": id,
-                    "host": addr.ip().to_string(),
-                    "port": addr.port(),
-                    "addr": addr.to_string(),
-                    "ca_cert_pem": ca_pem,
-                }),
-            )
+            Ok(json!({
+                "id": id,
+                "host": addr.ip().to_string(),
+                "port": addr.port(),
+                "addr": addr.to_string(),
+                "ca_cert_pem": ca_pem,
+            }))
         }
-        ProxyControlRequest::State { id } => {
+        NetRequest::State(ServerId { id }) => {
             let guard = registry.proxies.lock().await;
-            let Some(proxy) = guard.get(&id) else {
-                return not_found();
-            };
+            let proxy = guard.get(&id).ok_or(NotFound)?;
             let (conns, targets, attempts) = match proxy {
                 ManagedProxy::Socks5(p) => (
                     p.tunneled_connections(),
@@ -143,251 +140,134 @@ pub(super) async fn handle_net_proxy(
                     (p.tunneled_connections(), p.accepted_targets().await, vec![])
                 }
             };
-            json_resp(
-                StatusCode::OK,
-                &json!({
-                    "id": id,
-                    "tunneled_connections": conns,
-                    "accepted_targets": targets,
-                    "auth_attempts": attempts,
-                }),
-            )
+            Ok(json!({
+                "id": id,
+                "tunneled_connections": conns,
+                "accepted_targets": targets,
+                "auth_attempts": attempts,
+            }))
         }
-        ProxyControlRequest::Stop { id } => {
-            let removed = registry.proxies.lock().await.remove(&id);
-            drop(removed);
-            json_resp(StatusCode::OK, &json!({ "ok": true }))
-        }
+        NetRequest::Stop { id } => stop_server(&registry.proxies, id).await,
     }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
-enum NtpControlRequest {
-    Start {
-        host: Option<String>,
-        port: Option<u16>,
-        skew_ms: Option<i64>,
-    },
-    State {
-        id: u64,
-        set_skew_ms: Option<i64>,
-    },
-    Stop {
-        id: u64,
-    },
+#[derive(Deserialize)]
+struct NtpStart {
+    host: Option<String>,
+    port: Option<u16>,
+    skew_ms: Option<i64>,
 }
 
-pub(super) async fn handle_net_ntp(
-    bytes: &[u8],
-    registry: &NetServerRegistry,
-) -> Response<Full<Bytes>> {
-    let req: NtpControlRequest = match parse_json(bytes) {
-        Ok(r) => r,
-        Err(e) => return bad_request(e),
-    };
-    match req {
-        NtpControlRequest::Start {
-            host,
-            port,
-            skew_ms,
-        } => {
-            let bind_host = host.unwrap_or_else(|| "127.0.0.1".to_string());
-            let bind_addr = format_host_port(&bind_host, port.unwrap_or(0));
-            let ntp = match MockNtpServer::start_on(&bind_addr, skew_ms.unwrap_or(0)).await {
-                Ok(s) => s,
-                Err(e) => return bad_request(format!("failed to bind ntp server: {e}")),
-            };
+#[derive(Deserialize)]
+struct NtpState {
+    id: u64,
+    set_skew_ms: Option<i64>,
+}
+
+pub(super) async fn handle_net_ntp(bytes: &[u8], registry: &NetServerRegistry) -> ControlResult {
+    match parse_json::<NetRequest<NtpStart, NtpState>>(bytes)? {
+        NetRequest::Start(opts) => {
+            let bind_addr = bind_address(opts.host.as_deref(), opts.port);
+            let ntp = MockNtpServer::start_on(&bind_addr, opts.skew_ms.unwrap_or(0))
+                .await
+                .map_err(|e| format!("failed to bind ntp server: {e}"))?;
             let addr = ntp.addr();
             let id = registry.alloc_id();
             registry.ntp_servers.lock().await.insert(id, ntp);
-            json_resp(
-                StatusCode::OK,
-                &json!({
-                    "id": id,
-                    "host": addr.ip().to_string(),
-                    "port": addr.port(),
-                    "addr": addr.to_string(),
-                }),
-            )
+            Ok(json!({
+                "id": id,
+                "host": addr.ip().to_string(),
+                "port": addr.port(),
+                "addr": addr.to_string(),
+            }))
         }
-        NtpControlRequest::State { id, set_skew_ms } => {
+        NetRequest::State(NtpState { id, set_skew_ms }) => {
             let guard = registry.ntp_servers.lock().await;
-            let Some(ntp) = guard.get(&id) else {
-                return not_found();
-            };
+            let ntp = guard.get(&id).ok_or(NotFound)?;
             if let Some(skew) = set_skew_ms {
                 ntp.set_skew_ms(skew);
             }
-            json_resp(
-                StatusCode::OK,
-                &json!({
-                    "id": id,
-                    "requests_received": ntp.requests_received(),
-                }),
-            )
+            Ok(json!({
+                "id": id,
+                "requests_received": ntp.requests_received(),
+            }))
         }
-        NtpControlRequest::Stop { id } => {
-            let removed = registry.ntp_servers.lock().await.remove(&id);
-            drop(removed);
-            json_resp(StatusCode::OK, &json!({ "ok": true }))
-        }
+        NetRequest::Stop { id } => stop_server(&registry.ntp_servers, id).await,
     }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
-enum UpdateControlRequest {
-    Start {
-        host: Option<String>,
-        port: Option<u16>,
-        tls: Option<bool>,
-        tag_name: Option<String>,
-        payload_b64: Option<String>,
-        tamper_checksum: Option<bool>,
-        tamper_archive: Option<bool>,
-        include_signature: Option<bool>,
-        use_asc_only: Option<bool>,
-        tamper_signature: Option<bool>,
-        return_404: Option<bool>,
-        prerelease_only: Option<bool>,
-        traversal_entry_name: Option<String>,
-        symlink_entry: Option<bool>,
-    },
-    State {
-        id: u64,
-    },
-    Stop {
-        id: u64,
-    },
+#[derive(Deserialize)]
+struct UpdateStart {
+    host: Option<String>,
+    port: Option<u16>,
+    tls: Option<bool>,
+    tag_name: Option<String>,
+    payload_b64: Option<String>,
+    tamper_checksum: Option<bool>,
+    tamper_archive: Option<bool>,
+    include_signature: Option<bool>,
+    use_asc_only: Option<bool>,
+    tamper_signature: Option<bool>,
+    return_404: Option<bool>,
+    prerelease_only: Option<bool>,
+    traversal_entry_name: Option<String>,
+    symlink_entry: Option<bool>,
 }
 
-fn format_host_port(host: &str, port: u16) -> String {
-    if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    }
-}
-
-pub(super) async fn handle_net_update(
-    bytes: &[u8],
-    registry: &NetServerRegistry,
-) -> Response<Full<Bytes>> {
-    let req: UpdateControlRequest = match parse_json(bytes) {
-        Ok(r) => r,
-        Err(e) => return bad_request(e),
-    };
-    match req {
-        UpdateControlRequest::Start {
-            host,
-            port,
-            tls,
-            tag_name,
-            payload_b64,
-            tamper_checksum,
-            tamper_archive,
-            include_signature,
-            use_asc_only,
-            tamper_signature,
-            return_404,
-            prerelease_only,
-            traversal_entry_name,
-            symlink_entry,
-        } => {
-            let payload_opt = match payload_b64 {
-                Some(b64) => match STANDARD.decode(b64) {
-                    Ok(raw) => Some(raw),
-                    Err(e) => return bad_request(format!("invalid payload_b64: {e}")),
-                },
-                None => None,
-            };
-            let bind_host = host.unwrap_or_else(|| "127.0.0.1".to_string());
-            let bind_addr = format_host_port(&bind_host, port.unwrap_or(0));
-            let srv = match MockUpdateServer::start_on(&bind_addr, tls.unwrap_or(false)).await {
-                Ok(s) => s,
-                Err(e) => return bad_request(format!("failed to bind update server: {e}")),
-            };
-            if let Some(tag) = tag_name {
+pub(super) async fn handle_net_update(bytes: &[u8], registry: &NetServerRegistry) -> ControlResult {
+    match parse_json::<NetRequest<UpdateStart, ServerId>>(bytes)? {
+        NetRequest::Start(opts) => {
+            let payload_opt = opts
+                .payload_b64
+                .map(|b64| STANDARD.decode(b64))
+                .transpose()
+                .map_err(|e| format!("invalid payload_b64: {e}"))?;
+            let bind_addr = bind_address(opts.host.as_deref(), opts.port);
+            let srv = MockUpdateServer::start_on(&bind_addr, opts.tls.unwrap_or(false))
+                .await
+                .map_err(|e| format!("failed to bind update server: {e}"))?;
+            if let Some(tag) = opts.tag_name {
                 srv.set_tag(tag).await;
             }
             if let Some(payload) = payload_opt {
                 srv.set_binary_payload(payload).await;
             }
             srv.configure_faults(|f| {
-                if let Some(v) = tamper_checksum {
-                    f.tamper_checksum = v;
-                }
-                if let Some(v) = tamper_archive {
-                    f.tamper_archive = v;
-                }
-                if let Some(v) = include_signature {
-                    f.include_signature = v;
-                }
-                if let Some(v) = use_asc_only {
-                    f.use_asc_only = v;
-                }
-                if let Some(v) = tamper_signature {
-                    f.tamper_signature = v;
-                }
-                if let Some(v) = return_404 {
-                    f.return_404 = v;
-                }
-                if let Some(v) = prerelease_only {
-                    f.prerelease_only = v;
-                }
-                if let Some(v) = traversal_entry_name {
-                    f.traversal_entry_name = Some(v);
-                }
-                if let Some(v) = symlink_entry {
-                    f.symlink_entry = v;
-                }
+                f.tamper_checksum = opts.tamper_checksum.unwrap_or(f.tamper_checksum);
+                f.tamper_archive = opts.tamper_archive.unwrap_or(f.tamper_archive);
+                f.include_signature = opts.include_signature.unwrap_or(f.include_signature);
+                f.use_asc_only = opts.use_asc_only.unwrap_or(f.use_asc_only);
+                f.tamper_signature = opts.tamper_signature.unwrap_or(f.tamper_signature);
+                f.return_404 = opts.return_404.unwrap_or(f.return_404);
+                f.prerelease_only = opts.prerelease_only.unwrap_or(f.prerelease_only);
+                f.traversal_entry_name = opts.traversal_entry_name;
+                f.symlink_entry = opts.symlink_entry.unwrap_or(f.symlink_entry);
             })
             .await;
 
             let addr = srv.addr();
-            let base_url = srv.base_url().to_string();
-            let ca_pem = srv
-                .ca_cert_pem()
-                .map(|b| String::from_utf8_lossy(b).into_owned());
-            let pub_b64 = srv.public_key_b64();
-            let pub_pem = srv.public_key_pem();
             let id = registry.alloc_id();
+            let reply = json!({
+                "id": id,
+                "host": addr.ip().to_string(),
+                "port": addr.port(),
+                "base_url": srv.base_url(),
+                "ca_cert_pem": srv.ca_cert_pem().map(String::from_utf8_lossy),
+                "public_key_b64": srv.public_key_b64(),
+                "public_key_pem": srv.public_key_pem(),
+            });
             registry.update_servers.lock().await.insert(id, srv);
-
-            json_resp(
-                StatusCode::OK,
-                &json!({
-                    "id": id,
-                    "host": addr.ip().to_string(),
-                    "port": addr.port(),
-                    "base_url": base_url,
-                    "ca_cert_pem": ca_pem,
-                    "public_key_b64": pub_b64,
-                    "public_key_pem": pub_pem,
-                }),
-            )
+            Ok(reply)
         }
-        UpdateControlRequest::State { id } => {
+        NetRequest::State(ServerId { id }) => {
             let guard = registry.update_servers.lock().await;
-            let Some(srv) = guard.get(&id) else {
-                return not_found();
-            };
-            let paths = srv.requested_paths().await;
-            let saw_auth = srv.saw_authorization_header();
-            json_resp(
-                StatusCode::OK,
-                &json!({
-                    "id": id,
-                    "requested_paths": paths,
-                    "saw_authorization_header": saw_auth,
-                }),
-            )
+            let srv = guard.get(&id).ok_or(NotFound)?;
+            Ok(json!({
+                "id": id,
+                "requested_paths": srv.requested_paths().await,
+                "saw_authorization_header": srv.saw_authorization_header(),
+            }))
         }
-        UpdateControlRequest::Stop { id } => {
-            let removed = registry.update_servers.lock().await.remove(&id);
-            drop(removed);
-            json_resp(StatusCode::OK, &json!({ "ok": true }))
-        }
+        NetRequest::Stop { id } => stop_server(&registry.update_servers, id).await,
     }
 }
