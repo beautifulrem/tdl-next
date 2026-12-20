@@ -48,31 +48,39 @@ fn mount_id(path: &Path) -> Result<u64, EngineError> {
 /// Check every planned move before sending the first batch. The rename itself
 /// remains authoritative if a mount changes or a filesystem refuses the move.
 #[cfg(any(unix, windows))]
-pub(in crate::services::up) fn check_volume(
-    dir: &Path,
-    paths: &[PathBuf],
+pub(in crate::services::up) async fn check_volume(
+    engine: &EngineHandle,
+    paths: Vec<PathBuf>,
     cancel: &CancelToken,
 ) -> Result<(), EngineError> {
-    let root = private_dir(dir)?;
-    #[cfg(unix)]
-    let mount = mount_id(&root)?;
-
-    for path in paths {
-        if cancel.is_cancelled() {
-            return Err(EngineError::Canceled);
-        }
-        #[cfg(unix)]
-        let same = mount_id(path)? == mount;
-        #[cfg(windows)]
-        let same = std::fs::canonicalize(path)?.components().next() == root.components().next();
-        if !same {
-            return Err(EngineError::UnsafePath(format!(
-                "checked --rm requires '{}' and the private data directory on the same filesystem mount. Preview again without --rm",
-                path.display()
-            )));
-        }
+    if paths.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    let dir = engine.config().app.data_dir.clone();
+    let cancel = cancel.clone();
+    tokio::task::spawn_blocking(move || {
+        let root = private_dir(&dir)?;
+        #[cfg(unix)]
+        let mount = mount_id(&root)?;
+        for path in paths {
+            if cancel.is_cancelled() {
+                return Err(EngineError::Canceled);
+            }
+            #[cfg(unix)]
+            let same = mount_id(&path)? == mount;
+            #[cfg(windows)]
+            let same = std::fs::canonicalize(&path)?.components().next() == root.components().next();
+            if !same {
+                return Err(EngineError::UnsafePath(format!(
+                    "checked --rm requires '{}' and the private data directory on the same filesystem mount. Preview again without --rm",
+                    path.display()
+                )));
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| EngineError::Io(e.to_string()))?
 }
 
 /// Keep the existing journal format and global recovery prefix. A checked retry
@@ -205,6 +213,8 @@ pub(in crate::services::up) async fn resume(
     }
     let expected = opts.expected_plan.as_ref().expect("checked cleanup");
     let (receipt, _locks) = expected.begin(plan, engine, cancel).await?;
+    #[cfg(any(unix, windows))]
+    check_volume(engine, view.summary.would_remove_files, cancel).await?;
     let mut summary = UploadSummary {
         receipt: Some(receipt),
         ..Default::default()
