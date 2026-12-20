@@ -15,6 +15,7 @@ use tdl_protocol::net_status::{self, NetStatus};
 use tokio::sync::oneshot;
 
 use crate::cancel::spawn_renderer;
+use crate::config::SIGNAL_SHUTDOWN_TIMEOUT;
 use crate::output::OutputConfig;
 use crate::style::{Ink, Paint};
 use crate::system_proxy::DetectedProxy;
@@ -206,10 +207,10 @@ impl ConnectIndicator {
         })
     }
 
-    /// Stops the indicator and clears its line.
+    /// A renderer already writing to a stalled terminal cannot observe stop.
     pub(crate) async fn finish(self) {
         let _ = self.stop.send(());
-        let _ = self.task.await;
+        let _ = tokio::time::timeout(SIGNAL_SHUTDOWN_TIMEOUT, self.task).await;
     }
 }
 
@@ -421,6 +422,17 @@ mod tests {
         assert_eq!(shown[3], " (via proxy socks5://127.0.0.1:1080)");
         assert_eq!(route_label(Some("direct"), None), "directly");
         assert!(connection_hint(Some("direct"), None).contains("direct connection"));
+    }
+
+    #[tokio::test]
+    async fn stopping_an_unresponsive_indicator_does_not_block_dispatch() {
+        let (stop, stopped) = oneshot::channel();
+        let (_writer, task) = oneshot::channel();
+        let indicator = ConnectIndicator { stop, task };
+        tokio::time::timeout(SIGNAL_SHUTDOWN_TIMEOUT * 2, indicator.finish())
+            .await
+            .expect("bounded shutdown");
+        stopped.await.expect("stop sent before waiting");
     }
 
     #[test]

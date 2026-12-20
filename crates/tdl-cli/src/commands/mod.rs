@@ -192,12 +192,8 @@ pub(crate) async fn dispatch(
             };
             let indicator = prepare_output(&other, &app, &output, cli.global.proxy.as_deref())?;
 
-            let res = run_configured(other, app, output, Arc::clone(&sig_num)).await;
-            // On interruption, closing the sender stops the renderer. The
-            // bounded error writer clears any line still on the terminal.
-            if let Some(indicator) = indicator
-                && crate::cancel::interrupted_signal(&sig_num).is_none()
-            {
+            let res = run_configured(other, app, output, sig_num).await;
+            if let Some(indicator) = indicator {
                 indicator.finish().await;
             }
             res
