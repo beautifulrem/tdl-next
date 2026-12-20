@@ -440,7 +440,7 @@ pub(in crate::services::up) async fn resume(
         ..Default::default()
     };
     let result = finish(engine, prefix, id, pending, &mut summary, cancel).await;
-    summary.finish_checked(result).map(Some)
+    summary.finish(result).map(Some)
 }
 
 async fn finish(

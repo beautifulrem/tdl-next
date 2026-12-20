@@ -27,7 +27,7 @@ pub enum EngineError {
         summary: Box<crate::DownloadSummary>,
     },
 
-    /// Confirmed effects of a checked upload that subsequently stopped.
+    /// Confirmed effects of an upload that subsequently stopped.
     #[error("{source}")]
     PartialUpload {
         source: Box<Self>,

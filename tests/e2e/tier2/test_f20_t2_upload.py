@@ -644,8 +644,11 @@ def test_partial_album_cleanup_cannot_resend_the_remaining_file(
                 separate = [*args[:-1], "--rm"]
                 preview = runner.run([*separate, "--dry-run", "--plan"], env=env)
                 assert "cleanup is pending" in preview.stderr and fresh.exists()
-                retry = runner.run(separate, env=env)
-                assert "cleanup is pending" in retry.stderr and not fresh.exists()
+                retry = runner.run([*separate, "--json", "--json-errors"], env=env)
+                summary = retry.assert_exit(2).json()
+                assert summary["partial"] and summary["removed_files"] == [str(fresh)]
+                assert summary["uploaded"][0]["sent_message_ids"] and not fresh.exists()
+                assert json.loads(retry.stderr.splitlines()[-1])["exit_code"] == 2
                 assert len(cluster.state.sent_media) == 2 and second.exists()
                 # An unrelated replacement at the same name is a new upload.
                 second.write_bytes(b"new contents")

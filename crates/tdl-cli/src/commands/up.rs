@@ -77,7 +77,9 @@ pub(super) async fn run(
         opts.expected_plan.is_some(),
         |engine, _boot_app, cancel| async move {
             match Box::pin(engine.submit_upload(opts, cancel)).await {
-                Err(EngineError::PartialUpload { summary, source }) => {
+                Err(EngineError::PartialUpload { summary, source })
+                    if summary.receipt.is_some() || output.json || output.jsonl =>
+                {
                     Ok((*summary, Some(*source)))
                 }
                 other => other.map(|summary| (summary, None)),

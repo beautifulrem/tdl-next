@@ -335,11 +335,16 @@ async fn run_batches(
             skipped_idempotent: batch_ctx.delivery.skipped.len(),
             ..Default::default()
         };
-        for batch in batches {
-            let plan = plan_batch(engine, &batch_ctx, batch, BatchMode::Execute, cancel).await?;
-            execute_batch(engine, &batch_ctx, plan, &mut thumbs, &mut summary, cancel).await?;
+        let result = async {
+            for batch in batches {
+                let plan =
+                    plan_batch(engine, &batch_ctx, batch, BatchMode::Execute, cancel).await?;
+                execute_batch(engine, &batch_ctx, plan, &mut thumbs, &mut summary, cancel).await?;
+            }
+            Ok(())
         }
-        return Ok(summary);
+        .await;
+        return summary.finish(result);
     }
 
     let view = inspect_batches(engine, &batch_ctx, batches, &mut thumbs.clone(), cancel).await?;
@@ -365,7 +370,7 @@ struct UploadPreview {
 }
 
 impl UploadSummary {
-    fn finish_checked(self, result: Result<(), EngineError>) -> Result<Self, EngineError> {
+    fn finish(self, result: Result<(), EngineError>) -> Result<Self, EngineError> {
         match result {
             Ok(()) => Ok(self),
             Err(error)
@@ -445,7 +450,7 @@ impl UploadPreview {
             Ok(())
         }
         .await;
-        summary.finish_checked(result)
+        summary.finish(result)
     }
 }
 

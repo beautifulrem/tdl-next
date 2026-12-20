@@ -195,10 +195,13 @@ async fn shared_thumbnail_survives_failure_of_the_second_batch_until_retry() {
     let fail_res = engine
         .submit_upload(opts.clone(), engine.cancel_token())
         .await;
-    assert!(
-        matches!(fail_res, Err(EngineError::PermissionDenied(_))),
-        "batch 2 should fail with PermissionDenied, got {fail_res:?}"
-    );
+    let Err(EngineError::PartialUpload { source, summary }) = fail_res else {
+        panic!("expected a partial upload, got {fail_res:?}");
+    };
+    assert!(matches!(*source, EngineError::PermissionDenied(_)));
+    assert_eq!(summary.uploaded.len(), 1);
+    assert_eq!(summary.uploaded[0].source_path, a_bin);
+    assert_eq!(summary.removed_files, std::slice::from_ref(&a_bin));
     assert!(!a_bin.exists(), "confirmed batch 1 source a.bin removed");
     assert!(a_mp4.exists(), "failed batch 2 source a.mp4 preserved");
     assert!(
