@@ -156,6 +156,11 @@ pub(super) enum BatchMode {
     Execute,
 }
 
+// General and an implicit group post share the same delivery identity.
+pub(super) fn effective_topic(topic: Option<i32>) -> Option<i32> {
+    topic.filter(|&id| id > 1)
+}
+
 async fn read_receipts(
     engine: &EngineHandle,
     ctx: &UploadBatchCtx<'_>,
@@ -165,7 +170,7 @@ async fn read_receipts(
     let mut receipts = [None, None];
     if !ctx.restart {
         receipts[0] = engine.storage().get_app_metadata(idem_key).await?;
-        if ctx.topic_id.is_none_or(|id| id <= 1) {
+        if effective_topic(ctx.topic_id).is_none() {
             // Older versions stored explicit --topic 1 under its own key.
             let old = compute_upload_idem_key(
                 ctx.namespace,
@@ -269,11 +274,10 @@ pub(super) async fn plan_batch(
     }
     // General is an ordinary group post. Use the same batch lock,
     // transfer IDs and receipt regardless of how it was selected.
-    let effective_topic = ctx.topic_id.filter(|&id| id > 1);
     let idem_key = compute_upload_idem_key(
         ctx.namespace,
         ctx.target_peer,
-        effective_topic,
+        effective_topic(ctx.topic_id),
         ctx.raw_caption,
         &batch,
     );
@@ -283,7 +287,7 @@ pub(super) async fn plan_batch(
         None
     };
     let receipts = read_receipts(engine, ctx, &idem_key, &batch).await?;
-    let pending = ctx.pending;
+    let pending = &ctx.delivery.pending;
     let has_pending = !ctx.restart
         && batch
             .iter()

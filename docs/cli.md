@@ -360,6 +360,8 @@ Save the complete stdout of a successful `dl`, `up` or `fwd --dry-run --json` (o
 
 If a checked `up --rm` stops during cleanup after delivery, repeat the same command with `--dry-run --json` in place of `--expect-plan FILE`. A plan with `cleanup_id` covers only pending cleanup for that account and invocation. Review `would_remove_files` and pass this fresh plan to `--expect-plan`. It sends nothing and leaves other cleanup records alone. When a cleanup path differs from the original upload path, `cleanup_sources` maps the path in `would_remove_files` or `removed_files` back to that original path. Preview again for any remaining uploads. Ordinary uploads automatically recover only ordinary cleanup records.
 
+Pending checked cleanup prevents a smaller batch from resending the remaining files to the same chat and topic. You can still send them to another destination. Finish the cleanup with a plan-aware version before switching to an older client, which may block the same files for all destinations.
+
 If the original file is missing or has been replaced and no matching staged file remains, the recovery preview and receipt list its original path under `unconfirmed_removals`. A prior process may have deleted it before recording completion. Check those paths separately. Only `removed_files` counts deletions by this run.
 
 With `--json-errors`, an invalid, unsupported or failed preview returns `invalid_plan` (exit 2). A mismatch returns `plan_changed` (exit 1, `retryable: false`) with `changes` keyed by field and zero-based index. Each array reports up to 32 differences and an `omitted` count for the rest. Check `phase` before retrying.

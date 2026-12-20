@@ -22,7 +22,7 @@ use discover::{
     PreparedUploadItem, UploadKind, collect_upload_files, group_upload_batches, prepare_upload_item,
 };
 use plan::{BatchMode, PlannedBatch, UploadIdemRecord, plan_batch};
-use remove::{Removal, pending_sources, remove_batch};
+use remove::{DeliveryScope, Removal, pending_sources, remove_batch};
 
 /// Headless options for `EngineHandle::submit_upload`.
 #[derive(Debug, Clone, Default)]
@@ -169,9 +169,9 @@ pub(crate) async fn submit_upload(
     let batch_ctx = UploadBatchCtx {
         mode,
         removal_prefix: removal_prefix.as_deref(),
+        delivery: DeliveryScope::new(engine, &target_peer, topic_id, pending),
         namespace: &opts.namespace,
         raw_caption,
-        pending: &pending,
         remove: opts.remove,
         target_peer: &target_peer,
         topic_id,
@@ -374,9 +374,9 @@ async fn inspect_batches(
 struct UploadBatchCtx<'a> {
     mode: BatchMode,
     removal_prefix: Option<&'a str>,
+    delivery: DeliveryScope,
     namespace: &'a Namespace,
     raw_caption: &'a str,
-    pending: &'a HashMap<PathBuf, Vec<FileIdentity>>,
     remove: bool,
     target_peer: &'a PeerRefData,
     topic_id: Option<i32>,
@@ -455,14 +455,7 @@ async fn execute_batch(
 
     if ctx.remove {
         let removals = batch_removals(&plan.files, plan.receipt.as_ref(), thumbs, false);
-        remove_batch(
-            engine,
-            removals,
-            ctx.removal_prefix,
-            &mut summary.removed_files,
-            cancel,
-        )
-        .await?;
+        remove_batch(engine, removals, ctx, &mut summary.removed_files, cancel).await?;
     }
     Ok(())
 }

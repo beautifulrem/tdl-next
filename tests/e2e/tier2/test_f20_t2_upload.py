@@ -151,10 +151,30 @@ def test_checked_cleanup_recovery_is_scoped_and_never_resends(
             ]
             assert retry.json()["cleanup_id"] and second.exists()
             saved.write_text(retry.stdout)
-            # An unrelated ordinary upload must leave both approvals usable.
+            # A smaller batch for the same target would resend a delivered
+            # member. A different chat can receive that file and a new one.
             ordinary, _ = write_media_file(sandbox.workdir / "plain.bin", 4096, seed=33)
             before = list(conn.execute(journals))
-            runner.run(["up", "-p", str(ordinary)], env=env, check=True)
+            pair = [
+                "up",
+                "-p",
+                str(preserved),
+                "-p",
+                str(ordinary),
+                "--group",
+                "--json",
+            ]
+            blocked = runner.run(
+                [*pair, "-c", "me", "--topic", "1"], env=env
+            ).assert_exit(2)
+            assert "cleanup is pending" in blocked.stderr
+            target = [*pair, "-c", "testchannel"]
+            sent = runner.run(target, env=env, check=True).json()
+            assert len(sent["uploaded"]) == 2
+            assert (
+                runner.run(target, env=env, check=True).json()["skipped_idempotent"]
+                == 2
+            )
             assert list(conn.execute(journals)) == before
             assert second.exists() and preserved.exists()
             cluster.clear_audit()

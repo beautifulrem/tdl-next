@@ -19,12 +19,50 @@ const JOURNAL_PREFIX: &str = "upload_rm_recovery:";
 // those readers, so they preserve the record and suppress duplicate sends.
 const PRIVATE_QUARANTINE: &str = "\0tdln-private-v1:";
 
+pub(super) type PendingSource = (PathBuf, FileIdentity, Option<String>);
+
+pub(super) struct DeliveryScope {
+    destination: String,
+    pub(super) pending: HashMap<PathBuf, Vec<FileIdentity>>,
+}
+
+impl DeliveryScope {
+    // Resolve aliases before filtering. Older journals without a destination
+    // keep their conservative duplicate protection.
+    pub(super) fn new(
+        engine: &EngineHandle,
+        peer: &tdl_protocol::PeerRefData,
+        topic: Option<i32>,
+        entries: Vec<PendingSource>,
+    ) -> Self {
+        let destination = crate::services::plan::fingerprint((
+            engine.session_owner(),
+            &engine.config().app.namespace,
+            peer.kind.as_str(),
+            peer.id,
+            super::plan::effective_topic(topic),
+        ));
+        let mut pending = HashMap::<_, Vec<_>>::new();
+        for (path, identity, target) in entries {
+            if target.is_none_or(|target| target == destination) {
+                pending.entry(path).or_default().push(identity);
+            }
+        }
+        Self {
+            destination,
+            pending,
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct Journal {
     source: String,
     /// For receipts only. Filesystem operations always use the canonical source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     display_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    destination: Option<String>,
     quarantine: String,
     identity: FileIdentity,
 }
@@ -67,13 +105,13 @@ pub(super) async fn pending_sources(
     engine: &EngineHandle,
     recover: bool,
     cancel: &CancelToken,
-) -> Result<HashMap<PathBuf, Vec<FileIdentity>>, EngineError> {
+) -> Result<Vec<PendingSource>, EngineError> {
     let _lock = if recover {
         Some(acquire_lock(engine, cancel).await?)
     } else {
         None
     };
-    let mut pending = HashMap::<PathBuf, Vec<FileIdentity>>::new();
+    let mut pending = Vec::new();
     let entries = engine
         .storage()
         .list_app_metadata_prefix(JOURNAL_PREFIX)
@@ -90,7 +128,7 @@ pub(super) async fn pending_sources(
             let journal = Journal::parse(&key, &raw)?;
             let source = decode_path(&journal.source)?;
             if journal.identity.sha256.is_some() {
-                candidate = Some((source.clone(), journal.identity));
+                candidate = Some((source.clone(), journal.identity, journal.destination));
             }
             if !recover {
                 return Ok(());
@@ -113,9 +151,7 @@ pub(super) async fn pending_sources(
                 tracing::warn!(key, %err, "preserving unresolved upload removal journal");
             }
         }
-        if let Some((path, identity)) = candidate {
-            pending.entry(path).or_default().push(identity);
-        }
+        pending.extend(candidate);
     }
     Ok(pending)
 }
@@ -129,7 +165,7 @@ pub(super) struct Removal<'a> {
 pub(super) async fn remove_batch(
     engine: &EngineHandle,
     files: Vec<Removal<'_>>,
-    prefix: Option<&str>,
+    ctx: &super::UploadBatchCtx<'_>,
     removed: &mut Vec<PathBuf>,
     cancel: &CancelToken,
 ) -> Result<(), EngineError> {
@@ -139,6 +175,7 @@ pub(super) async fn remove_batch(
     // Delivery is already recorded. Honor cancellation while waiting, then
     // finish journaling the whole batch before removing any of its members.
     let _lock = acquire_lock(engine, cancel).await?;
+    let prefix = ctx.removal_prefix;
     // Move checked sources into the private database directory before the
     // last fingerprint and unlink. Input-directory writers cannot swap that name.
     let private = prefix
@@ -155,6 +192,7 @@ pub(super) async fn remove_batch(
         let journal = Journal {
             source: encode_path(file.source),
             display_path: prefix.map(|_| file.display_path.display().to_string()),
+            destination: prefix.map(|_| ctx.delivery.destination.clone()),
             quarantine: match prefix {
                 Some(_) => format!("{PRIVATE_QUARANTINE}{}", encode_path(&quarantine)),
                 None => encode_path(&quarantine),
