@@ -113,6 +113,24 @@ pub(in crate::services::up) fn prefix(
     Ok(format!("{JOURNAL_PREFIX}checked:{scope}:"))
 }
 
+// A failed or interrupted read cannot authorize either unlink or rollback.
+// Keep the private name and its journal for the next checked preview.
+pub(super) fn inspect_staged(
+    path: &Path,
+    meta: &std::fs::Metadata,
+    identity: &FileIdentity,
+    cancel: &CancelToken,
+) -> Result<RemovalOutcome, EngineError> {
+    if !meta.is_file() {
+        return Err(changed_quarantine(path));
+    }
+    let mut staged = FileIdentity::from_path(path, meta);
+    staged.fingerprint(path, Some(cancel), None)?;
+    Ok(RemovalOutcome::Staged {
+        restore: (staged != *identity).then_some(staged),
+    })
+}
+
 impl Journal {
     async fn save(&self, engine: &EngineHandle, key: &str) -> Result<(), EngineError> {
         engine

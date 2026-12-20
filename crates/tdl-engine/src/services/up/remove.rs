@@ -343,6 +343,9 @@ fn execute_removal(
     identity: &FileIdentity,
     checked: Option<&CancelToken>,
 ) -> Result<RemovalOutcome, EngineError> {
+    if checked.is_some_and(CancelToken::is_cancelled) {
+        return Err(EngineError::Canceled);
+    }
     match rename_source(source, quarantine) {
         Ok(()) => {}
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -358,17 +361,13 @@ fn execute_removal(
             ));
         }
     }
+    let metadata = std::fs::symlink_metadata(quarantine)
+        .map_err(|e| EngineError::from_io_with_path(quarantine.display().to_string(), e));
+    if let Some(cancel) = checked {
+        return checked::inspect_staged(quarantine, &metadata?, identity, cancel);
+    }
     let remove = || {
-        let meta = std::fs::symlink_metadata(quarantine)
-            .map_err(|e| EngineError::from_io_with_path(quarantine.display().to_string(), e))?;
-        if checked.is_some() && meta.is_file() {
-            // Keep the observed digest on mismatch so rollback need not reread the file.
-            let mut staged = FileIdentity::from_path(quarantine, &meta);
-            staged.fingerprint(quarantine, checked, None)?;
-            return Ok(RemovalOutcome::Staged {
-                restore: (staged != *identity).then_some(staged),
-            });
-        }
+        let meta = metadata?;
         if !meta.is_file() || !identity.matches(quarantine, &meta, None)? {
             return Ok(RemovalOutcome::Restored);
         }
@@ -700,7 +699,7 @@ mod tests {
     }
 
     #[test]
-    fn canceled_final_check_restores_the_source_for_retry() {
+    fn cancellation_preserves_the_source_before_and_after_staging() {
         let dir = tempfile::tempdir().expect("tempdir");
         let source = dir.path().join("source.bin");
         let quarantine = dir.path().join("quarantine.tmp");
@@ -716,6 +715,17 @@ mod tests {
         );
         assert_eq!(std::fs::read(&source).expect("restored"), b"original");
         assert!(!quarantine.exists());
+        std::fs::rename(&source, &quarantine).expect("stage");
+        let meta = quarantine.metadata().expect("staged file");
+        assert_eq!(
+            checked::inspect_staged(&quarantine, &meta, &file.identity, &token),
+            Err(EngineError::Canceled)
+        );
+        assert_eq!(
+            std::fs::read(&quarantine).expect("still staged"),
+            b"original"
+        );
+        std::fs::rename(&quarantine, &source).expect("return source");
         assert_eq!(
             execute_removal(&source, &quarantine, &file.identity, None).expect("remove"),
             RemovalOutcome::Removed
