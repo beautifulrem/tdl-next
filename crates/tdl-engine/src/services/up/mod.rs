@@ -62,15 +62,26 @@ pub struct UploadSummary {
     pub removed_files: Vec<PathBuf>,
     /// Files the requested batches would remove on success (preview only).
     pub would_remove_files: Vec<PathBuf>,
+    pub recovery: UploadRecovery,
+}
+
+/// Pending cleanup details shared by saved plans and execution receipts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct UploadRecovery {
     /// Recovery paths that differ from the paths in the original upload receipt.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub cleanup_sources: BTreeMap<String, String>,
     /// Staged replacements and the vacant source paths they return to.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub restorations: BTreeMap<String, String>,
     /// Verified deletions by an earlier interrupted cleanup.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub previously_removed_files: Vec<String>,
     /// Replacements restored before an earlier cleanup was acknowledged.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub previously_restored_files: Vec<String>,
     /// Original inputs no longer identifiable when resuming a recorded cleanup.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unconfirmed_removals: Vec<String>,
 }
 
@@ -259,10 +270,7 @@ impl UploadSummary {
             Err(error)
                 if self.uploaded.is_empty()
                     && self.removed_files.is_empty()
-                    && self.restorations.is_empty()
-                    && self.previously_removed_files.is_empty()
-                    && self.previously_restored_files.is_empty()
-                    && self.unconfirmed_removals.is_empty() =>
+                    && self.recovery == UploadRecovery::default() =>
             {
                 Err(error)
             }
@@ -275,31 +283,19 @@ impl UploadSummary {
 
     /// Fields shared by the lightweight listing and the reusable upload plan.
     pub fn inventory(&self, items: &[UploadPreviewItem], remove: bool, restart: bool) -> Value {
-        let mut listing = json!({
-            "dry_run": true,
-            "dry_run_count": items.len(),
-            "dry_run_items": items,
-            "skipped_idempotent": self.skipped_idempotent,
-            "remove_requested": remove,
-            "would_remove_count": self.would_remove_files.len(),
-            "would_remove_files": self.would_remove_files.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
-            "restart": restart,
-        });
-        if !self.cleanup_sources.is_empty() {
-            listing["cleanup_sources"] = json!(self.cleanup_sources);
-        }
-        if !self.restorations.is_empty() {
-            listing["restorations"] = json!(self.restorations);
-        }
-        if !self.previously_removed_files.is_empty() {
-            listing["previously_removed_files"] = json!(self.previously_removed_files);
-        }
-        if !self.previously_restored_files.is_empty() {
-            listing["previously_restored_files"] = json!(self.previously_restored_files);
-        }
-        if !self.unconfirmed_removals.is_empty() {
-            listing["unconfirmed_removals"] = json!(self.unconfirmed_removals);
-        }
+        let mut listing = json!(self.recovery);
+        listing["dry_run"] = true.into();
+        listing["dry_run_count"] = items.len().into();
+        listing["dry_run_items"] = json!(items);
+        listing["skipped_idempotent"] = self.skipped_idempotent.into();
+        listing["remove_requested"] = remove.into();
+        listing["would_remove_count"] = self.would_remove_files.len().into();
+        listing["would_remove_files"] = self
+            .would_remove_files
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        listing["restart"] = restart.into();
         listing
     }
 }

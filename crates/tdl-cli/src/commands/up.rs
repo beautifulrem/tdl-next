@@ -1,10 +1,11 @@
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicI32;
 
 use serde::Serialize;
 use tdl_core::AppConfig;
-use tdl_engine::{EngineError, PlanReceipt, TransferPlan, UploadOptions, UploadSummary};
+use tdl_engine::{
+    EngineError, PlanReceipt, TransferPlan, UploadOptions, UploadRecovery, UploadSummary,
+};
 
 use crate::cancel::OnCancel;
 use crate::cli::UploadArgs;
@@ -30,16 +31,8 @@ struct UpSummaryJson {
     uploaded: Vec<UpItemJson>,
     skipped_idempotent: usize,
     removed_files: Vec<String>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    cleanup_sources: BTreeMap<String, String>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    restorations: BTreeMap<String, String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    previously_removed_files: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    previously_restored_files: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    unconfirmed_removals: Vec<String>,
+    #[serde(flatten)]
+    recovery: UploadRecovery,
     #[serde(flatten)]
     receipt: Option<PlanReceipt>,
 }
@@ -106,14 +99,11 @@ fn render_upload(
     output: &OutputConfig,
     partial: bool,
 ) -> Result<(), CliError> {
+    let recovery = summary.recovery;
     if output.json || output.jsonl {
         let json_summary = UpSummaryJson {
             partial,
-            cleanup_sources: summary.cleanup_sources,
-            restorations: summary.restorations,
-            previously_removed_files: summary.previously_removed_files,
-            previously_restored_files: summary.previously_restored_files,
-            unconfirmed_removals: summary.unconfirmed_removals,
+            recovery,
             receipt: summary.receipt,
             uploaded: summary
                 .uploaded
@@ -141,7 +131,7 @@ fn render_upload(
         write_json(output, &json_summary)?;
     } else {
         write_stdout_line(&Paint::stdout(output).receipt(
-            if partial || !summary.unconfirmed_removals.is_empty() {
+            if partial || !recovery.unconfirmed_removals.is_empty() {
                 Outcome::Partial
             } else {
                 Outcome::Ok
@@ -154,16 +144,16 @@ fn render_upload(
                 nonzero(summary.removed_files.len(), |n| {
                     format!("{} removed locally", count(n, "file"))
                 }),
-                nonzero(summary.restorations.len(), |n| {
+                nonzero(recovery.restorations.len(), |n| {
                     format!("{} restored", count(n, "file"))
                 }),
-                nonzero(summary.previously_removed_files.len(), |n| {
+                nonzero(recovery.previously_removed_files.len(), |n| {
                     format!("{} removed earlier", count(n, "file"))
                 }),
-                nonzero(summary.previously_restored_files.len(), |n| {
+                nonzero(recovery.previously_restored_files.len(), |n| {
                     format!("{} restored earlier", count(n, "file"))
                 }),
-                nonzero(summary.unconfirmed_removals.len(), |n| {
+                nonzero(recovery.unconfirmed_removals.len(), |n| {
                     format!("{} unconfirmed", count(n, "removal"))
                 }),
             ],

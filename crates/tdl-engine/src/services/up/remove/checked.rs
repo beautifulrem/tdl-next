@@ -6,7 +6,7 @@ use super::{
 };
 use crate::services::file_identity::FileIdentity;
 use crate::services::plan::fingerprint;
-use crate::services::up::{BatchMode, UploadOptions, UploadPreview, UploadSummary};
+use crate::services::up::{BatchMode, UploadOptions, UploadPreview, UploadRecovery, UploadSummary};
 use crate::{CancelToken, EngineError, EngineHandle};
 use std::path::{Path, PathBuf};
 use tdl_storage::{decode_path, encode_path};
@@ -245,7 +245,7 @@ impl Entry {
         }
     }
 
-    fn record(&self, summary: &mut UploadSummary) -> Option<PathBuf> {
+    fn record(&self, summary: &mut UploadRecovery) -> Option<PathBuf> {
         if matches!(self.action, Recovery::Restore(_)) {
             summary.restorations.insert(
                 self.quarantine.display().to_string(),
@@ -346,7 +346,7 @@ pub(in crate::services::up) async fn resume(
     let mut view = UploadPreview::default();
     let mut actions = Vec::with_capacity(pending.len());
     for entry in &pending {
-        let path = entry.record(&mut view.summary);
+        let path = entry.record(&mut view.summary.recovery);
         view.summary.would_remove_files.extend(path);
         actions.push(&entry.action);
     }
@@ -401,7 +401,7 @@ async fn finish(
     }
     for entry in pending {
         let done = entry.commit(engine, cancel).await?;
-        let path = done.record(summary);
+        let path = done.record(&mut summary.recovery);
         summary.removed_files.extend(path);
         engine.storage().delete_app_metadata(&done.key).await?;
     }
