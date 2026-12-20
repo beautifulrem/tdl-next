@@ -250,6 +250,10 @@ pub struct ForwardArgs {
     #[arg(long = "dry-run")]
     pub dry_run: bool,
 
+    /// Require a matching saved JSON dry run before forwarding or cloning
+    #[arg(long, value_name = "FILE", value_hint = ValueHint::FilePath, conflicts_with = "dry_run")]
+    pub expect_plan: Option<PathBuf>,
+
     /// Forward only the specified messages, sending each separately without expanding albums
     #[arg(long = "single")]
     pub single: bool,

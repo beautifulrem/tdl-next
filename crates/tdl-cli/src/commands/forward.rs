@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicI32;
 
 use tdl_core::AppConfig;
-use tdl_engine::{ForwardMode, ForwardOptions, ForwardSummary};
+use tdl_engine::{ForwardMode, ForwardOptions, ForwardSummary, TransferPlan};
 
 use crate::cancel::OnCancel;
 use crate::cli::{ForwardArgs, ForwardModeArg};
@@ -28,6 +28,7 @@ pub(super) async fn run(
     };
 
     let opts = ForwardOptions {
+        expected_plan: TransferPlan::load(args.expect_plan, "forward").await?,
         namespace: app.namespace.clone(),
         from: args.from,
         to: args.to,
@@ -42,6 +43,7 @@ pub(super) async fn run(
         drop_captions: args.drop_captions,
     };
 
+    let checked = opts.expected_plan.is_some();
     let submit = |engine: tdl_engine::EngineHandle, _, cancel| async move {
         Box::pin(engine.submit_forward(opts, cancel)).await
     };
@@ -55,14 +57,14 @@ pub(super) async fn run(
         )
         .await?
     } else {
-        run_with_inline_progress(app, output, sig_num, args.progress_jsonl, false, submit).await?
+        run_with_inline_progress(app, output, sig_num, args.progress_jsonl, checked, submit).await?
     };
 
-    if output.json || output.jsonl {
-        write_json(&output, &summary)?;
-    } else {
-        render_forward_text(&summary, &output)?;
-    }
+    match (output.json || output.jsonl, &summary.plan) {
+        (false, _) => render_forward_text(&summary, &output),
+        (true, Some(plan)) => write_json(&output, plan),
+        (true, None) => write_json(&output, &summary),
+    }?;
 
     Ok(CliExit::Ok)
 }

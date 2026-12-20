@@ -175,7 +175,7 @@ impl EngineHandle {
                 return Ok(summary);
             }
             let _locks = self
-                .acquire_transfer_locks(&opts.namespace, &cancel)
+                .start_transfer(&opts.namespace, opts.expected_plan.as_ref(), &cancel)
                 .await?;
             crate::services::forward::submit_forward(self, opts, cancel).await
         })

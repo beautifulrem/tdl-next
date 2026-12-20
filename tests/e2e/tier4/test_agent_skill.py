@@ -421,6 +421,99 @@ def test_checked_upload_receipt_change(runner: TdlRunner, sandbox: Sandbox) -> N
         )
 
 
+@pytest.mark.parametrize("mode", ["direct", "clone"])
+def test_checked_forward(runner: TdlRunner, sandbox: Sandbox, mode: str) -> None:
+    with authenticated_cluster(runner) as (cluster, env):
+        for mid in (11, 12):
+            seed_file(cluster, file_id=49300 + mid, msg_id=mid, text="original")
+        args = ["fwd", "--mode", mode, "--json", "--single"]
+        for mid in (11, 12):
+            args.extend(["--from", f"https://t.me/c/2001/{mid}"])
+        saved = sandbox.workdir / "fwd.json"
+        preview = runner.run([*args, "--dry-run"], env=env, check=True)
+        saved.write_text(preview.stdout)
+        assert "original" not in preview.stdout
+        check = [*args, "--expect-plan", str(saved), "--json-errors"]
+        cluster.clear_audit()
+        _assert_changed(runner.run([*check, "--silent"], env=env), "dry_run_items")
+        _assert_changed(runner.run([*check, "--edit", "updated"], env=env), "edit_id")
+        seed_file(cluster, file_id=49312, msg_id=12, text="changed")
+        _assert_changed(runner.run(check, env=env), "dry_run_items")
+        assert not any(
+            rpc.startswith(("upload.", "messages.send", "messages.forward"))
+            for rpc in cluster.state.rpc_names
+        )
+        seed_file(cluster, file_id=49312, msg_id=12, text="original")
+        sent = runner.run(check, env=env, check=True).json()
+        assert sent["plan_id"] == preview.json()["plan_id"]
+        assert [r["plan_index"] for r in sent["outcomes"]] == [0, 1]
+        assert [r["sent_message_ids"][0] for r in sent["outcomes"]] == sent[
+            "sent_message_ids"
+        ]
+        assert sent["dry_run_count"] == 0
+
+
+def test_checked_forward_rejects_fallback(runner: TdlRunner, sandbox: Sandbox) -> None:
+    with authenticated_cluster(runner) as (cluster, env):
+        seed_file(cluster, file_id=49411, msg_id=11)
+        seed_file(cluster, file_id=49412, msg_id=12)
+        args = [
+            "fwd",
+            "--single",
+            "--from",
+            "https://t.me/c/2001/11",
+            "--from",
+            "https://t.me/c/2001/12",
+            "--json",
+        ]
+        saved = sandbox.workdir / "direct.json"
+        saved.write_text(runner.run([*args, "--dry-run"], env=env, check=True).stdout)
+        cluster.clear_audit()
+        cluster.faults.inject_stall(
+            "messages.forwardMessages", stall_seconds=0, times=1
+        )
+        cluster.faults.add_rule(
+            FaultRule(
+                rpc_name="messages.forwardMessages",
+                action="rpc_error",
+                error_code=400,
+                error_message="CHAT_FORWARDS_RESTRICTED",
+                remaining=None,
+            )
+        )
+        _assert_changed(
+            runner.run([*args, "--expect-plan", str(saved), "--json-errors"], env=env),
+            "mode",
+            "execution",
+        )
+        assert len(cluster.state.forwarded_messages) == 1
+        assert not any(
+            rpc.startswith(("upload.", "messages.send"))
+            for rpc in cluster.state.rpc_names
+        )
+        assert runner.run(args, env=env, check=True).json()["cloned_count"] == 2
+
+
+def test_checked_clone_staging_progress(runner: TdlRunner, sandbox: Sandbox) -> None:
+    with authenticated_cluster(runner) as (cluster, env):
+        seed_file(cluster, file_id=49511, msg_id=11, noforwards=True)
+        args = ["fwd", "--from", "https://t.me/c/2001/11", "--json"]
+        saved = sandbox.workdir / "clone.json"
+        preview = runner.run([*args, "--dry-run"], env=env, check=True)
+        saved.write_text(preview.stdout)
+        assert preview.json()["dry_run_items"][0]["mode"] == "clone"
+        sent = runner.run(
+            [*args, "--expect-plan", str(saved), "--progress-jsonl"],
+            env=env,
+            check=True,
+        )
+        (staged,) = sent.json()["outcomes"][0]["staged"]
+        assert staged["message_id"] == 11
+        events = [json.loads(line) for line in sent.stderr.splitlines()]
+        tasks = {e["task_id"] for e in events if e["type"] == "progress"}
+        assert {staged["download_task_id"], staged["upload_task_id"]} == tasks
+
+
 def test_agent_progress_while_running(runner: TdlRunner, sandbox: Sandbox) -> None:
     """--progress-jsonl streams JSONL progress on stderr while --jsonl stays on stdout."""
     with authenticated_cluster(runner) as (cluster, env):

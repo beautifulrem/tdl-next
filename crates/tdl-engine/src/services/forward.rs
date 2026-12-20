@@ -4,6 +4,7 @@ mod staging;
 pub(crate) use staging::recover_interrupted_clones;
 
 use serde::Serialize;
+use serde_json::json;
 use tdl_core::Namespace;
 use tdl_protocol::{
     ForwardRequest, MessageEntityData, MessageSummary, PeerIdKind, PeerRefData, ProtocolError,
@@ -14,6 +15,7 @@ use crate::CancelToken;
 use crate::engine::EngineHandle;
 use crate::error::EngineError;
 use crate::services::dl::sources::{collect_message_sources, fetch_dialog_message_groups};
+use crate::services::plan::{PlanReceipt, TransferPlan, fingerprint};
 use crate::services::{MAX_GROUP_SIZE, html, resolve_peer_str, retry_rpc, retry_rpc_raw};
 
 /// Forwarding strategy (`direct` vs `clone`).
@@ -38,6 +40,7 @@ impl ForwardMode {
 /// Headless options for `EngineHandle::submit_forward`.
 #[derive(Debug, Clone, Default)]
 pub struct ForwardOptions {
+    pub expected_plan: Option<TransferPlan>,
     pub namespace: Namespace,
     pub from: Vec<String>,
     pub to: Option<String>,
@@ -56,6 +59,8 @@ pub struct ForwardOptions {
 /// Planned dry-run forward/clone unit recorded when `ForwardOptions::dry_run` is enabled.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ForwardDryRunItem {
+    pub content_id: String,
+    pub protected: bool,
     pub from_peer_id: i64,
     pub from_peer_kind: &'static str,
     pub message_ids: Vec<i32>,
@@ -71,6 +76,10 @@ pub struct ForwardDryRunItem {
 /// Summary returned by `EngineHandle::submit_forward`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct ForwardSummary {
+    #[serde(skip)]
+    pub plan: Option<TransferPlan>,
+    #[serde(flatten)]
+    pub receipt: Option<PlanReceipt>,
     pub forwarded_count: usize,
     pub cloned_count: usize,
     pub dry_run_count: usize,
@@ -92,6 +101,58 @@ impl ForwardUnit {
     fn has_protected_content(&self) -> bool {
         self.from_noforwards || self.msgs.iter().any(|m| m.noforwards)
     }
+
+    fn mode(&self, requested: ForwardMode) -> ForwardMode {
+        if self.has_protected_content() {
+            ForwardMode::Clone
+        } else {
+            requested
+        }
+    }
+
+    fn content_id(&self) -> String {
+        // Exclude access hashes, expiring references and changing view counters.
+        let content: Vec<_> = self
+            .msgs
+            .iter()
+            .map(|m| {
+                let media = m.media.as_ref().map(|media| {
+                    (
+                        media.location.payload_id(),
+                        media.size,
+                        &media.file_name,
+                        &media.mime_type,
+                    )
+                });
+                (m.id, &m.text, &m.entities, media)
+            })
+            .collect();
+        fingerprint(content)
+    }
+}
+
+fn preview_forward(
+    engine: &EngineHandle,
+    opts: &ForwardOptions,
+    units: &[ForwardUnit],
+    target: ForwardTarget<'_>,
+    summary: &mut ForwardSummary,
+    cancel: &CancelToken,
+) -> Result<TransferPlan, EngineError> {
+    for unit in units {
+        if cancel.is_cancelled() {
+            return Err(EngineError::Canceled);
+        }
+        record_dry_run_unit(engine, summary, unit, target, opts.silent);
+    }
+    let mut doc = json!(summary);
+    if summary.dry_run_items.is_empty() {
+        doc["dry_run_items"] = json!([]);
+    }
+    doc["drop_author"] = opts.drop_author.into();
+    doc["drop_captions"] = opts.drop_captions.into();
+    doc["edit_id"] = fingerprint(target.edited_caption).into();
+    Ok(TransferPlan::new(engine, "forward", doc))
 }
 
 fn record_dry_run_unit(
@@ -99,10 +160,9 @@ fn record_dry_run_unit(
     summary: &mut ForwardSummary,
     unit: &ForwardUnit,
     target: ForwardTarget<'_>,
-    to_peer_label: &str,
-    mode: ForwardMode,
     silent: bool,
 ) {
+    let mode = unit.mode(target.mode);
     let message_ids: Vec<i32> = if mode == ForwardMode::Clone {
         unit.msgs
             .iter()
@@ -123,27 +183,28 @@ fn record_dry_run_unit(
     }
     summary.dry_run_count += message_ids.len();
     summary.dry_run_items.push(ForwardDryRunItem {
+        content_id: unit.content_id(),
+        protected: unit.has_protected_content(),
         from_peer_id: unit.from_peer.id,
         from_peer_kind: unit.from_peer.kind.as_str(),
         message_ids,
         to_peer_id: target.peer.id,
         to_peer_kind: target.peer.kind.as_str(),
-        to_peer_label: to_peer_label.to_string(),
+        to_peer_label: target.label.to_string(),
         topic_id: target.topic_id,
         mode,
         silent,
     });
 }
 
-// A restricted forward falls back to cloning. Other failures stop the batch.
+// Only unguarded forwards can switch from direct delivery to cloning.
 async fn try_direct_forward(
     engine: &EngineHandle,
     opts: &ForwardOptions,
     unit: &ForwardUnit,
     target: ForwardTarget<'_>,
-    summary: &mut ForwardSummary,
     cancel: &CancelToken,
-) -> Result<bool, EngineError> {
+) -> Result<Option<Vec<i32>>, EngineError> {
     let message_ids: Vec<i32> = unit.msgs.iter().map(|m| m.id).collect();
     let req = ForwardRequest {
         from: unit.from_peer.clone(),
@@ -161,11 +222,18 @@ async fn try_direct_forward(
     {
         Ok(ids) => {
             super::verify_delivery(&ids, unit.msgs.len())?;
-            summary.forwarded_count += unit.msgs.len();
-            summary.sent_message_ids.extend(ids);
-            Ok(true)
+            Ok(Some(ids))
         }
-        Err(ProtocolError::ForwardsRestricted | ProtocolError::DropAuthorForbidden) => Ok(false),
+        Err(ProtocolError::ForwardsRestricted | ProtocolError::DropAuthorForbidden) => {
+            if opts.expected_plan.is_some() {
+                return Err(EngineError::execution_change(json!({
+                    "field": "mode", "expected": "direct", "actual": "clone",
+                    "from_peer_id": unit.from_peer.id, "from_peer_kind": unit.from_peer.kind.as_str(),
+                    "message_ids": req.message_ids
+                })));
+            }
+            Ok(None)
+        }
         Err(err) => Err(EngineError::from(err)),
     }
 }
@@ -229,56 +297,83 @@ pub(crate) async fn submit_forward(
         ));
     }
 
-    // An empty `--to` resolves to Saved Messages.
-    let to_peer_label = if raw_to.is_empty() { "self" } else { raw_to };
-
     let mut summary = ForwardSummary::default();
     let units = collect_forward_units(engine, &opts, source_specs, &mut summary, &cancel).await?;
 
     super::emit_deleted_messages_notice(engine, summary.skipped_deleted, &summary.deleted_ids);
 
-    let base_mode = forward_mode(&opts, &units, edited_caption.is_some())?;
     let target = ForwardTarget {
         peer: &target_peer,
+        label: if raw_to.is_empty() { "self" } else { raw_to },
+        mode: forward_mode(&opts, &units, edited_caption.is_some())?,
         topic_id,
         edited_caption: edited_caption.as_ref(),
     };
 
+    let _checked_locks;
+    if opts.dry_run || opts.expected_plan.is_some() {
+        let current = preview_forward(engine, &opts, &units, target, &mut summary, &cancel)?;
+        if opts.dry_run {
+            summary.plan = Some(current);
+            return Ok(summary);
+        }
+        let (receipt, locks) = opts
+            .expected_plan
+            .as_ref()
+            .expect("checked run")
+            .begin(current, engine, &cancel)
+            .await?;
+        _checked_locks = locks;
+        summary.receipt = Some(receipt);
+        summary.dry_run_items.clear();
+        summary.dry_run_count = 0;
+    }
+
+    deliver_units(engine, &opts, units, target, summary, &cancel).await
+}
+
+#[derive(Default)]
+struct Delivery {
+    sent: Vec<i32>,
+    staged: Vec<serde_json::Value>,
+}
+
+async fn deliver_units(
+    engine: &EngineHandle,
+    opts: &ForwardOptions,
+    units: Vec<ForwardUnit>,
+    target: ForwardTarget<'_>,
+    mut summary: ForwardSummary,
+    cancel: &CancelToken,
+) -> Result<ForwardSummary, EngineError> {
     for unit in units {
         if cancel.is_cancelled() {
             return Err(EngineError::Canceled);
         }
 
-        let has_protected = unit.has_protected_content();
-        let can_direct = base_mode == ForwardMode::Direct && !has_protected;
-
-        if opts.dry_run {
-            let mode = if can_direct {
-                ForwardMode::Direct
-            } else {
-                ForwardMode::Clone
-            };
-            record_dry_run_unit(
-                engine,
-                &mut summary,
-                &unit,
-                target,
-                to_peer_label,
-                mode,
-                opts.silent,
-            );
-            continue;
-        }
-
-        if can_direct
-            && try_direct_forward(engine, &opts, &unit, target, &mut summary, &cancel).await?
+        let delivery = if unit.mode(target.mode) == ForwardMode::Direct
+            && let Some(sent) = try_direct_forward(engine, opts, &unit, target, cancel).await?
         {
-            continue;
+            summary.forwarded_count += sent.len();
+            Delivery {
+                sent,
+                ..Default::default()
+            }
+        } else {
+            let cloned = clone_unit(engine, opts, &unit, target, cancel).await?;
+            summary.cloned_count += cloned.sent.len();
+            cloned
+        };
+        if let Some(receipt) = &mut summary.receipt
+            && !delivery.sent.is_empty()
+        {
+            receipt.outcomes.push(json!({
+                "plan_index": receipt.outcomes.len(),
+                "sent_message_ids": delivery.sent,
+                "staged": delivery.staged,
+            }));
         }
-
-        let cloned_ids = clone_unit(engine, &opts, &unit, target, has_protected, &cancel).await?;
-        summary.cloned_count += cloned_ids.len();
-        summary.sent_message_ids.extend(cloned_ids);
+        summary.sent_message_ids.extend(delivery.sent);
     }
 
     Ok(summary)
@@ -351,6 +446,8 @@ type EditedCaption = Option<(String, Vec<MessageEntityData>)>;
 #[derive(Clone, Copy)]
 struct ForwardTarget<'a> {
     peer: &'a PeerRefData,
+    label: &'a str,
+    mode: ForwardMode,
     topic_id: Option<i32>,
     edited_caption: Option<&'a (String, Vec<MessageEntityData>)>,
 }
@@ -360,17 +457,19 @@ async fn clone_unit(
     opts: &ForwardOptions,
     unit: &ForwardUnit,
     target: ForwardTarget<'_>,
-    has_protected: bool,
     cancel: &CancelToken,
-) -> Result<Vec<i32>, EngineError> {
-    let mut sent_ids = clone_text_messages(engine, opts, unit, target, cancel).await?;
+) -> Result<Delivery, EngineError> {
+    let mut delivery = Delivery {
+        sent: clone_text_messages(engine, opts, unit, target, cancel).await?,
+        ..Default::default()
+    };
 
     let media_msgs: Vec<&MessageSummary> = unit.msgs.iter().filter(|m| m.media.is_some()).collect();
     if media_msgs.is_empty() {
-        return Ok(sent_ids);
+        return Ok(delivery);
     }
 
-    let remaining_start_idx = if !has_protected
+    let remaining_start_idx = if !unit.has_protected_content()
         && media_msgs.iter().all(|m| {
             m.media.as_ref().is_some_and(|med| {
                 matches!(
@@ -380,10 +479,17 @@ async fn clone_unit(
                 )
             })
         }) {
-        match try_clone_existing_media(engine, opts, &media_msgs, target, &mut sent_ids, cancel)
-            .await?
+        match try_clone_existing_media(
+            engine,
+            opts,
+            &media_msgs,
+            target,
+            &mut delivery.sent,
+            cancel,
+        )
+        .await?
         {
-            None => return Ok(sent_ids),
+            None => return Ok(delivery),
             Some(resume_idx) => resume_idx,
         }
     } else {
@@ -396,12 +502,12 @@ async fn clone_unit(
         &media_msgs[remaining_start_idx..],
         remaining_start_idx,
         target,
-        &mut sent_ids,
+        &mut delivery,
         cancel,
     )
     .await?;
 
-    Ok(sent_ids)
+    Ok(delivery)
 }
 
 fn emit_skip_empty_clone_notice(engine: &EngineHandle, from_peer_id: i64, msg_id: i32) {
@@ -487,6 +593,11 @@ async fn try_clone_existing_media(
                 sent_ids.extend(ids);
             }
             Err(ProtocolError::ForwardsRestricted) => {
+                if opts.expected_plan.is_some() {
+                    return Err(EngineError::execution_change(json!({
+                        "field": "clone_route", "expected": "existing_media", "actual": "staging"
+                    })));
+                }
                 return Ok(Some(chunk_idx * MAX_GROUP_SIZE));
             }
             Err(err) => return Err(EngineError::from(err)),
