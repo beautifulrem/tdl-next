@@ -157,6 +157,12 @@ impl Journal {
     }
 }
 
+pub(super) fn removal_changed(source: &Path) -> EngineError {
+    EngineError::execution_change(serde_json::json!({
+        "field": "would_remove_files", "source_path": source.display().to_string()
+    }))
+}
+
 struct Entry {
     key: String,
     source: PathBuf,
@@ -214,16 +220,11 @@ impl Entry {
     }
 
     fn finish(self, cancel: &CancelToken) -> Result<Self, EngineError> {
-        let changed = || {
-            EngineError::execution_change(serde_json::json!({
-                "field": "would_remove_files", "source_path": self.source.display().to_string()
-            }))
-        };
         let current = self
             .journal
             .checked_action(&self.source, &self.quarantine, cancel)?;
         if current != self.action {
-            return Err(changed());
+            return Err(removal_changed(&self.source));
         }
         let removed = self.removal();
         let result = current.apply(
@@ -233,7 +234,7 @@ impl Entry {
             Some(cancel),
         )?;
         if (result == RemovalOutcome::Staged) != removed.is_some() {
-            return Err(changed());
+            return Err(removal_changed(&self.source));
         }
         Ok(self)
     }

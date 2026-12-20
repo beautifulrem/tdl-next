@@ -335,6 +335,9 @@ fn execute_removal(
     match rename_source(source, quarantine) {
         Ok(()) => {}
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if checked.is_some() {
+                return Err(checked::removal_changed(source));
+            }
             return Ok(RemovalOutcome::Missing);
         }
         Err(err) => {

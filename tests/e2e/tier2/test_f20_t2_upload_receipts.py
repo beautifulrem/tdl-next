@@ -158,7 +158,7 @@ def test_upload_receipt_write_failure_does_not_repeat_delivery(
 
 
 @pytest.mark.parametrize("output", ["--json", "--jsonl"])
-@pytest.mark.parametrize("change", ["receipt", "source", "thumb"])
+@pytest.mark.parametrize("change", ["receipt", "source", "thumb", "missing"])
 def test_checked_upload_rechecks_concurrent_receipt_under_lock(
     runner: TdlRunner, sandbox: Sandbox, change: str, output: str
 ) -> None:
@@ -192,6 +192,8 @@ def test_checked_upload_rechecks_concurrent_receipt_under_lock(
             assert wait_for_cluster_rpc(cluster, "messages.sendMedia")
             if change == "receipt":
                 runner.run(single, env=env, check=True)
+            elif change == "missing":
+                first.rename(sandbox.workdir / "moved.bin")
             else:
                 path = source if change == "source" else thumb
                 saved = path.stat()
@@ -200,14 +202,17 @@ def test_checked_upload_rechecks_concurrent_receipt_under_lock(
         blocked = runner.collect(proc).assert_exit(1)
         error = json.loads(blocked.stderr.splitlines()[-1])
         assert error["code"] == "plan_changed" and error["phase"] == "execution"
-        field = "upload_receipt" if change == "receipt" else "source_id"
+        field = {"receipt": "upload_receipt", "missing": "would_remove_files"}.get(
+            change, "source_id"
+        )
         assert error["changes"][0]["field"] == field
         if output == "--jsonl":
             item, summary = blocked.jsonl()
             assert summary["uploaded"] == [item]
         else:
             summary = blocked.json()
-        assert summary["partial"] and summary["removed_files"] == [str(first)]
+        assert summary["partial"]
+        assert summary["removed_files"] == ([] if change == "missing" else [str(first)])
         assert (
             summary["plan_id"]
             == json.loads((sandbox.workdir / "both.json").read_text())["plan_id"]
