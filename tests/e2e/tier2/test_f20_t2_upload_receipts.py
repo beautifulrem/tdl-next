@@ -139,22 +139,37 @@ def test_upload_receipt_write_failure_does_not_repeat_delivery(
 def test_checked_upload_rechecks_concurrent_receipt_under_lock(
     runner: TdlRunner, sandbox: Sandbox
 ) -> None:
-    source, _ = write_media_file(sandbox.workdir / "race.bin", 65536, seed=267)
-    args = ["up", "-p", str(source), "--json"]
+    fcntl = pytest.importorskip("fcntl")
+    folder = sandbox.workdir / "race"
+    first, _ = write_media_file(folder / "a.bin", 8192, seed=266)
+    source, _ = write_media_file(folder / "b.bin", 8192, seed=267)
     with authenticated_cluster(runner) as (cluster, env):
-        preview = runner.run([*args, "--rm", "--dry-run"], env=env, check=True)
-        plan = sandbox.workdir / "upload.json"
-        plan.write_text(preview.stdout)
-        cluster.faults.inject_stall("upload.saveFilePart", stall_seconds=2, times=1)
-        first = runner.spawn(args, env=env)
-        assert wait_for_cluster_rpc(cluster, "upload.saveFilePart")
-        blocked = runner.run(
-            [*args, "--rm", "--expect-plan", str(plan), "--json-errors"], env=env
-        ).assert_exit(1)
-        runner.collect(first).assert_ok()
+
+        def checked(name: str, *args: str) -> list[str]:
+            cmd = ["up", "-p", *args, "--json", "--json-errors"]
+            plan = sandbox.workdir / name
+            plan.write_text(runner.run([*cmd, "--dry-run"], env=env, check=True).stdout)
+            return [*cmd, "--expect-plan", str(plan)]
+
+        both = checked("both.json", str(folder), "--rm")
+        single = checked("single.json", str(source))
+        # Stop between batches after the whole plan has passed preflight.
+        lockfile = tdln_db(sandbox).with_name("upload-rm.lock")
+        lockfile.touch(mode=0o600)
+        with lockfile.open("r+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            proc = runner.spawn(both, env=env)
+            assert wait_for_cluster_rpc(cluster, "messages.sendMedia")
+            runner.run(single, env=env, check=True)
+        blocked = runner.collect(proc).assert_exit(1)
         error = json.loads(blocked.stderr.splitlines()[-1])
-        assert error["code"] == "plan_changed"
-        assert len(cluster.state.sent_media) == 1 and source.exists()
+        assert error["code"] == "plan_changed" and error["phase"] == "execution"
+        assert error["changes"][0]["field"] == "upload_receipt"
+        assert (
+            len(cluster.state.sent_media) == 2
+            and not first.exists()
+            and source.exists()
+        )
 
 
 def test_interrupted_send_requires_a_deliberate_restart(
