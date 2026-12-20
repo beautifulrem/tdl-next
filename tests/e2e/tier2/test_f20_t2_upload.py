@@ -118,6 +118,49 @@ def _interrupt_album(runner: TdlRunner, env: dict[str, str], name: str):
     return preview, checked, saved, second
 
 
+_CHECKED_JOURNALS = (
+    "SELECT value_json FROM app_metadata WHERE key GLOB 'upload_rm_recovery:checked:*'"
+)
+
+
+def _stage_pending(conn: sqlite3.Connection, source: Path) -> Path:
+    (raw,) = conn.execute(
+        _CHECKED_JOURNALS + " AND json_extract(value_json, '$.source') = ?",
+        (str(source.resolve()),),
+    ).fetchone()
+    slot = json.loads(raw)["quarantine"]
+    assert slot.startswith("\0tdln-private-v1:")
+    return source.rename(slot.split(":", 1)[1])
+
+
+def test_checked_cleanup_restores_only_the_reviewed_replacement(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    with authenticated_cluster(runner) as (cluster, env):
+        preview, checked, saved, source = _interrupt_album(runner, env, "album")
+        source.write_bytes(b"replacement")
+        with closing(sqlite3.connect(tdln_db(sandbox))) as db:
+            staged = _stage_pending(db, source)
+        retry = runner.run(preview, env=env, check=True)
+        assert retry.json()["restorations"] == {str(staged): str(source.resolve())}
+        assert not retry.json()["would_remove_files"] and not source.exists()
+        saved.write_text(retry.stdout)
+        stat = staged.stat()
+        staged.write_bytes(b"REPLACEMENT")
+        os.utime(staged, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        runner.run(checked, env=env).assert_exit(1)
+        saved.write_text(runner.run(preview, env=env, check=True).stdout)
+        source.write_bytes(b"keep")
+        runner.run(checked, env=env).assert_exit(5)
+        assert source.read_bytes() == b"keep" and staged.read_bytes() == b"REPLACEMENT"
+        source.rename(source.with_suffix(".saved"))
+        done = runner.run(checked, env=env, check=True).json()
+        assert done["restorations"] == retry.json()["restorations"]
+        assert not done["removed_files"] and not done["uploaded"]
+        assert not staged.exists() and source.read_bytes() == b"REPLACEMENT"
+        assert len(cluster.state.sent_media) == 1
+
+
 @pytest.mark.parametrize("state", ["source", "quarantine", "replacement"])
 def test_checked_cleanup_recovery_is_scoped_and_never_resends(
     runner: TdlRunner, sandbox: Sandbox, state: str
@@ -127,17 +170,9 @@ def test_checked_cleanup_recovery_is_scoped_and_never_resends(
         _, other, _, preserved = _interrupt_album(runner, env, "other")
         assert len(cluster.state.sent_media) == 2
         with closing(sqlite3.connect(tdln_db(sandbox))) as conn:
-            journals = "SELECT value_json FROM app_metadata WHERE key GLOB 'upload_rm_recovery:checked:*'"
             input_dir = second.parent
             if state == "quarantine":
-                journal = next(
-                    j
-                    for (raw,) in conn.execute(journals)
-                    if (j := json.loads(raw))["source"] == str(second.resolve())
-                )
-                slot = journal["quarantine"]
-                assert slot.startswith("\0tdln-private-v1:")
-                second = second.rename(slot.split(":", 1)[1])
+                second = _stage_pending(conn, second)
                 assert second.parent == tdln_db(sandbox).resolve().parent
                 (input_dir / second.name).write_bytes(b"keep")
 
@@ -158,7 +193,7 @@ def test_checked_cleanup_recovery_is_scoped_and_never_resends(
             # A pending member must not block a fresh file or become part of
             # its delivery key. Another chat can still receive both files.
             ordinary, _ = write_media_file(sandbox.workdir / "plain.bin", 4096, seed=33)
-            before = list(conn.execute(journals))
+            before = list(conn.execute(_CHECKED_JOURNALS))
             pair = [
                 "up",
                 "-p",
@@ -184,7 +219,7 @@ def test_checked_cleanup_recovery_is_scoped_and_never_resends(
                 runner.run(target, env=env, check=True).json()["skipped_idempotent"]
                 == 2
             )
-            assert list(conn.execute(journals)) == before
+            assert list(conn.execute(_CHECKED_JOURNALS)) == before
             assert second.exists() and preserved.exists()
             cluster.clear_audit()
             other[other.index("--expect-plan") + 1] = str(saved)
@@ -229,7 +264,7 @@ def test_checked_cleanup_recovery_is_scoped_and_never_resends(
             assert_no_resend()
             remaining = [
                 Path(json.loads(raw)["source"]).parent
-                for (raw,) in conn.execute(journals)
+                for (raw,) in conn.execute(_CHECKED_JOURNALS)
             ]
             assert remaining == [preserved.parent.resolve()] * 2
 

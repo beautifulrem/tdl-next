@@ -32,6 +32,8 @@ struct UpSummaryJson {
     removed_files: Vec<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     cleanup_sources: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    restorations: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     previously_removed_files: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -106,6 +108,7 @@ fn render_upload(
         let json_summary = UpSummaryJson {
             partial,
             cleanup_sources: summary.cleanup_sources,
+            restorations: summary.restorations,
             previously_removed_files: summary.previously_removed_files,
             unconfirmed_removals: summary.unconfirmed_removals,
             receipt: summary.receipt,
@@ -147,6 +150,9 @@ fn render_upload(
                 }),
                 nonzero(summary.removed_files.len(), |n| {
                     format!("{} removed locally", count(n, "file"))
+                }),
+                nonzero(summary.restorations.len(), |n| {
+                    format!("{} restored", count(n, "file"))
                 }),
                 nonzero(summary.previously_removed_files.len(), |n| {
                     format!("{} removed earlier", count(n, "file"))
@@ -194,6 +200,10 @@ async fn preview(
                 .would_remove_files
                 .iter()
                 .map(|p| format!("dry-run: would remove {}", p.display()));
+            let restores = summary
+                .restorations
+                .iter()
+                .map(|(from, to)| format!("dry-run: would restore {from} -> {to}"));
             let earlier = summary
                 .previously_removed_files
                 .iter()
@@ -202,7 +212,12 @@ async fn preview(
                 .unconfirmed_removals
                 .iter()
                 .map(|p| format!("dry-run: cannot confirm earlier removal of {p}"));
-            for line in uploads.chain(planned).chain(earlier).chain(uncertain) {
+            for line in uploads
+                .chain(planned)
+                .chain(restores)
+                .chain(earlier)
+                .chain(uncertain)
+            {
                 write_stdout_line(&tdl_core::text::sanitize_single_line(&line))?;
             }
             write_stdout_line(&format!(

@@ -120,6 +120,7 @@
             "caption_id": { "$ref": "#/$defs/id" },
             "cleanup_id": { "$ref": "#/$defs/id" },
             "cleanup_sources": { "$ref": "#/$defs/cleanupSources" },
+            "restorations": { "$ref": "#/$defs/cleanupSources" },
             "previously_removed_files": { "$ref": "#/$defs/paths" },
             "unconfirmed_removals": { "$ref": "#/$defs/paths" },
             "remove_requested": { "type": "boolean" },
@@ -217,6 +218,7 @@
             "uploaded": { "type": "array", "items": { "$ref": "#/$defs/uploaded" } },
             "removed_files": { "$ref": "#/$defs/paths" },
             "cleanup_sources": { "$ref": "#/$defs/cleanupSources" },
+            "restorations": { "$ref": "#/$defs/cleanupSources" },
             "previously_removed_files": { "$ref": "#/$defs/paths" },
             "unconfirmed_removals": { "$ref": "#/$defs/paths" },
             "outcomes": { "items": { "required": ["task_id", "thumb_task_id", "sent_message_id"] } }

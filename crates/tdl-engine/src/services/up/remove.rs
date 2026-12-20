@@ -138,11 +138,11 @@ impl Journal {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 enum Recovery {
     Quarantined,
     PreviouslyRemoved,
-    Restore,
+    Restore(FileIdentity),
     Source { placeholder: bool, matched: bool },
 }
 
@@ -405,16 +405,42 @@ fn recovery_action(
         Some(meta) if meta.len() == 0 && identity.size > 0 => {
             Recovery::source(source, identity, true, cancel)
         }
-        Some(_) if entry_metadata(source)?.is_none() => Ok(Recovery::Restore),
-        Some(_) => Err(EngineError::UnsafePath(format!(
-            "upload source '{}' and changed quarantine '{}' both exist; manual recovery required",
-            source.display(),
-            quarantine.display()
-        ))),
+        Some(meta) => Recovery::replacement(source, quarantine, &meta, cancel),
     }
 }
 
 impl Recovery {
+    fn replacement(
+        source: &Path,
+        quarantine: &Path,
+        meta: &std::fs::Metadata,
+        checked: Option<&CancelToken>,
+    ) -> Result<Self, EngineError> {
+        if entry_metadata(source)?.is_some() {
+            return Err(EngineError::UnsafePath(format!(
+                "upload source '{}' and changed quarantine '{}' both exist; manual recovery required",
+                source.display(),
+                quarantine.display()
+            )));
+        }
+        let mut replacement = FileIdentity::from_path(quarantine, meta);
+        if let Some(cancel) = checked {
+            // A checked restore crosses from private storage back to a
+            // user-controlled directory. Recheck its canonical location.
+            let parent = source
+                .parent()
+                .ok_or_else(|| checked::removal_changed(source))?;
+            if std::fs::canonicalize(parent)? != parent {
+                return Err(EngineError::UnsafePath(format!(
+                    "upload source directory '{}' changed before restoration",
+                    parent.display()
+                )));
+            }
+            replacement.fingerprint(quarantine, Some(cancel), None)?;
+        }
+        Ok(Self::Restore(replacement))
+    }
+
     fn source(
         path: &Path,
         identity: &FileIdentity,
@@ -442,7 +468,9 @@ impl Recovery {
             Self::PreviouslyRemoved => Ok(RemovalOutcome::Missing),
             Self::Quarantined if checked.is_some() => Ok(RemovalOutcome::Staged),
             Self::Quarantined => remove_quarantined(quarantine).map(|()| RemovalOutcome::Removed),
-            Self::Restore => restore_source(quarantine, source).map(|()| RemovalOutcome::Restored),
+            Self::Restore(_) => {
+                restore_source(quarantine, source).map(|()| RemovalOutcome::Restored)
+            }
             Self::Source {
                 placeholder,
                 matched,

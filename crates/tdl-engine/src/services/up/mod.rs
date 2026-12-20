@@ -64,6 +64,8 @@ pub struct UploadSummary {
     pub would_remove_files: Vec<PathBuf>,
     /// Recovery paths that differ from the paths in the original upload receipt.
     pub cleanup_sources: BTreeMap<String, String>,
+    /// Staged replacements and the vacant source paths they return to.
+    pub restorations: BTreeMap<String, String>,
     /// Verified deletions by an earlier interrupted cleanup.
     pub previously_removed_files: Vec<String>,
     /// Original inputs no longer identifiable when resuming a recorded cleanup.
@@ -254,6 +256,7 @@ impl UploadSummary {
             Err(error)
                 if self.uploaded.is_empty()
                     && self.removed_files.is_empty()
+                    && self.restorations.is_empty()
                     && self.previously_removed_files.is_empty()
                     && self.unconfirmed_removals.is_empty() =>
             {
@@ -280,6 +283,9 @@ impl UploadSummary {
         });
         if !self.cleanup_sources.is_empty() {
             listing["cleanup_sources"] = json!(self.cleanup_sources);
+        }
+        if !self.restorations.is_empty() {
+            listing["restorations"] = json!(self.restorations);
         }
         if !self.previously_removed_files.is_empty() {
             listing["previously_removed_files"] = json!(self.previously_removed_files);

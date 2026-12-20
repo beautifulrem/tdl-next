@@ -147,7 +147,7 @@ impl Journal {
             return Ok(Recovery::PreviouslyRemoved);
         }
         let action = recovery_action(source, quarantine, &self.identity, Some(cancel))?;
-        if action == Recovery::Restore || (self.verified && action != Recovery::Quarantined) {
+        if self.verified && action != Recovery::Quarantined {
             return Err(EngineError::UnsafePath(format!(
                 "changed upload quarantine '{}', manual recovery required",
                 quarantine.display()
@@ -199,6 +199,13 @@ impl Entry {
     }
 
     fn record(&self, summary: &mut UploadSummary) -> Option<PathBuf> {
+        if matches!(self.action, Recovery::Restore(_)) {
+            summary.restorations.insert(
+                self.quarantine.display().to_string(),
+                self.source.display().to_string(),
+            );
+            return None;
+        }
         let original = self
             .journal
             .display_path
@@ -263,20 +270,24 @@ pub(in crate::services::up) async fn resume(
     .await
     .map_err(|e| EngineError::Io(e.to_string()))??;
     let mut view = UploadPreview::default();
+    let mut actions = Vec::with_capacity(pending.len());
     for entry in &pending {
         let path = entry.record(&mut view.summary);
         view.summary.would_remove_files.extend(path);
+        actions.push(&entry.action);
     }
     if mode == BatchMode::Preview {
         return Ok(Some(view.summary));
     }
+    // Bind both the journal and the inspected actions. A file awaiting
+    // restoration can contain different bytes from the delivered source.
     let plan = view.snapshot(
         engine,
         opts.caption.as_deref().unwrap_or(""),
         true,
         opts.restart,
         &[],
-        Some(id.clone()),
+        Some(fingerprint((&id, actions))),
     );
     if mode != BatchMode::Preflight {
         view.summary.plan = Some(plan);
@@ -285,7 +296,16 @@ pub(in crate::services::up) async fn resume(
     let expected = opts.expected_plan.as_ref().expect("checked cleanup");
     let (receipt, _locks) = expected.begin(plan, engine, cancel).await?;
     #[cfg(any(unix, windows))]
-    check_volume(engine, view.summary.would_remove_files, cancel).await?;
+    {
+        let mut paths = view.summary.would_remove_files;
+        paths.extend(
+            pending
+                .iter()
+                .filter(|e| matches!(e.action, Recovery::Restore(_)))
+                .filter_map(|e| e.source.parent().map(Path::to_owned)),
+        );
+        check_volume(engine, paths, cancel).await?;
+    }
     let mut summary = UploadSummary {
         receipt: Some(receipt),
         ..Default::default()
