@@ -464,6 +464,21 @@ def test_regrouped_retry_waits_for_an_album_restart(
         assert len(cluster.state.sent_media) == (3 if singleton else 2)
 
 
+def test_ungrouped_retry_waits_for_a_provisional_receipt(runner: TdlRunner) -> None:
+    with authenticated_cluster(runner) as (cluster, env):
+        _, _, _, held = _interrupt_album(runner, env, "album")
+        write_media_file(held.with_name("c.bin"), 4096, seed=44)
+        args = ["up", "-p", "album", "--json"]
+        cluster.clear_audit()
+        cluster.faults.inject_stall("messages.sendMedia", stall_seconds=1, times=1)
+        first = runner.spawn(args, env=env)
+        assert wait_for_cluster_rpc(cluster, "messages.sendMedia")
+        retry = runner.run(args, env=env)
+        runner.collect(first).assert_ok()
+        assert retry.assert_ok().json()["skipped_idempotent"] == 2
+        assert len(cluster.state.sent_media) == 2
+
+
 def test_album_reads_cleanup_left_by_a_concurrent_upload(runner: TdlRunner) -> None:
     with authenticated_cluster(runner) as (cluster, env):
         root = runner.sandbox.workdir
