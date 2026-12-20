@@ -533,6 +533,13 @@ async fn execute_batch(
     }
     if plan.receipt.is_some() {
         summary.skipped_idempotent += plan.files.len();
+    } else if let Some(held) = plan.files.iter().find(|item| item.cleanup_pending) {
+        // A confirmed album kept this member only to preserve receipt indices.
+        // If the receipt stopped matching, regroup before sending anything.
+        return Err(EngineError::Integrity(format!(
+            "album changed while '{}' awaits cleanup. Retry to regroup the remaining files",
+            held.file.path.display()
+        )));
     } else {
         upload_and_send_batch(engine, ctx, &mut plan, summary, cancel).await?;
     }

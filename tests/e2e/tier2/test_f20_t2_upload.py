@@ -377,6 +377,31 @@ def test_regrouped_retry_waits_for_an_album_restart(runner: TdlRunner) -> None:
         assert len(cluster.state.sent_media) == 2
 
 
+def test_changed_album_cannot_resend_a_member_awaiting_cleanup(
+    runner: TdlRunner,
+) -> None:
+    with authenticated_cluster(runner) as (cluster, env):
+        _, _, _, held = _interrupt_album(runner, env, "album")
+        other, _ = write_media_file(held.with_name("c.bin"), 4096, seed=45)
+        args = ["up", "-p", "album", "--group", "--json"]
+        runner.run([*args, "--restart"], env=env, check=True)
+        # Hold the first batch after grouping, before the confirmed album's turn.
+        for i in range(10):
+            write_media_file(held.with_name(f"aa{i}.bin"), 4096, seed=i)
+        cluster.clear_audit()
+        cluster.faults.inject_stall("messages.uploadMedia", stall_seconds=1, times=1)
+        retry = runner.spawn(args, env=env)
+        assert wait_for_cluster_rpc(cluster, "messages.uploadMedia")
+        stat = other.stat()
+        write_media_file(other, stat.st_size, seed=46)
+        os.utime(other, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        runner.collect(retry).assert_exit(6)
+        assert len(cluster.state.sent_media) == 3 and held.exists() and other.exists()
+        resumed = runner.run(args, env=env, check=True).json()
+        assert [item["source_path"] for item in resumed["uploaded"]] == ["album/c.bin"]
+        assert resumed["skipped_idempotent"] == 11
+
+
 @pytest.mark.parametrize("change", ["replace", "shared"])
 def test_pending_delivery_tracks_the_uploaded_thumbnail(
     runner: TdlRunner, sandbox: Sandbox, change: str
