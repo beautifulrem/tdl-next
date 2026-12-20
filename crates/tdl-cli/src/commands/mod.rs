@@ -192,8 +192,12 @@ pub(crate) async fn dispatch(
             };
             let indicator = prepare_output(&other, &app, &output, cli.global.proxy.as_deref())?;
 
-            let res = run_configured(other, app, output, sig_num).await;
-            if let Some(indicator) = indicator {
+            let res = run_configured(other, app, output, Arc::clone(&sig_num)).await;
+            // On interruption, closing the sender stops the renderer. The
+            // bounded error writer clears any line still on the terminal.
+            if let Some(indicator) = indicator
+                && crate::cancel::interrupted_signal(&sig_num).is_none()
+            {
                 indicator.finish().await;
             }
             res
@@ -279,12 +283,11 @@ fn prepare_output(
                 command: AccountCommands::Ls(_)
             })
     );
-    Ok(
-        (!(fullscreen || app.debug || skips_telegram_connect || progress_jsonl)).then(|| {
-            ConnectIndicator::spawn(
-                output,
-                crate::connecting::route_label(proxy, detected.as_ref()),
-            )
-        }),
-    )
+    if fullscreen || app.debug || skips_telegram_connect || progress_jsonl {
+        return Ok(None);
+    }
+    Ok(ConnectIndicator::spawn(
+        output,
+        crate::connecting::route_label(proxy, detected.as_ref()),
+    ))
 }

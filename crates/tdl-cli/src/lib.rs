@@ -175,6 +175,7 @@ async fn report_failure(
     }
     let report = move || {
         if sig.is_some() && out_cfg.stderr_is_tty {
+            connecting::retire();
             progress::finish_frame();
         }
         if json_errors {

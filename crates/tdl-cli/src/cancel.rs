@@ -154,6 +154,15 @@ pub(crate) fn spawn_writer<T: Send + 'static>(
     Ok(rx)
 }
 
+/// Poll terminal renderers off the runtime workers. A blocked write must
+/// leave the signal listener and the shutdown timer free to run.
+pub(crate) fn spawn_renderer(
+    render: impl Future<Output = ()> + Send + 'static,
+) -> std::io::Result<tokio::sync::oneshot::Receiver<()>> {
+    let runtime = tokio::runtime::Handle::current();
+    spawn_writer(move || runtime.block_on(render))
+}
+
 pub(crate) async fn wait_for_writer<T>(
     mut rx: tokio::sync::oneshot::Receiver<T>,
     cancel: &CancelToken,

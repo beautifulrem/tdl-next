@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 use tdl_core::brand;
 use tdl_protocol::net_status::{self, NetStatus};
 use tokio::sync::oneshot;
-use tokio::task::JoinHandle;
 
+use crate::cancel::spawn_renderer;
 use crate::output::OutputConfig;
 use crate::style::{Ink, Paint};
 use crate::system_proxy::DetectedProxy;
@@ -129,32 +129,28 @@ fn retire_generation(generation: u64) {
 /// [`ConnectIndicator::finish`] once the command returns.
 #[derive(Debug)]
 pub(crate) struct ConnectIndicator {
-    generation: u64,
-    stop: Option<oneshot::Sender<()>>,
-    task: Option<JoinHandle<()>>,
+    stop: oneshot::Sender<()>,
+    task: oneshot::Receiver<()>,
 }
 
 impl ConnectIndicator {
     /// Starts the indicator. `route` names how Telegram is reached (`direct`, or the
     /// proxy and where it came from).
-    pub(crate) fn spawn(output: &OutputConfig, route: String) -> Self {
+    pub(crate) fn spawn(output: &OutputConfig, route: String) -> Option<Self> {
         if !io::stderr().is_terminal() || output.term_dumb || !crate::style::vt_supported() {
-            return Self {
-                generation: 0,
-                stop: None,
-                task: None,
-            };
+            return None;
         }
         let paint = Paint::stderr(output);
         let (stop_tx, mut stop_rx) = oneshot::channel();
         let generation = with_line(|_, line| line.begin());
-        let task = tokio::spawn(async move {
+        let task = spawn_renderer(async move {
             let mut status = net_status::subscribe();
             let mut tick = tokio::time::interval(FRAME);
             let mut frame = 0u64;
             let mut first_wait: Option<Instant> = None;
             loop {
                 tokio::select! {
+                    biased;
                     _ = &mut stop_rx => break,
                     _ = tick.tick() => {}
                     changed = status.changed() => if changed.is_err() { break },
@@ -201,36 +197,19 @@ impl ConnectIndicator {
                 }
             }
             retire_generation(generation);
-        });
-        Self {
-            generation,
-            stop: Some(stop_tx),
-            task: Some(task),
-        }
+        })
+        .inspect_err(|_| retire_generation(generation))
+        .ok()?;
+        Some(Self {
+            stop: stop_tx,
+            task,
+        })
     }
 
     /// Stops the indicator and clears its line.
-    pub(crate) async fn finish(mut self) {
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
-        }
-        if let Some(task) = self.task.take() {
-            let _ = task.await;
-        }
-        if self.generation != 0 {
-            retire_generation(self.generation);
-        }
-    }
-}
-
-impl Drop for ConnectIndicator {
-    fn drop(&mut self) {
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
-            if self.generation != 0 {
-                retire_generation(self.generation);
-            }
-        }
+    pub(crate) async fn finish(self) {
+        let _ = self.stop.send(());
+        let _ = self.task.await;
     }
 }
 

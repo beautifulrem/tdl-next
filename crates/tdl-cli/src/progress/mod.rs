@@ -15,7 +15,7 @@ use tokio::sync::broadcast::error::RecvError;
 
 use tdl_engine::{CancelToken, EngineHandle};
 
-use crate::cancel::{spawn_writer, wait_for_writer};
+use crate::cancel::{spawn_renderer, wait_for_writer};
 use crate::output::OutputConfig;
 use crate::style::Paint;
 
@@ -252,13 +252,10 @@ impl InlineProgressTask {
             display.state.settled = true;
             display.draw();
         };
-        let runtime = tokio::runtime::Handle::current();
-        let join = spawn_writer(move || runtime.block_on(render)).ok();
-
         Self {
             _engine: owner,
             stop_tx,
-            join,
+            join: spawn_renderer(render).ok(),
         }
     }
 
