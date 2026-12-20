@@ -209,6 +209,7 @@
           "required": ["uploaded", "removed_files", "skipped_idempotent"],
           "properties": {
             "operation": { "const": "upload" },
+            "partial": { "const": true },
             "uploaded": { "type": "array", "items": { "$ref": "#/$defs/uploaded" } },
             "removed_files": { "$ref": "#/$defs/paths" },
             "outcomes": { "items": { "required": ["task_id", "thumb_task_id", "sent_message_id"] } }

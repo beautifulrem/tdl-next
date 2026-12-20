@@ -3,7 +3,7 @@ use std::sync::atomic::AtomicI32;
 
 use serde::Serialize;
 use tdl_core::AppConfig;
-use tdl_engine::{PlanReceipt, TransferPlan, UploadOptions, UploadSummary};
+use tdl_engine::{EngineError, PlanReceipt, TransferPlan, UploadOptions, UploadSummary};
 
 use crate::cancel::OnCancel;
 use crate::cli::UploadArgs;
@@ -24,6 +24,8 @@ struct UpItemJson {
 
 #[derive(Debug, Serialize)]
 struct UpSummaryJson {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    partial: bool,
     uploaded: Vec<UpItemJson>,
     skipped_idempotent: usize,
     removed_files: Vec<String>,
@@ -63,7 +65,7 @@ pub(super) async fn run(
         return preview(opts, app, output, sig_num).await;
     }
 
-    let summary =
+    let result =
         run_with_inline_progress(
             app,
             output,
@@ -74,15 +76,28 @@ pub(super) async fn run(
                 Box::pin(engine.submit_upload(opts, cancel)).await
             },
         )
-        .await?;
-
-    render_upload(summary, &output)?;
+        .await;
+    let (summary, status) = match result {
+        Err(CliError::Engine(EngineError::PartialUpload { summary, source })) => {
+            (*summary, Err(*source))
+        }
+        other => (other?, Ok(())),
+    };
+    // Report the transfer error even if the reader closed stdout early.
+    let rendered = render_upload(summary, &output, status.is_err());
+    status?;
+    rendered?;
     Ok(CliExit::Ok)
 }
 
-fn render_upload(summary: UploadSummary, output: &OutputConfig) -> Result<(), CliError> {
+fn render_upload(
+    summary: UploadSummary,
+    output: &OutputConfig,
+    partial: bool,
+) -> Result<(), CliError> {
     if output.json || output.jsonl {
         let json_summary = UpSummaryJson {
+            partial,
             receipt: summary.receipt,
             uploaded: summary
                 .uploaded
@@ -110,7 +125,11 @@ fn render_upload(summary: UploadSummary, output: &OutputConfig) -> Result<(), Cl
         write_json(output, &json_summary)?;
     } else {
         write_stdout_line(&Paint::stdout(output).receipt(
-            Outcome::Ok,
+            if partial {
+                Outcome::Partial
+            } else {
+                Outcome::Ok
+            },
             &format!("Uploaded {}", count(summary.uploaded.len(), "file")),
             &[
                 nonzero(summary.skipped_idempotent, |n| {

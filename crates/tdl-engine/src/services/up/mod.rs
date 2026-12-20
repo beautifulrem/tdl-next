@@ -233,6 +233,17 @@ struct UploadPreview {
 }
 
 impl UploadSummary {
+    fn finish_checked(self, result: Result<(), EngineError>) -> Result<Self, EngineError> {
+        match result {
+            Ok(()) => Ok(self),
+            Err(error) if self.uploaded.is_empty() && self.removed_files.is_empty() => Err(error),
+            Err(source) => Err(EngineError::PartialUpload {
+                source: Box::new(source),
+                summary: Box::new(self),
+            }),
+        }
+    }
+
     /// Fields shared by the lightweight listing and the reusable upload plan.
     pub fn inventory(&self, items: &[UploadPreviewItem], remove: bool, restart: bool) -> Value {
         json!({
@@ -281,11 +292,15 @@ impl UploadPreview {
             receipt: Some(receipt),
             ..Default::default()
         };
-        for mut plan in self.batches {
-            plan.lock_checked(engine, ctx, cancel).await?;
-            execute_batch(engine, ctx, plan, thumbs, &mut summary, cancel).await?;
+        let result = async {
+            for mut plan in self.batches {
+                plan.lock_checked(engine, ctx, cancel).await?;
+                execute_batch(engine, ctx, plan, thumbs, &mut summary, cancel).await?;
+            }
+            Ok(())
         }
-        Ok(summary)
+        .await;
+        summary.finish_checked(result)
     }
 }
 

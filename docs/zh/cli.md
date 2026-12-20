@@ -366,7 +366,7 @@ tdln dl -f out.json -d ./media --continue --skip-same --expect-plan plan.json --
 - `preflight` 表示预检未通过，尚未启动传输、发送消息或删除文件。请重新预览并核对。
 - `execution` 表示运行时复查发现变化。已完成的操作不会自动回滚，重试前应先核对实际发送和传输结果。
 
-下载部分成功时，读取已完成的回执和 `outcomes` 中逐项列出的拒绝原因。最终错误会报告首次计划冲突。上传或转发中途失败时，已送达的批次也可能没有汇总回执。重试前请到目标聊天核对消息 ID，尤其不要在未核对时用 `--restart` 重发。
+下载部分成功时，读取已完成的回执和 `outcomes` 中逐项列出的拒绝原因。最终错误会报告首次计划冲突。带计划的上传在确认送达或删除文件后失败时，JSON 汇总会标记 `partial: true`，列出已记录的发送结果和已删除的文件，命令仍以原错误退出。送达确认丢失、进程中断或转发失败时可能没有回执。重试前请到目标聊天核对消息 ID，尤其不要在未核对时用 `--restart` 重发。
 
 通过 `tdln schema dl --json`（也支持 `up` 和 `fwd`）读取 `cli.plan_version`、`cli.receipt_version` 和 `cli.transfer_schema`（[JSON Schema](../transfer.schema.json)）。校验执行的汇总回执带有与预览一致的 `plan_id`。用 `outcomes[].plan_index` 关联 `dry_run_items`，再用任务 ID 对照进度事件。转发下标指向一个发送单元，可能包含整个相册。本地中转的克隆还会给出下载和上传两段任务 ID。未使用 `--expect-plan` 的执行保留原有回执格式。
 

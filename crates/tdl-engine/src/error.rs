@@ -20,6 +20,13 @@ pub enum EngineError {
         changes: serde_json::Value,
     },
 
+    /// Confirmed effects of a checked upload that subsequently stopped.
+    #[error("{source}")]
+    PartialUpload {
+        source: Box<Self>,
+        summary: Box<crate::UploadSummary>,
+    },
+
     #[error("path safety violation: {0}")]
     UnsafePath(String),
 
@@ -73,6 +80,7 @@ impl EngineError {
         Some(match self {
             Self::InvalidPlan(_) => "invalid_plan",
             Self::PlanChanged { .. } => "plan_changed",
+            Self::PartialUpload { source, .. } => return source.detail_code(),
             Self::NotFound(_) => "not_found",
             Self::DiskFull { .. } => "disk_full",
             Self::InvalidState(..) => "invalid_state",
@@ -99,12 +107,17 @@ impl EngineError {
 
     /// Returns true if the operation was cooperatively canceled.
     pub fn is_canceled(&self) -> bool {
-        matches!(self, Self::Canceled)
+        match self {
+            Self::PartialUpload { source, .. } => source.is_canceled(),
+            Self::Canceled => true,
+            _ => false,
+        }
     }
 
     /// Returns true if this error represents a transient or rate-limited condition.
     pub fn is_retryable(&self) -> bool {
         match self {
+            Self::PartialUpload { source, .. } => source.is_retryable(),
             Self::RateLimited { .. } | Self::Protocol(_) => true,
             Self::HttpStatus {
                 status,

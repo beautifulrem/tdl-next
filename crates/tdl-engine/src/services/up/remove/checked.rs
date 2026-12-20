@@ -133,12 +133,20 @@ pub(in crate::services::up) async fn resume(
     }
     let expected = opts.expected_plan.as_ref().expect("checked cleanup");
     let (receipt, _locks) = expected.begin(plan, engine, cancel).await?;
-    let removed_files = finish(engine, prefix, id, pending, cancel).await?;
-    Ok(Some(UploadSummary {
+    let mut summary = UploadSummary {
         receipt: Some(receipt),
-        removed_files,
         ..Default::default()
-    }))
+    };
+    let result = finish(
+        engine,
+        prefix,
+        id,
+        pending,
+        &mut summary.removed_files,
+        cancel,
+    )
+    .await;
+    summary.finish_checked(result).map(Some)
 }
 
 async fn finish(
@@ -146,15 +154,15 @@ async fn finish(
     prefix: &str,
     id: String,
     pending: Vec<Entry>,
+    removed: &mut Vec<PathBuf>,
     cancel: &CancelToken,
-) -> Result<Vec<PathBuf>, EngineError> {
+) -> Result<(), EngineError> {
     let _lock = acquire_lock(engine, cancel).await?;
     if fingerprint(engine.storage().list_app_metadata_prefix(prefix).await?) != id {
         return Err(EngineError::execution_change(
             serde_json::json!({"field":"cleanup_id"}),
         ));
     }
-    let mut removed = Vec::new();
     for entry in pending {
         if cancel.is_cancelled() {
             return Err(EngineError::Canceled);
@@ -163,8 +171,8 @@ async fn finish(
         let (key, path) = tokio::task::spawn_blocking(move || entry.finish(&token))
             .await
             .map_err(|e| EngineError::Io(e.to_string()))??;
-        engine.storage().delete_app_metadata(&key).await?;
         removed.extend(path);
+        engine.storage().delete_app_metadata(&key).await?;
     }
-    Ok(removed)
+    Ok(())
 }

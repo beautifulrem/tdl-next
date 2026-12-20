@@ -81,7 +81,10 @@ def test_checked_cleanup_recovery_is_scoped_and_never_resends(
             preview = [*args, "--dry-run"]
             saved.write_text(runner.run(preview, env=env, check=True).stdout)
             checked = [*args, "--expect-plan", str(saved), "--json-errors"]
-            assert runner.run(checked, env=env).returncode != 0
+            interrupted = runner.run(checked, env=env).assert_exit(5)
+            summary = interrupted.json()
+            assert summary["partial"] and len(summary["outcomes"]) == 2
+            assert summary["removed_files"] == [str(first)]
             assert not first.exists() and second.exists()
             return preview, checked, saved, second
 

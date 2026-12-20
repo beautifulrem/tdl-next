@@ -222,6 +222,7 @@ fn engine_error_exit(err: &EngineError, interrupted_signal: Option<i32>) -> CliE
         },
         EngineError::InvalidInput(_) | EngineError::InvalidPlan(_) => CliExit::Usage,
         EngineError::PlanChanged { .. } => CliExit::General,
+        EngineError::PartialUpload { source, .. } => engine_error_exit(source, interrupted_signal),
         EngineError::AuthError(_) | EngineError::InvalidPassword { .. } => CliExit::Auth,
         EngineError::Protocol(_)
         | EngineError::HttpStatus { .. }

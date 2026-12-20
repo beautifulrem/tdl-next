@@ -137,9 +137,10 @@ def test_upload_receipt_write_failure_does_not_repeat_delivery(
         assert len(cluster.state.sent_media) == 1
 
 
+@pytest.mark.parametrize("output", ["--json", "--jsonl"])
 @pytest.mark.parametrize("change", ["receipt", "source", "thumb"])
 def test_checked_upload_rechecks_concurrent_receipt_under_lock(
-    runner: TdlRunner, sandbox: Sandbox, change: str
+    runner: TdlRunner, sandbox: Sandbox, change: str, output: str
 ) -> None:
     fcntl = pytest.importorskip("fcntl")
     folder = sandbox.workdir / "race"
@@ -150,7 +151,7 @@ def test_checked_upload_rechecks_concurrent_receipt_under_lock(
     with authenticated_cluster(runner) as (cluster, env):
 
         def checked(name: str, *args: str) -> list[str]:
-            cmd = ["up", "-p", *args, "--json", "--json-errors"]
+            cmd = ["up", "-p", *args, output, "--json-errors"]
             plan = sandbox.workdir / name
             plan.write_text(runner.run([*cmd, "--dry-run"], env=env, check=True).stdout)
             return [*cmd, "--expect-plan", str(plan)]
@@ -179,6 +180,20 @@ def test_checked_upload_rechecks_concurrent_receipt_under_lock(
         assert error["code"] == "plan_changed" and error["phase"] == "execution"
         field = "upload_receipt" if change == "receipt" else "source_id"
         assert error["changes"][0]["field"] == field
+        if output == "--jsonl":
+            item, summary = blocked.jsonl()
+            assert summary["uploaded"] == [item]
+        else:
+            summary = blocked.json()
+        assert summary["partial"] and summary["removed_files"] == [str(first)]
+        assert (
+            summary["plan_id"]
+            == json.loads((sandbox.workdir / "both.json").read_text())["plan_id"]
+        )
+        (sent,) = summary["uploaded"]
+        (outcome,) = summary["outcomes"]
+        assert sent["source_path"] == str(first) and outcome["plan_index"] == 0
+        assert sent["sent_message_ids"] == [outcome["sent_message_id"]]
         assert (
             len(cluster.state.sent_media) == 2
             and not first.exists()

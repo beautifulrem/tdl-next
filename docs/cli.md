@@ -364,7 +364,7 @@ With `--json-errors`, an invalid, unsupported or failed preview returns `invalid
 - `preflight` means no transfers, sends or removals started. Review a fresh preview.
 - `execution` means a runtime check stopped the operation. Check for partial delivery before retrying. Completed actions are not rolled back.
 
-On a partial download, read the successful receipts and the individual refusals in `outcomes`. The final diagnostic reports the first plan refusal. Upload and forward failures may leave no summary even after delivery. Inspect the destination chat for delivered message IDs before retrying, especially before requesting a resend with `--restart`.
+On a partial download, read the successful receipts and the individual refusals in `outcomes`. The final diagnostic reports the first plan refusal. If a checked upload fails after a confirmed batch or removal, its JSON summary includes `partial: true`, the recorded deliveries and the files already removed. The command still exits with the original error. A lost delivery confirmation, interruption or failed forward can leave no receipt. Check the destination before resending, especially with `--restart`.
 
 Use `tdln schema dl --json` (also `up` or `fwd`) for `cli.plan_version`, `cli.receipt_version` and `cli.transfer_schema` ([JSON Schema](transfer.schema.json)). Checked summaries carry the same `plan_id` as the approved preview. Join each `outcomes[].plan_index` to `dry_run_items` and task IDs to progress events. Forward indices identify units, which can contain an album. Staged clones report both download and upload task IDs. Calls without `--expect-plan` retain the ordinary receipt format.
 

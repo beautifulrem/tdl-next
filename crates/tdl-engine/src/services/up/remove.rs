@@ -141,17 +141,20 @@ pub(super) async fn remove_batch(
         })
         .await
         .map_err(|e| EngineError::Io(format!("upload source removal task panicked: {e}")))??;
-        engine.storage().delete_app_metadata(&key).await?;
-        match result {
-            RemovalOutcome::Removed => removed.push(file.display_path.to_owned()),
-            RemovalOutcome::Missing => {}
-            RemovalOutcome::Restored => {
-                return Err(EngineError::UnsafePath(format!(
-                    "upload source '{}' changed after upload; refusing to remove it",
-                    file.display_path.display()
-                )));
+        // The unlink has taken effect even if clearing its journal fails.
+        let outcome = match result {
+            RemovalOutcome::Removed => {
+                removed.push(file.display_path.to_owned());
+                Ok(())
             }
-        }
+            RemovalOutcome::Missing => Ok(()),
+            RemovalOutcome::Restored => Err(EngineError::UnsafePath(format!(
+                "upload source '{}' changed after upload; refusing to remove it",
+                file.display_path.display()
+            ))),
+        };
+        engine.storage().delete_app_metadata(&key).await?;
+        outcome?;
     }
     Ok(())
 }
