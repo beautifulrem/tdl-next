@@ -77,13 +77,21 @@ impl FileIdentity {
         let mut h = Sha256::new();
         let mut buf = vec![0_u8; part_size.unwrap_or(128 * 1024) as usize];
         let mut remaining = self.size;
+        let changed = || {
+            EngineError::Integrity(format!(
+                "upload input '{}' changed during inspection",
+                path.display()
+            ))
+        };
         while remaining > 0 {
             if cancel.is_some_and(CancelToken::is_cancelled) {
                 return Err(EngineError::Canceled);
             }
             let n = remaining.min(buf.len() as u64) as usize;
-            f.read_exact(&mut buf[..n])
-                .map_err(|e| EngineError::from_io_with_path(path.display().to_string(), e))?;
+            f.read_exact(&mut buf[..n]).map_err(|e| match e.kind() {
+                std::io::ErrorKind::UnexpectedEof => changed(),
+                _ => EngineError::from_io_with_path(path.display().to_string(), e),
+            })?;
             h.update(&buf[..n]);
             if let Some(c) = checks.as_mut() {
                 c.hashes.push(Sha256::digest(&buf[..n]).into());
@@ -97,10 +105,7 @@ impl FileIdentity {
                 ..*self
             })
         {
-            return Err(EngineError::Integrity(format!(
-                "upload input '{}' changed during inspection",
-                path.display()
-            )));
+            return Err(changed());
         }
         self.sha256 = Some(h.finalize().into());
         Ok(checks)
@@ -112,6 +117,7 @@ impl FileIdentity {
         &self,
         path: &Path,
         meta: &std::fs::Metadata,
+        cancel: Option<&CancelToken>,
     ) -> Result<bool, EngineError> {
         if self.sha256.is_none() {
             return Ok(false);
@@ -131,7 +137,7 @@ impl FileIdentity {
         {
             return Ok(false);
         }
-        current.fingerprint(path, None, None)?;
+        current.fingerprint(path, cancel, None)?;
         Ok(self == &current)
     }
 }
@@ -148,6 +154,30 @@ fn modified_parts(meta: &std::fs::Metadata) -> (i64, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identity_recheck_honors_cancellation_and_detects_truncation_after_stat() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("source.bin");
+        std::fs::write(&path, b"original").expect("write");
+        let meta = std::fs::metadata(&path).expect("stat");
+        let mut identity = FileIdentity::from_path(&path, &meta);
+        identity
+            .fingerprint(&path, None, None)
+            .expect("fingerprint");
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        assert_eq!(
+            identity.matches(&path, &meta, Some(&cancel)),
+            Err(EngineError::Canceled)
+        );
+        std::fs::write(&path, b"short").expect("truncate");
+        assert!(matches!(
+            identity.matches(&path, &meta, None),
+            Err(EngineError::Integrity(_))
+        ));
+    }
+
     #[test]
     fn file_identity_accepts_legacy_pair_records() {
         let legacy: FileIdentity = serde_json::from_value(serde_json::json!({

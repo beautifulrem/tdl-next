@@ -218,9 +218,12 @@ impl PlannedBatch {
                 }
                 if let Some(meta) = super::remove::entry_metadata(&path)?
                     && meta.is_file()
-                    && identity.matches(&path, &meta)?
                 {
-                    continue;
+                    match identity.matches(&path, &meta, Some(&cancel)) {
+                        Ok(true) => continue,
+                        Ok(false) | Err(EngineError::Integrity(_)) => {}
+                        Err(error) => return Err(error),
+                    }
                 }
                 return Err(EngineError::execution_change(serde_json::json!({
                     "field": "source_id", "source_path": path.display().to_string()

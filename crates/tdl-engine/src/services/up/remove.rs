@@ -213,7 +213,7 @@ fn execute_removal(
     let remove = || {
         let meta = std::fs::symlink_metadata(quarantine)
             .map_err(|e| EngineError::from_io_with_path(quarantine.display().to_string(), e))?;
-        if !meta.is_file() || !identity.matches(quarantine, &meta)? {
+        if !meta.is_file() || !identity.matches(quarantine, &meta, None)? {
             return Ok(false);
         }
         remove_quarantined(quarantine)?;
@@ -251,17 +251,18 @@ fn recovery_action(
     source: &Path,
     quarantine: &Path,
     identity: &FileIdentity,
+    cancel: Option<&CancelToken>,
 ) -> Result<Recovery, EngineError> {
     match entry_metadata(quarantine)? {
-        None => Recovery::source(source, identity, false),
+        None => Recovery::source(source, identity, false, cancel),
         Some(meta) if !meta.is_file() => Err(EngineError::UnsafePath(format!(
             "refusing to recover non-file quarantine '{}'",
             quarantine.display()
         ))),
-        Some(meta) if identity.matches(quarantine, &meta)? => Ok(Recovery::Quarantined),
+        Some(meta) if identity.matches(quarantine, &meta, cancel)? => Ok(Recovery::Quarantined),
         // The no-replace fallback reserved this name before moving the source.
         Some(meta) if meta.len() == 0 && identity.size > 0 => {
-            Recovery::source(source, identity, true)
+            Recovery::source(source, identity, true, cancel)
         }
         Some(_) if entry_metadata(source)?.is_none() => Ok(Recovery::Restore),
         Some(_) => Err(EngineError::UnsafePath(format!(
@@ -277,9 +278,10 @@ impl Recovery {
         path: &Path,
         identity: &FileIdentity,
         placeholder: bool,
+        cancel: Option<&CancelToken>,
     ) -> Result<Self, EngineError> {
         let matched = match entry_metadata(path)? {
-            Some(meta) if meta.is_file() => identity.matches(path, &meta)?,
+            Some(meta) if meta.is_file() => identity.matches(path, &meta, cancel)?,
             _ => false,
         };
         Ok(Self::Source {
@@ -319,7 +321,7 @@ fn recover_entry(
     quarantine: &Path,
     identity: &FileIdentity,
 ) -> Result<(), EngineError> {
-    recovery_action(source, quarantine, identity)?.apply(source, quarantine, identity)?;
+    recovery_action(source, quarantine, identity, None)?.apply(source, quarantine, identity)?;
     Ok(())
 }
 
@@ -442,7 +444,7 @@ mod tests {
         let file = discover(&path);
         let meta = std::fs::metadata(&path).expect("stat");
         std::fs::rename(&path, dir.path().join("moved.bin")).expect("move after stat");
-        assert!(file.identity.matches(&path, &meta).is_err());
+        assert!(file.identity.matches(&path, &meta, None).is_err());
     }
 
     #[test]

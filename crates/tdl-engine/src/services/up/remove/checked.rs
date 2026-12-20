@@ -44,12 +44,12 @@ struct Entry {
 }
 
 impl Entry {
-    fn inspect((key, raw): (String, String)) -> Result<Self, EngineError> {
+    fn inspect((key, raw): (String, String), cancel: &CancelToken) -> Result<Self, EngineError> {
         let journal = Journal::parse(&key, &raw)?;
         let source = decode_path(&journal.source)?;
         let quarantine = decode_path(&journal.quarantine)?;
         let identity = journal.identity;
-        let action = recovery_action(&source, &quarantine, &identity)?;
+        let action = recovery_action(&source, &quarantine, &identity, Some(cancel))?;
         if action == Recovery::Restore {
             return Err(EngineError::UnsafePath(format!(
                 "changed upload quarantine '{}', manual recovery required",
@@ -73,13 +73,14 @@ impl Entry {
         }
     }
 
-    fn finish(self) -> Result<(String, Option<PathBuf>), EngineError> {
+    fn finish(self, cancel: &CancelToken) -> Result<(String, Option<PathBuf>), EngineError> {
         let changed = || {
             EngineError::execution_change(serde_json::json!({
                 "field": "would_remove_files", "source_path": self.source.display().to_string()
             }))
         };
-        let current = recovery_action(&self.source, &self.quarantine, &self.identity)?;
+        let current =
+            recovery_action(&self.source, &self.quarantine, &self.identity, Some(cancel))?;
         if current != self.action {
             return Err(changed());
         }
@@ -104,10 +105,11 @@ pub(in crate::services::up) async fn resume(
         return Ok(None);
     }
     let id = fingerprint(&entries);
+    let token = cancel.clone();
     let pending = tokio::task::spawn_blocking(move || {
         entries
             .into_iter()
-            .map(Entry::inspect)
+            .map(|entry| Entry::inspect(entry, &token))
             .collect::<Result<Vec<_>, _>>()
     })
     .await
@@ -154,7 +156,8 @@ async fn finish(
         if cancel.is_cancelled() {
             return Err(EngineError::Canceled);
         }
-        let (key, path) = tokio::task::spawn_blocking(move || entry.finish())
+        let token = cancel.clone();
+        let (key, path) = tokio::task::spawn_blocking(move || entry.finish(&token))
             .await
             .map_err(|e| EngineError::Io(e.to_string()))??;
         engine.storage().delete_app_metadata(&key).await?;
