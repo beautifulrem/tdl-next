@@ -100,6 +100,7 @@ fn render_upload(
     partial: bool,
 ) -> Result<(), CliError> {
     let recovery = summary.recovery;
+    let partial = partial || !recovery.unconfirmed_removals.is_empty();
     if output.json || output.jsonl {
         let json_summary = UpSummaryJson {
             partial,
@@ -131,7 +132,7 @@ fn render_upload(
         write_json(output, &json_summary)?;
     } else {
         write_stdout_line(&Paint::stdout(output).receipt(
-            if partial || !recovery.unconfirmed_removals.is_empty() {
+            if partial {
                 Outcome::Partial
             } else {
                 Outcome::Ok

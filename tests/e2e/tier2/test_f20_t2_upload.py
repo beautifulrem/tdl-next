@@ -363,6 +363,7 @@ def test_checked_cleanup_requires_durable_verification_before_unlink(
         saved.write_text(retry.stdout)
         done = runner.run(checked, env=env, check=True).json()
         assert done["removed_files"] == [staged] and not Path(staged).exists()
+        assert done["partial"] is True
         assert done["unconfirmed_removals"] == [str(second)]
         assert first.read_bytes() == b"unrelated replacement"
         assert len(cluster.state.sent_media) == 1
