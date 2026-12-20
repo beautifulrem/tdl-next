@@ -3,7 +3,7 @@ mod discover;
 mod plan;
 mod remove;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -252,20 +252,18 @@ async fn group_remaining(
     // Filtering held files can shift every album boundary. Check both complete
     // layouts before a later single-file receipt can split either album.
     let held: Vec<_> = items.extract_if(.., |i| i.cleanup_pending).collect();
-    let delivered = take_confirmed(engine, ctx, &mut items, true, cancel).await?;
+    let mut delivered = take_confirmed(engine, ctx, &mut items, true, cancel).await?;
+    for item in delivered.iter_mut().flatten() {
+        item.receipt_required = true;
+    }
     // Rebuild discovery order without copying the still-fresh files.
     items.extend(held);
     items.extend(delivered.iter().flatten().cloned());
     items.sort_by(|a, b| a.file.path.cmp(&b.file.path));
-    let covered: HashSet<_> = delivered
-        .iter()
-        .flatten()
-        .map(|i| &i.file.canon_path)
-        .collect();
     let mut batches = take_confirmed(engine, ctx, &mut items, true, cancel).await?;
     batches.retain_mut(|batch| {
         let count = batch.len();
-        batch.retain(|i| !covered.contains(&i.file.canon_path));
+        batch.retain(|i| !i.receipt_required);
         if batch.len() == count {
             return true;
         }
@@ -273,8 +271,7 @@ async fn group_remaining(
         ctx.delivery.skipped.append(batch);
         false
     });
-    items.retain(|i| !covered.contains(&i.file.canon_path));
-    batches.extend(delivered);
+    items.retain(|i| !i.receipt_required);
     ctx.delivery
         .skipped
         .extend(items.extract_if(.., |i| i.cleanup_pending));
@@ -283,6 +280,10 @@ async fn group_remaining(
     if !ctx.group {
         batches.extend(take_confirmed(engine, ctx, &mut items, true, cancel).await?);
     }
+    for item in batches.iter_mut().flatten() {
+        item.receipt_required = true;
+    }
+    batches.extend(delivered);
     batches.extend(group_upload_batches(items, ctx.group));
     batches.sort_by(|a, b| a[0].file.path.cmp(&b[0].file.path));
     Ok(batches)
@@ -566,9 +567,7 @@ async fn execute_batch(
     }
     if plan.receipt.is_some() {
         summary.skipped_idempotent += plan.files.len();
-    } else if (!ctx.group && plan.files.len() > 1)
-        || plan.files.iter().any(|item| item.cleanup_pending)
-    {
+    } else if plan.files.iter().any(|item| item.receipt_required) {
         // This album was retained only to check a prior delivery.
         return Err(EngineError::Integrity(
             "album changed while cleanup was pending. Retry to regroup the remaining files".into(),

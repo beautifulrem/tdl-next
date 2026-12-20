@@ -447,14 +447,21 @@ def test_album_reads_cleanup_left_by_a_concurrent_upload(runner: TdlRunner) -> N
         assert retry["skipped_idempotent"] == 1 and (root / "b.bin").exists()
 
 
-def test_changed_album_cannot_resend_a_member_awaiting_cleanup(
-    runner: TdlRunner,
+@pytest.mark.parametrize("filtered", [False, True])
+def test_changed_album_cannot_resend_a_confirmed_member(
+    runner: TdlRunner, filtered: bool
 ) -> None:
     with authenticated_cluster(runner) as (cluster, env):
         _, _, _, held = _interrupt_album(runner, env, "album")
         other, _ = write_media_file(held.with_name("c.bin"), 4096, seed=45)
         args = ["up", "-p", "album", "--group", "--json"]
-        runner.run([*args, "--restart"], env=env, check=True)
+        if filtered:
+            write_media_file(held.with_name("d.bin"), 4096, seed=47)
+            runner.run(args, env=env, check=True)
+            runner.run(["up", "-p", "album/d.bin", "--restart"], env=env, check=True)
+        else:
+            runner.run([*args, "--restart"], env=env, check=True)
+        sent = len(cluster.state.sent_media)
         # Hold the first batch after grouping, before the confirmed album's turn.
         for i in range(10):
             write_media_file(held.with_name(f"aa{i}.bin"), 4096, seed=i)
@@ -466,10 +473,14 @@ def test_changed_album_cannot_resend_a_member_awaiting_cleanup(
         write_media_file(other, stat.st_size, seed=46)
         os.utime(other, ns=(stat.st_atime_ns, stat.st_mtime_ns))
         runner.collect(retry).assert_exit(6)
-        assert len(cluster.state.sent_media) == 3 and held.exists() and other.exists()
+        assert (
+            len(cluster.state.sent_media) == sent + 1
+            and held.exists()
+            and other.exists()
+        )
         resumed = runner.run(args, env=env, check=True).json()
         assert [item["source_path"] for item in resumed["uploaded"]] == ["album/c.bin"]
-        assert resumed["skipped_idempotent"] == 11
+        assert resumed["skipped_idempotent"] == (12 if filtered else 11)
 
 
 @pytest.mark.parametrize("change", ["replace", "shared"])

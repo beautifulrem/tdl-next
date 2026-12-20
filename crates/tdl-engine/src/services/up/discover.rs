@@ -60,6 +60,7 @@ pub(super) struct PreparedUploadItem {
     pub(super) file: UploadFile,
     pub(super) thumb: Option<UploadFile>,
     pub(super) cleanup_pending: bool,
+    pub(super) receipt_required: bool,
     pub(super) stem: String,
     pub(super) kind: UploadKind,
 }
@@ -320,6 +321,7 @@ pub(super) fn prepare_upload_item(
         },
         thumb,
         cleanup_pending: false,
+        receipt_required: false,
         stem,
         kind,
     })
