@@ -101,6 +101,13 @@ pub(crate) struct ReviewedDestination {
 }
 
 impl ReviewedDestination {
+    pub(crate) fn appeared(path: &Path) -> EngineError {
+        EngineError::execution_change(json!({
+            "field": "destination_state", "destination": path.display().to_string(),
+            "expected": null, "actual": "exists"
+        }))
+    }
+
     pub(in crate::services) fn new(path: PathBuf, state: Option<String>) -> Arc<Self> {
         Arc::new(Self { path, state })
     }

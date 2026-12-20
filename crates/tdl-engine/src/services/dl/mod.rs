@@ -85,6 +85,8 @@ pub(crate) use preview::ReviewedDestination;
 pub struct DownloadSummary {
     pub plan: Option<TransferPlan>,
     pub receipt: Option<PlanReceipt>,
+    /// First refusal for the final diagnostic. Each refused item also carries its own details.
+    pub plan_error: Option<EngineError>,
     pub takeout_warning: Option<&'static str>,
     pub completed: Vec<KernelDownloadResult>,
     pub skipped_existing: usize,
@@ -295,7 +297,7 @@ async fn execute_download_plan(
     .await?;
 
     if summary.completed.is_empty()
-        && let Some(err) = first_err
+        && let Some(err) = summary.plan_error.take().or(first_err)
     {
         return Err(err);
     }

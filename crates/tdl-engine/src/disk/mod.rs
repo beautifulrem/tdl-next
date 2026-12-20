@@ -39,7 +39,7 @@ pub(crate) fn move_file_checked(
     src: &Path,
     dst: &Path,
     overwrite: bool,
-    exists_msg: impl FnOnce() -> String,
+    on_conflict: impl FnOnce() -> EngineError,
 ) -> Result<(), EngineError> {
     use std::io::ErrorKind;
 
@@ -61,7 +61,7 @@ pub(crate) fn move_file_checked(
     };
     result.map_err(|err| {
         if !overwrite && err.kind() == ErrorKind::AlreadyExists {
-            EngineError::InvalidInput(exists_msg())
+            on_conflict()
         } else {
             EngineError::from_io_with_path(dst.display().to_string(), err)
         }
@@ -109,11 +109,14 @@ impl StagingPaths {
         Ok(())
     }
 
-    pub(crate) fn overwrite_disabled(&self) -> String {
-        format!(
+    pub(crate) fn overwrite_disabled(&self) -> EngineError {
+        if self.reviewed.is_some() {
+            return crate::services::dl::ReviewedDestination::appeared(self.final_path.as_path());
+        }
+        EngineError::InvalidInput(format!(
             "destination '{}' already exists and overwrite is disabled",
             self.final_path.as_path().display()
-        )
+        ))
     }
 }
 

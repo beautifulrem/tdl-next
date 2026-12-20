@@ -85,20 +85,30 @@ def test_checked_queue_rejects_a_redirected_directory(
         plan.write_text(runner.run([*args, "--dry-run"], env=env, check=True).stdout)
         cluster.clear_audit()
         cluster.faults.inject_stall("upload.getFile", stall_seconds=1, times=1)
-        proc = runner.spawn([*args, "--expect-plan", str(plan)], env=env)
+        proc = runner.spawn(
+            [*args, "--expect-plan", str(plan), "--json-errors"], env=env
+        )
         assert wait_for_cluster_rpc(cluster, "upload.getFile")
         link.unlink()
         link.symlink_to(after, target_is_directory=True)
-        summary = runner.collect(proc).assert_exit(1).json()
+        result = runner.collect(proc).assert_exit(1)
+        summary = result.json()
         assert len(summary["completed"]) == 1 and not list(after.iterdir())
         assert cluster.state.rpc_names.count("upload.getFile") == 1
-        assert summary["outcomes"][1]["code"] == "plan_changed"
+        refused = summary["outcomes"][1]
+        error = json.loads(result.stderr.splitlines()[-1])
+        assert error["code"] == refused["code"] == "plan_changed"
+        assert error["phase"] == refused["phase"] == "execution"
+        assert error["changes"] == refused["changes"]
+        assert error["changes"][0]["field"] == "destination"
 
 
 @pytest.mark.parametrize("rewrite", [False, True])
-@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize(
+    "existing,overwrite", [(False, False), (False, True), (True, True)]
+)
 def test_checked_overwrite_only_replaces_the_reviewed_file(
-    runner: TdlRunner, sandbox: Sandbox, rewrite: bool, existing: bool
+    runner: TdlRunner, sandbox: Sandbox, rewrite: bool, existing: bool, overwrite: bool
 ) -> None:
     out = sandbox.workdir / "out"
     out.mkdir()
@@ -114,10 +124,11 @@ def test_checked_overwrite_only_replaces_the_reviewed_file(
         str(out),
         "--template",
         "file.bin",
-        "--overwrite",
         "--json",
         "--json-errors",
     ]
+    if overwrite:
+        args.append("--overwrite")
     if rewrite:
         args.append("--rewrite-ext")
     with authenticated_cluster(runner) as (cluster, env):
@@ -143,6 +154,8 @@ def test_checked_overwrite_only_replaces_the_reviewed_file(
         # A fresh approval permits replacement of the exact path. The ordinary
         # --overwrite path still supports replacing a sniffed rewrite target.
         cluster.clear_audit()
+        if not overwrite:
+            args.append("--overwrite")
         if not rewrite:
             plan.write_text(
                 runner.run([*args, "--dry-run"], env=env, check=True).stdout

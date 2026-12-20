@@ -184,7 +184,9 @@ fn non_overwriting_move_is_atomic_under_concurrency() {
                 let dst = &dst;
                 let successes = &successes;
                 scope.spawn(move || {
-                    match move_file_checked(&src, dst, false, || "already exists".into()) {
+                    match move_file_checked(&src, dst, false, || {
+                        EngineError::InvalidInput("already exists".into())
+                    }) {
                         Ok(()) => {
                             successes.fetch_add(1, Ordering::Relaxed);
                             assert_eq!(
@@ -291,21 +293,23 @@ fn move_file_checked_refuses_to_clobber_existing_destination_without_overwrite()
     std::fs::write(&src, b"new-bytes").expect("write src");
     std::fs::write(&dst, b"existing-bytes").expect("write dst");
 
-    let err = move_file_checked(&src, &dst, false, || "already exists".to_string())
-        .expect_err("must reject existing destination when overwrite=false");
+    let err = move_file_checked(&src, &dst, false, || {
+        EngineError::InvalidInput("already exists".into())
+    })
+    .expect_err("must reject existing destination when overwrite=false");
     assert!(matches!(err, EngineError::InvalidInput(ref m) if m == "already exists"));
     assert_eq!(std::fs::read(&dst).expect("read dst"), b"existing-bytes");
     assert_eq!(std::fs::read(&src).expect("read src"), b"new-bytes");
 
     // Moving to an unoccupied destination succeeds atomically and removes src.
     let dst2 = dir.path().join("fresh.bin");
-    move_file_checked(&src, &dst2, false, || "unexpected".to_string())
+    move_file_checked(&src, &dst2, false, || panic!("unexpected conflict"))
         .expect("non-overwrite move to absent target succeeds");
     assert!(!src.exists());
     assert_eq!(std::fs::read(&dst2).expect("read dst2"), b"new-bytes");
 
     // Moving with overwrite=true replaces existing target.
-    move_file_checked(&dst2, &dst, true, || "unexpected".to_string())
+    move_file_checked(&dst2, &dst, true, || panic!("unexpected conflict"))
         .expect("overwrite move succeeds");
     assert!(!dst2.exists());
     assert_eq!(std::fs::read(&dst).expect("read dst"), b"new-bytes");

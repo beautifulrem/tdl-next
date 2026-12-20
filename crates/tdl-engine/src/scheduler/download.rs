@@ -31,7 +31,7 @@ async fn verify_download_paths(paths: &StagingPaths, overwrite: bool) -> Result<
             return reviewed.verify_path(path);
         }
         if !overwrite && path.exists() {
-            return Err(EngineError::InvalidInput(paths_check.overwrite_disabled()));
+            return Err(paths_check.overwrite_disabled());
         }
         Ok(())
     })

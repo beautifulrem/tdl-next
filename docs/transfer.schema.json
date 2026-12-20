@@ -166,8 +166,12 @@
           "items": {
             "type": "object",
             "required": ["plan_index"],
+            "if": { "required": ["code"], "properties": { "code": { "const": "plan_changed" } } },
+            "then": { "required": ["phase", "changes"] },
             "properties": {
               "plan_index": { "$ref": "#/$defs/count" },
+              "phase": { "const": "execution" },
+              "changes": { "$ref": "#/$defs/event/properties/changes" },
               "task_id": { "type": "string" },
               "thumb_task_id": { "type": ["string", "null"] },
               "sent_message_id": { "type": "integer" },

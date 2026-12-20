@@ -33,6 +33,9 @@ async fn resolve_planned_task_id(
             .await
             .map_err(|e| EngineError::Io(e.to_string()))?;
         match exists {
+            Ok(_) if cand.reviewed.is_some() => {
+                return Err(super::ReviewedDestination::appeared(&cand.final_path));
+            }
             Ok(_) => return Err(destination_exists_error(&cand.final_path)),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(err.into()),
@@ -202,10 +205,18 @@ fn finish_item(
     if let Some(receipt) = &mut summary.receipt {
         receipt.outcomes.push(match &result {
             Ok(item) => serde_json::json!({"plan_index": idx, "task_id": item.task_id}),
-            Err(error) => serde_json::json!({
-                "plan_index": idx, "source": key, "code": error.detail_code().unwrap_or("download_failed"),
-                "retryable": error.is_retryable()
-            }),
+            Err(error) => {
+                let mut outcome = serde_json::json!({
+                    "plan_index": idx, "source": key, "code": error.detail_code().unwrap_or("download_failed"),
+                    "retryable": error.is_retryable()
+                });
+                if let EngineError::PlanChanged { phase, changes } = error {
+                    outcome["phase"] = (*phase).into();
+                    outcome["changes"] = changes.clone();
+                    summary.plan_error.get_or_insert_with(|| error.clone());
+                }
+                outcome
+            }
         });
     }
     match result {

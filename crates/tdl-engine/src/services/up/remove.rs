@@ -333,10 +333,10 @@ fn rename_source(source: &Path, quarantine: &Path) -> std::io::Result<()> {
 
 fn restore_source(quarantine: &Path, source: &Path) -> Result<(), EngineError> {
     move_file_checked(quarantine, source, false, || {
-        format!(
+        EngineError::InvalidInput(format!(
             "refusing to overwrite '{}' while restoring upload source",
             source.display()
-        )
+        ))
     })
 }
 

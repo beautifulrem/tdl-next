@@ -228,7 +228,9 @@ pub(crate) fn prepare_rewrite(
         ))
     })?;
 
-    if !overwrite && target_p.try_exists()? {
+    if let Some(reviewed) = &paths.reviewed {
+        reviewed.allow_overwrite(target_p)?;
+    } else if !overwrite && target_p.try_exists()? {
         return Err(EngineError::InvalidInput(format!(
             "rewrite-ext target '{}' already exists and overwrite is disabled",
             target_p.display()

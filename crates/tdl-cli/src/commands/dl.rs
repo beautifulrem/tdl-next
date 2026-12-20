@@ -225,12 +225,13 @@ impl From<DownloadSummary> for DlSummaryJson {
 }
 
 fn render_dl_summary_to<W1: Write, W2: Write>(
-    summary: DownloadSummary,
+    mut summary: DownloadSummary,
     output: OutputConfig,
     stdout: &mut W1,
     stderr: &mut W2,
 ) -> Result<CliExit, CliError> {
     let has_failures = !summary.failed.is_empty();
+    let plan_error = summary.plan_error.take();
 
     if output.json || output.jsonl {
         let json_summary = DlSummaryJson::from(summary);
@@ -294,7 +295,9 @@ fn render_dl_summary_to<W1: Write, W2: Write>(
         }
     }
 
-    if !has_failures {
+    if let Some(error) = plan_error {
+        Err(error.into())
+    } else if !has_failures {
         Ok(CliExit::Ok)
     } else {
         Ok(CliExit::General)
