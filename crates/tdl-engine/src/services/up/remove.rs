@@ -56,9 +56,6 @@ impl DeliveryScope {
         entries: Vec<PendingSource>,
         cancel: &CancelToken,
     ) -> Result<(), EngineError> {
-        if entries.is_empty() {
-            return Ok(());
-        }
         let mut pending = HashMap::<_, Vec<_>>::new();
         for (path, record) in entries {
             if record.destination.is_none() {
@@ -69,6 +66,9 @@ impl DeliveryScope {
             } else if record.destination.as_ref() == Some(&self.destination) {
                 pending.entry(path).or_default().push(record);
             }
+        }
+        if pending.is_empty() {
+            return Ok(());
         }
         for item in items {
             if let Some(records) = pending.get(&item.file.canon_path) {

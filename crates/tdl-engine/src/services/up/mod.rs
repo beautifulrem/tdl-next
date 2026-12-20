@@ -165,17 +165,6 @@ pub(crate) async fn submit_upload(
     };
     let pending = pending_sources(engine, mode == BatchMode::Execute, &cancel).await?;
 
-    let paths_for_scan = opts.paths;
-    let discovered =
-        tokio::task::spawn_blocking(move || collect_upload_files(&paths_for_scan, &extensions))
-            .await
-            .map_err(|e| EngineError::Io(format!("upload file discovery task panicked: {e}")))??;
-    if discovered.is_empty() {
-        return Err(EngineError::InvalidInput(
-            "no eligible files found to upload".to_string(),
-        ));
-    }
-
     let raw_caption = opts.caption.as_deref().unwrap_or("");
     let (caption, caption_entities) = if !raw_caption.trim().is_empty() {
         html::parse_telegram_html(raw_caption)?
@@ -183,16 +172,22 @@ pub(crate) async fn submit_upload(
         (String::new(), Vec::new())
     };
 
-    if cancel.is_cancelled() {
-        return Err(EngineError::Canceled);
-    }
-    let photo = opts.photo;
     let token = cancel.clone();
     let (prepared, delivery) = tokio::task::spawn_blocking(move || {
-        let mut items = discovered
+        let mut items = collect_upload_files(&opts.paths, &extensions)?
             .into_iter()
-            .map(|file| prepare_upload_item(file, photo))
+            .map(|file| {
+                if token.is_cancelled() {
+                    return Err(EngineError::Canceled);
+                }
+                prepare_upload_item(file, opts.photo)
+            })
             .collect::<Result<Vec<_>, _>>()?;
+        if items.is_empty() {
+            return Err(EngineError::InvalidInput(
+                "no eligible files found to upload".to_string(),
+            ));
+        }
         if !opts.restart {
             delivery.mark_delivered(&mut items, pending, &token)?;
         }
@@ -256,13 +251,12 @@ async fn group_remaining(
 ) -> Result<Vec<Vec<PreparedUploadItem>>, EngineError> {
     // Filtering held files can shift every album boundary. Check both complete
     // layouts before a later single-file receipt can split either album.
-    let mut filtered = items
-        .iter()
-        .filter(|i| !i.cleanup_pending)
-        .cloned()
-        .collect();
-    let delivered = take_confirmed(engine, ctx, &mut filtered, true, cancel).await?;
-    drop(filtered);
+    let held: Vec<_> = items.extract_if(.., |i| i.cleanup_pending).collect();
+    let delivered = take_confirmed(engine, ctx, &mut items, true, cancel).await?;
+    // Rebuild discovery order without copying the still-fresh files.
+    items.extend(held);
+    items.extend(delivered.iter().flatten().cloned());
+    items.sort_by(|a, b| a.file.path.cmp(&b.file.path));
     let covered: HashSet<_> = delivered
         .iter()
         .flatten()
@@ -281,20 +275,15 @@ async fn group_remaining(
     });
     items.retain(|i| !covered.contains(&i.file.canon_path));
     batches.extend(delivered);
-    let mut eligible = Vec::new();
-    for item in items {
-        if item.cleanup_pending {
-            ctx.delivery.skipped.push(item);
-        } else {
-            eligible.push(item);
-        }
-    }
+    ctx.delivery
+        .skipped
+        .extend(items.extract_if(.., |i| i.cleanup_pending));
     // A previous retry may have grouped the files left after individual sends.
-    batches.extend(take_confirmed(engine, ctx, &mut eligible, false, cancel).await?);
+    batches.extend(take_confirmed(engine, ctx, &mut items, false, cancel).await?);
     if !ctx.group {
-        batches.extend(take_confirmed(engine, ctx, &mut eligible, true, cancel).await?);
+        batches.extend(take_confirmed(engine, ctx, &mut items, true, cancel).await?);
     }
-    batches.extend(group_upload_batches(eligible, ctx.group));
+    batches.extend(group_upload_batches(items, ctx.group));
     batches.sort_by(|a, b| a[0].file.path.cmp(&b[0].file.path));
     Ok(batches)
 }
