@@ -187,7 +187,7 @@ For `--chat` and `--to`, a positive numeric ID must identify a single peer type.
 |---|---|
 | `-p`, `--path <PATH>` | Local file or directory path(s), comma-separated or repeated. Recursive traversal skips internal staging artifacts (`.tdln.<id>.part`, `.tdln-rm-<id>.tmp`); naming them explicitly still uploads them. |
 | `-c`, `--chat <CHAT>` | Target peer (`me`/`self`, `@username`, numeric ID, or URL; defaults to Saved Messages). |
-| `--topic <ID>` | Destination forum topic / thread ID (`>= 0`; requires `--chat`). |
+| `--topic <ID>` | Destination forum topic or thread ID (`>= 0`). Requires `--chat`. Since v0.2.0, `--topic 1` (General) and omitting `--topic` share an upload receipt. Older clients can use separate receipts. Check the chat before retrying across that version boundary. |
 | `-i`, `--include <EXT>` | Upload only matching extensions (conflicts with `--exclude`). |
 | `-e`, `--exclude <EXT>` | Skip matching extensions (conflicts with `--include`). |
 | `--photo` | Upload images as compressed photos rather than documents. |
