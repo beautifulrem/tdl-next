@@ -151,6 +151,12 @@ def test_checked_overwrite_only_replaces_the_reviewed_file(
         assert error["code"] == "plan_changed" and error["phase"] == "execution"
         assert target.read_bytes() == b"unreviewed"
         assert len(part_files(out)) == 1
+        # An older client writes Running before it updates the resume policy.
+        with (
+            closing(sqlite3.connect(tdln_db(sandbox))) as db,
+            pytest.raises(sqlite3.IntegrityError, match="--expect-plan"),
+        ):
+            db.execute("UPDATE tasks SET state = 'running' WHERE state = 'failed'")
         # Even --overwrite cannot silently drop a checked task's policy.
         cluster.clear_audit()
         if not overwrite:

@@ -210,6 +210,38 @@ fn finish_run_duration(
     Ok(end.saturating_sub(start).max(0))
 }
 
+// Older clients ignore an unfamiliar rewrite policy and overwrite it after
+// claiming the task. Install this guard with the first checked claim so those
+// clients can still use the database, but cannot take over a checked download.
+fn guard_download_claim(
+    tx: &Connection,
+    key: &str,
+    policy: Option<&str>,
+    restart: bool,
+) -> Result<(), StorageError> {
+    let required = TaskClaimSpec::CHECKED_DOWNLOAD;
+    if policy == Some(required) {
+        tx.execute_batch(&format!(
+            "CREATE TRIGGER IF NOT EXISTS require_download_plan
+             BEFORE UPDATE OF state ON tasks
+             WHEN NEW.kind = 'download' AND NEW.state = 'running'
+               AND OLD.state IN ('paused', 'failed', 'queued')
+               AND EXISTS (SELECT 1 FROM app_metadata
+                           WHERE key = 'download_rewrite:' || OLD.id AND value_json = '{required}')
+             BEGIN SELECT RAISE(ABORT, 'Resume with tdln dl --expect-plan FILE'); END;"
+        ))?;
+    }
+    // Only a fresh preflight or an explicit restart can lift the guard. The
+    // replacement policy is saved below in the same transaction as the claim.
+    if policy == Some(required) || restart {
+        tx.execute(
+            "DELETE FROM app_metadata WHERE key = ?1 AND value_json = ?2",
+            params![key, required],
+        )?;
+    }
+    Ok(())
+}
+
 /// Atomically validates ownership/active/terminal preconditions, transitions `spec.task` into
 /// [`TransferState::Running`], upserts `tasks` + `chunk_bitmaps` (and any `metadata_update`),
 /// and commits inside a single `BEGIN IMMEDIATE` transaction so concurrent processes cannot
@@ -252,21 +284,18 @@ pub(crate) fn claim_task_running_tx(
     }
     claimed.transition_to(TransferState::Running, spec.now_ms)?;
     claimed.last_error = None;
+    if let (TransferKind::Download, Some((key, policy))) = (claimed.kind, &spec.metadata_update) {
+        guard_download_claim(&tx, key, policy.as_deref(), spec.restart)?;
+    }
     upsert_task_and_bitmap_in_tx(&tx, &claimed, spec.part_header_crc32)?;
     record_run_start(&tx, claimed.id, spec.now_ms)?;
 
-    if let Some((key, val_opt)) = spec.metadata_update {
-        match val_opt {
-            Some(val) => {
-                tx.prepare_cached(super::APP_METADATA_UPSERT_SQL)?
-                    .execute(params![key, val, spec.now_ms])
-                    .and_then(require_one_row)?;
-            }
-            None => {
-                tx.prepare_cached("DELETE FROM app_metadata WHERE key = ?1;")?
-                    .execute(params![key])?;
-            }
+    match spec.metadata_update {
+        Some((key, Some(value))) => {
+            super::session::upsert_app_metadata_in_tx(&tx, &key, &value, spec.now_ms)?;
         }
+        Some((key, None)) => super::delete_app_metadata_tx(&tx, &key)?,
+        None => {}
     }
 
     commit_task(tx, cfg, Some(claimed.id))?;
@@ -348,13 +377,11 @@ pub(crate) fn transition_task(
             .and_then(require_one_row)?;
     }
     if task.kind == TransferKind::Upload && task.state.is_terminal() {
-        tx.prepare_cached("DELETE FROM app_metadata WHERE key = ?1;")?
-            .execute(params![format!("upload_state:{}", task.id)])?;
+        super::delete_app_metadata_tx(tx, &format!("upload_state:{}", task.id))?;
     }
     if task.kind == TransferKind::Download && task.state.is_terminal() {
         crate::chunk_checks::clear(tx, task.id)?;
-        tx.prepare_cached("DELETE FROM app_metadata WHERE key = ?1;")?
-            .execute(params![format!("download_rewrite:{}", task.id)])?;
+        super::delete_app_metadata_tx(tx, &TaskClaimSpec::download_policy_key(task.id))?;
     }
     Ok(task)
 }

@@ -364,8 +364,19 @@ pub(crate) fn save_app_metadata_tx(
     })
 }
 
+pub(super) fn upsert_app_metadata_in_tx(
+    tx: &Connection,
+    key: &str,
+    value: &str,
+    now_ms: i64,
+) -> rusqlite::Result<()> {
+    tx.prepare_cached(super::APP_METADATA_UPSERT_SQL)?
+        .execute(params![key, value, now_ms])
+        .and_then(require_one_row)
+}
+
 /// Removes the `app_metadata` entry under `key`; a missing entry is not an error.
-pub(crate) fn delete_app_metadata_tx(conn: &mut Connection, key: &str) -> Result<(), StorageError> {
+pub(crate) fn delete_app_metadata_tx(conn: &Connection, key: &str) -> Result<(), StorageError> {
     conn.prepare_cached("DELETE FROM app_metadata WHERE key = ?1;")?
         .execute(params![key])?;
     Ok(())
@@ -414,9 +425,7 @@ fn save_session_in_tx(
     // Return the exact revision committed by this writer, without a fallible
     // second read after the transaction has already succeeded.
     let revision = format!("\"{}\"", TransferId::new());
-    tx.prepare_cached(super::APP_METADATA_UPSERT_SQL)?
-        .execute(params![revision_key(ns), revision, now_ms])
-        .and_then(require_one_row)?;
+    upsert_app_metadata_in_tx(tx, &revision_key(ns), &revision, now_ms)?;
     save_dc_endpoints_in_tx(tx, ns, &session.dc_endpoints, now_ms)?;
     if let Some(state) = session.updates_state {
         save_updates_state_in_tx(tx, ns, &state, now_ms)?;

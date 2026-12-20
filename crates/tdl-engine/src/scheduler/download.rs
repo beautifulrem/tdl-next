@@ -13,14 +13,6 @@ use std::sync::Arc;
 use tdl_core::{ChunkBitmap, TransferId, TransferKind, TransferState, TransferTask};
 use tdl_storage::{TaskClaimPrecondition, TaskClaimSpec};
 
-// The existing resume key is written with the claim and cleared on completion,
-// cancellation or logout. A checked task needs a new preflight, even without rewrite.
-const CHECKED_DOWNLOAD: &str = r#"{"requires_plan":true}"#;
-
-fn resume_key(id: TransferId) -> String {
-    format!("download_rewrite:{id}")
-}
-
 async fn verify_download_paths(paths: &StagingPaths, overwrite: bool) -> Result<(), EngineError> {
     let paths_check = paths.clone();
     tokio::task::spawn_blocking(move || -> Result<(), EngineError> {
@@ -51,11 +43,11 @@ impl TransferKernel {
     pub(crate) async fn resume_rewrite(&self, id: TransferId) -> Result<bool, EngineError> {
         match self
             .storage
-            .get_app_metadata(&resume_key(id))
+            .get_app_metadata(&TaskClaimSpec::download_policy_key(id))
             .await?
             .as_deref()
         {
-            Some(CHECKED_DOWNLOAD) => Err(EngineError::InvalidInput(
+            Some(TaskClaimSpec::CHECKED_DOWNLOAD) => Err(EngineError::InvalidInput(
                 "Resume with tdln dl --expect-plan FILE or start over with --restart".into(),
             )),
             policy => Ok(policy == Some("true")),
@@ -98,15 +90,17 @@ impl TransferKernel {
                         .prepare_download_claim(&req, task_id, &paths, tdl_core::now_unix_ms())
                         .await?;
                     let policy = if paths.reviewed.is_some() {
-                        Some(CHECKED_DOWNLOAD)
+                        Some(TaskClaimSpec::CHECKED_DOWNLOAD)
                     } else {
                         rewrite_engine.is_some().then_some("true")
                     };
                     if policy.is_some()
                         || !matches!(spec.precondition, TaskClaimPrecondition::Absent)
                     {
-                        spec.metadata_update =
-                            Some((resume_key(task_id), policy.map(str::to_owned)));
+                        spec.metadata_update = Some((
+                            TaskClaimSpec::download_policy_key(task_id),
+                            policy.map(str::to_owned),
+                        ));
                     }
                     Ok((spec, ()))
                 },
