@@ -200,24 +200,7 @@ async fn preview(
                 .would_remove_files
                 .iter()
                 .map(|p| format!("dry-run: would remove {}", p.display()));
-            let restores = summary
-                .restorations
-                .iter()
-                .map(|(from, to)| format!("dry-run: would restore {from} -> {to}"));
-            let earlier = summary
-                .previously_removed_files
-                .iter()
-                .map(|p| format!("dry-run: removed earlier {p}"));
-            let uncertain = summary
-                .unconfirmed_removals
-                .iter()
-                .map(|p| format!("dry-run: cannot confirm earlier removal of {p}"));
-            for line in uploads
-                .chain(planned)
-                .chain(restores)
-                .chain(earlier)
-                .chain(uncertain)
-            {
+            for line in uploads.chain(planned) {
                 write_stdout_line(&tdl_core::text::sanitize_single_line(&line))?;
             }
             write_stdout_line(&format!(

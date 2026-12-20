@@ -288,7 +288,12 @@ def test_pending_delivery_tracks_the_uploaded_thumbnail(
             expected = held
         else:
             expected, _ = write_media_file(folder / "b.dat", 4096, seed=5)
-            args.extend(["-c", "me", "--rm"])
+            args.append("--rm")
+            recovery = runner.run(
+                [*args, "--dry-run", "--plan"], env=env, check=True
+            ).json()
+            assert recovery["cleanup_id"] and not recovery["dry_run_items"]
+            assert str(expected) not in recovery["would_remove_files"]
         plan = runner.run([*args, "--dry-run"], env=env, check=True).json()
         assert [item["source_path"] for item in plan["dry_run_items"]] == [
             str(expected)

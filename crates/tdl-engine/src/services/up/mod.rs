@@ -119,19 +119,20 @@ pub(crate) async fn submit_upload(
         (None, Some(_), _) => BatchMode::Preflight,
         (None, None, _) => BatchMode::Execute,
     };
-    // The original input can be missing after a partially completed --rm.
-    // Offer its outstanding cleanup before discovering a different album.
-    let removal_prefix = if opts.remove && mode != BatchMode::Execute {
-        let prefix = remove::checked::prefix(engine, &opts)?;
-        if let Some(summary) =
-            remove::checked::resume(engine, &opts, mode, &prefix, &cancel).await?
-        {
-            return Ok(summary);
-        }
-        Some(prefix)
-    } else {
-        None
-    };
+    // Only a plan can authorize checked cleanup. Ordinary previews must
+    // still discover the same fresh files as an ordinary upload.
+    let removal_prefix =
+        if opts.remove && matches!(mode, BatchMode::Snapshot | BatchMode::Preflight) {
+            let prefix = remove::checked::prefix(engine, &opts)?;
+            if let Some(summary) =
+                remove::checked::resume(engine, &opts, mode, &prefix, &cancel).await?
+            {
+                return Ok(summary);
+            }
+            Some(prefix)
+        } else {
+            None
+        };
     if let Some(expected) = &opts.expected_plan {
         expected.check_upload_allowed()?;
     }

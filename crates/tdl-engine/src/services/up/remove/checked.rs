@@ -276,9 +276,6 @@ pub(in crate::services::up) async fn resume(
         view.summary.would_remove_files.extend(path);
         actions.push(&entry.action);
     }
-    if mode == BatchMode::Preview {
-        return Ok(Some(view.summary));
-    }
     // Bind both the journal and the inspected actions. A file awaiting
     // restoration can contain different bytes from the delivered source.
     let plan = view.snapshot(
@@ -289,7 +286,7 @@ pub(in crate::services::up) async fn resume(
         &[],
         Some(fingerprint((&id, actions))),
     );
-    if mode != BatchMode::Preflight {
+    if mode == BatchMode::Snapshot {
         view.summary.plan = Some(plan);
         return Ok(Some(view.summary));
     }
