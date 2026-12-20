@@ -169,6 +169,7 @@ pub(super) struct PlannedBatch {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum BatchMode {
     Preview,
+    ReserveSingle,
     Snapshot,
     Preflight,
     Execute,
@@ -351,20 +352,22 @@ pub(super) async fn plan_batch(
         && batch
             .iter()
             .any(|i| pending.contains_key(&i.file.canon_path));
-    let batch =
-        if mode == BatchMode::Preview && !check_cleanup && receipts.iter().all(Option::is_none) {
-            batch
-        } else {
-            let part_size = matches!(mode, BatchMode::Execute | BatchMode::Preflight)
-                .then_some(engine.config().app.part_size);
-            fingerprint_batch(
-                batch,
-                part_size,
-                ctx.remove && mode.checked(),
-                cancel.clone(),
-            )
-            .await?
-        };
+    let batch = if matches!(mode, BatchMode::Preview | BatchMode::ReserveSingle)
+        && !check_cleanup
+        && receipts.iter().all(Option::is_none)
+    {
+        batch
+    } else {
+        let part_size = matches!(mode, BatchMode::Execute | BatchMode::Preflight)
+            .then_some(engine.config().app.part_size);
+        fingerprint_batch(
+            batch,
+            part_size,
+            ctx.remove && mode.checked(),
+            cancel.clone(),
+        )
+        .await?
+    };
     if check_cleanup
         && batch.iter().any(|i| {
             pending
@@ -377,10 +380,10 @@ pub(super) async fn plan_batch(
         ));
     }
     let receipt = UploadIdemRecord::matching(receipts, &batch)?;
-    if receipt.as_ref().is_some_and(|rec| !rec.completed) {
+    if mode != BatchMode::ReserveSingle && receipt.as_ref().is_some_and(|rec| !rec.completed) {
         return Err(EngineError::InvalidResponse(
-                    "previous upload has incomplete delivery confirmation; check the destination before using --restart".into(),
-                ));
+            "previous upload has incomplete delivery confirmation; check the destination before using --restart".into(),
+        ));
     }
     Ok(PlannedBatch {
         files: batch,

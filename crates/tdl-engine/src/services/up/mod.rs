@@ -222,25 +222,31 @@ pub(crate) async fn submit_upload(
     .await
 }
 
-// Keep receipt indices intact for removal. Only unconfirmed files remain
-// available to form new batches.
-async fn take_confirmed(
+// Keep receipt indices intact. Only inputs without a receipt can be regrouped.
+async fn take_recorded(
     engine: &EngineHandle,
     ctx: &UploadBatchCtx<'_>,
     items: &mut Vec<PreparedUploadItem>,
     group: bool,
     cancel: &CancelToken,
 ) -> Result<Vec<Vec<PreparedUploadItem>>, EngineError> {
-    let mut confirmed = Vec::new();
+    // Once both album layouts have been checked, a standalone receipt can
+    // wait for its own turn. Execution will read it again under its lock.
+    let mode = if !group && ctx.mode == BatchMode::Execute {
+        BatchMode::ReserveSingle
+    } else {
+        BatchMode::Preview
+    };
+    let mut recorded = Vec::new();
     for batch in group_upload_batches(std::mem::take(items), group) {
-        let prior = plan_batch(engine, ctx, batch, BatchMode::Preview, cancel).await?;
+        let prior = plan_batch(engine, ctx, batch, mode, cancel).await?;
         if prior.receipt.is_some() {
-            confirmed.push(prior.files);
+            recorded.push(prior.files);
         } else {
             items.extend(prior.files);
         }
     }
-    Ok(confirmed)
+    Ok(recorded)
 }
 
 async fn group_remaining(
@@ -252,7 +258,7 @@ async fn group_remaining(
     // Filtering held files can shift every album boundary. Check both complete
     // layouts before a later single-file receipt can split either album.
     let held: Vec<_> = items.extract_if(.., |i| i.cleanup_pending).collect();
-    let mut delivered = take_confirmed(engine, ctx, &mut items, true, cancel).await?;
+    let mut delivered = take_recorded(engine, ctx, &mut items, true, cancel).await?;
     for item in delivered.iter_mut().flatten() {
         item.receipt_required = true;
     }
@@ -260,7 +266,7 @@ async fn group_remaining(
     items.extend(held);
     items.extend(delivered.iter().flatten().cloned());
     items.sort_by(|a, b| a.file.path.cmp(&b.file.path));
-    let original = take_confirmed(engine, ctx, &mut items, true, cancel).await?;
+    let original = take_recorded(engine, ctx, &mut items, true, cancel).await?;
     // Prefer the original layout if it accounts for every filtered delivery.
     // Each source then has one complete receipt for removal.
     if items.iter().all(|i| !i.receipt_required) {
@@ -296,9 +302,9 @@ async fn group_remaining(
         .skipped
         .extend(items.extract_if(.., |i| i.cleanup_pending));
     // A previous retry may have grouped the files left after individual sends.
-    batches.extend(take_confirmed(engine, ctx, &mut items, false, cancel).await?);
+    batches.extend(take_recorded(engine, ctx, &mut items, false, cancel).await?);
     if !ctx.group {
-        batches.extend(take_confirmed(engine, ctx, &mut items, true, cancel).await?);
+        batches.extend(take_recorded(engine, ctx, &mut items, true, cancel).await?);
     }
     for item in batches.iter_mut().flatten() {
         item.receipt_required = true;
