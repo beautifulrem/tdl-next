@@ -3,7 +3,7 @@ mod discover;
 mod plan;
 mod remove;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -227,38 +227,75 @@ pub(crate) async fn submit_upload(
     .await
 }
 
+// Keep receipt indices intact for removal. Only unconfirmed files remain
+// available to form new batches.
+async fn take_confirmed(
+    engine: &EngineHandle,
+    ctx: &UploadBatchCtx<'_>,
+    items: &mut Vec<PreparedUploadItem>,
+    group: bool,
+    cancel: &CancelToken,
+) -> Result<Vec<Vec<PreparedUploadItem>>, EngineError> {
+    let mut confirmed = Vec::new();
+    for batch in group_upload_batches(std::mem::take(items), group) {
+        let prior = plan_batch(engine, ctx, batch, BatchMode::Preview, cancel).await?;
+        if prior.receipt.is_some() {
+            confirmed.push(prior.files);
+        } else {
+            items.extend(prior.files);
+        }
+    }
+    Ok(confirmed)
+}
+
 async fn group_remaining(
     engine: &EngineHandle,
     ctx: &mut UploadBatchCtx<'_>,
-    items: Vec<PreparedUploadItem>,
+    mut items: Vec<PreparedUploadItem>,
     cancel: &CancelToken,
 ) -> Result<Vec<Vec<PreparedUploadItem>>, EngineError> {
-    // Filtering held files can shift every album boundary. Check the original
-    // albums first, then the filtered files as a retry with --group toggled
-    // would have sent them. Only fresh deliveries use the requested grouping.
-    let mut batches = group_upload_batches(items, true);
-    for group in [!ctx.group, ctx.group] {
-        let mut remaining = Vec::new();
-        let mut eligible = Vec::new();
-        for batch in batches {
-            let prior = plan_batch(engine, ctx, batch, BatchMode::Preview, cancel).await?;
-            if prior.receipt.is_some() {
-                // Removal eligibility still uses the original receipt indices.
-                remaining.extend(group_upload_batches(std::mem::take(&mut eligible), group));
-                remaining.push(prior.files);
-                continue;
-            }
-            for item in prior.files {
-                if item.cleanup_pending {
-                    ctx.delivery.skipped.push(item);
-                } else {
-                    eligible.push(item);
-                }
-            }
+    // Filtering held files can shift every album boundary. Check both complete
+    // layouts before a later single-file receipt can split either album.
+    let mut filtered = items
+        .iter()
+        .filter(|i| !i.cleanup_pending)
+        .cloned()
+        .collect();
+    let delivered = take_confirmed(engine, ctx, &mut filtered, true, cancel).await?;
+    drop(filtered);
+    let covered: HashSet<_> = delivered
+        .iter()
+        .flatten()
+        .map(|i| &i.file.canon_path)
+        .collect();
+    let mut batches = take_confirmed(engine, ctx, &mut items, true, cancel).await?;
+    batches.retain_mut(|batch| {
+        let count = batch.len();
+        batch.retain(|i| !covered.contains(&i.file.canon_path));
+        if batch.len() == count {
+            return true;
         }
-        remaining.extend(group_upload_batches(eligible, group));
-        batches = remaining;
+        // Overlapping receipts prove delivery, but a fragment cannot authorize removal.
+        ctx.delivery.skipped.append(batch);
+        false
+    });
+    items.retain(|i| !covered.contains(&i.file.canon_path));
+    batches.extend(delivered);
+    let mut eligible = Vec::new();
+    for item in items {
+        if item.cleanup_pending {
+            ctx.delivery.skipped.push(item);
+        } else {
+            eligible.push(item);
+        }
     }
+    // A previous retry may have grouped the files left after individual sends.
+    batches.extend(take_confirmed(engine, ctx, &mut eligible, false, cancel).await?);
+    if !ctx.group {
+        batches.extend(take_confirmed(engine, ctx, &mut eligible, true, cancel).await?);
+    }
+    batches.extend(group_upload_batches(eligible, ctx.group));
+    batches.sort_by(|a, b| a[0].file.path.cmp(&b[0].file.path));
     Ok(batches)
 }
 

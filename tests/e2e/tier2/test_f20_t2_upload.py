@@ -383,6 +383,26 @@ def test_retry_recognizes_filtered_deliveries_when_grouping_changes(
         )
 
 
+@pytest.mark.parametrize("size, single", [(3, 1), (10, 9)])
+def test_individual_restart_does_not_split_a_confirmed_album(
+    runner: TdlRunner, size: int, single: int
+) -> None:
+    with authenticated_cluster(runner) as (cluster, env):
+        _, _, _, held = _interrupt_album(runner, env, "album")
+        for i in range(size):
+            write_media_file(held.with_name(f"c{i}.bin"), 4096, seed=i)
+        args = ["up", "-p", "album", "--json"]
+        grouped = [*args, "--group"]
+        runner.run(grouped, env=env, check=True)
+        runner.run(
+            ["up", "-p", f"album/c{single}.bin", "--restart"], env=env, check=True
+        )
+        for retry in (grouped, args):
+            result = runner.run(retry, env=env, check=True).json()
+            assert result["skipped_idempotent"] == size + 1 and not result["uploaded"]
+        assert len(cluster.state.sent_media) == 3
+
+
 @pytest.mark.parametrize("singleton", [False, True])
 def test_regrouped_retry_waits_for_an_album_restart(
     runner: TdlRunner, singleton: bool
