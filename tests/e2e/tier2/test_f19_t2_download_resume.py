@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import select
 import signal
 import sqlite3
 import subprocess
@@ -164,8 +165,9 @@ def test_checked_cancel_reports_published_downloads(
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX pipes and signals")
+@pytest.mark.parametrize("resume_reader", [False, True])
 def test_checked_interrupt_with_stalled_progress(
-    runner: TdlRunner, sandbox: Sandbox
+    runner: TdlRunner, sandbox: Sandbox, resume_reader: bool
 ) -> None:
     with authenticated_cluster(runner) as (cluster, env):
         seed_file(cluster, file_id=49813, msg_id=11, size=8192)
@@ -174,13 +176,14 @@ def test_checked_interrupt_with_stalled_progress(
         plan = sandbox.workdir / "plan.json"
         plan.write_text(preview.stdout)
         published = Path(preview.json()["dry_run_items"][0]["destination"])
-        # Keep the reader open without draining it, including during process exit.
+        # Block progress until the receipt is available or the process exits.
         read, write = os.pipe()
-        with os.fdopen(read, "rb"), os.fdopen(write, "wb") as stderr:
+        with os.fdopen(read, "rb") as events, os.fdopen(write, "wb") as stderr:
             os.set_blocking(write, False)
+            filled = 0
             with pytest.raises(BlockingIOError):
                 while True:
-                    os.write(write, bytes(4096))
+                    filled += os.write(write, bytes(4096))
             os.set_blocking(write, True)
             with subprocess.Popen(
                 [runner.bin_path, *args, "--expect-plan", plan, "--progress-jsonl"],
@@ -190,15 +193,24 @@ def test_checked_interrupt_with_stalled_progress(
                 stdout=subprocess.PIPE,
             ) as proc:
                 try:
+                    stderr.close()
+                    assert proc.stdout is not None
                     deadline = time.monotonic() + 10
                     while not published.exists():
                         assert proc.poll() is None and time.monotonic() < deadline
                         time.sleep(0.02)
                     proc.send_signal(signal.SIGINT)
+                    if resume_reader:
+                        assert select.select([proc.stdout], [], [], 5)[0]
+                        events.read(filled)
                     assert proc.wait(timeout=5) == 130
-                    assert proc.stdout is not None
                     item, receipt = map(json.loads, proc.stdout)
                     assert receipt["completed"] == [item]
+                    if resume_reader:
+                        assert [json.loads(line)["type"] for line in events] == [
+                            "progress",
+                            "error",
+                        ]
                 finally:
                     if proc.poll() is None:
                         proc.kill()

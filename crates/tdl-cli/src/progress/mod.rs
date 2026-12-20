@@ -46,6 +46,7 @@ pub(crate) struct InlineProgressTask {
 }
 
 struct ProgressDisplay {
+    engine: Weak<EngineHandle>,
     state: InlineProgressState,
     opts: InlineRenderOptions,
     tty_inline: bool,
@@ -70,10 +71,12 @@ impl Drop for ProgressDisplay {
 impl ProgressDisplay {
     fn apply(&mut self, event: tdl_engine::EngineEvent) {
         if self.jsonl {
-            jsonl::apply(&mut self.state, event);
+            if let Some(line) = jsonl::apply(&mut self.state, event) {
+                let _ = write_plain_stderr(&self.engine, &line);
+            }
         } else if let Some(line) = self.state.apply_event(event, self.opts.debug) {
             if !self.tty_inline {
-                let _ = write_plain_stderr(&line.plain());
+                let _ = write_plain_stderr(&self.engine, &line.plain());
             } else if line.kind != LogKind::Debug {
                 self.log.push(line);
             }
@@ -88,7 +91,7 @@ impl ProgressDisplay {
             if !self.log.is_empty() {
                 let width = usize::from(stderr_terminal_size().0);
                 for line in self.log.drain(..) {
-                    let _ = write_plain_stderr(&line.row(width).render(&self.paint));
+                    let _ = write_plain_stderr(&self.engine, &line.row(width).render(&self.paint));
                 }
             }
             return;
@@ -133,15 +136,17 @@ impl ProgressDisplay {
         self.last_rendered = lines;
     }
 
-    async fn resync(&mut self, engine: &Weak<EngineHandle>) {
-        let Some(engine) = engine.upgrade() else {
+    async fn resync(&mut self) {
+        let Some(engine) = self.engine.upgrade() else {
             return;
         };
         let snap = engine.snapshot().await;
         drop(engine);
         if self.jsonl {
             self.state.replace_snapshot(snap.tasks, snap.pool);
-            jsonl::resync(&self.state);
+            for line in jsonl::resync(&self.state) {
+                let _ = write_plain_stderr(&self.engine, &line);
+            }
         } else {
             self.state.reconcile_snapshot(snap.tasks, snap.pool);
         }
@@ -181,6 +186,7 @@ impl InlineProgressTask {
 
         let render = async move {
             let mut display = ProgressDisplay {
+                engine,
                 state: InlineProgressState::default(),
                 paint: Paint::new(opts.color),
                 opts,
@@ -205,7 +211,7 @@ impl InlineProgressTask {
                             // Drain retained notices and completion logs before reconciling,
                             // so an old event cannot revive an evicted row.
                             if lagged && rx.is_empty() {
-                                display.resync(&engine).await;
+                                display.resync().await;
                                 lagged = false;
                             }
                             if !tty_inline || last_draw.is_some_and(|d| d.elapsed() < tick_dur) {
@@ -215,7 +221,7 @@ impl InlineProgressTask {
                         Err(RecvError::Lagged(_)) => {
                             if jsonl {
                                 rx = rx.resubscribe();
-                                display.resync(&engine).await;
+                                display.resync().await;
                             } else {
                                 lagged = true;
                             }
@@ -234,7 +240,7 @@ impl InlineProgressTask {
                 last_draw = Some(Instant::now());
             }
             if display.drain(&mut rx) || lagged {
-                display.resync(&engine).await;
+                display.resync().await;
             }
             display.state.settled = true;
             display.draw();
@@ -274,9 +280,14 @@ impl Drop for InlineProgressTask {
     }
 }
 
-fn write_plain_stderr(msg: &str) -> io::Result<()> {
+fn write_plain_stderr(owner: &Weak<EngineHandle>, msg: &str) -> io::Result<()> {
     crate::connecting::retire();
     let mut err = io::stderr().lock();
+    // finish() drops the owner before reporting the final error. Check under
+    // the same lock so a delayed progress write cannot follow that record.
+    if owner.strong_count() == 0 {
+        return Ok(());
+    }
     writeln!(err, "{msg}")?;
     err.flush()
 }
