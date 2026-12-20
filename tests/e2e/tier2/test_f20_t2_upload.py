@@ -343,7 +343,8 @@ def test_pending_cleanup_cannot_hide_an_album_restart(
         runner.run([*args, "--expect-plan", str(saved)], env=env).assert_exit(
             4 if pending_size else 1
         )
-        for retry in (args, preview):
+        ungrouped = [arg for arg in args if arg != "--group"]
+        for retry in (args, preview, ungrouped, [*ungrouped, "--dry-run", "--plan"]):
             result = runner.run(retry, env=env)
             if pending_size:
                 assert "--restart" in result.assert_exit(4).stderr
@@ -360,6 +361,26 @@ def test_pending_cleanup_cannot_hide_an_album_restart(
             assert done["removed_files"] == ["album/c.bin"]
             assert held.exists() and not new.exists() and not done["uploaded"]
         assert not any(rpc.startswith("upload.") for rpc in cluster.state.rpc_names)
+
+
+@pytest.mark.parametrize("group_first", [True, False])
+def test_retry_recognizes_filtered_deliveries_when_grouping_changes(
+    runner: TdlRunner, group_first: bool
+) -> None:
+    with authenticated_cluster(runner) as (cluster, env):
+        _, _, _, held = _interrupt_album(runner, env, "album")
+        for i in range(11):
+            write_media_file(held.with_name(f"c{i:02}.bin"), 4096, seed=i)
+        args = ["up", "-p", "album", "--json"]
+        grouped = [*args, "--group"]
+        first, second = (grouped, args) if group_first else (args, grouped)
+        sent = runner.run(first, env=env, check=True).json()
+        assert len(sent["uploaded"]) == 11
+        retry = runner.run(second, env=env, check=True).json()
+        assert retry["skipped_idempotent"] == 12 and not retry["uploaded"]
+        assert held.exists() and len(cluster.state.sent_media) == (
+            3 if group_first else 12
+        )
 
 
 def test_regrouped_retry_waits_for_an_album_restart(runner: TdlRunner) -> None:

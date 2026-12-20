@@ -220,33 +220,33 @@ async fn group_remaining(
     items: Vec<PreparedUploadItem>,
     cancel: &CancelToken,
 ) -> Result<Vec<Vec<PreparedUploadItem>>, EngineError> {
-    let group = ctx.group;
-    let mut remaining = Vec::new();
-    let mut eligible = Vec::new();
-    for mut batch in group_upload_batches(items, group) {
-        // Filtering a delivered file can shift every later album boundary.
-        // Check original receipts before regrouping, including a trailing single.
-        if group {
-            let original = plan_batch(engine, ctx, batch, BatchMode::Preview, cancel).await?;
-            batch = original.files;
-            if original.receipt.is_some() {
-                // Receipt indices cover the whole batch, even when only some
-                // members are eligible for removal.
+    // Filtering held files can shift every album boundary. Check the original
+    // albums first, then the filtered files as a retry with --group toggled
+    // would have sent them. Only fresh deliveries use the requested grouping.
+    let mut batches = group_upload_batches(items, true);
+    for group in [!ctx.group, ctx.group] {
+        let mut remaining = Vec::new();
+        let mut eligible = Vec::new();
+        for batch in batches {
+            let prior = plan_batch(engine, ctx, batch, BatchMode::Preview, cancel).await?;
+            if prior.receipt.is_some() {
+                // Removal eligibility still uses the original receipt indices.
                 remaining.extend(group_upload_batches(std::mem::take(&mut eligible), group));
-                remaining.push(batch);
+                remaining.push(prior.files);
                 continue;
             }
-        }
-        for item in batch {
-            if item.cleanup_pending {
-                ctx.delivery.skipped.push(item);
-            } else {
-                eligible.push(item);
+            for item in prior.files {
+                if item.cleanup_pending {
+                    ctx.delivery.skipped.push(item);
+                } else {
+                    eligible.push(item);
+                }
             }
         }
+        remaining.extend(group_upload_batches(eligible, group));
+        batches = remaining;
     }
-    remaining.extend(group_upload_batches(eligible, group));
-    Ok(remaining)
+    Ok(batches)
 }
 
 async fn run_batches(
@@ -534,13 +534,13 @@ async fn execute_batch(
     }
     if plan.receipt.is_some() {
         summary.skipped_idempotent += plan.files.len();
-    } else if let Some(held) = plan.files.iter().find(|item| item.cleanup_pending) {
-        // A confirmed album kept this member only to preserve receipt indices.
-        // If the receipt stopped matching, regroup before sending anything.
-        return Err(EngineError::Integrity(format!(
-            "album changed while '{}' awaits cleanup. Retry to regroup the remaining files",
-            held.file.path.display()
-        )));
+    } else if (!ctx.group && plan.files.len() > 1)
+        || plan.files.iter().any(|item| item.cleanup_pending)
+    {
+        // This album was retained only to check a prior delivery.
+        return Err(EngineError::Integrity(
+            "album changed while cleanup was pending. Retry to regroup the remaining files".into(),
+        ));
     } else {
         upload_and_send_batch(engine, ctx, &mut plan, summary, cancel).await?;
     }
