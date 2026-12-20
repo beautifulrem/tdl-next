@@ -24,20 +24,30 @@ pub(super) struct UploadIdemRecord {
     pub(super) thumb_digests: Vec<Option<[u8; 32]>>,
 }
 
+type Receipts = [Option<(String, i64)>; 2];
+
 impl UploadIdemRecord {
     fn matching(
-        receipts: [Option<String>; 2],
+        receipts: Receipts,
         batch: &[PreparedUploadItem],
+        mode: BatchMode,
     ) -> Result<Option<Self>, EngineError> {
-        // A new attempt (including --restart) supersedes the old General
-        // receipt for these bytes, even while the new send is pending.
-        for raw in receipts.into_iter().flatten() {
+        // A later restart supersedes stale General receipts. For a saved plan,
+        // a matching pending attempt at least as recent still needs review.
+        let mut confirmed = None;
+        for (raw, updated) in receipts.into_iter().flatten() {
+            if confirmed.as_ref().is_some_and(|(_, at)| *at > updated) {
+                break;
+            }
             let record = Self::decode(&raw, batch)?;
             if record.matches_content(batch) {
-                return Ok(Some(record));
+                if !record.completed || !mode.checked() {
+                    return Ok(Some(record));
+                }
+                confirmed.get_or_insert((record, updated));
             }
         }
-        Ok(None)
+        Ok(confirmed.map(|(record, _)| record))
     }
 
     fn decode(raw: &str, batch: &[PreparedUploadItem]) -> Result<Self, EngineError> {
@@ -46,7 +56,10 @@ impl UploadIdemRecord {
                 "invalid saved upload receipt. Check the destination before using --restart".into(),
             )
         };
-        let receipt: Self = serde_json::from_str(raw).map_err(|_| invalid())?;
+        let mut receipt: Self = serde_json::from_str(raw).map_err(|_| invalid())?;
+        // Early receipts could mark an incomplete album as delivered.
+        receipt.completed =
+            receipt.completed && verify_delivery(&receipt.sent_message_ids, batch.len()).is_ok();
         let sources = &receipt.source_identities;
         if !sources.is_empty() && sources.len() != batch.len() {
             return Err(invalid());
@@ -158,6 +171,12 @@ pub(super) enum BatchMode {
     Execute,
 }
 
+impl BatchMode {
+    pub(super) fn checked(self) -> bool {
+        matches!(self, Self::Snapshot | Self::Preflight)
+    }
+}
+
 // General and an implicit group post share the same delivery identity.
 pub(super) fn effective_topic(topic: Option<i32>) -> Option<i32> {
     topic.filter(|&id| id > 1)
@@ -168,23 +187,24 @@ async fn read_receipts(
     ctx: &UploadBatchCtx<'_>,
     idem_key: &str,
     batch: &[PreparedUploadItem],
-) -> Result<[Option<String>; 2], EngineError> {
-    let mut receipts = [None, None];
-    if !ctx.restart {
-        receipts[0] = engine.storage().get_app_metadata(idem_key).await?;
-        if effective_topic(ctx.topic_id).is_none() {
-            // Older versions stored explicit --topic 1 under its own key.
-            let old = compute_upload_idem_key(
-                ctx.namespace,
-                ctx.target_peer,
-                Some(1),
-                ctx.raw_caption,
-                batch,
-            );
-            receipts[1] = engine.storage().get_app_metadata(&old).await?;
-        }
+) -> Result<Receipts, EngineError> {
+    if ctx.restart {
+        return Ok([None, None]);
     }
-    Ok(receipts)
+    // Older versions stored explicit --topic 1 under its own key.
+    let old = effective_topic(ctx.topic_id).is_none().then(|| {
+        compute_upload_idem_key(
+            ctx.namespace,
+            ctx.target_peer,
+            Some(1),
+            ctx.raw_caption,
+            batch,
+        )
+    });
+    Ok(engine
+        .storage()
+        .get_app_metadata_pair(idem_key, old.as_deref())
+        .await?)
 }
 
 impl PlannedBatch {
@@ -198,7 +218,7 @@ impl PlannedBatch {
     ) -> Result<(), EngineError> {
         self._lock = acquire_upload_idem_lock(engine, &self.idem_key, cancel).await?;
         let receipts = read_receipts(engine, ctx, &self.idem_key, &self.files).await?;
-        if UploadIdemRecord::matching(receipts, &self.files)? != self.receipt {
+        if UploadIdemRecord::matching(receipts, &self.files, ctx.mode)? != self.receipt {
             return Err(EngineError::execution_change(serde_json::json!({
                 "field": "upload_receipt", "source_path": self.files[0].file.path.display().to_string()
             })));
@@ -313,10 +333,8 @@ pub(super) async fn plan_batch(
             .then_some(engine.config().app.part_size);
         fingerprint_batch(batch, part_size, cancel.clone()).await?
     };
-    let receipt = UploadIdemRecord::matching(receipts, &batch)?;
-    if let Some(rec) = &receipt
-        && (!rec.completed || verify_delivery(&rec.sent_message_ids, batch.len()).is_err())
-    {
+    let receipt = UploadIdemRecord::matching(receipts, &batch, ctx.mode)?;
+    if receipt.as_ref().is_some_and(|rec| !rec.completed) {
         return Err(EngineError::InvalidResponse(
                     "previous upload has incomplete delivery confirmation; check the destination before using --restart".into(),
                 ));
@@ -336,24 +354,48 @@ mod tests {
     use crate::services::ExtensionFilter;
     use tdl_protocol::PeerIdKind;
 
+    fn prepare(file: std::path::PathBuf) -> [PreparedUploadItem; 1] {
+        let file = collect_upload_files(&[file], &ExtensionFilter::All)
+            .expect("collect")
+            .pop()
+            .expect("file");
+        [prepare_upload_item(file, false).expect("prepare")]
+    }
+
     #[test]
     fn general_receipt_fallback_respects_the_latest_attempt() {
+        use BatchMode::{Execute, Preflight, Preview, Snapshot};
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let file = tmp.path().join("input.bin");
+        std::fs::write(&file, b"payload").expect("write");
+        let batch = prepare(file);
         let complete = r#"{"completed":true,"sent_message_ids":[17]}"#;
         let pending = r#"{"completed":false,"sent_message_ids":[]}"#;
-        for (current, old, completed) in [
-            (None, complete, true),
-            (None, pending, false),
-            (Some(pending), complete, false),
-            (Some(complete), pending, true),
-            (Some(complete), "{", true),
+        let incomplete = r#"{"completed":true,"sent_message_ids":[]}"#;
+        for (mode, current, old, updated, completed) in [
+            (Snapshot, None, complete, 1, true),
+            (Snapshot, None, pending, 1, false),
+            (Snapshot, Some(pending), complete, 3, false),
+            (Snapshot, Some(complete), pending, 1, true),
+            (Snapshot, Some(complete), "{", 1, true),
+            (Snapshot, Some(complete), pending, 2, false),
+            (Preflight, Some(complete), pending, 3, false),
+            (Preflight, Some(complete), incomplete, 3, false),
+            (Preview, Some(complete), pending, 3, true),
+            (Execute, Some(complete), pending, 3, true),
         ] {
-            let record =
-                UploadIdemRecord::matching([current.map(String::from), Some(old.into())], &[])
-                    .expect("valid receipt")
-                    .expect("matching receipt");
+            let receipts = [
+                current.map(|r| (r.to_owned(), 2)),
+                Some((old.to_owned(), updated)),
+            ];
+            let record = UploadIdemRecord::matching(receipts, &batch, mode)
+                .expect("valid receipt")
+                .expect("matching receipt");
             assert_eq!(record.completed, completed);
         }
-        assert!(UploadIdemRecord::matching([None, Some("{".into())], &[]).is_err());
+        assert!(
+            UploadIdemRecord::matching([None, Some(("{".into(), 1))], &batch, Snapshot).is_err()
+        );
     }
 
     #[test]
@@ -373,13 +415,6 @@ mod tests {
         .expect("write thumb");
 
         let dotted_file = sub.join("..").join("clip.bin");
-        let prepare = |file| {
-            let file = collect_upload_files(&[file], &ExtensionFilter::All)
-                .expect("collect")
-                .pop()
-                .expect("file");
-            [prepare_upload_item(file, false).expect("prepare")]
-        };
         let direct_items = prepare(direct_file);
         let dotted_items = prepare(dotted_file);
 

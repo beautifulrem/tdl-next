@@ -43,6 +43,21 @@ def test_general_topic_upload_shares_receipt_with_default(
             result = runner.run([*retry, *extra], env=env, check=True).json()
             assert result["skipped_idempotent"] == 1
             assert len(cluster.state.sent_media) == 1
+        with closing(sqlite3.connect(tdln_db(sandbox))) as db:
+            receipt = (
+                "SELECT value_json, updated_at_ms FROM app_metadata "
+                "WHERE key GLOB 'upload_idem:*'"
+            )
+            (saved,) = db.execute(receipt)
+            cluster.faults.add_rule(
+                FaultRule(
+                    rpc_name="messages.sendMedia",
+                    error_code=406,
+                    error_message="TOPIC_CLOSED",
+                )
+            )
+            runner.run([*retry, "--restart"], env=env).assert_exit(5)
+            assert db.execute(receipt).fetchone() == saved
         runner.run([*args, "--topic", "12"], env=env, check=True)
         assert len(cluster.state.sent_media) == 2
         runner.run([*retry, "--restart"], env=env, check=True)

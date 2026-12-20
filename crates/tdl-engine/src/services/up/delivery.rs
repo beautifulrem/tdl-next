@@ -210,7 +210,11 @@ pub(super) async fn upload_and_send_batch(
         source_identities: batch.iter().map(|item| item.file.identity).collect(),
         thumb_digests: batch.iter().map(PreparedUploadItem::thumb_digest).collect(),
     };
-    let previous = engine.storage().get_app_metadata(idem_key).await?;
+    // A rejected restart must not make an old confirmation look newer.
+    let [previous, _] = engine
+        .storage()
+        .get_app_metadata_pair(idem_key, None)
+        .await?;
     let pending = serde_json::to_string(&record).map_err(|e| EngineError::Io(e.to_string()))?;
     engine
         .storage()
@@ -233,9 +237,7 @@ pub(super) async fn upload_and_send_batch(
     let sent_ids = match send {
         Ok(ids) => ids,
         Err(err) if !uncertain.load(Ordering::Relaxed) => {
-            if let Err(rollback) =
-                settle_receipt(engine, idem_key, &pending, previous.as_deref()).await
-            {
+            if let Err(rollback) = settle_receipt(engine, idem_key, &pending, previous).await {
                 return Err(EngineError::Storage(format!(
                     "{err}. Could not roll back upload receipt ({rollback}). Check the destination before using --restart"
                 )));
@@ -257,7 +259,7 @@ pub(super) async fn upload_and_send_batch(
     }
     record.sent_message_ids = sent_ids;
     let rec_json = serde_json::to_string(&record).map_err(|e| EngineError::Io(e.to_string()))?;
-    settle_receipt(engine, idem_key, &pending, Some(&rec_json))
+    settle_receipt(engine, idem_key, &pending, Some((rec_json, tdl_core::now_unix_ms())))
         .await
         .map_err(|err| EngineError::Storage(format!(
             "could not save the delivery receipt ({err}). Check the destination before using --restart"
@@ -270,13 +272,13 @@ async fn settle_receipt(
     engine: &EngineHandle,
     key: &str,
     pending: &str,
-    replacement: Option<&str>,
+    replacement: Option<(String, i64)>,
 ) -> Result<(), EngineError> {
     let storage = engine.storage();
     let changed = match replacement {
-        Some(value) => {
+        Some((value, updated)) => {
             storage
-                .replace_app_metadata_if(key, pending, value, tdl_core::now_unix_ms())
+                .replace_app_metadata_if(key, pending, &value, updated)
                 .await?
         }
         None => storage.delete_app_metadata_if(key, pending).await?,

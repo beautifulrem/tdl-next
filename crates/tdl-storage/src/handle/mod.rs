@@ -460,6 +460,27 @@ impl StorageHandle {
             .await
     }
 
+    /// Read a key and its optional alias from the same snapshot, with their update times.
+    pub async fn get_app_metadata_pair(
+        &self,
+        key: &str,
+        alias: Option<&str>,
+    ) -> Result<[Option<(String, i64)>; 2], StorageError> {
+        let keys = (key.to_owned(), alias.map(str::to_owned));
+        self.inner.read_pool.query(move |conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT key != ?1, value_json, updated_at_ms FROM app_metadata WHERE key IN (?1, ?2)"
+            )?;
+            let mut rows = stmt.query(keys)?;
+            let mut values = [None, None];
+            while let Some(row) = rows.next()? {
+                let alias: bool = row.get(0)?;
+                values[usize::from(alias)] = Some((row.get(1)?, row.get(2)?));
+            }
+            Ok(values)
+        }).await
+    }
+
     /// Loads all metadata entries whose keys start with `prefix`.
     pub async fn list_app_metadata_prefix(
         &self,
