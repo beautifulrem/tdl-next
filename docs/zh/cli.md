@@ -364,7 +364,7 @@ tdln dl -f out.json -d ./media --continue --skip-same --expect-plan plan.json --
 
 向同一聊天和话题上传时，先跳过已送达但仍在等待计划清理的文件，再将剩余文件分组。这些跳过的文件计入 `skipped_idempotent`，仍可发往其他目标。切回旧版前，请先用支持计划的版本完成清理。旧版可能会阻止将这些文件发往任何目标。
 
-如果原文件已消失或被替换，私有目录中也没有匹配的暂存文件，恢复预览和回执会把原路径列在 `unconfirmed_removals` 中。上一次进程可能在删除后尚未记账就中断了。请单独核对这些路径。本次确认删除的文件只计入 `removed_files`。
+恢复预览和回执会区分先前的删除和本次的 `removed_files`。如果上次已在私有目录核实并删除文件，但清理日志尚未清除，原路径会列在 `previously_removed_files` 中。如果源文件消失或被替换，且没有经过核实的暂存副本，请单独核对 `unconfirmed_removals` 中的原路径。
 
 使用 `--json-errors` 时，无效、版本不支持或包含失败项的计划返回 `invalid_plan`（退出码 2）。计划变化返回 `plan_changed`（退出码 1，`retryable: false`），`changes` 列出字段及从 0 开始的下标。每个数组最多展示 32 处差异，其余数量记为 `omitted`。重试前请检查 `phase`。
 

@@ -362,7 +362,7 @@ If a checked `up --rm` stops during cleanup after delivery, repeat the same comm
 
 For the same chat and topic, a new upload skips delivered files awaiting checked cleanup before grouping the remaining files. These skips count toward `skipped_idempotent`. You can still send the files to another destination. Finish the cleanup with a plan-aware version before switching to an older client, which may block the same files for all destinations.
 
-If the original file is missing or has been replaced and no matching staged file remains, the recovery preview and receipt list its original path under `unconfirmed_removals`. A prior process may have deleted it before recording completion. Check those paths separately. Only `removed_files` counts deletions by this run.
+Recovery previews and receipts distinguish earlier deletions from this run's `removed_files`. A file verified in private storage and deleted before the journal was cleared appears under `previously_removed_files`. If the source disappeared or changed without a verified staged copy, check `unconfirmed_removals` separately. Both lists use the original upload paths.
 
 With `--json-errors`, an invalid, unsupported or failed preview returns `invalid_plan` (exit 2). A mismatch returns `plan_changed` (exit 1, `retryable: false`) with `changes` keyed by field and zero-based index. Each array reports up to 32 differences and an `omitted` count for the rest. Check `phase` before retrying.
 

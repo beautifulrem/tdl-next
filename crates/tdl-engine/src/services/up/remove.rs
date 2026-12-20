@@ -104,9 +104,16 @@ struct Journal {
     destination: Option<String>,
     quarantine: String,
     identity: FileIdentity,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    verified: bool,
 }
 
 impl Journal {
+    fn encode(&self) -> Result<String, EngineError> {
+        serde_json::to_string(self)
+            .map_err(|e| EngineError::Io(format!("serialize upload removal journal: {e}")))
+    }
+
     fn parse(key: &str, raw: &str) -> Result<Self, EngineError> {
         serde_json::from_str(raw)
             .map_err(|e| EngineError::Io(format!("invalid upload removal journal '{key}': {e}")))
@@ -134,6 +141,7 @@ impl Journal {
 #[derive(Debug, PartialEq, Eq)]
 enum Recovery {
     Quarantined,
+    PreviouslyRemoved,
     Restore,
     Source { placeholder: bool, matched: bool },
 }
@@ -237,12 +245,11 @@ pub(super) async fn remove_batch(
                 None => encode_path(&quarantine),
             },
             identity: file.identity,
+            verified: false,
         };
-        let raw = serde_json::to_string(&journal)
-            .map_err(|e| EngineError::Io(format!("serialize upload removal journal: {e}")))?;
         let key = format!("{}{id}", prefix.unwrap_or(JOURNAL_PREFIX));
-        entries.push((key.clone(), raw));
-        pending.push((key, file, quarantine));
+        entries.push((key.clone(), journal.encode()?));
+        pending.push((key, file, quarantine, journal));
     }
     // A retry discovers a different album as soon as one source disappears.
     // Journal the complete authorized set before renaming the first file.
@@ -250,18 +257,22 @@ pub(super) async fn remove_batch(
         .storage()
         .save_app_metadata_batch(entries, tdl_core::now_unix_ms())
         .await?;
-    for (key, file, quarantine) in pending {
+    for (key, file, quarantine, mut journal) in pending {
         let source = file.source.to_owned();
         let identity = file.identity;
         let token = prefix.map(|_| cancel.clone());
-        let result = tokio::task::spawn_blocking(move || {
+        let (result, quarantine) = tokio::task::spawn_blocking(move || {
             execute_removal(&source, &quarantine, &identity, token.as_ref())
+                .map(|result| (result, quarantine))
         })
         .await
         .map_err(|e| EngineError::Io(format!("upload source removal task panicked: {e}")))??;
         // The unlink has taken effect even if clearing its journal fails.
         let outcome = match result {
-            RemovalOutcome::Removed => {
+            RemovalOutcome::Staged | RemovalOutcome::Removed => {
+                if result == RemovalOutcome::Staged {
+                    journal.unlink_verified(engine, &key, quarantine).await?;
+                }
                 removed.push(file.display_path.to_owned());
                 Ok(())
             }
@@ -309,6 +320,7 @@ async fn acquire_lock(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RemovalOutcome {
+    Staged,
     Removed,
     Missing,
     Restored,
@@ -318,7 +330,7 @@ fn execute_removal(
     source: &Path,
     quarantine: &Path,
     identity: &FileIdentity,
-    cancel: Option<&CancelToken>,
+    checked: Option<&CancelToken>,
 ) -> Result<RemovalOutcome, EngineError> {
     match rename_source(source, quarantine) {
         Ok(()) => {}
@@ -335,20 +347,20 @@ fn execute_removal(
     let remove = || {
         let meta = std::fs::symlink_metadata(quarantine)
             .map_err(|e| EngineError::from_io_with_path(quarantine.display().to_string(), e))?;
-        if !meta.is_file() || !identity.matches(quarantine, &meta, cancel)? {
-            return Ok(false);
+        if !meta.is_file() || !identity.matches(quarantine, &meta, checked)? {
+            return Ok(RemovalOutcome::Restored);
+        }
+        if checked.is_some() {
+            return Ok(RemovalOutcome::Staged);
         }
         remove_quarantined(quarantine)?;
-        Ok(true)
+        Ok(RemovalOutcome::Removed)
     };
-    match remove() {
-        Ok(true) => Ok(RemovalOutcome::Removed),
-        Ok(false) => {
-            restore_source(quarantine, source)?;
-            Ok(RemovalOutcome::Restored)
-        }
-        Err(err) => Err(restore_after_error(source, quarantine, err)),
+    let outcome = remove().map_err(|err| restore_after_error(source, quarantine, err))?;
+    if outcome == RemovalOutcome::Restored {
+        restore_source(quarantine, source)?;
     }
+    Ok(outcome)
 }
 
 fn restore_after_error(source: &Path, quarantine: &Path, err: EngineError) -> EngineError {
@@ -417,9 +429,11 @@ impl Recovery {
         source: &Path,
         quarantine: &Path,
         identity: &FileIdentity,
-        cancel: Option<&CancelToken>,
+        checked: Option<&CancelToken>,
     ) -> Result<RemovalOutcome, EngineError> {
         match self {
+            Self::PreviouslyRemoved => Ok(RemovalOutcome::Missing),
+            Self::Quarantined if checked.is_some() => Ok(RemovalOutcome::Staged),
             Self::Quarantined => remove_quarantined(quarantine).map(|()| RemovalOutcome::Removed),
             Self::Restore => restore_source(quarantine, source).map(|()| RemovalOutcome::Restored),
             Self::Source {
@@ -430,7 +444,7 @@ impl Recovery {
                     remove_quarantined(quarantine)?;
                 }
                 if matched {
-                    execute_removal(source, quarantine, identity, cancel)
+                    execute_removal(source, quarantine, identity, checked)
                 } else {
                     Ok(RemovalOutcome::Missing)
                 }

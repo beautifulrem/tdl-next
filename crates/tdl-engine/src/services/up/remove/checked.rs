@@ -1,7 +1,9 @@
 //! Resume an interrupted, confirmed removal without scanning a new upload batch.
 
-use super::{JOURNAL_PREFIX, Journal, Recovery, RemovalOutcome, acquire_lock, recovery_action};
-use crate::services::file_identity::FileIdentity;
+use super::{
+    JOURNAL_PREFIX, Journal, Recovery, RemovalOutcome, acquire_lock, entry_metadata,
+    recovery_action, remove_quarantined,
+};
 use crate::services::plan::fingerprint;
 use crate::services::up::{BatchMode, UploadOptions, UploadPreview, UploadSummary};
 use crate::{CancelToken, EngineError, EngineHandle};
@@ -110,12 +112,56 @@ pub(in crate::services::up) fn prefix(
     Ok(format!("{JOURNAL_PREFIX}checked:{scope}:"))
 }
 
+impl Journal {
+    // Once verified, the only operation on this private name is unlink.
+    // A missing private file then proves the previous removal even if the
+    // process stopped before acknowledging it or the source was replaced.
+    pub(super) async fn unlink_verified(
+        &mut self,
+        engine: &EngineHandle,
+        key: &str,
+        quarantine: PathBuf,
+    ) -> Result<(), EngineError> {
+        if !self.verified {
+            self.verified = true;
+            engine
+                .storage()
+                .save_app_metadata(key, &self.encode()?, tdl_core::now_unix_ms())
+                .await?;
+        }
+        tokio::task::spawn_blocking(move || remove_quarantined(&quarantine))
+            .await
+            .map_err(|e| EngineError::Io(e.to_string()))?
+    }
+
+    fn checked_action(
+        &self,
+        source: &Path,
+        quarantine: &Path,
+        cancel: &CancelToken,
+    ) -> Result<Recovery, EngineError> {
+        if cancel.is_cancelled() {
+            return Err(EngineError::Canceled);
+        }
+        if self.verified && entry_metadata(quarantine)?.is_none() {
+            return Ok(Recovery::PreviouslyRemoved);
+        }
+        let action = recovery_action(source, quarantine, &self.identity, Some(cancel))?;
+        if action == Recovery::Restore || (self.verified && action != Recovery::Quarantined) {
+            return Err(EngineError::UnsafePath(format!(
+                "changed upload quarantine '{}', manual recovery required",
+                quarantine.display()
+            )));
+        }
+        Ok(action)
+    }
+}
+
 struct Entry {
     key: String,
     source: PathBuf,
-    display_path: String,
     quarantine: PathBuf,
-    identity: FileIdentity,
+    journal: Journal,
     action: Recovery,
 }
 
@@ -128,22 +174,12 @@ impl Entry {
         let journal = Journal::parse(&key, &raw)?;
         let source = decode_path(&journal.source)?;
         let quarantine = journal.checked_quarantine(&key, data_dir)?;
-        let identity = journal.identity;
-        let action = recovery_action(&source, &quarantine, &identity, Some(cancel))?;
-        if action == Recovery::Restore {
-            return Err(EngineError::UnsafePath(format!(
-                "changed upload quarantine '{}', manual recovery required",
-                quarantine.display()
-            )));
-        }
+        let action = journal.checked_action(&source, &quarantine, cancel)?;
         Ok(Self {
             key,
-            display_path: journal
-                .display_path
-                .unwrap_or_else(|| source.display().to_string()),
             source,
             quarantine,
-            identity,
+            journal,
             action,
         })
     }
@@ -157,17 +193,22 @@ impl Entry {
     }
 
     fn record(&self, summary: &mut UploadSummary) -> Option<PathBuf> {
+        let original = self
+            .journal
+            .display_path
+            .clone()
+            .unwrap_or_else(|| self.source.display().to_string());
         let Some(path) = self.removal() else {
-            // A crash after unlink and a missing or replaced input can leave
-            // the same journal. Never credit this run with an unverified unlink.
-            summary.unconfirmed_removals.push(self.display_path.clone());
+            if self.action == Recovery::PreviouslyRemoved {
+                summary.previously_removed_files.push(original);
+            } else {
+                summary.unconfirmed_removals.push(original);
+            }
             return None;
         };
         let name = path.display().to_string();
-        if name != self.display_path {
-            summary
-                .cleanup_sources
-                .insert(name, self.display_path.clone());
+        if name != original {
+            summary.cleanup_sources.insert(name, original);
         }
         Some(path.to_owned())
     }
@@ -178,14 +219,20 @@ impl Entry {
                 "field": "would_remove_files", "source_path": self.source.display().to_string()
             }))
         };
-        let current =
-            recovery_action(&self.source, &self.quarantine, &self.identity, Some(cancel))?;
+        let current = self
+            .journal
+            .checked_action(&self.source, &self.quarantine, cancel)?;
         if current != self.action {
             return Err(changed());
         }
         let removed = self.removal();
-        let result = current.apply(&self.source, &self.quarantine, &self.identity, Some(cancel))?;
-        if (result == RemovalOutcome::Removed) != removed.is_some() {
+        let result = current.apply(
+            &self.source,
+            &self.quarantine,
+            &self.journal.identity,
+            Some(cancel),
+        )?;
+        if (result == RemovalOutcome::Staged) != removed.is_some() {
             return Err(changed());
         }
         Ok(self)
@@ -261,13 +308,15 @@ async fn finish(
         ));
     }
     for entry in pending {
-        if cancel.is_cancelled() {
-            return Err(EngineError::Canceled);
-        }
         let token = cancel.clone();
-        let done = tokio::task::spawn_blocking(move || entry.finish(&token))
+        let mut done = tokio::task::spawn_blocking(move || entry.finish(&token))
             .await
             .map_err(|e| EngineError::Io(e.to_string()))??;
+        if done.removal().is_some() {
+            done.journal
+                .unlink_verified(engine, &done.key, done.quarantine.clone())
+                .await?;
+        }
         let path = done.record(summary);
         summary.removed_files.extend(path);
         engine.storage().delete_app_metadata(&done.key).await?;

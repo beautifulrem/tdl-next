@@ -33,6 +33,8 @@ struct UpSummaryJson {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     cleanup_sources: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    previously_removed_files: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     unconfirmed_removals: Vec<String>,
     #[serde(flatten)]
     receipt: Option<PlanReceipt>,
@@ -104,6 +106,7 @@ fn render_upload(
         let json_summary = UpSummaryJson {
             partial,
             cleanup_sources: summary.cleanup_sources,
+            previously_removed_files: summary.previously_removed_files,
             unconfirmed_removals: summary.unconfirmed_removals,
             receipt: summary.receipt,
             uploaded: summary
@@ -144,6 +147,9 @@ fn render_upload(
                 }),
                 nonzero(summary.removed_files.len(), |n| {
                     format!("{} removed locally", count(n, "file"))
+                }),
+                nonzero(summary.previously_removed_files.len(), |n| {
+                    format!("{} removed earlier", count(n, "file"))
                 }),
                 nonzero(summary.unconfirmed_removals.len(), |n| {
                     format!("{} unconfirmed", count(n, "removal"))
@@ -188,11 +194,15 @@ async fn preview(
                 .would_remove_files
                 .iter()
                 .map(|p| format!("dry-run: would remove {}", p.display()));
+            let earlier = summary
+                .previously_removed_files
+                .iter()
+                .map(|p| format!("dry-run: removed earlier {p}"));
             let uncertain = summary
                 .unconfirmed_removals
                 .iter()
                 .map(|p| format!("dry-run: cannot confirm earlier removal of {p}"));
-            for line in uploads.chain(planned).chain(uncertain) {
+            for line in uploads.chain(planned).chain(earlier).chain(uncertain) {
                 write_stdout_line(&tdl_core::text::sanitize_single_line(&line))?;
             }
             write_stdout_line(&format!(

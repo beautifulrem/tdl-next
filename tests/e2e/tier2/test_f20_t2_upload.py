@@ -148,9 +148,10 @@ def test_checked_cleanup_recovery_is_scoped_and_never_resends(
             assert retry.json()["cleanup_sources"] == {
                 str(second.resolve()): str(Path("album") / "b.bin")
             }
-            assert retry.json()["unconfirmed_removals"] == [
+            assert retry.json()["previously_removed_files"] == [
                 str(Path("album") / "a.bin")
             ]
+            assert "unconfirmed_removals" not in retry.json()
             assert retry.json()["cleanup_id"] and second.exists()
             saved.write_text(retry.stdout)
             # A pending member must not block a fresh file or become part of
@@ -205,7 +206,11 @@ def test_checked_cleanup_recovery_is_scoped_and_never_resends(
             done = runner.run(checked, env=env, check=True).json()
             assert done["removed_files"] == retry.json()["would_remove_files"]
             assert done["cleanup_sources"] == retry.json()["cleanup_sources"]
-            assert done["unconfirmed_removals"] == retry.json()["unconfirmed_removals"]
+            assert (
+                done["previously_removed_files"]
+                == retry.json()["previously_removed_files"]
+            )
+            assert "unconfirmed_removals" not in done
             assert not done["uploaded"] and not second.exists() and preserved.exists()
             if state == "quarantine":
                 assert (input_dir / second.name).read_bytes() == b"keep"
@@ -226,6 +231,42 @@ def test_checked_cleanup_recovery_is_scoped_and_never_resends(
                 for (raw,) in conn.execute(journals)
             ]
             assert remaining == [preserved.parent.resolve()] * 2
+
+
+def test_checked_cleanup_requires_durable_verification_before_unlink(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    folder = sandbox.workdir / "batch"
+    first, digest = write_media_file(folder / "a.bin", 4096, seed=31)
+    second, _ = write_media_file(folder / "b.bin", 4096, seed=32)
+    saved = sandbox.workdir / "plan.json"
+    args = ["up", "-p", str(folder), "--group", "--rm", "--json"]
+    preview = [*args, "--dry-run", "--plan"]
+    checked = [*args, "--expect-plan", str(saved)]
+    with authenticated_cluster(runner) as (cluster, env):
+        saved.write_text(runner.run(preview, env=env, check=True).stdout)
+        with closing(sqlite3.connect(tdln_db(sandbox))) as db:
+            db.execute(
+                "CREATE TRIGGER reject_marker BEFORE UPDATE ON app_metadata "
+                "WHEN OLD.key GLOB 'upload_rm_recovery:checked:*' "
+                "BEGIN SELECT RAISE(IGNORE); END"
+            )
+            stopped = runner.run(checked, env=env).assert_exit(5).json()
+            assert stopped["partial"] and not stopped["removed_files"]
+            db.execute("DROP TRIGGER reject_marker")
+        first.write_bytes(b"unrelated replacement")
+        second.unlink()
+        retry = runner.run(preview, env=env, check=True)
+        (staged,) = retry.json()["would_remove_files"]
+        assert sha256_file(Path(staged)) == digest
+        assert retry.json()["unconfirmed_removals"] == [str(second)]
+        assert "previously_removed_files" not in retry.json()
+        saved.write_text(retry.stdout)
+        done = runner.run(checked, env=env, check=True).json()
+        assert done["removed_files"] == [staged] and not Path(staged).exists()
+        assert done["unconfirmed_removals"] == [str(second)]
+        assert first.read_bytes() == b"unrelated replacement"
+        assert len(cluster.state.sent_media) == 1
 
 
 @pytest.mark.parametrize("prior_receipt", [False, True])
