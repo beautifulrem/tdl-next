@@ -29,7 +29,7 @@ pub struct PlanReceipt {
     pub(super) outcomes: Vec<Value>,
 }
 
-pub(super) fn fingerprint(value: impl Serialize) -> String {
+pub(crate) fn fingerprint(value: impl Serialize) -> String {
     let bytes = serde_json::to_vec(&value).expect("serializable plan fields");
     encode_hex_lower(&Sha256::digest(bytes))
 }

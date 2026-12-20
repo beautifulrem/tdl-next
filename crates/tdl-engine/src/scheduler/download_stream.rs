@@ -7,7 +7,7 @@ use super::download_common::{
     ChunkEndpointState, ChunkRequest, ChunkRetryCounters, ChunkRetryPolicy, FetchAttempt,
     fetch_chunk_resilient, refresh_file_reference_with_flood_retry,
 };
-use super::resume::{clamp_unknown_size_limit, select_matching_media};
+use super::resume::{clamp_unknown_size_limit, refreshed_download_media};
 use super::{KernelDownloadRequest, StagedDownload, TransferKernel};
 use crate::CancelToken;
 use crate::disk::{BoundedDiskWriter, StagingPaths};
@@ -16,6 +16,7 @@ use crate::events::TaskProgressSnapshot;
 use crate::scheduler::retry::FloodHandler;
 
 struct StreamState {
+    checked: bool,
     offset: u64,
     chunks_done: u64,
     mtime: Option<i32>,
@@ -56,8 +57,9 @@ impl StreamState {
         }
     }
 
-    fn new(initial_refreshes: u32) -> Self {
+    fn new(initial_refreshes: u32, checked: bool) -> Self {
         Self {
+            checked,
             offset: 0,
             chunks_done: 0,
             mtime: None,
@@ -133,8 +135,9 @@ impl TransferKernel {
     ) -> Result<StagedDownload, EngineError> {
         let mut writer_opt =
             Some(BoundedDiskWriter::open(paths.clone(), 0, false, &self.config.disk).await?);
+        let state = StreamState::new(initial_refreshes, paths.reviewed.is_some());
         let res = self
-            .run_unknown_size_download_inner(req, task, &mut writer_opt, initial_refreshes, cancel)
+            .run_unknown_size_download_inner(req, task, &mut writer_opt, state, cancel)
             .await;
         if let Some(w) = writer_opt {
             w.close().await;
@@ -147,7 +150,7 @@ impl TransferKernel {
         req: &KernelDownloadRequest,
         task: &mut TransferTask,
         writer_opt: &mut Option<BoundedDiskWriter>,
-        initial_refreshes: u32,
+        mut state: StreamState,
         cancel: &CancelToken,
     ) -> Result<StagedDownload, EngineError> {
         let endpoint = ChunkEndpointState::new(req.media.location.clone());
@@ -158,7 +161,6 @@ impl TransferKernel {
             overwrite_cdn: true,
         };
         let part_size = self.config.app.part_size;
-        let mut state = StreamState::new(initial_refreshes);
 
         loop {
             let req_limit = clamp_unknown_size_limit(state.offset, part_size)?;
@@ -256,11 +258,9 @@ impl TransferKernel {
         )
         .await?;
         let cur_loc = endpoint.location().await;
-        let chosen = select_matching_media(&refreshed, &cur_loc).ok_or_else(|| {
-            EngineError::NotFound("refreshed origin returned no matching media".into())
-        })?;
-        let payload_changed = cur_loc.payload_id() != chosen.location.payload_id();
         let previous_size = task.media.as_ref().and_then(|m| m.size);
+        let chosen = refreshed_download_media(&refreshed, &cur_loc, previous_size, state.checked)?;
+        let payload_changed = cur_loc.payload_id() != chosen.location.payload_id();
         if let Some(media) = task.media.as_mut() {
             // A later refresh can omit the size; retain it only for the same payload.
             if payload_changed || chosen.size.is_some() {

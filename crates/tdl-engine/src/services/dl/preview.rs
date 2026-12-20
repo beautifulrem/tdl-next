@@ -54,10 +54,10 @@ impl DownloadCandidates {
             *output = items;
         } else {
             for (candidate, item) in planned.iter_mut().zip(items) {
-                candidate.reviewed = Some(Arc::new(ReviewedDestination {
-                    path: item.destination,
-                    state: item.destination_state,
-                }));
+                candidate.reviewed = Some(ReviewedDestination::new(
+                    item.destination,
+                    item.destination_state,
+                ));
             }
         }
         Ok((planned, summary))
@@ -101,6 +101,10 @@ pub(crate) struct ReviewedDestination {
 }
 
 impl ReviewedDestination {
+    pub(in crate::services) fn new(path: PathBuf, state: Option<String>) -> Arc<Self> {
+        Arc::new(Self { path, state })
+    }
+
     pub(crate) fn verify_path(&self, resolved: &Path) -> Result<(), EngineError> {
         if resolved != self.path {
             return Err(EngineError::execution_change(json!({

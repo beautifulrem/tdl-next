@@ -123,6 +123,7 @@ struct DownloadSharedState {
     total_size: AtomicU64,
     /// The requested media; its location and size are stale once `endpoint` / `total_size` move.
     media: MediaDescriptor,
+    checked: bool,
     endpoint: ChunkEndpointState,
     bitmap: Mutex<ChunkBitmap>,
     queue: Mutex<ChunkQueue>,
@@ -182,7 +183,7 @@ impl DownloadSharedState {
         kernel: &TransferKernel,
         req: &KernelDownloadRequest,
         task: &TransferTask,
-        total_size: u64,
+        checked: bool,
         resumed_bytes: u64,
         initial_chunks: Vec<ChunkSpec>,
         cancel: &CancelToken,
@@ -193,8 +194,9 @@ impl DownloadSharedState {
             namespace: req.namespace.clone(),
             part_size: kernel.config.app.part_size,
             align: kernel.config.align,
-            total_size: AtomicU64::new(total_size),
+            total_size: AtomicU64::new(task.bitmap.total_size()),
             media: req.media.clone(),
+            checked,
             endpoint: ChunkEndpointState::new(req.media.location.clone()),
             bitmap: Mutex::new(task.bitmap.clone()),
             queue: Mutex::new(ChunkQueue {
@@ -242,7 +244,14 @@ impl TransferKernel {
         );
 
         let res = self
-            .run_known_size_download_inner(req, task, &writer, total_size, resumed_bytes, cancel)
+            .run_known_size_download_inner(
+                req,
+                task,
+                &writer,
+                paths.reviewed.is_some(),
+                resumed_bytes,
+                cancel,
+            )
             .await;
         match res {
             Ok(KnownInnerOutcome::Completed {
@@ -301,11 +310,11 @@ impl TransferKernel {
         req: &KernelDownloadRequest,
         task: &mut TransferTask,
         writer: &Arc<BoundedDiskWriter>,
-        total_size: u64,
+        checked: bool,
         resumed_bytes: u64,
         cancel: &CancelToken,
     ) -> Result<KnownInnerOutcome, EngineError> {
-        if total_size == 0 {
+        if task.bitmap.total_size() == 0 {
             return Ok(KnownInnerOutcome::Completed {
                 final_total: 0,
                 final_resumed: 0,
@@ -321,7 +330,7 @@ impl TransferKernel {
             self,
             req,
             task,
-            total_size,
+            checked,
             resumed_bytes,
             initial_chunks,
             cancel,
