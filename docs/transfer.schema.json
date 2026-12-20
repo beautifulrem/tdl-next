@@ -117,6 +117,7 @@
             "skipped_items": { "items": { "$ref": "#/$defs/upload" } },
             "skipped_idempotent": { "$ref": "#/$defs/count" },
             "caption_id": { "$ref": "#/$defs/id" },
+            "cleanup_id": { "$ref": "#/$defs/id" },
             "remove_requested": { "type": "boolean" },
             "would_remove_count": { "$ref": "#/$defs/count" },
             "would_remove_files": { "$ref": "#/$defs/paths" }

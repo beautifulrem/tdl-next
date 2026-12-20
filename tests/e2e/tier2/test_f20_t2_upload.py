@@ -66,6 +66,74 @@ def test_same_numbered_recipients_require_a_typed_target(
         assert plan["dry_run_items"][0]["to_peer_kind"] == "channel"
 
 
+@pytest.mark.parametrize("state", ["source", "quarantine", "replacement"])
+def test_checked_cleanup_recovery_is_scoped_and_never_resends(
+    runner: TdlRunner, sandbox: Sandbox, state: str
+) -> None:
+    with authenticated_cluster(runner) as (cluster, env):
+
+        def interrupt(name: str):
+            directory = sandbox.workdir / name
+            first, _ = write_media_file(directory / "a.bin", 8192, seed=31)
+            second, _ = write_media_file(directory / "b.bin", 8192, seed=32)
+            args = ["up", "-p", str(directory), "--group", "--rm", "--json"]
+            saved = sandbox.workdir / f"{name}.json"
+            preview = [*args, "--dry-run"]
+            saved.write_text(runner.run(preview, env=env, check=True).stdout)
+            checked = [*args, "--expect-plan", str(saved), "--json-errors"]
+            assert runner.run(checked, env=env).returncode != 0
+            assert not first.exists() and second.exists()
+            return preview, checked, saved, second
+
+        with closing(sqlite3.connect(tdln_db(sandbox))) as conn:
+            conn.execute(
+                "CREATE TRIGGER interrupt_cleanup BEFORE DELETE ON app_metadata "
+                "WHEN OLD.key GLOB 'upload_rm_recovery:*' "
+                "BEGIN SELECT RAISE(ABORT, 'interrupted cleanup'); END"
+            )
+            preview, checked, saved, second = interrupt("album")
+            _, other, _, preserved = interrupt("other")
+            assert len(cluster.state.sent_media) == 2
+            conn.execute("DROP TRIGGER interrupt_cleanup")
+            journals = "SELECT value_json FROM app_metadata WHERE key GLOB 'upload_rm_recovery:*'"
+            if state == "quarantine":
+                journal = next(
+                    j
+                    for (raw,) in conn.execute(journals)
+                    if (j := json.loads(raw))["source"] == str(second.resolve())
+                )
+                second = second.rename(journal["quarantine"])
+
+            cluster.clear_audit()
+            runner.run(checked, env=env).assert_exit(1)
+            retry = runner.run(preview, env=env, check=True)
+            assert retry.json()["dry_run_count"] == 0
+            assert retry.json()["would_remove_files"] == [str(second.resolve())]
+            assert retry.json()["cleanup_id"] and second.exists()
+            saved.write_text(retry.stdout)
+            other[other.index("--expect-plan") + 1] = str(saved)
+            runner.run(other, env=env).assert_exit(1)
+            assert preserved.exists() and second.exists()
+            if state == "replacement":
+                second.write_bytes(b"replacement")
+                runner.run(checked, env=env).assert_exit(1)
+                assert second.read_bytes() == b"replacement" and preserved.exists()
+                return
+            done = runner.run(checked, env=env, check=True).json()
+            assert done["removed_files"] == retry.json()["would_remove_files"]
+            assert not done["uploaded"] and not second.exists() and preserved.exists()
+            assert len(cluster.state.sent_media) == 2
+            assert not any(
+                rpc.startswith(("upload.", "messages.send"))
+                for rpc in cluster.state.rpc_names
+            )
+            remaining = [
+                Path(json.loads(raw)["source"]).parent
+                for (raw,) in conn.execute(journals)
+            ]
+            assert remaining == [preserved.parent.resolve()] * 2
+
+
 @pytest.mark.parametrize("prior_receipt", [False, True])
 @pytest.mark.parametrize("blocked", [False, True])
 def test_partial_album_cleanup_cannot_resend_the_remaining_file(

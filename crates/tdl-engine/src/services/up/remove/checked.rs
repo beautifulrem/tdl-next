@@ -1,0 +1,164 @@
+//! Resume an interrupted, confirmed removal without scanning a new upload batch.
+
+use super::{JOURNAL_PREFIX, Journal, Recovery, RemovalOutcome, acquire_lock, recovery_action};
+use crate::services::file_identity::FileIdentity;
+use crate::services::plan::fingerprint;
+use crate::services::up::{BatchMode, UploadOptions, UploadPreview, UploadSummary};
+use crate::{CancelToken, EngineError, EngineHandle};
+use std::path::PathBuf;
+use tdl_storage::{decode_path, encode_path};
+
+/// Keep the existing journal format and global recovery prefix. A checked retry
+/// only sees removals authorized for this account and the same invocation.
+pub(in crate::services::up) fn prefix(
+    engine: &EngineHandle,
+    opts: &UploadOptions,
+) -> Result<String, EngineError> {
+    let paths = opts
+        .paths
+        .iter()
+        .map(|p| std::path::absolute(p).map(|p| encode_path(&p)))
+        .collect::<Result<Vec<_>, _>>()?;
+    let scope = fingerprint((
+        engine.session_owner(),
+        &opts.namespace,
+        paths,
+        &opts.chat,
+        opts.topic_id,
+        &opts.caption,
+        &opts.include_exts,
+        &opts.exclude_exts,
+        opts.photo,
+        opts.group,
+        opts.restart,
+    ));
+    Ok(format!("{JOURNAL_PREFIX}{scope}:"))
+}
+
+struct Entry {
+    key: String,
+    source: PathBuf,
+    quarantine: PathBuf,
+    identity: FileIdentity,
+    action: Recovery,
+}
+
+impl Entry {
+    fn inspect((key, raw): (String, String)) -> Result<Self, EngineError> {
+        let journal = Journal::parse(&key, &raw)?;
+        let source = decode_path(&journal.source)?;
+        let quarantine = decode_path(&journal.quarantine)?;
+        let identity = journal.identity;
+        let action = recovery_action(&source, &quarantine, &identity)?;
+        if action == Recovery::Restore {
+            return Err(EngineError::UnsafePath(format!(
+                "changed upload quarantine '{}', manual recovery required",
+                quarantine.display()
+            )));
+        }
+        Ok(Self {
+            key,
+            source,
+            quarantine,
+            identity,
+            action,
+        })
+    }
+
+    fn removal(&self) -> Option<PathBuf> {
+        match self.action {
+            Recovery::Quarantined => Some(self.quarantine.clone()),
+            Recovery::Source { matched: true, .. } => Some(self.source.clone()),
+            _ => None,
+        }
+    }
+
+    fn finish(self) -> Result<(String, Option<PathBuf>), EngineError> {
+        let changed = || {
+            EngineError::execution_change(serde_json::json!({
+                "field": "would_remove_files", "source_path": self.source.display().to_string()
+            }))
+        };
+        let current = recovery_action(&self.source, &self.quarantine, &self.identity)?;
+        if current != self.action {
+            return Err(changed());
+        }
+        let removed = self.removal();
+        let result = current.apply(&self.source, &self.quarantine, &self.identity)?;
+        if (result == RemovalOutcome::Removed) != removed.is_some() {
+            return Err(changed());
+        }
+        Ok((self.key, removed))
+    }
+}
+
+pub(in crate::services::up) async fn resume(
+    engine: &EngineHandle,
+    opts: &UploadOptions,
+    mode: BatchMode,
+    prefix: &str,
+    cancel: &CancelToken,
+) -> Result<Option<UploadSummary>, EngineError> {
+    let entries = engine.storage().list_app_metadata_prefix(prefix).await?;
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    let id = fingerprint(&entries);
+    let pending = tokio::task::spawn_blocking(move || {
+        entries
+            .into_iter()
+            .map(Entry::inspect)
+            .collect::<Result<Vec<_>, _>>()
+    })
+    .await
+    .map_err(|e| EngineError::Io(e.to_string()))??;
+    let mut view = UploadPreview::default();
+    view.summary.would_remove_files = pending.iter().filter_map(Entry::removal).collect();
+    let plan = view.snapshot(
+        engine,
+        opts.caption.as_deref().unwrap_or(""),
+        true,
+        opts.restart,
+        &[],
+        Some(id.clone()),
+    );
+    if mode != BatchMode::Preflight {
+        view.summary.plan = Some(plan);
+        return Ok(Some(view.summary));
+    }
+    let expected = opts.expected_plan.as_ref().expect("checked cleanup");
+    let (receipt, _locks) = expected.begin(plan, engine, cancel).await?;
+    let removed_files = finish(engine, prefix, id, pending, cancel).await?;
+    Ok(Some(UploadSummary {
+        receipt: Some(receipt),
+        removed_files,
+        ..Default::default()
+    }))
+}
+
+async fn finish(
+    engine: &EngineHandle,
+    prefix: &str,
+    id: String,
+    pending: Vec<Entry>,
+    cancel: &CancelToken,
+) -> Result<Vec<PathBuf>, EngineError> {
+    let _lock = acquire_lock(engine, cancel).await?;
+    if fingerprint(engine.storage().list_app_metadata_prefix(prefix).await?) != id {
+        return Err(EngineError::execution_change(
+            serde_json::json!({"field":"cleanup_id"}),
+        ));
+    }
+    let mut removed = Vec::new();
+    for entry in pending {
+        if cancel.is_cancelled() {
+            return Err(EngineError::Canceled);
+        }
+        let (key, path) = tokio::task::spawn_blocking(move || entry.finish())
+            .await
+            .map_err(|e| EngineError::Io(e.to_string()))??;
+        engine.storage().delete_app_metadata(&key).await?;
+        removed.extend(path);
+    }
+    Ok(removed)
+}

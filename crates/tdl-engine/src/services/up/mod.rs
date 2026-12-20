@@ -110,6 +110,19 @@ pub(crate) async fn submit_upload(
         (None, Some(_), _) => BatchMode::Preflight,
         (None, None, _) => BatchMode::Execute,
     };
+    // The original input can be missing after a partially completed --rm.
+    // Offer its outstanding cleanup before discovering a different album.
+    let removal_prefix = if opts.remove && mode != BatchMode::Execute {
+        let prefix = remove::checked::prefix(engine, &opts)?;
+        if let Some(summary) =
+            remove::checked::resume(engine, &opts, mode, &prefix, &cancel).await?
+        {
+            return Ok(summary);
+        }
+        Some(prefix)
+    } else {
+        None
+    };
     let pending = pending_sources(engine, mode == BatchMode::Execute, &cancel).await?;
 
     let paths_for_scan = opts.paths;
@@ -147,6 +160,7 @@ pub(crate) async fn submit_upload(
     let batches = group_upload_batches(prepared, opts.group);
     let batch_ctx = UploadBatchCtx {
         mode,
+        removal_prefix: removal_prefix.as_deref(),
         namespace: &opts.namespace,
         raw_caption,
         pending: &pending,
@@ -215,6 +229,33 @@ struct UploadPreview {
 }
 
 impl UploadPreview {
+    fn snapshot(
+        &self,
+        engine: &EngineHandle,
+        caption: &str,
+        remove: bool,
+        restart: bool,
+        skipped: &[UploadPreviewItem],
+        cleanup_id: Option<String>,
+    ) -> TransferPlan {
+        let removals = &self.summary.would_remove_files;
+        let mut doc = json!({
+            "dry_run_count": self.items.len(),
+            "dry_run_items": self.items,
+            "skipped_idempotent": skipped.len(),
+            "skipped_items": skipped,
+            "remove_requested": remove,
+            "would_remove_count": removals.len(),
+            "would_remove_files": removals.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+            "caption_id": fingerprint(caption),
+            "restart": restart,
+        });
+        if let Some(id) = cleanup_id {
+            doc["cleanup_id"] = id.into();
+        }
+        TransferPlan::new(engine, "upload", doc)
+    }
+
     async fn execute(
         self,
         engine: &EngineHandle,
@@ -273,20 +314,13 @@ async fn inspect_batches(
     }
     summary.skipped_idempotent = skipped.len();
     if ctx.mode != BatchMode::Preview {
-        summary.plan = Some(TransferPlan::new(
+        view.summary.plan = Some(view.snapshot(
             engine,
-            "upload",
-            json!({
-                "dry_run_count": view.items.len(),
-                "dry_run_items": view.items,
-                "skipped_idempotent": skipped.len(),
-                "skipped_items": skipped,
-                "remove_requested": ctx.remove,
-                "would_remove_count": summary.would_remove_files.len(),
-                "would_remove_files": summary.would_remove_files.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
-                "caption_id": fingerprint(ctx.raw_caption),
-                "restart": ctx.restart,
-            }),
+            ctx.raw_caption,
+            ctx.remove,
+            ctx.restart,
+            &skipped,
+            None,
         ));
     }
     Ok(view)
@@ -294,6 +328,7 @@ async fn inspect_batches(
 
 struct UploadBatchCtx<'a> {
     mode: BatchMode,
+    removal_prefix: Option<&'a str>,
     namespace: &'a Namespace,
     raw_caption: &'a str,
     pending: &'a HashMap<PathBuf, Vec<FileIdentity>>,
@@ -395,7 +430,14 @@ async fn execute_batch(
 
     if ctx.remove {
         let removals = batch_removals(&plan.files, prior, thumbs, false);
-        remove_batch(engine, removals, &mut summary.removed_files, cancel).await?;
+        remove_batch(
+            engine,
+            removals,
+            ctx.removal_prefix,
+            &mut summary.removed_files,
+            cancel,
+        )
+        .await?;
     }
     Ok(())
 }

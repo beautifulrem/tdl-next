@@ -1,3 +1,5 @@
+pub(super) mod checked;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -18,6 +20,20 @@ struct Journal {
     source: String,
     quarantine: String,
     identity: FileIdentity,
+}
+
+impl Journal {
+    fn parse(key: &str, raw: &str) -> Result<Self, EngineError> {
+        serde_json::from_str(raw)
+            .map_err(|e| EngineError::Io(format!("invalid upload removal journal '{key}': {e}")))
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Recovery {
+    Quarantined,
+    Restore,
+    Source { placeholder: bool, matched: bool },
 }
 
 /// An unresolved source can be rediscovered as a different batch after the
@@ -43,9 +59,7 @@ pub(super) async fn pending_sources(
         }
         let mut candidate = None;
         let recovered = async {
-            let journal: Journal = serde_json::from_str(&raw).map_err(|e| {
-                EngineError::Io(format!("invalid upload removal journal '{key}': {e}"))
-            })?;
+            let journal = Journal::parse(&key, &raw)?;
             let source = decode_path(&journal.source)?;
             if journal.identity.sha256.is_some() {
                 candidate = Some((source.clone(), journal.identity));
@@ -87,6 +101,7 @@ pub(super) struct Removal<'a> {
 pub(super) async fn remove_batch(
     engine: &EngineHandle,
     files: Vec<Removal<'_>>,
+    prefix: Option<&str>,
     removed: &mut Vec<PathBuf>,
     cancel: &CancelToken,
 ) -> Result<(), EngineError> {
@@ -107,7 +122,7 @@ pub(super) async fn remove_batch(
         };
         let raw = serde_json::to_string(&journal)
             .map_err(|e| EngineError::Io(format!("serialize upload removal journal: {e}")))?;
-        let key = format!("{JOURNAL_PREFIX}{}", TransferId::new());
+        let key = format!("{}{}", prefix.unwrap_or(JOURNAL_PREFIX), TransferId::new());
         entries.push((key.clone(), raw));
         pending.push((key, file, quarantine));
     }
@@ -232,42 +247,79 @@ fn remove_quarantined(path: &Path) -> Result<(), EngineError> {
         .map_err(|e| EngineError::from_io_with_path(path.display().to_string(), e))
 }
 
+fn recovery_action(
+    source: &Path,
+    quarantine: &Path,
+    identity: &FileIdentity,
+) -> Result<Recovery, EngineError> {
+    match entry_metadata(quarantine)? {
+        None => Recovery::source(source, identity, false),
+        Some(meta) if !meta.is_file() => Err(EngineError::UnsafePath(format!(
+            "refusing to recover non-file quarantine '{}'",
+            quarantine.display()
+        ))),
+        Some(meta) if identity.matches(quarantine, &meta)? => Ok(Recovery::Quarantined),
+        // The no-replace fallback reserved this name before moving the source.
+        Some(meta) if meta.len() == 0 && identity.size > 0 => {
+            Recovery::source(source, identity, true)
+        }
+        Some(_) if entry_metadata(source)?.is_none() => Ok(Recovery::Restore),
+        Some(_) => Err(EngineError::UnsafePath(format!(
+            "upload source '{}' and changed quarantine '{}' both exist; manual recovery required",
+            source.display(),
+            quarantine.display()
+        ))),
+    }
+}
+
+impl Recovery {
+    fn source(
+        path: &Path,
+        identity: &FileIdentity,
+        placeholder: bool,
+    ) -> Result<Self, EngineError> {
+        let matched = match entry_metadata(path)? {
+            Some(meta) if meta.is_file() => identity.matches(path, &meta)?,
+            _ => false,
+        };
+        Ok(Self::Source {
+            placeholder,
+            matched,
+        })
+    }
+
+    fn apply(
+        self,
+        source: &Path,
+        quarantine: &Path,
+        identity: &FileIdentity,
+    ) -> Result<RemovalOutcome, EngineError> {
+        match self {
+            Self::Quarantined => remove_quarantined(quarantine).map(|()| RemovalOutcome::Removed),
+            Self::Restore => restore_source(quarantine, source).map(|()| RemovalOutcome::Restored),
+            Self::Source {
+                placeholder,
+                matched,
+            } => {
+                if placeholder {
+                    remove_quarantined(quarantine)?;
+                }
+                if matched {
+                    execute_removal(source, quarantine, identity)
+                } else {
+                    Ok(RemovalOutcome::Missing)
+                }
+            }
+        }
+    }
+}
+
 fn recover_entry(
     source: &Path,
     quarantine: &Path,
     identity: &FileIdentity,
 ) -> Result<(), EngineError> {
-    if let Some(meta) = entry_metadata(quarantine)? {
-        if meta.file_type().is_symlink() {
-            return Err(EngineError::UnsafePath(format!(
-                "refusing to recover symlink quarantine '{}'",
-                quarantine.display()
-            )));
-        }
-        if meta.is_file() && identity.matches(quarantine, &meta)? {
-            return remove_quarantined(quarantine);
-        }
-        if meta.is_file() && meta.len() == 0 && identity.size > 0 {
-            // The no-replace fallback reserved this name before moving the source.
-            remove_quarantined(quarantine)?;
-        } else if entry_metadata(source)?.is_some() {
-            return Err(EngineError::UnsafePath(format!(
-                "upload source '{}' and changed quarantine '{}' both exist; manual recovery required",
-                source.display(),
-                quarantine.display()
-            )));
-        } else {
-            return restore_source(quarantine, source);
-        }
-    }
-
-    // Interrupted before the rename, with or without a reserved placeholder.
-    if let Some(meta) = entry_metadata(source)?
-        && meta.is_file()
-        && identity.matches(source, &meta)?
-    {
-        execute_removal(source, quarantine, identity)?;
-    }
+    recovery_action(source, quarantine, identity)?.apply(source, quarantine, identity)?;
     Ok(())
 }
 
