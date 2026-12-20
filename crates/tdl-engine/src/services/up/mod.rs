@@ -3,7 +3,7 @@ mod discover;
 mod plan;
 mod remove;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -62,6 +62,8 @@ pub struct UploadSummary {
     pub removed_files: Vec<PathBuf>,
     /// Files the requested batches would remove on success (preview only).
     pub would_remove_files: Vec<PathBuf>,
+    /// Recovery paths that differ from the paths in the original upload receipt.
+    pub cleanup_sources: BTreeMap<String, String>,
 }
 
 /// One planned upload as `EngineHandle::preview_upload` reports it, resolved without
@@ -270,7 +272,7 @@ impl UploadSummary {
 
     /// Fields shared by the lightweight listing and the reusable upload plan.
     pub fn inventory(&self, items: &[UploadPreviewItem], remove: bool, restart: bool) -> Value {
-        json!({
+        let mut listing = json!({
             "dry_run": true,
             "dry_run_count": items.len(),
             "dry_run_items": items,
@@ -279,7 +281,11 @@ impl UploadSummary {
             "would_remove_count": self.would_remove_files.len(),
             "would_remove_files": self.would_remove_files.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
             "restart": restart,
-        })
+        });
+        if !self.cleanup_sources.is_empty() {
+            listing["cleanup_sources"] = json!(self.cleanup_sources);
+        }
+        listing
     }
 }
 

@@ -15,6 +15,7 @@
     "peerKind": { "enum": ["user", "chat", "channel"] },
     "messageIds": { "type": "array", "items": { "type": "integer" } },
     "paths": { "type": "array", "items": { "type": "string" } },
+    "cleanupSources": { "type": "object", "additionalProperties": { "type": "string" } },
     "failed": {
       "type": "array",
       "items": {
@@ -118,6 +119,7 @@
             "skipped_idempotent": { "$ref": "#/$defs/count" },
             "caption_id": { "$ref": "#/$defs/id" },
             "cleanup_id": { "$ref": "#/$defs/id" },
+            "cleanup_sources": { "$ref": "#/$defs/cleanupSources" },
             "remove_requested": { "type": "boolean" },
             "would_remove_count": { "$ref": "#/$defs/count" },
             "would_remove_files": { "$ref": "#/$defs/paths" }
@@ -212,6 +214,7 @@
             "partial": { "const": true },
             "uploaded": { "type": "array", "items": { "$ref": "#/$defs/uploaded" } },
             "removed_files": { "$ref": "#/$defs/paths" },
+            "cleanup_sources": { "$ref": "#/$defs/cleanupSources" },
             "outcomes": { "items": { "required": ["task_id", "thumb_task_id", "sent_message_id"] } }
           }
         },

@@ -360,7 +360,7 @@ tdln dl -f out.json -d ./media --continue --skip-same --expect-plan plan.json --
 - 带计划的 `up --rm` 会把确认送达的源文件移入私有数据目录，再做最后一次内容校验和删除。请确保只有 `tdln` 会写入该目录。两端必须位于同一挂载点，Linux 上的绑定挂载也算独立挂载点。跨挂载点或无法核实挂载信息时，请去掉 `--rm` 后重新预览并执行。
 - 转发预检会核对消息内容、相册分组、目标、编辑内容和发送方式。直转请求只向 Telegram 指定源消息 ID，无法锁定消息版本。预检后发生的编辑可能出现在目标聊天中。若服务器要求把直转改为克隆，或将服务端复制改为本地中转，带计划的执行会停止。
 
-如果带计划的 `up --rm` 在确认送达后清理中断，保留原参数，把 `--expect-plan FILE` 换成 `--dry-run --json` 重新预览。含 `cleanup_id` 的计划只处理同一账号、同一组参数对应的待清理记录。核对 `would_remove_files` 后，用 `--expect-plan` 执行这份新计划。它不会发送消息，也不会处理其他清理记录。如有尚未上传的文件，清理结束后再预览。普通上传仍可能恢复所有历史清理任务。
+如果带计划的 `up --rm` 在确认送达后清理中断，保留原参数，把 `--expect-plan FILE` 换成 `--dry-run --json` 重新预览。含 `cleanup_id` 的计划只处理同一账号、同一组参数对应的待清理记录。核对 `would_remove_files` 后，用 `--expect-plan` 执行这份新计划。它不会发送消息，也不会处理其他清理记录。如果清理路径与原上传路径不同，可用 `would_remove_files` 或 `removed_files` 中的路径在 `cleanup_sources` 查到原路径。如有尚未上传的文件，清理结束后再预览。普通上传仍可能恢复所有历史清理任务。
 
 使用 `--json-errors` 时，无效、版本不支持或包含失败项的计划返回 `invalid_plan`（退出码 2）。计划变化返回 `plan_changed`（退出码 1，`retryable: false`），`changes` 列出字段及从 0 开始的下标。每个数组最多展示 32 处差异，其余数量记为 `omitted`。重试前请检查 `phase`。
 

@@ -102,7 +102,7 @@ def test_checked_cleanup_recovery_is_scoped_and_never_resends(
             directory = sandbox.workdir / name
             first, _ = write_media_file(directory / "a.bin", 8192, seed=31)
             second, _ = write_media_file(directory / "b.bin", 8192, seed=32)
-            args = ["up", "-p", str(directory), "--group", "--rm", "--json"]
+            args = ["up", "-p", name, "--group", "--rm", "--json"]
             saved = sandbox.workdir / f"{name}.json"
             preview = [*args, "--dry-run"]
             saved.write_text(runner.run(preview, env=env, check=True).stdout)
@@ -110,7 +110,7 @@ def test_checked_cleanup_recovery_is_scoped_and_never_resends(
             interrupted = runner.run(checked, env=env).assert_exit(5)
             summary = interrupted.json()
             assert summary["partial"] and len(summary["outcomes"]) == 2
-            assert summary["removed_files"] == [str(first)]
+            assert summary["removed_files"] == [str(first.relative_to(sandbox.workdir))]
             assert not first.exists() and second.exists()
             return preview, checked, saved, second
 
@@ -141,6 +141,9 @@ def test_checked_cleanup_recovery_is_scoped_and_never_resends(
             retry = runner.run(preview, env=env, check=True)
             assert retry.json()["dry_run_count"] == 0
             assert retry.json()["would_remove_files"] == [str(second.resolve())]
+            assert retry.json()["cleanup_sources"] == {
+                str(second.resolve()): str(Path("album") / "b.bin")
+            }
             assert retry.json()["cleanup_id"] and second.exists()
             saved.write_text(retry.stdout)
             other[other.index("--expect-plan") + 1] = str(saved)
@@ -162,6 +165,7 @@ def test_checked_cleanup_recovery_is_scoped_and_never_resends(
                 return
             done = runner.run(checked, env=env, check=True).json()
             assert done["removed_files"] == retry.json()["would_remove_files"]
+            assert done["cleanup_sources"] == retry.json()["cleanup_sources"]
             assert not done["uploaded"] and not second.exists() and preserved.exists()
             if state == "quarantine":
                 assert (input_dir / second.name).read_bytes() == b"keep"

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicI32;
 
@@ -29,6 +30,8 @@ struct UpSummaryJson {
     uploaded: Vec<UpItemJson>,
     skipped_idempotent: usize,
     removed_files: Vec<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    cleanup_sources: BTreeMap<String, String>,
     #[serde(flatten)]
     receipt: Option<PlanReceipt>,
 }
@@ -98,6 +101,7 @@ fn render_upload(
     if output.json || output.jsonl {
         let json_summary = UpSummaryJson {
             partial,
+            cleanup_sources: summary.cleanup_sources,
             receipt: summary.receipt,
             uploaded: summary
                 .uploaded

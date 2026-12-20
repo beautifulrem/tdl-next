@@ -18,6 +18,9 @@ const JOURNAL_PREFIX: &str = "upload_rm_recovery:";
 #[derive(Debug, Serialize, Deserialize)]
 struct Journal {
     source: String,
+    /// For receipts only. Filesystem operations always use the canonical source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    display_path: Option<String>,
     quarantine: String,
     identity: FileIdentity,
 }
@@ -143,6 +146,7 @@ pub(super) async fn remove_batch(
         let quarantine = quarantine_path(parent, id);
         let journal = Journal {
             source: encode_path(file.source),
+            display_path: prefix.map(|_| file.display_path.display().to_string()),
             quarantine: encode_path(&quarantine),
             identity: file.identity,
         };

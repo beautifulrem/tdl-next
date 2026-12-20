@@ -5,6 +5,7 @@ use crate::services::file_identity::FileIdentity;
 use crate::services::plan::fingerprint;
 use crate::services::up::{BatchMode, UploadOptions, UploadPreview, UploadSummary};
 use crate::{CancelToken, EngineError, EngineHandle};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use tdl_storage::{decode_path, encode_path};
 
@@ -113,6 +114,7 @@ pub(in crate::services::up) fn prefix(
 struct Entry {
     key: String,
     source: PathBuf,
+    display_path: String,
     quarantine: PathBuf,
     identity: FileIdentity,
     action: Recovery,
@@ -137,6 +139,9 @@ impl Entry {
         }
         Ok(Self {
             key,
+            display_path: journal
+                .display_path
+                .unwrap_or_else(|| source.display().to_string()),
             source,
             quarantine,
             identity,
@@ -144,15 +149,25 @@ impl Entry {
         })
     }
 
-    fn removal(&self) -> Option<PathBuf> {
+    fn removal(&self) -> Option<&Path> {
         match self.action {
-            Recovery::Quarantined => Some(self.quarantine.clone()),
-            Recovery::Source { matched: true, .. } => Some(self.source.clone()),
+            Recovery::Quarantined => Some(&self.quarantine),
+            Recovery::Source { matched: true, .. } => Some(&self.source),
             _ => None,
         }
     }
 
-    fn finish(self, cancel: &CancelToken) -> Result<(String, Option<PathBuf>), EngineError> {
+    fn record(&self, paths: &mut Vec<PathBuf>, sources: &mut BTreeMap<String, String>) {
+        if let Some(path) = self.removal() {
+            paths.push(path.to_owned());
+            let name = path.display().to_string();
+            if name != self.display_path {
+                sources.insert(name, self.display_path.clone());
+            }
+        }
+    }
+
+    fn finish(self, cancel: &CancelToken) -> Result<Self, EngineError> {
         let changed = || {
             EngineError::execution_change(serde_json::json!({
                 "field": "would_remove_files", "source_path": self.source.display().to_string()
@@ -168,7 +183,7 @@ impl Entry {
         if (result == RemovalOutcome::Removed) != removed.is_some() {
             return Err(changed());
         }
-        Ok((self.key, removed))
+        Ok(self)
     }
 }
 
@@ -195,7 +210,12 @@ pub(in crate::services::up) async fn resume(
     .await
     .map_err(|e| EngineError::Io(e.to_string()))??;
     let mut view = UploadPreview::default();
-    view.summary.would_remove_files = pending.iter().filter_map(Entry::removal).collect();
+    for entry in &pending {
+        entry.record(
+            &mut view.summary.would_remove_files,
+            &mut view.summary.cleanup_sources,
+        );
+    }
     if mode == BatchMode::Preview {
         return Ok(Some(view.summary));
     }
@@ -219,15 +239,7 @@ pub(in crate::services::up) async fn resume(
         receipt: Some(receipt),
         ..Default::default()
     };
-    let result = finish(
-        engine,
-        prefix,
-        id,
-        pending,
-        &mut summary.removed_files,
-        cancel,
-    )
-    .await;
+    let result = finish(engine, prefix, id, pending, &mut summary, cancel).await;
     summary.finish_checked(result).map(Some)
 }
 
@@ -236,7 +248,7 @@ async fn finish(
     prefix: &str,
     id: String,
     pending: Vec<Entry>,
-    removed: &mut Vec<PathBuf>,
+    summary: &mut UploadSummary,
     cancel: &CancelToken,
 ) -> Result<(), EngineError> {
     let _lock = acquire_lock(engine, cancel).await?;
@@ -250,11 +262,11 @@ async fn finish(
             return Err(EngineError::Canceled);
         }
         let token = cancel.clone();
-        let (key, path) = tokio::task::spawn_blocking(move || entry.finish(&token))
+        let done = tokio::task::spawn_blocking(move || entry.finish(&token))
             .await
             .map_err(|e| EngineError::Io(e.to_string()))??;
-        removed.extend(path);
-        engine.storage().delete_app_metadata(&key).await?;
+        done.record(&mut summary.removed_files, &mut summary.cleanup_sources);
+        engine.storage().delete_app_metadata(&done.key).await?;
     }
     Ok(())
 }
