@@ -90,6 +90,11 @@ impl CliExit {
         if let Some(seconds) = wait {
             record["retry_after"] = seconds.into();
         }
+        if let Some(EngineError::PlanChanged { phase, changes }) = engine {
+            record["message"] = "Transfer plan changed".into();
+            record["phase"] = (*phase).into();
+            record["changes"] = changes.clone();
+        }
         record
     }
 }
@@ -202,14 +207,8 @@ impl CliError {
             {
                 "rate_limited"
             }
-            Self::Engine(EngineError::NotFound(_)) => "not_found",
-            Self::Engine(EngineError::DiskFull { .. }) => "disk_full",
-            Self::Engine(EngineError::InvalidState(..)) => "invalid_state",
-            Self::Engine(EngineError::UnsafePath(_)) | Self::Core(CoreError::UnsafePath(_)) => {
-                "unsafe_path"
-            }
-            Self::Engine(EngineError::PermissionDenied(_)) => "permission_denied",
-            Self::Engine(EngineError::Canceled) => "canceled",
+            Self::Engine(err) => err.detail_code().unwrap_or_else(|| exit.category()),
+            Self::Core(CoreError::UnsafePath(_)) => "unsafe_path",
             _ => exit.category(),
         }
     }
@@ -221,7 +220,8 @@ fn engine_error_exit(err: &EngineError, interrupted_signal: Option<i32>) -> CliE
             Some(sig) => CliExit::from_signal(sig),
             None => CliExit::General,
         },
-        EngineError::InvalidInput(_) => CliExit::Usage,
+        EngineError::InvalidInput(_) | EngineError::InvalidPlan(_) => CliExit::Usage,
+        EngineError::PlanChanged { .. } => CliExit::General,
         EngineError::AuthError(_) | EngineError::InvalidPassword { .. } => CliExit::Auth,
         EngineError::Protocol(_)
         | EngineError::HttpStatus { .. }

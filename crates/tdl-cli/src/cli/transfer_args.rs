@@ -95,6 +95,10 @@ pub struct DownloadArgs {
     #[arg(long, conflicts_with = "takeout")]
     pub dry_run: bool,
 
+    /// Require a matching saved JSON dry run before downloading
+    #[arg(long, value_name = "FILE", value_hint = ValueHint::FilePath, conflicts_with_all = ["dry_run", "takeout"])]
+    pub expect_plan: Option<PathBuf>,
+
     /// Stream JSON Lines progress and errors on stderr (defaults stdout to --jsonl)
     #[arg(long, conflicts_with = "dry_run")]
     pub progress_jsonl: bool,
@@ -117,6 +121,7 @@ pub struct DownloadArgs {
             "restart",
             "overwrite",
             "dry_run",
+            "expect_plan",
             "progress_jsonl",
         ]
     )]

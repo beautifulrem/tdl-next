@@ -559,8 +559,7 @@ fn finalize_file(
     file.sync_all()
         .map_err(|e| EngineError::from_io_with_path(&part_str, e))?;
     paths.final_path.create_parent_dirs_checked()?;
-    paths.final_path.reverify()?;
-    paths.part_path.reverify()?;
+    paths.reverify()?;
 
     // The name we publish must still refer to the file we synced, including after
     // extension detection. Check identity while the original descriptor is live.
@@ -593,12 +592,11 @@ fn finalize_file(
     if cancel.is_some_and(CancelToken::is_cancelled) {
         return Err(EngineError::Canceled);
     }
-    crate::disk::move_file_checked(part_p, final_p, overwrite, || {
-        format!(
-            "destination '{}' already exists and overwrite is disabled",
-            final_p.display()
-        )
-    })?;
+    let overwrite = match (overwrite, &paths.reviewed) {
+        (true, Some(reviewed)) => reviewed.allow_overwrite(final_p)?,
+        _ => overwrite,
+    };
+    crate::disk::move_file_checked(part_p, final_p, overwrite, || paths.overwrite_disabled())?;
 
     if let Some(parent) = final_p.parent()
         && let Ok(dir) = File::open(parent)

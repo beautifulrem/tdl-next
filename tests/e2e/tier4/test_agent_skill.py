@@ -14,13 +14,13 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from harness.mock_dc_client import FaultRule
-from helpers_cluster import authenticated_cluster, seed_file
+from harness.mock_dc_client import FaultRule, MockUser
+from helpers_cluster import authenticated_cluster, login, seed_file
 from helpers_state import find_sqlite_dbs, wait_chunks_committed
 
 if TYPE_CHECKING:
     from conftest import Sandbox
-    from harness.cli import TdlRunner
+    from harness.cli import CliResult, TdlRunner
 
 pytestmark = pytest.mark.tier4
 
@@ -174,6 +174,123 @@ def test_agent_download_preview(runner: TdlRunner, sandbox: Sandbox) -> None:
         assert again["skipped_existing"] == 1 and again["dry_run_count"] == 0
 
 
+def _assert_changed(result: CliResult, field: str, phase: str = "preflight") -> None:
+    result.assert_exit(1)
+    assert not result.stdout
+    error = json.loads(result.stderr.splitlines()[-1])
+    assert error["code"] == "plan_changed" and error["retryable"] is False
+    assert error["phase"] == phase
+    assert field in {change["field"] for change in error["changes"]}
+
+
+def test_checked_plan_account_and_integrity(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    with authenticated_cluster(runner) as (cluster, env):
+        seed_file(cluster, file_id=48911, msg_id=11)
+        args = ["dl", "-u", "https://t.me/c/2001/11", "--json", "--json-errors"]
+        preview = runner.run([*args, "--dry-run"], env=env, check=True)
+        saved = sandbox.workdir / "plan.json"
+        saved.write_text(preview.stdout)
+        checked = [*args, "--expect-plan", str(saved)]
+        cluster.state.self_user = MockUser(
+            id=2002, username="other", phone="8613800000002"
+        )
+        login(runner, cluster, ns="other", phone="+8613800000002").assert_ok()
+        cluster.clear_audit()
+        wrong = runner.run([*checked, "-n", "other"], env=env)
+        _assert_changed(wrong, "account_id")
+        _assert_changed(wrong, "namespace")
+        assert not any(name.startswith("channels.") for name in cluster.state.rpc_names)
+
+        plan = preview.json()
+        plan["dry_run_items"][0]["unexpected"] = "sentinel" * 8192
+        saved.write_text(json.dumps(plan))
+        damaged = runner.run(checked, env=env).assert_exit(2)
+        assert json.loads(damaged.stderr.splitlines()[-1])["code"] == "invalid_plan"
+        assert "sentinel" not in damaged.stderr and not damaged.stdout
+        assert "channels.getMessages" not in cluster.state.rpc_names
+
+
+def test_checked_download(runner: TdlRunner, sandbox: Sandbox) -> None:
+    """One fresh metadata pass, with no writes when any item or decision differs."""
+    with authenticated_cluster(runner) as (cluster, env):
+        for mid in (11, 12, 13, 14):
+            name = "same.bin" if mid < 13 else "other.txt"
+            seed_file(
+                cluster, file_id=49000 + mid, msg_id=mid, file_name=name, seed=mid
+            )
+        base = ["dl", "--include", "bin", "-d", "./new/deep", "--overwrite"]
+        links = [f"https://t.me/testchannel/{mid}" for mid in (11, 12, 13)]
+        base.extend(["-u", ",".join(links)])
+        saved = sandbox.workdir / "plan.json"
+        preview = runner.run([*base, "--dry-run", "--jsonl"], env=env, check=True)
+        saved.write_text(preview.stdout)
+        (plan,) = preview.jsonl()
+        assert plan["operation"] == "download" and plan["plan_version"] == 1
+        assert plan["skipped_items"][0]["message_id"] == 13
+        check = ["--expect-plan", str(saved), "--progress-jsonl"]
+        cluster.clear_audit()
+        for override in (
+            {"operation": "upload"},
+            {"plan_version": 99},
+            {"failed": [{}]},
+        ):
+            saved.write_text(json.dumps({**plan, **override}))
+            invalid = runner.run([*base, *check], env=env).assert_exit(2)
+            assert json.loads(invalid.stderr.splitlines()[-1])["code"] == "invalid_plan"
+        saved.write_text(preview.stdout)
+        changed = [*base[:-1], base[-1].replace("/13", "/14")]
+        _assert_changed(runner.run([*changed, *check], env=env), "skipped_items")
+        _assert_changed(runner.run([*base, *check, "--restart"], env=env), "restart")
+        seed_file(cluster, file_id=49912, msg_id=12, file_name="same.bin", seed=77)
+        _assert_changed(runner.run([*base, *check], env=env), "dry_run_items")
+        assert not (sandbox.workdir / "new").exists()
+        seed_file(cluster, file_id=49012, msg_id=12, file_name="same.bin", seed=12)
+        target = Path(plan["dry_run_items"][1]["destination"])
+        target.parent.mkdir(parents=True)
+        target.write_bytes(b"do not overwrite")
+        _assert_changed(runner.run([*base, *check], env=env), "dry_run_items")
+        assert target.read_bytes() == b"do not overwrite"
+        assert "upload.getFile" not in cluster.state.rpc_names
+        _assert_no_transfer_rows(sandbox)
+        target.unlink()
+        cluster.clear_audit()
+        *items, summary = runner.run(
+            [*base, *check, "-t", "1"], env=env, check=True
+        ).jsonl()
+        assert cluster.state.rpc_names.count("channels.getMessages") == 1
+        assert summary["plan_id"] == plan["plan_id"] and summary["receipt_version"] == 1
+        assert len(items) == 2 and summary["completed"] == items
+        destinations = {it["task_id"]: it["destination"] for it in items}
+        for outcome in summary["outcomes"]:
+            planned = plan["dry_run_items"][outcome["plan_index"]]
+            assert destinations[outcome["task_id"]] == planned["destination"]
+
+
+def test_checked_skip_same(runner: TdlRunner, sandbox: Sandbox) -> None:
+    with authenticated_cluster(runner) as (cluster, env):
+        seed_file(cluster, file_id=49211, msg_id=11, file_name="one.bin", size=8192)
+        args = ["dl", "-u", "https://t.me/testchannel/11", "--skip-same", "--json"]
+        target = sandbox.workdir / "downloads" / "2001_11_one.bin"
+        target.parent.mkdir()
+        target.write_bytes(bytes(8192))
+        result = runner.run([*args, "--dry-run"], env=env, check=True)
+        assert result.json()["dry_run_count"] == 0
+        saved = sandbox.workdir / "skip.json"
+        saved.write_text(result.stdout)
+        checked = [*args, "--expect-plan", str(saved), "--json-errors"]
+        cluster.clear_audit()
+        assert runner.run(checked, env=env, check=True).json()["skipped_existing"] == 1
+        target.replace(target.with_suffix(".old"))
+        target.write_bytes(b"a" * 8192)
+        _assert_changed(runner.run(checked, env=env), "skipped_items")
+        target.unlink()
+        _assert_changed(runner.run(checked, env=env), "skipped_existing")
+        assert "upload.getFile" not in cluster.state.rpc_names
+        _assert_no_transfer_rows(sandbox)
+
+
 def test_agent_upload_preview(runner: TdlRunner, sandbox: Sandbox) -> None:
     """up --dry-run plans batches without sending media or writing task state."""
     videos = sandbox.workdir / "videos"
@@ -318,19 +435,14 @@ def test_agent_progress_while_running(runner: TdlRunner, sandbox: Sandbox) -> No
                 remaining=None,
             )
         )
-        partial = runner.run(
-            [
-                "dl",
-                "-u",
-                "https://t.me/testchannel/11",
-                "-u",
-                "https://t.me/testchannel/12",
-                "-d",
-                "./partial",
-                "--progress-jsonl",
-            ],
-            env=env,
-        )
+        pair = [
+            "dl",
+            "-u",
+            "https://t.me/testchannel/11",
+            "-u",
+            "https://t.me/testchannel/12",
+        ]
+        partial = runner.run([*pair, "-d", "./partial", "--progress-jsonl"], env=env)
         assert partial.returncode == 1 and partial.stdout.strip()
         assert json.loads(partial.stderr.splitlines()[-1])["type"] == "error"
         item, summary = partial.jsonl()
@@ -339,6 +451,21 @@ def test_agent_progress_while_running(runner: TdlRunner, sandbox: Sandbox) -> No
         assert events[-1]["code"] == "batch_failed" and events[-1]["exit_code"] == 1
         assert events[-1]["retryable"] is False and "retry_after" not in events[-1]
         assert any(e.get("state") == "failed" for e in events)
+        saved = sandbox.workdir / "pair.json"
+        saved.write_text(
+            runner.run([*pair, "--dry-run", "--json"], env=env, check=True).stdout
+        )
+        checked = runner.run(
+            [*pair, "--expect-plan", str(saved), "--progress-jsonl"], env=env
+        )
+        checked.assert_exit(1)
+        item, summary = checked.jsonl()
+        assert len(summary["completed"]) == len(summary["failed"]) == 1
+        by_index = {o["plan_index"]: o for o in summary["outcomes"]}
+        assert by_index[0]["task_id"] == item["task_id"]
+        assert by_index[1]["source"] == summary["failed"][0]["source"]
+        assert by_index[1]["code"] and isinstance(by_index[1]["retryable"], bool)
+        assert json.loads(checked.stderr.splitlines()[-1])["code"] == "batch_failed"
         runner.run([*args, "--dry-run"], env=env).assert_exit(2)
 
 
@@ -378,6 +505,11 @@ def test_agent_signal_then_preview_does_not_restart(
         ).json()
         assert plan["dry_run_count"] == 1
         assert "upload.getFile" not in cluster.state.rpc_names
+        saved = sandbox.workdir / "resume.json"
+        saved.write_text(json.dumps(plan))
+        checked = [*args, "--expect-plan", str(saved), "--json-errors"]
+        _assert_changed(runner.run(checked, env=env), "restart")
+        assert wait_chunks_committed(sandbox, out) == committed
         finished = runner.run(
             [*args, "--continue", "--json"], env=env, check=True
         ).json()["completed"][0]
@@ -426,3 +558,12 @@ def test_agent_read_only_commands_do_not_reconcile(
             assert before == [("running", None)]
             runner.run([*command, "--json"], env=env, check=True)
             assert states() == before
+
+        args = ["dl", "-u", "https://t.me/testchannel/11", "-d", str(out), "--json"]
+        saved = sandbox.workdir / "after-kill.json"
+        saved.write_text(runner.run([*args, "--dry-run"], env=env, check=True).stdout)
+        checked = [*args, "--expect-plan", str(saved), "--json-errors"]
+        _assert_changed(runner.run([*checked, "--restart"], env=env), "restart")
+        assert states() == [("running", None)]
+        resumed = runner.run(checked, env=env, check=True).json()
+        assert resumed["completed"][0]["resumed_bytes"] > 0

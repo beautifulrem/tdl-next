@@ -74,7 +74,12 @@ struct DownloadBatchShared {
     takeout: Option<Arc<TakeoutLease>>,
 }
 
-type BatchResult = (usize, String, Result<KernelDownloadResult, EngineError>);
+type BatchResult = (
+    usize,
+    usize,
+    String,
+    Result<KernelDownloadResult, EngineError>,
+);
 
 fn next_item(
     queues: &mut [VecDeque<(usize, CandidateItem)>; 2],
@@ -159,32 +164,54 @@ pub(super) async fn run_download_batch(
             dispatched[class] += 1;
             join_set.spawn(async move {
                 let res = run_download_item(batch_shared, item, item_cancel).await;
-                (class, item_key, res)
+                (class, idx, item_key, res)
             });
         }
 
         let Some(joined) = join_set.join_next().await else {
             break;
         };
-        if let Ok((class, ..)) = &joined {
-            dispatched[*class] -= 1;
+        if matches!(&joined, Ok((.., Err(EngineError::Canceled)))) {
+            return Err(cancel_batch(&batch_cancel, &mut join_set).await);
         }
-        match joined {
-            Ok((_, _, Ok(res))) => summary.completed.push(res),
-            Ok((_, _, Err(EngineError::Canceled))) => {
-                return Err(cancel_batch(&batch_cancel, &mut join_set).await);
-            }
-            Ok((_, key, Err(err))) => record_failure(summary, first_err, key, err),
-            Err(join_err) => record_failure(
-                summary,
-                first_err,
-                "task".to_string(),
-                EngineError::Protocol(format!("download failed for task: {join_err}")),
-            ),
-        }
+        finish_item(joined, &mut dispatched, summary, first_err);
     }
 
     Ok(())
+}
+
+fn finish_item(
+    joined: Result<BatchResult, tokio::task::JoinError>,
+    dispatched: &mut [usize; 2],
+    summary: &mut DownloadSummary,
+    first_err: &mut Option<EngineError>,
+) {
+    let (class, idx, key, result) = match joined {
+        Ok(item) => item,
+        Err(err) => {
+            record_failure(
+                summary,
+                first_err,
+                "task".into(),
+                EngineError::Protocol(format!("download failed for task: {err}")),
+            );
+            return;
+        }
+    };
+    dispatched[class] -= 1;
+    if let Some(receipt) = &mut summary.receipt {
+        receipt.outcomes.push(match &result {
+            Ok(item) => serde_json::json!({"plan_index": idx, "task_id": item.task_id}),
+            Err(error) => serde_json::json!({
+                "plan_index": idx, "source": key, "code": error.detail_code().unwrap_or("download_failed"),
+                "retryable": error.is_retryable()
+            }),
+        });
+    }
+    match result {
+        Ok(item) => summary.completed.push(item),
+        Err(err) => record_failure(summary, first_err, key, err),
+    }
 }
 
 async fn run_download_item(
@@ -222,7 +249,7 @@ async fn run_download_item(
         takeout: shared.takeout.clone(),
     };
     let result = engine
-        .run_download_with_rewrite(req, shared.rewrite.as_ref(), item_cancel)
+        .run_download_with_rewrite(req, shared.rewrite.as_ref(), item.reviewed, item_cancel)
         .await?;
     guard.completed(task_id).await;
     Ok(result)
@@ -237,7 +264,7 @@ async fn cancel_batch(
     batch_cancel.cancel();
     let mut result = EngineError::Canceled;
     while let Some(joined) = join_set.join_next().await {
-        if let Ok((_, _, Err(err @ EngineError::Storage(_)))) = joined {
+        if let Ok((.., Err(err @ EngineError::Storage(_)))) = joined {
             result = err;
         }
     }

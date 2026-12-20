@@ -55,7 +55,7 @@ pub(super) async fn run(
         )
         .await?
     } else {
-        run_with_inline_progress(app, output, sig_num, args.progress_jsonl, submit).await?
+        run_with_inline_progress(app, output, sig_num, args.progress_jsonl, false, submit).await?
     };
 
     if output.json || output.jsonl {

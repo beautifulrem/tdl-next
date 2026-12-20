@@ -313,7 +313,8 @@ impl EngineHandle {
         req: KernelDownloadRequest,
         cancel: CancelToken,
     ) -> Result<KernelDownloadResult, EngineError> {
-        self.run_download_with_rewrite(req, None, cancel).await
+        self.run_download_with_rewrite(req, None, None, cancel)
+            .await
     }
 
     /// Re-dispatches a persisted download with its original extension policy. Never opts into overwriting existing files.
@@ -352,7 +353,7 @@ impl EngineHandle {
         req.restart = false;
         req.overwrite = false;
         let batch = rewrite.then(crate::services::dl::BatchDestinations::default);
-        self.run_download_with_rewrite(req, batch.as_ref(), cancel)
+        self.run_download_with_rewrite(req, batch.as_ref(), None, cancel)
             .await
     }
 
@@ -360,6 +361,7 @@ impl EngineHandle {
         &self,
         req: KernelDownloadRequest,
         rewrite: Option<&crate::services::dl::BatchDestinations>,
+        reviewed: Option<Arc<crate::services::dl::ReviewedDestination>>,
         cancel: CancelToken,
     ) -> Result<KernelDownloadResult, EngineError> {
         if cancel.is_cancelled() || self.inner.root_cancel.is_cancelled() {
@@ -419,6 +421,8 @@ impl EngineHandle {
                 } else {
                     None
                 };
+                // Reserving a legacy partial can replace the entire path pair.
+                resolved_paths.reviewed = reviewed;
                 self.inner
                     .kernel
                     .execute_download(

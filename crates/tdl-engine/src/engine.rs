@@ -543,20 +543,22 @@ impl EngineHandle {
         Ok(())
     }
 
+    pub(crate) fn session_owner(&self) -> Option<i64> {
+        self.inner
+            .session_binding
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(|(owner, _)| *owner)
+    }
+
     /// Best-effort persistence of peers resolved into the backend session during this process.
     ///
     /// This never fails the caller: errors are logged and swallowed. It is intentionally skipped
     /// for namespaces without an authorized account record.
     pub async fn persist_resolved_peers(&self) {
         let ns = &self.inner.config.app.namespace;
-        let owner = self
-            .inner
-            .session_binding
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-            .and_then(|(owner, _)| *owner);
-        let Some(owner) = owner else {
+        let Some(owner) = self.session_owner() else {
             return;
         };
         let snapshot = match self.inner.backend.snapshot_session().await {

@@ -1,0 +1,171 @@
+//! Read-only download observations shared by dry runs and guarded execution.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+use tdl_core::TransferId;
+
+use super::{
+    CandidateItem, DownloadCandidates, DownloadOptions, DownloadSummary, destination_exists_error,
+};
+use crate::services::file_identity::FileIdentity;
+use crate::services::plan::{TransferPlan, fingerprint};
+use crate::{CancelToken, EngineError, EngineHandle};
+
+/// One planned download as `EngineHandle::preview_download` reports it, resolved without
+/// creating directories, touching transfer storage, or fetching media chunks.
+#[derive(Debug, serde::Serialize)]
+pub struct DownloadPreviewItem {
+    pub peer_kind: &'static str,
+    pub peer_id: i64,
+    pub message_id: i32,
+    pub media_id: String,
+    #[serde(serialize_with = "crate::services::serialize_path_display")]
+    pub destination: PathBuf,
+    pub total_bytes: Option<u64>,
+    pub destination_state: Option<String>,
+    pub path_id: TransferId,
+}
+
+impl DownloadCandidates {
+    /// Keep the resolved candidates for execution. Retrying the lookup after
+    /// validating the preview could fetch a different set of messages.
+    pub(super) async fn inspect(
+        mut self,
+        engine: &EngineHandle,
+        opts: &DownloadOptions,
+        mut summary: DownloadSummary,
+        cancel: &CancelToken,
+        output: Option<&mut Vec<DownloadPreviewItem>>,
+    ) -> Result<(Vec<CandidateItem>, DownloadSummary), EngineError> {
+        let overwrite = opts.overwrite;
+        let token = cancel.clone();
+        let skipped = std::mem::take(&mut self.skipped_items);
+        let (mut planned, items, mut summary) = tokio::task::spawn_blocking(move || {
+            let mut items = Vec::new();
+            let (planned, _) = self.plan(Some(&mut items), overwrite, &mut summary, &token)?;
+            Ok::<_, EngineError>((planned, items, summary))
+        })
+        .await
+        .map_err(|e| EngineError::Io(format!("preview task panicked: {e}")))??;
+        summary.plan = Some(summary.preview(engine, opts, &items, skipped));
+        if let Some(output) = output {
+            *output = items;
+        } else {
+            for (candidate, item) in planned.iter_mut().zip(items) {
+                candidate.reviewed = Some(Arc::new(ReviewedDestination {
+                    path: item.destination,
+                    state: item.destination_state,
+                }));
+            }
+        }
+        Ok((planned, summary))
+    }
+}
+
+impl DownloadSummary {
+    fn preview(
+        &self,
+        engine: &EngineHandle,
+        opts: &DownloadOptions,
+        items: &[DownloadPreviewItem],
+        skipped: Vec<Value>,
+    ) -> TransferPlan {
+        TransferPlan::new(
+            engine,
+            "download",
+            json!({
+                "dry_run_count": items.len(),
+                "dry_run_items": items,
+                "skipped_items": skipped,
+                "skipped_existing": self.skipped_existing,
+                "skipped_filtered": self.skipped_filtered,
+                "skipped_deleted": self.skipped_deleted,
+                "deleted_ids": self.deleted_ids,
+                "failed": self.failed.iter().map(|(source, error)| json!({ "source": source, "error": error })).collect::<Vec<_>>(),
+                "rewrite_ext": opts.rewrite_ext,
+                "skip_same": opts.skip_same,
+                "overwrite": opts.overwrite,
+                "restart": opts.restart,
+            }),
+        )
+    }
+}
+
+/// Only the exact file observed in the approved plan may be replaced.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ReviewedDestination {
+    path: PathBuf,
+    state: Option<String>,
+}
+
+impl ReviewedDestination {
+    pub(crate) fn verify_path(&self, resolved: &Path) -> Result<(), EngineError> {
+        if resolved != self.path {
+            return Err(EngineError::execution_change(json!({
+                "field": "destination", "expected": self.path.display().to_string(),
+                "actual": resolved.display().to_string()
+            })));
+        }
+        // Check again under the destination lock, before any media is fetched.
+        self.allow_overwrite(resolved).map(|_| ())
+    }
+
+    pub(crate) fn allow_overwrite(&self, target: &Path) -> Result<bool, EngineError> {
+        // Sniffing may change the extension. An alternate path was never
+        // inspected, so it can only be published with a no-replace rename.
+        let expected = self.state.as_ref().filter(|_| target == self.path);
+        let actual = destination_state(target)?;
+        if expected != actual.as_ref() {
+            return Err(EngineError::execution_change(json!({
+                "field": "destination_state", "destination": target.display().to_string(),
+                "expected": expected, "actual": actual
+            })));
+        }
+        Ok(expected.is_some())
+    }
+}
+
+fn destination_state(path: &Path) -> Result<Option<String>, EngineError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(fingerprint(FileIdentity::from_path(path, &meta)))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(EngineError::from_io_with_path(
+            path.display().to_string(),
+            e,
+        )),
+    }
+}
+
+impl CandidateItem {
+    pub(super) fn skipped(&self, existing: &Path) -> Result<Value, EngineError> {
+        Ok(json!({
+            "decision": "existing", "peer_kind": self.peer_kind,
+            "peer_id": self.peer_id, "message_id": self.msg_id,
+            "media_id": fingerprint(self.media.location.payload_id()),
+            "total_bytes": self.media.size,
+            "destination": self.final_path.display().to_string(),
+            "existing": existing.display().to_string(),
+            "destination_state": destination_state(existing)?,
+            "path_id": self.det_id,
+        }))
+    }
+
+    pub(super) fn preview(&self, overwrite: bool) -> Result<DownloadPreviewItem, EngineError> {
+        let state = destination_state(&self.final_path)?;
+        if state.is_some() && !overwrite {
+            return Err(destination_exists_error(&self.final_path));
+        }
+        Ok(DownloadPreviewItem {
+            peer_kind: self.peer_kind,
+            peer_id: self.peer_id,
+            message_id: self.msg_id,
+            media_id: fingerprint(self.media.location.payload_id()),
+            destination: self.final_path.clone(),
+            total_bytes: self.media.size,
+            destination_state: state,
+            path_id: self.det_id,
+        })
+    }
+}

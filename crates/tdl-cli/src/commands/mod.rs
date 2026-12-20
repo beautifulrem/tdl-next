@@ -101,6 +101,7 @@ pub(crate) async fn run_with_inline_progress<F, Fut, T>(
     output: OutputConfig,
     sig_num: Arc<AtomicI32>,
     progress_jsonl: bool,
+    checked: bool,
     op: F,
 ) -> Result<T, CliError>
 where
@@ -109,7 +110,12 @@ where
 {
     run_session(
         app,
-        BootstrapPreset::Transfer,
+        // Reconciliation can reset interrupted tasks before a failed preflight.
+        if checked {
+            BootstrapPreset::Preview
+        } else {
+            BootstrapPreset::Transfer
+        },
         sig_num,
         |engine, boot_app, cancel, sig| async move {
             let progress = InlineProgressTask::spawn(

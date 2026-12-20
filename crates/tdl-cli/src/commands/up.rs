@@ -65,6 +65,7 @@ pub(super) async fn run(
             output,
             sig_num,
             args.progress_jsonl,
+            false,
             |engine, _boot_app, cancel| async move {
                 Box::pin(engine.submit_upload(opts, cancel)).await
             },

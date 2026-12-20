@@ -11,6 +11,15 @@ pub enum EngineError {
     #[error("invalid engine input or configuration: {0}")]
     InvalidInput(String),
 
+    #[error("invalid expected plan: {0}")]
+    InvalidPlan(&'static str),
+
+    #[error("transfer plan changed during {phase}: {changes}")]
+    PlanChanged {
+        phase: &'static str,
+        changes: serde_json::Value,
+    },
+
     #[error("path safety violation: {0}")]
     UnsafePath(String),
 
@@ -59,6 +68,29 @@ pub enum EngineError {
 }
 
 impl EngineError {
+    /// Stable detail shared by process errors and individual transfer outcomes.
+    pub fn detail_code(&self) -> Option<&'static str> {
+        Some(match self {
+            Self::InvalidPlan(_) => "invalid_plan",
+            Self::PlanChanged { .. } => "plan_changed",
+            Self::NotFound(_) => "not_found",
+            Self::DiskFull { .. } => "disk_full",
+            Self::InvalidState(..) => "invalid_state",
+            Self::UnsafePath(_) => "unsafe_path",
+            Self::PermissionDenied(_) => "permission_denied",
+            Self::Canceled => "canceled",
+            Self::RateLimited { .. } => "rate_limited",
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn execution_change(change: serde_json::Value) -> Self {
+        Self::PlanChanged {
+            phase: "execution",
+            changes: serde_json::Value::Array(vec![change]),
+        }
+    }
+
     pub(crate) fn transfer_in_progress(id: TransferId) -> Self {
         Self::InvalidInput(format!(
             "task {id} already has an active transfer in progress"

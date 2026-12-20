@@ -13,6 +13,7 @@ import pytest
 from harness.mock_dc_client import FaultRule
 from helpers_cluster import authenticated_cluster, seed_file, sha256_file
 from helpers_media import non_part_files, part_files
+from helpers_pty import wait_for_cluster_rpc
 from helpers_state import tdln_db, wait_chunks_committed
 
 if TYPE_CHECKING:
@@ -64,6 +65,92 @@ def test_resume_refetches_only_the_corrupt_middle_chunk(
         assert receipt["completed"][0]["resumed_bytes"] == 2 * block
         assert cluster.state.rpc_names.count("upload.getFile") == 1
         assert not staged.exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires a directory symlink")
+def test_checked_queue_rejects_a_redirected_directory(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    root = sandbox.workdir
+    before, after, link = root / "before", root / "after", root / "target"
+    before.mkdir()
+    after.mkdir()
+    link.symlink_to(before, target_is_directory=True)
+    with authenticated_cluster(runner) as (cluster, env):
+        args = ["dl", "-d", str(link), "--limit", "1", "--json"]
+        for mid in (11, 12):
+            seed_file(cluster, file_id=49700 + mid, msg_id=mid, size=16384)
+            args.extend(["-u", f"https://t.me/c/2001/{mid}"])
+        plan = root / "queue.json"
+        plan.write_text(runner.run([*args, "--dry-run"], env=env, check=True).stdout)
+        cluster.clear_audit()
+        cluster.faults.inject_stall("upload.getFile", stall_seconds=1, times=1)
+        proc = runner.spawn([*args, "--expect-plan", str(plan)], env=env)
+        assert wait_for_cluster_rpc(cluster, "upload.getFile")
+        link.unlink()
+        link.symlink_to(after, target_is_directory=True)
+        summary = runner.collect(proc).assert_exit(1).json()
+        assert len(summary["completed"]) == 1 and not list(after.iterdir())
+        assert cluster.state.rpc_names.count("upload.getFile") == 1
+        assert summary["outcomes"][1]["code"] == "plan_changed"
+
+
+@pytest.mark.parametrize("rewrite", [False, True])
+@pytest.mark.parametrize("existing", [False, True])
+def test_checked_overwrite_only_replaces_the_reviewed_file(
+    runner: TdlRunner, sandbox: Sandbox, rewrite: bool, existing: bool
+) -> None:
+    out = sandbox.workdir / "out"
+    out.mkdir()
+    original = out / "file.bin"
+    target = out / ("file.png" if rewrite else "file.bin")
+    if existing:
+        original.write_bytes(b"reviewed")
+    args = [
+        "dl",
+        "-u",
+        "https://t.me/c/2001/11",
+        "-d",
+        str(out),
+        "--template",
+        "file.bin",
+        "--overwrite",
+        "--json",
+        "--json-errors",
+    ]
+    if rewrite:
+        args.append("--rewrite-ext")
+    with authenticated_cluster(runner) as (cluster, env):
+        _, digest = seed_file(
+            cluster,
+            file_id=19601,
+            size=65536,
+            seed=87,
+            magic_prefix=b"\x89PNG\r\n\x1a\n",
+        )
+        plan = sandbox.workdir / "plan.json"
+        plan.write_text(runner.run([*args, "--dry-run"], env=env, check=True).stdout)
+        cluster.clear_audit()
+        cluster.faults.inject_stall("upload.getFile", stall_seconds=1, times=1)
+        proc = runner.spawn([*args, "--expect-plan", str(plan)], env=env)
+        assert wait_for_cluster_rpc(cluster, "upload.getFile")
+        target.write_bytes(b"unreviewed")
+        result = runner.collect(proc).assert_exit(1)
+        error = json.loads(result.stderr.splitlines()[-1])
+        assert error["code"] == "plan_changed" and error["phase"] == "execution"
+        assert target.read_bytes() == b"unreviewed"
+        assert len(part_files(out)) == 1
+        # A fresh approval permits replacement of the exact path. The ordinary
+        # --overwrite path still supports replacing a sniffed rewrite target.
+        cluster.clear_audit()
+        if not rewrite:
+            plan.write_text(
+                runner.run([*args, "--dry-run"], env=env, check=True).stdout
+            )
+            args.extend(["--expect-plan", str(plan)])
+        runner.run(args, env=env, check=True)
+        assert sha256_file(target) == digest
+        assert "upload.getFile" not in cluster.state.rpc_names
 
 
 def test_rewrite_conflict_reuses_staging(runner: TdlRunner, sandbox: Sandbox) -> None:

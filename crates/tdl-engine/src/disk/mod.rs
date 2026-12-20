@@ -99,6 +99,22 @@ pub(crate) type RewriteTarget = (SafePath, crate::engine::ActiveDownloadPathsGua
 pub struct StagingPaths {
     pub part_path: SafePath,
     pub final_path: SafePath,
+    pub(crate) reviewed: Option<Arc<crate::services::dl::ReviewedDestination>>,
+}
+
+impl StagingPaths {
+    pub(crate) fn reverify(&self) -> Result<(), EngineError> {
+        self.final_path.reverify()?;
+        self.part_path.reverify()?;
+        Ok(())
+    }
+
+    pub(crate) fn overwrite_disabled(&self) -> String {
+        format!(
+            "destination '{}' already exists and overwrite is disabled",
+            self.final_path.as_path().display()
+        )
+    }
 }
 
 fn private_part_name(task_id: TransferId) -> String {
@@ -136,6 +152,7 @@ pub fn resolve_download_paths(
     Ok(StagingPaths {
         part_path,
         final_path,
+        reviewed: None,
     })
 }
 
