@@ -311,7 +311,9 @@ async fn group_remaining(
         ctx.delivery.skipped.extend(batch);
     }
     items.retain(|i| !i.receipt_required);
-    batches.extend(plan::take_previous_albums(engine, ctx, &mut items, cancel).await?);
+    batches.extend(delivered);
+    let earlier = plan::take_previous_albums(engine, ctx, &mut items, &batches, cancel).await?;
+    batches.extend(earlier);
     ctx.delivery
         .skipped
         .extend(items.extract_if(.., |i| i.cleanup_pending));
@@ -323,7 +325,6 @@ async fn group_remaining(
     for item in batches.iter_mut().flatten() {
         item.receipt_required = true;
     }
-    batches.extend(delivered);
     batches.extend(group_upload_batches(items, ctx.group));
     batches.sort_by(|a, b| a[0].file.path.cmp(&b[0].file.path));
     Ok(batches)

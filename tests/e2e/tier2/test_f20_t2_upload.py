@@ -489,6 +489,29 @@ def test_added_file_does_not_resend_a_confirmed_album_during_cleanup(
         assert len(cluster.state.sent_media) == 3
 
 
+def test_earlier_album_sharing_a_held_member_cannot_be_resent(
+    runner: TdlRunner,
+) -> None:
+    with authenticated_cluster(runner) as (cluster, env):
+        _, _, _, held = _interrupt_album(runner, env, "album")
+        confirmed, _ = write_media_file(held.with_name("c.bin"), 4096, seed=51)
+        args = ["up", "-p", "album", "--group", "--json"]
+        runner.run([*args, "--restart"], env=env, check=True)
+        # A second receipt now accounts for the entire first ten, including b.
+        batch = ["up", "-p", "album/b.bin", "--group", "--restart"]
+        for i in range(9):
+            name = f"bb{i}.bin"
+            write_media_file(held.with_name(name), 4096, seed=i)
+            batch.extend(["-p", f"album/{name}"])
+        runner.run(batch, env=env, check=True)
+        added, _ = write_media_file(held.with_name("d.bin"), 4096, seed=52)
+        for flags in (["--dry-run", "--plan"], []):
+            result = runner.run([*args, "--rm", "-c", "me", *flags], env=env)
+            assert "ambiguous" in result.assert_exit(2).stderr
+        assert len(cluster.state.sent_media) == 3
+        assert confirmed.exists() and added.exists() and held.exists()
+
+
 @pytest.mark.parametrize("group_first", [True, False])
 def test_retry_recognizes_filtered_deliveries_when_grouping_changes(
     runner: TdlRunner, group_first: bool

@@ -340,7 +340,7 @@ fn ambiguous_album(mode: BatchMode) -> EngineError {
 async fn album_candidates(
     engine: &EngineHandle,
     ctx: &UploadBatchCtx<'_>,
-    items: &[PreparedUploadItem],
+    items: &[&PreparedUploadItem],
     cancel: &CancelToken,
 ) -> Result<BTreeSet<Vec<usize>>, EngineError> {
     let metadata = |mut id: FileIdentity| {
@@ -389,23 +389,36 @@ pub(super) async fn take_previous_albums(
     engine: &EngineHandle,
     ctx: &UploadBatchCtx<'_>,
     items: &mut Vec<PreparedUploadItem>,
+    reserved: &[Vec<PreparedUploadItem>],
     cancel: &CancelToken,
 ) -> Result<Vec<Vec<PreparedUploadItem>>, EngineError> {
     let mut albums = Vec::new();
-    if items.len() < 2 || items.iter().all(|i| i.cleanup_pending) {
+    if items.iter().all(|i| i.cleanup_pending) {
         return Ok(albums);
     }
+    // A reserved member may be the only link to another album. Keep it in
+    // the lookup, but never schedule a second batch that claims it.
+    let all: Vec<_> = items
+        .iter()
+        .chain(reserved.iter().flatten())
+        .chain(&ctx.delivery.skipped)
+        .collect();
     let mut claimed = HashSet::new();
-    for indices in album_candidates(engine, ctx, items, cancel).await? {
-        let batch = indices.iter().map(|&i| items[i].clone()).collect();
+    for indices in album_candidates(engine, ctx, &all, cancel).await? {
+        if indices
+            .iter()
+            .all(|&i| i >= items.len() || all[i].cleanup_pending)
+        {
+            continue;
+        }
+        let batch = indices.iter().map(|&i| all[i].clone()).collect();
         let prior = plan_batch(engine, ctx, batch, BatchMode::Preview, cancel).await?;
         if prior.receipt.is_none() {
             continue;
         }
-        if prior
-            .files
+        if indices
             .iter()
-            .any(|i| !claimed.insert(i.file.path.clone()))
+            .any(|&i| i >= items.len() || !claimed.insert(all[i].file.path.clone()))
         {
             return Err(ambiguous_album(ctx.mode));
         }
