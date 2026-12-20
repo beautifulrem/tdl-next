@@ -112,8 +112,9 @@ def test_resume_refetches_only_the_corrupt_middle_chunk(
 
 
 @pytest.mark.parametrize("limit", [1, 2])
+@pytest.mark.parametrize("fail_write", [False, True])
 def test_checked_cancel_reports_published_downloads(
-    runner: TdlRunner, sandbox: Sandbox, limit: int
+    runner: TdlRunner, sandbox: Sandbox, limit: int, fail_write: bool
 ) -> None:
     with authenticated_cluster(runner) as (cluster, env):
         args = ["dl", "--limit", str(limit), "--delay", "20s"]
@@ -123,6 +124,12 @@ def test_checked_cancel_reports_published_downloads(
         plan = sandbox.workdir / "batch.json"
         preview = runner.run([*args, "--dry-run", "--json"], env=env, check=True)
         plan.write_text(preview.stdout)
+        if fail_write:
+            with closing(sqlite3.connect(tdln_db(sandbox))) as db:
+                db.execute(
+                    "CREATE TRIGGER block_completion BEFORE UPDATE OF state ON tasks "
+                    "WHEN NEW.state = 'completed' BEGIN SELECT RAISE(ABORT, 'write failed'); END"
+                )
         proc = runner.spawn(
             [*args, "--expect-plan", str(plan), "--progress-jsonl"], env=env
         )
@@ -132,12 +139,20 @@ def test_checked_cancel_reports_published_downloads(
         while not published.exists():
             assert proc.poll() is None and time.monotonic() < deadline
             time.sleep(0.02)
-        result = runner.collect(proc, sig=signal.SIGINT, timeout=15).assert_exit(130)
+        result = runner.collect(proc, sig=signal.SIGINT, timeout=15)
+        result.assert_exit(5 if fail_write else 130)
         item, receipt = result.jsonl()
         assert receipt["plan_id"] == preview.json()["plan_id"]
         assert receipt["completed"] == [item] and receipt["partial"]
-        assert receipt["outcomes"] == [{"plan_index": 0, "task_id": item["task_id"]}]
-        assert json.loads(result.stderr.splitlines()[-1])["category"] == "signal"
+        (outcome,) = receipt["outcomes"]
+        assert outcome["plan_index"] == 0 and outcome["task_id"] == item["task_id"]
+        error = json.loads(result.stderr.splitlines()[-1])
+        if fail_write:
+            assert (
+                error["category"] == "storage" and "write failed" in outcome["warning"]
+            )
+        else:
+            assert error["category"] == "signal" and "warning" not in outcome
         assert cluster.state.rpc_names.count("upload.getFile") == 1
 
 
