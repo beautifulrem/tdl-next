@@ -147,30 +147,38 @@ pub(crate) async fn finish_command<T>(
 pub(crate) async fn report_transfer<T: Send + 'static>(
     status: Result<(), CliError>,
     completed: Option<T>,
-    signal: Option<i32>,
+    checked: Option<(&CancelToken, &AtomicI32)>,
     report: impl FnOnce(Result<T, CliError>) -> Result<CliExit, CliError> + Send + 'static,
 ) -> Result<CliExit, CliError> {
     let result = match (status, completed) {
         (Ok(()), value) => Ok(value.expect("successful transfer")),
-        (Err(CliError::Signal(_)), Some(value)) if signal.is_some() => Ok(value),
+        (Err(CliError::Signal(_)), Some(value)) if checked.is_some() => Ok(value),
         (Err(error), _) => Err(error),
     };
-    let Some(signal) = signal else {
+    let Some((cancel, sig)) = checked else {
         return report(result);
     };
 
     // A full pipe must not keep the runtime alive after cancellation.
     // Tokio waits for its blocking pool on shutdown, so use a separate writer.
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    let _ = std::thread::Builder::new().spawn(move || {
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new().spawn(move || {
         let _ = tx.send(report(result));
-    });
-    if let Ok(Ok(Err(error))) = tokio::time::timeout(SIGNAL_SHUTDOWN_TIMEOUT, rx).await
-        && !error.is_silent()
-    {
-        return Err(error);
+    })?;
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => {
+            if let Ok(Ok(Err(error))) = tokio::time::timeout(SIGNAL_SHUTDOWN_TIMEOUT, rx).await
+                && !error.is_silent()
+            {
+                return Err(error);
+            }
+            Err(cancel_error(sig))
+        }
+        output = &mut rx => output.map_err(|_| CliError::General(
+            "receipt writer terminated unexpectedly".into()
+        ))?,
     }
-    Err(CliError::Signal(signal))
 }
 
 #[cfg(test)]
@@ -182,19 +190,32 @@ mod tests {
 
     #[tokio::test]
     async fn late_signal_preserves_completed_transfer_but_bounds_a_stalled_writer() {
-        let (release, wait) = std::sync::mpsc::channel::<()>();
-        let (seen, observed) = tokio::sync::oneshot::channel();
-        let start = Instant::now();
-        let result = report_transfer(Err(CliError::Signal(2)), Some(17), Some(2), move |value| {
-            let _ = seen.send(value?);
-            let _ = wait.recv_timeout(Duration::from_secs(4));
-            Ok(CliExit::Ok)
-        })
-        .await;
-        drop(release);
-        assert!(matches!(result, Err(CliError::Signal(2))));
-        assert_eq!(observed.await.expect("reported transfer"), 17);
-        assert!(start.elapsed() < SIGNAL_SHUTDOWN_TIMEOUT + Duration::from_secs(1));
+        for status in [Err(CliError::Signal(2)), Ok(())] {
+            let cancel = CancelToken::new();
+            if status.is_err() {
+                cancel.cancel();
+            }
+            let during_write = cancel.clone();
+            let (release, wait) = std::sync::mpsc::channel::<()>();
+            let (seen, observed) = tokio::sync::oneshot::channel();
+            let start = Instant::now();
+            let result = report_transfer(
+                status,
+                Some(17),
+                Some((&cancel, &AtomicI32::new(2))),
+                move |value| {
+                    let _ = seen.send(value?);
+                    during_write.cancel();
+                    let _ = wait.recv_timeout(Duration::from_secs(4));
+                    Ok(CliExit::Ok)
+                },
+            )
+            .await;
+            drop(release);
+            assert!(matches!(result, Err(CliError::Signal(2))));
+            assert_eq!(observed.await.expect("reported transfer"), 17);
+            assert!(start.elapsed() < SIGNAL_SHUTDOWN_TIMEOUT + Duration::from_secs(1));
+        }
     }
 
     #[tokio::test]

@@ -20,9 +20,7 @@ use std::sync::atomic::AtomicI32;
 use tdl_core::AppConfig;
 use tdl_engine::{CancelToken, EngineError, EngineHandle};
 
-use crate::cancel::{
-    OnCancel, finish_command, interrupted_signal, report_transfer, spawn_cancel_watcher,
-};
+use crate::cancel::{OnCancel, finish_command, report_transfer, spawn_cancel_watcher};
 use crate::cli::{AccountArgs, AccountCommands, Cli, Commands};
 use crate::config::{
     BootstrapPreset, bootstrap, build_app_config, build_app_config_with, storage_path_warning,
@@ -112,48 +110,44 @@ where
     Fut: Future<Output = Result<T, EngineError>>,
     T: Send + 'static,
 {
-    // Keep successes outside the session so a signal during progress flush or
-    // shutdown cannot discard a completed transfer's receipt.
-    let mut completed = None;
-    let slot = &mut completed;
-    let status = run_session(
-        app,
-        // Reconciliation can reset interrupted tasks before a failed preflight.
-        if checked {
-            BootstrapPreset::Preview
-        } else {
-            BootstrapPreset::Transfer
-        },
-        Arc::clone(&sig_num),
-        |engine, boot_app, cancel, sig| async move {
-            let progress = InlineProgressTask::spawn(
-                engine.clone(),
-                output,
-                InlineRenderOptions {
-                    color: output.color_stderr(),
-                    debug: boot_app.debug,
-                    disable_progress_ps: boot_app.disable_progress_ps,
-                },
-                progress_jsonl,
-            );
-            let work = op(engine, boot_app, cancel.clone());
-            let res = OnCancel::Drain
-                .run(&cancel, &sig, async move {
-                    *slot = Some(work.await?);
-                    Ok(())
-                })
-                .await;
-            progress.finish().await;
-            res
-        },
-    )
-    .await;
-    let signal = if checked {
-        interrupted_signal(&sig_num)
+    // Keep watching for signals until the final receipt has been flushed.
+    let cancel = CancelToken::new();
+    let (sig, _guard) = spawn_cancel_watcher(cancel.clone(), sig_num);
+    // Reconciliation can reset interrupted tasks before a failed preflight.
+    let preset = if checked {
+        BootstrapPreset::Preview
     } else {
-        None
+        BootstrapPreset::Transfer
     };
-    report_transfer(status, completed, signal, report).await
+    let boot = bootstrap(app, preset, &cancel, &sig).await?;
+    let progress = InlineProgressTask::spawn(
+        boot.engine.clone(),
+        output,
+        InlineRenderOptions {
+            color: output.color_stderr(),
+            debug: boot.app.debug,
+            disable_progress_ps: boot.app.disable_progress_ps,
+        },
+        progress_jsonl,
+    );
+    // Preserve a completed transfer across cancellation drain and shutdown.
+    let mut completed = None;
+    let work = op(boot.engine.clone(), boot.app.clone(), cancel.clone());
+    let res = OnCancel::Drain
+        .run(&cancel, &sig, async {
+            completed = Some(work.await?);
+            Ok(())
+        })
+        .await;
+    progress.finish().await;
+    let status = finish_command(boot.shutdown(), &cancel, &sig, res).await;
+    report_transfer(
+        status,
+        completed,
+        checked.then_some((&cancel, &sig)),
+        report,
+    )
+    .await
 }
 
 /// Top-level async dispatcher for parsed `Cli` commands. A command that may end with an
