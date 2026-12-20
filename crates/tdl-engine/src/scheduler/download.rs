@@ -131,9 +131,21 @@ impl TransferKernel {
                     )
                     .await
                 {
-                    return Err(self
+                    let source = self
                         .fail_task_and_emit(&mut task, err, &claim_tracker)
-                        .await);
+                        .await;
+                    if paths.reviewed.is_some() {
+                        // Publication succeeded. Keep the failed row for reconciliation
+                        // and return the exact published name, including extension rewrites.
+                        return Err(EngineError::PartialDownload {
+                            source: Box::new(source),
+                            summary: Box::new(crate::DownloadSummary {
+                                completed: vec![finalized.result],
+                                ..Default::default()
+                            }),
+                        });
+                    }
+                    return Err(source);
                 }
                 claim_tracker.mark_settled(TransferState::Completed);
                 self.pool

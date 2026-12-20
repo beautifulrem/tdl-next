@@ -208,6 +208,20 @@ fn finish_item(
         .expect("every spawned download is registered");
     dispatched[class] -= 1;
     if let Some(receipt) = &mut summary.receipt {
+        if let Err(EngineError::PartialDownload {
+            source,
+            summary: published,
+        }) = result
+        {
+            for item in published.completed {
+                receipt.outcomes.push(serde_json::json!({
+                    "plan_index": idx, "task_id": item.task_id, "warning": source.to_string()
+                }));
+                summary.completed.push(item);
+            }
+            summary.plan_error.get_or_insert(*source);
+            return;
+        }
         receipt.outcomes.push(match &result {
             Ok(item) => serde_json::json!({"plan_index": idx, "task_id": item.task_id}),
             Err(error) => {

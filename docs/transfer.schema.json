@@ -177,6 +177,7 @@
             "then": { "required": ["phase", "changes"] },
             "properties": {
               "plan_index": { "$ref": "#/$defs/count" },
+              "warning": { "type": "string" },
               "phase": { "const": "execution" },
               "changes": { "$ref": "#/$defs/event/properties/changes" },
               "task_id": { "type": "string" },

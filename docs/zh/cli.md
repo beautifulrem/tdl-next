@@ -373,7 +373,7 @@ tdln dl -f out.json -d ./media --continue --skip-same --expect-plan plan.json --
 - `preflight` 表示预检未通过，尚未启动传输、发送消息或删除文件。请重新预览并核对。
 - `execution` 表示运行时复查发现变化。已完成的操作不会自动回滚，重试前应先核对实际发送和传输结果。
 
-带计划的下载部分完成时，回执会标记 `partial: true`。可从 `completed` 和 `outcomes` 核对已写入的文件和逐项错误。如果取消操作在关闭超时前完成，已有文件写入的批次会输出回执，并保留信号退出码。尚未启动的项目没有对应的结果。带计划的上传在确认送达或删除文件后失败时，JSON 汇总会标记 `partial: true`，列出已记录的发送结果和已删除的文件，命令仍以原错误退出。送达确认丢失、进程中断或转发失败时可能没有回执。重试前请到目标聊天核对消息 ID，尤其不要在未核对时用 `--restart` 重发。
+带计划的下载部分完成时，回执会标记 `partial: true`。可从 `completed` 和 `outcomes` 核对已写入的文件和逐项错误。如果文件已落盘但完成状态保存失败，对应结果会保留 `task_id` 并给出 `warning`。重试前请核对目标文件。如果取消操作在关闭超时前完成，已有文件写入的批次会输出回执，并保留信号退出码。尚未启动的项目没有对应的结果。带计划的上传在确认送达或删除文件后失败时，JSON 汇总会标记 `partial: true`，列出已记录的发送结果和已删除的文件，命令仍以原错误退出。送达确认丢失、进程中断或转发失败时可能没有回执。重试前请到目标聊天核对消息 ID，尤其不要在未核对时用 `--restart` 重发。
 
 通过 `tdln schema dl --json`（也支持 `up` 和 `fwd`）读取 `cli.plan_version`、`cli.receipt_version` 和 `cli.transfer_schema`（[JSON Schema](../transfer.schema.json)）。校验执行的汇总回执带有与预览一致的 `plan_id`。用 `outcomes[].plan_index` 关联 `dry_run_items`，再用任务 ID 对照进度事件。转发下标指向一个发送单元，可能包含整个相册。本地中转的克隆还会给出下载和上传两段任务 ID。未使用 `--expect-plan` 的执行保留原有回执格式。
 

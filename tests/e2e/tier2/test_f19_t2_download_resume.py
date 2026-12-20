@@ -24,8 +24,9 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.tier2
 
 
+@pytest.mark.parametrize("stored", ["failed", "running"])
 def test_checked_reconciliation_finishes_a_published_file_without_resuming(
-    runner: TdlRunner, sandbox: Sandbox
+    runner: TdlRunner, sandbox: Sandbox, stored: str
 ) -> None:
     with authenticated_cluster(runner) as (cluster, env):
         _, digest = seed_file(cluster, file_id=19604, size=65536)
@@ -33,13 +34,26 @@ def test_checked_reconciliation_finishes_a_published_file_without_resuming(
         plan = sandbox.workdir / "plan.json"
         plan.write_text(runner.run([*args, "--dry-run"], env=env, check=True).stdout)
         with closing(sqlite3.connect(tdln_db(sandbox))) as db:
+            blocked = "'completed','failed'" if stored == "running" else "'completed'"
             db.execute(
                 "CREATE TRIGGER block_completion BEFORE UPDATE OF state ON tasks "
-                "WHEN NEW.state = 'completed' BEGIN SELECT RAISE(ABORT, 'interrupted'); END"
+                f"WHEN NEW.state IN ({blocked}) BEGIN SELECT RAISE(ABORT, 'interrupted'); END"
             )
-            runner.run([*args, "--expect-plan", str(plan)], env=env).assert_exit(5)
-            ((state, dest),) = db.execute("SELECT state, destination FROM tasks")
-            assert state == "failed" and sha256_file(Path(dest)) == digest
+            receipt = (
+                runner.run([*args, "--expect-plan", str(plan)], env=env)
+                .assert_exit(5)
+                .json()
+            )
+            ((task_id, state, dest),) = db.execute(
+                "SELECT id, state, destination FROM tasks"
+            )
+            assert state == stored and sha256_file(Path(dest)) == digest
+            assert receipt["partial"] and not receipt["failed"]
+            (item,) = receipt["completed"]
+            (outcome,) = receipt["outcomes"]
+            assert item["task_id"] == outcome["task_id"] == str(task_id)
+            assert item["destination"] == dest and outcome["plan_index"] == 0
+            assert "interrupted" in outcome["warning"]
             db.execute("DROP TRIGGER block_completion")
             upload = ["up", "-p", dest, "--json"]
             plan.write_text(

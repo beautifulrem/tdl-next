@@ -85,7 +85,7 @@ pub(crate) use preview::ReviewedDestination;
 pub struct DownloadSummary {
     pub plan: Option<TransferPlan>,
     pub receipt: Option<PlanReceipt>,
-    /// First refusal for the final diagnostic. Each refused item also carries its own details.
+    /// First checked execution error. The receipt records each affected item.
     pub plan_error: Option<EngineError>,
     pub takeout_warning: Option<&'static str>,
     pub completed: Vec<KernelDownloadResult>,
