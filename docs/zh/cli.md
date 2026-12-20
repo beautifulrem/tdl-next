@@ -366,7 +366,7 @@ tdln dl -f out.json -d ./media --continue --skip-same --expect-plan plan.json --
 
 恢复预览和回执会区分先前的删除和本次的 `removed_files`。如果上次已在私有目录核实并删除文件，但清理日志尚未清除，原路径会列在 `previously_removed_files` 中。如果源文件消失或被替换，且没有经过核实的暂存副本，请单独核对 `unconfirmed_removals` 中的原路径。
 
-如果替换文件刚移入私有目录就发生中断，请核对新计划的 `restorations`。其中每个暂存路径都对应一个原路径。执行时会重新校验替换文件的内容，只有原路径空闲时才会放回。回执会把已恢复的文件与已删除的文件分开列出。
+如果替换文件刚移入私有目录就发生中断，请核对新计划的 `restorations`。其中每个暂存路径都对应一个原路径。执行时会重新校验替换文件的内容，只有原路径空闲时才会放回。如果文件已恢复但记录还没清除，下次预览和回执会在 `previously_restored_files` 中列出已恢复的路径。如果两个路径都存在，只有确认它们指向同一个已恢复文件后，才会移除私有目录里的硬链接。
 
 使用 `--json-errors` 时，无效、版本不支持或包含失败项的计划返回 `invalid_plan`（退出码 2）。计划变化返回 `plan_changed`（退出码 1，`retryable: false`），`changes` 列出字段及从 0 开始的下标。每个数组最多展示 32 处差异，其余数量记为 `omitted`。重试前请检查 `phase`。
 

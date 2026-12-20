@@ -37,6 +37,8 @@ struct UpSummaryJson {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     previously_removed_files: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    previously_restored_files: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     unconfirmed_removals: Vec<String>,
     #[serde(flatten)]
     receipt: Option<PlanReceipt>,
@@ -110,6 +112,7 @@ fn render_upload(
             cleanup_sources: summary.cleanup_sources,
             restorations: summary.restorations,
             previously_removed_files: summary.previously_removed_files,
+            previously_restored_files: summary.previously_restored_files,
             unconfirmed_removals: summary.unconfirmed_removals,
             receipt: summary.receipt,
             uploaded: summary
@@ -156,6 +159,9 @@ fn render_upload(
                 }),
                 nonzero(summary.previously_removed_files.len(), |n| {
                     format!("{} removed earlier", count(n, "file"))
+                }),
+                nonzero(summary.previously_restored_files.len(), |n| {
+                    format!("{} restored earlier", count(n, "file"))
                 }),
                 nonzero(summary.unconfirmed_removals.len(), |n| {
                     format!("{} unconfirmed", count(n, "removal"))

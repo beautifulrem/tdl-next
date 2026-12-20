@@ -364,7 +364,7 @@ For the same chat and topic, a new upload skips delivered files awaiting checked
 
 Recovery previews and receipts distinguish earlier deletions from this run's `removed_files`. A file verified in private storage and deleted before the journal was cleared appears under `previously_removed_files`. If the source disappeared or changed without a verified staged copy, check `unconfirmed_removals` separately. Both lists use the original upload paths.
 
-If a replacement reached private storage just before an interruption, review `restorations` in the new plan. It maps each staged file to its original path. Execution rechecks the replacement contents and restores it only if the original name is vacant. The receipt lists completed restorations separately from deletions.
+If a replacement reached private storage just before an interruption, review `restorations` in the new plan. It maps each staged file to its original path. Execution rechecks the replacement contents and restores it only if the original name is vacant. If restoration finished before the journal was cleared, the next preview and receipt list the restored paths under `previously_restored_files`. If both names remain, cleanup removes the private link only after verifying that they refer to the same restored file.
 
 With `--json-errors`, an invalid, unsupported or failed preview returns `invalid_plan` (exit 2). A mismatch returns `plan_changed` (exit 1, `retryable: false`) with `changes` keyed by field and zero-based index. Each array reports up to 32 differences and an `omitted` count for the rest. Check `phase` before retrying.
 

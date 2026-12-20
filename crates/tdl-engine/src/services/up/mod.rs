@@ -68,6 +68,8 @@ pub struct UploadSummary {
     pub restorations: BTreeMap<String, String>,
     /// Verified deletions by an earlier interrupted cleanup.
     pub previously_removed_files: Vec<String>,
+    /// Replacements restored before an earlier cleanup was acknowledged.
+    pub previously_restored_files: Vec<String>,
     /// Original inputs no longer identifiable when resuming a recorded cleanup.
     pub unconfirmed_removals: Vec<String>,
 }
@@ -259,6 +261,7 @@ impl UploadSummary {
                     && self.removed_files.is_empty()
                     && self.restorations.is_empty()
                     && self.previously_removed_files.is_empty()
+                    && self.previously_restored_files.is_empty()
                     && self.unconfirmed_removals.is_empty() =>
             {
                 Err(error)
@@ -290,6 +293,9 @@ impl UploadSummary {
         }
         if !self.previously_removed_files.is_empty() {
             listing["previously_removed_files"] = json!(self.previously_removed_files);
+        }
+        if !self.previously_restored_files.is_empty() {
+            listing["previously_restored_files"] = json!(self.previously_restored_files);
         }
         if !self.unconfirmed_removals.is_empty() {
             listing["unconfirmed_removals"] = json!(self.unconfirmed_removals);

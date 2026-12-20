@@ -4,6 +4,7 @@ use super::{
     JOURNAL_PREFIX, Journal, Recovery, RemovalOutcome, acquire_lock, entry_metadata,
     recovery_action, remove_quarantined, restore_into, restore_parent,
 };
+use crate::services::file_identity::FileIdentity;
 use crate::services::plan::fingerprint;
 use crate::services::up::{BatchMode, UploadOptions, UploadPreview, UploadSummary};
 use crate::{CancelToken, EngineError, EngineHandle};
@@ -113,6 +114,14 @@ pub(in crate::services::up) fn prefix(
 }
 
 impl Journal {
+    async fn save(&self, engine: &EngineHandle, key: &str) -> Result<(), EngineError> {
+        engine
+            .storage()
+            .save_app_metadata(key, &self.encode()?, tdl_core::now_unix_ms())
+            .await?;
+        Ok(())
+    }
+
     // Once verified, the only operation on this private name is unlink.
     // A missing private file then proves the previous removal even if the
     // process stopped before acknowledging it or the source was replaced.
@@ -124,10 +133,8 @@ impl Journal {
     ) -> Result<(), EngineError> {
         if !self.verified {
             self.verified = true;
-            engine
-                .storage()
-                .save_app_metadata(key, &self.encode()?, tdl_core::now_unix_ms())
-                .await?;
+            self.restoring = None;
+            self.save(engine, key).await?;
         }
         tokio::task::spawn_blocking(move || remove_quarantined(&quarantine))
             .await
@@ -146,15 +153,50 @@ impl Journal {
         if self.verified && entry_metadata(quarantine)?.is_none() {
             return Ok(Recovery::PreviouslyRemoved);
         }
+        if let Some(action) = restored_source(self.restoring, source, quarantine, cancel)? {
+            return Ok(action);
+        }
         let action = recovery_action(source, quarantine, &self.identity, Some(cancel))?;
         if self.verified && action != Recovery::Quarantined {
-            return Err(EngineError::UnsafePath(format!(
-                "changed upload quarantine '{}', manual recovery required",
-                quarantine.display()
-            )));
+            return Err(changed_quarantine(quarantine));
         }
         Ok(action)
     }
+}
+
+// A successful rename leaves only the source. The no-replace fallback can
+// also leave both names if interrupted between hard_link and remove_file.
+fn restored_source(
+    restoring: Option<FileIdentity>,
+    source: &Path,
+    quarantine: &Path,
+    cancel: &CancelToken,
+) -> Result<Option<Recovery>, EngineError> {
+    let Some(identity) = restoring else {
+        return Ok(None);
+    };
+    let Some(meta) = entry_metadata(source)?.filter(|m| m.is_file()) else {
+        return Ok(None);
+    };
+    if !identity.matches(source, &meta, Some(cancel))? {
+        return Ok(None);
+    }
+    let staged = entry_metadata(quarantine)?;
+    if let Some(meta) = &staged
+        && !identity.same_file(quarantine, meta)
+    {
+        return Err(changed_quarantine(quarantine));
+    }
+    Ok(Some(Recovery::PreviouslyRestored {
+        linked: staged.is_some(),
+    }))
+}
+
+fn changed_quarantine(path: &Path) -> EngineError {
+    EngineError::UnsafePath(format!(
+        "changed upload quarantine '{}', manual recovery required",
+        path.display()
+    ))
 }
 
 pub(super) fn removal_changed(source: &Path) -> EngineError {
@@ -217,10 +259,12 @@ impl Entry {
             .clone()
             .unwrap_or_else(|| self.source.display().to_string());
         let Some(path) = self.removal() else {
-            if self.action == Recovery::PreviouslyRemoved {
-                summary.previously_removed_files.push(original);
-            } else {
-                summary.unconfirmed_removals.push(original);
+            match self.action {
+                Recovery::PreviouslyRemoved => summary.previously_removed_files.push(original),
+                Recovery::PreviouslyRestored { .. } => summary
+                    .previously_restored_files
+                    .push(self.source.display().to_string()),
+                _ => summary.unconfirmed_removals.push(original),
             }
             return None;
         };
@@ -253,6 +297,27 @@ impl Entry {
             return Err(removal_changed(&self.source));
         }
         Ok(self)
+    }
+
+    async fn commit(
+        mut self,
+        engine: &EngineHandle,
+        cancel: &CancelToken,
+    ) -> Result<Self, EngineError> {
+        if let Recovery::Restore(identity) = self.action {
+            self.journal.restoring = Some(identity);
+            self.journal.save(engine, &self.key).await?;
+        }
+        let token = cancel.clone();
+        let mut done = tokio::task::spawn_blocking(move || self.finish(&token))
+            .await
+            .map_err(|e| EngineError::Io(e.to_string()))??;
+        if done.removal().is_some() {
+            done.journal
+                .unlink_verified(engine, &done.key, done.quarantine.clone())
+                .await?;
+        }
+        Ok(done)
     }
 }
 
@@ -335,15 +400,7 @@ async fn finish(
         ));
     }
     for entry in pending {
-        let token = cancel.clone();
-        let mut done = tokio::task::spawn_blocking(move || entry.finish(&token))
-            .await
-            .map_err(|e| EngineError::Io(e.to_string()))??;
-        if done.removal().is_some() {
-            done.journal
-                .unlink_verified(engine, &done.key, done.quarantine.clone())
-                .await?;
-        }
+        let done = entry.commit(engine, cancel).await?;
         let path = done.record(summary);
         summary.removed_files.extend(path);
         engine.storage().delete_app_metadata(&done.key).await?;

@@ -133,8 +133,9 @@ def _stage_pending(conn: sqlite3.Connection, source: Path) -> Path:
     return source.rename(slot.split(":", 1)[1])
 
 
+@pytest.mark.parametrize("linked", [False, True])
 def test_checked_cleanup_restores_only_the_reviewed_replacement(
-    runner: TdlRunner, sandbox: Sandbox
+    runner: TdlRunner, sandbox: Sandbox, linked: bool
 ) -> None:
     with authenticated_cluster(runner) as (cluster, env):
         preview, checked, saved, source = _interrupt_album(runner, env, "album")
@@ -154,9 +155,34 @@ def test_checked_cleanup_restores_only_the_reviewed_replacement(
         runner.run(checked, env=env).assert_exit(5)
         assert source.read_bytes() == b"keep" and staged.read_bytes() == b"REPLACEMENT"
         source.rename(source.with_suffix(".saved"))
-        done = runner.run(checked, env=env, check=True).json()
+        with closing(sqlite3.connect(tdln_db(sandbox))) as db:
+            db.execute(
+                "CREATE TRIGGER stop_restore BEFORE DELETE ON app_metadata "
+                "WHEN OLD.key GLOB 'upload_rm_recovery:checked:*' "
+                "AND json_extract(OLD.value_json, '$.source') LIKE '%b.bin' "
+                "BEGIN SELECT RAISE(ABORT, 'restore acknowledgement failed'); END"
+            )
+            done = runner.run(checked, env=env).assert_exit(5).json()
+            db.execute("DROP TRIGGER stop_restore")
+        assert done["partial"]
         assert done["restorations"] == retry.json()["restorations"]
         assert not done["removed_files"] and not done["uploaded"]
+        assert not staged.exists() and source.read_bytes() == b"REPLACEMENT"
+        if linked:
+            # Identical bytes in an unrelated file do not prove a hard link.
+            staged.write_bytes(source.read_bytes())
+            runner.run(preview, env=env).assert_exit(5)
+            assert staged.read_bytes() == source.read_bytes() == b"REPLACEMENT"
+            staged.unlink()
+            # A stop between the fallback link and unlink leaves both names.
+            os.link(source, staged)
+        again = runner.run(preview, env=env, check=True)
+        assert again.json()["previously_restored_files"] == [str(source.resolve())]
+        assert not again.json()["would_remove_files"] and staged.exists() == linked
+        saved.write_text(again.stdout)
+        receipt = runner.run(checked, env=env, check=True).json()
+        assert receipt["previously_restored_files"] == [str(source.resolve())]
+        assert not receipt["removed_files"] and "unconfirmed_removals" not in receipt
         assert not staged.exists() and source.read_bytes() == b"REPLACEMENT"
         assert len(cluster.state.sent_media) == 1
 

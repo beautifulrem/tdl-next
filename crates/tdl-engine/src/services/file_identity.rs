@@ -50,6 +50,10 @@ impl FileIdentity {
         }
     }
 
+    pub(super) fn same_file(&self, path: &Path, meta: &std::fs::Metadata) -> bool {
+        meta.is_file() && self.os.is_some() && self.os == Self::from_path(path, meta).os
+    }
+
     /// The upload receipt key predates content digests. Keep its field order
     /// stable so a retry can find confirmations written by earlier releases.
     pub(super) fn hash_metadata(&self, hasher: &mut Sha256) {

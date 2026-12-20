@@ -107,6 +107,8 @@ pub(super) struct Journal {
     identity: FileIdentity,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    restoring: Option<FileIdentity>,
 }
 
 impl Journal {
@@ -143,6 +145,7 @@ impl Journal {
 enum Recovery {
     Quarantined,
     PreviouslyRemoved,
+    PreviouslyRestored { linked: bool },
     Restore(FileIdentity),
     Source { placeholder: bool, matched: bool },
 }
@@ -251,6 +254,7 @@ pub(super) async fn remove_batch(
             },
             identity: file.identity,
             verified: false,
+            restoring: None,
         };
         let key = format!("{}{id}", prefix.unwrap_or(JOURNAL_PREFIX));
         entries.push((key.clone(), journal.encode()?));
@@ -467,6 +471,14 @@ impl Recovery {
     ) -> Result<RemovalOutcome, EngineError> {
         match self {
             Self::PreviouslyRemoved => Ok(RemovalOutcome::Missing),
+            Self::PreviouslyRestored { linked } => {
+                if linked {
+                    // The original name already points at the restored file.
+                    // Unlink only the private alias, without changing permissions.
+                    std::fs::remove_file(quarantine)?;
+                }
+                Ok(RemovalOutcome::Restored)
+            }
             Self::Quarantined if checked.is_some() => Ok(RemovalOutcome::Staged),
             Self::Quarantined => remove_quarantined(quarantine).map(|()| RemovalOutcome::Removed),
             Self::Restore(_) => {

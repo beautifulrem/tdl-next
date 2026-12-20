@@ -122,6 +122,7 @@
             "cleanup_sources": { "$ref": "#/$defs/cleanupSources" },
             "restorations": { "$ref": "#/$defs/cleanupSources" },
             "previously_removed_files": { "$ref": "#/$defs/paths" },
+            "previously_restored_files": { "$ref": "#/$defs/paths" },
             "unconfirmed_removals": { "$ref": "#/$defs/paths" },
             "remove_requested": { "type": "boolean" },
             "would_remove_count": { "$ref": "#/$defs/count" },
@@ -220,6 +221,7 @@
             "cleanup_sources": { "$ref": "#/$defs/cleanupSources" },
             "restorations": { "$ref": "#/$defs/cleanupSources" },
             "previously_removed_files": { "$ref": "#/$defs/paths" },
+            "previously_restored_files": { "$ref": "#/$defs/paths" },
             "unconfirmed_removals": { "$ref": "#/$defs/paths" },
             "outcomes": { "items": { "required": ["task_id", "thumb_task_id", "sent_message_id"] } }
           }
