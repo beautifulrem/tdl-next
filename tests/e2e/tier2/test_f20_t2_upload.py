@@ -306,6 +306,52 @@ def test_checked_cleanup_recovery_is_scoped_and_never_resends(
             assert remaining == [preserved.parent.resolve()] * 2
 
 
+@pytest.mark.parametrize("pending_size", [None, 2, 1])
+def test_pending_cleanup_cannot_hide_an_album_restart(
+    runner: TdlRunner, sandbox: Sandbox, pending_size: int | None
+) -> None:
+    with authenticated_cluster(runner) as (cluster, env):
+        _, _, _, held = _interrupt_album(runner, env, "album")
+        new, _ = write_media_file(held.with_name("c.bin"), 4096, seed=45)
+        if pending_size == 1:
+            # Filtering the held member shifts the last file into the first ten.
+            for i in range(9):
+                write_media_file(held.with_name(f"d{i}.bin"), 4096, seed=i)
+        args = ["up", "-p", "album", "--group", "--json"]
+        preview = [*args, "--dry-run", "--plan"]
+        saved = sandbox.workdir / "retry.json"
+        saved.write_text(runner.run(preview, env=env, check=True).stdout)
+        with closing(sqlite3.connect(tdln_db(sandbox))) as db:
+            if pending_size:
+                db.execute(
+                    "CREATE TRIGGER stop BEFORE UPDATE ON app_metadata "
+                    "WHEN NEW.key GLOB 'upload_idem:*' "
+                    "AND json_extract(NEW.value_json, '$.completed') = 1 "
+                    f"AND json_array_length(NEW.value_json, '$.sent_message_ids') = {pending_size} "
+                    "BEGIN SELECT RAISE(ABORT, 'confirmation lost'); END"
+                )
+            runner.run([*args, "--restart"], env=env).assert_exit(
+                5 if pending_size else 0
+            )
+            db.execute("DROP TRIGGER IF EXISTS stop")
+        if pending_size == 1:
+            new.write_bytes(b"first album changed")
+        sent = len(cluster.state.sent_media)
+        assert sent == (3 if pending_size == 1 else 2)
+        cluster.clear_audit()
+        runner.run([*args, "--expect-plan", str(saved)], env=env).assert_exit(
+            4 if pending_size else 1
+        )
+        for retry in (args, preview):
+            result = runner.run(retry, env=env)
+            if pending_size:
+                assert "--restart" in result.assert_exit(4).stderr
+            else:
+                assert result.assert_ok().json()["skipped_idempotent"] == 2
+        assert held.exists() and new.exists() and len(cluster.state.sent_media) == sent
+        assert not any(rpc.startswith("upload.") for rpc in cluster.state.rpc_names)
+
+
 @pytest.mark.parametrize("change", ["replace", "shared"])
 def test_pending_delivery_tracks_the_uploaded_thumbnail(
     runner: TdlRunner, sandbox: Sandbox, change: str

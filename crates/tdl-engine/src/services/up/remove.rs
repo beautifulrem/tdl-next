@@ -1,6 +1,6 @@
 pub(super) mod checked;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use cap_std::fs::Dir;
@@ -47,16 +47,14 @@ impl DeliveryScope {
         }
     }
 
-    // Exclude confirmed files before grouping. The remaining album must use
-    // the same receipt key on both sides of the outstanding cleanup.
-    pub(super) fn exclude_delivered(
-        &mut self,
-        items: Vec<PreparedUploadItem>,
+    pub(super) fn delivered(
+        &self,
+        items: &mut [PreparedUploadItem],
         entries: Vec<PendingSource>,
         cancel: &CancelToken,
-    ) -> Result<Vec<PreparedUploadItem>, EngineError> {
+    ) -> Result<HashSet<PathBuf>, EngineError> {
         if entries.is_empty() {
-            return Ok(items);
+            return Ok(HashSet::new());
         }
         let mut pending = HashMap::<_, Vec<_>>::new();
         for (path, record) in entries {
@@ -68,8 +66,8 @@ impl DeliveryScope {
                 pending.entry(path).or_default().push(record);
             }
         }
-        let mut eligible = Vec::new();
-        for mut item in items {
+        let mut delivered = HashSet::new();
+        for item in items {
             if let Some(records) = pending.get(&item.file.canon_path) {
                 item.fingerprint(cancel, None, false)?;
                 let mut matching = records.iter().filter(|r| r.identity == item.file.identity);
@@ -83,13 +81,11 @@ impl DeliveryScope {
                 // Never suppress a new or modified thumbnail.
                 let thumb = item.thumb_digest();
                 if matching.any(|r| thumb.is_none() || r.thumb_digest == thumb) {
-                    self.skipped.push(item);
-                    continue;
+                    delivered.insert(item.file.canon_path.clone());
                 }
             }
-            eligible.push(item);
         }
-        Ok(eligible)
+        Ok(delivered)
     }
 }
 

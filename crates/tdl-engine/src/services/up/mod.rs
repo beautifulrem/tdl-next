@@ -3,7 +3,7 @@ mod discover;
 mod plan;
 mod remove;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -173,23 +173,24 @@ pub(crate) async fn submit_upload(
         return Err(EngineError::Canceled);
     }
     let photo = opts.photo;
-    let mut delivery = DeliveryScope::new(engine, &target_peer, topic_id);
+    let delivery = DeliveryScope::new(engine, &target_peer, topic_id);
     let token = cancel.clone();
-    let (prepared, delivery) = tokio::task::spawn_blocking(move || {
+    let (prepared, delivery, held) = tokio::task::spawn_blocking(move || {
         let mut items = discovered
             .into_iter()
             .map(|file| prepare_upload_item(file, photo))
             .collect::<Result<Vec<_>, _>>()?;
-        if !opts.restart {
-            items = delivery.exclude_delivered(items, pending, &token)?;
-        }
-        Ok::<_, EngineError>((items, delivery))
+        let held = if opts.restart {
+            HashSet::new()
+        } else {
+            delivery.delivered(&mut items, pending, &token)?
+        };
+        Ok::<_, EngineError>((items, delivery, held))
     })
     .await
     .map_err(|e| EngineError::Io(format!("upload item preparation task panicked: {e}")))??;
 
-    let batches = group_upload_batches(prepared, opts.group);
-    let batch_ctx = UploadBatchCtx {
+    let mut batch_ctx = UploadBatchCtx {
         mode,
         removal_prefix: removal_prefix.as_deref(),
         delivery,
@@ -203,6 +204,8 @@ pub(crate) async fn submit_upload(
         restart: opts.restart,
     };
 
+    let batches =
+        group_remaining(engine, &mut batch_ctx, prepared, held, opts.group, &cancel).await?;
     run_batches(
         engine,
         batch_ctx,
@@ -212,6 +215,50 @@ pub(crate) async fn submit_upload(
         &cancel,
     )
     .await
+}
+
+async fn group_remaining(
+    engine: &EngineHandle,
+    ctx: &mut UploadBatchCtx<'_>,
+    items: Vec<PreparedUploadItem>,
+    held: HashSet<PathBuf>,
+    group: bool,
+    cancel: &CancelToken,
+) -> Result<Vec<Vec<PreparedUploadItem>>, EngineError> {
+    let batches = group_upload_batches(items, group);
+    if held.is_empty() {
+        return Ok(batches);
+    }
+    let pending_cleanup = |item: &PreparedUploadItem| held.contains(&item.file.canon_path);
+    let mut remaining = Vec::new();
+    let mut eligible = Vec::new();
+    for mut batch in batches {
+        // Filtering a delivered file can shift every later album boundary.
+        // Check original receipts before regrouping, including a trailing single.
+        if group {
+            let original = plan_batch(engine, ctx, batch, BatchMode::Preview, cancel).await?;
+            batch = original.files;
+            if original.receipt.is_some() {
+                if batch.iter().any(pending_cleanup) {
+                    ctx.delivery.skipped.extend(batch);
+                } else {
+                    // Keep an intact receipt available for its usual --rm checks.
+                    remaining.extend(group_upload_batches(std::mem::take(&mut eligible), group));
+                    remaining.push(batch);
+                }
+                continue;
+            }
+        }
+        for item in batch {
+            if pending_cleanup(&item) {
+                ctx.delivery.skipped.push(item);
+            } else {
+                eligible.push(item);
+            }
+        }
+    }
+    remaining.extend(group_upload_batches(eligible, group));
+    Ok(remaining)
 }
 
 async fn run_batches(
@@ -234,7 +281,7 @@ async fn run_batches(
             ..Default::default()
         };
         for batch in batches {
-            let plan = plan_batch(engine, &batch_ctx, batch, cancel).await?;
+            let plan = plan_batch(engine, &batch_ctx, batch, BatchMode::Execute, cancel).await?;
             execute_batch(engine, &batch_ctx, plan, &mut thumbs, &mut summary, cancel).await?;
         }
         return Ok(summary);
@@ -364,7 +411,7 @@ async fn inspect_batches(
         .map(|(index, item)| UploadPreviewItem::new(ctx, item, index))
         .collect();
     for (index, batch) in batches.into_iter().enumerate() {
-        let plan = plan_batch(engine, ctx, batch, cancel).await?;
+        let plan = plan_batch(engine, ctx, batch, ctx.mode, cancel).await?;
         if ctx.remove {
             preview_removals(
                 &plan.files,

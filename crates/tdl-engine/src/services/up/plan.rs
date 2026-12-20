@@ -317,6 +317,7 @@ pub(super) async fn plan_batch(
     engine: &EngineHandle,
     ctx: &UploadBatchCtx<'_>,
     batch: Vec<PreparedUploadItem>,
+    mode: BatchMode,
     cancel: &CancelToken,
 ) -> Result<PlannedBatch, EngineError> {
     if cancel.is_cancelled() {
@@ -331,21 +332,21 @@ pub(super) async fn plan_batch(
         ctx.raw_caption,
         &batch,
     );
-    let lock = if ctx.mode == BatchMode::Execute {
+    let lock = if mode == BatchMode::Execute {
         acquire_upload_idem_lock(engine, &idem_key, cancel).await?
     } else {
         None
     };
     let receipts = read_receipts(engine, ctx, &idem_key, &batch).await?;
-    let batch = if ctx.mode == BatchMode::Preview && receipts.iter().all(Option::is_none) {
+    let batch = if mode == BatchMode::Preview && receipts.iter().all(Option::is_none) {
         batch
     } else {
-        let part_size = matches!(ctx.mode, BatchMode::Execute | BatchMode::Preflight)
+        let part_size = matches!(mode, BatchMode::Execute | BatchMode::Preflight)
             .then_some(engine.config().app.part_size);
         fingerprint_batch(
             batch,
             part_size,
-            ctx.remove && ctx.mode.checked(),
+            ctx.remove && mode.checked(),
             cancel.clone(),
         )
         .await?
