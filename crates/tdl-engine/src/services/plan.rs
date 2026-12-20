@@ -153,7 +153,7 @@ impl TransferPlan {
             return Err(EngineError::Canceled);
         }
         engine.ensure_current_session().await?;
-        engine.reconcile_on_startup().await?;
+        engine.reconcile_or_warn().await;
         let locks = engine
             .acquire_transfer_locks(&engine.config().app.namespace, cancel)
             .await?;

@@ -303,10 +303,8 @@ async fn open_engine(
         .await?;
 
         let init = async {
-            if preset.reconcile()
-                && let Err(error) = engine.reconcile_on_startup().await
-            {
-                tracing::warn!(%error, "startup reconciliation was incomplete");
+            if preset.reconcile() {
+                engine.reconcile_or_warn().await;
             }
             if preset == BootstrapPreset::Transfer
                 && let Err(error) = engine.backfill_profile().await

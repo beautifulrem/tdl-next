@@ -37,7 +37,8 @@ def test_checked_reconciliation_finishes_a_published_file_without_resuming(
             blocked = "'completed','failed'" if stored == "running" else "'completed'"
             db.execute(
                 "CREATE TRIGGER block_completion BEFORE UPDATE OF state ON tasks "
-                f"WHEN NEW.state IN ({blocked}) BEGIN SELECT RAISE(ABORT, 'interrupted'); END"
+                f"WHEN NEW.kind = 'download' AND NEW.state IN ({blocked}) "
+                "BEGIN SELECT RAISE(ABORT, 'interrupted'); END"
             )
             receipt = (
                 runner.run([*args, "--expect-plan", str(plan)], env=env)
@@ -54,17 +55,22 @@ def test_checked_reconciliation_finishes_a_published_file_without_resuming(
             assert item["task_id"] == outcome["task_id"] == str(task_id)
             assert item["destination"] == dest and outcome["plan_index"] == 0
             assert "interrupted" in outcome["warning"]
-            db.execute("DROP TRIGGER block_completion")
             upload = ["up", "-p", dest, "--json"]
-            plan.write_text(
-                runner.run([*upload, "--dry-run", "--plan"], env=env, check=True).stdout
-            )
             cluster.clear_audit()
-            runner.run([*upload, "--expect-plan", str(plan)], env=env, check=True)
+            for expected in (stored, "completed"):
+                if expected == "completed":
+                    db.execute("DROP TRIGGER block_completion")
+                plan.write_text(
+                    runner.run(
+                        [*upload, "--dry-run", "--plan"], env=env, check=True
+                    ).stdout
+                )
+                runner.run([*upload, "--expect-plan", str(plan)], env=env, check=True)
+                assert len(cluster.state.sent_media) == 1
+                assert db.execute(
+                    "SELECT state FROM tasks WHERE kind = 'download'"
+                ).fetchone() == (expected,)
             assert "upload.getFile" not in cluster.state.rpc_names
-            assert db.execute(
-                "SELECT state FROM tasks WHERE kind = 'download'"
-            ).fetchone() == ("completed",)
 
 
 def test_resume_refetches_only_the_corrupt_middle_chunk(

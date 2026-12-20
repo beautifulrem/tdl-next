@@ -429,6 +429,13 @@ impl EngineHandle {
         Ok(())
     }
 
+    /// Unrelated interrupted tasks must not block an otherwise valid transfer.
+    pub async fn reconcile_or_warn(&self) {
+        if let Err(error) = self.reconcile_on_startup().await {
+            tracing::warn!(%error, "startup reconciliation was incomplete");
+        }
+    }
+
     /// Runs startup SQLite/filesystem reconciliation for interrupted tasks and `.part` staging files.
     pub async fn reconcile_on_startup(&self) -> Result<ReconcileReport, EngineError> {
         self.ensure_running()?;
