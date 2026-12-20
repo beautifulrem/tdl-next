@@ -59,6 +59,7 @@ pub(super) struct UploadFile {
 pub(super) struct PreparedUploadItem {
     pub(super) file: UploadFile,
     pub(super) thumb: Option<UploadFile>,
+    pub(super) cleanup_pending: bool,
     pub(super) stem: String,
     pub(super) kind: UploadKind,
 }
@@ -318,6 +319,7 @@ pub(super) fn prepare_upload_item(
             task_id: None,
         },
         thumb,
+        cleanup_pending: false,
         stem,
         kind,
     })

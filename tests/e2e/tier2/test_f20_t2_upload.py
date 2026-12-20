@@ -349,6 +349,15 @@ def test_pending_cleanup_cannot_hide_an_album_restart(
             else:
                 assert result.assert_ok().json()["skipped_idempotent"] == 2
         assert held.exists() and new.exists() and len(cluster.state.sent_media) == sent
+        if not pending_size:
+            # Use a separate invocation so this is an upload, not a cleanup-only plan.
+            remove = [*args, "--rm", "-c", "me"]
+            for flags in (["--dry-run"], ["--dry-run", "--plan"]):
+                listing = runner.run([*remove, *flags], env=env, check=True).json()
+                assert listing["would_remove_files"] == ["album/c.bin"]
+            done = runner.run(remove, env=env, check=True).json()
+            assert done["removed_files"] == ["album/c.bin"]
+            assert held.exists() and not new.exists() and not done["uploaded"]
         assert not any(rpc.startswith("upload.") for rpc in cluster.state.rpc_names)
 
 

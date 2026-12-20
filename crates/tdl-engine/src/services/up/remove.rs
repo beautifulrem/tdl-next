@@ -1,6 +1,6 @@
 pub(super) mod checked;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use cap_std::fs::Dir;
@@ -47,14 +47,14 @@ impl DeliveryScope {
         }
     }
 
-    pub(super) fn delivered(
+    pub(super) fn mark_delivered(
         &self,
         items: &mut [PreparedUploadItem],
         entries: Vec<PendingSource>,
         cancel: &CancelToken,
-    ) -> Result<HashSet<PathBuf>, EngineError> {
+    ) -> Result<(), EngineError> {
         if entries.is_empty() {
-            return Ok(HashSet::new());
+            return Ok(());
         }
         let mut pending = HashMap::<_, Vec<_>>::new();
         for (path, record) in entries {
@@ -66,7 +66,6 @@ impl DeliveryScope {
                 pending.entry(path).or_default().push(record);
             }
         }
-        let mut delivered = HashSet::new();
         for item in items {
             if let Some(records) = pending.get(&item.file.canon_path) {
                 item.fingerprint(cancel, None, false)?;
@@ -80,12 +79,10 @@ impl DeliveryScope {
                 // A sent sidecar may already be gone after shared --rm.
                 // Never suppress a new or modified thumbnail.
                 let thumb = item.thumb_digest();
-                if matching.any(|r| thumb.is_none() || r.thumb_digest == thumb) {
-                    delivered.insert(item.file.canon_path.clone());
-                }
+                item.cleanup_pending = matching.any(|r| thumb.is_none() || r.thumb_digest == thumb);
             }
         }
-        Ok(delivered)
+        Ok(())
     }
 }
 

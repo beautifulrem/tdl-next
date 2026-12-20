@@ -3,7 +3,7 @@ mod discover;
 mod plan;
 mod remove;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -175,17 +175,15 @@ pub(crate) async fn submit_upload(
     let photo = opts.photo;
     let delivery = DeliveryScope::new(engine, &target_peer, topic_id);
     let token = cancel.clone();
-    let (prepared, delivery, held) = tokio::task::spawn_blocking(move || {
+    let (prepared, delivery) = tokio::task::spawn_blocking(move || {
         let mut items = discovered
             .into_iter()
             .map(|file| prepare_upload_item(file, photo))
             .collect::<Result<Vec<_>, _>>()?;
-        let held = if opts.restart {
-            HashSet::new()
-        } else {
-            delivery.delivered(&mut items, pending, &token)?
-        };
-        Ok::<_, EngineError>((items, delivery, held))
+        if !opts.restart {
+            delivery.mark_delivered(&mut items, pending, &token)?;
+        }
+        Ok::<_, EngineError>((items, delivery))
     })
     .await
     .map_err(|e| EngineError::Io(format!("upload item preparation task panicked: {e}")))??;
@@ -204,8 +202,7 @@ pub(crate) async fn submit_upload(
         restart: opts.restart,
     };
 
-    let batches =
-        group_remaining(engine, &mut batch_ctx, prepared, held, opts.group, &cancel).await?;
+    let batches = group_remaining(engine, &mut batch_ctx, prepared, opts.group, &cancel).await?;
     run_batches(
         engine,
         batch_ctx,
@@ -221,36 +218,30 @@ async fn group_remaining(
     engine: &EngineHandle,
     ctx: &mut UploadBatchCtx<'_>,
     items: Vec<PreparedUploadItem>,
-    held: HashSet<PathBuf>,
     group: bool,
     cancel: &CancelToken,
 ) -> Result<Vec<Vec<PreparedUploadItem>>, EngineError> {
-    let batches = group_upload_batches(items, group);
-    if held.is_empty() {
-        return Ok(batches);
+    if !items.iter().any(|item| item.cleanup_pending) {
+        return Ok(group_upload_batches(items, group));
     }
-    let pending_cleanup = |item: &PreparedUploadItem| held.contains(&item.file.canon_path);
     let mut remaining = Vec::new();
     let mut eligible = Vec::new();
-    for mut batch in batches {
+    for mut batch in group_upload_batches(items, group) {
         // Filtering a delivered file can shift every later album boundary.
         // Check original receipts before regrouping, including a trailing single.
         if group {
             let original = plan_batch(engine, ctx, batch, BatchMode::Preview, cancel).await?;
             batch = original.files;
             if original.receipt.is_some() {
-                if batch.iter().any(pending_cleanup) {
-                    ctx.delivery.skipped.extend(batch);
-                } else {
-                    // Keep an intact receipt available for its usual --rm checks.
-                    remaining.extend(group_upload_batches(std::mem::take(&mut eligible), group));
-                    remaining.push(batch);
-                }
+                // Receipt indices cover the whole batch, even when only some
+                // members are eligible for removal.
+                remaining.extend(group_upload_batches(std::mem::take(&mut eligible), group));
+                remaining.push(batch);
                 continue;
             }
         }
         for item in batch {
-            if pending_cleanup(&item) {
+            if item.cleanup_pending {
                 ctx.delivery.skipped.push(item);
             } else {
                 eligible.push(item);
@@ -471,6 +462,9 @@ fn batch_removals<'a>(
 ) -> Vec<Removal<'a>> {
     let mut files = Vec::new();
     for (i, item) in batch.iter().enumerate() {
+        if item.cleanup_pending {
+            continue;
+        }
         if prior.is_none_or(|rec| {
             rec.source_identities.len() == batch.len()
                 && rec.source_identities[i].sha256.is_some()
@@ -482,7 +476,11 @@ fn batch_removals<'a>(
             });
         }
     }
-    for thumb in batch.iter().filter_map(|item| item.thumb.as_ref()) {
+    for thumb in batch
+        .iter()
+        .filter(|item| !item.cleanup_pending)
+        .filter_map(|item| item.thumb.as_ref())
+    {
         // Fresh previews have no digest, so model all references by discovery identity.
         let mut identity = thumb.identity;
         if preview {
