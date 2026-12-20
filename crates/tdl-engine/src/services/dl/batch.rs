@@ -7,9 +7,13 @@ use crate::scheduler::{KernelDownloadRequest, KernelDownloadResult};
 use crate::takeout::TakeoutLease;
 use crate::transfer_lock::{transfer_lock_path, try_item_lock};
 use crate::{CancelToken, EngineError, EngineHandle};
-use std::{collections::VecDeque, path::PathBuf, sync::Arc};
+use std::{
+    collections::{HashMap, VecDeque},
+    path::PathBuf,
+    sync::Arc,
+};
 use tdl_core::{Namespace, TransferId, TransferKind};
-use tokio::task::JoinSet;
+use tokio::task::{Id, JoinError, JoinSet};
 
 async fn resolve_planned_task_id(
     shared: &DownloadBatchShared,
@@ -77,12 +81,8 @@ struct DownloadBatchShared {
     takeout: Option<Arc<TakeoutLease>>,
 }
 
-type BatchResult = (
-    usize,
-    usize,
-    String,
-    Result<KernelDownloadResult, EngineError>,
-);
+type BatchResult = Result<KernelDownloadResult, EngineError>;
+type InFlight = HashMap<Id, (usize, usize, String)>;
 
 fn next_item(
     queues: &mut [VecDeque<(usize, CandidateItem)>; 2],
@@ -123,6 +123,8 @@ pub(super) async fn run_download_batch(
         takeout: takeout_lease,
     });
     let mut join_set: JoinSet<BatchResult> = JoinSet::new();
+    // Keep dispatch metadata outside each task so a panic cannot lose its slot or receipt.
+    let mut active = InFlight::with_capacity(concurrency);
     // Keep FIFO order within each class. Prefer the earliest item unless its
     // class already fills its quota and the other class has room to run.
     let mut queues = [VecDeque::new(), VecDeque::new()];
@@ -161,46 +163,44 @@ pub(super) async fn run_download_batch(
                 }
             }
 
-            let batch_shared = Arc::clone(&shared);
             let item_cancel = batch_cancel.clone();
             let item_key = format!("{}/{}", item.peer_id, item.msg_id);
             dispatched[class] += 1;
-            join_set.spawn(async move {
-                let res = run_download_item(batch_shared, item, item_cancel).await;
-                (class, idx, item_key, res)
-            });
+            let handle = join_set.spawn(run_download_item(Arc::clone(&shared), item, item_cancel));
+            active.insert(handle.id(), (class, idx, item_key));
         }
 
-        let Some(joined) = join_set.join_next().await else {
+        let Some(joined) = join_set.join_next_with_id().await else {
             break;
         };
         if matches!(&joined, Ok((.., Err(EngineError::Canceled)))) {
             return Err(cancel_batch(&batch_cancel, &mut join_set).await);
         }
-        finish_item(joined, &mut dispatched, summary, first_err);
+        finish_item(joined, &mut active, &mut dispatched, summary, first_err);
     }
 
     Ok(())
 }
 
 fn finish_item(
-    joined: Result<BatchResult, tokio::task::JoinError>,
+    joined: Result<(Id, BatchResult), JoinError>,
+    active: &mut InFlight,
     dispatched: &mut [usize; 2],
     summary: &mut DownloadSummary,
     first_err: &mut Option<EngineError>,
 ) {
-    let (class, idx, key, result) = match joined {
+    let (id, result) = match joined {
         Ok(item) => item,
-        Err(err) => {
-            record_failure(
-                summary,
-                first_err,
-                "task".into(),
-                EngineError::Protocol(format!("download failed for task: {err}")),
-            );
-            return;
-        }
+        Err(err) => (
+            err.id(),
+            Err(EngineError::Protocol(format!(
+                "download failed for task: {err}"
+            ))),
+        ),
     };
+    let (class, idx, key) = active
+        .remove(&id)
+        .expect("every spawned download is registered");
     dispatched[class] -= 1;
     if let Some(receipt) = &mut summary.receipt {
         receipt.outcomes.push(match &result {
@@ -275,9 +275,32 @@ async fn cancel_batch(
     batch_cancel.cancel();
     let mut result = EngineError::Canceled;
     while let Some(joined) = join_set.join_next().await {
-        if let Ok((.., Err(err @ EngineError::Storage(_)))) = joined {
+        if let Ok(Err(err @ EngineError::Storage(_))) = joined {
             result = err;
         }
     }
     result
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn panicked_download_releases_its_class_and_reports_the_source() {
+    let mut tasks = JoinSet::<BatchResult>::new();
+    let id = tasks.spawn(async { panic!("interrupted worker") }).id();
+    let mut active = InFlight::from([(id, (1, 7, "2001/11".into()))]);
+    let mut dispatched = [0, 1];
+    let mut summary = DownloadSummary::default();
+    let mut error = None;
+    let joined = tasks.join_next_with_id().await.expect("one worker");
+    finish_item(
+        joined,
+        &mut active,
+        &mut dispatched,
+        &mut summary,
+        &mut error,
+    );
+    assert!(active.is_empty());
+    assert_eq!(dispatched, [0, 0]);
+    assert_eq!(summary.failed[0].0, "2001/11");
+    assert!(matches!(error, Some(EngineError::Protocol(_))));
 }
