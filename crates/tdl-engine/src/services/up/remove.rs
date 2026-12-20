@@ -367,7 +367,7 @@ fn execute_removal(
     let metadata = std::fs::symlink_metadata(quarantine)
         .map_err(|e| EngineError::from_io_with_path(quarantine.display().to_string(), e));
     if let Some(cancel) = checked {
-        return checked::inspect_staged(source, quarantine, &metadata?, identity, cancel);
+        return checked::inspect_staged(quarantine, &metadata?, identity, cancel);
     }
     let remove = || {
         let meta = metadata?;
@@ -740,7 +740,7 @@ mod tests {
         std::fs::rename(&source, &quarantine).expect("stage");
         let meta = quarantine.metadata().expect("staged file");
         assert_eq!(
-            checked::inspect_staged(&source, &quarantine, &meta, &file.identity, &token),
+            checked::inspect_staged(&quarantine, &meta, &file.identity, &token),
             Err(EngineError::Canceled)
         );
         assert_eq!(
@@ -793,18 +793,25 @@ mod tests {
         std::os::unix::fs::symlink("missing", &staged).expect("staged link");
         let meta = staged.symlink_metadata().expect("link metadata");
         let token = CancelToken::new();
-        let inspect = || checked::inspect_staged(&source, &staged, &meta, &file.identity, &token);
+        let entry = FileIdentity::from_path(&staged, &meta);
         let recover = || recovery_action(&source, &staged, &file.identity, Some(&token));
-        assert!(inspect().is_err());
+        assert_eq!(
+            checked::inspect_staged(&staged, &meta, &file.identity, &token),
+            Ok(RemovalOutcome::Staged {
+                restore: Some(entry)
+            })
+        );
+        let parent = restore_parent(&source).expect("parent");
+        assert!(restore_into(&parent, &staged, &source).is_err());
         assert!(recover().is_err());
         assert_eq!(std::fs::read(&source).expect("occupied"), b"original");
         std::fs::rename(&source, root.join("moved")).expect("vacate");
         assert!(recover_entry(&source, &staged, &file.identity).is_err());
         assert_eq!(
             recover().expect("review interrupted move"),
-            Recovery::Restore(FileIdentity::from_path(&staged, &meta))
+            Recovery::Restore(entry)
         );
-        assert!(matches!(inspect(), Err(EngineError::PlanChanged { .. })));
+        restore_into(&parent, &staged, &source).expect("restore the staged entry");
         assert_eq!(
             source.read_link().expect("restored link"),
             Path::new("missing")
