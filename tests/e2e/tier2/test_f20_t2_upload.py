@@ -117,14 +117,14 @@ def test_checked_cleanup_recovery_is_scoped_and_never_resends(
         with closing(sqlite3.connect(tdln_db(sandbox))) as conn:
             conn.execute(
                 "CREATE TRIGGER interrupt_cleanup BEFORE DELETE ON app_metadata "
-                "WHEN OLD.key GLOB 'upload_rm_checked:*' "
+                "WHEN OLD.key GLOB 'upload_rm_recovery:checked:*' "
                 "BEGIN SELECT RAISE(ABORT, 'interrupted cleanup'); END"
             )
             preview, checked, saved, second = interrupt("album")
             _, other, _, preserved = interrupt("other")
             assert len(cluster.state.sent_media) == 2
             conn.execute("DROP TRIGGER interrupt_cleanup")
-            journals = "SELECT value_json FROM app_metadata WHERE key GLOB 'upload_rm_checked:*'"
+            journals = "SELECT value_json FROM app_metadata WHERE key GLOB 'upload_rm_recovery:checked:*'"
             input_dir = second.parent
             if state == "quarantine":
                 journal = next(
@@ -132,7 +132,9 @@ def test_checked_cleanup_recovery_is_scoped_and_never_resends(
                     for (raw,) in conn.execute(journals)
                     if (j := json.loads(raw))["source"] == str(second.resolve())
                 )
-                second = second.rename(journal["quarantine"])
+                slot = journal["quarantine"]
+                assert slot.startswith("\0tdln-private-v1:")
+                second = second.rename(slot.split(":", 1)[1])
                 assert second.parent == tdln_db(sandbox).resolve().parent
                 (input_dir / second.name).write_bytes(b"keep")
 

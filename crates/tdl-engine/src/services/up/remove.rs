@@ -13,8 +13,11 @@ use crate::engine::EngineHandle;
 use crate::error::EngineError;
 use crate::services::file_identity::FileIdentity;
 
-const JOURNAL_PREFIX: &str = "upload_rm_";
-const ORDINARY_PREFIX: &str = "upload_rm_recovery:";
+const JOURNAL_PREFIX: &str = "upload_rm_recovery:";
+// v0.2.4 records the pending identity before opening the quarantine path.
+// A NUL-tagged private reference cannot be opened as a filesystem path by
+// those readers, so they preserve the record and suppress duplicate sends.
+const PRIVATE_QUARANTINE: &str = "\0tdln-private-v1:";
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Journal {
@@ -33,7 +36,13 @@ impl Journal {
     }
 
     fn checked_quarantine(&self, key: &str, data_dir: &Path) -> Result<PathBuf, EngineError> {
-        let path = decode_path(&self.quarantine)?;
+        let encoded = self
+            .quarantine
+            .strip_prefix(PRIVATE_QUARANTINE)
+            .ok_or_else(|| {
+                EngineError::UnsafePath("expected a private upload quarantine".into())
+            })?;
+        let path = decode_path(encoded)?;
         let (_, id) = key.rsplit_once(':').expect("scoped journal key");
         if path != quarantine_path(&checked::private_dir(data_dir)?, id.parse()?) {
             return Err(EngineError::UnsafePath(format!(
@@ -75,7 +84,7 @@ pub(super) async fn pending_sources(
         }
         // All journals suppress duplicate delivery. Only the original checked
         // invocation can approve and acknowledge its own outstanding removals.
-        let recover = recover && key.starts_with(ORDINARY_PREFIX);
+        let recover = recover && !key[JOURNAL_PREFIX.len()..].contains(':');
         let mut candidate = None;
         let recovered = async {
             let journal = Journal::parse(&key, &raw)?;
@@ -146,12 +155,15 @@ pub(super) async fn remove_batch(
         let journal = Journal {
             source: encode_path(file.source),
             display_path: prefix.map(|_| file.display_path.display().to_string()),
-            quarantine: encode_path(&quarantine),
+            quarantine: match prefix {
+                Some(_) => format!("{PRIVATE_QUARANTINE}{}", encode_path(&quarantine)),
+                None => encode_path(&quarantine),
+            },
             identity: file.identity,
         };
         let raw = serde_json::to_string(&journal)
             .map_err(|e| EngineError::Io(format!("serialize upload removal journal: {e}")))?;
-        let key = format!("{}{id}", prefix.unwrap_or(ORDINARY_PREFIX));
+        let key = format!("{}{id}", prefix.unwrap_or(JOURNAL_PREFIX));
         entries.push((key.clone(), raw));
         pending.push((key, file, quarantine));
     }

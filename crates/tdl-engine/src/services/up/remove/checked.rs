@@ -83,8 +83,8 @@ pub(in crate::services::up) async fn check_volume(
     .map_err(|e| EngineError::Io(e.to_string()))?
 }
 
-/// Keep checked journals outside the prefix that older clients auto-recover.
-/// A checked retry only sees this account and the same invocation.
+/// Keep pending identities discoverable across versions. Only a checked retry
+/// for this account and invocation may finish their cleanup.
 pub(in crate::services::up) fn prefix(
     engine: &EngineHandle,
     opts: &UploadOptions,
