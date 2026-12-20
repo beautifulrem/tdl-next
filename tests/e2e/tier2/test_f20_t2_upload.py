@@ -156,8 +156,18 @@ def test_occupied_restore_keeps_its_journal_while_other_cleanup_finishes(
         assert (
             staged.read_bytes() == b"replacement" and source.read_bytes() == b"occupied"
         )
-        runner.run(preview, env=env).assert_exit(5)
+        lone = runner.run(preview, env=env, check=True)
+        only = lone.json()
+        assert only["blocked_restorations"] == blocked
+        assert not only["would_remove_files"] and "restorations" not in only
+        saved.write_text(lone.stdout)
+        conflict = runner.run(checked, env=env).assert_exit(5).json()
+        assert conflict["partial"] and conflict["blocked_restorations"] == blocked
+        assert not conflict["removed_files"] and not conflict["uploaded"]
         source.rename(source.with_suffix(".saved"))
+        stale = runner.run(checked, env=env).assert_exit(1)
+        assert json.loads(stale.stderr.splitlines()[-1])["code"] == "plan_changed"
+        assert not source.exists() and staged.read_bytes() == b"replacement"
         retry = runner.run(preview, env=env, check=True)
         assert retry.json()["restorations"] == blocked
         saved.write_text(retry.stdout)
@@ -192,7 +202,8 @@ def test_checked_cleanup_restores_only_the_reviewed_replacement(
         runner.run(checked, env=env).assert_exit(1)
         saved.write_text(runner.run(preview, env=env, check=True).stdout)
         source.write_bytes(b"keep")
-        runner.run(checked, env=env).assert_exit(5)
+        changed = runner.run(checked, env=env).assert_exit(1)
+        assert json.loads(changed.stderr.splitlines()[-1])["code"] == "plan_changed"
         assert source.read_bytes() == b"keep" and staged.read_bytes() == b"REPLACEMENT"
         source.rename(source.with_suffix(".saved"))
         with closing(sqlite3.connect(tdln_db(sandbox))) as db:

@@ -417,21 +417,6 @@ pub(in crate::services::up) async fn resume(
         view.summary.would_remove_files.extend(path);
         actions.push(&entry.action);
     }
-    // A conflict remains in the plan and the journal, but cannot authorize a move.
-    let blocked = if let Some(entry) = pending
-        .iter()
-        .find(|e| e.action == Recovery::BlockedRestore)
-    {
-        let error = occupied_source(&entry.source, &entry.quarantine);
-        if view.summary.would_remove_files.is_empty()
-            && view.summary.recovery.restorations.is_empty()
-        {
-            return Err(error);
-        }
-        Err(error)
-    } else {
-        Ok(())
-    };
     // Bind both the journal and the inspected actions. A file awaiting
     // restoration can contain different bytes from the delivered source.
     let plan = view.snapshot(
@@ -465,7 +450,7 @@ pub(in crate::services::up) async fn resume(
     };
     summary.recovery.blocked_restorations = view.summary.recovery.blocked_restorations;
     let result = finish(engine, prefix, id, pending, &mut summary, cancel).await;
-    summary.finish(result.and(blocked)).map(Some)
+    summary.finish(result).map(Some)
 }
 
 async fn finish(
@@ -482,8 +467,11 @@ async fn finish(
             serde_json::json!({"field":"cleanup_id"}),
         ));
     }
+    // Leave blocked entries in the journal and finish independent work.
+    let mut result = Ok(());
     for entry in pending {
         if entry.action == Recovery::BlockedRestore {
+            result = Err(occupied_source(&entry.source, &entry.quarantine));
             continue;
         }
         let done = entry.commit(engine, cancel).await?;
@@ -491,5 +479,5 @@ async fn finish(
         summary.removed_files.extend(path);
         engine.storage().delete_app_metadata(&done.key).await?;
     }
-    Ok(())
+    result
 }
