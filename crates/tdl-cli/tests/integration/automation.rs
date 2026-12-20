@@ -441,6 +441,7 @@ fn schema_dependencies_match_the_parser() {
     let dir = tmp.path().join("missing");
     let cases: &[(&str, &str, &str, &str, &[&str])] = &[
         ("up", "topic", "42", "chat", &["-p", "sample.bin"][..]),
+        ("up", "inventory", "", "dry_run", &["-p", "sample.bin"][..]),
         #[cfg(feature = "serve")]
         (
             "dl",
@@ -462,7 +463,11 @@ fn schema_dependencies_match_the_parser() {
             .expect("required id");
         let arg_flag = format!("--{arg}");
         let dep_flag = format!("--{}", required["long"].as_str().expect("long"));
-        let mut argv = [&["tdln", cmd, &arg_flag, value][..], extra].concat();
+        let mut argv = vec!["tdln", cmd, &arg_flag];
+        if option["takes_value"] == true {
+            argv.push(value);
+        }
+        argv.extend_from_slice(extra);
         assert_eq!(
             Cli::try_parse_from(&argv)
                 .expect_err("missing dependency")

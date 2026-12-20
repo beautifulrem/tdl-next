@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use tdl_core::Namespace;
 use tdl_protocol::{MessageEntityData, PeerRefData};
 
@@ -77,7 +77,8 @@ pub struct UploadPreviewItem {
     pub batch: usize,
     pub kind: &'static str,
     pub thumb_path: Option<String>,
-    pub source_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<String>,
 }
 
 pub(crate) async fn submit_upload(
@@ -231,6 +232,22 @@ struct UploadPreview {
     batches: Vec<PlannedBatch>,
 }
 
+impl UploadSummary {
+    /// Fields shared by the lightweight listing and the reusable upload plan.
+    pub fn inventory(&self, items: &[UploadPreviewItem], remove: bool, restart: bool) -> Value {
+        json!({
+            "dry_run": true,
+            "dry_run_count": items.len(),
+            "dry_run_items": items,
+            "skipped_idempotent": self.skipped_idempotent,
+            "remove_requested": remove,
+            "would_remove_count": self.would_remove_files.len(),
+            "would_remove_files": self.would_remove_files.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+            "restart": restart,
+        })
+    }
+}
+
 impl UploadPreview {
     fn snapshot(
         &self,
@@ -241,18 +258,9 @@ impl UploadPreview {
         skipped: &[UploadPreviewItem],
         cleanup_id: Option<String>,
     ) -> TransferPlan {
-        let removals = &self.summary.would_remove_files;
-        let mut doc = json!({
-            "dry_run_count": self.items.len(),
-            "dry_run_items": self.items,
-            "skipped_idempotent": skipped.len(),
-            "skipped_items": skipped,
-            "remove_requested": remove,
-            "would_remove_count": removals.len(),
-            "would_remove_files": removals.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
-            "caption_id": fingerprint(caption),
-            "restart": restart,
-        });
+        let mut doc = self.summary.inventory(&self.items, remove, restart);
+        doc["skipped_items"] = json!(skipped);
+        doc["caption_id"] = fingerprint(caption).into();
         if let Some(id) = cleanup_id {
             doc["cleanup_id"] = id.into();
         }
@@ -451,7 +459,8 @@ impl UploadPreviewItem {
             (tdl_storage::encode_path(&file.canon_path), file.identity)
         };
         Self {
-            source_id: fingerprint((identity(&item.file), item.thumb.as_ref().map(identity))),
+            source_id: (ctx.mode != BatchMode::Preview)
+                .then(|| fingerprint((identity(&item.file), item.thumb.as_ref().map(identity)))),
             source_path: item.file.path.clone(),
             total_bytes: item.file.identity.size,
             target_peer_id: ctx.target_peer.id,

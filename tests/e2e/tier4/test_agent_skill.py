@@ -324,6 +324,27 @@ def test_agent_upload_preview(runner: TdlRunner, sandbox: Sandbox) -> None:
         assert plan["would_remove_count"] == 2
         assert {Path(p).name for p in plan["would_remove_files"]} == {"a.bin", "b.bin"}
         assert {it["batch"] for it in plan["dry_run_items"]} == {1}
+        listing = runner.run(
+            [*base, "--dry-run", "--rm", "--inventory"], env=env, check=True
+        )
+        inventory = listing.json()
+        assert "plan_id" not in inventory and "plan_version" not in inventory
+        assert inventory["would_remove_files"] == plan["would_remove_files"]
+        assert inventory["dry_run_items"] == [
+            {k: v for k, v in item.items() if k != "source_id"}
+            for item in plan["dry_run_items"]
+        ]
+        saved = sandbox.workdir / "inventory.json"
+        saved.write_text(listing.stdout)
+        for flags in (["--progress-jsonl"], ["--expect-plan", str(saved)]):
+            conflict = runner.run(
+                [*base, "--rm", "--inventory", *flags, "--json-errors"], env=env
+            ).assert_exit(2)
+            assert json.loads(conflict.stderr.splitlines()[-1])["code"] == "usage"
+        rejected = runner.run(
+            [*base, "--rm", "--expect-plan", str(saved), "--json-errors"], env=env
+        ).assert_exit(2)
+        assert json.loads(rejected.stderr.splitlines()[-1])["code"] == "invalid_plan"
         assert not any(
             rpc.startswith(("upload.", "messages.send", "messages.upload"))
             for rpc in cluster.state.rpc_names
@@ -335,6 +356,11 @@ def test_agent_upload_preview(runner: TdlRunner, sandbox: Sandbox) -> None:
         cluster.clear_audit()
         again = runner.run([*base, "--rm", "--dry-run"], env=env, check=True).json()
         assert again["skipped_idempotent"] == 2 and again["dry_run_count"] == 0
+        inventory = runner.run(
+            [*base, "--rm", "--dry-run", "--inventory"], env=env, check=True
+        ).json()
+        assert inventory["skipped_idempotent"] == 2
+        assert inventory["would_remove_files"] == again["would_remove_files"]
         restart = runner.run(
             [*base, "--rm", "--restart", "--dry-run"], env=env, check=True
         ).json()

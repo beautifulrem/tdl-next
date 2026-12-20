@@ -8,7 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
-- Save a successful JSON preview and pass it to `dl`, `up` or `fwd` with `--expect-plan FILE` to catch changed inputs, destinations or skip decisions before execution ([#8](https://github.com/beautifulrem/tdl-next/issues/8)). Checked receipts link results to preview items. Scoped `tdln schema` queries include the transfer JSON Schema. Upload JSON previews now read source files and thumbnails to detect content changes.
+- Save a successful JSON preview and pass it to `dl`, `up` or `fwd` with `--expect-plan FILE` to catch changed inputs, destinations or skip decisions before execution ([#8](https://github.com/beautifulrem/tdl-next/issues/8)). Checked receipts link results to preview items. Scoped `tdln schema` queries include the transfer JSON Schema. Upload JSON previews now read source files and thumbnails to detect content changes. Use `up --dry-run --inventory` for the previous lightweight listing.
 
 ## [0.2.4] - 2026-12-16
 

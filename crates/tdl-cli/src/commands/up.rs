@@ -45,7 +45,7 @@ pub(super) async fn run(
 
     let opts = UploadOptions {
         expected_plan: TransferPlan::load(args.expect_plan, "upload").await?,
-        fingerprint_preview: output.json || output.jsonl,
+        fingerprint_preview: (output.json || output.jsonl) && !args.inventory,
         namespace: app.namespace.clone(),
         paths: args.paths,
         include_exts: args.ext_filter.include,
@@ -133,6 +133,7 @@ async fn preview(
     sig_num: Arc<AtomicI32>,
 ) -> Result<CliExit, CliError> {
     let remove = opts.remove;
+    let restart = opts.restart;
     let (items, summary) = run_bootstrapped(
         OnCancel::Drop,
         app,
@@ -142,7 +143,11 @@ async fn preview(
     )
     .await?;
     if output.json || output.jsonl {
-        write_json(&output, &summary.plan)?;
+        if let Some(plan) = &summary.plan {
+            write_json(&output, plan)?;
+        } else {
+            write_json(&output, &summary.inventory(&items, remove, restart))?;
+        }
     } else {
         for item in &items {
             write_stdout_line(&tdl_core::text::sanitize_single_line(&format!(

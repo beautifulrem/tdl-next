@@ -237,7 +237,7 @@ impl PlannedBatch {
 }
 
 // Bind idempotency, removals and wire bytes in one read. Only an execution
-// needs the per-part checks. An ordinary text preview can skip fresh inputs.
+// needs the per-part checks. Text previews and inventories can skip fresh inputs.
 async fn fingerprint_batch(
     mut batch: Vec<PreparedUploadItem>,
     part_size: Option<i32>,

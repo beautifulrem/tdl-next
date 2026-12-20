@@ -198,6 +198,7 @@ tdln up -p PATH... [OPTIONS]
 | `--restart` | 忽略缓存的上传续传状态，从头重新上传。 |
 | `--caption <TEXT>` | 按 Telegram HTML 解析的说明文字字面量。 |
 | `--dry-run` | 预览计划的上传批次，不上传、不发送消息、不删除文件。 |
+| `--inventory` | 与 `--dry-run` 一起使用，只列清单。新文件和缩略图无需计算完整内容指纹。核对已有回执或待清理文件时仍可能读取全部内容。清单不能用于 `--expect-plan`。 |
 | `--expect-plan FILE` | 上传前校验全部批次及待删除文件，与 `--dry-run` 互斥。 |
 | `--progress-jsonl` | 在 `stderr` 输出 JSON Lines 进度和错误（与 `--dry-run` 互斥；`stdout` 默认为 `--jsonl`）。 |
 

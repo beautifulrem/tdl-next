@@ -116,6 +116,9 @@ pub(in crate::services::up) async fn resume(
     .map_err(|e| EngineError::Io(e.to_string()))??;
     let mut view = UploadPreview::default();
     view.summary.would_remove_files = pending.iter().filter_map(Entry::removal).collect();
+    if mode == BatchMode::Preview {
+        return Ok(Some(view.summary));
+    }
     let plan = view.snapshot(
         engine,
         opts.caption.as_deref().unwrap_or(""),

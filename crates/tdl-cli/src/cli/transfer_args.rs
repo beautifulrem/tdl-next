@@ -10,6 +10,7 @@ use super::args::{ExtFilterArgs, TableOutputArgs};
 #[cfg(feature = "serve")]
 pub(crate) const PORT_REQUIRES: [&str; 1] = ["serve"];
 pub(crate) const UPLOAD_TOPIC_REQUIRES: [&str; 1] = ["chat"];
+pub(crate) const UPLOAD_INVENTORY_REQUIRES: [&str; 1] = ["dry_run"];
 
 #[derive(Debug, Args)]
 pub struct DownloadArgs {
@@ -197,6 +198,11 @@ pub struct UploadArgs {
     /// Preview planned batches without uploading or sending anything
     #[arg(long)]
     pub dry_run: bool,
+
+    /// List batches without fingerprinting new files for a reusable plan (requires --dry-run)
+    // A conflicting flag can waive clap's requirement for --dry-run.
+    #[arg(long, requires_all = UPLOAD_INVENTORY_REQUIRES, conflicts_with_all = ["expect_plan", "progress_jsonl"])]
+    pub inventory: bool,
 
     /// Require a matching saved JSON dry run before uploading or removing files
     #[arg(long, value_name = "FILE", value_hint = ValueHint::FilePath, conflicts_with = "dry_run")]

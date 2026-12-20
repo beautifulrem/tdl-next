@@ -196,6 +196,7 @@ For `--chat` and `--to`, a positive numeric ID must identify a single peer type.
 | `--restart` | Ignore cached upload resume state and re-upload from scratch. |
 | `--caption <TEXT>` | Literal caption string parsed as Telegram HTML. |
 | `--dry-run` | Preview planned upload batches without uploading, sending, or removing files. |
+| `--inventory` | Use with `--dry-run` for a lightweight listing. Fresh files and thumbnails skip full hashing. Checking previous deliveries or pending cleanup may still require reading them. This listing cannot be used with `--expect-plan`. |
 | `--expect-plan FILE` | Check all batches and planned removals before uploading. Conflicts with `--dry-run`. |
 | `--progress-jsonl` | Stream JSON Lines progress and errors on `stderr` (conflicts with `--dry-run`; defaults `stdout` to `--jsonl`). |
 
