@@ -190,6 +190,11 @@ def test_checked_interrupt_with_stalled_progress(
             with pytest.raises(BlockingIOError):
                 while True:
                     filled += os.write(write, bytes(4096))
+            if stream != "pipe":
+                import termios
+
+                # A PTY may free buffer space even while the master is unread.
+                termios.tcflow(write, termios.TCOOFF)
             os.set_blocking(write, True)
             with subprocess.Popen(
                 [runner.bin_path, *args, "--expect-plan", plan, *flags],
