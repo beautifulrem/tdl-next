@@ -412,11 +412,14 @@ fn recovery_action(
             quarantine.display()
         ))),
         Some(meta) if identity.matches(quarantine, &meta, cancel)? => Ok(Recovery::Quarantined),
-        // An empty reservation and a replacement truncated before the move
-        // look alike. Checked cleanup needs the original file as evidence.
+        // A fallback reservation can outlive its source. Only offer to
+        // restore an empty file if we can identify the truncated original.
         Some(meta) if meta.len() == 0 && identity.size > 0 => {
             match Recovery::source(source, identity, true, cancel)? {
                 Recovery::Source { matched: false, .. } if cancel.is_some() => {
+                    if !identity.same_file(quarantine, &meta) {
+                        return Err(checked::changed_quarantine(quarantine));
+                    }
                     Recovery::replacement(source, quarantine, &meta, cancel)
                 }
                 action => Ok(action),
@@ -855,15 +858,24 @@ mod tests {
         std::fs::write(&quarantine, b"").expect("placeholder");
         let file = discover(&source);
         let token = CancelToken::new();
-        let inspect = || {
-            recovery_action(&file.canon_path, &quarantine, &file.identity, Some(&token))
-                .expect("inspect checked cleanup")
-        };
-        assert!(matches!(inspect(), Recovery::Source { matched: true, .. }));
-        std::fs::rename(&source, dir.path().join("moved.bin")).expect("move");
-        assert!(matches!(inspect(), Recovery::Restore(id) if id.size == 0 && id.sha256.is_some()));
+        let inspect =
+            || recovery_action(&file.canon_path, &quarantine, &file.identity, Some(&token));
+        assert!(matches!(
+            inspect(),
+            Ok(Recovery::Source { matched: true, .. })
+        ));
+        let moved = dir.path().join("moved.bin");
+        std::fs::rename(&source, &moved).expect("move");
+        assert!(matches!(inspect(), Err(EngineError::UnsafePath(_))));
+        assert!(quarantine.exists() && !source.exists());
         recover_entry(&source, &quarantine, &file.identity).expect("recover");
         assert!(!source.exists() && !quarantine.exists());
+
+        std::fs::rename(&moved, &quarantine).expect("stage");
+        std::fs::write(&quarantine, b"").expect("truncate");
+        assert!(
+            matches!(inspect(), Ok(Recovery::Restore(id)) if id.size == 0 && id.sha256.is_some())
+        );
     }
 
     #[test]

@@ -178,14 +178,8 @@ impl Journal {
         if self.verified && entry_metadata(quarantine)?.is_none() {
             return Ok(Recovery::PreviouslyRemoved);
         }
-        if let Some(action) = restored_source(self.restoring, source, quarantine, cancel)? {
-            return Ok(action);
-        }
-        if self.restoring.is_some() && entry_metadata(quarantine)?.is_none() {
-            return Err(EngineError::UnsafePath(format!(
-                "cannot verify restoration of '{}', manual recovery required",
-                source.display()
-            )));
+        if let Some(identity) = self.restoring {
+            return restored_source(identity, source, quarantine, cancel);
         }
         let action = recovery_action(source, quarantine, &self.identity, Some(cancel))?;
         if self.verified && action != Recovery::Quarantined {
@@ -198,32 +192,44 @@ impl Journal {
 // A successful rename leaves only the source. The no-replace fallback can
 // also leave both names if interrupted between hard_link and remove_file.
 fn restored_source(
-    restoring: Option<FileIdentity>,
+    identity: FileIdentity,
     source: &Path,
     quarantine: &Path,
     cancel: &CancelToken,
-) -> Result<Option<Recovery>, EngineError> {
-    let Some(identity) = restoring else {
-        return Ok(None);
-    };
-    let Some(meta) = entry_metadata(source)?.filter(|m| m.is_file()) else {
-        return Ok(None);
-    };
-    if !identity.matches(source, &meta, Some(cancel))? {
-        return Ok(None);
-    }
+) -> Result<Recovery, EngineError> {
     let staged = entry_metadata(quarantine)?;
-    if let Some(meta) = &staged
-        && !identity.same_file(quarantine, meta)
+    let unverified = || {
+        EngineError::UnsafePath(format!(
+            "cannot verify restoration of '{}', manual recovery required",
+            source.display()
+        ))
+    };
+    let Some(meta) = entry_metadata(source)? else {
+        // The journal identifies the replacement even if the move never started.
+        let meta = staged
+            .filter(std::fs::Metadata::is_file)
+            .ok_or_else(unverified)?;
+        let action = Recovery::replacement(source, quarantine, &meta, Some(cancel))?;
+        if action != Recovery::Restore(identity) {
+            return Err(changed_quarantine(quarantine));
+        }
+        return Ok(action);
+    };
+    if !meta.is_file() || !identity.matches(source, &meta, Some(cancel))? {
+        return Err(unverified());
+    }
+    if staged
+        .as_ref()
+        .is_some_and(|m| !identity.same_file(quarantine, m))
     {
         return Err(changed_quarantine(quarantine));
     }
-    Ok(Some(Recovery::PreviouslyRestored {
+    Ok(Recovery::PreviouslyRestored {
         linked: staged.is_some(),
-    }))
+    })
 }
 
-fn changed_quarantine(path: &Path) -> EngineError {
+pub(super) fn changed_quarantine(path: &Path) -> EngineError {
     EngineError::UnsafePath(format!(
         "changed upload quarantine '{}', manual recovery required",
         path.display()
