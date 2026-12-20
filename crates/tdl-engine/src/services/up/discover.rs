@@ -49,6 +49,7 @@ pub(super) struct UploadFile {
     pub(super) canon_path: PathBuf,
     pub(super) identity: FileIdentity,
     pub(super) checks: Option<UploadChecks>,
+    pub(super) task_id: Option<tdl_core::TransferId>,
     pub(super) upload_name: String,
     pub(super) mime_type: &'static str,
 }
@@ -226,6 +227,7 @@ fn find_and_validate_thumb(file_path: &Path) -> Result<Option<UploadFile>, Engin
             .to_owned(),
         identity: FileIdentity::from_path(&thumb_path, &meta),
         checks: None,
+        task_id: None,
         path: thumb_path,
         canon_path: thumb_canon_path,
         mime_type: detected_mime,
@@ -310,6 +312,7 @@ pub(super) fn prepare_upload_item(
             identity: file.identity,
             mime_type,
             checks: None,
+            task_id: None,
         },
         thumb,
         stem,

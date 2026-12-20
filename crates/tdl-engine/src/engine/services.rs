@@ -132,7 +132,7 @@ impl EngineHandle {
     ) -> Result<UploadSummary, EngineError> {
         self.run_service(&cancel, |cancel| async move {
             let _locks = self
-                .acquire_transfer_locks(&opts.namespace, &cancel)
+                .start_transfer(&opts.namespace, opts.expected_plan.as_ref(), &cancel)
                 .await?;
             crate::services::up::submit_upload(self, opts, cancel, None).await
         })

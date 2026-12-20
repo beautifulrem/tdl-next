@@ -356,6 +356,71 @@ def test_agent_upload_preview(runner: TdlRunner, sandbox: Sandbox) -> None:
         assert (videos / "c.txt").exists()
 
 
+def test_checked_upload_all_batches(runner: TdlRunner, sandbox: Sandbox) -> None:
+    with authenticated_cluster(runner) as (cluster, env):
+        folder = sandbox.workdir / "files"
+        folder.mkdir()
+        first, last = folder / "a.bin", folder / "z.bin"
+        first.write_bytes(b"a" * 8192)
+        last.write_bytes(b"z" * 8192)
+        thumb = folder / "z.thumb"
+        thumb.write_bytes(bytes.fromhex("ffd8ffe00010ffd9"))
+        args = ["up", "-p", str(folder), "--caption", "private caption", "--json"]
+        saved = sandbox.workdir / "up.json"
+        preview = runner.run([*args, "--dry-run", "--rm"], env=env, check=True)
+        saved.write_text(preview.stdout)
+        assert "private caption" not in preview.stdout
+        assert preview.json()["would_remove_count"] == 3
+        check = ["--expect-plan", str(saved), "--json-errors"]
+        cluster.clear_audit()
+        _assert_changed(runner.run([*args, *check], env=env), "remove_requested")
+        for file in (last, thumb):
+            original = file.read_bytes()
+            stat = file.stat()
+            file.write_bytes(original[:-1] + b"!")
+            os.utime(file, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+            _assert_changed(
+                runner.run([*args, "--rm", *check], env=env), "dry_run_items"
+            )
+            file.write_bytes(original)
+            os.utime(file, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        assert first.exists() and last.exists() and thumb.exists()
+        _assert_no_transfer_rows(sandbox)
+        assert not any(
+            rpc.startswith(("upload.", "messages.send"))
+            for rpc in cluster.state.rpc_names
+        )
+        sent = runner.run([*args, "--rm", *check], env=env, check=True).json()
+        assert len(sent["uploaded"]) == len(sent["outcomes"]) == 2
+        assert sent["outcomes"][1]["thumb_task_id"]
+        assert all(it["task_id"] for it in sent["outcomes"])
+        assert sent["plan_id"] == preview.json()["plan_id"]
+        assert not list(folder.iterdir())
+
+
+def test_checked_upload_receipt_change(runner: TdlRunner, sandbox: Sandbox) -> None:
+    with authenticated_cluster(runner) as (cluster, env):
+        source = sandbox.workdir / "item.bin"
+        source.write_bytes(b"payload")
+        args = ["up", "-p", str(source), "--json"]
+        saved = sandbox.workdir / "plan.json"
+        checked = [*args, "--rm", "--expect-plan", str(saved), "--json-errors"]
+        preview = [*args, "--dry-run", "--rm"]
+        saved.write_text(runner.run(preview, env=env, check=True).stdout)
+        runner.run(args, env=env, check=True)
+        cluster.clear_audit()
+        _assert_changed(runner.run(checked, env=env), "skipped_idempotent")
+        assert source.exists()
+        saved.write_text(runner.run(preview, env=env, check=True).stdout)
+        summary = runner.run(checked, env=env, check=True).json()
+        assert summary["skipped_idempotent"] == 1
+        assert not source.exists()
+        assert not any(
+            rpc.startswith(("upload.", "messages.send"))
+            for rpc in cluster.state.rpc_names
+        )
+
+
 def test_agent_progress_while_running(runner: TdlRunner, sandbox: Sandbox) -> None:
     """--progress-jsonl streams JSONL progress on stderr while --jsonl stays on stdout."""
     with authenticated_cluster(runner) as (cluster, env):

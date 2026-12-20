@@ -14,7 +14,7 @@ use crate::services::{peer_kind_tag, verify_delivery};
 use crate::transfer_lock::{ItemLock, acquire_item_lock, transfer_lock_path};
 use crate::{CancelToken, EngineError, EngineHandle};
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct UploadIdemRecord {
     pub(super) completed: bool,
     pub(super) sent_message_ids: Vec<i32>,
@@ -148,72 +148,118 @@ pub(super) struct PlannedBatch {
     _lock: Option<ItemLock>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum BatchMode {
+    Preview,
+    Snapshot,
+    Preflight,
+    Execute,
+}
+
+async fn read_receipts(
+    engine: &EngineHandle,
+    ctx: &UploadBatchCtx<'_>,
+    idem_key: &str,
+    batch: &[PreparedUploadItem],
+) -> Result<[Option<String>; 2], EngineError> {
+    let mut receipts = [None, None];
+    if !ctx.restart {
+        receipts[0] = engine.storage().get_app_metadata(idem_key).await?;
+        if ctx.topic_id.is_none_or(|id| id <= 1) {
+            // Older versions stored explicit --topic 1 under its own key.
+            let old = compute_upload_idem_key(
+                ctx.namespace,
+                ctx.target_peer,
+                Some(1),
+                ctx.raw_caption,
+                batch,
+            );
+            receipts[1] = engine.storage().get_app_metadata(&old).await?;
+        }
+    }
+    Ok(receipts)
+}
+
+impl PlannedBatch {
+    /// Never hold multiple batch locks. Another process can finish a send between
+    /// preflight and our turn, so recheck its receipt after taking this batch's lock.
+    pub(super) async fn lock_checked(
+        &mut self,
+        engine: &EngineHandle,
+        ctx: &UploadBatchCtx<'_>,
+        cancel: &CancelToken,
+    ) -> Result<(), EngineError> {
+        self._lock = acquire_upload_idem_lock(engine, &self.idem_key, cancel).await?;
+        let receipts = read_receipts(engine, ctx, &self.idem_key, &self.files).await?;
+        if UploadIdemRecord::matching(receipts, &self.files)? != self.receipt {
+            return Err(EngineError::execution_change(serde_json::json!({
+                "field": "upload_receipt", "source_path": self.files[0].file.path.display().to_string()
+            })));
+        }
+        Ok(())
+    }
+}
+
+// Bind idempotency, removals and wire bytes in one read. Only an execution
+// needs the per-part checks. An ordinary text preview can skip fresh inputs.
+async fn fingerprint_batch(
+    mut batch: Vec<PreparedUploadItem>,
+    part_size: Option<i32>,
+    cancel: CancelToken,
+) -> Result<Vec<PreparedUploadItem>, EngineError> {
+    tokio::task::spawn_blocking(move || {
+        for item in &mut batch {
+            for file in std::iter::once(&mut item.file).chain(item.thumb.iter_mut()) {
+                let part = part_size.map(|size| select_upload_part_size(size, file.identity.size));
+                file.checks = file
+                    .identity
+                    .fingerprint(&file.canon_path, Some(&cancel), part)?;
+            }
+        }
+        Ok(batch)
+    })
+    .await
+    .map_err(|e| EngineError::Io(format!("upload fingerprint task failed: {e}")))?
+}
+
 pub(super) async fn plan_batch(
     engine: &EngineHandle,
     ctx: &UploadBatchCtx<'_>,
     batch: Vec<PreparedUploadItem>,
-    verifying: bool,
     cancel: &CancelToken,
 ) -> Result<PlannedBatch, EngineError> {
+    if cancel.is_cancelled() {
+        return Err(EngineError::Canceled);
+    }
     // General is an ordinary group post. Use the same batch lock,
     // transfer IDs and receipt regardless of how it was selected.
-    let key_for = |topic| {
-        compute_upload_idem_key(
-            ctx.namespace,
-            ctx.target_peer,
-            topic,
-            ctx.raw_caption,
-            &batch,
-        )
-    };
     let effective_topic = ctx.topic_id.filter(|&id| id > 1);
-    let idem_key = key_for(effective_topic);
-    let lock = if verifying {
+    let idem_key = compute_upload_idem_key(
+        ctx.namespace,
+        ctx.target_peer,
+        effective_topic,
+        ctx.raw_caption,
+        &batch,
+    );
+    let lock = if ctx.mode == BatchMode::Execute {
         acquire_upload_idem_lock(engine, &idem_key, cancel).await?
     } else {
         None
     };
-    let mut receipts = [None, None];
-    if !ctx.restart {
-        receipts[0] = engine.storage().get_app_metadata(&idem_key).await?;
-        if effective_topic.is_none() {
-            // Older versions stored explicit --topic 1 under its own key.
-            receipts[1] = engine.storage().get_app_metadata(&key_for(Some(1))).await?;
-        }
-    }
+    let receipts = read_receipts(engine, ctx, &idem_key, &batch).await?;
     let pending = ctx.pending;
-    // Hash sources once per batch so idempotent skips, post-send removals, and wire
-    // payloads all bind the inspected bytes, not just metadata. Real runs also record
-    // per-part digests in the same pass; fresh previews stay hash-free.
-    let configured = engine.config().app.part_size;
-
     let has_pending = !ctx.restart
-        && !pending.is_empty()
         && batch
             .iter()
             .any(|item| pending.contains_key(&item.file.canon_path));
-    let batch = if verifying || receipts.iter().any(Option::is_some) || has_pending {
-        let cancel = cancel.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut batch = batch;
-            let part_size =
-                |size: u64| verifying.then(|| select_upload_part_size(configured, size));
-            for item in &mut batch {
-                for file in std::iter::once(&mut item.file).chain(item.thumb.iter_mut()) {
-                    file.checks = file.identity.fingerprint(
-                        &file.canon_path,
-                        Some(&cancel),
-                        part_size(file.identity.size),
-                    )?;
-                }
-            }
-            Ok::<_, EngineError>(batch)
-        })
-        .await
-        .map_err(|e| EngineError::Io(format!("upload fingerprint task failed: {e}")))??
-    } else {
-        batch
-    };
+    let batch =
+        if ctx.mode == BatchMode::Preview && !has_pending && receipts.iter().all(Option::is_none) {
+            batch
+        } else {
+            let part_size = matches!(ctx.mode, BatchMode::Execute | BatchMode::Preflight)
+                .then_some(engine.config().app.part_size);
+            fingerprint_batch(batch, part_size, cancel.clone()).await?
+        };
     if has_pending
         && batch.iter().any(|item| {
             pending

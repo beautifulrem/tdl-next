@@ -198,6 +198,10 @@ pub struct UploadArgs {
     #[arg(long)]
     pub dry_run: bool,
 
+    /// Require a matching saved JSON dry run before uploading or removing files
+    #[arg(long, value_name = "FILE", value_hint = ValueHint::FilePath, conflicts_with = "dry_run")]
+    pub expect_plan: Option<PathBuf>,
+
     /// Stream JSON Lines progress and errors on stderr (defaults stdout to --jsonl)
     #[arg(long, conflicts_with = "dry_run")]
     pub progress_jsonl: bool,

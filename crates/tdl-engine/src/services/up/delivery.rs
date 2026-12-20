@@ -65,6 +65,7 @@ async fn upload_single_file(
         .run_checked_upload(req, Some(checks), cancel.child_token())
         .await?;
     guard.completed(task_id).await;
+    file.task_id = Some(task_id);
     Ok(res.descriptor)
 }
 

@@ -16,6 +16,7 @@ from helpers_cluster import (
     bootstrap_authenticated_cluster,
     sha256_file,
 )
+from helpers_pty import wait_for_cluster_rpc
 from helpers_state import tdln_db
 
 if TYPE_CHECKING:
@@ -133,6 +134,27 @@ def test_upload_receipt_write_failure_does_not_repeat_delivery(
             assert general.returncode != 0 and "--restart" in general.stderr
             assert source.exists()
         assert len(cluster.state.sent_media) == 1
+
+
+def test_checked_upload_rechecks_concurrent_receipt_under_lock(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    source, _ = write_media_file(sandbox.workdir / "race.bin", 65536, seed=267)
+    args = ["up", "-p", str(source), "--json"]
+    with authenticated_cluster(runner) as (cluster, env):
+        preview = runner.run([*args, "--rm", "--dry-run"], env=env, check=True)
+        plan = sandbox.workdir / "upload.json"
+        plan.write_text(preview.stdout)
+        cluster.faults.inject_stall("upload.saveFilePart", stall_seconds=2, times=1)
+        first = runner.spawn(args, env=env)
+        assert wait_for_cluster_rpc(cluster, "upload.saveFilePart")
+        blocked = runner.run(
+            [*args, "--rm", "--expect-plan", str(plan), "--json-errors"], env=env
+        ).assert_exit(1)
+        runner.collect(first).assert_ok()
+        error = json.loads(blocked.stderr.splitlines()[-1])
+        assert error["code"] == "plan_changed"
+        assert len(cluster.state.sent_media) == 1 and source.exists()
 
 
 def test_interrupted_send_requires_a_deliberate_restart(

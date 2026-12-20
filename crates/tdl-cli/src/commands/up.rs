@@ -3,7 +3,7 @@ use std::sync::atomic::AtomicI32;
 
 use serde::Serialize;
 use tdl_core::AppConfig;
-use tdl_engine::UploadOptions;
+use tdl_engine::{PlanReceipt, TransferPlan, UploadOptions, UploadSummary};
 
 use crate::cancel::OnCancel;
 use crate::cli::UploadArgs;
@@ -27,6 +27,8 @@ struct UpSummaryJson {
     uploaded: Vec<UpItemJson>,
     skipped_idempotent: usize,
     removed_files: Vec<String>,
+    #[serde(flatten)]
+    receipt: Option<PlanReceipt>,
 }
 
 pub(super) async fn run(
@@ -42,6 +44,8 @@ pub(super) async fn run(
     }
 
     let opts = UploadOptions {
+        expected_plan: TransferPlan::load(args.expect_plan, "upload").await?,
+        fingerprint_preview: output.json || output.jsonl,
         namespace: app.namespace.clone(),
         paths: args.paths,
         include_exts: args.ext_filter.include,
@@ -65,15 +69,21 @@ pub(super) async fn run(
             output,
             sig_num,
             args.progress_jsonl,
-            false,
+            opts.expected_plan.is_some(),
             |engine, _boot_app, cancel| async move {
                 Box::pin(engine.submit_upload(opts, cancel)).await
             },
         )
         .await?;
 
+    render_upload(summary, &output)?;
+    Ok(CliExit::Ok)
+}
+
+fn render_upload(summary: UploadSummary, output: &OutputConfig) -> Result<(), CliError> {
     if output.json || output.jsonl {
         let json_summary = UpSummaryJson {
+            receipt: summary.receipt,
             uploaded: summary
                 .uploaded
                 .into_iter()
@@ -94,12 +104,12 @@ pub(super) async fn run(
         };
         if output.jsonl {
             for item in &json_summary.uploaded {
-                write_json(&output, item)?;
+                write_json(output, item)?;
             }
         }
-        write_json(&output, &json_summary)?;
+        write_json(output, &json_summary)?;
     } else {
-        write_stdout_line(&Paint::stdout(&output).receipt(
+        write_stdout_line(&Paint::stdout(output).receipt(
             Outcome::Ok,
             &format!("Uploaded {}", count(summary.uploaded.len(), "file")),
             &[
@@ -113,7 +123,7 @@ pub(super) async fn run(
         ))?;
     }
 
-    Ok(CliExit::Ok)
+    Ok(())
 }
 
 async fn preview(
@@ -123,7 +133,6 @@ async fn preview(
     sig_num: Arc<AtomicI32>,
 ) -> Result<CliExit, CliError> {
     let remove = opts.remove;
-    let restart = opts.restart;
     let (items, summary) = run_bootstrapped(
         OnCancel::Drop,
         app,
@@ -133,19 +142,7 @@ async fn preview(
     )
     .await?;
     if output.json || output.jsonl {
-        write_json(
-            &output,
-            &serde_json::json!({
-                "dry_run": true,
-                "dry_run_count": items.len(),
-                "dry_run_items": items,
-                "skipped_idempotent": summary.skipped_idempotent,
-                "remove_requested": remove,
-                "would_remove_count": summary.would_remove_files.len(),
-                "would_remove_files": summary.would_remove_files.iter().map(|p|p.display().to_string()).collect::<Vec<_>>(),
-                "restart": restart,
-            }),
-        )?;
+        write_json(&output, &summary.plan)?;
     } else {
         for item in &items {
             write_stdout_line(&tdl_core::text::sanitize_single_line(&format!(
