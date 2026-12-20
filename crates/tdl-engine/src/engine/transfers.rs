@@ -343,13 +343,7 @@ impl EngineHandle {
         let id = req
             .task_id
             .ok_or_else(|| EngineError::InvalidInput("missing resume task id".into()))?;
-        let rewrite = self
-            .inner
-            .storage
-            .get_app_metadata(&format!("download_rewrite:{id}"))
-            .await?
-            .as_deref()
-            == Some("true");
+        let rewrite = self.inner.kernel.resume_rewrite(id).await?;
         req.restart = false;
         req.overwrite = false;
         let batch = rewrite.then(crate::services::dl::BatchDestinations::default);

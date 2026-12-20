@@ -13,6 +13,14 @@ use std::sync::Arc;
 use tdl_core::{ChunkBitmap, TransferId, TransferKind, TransferState, TransferTask};
 use tdl_storage::{TaskClaimPrecondition, TaskClaimSpec};
 
+// The existing resume key is written with the claim and cleared on completion,
+// cancellation or logout. A checked task needs a new preflight, even without rewrite.
+const CHECKED_DOWNLOAD: &str = r#"{"requires_plan":true}"#;
+
+fn resume_key(id: TransferId) -> String {
+    format!("download_rewrite:{id}")
+}
+
 async fn verify_download_paths(paths: &StagingPaths, overwrite: bool) -> Result<(), EngineError> {
     let paths_check = paths.clone();
     tokio::task::spawn_blocking(move || -> Result<(), EngineError> {
@@ -40,6 +48,15 @@ async fn verify_download_paths(paths: &StagingPaths, overwrite: bool) -> Result<
 }
 
 impl TransferKernel {
+    pub(crate) async fn resume_rewrite(&self, id: TransferId) -> Result<bool, EngineError> {
+        match self.storage.get_app_metadata(&resume_key(id)).await?.as_deref() {
+            Some(CHECKED_DOWNLOAD) => Err(EngineError::InvalidInput(
+                "checked download requires a plan to resume. Re-run tdln dl with --expect-plan FILE or start over with --restart".into(),
+            )),
+            policy => Ok(policy == Some("true")),
+        }
+    }
+
     /// Executes a chunked download (known-size parallel or unknown-size streaming) with
     /// crash-consistent `.part` staging, `ChunkBitmap` persistence, atomic rename, and
     /// optional `--rewrite-ext` before persisting `Completed` and `transfer_history`.
@@ -75,16 +92,16 @@ impl TransferKernel {
                     let mut spec = self
                         .prepare_download_claim(&req, task_id, &paths, tdl_core::now_unix_ms())
                         .await?;
-                    // Persist the --rewrite-ext decision with the claim so a later resume
-                    // re-applies it; a retry without rewrite clears the flag in the same
-                    // transaction (skipped entirely for a brand-new non-rewrite task).
-                    if rewrite_engine.is_some()
+                    let policy = if paths.reviewed.is_some() {
+                        Some(CHECKED_DOWNLOAD)
+                    } else {
+                        rewrite_engine.is_some().then_some("true")
+                    };
+                    if policy.is_some()
                         || !matches!(spec.precondition, TaskClaimPrecondition::Absent)
                     {
-                        spec.metadata_update = Some((
-                            format!("download_rewrite:{task_id}"),
-                            rewrite_engine.is_some().then(|| "true".to_string()),
-                        ));
+                        spec.metadata_update =
+                            Some((resume_key(task_id), policy.map(str::to_owned)));
                     }
                     Ok((spec, ()))
                 },
@@ -308,7 +325,7 @@ impl TransferKernel {
         let (mut task, part_header_crc32) =
             if let Some(mut task) = existing.filter(|_| !req.restart) {
                 let crc = self
-                    .resume_download_progress(&mut task, req, part, legacy)
+                    .resume_download_progress(&mut task, req, paths, legacy)
                     .await?;
                 (task, crc)
             } else {
@@ -339,10 +356,16 @@ impl TransferKernel {
         &self,
         existing: &mut TransferTask,
         req: &KernelDownloadRequest,
-        part: &Path,
+        paths: &StagingPaths,
         legacy: bool,
     ) -> Result<Option<u32>, EngineError> {
         let id = existing.id;
+        // Check under the destination lock before reusing a partial, including
+        // CLI retries that did not go through the TUI resume entrypoint.
+        if paths.reviewed.is_none() {
+            self.resume_rewrite(id).await?;
+        }
+        let part = paths.part_path.as_path();
         let known_size = req.media.size.unwrap_or(0);
         let (stored_bm, stored_crc) = self
             .storage

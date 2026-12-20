@@ -149,6 +149,20 @@ async fn worker_resume_serializes_with_pause_cancel_and_duplicate_resume() {
     let seed_paused =
         |name: &str| paused_download(tmp.path(), name, loc.clone(), payload.len() as u64);
 
+    let (checked, dest, part) = seed_paused("checked.bin");
+    storage.upsert_task(&checked).await.expect("seed");
+    storage
+        .save_app_metadata(
+            &format!("download_rewrite:{}", checked.id),
+            r#"{"requires_plan":true}"#,
+            checked.updated_at_ms,
+        )
+        .await
+        .expect("checked policy");
+    assert_resume_rejected(&mut worker, checked.id, "--expect-plan").await;
+    assert!(!dest.exists());
+    assert_eq!(std::fs::read(part).expect("staging"), b"partial");
+
     // 0) Resume of a paused download whose destination is occupied must surface the conflict
     //    and leave the task Paused with its .part untouched (never stuck Queued).
     let (blocked, dest, part) = seed_paused("occupied.bin");

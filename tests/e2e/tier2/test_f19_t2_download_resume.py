@@ -151,19 +151,27 @@ def test_checked_overwrite_only_replaces_the_reviewed_file(
         assert error["code"] == "plan_changed" and error["phase"] == "execution"
         assert target.read_bytes() == b"unreviewed"
         assert len(part_files(out)) == 1
-        # A fresh approval permits replacement of the exact path. The ordinary
-        # --overwrite path still supports replacing a sniffed rewrite target.
+        # Even --overwrite cannot silently drop a checked task's policy.
         cluster.clear_audit()
         if not overwrite:
             args.append("--overwrite")
-        if not rewrite:
+        refused = runner.run(args, env=env).assert_exit(2)
+        assert "--expect-plan" in refused.stderr
+        assert target.read_bytes() == b"unreviewed"
+        assert "upload.getFile" not in cluster.state.rpc_names
+        start_over = rewrite and existing
+        if start_over:
+            args.append("--restart")
+        else:
+            if rewrite:
+                target.unlink()  # The preview cannot approve a sniffed name.
             plan.write_text(
                 runner.run([*args, "--dry-run"], env=env, check=True).stdout
             )
             args.extend(["--expect-plan", str(plan)])
         runner.run(args, env=env, check=True)
         assert sha256_file(target) == digest
-        assert "upload.getFile" not in cluster.state.rpc_names
+        assert ("upload.getFile" in cluster.state.rpc_names) == start_over
 
 
 def test_rewrite_conflict_reuses_staging(runner: TdlRunner, sandbox: Sandbox) -> None:
