@@ -589,10 +589,18 @@ def test_partial_album_cleanup_cannot_resend_the_remaining_file(
                     )
                     assert len(cluster.state.sent_media) == 1
                     assert second.exists() and quarantine.read_bytes() == b"keep"
+                # Ordinary uploads can finish an independent earlier batch.
+                fresh, _ = write_media_file(directory / "0.bin", 4096, seed=33)
+                separate = [*args[:-1], "--rm"]
+                preview = runner.run([*separate, "--dry-run", "--plan"], env=env)
+                assert "cleanup is pending" in preview.stderr and fresh.exists()
+                retry = runner.run(separate, env=env)
+                assert "cleanup is pending" in retry.stderr and not fresh.exists()
+                assert len(cluster.state.sent_media) == 2 and second.exists()
                 # An unrelated replacement at the same name is a new upload.
                 second.write_bytes(b"new contents")
                 runner.run(args, env=env, check=True)
-                assert len(cluster.state.sent_media) == 2
+                assert len(cluster.state.sent_media) == 3
                 assert second.exists() and quarantine.read_bytes() == b"keep"
                 return
             retry = runner.run([*args, "--rm"], env=env)

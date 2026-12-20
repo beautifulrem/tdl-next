@@ -341,19 +341,39 @@ pub(super) async fn plan_batch(
         None
     };
     let receipts = read_receipts(engine, ctx, &idem_key, &batch).await?;
-    let batch = if mode == BatchMode::Preview && receipts.iter().all(Option::is_none) {
-        batch
-    } else {
-        let part_size = matches!(mode, BatchMode::Execute | BatchMode::Preflight)
-            .then_some(engine.config().app.part_size);
-        fingerprint_batch(
-            batch,
-            part_size,
-            ctx.remove && mode.checked(),
-            cancel.clone(),
-        )
-        .await?
-    };
+    // Regrouping probes candidate albums before execution. Only the actual
+    // batch should stop an ordinary upload on a matching unresolved journal.
+    let pending = &ctx.delivery.unresolved;
+    let check_cleanup = mode == ctx.mode
+        && !pending.is_empty()
+        && batch
+            .iter()
+            .any(|i| pending.contains_key(&i.file.canon_path));
+    let batch =
+        if mode == BatchMode::Preview && !check_cleanup && receipts.iter().all(Option::is_none) {
+            batch
+        } else {
+            let part_size = matches!(mode, BatchMode::Execute | BatchMode::Preflight)
+                .then_some(engine.config().app.part_size);
+            fingerprint_batch(
+                batch,
+                part_size,
+                ctx.remove && mode.checked(),
+                cancel.clone(),
+            )
+            .await?
+        };
+    if check_cleanup
+        && batch.iter().any(|i| {
+            pending
+                .get(&i.file.canon_path)
+                .is_some_and(|ids| ids.contains(&i.file.identity))
+        })
+    {
+        return Err(EngineError::InvalidInput(
+            "a previous upload was delivered but source cleanup is pending. Resolve the cleanup error or use --restart to resend".into()
+        ));
+    }
     let receipt = UploadIdemRecord::matching(receipts, &batch)?;
     if receipt.as_ref().is_some_and(|rec| !rec.completed) {
         return Err(EngineError::InvalidResponse(

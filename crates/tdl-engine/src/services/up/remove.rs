@@ -26,6 +26,8 @@ type PendingSource = (PathBuf, Journal);
 pub(super) struct DeliveryScope {
     pub(super) destination: String,
     pub(super) skipped: Vec<PreparedUploadItem>,
+    // Ordinary journals have no destination. Check them at batch admission.
+    pub(super) unresolved: HashMap<PathBuf, Vec<FileIdentity>>,
 }
 
 impl DeliveryScope {
@@ -44,11 +46,12 @@ impl DeliveryScope {
         Self {
             destination,
             skipped: Vec::new(),
+            unresolved: HashMap::new(),
         }
     }
 
     pub(super) fn mark_delivered(
-        &self,
+        &mut self,
         items: &mut [PreparedUploadItem],
         entries: Vec<PendingSource>,
         cancel: &CancelToken,
@@ -58,28 +61,24 @@ impl DeliveryScope {
         }
         let mut pending = HashMap::<_, Vec<_>>::new();
         for (path, record) in entries {
-            if record
-                .destination
-                .as_ref()
-                .is_none_or(|t| *t == self.destination)
-            {
+            if record.destination.is_none() {
+                self.unresolved
+                    .entry(path)
+                    .or_default()
+                    .push(record.identity);
+            } else if record.destination.as_ref() == Some(&self.destination) {
                 pending.entry(path).or_default().push(record);
             }
         }
         for item in items {
             if let Some(records) = pending.get(&item.file.canon_path) {
                 item.fingerprint(cancel, None, false)?;
-                let mut matching = records.iter().filter(|r| r.identity == item.file.identity);
-                // Unresolved ordinary journals have no recorded destination.
-                if matching.clone().any(|r| r.destination.is_none()) {
-                    return Err(EngineError::InvalidInput(
-                        "a previous upload was delivered but source cleanup is pending. Resolve the cleanup error or use --restart to resend".into()
-                    ));
-                }
                 // A sent sidecar may already be gone after shared --rm.
                 // Never suppress a new or modified thumbnail.
                 let thumb = item.thumb_digest();
-                item.cleanup_pending = matching.any(|r| thumb.is_none() || r.thumb_digest == thumb);
+                item.cleanup_pending = records.iter().any(|r| {
+                    r.identity == item.file.identity && (thumb.is_none() || r.thumb_digest == thumb)
+                });
             }
         }
         Ok(())
