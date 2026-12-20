@@ -159,21 +159,29 @@ pub(crate) async fn report_transfer<T: Send + 'static>(
         return report(result);
     };
 
+    // A writer blocked on stdout cannot return the transfer failure to us.
+    // Retain just its cause, without copying the receipt.
+    let failure = match &result {
+        Err(CliError::Engine(
+            EngineError::PartialUpload { source, .. } | EngineError::PartialDownload { source, .. },
+        )) => Some((**source).clone()),
+        Err(_) => return report(result),
+        Ok(_) => None,
+    };
     // A full pipe must not keep the runtime alive after cancellation.
     // Tokio waits for its blocking pool on shutdown, so use a separate writer.
     let (tx, mut rx) = tokio::sync::oneshot::channel();
-    std::thread::Builder::new().spawn(move || {
+    let writer = std::thread::Builder::new().spawn(move || {
         let _ = tx.send(report(result));
-    })?;
+    });
+    if let Err(error) = writer {
+        return Err(failure.map_or_else(|| error.into(), CliError::Engine));
+    }
     tokio::select! {
         biased;
         () = cancel.cancelled() => {
-            if let Ok(Ok(Err(error))) = tokio::time::timeout(SIGNAL_SHUTDOWN_TIMEOUT, rx).await
-                && !error.is_silent()
-            {
-                return Err(error);
-            }
-            Err(cancel_error(sig))
+            let _ = tokio::time::timeout(SIGNAL_SHUTDOWN_TIMEOUT, rx).await;
+            Err(failure.map_or_else(|| cancel_error(sig), CliError::Engine))
         }
         output = &mut rx => output.map_err(|_| CliError::General(
             "receipt writer terminated unexpectedly".into()
@@ -187,6 +195,32 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+
+    #[tokio::test]
+    async fn stalled_receipt_keeps_the_transfer_failure_on_interrupt() {
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        let status = Err(CliError::Engine(EngineError::PartialUpload {
+            source: Box::new(EngineError::Storage("write failed".into())),
+            summary: Box::default(),
+        }));
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let result = report_transfer(
+            status,
+            None::<()>,
+            Some((&cancel, &AtomicI32::new(2))),
+            move |_| {
+                let _ = wait.recv_timeout(Duration::from_secs(4));
+                Ok(CliExit::Ok)
+            },
+        )
+        .await;
+        drop(release);
+        assert!(matches!(
+            result,
+            Err(CliError::Engine(EngineError::Storage(_)))
+        ));
+    }
 
     #[tokio::test]
     async fn late_signal_preserves_completed_transfer_but_bounds_a_stalled_writer() {
