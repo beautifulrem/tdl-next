@@ -265,15 +265,16 @@ async fn run_batches(
     } else {
         None
     };
+    // A held member still needs its thumbnail even if it leaves the batch.
+    let mut thumbs = if batch_ctx.remove {
+        ThumbRefs::from_items(&items)
+    } else {
+        ThumbRefs::default()
+    };
     let batches = if regroup {
         group_remaining(engine, &mut batch_ctx, items, cancel).await?
     } else {
         group_upload_batches(items, batch_ctx.group)
-    };
-    let mut thumbs = if batch_ctx.remove {
-        ThumbRefs::from_batches(&batches)
-    } else {
-        ThumbRefs::default()
     };
     // Ordinary uploads only fingerprint and lock one batch at a time.
     if batch_ctx.mode == BatchMode::Execute {
@@ -595,11 +596,10 @@ struct ThumbRefs {
 }
 
 impl ThumbRefs {
-    fn from_batches(batches: &[Vec<PreparedUploadItem>]) -> Self {
+    fn from_items(items: &[PreparedUploadItem]) -> Self {
         let mut thumbs = Self::default();
-        for canon in batches
+        for canon in items
             .iter()
-            .flatten()
             .filter_map(|item| item.thumb.as_ref().map(|t| &t.canon_path))
         {
             *thumbs.counts.entry(canon.clone()).or_insert(0) += 1;
@@ -676,14 +676,15 @@ mod tests {
         let thumb_path = tmp.path().join("d.thumb");
         let original_thumb = [0xff, 0xd8, 0xff, 0xe0, 0, 16, 0xff, 0xd9];
         std::fs::write(&thumb_path, original_thumb).expect("write thumb");
-        let mut batches: Vec<Vec<_>> =
-            collect_upload_files(&[tmp.path().into()], &ExtensionFilter::All)
-                .expect("discover")
-                .into_iter()
-                .map(|f| vec![prepare_upload_item(f, false).expect("prepare")])
-                .collect();
+        let items: Vec<_> = collect_upload_files(&[tmp.path().into()], &ExtensionFilter::All)
+            .expect("discover")
+            .into_iter()
+            .map(|f| prepare_upload_item(f, false).expect("prepare"))
+            .collect();
+        let mut refs = ThumbRefs::from_items(&items);
+        let mut preview_refs = refs.clone();
+        let mut batches = group_upload_batches(items, false);
         assert_eq!(batches.len(), 2);
-        let mut refs = ThumbRefs::from_batches(&batches);
 
         let first = batches[0][0].thumb.as_mut().expect("thumb");
         first
@@ -730,7 +731,6 @@ mod tests {
         let original_digest = batches[0][0].thumb.as_ref().expect("thumb").identity.sha256;
         batches[1][0].thumb.as_mut().expect("thumb").identity.sha256 = original_digest;
         batches[0][0].thumb.as_mut().expect("thumb").identity.sha256 = None;
-        let mut preview_refs = ThumbRefs::from_batches(&batches);
         let mut would_remove = Vec::new();
         preview_removals(&batches[0], None, &mut preview_refs, &mut would_remove);
         preview_removals(

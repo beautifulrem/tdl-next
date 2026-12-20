@@ -434,7 +434,7 @@ def test_pending_delivery_tracks_the_uploaded_thumbnail(
         sent = runner.run(args, env=env, check=True).json()
         assert [item["source_path"] for item in sent["uploaded"]] == [str(expected)]
         assert sent["removed_files"] == plan["would_remove_files"]
-        assert held.exists() and thumb.exists() == (change == "replace")
+        assert held.exists() and thumb.exists()
         assert runner.run(args, env=env, check=True).json()["skipped_idempotent"] == 1
         assert len(cluster.state.sent_media) == 2
 
