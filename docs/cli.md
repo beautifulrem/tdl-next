@@ -158,6 +158,7 @@ tdln dl (-u URL | -f FILE)... [OPTIONS]
 | `--restart` | | Discard saved progress and restart from byte 0 (conflicts with `--continue`). An already-completed destination remains overwrite-protected; use `--overwrite` to replace it. |
 | `--overwrite` | | Overwrite existing destination files. |
 | `--dry-run` | | Preview resolved destinations and conflicts without downloading anything (conflicts with `--takeout` and `--serve`). |
+| `--expect-plan FILE` | | Check a saved JSON download preview before transferring. Conflicts with `--dry-run`, `--takeout` and `--serve`. |
 | `--progress-jsonl` | | Stream JSON Lines progress and errors on `stderr` (conflicts with `--dry-run` and `--serve`; defaults `stdout` to `--jsonl`). |
 | `--serve` | | Serve allowlisted media over HTTP on `127.0.0.1` instead of saving (`serve` feature; conflicts with download-only filter, grouping, and overwrite flags). |
 | `--port <PORT>` | `8080` | Loopback TCP port for `--serve` (`serve` feature). |
@@ -195,6 +196,7 @@ For `--chat` and `--to`, a positive numeric ID must identify a single peer type.
 | `--restart` | Ignore cached upload resume state and re-upload from scratch. |
 | `--caption <TEXT>` | Literal caption string parsed as Telegram HTML. |
 | `--dry-run` | Preview planned upload batches without uploading, sending, or removing files. |
+| `--expect-plan FILE` | Check all batches and planned removals before uploading. Conflicts with `--dry-run`. |
 | `--progress-jsonl` | Stream JSON Lines progress and errors on `stderr` (conflicts with `--dry-run`; defaults `stdout` to `--jsonl`). |
 
 Audio uploads include the duration rounded to the nearest second, with a minimum of one second. If the duration is unknown, `tdln` sends the file as a document. MP4 uploads advertise streaming only when the movie metadata (`moov`) precedes the first media payload (`mdat`).
@@ -218,6 +220,7 @@ tdln fwd --from SOURCE... [OPTIONS]
 | `--mode <MODE>` | `direct` | `direct` (server forward; auto-clones if restricted) or `clone` (headerless copy). Clone files in `data_dir/staging/clone_*` cannot be resumed. After an interruption, startup cancels the recorded staging tasks and removes identifiable temporary files. Re-run `tdln fwd` to retry. |
 | `--silent` | | Deliver silently without notification sound. |
 | `--dry-run` | | Preview planned forward actions without sending. |
+| `--expect-plan FILE` | | Check a saved JSON preview and require the planned delivery route. Conflicts with `--dry-run`. |
 | `--single` | | Send only the messages specified by the sources, each separately. One link to an album sends just that item. To send every item separately, supply each link. |
 | `--desc` | | Forward in descending message ID order across chats. Unless `--single` is set, each album stays together and sorts by its highest included ID. |
 | `--drop-author` | | Strip original author header. |
@@ -331,16 +334,32 @@ Unsigned binary extensions are blocked for security. `list` (`ls`) inspects `~/.
 `requires` and `conflicts` refer to argument IDs, not flag spellings. For example, `up --topic` requires `chat` and `dl --port` requires `serve` in builds with HTTP serving. `requires` covers unconditional Clap dependencies, not value-dependent runtime checks.
 
 ```sh
-tdln dl -f out.json -d ./media --continue --skip-same --dry-run --json --json-errors
+tdln dl -f out.json -d ./media --continue --skip-same --dry-run --json --json-errors > plan.json
 tdln up -p ./videos -c me --group --dry-run --json
-# After reviewing the plan, this starts the real download:
-tdln dl -f out.json -d ./media --continue --skip-same --progress-jsonl > receipts.jsonl 2> events.jsonl
+# Run separately after a successful preview and review
+tdln dl -f out.json -d ./media --continue --skip-same --expect-plan plan.json --progress-jsonl > receipts.jsonl 2> events.jsonl
 ```
 
 - `dl`/`up --dry-run` requires login and may query Telegram metadata and open local storage. It neither transfers media nor creates download destinations, changes transfer tasks, sends messages, or removes sources (even with `--rm`). It returns one plan with `dry_run_count`, `dry_run_items`, and skip counts in either JSON mode. Download items show peer/message, size (`null` if unknown), and destination before content-based `--rewrite-ext`. Check `failed` for collisions. No `--takeout` or `--serve`. Upload items show source, target, `kind`, and 1-based `batch`; `skipped_idempotent` counts prior sends. Check `would_remove_count` and `would_remove_files` even when `dry_run_count` is zero. With `--rm` a prior confirmed upload can still remove a matching source. The list covers this batch and assumes successful delivery; file identity, including the recorded SHA-256 digest, is rechecked when removing. The plan takes no locks or reservations; permissions, resume state, and targets are rechecked during actual execution.
 - Upload plans and receipts pair `target_peer_id` with `target_peer_kind` (`user`, `chat` or `channel`). Forwarding plans include `from_peer_kind` and `to_peer_kind` alongside the numeric IDs.
 - Global `--json-errors` preserves `stdout` and exit status. On failure, parse only the final `stderr` line: `{"schema_version":1,"type":"error","category":"usage","code":"usage","exit_code":2,"retryable":false,"message":"Invalid arguments; see --help for usage"}`. Use `code`, not `message` (for example `batch_failed` or `unhealthy`). Other diagnostics may precede it. `retryable` is a hint for protocol errors, rate limits and transient HTTP responses, not partial batches. `retry_after` is an optional delay in seconds (Telegram waits or a valid HTTP `Retry-After` on retryable responses). It is a hint about the failure, not permission to replay a send or deletion; check receipts first.
 - `dl`/`up`/`fwd --progress-jsonl` streams compact JSON on `stderr`, implies `--json-errors`, suppresses debug logging, and defaults `stdout` to `--jsonl` unless `--json` is explicit. Incompatible with `--dry-run` and `--serve`. Drain both pipes concurrently. Use `type:progress` keyed by `task_id` (`kind`, `state`, `bytes_done`, `total_bytes`, `chunks_done`, `total_chunks`, `bytes_per_sec`, `eta_seconds`, `active_workers`, `target_workers`, `updated_at_ms`). Total `0` may mean unknown; timestamps may be `0` while queued. Download chunk counters track this attempt; a fully reused file can complete with 0/0 chunks. A task that finished staging but failed to publish can report `bytes_done` equal to `total_bytes` alongside `state:"failed"`. For a resumed download or upload `bytes_done` includes validated resumed bytes before the first successful new chunk or part. When a mid-transfer refresh shrinks, replaces, or resets the payload the task republishes a zeroed `bytes_done` snapshot carrying the new `total_bytes`/`total_chunks` before any replacement bytes, and a pending coalesced update is flushed ahead of a state change so `failed`/`paused` never carry stale counts. Snapshots can repeat or coalesce. Handle `rate_limit`, `resync` (snapshot replay after lag), `warning`, and `error`. A skipped item or server-side forward may emit no progress. Task completion does not confirm delivery: rely on the final receipt and exit status, including `resumed_bytes` in download receipts. After `resync` replace the previous task view; old finished tasks can be evicted. Use `stdout` for complete receipts.
+
+### Checking a saved plan
+
+Save the complete stdout of a successful `dl`, `up` or `fwd --dry-run --json` (or `--jsonl`) in a regular file up to 64 MiB, outside the input and destination trees. Preserve the original bytes, especially 64-bit IDs. Repeat the operation with the same inputs and `--expect-plan FILE` in place of `--dry-run`. Keep the plan private. It contains account IDs, paths and fingerprints. Only the current command supplies execution arguments.
+
+- The engine checks `plan_id` for edits, then checks the account and namespace before resolving sources. Use a trusted plan file. Anyone with write access can recompute the ID.
+- Download plans include typed peers, media identities, destination metadata and each skip decision. A dynamic `.DownloadDate` template can change the path on every run. With `--expect-plan`, the engine rechecks the resolved path under lock and limits `--overwrite` to the reviewed file with matching metadata. If `--rewrite-ext` changes the name, the new target must be absent.
+- Upload JSON previews read source files and thumbnails to fingerprint their contents. Checked uploads verify every batch before sending, recheck receipts under each batch lock and leave unrelated cleanup journals alone. Check `would_remove_files` even for a fully skipped batch.
+- Forward plans bind message content, albums, target, edits and delivery mode. A checked direct forward stops if the server requires cloning. A checked server-side copy stops if staging becomes necessary.
+
+With `--json-errors`, an invalid, unsupported or failed preview returns `invalid_plan` (exit 2). A mismatch returns `plan_changed` (exit 1, `retryable: false`) with `changes` keyed by field and zero-based index. Each array reports up to 32 differences and an `omitted` count for the rest. Check `phase` before retrying.
+
+- `preflight` means no transfers, sends or removals started. Review a fresh preview.
+- `execution` means a runtime check stopped the operation. Check for partial delivery before retrying. Completed actions are not rolled back.
+
+Use `tdln schema dl --json` (also `up` or `fwd`) for `cli.plan_version`, `cli.receipt_version` and `cli.transfer_schema` ([JSON Schema](transfer.schema.json)). Checked summaries carry the same `plan_id` as the approved preview. Join each `outcomes[].plan_index` to `dry_run_items` and task IDs to progress events. Forward indices identify units, which can contain an album. Staged clones report both download and upload task IDs. Calls without `--expect-plan` retain the ordinary receipt format.
 
 ## JSON output
 

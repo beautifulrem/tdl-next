@@ -160,6 +160,7 @@ tdln dl (-u URL | -f FILE)... [OPTIONS]
 | `--restart` | | 丢弃已保存的进度，从第 0 字节重新开始（与 `--continue` 互斥）。已完成的目标文件仍受覆盖保护，如需替换请使用 `--overwrite`。 |
 | `--overwrite` | | 覆盖已存在的目标文件。 |
 | `--dry-run` | | 预览解析后的目标路径与冲突，不下载任何内容（与 `--takeout` 和 `--serve` 互斥）。 |
+| `--expect-plan FILE` | | 传输前校验保存的 JSON 下载计划，与 `--dry-run`、`--takeout` 和 `--serve` 互斥。 |
 | `--progress-jsonl` | | 在 `stderr` 输出 JSON Lines 进度和错误（与 `--dry-run` 和 `--serve` 互斥；`stdout` 默认为 `--jsonl`）。 |
 | `--serve` | | 不保存文件，改为在 `127.0.0.1` 上通过 HTTP 提供白名单内的媒体（`serve` feature；与仅用于落盘下载的过滤、相册分组和覆盖参数互斥）。 |
 | `--port <PORT>` | `8080` | `--serve` 使用的本地回环 TCP 端口（`serve` feature）。 |
@@ -197,6 +198,7 @@ tdln up -p PATH... [OPTIONS]
 | `--restart` | 忽略缓存的上传续传状态，从头重新上传。 |
 | `--caption <TEXT>` | 按 Telegram HTML 解析的说明文字字面量。 |
 | `--dry-run` | 预览计划的上传批次，不上传、不发送消息、不删除文件。 |
+| `--expect-plan FILE` | 上传前校验全部批次及待删除文件，与 `--dry-run` 互斥。 |
 | `--progress-jsonl` | 在 `stderr` 输出 JSON Lines 进度和错误（与 `--dry-run` 互斥；`stdout` 默认为 `--jsonl`）。 |
 
 上传音频时，`tdln` 将时长四舍五入为整秒，最短为 1 秒。无法确定时长时，文件按普通文档发送。上传 MP4 时，只有影片元数据（`moov`）位于首个媒体数据块（`mdat`）之前，才会标记为支持流式播放。
@@ -220,6 +222,7 @@ tdln fwd --from SOURCE... [OPTIONS]
 | `--mode <MODE>` | `direct` | `direct`（服务端转发；受限时自动改为克隆）或 `clone`（不带转发来源的副本）。`data_dir/staging/clone_*` 中的暂存文件不能续传。中断后，启动恢复会取消已记录的暂存任务，清理身份匹配的临时文件。如需重试，请重新运行 `tdln fwd`。 |
 | `--silent` | | 静默发送，不发出通知提示音。 |
 | `--dry-run` | | 预览计划执行的转发操作，不实际发送。 |
+| `--expect-plan FILE` | | 校验保存的 JSON 计划，并按预览的方式转发，与 `--dry-run` 互斥。 |
 | `--single` | | 只逐条发送来源中指定的消息。提供一条相册链接时只发送对应的一项。要逐项发送整本相册，请分别提供每一项的链接。 |
 | `--desc` | | 按消息 ID 跨聊天降序转发。未指定 `--single` 时，相册保持成组，按其中最大的消息 ID 排序。 |
 | `--drop-author` | | 去掉原作者标头。 |
@@ -333,16 +336,32 @@ tdln extension remove NAME... [--dry-run]
 `requires` 和 `conflicts` 使用参数 ID 而非选项拼写。例如 `up --topic` 依赖 `chat`，启用 HTTP 服务的构建中 `dl --port` 依赖 `serve`。`requires` 只描述 Clap 的无条件依赖，不包含依赖具体取值的运行时校验。
 
 ```sh
-tdln dl -f out.json -d ./media --continue --skip-same --dry-run --json --json-errors
+tdln dl -f out.json -d ./media --continue --skip-same --dry-run --json --json-errors > plan.json
 tdln up -p ./videos -c me --group --dry-run --json
-# 检查计划无误后，下面的命令会开始真实下载：
-tdln dl -f out.json -d ./media --continue --skip-same --progress-jsonl > receipts.jsonl 2> events.jsonl
+# 确认预览成功并核对计划后，再单独执行下载
+tdln dl -f out.json -d ./media --continue --skip-same --expect-plan plan.json --progress-jsonl > receipts.jsonl 2> events.jsonl
 ```
 
 - `dl`/`up --dry-run` 需要登录，可能查询 Telegram 元数据并打开本地存储。它不传输媒体、不创建下载目标、不改变传输任务、不发送消息，即使指定 `--rm` 也不删除源文件。两种 JSON 模式都只返回一个计划，包含 `dry_run_count`、`dry_run_items` 和跳过计数。下载条目包含会话和消息 ID、大小（未知时为 `null`）及按内容执行 `--rewrite-ext` 前的路径；检查 `failed` 中的冲突。下载预览不支持 `--takeout` 或 `--serve`。上传条目包含来源、目标、类型和从 1 开始的批次号；`skipped_idempotent` 统计之前已发送的项目。即使 `dry_run_count` 为零也要检查 `would_remove_count` 和 `would_remove_files`：指定 `--rm` 时，先前已确认的上传仍可删除匹配的源文件。列表覆盖本批次并假设成功送达，删除时会重新校验文件身份（含已记录的 SHA-256 摘要）。预览不锁定或预留资源，实际执行时仍需检查权限、续传状态和目标。
 - 上传计划和回执用 `target_peer_id` 与 `target_peer_kind`（`user`、`chat` 或 `channel`）共同标识目标。转发计划在数字 ID 之外还提供 `from_peer_kind` 和 `to_peer_kind`。
 - 全局 `--json-errors` 保持 `stdout` 和退出码不变。失败时只解析 `stderr` 最后一行：`{"schema_version":1,"type":"error","category":"usage","code":"usage","exit_code":2,"retryable":false,"message":"Invalid arguments; see --help for usage"}`。按 `code`（如 `batch_failed` 或 `unhealthy`）处理，不要依赖 `message` 文本。前面可能有其他诊断信息。`retryable` 是协议错误、限流与瞬时 HTTP 响应的重试提示，批量部分失败不提供。`retry_after` 是可选的等待秒数（Telegram 等待或可重试响应中合法的 HTTP `Retry-After`）。该提示不保证重复执行安全，重新发送或删除前先核对回执。
 - `dl`/`up`/`fwd --progress-jsonl` 向 `stderr` 输出紧凑 JSON 行，自动启用 `--json-errors`，关闭调试日志。除非显式使用 `--json`，否则 `stdout` 默认为 `--jsonl`。该选项与 `--dry-run` 和 `--serve` 互斥。并发读取两个管道。对 `type:progress` 按 `task_id` 跟踪（`kind`、`state`、`bytes_done`、`total_bytes`、`chunks_done`、`total_chunks`、`bytes_per_sec`、`eta_seconds`、`active_workers`、`target_workers`、`updated_at_ms`）。总量 `0` 可能表示未知，排队时时间戳可能为 `0`。下载的分块计数只统计本次尝试实际传输的分块；完全复用既有数据的下载可能以 0/0 分块完成。已完成暂存但发布失败的任务可能出现 `bytes_done` 等于 `total_bytes` 且 `state:"failed"` 的进度。续传下载或上传的 `bytes_done` 在首个新分块或分片成功前就包含已校验的续传字节。当传输中刷新导致文件缩小、替换或重置时，任务会先发布 `bytes_done` 归零、携带新 `total_bytes`/`total_chunks` 的快照，再接收任何新字节；合并未发出的进度也会先于状态变更刷新，因此 `failed`/`paused` 不会携带过期的字节数。快照可能重复或合并。还需处理 `rate_limit`、`resync`（落后时重放快照）、`warning` 和 `error`。跳过的项目和服务器直接转发可能没有进度。单个任务完成不代表消息送达，以最终回执和退出码为准；下载回执的 `resumed_bytes` 表示复用的字节数。`resync` 后应整体替换先前的任务视图，已完成的旧任务可能已被清除；完整回执以 `stdout` 为准。
+
+### 校验保存的计划
+
+对 `dl`、`up` 或 `fwd` 使用 `--dry-run --json` 或 `--dry-run --jsonl`。预览成功后，保留完整的标准输出，避免重新编码导致 64 位 ID 丢失精度。计划文件须为不超过 64 MiB 的普通文件，建议放在输入和输出目录之外，妥善保管其中的账号 ID、路径和指纹。执行时保留原输入，把 `--dry-run` 换成 `--expect-plan FILE`。执行参数只来自当前命令。
+
+- 引擎先用 `plan_id` 检查计划文件是否被修改，再核对账号和命名空间，之后才解析来源。请只使用可信的计划文件，有写入权限的人也能重新计算 ID。
+- 下载计划包含会话类型、媒体身份、目标文件元数据和逐项跳过原因。模板中的 `.DownloadDate` 可能导致每次预览路径都不同。使用 `--expect-plan` 时，引擎会在取得锁后复核路径，`--overwrite` 只允许替换预览时已存在且元数据仍匹配的原文件。如果 `--rewrite-ext` 改写了文件名，新路径必须未被占用。
+- 上传的 JSON 预览会读取源文件和缩略图来计算内容指纹。执行前校验全部批次，逐批加锁后复核发送回执，不处理无关的历史清理记录。即使全部跳过，也应检查 `would_remove_files`。
+- 转发计划会核对消息内容、相册分组、目标、编辑内容和发送方式。若服务器要求把直转改为克隆，或将服务端复制改为本地中转，带计划的执行会停止。
+
+使用 `--json-errors` 时，无效、版本不支持或包含失败项的计划返回 `invalid_plan`（退出码 2）。计划变化返回 `plan_changed`（退出码 1，`retryable: false`），`changes` 列出字段及从 0 开始的下标。每个数组最多展示 32 处差异，其余数量记为 `omitted`。重试前请检查 `phase`。
+
+- `preflight` 表示预检未通过，尚未启动传输、发送消息或删除文件。请重新预览并核对。
+- `execution` 表示运行时复查发现变化。已完成的操作不会自动回滚，重试前应先核对实际发送和传输结果。
+
+通过 `tdln schema dl --json`（也支持 `up` 和 `fwd`）读取 `cli.plan_version`、`cli.receipt_version` 和 `cli.transfer_schema`（[JSON Schema](../transfer.schema.json)）。校验执行的汇总回执带有与预览一致的 `plan_id`。用 `outcomes[].plan_index` 关联 `dry_run_items`，再用任务 ID 对照进度事件。转发下标指向一个发送单元，可能包含整个相册。本地中转的克隆还会给出下载和上传两段任务 ID。未使用 `--expect-plan` 的执行保留原有回执格式。
 
 ## JSON 输出
 
