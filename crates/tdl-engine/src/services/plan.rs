@@ -121,6 +121,18 @@ impl TransferPlan {
         self.compare_fields(&account)
     }
 
+    /// A cleanup-only approval must never reach normal file discovery, even
+    /// when another process already removed every input and its journal.
+    pub(super) fn check_upload_allowed(&self) -> Result<(), EngineError> {
+        if let Some(id) = self.0.get("cleanup_id") {
+            return Err(EngineError::PlanChanged {
+                phase: "preflight",
+                changes: json!([{"field":"cleanup_id", "expected":id, "actual":null}]),
+            });
+        }
+        Ok(())
+    }
+
     pub(super) async fn begin(
         &self,
         current: Self,
@@ -159,6 +171,20 @@ impl TransferPlan {
                 _ => changes.push(json!({
                     "field": field, "expected": self.0[field], "actual": value
                 })),
+            }
+        }
+        // Account checks compare a subset. A complete plan also rejects fields
+        // that disappeared since the preview.
+        if actual.get("plan_id").is_some() {
+            for field in self
+                .0
+                .as_object()
+                .expect("saved plan")
+                .keys()
+                .filter(|key| actual.get(*key).is_none())
+                .take(MAX_ITEM_CHANGES)
+            {
+                changes.push(json!({"field":field, "missing":true}));
             }
         }
         if !changes.is_empty() {

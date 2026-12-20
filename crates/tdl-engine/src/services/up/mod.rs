@@ -123,6 +123,9 @@ pub(crate) async fn submit_upload(
     } else {
         None
     };
+    if let Some(expected) = &opts.expected_plan {
+        expected.check_upload_allowed()?;
+    }
     let pending = pending_sources(engine, mode == BatchMode::Execute, &cancel).await?;
 
     let paths_for_scan = opts.paths;

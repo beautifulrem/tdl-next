@@ -122,6 +122,17 @@ def test_checked_cleanup_recovery_is_scoped_and_never_resends(
             done = runner.run(checked, env=env, check=True).json()
             assert done["removed_files"] == retry.json()["would_remove_files"]
             assert not done["uploaded"] and not second.exists() and preserved.exists()
+            # A retired cleanup plan cannot fall through to upload discovery,
+            # even for an empty directory or when a new file has appeared.
+            fresh = second.parent / "fresh.bin"
+            for add_file in (False, True):
+                if add_file:
+                    write_media_file(fresh, 4096, seed=77)
+                stale = runner.run(checked, env=env).assert_exit(1)
+                error = json.loads(stale.stderr.splitlines()[-1])
+                assert error["code"] == "plan_changed" and error["phase"] == "preflight"
+                assert error["changes"][0]["field"] == "cleanup_id"
+            assert fresh.exists()
             assert len(cluster.state.sent_media) == 2
             assert not any(
                 rpc.startswith(("upload.", "messages.send"))
