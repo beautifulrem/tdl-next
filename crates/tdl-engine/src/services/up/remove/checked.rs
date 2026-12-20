@@ -84,8 +84,8 @@ pub(in crate::services::up) async fn check_volume(
     .map_err(|e| EngineError::Io(e.to_string()))?
 }
 
-/// Keep the existing journal format and global recovery prefix. A checked retry
-/// only sees removals authorized for this account and the same invocation.
+/// Keep checked journals outside the prefix that older clients auto-recover.
+/// A checked retry only sees this account and the same invocation.
 pub(in crate::services::up) fn prefix(
     engine: &EngineHandle,
     opts: &UploadOptions,
@@ -108,7 +108,7 @@ pub(in crate::services::up) fn prefix(
         opts.group,
         opts.restart,
     ));
-    Ok(format!("{JOURNAL_PREFIX}{scope}:"))
+    Ok(format!("{JOURNAL_PREFIX}checked:{scope}:"))
 }
 
 struct Entry {
@@ -128,7 +128,7 @@ impl Entry {
     ) -> Result<Self, EngineError> {
         let journal = Journal::parse(&key, &raw)?;
         let source = decode_path(&journal.source)?;
-        let quarantine = journal.quarantine(&key, data_dir)?;
+        let quarantine = journal.checked_quarantine(&key, data_dir)?;
         let identity = journal.identity;
         let action = recovery_action(&source, &quarantine, &identity, Some(cancel))?;
         if action == Recovery::Restore {

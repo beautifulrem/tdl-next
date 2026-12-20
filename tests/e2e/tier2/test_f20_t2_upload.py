@@ -117,14 +117,14 @@ def test_checked_cleanup_recovery_is_scoped_and_never_resends(
         with closing(sqlite3.connect(tdln_db(sandbox))) as conn:
             conn.execute(
                 "CREATE TRIGGER interrupt_cleanup BEFORE DELETE ON app_metadata "
-                "WHEN OLD.key GLOB 'upload_rm_recovery:*' "
+                "WHEN OLD.key GLOB 'upload_rm_checked:*' "
                 "BEGIN SELECT RAISE(ABORT, 'interrupted cleanup'); END"
             )
             preview, checked, saved, second = interrupt("album")
             _, other, _, preserved = interrupt("other")
             assert len(cluster.state.sent_media) == 2
             conn.execute("DROP TRIGGER interrupt_cleanup")
-            journals = "SELECT value_json FROM app_metadata WHERE key GLOB 'upload_rm_recovery:*'"
+            journals = "SELECT value_json FROM app_metadata WHERE key GLOB 'upload_rm_checked:*'"
             input_dir = second.parent
             if state == "quarantine":
                 journal = next(
@@ -146,12 +146,19 @@ def test_checked_cleanup_recovery_is_scoped_and_never_resends(
             }
             assert retry.json()["cleanup_id"] and second.exists()
             saved.write_text(retry.stdout)
+            # An unrelated ordinary upload must leave both approvals usable.
+            ordinary, _ = write_media_file(sandbox.workdir / "plain.bin", 4096, seed=33)
+            before = list(conn.execute(journals))
+            runner.run(["up", "-p", str(ordinary)], env=env, check=True)
+            assert list(conn.execute(journals)) == before
+            assert second.exists() and preserved.exists()
+            cluster.clear_audit()
             other[other.index("--expect-plan") + 1] = str(saved)
             runner.run(other, env=env).assert_exit(1)
             assert preserved.exists() and second.exists()
 
             def assert_no_resend() -> None:
-                assert len(cluster.state.sent_media) == 2
+                assert len(cluster.state.sent_media) == 3
                 assert not any(
                     rpc.startswith(("upload.", "messages.send", "messages.upload"))
                     for rpc in cluster.state.rpc_names

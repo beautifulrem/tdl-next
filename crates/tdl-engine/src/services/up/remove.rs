@@ -13,7 +13,8 @@ use crate::engine::EngineHandle;
 use crate::error::EngineError;
 use crate::services::file_identity::FileIdentity;
 
-const JOURNAL_PREFIX: &str = "upload_rm_recovery:";
+const JOURNAL_PREFIX: &str = "upload_rm_";
+const ORDINARY_PREFIX: &str = "upload_rm_recovery:";
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Journal {
@@ -31,15 +32,10 @@ impl Journal {
             .map_err(|e| EngineError::Io(format!("invalid upload removal journal '{key}': {e}")))
     }
 
-    fn quarantine(&self, key: &str, data_dir: &Path) -> Result<PathBuf, EngineError> {
+    fn checked_quarantine(&self, key: &str, data_dir: &Path) -> Result<PathBuf, EngineError> {
         let path = decode_path(&self.quarantine)?;
-        // Only scoped journals belong to checked uploads. Never authorize an
-        // unlink in a shared source directory, even on ordinary startup recovery.
-        if let Some((_, id)) = key
-            .strip_prefix(JOURNAL_PREFIX)
-            .and_then(|k| k.split_once(':'))
-            && path != quarantine_path(&checked::private_dir(data_dir)?, id.parse()?)
-        {
+        let (_, id) = key.rsplit_once(':').expect("scoped journal key");
+        if path != quarantine_path(&checked::private_dir(data_dir)?, id.parse()?) {
             return Err(EngineError::UnsafePath(format!(
                 "unexpected checked upload quarantine '{}', manual recovery required",
                 path.display()
@@ -77,6 +73,9 @@ pub(super) async fn pending_sources(
         if cancel.is_cancelled() {
             return Err(EngineError::Canceled);
         }
+        // All journals suppress duplicate delivery. Only the original checked
+        // invocation can approve and acknowledge its own outstanding removals.
+        let recover = recover && key.starts_with(ORDINARY_PREFIX);
         let mut candidate = None;
         let recovered = async {
             let journal = Journal::parse(&key, &raw)?;
@@ -87,7 +86,7 @@ pub(super) async fn pending_sources(
             if !recover {
                 return Ok(());
             }
-            let quarantine = journal.quarantine(&key, &engine.config().app.data_dir)?;
+            let quarantine = decode_path(&journal.quarantine)?;
             tokio::task::spawn_blocking(move || {
                 recover_entry(&source, &quarantine, &journal.identity)
             })
@@ -152,7 +151,7 @@ pub(super) async fn remove_batch(
         };
         let raw = serde_json::to_string(&journal)
             .map_err(|e| EngineError::Io(format!("serialize upload removal journal: {e}")))?;
-        let key = format!("{}{id}", prefix.unwrap_or(JOURNAL_PREFIX));
+        let key = format!("{}{id}", prefix.unwrap_or(ORDINARY_PREFIX));
         entries.push((key.clone(), raw));
         pending.push((key, file, quarantine));
     }
