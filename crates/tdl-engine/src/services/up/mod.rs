@@ -312,6 +312,16 @@ impl UploadPreview {
     ) -> Result<UploadSummary, EngineError> {
         let current = self.summary.plan.expect("upload preflight");
         let (receipt, _locks) = expected.begin(current, engine, cancel).await?;
+        #[cfg(any(unix, windows))]
+        if !self.summary.would_remove_files.is_empty() {
+            let dir = engine.config().app.data_dir.clone();
+            let token = cancel.clone();
+            tokio::task::spawn_blocking(move || {
+                remove::checked::check_volume(&dir, &self.summary.would_remove_files, &token)
+            })
+            .await
+            .map_err(|e| EngineError::Io(e.to_string()))??;
+        }
         let mut summary = UploadSummary {
             receipt: Some(receipt),
             ..Default::default()

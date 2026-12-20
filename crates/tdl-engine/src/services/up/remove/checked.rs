@@ -5,8 +5,54 @@ use crate::services::file_identity::FileIdentity;
 use crate::services::plan::fingerprint;
 use crate::services::up::{BatchMode, UploadOptions, UploadPreview, UploadSummary};
 use crate::{CancelToken, EngineError, EngineHandle};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tdl_storage::{decode_path, encode_path};
+
+pub(super) fn private_dir(dir: &Path) -> Result<PathBuf, EngineError> {
+    tdl_storage::reject_symlink_entry(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if dir.metadata()?.mode() & 0o077 != 0 {
+            return Err(EngineError::UnsafePath(
+                "checked --rm requires a private data directory".into(),
+            ));
+        }
+    }
+    Ok(std::fs::canonicalize(dir)?)
+}
+
+/// Check every planned move before sending the first batch. The rename itself
+/// remains authoritative if a mount changes or a filesystem refuses the move.
+#[cfg(any(unix, windows))]
+pub(in crate::services::up) fn check_volume(
+    dir: &Path,
+    paths: &[PathBuf],
+    cancel: &CancelToken,
+) -> Result<(), EngineError> {
+    let root = private_dir(dir)?;
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt as _;
+    #[cfg(unix)]
+    let device = root.metadata()?.dev();
+
+    for path in paths {
+        if cancel.is_cancelled() {
+            return Err(EngineError::Canceled);
+        }
+        #[cfg(unix)]
+        let same = std::fs::symlink_metadata(path)?.dev() == device;
+        #[cfg(windows)]
+        let same = std::fs::canonicalize(path)?.components().next() == root.components().next();
+        if !same {
+            return Err(EngineError::UnsafePath(format!(
+                "checked --rm requires '{}' and the private data directory on the same filesystem. Preview again without --rm",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
 
 /// Keep the existing journal format and global recovery prefix. A checked retry
 /// only sees removals authorized for this account and the same invocation.
@@ -44,10 +90,14 @@ struct Entry {
 }
 
 impl Entry {
-    fn inspect((key, raw): (String, String), cancel: &CancelToken) -> Result<Self, EngineError> {
+    fn inspect(
+        (key, raw): (String, String),
+        data_dir: &Path,
+        cancel: &CancelToken,
+    ) -> Result<Self, EngineError> {
         let journal = Journal::parse(&key, &raw)?;
         let source = decode_path(&journal.source)?;
-        let quarantine = decode_path(&journal.quarantine)?;
+        let quarantine = journal.quarantine(&key, data_dir)?;
         let identity = journal.identity;
         let action = recovery_action(&source, &quarantine, &identity, Some(cancel))?;
         if action == Recovery::Restore {
@@ -106,10 +156,11 @@ pub(in crate::services::up) async fn resume(
     }
     let id = fingerprint(&entries);
     let token = cancel.clone();
+    let data_dir = engine.config().app.data_dir.clone();
     let pending = tokio::task::spawn_blocking(move || {
         entries
             .into_iter()
-            .map(|entry| Entry::inspect(entry, &token))
+            .map(|entry| Entry::inspect(entry, &data_dir, &token))
             .collect::<Result<Vec<_>, _>>()
     })
     .await

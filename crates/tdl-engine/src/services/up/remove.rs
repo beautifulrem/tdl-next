@@ -27,6 +27,23 @@ impl Journal {
         serde_json::from_str(raw)
             .map_err(|e| EngineError::Io(format!("invalid upload removal journal '{key}': {e}")))
     }
+
+    fn quarantine(&self, key: &str, data_dir: &Path) -> Result<PathBuf, EngineError> {
+        let path = decode_path(&self.quarantine)?;
+        // Only scoped journals belong to checked uploads. Never authorize an
+        // unlink in a shared source directory, even on ordinary startup recovery.
+        if let Some((_, id)) = key
+            .strip_prefix(JOURNAL_PREFIX)
+            .and_then(|k| k.split_once(':'))
+            && path != quarantine_path(&checked::private_dir(data_dir)?, id.parse()?)
+        {
+            return Err(EngineError::UnsafePath(format!(
+                "unexpected checked upload quarantine '{}', manual recovery required",
+                path.display()
+            )));
+        }
+        Ok(path)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -67,7 +84,7 @@ pub(super) async fn pending_sources(
             if !recover {
                 return Ok(());
             }
-            let quarantine = decode_path(&journal.quarantine)?;
+            let quarantine = journal.quarantine(&key, &engine.config().app.data_dir)?;
             tokio::task::spawn_blocking(move || {
                 recover_entry(&source, &quarantine, &journal.identity)
             })
@@ -111,10 +128,19 @@ pub(super) async fn remove_batch(
     // Delivery is already recorded. Honor cancellation while waiting, then
     // finish journaling the whole batch before removing any of its members.
     let _lock = acquire_lock(engine, cancel).await?;
+    // Move checked sources into the private database directory before the
+    // last fingerprint and unlink. Input-directory writers cannot swap that name.
+    let private = prefix
+        .map(|_| checked::private_dir(&engine.config().app.data_dir))
+        .transpose()?;
     let mut entries = Vec::with_capacity(files.len());
     let mut pending = Vec::with_capacity(files.len());
     for file in files {
-        let quarantine = quarantine_path(file.source);
+        let id = TransferId::new();
+        let parent = private
+            .as_deref()
+            .unwrap_or_else(|| file.source.parent().expect("canonical source"));
+        let quarantine = quarantine_path(parent, id);
         let journal = Journal {
             source: encode_path(file.source),
             quarantine: encode_path(&quarantine),
@@ -122,7 +148,7 @@ pub(super) async fn remove_batch(
         };
         let raw = serde_json::to_string(&journal)
             .map_err(|e| EngineError::Io(format!("serialize upload removal journal: {e}")))?;
-        let key = format!("{}{}", prefix.unwrap_or(JOURNAL_PREFIX), TransferId::new());
+        let key = format!("{}{id}", prefix.unwrap_or(JOURNAL_PREFIX));
         entries.push((key.clone(), raw));
         pending.push((key, file, quarantine));
     }
@@ -354,15 +380,8 @@ fn clear_windows_readonly(path: &Path) -> Result<(), EngineError> {
     Ok(())
 }
 
-fn quarantine_path(source: &Path) -> PathBuf {
-    let parent = source
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    parent.join(format!(
-        ".tdln-rm-{}.tmp",
-        TransferId::new().as_uuid().simple()
-    ))
+fn quarantine_path(parent: &Path, id: TransferId) -> PathBuf {
+    parent.join(format!(".tdln-rm-{}.tmp", id.as_uuid().simple()))
 }
 
 fn rename_source(source: &Path, quarantine: &Path) -> std::io::Result<()> {
@@ -431,7 +450,7 @@ mod tests {
     #[test]
     fn recursive_upload_ignores_the_actual_quarantine_path() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let quarantine = quarantine_path(&dir.path().join("source.bin"));
+        let quarantine = quarantine_path(dir.path(), TransferId::new());
         std::fs::write(&quarantine, b"pending removal").expect("write");
         let ordinary = dir.path().join("regular.tmp");
         std::fs::write(&ordinary, b"ordinary").expect("write");

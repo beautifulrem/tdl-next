@@ -5,6 +5,7 @@ import os
 import sqlite3
 from contextlib import closing
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 
 import pytest
@@ -66,6 +67,31 @@ def test_same_numbered_recipients_require_a_typed_target(
         assert plan["dry_run_items"][0]["to_peer_kind"] == "channel"
 
 
+def test_checked_removal_checks_all_volumes_before_upload(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    device = sandbox.workdir.stat().st_dev
+    for root in (Path("/dev/shm"), Path(__file__).resolve().parents[3] / "target"):
+        if root.is_dir() and os.access(root, os.W_OK) and root.stat().st_dev != device:
+            break
+    else:
+        pytest.skip("requires a second writable filesystem")
+    with (
+        TemporaryDirectory(dir=root) as other,
+        authenticated_cluster(runner) as (cluster, env),
+    ):
+        local, _ = write_media_file(sandbox.workdir / "a.bin", 8192, seed=11)
+        remote, _ = write_media_file(Path(other) / "z.bin", 8192, seed=12)
+        args = ["up", "-p", str(local), "-p", str(remote), "--rm", "--json"]
+        plan = sandbox.workdir / "checked.json"
+        plan.write_text(runner.run([*args, "--dry-run"], env=env, check=True).stdout)
+        cluster.clear_audit()
+        result = runner.run([*args, "--expect-plan", str(plan)], env=env).assert_exit(5)
+        assert "same filesystem" in result.stderr
+        assert local.exists() and remote.exists() and not cluster.state.sent_media
+        assert not any(rpc.startswith("upload.") for rpc in cluster.state.rpc_names)
+
+
 @pytest.mark.parametrize("state", ["source", "quarantine", "replacement"])
 def test_checked_cleanup_recovery_is_scoped_and_never_resends(
     runner: TdlRunner, sandbox: Sandbox, state: str
@@ -99,6 +125,7 @@ def test_checked_cleanup_recovery_is_scoped_and_never_resends(
             assert len(cluster.state.sent_media) == 2
             conn.execute("DROP TRIGGER interrupt_cleanup")
             journals = "SELECT value_json FROM app_metadata WHERE key GLOB 'upload_rm_recovery:*'"
+            input_dir = second.parent
             if state == "quarantine":
                 journal = next(
                     j
@@ -106,6 +133,8 @@ def test_checked_cleanup_recovery_is_scoped_and_never_resends(
                     if (j := json.loads(raw))["source"] == str(second.resolve())
                 )
                 second = second.rename(journal["quarantine"])
+                assert second.parent == tdln_db(sandbox).resolve().parent
+                (input_dir / second.name).write_bytes(b"keep")
 
             cluster.clear_audit()
             runner.run(checked, env=env).assert_exit(1)
@@ -134,9 +163,11 @@ def test_checked_cleanup_recovery_is_scoped_and_never_resends(
             done = runner.run(checked, env=env, check=True).json()
             assert done["removed_files"] == retry.json()["would_remove_files"]
             assert not done["uploaded"] and not second.exists() and preserved.exists()
+            if state == "quarantine":
+                assert (input_dir / second.name).read_bytes() == b"keep"
             # A retired cleanup plan cannot fall through to upload discovery,
             # even for an empty directory or when a new file has appeared.
-            fresh = second.parent / "fresh.bin"
+            fresh = input_dir / "fresh.bin"
             for add_file in (False, True):
                 if add_file:
                     write_media_file(fresh, 4096, seed=77)
