@@ -316,6 +316,8 @@ pub(crate) fn transition_task(
 ) -> Result<TransferTask, StorageError> {
     let previous = task.state;
     let previous_update_ms = task.updated_at_ms;
+    // Validate intermediate hops in memory. Reconciliation of an already
+    // published file writes Completed directly, without a new Running claim.
     for &hop in via.iter().chain([&next]) {
         task.transition_to(hop, now_ms)?;
     }

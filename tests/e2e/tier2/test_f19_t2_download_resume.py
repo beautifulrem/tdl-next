@@ -6,6 +6,7 @@ import signal
 import sqlite3
 import time
 from contextlib import closing
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
@@ -21,6 +22,35 @@ if TYPE_CHECKING:
     from harness.cli import TdlRunner
 
 pytestmark = pytest.mark.tier2
+
+
+def test_checked_reconciliation_finishes_a_published_file_without_resuming(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    with authenticated_cluster(runner) as (cluster, env):
+        _, digest = seed_file(cluster, file_id=19604, size=65536)
+        args = ["dl", "-u", "https://t.me/c/2001/11", "--json"]
+        plan = sandbox.workdir / "plan.json"
+        plan.write_text(runner.run([*args, "--dry-run"], env=env, check=True).stdout)
+        with closing(sqlite3.connect(tdln_db(sandbox))) as db:
+            db.execute(
+                "CREATE TRIGGER block_completion BEFORE UPDATE OF state ON tasks "
+                "WHEN NEW.state = 'completed' BEGIN SELECT RAISE(ABORT, 'interrupted'); END"
+            )
+            runner.run([*args, "--expect-plan", str(plan)], env=env).assert_exit(5)
+            ((state, dest),) = db.execute("SELECT state, destination FROM tasks")
+            assert state == "failed" and sha256_file(Path(dest)) == digest
+            db.execute("DROP TRIGGER block_completion")
+            upload = ["up", "-p", dest, "--json"]
+            plan.write_text(
+                runner.run([*upload, "--dry-run"], env=env, check=True).stdout
+            )
+            cluster.clear_audit()
+            runner.run([*upload, "--expect-plan", str(plan)], env=env, check=True)
+            assert "upload.getFile" not in cluster.state.rpc_names
+            assert db.execute(
+                "SELECT state FROM tasks WHERE kind = 'download'"
+            ).fetchone() == ("completed",)
 
 
 def test_resume_refetches_only_the_corrupt_middle_chunk(
