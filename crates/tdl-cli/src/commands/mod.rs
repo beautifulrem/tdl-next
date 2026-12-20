@@ -103,11 +103,11 @@ pub(crate) async fn run_with_inline_progress<F, Fut, T>(
     progress_jsonl: bool,
     checked: bool,
     op: F,
-    report: impl FnOnce(Result<T, CliError>) -> Result<CliExit, CliError> + Send + 'static,
+    report: impl FnOnce(T, bool) -> Result<CliExit, CliError> + Send + 'static,
 ) -> Result<CliExit, CliError>
 where
     F: FnOnce(EngineHandle, AppConfig, CancelToken) -> Fut,
-    Fut: Future<Output = Result<T, EngineError>>,
+    Fut: Future<Output = Result<(T, Option<EngineError>), EngineError>>,
     T: Send + 'static,
 {
     // Keep watching for signals until the final receipt has been flushed.
@@ -141,13 +141,14 @@ where
         .await;
     progress.finish(&cancel).await;
     let status = finish_command(boot.shutdown(), &cancel, &sig, res).await;
-    report_transfer(
-        status,
-        completed,
-        checked.then_some((&cancel, &sig)),
-        report,
-    )
-    .await
+    let Some(completed) = completed else {
+        return Err(status.expect_err("transfer stopped without a summary"));
+    };
+    if !checked {
+        status?;
+        return report(completed.0, false);
+    }
+    report_transfer(status, completed, &cancel, &sig, report).await
 }
 
 /// Top-level async dispatcher for parsed `Cli` commands. A command that may end with an

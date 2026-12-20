@@ -95,11 +95,8 @@ impl OnCancel {
         tokio::select! {
             biased;
             () = cancel.cancelled() => {
-                if matches!(self, Self::Drain)
-                    && let Ok(Err(err)) = tokio::time::timeout(SIGNAL_SHUTDOWN_TIMEOUT, fut).await
-                    && matches!(err, EngineError::PartialDownload { .. } | EngineError::PartialUpload { .. })
-                {
-                    return Err(CliError::Engine(err));
+                if matches!(self, Self::Drain) {
+                    let _ = tokio::time::timeout(SIGNAL_SHUTDOWN_TIMEOUT, fut).await;
                 }
                 Err(cancel_error(sig_num))
             }
@@ -124,8 +121,7 @@ pub(crate) async fn finish_command<T>(
         biased;
         () = cancel.cancelled() => {
             if interrupted_signal(local_sig).is_some() {
-                let _ = tokio::time::timeout(SIGNAL_SHUTDOWN_TIMEOUT, shutdown).await;
-                Ok(())
+                tokio::time::timeout(SIGNAL_SHUTDOWN_TIMEOUT, shutdown).await.unwrap_or(Ok(()))
             } else {
                 shutdown.await
             }
@@ -134,8 +130,10 @@ pub(crate) async fn finish_command<T>(
     };
     if let Some(sig) = interrupted_signal(local_sig) {
         return match res {
-            Err(CliError::Signal(s)) => Err(CliError::Signal(s)),
-            Err(CliError::Engine(EngineError::Canceled)) | Ok(_) => Err(CliError::Signal(sig)),
+            Err(CliError::Signal(_) | CliError::Engine(EngineError::Canceled)) | Ok(_) => {
+                shutdown_res?;
+                Err(CliError::Signal(sig))
+            }
             Err(other) => Err(other),
         };
     }
@@ -169,43 +167,34 @@ pub(crate) async fn wait_for_writer<T>(
 
 pub(crate) async fn report_transfer<T: Send + 'static>(
     status: Result<(), CliError>,
-    completed: Option<T>,
-    checked: Option<(&CancelToken, &AtomicI32)>,
-    report: impl FnOnce(Result<T, CliError>) -> Result<CliExit, CliError> + Send + 'static,
+    (summary, failure): (T, Option<EngineError>),
+    cancel: &CancelToken,
+    sig: &AtomicI32,
+    report: impl FnOnce(T, bool) -> Result<CliExit, CliError> + Send + 'static,
 ) -> Result<CliExit, CliError> {
-    let result = match (status, completed) {
-        (Ok(()), value) => Ok(value.expect("successful transfer")),
-        (Err(CliError::Signal(_)), Some(value)) if checked.is_some() => Ok(value),
-        (Err(error), _) => Err(error),
-    };
-    let Some((cancel, sig)) = checked else {
-        return report(result);
-    };
-
-    // A writer blocked on stdout cannot return the transfer failure to us.
-    // Retain just its cause, without copying the receipt.
-    let failure = match &result {
-        Err(CliError::Engine(
-            EngineError::PartialUpload { source, .. } | EngineError::PartialDownload { source, .. },
-        )) => Some((**source).clone()),
-        Err(_) => return report(result),
-        Ok(_) => None,
-    };
-    let rendered = match spawn_writer(move || report(result)) {
+    // Keep the original error on the caller. A late signal alone does not
+    // make a completed receipt partial, but a failed storage flush does.
+    let shutdown = status.err().filter(|e| !matches!(e, CliError::Signal(_)));
+    let partial = failure.is_some() || shutdown.is_some();
+    let rendered = match spawn_writer(move || report(summary, partial)) {
         Ok(rx) => wait_for_writer(rx, cancel).await,
         Err(error) => Some(Err(error.into())),
     };
-    if let Some(error) = failure {
-        return Err(CliError::Engine(error));
+    if let Some(error) = failure
+        .filter(|e| !e.is_canceled() || !cancel.is_cancelled())
+        .map(CliError::Engine)
+        .or(shutdown)
+    {
+        return Err(error);
     }
-    if cancel.is_cancelled() {
-        return Err(cancel_error(sig));
-    }
-    rendered.unwrap_or_else(|| {
-        Err(CliError::General(
+    match rendered {
+        Some(Err(error)) if !error.is_silent() => Err(error),
+        _ if cancel.is_cancelled() => Err(cancel_error(sig)),
+        Some(output) => output,
+        None => Err(CliError::General(
             "receipt writer terminated unexpectedly".into(),
-        ))
-    })
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -216,19 +205,41 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn failed_shutdown_reports_the_completed_transfer_and_the_flush_error() {
+        let cancel = CancelToken::new();
+        let sig = AtomicI32::new(0);
+        let close = async {
+            Err(CliError::Engine(EngineError::Storage(
+                "flush failed".into(),
+            )))
+        };
+        let status = finish_command(close, &cancel, &sig, Ok(())).await;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let result = report_transfer(status, (17, None), &cancel, &sig, move |value, partial| {
+            let _ = tx.send((value, partial));
+            Ok(CliExit::Ok)
+        })
+        .await;
+        assert_eq!(rx.await.expect("receipt"), (17, true));
+        assert!(matches!(
+            result,
+            Err(CliError::Engine(EngineError::Storage(_)))
+        ));
+    }
+
+    #[tokio::test]
     async fn stalled_receipt_keeps_the_transfer_failure_on_interrupt() {
         let cancel = CancelToken::new();
         cancel.cancel();
-        let status = Err(CliError::Engine(EngineError::PartialUpload {
-            source: Box::new(EngineError::Storage("write failed".into())),
-            summary: Box::default(),
-        }));
+        let failure = EngineError::Storage("write failed".into());
         let (release, wait) = std::sync::mpsc::channel::<()>();
         let result = report_transfer(
-            status,
-            None::<()>,
-            Some((&cancel, &AtomicI32::new(2))),
-            move |_| {
+            Err(CliError::Signal(2)),
+            ((), Some(failure)),
+            &cancel,
+            &AtomicI32::new(2),
+            move |(), partial| {
+                assert!(partial);
                 let _ = wait.recv_timeout(Duration::from_secs(4));
                 Ok(CliExit::Ok)
             },
@@ -254,10 +265,11 @@ mod tests {
             let start = Instant::now();
             let result = report_transfer(
                 status,
-                Some(17),
-                Some((&cancel, &AtomicI32::new(2))),
-                move |value| {
-                    let _ = seen.send(value?);
+                (17, None),
+                &cancel,
+                &AtomicI32::new(2),
+                move |value, partial| {
+                    let _ = seen.send((value, partial));
                     during_write.cancel();
                     let _ = wait.recv_timeout(Duration::from_secs(4));
                     Ok(CliExit::Ok)
@@ -266,7 +278,7 @@ mod tests {
             .await;
             drop(release);
             assert!(matches!(result, Err(CliError::Signal(2))));
-            assert_eq!(observed.await.expect("reported transfer"), 17);
+            assert_eq!(observed.await.expect("reported transfer"), (17, false));
             assert!(start.elapsed() < SIGNAL_SHUTDOWN_TIMEOUT + Duration::from_secs(1));
         }
     }

@@ -70,33 +70,25 @@ pub(super) async fn run(
     }
 
     run_with_inline_progress(
-            app,
-            output,
-            sig_num,
-            args.progress_jsonl,
-            opts.expected_plan.is_some(),
-            |engine, _boot_app, cancel| async move {
-                Box::pin(engine.submit_upload(opts, cancel)).await
-            },
-            move |result| report_upload(result, output),
-        ).await
-}
-
-fn report_upload(
-    result: Result<UploadSummary, CliError>,
-    output: OutputConfig,
-) -> Result<CliExit, CliError> {
-    let (summary, status) = match result {
-        Err(CliError::Engine(EngineError::PartialUpload { summary, source })) => {
-            (*summary, Err(*source))
-        }
-        other => (other?, Ok(())),
-    };
-    // Report the transfer error even if the reader closed stdout early.
-    let rendered = render_upload(summary, &output, status.is_err());
-    status?;
-    rendered?;
-    Ok(CliExit::Ok)
+        app,
+        output,
+        sig_num,
+        args.progress_jsonl,
+        opts.expected_plan.is_some(),
+        |engine, _boot_app, cancel| async move {
+            match Box::pin(engine.submit_upload(opts, cancel)).await {
+                Err(EngineError::PartialUpload { summary, source }) => {
+                    Ok((*summary, Some(*source)))
+                }
+                other => other.map(|summary| (summary, None)),
+            }
+        },
+        move |summary, partial| {
+            render_upload(summary, &output, partial)?;
+            Ok(CliExit::Ok)
+        },
+    )
+    .await
 }
 
 fn render_upload(

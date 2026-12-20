@@ -123,39 +123,36 @@ pub(super) async fn run(
     }
 
     run_with_inline_progress(
-            app,
-            output,
-            sig_num,
-            args.progress_jsonl,
-            opts.expected_plan.is_some(),
-            |engine, _boot_app, cancel| async move {
-                Box::pin(engine.submit_download(opts, cancel)).await
-            },
-            move |result| report_download(result, output, args.progress_jsonl),
-        ).await
-}
-
-fn report_download(
-    result: Result<DownloadSummary, CliError>,
-    output: OutputConfig,
-    progress_jsonl: bool,
-) -> Result<CliExit, CliError> {
-    let summary = match result {
-        Err(CliError::Engine(EngineError::PartialDownload {
-            mut summary,
-            source,
-        })) => {
-            summary.plan_error = Some(*source);
-            *summary
-        }
-        other => other?,
-    };
-    // Human progress already renders the engine notice.
-    if progress_jsonl && let Some(warning) = summary.takeout_warning {
-        super::write_warning(&output, true, warning)?;
-    }
-    let mut stdout = io::stdout().lock();
-    render_dl_summary_to(summary, output, &mut stdout, &mut io::stderr())
+        app,
+        output,
+        sig_num,
+        args.progress_jsonl,
+        opts.expected_plan.is_some(),
+        |engine, _boot_app, cancel| async move {
+            match Box::pin(engine.submit_download(opts, cancel)).await {
+                Err(EngineError::PartialDownload { summary, source }) => {
+                    Ok((*summary, Some(*source)))
+                }
+                other => other.map(|summary| (summary, None)),
+            }
+        },
+        move |summary, partial| {
+            // Human progress already renders the engine notice.
+            if args.progress_jsonl
+                && let Some(warning) = summary.takeout_warning
+            {
+                super::write_warning(&output, true, warning)?;
+            }
+            render_dl_summary_to(
+                summary,
+                partial,
+                output,
+                &mut io::stdout().lock(),
+                &mut io::stderr(),
+            )
+        },
+    )
+    .await
 }
 
 async fn preview(
@@ -241,31 +238,13 @@ impl DlSummaryJson {
 }
 
 fn render_dl_summary_to<W1: Write, W2: Write>(
-    mut summary: DownloadSummary,
+    summary: DownloadSummary,
+    partial: bool,
     output: OutputConfig,
     stdout: &mut W1,
     stderr: &mut W2,
 ) -> Result<CliExit, CliError> {
-    let status = match summary.plan_error.take() {
-        Some(err) => Err(CliError::Engine(err)),
-        None if summary.failed.is_empty() => Ok(CliExit::Ok),
-        None => Ok(CliExit::General),
-    };
-    let partial = !matches!(status, Ok(CliExit::Ok));
-    // A closed stdout must not turn a cancellation or plan conflict into success.
-    let rendered = write_dl_receipt(summary, output, partial, stdout, stderr);
-    let code = status?;
-    rendered?;
-    Ok(code)
-}
-
-fn write_dl_receipt(
-    summary: DownloadSummary,
-    output: OutputConfig,
-    partial: bool,
-    stdout: &mut impl Write,
-    stderr: &mut impl Write,
-) -> Result<(), CliError> {
+    let partial = partial || !summary.failed.is_empty();
     if output.json || output.jsonl {
         let json_summary = DlSummaryJson::new(summary, partial);
         if output.jsonl {
@@ -328,7 +307,11 @@ fn write_dl_receipt(
         }
     }
 
-    Ok(())
+    Ok(if partial {
+        CliExit::General
+    } else {
+        CliExit::Ok
+    })
 }
 
 #[cfg(feature = "serve")]
@@ -475,6 +458,7 @@ mod tests {
             let mut stdout = Vec::new();
             render_dl_summary_to(
                 sample_partial_summary_with(task_id),
+                false,
                 OutputConfig::detect_with(json, jsonl, true, false, false, |_| None),
                 &mut stdout,
                 &mut Vec::new(),
@@ -507,6 +491,7 @@ mod tests {
         let mut stderr = Vec::new();
         let exit = render_dl_summary_to(
             sample_partial_summary(),
+            false,
             OutputConfig::detect_with(true, false, true, false, false, |_| None),
             &mut stdout,
             &mut stderr,
@@ -528,6 +513,7 @@ mod tests {
         let mut stderr = Vec::new();
         let exit = render_dl_summary_to(
             sample_partial_summary(),
+            false,
             OutputConfig::detect_with(false, true, true, false, false, |_| None),
             &mut stdout,
             &mut stderr,
@@ -549,6 +535,7 @@ mod tests {
         let mut stderr = Vec::new();
         let exit = render_dl_summary_to(
             sample_partial_summary(),
+            false,
             OutputConfig::detect_with(false, false, true, false, false, |_| None),
             &mut stdout,
             &mut stderr,
@@ -564,20 +551,27 @@ mod tests {
         assert!(err_str.contains("LOCATION_INVALID"));
     }
 
-    #[test]
-    fn canceled_download_keeps_its_error_when_the_receipt_cannot_be_written() {
-        let mut summary = sample_partial_summary();
-        summary.plan_error = Some(EngineError::Canceled);
-        let result = render_dl_summary_to(
-            summary,
-            OutputConfig::detect_with(true, false, true, false, false, |_| None),
-            &mut &mut [][..],
-            &mut Vec::new(),
-        );
-        assert!(matches!(
-            result,
-            Err(CliError::Engine(EngineError::Canceled))
-        ));
+    #[tokio::test]
+    async fn canceled_download_reports_a_receipt_write_failure() {
+        let cancel = tdl_engine::CancelToken::new();
+        cancel.cancel();
+        let result = crate::cancel::report_transfer(
+            Err(CliError::Signal(2)),
+            (sample_partial_summary(), Some(EngineError::Canceled)),
+            &cancel,
+            &AtomicI32::new(2),
+            |summary, partial| {
+                render_dl_summary_to(
+                    summary,
+                    partial,
+                    OutputConfig::detect_with(true, false, true, false, false, |_| None),
+                    &mut &mut [][..],
+                    &mut Vec::new(),
+                )
+            },
+        )
+        .await;
+        assert!(matches!(result, Err(CliError::Io(_))));
     }
 
     #[test]
@@ -596,6 +590,7 @@ mod tests {
         let mut stderr = Vec::new();
         let exit = render_dl_summary_to(
             summary,
+            false,
             OutputConfig::detect_with(false, false, true, false, false, |_| None),
             &mut stdout,
             &mut stderr,

@@ -80,6 +80,8 @@ pub struct ForwardSummary {
     pub plan: Option<TransferPlan>,
     #[serde(flatten)]
     pub receipt: Option<PlanReceipt>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub partial: bool,
     pub forwarded_count: usize,
     pub cloned_count: usize,
     pub dry_run_count: usize,

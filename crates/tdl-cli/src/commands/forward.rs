@@ -54,8 +54,15 @@ pub(super) async fn run(
             sig_num,
             args.progress_jsonl,
             checked,
-            submit,
-            move |result| report_forward(result?, output),
+            |engine, app, cancel| async move {
+                submit(engine, app, cancel)
+                    .await
+                    .map(|summary| (summary, None))
+            },
+            move |mut summary, partial| {
+                summary.partial = partial;
+                report_forward(summary, output)
+            },
         )
         .await;
     }
@@ -114,7 +121,11 @@ fn render_forward_text(summary: &ForwardSummary, output: &OutputConfig) -> Resul
     }
     let sent = summary.forwarded_count + summary.cloned_count;
     write_stdout_line(&paint.receipt(
-        Outcome::Ok,
+        if summary.partial {
+            Outcome::Partial
+        } else {
+            Outcome::Ok
+        },
         &if sent == 0 && summary.dry_run_count > 0 {
             format!(
                 "Dry run: {} would be forwarded",

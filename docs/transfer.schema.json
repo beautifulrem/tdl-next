@@ -167,6 +167,7 @@
       "required": ["receipt_version", "plan_id", "operation", "outcomes"],
       "properties": {
         "receipt_version": { "const": 1 },
+        "partial": { "const": true },
         "plan_id": { "$ref": "#/$defs/id" },
         "outcomes": {
           "type": "array",
@@ -207,7 +208,6 @@
           "required": ["completed", "failed", "skipped_existing", "skipped_filtered", "skipped_deleted", "deleted_ids"],
           "properties": {
             "operation": { "const": "download" },
-            "partial": { "const": true },
             "completed": { "type": "array", "items": { "$ref": "#/$defs/completed" } },
             "failed": { "$ref": "#/$defs/failed" },
             "outcomes": { "items": { "oneOf": [{ "required": ["task_id"] }, { "required": ["code", "retryable"] }] } }
@@ -217,7 +217,6 @@
           "required": ["uploaded", "removed_files", "skipped_idempotent"],
           "properties": {
             "operation": { "const": "upload" },
-            "partial": { "const": true },
             "uploaded": { "type": "array", "items": { "$ref": "#/$defs/uploaded" } },
             "removed_files": { "$ref": "#/$defs/paths" },
             "cleanup_sources": { "$ref": "#/$defs/cleanupSources" },
