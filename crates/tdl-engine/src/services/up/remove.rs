@@ -413,9 +413,15 @@ fn recovery_action(
             quarantine.display()
         ))),
         Some(meta) if identity.matches(quarantine, &meta, cancel)? => Ok(Recovery::Quarantined),
-        // The no-replace fallback reserved this name before moving the source.
+        // An empty reservation and a replacement truncated before the move
+        // look alike. Checked cleanup needs the original file as evidence.
         Some(meta) if meta.len() == 0 && identity.size > 0 => {
-            Recovery::source(source, identity, true, cancel)
+            match Recovery::source(source, identity, true, cancel)? {
+                Recovery::Source { matched: false, .. } if cancel.is_some() => {
+                    Recovery::replacement(source, quarantine, &meta, cancel)
+                }
+                action => Ok(action),
+            }
         }
         Some(meta) => Recovery::replacement(source, quarantine, &meta, cancel),
     }
@@ -838,7 +844,14 @@ mod tests {
         std::fs::write(&source, b"original").expect("write");
         std::fs::write(&quarantine, b"").expect("placeholder");
         let file = discover(&source);
+        let token = CancelToken::new();
+        let inspect = || {
+            recovery_action(&file.canon_path, &quarantine, &file.identity, Some(&token))
+                .expect("inspect checked cleanup")
+        };
+        assert!(matches!(inspect(), Recovery::Source { matched: true, .. }));
         std::fs::rename(&source, dir.path().join("moved.bin")).expect("move");
+        assert!(matches!(inspect(), Recovery::Restore(id) if id.size == 0 && id.sha256.is_some()));
         recover_entry(&source, &quarantine, &file.identity).expect("recover");
         assert!(!source.exists() && !quarantine.exists());
     }
