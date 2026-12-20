@@ -174,6 +174,9 @@ async fn report_failure(
         return code;
     }
     let report = move || {
+        if sig.is_some() && out_cfg.stderr_is_tty {
+            progress::finish_frame();
+        }
         if json_errors {
             code.report_json(err.machine_code(code), &err.to_string(), err.engine_error());
         } else {
@@ -195,7 +198,7 @@ async fn report_failure(
             let _ = stderr.flush();
         }
     };
-    if sig.is_some() && !out_cfg.stderr_is_tty {
+    if sig.is_some() {
         if let Ok(rx) = cancel::spawn_writer(report) {
             let _ = tokio::time::timeout(config::SIGNAL_SHUTDOWN_TIMEOUT, rx).await;
         }

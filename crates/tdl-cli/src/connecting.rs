@@ -25,8 +25,8 @@ const SHOW_AFTER: Duration = Duration::from_millis(700);
 const SLOW_AFTER: Duration = Duration::from_secs(12);
 const FRAME: Duration = Duration::from_millis(80);
 
-/// Whether the indicator may still draw, and whether its line is on screen. Only touched
-/// with stderr locked first, so a frame and a command's output never share a line.
+/// Whether the indicator may still draw, and whether its line is on screen.
+/// When both locks are needed, always take stderr first.
 static LINE: Mutex<Line> = Mutex::new(Line {
     live: false,
     drawn: false,
@@ -76,12 +76,16 @@ fn erase(err: &mut StderrLock<'static>, line: &mut Line) {
     }
 }
 
+// A stalled progress writer may hold stderr. Once the indicator retires,
+// reporting a receipt and shutting down no longer need that lock.
+fn is_live() -> bool {
+    LINE.lock().unwrap_or_else(PoisonError::into_inner).live
+}
+
 /// Stops the indicator for good and erases its line. Command output calls this first: once
 /// a command prints, the status line would only tear its output.
 pub(crate) fn retire() {
-    // A pipe never has an indicator. Its reader may have stalled while the
-    // progress writer holds stderr, which must not prevent stdout receipts.
-    if !io::stderr().is_terminal() {
+    if !is_live() {
         return;
     }
     with_line(|err, line| {
@@ -111,6 +115,9 @@ pub(crate) fn suspend() -> SuspendGuard {
 }
 
 fn retire_generation(generation: u64) {
+    if !is_live() {
+        return;
+    }
     with_line(|err, line| {
         if line.retire_generation(generation) {
             clear_line(err);

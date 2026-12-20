@@ -40,8 +40,7 @@ pub struct InlineRenderOptions {
 pub(crate) struct InlineProgressTask {
     // A blocked renderer must not keep the engine's SQLite writer alive.
     _engine: Arc<EngineHandle>,
-    tty_inline: bool,
-    stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    stop_tx: tokio::sync::oneshot::Sender<()>,
     join: Option<tokio::sync::oneshot::Receiver<()>>,
 }
 
@@ -59,13 +58,18 @@ struct ProgressDisplay {
 
 impl Drop for ProgressDisplay {
     fn drop(&mut self) {
-        // Lift the final frame into scrollback before the guard restores the cursor.
-        if !self.last_rendered.is_empty()
-            && let Some(mut err) = progress_stderr(&self.engine)
-        {
-            let _ = err.write_all(b"\n");
-            let _ = err.flush();
+        if self.cursor.is_some() {
+            finish_frame();
         }
+    }
+}
+
+// Either the renderer or the final error writer can finish a stalled frame.
+// Restore the cursor and start a fresh line together, before the error record.
+pub(crate) fn finish_frame() {
+    let mut err = io::stderr().lock();
+    if crate::term::restore_cursor_if_hidden() {
+        let _ = writeln!(err);
     }
 }
 
@@ -253,33 +257,18 @@ impl InlineProgressTask {
 
         Self {
             _engine: owner,
-            tty_inline,
-            stop_tx: Some(stop_tx),
+            stop_tx,
             join,
         }
     }
 
-    pub(crate) async fn finish(mut self, cancel: &CancelToken) {
-        if let Some(tx) = self.stop_tx.take() {
-            let _ = tx.send(());
-        }
-        if let Some(join) = self.join.take()
+    pub(crate) async fn finish(self, cancel: &CancelToken) {
+        let _ = self.stop_tx.send(());
+        if let Some(join) = self.join
             && wait_for_writer(join, cancel).await.is_none()
             && !cancel.is_cancelled()
         {
             tracing::debug!("inline progress task stopped unexpectedly");
-        }
-    }
-}
-
-impl Drop for InlineProgressTask {
-    fn drop(&mut self) {
-        if let Some(tx) = self.stop_tx.take() {
-            let _ = tx.send(());
-        }
-        // The renderer may still be waiting on a snapshot after a timeout.
-        if self.tty_inline {
-            crate::term::restore_cursor_if_hidden();
         }
     }
 }
