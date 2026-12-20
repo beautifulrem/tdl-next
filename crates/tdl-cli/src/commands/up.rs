@@ -32,6 +32,8 @@ struct UpSummaryJson {
     removed_files: Vec<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     cleanup_sources: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    unconfirmed_removals: Vec<String>,
     #[serde(flatten)]
     receipt: Option<PlanReceipt>,
 }
@@ -102,6 +104,7 @@ fn render_upload(
         let json_summary = UpSummaryJson {
             partial,
             cleanup_sources: summary.cleanup_sources,
+            unconfirmed_removals: summary.unconfirmed_removals,
             receipt: summary.receipt,
             uploaded: summary
                 .uploaded
@@ -129,7 +132,7 @@ fn render_upload(
         write_json(output, &json_summary)?;
     } else {
         write_stdout_line(&Paint::stdout(output).receipt(
-            if partial {
+            if partial || !summary.unconfirmed_removals.is_empty() {
                 Outcome::Partial
             } else {
                 Outcome::Ok
@@ -141,6 +144,9 @@ fn render_upload(
                 }),
                 nonzero(summary.removed_files.len(), |n| {
                     format!("{} removed locally", count(n, "file"))
+                }),
+                nonzero(summary.unconfirmed_removals.len(), |n| {
+                    format!("{} unconfirmed", count(n, "removal"))
                 }),
             ],
         ))?;
@@ -165,38 +171,41 @@ async fn preview(
         |engine, _, cancel| async move { Box::pin(engine.preview_upload(opts, cancel)).await },
     )
     .await?;
-    if output.json || output.jsonl {
-        if let Some(plan) = &summary.plan {
-            write_json(&output, plan)?;
-        } else {
-            write_json(&output, &summary.inventory(&items, remove, restart))?;
-        }
-    } else {
-        for item in &items {
-            write_stdout_line(&tdl_core::text::sanitize_single_line(&format!(
-                "dry-run: {} -> {} {} (batch {})",
-                item.source_path.display(),
-                item.target_peer_kind,
-                item.target_peer_id,
-                item.batch
-            )))?;
-        }
-        for path in &summary.would_remove_files {
-            write_stdout_line(&tdl_core::text::sanitize_single_line(&format!(
-                "dry-run: would remove {}",
-                path.display()
-            )))?;
-        }
-        write_stdout_line(&format!(
-            "dry-run: {} to upload, {} already uploaded{}",
-            items.len(),
-            summary.skipped_idempotent,
-            if remove {
-                "; source removal requested"
-            } else {
-                ""
+    match (output.json || output.jsonl, &summary.plan) {
+        (true, Some(plan)) => write_json(&output, plan)?,
+        (true, None) => write_json(&output, &summary.inventory(&items, remove, restart))?,
+        (false, _) => {
+            let uploads = items.iter().map(|item| {
+                format!(
+                    "dry-run: {} -> {} {} (batch {})",
+                    item.source_path.display(),
+                    item.target_peer_kind,
+                    item.target_peer_id,
+                    item.batch
+                )
+            });
+            let planned = summary
+                .would_remove_files
+                .iter()
+                .map(|p| format!("dry-run: would remove {}", p.display()));
+            let uncertain = summary
+                .unconfirmed_removals
+                .iter()
+                .map(|p| format!("dry-run: cannot confirm earlier removal of {p}"));
+            for line in uploads.chain(planned).chain(uncertain) {
+                write_stdout_line(&tdl_core::text::sanitize_single_line(&line))?;
             }
-        ))?;
+            write_stdout_line(&format!(
+                "dry-run: {} to upload, {} already uploaded{}",
+                items.len(),
+                summary.skipped_idempotent,
+                if remove {
+                    "; source removal requested"
+                } else {
+                    ""
+                }
+            ))?;
+        }
     }
     Ok(CliExit::Ok)
 }

@@ -5,7 +5,6 @@ use crate::services::file_identity::FileIdentity;
 use crate::services::plan::fingerprint;
 use crate::services::up::{BatchMode, UploadOptions, UploadPreview, UploadSummary};
 use crate::{CancelToken, EngineError, EngineHandle};
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use tdl_storage::{decode_path, encode_path};
 
@@ -157,14 +156,20 @@ impl Entry {
         }
     }
 
-    fn record(&self, paths: &mut Vec<PathBuf>, sources: &mut BTreeMap<String, String>) {
-        if let Some(path) = self.removal() {
-            paths.push(path.to_owned());
-            let name = path.display().to_string();
-            if name != self.display_path {
-                sources.insert(name, self.display_path.clone());
-            }
+    fn record(&self, summary: &mut UploadSummary) -> Option<PathBuf> {
+        let Some(path) = self.removal() else {
+            // A crash after unlink and a missing or replaced input can leave
+            // the same journal. Never credit this run with an unverified unlink.
+            summary.unconfirmed_removals.push(self.display_path.clone());
+            return None;
+        };
+        let name = path.display().to_string();
+        if name != self.display_path {
+            summary
+                .cleanup_sources
+                .insert(name, self.display_path.clone());
         }
+        Some(path.to_owned())
     }
 
     fn finish(self, cancel: &CancelToken) -> Result<Self, EngineError> {
@@ -211,10 +216,8 @@ pub(in crate::services::up) async fn resume(
     .map_err(|e| EngineError::Io(e.to_string()))??;
     let mut view = UploadPreview::default();
     for entry in &pending {
-        entry.record(
-            &mut view.summary.would_remove_files,
-            &mut view.summary.cleanup_sources,
-        );
+        let path = entry.record(&mut view.summary);
+        view.summary.would_remove_files.extend(path);
     }
     if mode == BatchMode::Preview {
         return Ok(Some(view.summary));
@@ -265,7 +268,8 @@ async fn finish(
         let done = tokio::task::spawn_blocking(move || entry.finish(&token))
             .await
             .map_err(|e| EngineError::Io(e.to_string()))??;
-        done.record(&mut summary.removed_files, &mut summary.cleanup_sources);
+        let path = done.record(summary);
+        summary.removed_files.extend(path);
         engine.storage().delete_app_metadata(&done.key).await?;
     }
     Ok(())

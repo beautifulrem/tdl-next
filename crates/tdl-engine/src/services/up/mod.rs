@@ -64,6 +64,8 @@ pub struct UploadSummary {
     pub would_remove_files: Vec<PathBuf>,
     /// Recovery paths that differ from the paths in the original upload receipt.
     pub cleanup_sources: BTreeMap<String, String>,
+    /// Original inputs no longer identifiable when resuming a recorded cleanup.
+    pub unconfirmed_removals: Vec<String>,
 }
 
 /// One planned upload as `EngineHandle::preview_upload` reports it, resolved without
@@ -235,34 +237,16 @@ struct UploadPreview {
 }
 
 impl UploadSummary {
-    fn record_delivery(
-        &mut self,
-        target: &PeerRefData,
-        batch: &[PreparedUploadItem],
-        sent_ids: &[i32],
-    ) {
-        for (item, sent) in batch.iter().zip(sent_ids) {
-            if let Some(receipt) = &mut self.receipt {
-                receipt.outcomes.push(json!({
-                    "plan_index": receipt.outcomes.len(),
-                    "task_id": item.file.task_id,
-                    "thumb_task_id": item.thumb.as_ref().and_then(|thumb| thumb.task_id),
-                    "sent_message_id": sent,
-                }));
-            }
-            self.uploaded.push(UploadedItemResult {
-                source_path: item.file.path.clone(),
-                thumb_path: item.thumb.as_ref().map(|t| t.path.clone()),
-                target: target.clone(),
-                sent_message_ids: sent_ids.to_vec(),
-            });
-        }
-    }
-
     fn finish_checked(self, result: Result<(), EngineError>) -> Result<Self, EngineError> {
         match result {
             Ok(()) => Ok(self),
-            Err(error) if self.uploaded.is_empty() && self.removed_files.is_empty() => Err(error),
+            Err(error)
+                if self.uploaded.is_empty()
+                    && self.removed_files.is_empty()
+                    && self.unconfirmed_removals.is_empty() =>
+            {
+                Err(error)
+            }
             Err(source) => Err(EngineError::PartialUpload {
                 source: Box::new(source),
                 summary: Box::new(self),
@@ -284,6 +268,9 @@ impl UploadSummary {
         });
         if !self.cleanup_sources.is_empty() {
             listing["cleanup_sources"] = json!(self.cleanup_sources);
+        }
+        if !self.unconfirmed_removals.is_empty() {
+            listing["unconfirmed_removals"] = json!(self.unconfirmed_removals);
         }
         listing
     }

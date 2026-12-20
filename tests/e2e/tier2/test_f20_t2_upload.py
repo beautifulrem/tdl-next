@@ -144,6 +144,9 @@ def test_checked_cleanup_recovery_is_scoped_and_never_resends(
             assert retry.json()["cleanup_sources"] == {
                 str(second.resolve()): str(Path("album") / "b.bin")
             }
+            assert retry.json()["unconfirmed_removals"] == [
+                str(Path("album") / "a.bin")
+            ]
             assert retry.json()["cleanup_id"] and second.exists()
             saved.write_text(retry.stdout)
             # An unrelated ordinary upload must leave both approvals usable.
@@ -173,6 +176,7 @@ def test_checked_cleanup_recovery_is_scoped_and_never_resends(
             done = runner.run(checked, env=env, check=True).json()
             assert done["removed_files"] == retry.json()["would_remove_files"]
             assert done["cleanup_sources"] == retry.json()["cleanup_sources"]
+            assert done["unconfirmed_removals"] == retry.json()["unconfirmed_removals"]
             assert not done["uploaded"] and not second.exists() and preserved.exists()
             if state == "quarantine":
                 assert (input_dir / second.name).read_bytes() == b"keep"

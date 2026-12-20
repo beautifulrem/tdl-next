@@ -362,6 +362,8 @@ tdln dl -f out.json -d ./media --continue --skip-same --expect-plan plan.json --
 
 如果带计划的 `up --rm` 在确认送达后清理中断，保留原参数，把 `--expect-plan FILE` 换成 `--dry-run --json` 重新预览。含 `cleanup_id` 的计划只处理同一账号、同一组参数对应的待清理记录。核对 `would_remove_files` 后，用 `--expect-plan` 执行这份新计划。它不会发送消息，也不会处理其他清理记录。如果清理路径与原上传路径不同，可用 `would_remove_files` 或 `removed_files` 中的路径在 `cleanup_sources` 查到原路径。如有尚未上传的文件，清理结束后再预览。普通上传只会自动恢复普通上传留下的清理记录。
 
+如果原文件已消失或被替换，私有目录中也没有匹配的暂存文件，恢复预览和回执会把原路径列在 `unconfirmed_removals` 中。上一次进程可能在删除后尚未记账就中断了。请单独核对这些路径。本次确认删除的文件只计入 `removed_files`。
+
 使用 `--json-errors` 时，无效、版本不支持或包含失败项的计划返回 `invalid_plan`（退出码 2）。计划变化返回 `plan_changed`（退出码 1，`retryable: false`），`changes` 列出字段及从 0 开始的下标。每个数组最多展示 32 处差异，其余数量记为 `omitted`。重试前请检查 `phase`。
 
 - `preflight` 表示预检未通过，尚未启动传输、发送消息或删除文件。请重新预览并核对。

@@ -1,10 +1,13 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use serde_json::json;
 use tdl_core::TransferKind;
-use tdl_protocol::{ProtocolError, SendMediaRequest, UploadedFileDescriptor, encode_hex_lower};
+use tdl_protocol::{
+    PeerRefData, ProtocolError, SendMediaRequest, UploadedFileDescriptor, encode_hex_lower,
+};
 
 use super::discover::{PreparedUploadItem, UploadFile, UploadKind};
-use super::{PlannedBatch, UploadBatchCtx, UploadIdemRecord, UploadSummary};
+use super::{PlannedBatch, UploadBatchCtx, UploadIdemRecord, UploadSummary, UploadedItemResult};
 use crate::services::{deterministic_transfer_id, retry_rpc, verify_delivery};
 use crate::{CancelToken, EngineError, EngineHandle, KernelUploadRequest};
 
@@ -144,6 +147,32 @@ fn delivery_rejected(err: &ProtocolError) -> bool {
             | ProtocolError::ForwardsRestricted
             | ProtocolError::DropAuthorForbidden
     )
+}
+
+impl UploadSummary {
+    fn record_delivery(
+        &mut self,
+        target: &PeerRefData,
+        batch: &[PreparedUploadItem],
+        sent_ids: &[i32],
+    ) {
+        for (item, sent) in batch.iter().zip(sent_ids) {
+            if let Some(receipt) = &mut self.receipt {
+                receipt.outcomes.push(json!({
+                    "plan_index": receipt.outcomes.len(),
+                    "task_id": item.file.task_id,
+                    "thumb_task_id": item.thumb.as_ref().and_then(|thumb| thumb.task_id),
+                    "sent_message_id": sent,
+                }));
+            }
+            self.uploaded.push(UploadedItemResult {
+                source_path: item.file.path.clone(),
+                thumb_path: item.thumb.as_ref().map(|t| t.path.clone()),
+                target: target.clone(),
+                sent_message_ids: sent_ids.to_vec(),
+            });
+        }
+    }
 }
 
 pub(super) async fn upload_and_send_batch(
