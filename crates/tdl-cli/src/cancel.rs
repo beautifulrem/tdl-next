@@ -144,6 +144,29 @@ pub(crate) async fn finish_command<T>(
     Ok(val)
 }
 
+// A full pipe must not keep the runtime alive after cancellation. Tokio
+// waits for its blocking pool on shutdown, so isolate synchronous writers.
+pub(crate) fn spawn_writer<T: Send + 'static>(
+    write: impl FnOnce() -> T + Send + 'static,
+) -> std::io::Result<tokio::sync::oneshot::Receiver<T>> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new().spawn(move || {
+        let _ = tx.send(write());
+    })?;
+    Ok(rx)
+}
+
+pub(crate) async fn wait_for_writer<T>(
+    mut rx: tokio::sync::oneshot::Receiver<T>,
+    cancel: &CancelToken,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => tokio::time::timeout(SIGNAL_SHUTDOWN_TIMEOUT, rx).await.ok()?.ok(),
+        output = &mut rx => output.ok(),
+    }
+}
+
 pub(crate) async fn report_transfer<T: Send + 'static>(
     status: Result<(), CliError>,
     completed: Option<T>,
@@ -168,25 +191,21 @@ pub(crate) async fn report_transfer<T: Send + 'static>(
         Err(_) => return report(result),
         Ok(_) => None,
     };
-    // A full pipe must not keep the runtime alive after cancellation.
-    // Tokio waits for its blocking pool on shutdown, so use a separate writer.
-    let (tx, mut rx) = tokio::sync::oneshot::channel();
-    let writer = std::thread::Builder::new().spawn(move || {
-        let _ = tx.send(report(result));
-    });
-    if let Err(error) = writer {
-        return Err(failure.map_or_else(|| error.into(), CliError::Engine));
+    let rendered = match spawn_writer(move || report(result)) {
+        Ok(rx) => wait_for_writer(rx, cancel).await,
+        Err(error) => Some(Err(error.into())),
+    };
+    if let Some(error) = failure {
+        return Err(CliError::Engine(error));
     }
-    tokio::select! {
-        biased;
-        () = cancel.cancelled() => {
-            let _ = tokio::time::timeout(SIGNAL_SHUTDOWN_TIMEOUT, rx).await;
-            Err(failure.map_or_else(|| cancel_error(sig), CliError::Engine))
-        }
-        output = &mut rx => output.map_err(|_| CliError::General(
-            "receipt writer terminated unexpectedly".into()
-        ))?,
+    if cancel.is_cancelled() {
+        return Err(cancel_error(sig));
     }
+    rendered.unwrap_or_else(|| {
+        Err(CliError::General(
+            "receipt writer terminated unexpectedly".into(),
+        ))
+    })
 }
 
 #[cfg(test)]

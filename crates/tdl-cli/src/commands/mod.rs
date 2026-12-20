@@ -139,7 +139,7 @@ where
             Ok(())
         })
         .await;
-    progress.finish().await;
+    progress.finish(&cancel).await;
     let status = finish_command(boot.shutdown(), &cancel, &sig, res).await;
     report_transfer(
         status,

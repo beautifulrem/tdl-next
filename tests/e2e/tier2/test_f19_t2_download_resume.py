@@ -4,6 +4,7 @@ import json
 import os
 import signal
 import sqlite3
+import subprocess
 import time
 from contextlib import closing
 from pathlib import Path
@@ -160,6 +161,47 @@ def test_checked_cancel_reports_published_downloads(
         else:
             assert error["category"] == "signal" and "warning" not in outcome
         assert cluster.state.rpc_names.count("upload.getFile") == 1
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX pipes and signals")
+def test_checked_interrupt_with_stalled_progress(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    with authenticated_cluster(runner) as (cluster, env):
+        seed_file(cluster, file_id=49813, msg_id=11, size=8192)
+        args = ["dl", "-u", "https://t.me/c/2001/11"]
+        preview = runner.run([*args, "--dry-run", "--json"], env=env, check=True)
+        plan = sandbox.workdir / "plan.json"
+        plan.write_text(preview.stdout)
+        published = Path(preview.json()["dry_run_items"][0]["destination"])
+        # Keep the reader open without draining it, including during process exit.
+        read, write = os.pipe()
+        with os.fdopen(read, "rb"), os.fdopen(write, "wb") as stderr:
+            os.set_blocking(write, False)
+            with pytest.raises(BlockingIOError):
+                while True:
+                    os.write(write, bytes(4096))
+            os.set_blocking(write, True)
+            with subprocess.Popen(
+                [runner.bin_path, *args, "--expect-plan", plan, "--progress-jsonl"],
+                env=sandbox.env(runner.base_env | env),
+                cwd=sandbox.workdir,
+                stderr=stderr,
+                stdout=subprocess.PIPE,
+            ) as proc:
+                try:
+                    deadline = time.monotonic() + 10
+                    while not published.exists():
+                        assert proc.poll() is None and time.monotonic() < deadline
+                        time.sleep(0.02)
+                    proc.send_signal(signal.SIGINT)
+                    assert proc.wait(timeout=5) == 130
+                    assert proc.stdout is not None
+                    item, receipt = map(json.loads, proc.stdout)
+                    assert receipt["completed"] == [item]
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires a directory symlink")

@@ -8,12 +8,14 @@ mod state;
 mod sys;
 
 use std::io::{self, IsTerminal, Write};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use tokio::sync::broadcast::error::RecvError;
 
-use tdl_engine::EngineHandle;
+use tdl_engine::{CancelToken, EngineHandle};
 
+use crate::cancel::{spawn_writer, wait_for_writer};
 use crate::output::OutputConfig;
 use crate::style::Paint;
 
@@ -36,9 +38,11 @@ pub struct InlineRenderOptions {
 /// Background inline progress consumer subscribed to `EngineHandle::subscribe()`.
 #[derive(Debug)]
 pub(crate) struct InlineProgressTask {
+    // A blocked renderer must not keep the engine's SQLite writer alive.
+    _engine: Arc<EngineHandle>,
     tty_inline: bool,
     stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
-    join: Option<tokio::task::JoinHandle<()>>,
+    join: Option<tokio::sync::oneshot::Receiver<()>>,
 }
 
 struct ProgressDisplay {
@@ -129,8 +133,12 @@ impl ProgressDisplay {
         self.last_rendered = lines;
     }
 
-    async fn resync(&mut self, engine: &EngineHandle) {
+    async fn resync(&mut self, engine: &Weak<EngineHandle>) {
+        let Some(engine) = engine.upgrade() else {
+            return;
+        };
         let snap = engine.snapshot().await;
+        drop(engine);
         if self.jsonl {
             self.state.replace_snapshot(snap.tasks, snap.pool);
             jsonl::resync(&self.state);
@@ -167,10 +175,11 @@ impl InlineProgressTask {
             && io::stderr().is_terminal()
             && !output.term_dumb
             && crate::style::vt_supported();
-        let rx = engine.subscribe();
+        let mut rx = engine.subscribe();
+        let owner = Arc::new(engine);
+        let engine = Arc::downgrade(&owner);
 
-        let join = tokio::spawn(async move {
-            let mut rx = rx;
+        let render = async move {
             let mut display = ProgressDisplay {
                 state: InlineProgressState::default(),
                 paint: Paint::new(opts.color),
@@ -229,23 +238,27 @@ impl InlineProgressTask {
             }
             display.state.settled = true;
             display.draw();
-        });
+        };
+        let runtime = tokio::runtime::Handle::current();
+        let join = spawn_writer(move || runtime.block_on(render)).ok();
 
         Self {
+            _engine: owner,
             tty_inline,
             stop_tx: Some(stop_tx),
-            join: Some(join),
+            join,
         }
     }
 
-    pub(crate) async fn finish(mut self) {
+    pub(crate) async fn finish(mut self, cancel: &CancelToken) {
         if let Some(tx) = self.stop_tx.take() {
             let _ = tx.send(());
         }
         if let Some(join) = self.join.take()
-            && let Err(err) = join.await
+            && wait_for_writer(join, cancel).await.is_none()
+            && !cancel.is_cancelled()
         {
-            tracing::debug!(%err, "inline progress task stopped unexpectedly");
+            tracing::debug!("inline progress task stopped unexpectedly");
         }
     }
 }

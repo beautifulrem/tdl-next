@@ -112,13 +112,16 @@ where
             }
             code
         }
-        Err(err) => report_failure(
-            err,
-            cancel::interrupted_signal(&sig_num),
-            json_errors,
-            &out_cfg,
-            proxy_endpoint.as_deref(),
-        ),
+        Err(err) => {
+            report_failure(
+                err,
+                cancel::interrupted_signal(&sig_num),
+                json_errors,
+                out_cfg,
+                proxy_endpoint,
+            )
+            .await
+        }
     };
     // After the result and any `error:` line, so the notice never splits them.
     if let Some(notice) = notice {
@@ -155,30 +158,33 @@ fn styled_command(out_cfg: &OutputConfig) -> clap::Command {
         .before_help(wordmark)
 }
 
-fn report_failure(
+async fn report_failure(
     err: CliError,
     sig: Option<i32>,
     json_errors: bool,
-    out_cfg: &OutputConfig,
-    proxy_endpoint: Option<&str>,
+    out_cfg: OutputConfig,
+    proxy_endpoint: Option<String>,
 ) -> CliExit {
     let err = match (err, sig) {
         (CliError::Engine(tdl_engine::EngineError::Canceled), Some(s)) => CliError::Signal(s),
         (other, _) => other,
     };
     let code = err.exit_code(sig);
-    if !err.is_silent() {
+    if err.is_silent() {
+        return code;
+    }
+    let report = move || {
         if json_errors {
             code.report_json(err.machine_code(code), &err.to_string(), err.engine_error());
         } else {
             let mut stderr = io::stderr().lock();
             let detected = system_proxy::active();
             let hint = if err.is_connection_failure() {
-                connecting::connection_hint(proxy_endpoint, detected.as_ref())
+                connecting::connection_hint(proxy_endpoint.as_deref(), detected.as_ref())
             } else {
                 String::new()
             };
-            let paint = style::Paint::stderr(out_cfg);
+            let paint = style::Paint::stderr(&out_cfg);
             let msg = tdl_core::text::sanitize_single_line(&err.to_string());
             let _ = writeln!(
                 stderr,
@@ -188,6 +194,13 @@ fn report_failure(
             );
             let _ = stderr.flush();
         }
+    };
+    if sig.is_some() && !out_cfg.stderr_is_tty {
+        if let Ok(rx) = cancel::spawn_writer(report) {
+            let _ = tokio::time::timeout(config::SIGNAL_SHUTDOWN_TIMEOUT, rx).await;
+        }
+    } else {
+        report();
     }
     code
 }

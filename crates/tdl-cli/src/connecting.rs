@@ -79,6 +79,11 @@ fn erase(err: &mut StderrLock<'static>, line: &mut Line) {
 /// Stops the indicator for good and erases its line. Command output calls this first: once
 /// a command prints, the status line would only tear its output.
 pub(crate) fn retire() {
+    // A pipe never has an indicator. Its reader may have stalled while the
+    // progress writer holds stderr, which must not prevent stdout receipts.
+    if !io::stderr().is_terminal() {
+        return;
+    }
     with_line(|err, line| {
         line.live = false;
         erase(err, line);
