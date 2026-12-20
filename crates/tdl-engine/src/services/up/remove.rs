@@ -3,6 +3,7 @@ pub(super) mod checked;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use cap_std::fs::Dir;
 use serde::{Deserialize, Serialize};
 use tdl_core::TransferId;
 use tdl_storage::{decode_path, encode_path};
@@ -551,7 +552,48 @@ fn rename_source(source: &Path, quarantine: &Path) -> std::io::Result<()> {
     }
 }
 
+fn restore_parent(source: &Path) -> Result<Dir, EngineError> {
+    let parent = source
+        .parent()
+        .ok_or_else(|| checked::removal_changed(source))?;
+    let root = parent
+        .ancestors()
+        .last()
+        .filter(|root| root.is_absolute())
+        .ok_or_else(|| checked::removal_changed(source))?;
+    let mut dir = Dir::open_ambient_dir(root, cap_std::ambient_authority())?;
+    for component in parent.strip_prefix(root).expect("ancestor") {
+        dir = tdl_core::open_dir_nofollow_deletable(&dir, Path::new(component))?;
+    }
+    // cap-std's normal Windows directory handle denies delete sharing.
+    #[cfg(windows)]
+    let dir = dir.open_dir(".")?;
+    Ok(dir)
+}
+
+fn restore_into(parent: &Dir, quarantine: &Path, source: &Path) -> Result<(), EngineError> {
+    let name = source
+        .file_name()
+        .ok_or_else(|| checked::removal_changed(source))?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    match crate::disk::rename_noreplace_at(quarantine, parent, Path::new(name)) {
+        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {}
+        result => return result.map_err(Into::into),
+    }
+    let private = Dir::open_ambient_dir(
+        quarantine.parent().expect("quarantine path"),
+        cap_std::ambient_authority(),
+    )?;
+    let staged = quarantine.file_name().expect("quarantine name");
+    private.hard_link(staged, parent, name)?;
+    private.remove_file(staged)?;
+    Ok(())
+}
+
 fn restore_source(quarantine: &Path, source: &Path) -> Result<(), EngineError> {
+    if quarantine.parent() != source.parent() {
+        return restore_into(&restore_parent(source)?, quarantine, source);
+    }
     move_file_checked(quarantine, source, false, || {
         EngineError::InvalidInput(format!(
             "refusing to overwrite '{}' while restoring upload source",
@@ -635,6 +677,28 @@ mod tests {
             RemovalOutcome::Removed
         );
         assert!(!source.exists() && !quarantine.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restoration_uses_the_open_directory_after_a_parent_swap() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().canonicalize().expect("root");
+        let original = root.join("original");
+        let renamed = root.join("renamed");
+        let staged = root.join("staged");
+        let source = original.join("input.bin");
+        std::fs::create_dir(&original).expect("source directory");
+        std::fs::write(&staged, b"replacement").expect("stage");
+        let parent = restore_parent(&source).expect("pin directory");
+        std::fs::rename(&original, &renamed).expect("move directory");
+        std::fs::create_dir(&original).expect("different directory");
+        restore_into(&parent, &staged, &source).expect("restore");
+        assert!(!source.exists());
+        assert_eq!(
+            std::fs::read(renamed.join("input.bin")).expect("read"),
+            b"replacement"
+        );
     }
 
     #[test]

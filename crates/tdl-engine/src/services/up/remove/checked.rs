@@ -2,7 +2,7 @@
 
 use super::{
     JOURNAL_PREFIX, Journal, Recovery, RemovalOutcome, acquire_lock, entry_metadata,
-    recovery_action, remove_quarantined,
+    recovery_action, remove_quarantined, restore_into, restore_parent,
 };
 use crate::services::plan::fingerprint;
 use crate::services::up::{BatchMode, UploadOptions, UploadPreview, UploadSummary};
@@ -169,6 +169,7 @@ struct Entry {
     quarantine: PathBuf,
     journal: Journal,
     action: Recovery,
+    restore_dir: Option<cap_std::fs::Dir>,
 }
 
 impl Entry {
@@ -181,12 +182,16 @@ impl Entry {
         let source = decode_path(&journal.source)?;
         let quarantine = journal.checked_quarantine(&key, data_dir)?;
         let action = journal.checked_action(&source, &quarantine, cancel)?;
+        let restore_dir = matches!(action, Recovery::Restore(_))
+            .then(|| restore_parent(&source))
+            .transpose()?;
         Ok(Self {
             key,
             source,
             quarantine,
             journal,
             action,
+            restore_dir,
         })
     }
 
@@ -232,6 +237,10 @@ impl Entry {
             .checked_action(&self.source, &self.quarantine, cancel)?;
         if current != self.action {
             return Err(removal_changed(&self.source));
+        }
+        if let Some(parent) = &self.restore_dir {
+            restore_into(parent, &self.quarantine, &self.source)?;
+            return Ok(self);
         }
         let removed = self.removal();
         let result = current.apply(
