@@ -85,7 +85,7 @@ impl Entry {
             return Err(changed());
         }
         let removed = self.removal();
-        let result = current.apply(&self.source, &self.quarantine, &self.identity)?;
+        let result = current.apply(&self.source, &self.quarantine, &self.identity, Some(cancel))?;
         if (result == RemovalOutcome::Removed) != removed.is_some() {
             return Err(changed());
         }
