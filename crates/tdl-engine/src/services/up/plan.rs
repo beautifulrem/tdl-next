@@ -30,10 +30,9 @@ impl UploadIdemRecord {
     fn matching(
         receipts: Receipts,
         batch: &[PreparedUploadItem],
-        mode: BatchMode,
     ) -> Result<Option<Self>, EngineError> {
-        // A later restart supersedes stale General receipts. For a saved plan,
-        // a matching pending attempt at least as recent still needs review.
+        // A later restart supersedes stale General receipts. A matching
+        // pending attempt at least as recent still needs review before --rm.
         let mut confirmed = None;
         for (raw, updated) in receipts.into_iter().flatten() {
             if confirmed.as_ref().is_some_and(|(_, at)| *at > updated) {
@@ -41,7 +40,7 @@ impl UploadIdemRecord {
             }
             let record = Self::decode(&raw, batch)?;
             if record.matches_content(batch) {
-                if !record.completed || !mode.checked() {
+                if !record.completed {
                     return Ok(Some(record));
                 }
                 confirmed.get_or_insert((record, updated));
@@ -218,7 +217,7 @@ impl PlannedBatch {
     ) -> Result<(), EngineError> {
         self._lock = acquire_upload_idem_lock(engine, &self.idem_key, cancel).await?;
         let receipts = read_receipts(engine, ctx, &self.idem_key, &self.files).await?;
-        if UploadIdemRecord::matching(receipts, &self.files, ctx.mode)? != self.receipt {
+        if UploadIdemRecord::matching(receipts, &self.files)? != self.receipt {
             return Err(EngineError::execution_change(serde_json::json!({
                 "field": "upload_receipt", "source_path": self.files[0].file.path.display().to_string()
             })));
@@ -333,7 +332,7 @@ pub(super) async fn plan_batch(
             .then_some(engine.config().app.part_size);
         fingerprint_batch(batch, part_size, cancel.clone()).await?
     };
-    let receipt = UploadIdemRecord::matching(receipts, &batch, ctx.mode)?;
+    let receipt = UploadIdemRecord::matching(receipts, &batch)?;
     if receipt.as_ref().is_some_and(|rec| !rec.completed) {
         return Err(EngineError::InvalidResponse(
                     "previous upload has incomplete delivery confirmation; check the destination before using --restart".into(),
@@ -364,7 +363,6 @@ mod tests {
 
     #[test]
     fn general_receipt_fallback_respects_the_latest_attempt() {
-        use BatchMode::{Execute, Preflight, Preview, Snapshot};
         let tmp = tempfile::tempdir().expect("tempdir");
         let file = tmp.path().join("input.bin");
         std::fs::write(&file, b"payload").expect("write");
@@ -372,30 +370,26 @@ mod tests {
         let complete = r#"{"completed":true,"sent_message_ids":[17]}"#;
         let pending = r#"{"completed":false,"sent_message_ids":[]}"#;
         let incomplete = r#"{"completed":true,"sent_message_ids":[]}"#;
-        for (mode, current, old, updated, completed) in [
-            (Snapshot, None, complete, 1, true),
-            (Snapshot, None, pending, 1, false),
-            (Snapshot, Some(pending), complete, 3, false),
-            (Snapshot, Some(complete), pending, 1, true),
-            (Snapshot, Some(complete), "{", 1, true),
-            (Snapshot, Some(complete), pending, 2, false),
-            (Preflight, Some(complete), pending, 3, false),
-            (Preflight, Some(complete), incomplete, 3, false),
-            (Preview, Some(complete), pending, 3, true),
-            (Execute, Some(complete), pending, 3, true),
+        for (current, old, updated, completed) in [
+            (None, complete, 1, true),
+            (None, pending, 1, false),
+            (Some(pending), complete, 3, false),
+            (Some(complete), pending, 1, true),
+            (Some(complete), "{", 1, true),
+            (Some(complete), pending, 2, false),
+            (Some(complete), pending, 3, false),
+            (Some(complete), incomplete, 3, false),
         ] {
             let receipts = [
                 current.map(|r| (r.to_owned(), 2)),
                 Some((old.to_owned(), updated)),
             ];
-            let record = UploadIdemRecord::matching(receipts, &batch, mode)
+            let record = UploadIdemRecord::matching(receipts, &batch)
                 .expect("valid receipt")
                 .expect("matching receipt");
             assert_eq!(record.completed, completed);
         }
-        assert!(
-            UploadIdemRecord::matching([None, Some(("{".into(), 1))], &batch, Snapshot).is_err()
-        );
+        assert!(UploadIdemRecord::matching([None, Some(("{".into(), 1))], &batch).is_err());
     }
 
     #[test]
