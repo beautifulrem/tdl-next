@@ -1,0 +1,266 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "tdln transfer plans, checked receipts, JSONL items and events",
+  "type": "object",
+  "oneOf": [
+    { "$ref": "#/$defs/plan" },
+    { "$ref": "#/$defs/receipt" },
+    { "$ref": "#/$defs/completed" },
+    { "$ref": "#/$defs/uploaded" },
+    { "$ref": "#/$defs/event" }
+  ],
+  "$defs": {
+    "id": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "count": { "type": "integer", "minimum": 0 },
+    "peerKind": { "enum": ["user", "chat", "channel"] },
+    "messageIds": { "type": "array", "items": { "type": "integer" } },
+    "paths": { "type": "array", "items": { "type": "string" } },
+    "failed": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["source", "error"],
+        "properties": { "source": { "type": "string" }, "error": { "type": "string" } }
+      }
+    },
+    "download": {
+      "type": "object",
+      "required": ["peer_kind", "peer_id", "message_id", "media_id", "destination", "destination_state", "path_id", "total_bytes"],
+      "properties": {
+        "peer_kind": { "$ref": "#/$defs/peerKind" },
+        "peer_id": { "type": "integer" },
+        "message_id": { "type": "integer" },
+        "media_id": { "$ref": "#/$defs/id" },
+        "destination": { "type": "string" },
+        "destination_state": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/id" }] },
+        "path_id": { "type": "string" },
+        "total_bytes": { "type": ["integer", "null"], "minimum": 0 }
+      }
+    },
+    "upload": {
+      "type": "object",
+      "required": ["source_path", "source_id", "thumb_path", "target_peer_id", "target_peer_kind", "topic_id", "batch", "kind", "total_bytes"],
+      "properties": {
+        "source_path": { "type": "string" },
+        "source_id": { "$ref": "#/$defs/id" },
+        "thumb_path": { "type": ["string", "null"] },
+        "target_peer_id": { "type": "integer" },
+        "target_peer_kind": { "$ref": "#/$defs/peerKind" },
+        "topic_id": { "type": ["integer", "null"] },
+        "batch": { "type": "integer", "minimum": 1 },
+        "kind": { "enum": ["photo", "video", "audio", "document"] },
+        "total_bytes": { "$ref": "#/$defs/count" }
+      }
+    },
+    "forward": {
+      "type": "object",
+      "required": ["from_peer_id", "from_peer_kind", "message_ids", "to_peer_id", "to_peer_kind", "to_peer_label", "mode", "silent", "content_id", "protected"],
+      "properties": {
+        "from_peer_id": { "type": "integer" },
+        "from_peer_kind": { "$ref": "#/$defs/peerKind" },
+        "message_ids": { "$ref": "#/$defs/messageIds" },
+        "to_peer_id": { "type": "integer" },
+        "to_peer_kind": { "$ref": "#/$defs/peerKind" },
+        "to_peer_label": { "type": "string" },
+        "topic_id": { "type": "integer" },
+        "mode": { "enum": ["direct", "clone"] },
+        "silent": { "type": "boolean" },
+        "content_id": { "$ref": "#/$defs/id" },
+        "protected": { "type": "boolean" }
+      }
+    },
+    "plan": {
+      "type": "object",
+      "required": ["plan_version", "operation", "plan_id", "namespace", "account_id", "dry_run", "dry_run_items", "dry_run_count"],
+      "properties": {
+        "plan_version": { "const": 1 },
+        "plan_id": { "$ref": "#/$defs/id" },
+        "namespace": { "type": "string" },
+        "account_id": { "type": ["integer", "null"] },
+        "dry_run": { "const": true },
+        "dry_run_count": { "$ref": "#/$defs/count" },
+        "dry_run_items": { "type": "array" },
+        "skipped_items": { "type": "array" },
+        "skipped_deleted": { "$ref": "#/$defs/count" },
+        "deleted_ids": { "type": "array", "items": { "type": "string" } },
+        "restart": { "type": "boolean" }
+      },
+      "oneOf": [
+        {
+          "required": ["overwrite", "skip_same", "rewrite_ext", "restart", "skipped_items", "skipped_existing", "skipped_filtered", "skipped_deleted", "deleted_ids", "failed"],
+          "properties": {
+            "operation": { "const": "download" },
+            "dry_run_items": { "items": { "$ref": "#/$defs/download" } },
+            "skipped_items": {
+              "items": {
+                "type": "object",
+                "required": ["peer_kind", "decision"],
+                "properties": {
+                  "peer_kind": { "$ref": "#/$defs/peerKind" },
+                  "decision": { "enum": ["filtered", "deleted", "existing"] }
+                }
+              }
+            },
+            "failed": { "$ref": "#/$defs/failed" },
+            "overwrite": { "type": "boolean" },
+            "skip_same": { "type": "boolean" },
+            "rewrite_ext": { "type": "boolean" },
+            "skipped_existing": { "$ref": "#/$defs/count" },
+            "skipped_filtered": { "$ref": "#/$defs/count" }
+          }
+        },
+        {
+          "required": ["caption_id", "remove_requested", "restart", "skipped_items", "skipped_idempotent", "would_remove_count", "would_remove_files"],
+          "properties": {
+            "operation": { "const": "upload" },
+            "dry_run_items": { "items": { "$ref": "#/$defs/upload" } },
+            "skipped_items": { "items": { "$ref": "#/$defs/upload" } },
+            "skipped_idempotent": { "$ref": "#/$defs/count" },
+            "caption_id": { "$ref": "#/$defs/id" },
+            "remove_requested": { "type": "boolean" },
+            "would_remove_count": { "$ref": "#/$defs/count" },
+            "would_remove_files": { "$ref": "#/$defs/paths" }
+          }
+        },
+        {
+          "required": ["drop_author", "drop_captions", "edit_id", "skipped_deleted", "deleted_ids"],
+          "properties": {
+            "operation": { "const": "forward" },
+            "dry_run_items": { "items": { "$ref": "#/$defs/forward" } },
+            "drop_author": { "type": "boolean" },
+            "drop_captions": { "type": "boolean" },
+            "edit_id": { "$ref": "#/$defs/id" }
+          }
+        }
+      ]
+    },
+    "completed": {
+      "type": "object",
+      "required": ["task_id", "destination", "total_bytes", "resumed_bytes"],
+      "properties": {
+        "task_id": { "type": "string" },
+        "destination": { "type": "string" },
+        "total_bytes": { "$ref": "#/$defs/count" },
+        "resumed_bytes": { "$ref": "#/$defs/count" }
+      }
+    },
+    "uploaded": {
+      "type": "object",
+      "required": ["source_path", "thumb_path", "target_peer_id", "target_peer_kind", "sent_message_ids"],
+      "properties": {
+        "source_path": { "type": "string" },
+        "thumb_path": { "type": ["string", "null"] },
+        "target_peer_id": { "type": "integer" },
+        "target_peer_kind": { "$ref": "#/$defs/peerKind" },
+        "sent_message_ids": { "$ref": "#/$defs/messageIds" }
+      }
+    },
+    "receipt": {
+      "type": "object",
+      "required": ["receipt_version", "plan_id", "operation", "outcomes"],
+      "properties": {
+        "receipt_version": { "const": 1 },
+        "plan_id": { "$ref": "#/$defs/id" },
+        "outcomes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["plan_index"],
+            "properties": {
+              "plan_index": { "$ref": "#/$defs/count" },
+              "task_id": { "type": "string" },
+              "thumb_task_id": { "type": ["string", "null"] },
+              "sent_message_id": { "type": "integer" },
+              "sent_message_ids": { "$ref": "#/$defs/messageIds" },
+              "staged": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["message_id", "download_task_id", "upload_task_id"],
+                  "properties": {
+                    "message_id": { "type": "integer" },
+                    "download_task_id": { "type": "string" },
+                    "upload_task_id": { "type": "string" }
+                  }
+                }
+              },
+              "code": { "type": "string" },
+              "retryable": { "type": "boolean" }
+            }
+          }
+        }
+      },
+      "oneOf": [
+        {
+          "required": ["completed", "failed", "skipped_existing", "skipped_filtered", "skipped_deleted", "deleted_ids"],
+          "properties": {
+            "operation": { "const": "download" },
+            "completed": { "type": "array", "items": { "$ref": "#/$defs/completed" } },
+            "failed": { "$ref": "#/$defs/failed" },
+            "outcomes": { "items": { "oneOf": [{ "required": ["task_id"] }, { "required": ["code", "retryable"] }] } }
+          }
+        },
+        {
+          "required": ["uploaded", "removed_files", "skipped_idempotent"],
+          "properties": {
+            "operation": { "const": "upload" },
+            "uploaded": { "type": "array", "items": { "$ref": "#/$defs/uploaded" } },
+            "removed_files": { "$ref": "#/$defs/paths" },
+            "outcomes": { "items": { "required": ["task_id", "thumb_task_id", "sent_message_id"] } }
+          }
+        },
+        {
+          "required": ["forwarded_count", "cloned_count", "sent_message_ids"],
+          "properties": {
+            "operation": { "const": "forward" },
+            "sent_message_ids": { "$ref": "#/$defs/messageIds" },
+            "outcomes": { "items": { "required": ["sent_message_ids", "staged"] } }
+          }
+        }
+      ]
+    },
+    "event": {
+      "type": "object",
+      "required": ["schema_version", "type"],
+      "properties": {
+        "schema_version": { "const": 1 },
+        "phase": { "enum": ["preflight", "execution"] },
+        "message": { "type": "string" },
+        "changes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["field"],
+            "properties": {
+              "field": { "type": "string" },
+              "index": { "$ref": "#/$defs/count" },
+              "omitted": { "$ref": "#/$defs/count" }
+            }
+          }
+        }
+      },
+      "oneOf": [
+        {
+          "required": ["code", "category", "exit_code", "message", "retryable"],
+          "if": { "properties": { "code": { "const": "plan_changed" } } },
+          "then": { "required": ["phase", "changes"] },
+          "properties": {
+            "type": { "const": "error" },
+            "code": { "type": "string" },
+            "category": { "type": "string" },
+            "exit_code": { "type": "integer" },
+            "retryable": { "type": "boolean" },
+            "retry_after": { "$ref": "#/$defs/count" }
+          }
+        },
+        {
+          "required": ["task_id", "kind", "state", "bytes_done", "total_bytes", "chunks_done", "total_chunks", "bytes_per_sec", "eta_seconds", "active_workers", "target_workers", "updated_at_ms"],
+          "properties": { "type": { "const": "progress" }, "task_id": { "type": "string" } }
+        },
+        { "properties": { "type": { "const": "warning" } }, "required": ["message"] },
+        { "properties": { "type": { "const": "resync" } } },
+        { "properties": { "type": { "const": "rate_limit" } }, "required": ["task_id", "wait_seconds", "until_ms", "premium"] }
+      ]
+    }
+  }
+}

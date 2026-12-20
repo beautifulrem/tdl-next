@@ -152,7 +152,7 @@ fn describe(cmd: &Command, parent: Option<&Command>) -> Value {
         .filter(|c| visible(c))
         .map(|c| describe(c, Some(cmd)))
         .collect();
-    json!({
+    let mut description = json!({
         "name": cmd.get_name(),
         "aliases": cmd.get_all_aliases().collect::<Vec<_>>(),
         "about": cmd.get_about().map(ToString::to_string),
@@ -165,5 +165,19 @@ fn describe(cmd: &Command, parent: Option<&Command>) -> Value {
         "effects_by_flag": effects_by_flag(cmd),
         "args": args,
         "subcommands": children,
-    })
+    });
+    if cmd
+        .get_arguments()
+        .any(|a| a.get_long() == Some("expect-plan"))
+    {
+        description["plan_version"] = tdl_engine::PLAN_VERSION.into();
+        description["receipt_version"] = tdl_engine::PLAN_VERSION.into();
+        // Include the schema once on direct queries, never three times in the full tree.
+        if parent.is_none() {
+            description["transfer_schema"] =
+                serde_json::from_str(include_str!("../../../../docs/transfer.schema.json"))
+                    .expect("embedded transfer schema");
+        }
+    }
+    description
 }
