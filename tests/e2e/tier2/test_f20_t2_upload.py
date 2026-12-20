@@ -84,7 +84,9 @@ def test_checked_removal_checks_all_volumes_before_upload(
         remote, _ = write_media_file(Path(other) / "z.bin", 8192, seed=12)
         args = ["up", "-p", str(local), "-p", str(remote), "--rm", "--json"]
         plan = sandbox.workdir / "checked.json"
-        plan.write_text(runner.run([*args, "--dry-run"], env=env, check=True).stdout)
+        plan.write_text(
+            runner.run([*args, "--dry-run", "--plan"], env=env, check=True).stdout
+        )
         cluster.clear_audit()
         result = runner.run([*args, "--expect-plan", str(plan)], env=env).assert_exit(5)
         assert "same filesystem" in result.stderr
@@ -104,7 +106,7 @@ def test_checked_cleanup_recovery_is_scoped_and_never_resends(
             second, _ = write_media_file(directory / "b.bin", 8192, seed=32)
             args = ["up", "-p", name, "--group", "--rm", "--json"]
             saved = sandbox.workdir / f"{name}.json"
-            preview = [*args, "--dry-run"]
+            preview = [*args, "--dry-run", "--plan"]
             saved.write_text(runner.run(preview, env=env, check=True).stdout)
             checked = [*args, "--expect-plan", str(saved), "--json-errors"]
             interrupted = runner.run(checked, env=env).assert_exit(5)

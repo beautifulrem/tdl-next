@@ -52,7 +52,7 @@ pub(super) async fn run(
 
     let opts = UploadOptions {
         expected_plan: TransferPlan::load(args.expect_plan, "upload").await?,
-        fingerprint_preview: (output.json || output.jsonl) && !args.inventory,
+        fingerprint_preview: args.plan,
         namespace: app.namespace.clone(),
         paths: args.paths,
         include_exts: args.ext_filter.include,
@@ -172,9 +172,9 @@ async fn preview(
     )
     .await?;
     match (output.json || output.jsonl, &summary.plan) {
-        (true, Some(plan)) => write_json(&output, plan)?,
+        (_, Some(plan)) => write_json(&output, plan)?,
         (true, None) => write_json(&output, &summary.inventory(&items, remove, restart))?,
-        (false, _) => {
+        (false, None) => {
             let uploads = items.iter().map(|item| {
                 format!(
                     "dry-run: {} -> {} {} (batch {})",

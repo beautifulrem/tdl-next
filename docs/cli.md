@@ -196,7 +196,7 @@ For `--chat` and `--to`, a positive numeric ID must identify a single peer type.
 | `--restart` | Ignore cached upload resume state and re-upload from scratch. |
 | `--caption <TEXT>` | Literal caption string parsed as Telegram HTML. |
 | `--dry-run` | Preview planned upload batches without uploading, sending, or removing files. |
-| `--inventory` | Use with `--dry-run` for a lightweight listing. Fresh files and thumbnails skip full hashing. Checking previous deliveries or pending cleanup may still require reading them. This listing cannot be used with `--expect-plan`. |
+| `--plan` | With `--dry-run`, read file and thumbnail contents to produce a reusable JSON plan. The default listing skips full hashing for fresh inputs and cannot authorize `--expect-plan`. |
 | `--expect-plan FILE` | Check all batches and planned removals before uploading. Conflicts with `--dry-run`. |
 | `--progress-jsonl` | Stream JSON Lines progress and errors on `stderr` (conflicts with `--dry-run`; defaults `stdout` to `--jsonl`). |
 
@@ -336,7 +336,7 @@ Unsigned binary extensions are blocked for security. `list` (`ls`) inspects `~/.
 
 ```sh
 tdln dl -f out.json -d ./media --continue --skip-same --dry-run --json --json-errors > plan.json
-tdln up -p ./videos -c me --group --dry-run --json
+tdln up -p ./videos -c me --group --dry-run --plan --json > upload-plan.json
 # Run separately after a successful preview and review
 tdln dl -f out.json -d ./media --continue --skip-same --expect-plan plan.json --progress-jsonl > receipts.jsonl 2> events.jsonl
 ```
@@ -348,17 +348,17 @@ tdln dl -f out.json -d ./media --continue --skip-same --expect-plan plan.json --
 
 ### Checking a saved plan
 
-Save the complete stdout of a successful `dl`, `up` or `fwd --dry-run --json` (or `--jsonl`) in a regular file up to 64 MiB, outside the input and destination trees. Preserve the original bytes, especially 64-bit IDs. Repeat the operation with the same inputs and `--expect-plan FILE` in place of `--dry-run`. Keep the plan private. It contains account IDs, paths and fingerprints. Only the current command supplies execution arguments.
+Use `--dry-run --json` or `--dry-run --jsonl` for downloads and forwards. For uploads add `--plan`. Save the complete stdout of a successful preview in a regular file up to 64 MiB, outside the input and destination trees. Preserve the original bytes, especially 64-bit IDs. Repeat the operation with the same inputs and `--expect-plan FILE` in place of `--dry-run` and `--plan`. Keep the plan private. It contains account IDs, paths and fingerprints. Only the current command supplies execution arguments.
 
 - The engine checks `plan_id` for edits, then checks the account and namespace before resolving sources. Use a trusted plan file. Anyone with write access can recompute the ID.
 - Download plans include typed peers, media identities, destination metadata and each skip decision. A dynamic `.DownloadDate` template can change the path on every run. Checked downloads stop if a refreshed file reference changes the selected media or size. This also applies to staged clones.
 - Reuse the original `tdln dl --expect-plan FILE` command only if the resolved work is unchanged. If some files have finished or the plan has changed, preview the remaining work with `--dry-run --json`, review it and pass the new plan to `--expect-plan`. The TUI and older clients without plan support cannot resume these tasks. Use `--restart` on a plan-aware client to discard progress and start over.
 - `tdln` rechecks the destination under its lock. A new or rewritten name uses a no-replace operation. For an existing file, `--overwrite` rechecks metadata immediately before replacement. The lock coordinates `tdln` writers only. Another program can still change that file between the check and rename. Omit `--overwrite` in directories with independent writers.
-- Upload JSON previews read source files and thumbnails to fingerprint their contents. Checked uploads verify every batch before sending, recheck receipts under each batch lock and leave unrelated cleanup journals alone. Check `would_remove_files` even for a fully skipped batch.
+- Only `up --dry-run --plan` creates a reusable upload plan. Ordinary previews may still read files to check existing deliveries or pending cleanup. Checked uploads verify every batch before sending, recheck receipts under each batch lock and leave unrelated cleanup journals alone. Check `would_remove_files` even for a fully skipped batch.
 - Checked `up --rm` moves each confirmed source into the private data directory before the final content check and deletion. Keep that directory private to `tdln`. Both paths must be on the same mount, including on Linux systems with bind mounts. If the mount differs or cannot be verified, preview and run without `--rm`.
 - Forward preflight compares message content, albums, target, edits and delivery mode. Direct forwarding sends message IDs to Telegram. A source edit after preflight can reach the destination because this request cannot require a specific revision. A checked direct forward stops if the server requires cloning. A checked server-side copy stops if staging becomes necessary.
 
-If a checked `up --rm` stops during cleanup after delivery, repeat the same command with `--dry-run --json` in place of `--expect-plan FILE`. A plan with `cleanup_id` covers only pending cleanup for that account and invocation. Review `would_remove_files` and pass this fresh plan to `--expect-plan`. It sends nothing and leaves other cleanup records alone. When a cleanup path differs from the original upload path, `cleanup_sources` maps the path in `would_remove_files` or `removed_files` back to that original path. Preview again for any remaining uploads. Ordinary uploads automatically recover only ordinary cleanup records.
+If a checked `up --rm` stops during cleanup after delivery, repeat the same command with `--dry-run --plan --json` in place of `--expect-plan FILE`. A plan with `cleanup_id` covers only pending cleanup for that account and invocation. Review `would_remove_files` and pass this fresh plan to `--expect-plan`. It sends nothing and leaves other cleanup records alone. When a cleanup path differs from the original upload path, `cleanup_sources` maps the path in `would_remove_files` or `removed_files` back to that original path. Preview again for any remaining uploads. Ordinary uploads automatically recover only ordinary cleanup records.
 
 Pending checked cleanup prevents a smaller batch from resending the remaining files to the same chat and topic. You can still send them to another destination. Finish the cleanup with a plan-aware version before switching to an older client, which may block the same files for all destinations.
 

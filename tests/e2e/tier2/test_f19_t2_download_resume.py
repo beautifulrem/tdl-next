@@ -43,7 +43,7 @@ def test_checked_reconciliation_finishes_a_published_file_without_resuming(
             db.execute("DROP TRIGGER block_completion")
             upload = ["up", "-p", dest, "--json"]
             plan.write_text(
-                runner.run([*upload, "--dry-run"], env=env, check=True).stdout
+                runner.run([*upload, "--dry-run", "--plan"], env=env, check=True).stdout
             )
             cluster.clear_audit()
             runner.run([*upload, "--expect-plan", str(plan)], env=env, check=True)

@@ -441,7 +441,7 @@ fn schema_dependencies_match_the_parser() {
     let dir = tmp.path().join("missing");
     let cases: &[(&str, &str, &str, &str, &[&str])] = &[
         ("up", "topic", "42", "chat", &["-p", "sample.bin"][..]),
-        ("up", "inventory", "", "dry_run", &["-p", "sample.bin"][..]),
+        ("up", "plan", "", "dry_run", &["-p", "sample.bin"][..]),
         #[cfg(feature = "serve")]
         (
             "dl",

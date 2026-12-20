@@ -312,7 +312,7 @@ def test_agent_upload_preview(runner: TdlRunner, sandbox: Sandbox) -> None:
         ]
         cluster.clear_audit()
         plan = runner.run(
-            [*example("up --dry-run "), "--rm"], env=env, check=True
+            [*example("up --dry-run "), "--rm", "--plan"], env=env, check=True
         ).json()
         assert (
             plan["dry_run"] and plan["dry_run_count"] == 2 and plan["remove_requested"]
@@ -324,9 +324,7 @@ def test_agent_upload_preview(runner: TdlRunner, sandbox: Sandbox) -> None:
         assert plan["would_remove_count"] == 2
         assert {Path(p).name for p in plan["would_remove_files"]} == {"a.bin", "b.bin"}
         assert {it["batch"] for it in plan["dry_run_items"]} == {1}
-        listing = runner.run(
-            [*base, "--dry-run", "--rm", "--inventory"], env=env, check=True
-        )
+        listing = runner.run([*base, "--dry-run", "--rm"], env=env, check=True)
         inventory = listing.json()
         assert "plan_id" not in inventory and "plan_version" not in inventory
         assert inventory["would_remove_files"] == plan["would_remove_files"]
@@ -336,9 +334,9 @@ def test_agent_upload_preview(runner: TdlRunner, sandbox: Sandbox) -> None:
         ]
         saved = sandbox.workdir / "inventory.json"
         saved.write_text(listing.stdout)
-        for flags in (["--progress-jsonl"], ["--expect-plan", str(saved)]):
+        for flags in ([], ["--progress-jsonl"], ["--expect-plan", str(saved)]):
             conflict = runner.run(
-                [*base, "--rm", "--inventory", *flags, "--json-errors"], env=env
+                [*base, "--rm", "--plan", *flags, "--json-errors"], env=env
             ).assert_exit(2)
             assert json.loads(conflict.stderr.splitlines()[-1])["code"] == "usage"
         rejected = runner.run(
@@ -354,11 +352,11 @@ def test_agent_upload_preview(runner: TdlRunner, sandbox: Sandbox) -> None:
 
         runner.run(base, env=env, check=True)
         cluster.clear_audit()
-        again = runner.run([*base, "--rm", "--dry-run"], env=env, check=True).json()
-        assert again["skipped_idempotent"] == 2 and again["dry_run_count"] == 0
-        inventory = runner.run(
-            [*base, "--rm", "--dry-run", "--inventory"], env=env, check=True
+        again = runner.run(
+            [*base, "--rm", "--dry-run", "--plan"], env=env, check=True
         ).json()
+        assert again["skipped_idempotent"] == 2 and again["dry_run_count"] == 0
+        inventory = runner.run([*base, "--rm", "--dry-run"], env=env, check=True).json()
         assert inventory["skipped_idempotent"] == 2
         assert inventory["would_remove_files"] == again["would_remove_files"]
         restart = runner.run(
@@ -393,7 +391,9 @@ def test_checked_upload_all_batches(runner: TdlRunner, sandbox: Sandbox) -> None
         thumb.write_bytes(bytes.fromhex("ffd8ffe00010ffd9"))
         args = ["up", "-p", str(folder), "--caption", "private caption", "--json"]
         saved = sandbox.workdir / "up.json"
-        preview = runner.run([*args, "--dry-run", "--rm"], env=env, check=True)
+        preview = runner.run(
+            [*args, "--dry-run", "--plan", "--rm"], env=env, check=True
+        )
         saved.write_text(preview.stdout)
         assert "private caption" not in preview.stdout
         assert preview.json()["would_remove_count"] == 3
@@ -431,7 +431,7 @@ def test_checked_upload_receipt_change(runner: TdlRunner, sandbox: Sandbox) -> N
         args = ["up", "-p", str(source), "--json"]
         saved = sandbox.workdir / "plan.json"
         checked = [*args, "--rm", "--expect-plan", str(saved), "--json-errors"]
-        preview = [*args, "--dry-run", "--rm"]
+        preview = [*args, "--dry-run", "--plan", "--rm"]
         saved.write_text(runner.run(preview, env=env, check=True).stdout)
         runner.run(args, env=env, check=True)
         cluster.clear_audit()

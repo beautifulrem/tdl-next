@@ -116,7 +116,7 @@ def test_upload_receipt_write_failure_does_not_repeat_delivery(
         if checked:
             plan = sandbox.workdir / "plan.json"
             plan.write_text(
-                runner.run([*args, "--dry-run", "--json"], env=env, check=True).stdout
+                runner.run([*args, "--dry-run", "--plan"], env=env, check=True).stdout
             )
             attempt = [*args, "--expect-plan", str(plan), "--json", "--json-errors"]
         db = tdln_db(sandbox)
@@ -173,7 +173,9 @@ def test_checked_upload_rechecks_concurrent_receipt_under_lock(
         def checked(name: str, *args: str) -> list[str]:
             cmd = ["up", "-p", *args, output, "--json-errors"]
             plan = sandbox.workdir / name
-            plan.write_text(runner.run([*cmd, "--dry-run"], env=env, check=True).stdout)
+            plan.write_text(
+                runner.run([*cmd, "--dry-run", "--plan"], env=env, check=True).stdout
+            )
             return [*cmd, "--expect-plan", str(plan)]
 
         single = checked("single.json", str(source))

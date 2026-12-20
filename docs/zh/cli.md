@@ -198,7 +198,7 @@ tdln up -p PATH... [OPTIONS]
 | `--restart` | 忽略缓存的上传续传状态，从头重新上传。 |
 | `--caption <TEXT>` | 按 Telegram HTML 解析的说明文字字面量。 |
 | `--dry-run` | 预览计划的上传批次，不上传、不发送消息、不删除文件。 |
-| `--inventory` | 与 `--dry-run` 一起使用，只列清单。新文件和缩略图无需计算完整内容指纹。核对已有回执或待清理文件时仍可能读取全部内容。清单不能用于 `--expect-plan`。 |
+| `--plan` | 与 `--dry-run` 一起使用，读取文件和缩略图内容，生成可复用的 JSON 计划。默认清单无需计算新文件的完整指纹，不能用于 `--expect-plan`。 |
 | `--expect-plan FILE` | 上传前校验全部批次及待删除文件，与 `--dry-run` 互斥。 |
 | `--progress-jsonl` | 在 `stderr` 输出 JSON Lines 进度和错误（与 `--dry-run` 互斥；`stdout` 默认为 `--jsonl`）。 |
 
@@ -338,7 +338,7 @@ tdln extension remove NAME... [--dry-run]
 
 ```sh
 tdln dl -f out.json -d ./media --continue --skip-same --dry-run --json --json-errors > plan.json
-tdln up -p ./videos -c me --group --dry-run --json
+tdln up -p ./videos -c me --group --dry-run --plan --json > upload-plan.json
 # 确认预览成功并核对计划后，再单独执行下载
 tdln dl -f out.json -d ./media --continue --skip-same --expect-plan plan.json --progress-jsonl > receipts.jsonl 2> events.jsonl
 ```
@@ -350,17 +350,17 @@ tdln dl -f out.json -d ./media --continue --skip-same --expect-plan plan.json --
 
 ### 校验保存的计划
 
-对 `dl`、`up` 或 `fwd` 使用 `--dry-run --json` 或 `--dry-run --jsonl`。预览成功后，保留完整的标准输出，避免重新编码导致 64 位 ID 丢失精度。计划文件须为不超过 64 MiB 的普通文件，建议放在输入和输出目录之外，妥善保管其中的账号 ID、路径和指纹。执行时保留原输入，把 `--dry-run` 换成 `--expect-plan FILE`。执行参数只来自当前命令。
+下载和转发使用 `--dry-run --json` 或 `--dry-run --jsonl`，上传还需加上 `--plan`。预览成功后，保留完整的标准输出，避免重新编码导致 64 位 ID 丢失精度。计划文件须为不超过 64 MiB 的普通文件，建议放在输入和输出目录之外，妥善保管其中的账号 ID、路径和指纹。执行时保留原输入，去掉 `--dry-run` 和预览时使用的 `--plan`，换成 `--expect-plan FILE`。执行参数只来自当前命令。
 
 - 引擎先用 `plan_id` 检查计划文件是否被修改，再核对账号和命名空间，之后才解析来源。请只使用可信的计划文件，有写入权限的人也能重新计算 ID。
 - 下载计划包含会话类型、媒体身份、目标文件元数据和逐项跳过原因。模板中的 `.DownloadDate` 可能导致每次预览路径都不同。使用 `--expect-plan` 时，如果刷新文件引用导致媒体版本或大小变化，下载会停止。克隆转发的中转下载也遵守此规则。
 - 带计划的下载中断后，只有实际任务未变时才能复用原来的 `tdln dl --expect-plan FILE` 命令。如果部分文件已完成或计划有变化，用 `--dry-run --json` 重新预览剩余任务，核对后把新计划传给 `--expect-plan`。TUI 和不支持计划的旧版客户端都无法续传此类任务。如需丢弃进度从头下载，请在支持计划的版本中使用 `--restart`。
 - `tdln` 取得目标锁后会复核路径。新文件和改写扩展名后的新路径都不能覆盖已有文件。对预览时已有的文件，`--overwrite` 在替换前会再次核对元数据。该锁只能协调 `tdln` 进程，其他程序仍可能在核对与重命名之间改动文件。目录有其他程序写入时，建议省略 `--overwrite`。
-- 上传的 JSON 预览会读取源文件和缩略图来计算内容指纹。执行前校验全部批次，逐批加锁后复核发送回执，不处理无关的历史清理记录。即使全部跳过，也应检查 `would_remove_files`。
+- 只有 `up --dry-run --plan` 生成可复用的上传计划。普通预览在核对已有回执或待清理文件时仍可能读取全部内容。执行前校验全部批次，逐批加锁后复核发送回执，不处理无关的历史清理记录。即使全部跳过，也应检查 `would_remove_files`。
 - 带计划的 `up --rm` 会把确认送达的源文件移入私有数据目录，再做最后一次内容校验和删除。请确保只有 `tdln` 会写入该目录。两端必须位于同一挂载点，Linux 上的绑定挂载也算独立挂载点。跨挂载点或无法核实挂载信息时，请去掉 `--rm` 后重新预览并执行。
 - 转发预检会核对消息内容、相册分组、目标、编辑内容和发送方式。直转请求只向 Telegram 指定源消息 ID，无法锁定消息版本。预检后发生的编辑可能出现在目标聊天中。若服务器要求把直转改为克隆，或将服务端复制改为本地中转，带计划的执行会停止。
 
-如果带计划的 `up --rm` 在确认送达后清理中断，保留原参数，把 `--expect-plan FILE` 换成 `--dry-run --json` 重新预览。含 `cleanup_id` 的计划只处理同一账号、同一组参数对应的待清理记录。核对 `would_remove_files` 后，用 `--expect-plan` 执行这份新计划。它不会发送消息，也不会处理其他清理记录。如果清理路径与原上传路径不同，可用 `would_remove_files` 或 `removed_files` 中的路径在 `cleanup_sources` 查到原路径。如有尚未上传的文件，清理结束后再预览。普通上传只会自动恢复普通上传留下的清理记录。
+如果带计划的 `up --rm` 在确认送达后清理中断，保留原参数，把 `--expect-plan FILE` 换成 `--dry-run --plan --json` 重新预览。含 `cleanup_id` 的计划只处理同一账号、同一组参数对应的待清理记录。核对 `would_remove_files` 后，用 `--expect-plan` 执行这份新计划。它不会发送消息，也不会处理其他清理记录。如果清理路径与原上传路径不同，可用 `would_remove_files` 或 `removed_files` 中的路径在 `cleanup_sources` 查到原路径。如有尚未上传的文件，清理结束后再预览。普通上传只会自动恢复普通上传留下的清理记录。
 
 清理尚未完成时，新版会阻止把相册剩余文件作为新批次重发到原聊天和话题，仍可发往其他目标。切回旧版前，请先用支持计划的版本完成清理。旧版可能会阻止将这些文件发往任何目标。
 
