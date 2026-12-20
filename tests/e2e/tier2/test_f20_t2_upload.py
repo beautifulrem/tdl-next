@@ -403,6 +403,35 @@ def test_individual_restart_does_not_split_a_confirmed_album(
         assert len(cluster.state.sent_media) == 3
 
 
+def test_removal_cannot_split_overlapping_confirmed_albums(runner: TdlRunner) -> None:
+    with authenticated_cluster(runner) as (cluster, env):
+        _, _, _, held = _interrupt_album(runner, env, "album")
+        for i in range(10):
+            write_media_file(held.with_name(f"c{i:02}.bin"), 4096, seed=i)
+        args = ["up", "-p", "album", "--group", "--json"]
+        runner.run(args, env=env, check=True)
+        write_media_file(held.with_name("c10.bin"), 4096, seed=10)
+        remove = [*args, "--rm", "-c", "me"]
+        saved = runner.sandbox.workdir / "remove.json"
+        saved.write_text(
+            runner.run([*remove, "--dry-run", "--plan"], env=env, check=True).stdout
+        )
+        # Removing c09 would hide the only receipt that also covers c10.
+        pair = ["up", "-p", "album/c09.bin", "-p", "album/c10.bin"]
+        runner.run([*pair, "--group", "--restart"], env=env, check=True)
+        stale = runner.run(
+            [*remove, "--expect-plan", str(saved), "--json-errors"], env=env
+        )
+        error = json.loads(stale.assert_exit(1).stderr.splitlines()[-1])
+        assert error["code"] == "plan_changed" and error["phase"] == "preflight"
+        assert error["changes"][0]["reason"] == "overlapping_album_receipts"
+        for flags in (["--dry-run", "--plan"], ["--dry-run"], []):
+            result = runner.run([*remove, *flags], env=env)
+            assert "overlapping" in result.assert_exit(2).stderr
+        assert runner.run(args, env=env, check=True).json()["skipped_idempotent"] == 12
+        assert len(cluster.state.sent_media) == 3
+
+
 @pytest.mark.parametrize("singleton", [False, True])
 def test_regrouped_retry_waits_for_an_album_restart(
     runner: TdlRunner, singleton: bool

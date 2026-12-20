@@ -260,17 +260,29 @@ async fn group_remaining(
     items.extend(held);
     items.extend(delivered.iter().flatten().cloned());
     items.sort_by(|a, b| a.file.path.cmp(&b.file.path));
-    let mut batches = take_confirmed(engine, ctx, &mut items, true, cancel).await?;
-    batches.retain_mut(|batch| {
+    let mut batches = Vec::new();
+    for mut batch in take_confirmed(engine, ctx, &mut items, true, cancel).await? {
         let count = batch.len();
         batch.retain(|i| !i.receipt_required);
         if batch.len() == count {
-            return true;
+            batches.push(batch);
+            continue;
         }
-        // Overlapping receipts prove delivery, but a fragment cannot authorize removal.
-        ctx.delivery.skipped.append(batch);
-        false
-    });
+        // Deleting the shared member would hide the fragment's only receipt
+        // on the next retry. Held files have their own cleanup journal.
+        if ctx.remove && batch.iter().any(|i| !i.cleanup_pending) {
+            if ctx.mode == BatchMode::Preflight {
+                return Err(EngineError::PlanChanged {
+                    phase: "preflight",
+                    changes: json!([{"field":"would_remove_files","reason":"overlapping_album_receipts"}]),
+                });
+            }
+            return Err(EngineError::InvalidInput(
+                "overlapping album receipts prevent safe cleanup. Retry without --rm".into(),
+            ));
+        }
+        ctx.delivery.skipped.extend(batch);
+    }
     items.retain(|i| !i.receipt_required);
     ctx.delivery
         .skipped
