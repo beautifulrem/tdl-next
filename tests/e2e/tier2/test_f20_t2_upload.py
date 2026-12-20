@@ -460,6 +460,35 @@ def test_pending_cleanup_cannot_hide_an_album_restart(
         assert not any(rpc.startswith("upload.") for rpc in cluster.state.rpc_names)
 
 
+@pytest.mark.parametrize("restart", [False, True])
+def test_added_file_does_not_resend_a_confirmed_album_during_cleanup(
+    runner: TdlRunner, restart: bool
+) -> None:
+    with authenticated_cluster(runner) as (cluster, env):
+        _, _, _, held = _interrupt_album(runner, env, "album")
+        for name in ("c.bin", "e.bin"):
+            write_media_file(held.with_name(name), 4096, seed=49)
+        args = ["up", "-p", "album", "--group", "--json"]
+        runner.run([*args, "--restart"] if restart else args, env=env, check=True)
+        assert len(cluster.state.sent_media) == 2
+        remove = [*args, "--rm", "-c", "me"]
+        alias = held.with_name("z.bin")
+        os.link(held.with_name("c.bin"), alias)
+        conflict = runner.run(remove, env=env).assert_exit(2)
+        assert "ambiguous" in conflict.stderr and len(cluster.state.sent_media) == 2
+        assert alias.samefile(held.with_name("c.bin"))
+        alias.unlink()
+        added, _ = write_media_file(held.with_name("d.bin"), 4096, seed=50)
+        inventory = runner.run([*remove, "--dry-run"], env=env, check=True).json()
+        assert [i["source_path"] for i in inventory["dry_run_items"]] == ["album/d.bin"]
+        result = runner.run(remove, env=env, check=True).json()
+        assert [i["source_path"] for i in result["uploaded"]] == ["album/d.bin"]
+        assert result["skipped_idempotent"] == 3
+        assert result["removed_files"] == inventory["would_remove_files"]
+        assert not added.exists() and list(held.parent.iterdir()) == [held]
+        assert len(cluster.state.sent_media) == 3
+
+
 @pytest.mark.parametrize("group_first", [True, False])
 def test_retry_recognizes_filtered_deliveries_when_grouping_changes(
     runner: TdlRunner, group_first: bool

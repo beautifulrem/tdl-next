@@ -311,6 +311,7 @@ async fn group_remaining(
         ctx.delivery.skipped.extend(batch);
     }
     items.retain(|i| !i.receipt_required);
+    batches.extend(plan::take_previous_albums(engine, ctx, &mut items, cancel).await?);
     ctx.delivery
         .skipped
         .extend(items.extract_if(.., |i| i.cleanup_pending));

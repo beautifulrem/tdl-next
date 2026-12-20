@@ -1,5 +1,6 @@
 //! Upload identity, receipt compatibility and per-batch lock lifetime.
 
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -11,7 +12,7 @@ use super::{PreparedUploadItem, UploadBatchCtx};
 use crate::scheduler::select_upload_part_size;
 use crate::services::file_identity::{FileIdentity, OsIdentity};
 use crate::services::plan::fingerprint;
-use crate::services::{peer_kind_tag, verify_delivery};
+use crate::services::{MAX_GROUP_SIZE, peer_kind_tag, verify_delivery};
 use crate::transfer_lock::{ItemLock, ItemLockMode, acquire_item_lock, transfer_lock_path};
 use crate::{CancelToken, EngineError, EngineHandle};
 
@@ -320,6 +321,98 @@ async fn fingerprint_batch(
     })
     .await
     .map_err(|e| EngineError::Io(format!("upload fingerprint task failed: {e}")))?
+}
+
+fn ambiguous_album(mode: BatchMode) -> EngineError {
+    if mode == BatchMode::Preflight {
+        return EngineError::PlanChanged {
+            phase: "preflight",
+            changes: serde_json::json!([{"field":"upload_receipt", "reason":"ambiguous_album"}]),
+        };
+    }
+    EngineError::InvalidInput(
+        "ambiguous album membership during pending cleanup. Check the destination and retry with the original inputs".into(),
+    )
+}
+
+// A new file can split a previous album in both current layouts. Discovery
+// metadata identifies candidate groups without hashing all fresh inputs.
+async fn album_candidates(
+    engine: &EngineHandle,
+    ctx: &UploadBatchCtx<'_>,
+    items: &[PreparedUploadItem],
+    cancel: &CancelToken,
+) -> Result<BTreeSet<Vec<usize>>, EngineError> {
+    let metadata = |mut id: FileIdentity| {
+        id.sha256 = None;
+        id
+    };
+    let mut index = HashMap::new();
+    let mut aliases = HashSet::new();
+    for (i, item) in items.iter().enumerate() {
+        if index.insert(metadata(item.file.identity), i).is_some() {
+            aliases.insert(i);
+        }
+    }
+    let prefix = format!("upload_idem:{}:", ctx.namespace.as_str());
+    let token = cancel.clone();
+    let candidates = engine
+        .storage()
+        .filter_app_metadata_prefix(&prefix, move |_, raw| {
+            if token.is_cancelled() {
+                return None;
+            }
+            let record = serde_json::from_str::<UploadIdemRecord>(&raw).ok()?;
+            if !(2..=MAX_GROUP_SIZE).contains(&record.source_identities.len()) {
+                return None;
+            }
+            record
+                .source_identities
+                .into_iter()
+                .map(|id| index.get(&metadata(id)).copied())
+                .collect::<Option<Vec<_>>>()
+        })
+        .await?;
+    if cancel.is_cancelled() {
+        return Err(EngineError::Canceled);
+    }
+    // Hard links share an identity, but receipt keys distinguish the paths.
+    if candidates.iter().flatten().any(|i| aliases.contains(i)) {
+        return Err(ambiguous_album(ctx.mode));
+    }
+    Ok(candidates.into_iter().collect())
+}
+
+/// Only the normal receipt check can confirm the paths, destination, caption,
+/// thumbnails and contents of an earlier album.
+pub(super) async fn take_previous_albums(
+    engine: &EngineHandle,
+    ctx: &UploadBatchCtx<'_>,
+    items: &mut Vec<PreparedUploadItem>,
+    cancel: &CancelToken,
+) -> Result<Vec<Vec<PreparedUploadItem>>, EngineError> {
+    let mut albums = Vec::new();
+    if items.len() < 2 || items.iter().all(|i| i.cleanup_pending) {
+        return Ok(albums);
+    }
+    let mut claimed = HashSet::new();
+    for indices in album_candidates(engine, ctx, items, cancel).await? {
+        let batch = indices.iter().map(|&i| items[i].clone()).collect();
+        let prior = plan_batch(engine, ctx, batch, BatchMode::Preview, cancel).await?;
+        if prior.receipt.is_none() {
+            continue;
+        }
+        if prior
+            .files
+            .iter()
+            .any(|i| !claimed.insert(i.file.path.clone()))
+        {
+            return Err(ambiguous_album(ctx.mode));
+        }
+        albums.push(prior.files);
+    }
+    items.retain(|i| !claimed.contains(&i.file.path));
+    Ok(albums)
 }
 
 pub(super) async fn plan_batch(

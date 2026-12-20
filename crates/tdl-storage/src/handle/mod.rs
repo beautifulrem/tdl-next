@@ -486,10 +486,20 @@ impl StorageHandle {
         &self,
         prefix: &str,
     ) -> Result<Vec<(String, String)>, StorageError> {
+        self.filter_app_metadata_prefix(prefix, |key, raw| Some((key, raw)))
+            .await
+    }
+
+    /// Select metadata in key order without buffering unrelated values in memory.
+    pub async fn filter_app_metadata_prefix<T: Send + 'static>(
+        &self,
+        prefix: &str,
+        select: impl FnMut(String, String) -> Option<T> + Send + 'static,
+    ) -> Result<Vec<T>, StorageError> {
         let prefix = prefix.to_string();
         self.inner
             .read_pool
-            .query(move |conn| query_app_metadata_prefix(conn, &prefix))
+            .query(move |conn| query_app_metadata_prefix(conn, &prefix, select))
             .await
     }
 

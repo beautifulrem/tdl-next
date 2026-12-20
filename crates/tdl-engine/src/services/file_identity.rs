@@ -7,7 +7,7 @@ use crate::error::EngineError;
 use crate::scheduler::UploadChecks;
 use sha2::{Digest as _, Sha256};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(untagged)]
 pub(super) enum OsIdentity {
     Pair((u64, u64)),
@@ -36,7 +36,7 @@ impl OsIdentity {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub(super) struct FileIdentity {
     os: Option<OsIdentity>,
     pub(super) size: u64,
