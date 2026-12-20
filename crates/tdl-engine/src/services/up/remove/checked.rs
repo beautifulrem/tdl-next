@@ -11,6 +11,8 @@ use crate::{CancelToken, EngineError, EngineHandle};
 use std::path::{Path, PathBuf};
 use tdl_storage::{decode_path, encode_path};
 
+pub(super) const ATOMIC_RESTORE: bool = cfg!(any(target_os = "linux", target_os = "macos"));
+
 pub(super) fn private_dir(dir: &Path) -> Result<PathBuf, EngineError> {
     tdl_storage::reject_symlink_entry(dir)?;
     #[cfg(unix)]
@@ -210,16 +212,21 @@ fn restored_source(
     };
     let Some(meta) = entry_metadata(source)? else {
         // The journal identifies the replacement even if the move never started.
-        let meta = staged
-            .filter(std::fs::Metadata::is_file)
-            .ok_or_else(unverified)?;
+        let meta = staged.ok_or_else(unverified)?;
         let action = Recovery::replacement(source, quarantine, &meta, Some(cancel))?;
         if action != Recovery::Restore(identity) {
             return Err(changed_quarantine(quarantine));
         }
         return Ok(action);
     };
-    if !meta.is_file() || !identity.matches(source, &meta, Some(cancel))? {
+    let restored = if meta.is_file() {
+        identity.matches(source, &meta, Some(cancel))?
+    } else {
+        // A no-replace rename preserves the entry's device and inode.
+        // Never follow a link or open a special file to verify the move.
+        ATOMIC_RESTORE && staged.is_none() && identity == FileIdentity::from_path(source, &meta)
+    };
+    if !restored {
         return Err(unverified());
     }
     if staged

@@ -410,15 +410,7 @@ fn recovery_action(
 ) -> Result<Recovery, EngineError> {
     match entry_metadata(quarantine)? {
         None => Recovery::source(source, identity, false, cancel),
-        // Ordinary journals can contain a directory moved before a crash.
-        // Return the entry only to a vacant name, as older clients did.
-        Some(meta) if cancel.is_none() && !meta.is_file() && !meta.is_symlink() => {
-            Recovery::replacement(source, quarantine, &meta, None)
-        }
-        Some(meta) if !meta.is_file() => Err(EngineError::UnsafePath(format!(
-            "refusing to recover non-file quarantine '{}', manual recovery required",
-            quarantine.display()
-        ))),
+        Some(meta) if !meta.is_file() => Recovery::replacement(source, quarantine, &meta, cancel),
         Some(meta) if identity.matches(quarantine, &meta, cancel)? => Ok(Recovery::Quarantined),
         // A fallback reservation can outlive its source. Only offer to
         // restore an empty file if we can identify the truncated original.
@@ -444,6 +436,19 @@ impl Recovery {
         meta: &std::fs::Metadata,
         checked: Option<&CancelToken>,
     ) -> Result<Self, EngineError> {
+        // Ordinary journals never restore symlinks. Private staging can
+        // return an entry without opening it via an atomic no-replace move.
+        let supported = match checked {
+            Some(_) => meta.is_file() || checked::ATOMIC_RESTORE,
+            None => !meta.is_symlink(),
+        };
+        if !supported {
+            return Err(EngineError::UnsafePath(format!(
+                "cannot restore '{}' to '{}', manual recovery required",
+                quarantine.display(),
+                source.display()
+            )));
+        }
         if entry_metadata(source)?.is_some() {
             return Err(EngineError::UnsafePath(format!(
                 "upload source '{}' and changed quarantine '{}' both exist; manual recovery required",
@@ -464,7 +469,9 @@ impl Recovery {
                     parent.display()
                 )));
             }
-            replacement.fingerprint(quarantine, Some(cancel), None)?;
+            if meta.is_file() {
+                replacement.fingerprint(quarantine, Some(cancel), None)?;
+            }
         }
         Ok(Self::Restore(replacement))
     }
@@ -787,9 +794,16 @@ mod tests {
         let meta = staged.symlink_metadata().expect("link metadata");
         let token = CancelToken::new();
         let inspect = || checked::inspect_staged(&source, &staged, &meta, &file.identity, &token);
+        let recover = || recovery_action(&source, &staged, &file.identity, Some(&token));
         assert!(inspect().is_err());
+        assert!(recover().is_err());
         assert_eq!(std::fs::read(&source).expect("occupied"), b"original");
         std::fs::rename(&source, root.join("moved")).expect("vacate");
+        assert!(recover_entry(&source, &staged, &file.identity).is_err());
+        assert_eq!(
+            recover().expect("review interrupted move"),
+            Recovery::Restore(FileIdentity::from_path(&staged, &meta))
+        );
         assert!(matches!(inspect(), Err(EngineError::PlanChanged { .. })));
         assert_eq!(
             source.read_link().expect("restored link"),
