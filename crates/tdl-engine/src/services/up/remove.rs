@@ -276,23 +276,25 @@ pub(super) async fn remove_batch(
         })
         .await
         .map_err(|e| EngineError::Io(format!("upload source removal task panicked: {e}")))??;
+        if let RemovalOutcome::Staged { restore } = result {
+            journal
+                .finish_staged(engine, &key, quarantine, restore)
+                .await?;
+        }
         // The unlink has taken effect even if clearing its journal fails.
-        let outcome = match result {
-            RemovalOutcome::Staged | RemovalOutcome::Removed => {
-                if result == RemovalOutcome::Staged {
-                    journal.unlink_verified(engine, &key, quarantine).await?;
-                }
-                removed.push(file.display_path.to_owned());
-                Ok(())
-            }
-            RemovalOutcome::Missing => Ok(()),
-            RemovalOutcome::Restored => Err(EngineError::UnsafePath(format!(
+        if matches!(
+            result,
+            RemovalOutcome::Staged { .. } | RemovalOutcome::Removed
+        ) {
+            removed.push(file.display_path.to_owned());
+        }
+        engine.storage().delete_app_metadata(&key).await?;
+        if result == RemovalOutcome::Restored {
+            return Err(EngineError::UnsafePath(format!(
                 "upload source '{}' changed after upload; refusing to remove it",
                 file.display_path.display()
-            ))),
-        };
-        engine.storage().delete_app_metadata(&key).await?;
-        outcome?;
+            )));
+        }
     }
     Ok(())
 }
@@ -329,7 +331,7 @@ async fn acquire_lock(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RemovalOutcome {
-    Staged,
+    Staged { restore: Option<FileIdentity> },
     Removed,
     Missing,
     Restored,
@@ -359,11 +361,16 @@ fn execute_removal(
     let remove = || {
         let meta = std::fs::symlink_metadata(quarantine)
             .map_err(|e| EngineError::from_io_with_path(quarantine.display().to_string(), e))?;
-        if !meta.is_file() || !identity.matches(quarantine, &meta, checked)? {
-            return Ok(RemovalOutcome::Restored);
+        if checked.is_some() && meta.is_file() {
+            // Keep the observed digest on mismatch so rollback need not reread the file.
+            let mut staged = FileIdentity::from_path(quarantine, &meta);
+            staged.fingerprint(quarantine, checked, None)?;
+            return Ok(RemovalOutcome::Staged {
+                restore: (staged != *identity).then_some(staged),
+            });
         }
-        if checked.is_some() {
-            return Ok(RemovalOutcome::Staged);
+        if !meta.is_file() || !identity.matches(quarantine, &meta, None)? {
+            return Ok(RemovalOutcome::Restored);
         }
         remove_quarantined(quarantine)?;
         Ok(RemovalOutcome::Removed)
@@ -479,7 +486,7 @@ impl Recovery {
                 }
                 Ok(RemovalOutcome::Restored)
             }
-            Self::Quarantined if checked.is_some() => Ok(RemovalOutcome::Staged),
+            Self::Quarantined if checked.is_some() => Ok(RemovalOutcome::Staged { restore: None }),
             Self::Quarantined => remove_quarantined(quarantine).map(|()| RemovalOutcome::Removed),
             Self::Restore(_) => {
                 restore_source(quarantine, source).map(|()| RemovalOutcome::Restored)

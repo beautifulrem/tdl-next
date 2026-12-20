@@ -158,7 +158,9 @@ def test_upload_receipt_write_failure_does_not_repeat_delivery(
 
 
 @pytest.mark.parametrize("output", ["--json", "--jsonl"])
-@pytest.mark.parametrize("change", ["receipt", "source", "thumb", "missing"])
+@pytest.mark.parametrize(
+    "change", ["receipt", "source", "thumb", "missing", "replaced"]
+)
 def test_checked_upload_rechecks_concurrent_receipt_under_lock(
     runner: TdlRunner, sandbox: Sandbox, change: str, output: str
 ) -> None:
@@ -194,6 +196,8 @@ def test_checked_upload_rechecks_concurrent_receipt_under_lock(
                 runner.run(single, env=env, check=True)
             elif change == "missing":
                 first.rename(sandbox.workdir / "moved.bin")
+            elif change == "replaced":
+                first.write_bytes(b"replacement")
             else:
                 path = source if change == "source" else thumb
                 saved = path.stat()
@@ -202,9 +206,11 @@ def test_checked_upload_rechecks_concurrent_receipt_under_lock(
         blocked = runner.collect(proc).assert_exit(1)
         error = json.loads(blocked.stderr.splitlines()[-1])
         assert error["code"] == "plan_changed" and error["phase"] == "execution"
-        field = {"receipt": "upload_receipt", "missing": "would_remove_files"}.get(
-            change, "source_id"
-        )
+        field = {
+            "receipt": "upload_receipt",
+            "missing": "would_remove_files",
+            "replaced": "would_remove_files",
+        }.get(change, "source_id")
         assert error["changes"][0]["field"] == field
         if output == "--jsonl":
             item, summary = blocked.jsonl()
@@ -212,7 +218,9 @@ def test_checked_upload_rechecks_concurrent_receipt_under_lock(
         else:
             summary = blocked.json()
         assert summary["partial"]
-        assert summary["removed_files"] == ([] if change == "missing" else [str(first)])
+        assert summary["removed_files"] == (
+            [] if field == "would_remove_files" else [str(first)]
+        )
         assert (
             summary["plan_id"]
             == json.loads((sandbox.workdir / "both.json").read_text())["plan_id"]
@@ -221,12 +229,14 @@ def test_checked_upload_rechecks_concurrent_receipt_under_lock(
         (outcome,) = summary["outcomes"]
         assert sent["source_path"] == str(first) and outcome["plan_index"] == 0
         assert sent["sent_message_ids"] == [outcome["sent_message_id"]]
-        assert (
-            len(cluster.state.sent_media) == 2
-            and not first.exists()
-            and source.exists()
-            and thumb.exists()
-        )
+        if change == "replaced":
+            retry = checked("recovery.json", str(folder), "--rm")
+            done = runner.run(retry, env=env, check=True).json()
+            assert done["previously_restored_files"] == [str(first.resolve())]
+            assert first.read_bytes() == b"replacement" and not done["removed_files"]
+        else:
+            assert not first.exists()
+        assert len(cluster.state.sent_media) == 2 and source.exists() and thumb.exists()
 
 
 def test_interrupted_send_requires_a_deliberate_restart(

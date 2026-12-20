@@ -2,7 +2,7 @@
 
 use super::{
     JOURNAL_PREFIX, Journal, Recovery, RemovalOutcome, acquire_lock, entry_metadata,
-    recovery_action, remove_quarantined, restore_into, restore_parent,
+    recovery_action, remove_quarantined, restore_into, restore_parent, restore_source,
 };
 use crate::services::file_identity::FileIdentity;
 use crate::services::plan::fingerprint;
@@ -122,23 +122,30 @@ impl Journal {
         Ok(())
     }
 
-    // Once verified, the only operation on this private name is unlink.
-    // A missing private file then proves the previous removal even if the
-    // process stopped before acknowledging it or the source was replaced.
-    pub(super) async fn unlink_verified(
+    // Persist the identity before either operation on the private name.
+    // A retry must distinguish a successful rollback from a missing source.
+    pub(super) async fn finish_staged(
         &mut self,
         engine: &EngineHandle,
         key: &str,
         quarantine: PathBuf,
+        restore: Option<FileIdentity>,
     ) -> Result<(), EngineError> {
         if !self.verified {
-            self.verified = true;
-            self.restoring = None;
+            self.verified = restore.is_none();
+            self.restoring = restore;
             self.save(engine, key).await?;
         }
-        tokio::task::spawn_blocking(move || remove_quarantined(&quarantine))
-            .await
-            .map_err(|e| EngineError::Io(e.to_string()))?
+        let source = restore.map(|_| decode_path(&self.source)).transpose()?;
+        tokio::task::spawn_blocking(move || {
+            if let Some(source) = source {
+                restore_source(&quarantine, &source)?;
+                return Err(removal_changed(&source));
+            }
+            remove_quarantined(&quarantine)
+        })
+        .await
+        .map_err(|e| EngineError::Io(e.to_string()))?
     }
 
     fn checked_action(
@@ -275,7 +282,7 @@ impl Entry {
         Some(path.to_owned())
     }
 
-    fn finish(self, cancel: &CancelToken) -> Result<Self, EngineError> {
+    fn finish(self, cancel: &CancelToken) -> Result<(Self, RemovalOutcome), EngineError> {
         let current = self
             .journal
             .checked_action(&self.source, &self.quarantine, cancel)?;
@@ -284,7 +291,7 @@ impl Entry {
         }
         if let Some(parent) = &self.restore_dir {
             restore_into(parent, &self.quarantine, &self.source)?;
-            return Ok(self);
+            return Ok((self, RemovalOutcome::Restored));
         }
         let removed = self.removal();
         let result = current.apply(
@@ -293,10 +300,10 @@ impl Entry {
             &self.journal.identity,
             Some(cancel),
         )?;
-        if (result == RemovalOutcome::Staged) != removed.is_some() {
+        if matches!(result, RemovalOutcome::Staged { .. }) != removed.is_some() {
             return Err(removal_changed(&self.source));
         }
-        Ok(self)
+        Ok((self, result))
     }
 
     async fn commit(
@@ -309,12 +316,12 @@ impl Entry {
             self.journal.save(engine, &self.key).await?;
         }
         let token = cancel.clone();
-        let mut done = tokio::task::spawn_blocking(move || self.finish(&token))
+        let (mut done, result) = tokio::task::spawn_blocking(move || self.finish(&token))
             .await
             .map_err(|e| EngineError::Io(e.to_string()))??;
-        if done.removal().is_some() {
+        if let RemovalOutcome::Staged { restore } = result {
             done.journal
-                .unlink_verified(engine, &done.key, done.quarantine.clone())
+                .finish_staged(engine, &done.key, done.quarantine.clone(), restore)
                 .await?;
         }
         Ok(done)
