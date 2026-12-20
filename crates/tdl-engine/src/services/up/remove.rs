@@ -587,10 +587,29 @@ fn restore_into(parent: &Dir, quarantine: &Path, source: &Path) -> Result<(), En
     let name = source
         .file_name()
         .ok_or_else(|| checked::removal_changed(source))?;
+    // The handle pins the move, but the receipt names the path. Check both
+    // before moving and before acknowledging a successful restoration.
+    #[cfg(unix)]
+    let identity = |dir: &Dir| -> std::io::Result<_> {
+        use cap_std::fs::MetadataExt as _;
+        let meta = dir.dir_metadata()?;
+        Ok((meta.dev(), meta.ino()))
+    };
+    #[cfg(windows)]
+    let identity = |dir: &Dir| same_file::Handle::from_file(dir.try_clone()?.into_std_file());
+    let pinned = identity(parent)?;
+    let check_parent = || {
+        if identity(&restore_parent(source)?)? != pinned {
+            return Err(checked::removal_changed(source));
+        }
+        Ok(())
+    };
+    check_parent()?;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     match crate::disk::rename_noreplace_at(quarantine, parent, Path::new(name)) {
+        Ok(()) => return check_parent(),
         Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {}
-        result => return result.map_err(Into::into),
+        Err(e) => return Err(e.into()),
     }
     let private = Dir::open_ambient_dir(
         quarantine.parent().expect("quarantine path"),
@@ -599,7 +618,7 @@ fn restore_into(parent: &Dir, quarantine: &Path, source: &Path) -> Result<(), En
     let staged = quarantine.file_name().expect("quarantine name");
     private.hard_link(staged, parent, name)?;
     private.remove_file(staged)?;
-    Ok(())
+    check_parent()
 }
 
 fn restore_source(quarantine: &Path, source: &Path) -> Result<(), EngineError> {
@@ -693,7 +712,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn restoration_uses_the_open_directory_after_a_parent_swap() {
+    fn restoration_requires_the_open_directory_at_the_reviewed_path() {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().canonicalize().expect("root");
         let original = root.join("original");
@@ -705,12 +724,16 @@ mod tests {
         let parent = restore_parent(&source).expect("pin directory");
         std::fs::rename(&original, &renamed).expect("move directory");
         std::fs::create_dir(&original).expect("different directory");
-        restore_into(&parent, &staged, &source).expect("restore");
-        assert!(!source.exists());
+        assert!(restore_into(&parent, &staged, &source).is_err());
+        assert!(!source.exists() && !renamed.join("input.bin").exists());
         assert_eq!(
-            std::fs::read(renamed.join("input.bin")).expect("read"),
+            std::fs::read(&staged).expect("still staged"),
             b"replacement"
         );
+        std::fs::remove_dir(&original).expect("remove empty replacement");
+        std::fs::rename(&renamed, &original).expect("return directory");
+        restore_into(&parent, &staged, &source).expect("restore");
+        assert_eq!(std::fs::read(source).expect("read"), b"replacement");
     }
 
     #[test]
