@@ -116,13 +116,17 @@ pub(in crate::services::up) fn prefix(
 // A failed or interrupted read cannot authorize either unlink or rollback.
 // Keep the private name and its journal for the next checked preview.
 pub(super) fn inspect_staged(
+    source: &Path,
     path: &Path,
     meta: &std::fs::Metadata,
     identity: &FileIdentity,
     cancel: &CancelToken,
 ) -> Result<RemovalOutcome, EngineError> {
     if !meta.is_file() {
-        return Err(changed_quarantine(path));
+        // The directory entry changed between the source check and rename.
+        // Return the entry itself without opening it or replacing a new source.
+        restore_into(&restore_parent(source)?, path, source)?;
+        return Err(removal_changed(source));
     }
     let mut staged = FileIdentity::from_path(path, meta);
     staged.fingerprint(path, Some(cancel), None)?;

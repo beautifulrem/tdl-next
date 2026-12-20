@@ -346,6 +346,9 @@ fn execute_removal(
     if checked.is_some_and(CancelToken::is_cancelled) {
         return Err(EngineError::Canceled);
     }
+    if checked.is_some() && !entry_metadata(source)?.is_some_and(|m| m.is_file()) {
+        return Err(checked::removal_changed(source));
+    }
     match rename_source(source, quarantine) {
         Ok(()) => {}
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -364,7 +367,7 @@ fn execute_removal(
     let metadata = std::fs::symlink_metadata(quarantine)
         .map_err(|e| EngineError::from_io_with_path(quarantine.display().to_string(), e));
     if let Some(cancel) = checked {
-        return checked::inspect_staged(quarantine, &metadata?, identity, cancel);
+        return checked::inspect_staged(source, quarantine, &metadata?, identity, cancel);
     }
     let remove = || {
         let meta = metadata?;
@@ -408,7 +411,7 @@ fn recovery_action(
     match entry_metadata(quarantine)? {
         None => Recovery::source(source, identity, false, cancel),
         Some(meta) if !meta.is_file() => Err(EngineError::UnsafePath(format!(
-            "refusing to recover non-file quarantine '{}'",
+            "refusing to recover non-file quarantine '{}', manual recovery required",
             quarantine.display()
         ))),
         Some(meta) if identity.matches(quarantine, &meta, cancel)? => Ok(Recovery::Quarantined),
@@ -626,6 +629,10 @@ fn restore_into(parent: &Dir, quarantine: &Path, source: &Path) -> Result<(), En
         Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {}
         Err(e) => return Err(e.into()),
     }
+    // Only an atomic no-replace rename can safely roll back a non-file.
+    if !std::fs::symlink_metadata(quarantine)?.is_file() {
+        return Err(checked::changed_quarantine(quarantine));
+    }
     let private = Dir::open_ambient_dir(
         quarantine.parent().expect("quarantine path"),
         cap_std::ambient_authority(),
@@ -721,7 +728,7 @@ mod tests {
         std::fs::rename(&source, &quarantine).expect("stage");
         let meta = quarantine.metadata().expect("staged file");
         assert_eq!(
-            checked::inspect_staged(&quarantine, &meta, &file.identity, &token),
+            checked::inspect_staged(&source, &quarantine, &meta, &file.identity, &token),
             Err(EngineError::Canceled)
         );
         assert_eq!(
@@ -760,6 +767,30 @@ mod tests {
         std::fs::rename(&renamed, &original).expect("return directory");
         restore_into(&parent, &staged, &source).expect("restore");
         assert_eq!(std::fs::read(source).expect("read"), b"replacement");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn checked_removal_returns_a_symlink_swapped_during_rename() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().canonicalize().expect("root");
+        let source = root.join("input.bin");
+        let staged = root.join("private");
+        std::fs::write(&source, b"original").expect("original");
+        let file = discover(&source);
+        std::os::unix::fs::symlink("missing", &staged).expect("staged link");
+        let meta = staged.symlink_metadata().expect("link metadata");
+        let token = CancelToken::new();
+        let inspect = || checked::inspect_staged(&source, &staged, &meta, &file.identity, &token);
+        assert!(inspect().is_err());
+        assert_eq!(std::fs::read(&source).expect("occupied"), b"original");
+        std::fs::rename(&source, root.join("moved")).expect("vacate");
+        assert!(matches!(inspect(), Err(EngineError::PlanChanged { .. })));
+        assert_eq!(
+            source.read_link().expect("restored link"),
+            Path::new("missing")
+        );
+        assert!(!staged.is_symlink());
     }
 
     #[test]

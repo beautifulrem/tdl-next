@@ -181,7 +181,7 @@ def test_upload_receipt_write_failure_does_not_repeat_delivery(
 
 @pytest.mark.parametrize("output", ["--json", "--jsonl"])
 @pytest.mark.parametrize(
-    "change", ["receipt", "source", "thumb", "missing", "replaced"]
+    "change", ["receipt", "source", "thumb", "missing", "replaced", "symlink"]
 )
 def test_checked_upload_rechecks_concurrent_receipt_under_lock(
     runner: TdlRunner, sandbox: Sandbox, change: str, output: str
@@ -216,8 +216,10 @@ def test_checked_upload_rechecks_concurrent_receipt_under_lock(
             assert wait_for_cluster_rpc(cluster, "messages.sendMedia")
             if change == "receipt":
                 runner.run(single, env=env, check=True)
-            elif change == "missing":
+            elif change in ("missing", "symlink"):
                 first.rename(sandbox.workdir / "moved.bin")
+                if change == "symlink":
+                    first.symlink_to(source)
             elif change == "replaced":
                 first.write_bytes(b"replacement")
             else:
@@ -232,6 +234,7 @@ def test_checked_upload_rechecks_concurrent_receipt_under_lock(
             "receipt": "upload_receipt",
             "missing": "would_remove_files",
             "replaced": "would_remove_files",
+            "symlink": "would_remove_files",
         }.get(change, "source_id")
         assert error["changes"][0]["field"] == field
         if output == "--jsonl":
@@ -251,7 +254,13 @@ def test_checked_upload_rechecks_concurrent_receipt_under_lock(
         (outcome,) = summary["outcomes"]
         assert sent["source_path"] == str(first) and outcome["plan_index"] == 0
         assert sent["sent_message_ids"] == [outcome["sent_message_id"]]
-        if change == "replaced":
+        if change == "symlink":
+            assert first.readlink() == source
+            retry = checked("recovery.json", str(folder), "--rm")
+            done = runner.run(retry, env=env, check=True).json()
+            assert done["unconfirmed_removals"] == [str(first)]
+            assert not done["removed_files"] and first.readlink() == source
+        elif change == "replaced":
             retry = checked("recovery.json", str(folder), "--rm")
             done = runner.run(retry, env=env, check=True).json()
             assert done["previously_restored_files"] == [str(first.resolve())]
