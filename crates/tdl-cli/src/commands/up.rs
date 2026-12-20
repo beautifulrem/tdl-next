@@ -69,8 +69,7 @@ pub(super) async fn run(
         return preview(opts, app, output, sig_num).await;
     }
 
-    let result =
-        run_with_inline_progress(
+    run_with_inline_progress(
             app,
             output,
             sig_num,
@@ -79,8 +78,14 @@ pub(super) async fn run(
             |engine, _boot_app, cancel| async move {
                 Box::pin(engine.submit_upload(opts, cancel)).await
             },
-        )
-        .await;
+            move |result| report_upload(result, output),
+        ).await
+}
+
+fn report_upload(
+    result: Result<UploadSummary, CliError>,
+    output: OutputConfig,
+) -> Result<CliExit, CliError> {
     let (summary, status) = match result {
         Err(CliError::Engine(EngineError::PartialUpload { summary, source })) => {
             (*summary, Err(*source))

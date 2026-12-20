@@ -122,8 +122,7 @@ pub(super) async fn run(
         return preview(opts, app, output, sig_num, args.progress_jsonl).await;
     }
 
-    let result =
-        run_with_inline_progress(
+    run_with_inline_progress(
             app,
             output,
             sig_num,
@@ -132,8 +131,15 @@ pub(super) async fn run(
             |engine, _boot_app, cancel| async move {
                 Box::pin(engine.submit_download(opts, cancel)).await
             },
-        )
-        .await;
+            move |result| report_download(result, output, args.progress_jsonl),
+        ).await
+}
+
+fn report_download(
+    result: Result<DownloadSummary, CliError>,
+    output: OutputConfig,
+    progress_jsonl: bool,
+) -> Result<CliExit, CliError> {
     let summary = match result {
         Err(CliError::Engine(EngineError::PartialDownload {
             mut summary,
@@ -145,14 +151,11 @@ pub(super) async fn run(
         other => other?,
     };
     // Human progress already renders the engine notice.
-    if args.progress_jsonl
-        && let Some(warning) = summary.takeout_warning
-    {
+    if progress_jsonl && let Some(warning) = summary.takeout_warning {
         super::write_warning(&output, true, warning)?;
     }
     let mut stdout = io::stdout().lock();
-    let mut stderr = io::stderr().lock();
-    render_dl_summary_to(summary, output, &mut stdout, &mut stderr)
+    render_dl_summary_to(summary, output, &mut stdout, &mut io::stderr())
 }
 
 async fn preview(

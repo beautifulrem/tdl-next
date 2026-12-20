@@ -20,7 +20,9 @@ use std::sync::atomic::AtomicI32;
 use tdl_core::AppConfig;
 use tdl_engine::{CancelToken, EngineError, EngineHandle};
 
-use crate::cancel::{OnCancel, finish_command, spawn_cancel_watcher};
+use crate::cancel::{
+    OnCancel, finish_command, interrupted_signal, report_transfer, spawn_cancel_watcher,
+};
 use crate::cli::{AccountArgs, AccountCommands, Cli, Commands};
 use crate::config::{
     BootstrapPreset, bootstrap, build_app_config, build_app_config_with, storage_path_warning,
@@ -103,12 +105,18 @@ pub(crate) async fn run_with_inline_progress<F, Fut, T>(
     progress_jsonl: bool,
     checked: bool,
     op: F,
-) -> Result<T, CliError>
+    report: impl FnOnce(Result<T, CliError>) -> Result<CliExit, CliError> + Send + 'static,
+) -> Result<CliExit, CliError>
 where
     F: FnOnce(EngineHandle, AppConfig, CancelToken) -> Fut,
     Fut: Future<Output = Result<T, EngineError>>,
+    T: Send + 'static,
 {
-    run_session(
+    // Keep successes outside the session so a signal during progress flush or
+    // shutdown cannot discard a completed transfer's receipt.
+    let mut completed = None;
+    let slot = &mut completed;
+    let status = run_session(
         app,
         // Reconciliation can reset interrupted tasks before a failed preflight.
         if checked {
@@ -116,7 +124,7 @@ where
         } else {
             BootstrapPreset::Transfer
         },
-        sig_num,
+        Arc::clone(&sig_num),
         |engine, boot_app, cancel, sig| async move {
             let progress = InlineProgressTask::spawn(
                 engine.clone(),
@@ -128,14 +136,24 @@ where
                 },
                 progress_jsonl,
             );
+            let work = op(engine, boot_app, cancel.clone());
             let res = OnCancel::Drain
-                .run(&cancel, &sig, op(engine, boot_app, cancel.clone()))
+                .run(&cancel, &sig, async move {
+                    *slot = Some(work.await?);
+                    Ok(())
+                })
                 .await;
             progress.finish().await;
             res
         },
     )
-    .await
+    .await;
+    let signal = if checked {
+        interrupted_signal(&sig_num)
+    } else {
+        None
+    };
+    report_transfer(status, completed, signal, report).await
 }
 
 /// Top-level async dispatcher for parsed `Cli` commands. A command that may end with an

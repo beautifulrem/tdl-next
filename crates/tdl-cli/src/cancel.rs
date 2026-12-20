@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
 
 use crate::config::SIGNAL_SHUTDOWN_TIMEOUT;
-use crate::exit_code::CliError;
+use crate::exit_code::{CliError, CliExit};
 use tdl_engine::{CancelToken, EngineError};
 
 /// Spawns OS signal listeners (`SIGHUP`, `SIGINT`, `SIGTERM`) that cooperatively cancel `cancel`
@@ -144,12 +144,58 @@ pub(crate) async fn finish_command<T>(
     Ok(val)
 }
 
+pub(crate) async fn report_transfer<T: Send + 'static>(
+    status: Result<(), CliError>,
+    completed: Option<T>,
+    signal: Option<i32>,
+    report: impl FnOnce(Result<T, CliError>) -> Result<CliExit, CliError> + Send + 'static,
+) -> Result<CliExit, CliError> {
+    let result = match (status, completed) {
+        (Ok(()), value) => Ok(value.expect("successful transfer")),
+        (Err(CliError::Signal(_)), Some(value)) if signal.is_some() => Ok(value),
+        (Err(error), _) => Err(error),
+    };
+    let Some(signal) = signal else {
+        return report(result);
+    };
+
+    // A full pipe must not keep the runtime alive after cancellation.
+    // Tokio waits for its blocking pool on shutdown, so use a separate writer.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let _ = std::thread::Builder::new().spawn(move || {
+        let _ = tx.send(report(result));
+    });
+    if let Ok(Ok(Err(error))) = tokio::time::timeout(SIGNAL_SHUTDOWN_TIMEOUT, rx).await
+        && !error.is_silent()
+    {
+        return Err(error);
+    }
+    Err(CliError::Signal(signal))
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
     use super::*;
+
+    #[tokio::test]
+    async fn late_signal_preserves_completed_transfer_but_bounds_a_stalled_writer() {
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let (seen, observed) = tokio::sync::oneshot::channel();
+        let start = Instant::now();
+        let result = report_transfer(Err(CliError::Signal(2)), Some(17), Some(2), move |value| {
+            let _ = seen.send(value?);
+            let _ = wait.recv_timeout(Duration::from_secs(4));
+            Ok(CliExit::Ok)
+        })
+        .await;
+        drop(release);
+        assert!(matches!(result, Err(CliError::Signal(2))));
+        assert_eq!(observed.await.expect("reported transfer"), 17);
+        assert!(start.elapsed() < SIGNAL_SHUTDOWN_TIMEOUT + Duration::from_secs(1));
+    }
 
     #[tokio::test]
     async fn finish_command_observes_signals_during_the_final_poll() {

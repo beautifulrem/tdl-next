@@ -47,19 +47,30 @@ pub(super) async fn run(
     let submit = |engine: tdl_engine::EngineHandle, _, cancel| async move {
         Box::pin(engine.submit_forward(opts, cancel)).await
     };
-    let summary = if args.dry_run {
-        run_bootstrapped(
-            OnCancel::Drain,
+    if !args.dry_run {
+        return run_with_inline_progress(
             app,
-            BootstrapPreset::Preview,
+            output,
             sig_num,
+            args.progress_jsonl,
+            checked,
             submit,
+            move |result| report_forward(result?, output),
         )
-        .await?
-    } else {
-        run_with_inline_progress(app, output, sig_num, args.progress_jsonl, checked, submit).await?
-    };
+        .await;
+    }
+    let summary = run_bootstrapped(
+        OnCancel::Drain,
+        app,
+        BootstrapPreset::Preview,
+        sig_num,
+        submit,
+    )
+    .await?;
+    report_forward(summary, output)
+}
 
+fn report_forward(summary: ForwardSummary, output: OutputConfig) -> Result<CliExit, CliError> {
     match (output.json || output.jsonl, &summary.plan) {
         (false, _) => render_forward_text(&summary, &output),
         (true, Some(plan)) => write_json(&output, plan),
