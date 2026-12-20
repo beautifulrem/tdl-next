@@ -168,6 +168,10 @@ def test_checked_cleanup_restores_only_the_reviewed_replacement(
         assert done["restorations"] == retry.json()["restorations"]
         assert not done["removed_files"] and not done["uploaded"]
         assert not staged.exists() and source.read_bytes() == b"REPLACEMENT"
+        moved = source.rename(source.with_suffix(".moved"))
+        blocked = runner.run(preview, env=env).assert_exit(5)
+        assert "manual recovery" in blocked.stderr
+        moved.rename(source)
         if linked:
             # Identical bytes in an unrelated file do not prove a hard link.
             staged.write_bytes(source.read_bytes())

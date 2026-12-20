@@ -163,6 +163,12 @@ impl Journal {
         if let Some(action) = restored_source(self.restoring, source, quarantine, cancel)? {
             return Ok(action);
         }
+        if self.restoring.is_some() && entry_metadata(quarantine)?.is_none() {
+            return Err(EngineError::UnsafePath(format!(
+                "cannot verify restoration of '{}', manual recovery required",
+                source.display()
+            )));
+        }
         let action = recovery_action(source, quarantine, &self.identity, Some(cancel))?;
         if self.verified && action != Recovery::Quarantined {
             return Err(changed_quarantine(quarantine));
