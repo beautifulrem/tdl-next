@@ -177,8 +177,9 @@ def test_occupied_restore_keeps_its_journal_while_other_cleanup_finishes(
         assert len(cluster.state.sent_media) == 1
 
 
+@pytest.mark.parametrize("occupied", [False, True])
 def test_restoration_conflict_changes_while_waiting_for_cleanup(
-    runner: TdlRunner, sandbox: Sandbox
+    runner: TdlRunner, sandbox: Sandbox, occupied: bool
 ) -> None:
     fcntl = pytest.importorskip("fcntl")
     with authenticated_cluster(runner) as (cluster, env):
@@ -194,40 +195,43 @@ def test_restoration_conflict_changes_while_waiting_for_cleanup(
             source.write_bytes(b"replacement")
             staged = _stage_pending(db, source)
         (account,) = db_path.parent.glob("tdln.transfer.*.lock")
-        for occupied in (False, True):
-            saved.write_text(runner.run(preview, env=env, check=True).stdout)
-            with (
-                db_path.with_name("upload-rm.lock").open("r+b") as lock,
-                account.open("r+b") as guard,
-            ):
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                proc = runner.spawn(checked, env=env)
-                # Checked execution takes the shared account lock after comparing the plan.
-                deadline = time.monotonic() + 10
-                while time.monotonic() < deadline:
-                    try:
-                        fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    except BlockingIOError:
-                        break
-                    fcntl.flock(guard, fcntl.LOCK_UN)
-                    time.sleep(0.02)
-                else:
-                    pytest.fail("cleanup did not finish preflight")
-                if occupied:
-                    source.rename(source.with_suffix(".saved"))
-                else:
-                    source.write_bytes(b"occupied")
-            result = runner.collect(proc).assert_exit(1)
-            error = json.loads(result.stderr.splitlines()[-1])
-            assert error["code"] == "plan_changed" and error["phase"] == "execution"
-            assert error["changes"][0]["field"] == "blocked_restorations"
-            assert not other.exists() and staged.read_bytes() == b"replacement"
-            if not occupied:
-                assert source.read_bytes() == b"occupied"
-                assert result.json()["blocked_restorations"] == {
-                    str(staged): str(source)
-                }
-        assert not source.exists() and len(cluster.state.sent_media) == 1
+        if occupied:
+            source.write_bytes(b"occupied")
+        saved.write_text(runner.run(preview, env=env, check=True).stdout)
+        with (
+            db_path.with_name("upload-rm.lock").open("r+b") as lock,
+            account.open("r+b") as guard,
+        ):
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            proc = runner.spawn(checked, env=env)
+            # Checked execution takes the shared account lock after comparing the plan.
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                try:
+                    fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    break
+                fcntl.flock(guard, fcntl.LOCK_UN)
+                time.sleep(0.02)
+            else:
+                pytest.fail("cleanup did not finish preflight")
+            if occupied:
+                source.rename(source.with_suffix(".saved"))
+            else:
+                source.write_bytes(b"occupied")
+        result = runner.collect(proc).assert_exit(1)
+        error = json.loads(result.stderr.splitlines()[-1])
+        assert error["code"] == "plan_changed" and error["phase"] == "execution"
+        assert error["changes"][0]["field"] == "blocked_restorations"
+        assert not other.exists() and staged.read_bytes() == b"replacement"
+        summary = result.json()
+        assert summary["partial"] and summary["removed_files"] == [str(other)]
+        if occupied:
+            assert not source.exists() and "blocked_restorations" not in summary
+        else:
+            assert source.read_bytes() == b"occupied"
+            assert summary["blocked_restorations"] == {str(staged): str(source)}
+        assert len(cluster.state.sent_media) == 1
 
 
 @pytest.mark.parametrize("linked", [False, True])

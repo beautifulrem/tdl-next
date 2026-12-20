@@ -494,7 +494,13 @@ async fn finish(
     let mut result = Ok(());
     for entry in pending {
         let blocked = entry.action == Recovery::BlockedRestore;
-        let done = entry.commit(engine, cancel).await?;
+        let done = match entry.commit(engine, cancel).await {
+            Err(error @ EngineError::PlanChanged { .. }) if blocked => {
+                result = Err(error);
+                continue;
+            }
+            other => other?,
+        };
         let path = done.record(&mut summary.recovery);
         if done.action == Recovery::BlockedRestore {
             if !blocked {
