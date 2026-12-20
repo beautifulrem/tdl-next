@@ -28,11 +28,12 @@ type Receipts = [Option<(String, i64)>; 2];
 
 impl UploadIdemRecord {
     fn matching(
-        receipts: Receipts,
+        mut receipts: Receipts,
         batch: &[PreparedUploadItem],
     ) -> Result<Option<Self>, EngineError> {
         // A later restart supersedes stale General receipts. A matching
         // pending attempt at least as recent still needs review before --rm.
+        receipts.sort_by_key(|slot| std::cmp::Reverse(slot.as_ref().map(|(_, at)| *at)));
         let mut confirmed = None;
         for (raw, updated) in receipts.into_iter().flatten() {
             if confirmed.as_ref().is_some_and(|(_, at)| *at > updated) {
@@ -181,6 +182,19 @@ pub(super) fn effective_topic(topic: Option<i32>) -> Option<i32> {
     topic.filter(|&id| id > 1)
 }
 
+// Older versions stored explicit --topic 1 under its own key.
+pub(super) fn legacy_key(ctx: &UploadBatchCtx<'_>, batch: &[PreparedUploadItem]) -> Option<String> {
+    effective_topic(ctx.topic_id).is_none().then(|| {
+        compute_upload_idem_key(
+            ctx.namespace,
+            ctx.target_peer,
+            Some(1),
+            ctx.raw_caption,
+            batch,
+        )
+    })
+}
+
 async fn read_receipts(
     engine: &EngineHandle,
     ctx: &UploadBatchCtx<'_>,
@@ -190,19 +204,9 @@ async fn read_receipts(
     if ctx.restart {
         return Ok([None, None]);
     }
-    // Older versions stored explicit --topic 1 under its own key.
-    let old = effective_topic(ctx.topic_id).is_none().then(|| {
-        compute_upload_idem_key(
-            ctx.namespace,
-            ctx.target_peer,
-            Some(1),
-            ctx.raw_caption,
-            batch,
-        )
-    });
     Ok(engine
         .storage()
-        .get_app_metadata_pair(idem_key, old.as_deref())
+        .get_app_metadata_pair(idem_key, legacy_key(ctx, batch).as_deref())
         .await?)
 }
 
@@ -373,7 +377,9 @@ mod tests {
         for (current, old, updated, completed) in [
             (None, complete, 1, true),
             (None, pending, 1, false),
-            (Some(pending), complete, 3, false),
+            (Some(pending), complete, 1, false),
+            (Some(pending), complete, 2, false),
+            (Some(pending), complete, 3, true),
             (Some(complete), pending, 1, true),
             (Some(complete), "{", 1, true),
             (Some(complete), pending, 2, false),

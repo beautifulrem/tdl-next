@@ -48,6 +48,12 @@ def test_general_topic_upload_shares_receipt_with_default(
                 "SELECT value_json, updated_at_ms FROM app_metadata "
                 "WHERE key GLOB 'upload_idem:*'"
             )
+            # Simulate a clock correction after the first send.
+            db.execute(
+                "UPDATE app_metadata SET updated_at_ms = updated_at_ms + 86400000 "
+                "WHERE key GLOB 'upload_idem:*'"
+            )
+            db.commit()
             (saved,) = db.execute(receipt)
             cluster.faults.add_rule(
                 FaultRule(
@@ -58,9 +64,10 @@ def test_general_topic_upload_shares_receipt_with_default(
             )
             runner.run([*retry, "--restart"], env=env).assert_exit(5)
             assert db.execute(receipt).fetchone() == saved
-        runner.run([*args, "--topic", "12"], env=env, check=True)
+            runner.run([*retry, "--restart"], env=env, check=True)
+            assert db.execute(receipt).fetchone()[1] > saved[1]
         assert len(cluster.state.sent_media) == 2
-        runner.run([*retry, "--restart"], env=env, check=True)
+        runner.run([*args, "--topic", "12"], env=env, check=True)
         assert len(cluster.state.sent_media) == 3
         runner.run([*first, "--rm"], env=env, check=True)
         assert not source.exists() and len(cluster.state.sent_media) == 3

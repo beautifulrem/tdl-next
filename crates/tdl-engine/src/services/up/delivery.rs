@@ -211,14 +211,21 @@ pub(super) async fn upload_and_send_batch(
         thumb_digests: batch.iter().map(PreparedUploadItem::thumb_digest).collect(),
     };
     // A rejected restart must not make an old confirmation look newer.
-    let [previous, _] = engine
+    let [previous, legacy] = engine
         .storage()
-        .get_app_metadata_pair(idem_key, None)
+        .get_app_metadata_pair(idem_key, super::plan::legacy_key(ctx, batch).as_deref())
         .await?;
+    // Order attempts under the batch lock, even if the clock moved back.
+    let started = previous
+        .iter()
+        .chain(&legacy)
+        .fold(tdl_core::now_unix_ms(), |time, (_, prior)| {
+            time.max(prior.saturating_add(1))
+        });
     let pending = serde_json::to_string(&record).map_err(|e| EngineError::Io(e.to_string()))?;
     engine
         .storage()
-        .save_app_metadata(idem_key, &pending, tdl_core::now_unix_ms())
+        .save_app_metadata(idem_key, &pending, started)
         .await?;
 
     let uncertain = AtomicBool::new(false);
@@ -259,7 +266,7 @@ pub(super) async fn upload_and_send_batch(
     }
     record.sent_message_ids = sent_ids;
     let rec_json = serde_json::to_string(&record).map_err(|e| EngineError::Io(e.to_string()))?;
-    settle_receipt(engine, idem_key, &pending, Some((rec_json, tdl_core::now_unix_ms())))
+    settle_receipt(engine, idem_key, &pending, Some((rec_json, started)))
         .await
         .map_err(|err| EngineError::Storage(format!(
             "could not save the delivery receipt ({err}). Check the destination before using --restart"
