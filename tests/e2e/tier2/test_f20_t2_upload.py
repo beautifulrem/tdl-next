@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import time
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -174,6 +175,59 @@ def test_occupied_restore_keeps_its_journal_while_other_cleanup_finishes(
         runner.run(checked, env=env, check=True)
         assert source.read_bytes() == b"replacement" and not staged.exists()
         assert len(cluster.state.sent_media) == 1
+
+
+def test_restoration_conflict_changes_while_waiting_for_cleanup(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    fcntl = pytest.importorskip("fcntl")
+    with authenticated_cluster(runner) as (cluster, env):
+        write_media_file(sandbox.workdir / "album/c.bin", 4096, seed=52)
+        preview, checked, saved, _ = _interrupt_album(runner, env, "album")
+        db_path = tdln_db(sandbox)
+        with closing(sqlite3.connect(db_path)) as db:
+            rows = db.execute(_CHECKED_JOURNALS + " ORDER BY key")
+            remaining = (json.loads(raw) for (raw,) in rows)
+            source, other = (
+                Path(row["source"]) for row in remaining if not row.get("verified")
+            )
+            source.write_bytes(b"replacement")
+            staged = _stage_pending(db, source)
+        (account,) = db_path.parent.glob("tdln.transfer.*.lock")
+        for occupied in (False, True):
+            saved.write_text(runner.run(preview, env=env, check=True).stdout)
+            with (
+                db_path.with_name("upload-rm.lock").open("r+b") as lock,
+                account.open("r+b") as guard,
+            ):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                proc = runner.spawn(checked, env=env)
+                # Checked execution takes the shared account lock after comparing the plan.
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    try:
+                        fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        break
+                    fcntl.flock(guard, fcntl.LOCK_UN)
+                    time.sleep(0.02)
+                else:
+                    pytest.fail("cleanup did not finish preflight")
+                if occupied:
+                    source.rename(source.with_suffix(".saved"))
+                else:
+                    source.write_bytes(b"occupied")
+            result = runner.collect(proc).assert_exit(1)
+            error = json.loads(result.stderr.splitlines()[-1])
+            assert error["code"] == "plan_changed" and error["phase"] == "execution"
+            assert error["changes"][0]["field"] == "blocked_restorations"
+            assert not other.exists() and staged.read_bytes() == b"replacement"
+            if not occupied:
+                assert source.read_bytes() == b"occupied"
+                assert result.json()["blocked_restorations"] == {
+                    str(staged): str(source)
+                }
+        assert not source.exists() and len(cluster.state.sent_media) == 1
 
 
 @pytest.mark.parametrize("linked", [False, True])

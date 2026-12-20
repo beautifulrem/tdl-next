@@ -340,14 +340,30 @@ impl Entry {
     }
 
     fn finish(self, cancel: &CancelToken) -> Result<(Self, RemovalOutcome), EngineError> {
-        let current = self
-            .journal
-            .checked_action(&self.source, &self.quarantine, cancel)?;
+        let recheck = || {
+            self.journal
+                .checked_action(&self.source, &self.quarantine, cancel)
+        };
+        let current = recheck()?;
+        if current == Recovery::BlockedRestore
+            && matches!(self.action, Recovery::Restore(_) | Recovery::BlockedRestore)
+        {
+            return Ok((self, RemovalOutcome::BlockedRestore));
+        }
         if current != self.action {
+            if self.action == Recovery::BlockedRestore {
+                return Err(self.conflict_changed());
+            }
             return Err(removal_changed(&self.source));
         }
         if let Some(parent) = &self.restore_dir {
-            restore_into(parent, &self.quarantine, &self.source)?;
+            if let Err(error) = restore_into(parent, &self.quarantine, &self.source) {
+                // The name may have been taken between inspection and the no-replace move.
+                if recheck()? == Recovery::BlockedRestore {
+                    return Ok((self, RemovalOutcome::BlockedRestore));
+                }
+                return Err(error);
+            }
             return Ok((self, RemovalOutcome::Restored));
         }
         let removed = self.removal();
@@ -364,6 +380,12 @@ impl Entry {
             return Err(removal_changed(&self.source));
         }
         Ok((self, result))
+    }
+
+    fn conflict_changed(&self) -> EngineError {
+        EngineError::execution_change(serde_json::json!({
+            "field": "blocked_restorations", "source_path": self.source.display().to_string()
+        }))
     }
 
     async fn commit(
@@ -383,6 +405,8 @@ impl Entry {
             done.journal
                 .finish_staged(engine, &done.key, done.quarantine.clone(), restore)
                 .await?;
+        } else if result == RemovalOutcome::BlockedRestore {
+            done.action = Recovery::BlockedRestore;
         }
         Ok(done)
     }
@@ -448,7 +472,6 @@ pub(in crate::services::up) async fn resume(
         receipt: Some(receipt),
         ..Default::default()
     };
-    summary.recovery.blocked_restorations = view.summary.recovery.blocked_restorations;
     let result = finish(engine, prefix, id, pending, &mut summary, cancel).await;
     summary.finish(result).map(Some)
 }
@@ -470,12 +493,17 @@ async fn finish(
     // Leave blocked entries in the journal and finish independent work.
     let mut result = Ok(());
     for entry in pending {
-        if entry.action == Recovery::BlockedRestore {
-            result = Err(occupied_source(&entry.source, &entry.quarantine));
-            continue;
-        }
+        let blocked = entry.action == Recovery::BlockedRestore;
         let done = entry.commit(engine, cancel).await?;
         let path = done.record(&mut summary.recovery);
+        if done.action == Recovery::BlockedRestore {
+            if !blocked {
+                result = Err(done.conflict_changed());
+            } else if result.is_ok() {
+                result = Err(occupied_source(&done.source, &done.quarantine));
+            }
+            continue;
+        }
         summary.removed_files.extend(path);
         engine.storage().delete_app_metadata(&done.key).await?;
     }

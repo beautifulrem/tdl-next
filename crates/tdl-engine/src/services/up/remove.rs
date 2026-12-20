@@ -329,6 +329,7 @@ async fn acquire_lock(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RemovalOutcome {
     Staged { restore: Option<FileIdentity> },
+    BlockedRestore,
     Removed,
     Missing,
     Restored,
