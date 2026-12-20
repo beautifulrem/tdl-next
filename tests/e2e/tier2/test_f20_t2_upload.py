@@ -117,10 +117,19 @@ def test_checked_cleanup_recovery_is_scoped_and_never_resends(
             other[other.index("--expect-plan") + 1] = str(saved)
             runner.run(other, env=env).assert_exit(1)
             assert preserved.exists() and second.exists()
+
+            def assert_no_resend() -> None:
+                assert len(cluster.state.sent_media) == 2
+                assert not any(
+                    rpc.startswith(("upload.", "messages.send", "messages.upload"))
+                    for rpc in cluster.state.rpc_names
+                )
+
             if state == "replacement":
                 second.write_bytes(b"replacement")
                 runner.run(checked, env=env).assert_exit(1)
                 assert second.read_bytes() == b"replacement" and preserved.exists()
+                assert_no_resend()
                 return
             done = runner.run(checked, env=env, check=True).json()
             assert done["removed_files"] == retry.json()["would_remove_files"]
@@ -136,11 +145,7 @@ def test_checked_cleanup_recovery_is_scoped_and_never_resends(
                 assert error["code"] == "plan_changed" and error["phase"] == "preflight"
                 assert error["changes"][0]["field"] == "cleanup_id"
             assert fresh.exists()
-            assert len(cluster.state.sent_media) == 2
-            assert not any(
-                rpc.startswith(("upload.", "messages.send"))
-                for rpc in cluster.state.rpc_names
-            )
+            assert_no_resend()
             remaining = [
                 Path(json.loads(raw)["source"]).parent
                 for (raw,) in conn.execute(journals)
