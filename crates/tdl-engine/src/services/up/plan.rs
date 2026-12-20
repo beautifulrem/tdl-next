@@ -10,6 +10,7 @@ use tdl_protocol::{PeerRefData, encode_hex_lower};
 use super::{PreparedUploadItem, UploadBatchCtx};
 use crate::scheduler::select_upload_part_size;
 use crate::services::file_identity::FileIdentity;
+use crate::services::plan::fingerprint;
 use crate::services::{peer_kind_tag, verify_delivery};
 use crate::transfer_lock::{ItemLock, acquire_item_lock, transfer_lock_path};
 use crate::{CancelToken, EngineError, EngineHandle};
@@ -22,32 +23,33 @@ pub(super) struct UploadIdemRecord {
     pub(super) source_identities: Vec<FileIdentity>,
     #[serde(default)]
     pub(super) thumb_digests: Vec<Option<[u8; 32]>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) superseded_legacy: Option<String>,
 }
 
 type Receipts = [Option<(String, i64)>; 2];
 
 impl UploadIdemRecord {
     fn matching(
-        mut receipts: Receipts,
+        [shared, legacy]: Receipts,
         batch: &[PreparedUploadItem],
     ) -> Result<Option<Self>, EngineError> {
-        // A later restart supersedes stale General receipts. A matching
-        // pending attempt at least as recent still needs review before --rm.
-        receipts.sort_by_key(|slot| std::cmp::Reverse(slot.as_ref().map(|(_, at)| *at)));
-        let mut confirmed = None;
-        for (raw, updated) in receipts.into_iter().flatten() {
-            if confirmed.as_ref().is_some_and(|(_, at)| *at > updated) {
-                break;
-            }
-            let record = Self::decode(&raw, batch)?;
-            if record.matches_content(batch) {
-                if !record.completed {
-                    return Ok(Some(record));
-                }
-                confirmed.get_or_insert((record, updated));
-            }
+        let decode = |row: Option<(String, i64)>| {
+            row.map(|(raw, _)| Self::decode(&raw, batch))
+                .transpose()
+                .map(|record| record.filter(|r| r.matches_content(batch)))
+        };
+        let Some(current) = decode(shared)? else {
+            return decode(legacy);
+        };
+        // Wall clocks can move backwards. Only a confirmed send that saw
+        // this exact General row can supersede its pending delivery.
+        if !current.completed || current.superseded_legacy == legacy.as_ref().map(fingerprint) {
+            return Ok(Some(current));
         }
-        Ok(confirmed.map(|(record, _)| record))
+        Ok(Some(
+            decode(legacy)?.filter(|r| !r.completed).unwrap_or(current),
+        ))
     }
 
     fn decode(raw: &str, batch: &[PreparedUploadItem]) -> Result<Self, EngineError> {
@@ -374,17 +376,23 @@ mod tests {
         let complete = r#"{"completed":true,"sent_message_ids":[17]}"#;
         let pending = r#"{"completed":false,"sent_message_ids":[]}"#;
         let incomplete = r#"{"completed":true,"sent_message_ids":[]}"#;
+        let mut restarted = UploadIdemRecord::decode(complete, &batch).expect("receipt");
+        restarted.superseded_legacy = Some(fingerprint((pending, 3)));
+        let shared = serde_json::to_string(&restarted).expect("serialize");
         for (current, old, updated, completed) in [
             (None, complete, 1, true),
             (None, pending, 1, false),
             (Some(pending), complete, 1, false),
             (Some(pending), complete, 2, false),
-            (Some(pending), complete, 3, true),
-            (Some(complete), pending, 1, true),
-            (Some(complete), "{", 1, true),
+            (Some(pending), complete, 3, false),
+            (Some(complete), complete, 1, true),
+            (Some(complete), pending, 1, false),
             (Some(complete), pending, 2, false),
             (Some(complete), pending, 3, false),
             (Some(complete), incomplete, 3, false),
+            (Some(&shared), pending, 3, true),
+            (Some(&shared), pending, 4, false),
+            (Some(&shared), incomplete, 3, false),
         ] {
             let receipts = [
                 current.map(|r| (r.to_owned(), 2)),
@@ -395,7 +403,9 @@ mod tests {
                 .expect("matching receipt");
             assert_eq!(record.completed, completed);
         }
-        assert!(UploadIdemRecord::matching([None, Some(("{".into(), 1))], &batch).is_err());
+        for current in [None, Some((shared, 2))] {
+            assert!(UploadIdemRecord::matching([current, Some(("{".into(), 3))], &batch).is_err());
+        }
     }
 
     #[test]
