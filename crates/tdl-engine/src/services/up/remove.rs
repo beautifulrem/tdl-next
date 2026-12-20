@@ -141,6 +141,7 @@ enum Recovery {
     PreviouslyRemoved,
     PreviouslyRestored { linked: bool },
     Restore(FileIdentity),
+    BlockedRestore,
     Source { placeholder: bool, matched: bool },
 }
 
@@ -445,6 +446,14 @@ fn recovery_action(
     }
 }
 
+fn occupied_source(source: &Path, quarantine: &Path) -> EngineError {
+    EngineError::UnsafePath(format!(
+        "upload source '{}' and changed quarantine '{}' both exist, manual recovery required",
+        source.display(),
+        quarantine.display()
+    ))
+}
+
 impl Recovery {
     fn replacement(
         source: &Path,
@@ -466,11 +475,7 @@ impl Recovery {
             )));
         }
         if entry_metadata(source)?.is_some() {
-            return Err(EngineError::UnsafePath(format!(
-                "upload source '{}' and changed quarantine '{}' both exist; manual recovery required",
-                source.display(),
-                quarantine.display()
-            )));
+            return Ok(Self::BlockedRestore);
         }
         let mut replacement = FileIdentity::from_path(quarantine, meta);
         if let Some(cancel) = checked {
@@ -532,6 +537,7 @@ impl Recovery {
             Self::Restore(_) => {
                 restore_source(quarantine, source).map(|()| RemovalOutcome::Restored)
             }
+            Self::BlockedRestore => Err(occupied_source(source, quarantine)),
             Self::Source {
                 placeholder,
                 matched,
@@ -843,7 +849,7 @@ mod tests {
         );
         let parent = restore_parent(&source).expect("parent");
         assert!(restore_into(&parent, &staged, &source).is_err());
-        assert!(recover().is_err());
+        assert_eq!(recover(), Ok(Recovery::BlockedRestore));
         assert_eq!(std::fs::read(&source).expect("occupied"), b"original");
         std::fs::rename(&source, root.join("moved")).expect("vacate");
         assert!(recover_entry(&source, &staged, &file.identity).is_err());

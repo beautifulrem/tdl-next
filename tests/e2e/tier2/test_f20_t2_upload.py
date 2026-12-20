@@ -113,7 +113,8 @@ def _interrupt_album(runner: TdlRunner, env: dict[str, str], name: str):
         )
         summary = runner.run(checked, env=env).assert_exit(5).json()
         db.execute("DROP TRIGGER interrupt_cleanup")
-    assert summary["partial"] and len(summary["outcomes"]) == 2
+    assert summary["partial"]
+    assert len(summary["outcomes"]) == json.loads(saved.read_text())["dry_run_count"]
     assert summary["removed_files"] == [str(first.relative_to(sandbox.workdir))]
     assert not first.exists() and second.exists()
     return preview, checked, saved, second
@@ -132,6 +133,37 @@ def _stage_pending(conn: sqlite3.Connection, source: Path) -> Path:
     slot = json.loads(raw)["quarantine"]
     assert slot.startswith("\0tdln-private-v1:")
     return source.rename(slot.split(":", 1)[1])
+
+
+def test_occupied_restore_keeps_its_journal_while_other_cleanup_finishes(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    with authenticated_cluster(runner) as (cluster, env):
+        other, _ = write_media_file(sandbox.workdir / "album/c.bin", 4096, seed=51)
+        preview, checked, saved, source = _interrupt_album(runner, env, "album")
+        source.write_bytes(b"replacement")
+        with closing(sqlite3.connect(tdln_db(sandbox))) as db:
+            staged = _stage_pending(db, source)
+        source.write_bytes(b"occupied")
+        blocked = {str(staged): str(source.resolve())}
+        plan = runner.run(preview, env=env, check=True)
+        assert plan.json()["blocked_restorations"] == blocked
+        assert plan.json()["would_remove_files"] == [str(other.resolve())]
+        saved.write_text(plan.stdout)
+        result = runner.run(checked, env=env).assert_exit(5).json()
+        assert result["partial"] and result["blocked_restorations"] == blocked
+        assert result["removed_files"] == [str(other.resolve())] and not other.exists()
+        assert (
+            staged.read_bytes() == b"replacement" and source.read_bytes() == b"occupied"
+        )
+        runner.run(preview, env=env).assert_exit(5)
+        source.rename(source.with_suffix(".saved"))
+        retry = runner.run(preview, env=env, check=True)
+        assert retry.json()["restorations"] == blocked
+        saved.write_text(retry.stdout)
+        runner.run(checked, env=env, check=True)
+        assert source.read_bytes() == b"replacement" and not staged.exists()
+        assert len(cluster.state.sent_media) == 1
 
 
 @pytest.mark.parametrize("linked", [False, True])

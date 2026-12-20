@@ -147,6 +147,9 @@ fn render_upload(
                 nonzero(recovery.restorations.len(), |n| {
                     format!("{} restored", count(n, "file"))
                 }),
+                nonzero(recovery.blocked_restorations.len(), |n| {
+                    format!("{} blocked", count(n, "restoration"))
+                }),
                 nonzero(recovery.previously_removed_files.len(), |n| {
                     format!("{} removed earlier", count(n, "file"))
                 }),
