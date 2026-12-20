@@ -392,7 +392,7 @@ fn restore_source(quarantine: &Path, source: &Path) -> Result<(), EngineError> {
     })
 }
 
-fn entry_metadata(path: &Path) -> Result<Option<std::fs::Metadata>, EngineError> {
+pub(super) fn entry_metadata(path: &Path) -> Result<Option<std::fs::Metadata>, EngineError> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) => Ok(Some(meta)),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),

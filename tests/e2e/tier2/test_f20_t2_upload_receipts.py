@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import signal
 import sqlite3
 import time
@@ -136,13 +137,16 @@ def test_upload_receipt_write_failure_does_not_repeat_delivery(
         assert len(cluster.state.sent_media) == 1
 
 
+@pytest.mark.parametrize("change", ["receipt", "source", "thumb"])
 def test_checked_upload_rechecks_concurrent_receipt_under_lock(
-    runner: TdlRunner, sandbox: Sandbox
+    runner: TdlRunner, sandbox: Sandbox, change: str
 ) -> None:
     fcntl = pytest.importorskip("fcntl")
     folder = sandbox.workdir / "race"
     first, _ = write_media_file(folder / "a.bin", 8192, seed=266)
     source, _ = write_media_file(folder / "b.bin", 8192, seed=267)
+    thumb = source.with_suffix(".thumb")
+    thumb.write_bytes(bytes.fromhex("ffd8ffe00010ffd9"))
     with authenticated_cluster(runner) as (cluster, env):
 
         def checked(name: str, *args: str) -> list[str]:
@@ -151,8 +155,11 @@ def test_checked_upload_rechecks_concurrent_receipt_under_lock(
             plan.write_text(runner.run([*cmd, "--dry-run"], env=env, check=True).stdout)
             return [*cmd, "--expect-plan", str(plan)]
 
-        both = checked("both.json", str(folder), "--rm")
         single = checked("single.json", str(source))
+        if change != "receipt":
+            runner.run(single, env=env, check=True)
+        both = checked("both.json", str(folder), "--rm")
+        cluster.clear_audit()
         # Stop between batches after the whole plan has passed preflight.
         lockfile = tdln_db(sandbox).with_name("upload-rm.lock")
         lockfile.touch(mode=0o600)
@@ -160,15 +167,23 @@ def test_checked_upload_rechecks_concurrent_receipt_under_lock(
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             proc = runner.spawn(both, env=env)
             assert wait_for_cluster_rpc(cluster, "messages.sendMedia")
-            runner.run(single, env=env, check=True)
+            if change == "receipt":
+                runner.run(single, env=env, check=True)
+            else:
+                path = source if change == "source" else thumb
+                saved = path.stat()
+                path.write_bytes(path.read_bytes()[:-1] + b"!")
+                os.utime(path, ns=(saved.st_atime_ns, saved.st_mtime_ns))
         blocked = runner.collect(proc).assert_exit(1)
         error = json.loads(blocked.stderr.splitlines()[-1])
         assert error["code"] == "plan_changed" and error["phase"] == "execution"
-        assert error["changes"][0]["field"] == "upload_receipt"
+        field = "upload_receipt" if change == "receipt" else "source_id"
+        assert error["changes"][0]["field"] == field
         assert (
             len(cluster.state.sent_media) == 2
             and not first.exists()
             and source.exists()
+            and thumb.exists()
         )
 
 

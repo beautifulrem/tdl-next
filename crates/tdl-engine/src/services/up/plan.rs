@@ -196,7 +196,40 @@ impl PlannedBatch {
                 "field": "upload_receipt", "source_path": self.files[0].file.path.display().to_string()
             })));
         }
+        if self.receipt.is_some() {
+            self.verify_skipped_inputs(cancel.clone()).await?;
+        }
         Ok(())
+    }
+
+    // Skips bypass the upload worker's per-part checks. Check the original
+    // source and sidecar bytes before accepting the receipt or journaling --rm.
+    async fn verify_skipped_inputs(&self, cancel: CancelToken) -> Result<(), EngineError> {
+        let inputs: Vec<_> = self
+            .files
+            .iter()
+            .flat_map(|item| std::iter::once(&item.file).chain(item.thumb.iter()))
+            .map(|file| (file.canon_path.clone(), file.identity))
+            .collect();
+        tokio::task::spawn_blocking(move || {
+            for (path, identity) in inputs {
+                if cancel.is_cancelled() {
+                    return Err(EngineError::Canceled);
+                }
+                if let Some(meta) = super::remove::entry_metadata(&path)?
+                    && meta.is_file()
+                    && identity.matches(&path, &meta)?
+                {
+                    continue;
+                }
+                return Err(EngineError::execution_change(serde_json::json!({
+                    "field": "source_id", "source_path": path.display().to_string()
+                })));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| EngineError::Io(e.to_string()))?
     }
 }
 
