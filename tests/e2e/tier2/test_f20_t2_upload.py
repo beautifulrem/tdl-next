@@ -496,30 +496,43 @@ def test_regrouped_retry_waits_for_an_album_restart(
         assert len(cluster.state.sent_media) == (3 if singleton else 2)
 
 
-def test_pending_single_does_not_block_an_earlier_independent_upload(
-    runner: TdlRunner,
+@pytest.mark.parametrize("first, last", [(1, 1), (10, 1), (10, 2)])
+def test_pending_batch_does_not_block_an_earlier_independent_upload(
+    runner: TdlRunner, first: int, last: int
 ) -> None:
     with authenticated_cluster(runner) as (cluster, env):
-        _, _, _, held = _interrupt_album(runner, env, "album")
-        for name in ("c.bin", "d.bin"):
-            write_media_file(held.with_name(name), 4096, seed=44)
+        _interrupt_album(runner, env, "album")
+        paths = [f"album/c{i:02}.bin" for i in range(first + last)]
+        for i, path in enumerate(paths):
+            write_media_file(runner.sandbox.workdir / path, 4096, seed=i)
+        flags = ["--group"] if first > 1 else []
+        pending = ["up", *flags]
+        for path in paths[first:]:
+            pending.extend(["-p", path])
         with closing(sqlite3.connect(tdln_db(runner.sandbox))) as db:
             db.execute(
                 "CREATE TRIGGER stop BEFORE UPDATE ON app_metadata "
                 "WHEN NEW.key GLOB 'upload_idem:*' AND json_extract(NEW.value_json, '$.completed') = 1 "
                 "BEGIN SELECT RAISE(ABORT, 'confirmation lost'); END"
             )
-            runner.run(["up", "-p", "album/d.bin"], env=env).assert_exit(5)
+            runner.run(pending, env=env).assert_exit(5)
             db.execute("DROP TRIGGER stop")
-        args = ["up", "-p", "album", "--json"]
+        args = ["up", "-p", "album", "--json", *flags]
         runner.run([*args, "--dry-run", "--plan"], env=env).assert_exit(4)
         assert len(cluster.state.sent_media) == 2
         result = runner.run(args, env=env).assert_exit(4)
-        assert (
-            result.json()["partial"]
-            and result.json()["uploaded"][0]["source_path"] == "album/c.bin"
-        )
+        summary = result.json()
+        assert summary["partial"]
+        assert [f["source_path"] for f in summary["uploaded"]] == paths[:first]
         assert "--restart" in result.stderr and len(cluster.state.sent_media) == 3
+        runner.run(args, env=env).assert_exit(4)
+        assert len(cluster.state.sent_media) == 3
+        if flags:
+            # Restart shifts the boundary. The new album must not hide the pending one.
+            runner.run([*args, "--restart"], env=env, check=True)
+            runner.run([*args, "--rm", "-c", "me"], env=env).assert_exit(4)
+            assert len(cluster.state.sent_media) == 5
+            assert all((runner.sandbox.workdir / path).exists() for path in paths)
 
 
 def test_ungrouped_retry_waits_for_a_provisional_receipt(runner: TdlRunner) -> None:
