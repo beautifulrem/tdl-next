@@ -101,12 +101,24 @@ def test_existing_upload_receipt_is_not_treated_as_a_new_send(
 
 @pytest.mark.parametrize("block_first_write", [True, False])
 @pytest.mark.parametrize("failure", ["FAIL, 'simulated write failure'", "IGNORE"])
+@pytest.mark.parametrize("checked", [False, True])
 def test_upload_receipt_write_failure_does_not_repeat_delivery(
-    runner: TdlRunner, sandbox: Sandbox, block_first_write: bool, failure: str
+    runner: TdlRunner,
+    sandbox: Sandbox,
+    block_first_write: bool,
+    failure: str,
+    checked: bool,
 ) -> None:
     source, _ = write_media_file(sandbox.workdir / "receipt.bin", 65536, seed=255)
     args = ["up", "-p", str(source), "-c", "testchannel", "--rm"]
     with authenticated_cluster(runner) as (cluster, env):
+        attempt = args
+        if checked:
+            plan = sandbox.workdir / "plan.json"
+            plan.write_text(
+                runner.run([*args, "--dry-run", "--json"], env=env, check=True).stdout
+            )
+            attempt = [*args, "--expect-plan", str(plan), "--json", "--json-errors"]
         db = tdln_db(sandbox)
         with closing(sqlite3.connect(db)) as conn:
             condition = (
@@ -119,10 +131,18 @@ def test_upload_receipt_write_failure_does_not_repeat_delivery(
                 f"WHEN NEW.key GLOB 'upload_idem:*' AND {condition} "
                 f"BEGIN SELECT RAISE({failure}); END"
             )
-            failed = runner.run(args, env=env)
+            failed = runner.run(attempt, env=env)
             assert failed.returncode != 0
             assert source.is_file()
             assert len(cluster.state.sent_media) == (0 if block_first_write else 1)
+            if checked and not block_first_write:
+                summary = failed.json()
+                assert summary["partial"] and not summary["removed_files"]
+                assert summary["uploaded"][0]["sent_message_ids"] == [
+                    summary["outcomes"][0]["sent_message_id"]
+                ]
+            else:
+                assert not failed.stdout
             conn.execute("DROP TRIGGER reject_receipt")
 
         retry = runner.run(args, env=env)

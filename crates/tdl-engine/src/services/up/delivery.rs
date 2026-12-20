@@ -4,7 +4,7 @@ use tdl_core::TransferKind;
 use tdl_protocol::{ProtocolError, SendMediaRequest, UploadedFileDescriptor, encode_hex_lower};
 
 use super::discover::{PreparedUploadItem, UploadFile, UploadKind};
-use super::{UploadBatchCtx, UploadIdemRecord};
+use super::{PlannedBatch, UploadBatchCtx, UploadIdemRecord, UploadSummary};
 use crate::services::{deterministic_transfer_id, retry_rpc, verify_delivery};
 use crate::{CancelToken, EngineError, EngineHandle, KernelUploadRequest};
 
@@ -149,10 +149,12 @@ fn delivery_rejected(err: &ProtocolError) -> bool {
 pub(super) async fn upload_and_send_batch(
     engine: &EngineHandle,
     ctx: &UploadBatchCtx<'_>,
-    idem_key: &str,
-    batch: &mut [PreparedUploadItem],
+    plan: &mut PlannedBatch,
+    summary: &mut UploadSummary,
     cancel: &CancelToken,
-) -> Result<Vec<i32>, EngineError> {
+) -> Result<(), EngineError> {
+    let idem_key = &plan.idem_key;
+    let batch = &mut plan.files;
     let descriptors = upload_descriptors(engine, ctx, idem_key, batch, cancel).await?;
     let in_album = batch.len() > 1;
     let send_req = SendMediaRequest {
@@ -223,6 +225,10 @@ pub(super) async fn upload_and_send_batch(
     };
     let delivery = verify_delivery(&sent_ids, batch.len());
     record.completed = delivery.is_ok();
+    // Telegram has confirmed delivery even if persisting the receipt fails.
+    if record.completed {
+        summary.record_delivery(ctx.target_peer, batch, &sent_ids);
+    }
     record.sent_message_ids = sent_ids;
     let rec_json = serde_json::to_string(&record).map_err(|e| EngineError::Io(e.to_string()))?;
     settle_receipt(engine, idem_key, &pending, Some(&rec_json))
@@ -231,8 +237,7 @@ pub(super) async fn upload_and_send_batch(
             "could not save the delivery receipt ({err}). Check the destination before using --restart"
         )))?;
 
-    delivery?;
-    Ok(record.sent_message_ids)
+    delivery
 }
 
 async fn settle_receipt(

@@ -233,6 +233,30 @@ struct UploadPreview {
 }
 
 impl UploadSummary {
+    fn record_delivery(
+        &mut self,
+        target: &PeerRefData,
+        batch: &[PreparedUploadItem],
+        sent_ids: &[i32],
+    ) {
+        for (item, sent) in batch.iter().zip(sent_ids) {
+            if let Some(receipt) = &mut self.receipt {
+                receipt.outcomes.push(json!({
+                    "plan_index": receipt.outcomes.len(),
+                    "task_id": item.file.task_id,
+                    "thumb_task_id": item.thumb.as_ref().and_then(|thumb| thumb.task_id),
+                    "sent_message_id": sent,
+                }));
+            }
+            self.uploaded.push(UploadedItemResult {
+                source_path: item.file.path.clone(),
+                thumb_path: item.thumb.as_ref().map(|t| t.path.clone()),
+                target: target.clone(),
+                sent_message_ids: sent_ids.to_vec(),
+            });
+        }
+    }
+
     fn finish_checked(self, result: Result<(), EngineError>) -> Result<Self, EngineError> {
         match result {
             Ok(()) => Ok(self),
@@ -428,34 +452,14 @@ async fn execute_batch(
     if cancel.is_cancelled() {
         return Err(EngineError::Canceled);
     }
-    let prior = plan.receipt.as_ref();
-    if prior.is_some() {
+    if plan.receipt.is_some() {
         summary.skipped_idempotent += plan.files.len();
     } else {
-        let sent_ids =
-            upload_and_send_batch(engine, ctx, &plan.idem_key, &mut plan.files, cancel).await?;
-        if let Some(receipt) = &mut summary.receipt {
-            for (item, sent) in plan.files.iter().zip(&sent_ids) {
-                receipt.outcomes.push(json!({
-                    "plan_index": receipt.outcomes.len(),
-                    "task_id": item.file.task_id,
-                    "thumb_task_id": item.thumb.as_ref().and_then(|thumb| thumb.task_id),
-                    "sent_message_id": sent,
-                }));
-            }
-        }
-        summary
-            .uploaded
-            .extend(plan.files.iter().map(|item| UploadedItemResult {
-                source_path: item.file.path.clone(),
-                thumb_path: item.thumb.as_ref().map(|t| t.path.clone()),
-                target: ctx.target_peer.clone(),
-                sent_message_ids: sent_ids.clone(),
-            }));
+        upload_and_send_batch(engine, ctx, &mut plan, summary, cancel).await?;
     }
 
     if ctx.remove {
-        let removals = batch_removals(&plan.files, prior, thumbs, false);
+        let removals = batch_removals(&plan.files, plan.receipt.as_ref(), thumbs, false);
         remove_batch(
             engine,
             removals,
