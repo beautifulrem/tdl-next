@@ -9,7 +9,7 @@ use tdl_protocol::{PeerRefData, encode_hex_lower};
 
 use super::{PreparedUploadItem, UploadBatchCtx};
 use crate::scheduler::select_upload_part_size;
-use crate::services::file_identity::FileIdentity;
+use crate::services::file_identity::{FileIdentity, OsIdentity};
 use crate::services::plan::fingerprint;
 use crate::services::{peer_kind_tag, verify_delivery};
 use crate::transfer_lock::{ItemLock, acquire_item_lock, transfer_lock_path};
@@ -279,8 +279,13 @@ impl PreparedUploadItem {
         &mut self,
         cancel: &CancelToken,
         part_size: Option<i32>,
+        checked_removal: bool,
     ) -> Result<(), EngineError> {
         for file in std::iter::once(&mut self.file).chain(self.thumb.iter_mut()) {
+            if checked_removal {
+                let dir = super::remove::restore_parent(&file.canon_path)?;
+                file.removal_parent = Some(OsIdentity::directory(&dir)?);
+            }
             if file.identity.sha256.is_none() || part_size.is_some() {
                 let part = part_size.map(|size| select_upload_part_size(size, file.identity.size));
                 file.checks = file
@@ -295,11 +300,12 @@ impl PreparedUploadItem {
 async fn fingerprint_batch(
     mut batch: Vec<PreparedUploadItem>,
     part_size: Option<i32>,
+    checked_removal: bool,
     cancel: CancelToken,
 ) -> Result<Vec<PreparedUploadItem>, EngineError> {
     tokio::task::spawn_blocking(move || {
         for item in &mut batch {
-            item.fingerprint(&cancel, part_size)?;
+            item.fingerprint(&cancel, part_size, checked_removal)?;
         }
         Ok(batch)
     })
@@ -336,7 +342,13 @@ pub(super) async fn plan_batch(
     } else {
         let part_size = matches!(ctx.mode, BatchMode::Execute | BatchMode::Preflight)
             .then_some(engine.config().app.part_size);
-        fingerprint_batch(batch, part_size, cancel.clone()).await?
+        fingerprint_batch(
+            batch,
+            part_size,
+            ctx.remove && ctx.mode.checked(),
+            cancel.clone(),
+        )
+        .await?
     };
     let receipt = UploadIdemRecord::matching(receipts, &batch)?;
     if receipt.as_ref().is_some_and(|rec| !rec.completed) {

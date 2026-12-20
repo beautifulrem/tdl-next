@@ -1,8 +1,8 @@
 //! Resume an interrupted, confirmed removal without scanning a new upload batch.
 
 use super::{
-    JOURNAL_PREFIX, Journal, Recovery, RemovalOutcome, acquire_lock, entry_metadata,
-    recovery_action, remove_quarantined, restore_into, restore_parent, restore_source,
+    CheckedRemoval, JOURNAL_PREFIX, Journal, Recovery, RemovalOutcome, acquire_lock,
+    entry_metadata, recovery_action, remove_quarantined, restore_into, verified_parent,
 };
 use crate::services::file_identity::FileIdentity;
 use crate::services::plan::fingerprint;
@@ -161,9 +161,10 @@ impl Journal {
             self.save(engine, key).await?;
         }
         let source = restore.map(|_| decode_path(&self.source)).transpose()?;
+        let parent = self.source_parent;
         tokio::task::spawn_blocking(move || {
             if let Some(source) = source {
-                restore_source(&quarantine, &source)?;
+                restore_into(&verified_parent(&source, parent)?, &quarantine, &source)?;
                 return Err(removal_changed(&source));
             }
             remove_quarantined(&quarantine)
@@ -184,12 +185,18 @@ impl Journal {
         if self.verified && entry_metadata(quarantine)?.is_none() {
             return Ok(Recovery::PreviouslyRemoved);
         }
-        if let Some(identity) = self.restoring {
-            return restored_source(identity, source, quarantine, cancel);
-        }
-        let action = recovery_action(source, quarantine, &self.identity, Some(cancel))?;
+        let action = match self.restoring {
+            Some(identity) => restored_source(identity, source, quarantine, cancel)?,
+            None => recovery_action(source, quarantine, &self.identity, Some(cancel))?,
+        };
         if self.verified && action != Recovery::Quarantined {
             return Err(changed_quarantine(quarantine));
+        }
+        if matches!(
+            action,
+            Recovery::Source { matched: true, .. } | Recovery::PreviouslyRestored { .. }
+        ) {
+            verified_parent(source, self.source_parent)?;
         }
         Ok(action)
     }
@@ -273,7 +280,7 @@ impl Entry {
         let quarantine = journal.checked_quarantine(&key, data_dir)?;
         let action = journal.checked_action(&source, &quarantine, cancel)?;
         let restore_dir = matches!(action, Recovery::Restore(_))
-            .then(|| restore_parent(&source))
+            .then(|| verified_parent(&source, journal.source_parent))
             .transpose()?;
         Ok(Self {
             key,
@@ -339,7 +346,10 @@ impl Entry {
             &self.source,
             &self.quarantine,
             &self.journal.identity,
-            Some(cancel),
+            Some(CheckedRemoval {
+                cancel: cancel.clone(),
+                parent: self.journal.source_parent,
+            }),
         )?;
         if matches!(result, RemovalOutcome::Staged { .. }) != removed.is_some() {
             return Err(removal_changed(&self.source));

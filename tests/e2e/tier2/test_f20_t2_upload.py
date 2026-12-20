@@ -142,6 +142,13 @@ def test_checked_cleanup_restores_only_the_reviewed_replacement(
         source.write_bytes(b"replacement")
         with closing(sqlite3.connect(tdln_db(sandbox))) as db:
             staged = _stage_pending(db, source)
+        # A vacant name in a different directory cannot receive the replacement.
+        original = source.parent.rename(sandbox.workdir / "original")
+        source.parent.mkdir()
+        runner.run(preview, env=env).assert_exit(5)
+        assert staged.read_bytes() == b"replacement" and not source.exists()
+        source.parent.rmdir()
+        original.rename(source.parent)
         retry = runner.run(preview, env=env, check=True)
         assert retry.json()["restorations"] == {str(staged): str(source.resolve())}
         assert not retry.json()["would_remove_files"] and not source.exists()

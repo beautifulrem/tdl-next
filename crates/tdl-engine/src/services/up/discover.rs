@@ -7,7 +7,7 @@ use tdl_protocol::{AudioMeta, VideoMeta};
 use crate::error::EngineError;
 use crate::mp4;
 use crate::scheduler::UploadChecks;
-use crate::services::file_identity::FileIdentity;
+use crate::services::file_identity::{FileIdentity, OsIdentity};
 use crate::services::{ExtensionFilter, MAX_GROUP_SIZE, mime};
 
 const MAX_UPLOAD_WALK_DEPTH: usize = 64;
@@ -48,6 +48,7 @@ pub(super) struct UploadFile {
     pub(super) path: PathBuf,
     pub(super) canon_path: PathBuf,
     pub(super) identity: FileIdentity,
+    pub(super) removal_parent: Option<OsIdentity>,
     pub(super) checks: Option<UploadChecks>,
     pub(super) task_id: Option<tdl_core::TransferId>,
     pub(super) upload_name: String,
@@ -226,6 +227,7 @@ fn find_and_validate_thumb(file_path: &Path) -> Result<Option<UploadFile>, Engin
             .unwrap_or("thumb.jpg")
             .to_owned(),
         identity: FileIdentity::from_path(&thumb_path, &meta),
+        removal_parent: None,
         checks: None,
         task_id: None,
         path: thumb_path,
@@ -310,6 +312,7 @@ pub(super) fn prepare_upload_item(
             path: file.path,
             canon_path: file.canon_path,
             identity: file.identity,
+            removal_parent: None,
             mime_type,
             checks: None,
             task_id: None,

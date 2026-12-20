@@ -70,19 +70,20 @@ pub(crate) fn move_file_checked(
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn rename_noreplace(src: &Path, dst: &Path) -> std::io::Result<()> {
-    rename_noreplace_at(src, rustix::fs::CWD, dst)
+    rename_noreplace_at(rustix::fs::CWD, src, rustix::fs::CWD, dst)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn rename_noreplace_at(
+    source_parent: impl std::os::fd::AsFd,
     src: &Path,
     parent: impl std::os::fd::AsFd,
     dst: &Path,
 ) -> std::io::Result<()> {
-    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    use rustix::fs::{RenameFlags, renameat_with};
     use rustix::io::Errno;
 
-    match renameat_with(CWD, src, parent, dst, RenameFlags::NOREPLACE) {
+    match renameat_with(source_parent, src, parent, dst, RenameFlags::NOREPLACE) {
         // Linux can report EINVAL when the filesystem does not support this flag.
         Err(e @ (Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP)) => {
             Err(std::io::Error::new(std::io::ErrorKind::Unsupported, e))

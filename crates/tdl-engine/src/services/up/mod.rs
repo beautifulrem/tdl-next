@@ -430,9 +430,7 @@ fn batch_removals<'a>(
                 && rec.source_identities[i] == item.file.identity
         }) {
             files.push(Removal {
-                source: &item.file.canon_path,
-                display_path: &item.file.path,
-                identity: item.file.identity,
+                file: &item.file,
                 thumb_digest: item.thumb_digest(),
             });
         }
@@ -445,9 +443,7 @@ fn batch_removals<'a>(
         }
         if thumbs.release(&thumb.canon_path, identity, prior.is_none()) {
             files.push(Removal {
-                source: &thumb.canon_path,
-                display_path: &thumb.path,
-                identity,
+                file: thumb,
                 thumb_digest: None,
             });
         }
@@ -464,7 +460,7 @@ fn preview_removals(
     files.extend(
         batch_removals(batch, prior, thumbs, true)
             .into_iter()
-            .map(|item| item.display_path.to_owned()),
+            .map(|item| item.file.path.clone()),
     );
 }
 
@@ -498,8 +494,17 @@ impl UploadPreviewItem {
             (tdl_storage::encode_path(&file.canon_path), file.identity)
         };
         Self {
-            source_id: (ctx.mode != BatchMode::Preview)
-                .then(|| fingerprint((identity(&item.file), item.thumb.as_ref().map(identity)))),
+            source_id: (ctx.mode != BatchMode::Preview).then(|| {
+                let inputs = (identity(&item.file), item.thumb.as_ref().map(identity));
+                match item.file.removal_parent {
+                    Some(parent) => fingerprint((
+                        inputs,
+                        parent,
+                        item.thumb.as_ref().and_then(|t| t.removal_parent),
+                    )),
+                    None => fingerprint(inputs),
+                }
+            }),
             source_path: item.file.path.clone(),
             total_bytes: item.file.identity.size,
             target_peer_id: ctx.target_peer.id,

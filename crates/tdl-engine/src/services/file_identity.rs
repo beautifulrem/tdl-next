@@ -9,9 +9,31 @@ use sha2::{Digest as _, Sha256};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(untagged)]
-enum OsIdentity {
+pub(super) enum OsIdentity {
     Pair((u64, u64)),
     Hash(u64),
+}
+
+impl OsIdentity {
+    #[cfg(unix)]
+    pub(super) fn directory(dir: &cap_std::fs::Dir) -> std::io::Result<Self> {
+        use cap_std::fs::MetadataExt as _;
+        let meta = dir.dir_metadata()?;
+        Ok(Self::Pair((meta.dev(), meta.ino())))
+    }
+
+    #[cfg(windows)]
+    pub(super) fn directory(dir: &cap_std::fs::Dir) -> std::io::Result<Self> {
+        same_file::Handle::from_file(dir.try_clone()?.into_std_file()).map(Self::from_handle)
+    }
+
+    #[cfg(windows)]
+    fn from_handle(handle: same_file::Handle) -> Self {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        handle.hash(&mut hasher);
+        Self::Hash(hasher.finish())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -32,12 +54,9 @@ impl FileIdentity {
             Some(OsIdentity::Pair((meta.dev(), meta.ino())))
         };
         #[cfg(windows)]
-        let os = same_file::Handle::from_path(_path).ok().map(|handle| {
-            use std::hash::{Hash as _, Hasher as _};
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            handle.hash(&mut hasher);
-            OsIdentity::Hash(hasher.finish())
-        });
+        let os = same_file::Handle::from_path(_path)
+            .ok()
+            .map(OsIdentity::from_handle);
         #[cfg(not(any(unix, windows)))]
         let os = None;
         let (mtime_secs, mtime_subsec_nanos) = modified_parts(meta);
