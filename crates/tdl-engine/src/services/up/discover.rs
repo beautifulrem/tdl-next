@@ -1,3 +1,4 @@
+use std::borrow::Borrow;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -327,18 +328,18 @@ pub(super) fn prepare_upload_item(
     })
 }
 
-pub(super) fn group_upload_batches(
-    items: Vec<PreparedUploadItem>,
+pub(super) fn group_upload_batches<T: Borrow<PreparedUploadItem>>(
+    items: Vec<T>,
     group: bool,
-) -> Vec<Vec<PreparedUploadItem>> {
+) -> Vec<Vec<T>> {
     if !group {
         return items.into_iter().map(|it| vec![it]).collect();
     }
-    let mut batches: Vec<Vec<PreparedUploadItem>> = Vec::new();
+    let mut batches: Vec<Vec<T>> = Vec::new();
     for item in items {
         if let Some(batch) = batches.last_mut()
             && batch.len() < MAX_GROUP_SIZE
-            && batch[0].kind.can_group_with(&item.kind)
+            && batch[0].borrow().kind.can_group_with(&item.borrow().kind)
         {
             batch.push(item);
         } else {

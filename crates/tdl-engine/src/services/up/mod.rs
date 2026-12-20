@@ -228,7 +228,7 @@ pub(crate) async fn submit_upload(
 // Keep receipt indices intact. Only inputs without a receipt can be regrouped.
 async fn take_recorded(
     engine: &EngineHandle,
-    ctx: &UploadBatchCtx<'_>,
+    ctx: &mut UploadBatchCtx<'_>,
     items: &mut Vec<PreparedUploadItem>,
     group: bool,
     pending: &mut HashMap<PathBuf, String>,
@@ -239,18 +239,32 @@ async fn take_recorded(
     for batch in group_upload_batches(std::mem::take(items), group) {
         let prior = plan_batch(engine, ctx, batch, BatchMode::Preview, cancel).await?;
         if let Some(receipt) = prior.receipt {
-            if original {
-                // A pending delivery cannot be split or hidden by a different
-                // receipt after filtering out the held members.
-                let key = prior.files.iter().find_map(|i| pending.get(&i.file.path));
-                if key.is_some_and(|k| *k != prior.idem_key)
-                    || (!receipt.completed && key.is_none())
-                {
-                    return Err(plan::incomplete_delivery());
-                }
-            } else if group && !receipt.completed {
-                for item in &prior.files {
-                    pending.insert(item.file.path.clone(), prior.idem_key.clone());
+            let key = prior.files.iter().find_map(|i| pending.get(&i.file.path));
+            if key.is_some_and(|k| *k != prior.idem_key) {
+                return Err(plan::incomplete_delivery());
+            }
+            if !receipt.completed && key.is_none() {
+                if original {
+                    // Only earlier, independent batches may run. Don't send a
+                    // fragment of the album that would include this member.
+                    ctx.delivery.unconfirmed_from.get_or_insert_with(|| {
+                        let prefix = items
+                            .iter()
+                            .filter(|i| !i.cleanup_pending)
+                            .chain(&prior.files[..1])
+                            .collect();
+                        let last = group_upload_batches(prefix, true)
+                            .pop()
+                            .expect("pending album");
+                        last[0].file.path.clone()
+                    });
+                } else if group {
+                    pending.extend(
+                        prior
+                            .files
+                            .iter()
+                            .map(|i| (i.file.path.clone(), prior.idem_key.clone())),
+                    );
                 }
             }
             recorded.push(prior.files);
@@ -358,6 +372,11 @@ async fn run_batches(
         };
         let result = async {
             for batch in batches {
+                if let Some(first) = &batch_ctx.delivery.unconfirmed_from
+                    && batch.iter().any(|i| i.file.path >= *first)
+                {
+                    return Err(plan::incomplete_delivery());
+                }
                 let plan =
                     plan_batch(engine, &batch_ctx, batch, BatchMode::Execute, cancel).await?;
                 execute_batch(engine, &batch_ctx, plan, &mut thumbs, &mut summary, cancel).await?;

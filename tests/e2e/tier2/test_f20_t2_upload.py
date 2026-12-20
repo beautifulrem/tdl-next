@@ -646,17 +646,24 @@ def test_regrouped_retry_waits_for_an_album_restart(
         assert len(cluster.state.sent_media) == (3 if singleton else 2)
 
 
-@pytest.mark.parametrize("first, last", [(1, 1), (10, 1), (10, 2)])
+@pytest.mark.parametrize(
+    "first, last, include_held",
+    [(1, 1, False), (10, 1, False), (10, 2, False), (10, 1, True)],
+)
 def test_pending_batch_does_not_block_an_earlier_independent_upload(
-    runner: TdlRunner, first: int, last: int
+    runner: TdlRunner, first: int, last: int, include_held: bool
 ) -> None:
     with authenticated_cluster(runner) as (cluster, env):
         _interrupt_album(runner, env, "album")
         paths = [f"album/c{i:02}.bin" for i in range(first + last)]
+        if include_held:
+            paths[:first] = [f"album/a{i:02}.bin" for i in range(first)]
         for i, path in enumerate(paths):
             write_media_file(runner.sandbox.workdir / path, 4096, seed=i)
         flags = ["--group"] if first > 1 else []
         pending = ["up", *flags]
+        if include_held:
+            pending.extend(["--restart", "-p", "album/b.bin"])
         for path in paths[first:]:
             pending.extend(["-p", path])
         with closing(sqlite3.connect(tdln_db(runner.sandbox))) as db:
@@ -677,7 +684,7 @@ def test_pending_batch_does_not_block_an_earlier_independent_upload(
         assert "--restart" in result.stderr and len(cluster.state.sent_media) == 3
         runner.run(args, env=env).assert_exit(4)
         assert len(cluster.state.sent_media) == 3
-        if flags:
+        if flags and not include_held:
             # Restart shifts the boundary. The new album must not hide the pending one.
             runner.run([*args, "--restart"], env=env, check=True)
             runner.run([*args, "--rm", "-c", "me"], env=env).assert_exit(4)
