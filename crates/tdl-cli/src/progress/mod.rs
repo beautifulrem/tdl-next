@@ -60,8 +60,9 @@ struct ProgressDisplay {
 impl Drop for ProgressDisplay {
     fn drop(&mut self) {
         // Lift the final frame into scrollback before the guard restores the cursor.
-        if !self.last_rendered.is_empty() {
-            let mut err = io::stderr().lock();
+        if !self.last_rendered.is_empty()
+            && let Some(mut err) = progress_stderr(&self.engine)
+        {
             let _ = err.write_all(b"\n");
             let _ = err.flush();
         }
@@ -127,10 +128,12 @@ impl ProgressDisplay {
         }
         out.push_str("\x1b[J");
 
+        let Some(mut err) = progress_stderr(&self.engine) else {
+            return;
+        };
         crate::connecting::retire();
         self.cursor
             .get_or_insert_with(crate::term::CursorHideGuard::new);
-        let mut err = io::stderr().lock();
         let _ = err.write_all(out.as_bytes());
         let _ = err.flush();
         self.last_rendered = lines;
@@ -273,27 +276,38 @@ impl Drop for InlineProgressTask {
     fn drop(&mut self) {
         if let Some(tx) = self.stop_tx.take() {
             let _ = tx.send(());
-            if self.tty_inline {
-                crate::term::restore_cursor_if_hidden();
-            }
+        }
+        // The renderer may still be waiting on a snapshot after a timeout.
+        if self.tty_inline {
+            crate::term::restore_cursor_if_hidden();
         }
     }
 }
 
-fn write_plain_stderr(owner: &Weak<EngineHandle>, msg: &str) -> io::Result<()> {
-    crate::connecting::retire();
-    let mut err = io::stderr().lock();
+fn progress_stderr(owner: &Weak<EngineHandle>) -> Option<io::StderrLock<'static>> {
     // finish() drops the owner before reporting the final error. Check under
     // the same lock so a delayed progress write cannot follow that record.
-    if owner.strong_count() == 0 {
+    let err = io::stderr().lock();
+    (owner.strong_count() != 0).then_some(err)
+}
+
+fn write_plain_stderr(owner: &Weak<EngineHandle>, msg: &str) -> io::Result<()> {
+    let Some(mut err) = progress_stderr(owner) else {
         return Ok(());
-    }
+    };
+    crate::connecting::retire();
     writeln!(err, "{msg}")?;
     err.flush()
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn detached_progress_cannot_write_another_frame_or_line() {
+        let owner = super::Weak::new();
+        assert!(super::progress_stderr(&owner).is_none());
+    }
+
     #[cfg(not(windows))]
     #[test]
     fn non_windows_stderr_vt_supported_is_true() {
