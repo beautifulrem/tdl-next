@@ -260,10 +260,18 @@ async fn group_remaining(
     items.extend(held);
     items.extend(delivered.iter().flatten().cloned());
     items.sort_by(|a, b| a.file.path.cmp(&b.file.path));
+    let original = take_confirmed(engine, ctx, &mut items, true, cancel).await?;
+    // Prefer the original layout if it accounts for every filtered delivery.
+    // Each source then has one complete receipt for removal.
+    if items.iter().all(|i| !i.receipt_required) {
+        delivered.clear();
+    }
     let mut batches = Vec::new();
-    for mut batch in take_confirmed(engine, ctx, &mut items, true, cancel).await? {
+    for mut batch in original {
         let count = batch.len();
-        batch.retain(|i| !i.receipt_required);
+        if !delivered.is_empty() {
+            batch.retain(|i| !i.receipt_required);
+        }
         if batch.len() == count {
             batches.push(batch);
             continue;

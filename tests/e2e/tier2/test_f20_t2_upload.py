@@ -430,6 +430,16 @@ def test_removal_cannot_split_overlapping_confirmed_albums(runner: TdlRunner) ->
             assert "overlapping" in result.assert_exit(2).stderr
         assert runner.run(args, env=env, check=True).json()["skipped_idempotent"] == 12
         assert len(cluster.state.sent_media) == 3
+        # The complete original layout covers all eleven eligible files.
+        runner.run([*args, "--restart"], env=env, check=True)
+        preview = runner.run(
+            [*remove, "--dry-run", "--plan"], env=env, check=True
+        ).json()
+        done = runner.run(remove, env=env, check=True).json()
+        assert done["removed_files"] == preview["would_remove_files"]
+        assert len(set(done["removed_files"])) == 11 and held.exists()
+        assert runner.run(args, env=env, check=True).json()["skipped_idempotent"] == 1
+        assert len(cluster.state.sent_media) == 5
 
 
 @pytest.mark.parametrize("singleton", [False, True])
