@@ -143,23 +143,19 @@ pub(super) async fn run_download_batch(
     }
     // Stops the items still running when the batch is canceled, without canceling the caller.
     let batch_cancel = cancel.child_token();
+    let mut stop_error = EngineError::Canceled;
 
     loop {
-        while join_set.len() < concurrency {
+        while !batch_cancel.is_cancelled() && join_set.len() < concurrency {
             let Some((idx, class, item)) =
                 next_item(&mut queues, dispatched, engine.pool().queue_limits())
             else {
                 break;
             };
-            if cancel.is_cancelled() {
-                return Err(cancel_batch(&batch_cancel, &mut join_set).await);
-            }
             if !delay.is_zero() && idx > 0 {
                 tokio::select! {
                     () = tokio::time::sleep(delay) => {}
-                    () = cancel.cancelled() => {
-                        return Err(cancel_batch(&batch_cancel, &mut join_set).await);
-                    }
+                    () = batch_cancel.cancelled() => break,
                 }
             }
 
@@ -173,13 +169,22 @@ pub(super) async fn run_download_batch(
         let Some(joined) = join_set.join_next_with_id().await else {
             break;
         };
-        if matches!(&joined, Ok((.., Err(EngineError::Canceled)))) {
-            return Err(cancel_batch(&batch_cancel, &mut join_set).await);
+        // Drain through the normal completion path. A worker can publish a
+        // file before the caller cancels or while its siblings are pausing.
+        match &joined {
+            Ok((_, Err(EngineError::Canceled))) => batch_cancel.cancel(),
+            Ok((_, Err(err @ EngineError::Storage(_)))) if batch_cancel.is_cancelled() => {
+                stop_error = err.clone();
+            }
+            _ => {}
         }
         finish_item(joined, &mut active, &mut dispatched, summary, first_err);
     }
-
-    Ok(())
+    if batch_cancel.is_cancelled() {
+        Err(stop_error)
+    } else {
+        Ok(())
+    }
 }
 
 fn finish_item(
@@ -264,22 +269,6 @@ async fn run_download_item(
         .await?;
     guard.completed(task_id).await;
     Ok(result)
-}
-
-/// Cancels the items still running and waits for each to persist its paused state, instead of
-/// aborting them mid-transfer.
-async fn cancel_batch(
-    batch_cancel: &CancelToken,
-    join_set: &mut JoinSet<BatchResult>,
-) -> EngineError {
-    batch_cancel.cancel();
-    let mut result = EngineError::Canceled;
-    while let Some(joined) = join_set.join_next().await {
-        if let Ok(Err(err @ EngineError::Storage(_))) = joined {
-            result = err;
-        }
-    }
-    result
 }
 
 #[cfg(test)]

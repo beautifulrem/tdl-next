@@ -206,6 +206,7 @@
           "required": ["completed", "failed", "skipped_existing", "skipped_filtered", "skipped_deleted", "deleted_ids"],
           "properties": {
             "operation": { "const": "download" },
+            "partial": { "const": true },
             "completed": { "type": "array", "items": { "$ref": "#/$defs/completed" } },
             "failed": { "$ref": "#/$defs/failed" },
             "outcomes": { "items": { "oneOf": [{ "required": ["task_id"] }, { "required": ["code", "retryable"] }] } }

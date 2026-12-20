@@ -10,7 +10,7 @@ use serde::Serialize;
 use tdl_core::{AppConfig, format_binary_bytes};
 #[cfg(feature = "serve")]
 use tdl_engine::{CancelToken, EngineHandle};
-use tdl_engine::{DownloadOptions, DownloadSummary, PlanReceipt, TransferPlan};
+use tdl_engine::{DownloadOptions, DownloadSummary, EngineError, PlanReceipt, TransferPlan};
 #[cfg(feature = "serve")]
 use tdl_serve::{ServeConfig, ServeTimeouts, start_serve_session};
 
@@ -46,6 +46,8 @@ struct DlFailedJson {
 
 #[derive(Debug, Serialize)]
 struct DlSummaryJson {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    partial: bool,
     completed: Vec<DlItemJson>,
     skipped_existing: usize,
     skipped_filtered: usize,
@@ -120,7 +122,7 @@ pub(super) async fn run(
         return preview(opts, app, output, sig_num, args.progress_jsonl).await;
     }
 
-    let summary =
+    let result =
         run_with_inline_progress(
             app,
             output,
@@ -131,7 +133,17 @@ pub(super) async fn run(
                 Box::pin(engine.submit_download(opts, cancel)).await
             },
         )
-        .await?;
+        .await;
+    let summary = match result {
+        Err(CliError::Engine(EngineError::PartialDownload {
+            mut summary,
+            source,
+        })) => {
+            summary.plan_error = Some(*source);
+            *summary
+        }
+        other => other?,
+    };
     // Human progress already renders the engine notice.
     if args.progress_jsonl
         && let Some(warning) = summary.takeout_warning
@@ -197,9 +209,10 @@ async fn preview(
     })
 }
 
-impl From<DownloadSummary> for DlSummaryJson {
-    fn from(summary: DownloadSummary) -> Self {
+impl DlSummaryJson {
+    fn new(summary: DownloadSummary, partial: bool) -> Self {
         Self {
+            partial: partial && summary.receipt.is_some(),
             receipt: summary.receipt,
             completed: summary
                 .completed
@@ -230,11 +243,28 @@ fn render_dl_summary_to<W1: Write, W2: Write>(
     stdout: &mut W1,
     stderr: &mut W2,
 ) -> Result<CliExit, CliError> {
-    let has_failures = !summary.failed.is_empty();
-    let plan_error = summary.plan_error.take();
+    let status = match summary.plan_error.take() {
+        Some(err) => Err(CliError::Engine(err)),
+        None if summary.failed.is_empty() => Ok(CliExit::Ok),
+        None => Ok(CliExit::General),
+    };
+    let partial = !matches!(status, Ok(CliExit::Ok));
+    // A closed stdout must not turn a cancellation or plan conflict into success.
+    let rendered = write_dl_receipt(summary, output, partial, stdout, stderr);
+    let code = status?;
+    rendered?;
+    Ok(code)
+}
 
+fn write_dl_receipt(
+    summary: DownloadSummary,
+    output: OutputConfig,
+    partial: bool,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> Result<(), CliError> {
     if output.json || output.jsonl {
-        let json_summary = DlSummaryJson::from(summary);
+        let json_summary = DlSummaryJson::new(summary, partial);
         if output.jsonl {
             for item in &json_summary.completed {
                 write_json_to(stdout, &output, item)?;
@@ -244,7 +274,7 @@ fn render_dl_summary_to<W1: Write, W2: Write>(
     } else {
         let paint = Paint::stdout(&output);
         let failed = summary.failed.len();
-        let outcome = if failed == 0 && !summary.completed.is_empty() {
+        let outcome = if !partial && !summary.completed.is_empty() {
             Outcome::Ok
         } else {
             Outcome::Partial
@@ -295,13 +325,7 @@ fn render_dl_summary_to<W1: Write, W2: Write>(
         }
     }
 
-    if let Some(error) = plan_error {
-        Err(error.into())
-    } else if !has_failures {
-        Ok(CliExit::Ok)
-    } else {
-        Ok(CliExit::General)
-    }
+    Ok(())
 }
 
 #[cfg(feature = "serve")]
@@ -535,6 +559,22 @@ mod tests {
         assert!(err_str.contains("error: 1 download failed"));
         assert!(err_str.contains("2001/20"));
         assert!(err_str.contains("LOCATION_INVALID"));
+    }
+
+    #[test]
+    fn canceled_download_keeps_its_error_when_the_receipt_cannot_be_written() {
+        let mut summary = sample_partial_summary();
+        summary.plan_error = Some(EngineError::Canceled);
+        let result = render_dl_summary_to(
+            summary,
+            OutputConfig::detect_with(true, false, true, false, false, |_| None),
+            &mut &mut [][..],
+            &mut Vec::new(),
+        );
+        assert!(matches!(
+            result,
+            Err(CliError::Engine(EngineError::Canceled))
+        ));
     }
 
     #[test]

@@ -20,6 +20,13 @@ pub enum EngineError {
         changes: serde_json::Value,
     },
 
+    /// Published files from a checked batch that subsequently stopped.
+    #[error("{source}")]
+    PartialDownload {
+        source: Box<Self>,
+        summary: Box<crate::DownloadSummary>,
+    },
+
     /// Confirmed effects of a checked upload that subsequently stopped.
     #[error("{source}")]
     PartialUpload {
@@ -80,7 +87,9 @@ impl EngineError {
         Some(match self {
             Self::InvalidPlan(_) => "invalid_plan",
             Self::PlanChanged { .. } => "plan_changed",
-            Self::PartialUpload { source, .. } => return source.detail_code(),
+            Self::PartialDownload { source, .. } | Self::PartialUpload { source, .. } => {
+                return source.detail_code();
+            }
             Self::NotFound(_) => "not_found",
             Self::DiskFull { .. } => "disk_full",
             Self::InvalidState(..) => "invalid_state",
@@ -108,7 +117,9 @@ impl EngineError {
     /// Returns true if the operation was cooperatively canceled.
     pub fn is_canceled(&self) -> bool {
         match self {
-            Self::PartialUpload { source, .. } => source.is_canceled(),
+            Self::PartialDownload { source, .. } | Self::PartialUpload { source, .. } => {
+                source.is_canceled()
+            }
             Self::Canceled => true,
             _ => false,
         }
@@ -117,7 +128,9 @@ impl EngineError {
     /// Returns true if this error represents a transient or rate-limited condition.
     pub fn is_retryable(&self) -> bool {
         match self {
-            Self::PartialUpload { source, .. } => source.is_retryable(),
+            Self::PartialDownload { source, .. } | Self::PartialUpload { source, .. } => {
+                source.is_retryable()
+            }
             Self::RateLimited { .. } | Self::Protocol(_) => true,
             Self::HttpStatus {
                 status,

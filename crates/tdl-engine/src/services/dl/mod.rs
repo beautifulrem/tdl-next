@@ -285,7 +285,7 @@ async fn execute_download_plan(
 
     super::emit_deleted_messages_notice(engine, summary.skipped_deleted, &summary.deleted_ids);
 
-    run_download_batch(
+    if let Err(source) = run_download_batch(
         engine,
         plan_ctx.opts,
         (planned, rewrite),
@@ -294,7 +294,16 @@ async fn execute_download_plan(
         &mut first_err,
         cancel,
     )
-    .await?;
+    .await
+    {
+        if summary.receipt.is_some() && !summary.completed.is_empty() {
+            return Err(EngineError::PartialDownload {
+                source: Box::new(source),
+                summary: Box::new(summary),
+            });
+        }
+        return Err(source);
+    }
 
     if summary.completed.is_empty()
         && let Some(err) = summary.plan_error.take().or(first_err)

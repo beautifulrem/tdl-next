@@ -95,8 +95,11 @@ impl OnCancel {
         tokio::select! {
             biased;
             () = cancel.cancelled() => {
-                if matches!(self, Self::Drain) {
-                    let _ = tokio::time::timeout(SIGNAL_SHUTDOWN_TIMEOUT, fut).await;
+                if matches!(self, Self::Drain)
+                    && let Ok(Err(err)) = tokio::time::timeout(SIGNAL_SHUTDOWN_TIMEOUT, fut).await
+                    && matches!(err, EngineError::PartialDownload { .. } | EngineError::PartialUpload { .. })
+                {
+                    return Err(CliError::Engine(err));
                 }
                 Err(cancel_error(sig_num))
             }

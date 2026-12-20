@@ -97,6 +97,36 @@ def test_resume_refetches_only_the_corrupt_middle_chunk(
         assert not staged.exists()
 
 
+@pytest.mark.parametrize("limit", [1, 2])
+def test_checked_cancel_reports_published_downloads(
+    runner: TdlRunner, sandbox: Sandbox, limit: int
+) -> None:
+    with authenticated_cluster(runner) as (cluster, env):
+        args = ["dl", "--limit", str(limit), "--delay", "20s"]
+        for mid in (11, 12):
+            seed_file(cluster, file_id=49800 + mid, msg_id=mid, size=16384)
+            args.extend(["-u", f"https://t.me/c/2001/{mid}"])
+        plan = sandbox.workdir / "batch.json"
+        preview = runner.run([*args, "--dry-run", "--json"], env=env, check=True)
+        plan.write_text(preview.stdout)
+        proc = runner.spawn(
+            [*args, "--expect-plan", str(plan), "--progress-jsonl"], env=env
+        )
+        # With two slots the first result is waiting in the join set during the delay.
+        published = Path(preview.json()["dry_run_items"][0]["destination"])
+        deadline = time.monotonic() + 10
+        while not published.exists():
+            assert proc.poll() is None and time.monotonic() < deadline
+            time.sleep(0.02)
+        result = runner.collect(proc, sig=signal.SIGINT, timeout=15).assert_exit(130)
+        item, receipt = result.jsonl()
+        assert receipt["plan_id"] == preview.json()["plan_id"]
+        assert receipt["completed"] == [item] and receipt["partial"]
+        assert receipt["outcomes"] == [{"plan_index": 0, "task_id": item["task_id"]}]
+        assert json.loads(result.stderr.splitlines()[-1])["category"] == "signal"
+        assert cluster.state.rpc_names.count("upload.getFile") == 1
+
+
 @pytest.mark.skipif(os.name != "posix", reason="requires a directory symlink")
 def test_checked_queue_rejects_a_redirected_directory(
     runner: TdlRunner, sandbox: Sandbox
