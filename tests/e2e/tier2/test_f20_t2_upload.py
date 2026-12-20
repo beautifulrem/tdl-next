@@ -153,8 +153,8 @@ def test_checked_cleanup_recovery_is_scoped_and_never_resends(
             ]
             assert retry.json()["cleanup_id"] and second.exists()
             saved.write_text(retry.stdout)
-            # A smaller batch for the same target would resend a delivered
-            # member. A different chat can receive that file and a new one.
+            # A pending member must not block a fresh file or become part of
+            # its delivery key. Another chat can still receive both files.
             ordinary, _ = write_media_file(sandbox.workdir / "plain.bin", 4096, seed=33)
             before = list(conn.execute(journals))
             pair = [
@@ -166,10 +166,15 @@ def test_checked_cleanup_recovery_is_scoped_and_never_resends(
                 "--group",
                 "--json",
             ]
-            blocked = runner.run(
-                [*pair, "-c", "me", "--topic", "1"], env=env
-            ).assert_exit(2)
-            assert "cleanup is pending" in blocked.stderr
+            same = [*pair, "-c", "me", "--topic", "1"]
+            fresh = runner.run([*same, "--dry-run", "--plan"], env=env, check=True)
+            assert fresh.json()["skipped_items"][0]["source_path"] == str(preserved)
+            sent = runner.run(same, env=env, check=True).json()
+            assert sent["skipped_idempotent"] == 1
+            assert [item["source_path"] for item in sent["uploaded"]] == [str(ordinary)]
+            assert (
+                runner.run(pair, env=env, check=True).json()["skipped_idempotent"] == 2
+            )
             target = [*pair, "-c", "testchannel"]
             sent = runner.run(target, env=env, check=True).json()
             assert len(sent["uploaded"]) == 2
@@ -185,7 +190,7 @@ def test_checked_cleanup_recovery_is_scoped_and_never_resends(
             assert preserved.exists() and second.exists()
 
             def assert_no_resend() -> None:
-                assert len(cluster.state.sent_media) == 3
+                assert len(cluster.state.sent_media) == 4
                 assert not any(
                     rpc.startswith(("upload.", "messages.send", "messages.upload"))
                     for rpc in cluster.state.rpc_names

@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use tdl_core::TransferId;
 use tdl_storage::{decode_path, encode_path};
 
+use super::discover::PreparedUploadItem;
 use crate::CancelToken;
 use crate::disk::{move_file_checked, rename_noreplace};
 use crate::engine::EngineHandle;
@@ -23,17 +24,14 @@ pub(super) type PendingSource = (PathBuf, FileIdentity, Option<String>);
 
 pub(super) struct DeliveryScope {
     destination: String,
-    pub(super) pending: HashMap<PathBuf, Vec<FileIdentity>>,
+    pub(super) skipped: Vec<PreparedUploadItem>,
 }
 
 impl DeliveryScope {
-    // Resolve aliases before filtering. Older journals without a destination
-    // keep their conservative duplicate protection.
     pub(super) fn new(
         engine: &EngineHandle,
         peer: &tdl_protocol::PeerRefData,
         topic: Option<i32>,
-        entries: Vec<PendingSource>,
     ) -> Self {
         let destination = crate::services::plan::fingerprint((
             engine.session_owner(),
@@ -42,16 +40,57 @@ impl DeliveryScope {
             peer.id,
             super::plan::effective_topic(topic),
         ));
-        let mut pending = HashMap::<_, Vec<_>>::new();
-        for (path, identity, target) in entries {
-            if target.is_none_or(|target| target == destination) {
-                pending.entry(path).or_default().push(identity);
-            }
-        }
         Self {
             destination,
-            pending,
+            skipped: Vec::new(),
         }
+    }
+
+    // Exclude confirmed files before grouping. The remaining album must use
+    // the same receipt key on both sides of the outstanding cleanup.
+    pub(super) fn exclude_delivered(
+        &mut self,
+        items: Vec<PreparedUploadItem>,
+        entries: Vec<PendingSource>,
+        cancel: &CancelToken,
+    ) -> Result<Vec<PreparedUploadItem>, EngineError> {
+        if entries.is_empty() {
+            return Ok(items);
+        }
+        let mut pending = HashMap::<_, Vec<_>>::new();
+        for (path, identity, target) in entries {
+            if target.as_ref().is_none_or(|t| *t == self.destination) {
+                pending
+                    .entry(path)
+                    .or_default()
+                    .push((identity, target.is_some()));
+            }
+        }
+        let mut eligible = Vec::new();
+        for mut item in items {
+            let file = &mut item.file;
+            if let Some(records) = pending.get(&file.canon_path) {
+                file.identity
+                    .fingerprint(&file.canon_path, Some(cancel), None)?;
+                // Unresolved ordinary journals have no recorded destination.
+                if records.contains(&(file.identity, false)) {
+                    return Err(EngineError::InvalidInput(
+                        "a previous upload was delivered but source cleanup is pending. Resolve the cleanup error or use --restart to resend".into()
+                    ));
+                }
+                if records.contains(&(file.identity, true)) {
+                    if let Some(thumb) = &mut item.thumb {
+                        thumb
+                            .identity
+                            .fingerprint(&thumb.canon_path, Some(cancel), None)?;
+                    }
+                    self.skipped.push(item);
+                    continue;
+                }
+            }
+            eligible.push(item);
+        }
+        Ok(eligible)
     }
 }
 

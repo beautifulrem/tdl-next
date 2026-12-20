@@ -156,11 +156,17 @@ pub(crate) async fn submit_upload(
         return Err(EngineError::Canceled);
     }
     let photo = opts.photo;
-    let prepared = tokio::task::spawn_blocking(move || {
-        discovered
+    let mut delivery = DeliveryScope::new(engine, &target_peer, topic_id);
+    let token = cancel.clone();
+    let (prepared, delivery) = tokio::task::spawn_blocking(move || {
+        let mut items = discovered
             .into_iter()
             .map(|file| prepare_upload_item(file, photo))
-            .collect::<Result<Vec<_>, _>>()
+            .collect::<Result<Vec<_>, _>>()?;
+        if !opts.restart {
+            items = delivery.exclude_delivered(items, pending, &token)?;
+        }
+        Ok::<_, EngineError>((items, delivery))
     })
     .await
     .map_err(|e| EngineError::Io(format!("upload item preparation task panicked: {e}")))??;
@@ -169,7 +175,7 @@ pub(crate) async fn submit_upload(
     let batch_ctx = UploadBatchCtx {
         mode,
         removal_prefix: removal_prefix.as_deref(),
-        delivery: DeliveryScope::new(engine, &target_peer, topic_id, pending),
+        delivery,
         namespace: &opts.namespace,
         raw_caption,
         remove: opts.remove,
@@ -200,13 +206,16 @@ async fn run_batches(
     cancel: &CancelToken,
 ) -> Result<UploadSummary, EngineError> {
     let mut thumbs = if batch_ctx.remove {
-        ThumbRefs::from_batches(&batches)
+        ThumbRefs::from_items(batches.iter().flatten().chain(&batch_ctx.delivery.skipped))
     } else {
         ThumbRefs::default()
     };
     // Ordinary uploads only fingerprint and lock one batch at a time.
     if batch_ctx.mode == BatchMode::Execute {
-        let mut summary = UploadSummary::default();
+        let mut summary = UploadSummary {
+            skipped_idempotent: batch_ctx.delivery.skipped.len(),
+            ..Default::default()
+        };
         for batch in batches {
             let plan = plan_batch(engine, &batch_ctx, batch, cancel).await?;
             execute_batch(engine, &batch_ctx, plan, &mut thumbs, &mut summary, cancel).await?;
@@ -309,6 +318,7 @@ impl UploadPreview {
         remove::checked::check_volume(engine, self.summary.would_remove_files, cancel).await?;
         let mut summary = UploadSummary {
             receipt: Some(receipt),
+            skipped_idempotent: ctx.delivery.skipped.len(),
             ..Default::default()
         };
         let result = async {
@@ -332,7 +342,13 @@ async fn inspect_batches(
 ) -> Result<UploadPreview, EngineError> {
     let mut view = UploadPreview::default();
     let summary = &mut view.summary;
-    let mut skipped = Vec::new();
+    let mut skipped: Vec<_> = ctx
+        .delivery
+        .skipped
+        .iter()
+        .enumerate()
+        .map(|(index, item)| UploadPreviewItem::new(ctx, item, index))
+        .collect();
     for (index, batch) in batches.into_iter().enumerate() {
         let plan = plan_batch(engine, ctx, batch, cancel).await?;
         if ctx.remove {
@@ -495,13 +511,9 @@ struct ThumbRefs {
 }
 
 impl ThumbRefs {
-    fn from_batches(batches: &[Vec<PreparedUploadItem>]) -> Self {
+    fn from_items<'a>(items: impl Iterator<Item = &'a PreparedUploadItem>) -> Self {
         let mut thumbs = Self::default();
-        for canon in batches
-            .iter()
-            .flatten()
-            .filter_map(|item| item.thumb.as_ref().map(|t| &t.canon_path))
-        {
+        for canon in items.filter_map(|item| item.thumb.as_ref().map(|t| &t.canon_path)) {
             *thumbs.counts.entry(canon.clone()).or_insert(0) += 1;
         }
         thumbs
@@ -583,7 +595,7 @@ mod tests {
                 .map(|f| vec![prepare_upload_item(f, false).expect("prepare")])
                 .collect();
         assert_eq!(batches.len(), 2);
-        let mut refs = ThumbRefs::from_batches(&batches);
+        let mut refs = ThumbRefs::from_items(batches.iter().flatten());
 
         let first = batches[0][0].thumb.as_mut().expect("thumb");
         first
@@ -630,7 +642,7 @@ mod tests {
         let original_digest = batches[0][0].thumb.as_ref().expect("thumb").identity.sha256;
         batches[1][0].thumb.as_mut().expect("thumb").identity.sha256 = original_digest;
         batches[0][0].thumb.as_mut().expect("thumb").identity.sha256 = None;
-        let mut preview_refs = ThumbRefs::from_batches(&batches);
+        let mut preview_refs = ThumbRefs::from_items(batches.iter().flatten());
         let mut would_remove = Vec::new();
         preview_removals(&batches[0], None, &mut preview_refs, &mut would_remove);
         preview_removals(

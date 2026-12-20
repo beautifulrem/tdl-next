@@ -287,30 +287,13 @@ pub(super) async fn plan_batch(
         None
     };
     let receipts = read_receipts(engine, ctx, &idem_key, &batch).await?;
-    let pending = &ctx.delivery.pending;
-    let has_pending = !ctx.restart
-        && batch
-            .iter()
-            .any(|item| pending.contains_key(&item.file.canon_path));
-    let batch =
-        if ctx.mode == BatchMode::Preview && !has_pending && receipts.iter().all(Option::is_none) {
-            batch
-        } else {
-            let part_size = matches!(ctx.mode, BatchMode::Execute | BatchMode::Preflight)
-                .then_some(engine.config().app.part_size);
-            fingerprint_batch(batch, part_size, cancel.clone()).await?
-        };
-    if has_pending
-        && batch.iter().any(|item| {
-            pending
-                .get(&item.file.canon_path)
-                .is_some_and(|ids| ids.contains(&item.file.identity))
-        })
-    {
-        return Err(EngineError::InvalidInput(
-                "a previous upload was delivered but source cleanup is pending. Resolve the cleanup error or use --restart to resend".into()
-            ));
-    }
+    let batch = if ctx.mode == BatchMode::Preview && receipts.iter().all(Option::is_none) {
+        batch
+    } else {
+        let part_size = matches!(ctx.mode, BatchMode::Execute | BatchMode::Preflight)
+            .then_some(engine.config().app.part_size);
+        fingerprint_batch(batch, part_size, cancel.clone()).await?
+    };
     let receipt = UploadIdemRecord::matching(receipts, &batch)?;
     if let Some(rec) = &receipt
         && (!rec.completed || verify_delivery(&rec.sent_message_ids, batch.len()).is_err())
