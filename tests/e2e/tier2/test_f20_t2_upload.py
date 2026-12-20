@@ -19,6 +19,7 @@ from helpers_cluster import (
     sha256_file,
     uploaded_hashes,
 )
+from helpers_pty import wait_for_cluster_rpc
 from helpers_state import tdln_db
 
 if TYPE_CHECKING:
@@ -359,6 +360,21 @@ def test_pending_cleanup_cannot_hide_an_album_restart(
             assert done["removed_files"] == ["album/c.bin"]
             assert held.exists() and not new.exists() and not done["uploaded"]
         assert not any(rpc.startswith("upload.") for rpc in cluster.state.rpc_names)
+
+
+def test_regrouped_retry_waits_for_an_album_restart(runner: TdlRunner) -> None:
+    with authenticated_cluster(runner) as (cluster, env):
+        _, _, _, held = _interrupt_album(runner, env, "album")
+        write_media_file(held.with_name("c.bin"), 4096, seed=45)
+        args = ["up", "-p", "album", "--group", "--json"]
+        cluster.clear_audit()
+        cluster.faults.inject_stall("messages.uploadMedia", stall_seconds=1, times=1)
+        restart = runner.spawn([*args, "--restart"], env=env)
+        assert wait_for_cluster_rpc(cluster, "messages.uploadMedia")
+        retry = runner.run(args, env=env)
+        runner.collect(restart).assert_ok()
+        assert retry.assert_ok().json()["skipped_idempotent"] == 2
+        assert len(cluster.state.sent_media) == 2
 
 
 @pytest.mark.parametrize("change", ["replace", "shared"])

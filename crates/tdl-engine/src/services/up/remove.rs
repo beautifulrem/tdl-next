@@ -24,7 +24,7 @@ const PRIVATE_QUARANTINE: &str = "\0tdln-private-v1:";
 type PendingSource = (PathBuf, Journal);
 
 pub(super) struct DeliveryScope {
-    destination: String,
+    pub(super) destination: String,
     pub(super) skipped: Vec<PreparedUploadItem>,
 }
 

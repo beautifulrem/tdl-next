@@ -188,13 +188,14 @@ pub(crate) async fn submit_upload(
     .await
     .map_err(|e| EngineError::Io(format!("upload item preparation task panicked: {e}")))??;
 
-    let mut batch_ctx = UploadBatchCtx {
+    let batch_ctx = UploadBatchCtx {
         mode,
         removal_prefix: removal_prefix.as_deref(),
         delivery,
         namespace: &opts.namespace,
         raw_caption,
         remove: opts.remove,
+        group: opts.group,
         target_peer: &target_peer,
         topic_id,
         caption: &caption,
@@ -202,11 +203,10 @@ pub(crate) async fn submit_upload(
         restart: opts.restart,
     };
 
-    let batches = group_remaining(engine, &mut batch_ctx, prepared, opts.group, &cancel).await?;
     run_batches(
         engine,
         batch_ctx,
-        batches,
+        prepared,
         preview,
         opts.expected_plan,
         &cancel,
@@ -218,12 +218,9 @@ async fn group_remaining(
     engine: &EngineHandle,
     ctx: &mut UploadBatchCtx<'_>,
     items: Vec<PreparedUploadItem>,
-    group: bool,
     cancel: &CancelToken,
 ) -> Result<Vec<Vec<PreparedUploadItem>>, EngineError> {
-    if !items.iter().any(|item| item.cleanup_pending) {
-        return Ok(group_upload_batches(items, group));
-    }
+    let group = ctx.group;
     let mut remaining = Vec::new();
     let mut eligible = Vec::new();
     for mut batch in group_upload_batches(items, group) {
@@ -254,12 +251,25 @@ async fn group_remaining(
 
 async fn run_batches(
     engine: &EngineHandle,
-    batch_ctx: UploadBatchCtx<'_>,
-    batches: Vec<Vec<PreparedUploadItem>>,
+    mut batch_ctx: UploadBatchCtx<'_>,
+    items: Vec<PreparedUploadItem>,
     preview: Option<&mut Vec<UploadPreviewItem>>,
     expected: Option<TransferPlan>,
     cancel: &CancelToken,
 ) -> Result<UploadSummary, EngineError> {
+    let regroup = items.iter().any(|item| item.cleanup_pending);
+    // Restarts and regrouped retries use different batch keys. Serialize
+    // them for this destination before reading either key, through delivery.
+    let _album_lock = if preview.is_none() && batch_ctx.group && (regroup || batch_ctx.restart) {
+        plan::acquire_upload_idem_lock(engine, &batch_ctx.delivery.destination, cancel).await?
+    } else {
+        None
+    };
+    let batches = if regroup {
+        group_remaining(engine, &mut batch_ctx, items, cancel).await?
+    } else {
+        group_upload_batches(items, batch_ctx.group)
+    };
     let mut thumbs = if batch_ctx.remove {
         ThumbRefs::from_batches(&batches)
     } else {
@@ -446,6 +456,7 @@ struct UploadBatchCtx<'a> {
     namespace: &'a Namespace,
     raw_caption: &'a str,
     remove: bool,
+    group: bool,
     target_peer: &'a PeerRefData,
     topic_id: Option<i32>,
     caption: &'a str,

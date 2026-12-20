@@ -144,7 +144,7 @@ fn hash_idem_path(hasher: &mut Sha256, path: &Path) {
     hasher.update(bytes);
 }
 
-async fn acquire_upload_idem_lock(
+pub(super) async fn acquire_upload_idem_lock(
     engine: &EngineHandle,
     idem_key: &str,
     cancel: &CancelToken,
