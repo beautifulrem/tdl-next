@@ -2,7 +2,11 @@ use super::*;
 use tdl_core::TransferId;
 use tdl_tui::WorkerHandle;
 
-async fn assert_resume_rejected(worker: &mut WorkerHandle, id: TransferId, expected: &str) {
+async fn assert_resume_rejected(
+    worker: &mut WorkerHandle,
+    id: TransferId,
+    expected: &str,
+) -> String {
     worker
         .cmd_tx
         .send(UiCommand::ResumeTask(id))
@@ -20,13 +24,13 @@ async fn assert_resume_rejected(worker: &mut WorkerHandle, id: TransferId, expec
                     message.contains(expected),
                     "unexpected resume error: {message}"
                 );
-                return;
+                return message;
             }
         }
         panic!("worker closed before resume rejection");
     })
     .await
-    .expect("missing rejection banner");
+    .expect("missing rejection banner")
 }
 
 // A Paused row alone cannot distinguish an untouched task from a completed
@@ -159,7 +163,8 @@ async fn worker_resume_serializes_with_pause_cancel_and_duplicate_resume() {
         )
         .await
         .expect("checked policy");
-    assert_resume_rejected(&mut worker, checked.id, "--expect-plan").await;
+    let message = assert_resume_rejected(&mut worker, checked.id, "--expect-plan").await;
+    assert!(message.starts_with("Resume with tdln dl --expect-plan FILE"));
     assert!(!dest.exists());
     assert_eq!(std::fs::read(part).expect("staging"), b"partial");
 

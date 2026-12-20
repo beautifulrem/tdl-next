@@ -49,9 +49,14 @@ async fn verify_download_paths(paths: &StagingPaths, overwrite: bool) -> Result<
 
 impl TransferKernel {
     pub(crate) async fn resume_rewrite(&self, id: TransferId) -> Result<bool, EngineError> {
-        match self.storage.get_app_metadata(&resume_key(id)).await?.as_deref() {
+        match self
+            .storage
+            .get_app_metadata(&resume_key(id))
+            .await?
+            .as_deref()
+        {
             Some(CHECKED_DOWNLOAD) => Err(EngineError::InvalidInput(
-                "checked download requires a plan to resume. Re-run tdln dl with --expect-plan FILE or start over with --restart".into(),
+                "Resume with tdln dl --expect-plan FILE or start over with --restart".into(),
             )),
             policy => Ok(policy == Some("true")),
         }

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use tdl_core::{
     MediaDescriptor, TransferId, TransferKind, TransferState, sanitize_filename_component,
 };
-use tdl_engine::{CancelToken, KernelDownloadRequest};
+use tdl_engine::{CancelToken, EngineError, KernelDownloadRequest};
 use tdl_protocol::MessageSummary;
 use tokio::sync::oneshot;
 
@@ -295,11 +295,15 @@ pub(super) async fn resume_task(
         && !item_cancel.is_cancelled()
         && !matches!(
             err,
-            tdl_engine::EngineError::InvalidState(tid, TransferState::Canceled) if tid == id
+            EngineError::InvalidState(tid, TransferState::Canceled) if tid == id
         )
     {
-        c.banner(true, format!("Download '{name}' failed: {err}"))
-            .await;
+        // Keep recovery instructions visible in the single-line status bar.
+        let message = match err {
+            EngineError::InvalidInput(reason) => format!("{reason} ({name})"),
+            _ => format!("Download '{name}' failed: {err}"),
+        };
+        c.banner(true, message).await;
     }
     refresh_tasks_and_history(&c).await;
 }
