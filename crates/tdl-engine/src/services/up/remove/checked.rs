@@ -22,6 +22,29 @@ pub(super) fn private_dir(dir: &Path) -> Result<PathBuf, EngineError> {
     Ok(std::fs::canonicalize(dir)?)
 }
 
+// Linux refuses renames across bind mounts even when st_dev is identical.
+#[cfg(target_os = "linux")]
+fn mount_id(path: &Path) -> Result<u64, EngineError> {
+    use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
+
+    let mask = StatxFlags::MNT_ID;
+    let info = statx(CWD, path, AtFlags::SYMLINK_NOFOLLOW, mask)
+        .map_err(|e| EngineError::from_io_with_path(path.display().to_string(), e.into()))?;
+    if info.stx_mask & mask.bits() == 0 {
+        return Err(EngineError::UnsafePath(format!(
+            "cannot verify the mount for '{}'. Preview again without --rm",
+            path.display()
+        )));
+    }
+    Ok(info.stx_mnt_id)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn mount_id(path: &Path) -> Result<u64, EngineError> {
+    use std::os::unix::fs::MetadataExt as _;
+    Ok(std::fs::symlink_metadata(path)?.dev())
+}
+
 /// Check every planned move before sending the first batch. The rename itself
 /// remains authoritative if a mount changes or a filesystem refuses the move.
 #[cfg(any(unix, windows))]
@@ -32,21 +55,19 @@ pub(in crate::services::up) fn check_volume(
 ) -> Result<(), EngineError> {
     let root = private_dir(dir)?;
     #[cfg(unix)]
-    use std::os::unix::fs::MetadataExt as _;
-    #[cfg(unix)]
-    let device = root.metadata()?.dev();
+    let mount = mount_id(&root)?;
 
     for path in paths {
         if cancel.is_cancelled() {
             return Err(EngineError::Canceled);
         }
         #[cfg(unix)]
-        let same = std::fs::symlink_metadata(path)?.dev() == device;
+        let same = mount_id(path)? == mount;
         #[cfg(windows)]
         let same = std::fs::canonicalize(path)?.components().next() == root.components().next();
         if !same {
             return Err(EngineError::UnsafePath(format!(
-                "checked --rm requires '{}' and the private data directory on the same filesystem. Preview again without --rm",
+                "checked --rm requires '{}' and the private data directory on the same filesystem mount. Preview again without --rm",
                 path.display()
             )));
         }
