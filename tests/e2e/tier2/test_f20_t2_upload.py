@@ -464,6 +464,35 @@ def test_pending_cleanup_cannot_hide_an_album_restart(
         assert not any(rpc.startswith("upload.") for rpc in cluster.state.rpc_names)
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_other_destination_cannot_block_a_retry_with_hard_links(
+    runner: TdlRunner, legacy: bool
+) -> None:
+    with authenticated_cluster(runner) as (cluster, env):
+        _, _, _, held = _interrupt_album(runner, env, "album")
+        first, _ = write_media_file(held.with_name("c.bin"), 4096, seed=46)
+        second, _ = write_media_file(held.with_name("e.bin"), 4096, seed=47)
+        runner.run(
+            ["up", "-p", str(first), "-p", str(second), "--group", "-c", "testchannel"],
+            env=env,
+            check=True,
+        )
+        if legacy:
+            with closing(sqlite3.connect(tdln_db(runner.sandbox))) as db:
+                db.execute(
+                    "UPDATE app_metadata SET value_json = json_remove(value_json, '$.album_scope') "
+                    "WHERE key GLOB 'upload_idem:*'"
+                )
+                db.commit()
+        os.link(first, held.with_name("z.bin"))
+        args = ["up", "-p", "album", "--group", "--json"]
+        preview = runner.run([*args, "--dry-run", "--plan"], env=env, check=True)
+        assert preview.json()["dry_run_count"] == 3
+        result = runner.run(args, env=env, check=True).json()
+        assert len(result["uploaded"]) == 3 and result["skipped_idempotent"] == 1
+        assert len(cluster.state.sent_media) == 3 and held.exists()
+
+
 @pytest.mark.parametrize("restart", [False, True])
 def test_added_file_does_not_resend_a_confirmed_album_during_cleanup(
     runner: TdlRunner, restart: bool

@@ -25,10 +25,18 @@ pub(super) struct UploadIdemRecord {
     #[serde(default)]
     pub(super) thumb_digests: Vec<Option<[u8; 32]>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) album_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) superseded_legacy: Option<String>,
 }
 
 type Receipts = [Option<(String, i64)>; 2];
+
+impl UploadBatchCtx<'_> {
+    pub(super) fn album_scope(&self) -> String {
+        fingerprint((&self.delivery.destination, self.raw_caption))
+    }
+}
 
 impl UploadIdemRecord {
     fn matching(
@@ -335,6 +343,34 @@ fn ambiguous_album(mode: BatchMode) -> EngineError {
     )
 }
 
+// Hard links have the same identity but distinct receipt keys. Check the
+// possible names against this upload before treating a receipt as ambiguous.
+fn album_layouts(
+    indices: Vec<usize>,
+    aliases: &HashMap<usize, Vec<usize>>,
+    mode: BatchMode,
+) -> Result<Vec<Vec<usize>>, EngineError> {
+    let mut layouts = vec![indices];
+    for pos in 0..layouts[0].len() {
+        let Some(names) = aliases.get(&layouts[0][pos]) else {
+            continue;
+        };
+        let count = layouts.len();
+        // Bound the work even when every input has multiple hard links.
+        if count.saturating_mul(names.len() + 1) > 1 << MAX_GROUP_SIZE {
+            return Err(ambiguous_album(mode));
+        }
+        for &name in names {
+            for i in 0..count {
+                let mut alternative = layouts[i].clone();
+                alternative[pos] = name;
+                layouts.push(alternative);
+            }
+        }
+    }
+    Ok(layouts)
+}
+
 // A new file can split a previous album in both current layouts. Discovery
 // metadata identifies candidate groups without hashing all fresh inputs.
 async fn album_candidates(
@@ -342,19 +378,21 @@ async fn album_candidates(
     ctx: &UploadBatchCtx<'_>,
     items: &[&PreparedUploadItem],
     cancel: &CancelToken,
-) -> Result<BTreeSet<Vec<usize>>, EngineError> {
+) -> Result<Vec<(Vec<usize>, bool)>, EngineError> {
     let metadata = |mut id: FileIdentity| {
         id.sha256 = None;
         id
     };
     let mut index = HashMap::new();
-    let mut aliases = HashSet::new();
+    let mut aliases: HashMap<usize, Vec<usize>> = HashMap::new();
     for (i, item) in items.iter().enumerate() {
-        if index.insert(metadata(item.file.identity), i).is_some() {
-            aliases.insert(i);
-        }
+        index
+            .entry(metadata(item.file.identity))
+            .and_modify(|&mut first| aliases.entry(first).or_default().push(i))
+            .or_insert(i);
     }
     let prefix = format!("upload_idem:{}:", ctx.namespace.as_str());
+    let scope = ctx.album_scope();
     let token = cancel.clone();
     let candidates = engine
         .storage()
@@ -363,7 +401,9 @@ async fn album_candidates(
                 return None;
             }
             let record = serde_json::from_str::<UploadIdemRecord>(&raw).ok()?;
-            if !(2..=MAX_GROUP_SIZE).contains(&record.source_identities.len()) {
+            if !(2..=MAX_GROUP_SIZE).contains(&record.source_identities.len())
+                || record.album_scope.is_some_and(|s| s != scope)
+            {
                 return None;
             }
             record
@@ -376,11 +416,13 @@ async fn album_candidates(
     if cancel.is_cancelled() {
         return Err(EngineError::Canceled);
     }
-    // Hard links share an identity, but receipt keys distinguish the paths.
-    if candidates.iter().flatten().any(|i| aliases.contains(i)) {
-        return Err(ambiguous_album(ctx.mode));
+    let mut groups = Vec::new();
+    for indices in candidates.into_iter().collect::<BTreeSet<_>>() {
+        let layouts = album_layouts(indices, &aliases, ctx.mode)?;
+        let ambiguous = layouts.len() > 1;
+        groups.extend(layouts.into_iter().map(|paths| (paths, ambiguous)));
     }
-    Ok(candidates.into_iter().collect())
+    Ok(groups)
 }
 
 /// Only the normal receipt check can confirm the paths, destination, caption,
@@ -403,8 +445,8 @@ pub(super) async fn take_previous_albums(
         .chain(reserved.iter().flatten())
         .chain(&ctx.delivery.skipped)
         .collect();
-    let mut claimed = HashSet::new();
-    for indices in album_candidates(engine, ctx, &all, cancel).await? {
+    let mut claimed: HashSet<_> = (items.len()..all.len()).collect();
+    for (indices, ambiguous) in album_candidates(engine, ctx, &all, cancel).await? {
         if indices
             .iter()
             .all(|&i| i >= items.len() || all[i].cleanup_pending)
@@ -416,15 +458,16 @@ pub(super) async fn take_previous_albums(
         if prior.receipt.is_none() {
             continue;
         }
-        if indices
-            .iter()
-            .any(|&i| i >= items.len() || !claimed.insert(all[i].file.path.clone()))
-        {
+        if ambiguous || indices.into_iter().any(|i| !claimed.insert(i)) {
             return Err(ambiguous_album(ctx.mode));
         }
         albums.push(prior.files);
     }
-    items.retain(|i| !claimed.contains(&i.file.path));
+    *items = std::mem::take(items)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, item)| (!claimed.contains(&i)).then_some(item))
+        .collect();
     Ok(albums)
 }
 

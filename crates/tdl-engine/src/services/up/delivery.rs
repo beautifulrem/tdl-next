@@ -209,6 +209,7 @@ pub(super) async fn upload_and_send_batch(
         sent_message_ids: Vec::new(),
         source_identities: batch.iter().map(|item| item.file.identity).collect(),
         thumb_digests: batch.iter().map(PreparedUploadItem::thumb_digest).collect(),
+        album_scope: in_album.then(|| ctx.album_scope()),
         superseded_legacy: None,
     };
     // A rejected restart must not make an old confirmation look newer.
