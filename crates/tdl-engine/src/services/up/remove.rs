@@ -410,6 +410,11 @@ fn recovery_action(
 ) -> Result<Recovery, EngineError> {
     match entry_metadata(quarantine)? {
         None => Recovery::source(source, identity, false, cancel),
+        // Ordinary journals can contain a directory moved before a crash.
+        // Return the entry only to a vacant name, as older clients did.
+        Some(meta) if cancel.is_none() && !meta.is_file() && !meta.is_symlink() => {
+            Recovery::replacement(source, quarantine, &meta, None)
+        }
         Some(meta) if !meta.is_file() => Err(EngineError::UnsafePath(format!(
             "refusing to recover non-file quarantine '{}', manual recovery required",
             quarantine.display()
@@ -938,6 +943,24 @@ mod tests {
         std::fs::rename(&source, &quarantine).expect("simulate interrupted rename");
         recover_entry(&source, &quarantine, &file.identity).expect("recover");
         assert!(!source.exists() && !quarantine.exists());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn ordinary_recovery_returns_a_directory_without_replacing_a_new_source() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("source.bin");
+        let staged = dir.path().join("quarantine.tmp");
+        std::fs::write(&source, b"new source").expect("write");
+        let file = discover(&source);
+        std::fs::create_dir(&staged).expect("stage directory");
+        std::fs::write(staged.join("child"), b"kept").expect("child");
+        assert!(recover_entry(&source, &staged, &file.identity).is_err());
+        assert_eq!(std::fs::read(&source).expect("occupied"), b"new source");
+        std::fs::rename(&source, dir.path().join("moved")).expect("vacate");
+        recover_entry(&source, &staged, &file.identity).expect("restore");
+        assert_eq!(std::fs::read(source.join("child")).expect("child"), b"kept");
+        assert!(!staged.exists());
     }
 
     #[cfg(windows)]
