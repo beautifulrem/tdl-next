@@ -385,7 +385,7 @@ fn execute_removal(
         if !meta.is_file() || !identity.matches(quarantine, &meta, None)? {
             return Ok(RemovalOutcome::Restored);
         }
-        remove_quarantined(quarantine)?;
+        remove_ordinary_file(quarantine, identity)?;
         Ok(RemovalOutcome::Removed)
     };
     let outcome = remove().map_err(|err| restore_after_error(source, quarantine, err))?;
@@ -404,6 +404,15 @@ fn restore_after_error(source: &Path, quarantine: &Path, err: EngineError) -> En
             quarantine.display()
         )),
     }
+}
+
+// Ordinary cleanup stages in the source directory. Check the name again
+// after hashing the open file, including when resuming an older journal.
+fn remove_ordinary_file(path: &Path, identity: &FileIdentity) -> Result<(), EngineError> {
+    if !identity.same_file(path, &std::fs::symlink_metadata(path)?) {
+        return Err(checked::changed_quarantine(path));
+    }
+    remove_quarantined(path)
 }
 
 fn remove_quarantined(path: &Path) -> Result<(), EngineError> {
@@ -521,7 +530,9 @@ impl Recovery {
                 Ok(RemovalOutcome::Restored)
             }
             Self::Quarantined if checked.is_some() => Ok(RemovalOutcome::Staged { restore: None }),
-            Self::Quarantined => remove_quarantined(quarantine).map(|()| RemovalOutcome::Removed),
+            Self::Quarantined => {
+                remove_ordinary_file(quarantine, identity).map(|()| RemovalOutcome::Removed)
+            }
             Self::Restore(_) => {
                 restore_source(quarantine, source).map(|()| RemovalOutcome::Restored)
             }
@@ -995,6 +1006,18 @@ mod tests {
         std::fs::write(&source, b"original").expect("write");
         let file = discover(&source);
         std::fs::rename(&source, &quarantine).expect("simulate interrupted rename");
+        let action = recovery_action(&source, &quarantine, &file.identity, None).expect("verify");
+        let original = dir.path().join("saved.bin");
+        std::fs::rename(&quarantine, &original).expect("move verified file");
+        std::fs::write(&quarantine, b"keep").expect("replacement");
+        assert!(
+            action
+                .apply(&source, &quarantine, &file.identity, None)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&quarantine).expect("preserved"), b"keep");
+        std::fs::rename(&quarantine, dir.path().join("kept.bin")).expect("move replacement");
+        std::fs::rename(original, &quarantine).expect("return verified file");
         recover_entry(&source, &quarantine, &file.identity).expect("recover");
         assert!(!source.exists() && !quarantine.exists());
     }
