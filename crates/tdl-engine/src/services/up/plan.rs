@@ -12,7 +12,7 @@ use crate::scheduler::select_upload_part_size;
 use crate::services::file_identity::{FileIdentity, OsIdentity};
 use crate::services::plan::fingerprint;
 use crate::services::{peer_kind_tag, verify_delivery};
-use crate::transfer_lock::{ItemLock, acquire_item_lock, transfer_lock_path};
+use crate::transfer_lock::{ItemLock, ItemLockMode, acquire_item_lock, transfer_lock_path};
 use crate::{CancelToken, EngineError, EngineHandle};
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,6 +147,7 @@ fn hash_idem_path(hasher: &mut Sha256, path: &Path) {
 pub(super) async fn acquire_upload_idem_lock(
     engine: &EngineHandle,
     idem_key: &str,
+    mode: ItemLockMode,
     cancel: &CancelToken,
 ) -> Result<Option<ItemLock>, EngineError> {
     let Some(base) = transfer_lock_path(engine.storage(), engine.config()) else {
@@ -154,7 +155,7 @@ pub(super) async fn acquire_upload_idem_lock(
     };
     let digest = Sha256::digest(idem_key.as_bytes());
     let lock_path = base.with_file_name(format!("tdln.upload.{}.lock", encode_hex_lower(&digest)));
-    acquire_item_lock(&lock_path, cancel).await.map(Some)
+    acquire_item_lock(&lock_path, mode, cancel).await.map(Some)
 }
 
 pub(super) struct PlannedBatch {
@@ -221,7 +222,9 @@ impl PlannedBatch {
         ctx: &UploadBatchCtx<'_>,
         cancel: &CancelToken,
     ) -> Result<(), EngineError> {
-        self._lock = acquire_upload_idem_lock(engine, &self.idem_key, cancel).await?;
+        self._lock =
+            acquire_upload_idem_lock(engine, &self.idem_key, ItemLockMode::Exclusive, cancel)
+                .await?;
         let receipts = read_receipts(engine, ctx, &self.idem_key, &self.files).await?;
         if UploadIdemRecord::matching(receipts, &self.files)? != self.receipt {
             return Err(EngineError::execution_change(serde_json::json!({
@@ -333,7 +336,7 @@ pub(super) async fn plan_batch(
         &batch,
     );
     let lock = if mode == BatchMode::Execute {
-        acquire_upload_idem_lock(engine, &idem_key, cancel).await?
+        acquire_upload_idem_lock(engine, &idem_key, ItemLockMode::Exclusive, cancel).await?
     } else {
         None
     };

@@ -88,12 +88,19 @@ fn open_transfer_lock_file(lock_path: &Path) -> Result<std::fs::File, EngineErro
     Ok(tdl_storage::open_secure_rw(lock_path)?)
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ItemLockMode {
+    Exclusive,
+    Shared,
+}
+
 /// A short-lived lock for one destination or upload batch. Unlike the global
 /// and account locks, these would otherwise grow with every transferred file.
 #[derive(Debug)]
 pub(crate) struct ItemLock {
     file: std::fs::File,
     path: PathBuf,
+    mode: ItemLockMode,
 }
 
 fn is_current_lock(file: &std::fs::File, path: &Path) -> std::io::Result<bool> {
@@ -127,6 +134,13 @@ fn is_current_lock(file: &std::fs::File, path: &Path) -> std::io::Result<bool> {
 
 impl Drop for ItemLock {
     fn drop(&mut self) {
+        // Only the last reader can retire the name. If another holder wins
+        // the race after unlock, it takes responsibility for cleanup.
+        if matches!(self.mode, ItemLockMode::Shared)
+            && (self.file.unlock().is_err() || self.file.try_lock().is_err())
+        {
+            return;
+        }
         // Unlink under the exclusive lock. A process that opened the old
         // file must verify its identity after locking, before doing any work.
         if cfg!(any(unix, windows))
@@ -139,11 +153,20 @@ impl Drop for ItemLock {
     }
 }
 
-fn try_lock_item_file(path: &Path, file: std::fs::File) -> Result<Option<ItemLock>, EngineError> {
-    match file.try_lock() {
+fn try_lock_item_file(
+    path: &Path,
+    file: std::fs::File,
+    mode: ItemLockMode,
+) -> Result<Option<ItemLock>, EngineError> {
+    let result = match mode {
+        ItemLockMode::Exclusive => file.try_lock(),
+        ItemLockMode::Shared => file.try_lock_shared(),
+    };
+    match result {
         Ok(()) if is_current_lock(&file, path)? => Ok(Some(ItemLock {
             file,
             path: path.to_owned(),
+            mode,
         })),
         Ok(()) | Err(std::fs::TryLockError::WouldBlock) => Ok(None),
         Err(err) => Err(EngineError::from_io_with_path(
@@ -154,10 +177,21 @@ fn try_lock_item_file(path: &Path, file: std::fs::File) -> Result<Option<ItemLoc
 }
 
 pub(crate) fn try_item_lock(path: &Path) -> Result<Option<ItemLock>, EngineError> {
+    try_item_lock_as(path, ItemLockMode::Exclusive)
+}
+
+fn try_item_lock_as(path: &Path, mode: ItemLockMode) -> Result<Option<ItemLock>, EngineError> {
+    let attempt = || {
+        // A previous owner can unlink between open and path verification.
+        let Some(file) = tdl_storage::try_open_secure_rw(path)? else {
+            return Ok(None);
+        };
+        try_lock_item_file(path, file, mode)
+    };
     #[cfg(windows)]
-    return retry_pending_delete(|| try_item_lock_once(path));
+    return retry_pending_delete(attempt);
     #[cfg(not(windows))]
-    try_item_lock_once(path)
+    attempt()
 }
 
 // Windows can refuse a new open until the last handle to the previous lock
@@ -177,16 +211,9 @@ fn retry_pending_delete<T>(
     attempt()
 }
 
-fn try_item_lock_once(path: &Path) -> Result<Option<ItemLock>, EngineError> {
-    // A previous owner can unlink between open and path verification.
-    let Some(file) = tdl_storage::try_open_secure_rw(path)? else {
-        return Ok(None);
-    };
-    try_lock_item_file(path, file)
-}
-
 pub(crate) async fn acquire_item_lock(
     path: &Path,
+    mode: ItemLockMode,
     cancel: &CancelToken,
 ) -> Result<ItemLock, EngineError> {
     loop {
@@ -194,7 +221,7 @@ pub(crate) async fn acquire_item_lock(
             return Err(EngineError::Canceled);
         }
         let name = path.to_owned();
-        if let Some(guard) = tokio::task::spawn_blocking(move || try_item_lock(&name))
+        if let Some(guard) = tokio::task::spawn_blocking(move || try_item_lock_as(&name, mode))
             .await
             .map_err(|e| EngineError::Io(format!("item lock task panicked: {e}")))??
         {
@@ -307,7 +334,11 @@ mod tests {
         let stale = open_transfer_lock_file(&path).expect("open waiter");
         drop(first);
         let second = try_item_lock(&path).expect("reopen").expect("second");
-        assert!(try_lock_item_file(&path, stale).expect("stale").is_none());
+        assert!(
+            try_lock_item_file(&path, stale, ItemLockMode::Exclusive)
+                .expect("stale")
+                .is_none()
+        );
         assert!(try_item_lock(&path).expect("third").is_none());
         drop(second);
         assert!(!path.exists());
@@ -339,6 +370,23 @@ mod tests {
                 });
             }
         });
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn shared_item_lock_stays_named_until_the_last_reader_leaves() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("album.lock");
+        let read = || {
+            try_item_lock_as(&path, ItemLockMode::Shared)
+                .expect("open")
+                .expect("shared lock")
+        };
+        let first = read();
+        let second = read();
+        drop(first);
+        assert!(try_item_lock(&path).expect("exclusive lock").is_none());
+        drop(second);
         assert!(!path.exists());
     }
 

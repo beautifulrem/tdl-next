@@ -17,6 +17,7 @@ use crate::error::EngineError;
 use crate::services::file_identity::FileIdentity;
 use crate::services::plan::{PlanReceipt, TransferPlan, fingerprint};
 use crate::services::{ExtensionFilter, html, resolve_peer_str};
+use crate::transfer_lock::ItemLockMode;
 use delivery::upload_and_send_batch;
 use discover::{
     PreparedUploadItem, UploadKind, collect_upload_files, group_upload_batches, prepare_upload_item,
@@ -148,6 +149,20 @@ pub(crate) async fn submit_upload(
     if let Some(expected) = &opts.expected_plan {
         expected.check_upload_allowed()?;
     }
+    let target_peer = resolve_peer_str(engine, opts.chat.as_deref().unwrap_or(""), &cancel).await?;
+    let delivery = DeliveryScope::new(engine, &target_peer, topic_id);
+    // An album may include a file another run sends on its own. Coordinate
+    // before reading cleanup journals, through the final receipt and removal.
+    let _album_lock = if preview.is_none() {
+        let access = if opts.group {
+            ItemLockMode::Exclusive
+        } else {
+            ItemLockMode::Shared
+        };
+        plan::acquire_upload_idem_lock(engine, &delivery.destination, access, &cancel).await?
+    } else {
+        None
+    };
     let pending = pending_sources(engine, mode == BatchMode::Execute, &cancel).await?;
 
     let paths_for_scan = opts.paths;
@@ -161,7 +176,6 @@ pub(crate) async fn submit_upload(
         ));
     }
 
-    let target_peer = resolve_peer_str(engine, opts.chat.as_deref().unwrap_or(""), &cancel).await?;
     let raw_caption = opts.caption.as_deref().unwrap_or("");
     let (caption, caption_entities) = if !raw_caption.trim().is_empty() {
         html::parse_telegram_html(raw_caption)?
@@ -173,7 +187,6 @@ pub(crate) async fn submit_upload(
         return Err(EngineError::Canceled);
     }
     let photo = opts.photo;
-    let delivery = DeliveryScope::new(engine, &target_peer, topic_id);
     let token = cancel.clone();
     let (prepared, delivery) = tokio::task::spawn_blocking(move || {
         let mut items = discovered
@@ -258,13 +271,6 @@ async fn run_batches(
     cancel: &CancelToken,
 ) -> Result<UploadSummary, EngineError> {
     let regroup = items.iter().any(|item| item.cleanup_pending);
-    // Restarts and regrouped retries use different batch keys. Serialize
-    // them for this destination before reading either key, through delivery.
-    let _album_lock = if preview.is_none() && batch_ctx.group && (regroup || batch_ctx.restart) {
-        plan::acquire_upload_idem_lock(engine, &batch_ctx.delivery.destination, cancel).await?
-    } else {
-        None
-    };
     // A held member still needs its thumbnail even if it leaves the batch.
     let mut thumbs = if batch_ctx.remove {
         ThumbRefs::from_items(&items)

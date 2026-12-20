@@ -10,7 +10,7 @@ use tdl_core::{SafePath, TransferId, validate_path_segment};
 
 use crate::CancelToken;
 use crate::error::EngineError;
-use crate::transfer_lock::{ItemLock, acquire_item_lock, try_item_lock};
+use crate::transfer_lock::{ItemLock, ItemLockMode, acquire_item_lock, try_item_lock};
 
 pub use writer::BoundedDiskWriter;
 pub(crate) use writer::StagingOpenMode;
@@ -261,7 +261,12 @@ pub(crate) async fn acquire_destination_lock(
     final_path: &Path,
     cancel: &CancelToken,
 ) -> Result<ItemLock, EngineError> {
-    acquire_item_lock(&destination_lock_path(final_path), cancel).await
+    acquire_item_lock(
+        &destination_lock_path(final_path),
+        ItemLockMode::Exclusive,
+        cancel,
+    )
+    .await
 }
 
 pub(crate) fn try_acquire_destination_lock(

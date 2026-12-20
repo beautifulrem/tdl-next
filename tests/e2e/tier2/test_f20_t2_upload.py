@@ -383,19 +383,48 @@ def test_retry_recognizes_filtered_deliveries_when_grouping_changes(
         )
 
 
-def test_regrouped_retry_waits_for_an_album_restart(runner: TdlRunner) -> None:
+@pytest.mark.parametrize("singleton", [False, True])
+def test_regrouped_retry_waits_for_an_album_restart(
+    runner: TdlRunner, singleton: bool
+) -> None:
     with authenticated_cluster(runner) as (cluster, env):
         _, _, _, held = _interrupt_album(runner, env, "album")
-        write_media_file(held.with_name("c.bin"), 4096, seed=45)
+        for i in range(10 if singleton else 1):
+            write_media_file(held.with_name(f"c{i}.bin"), 4096, seed=i)
         args = ["up", "-p", "album", "--group", "--json"]
+        # The trailing singleton joins the album only after filtering the held file.
+        target = ["up", "-p", "album/c9.bin", "--json"] if singleton else args
+        rpc = "upload.saveFilePart" if singleton else "messages.uploadMedia"
         cluster.clear_audit()
-        cluster.faults.inject_stall("messages.uploadMedia", stall_seconds=1, times=1)
-        restart = runner.spawn([*args, "--restart"], env=env)
-        assert wait_for_cluster_rpc(cluster, "messages.uploadMedia")
+        cluster.faults.inject_stall(rpc, stall_seconds=1, times=1)
+        restart = runner.spawn([*target, "--restart"], env=env)
+        assert wait_for_cluster_rpc(cluster, rpc)
         retry = runner.run(args, env=env)
         runner.collect(restart).assert_ok()
         assert retry.assert_ok().json()["skipped_idempotent"] == 2
-        assert len(cluster.state.sent_media) == 2
+        assert len(cluster.state.sent_media) == (3 if singleton else 2)
+
+
+def test_album_reads_cleanup_left_by_a_concurrent_upload(runner: TdlRunner) -> None:
+    with authenticated_cluster(runner) as (cluster, env):
+        root = runner.sandbox.workdir
+        for i, name in enumerate(("a.bin", "b.bin", "c.bin")):
+            write_media_file(root / name, 4096, seed=i)
+        args = ["up", "-p", "b.bin", "--group", "--json"]
+        initial = [*args, "-p", "a.bin", "--rm"]
+        saved = root / "plan.json"
+        saved.write_text(
+            runner.run([*initial, "--dry-run", "--plan"], env=env, check=True).stdout
+        )
+        cluster.faults.inject_stall("messages.uploadMedia", stall_seconds=1, times=1)
+        first = runner.spawn([*initial, "--expect-plan", str(saved)], env=env)
+        assert wait_for_cluster_rpc(cluster, "messages.uploadMedia")
+        # Losing the first file interrupts cleanup after the album is delivered.
+        (root / "a.bin").unlink()
+        retry = runner.run([*args, "-p", "c.bin"], env=env, check=True).json()
+        runner.collect(first).assert_exit(1)
+        assert [item["source_path"] for item in retry["uploaded"]] == ["c.bin"]
+        assert retry["skipped_idempotent"] == 1 and (root / "b.bin").exists()
 
 
 def test_changed_album_cannot_resend_a_member_awaiting_cleanup(
