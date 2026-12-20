@@ -79,9 +79,11 @@ impl UploadIdemRecord {
                 .iter()
                 .zip(batch)
                 .all(|(id, i)| id.sha256.is_some() && id.sha256 == i.file.identity.sha256)
-            && self.thumb_digests.iter().copied().eq(batch
+            && self
+                .thumb_digests
                 .iter()
-                .map(|i| i.thumb.as_ref().and_then(|t| t.identity.sha256)))
+                .copied()
+                .eq(batch.iter().map(PreparedUploadItem::thumb_digest))
     }
 }
 
@@ -241,8 +243,30 @@ impl PlannedBatch {
     }
 }
 
-// Bind idempotency, removals and wire bytes in one read. Only an execution
-// needs the per-part checks. Text previews and inventories can skip fresh inputs.
+impl PreparedUploadItem {
+    pub(super) fn thumb_digest(&self) -> Option<[u8; 32]> {
+        self.thumb.as_ref().and_then(|thumb| thumb.identity.sha256)
+    }
+
+    // Only execution needs per-part checks. A preview can reuse the hashes
+    // computed while checking for a pending delivery.
+    pub(super) fn fingerprint(
+        &mut self,
+        cancel: &CancelToken,
+        part_size: Option<i32>,
+    ) -> Result<(), EngineError> {
+        for file in std::iter::once(&mut self.file).chain(self.thumb.iter_mut()) {
+            if file.identity.sha256.is_none() || part_size.is_some() {
+                let part = part_size.map(|size| select_upload_part_size(size, file.identity.size));
+                file.checks = file
+                    .identity
+                    .fingerprint(&file.canon_path, Some(cancel), part)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 async fn fingerprint_batch(
     mut batch: Vec<PreparedUploadItem>,
     part_size: Option<i32>,
@@ -250,12 +274,7 @@ async fn fingerprint_batch(
 ) -> Result<Vec<PreparedUploadItem>, EngineError> {
     tokio::task::spawn_blocking(move || {
         for item in &mut batch {
-            for file in std::iter::once(&mut item.file).chain(item.thumb.iter_mut()) {
-                let part = part_size.map(|size| select_upload_part_size(size, file.identity.size));
-                file.checks = file
-                    .identity
-                    .fingerprint(&file.canon_path, Some(&cancel), part)?;
-            }
+            item.fingerprint(&cancel, part_size)?;
         }
         Ok(batch)
     })

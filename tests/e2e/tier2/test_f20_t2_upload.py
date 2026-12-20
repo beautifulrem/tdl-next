@@ -94,38 +94,39 @@ def test_checked_removal_checks_all_volumes_before_upload(
         assert not any(rpc.startswith("upload.") for rpc in cluster.state.rpc_names)
 
 
+def _interrupt_album(runner: TdlRunner, env: dict[str, str], name: str):
+    sandbox = runner.sandbox
+    directory = sandbox.workdir / name
+    first, _ = write_media_file(directory / "a.bin", 8192, seed=31)
+    second, _ = write_media_file(directory / "b.bin", 8192, seed=32)
+    args = ["up", "-p", name, "--group", "--rm", "--json"]
+    saved = sandbox.workdir / f"{name}.json"
+    preview = [*args, "--dry-run", "--plan"]
+    saved.write_text(runner.run(preview, env=env, check=True).stdout)
+    checked = [*args, "--expect-plan", str(saved), "--json-errors"]
+    with closing(sqlite3.connect(tdln_db(sandbox))) as db:
+        db.execute(
+            "CREATE TRIGGER interrupt_cleanup BEFORE DELETE ON app_metadata "
+            "WHEN OLD.key GLOB 'upload_rm_recovery:checked:*' "
+            "BEGIN SELECT RAISE(ABORT, 'interrupted cleanup'); END"
+        )
+        summary = runner.run(checked, env=env).assert_exit(5).json()
+        db.execute("DROP TRIGGER interrupt_cleanup")
+    assert summary["partial"] and len(summary["outcomes"]) == 2
+    assert summary["removed_files"] == [str(first.relative_to(sandbox.workdir))]
+    assert not first.exists() and second.exists()
+    return preview, checked, saved, second
+
+
 @pytest.mark.parametrize("state", ["source", "quarantine", "replacement"])
 def test_checked_cleanup_recovery_is_scoped_and_never_resends(
     runner: TdlRunner, sandbox: Sandbox, state: str
 ) -> None:
     with authenticated_cluster(runner) as (cluster, env):
-
-        def interrupt(name: str):
-            directory = sandbox.workdir / name
-            first, _ = write_media_file(directory / "a.bin", 8192, seed=31)
-            second, _ = write_media_file(directory / "b.bin", 8192, seed=32)
-            args = ["up", "-p", name, "--group", "--rm", "--json"]
-            saved = sandbox.workdir / f"{name}.json"
-            preview = [*args, "--dry-run", "--plan"]
-            saved.write_text(runner.run(preview, env=env, check=True).stdout)
-            checked = [*args, "--expect-plan", str(saved), "--json-errors"]
-            interrupted = runner.run(checked, env=env).assert_exit(5)
-            summary = interrupted.json()
-            assert summary["partial"] and len(summary["outcomes"]) == 2
-            assert summary["removed_files"] == [str(first.relative_to(sandbox.workdir))]
-            assert not first.exists() and second.exists()
-            return preview, checked, saved, second
-
+        preview, checked, saved, second = _interrupt_album(runner, env, "album")
+        _, other, _, preserved = _interrupt_album(runner, env, "other")
+        assert len(cluster.state.sent_media) == 2
         with closing(sqlite3.connect(tdln_db(sandbox))) as conn:
-            conn.execute(
-                "CREATE TRIGGER interrupt_cleanup BEFORE DELETE ON app_metadata "
-                "WHEN OLD.key GLOB 'upload_rm_recovery:checked:*' "
-                "BEGIN SELECT RAISE(ABORT, 'interrupted cleanup'); END"
-            )
-            preview, checked, saved, second = interrupt("album")
-            _, other, _, preserved = interrupt("other")
-            assert len(cluster.state.sent_media) == 2
-            conn.execute("DROP TRIGGER interrupt_cleanup")
             journals = "SELECT value_json FROM app_metadata WHERE key GLOB 'upload_rm_recovery:checked:*'"
             input_dir = second.parent
             if state == "quarantine":
@@ -231,6 +232,38 @@ def test_checked_cleanup_recovery_is_scoped_and_never_resends(
                 for (raw,) in conn.execute(journals)
             ]
             assert remaining == [preserved.parent.resolve()] * 2
+
+
+@pytest.mark.parametrize("change", ["replace", "shared"])
+def test_pending_delivery_tracks_the_uploaded_thumbnail(
+    runner: TdlRunner, sandbox: Sandbox, change: str
+) -> None:
+    folder = sandbox.workdir / "album"
+    folder.mkdir()
+    thumb = folder / "b.thumb"
+    thumb.write_bytes(bytes.fromhex("ffd8ffe00010ffd9"))
+    args = ["up", "-p", str(folder), "--group", "--json"]
+    with authenticated_cluster(runner) as (cluster, env):
+        _, _, _, held = _interrupt_album(runner, env, folder.name)
+        assert runner.run(args, env=env, check=True).json()["skipped_idempotent"] == 1
+        if change == "replace":
+            stat = thumb.stat()
+            thumb.write_bytes(bytes.fromhex("ffd8ffe00011ffd9"))
+            os.utime(thumb, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+            expected = held
+        else:
+            expected, _ = write_media_file(folder / "b.dat", 4096, seed=5)
+            args.extend(["-c", "me", "--rm"])
+        plan = runner.run([*args, "--dry-run"], env=env, check=True).json()
+        assert [item["source_path"] for item in plan["dry_run_items"]] == [
+            str(expected)
+        ]
+        sent = runner.run(args, env=env, check=True).json()
+        assert [item["source_path"] for item in sent["uploaded"]] == [str(expected)]
+        assert sent["removed_files"] == plan["would_remove_files"]
+        assert held.exists() and thumb.exists() == (change == "replace")
+        assert runner.run(args, env=env, check=True).json()["skipped_idempotent"] == 1
+        assert len(cluster.state.sent_media) == 2
 
 
 def test_checked_cleanup_requires_durable_verification_before_unlink(

@@ -20,7 +20,7 @@ const JOURNAL_PREFIX: &str = "upload_rm_recovery:";
 // those readers, so they preserve the record and suppress duplicate sends.
 const PRIVATE_QUARANTINE: &str = "\0tdln-private-v1:";
 
-pub(super) type PendingSource = (PathBuf, FileIdentity, Option<String>);
+type PendingSource = (PathBuf, Journal);
 
 pub(super) struct DeliveryScope {
     destination: String,
@@ -58,32 +58,30 @@ impl DeliveryScope {
             return Ok(items);
         }
         let mut pending = HashMap::<_, Vec<_>>::new();
-        for (path, identity, target) in entries {
-            if target.as_ref().is_none_or(|t| *t == self.destination) {
-                pending
-                    .entry(path)
-                    .or_default()
-                    .push((identity, target.is_some()));
+        for (path, record) in entries {
+            if record
+                .destination
+                .as_ref()
+                .is_none_or(|t| *t == self.destination)
+            {
+                pending.entry(path).or_default().push(record);
             }
         }
         let mut eligible = Vec::new();
         for mut item in items {
-            let file = &mut item.file;
-            if let Some(records) = pending.get(&file.canon_path) {
-                file.identity
-                    .fingerprint(&file.canon_path, Some(cancel), None)?;
+            if let Some(records) = pending.get(&item.file.canon_path) {
+                item.fingerprint(cancel, None)?;
+                let mut matching = records.iter().filter(|r| r.identity == item.file.identity);
                 // Unresolved ordinary journals have no recorded destination.
-                if records.contains(&(file.identity, false)) {
+                if matching.clone().any(|r| r.destination.is_none()) {
                     return Err(EngineError::InvalidInput(
                         "a previous upload was delivered but source cleanup is pending. Resolve the cleanup error or use --restart to resend".into()
                     ));
                 }
-                if records.contains(&(file.identity, true)) {
-                    if let Some(thumb) = &mut item.thumb {
-                        thumb
-                            .identity
-                            .fingerprint(&thumb.canon_path, Some(cancel), None)?;
-                    }
+                // A sent sidecar may already be gone after shared --rm.
+                // Never suppress a new or modified thumbnail.
+                let thumb = item.thumb_digest();
+                if matching.any(|r| thumb.is_none() || r.thumb_digest == thumb) {
                     self.skipped.push(item);
                     continue;
                 }
@@ -95,13 +93,15 @@ impl DeliveryScope {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-struct Journal {
+pub(super) struct Journal {
     source: String,
     /// For receipts only. Filesystem operations always use the canonical source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     display_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     destination: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    thumb_digest: Option<[u8; 32]>,
     quarantine: String,
     identity: FileIdentity,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -174,18 +174,20 @@ pub(super) async fn pending_sources(
         let recovered = async {
             let journal = Journal::parse(&key, &raw)?;
             let source = decode_path(&journal.source)?;
-            if journal.identity.sha256.is_some() {
-                candidate = Some((source.clone(), journal.identity, journal.destination));
+            let identity = journal.identity;
+            let quarantine = recover.then(|| decode_path(&journal.quarantine));
+            if identity.sha256.is_some() {
+                candidate = Some((source.clone(), journal));
             }
-            if !recover {
+            let Some(quarantine) = quarantine else {
                 return Ok(());
-            }
-            let quarantine = decode_path(&journal.quarantine)?;
-            tokio::task::spawn_blocking(move || {
-                recover_entry(&source, &quarantine, &journal.identity)
-            })
-            .await
-            .map_err(|e| EngineError::Io(format!("upload removal recovery task panicked: {e}")))?
+            };
+            let quarantine = quarantine?;
+            tokio::task::spawn_blocking(move || recover_entry(&source, &quarantine, &identity))
+                .await
+                .map_err(|e| {
+                    EngineError::Io(format!("upload removal recovery task panicked: {e}"))
+                })?
         }
         .await;
         match recovered {
@@ -207,6 +209,7 @@ pub(super) struct Removal<'a> {
     pub(super) source: &'a Path,
     pub(super) display_path: &'a Path,
     pub(super) identity: FileIdentity,
+    pub(super) thumb_digest: Option<[u8; 32]>,
 }
 
 pub(super) async fn remove_batch(
@@ -240,6 +243,7 @@ pub(super) async fn remove_batch(
             source: encode_path(file.source),
             display_path: prefix.map(|_| file.display_path.display().to_string()),
             destination: prefix.map(|_| ctx.delivery.destination.clone()),
+            thumb_digest: prefix.and(file.thumb_digest),
             quarantine: match prefix {
                 Some(_) => format!("{PRIVATE_QUARANTINE}{}", encode_path(&quarantine)),
                 None => encode_path(&quarantine),

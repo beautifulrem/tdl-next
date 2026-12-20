@@ -208,10 +208,7 @@ pub(super) async fn upload_and_send_batch(
         completed: false,
         sent_message_ids: Vec::new(),
         source_identities: batch.iter().map(|item| item.file.identity).collect(),
-        thumb_digests: batch
-            .iter()
-            .map(|i| i.thumb.as_ref().and_then(|t| t.identity.sha256))
-            .collect(),
+        thumb_digests: batch.iter().map(PreparedUploadItem::thumb_digest).collect(),
     };
     let previous = engine.storage().get_app_metadata(idem_key).await?;
     let pending = serde_json::to_string(&record).map_err(|e| EngineError::Io(e.to_string()))?;
