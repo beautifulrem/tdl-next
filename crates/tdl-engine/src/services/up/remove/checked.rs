@@ -1,8 +1,8 @@
 //! Resume an interrupted, confirmed removal without scanning a new upload batch.
 
 use super::{
-    CheckedRemoval, JOURNAL_PREFIX, Journal, Recovery, RemovalOutcome, acquire_lock,
-    entry_metadata, occupied_source, private_entry, recovery_action, restore_into, verified_parent,
+    JOURNAL_PREFIX, Journal, Recovery, RemovalOutcome, acquire_lock, entry_metadata,
+    occupied_source, private_entry, recovery_action, restore_into, verified_parent,
 };
 use crate::services::file_identity::FileIdentity;
 use crate::services::plan::fingerprint;
@@ -387,10 +387,8 @@ impl Entry {
             &self.source,
             &private_entry(&self.quarantine)?,
             &self.journal.identity,
-            Some(CheckedRemoval {
-                cancel: cancel.clone(),
-                parent: self.journal.source_parent,
-            }),
+            self.journal.source_parent,
+            Some(cancel),
         )?;
         if matches!(result, RemovalOutcome::Staged { .. }) != removed.is_some() {
             return Err(removal_changed(&self.source));

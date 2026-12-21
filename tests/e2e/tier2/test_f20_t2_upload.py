@@ -998,6 +998,43 @@ def test_checked_cleanup_requires_durable_verification_before_unlink(
         assert len(cluster.state.sent_media) == 1
 
 
+def test_ordinary_recovery_waits_for_the_original_source_directory(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    folder = sandbox.workdir / "original"
+    source, _ = write_media_file(folder / "a.bin", 4096, seed=36)
+    other, _ = write_media_file(sandbox.workdir / "other.bin", 4096, seed=37)
+    with (
+        authenticated_cluster(runner) as (cluster, env),
+        closing(sqlite3.connect(tdln_db(sandbox))) as db,
+    ):
+        db.execute(
+            "CREATE TRIGGER interrupt BEFORE DELETE ON app_metadata "
+            "WHEN OLD.key GLOB 'upload_rm_recovery:*' "
+            "BEGIN SELECT RAISE(ABORT, 'interrupted cleanup'); END"
+        )
+        runner.run(["up", "-p", str(source), "--rm"], env=env).assert_exit(5)
+        db.execute("DROP TRIGGER interrupt")
+        query = (
+            "SELECT value_json FROM app_metadata WHERE key GLOB 'upload_rm_recovery:*'"
+        )
+        (raw,) = db.execute(query).fetchone()
+        staged = Path(json.loads(raw)["quarantine"])
+        staged.write_bytes(b"replacement")
+        moved = folder.rename(folder.with_name("moved"))
+        folder.mkdir()
+        retry = ["up", "-p", str(other)]
+        runner.run(retry, env=env, check=True)
+        assert not source.exists() and staged.read_bytes() == b"replacement"
+        assert db.execute(query).fetchone()
+        folder.rmdir()
+        moved.rename(folder)
+        runner.run(retry, env=env, check=True)
+        assert source.read_bytes() == b"replacement" and not staged.exists()
+        assert not db.execute(query).fetchone()
+        assert len(cluster.state.sent_media) == 2
+
+
 @pytest.mark.parametrize("prior_receipt", [False, True])
 @pytest.mark.parametrize("blocked", [False, True])
 def test_partial_album_cleanup_cannot_resend_the_remaining_file(

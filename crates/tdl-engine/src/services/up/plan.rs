@@ -306,10 +306,10 @@ impl PreparedUploadItem {
         &mut self,
         cancel: &CancelToken,
         part_size: Option<i32>,
-        checked_removal: bool,
+        pin_parent: bool,
     ) -> Result<(), EngineError> {
         for file in std::iter::once(&mut self.file).chain(self.thumb.iter_mut()) {
-            if checked_removal {
+            if pin_parent {
                 let dir = super::remove::restore_parent(&file.canon_path)?;
                 file.removal_parent = Some(OsIdentity::directory(&dir)?);
             }
@@ -333,12 +333,12 @@ async fn inspect_batch(
     cancel: CancelToken,
 ) -> Result<(Vec<PreparedUploadItem>, Option<UploadIdemRecord>), EngineError> {
     let part_size = matches!(mode, BatchMode::Execute | BatchMode::Preflight).then_some(part_size);
-    let checked_removal = ctx.remove && mode.checked();
+    let pin_parent = ctx.remove && mode != BatchMode::Preview;
     let defer = mode.probing(ctx) && !ctx.group;
     tokio::task::spawn_blocking(move || {
         let inspected = batch
             .iter_mut()
-            .try_for_each(|item| item.fingerprint(&cancel, part_size, checked_removal));
+            .try_for_each(|item| item.fingerprint(&cancel, part_size, pin_parent));
         // A concurrent cleanup can remove a later file after discovery.
         // Reserve the candidate intact. Only its locked execution may
         // decide to send, skip or remove it after checking the bytes.
