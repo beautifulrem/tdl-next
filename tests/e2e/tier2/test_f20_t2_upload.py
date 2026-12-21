@@ -1112,8 +1112,9 @@ def test_missing_legacy_removal_requires_an_explicit_plan(runner: TdlRunner) -> 
             assert path.read_bytes() == b"keep" and db.execute(_REMOVALS).fetchone()
             if path == source:
                 path.unlink()
-        blocked = runner.run([*preview, "--plan"], env=env).assert_exit(5)
-        assert str(staged) in json.loads(blocked.stderr.splitlines()[-1])["message"]
+        restore = runner.run([*preview, "--plan"], env=env, check=True).json()
+        assert restore["restorations"] == {str(staged): str(source)}
+        assert restore["dry_run_count"] == restore["would_remove_count"] == 0
         preserved = staged.rename(root / "preserved.bin")
         done = runner.run(checked, env=env, check=True).json()
         assert done["partial"] and done["unconfirmed_removals"] == [str(source)]
@@ -1121,6 +1122,83 @@ def test_missing_legacy_removal_requires_an_explicit_plan(runner: TdlRunner) -> 
         runner.run(checked, env=env).assert_exit(1)
         assert preserved.read_bytes() == b"keep"
         assert len(cluster.state.sent_media) == 1
+
+
+def test_legacy_replacement_is_restored_only_as_reviewed(runner: TdlRunner) -> None:
+    root = runner.sandbox.workdir
+    source, _ = write_media_file(root / "original/a.bin", 4096, seed=36)
+    with (
+        authenticated_cluster(runner) as (cluster, env),
+        closing(sqlite3.connect(tdln_db(runner.sandbox))) as db,
+    ):
+        staged, _ = _legacy_removal(runner, env, db, source)
+        staged.write_bytes(b"replacement")
+        args = ["up", "--rm", "--json", "--json-errors", "-p", str(source)]
+        preview = [*args, "--dry-run", "--plan"]
+        saved = root / "plan.json"
+        checked = [*args, "--expect-plan", str(saved)]
+        saved.write_text(runner.run(preview, env=env, check=True).stdout)
+        times = staged.stat()
+        staged.write_bytes(b"other bytes")
+        os.utime(staged, ns=(times.st_atime_ns, times.st_mtime_ns))
+        changed = runner.run(checked, env=env).assert_exit(1)
+        assert json.loads(changed.stderr.splitlines()[-1])["code"] == "plan_changed"
+        assert not source.exists() and staged.read_bytes() == b"other bytes"
+        saved.write_text(runner.run(preview, env=env, check=True).stdout)
+        source.write_bytes(b"occupied")
+        runner.run(checked, env=env).assert_exit(1)
+        assert source.read_bytes() == b"occupied" and db.execute(_REMOVALS).fetchone()
+        source.unlink()
+        db.execute(
+            "CREATE TRIGGER block_intent BEFORE UPDATE ON app_metadata "
+            "WHEN OLD.key GLOB 'upload_rm_recovery:*' "
+            "BEGIN SELECT RAISE(ABORT, 'intent failed'); END"
+        )
+        runner.run(checked, env=env).assert_exit(5)
+        db.execute("DROP TRIGGER block_intent")
+        assert staged.read_bytes() == b"other bytes" and not source.exists()
+        done = runner.run(checked, env=env, check=True).json()
+        assert done["restorations"] == {str(staged): str(source)}
+        assert not done["uploaded"] and not done["removed_files"]
+        assert source.read_bytes() == b"other bytes" and not staged.exists()
+        assert not db.execute(_REMOVALS).fetchone()
+        assert len(cluster.state.sent_media) == 1
+
+
+def test_legacy_replacement_survives_failed_acknowledgement(runner: TdlRunner) -> None:
+    root = runner.sandbox.workdir
+    source, _ = write_media_file(root / "original/a.bin", 4096, seed=36)
+    with (
+        authenticated_cluster(runner) as (cluster, env),
+        closing(sqlite3.connect(tdln_db(runner.sandbox))) as db,
+    ):
+        staged, _ = _legacy_removal(runner, env, db, source)
+        staged.write_bytes(b"replacement")
+        args = ["up", "--rm", "--json", "--json-errors", "-p", str(source)]
+        saved = root / "plan.json"
+        preview = runner.run([*args, "--dry-run", "--plan"], env=env, check=True)
+        saved.write_text(preview.stdout)
+        db.execute(
+            "CREATE TRIGGER stop_restore BEFORE DELETE ON app_metadata "
+            "WHEN OLD.key GLOB 'upload_rm_recovery:*' "
+            "BEGIN SELECT RAISE(ABORT, 'lost acknowledgement'); END"
+        )
+        checked = [*args, "--expect-plan", str(saved)]
+        done = runner.run(checked, env=env).assert_exit(5).json()
+        db.execute("DROP TRIGGER stop_restore")
+        assert (
+            done["partial"] and done["restorations"] == preview.json()["restorations"]
+        )
+        assert source.read_bytes() == b"replacement" and not staged.exists()
+        assert json.loads(db.execute(_REMOVALS).fetchone()[0])["restoring"]
+        runner.run(checked, env=env).assert_exit(1)
+        other, _ = write_media_file(root / "other.bin", 4096, seed=37)
+        runner.run(["up", "-p", str(other)], env=env, check=True)
+        assert (
+            source.read_bytes() == b"replacement"
+            and not db.execute(_REMOVALS).fetchone()
+        )
+        assert len(cluster.state.sent_media) == 2
 
 
 @pytest.mark.parametrize(

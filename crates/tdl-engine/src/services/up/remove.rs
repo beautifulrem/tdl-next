@@ -1,4 +1,5 @@
 pub(super) mod checked;
+mod legacy;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -161,6 +162,12 @@ impl Journal {
         Ok((decode_path(&journal.source)?, journal))
     }
 
+    fn protect_quarantine(&mut self) {
+        if !self.quarantine.starts_with(PRIVATE_QUARANTINE) {
+            self.quarantine.insert_str(0, PRIVATE_QUARANTINE);
+        }
+    }
+
     fn ordinary_quarantine(&self) -> Result<PathBuf, EngineError> {
         let path = self
             .quarantine
@@ -234,6 +241,11 @@ impl Journal {
     ) -> Result<bool, EngineError> {
         let quarantine = self.ordinary_quarantine()?;
         let identity = self.identity;
+        if let Some(replacement) = self.restoring {
+            self.restore_legacy(source, quarantine, replacement, cancel)
+                .await?;
+            return Ok(true);
+        }
         if quarantine.parent() == source.parent() {
             let previous = self.source_parent;
             if previous.is_none() {
@@ -249,9 +261,7 @@ impl Journal {
             // Older clients discard records if both names are gone.
             let tagged = self.quarantine.starts_with(PRIVATE_QUARANTINE);
             if identity.sha256.is_some() && (!tagged || previous != self.source_parent) {
-                if !tagged {
-                    self.quarantine.insert_str(0, PRIVATE_QUARANTINE);
-                }
+                self.protect_quarantine();
                 self.save(engine, key).await?;
             }
         }

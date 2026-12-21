@@ -1,10 +1,11 @@
 //! Resume an interrupted, confirmed removal without scanning a new upload batch.
 
+use super::legacy::LegacyCleanup;
 use super::{
     JOURNAL_PREFIX, Journal, Recovery, RemovalOutcome, acquire_lock, entry_metadata,
     occupied_source, private_entry, recovery_action, restore_into, verified_parent,
 };
-use crate::services::file_identity::{FileIdentity, OsIdentity};
+use crate::services::file_identity::FileIdentity;
 use crate::services::plan::fingerprint;
 use crate::services::up::{BatchMode, UploadOptions, UploadPreview, UploadRecovery, UploadSummary};
 use crate::{CancelToken, EngineError, EngineHandle};
@@ -221,7 +222,7 @@ impl Journal {
 
 // A successful rename leaves only the source. The no-replace fallback can
 // also leave both names if interrupted between hard_link and remove_file.
-fn restored_source(
+pub(super) fn restored_source(
     identity: FileIdentity,
     source: &Path,
     quarantine: &Path,
@@ -439,60 +440,6 @@ impl Entry {
     }
 }
 
-fn missing_source(paths: &[PathBuf]) -> Option<PathBuf> {
-    let [input] = paths else {
-        return None;
-    };
-    if crate::disk::strip_trailing_for_lstat(input).as_os_str() != input.as_os_str()
-        || !matches!(entry_metadata(input), Ok(None))
-    {
-        return None;
-    }
-    let path = std::path::absolute(input).ok()?;
-    Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?))
-}
-
-// Old ordinary journals did not identify the source directory. Absence alone
-// cannot distinguish a completed unlink from a moved directory. Only offer
-// acknowledgement for a single explicitly named, still missing input.
-async fn missing_legacy(
-    engine: &EngineHandle,
-    paths: &[PathBuf],
-    mode: BatchMode,
-) -> Result<Option<(String, String, OsIdentity)>, EngineError> {
-    let Some(source) = missing_source(paths) else {
-        return Ok(None);
-    };
-    let original = source.clone();
-    let records = engine
-        .storage()
-        .filter_app_metadata_prefix(JOURNAL_PREFIX, move |key, raw| {
-            let (source, journal) = Journal::parse(&key, &raw).ok()?;
-            if source != original {
-                return None;
-            }
-            let staged = journal.legacy_stage(&key, &source)?;
-            Some((key, raw, staged))
-        })
-        .await?;
-    let Some((key, raw, staged)) = records.into_iter().next() else {
-        return Ok(None);
-    };
-    let dir = super::restore_parent(&source)?;
-    for path in [&source, &staged, &staged.with_extension("stage")] {
-        let meta = dir.symlink_metadata(path.file_name().expect("file name"));
-        if meta.is_ok() && path != &source && mode == BatchMode::Snapshot {
-            return Err(EngineError::UnsafePath(super::unresolved_removal(
-                &source, path,
-            )));
-        }
-        if !matches!(meta, Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
-            return Ok(None);
-        }
-    }
-    Ok(Some((key, raw, OsIdentity::directory(&dir)?)))
-}
-
 fn inspect_cleanup(
     entries: Vec<(String, String)>,
     data_dir: &Path,
@@ -518,16 +465,15 @@ pub(in crate::services::up) async fn resume(
 ) -> Result<Option<UploadSummary>, EngineError> {
     let entries = engine.storage().list_app_metadata_prefix(prefix).await?;
     let id = fingerprint(&entries);
-    let (mut view, pending, legacy) = if entries.is_empty() {
-        let Some(record) = missing_legacy(engine, &opts.paths, mode).await? else {
+    let mut legacy = None;
+    let (mut view, pending, cleanup_id) = if entries.is_empty() {
+        let Some(record) = LegacyCleanup::inspect(engine, &opts.paths, mode, cancel).await? else {
             return Ok(None);
         };
         let mut view = UploadPreview::default();
-        view.summary
-            .recovery
-            .unconfirmed_removals
-            .push(opts.paths[0].display().to_string());
-        (view, Vec::new(), Some(record))
+        let cleanup_id = record.preview(prefix, &opts.paths[0], &mut view.summary.recovery);
+        legacy = Some(record);
+        (view, Vec::new(), cleanup_id)
     } else {
         let token = cancel.clone();
         let data_dir = engine.config().app.data_dir.clone();
@@ -535,13 +481,8 @@ pub(in crate::services::up) async fn resume(
             tokio::task::spawn_blocking(move || inspect_cleanup(entries, &data_dir, &token))
                 .await
                 .map_err(|e| EngineError::Io(e.to_string()))??;
-        (view, pending, None)
-    };
-    // A staged replacement can differ from the delivered source. Bind the
-    // inspected actions or the exact legacy record and its current directory.
-    let cleanup_id = match &legacy {
-        Some(record) => fingerprint((prefix, record)),
-        None => fingerprint((&id, pending.iter().map(|e| &e.action).collect::<Vec<_>>())),
+        let cleanup_id = fingerprint((&id, pending.iter().map(|e| &e.action).collect::<Vec<_>>()));
+        (view, pending, cleanup_id)
     };
     let plan = view.snapshot(
         engine,
@@ -558,17 +499,11 @@ pub(in crate::services::up) async fn resume(
     let expected = opts.expected_plan.as_ref().expect("checked cleanup");
     let (receipt, _locks) = expected.begin(plan, engine, cancel).await?;
     if let Some(record) = legacy {
-        let _lock = acquire_lock(engine, cancel).await?;
-        let (key, raw, _) = &record;
-        if missing_legacy(engine, &opts.paths, mode).await?.as_ref() != Some(&record)
-            || !engine.storage().delete_app_metadata_if(key, raw).await?
-        {
-            return Err(EngineError::execution_change(
-                serde_json::json!({"field":"cleanup_id"}),
-            ));
-        }
         view.summary.receipt = Some(receipt);
-        return Ok(Some(view.summary));
+        return record
+            .finish(engine, &opts.paths, view.summary, cancel)
+            .await
+            .map(Some);
     }
     #[cfg(any(unix, windows))]
     {
