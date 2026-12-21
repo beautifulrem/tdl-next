@@ -2,8 +2,8 @@
 
 use super::legacy::LegacyCleanup;
 use super::{
-    JOURNAL_PREFIX, Journal, Recovery, RemovalOutcome, acquire_lock, entry_metadata,
-    occupied_source, private_entry, recovery_action, restore_into, verified_parent,
+    JOURNAL_PREFIX, Journal, Recovery, RemovalOutcome, acquire_lock, changed_parent,
+    entry_metadata, private_entry, recovery_action, recovery_parent, restore_into, verified_parent,
 };
 use crate::services::file_identity::FileIdentity;
 use crate::services::plan::fingerprint;
@@ -196,21 +196,26 @@ impl Journal {
         if self.verified && entry_metadata(quarantine)?.is_none() {
             return Ok((Recovery::PreviouslyRemoved, None));
         }
-        let action = match self.restoring {
-            Some(identity) => restored_source(identity, source, quarantine, cancel)?,
+        let mut action = match self.restoring {
+            Some(identity) => Recovery::Restore(identity),
             None => recovery_action(source, quarantine, &self.identity, true, cancel)?,
         };
         if self.verified && action != Recovery::Quarantined {
             return Err(changed_quarantine(quarantine));
         }
         let parent = match action {
-            Recovery::Restore(_) => match verified_parent(source, self.source_parent) {
-                Ok(dir) => Some(dir),
-                // A vacant name in a replacement directory is still unavailable.
-                Err(EngineError::UnsafePath(_)) => return Ok((Recovery::BlockedRestore, None)),
-                Err(error) => return Err(error),
-            },
-            Recovery::Source { matched: true, .. } | Recovery::PreviouslyRestored { .. } => {
+            Recovery::Restore(_) => {
+                let Some(dir) = recovery_parent(source, self.source_parent)? else {
+                    return Ok((Recovery::BlockedParent, None));
+                };
+                // A completed restore may have moved with its parent. Verify
+                // the directory before interpreting either recorded name.
+                if let Some(identity) = self.restoring {
+                    action = restored_source(identity, source, quarantine, cancel)?;
+                }
+                matches!(action, Recovery::Restore(_)).then_some(dir)
+            }
+            Recovery::Source { matched: true, .. } => {
                 verified_parent(source, self.source_parent)?;
                 None
             }
@@ -327,7 +332,9 @@ impl Entry {
     fn record(&self, summary: &mut UploadRecovery) -> Option<PathBuf> {
         let restore = match self.action {
             Recovery::Restore(_) => Some(&mut summary.restorations),
-            Recovery::BlockedRestore => Some(&mut summary.blocked_restorations),
+            Recovery::BlockedRestore | Recovery::BlockedParent => {
+                Some(&mut summary.blocked_restorations)
+            }
             _ => None,
         };
         if let Some(paths) = restore {
@@ -366,13 +373,13 @@ impl Entry {
                 .map(|(action, _)| action)
         };
         let current = recheck()?;
-        if current == Recovery::BlockedRestore
-            && matches!(self.action, Recovery::Restore(_) | Recovery::BlockedRestore)
+        if current.blocked()
+            && (current == self.action || matches!(self.action, Recovery::Restore(_)))
         {
             return Ok((self, RemovalOutcome::BlockedRestore));
         }
         if current != self.action {
-            if self.action == Recovery::BlockedRestore {
+            if self.action.blocked() {
                 return Err(self.conflict_changed());
             }
             return Err(removal_changed(&self.source));
@@ -380,7 +387,7 @@ impl Entry {
         if let Some(parent) = &self.restore_dir {
             let outcome = match restore_into(parent, &self.quarantine, &self.source) {
                 // Some filesystems report a different error for an occupied name.
-                Err(_) if recheck()? == Recovery::BlockedRestore => RemovalOutcome::BlockedRestore,
+                Err(_) if recheck()?.blocked() => RemovalOutcome::BlockedRestore,
                 other => other?,
             };
             return Ok((self, outcome));
@@ -397,13 +404,6 @@ impl Entry {
             return Err(removal_changed(&self.source));
         }
         Ok((self, result))
-    }
-
-    fn blocked_parent(&self) -> Option<EngineError> {
-        if self.action != Recovery::BlockedRestore {
-            return None;
-        }
-        verified_parent(&self.source, self.journal.source_parent).err()
     }
 
     fn conflict_changed(&self) -> EngineError {
@@ -442,7 +442,7 @@ impl Entry {
             done.record(recovery);
             return Err(error);
         }
-        if result == RemovalOutcome::BlockedRestore {
+        if result == RemovalOutcome::BlockedRestore && !done.action.blocked() {
             done.action = Recovery::BlockedRestore;
         }
         Ok(done)
@@ -495,9 +495,9 @@ pub(in crate::services::up) async fn resume(
         && legacy.is_empty()
         && view.summary.would_remove_files.is_empty()
         && view.summary.recovery.restorations.is_empty()
-        && let Some(error) = pending.iter().find_map(Entry::blocked_parent)
+        && let Some(entry) = pending.iter().find(|e| e.action == Recovery::BlockedParent)
     {
-        return Err(error);
+        return Err(changed_parent(&entry.source));
     }
     let mut ids = Vec::new();
     if !pending.is_empty() {
@@ -565,7 +565,7 @@ async fn finish(
     // Leave blocked entries in the journal and finish independent work.
     let mut result = Ok(());
     for entry in pending {
-        let blocked = entry.action == Recovery::BlockedRestore;
+        let blocked = entry.action.blocked();
         let done = match entry.commit(engine, &mut summary.recovery, cancel).await {
             Err(error @ EngineError::PlanChanged { .. }) if blocked => {
                 result = Err(error);
@@ -574,13 +574,11 @@ async fn finish(
             other => other?,
         };
         let path = done.record(&mut summary.recovery);
-        if done.action == Recovery::BlockedRestore {
+        if done.action.blocked() {
             if !blocked {
                 result = Err(done.conflict_changed());
             } else if result.is_ok() {
-                result = Err(done
-                    .blocked_parent()
-                    .unwrap_or_else(|| occupied_source(&done.source, &done.quarantine)));
+                result = Err(done.action.conflict(&done.source, &done.quarantine));
             }
             continue;
         }

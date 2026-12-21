@@ -99,11 +99,15 @@ def test_checked_removal_checks_all_volumes_before_upload(
         assert not any(rpc.startswith("upload.") for rpc in cluster.state.rpc_names)
 
 
-def _interrupt_album(runner: TdlRunner, env: dict[str, str], name: str):
+def _interrupt_album(
+    runner: TdlRunner, env: dict[str, str], name: str, *, nested=False
+):
     sandbox = runner.sandbox
     directory = sandbox.workdir / name
     first, _ = write_media_file(directory / "a.bin", 8192, seed=31)
-    second, _ = write_media_file(directory / "b.bin", 8192, seed=32)
+    second, _ = write_media_file(
+        directory / ("sub/b.bin" if nested else "b.bin"), 8192, seed=32
+    )
     args = ["up", "-p", name, "--group", "--rm", "--json"]
     saved = sandbox.workdir / f"{name}.json"
     preview = [*args, "--dry-run", "--plan"]
@@ -275,19 +279,27 @@ def test_checked_removal_reports_a_replacement_restored_after_delivery(
         assert len(cluster.state.sent_media) == 1
 
 
+@pytest.mark.parametrize("redirected", [False, True])
 def test_replaced_parent_keeps_checked_restore_out_of_independent_legacy_cleanup(
-    runner: TdlRunner, sandbox: Sandbox
+    runner: TdlRunner, sandbox: Sandbox, redirected: bool
 ) -> None:
     with (
         authenticated_cluster(runner) as (cluster, env),
         closing(sqlite3.connect(tdln_db(sandbox))) as db,
     ):
-        preview, checked, saved, source = _interrupt_album(runner, env, "album")
+        preview, checked, saved, source = _interrupt_album(
+            runner, env, "album", nested=True
+        )
         source.write_bytes(b"replacement")
         staged = _stage_pending(db, source)
         original = source.parent.rename(sandbox.workdir / "original")
-        source.parent.mkdir()
-        legacy, _ = write_media_file(source.with_name("later.bin"), 4096, seed=55)
+        if redirected:
+            target = sandbox.workdir / "redirect"
+            target.mkdir()
+            source.parent.symlink_to(target, target_is_directory=True)
+        else:
+            source.parent.mkdir()
+        legacy, _ = write_media_file(source.parent.parent / "later.bin", 4096, seed=55)
         old_stage, _ = _legacy_removal(runner, env, db, legacy)
         old_stage.write_bytes(b"independent")
         blocked = {str(staged): str(source)}
@@ -1554,6 +1566,21 @@ def test_legacy_replacement_survives_failed_acknowledgement(
             os.link(original / staged.name, staged)
             runner.run(checked, env=env).assert_exit(1)
             assert not source.exists() and staged.read_bytes() == b"replacement"
+            other, _ = write_media_file(root / "later.bin", 4096, seed=56)
+            later, _ = _legacy_removal(runner, env, db, other)
+            later.write_bytes(b"independent")
+            batch = [*args, "-p", str(other)]
+            review = runner.run([*batch, "--dry-run", "--plan"], env=env, check=True)
+            assert review.json()["blocked_restorations"] == conflict
+            path = root / "batch.json"
+            path.write_text(review.stdout)
+            result = runner.run(
+                [*batch, "--expect-plan", str(path)], env=env
+            ).assert_exit(5)
+            assert result.json()["blocked_restorations"] == conflict
+            assert result.json()["restorations"] == {str(later): str(other)}
+            assert other.read_bytes() == b"independent" and not source.exists()
+            assert staged.read_bytes() == b"replacement"
             staged.unlink()
             source.parent.rmdir()
             original.rename(source.parent)
@@ -1561,7 +1588,7 @@ def test_legacy_replacement_survives_failed_acknowledgement(
             assert done["restorations"] == fresh.json()["restorations"]
             assert source.read_bytes() == b"replacement" and not staged.exists()
             assert not db.execute(_REMOVALS).fetchone()
-            assert len(cluster.state.sent_media) == 1
+            assert len(cluster.state.sent_media) == 2
             return
         if not alias:
             saved_file = source.rename(root / "returned.bin")

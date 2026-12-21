@@ -328,6 +328,7 @@ enum Recovery {
     PreviouslyRestored { linked: bool },
     Restore(FileIdentity),
     BlockedRestore,
+    BlockedParent,
     Source { placeholder: bool, matched: bool },
 }
 
@@ -788,6 +789,18 @@ fn occupied_source(source: &Path, quarantine: &Path) -> EngineError {
 }
 
 impl Recovery {
+    fn blocked(&self) -> bool {
+        matches!(self, Self::BlockedRestore | Self::BlockedParent)
+    }
+
+    fn conflict(&self, source: &Path, staged: &Path) -> EngineError {
+        if *self == Self::BlockedParent {
+            changed_parent(source)
+        } else {
+            occupied_source(source, staged)
+        }
+    }
+
     fn replacement(
         source: &Path,
         quarantine: &Path,
@@ -811,21 +824,10 @@ impl Recovery {
             return Ok(Self::BlockedRestore);
         }
         let mut replacement = FileIdentity::from_path(quarantine, meta);
-        if let Some(cancel) = checked {
-            // A checked restore crosses from private storage back to a
-            // user-controlled directory. Recheck its canonical location.
-            let parent = source
-                .parent()
-                .ok_or_else(|| checked::removal_changed(source))?;
-            if std::fs::canonicalize(parent)? != parent {
-                return Err(EngineError::UnsafePath(format!(
-                    "upload source directory '{}' changed before restoration",
-                    parent.display()
-                )));
-            }
-            if meta.is_file() {
-                replacement.fingerprint(quarantine, Some(cancel), None)?;
-            }
+        if let Some(cancel) = checked
+            && meta.is_file()
+        {
+            replacement.fingerprint(quarantine, Some(cancel), None)?;
         }
         Ok(Self::Restore(replacement))
     }
@@ -871,7 +873,7 @@ impl Recovery {
                 let parent = verified_parent(source, expected_parent)?;
                 restore_into(&parent, stage.path, source)
             }
-            Self::BlockedRestore => Err(occupied_source(source, stage.path)),
+            Self::BlockedRestore | Self::BlockedParent => Err(self.conflict(source, stage.path)),
             Self::Source {
                 placeholder,
                 matched,
@@ -1110,15 +1112,41 @@ pub(super) fn restore_parent(source: &Path) -> Result<Dir, EngineError> {
     Ok(dir)
 }
 
+fn changed_parent(source: &Path) -> EngineError {
+    EngineError::UnsafePath(format!(
+        "upload source directory changed for '{}', manual recovery required",
+        source.display()
+    ))
+}
+
 fn verified_parent(source: &Path, expected: Option<OsIdentity>) -> Result<Dir, EngineError> {
     let dir = restore_parent(source)?;
     if Some(OsIdentity::directory(&dir)?) != expected {
-        return Err(EngineError::UnsafePath(format!(
-            "upload source directory changed for '{}', manual recovery required",
-            source.display()
-        )));
+        return Err(changed_parent(source));
     }
     Ok(dir)
+}
+
+// A missing, redirected or replaced parent blocks only this restore.
+// The handle still has to match the directory recorded before the move.
+fn recovery_parent(
+    source: &Path,
+    expected: Option<OsIdentity>,
+) -> Result<Option<Dir>, EngineError> {
+    let parent = source
+        .parent()
+        .ok_or_else(|| checked::removal_changed(source))?;
+    match parent.canonicalize() {
+        Ok(path) if path != parent => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+        _ => {}
+    }
+    match verified_parent(source, expected) {
+        Ok(dir) => Ok(Some(dir)),
+        Err(EngineError::UnsafePath(_)) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 fn restore_into(

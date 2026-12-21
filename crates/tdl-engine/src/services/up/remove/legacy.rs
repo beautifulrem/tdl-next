@@ -3,7 +3,7 @@
 use super::{
     JOURNAL_PREFIX, Journal, Recovery, RemovalOutcome,
     checked::{cleanup_changed, inspect_staged, restored_source},
-    entry_metadata, occupied_source, restore_into, restore_parent, unresolved_removal,
+    entry_metadata, recovery_parent, restore_into, restore_parent, unresolved_removal,
     verified_parent,
 };
 use crate::services::ExtensionFilter;
@@ -455,16 +455,26 @@ impl LegacyCleanup {
             return Ok(None);
         }
         let staged = journal.ordinary_quarantine()?;
-        let dir = match journal.source_parent {
-            Some(parent) => verified_parent(source, Some(parent))?,
-            None => restore_parent(source)?,
+        let (parent, action) = match (journal.source_parent, journal.restoring) {
+            (Some(parent), Some(approved)) => {
+                let action = match recovery_parent(source, Some(parent))? {
+                    Some(_dir) => recorded_action(approved, source, &staged, cancel)?,
+                    None => Recovery::BlockedParent,
+                };
+                (parent, Some(action))
+            }
+            _ => {
+                let dir = restore_parent(source)?;
+                let parent = OsIdentity::directory(&dir)?;
+                (
+                    parent,
+                    inspect_stage(source, &staged, &journal.identity, cancel)?,
+                )
+            }
         };
-        let parent = OsIdentity::directory(&dir)?;
-        let action = match journal.restoring {
-            Some(approved) => Some(recorded_action(approved, source, &staged, cancel)?),
-            None => inspect_stage(source, &staged, &journal.identity, cancel)?,
-        };
-        verified_parent(source, Some(parent))?;
+        if action != Some(Recovery::BlockedParent) {
+            verified_parent(source, Some(parent))?;
+        }
         Ok(Some(Self {
             key,
             raw,
@@ -480,7 +490,7 @@ impl LegacyCleanup {
         if let Some(Recovery::PreviouslyRestored { .. }) = self.action {
             recovery.previously_restored_files.push(name);
         } else if let Some(action) = &self.action {
-            let paths = if *action == Recovery::BlockedRestore {
+            let paths = if action.blocked() {
                 &mut recovery.blocked_restorations
             } else {
                 &mut recovery.restorations
@@ -506,10 +516,10 @@ impl LegacyCleanup {
         summary: &mut UploadSummary,
         cancel: &CancelToken,
     ) -> Result<Option<EngineError>, EngineError> {
-        if self.action != Some(Recovery::BlockedRestore) {
+        let Some(blocked) = self.action.as_ref().filter(|action| action.blocked()) else {
             self.apply(engine, summary, cancel).await?;
             return Ok(None);
-        }
+        };
         // A different cleanup may have run since we locked the journal.
         // A newly vacant destination needs a fresh approval.
         let raw = engine
@@ -528,7 +538,7 @@ impl LegacyCleanup {
         match current {
             Ok(Some(record)) if record == self => {
                 self.describe(&mut summary.recovery);
-                Ok(Some(occupied_source(&self.input, &self.staged)))
+                Ok(Some(blocked.conflict(&self.input, &self.staged)))
             }
             Ok(_) | Err(EngineError::UnsafePath(_)) => Err(cleanup_changed()),
             Err(error) => Err(error),
