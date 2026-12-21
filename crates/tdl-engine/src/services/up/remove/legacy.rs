@@ -70,7 +70,7 @@ impl Journal {
                     // Verify it again in private staging, without moving the source.
                     let private = super::checked::private_dir(&data)?;
                     super::recover_ordinary(&source, &staged, &private, &replacement, None, &token)
-                        .map(|()| RemovalOutcome::Restored)
+                        .map(|_| RemovalOutcome::Restored)
                 }
                 _ => Ok(RemovalOutcome::BlockedRestore),
             }

@@ -228,24 +228,21 @@ impl Journal {
         Ok(None)
     }
 
-    /// Returns false when a moved legacy entry still needs its original directory.
+    /// A moved legacy entry still needs its original directory before recovery.
     async fn recover(
         &mut self,
         engine: &EngineHandle,
         key: &str,
         source: PathBuf,
         cancel: &CancelToken,
-    ) -> Result<bool, EngineError> {
+    ) -> Result<Option<RemovalOutcome>, EngineError> {
         let quarantine = self.ordinary_quarantine()?;
         let identity = self.identity;
         if let Some(replacement) = self.restoring {
-            return match self
+            return self
                 .restore_legacy(engine, source, quarantine, replacement, cancel)
-                .await?
-            {
-                RemovalOutcome::RestoredWithAlias(error) => Err(error),
-                outcome => Ok(outcome == RemovalOutcome::Restored),
-            };
+                .await
+                .map(Some);
         }
         if quarantine.parent() == source.parent() {
             let previous = self.source_parent;
@@ -269,7 +266,7 @@ impl Journal {
         if source_parent.is_none()
             && (self.legacy_stage(key, &source).is_none() || legacy::stage_missing(&quarantine)?)
         {
-            return Ok(false);
+            return Ok(None);
         }
         let data = engine.config().app.data_dir.clone();
         let token = cancel.clone();
@@ -291,7 +288,7 @@ impl Journal {
         {
             engine.bus().warn(message.clone());
         }
-        result.map(|()| true)
+        result.map(Some)
     }
 
     fn checked_quarantine(&self, key: &str, data_dir: &Path) -> Result<PathBuf, EngineError> {
@@ -371,9 +368,18 @@ pub(super) async fn pending_sources(
         if recover && !key[JOURNAL_PREFIX.len()..].contains(':') {
             let input = confirmed.get(&key).filter(|(original, _)| *original == raw);
             match journal.recover(engine, &key, source.clone(), cancel).await {
-                Ok(true) => {
+                Ok(Some(
+                    outcome @ (RemovalOutcome::BlockedRestore
+                    | RemovalOutcome::RestoredWithAlias(_)),
+                )) => {
+                    if let Some(path) = legacy::Inputs::new(opts)?.find(&source) {
+                        let stage = journal.ordinary_quarantine()?;
+                        outcome.record_restore(&path, &stage, &mut summary.recovery)?;
+                    }
+                }
+                Ok(Some(outcome)) => {
                     engine.storage().delete_app_metadata(&key).await?;
-                    if journal.restoring.is_some() {
+                    if outcome == RemovalOutcome::Restored {
                         pending.restored.insert(source);
                     } else if input.is_some() && entry_metadata(&source)?.is_none() {
                         summary.skipped_idempotent += 1;
@@ -381,17 +387,7 @@ pub(super) async fn pending_sources(
                     }
                     continue;
                 }
-                Ok(false) if journal.restoring.is_some() => {
-                    if let Some(path) = legacy::Inputs::new(opts)?.find(&source) {
-                        let stage = journal.ordinary_quarantine()?;
-                        RemovalOutcome::BlockedRestore.record_restore(
-                            &path,
-                            &stage,
-                            &mut summary.recovery,
-                        )?;
-                    }
-                }
-                Ok(false) => {}
+                Ok(None) => {}
                 Err(EngineError::Canceled) => return Err(EngineError::Canceled),
                 Err(err) => {
                     tracing::warn!(key, %err, "preserving unresolved upload removal journal")
@@ -824,7 +820,7 @@ impl Recovery {
                 .map(|()| RemovalOutcome::Removed),
             Self::Restore(_) => {
                 let parent = verified_parent(source, expected_parent)?;
-                restore_source(&parent, stage.path, source).map(|()| RemovalOutcome::Restored)
+                restore_into(&parent, stage.path, source)
             }
             Self::BlockedRestore => Err(occupied_source(source, stage.path)),
             Self::Source {
@@ -866,7 +862,7 @@ fn recover_ordinary(
     identity: &FileIdentity,
     expected_parent: Option<OsIdentity>,
     cancel: &CancelToken,
-) -> Result<(), EngineError> {
+) -> Result<RemovalOutcome, EngineError> {
     // Older journals named an entry directly beside the source. Move it
     // before unlinking and reuse the same private name after a second crash.
     let staged = ordinary_stage(source, recorded, private)?;
@@ -877,7 +873,7 @@ fn recover_ordinary(
         && entry_metadata(parent)?.is_none()
         && entry_metadata(recorded)?.is_none()
     {
-        return Ok(());
+        return Ok(RemovalOutcome::Missing);
     }
     let parent = match expected_parent {
         Some(_) => verified_parent(source, expected_parent)?,
@@ -903,7 +899,7 @@ fn recover_ordinary(
                 return Err(checked::changed_quarantine(recorded));
             }
             match inspect(recorded)? {
-                Recovery::Restore(_) => return restore_source(&parent, recorded, source),
+                Recovery::Restore(_) => return restore_into(&parent, recorded, source),
                 Recovery::BlockedRestore => return Err(occupied_source(source, recorded)),
                 _ => rename_source(recorded, stage, &parent)?,
             }
@@ -912,9 +908,7 @@ fn recover_ordinary(
         if cancel.is_cancelled() {
             return Err(EngineError::Canceled);
         }
-        action
-            .apply(source, stage, identity, expected_parent, None)
-            .map(drop)
+        action.apply(source, stage, identity, expected_parent, None)
     })
 }
 
@@ -1156,7 +1150,7 @@ mod tests {
         source: &Path,
         path: &Path,
         identity: &FileIdentity,
-    ) -> Result<(), EngineError> {
+    ) -> Result<RemovalOutcome, EngineError> {
         recover_ordinary(
             source,
             path,

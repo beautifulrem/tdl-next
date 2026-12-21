@@ -12,6 +12,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Keep a replacement restored by an ordinary upload retry out of that retry's send and removal list.
 - Resume a saved download in the TUI to retry a pending sync and verify the file without downloading it again. If directory sync is unavailable, ordinary downloads can finish recovery after syncing and checking the named file. Disk errors keep the task pending.
 - Resume an interrupted v0.2.4 `up --rm` using the original files or directories. A matching receipt prevents duplicate uploads. If the source directory cannot be identified, review a recovery plan before restoring staged replacements or acknowledging missing files. Partial receipts report occupied paths and files restored before a staging link cleanup failed.
 

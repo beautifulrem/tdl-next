@@ -1475,8 +1475,8 @@ def test_ordinary_recovery_waits_for_the_original_source_directory(
             staged.unlink()
         folder.rmdir()
         moved.rename(folder)
-        runner.run(retry, env=env, check=True)
         if staging.startswith("legacy"):
+            runner.run(retry, env=env, check=True)
             # A changed stage cannot identify the directory on an unrelated upload.
             assert staged.read_bytes() == b"replacement" and not source.exists()
             args = ["up", "--rm", "--json", "-p", str(source)]
@@ -1485,6 +1485,11 @@ def test_ordinary_recovery_waits_for_the_original_source_directory(
                 runner.run([*args, "--dry-run", "--plan"], env=env, check=True).stdout
             )
             runner.run([*args, "--expect-plan", str(plan)], env=env, check=True)
+        else:
+            args = ["up", "--rm", "--json", "-p", str(folder)]
+            done = runner.run(args, env=env, check=True).json()
+            assert not done["uploaded"] and not done["removed_files"]
+            assert done["previously_restored_files"] == [str(source)]
         assert source.read_bytes() == b"replacement" and not staged.exists()
         assert not db.execute(_REMOVALS).fetchone()
         assert len(cluster.state.sent_media) == 2
