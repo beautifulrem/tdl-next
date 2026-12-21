@@ -334,7 +334,7 @@ async fn inspect_batch(
 ) -> Result<(Vec<PreparedUploadItem>, Option<UploadIdemRecord>), EngineError> {
     let part_size = matches!(mode, BatchMode::Execute | BatchMode::Preflight).then_some(part_size);
     let pin_parent = ctx.remove && mode != BatchMode::Preview;
-    let defer = mode.probing(ctx) && !ctx.group;
+    let defer = mode.probing(ctx);
     tokio::task::spawn_blocking(move || {
         let inspected = batch
             .iter_mut()

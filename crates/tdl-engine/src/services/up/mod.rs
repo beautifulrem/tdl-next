@@ -302,6 +302,9 @@ async fn group_remaining(
     let mut batches = Vec::new();
     for mut batch in original {
         let count = batch.len();
+        let unverified = batch.iter().any(|i| {
+            i.file.identity.sha256.is_none() || (i.thumb.is_some() && i.thumb_digest().is_none())
+        });
         if !delivered.is_empty() {
             batch.retain(|i| !i.receipt_required);
         }
@@ -311,7 +314,8 @@ async fn group_remaining(
         }
         // Deleting the shared member would hide the fragment's only receipt
         // on the next retry. Held files have their own cleanup journal.
-        if ctx.remove && batch.iter().any(|i| !i.cleanup_pending) {
+        let needs_receipt = batch.iter().any(|i| !i.cleanup_pending);
+        if ctx.remove && needs_receipt {
             if ctx.mode == BatchMode::Preflight {
                 return Err(EngineError::PlanChanged {
                     phase: "preflight",
@@ -322,7 +326,13 @@ async fn group_remaining(
                 "overlapping album receipts prevent safe cleanup. Retry without --rm".into(),
             ));
         }
-        ctx.delivery.skipped.extend(batch);
+        // A failed probe cannot authorize skipping a fragment. Require
+        // an independent receipt at its turn, or stop without sending it.
+        if unverified && needs_receipt {
+            batches.push(batch);
+        } else {
+            ctx.delivery.skipped.extend(batch);
+        }
     }
     items.retain(|i| !i.receipt_required);
     batches.extend(delivered);
