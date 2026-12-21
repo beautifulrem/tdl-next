@@ -29,7 +29,7 @@ pub(super) struct DeliveryScope {
     caption_id: String,
     pub(super) skipped: Vec<PreparedUploadItem>,
     // Check incomplete journals and unreadable sources again at batch admission.
-    pub(super) unresolved: HashMap<PathBuf, Vec<FileIdentity>>,
+    pub(super) unresolved: HashMap<PathBuf, Vec<Journal>>,
     // Pending deliveries must not be hidden by another batch layout.
     pub(super) pending_batches: HashMap<PathBuf, String>,
     // A pending original album can overlap a different filtered batch.
@@ -76,18 +76,14 @@ impl DeliveryScope {
                         pending.entry(path).or_default().push(record);
                     }
                 }
-                _ => self
-                    .unresolved
-                    .entry(path)
-                    .or_default()
-                    .push(record.identity),
+                _ => self.unresolved.entry(path).or_default().push(record),
             }
         }
         if pending.is_empty() {
             return Ok(());
         }
         for item in items {
-            let Some(records) = pending.get(&item.file.canon_path) else {
+            let Some(records) = pending.remove(&item.file.canon_path) else {
                 continue;
             };
             if let Err(err) = item.fingerprint(cancel, None, false) {
@@ -99,17 +95,10 @@ impl DeliveryScope {
                 self.unresolved
                     .entry(item.file.canon_path.clone())
                     .or_default()
-                    .extend(records.iter().map(|r| r.identity));
+                    .extend(records);
                 continue;
             }
-            // A sent sidecar may already be gone after shared --rm.
-            // Never suppress a new or modified thumbnail.
-            let thumb = item.thumb_digest();
-            item.cleanup_pending = records.iter().any(|r| {
-                r.photo == item.kind.is_photo()
-                    && r.identity == item.file.identity
-                    && (thumb.is_none() || r.thumb_digest == thumb)
-            });
+            item.cleanup_pending = records.iter().any(|r| r.matches_delivery(item));
         }
         Ok(())
     }
@@ -140,6 +129,19 @@ pub(super) struct Journal {
 }
 
 impl Journal {
+    pub(super) fn matches_delivery(&self, item: &PreparedUploadItem) -> bool {
+        if self.identity != item.file.identity {
+            return false;
+        }
+        // Incomplete legacy records can only block on source identity.
+        if self.destination.is_none() || self.caption_id.is_none() {
+            return true;
+        }
+        // A sent sidecar may already be gone after shared --rm.
+        let thumb = item.thumb_digest();
+        self.photo == item.kind.is_photo() && (thumb.is_none() || self.thumb_digest == thumb)
+    }
+
     async fn save(&self, engine: &EngineHandle, key: &str) -> Result<(), EngineError> {
         engine
             .storage()

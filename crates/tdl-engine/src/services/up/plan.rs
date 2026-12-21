@@ -567,7 +567,7 @@ pub(super) async fn plan_batch(
         && batch.iter().any(|i| {
             pending
                 .get(&i.file.canon_path)
-                .is_some_and(|ids| ids.contains(&i.file.identity))
+                .is_some_and(|records| records.iter().any(|r| r.matches_delivery(i)))
         })
     {
         return Err(EngineError::InvalidInput(
