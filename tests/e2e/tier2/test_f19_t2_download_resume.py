@@ -227,7 +227,12 @@ def test_checked_cancel_reports_published_downloads(
                 error["category"] == "storage" and "write failed" in outcome["warning"]
             )
         else:
-            assert error["category"] == "signal" and "warning" not in outcome
+            assert error["category"] == "signal"
+            with closing(sqlite3.connect(tdln_db(sandbox))) as db:
+                (state,) = db.execute(
+                    "SELECT state FROM tasks WHERE id=?", (item["task_id"],)
+                ).fetchone()
+            assert ("warning" in outcome) == (state == "paused")
         assert cluster.state.rpc_names.count("upload.getFile") == 1
 
 

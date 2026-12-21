@@ -67,7 +67,7 @@ pub struct KernelDownloadResult {
     pub total_bytes: u64,
     pub resumed_bytes: u64,
     pub mtime: Option<i32>,
-    /// Non-fatal sync failure after an ordinary download published this path.
+    /// An ordinary download published this path but sync failed or was interrupted.
     pub sync_error: Option<Box<EngineError>>,
 }
 

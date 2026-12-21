@@ -171,7 +171,7 @@ pub(super) async fn run_download_batch(
         // Drain through the normal completion path. A worker can publish a
         // file before the caller cancels or while its siblings are pausing.
         match &joined {
-            Ok((_, Err(EngineError::Canceled))) => batch_cancel.cancel(),
+            Ok((_, Err(err))) if err.is_canceled() => batch_cancel.cancel(),
             Ok((_, Err(err @ EngineError::Storage(_)))) if batch_cancel.is_cancelled() => {
                 stop_error = err.clone();
             }
@@ -212,13 +212,19 @@ fn finish_item(
             summary: published,
         }) = result
         {
+            let warning = if source.is_canceled() {
+                "interrupted during download sync".to_owned()
+            } else {
+                let warning = source.to_string();
+                summary.plan_error.get_or_insert(*source);
+                warning
+            };
             for item in published.completed {
                 receipt.outcomes.push(serde_json::json!({
-                    "plan_index": idx, "task_id": item.task_id, "warning": source.to_string()
+                    "plan_index": idx, "task_id": item.task_id, "warning": warning
                 }));
                 summary.completed.push(item);
             }
-            summary.plan_error.get_or_insert(*source);
             return;
         }
         receipt.outcomes.push(match &result {

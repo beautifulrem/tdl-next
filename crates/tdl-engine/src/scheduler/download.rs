@@ -134,13 +134,13 @@ impl TransferKernel {
                         self.pool
                             .bus()
                             .emit_progress(finalized.final_progress, true);
-                        let Some(err) = sync_error.filter(|e| !e.is_canceled()) else {
+                        let Some(err) = sync_error else {
                             return Ok(published);
                         };
                         if paths.reviewed.is_none() {
                             // Ordinary downloads have always returned the published name.
                             self.pool.bus().warn(format!(
-                                "published '{}' but could not sync it: {err}",
+                                "published '{}' but sync did not finish: {err}",
                                 published.destination.display()
                             ));
                             published.sync_error = Some(err);
