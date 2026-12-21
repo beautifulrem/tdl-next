@@ -520,9 +520,9 @@ impl Recovery {
         checked: Option<&CancelToken>,
     ) -> Result<Self, EngineError> {
         // Ordinary journals never restore symlinks. Private staging can
-        // return an entry without opening it via an atomic no-replace move.
+        // return the entry without opening it or following the link.
         let supported = match checked {
-            Some(_) => meta.is_file() || checked::ATOMIC_RESTORE,
+            Some(_) => checked::can_restore(meta),
             None => !meta.is_symlink(),
         };
         if !supported {
@@ -829,8 +829,10 @@ fn restore_into(
         Err(e) if e.kind() == ErrorKind::Unsupported => {}
         result => return finish(result),
     }
-    // Only an atomic no-replace rename can safely roll back a non-file.
-    if !std::fs::symlink_metadata(quarantine)?.is_file() {
+    // Unix hard_link uses linkat without following the final symlink.
+    // Directories still require a no-replace rename.
+    let meta = std::fs::symlink_metadata(quarantine)?;
+    if meta.is_dir() || !checked::can_restore(&meta) {
         return Err(checked::changed_quarantine(quarantine));
     }
     let stage = private_entry(quarantine)?;

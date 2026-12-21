@@ -11,7 +11,11 @@ use crate::{CancelToken, EngineError, EngineHandle};
 use std::path::{Path, PathBuf};
 use tdl_storage::{decode_path, encode_path};
 
-pub(super) const ATOMIC_RESTORE: bool = cfg!(any(target_os = "linux", target_os = "macos"));
+pub(super) fn can_restore(meta: &std::fs::Metadata) -> bool {
+    cfg!(any(target_os = "linux", target_os = "macos"))
+        || meta.is_file()
+        || (cfg!(unix) && !meta.is_dir())
+}
 
 pub(super) fn private_dir(dir: &Path) -> Result<PathBuf, EngineError> {
     tdl_storage::reject_symlink_entry(dir)?;
@@ -127,7 +131,7 @@ pub(super) fn inspect_staged(
     identity: &FileIdentity,
     cancel: &CancelToken,
 ) -> Result<RemovalOutcome, EngineError> {
-    if !meta.is_file() && !ATOMIC_RESTORE {
+    if !can_restore(meta) {
         return Err(changed_quarantine(path));
     }
     let mut staged = FileIdentity::from_path(path, meta);
@@ -239,12 +243,15 @@ fn restored_source(
         }
         return Ok(action);
     };
+    // Neither a rename nor a no-follow link changes the entry's inode.
+    // Never open a special file to verify either name.
+    let special = |path: &Path, meta: &std::fs::Metadata| {
+        cfg!(unix) && !meta.is_file() && identity == FileIdentity::from_path(path, meta)
+    };
     let restored = if meta.is_file() {
         identity.matches(source, &meta, Some(cancel))?
     } else {
-        // A no-replace rename preserves the entry's device and inode.
-        // Never follow a link or open a special file to verify the move.
-        ATOMIC_RESTORE && staged.is_none() && identity == FileIdentity::from_path(source, &meta)
+        special(source, &meta)
     };
     if !restored {
         if staged.is_some() {
@@ -254,7 +261,7 @@ fn restored_source(
     }
     if staged
         .as_ref()
-        .is_some_and(|m| !identity.same_file(quarantine, m))
+        .is_some_and(|m| !identity.same_file(quarantine, m) && !special(quarantine, m))
     {
         return Err(changed_quarantine(quarantine));
     }
@@ -536,4 +543,23 @@ async fn finish(
         engine.storage().delete_app_metadata(&done.key).await?;
     }
     result
+}
+
+#[cfg(unix)]
+#[test]
+fn interrupted_link_restore_checks_the_symlink_itself() {
+    let root = tempfile::tempdir().expect("directory");
+    let staged = root.path().join("staged");
+    let source = root.path().join("source");
+    std::os::unix::fs::symlink("missing", &staged).expect("dangling link");
+    let id = FileIdentity::from_path(&staged, &staged.symlink_metadata().expect("link metadata"));
+    let entry = private_entry(&staged).expect("parent");
+    entry
+        .dir
+        .hard_link(entry.name(), &entry.dir, "source")
+        .expect("link without following");
+    assert_eq!(
+        restored_source(id, &source, &staged, &CancelToken::new()),
+        Ok(Recovery::PreviouslyRestored { linked: true })
+    );
 }
