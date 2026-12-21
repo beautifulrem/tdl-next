@@ -42,6 +42,7 @@ def test_download_reports_a_rename_when_the_directory_cannot_sync(
         (first,) = runner.run([*args, "--json"], env=env, check=True).json()[
             "completed"
         ]
+        assert "sync_pending" not in first
         Path(first["destination"]).unlink()
         cluster.clear_audit()
         if checked:
@@ -61,6 +62,7 @@ def test_download_reports_a_rename_when_the_directory_cannot_sync(
             out.chmod(0o700)
         item, summary = result.jsonl()
         assert summary["completed"] == [item]
+        assert item["sync_pending"] is True
         assert sha256_file(Path(item["destination"])) == digest
         last = json.loads(result.stderr.splitlines()[-1])
         if checked:

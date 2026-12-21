@@ -36,6 +36,8 @@ struct DlItemJson {
     destination: String,
     total_bytes: u64,
     resumed_bytes: u64,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    sync_pending: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -142,7 +144,8 @@ pub(super) async fn run(
             if args.progress_jsonl {
                 warnings.extend(summary.takeout_warning.map(str::to_owned));
                 for item in &summary.completed {
-                    if item.sync_error.is_some() {
+                    // Checked receipts already include the warning in the item's outcome.
+                    if summary.receipt.is_none() && item.sync_error.is_some() {
                         warnings.push(format!(
                             "published download {} but sync did not finish",
                             item.task_id
@@ -233,6 +236,7 @@ impl DlSummaryJson {
                     destination: c.destination.display().to_string(),
                     total_bytes: c.total_bytes,
                     resumed_bytes: c.resumed_bytes,
+                    sync_pending: c.sync_error.is_some(),
                 })
                 .collect(),
             skipped_existing: summary.skipped_existing,
@@ -267,7 +271,12 @@ fn render_dl_summary_to<W1: Write, W2: Write>(
     } else {
         let paint = Paint::stdout(&output);
         let failed = summary.failed.len();
-        let outcome = if !partial && !summary.completed.is_empty() {
+        let pending = summary
+            .completed
+            .iter()
+            .filter(|c| c.sync_error.is_some())
+            .count();
+        let outcome = if !partial && pending == 0 && !summary.completed.is_empty() {
             Outcome::Ok
         } else {
             Outcome::Partial
@@ -288,6 +297,7 @@ fn render_dl_summary_to<W1: Write, W2: Write>(
                     nonzero(summary.skipped_deleted, |n| {
                         format!("{n} deleted in Telegram")
                     }),
+                    nonzero(pending, |n| format!("{n} pending sync")),
                     nonzero(failed, |n| format!("{n} failed")),
                 ],
             ),

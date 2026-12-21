@@ -149,7 +149,8 @@
         "task_id": { "type": "string" },
         "destination": { "type": "string" },
         "total_bytes": { "$ref": "#/$defs/count" },
-        "resumed_bytes": { "$ref": "#/$defs/count" }
+        "resumed_bytes": { "$ref": "#/$defs/count" },
+        "sync_pending": { "const": true }
       }
     },
     "uploaded": {

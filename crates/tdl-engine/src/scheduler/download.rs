@@ -121,11 +121,10 @@ impl TransferKernel {
                         destination: Some(finalized.result.destination.clone()),
                     });
                 }
-                let mut published = finalized.result;
+                let published = finalized.result;
                 let ordinary_download = paths.reviewed.is_none() && !paths.temporary;
                 let state = finalized.final_progress.state;
-                let sync_error = published.sync_error.take();
-                let reason = sync_error.as_deref().map(ToString::to_string);
+                let reason = published.sync_error.as_deref().map(ToString::to_string);
                 let source = match self
                     .persist_transition(task_id, TransferState::Running, state, reason, None)
                     .await
@@ -135,7 +134,7 @@ impl TransferKernel {
                         self.pool
                             .bus()
                             .emit_progress(finalized.final_progress, true);
-                        let Some(err) = sync_error else {
+                        let Some(err) = &published.sync_error else {
                             return Ok(published);
                         };
                         if ordinary_download {
@@ -144,10 +143,9 @@ impl TransferKernel {
                                 "published '{}' but sync did not finish: {err}",
                                 published.destination.display()
                             ));
-                            published.sync_error = Some(err);
                             return Ok(published);
                         }
-                        err
+                        err.clone()
                     }
                     Err(err) => {
                         let err = self
