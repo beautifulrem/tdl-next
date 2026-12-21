@@ -1122,6 +1122,11 @@ fn rename_source(source: &Path, stage: &StagedEntry<'_>, parent: &Dir) -> std::i
     }
 }
 
+fn missing_directory(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+}
+
 pub(super) fn restore_parent(source: &Path) -> Result<Dir, EngineError> {
     let parent = source
         .parent()
@@ -1131,13 +1136,25 @@ pub(super) fn restore_parent(source: &Path) -> Result<Dir, EngineError> {
         .last()
         .filter(|root| root.is_absolute())
         .ok_or_else(|| checked::removal_changed(source))?;
-    let mut dir = Dir::open_ambient_dir(root, cap_std::ambient_authority())?;
+    // Preserve a failed lookup even if the original directory returns
+    // before the caller can recheck it.
+    let open_error = |error: std::io::Error| {
+        if missing_directory(&error)
+            || (cfg!(windows) && error.kind() == std::io::ErrorKind::InvalidInput)
+        {
+            changed_parent(source)
+        } else {
+            error.into()
+        }
+    };
+    let mut dir = Dir::open_ambient_dir(root, cap_std::ambient_authority()).map_err(open_error)?;
     for component in parent.strip_prefix(root).expect("ancestor") {
-        dir = tdl_core::open_dir_nofollow_deletable(&dir, Path::new(component))?;
+        dir = tdl_core::open_dir_nofollow_deletable(&dir, Path::new(component))
+            .map_err(open_error)?;
     }
     // cap-std's normal Windows directory handle denies delete sharing.
     #[cfg(windows)]
-    let dir = dir.open_dir(".")?;
+    let dir = dir.open_dir(".").map_err(open_error)?;
     Ok(dir)
 }
 
@@ -1162,8 +1179,6 @@ fn recovery_parent(
     source: &Path,
     expected: Option<OsIdentity>,
 ) -> Result<Option<Dir>, EngineError> {
-    use std::io::ErrorKind;
-
     // The no-follow walk checks each component and the open directory's identity.
     let error = match verified_parent(source, expected) {
         Ok(dir) => return Ok(Some(dir)),
@@ -1176,7 +1191,7 @@ fn recovery_parent(
         .ok_or_else(|| checked::removal_changed(source))?;
     match parent.canonicalize() {
         Ok(path) if path != parent || path.metadata().is_ok_and(|m| !m.is_dir()) => Ok(None),
-        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(None),
+        Err(e) if missing_directory(&e) => Ok(None),
         _ => Err(error),
     }
 }
@@ -1428,6 +1443,10 @@ mod tests {
         let parent = restore_parent(&source).expect("pin directory");
         let expected = Some(OsIdentity::directory(&parent).expect("original directory"));
         std::fs::rename(&original, &renamed).expect("move directory");
+        assert!(matches!(
+            verified_parent(&source, expected),
+            Err(EngineError::UnsafePath(_))
+        ));
         std::fs::write(&original, b"new file").expect("replace parent with a file");
         assert!(
             recovery_parent(&source, expected)
