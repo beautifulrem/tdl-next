@@ -122,17 +122,26 @@ impl TransferKernel {
                     });
                 }
                 let state = finalized.final_progress.state;
-                let reason = (state == TransferState::Paused)
-                    .then(|| "interrupted during download directory sync".into());
-                if let Err(err) = self
+                let reason = finalized.sync.as_ref().err().map(ToString::to_string);
+                let source = match self
                     .persist_transition(task_id, TransferState::Running, state, reason, None)
                     .await
                 {
-                    let source = self
-                        .fail_task_and_emit(&mut task, err, &claim_tracker)
-                        .await;
+                    Ok(_) => {
+                        claim_tracker.mark_settled(state);
+                        self.pool
+                            .bus()
+                            .emit_progress(finalized.final_progress, true);
+                        finalized.sync.err().filter(|err| !err.is_canceled())
+                    }
+                    Err(err) => Some(
+                        self.fail_task_and_emit(&mut task, err, &claim_tracker)
+                            .await,
+                    ),
+                };
+                if let Some(source) = source {
                     if paths.reviewed.is_some() {
-                        // Publication succeeded. Keep the failed row for reconciliation
+                        // Publication succeeded. Keep the row for reconciliation
                         // and return the exact published name, including extension rewrites.
                         return Err(EngineError::PartialDownload {
                             source: Box::new(source),
@@ -144,10 +153,6 @@ impl TransferKernel {
                     }
                     return Err(source);
                 }
-                claim_tracker.mark_settled(state);
-                self.pool
-                    .bus()
-                    .emit_progress(finalized.final_progress, true);
                 Ok(finalized.result)
             }
             Err(EngineError::Canceled) => {
@@ -258,7 +263,7 @@ impl TransferKernel {
             }
             task.destination = Some(dest);
         }
-        let (dest, sync_finished) = staged
+        let (dest, sync) = staged
             .writer
             .finalize_to(
                 overwrite,
@@ -268,7 +273,7 @@ impl TransferKernel {
             )
             .await?;
         let mut final_progress = staged.final_progress;
-        if !sync_finished {
+        if sync.is_err() {
             // The rename is visible to the caller. Leave the row eligible for
             // startup reconciliation in case the directory entry did not survive.
             final_progress.state = TransferState::Paused;
@@ -282,6 +287,7 @@ impl TransferKernel {
                 mtime: staged.mtime,
             },
             final_progress,
+            sync,
         })
     }
 

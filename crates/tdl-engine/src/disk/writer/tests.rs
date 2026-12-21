@@ -72,7 +72,12 @@ async fn cancellation_keeps_the_published_path_during_directory_sync() {
     let (writer, command, release) = stalled_writer();
     let cancel = CancelToken::new();
     let mut finalize = tokio::spawn(writer.finalize_to(false, None, None, Some(cancel.clone())));
-    let DiskCmd::Finalize { reply, .. } = command.await.expect("writer took request") else {
+    let DiskCmd::Finalize {
+        reply,
+        synced: _pending,
+        ..
+    } = command.await.expect("writer took request")
+    else {
         panic!("expected finalize");
     };
     let path = PathBuf::from("published.bin");
@@ -87,8 +92,23 @@ async fn cancellation_keeps_the_published_path_during_directory_sync() {
     release.send(()).expect("release");
     assert_eq!(
         result.expect("interrupted").expect("finalize"),
-        Ok((path, false))
+        Ok((path, Err(EngineError::Canceled)))
     );
+}
+
+#[tokio::test]
+async fn finalize_reports_sync_failure_after_publication() {
+    let (writer, command, release) = stalled_writer();
+    let finalize = tokio::spawn(writer.finalize(false, None));
+    let DiskCmd::Finalize { reply, synced, .. } = command.await.expect("writer took request")
+    else {
+        panic!("expected finalize");
+    };
+    let error = EngineError::Io("directory sync failed".into());
+    reply.send(Ok("published.bin".into())).expect("publish");
+    synced.send(Err(error.clone())).expect("sync");
+    release.send(()).expect("release");
+    assert_eq!(finalize.await.expect("finalize"), Err(error));
 }
 
 #[tokio::test]

@@ -31,6 +31,7 @@ enum DiskCmd {
         mtime_unix: Option<i32>,
         target: Option<Box<RewriteTarget>>,
         cancel: Option<CancelToken>,
+        synced: oneshot::Sender<Result<(), EngineError>>,
         reply: oneshot::Sender<Result<PathBuf, EngineError>>,
     },
 }
@@ -295,46 +296,53 @@ impl BoundedDiskWriter {
         overwrite: bool,
         mtime_unix: Option<i32>,
     ) -> Result<PathBuf, EngineError> {
-        let (path, _) = self.finalize_to(overwrite, mtime_unix, None, None).await?;
+        let (path, sync) = self.finalize_to(overwrite, mtime_unix, None, None).await?;
+        sync?;
         Ok(path)
     }
 
     /// Like [`Self::finalize`], but publishes the staged bytes under a reserved `target`
     /// (`--rewrite-ext`): the destination is re-verified and the rename is atomic, while the
     /// target's reservation guards stay held inside the actor until the rename completes.
-    /// Returns the published path and whether the directory sync attempt finished.
+    /// A published path survives interruption or failure of the subsequent sync.
     pub(crate) async fn finalize_to(
         self,
         overwrite: bool,
         mtime_unix: Option<i32>,
         target: Option<Box<RewriteTarget>>,
         cancel: Option<CancelToken>,
-    ) -> Result<(PathBuf, bool), EngineError> {
+    ) -> Result<(PathBuf, Result<(), EngineError>), EngineError> {
+        let (synced, rx) = oneshot::channel();
         let result = self
             .request(|reply| DiskCmd::Finalize {
                 overwrite,
                 mtime_unix,
                 target,
                 cancel: cancel.clone(),
+                synced,
                 reply,
             })
             .await;
-        // Once published, only the best-effort directory sync remains.
+        // A failed or lost reply still requires a full close.
+        if result.is_err() || cancel.is_none() {
+            self.close().await;
+        }
+        let path = result?;
+        let sync = async {
+            rx.await
+                .map_err(|_| EngineError::Io("disk writer dropped sync result".into()))?
+        };
         // Keep the cancellation budget for recording the published path.
-        let sync_finished = if result.is_ok()
-            && let Some(cancel) = cancel
-        {
+        let status = if let Some(cancel) = cancel {
             tokio::select! {
                 biased;
-                () = self.tx.closed() => true,
-                () = cancel.cancelled() => false,
+                status = sync => status,
+                () = cancel.cancelled() => Err(EngineError::Canceled),
             }
         } else {
-            // A failed or lost reply still requires a full close.
-            self.close().await;
-            true
+            sync.await
         };
-        result.map(|path| (path, sync_finished))
+        Ok((path, status))
     }
 }
 
@@ -410,10 +418,11 @@ fn disk_writer_actor(
                 mtime_unix,
                 target,
                 cancel,
+                synced,
                 reply,
             } => {
                 let mut paths = paths;
-                let _guards = target.map(|t| {
+                let guards = target.map(|t| {
                     let (dest, guard, lock) = *t;
                     paths.final_path = dest;
                     (guard, lock)
@@ -428,8 +437,10 @@ fn disk_writer_actor(
                 );
                 let published = res.is_ok();
                 let _ = reply.send(res);
-                if published && let Some(parent) = paths.final_path.as_path().parent() {
-                    let _ = File::open(parent).and_then(|dir| dir.sync_all());
+                if published {
+                    let status = tdl_storage::sync_publication(paths.final_path.as_path());
+                    drop(guards);
+                    let _ = synced.send(status.map_err(EngineError::from));
                 }
                 return;
             }
