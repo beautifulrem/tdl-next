@@ -204,21 +204,15 @@ pub(crate) async fn submit_upload(
                 !remove::legacy::missing_source(path).is_some_and(|p| pending.handled.contains(&p))
             });
         }
-        let protected = |path: &Path| {
-            !pending.handled.is_empty() && path.ancestors().any(|p| pending.handled.contains(p))
-        };
-        let mut items = collect_upload_files(&paths, &extensions, preflight)?
+        let mut items = collect_upload_files(&paths, &extensions, preflight, &pending.handled)?
             .into_iter()
-            // A retry that acknowledges a completed restoration must not
-            // immediately send the replacement and apply --rm to it.
-            .filter(|file| !protected(&file.canon_path))
             .map(|file| {
                 if token.is_cancelled() {
                     return Err(EngineError::Canceled);
                 }
                 let item = prepare_upload_item(file, opts.photo, preflight)?;
                 if let Some(thumb) = &item.thumb
-                    && protected(&thumb.canon_path)
+                    && discover::is_handled(&thumb.canon_path, &pending.handled)
                 {
                     return Err(EngineError::InvalidInput(format!(
                         "review the restored thumbnail '{}' before retrying the upload",
@@ -786,6 +780,7 @@ impl ThumbRefs {
 
 #[cfg(test)]
 mod tests {
+    use super::discover::test_files;
     use super::*;
 
     /// Receipts written before content fingerprints existed keep suppressing duplicate sends
@@ -796,7 +791,7 @@ mod tests {
         let file_path = tmp.path().join("clip.bin");
         std::fs::write(&file_path, b"payload").expect("write");
         let mut item = prepare_upload_item(
-            collect_upload_files(&[file_path], &ExtensionFilter::All, false)
+            test_files(&[file_path])
                 .expect("collect")
                 .pop()
                 .expect("file"),
@@ -837,12 +832,11 @@ mod tests {
         let thumb_path = tmp.path().join("d.thumb");
         let original_thumb = [0xff, 0xd8, 0xff, 0xe0, 0, 16, 0xff, 0xd9];
         std::fs::write(&thumb_path, original_thumb).expect("write thumb");
-        let items: Vec<_> =
-            collect_upload_files(&[tmp.path().into()], &ExtensionFilter::All, false)
-                .expect("discover")
-                .into_iter()
-                .map(|f| prepare_upload_item(f, false, false).expect("prepare"))
-                .collect();
+        let items: Vec<_> = test_files(&[tmp.path().into()])
+            .expect("discover")
+            .into_iter()
+            .map(|f| prepare_upload_item(f, false, false).expect("prepare"))
+            .collect();
         let mut refs = ThumbRefs::from_items(&items);
         let mut preview_refs = refs.clone();
         let mut batches = group_upload_batches(items, false);

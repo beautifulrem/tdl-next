@@ -66,14 +66,19 @@ pub(super) struct PreparedUploadItem {
     pub(super) kind: UploadKind,
 }
 
+pub(super) fn is_handled(path: &Path, handled: &HashSet<PathBuf>) -> bool {
+    !handled.is_empty() && path.ancestors().any(|p| handled.contains(p))
+}
+
 pub(super) fn collect_upload_files(
     paths: &[PathBuf],
     extensions: &ExtensionFilter,
     preflight: bool,
+    handled: &HashSet<PathBuf>,
 ) -> Result<Vec<DiscoveredFile>, EngineError> {
     let mut collected: Vec<PathBuf> = Vec::new();
     for p in paths {
-        walk_upload_path_depth(p, &mut collected, 0, preflight)?;
+        walk_upload_path_depth(p, &mut collected, 0, preflight, handled)?;
     }
 
     collected.sort();
@@ -87,7 +92,7 @@ pub(super) fn collect_upload_files(
 
         let io_error = |e| discovery_error(&path, preflight, e);
         let canon = std::fs::canonicalize(&path).map_err(io_error)?;
-        if !seen_canon.insert(canon.clone()) {
+        if is_handled(&canon, handled) || !seen_canon.insert(canon.clone()) {
             continue;
         }
 
@@ -153,6 +158,7 @@ fn walk_upload_path_depth(
     out: &mut Vec<PathBuf>,
     depth: usize,
     preflight: bool,
+    handled: &HashSet<PathBuf>,
 ) -> Result<(), EngineError> {
     if depth > MAX_UPLOAD_WALK_DEPTH {
         return Err(EngineError::UnsafePath(format!(
@@ -181,6 +187,11 @@ fn walk_upload_path_depth(
         return Ok(());
     }
     if meta.is_dir() {
+        // A restored directory is outside this retry. Its contents may
+        // include entries that would fail validation for a fresh upload.
+        if !handled.is_empty() && is_handled(&path.canonicalize().map_err(io_error)?, handled) {
+            return Ok(());
+        }
         let mut entries: Vec<PathBuf> = std::fs::read_dir(path)
             .map_err(io_error)?
             .map(|entry| entry.map(|e| e.path()))
@@ -188,7 +199,7 @@ fn walk_upload_path_depth(
             .map_err(io_error)?;
         entries.sort();
         for entry in entries {
-            walk_upload_path_depth(&entry, out, depth + 1, preflight)?;
+            walk_upload_path_depth(&entry, out, depth + 1, preflight, handled)?;
         }
         return Ok(());
     }
@@ -433,6 +444,11 @@ pub(super) fn pending_group_start(
 }
 
 #[cfg(test)]
+pub(super) fn test_files(paths: &[PathBuf]) -> Result<Vec<DiscoveredFile>, EngineError> {
+    collect_upload_files(paths, &ExtensionFilter::All, false, &HashSet::new())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -441,7 +457,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("upload.bin");
         std::fs::write(&path, b"document").expect("source");
-        let file = collect_upload_files(std::slice::from_ref(&path), &ExtensionFilter::All, false)
+        let file = test_files(std::slice::from_ref(&path))
             .expect("discover")
             .pop()
             .expect("file");
@@ -459,21 +475,14 @@ mod tests {
         ] {
             std::fs::write(tmp.path().join(name), b"data").expect("write");
         }
-        let collected =
-            collect_upload_files(&[tmp.path().to_path_buf()], &ExtensionFilter::All, false)
-                .expect("collect dir");
+        let collected = test_files(&[tmp.path().to_path_buf()]).expect("collect dir");
         assert_eq!(collected.len(), 1);
         assert_eq!(
             collected[0].path.file_name().and_then(|n| n.to_str()),
             Some("movie.part")
         );
         // An explicitly named .part file is still uploaded.
-        let explicit = collect_upload_files(
-            &[tmp.path().join("movie.part")],
-            &ExtensionFilter::All,
-            false,
-        )
-        .expect("collect explicit");
+        let explicit = test_files(&[tmp.path().join("movie.part")]).expect("collect explicit");
         assert_eq!(explicit.len(), 1);
     }
 
@@ -498,9 +507,8 @@ mod tests {
             link_dir.join("."),
             PathBuf::from(format!("{}/", link_file.display())),
         ] {
-            let err =
-                collect_upload_files(std::slice::from_ref(&bad), &ExtensionFilter::All, false)
-                    .expect_err("symlink with trailing slash/dot must be rejected");
+            let err = test_files(std::slice::from_ref(&bad))
+                .expect_err("symlink with trailing slash/dot must be rejected");
             assert!(
                 matches!(err, EngineError::UnsafePath(_)),
                 "expected UnsafePath for {}, got {err:?}",
@@ -545,8 +553,13 @@ mod tests {
         if std::fs::write(&non_utf8_thumb, b"thumb").is_ok()
             && std::fs::write(&non_utf8_excluded, b"").is_ok()
         {
-            let found = collect_upload_files(&[tmp.path().to_path_buf()], &exclude_tmp, false)
-                .expect("discovery must skip non-UTF-8 .thumb and excluded files");
+            let found = collect_upload_files(
+                &[tmp.path().to_path_buf()],
+                &exclude_tmp,
+                false,
+                &HashSet::new(),
+            )
+            .expect("discovery must skip non-UTF-8 .thumb and excluded files");
             assert_eq!(found.len(), 1);
             assert_eq!(found[0].path, keep);
         }

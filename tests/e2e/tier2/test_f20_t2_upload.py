@@ -1076,13 +1076,23 @@ def test_ordinary_retry_cannot_send_contents_of_a_restored_entry(
         else:
             staged.mkdir()
             (staged / "keep").write_bytes(b"replacement")
+            (staged / "empty").touch()
+            if os.name == "posix":
+                (staged / "link").symlink_to("keep")
             _, intent = _interrupt_ordinary_removal(runner, env, db, source)
             assert intent["restoring"]
+            fresh, _ = write_media_file(root / "fresh.bin", 4096, seed=42)
+            args = ["up", "--rm", "-p", str(root), "--json"]
             result = runner.run(args, env=env, check=True).json()
             assert result["previously_restored_files"] == [str(source)]
-            assert not result["uploaded"] and not result["removed_files"]
+            assert len(result["uploaded"]) == 1 and result["removed_files"] == [
+                str(fresh)
+            ]
+            assert not fresh.exists() and (entry / "empty").is_file()
             assert (entry / "keep").read_bytes() == b"replacement"
-        assert len(cluster.state.sent_media) == 1
+            if os.name == "posix":
+                assert (entry / "link").is_symlink()
+        assert len(cluster.state.sent_media) == (1 if thumbnail else 2)
 
 
 def _legacy_removal(runner, env, db, source):

@@ -649,16 +649,12 @@ pub(super) async fn plan_batch(
 
 #[cfg(test)]
 mod tests {
-    use super::super::discover::{collect_upload_files, prepare_upload_item};
+    use super::super::discover::{prepare_upload_item, test_files};
     use super::*;
-    use crate::services::ExtensionFilter;
     use tdl_protocol::PeerIdKind;
 
     fn prepare(file: std::path::PathBuf) -> [PreparedUploadItem; 1] {
-        let file = collect_upload_files(&[file], &ExtensionFilter::All, false)
-            .expect("collect")
-            .pop()
-            .expect("file");
+        let file = test_files(&[file]).expect("collect").pop().expect("file");
         [prepare_upload_item(file, false, false).expect("prepare")]
     }
 

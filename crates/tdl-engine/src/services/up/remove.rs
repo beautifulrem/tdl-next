@@ -1170,9 +1170,8 @@ pub(super) fn entry_metadata(path: &Path) -> Result<Option<std::fs::Metadata>, E
 
 #[cfg(test)]
 mod tests {
-    use super::super::discover::{DiscoveredFile, collect_upload_files};
+    use super::super::discover::{DiscoveredFile, test_files};
     use super::*;
-    use crate::services::ExtensionFilter;
 
     fn upload_dir() -> tempfile::TempDir {
         // Removal uses canonical paths. The macOS temporary root can be a symlink.
@@ -1181,7 +1180,7 @@ mod tests {
     }
 
     fn discover(path: &Path) -> DiscoveredFile {
-        let mut file = collect_upload_files(&[path.to_path_buf()], &ExtensionFilter::All, false)
+        let mut file = test_files(&[path.to_path_buf()])
             .expect("discover")
             .pop()
             .expect("file");
@@ -1232,8 +1231,7 @@ mod tests {
         std::fs::write(local.join("child"), b"keep").expect("child");
         let ordinary = dir.path().join("regular.tmp");
         std::fs::write(&ordinary, b"ordinary").expect("write");
-        let files = collect_upload_files(&[dir.path().to_owned()], &ExtensionFilter::All, false)
-            .expect("discover");
+        let files = test_files(&[dir.path().to_owned()]).expect("discover");
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].path, ordinary);
         assert_eq!(discover(&quarantine).path, quarantine);
