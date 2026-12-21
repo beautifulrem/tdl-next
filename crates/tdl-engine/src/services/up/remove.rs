@@ -217,7 +217,7 @@ impl Journal {
         // cleaned independently, but cannot authorize restoring other bytes.
         if identity.unique_entry_at(&dir, name)?
             && matches!(
-                Recovery::source(source, &identity, false, Some(cancel))?,
+                Recovery::source(source, &identity, false, cancel)?,
                 Recovery::Source { matched: true, .. }
             )
         {
@@ -733,26 +733,32 @@ fn recovery_action(
     source: &Path,
     quarantine: &Path,
     identity: &FileIdentity,
-    cancel: Option<&CancelToken>,
+    checked: bool,
+    cancel: &CancelToken,
 ) -> Result<Recovery, EngineError> {
+    // Both modes can cancel verification. Only a checked plan can approve
+    // a replacement here, including a symlink or a truncated original.
+    let approval = checked.then_some(cancel);
     match entry_metadata(quarantine)? {
         None => Recovery::source(source, identity, false, cancel),
-        Some(meta) if !meta.is_file() => Recovery::replacement(source, quarantine, &meta, cancel),
-        Some(meta) if identity.matches(quarantine, &meta, cancel)? => Ok(Recovery::Quarantined),
+        Some(meta) if !meta.is_file() => Recovery::replacement(source, quarantine, &meta, approval),
+        Some(meta) if identity.matches(quarantine, &meta, Some(cancel))? => {
+            Ok(Recovery::Quarantined)
+        }
         // A fallback reservation can outlive its source. Only offer to
         // restore an empty file if we can identify the truncated original.
         Some(meta) if meta.len() == 0 && identity.size > 0 && identity.sha256.is_some() => {
             match Recovery::source(source, identity, true, cancel)? {
-                Recovery::Source { matched: false, .. } if cancel.is_some() => {
+                Recovery::Source { matched: false, .. } if checked => {
                     if !identity.same_file(quarantine, &meta) {
                         return Err(checked::changed_quarantine(quarantine));
                     }
-                    Recovery::replacement(source, quarantine, &meta, cancel)
+                    Recovery::replacement(source, quarantine, &meta, approval)
                 }
                 action => Ok(action),
             }
         }
-        Some(meta) => Recovery::replacement(source, quarantine, &meta, cancel),
+        Some(meta) => Recovery::replacement(source, quarantine, &meta, approval),
     }
 }
 
@@ -819,10 +825,10 @@ impl Recovery {
         path: &Path,
         identity: &FileIdentity,
         placeholder: bool,
-        cancel: Option<&CancelToken>,
+        cancel: &CancelToken,
     ) -> Result<Self, EngineError> {
         let matched = match entry_metadata(path)? {
-            Some(meta) if meta.is_file() => identity.matches(path, &meta, cancel)?,
+            Some(meta) if meta.is_file() => identity.matches(path, &meta, Some(cancel))?,
             _ => false,
         };
         Ok(Self::Source {
@@ -928,7 +934,7 @@ fn recover_ordinary(
     };
     let inspect = |path: &Path| {
         if expected_parent.is_some() {
-            return recovery_action(source, path, identity, None);
+            return recovery_action(source, path, identity, false, cancel);
         }
         // An extra link can identify a delivered file but cannot identify
         // its parent. Only unlink the verified stage, never touch the source.
@@ -1256,7 +1262,8 @@ mod tests {
         with_staging(&local, root, |stage| {
             assert_eq!(parent.metadata()?.mode() & 0o077, 0);
             rename_source(&source, stage, &restore_parent(&source)?)?;
-            let action = recovery_action(&source, &local, &file.identity, None)?;
+            let action =
+                recovery_action(&source, &local, &file.identity, false, &CancelToken::new())?;
             std::fs::rename(parent, root.join("moved"))?;
             std::fs::create_dir(parent)?;
             std::fs::write(&local, b"keep")?;
@@ -1291,7 +1298,7 @@ mod tests {
         std::fs::write(&source, b"original").expect("write");
         let file = discover(&source);
         let token = CancelToken::new();
-        let action = recovery_action(&source, &quarantine, &file.identity, Some(&token))
+        let action = recovery_action(&source, &quarantine, &file.identity, true, &token)
             .expect("checked cleanup");
         token.cancel();
         assert_eq!(
@@ -1363,7 +1370,7 @@ mod tests {
         let meta = staged.symlink_metadata().expect("link metadata");
         let token = CancelToken::new();
         let entry = FileIdentity::from_path(&staged, &meta);
-        let recover = || recovery_action(&source, &staged, &file.identity, Some(&token));
+        let recover = || recovery_action(&source, &staged, &file.identity, true, &token);
         assert_eq!(
             checked::inspect_staged(&staged, &meta, &file.identity, &token),
             Ok(RemovalOutcome::Staged {
@@ -1499,7 +1506,7 @@ mod tests {
         let file = discover(&source);
         let token = CancelToken::new();
         let inspect =
-            || recovery_action(&file.canon_path, &quarantine, &file.identity, Some(&token));
+            || recovery_action(&file.canon_path, &quarantine, &file.identity, true, &token);
         assert!(matches!(
             inspect(),
             Ok(Recovery::Source { matched: true, .. })
@@ -1569,21 +1576,30 @@ mod tests {
         let private = upload_dir();
         let cancel = CancelToken::new();
         cancel.cancel();
-        assert_eq!(
-            recover_ordinary(
-                &source,
-                &quarantine,
-                private.path(),
-                &file.identity,
-                None,
-                &cancel
-            ),
-            Err(EngineError::Canceled)
-        );
-        assert!(source.exists() && quarantine.exists());
+        for parent in [None, parent_id(&source)] {
+            assert_eq!(
+                recover_ordinary(
+                    &source,
+                    &quarantine,
+                    private.path(),
+                    &file.identity,
+                    parent,
+                    &cancel
+                ),
+                Err(EngineError::Canceled)
+            );
+            assert!(source.exists() && quarantine.exists());
+        }
         std::fs::remove_file(&source).expect("remove second name");
         assert!(original_entry());
-        let action = recovery_action(&source, &quarantine, &file.identity, None).expect("verify");
+        let action = recovery_action(
+            &source,
+            &quarantine,
+            &file.identity,
+            false,
+            &CancelToken::new(),
+        )
+        .expect("verify");
         let original = dir.path().join("saved.bin");
         std::fs::rename(&quarantine, &original).expect("move verified file");
         std::fs::write(&quarantine, b"keep").expect("replacement");

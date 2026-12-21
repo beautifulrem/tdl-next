@@ -198,7 +198,7 @@ impl Journal {
         }
         let action = match self.restoring {
             Some(identity) => restored_source(identity, source, quarantine, cancel)?,
-            None => recovery_action(source, quarantine, &self.identity, Some(cancel))?,
+            None => recovery_action(source, quarantine, &self.identity, true, cancel)?,
         };
         if self.verified && action != Recovery::Quarantined {
             return Err(changed_quarantine(quarantine));
