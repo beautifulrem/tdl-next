@@ -557,15 +557,21 @@ fn write_and_persist_atomic(
         tmp.persist(target)
             .map_err(|e| StorageError::Io(e.error.to_string()))?;
     }
-    sync_dir(parent);
+    #[cfg(not(windows))]
+    let _ = sync_publication(target);
     Ok(true)
 }
 
-/// Best-effort directory `fsync` for rename durability.
-pub(crate) fn sync_dir(dir: &Path) {
-    if let Ok(d) = File::open(dir) {
-        let _ = d.sync_all();
-    }
+/// Flush a published name before recording completion. Windows flushes a
+/// writable file handle because it has no equivalent directory fsync.
+pub fn sync_publication(path: &Path) -> Result<(), StorageError> {
+    #[cfg(windows)]
+    let file = open_regular_file_rw_nofollow(path)?.0;
+    #[cfg(not(windows))]
+    // Require a directory even if the parent was just replaced.
+    let file = File::open(parent_dir_or_dot(path)?.join("."))?;
+    file.sync_all()?;
+    Ok(())
 }
 
 #[cfg(all(test, windows))]

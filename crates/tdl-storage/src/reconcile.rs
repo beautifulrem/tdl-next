@@ -147,14 +147,21 @@ fn inspect_download_paths(
     if staging_missing && bitmap.is_complete() && (bitmap.total_size() != 0 || confirmed_empty) {
         match (destination, &destination_meta) {
             (Some(dest), Ok(Some(meta))) if meta.len() == bitmap.total_size() => {
-                match part_header_crc32 {
-                    None => return FsInspection::FinalizedComplete,
-                    Some(crc) => match inspect_header(dest, meta, bitmap.total_size(), crc) {
-                        HeaderCheck::Match => return FsInspection::FinalizedComplete,
-                        HeaderCheck::UnsafePath => return FsInspection::UnsafePath,
-                        HeaderCheck::TransientIo(_) => return FsInspection::KeepBitmap,
-                        HeaderCheck::Mismatch => {}
-                    },
+                let header = part_header_crc32.map_or(HeaderCheck::Match, |crc| {
+                    inspect_header(dest, meta, bitmap.total_size(), crc)
+                });
+                match header {
+                    HeaderCheck::Match => {
+                        // The writer may have returned the published name before sync finished.
+                        if let Err(err) = crate::sync_publication(dest) {
+                            tracing::warn!(%err, "could not sync published download during reconciliation");
+                            return FsInspection::KeepBitmap;
+                        }
+                        return FsInspection::FinalizedComplete;
+                    }
+                    HeaderCheck::UnsafePath => return FsInspection::UnsafePath,
+                    HeaderCheck::TransientIo(_) => return FsInspection::KeepBitmap,
+                    HeaderCheck::Mismatch => {}
                 }
             }
             (Some(_), Err(err))
@@ -378,7 +385,21 @@ mod tests {
             assert!(matches!(dest_insp, FsInspection::KeepBitmap));
         }
 
-        // 4. Swapped inode passed into inspect_header returns UnsafePath (not Mismatch).
+        // 4. A readable destination with an unsyncable parent is still unfinished.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300)).expect("chmod 300");
+        let cannot_sync = std::fs::File::open(&dir).is_err();
+        let unsynced =
+            inspect_download_paths(Some(&part), Some(&dest), &done_bitmap, Some(crc), false);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("chmod 700");
+        if cannot_sync {
+            assert!(matches!(unsynced, FsInspection::KeepBitmap));
+        }
+        assert!(matches!(
+            inspect_download_paths(Some(&part), Some(&dest), &done_bitmap, Some(crc), false),
+            FsInspection::FinalizedComplete
+        ));
+
+        // 5. Swapped inode passed into inspect_header returns UnsafePath (not Mismatch).
         let other = dir.join("other.bin");
         std::fs::write(&other, vec![0xAB; 4096]).expect("write other");
         let stale_meta = symlink_metadata_stable(&other).expect("meta other");
