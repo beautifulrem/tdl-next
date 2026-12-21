@@ -109,14 +109,47 @@ pub(super) struct Journal {
 }
 
 impl Journal {
+    async fn save(&self, engine: &EngineHandle, key: &str) -> Result<(), EngineError> {
+        engine
+            .storage()
+            .save_app_metadata(key, &self.encode()?, tdl_core::now_unix_ms())
+            .await?;
+        Ok(())
+    }
+
     fn encode(&self) -> Result<String, EngineError> {
         serde_json::to_string(self)
             .map_err(|e| EngineError::Io(format!("serialize upload removal journal: {e}")))
     }
 
-    fn parse(key: &str, raw: &str) -> Result<Self, EngineError> {
-        serde_json::from_str(raw)
-            .map_err(|e| EngineError::Io(format!("invalid upload removal journal '{key}': {e}")))
+    fn parse(key: &str, raw: &str) -> Result<PendingSource, EngineError> {
+        let journal: Self = serde_json::from_str(raw)
+            .map_err(|e| EngineError::Io(format!("invalid upload removal journal '{key}': {e}")))?;
+        Ok((decode_path(&journal.source)?, journal))
+    }
+
+    async fn recover(
+        &mut self,
+        engine: &EngineHandle,
+        key: &str,
+        source: PathBuf,
+    ) -> Result<(), EngineError> {
+        let tagged = self.quarantine.strip_prefix(PRIVATE_QUARANTINE);
+        let quarantine = decode_path(tagged.unwrap_or(&self.quarantine))?;
+        let identity = self.identity;
+        // Protect a legacy journal before moving either name into a private
+        // subdirectory. Older clients discard records if both names are gone.
+        if tagged.is_none() && identity.sha256.is_some() && quarantine.parent() == source.parent() {
+            self.quarantine.insert_str(0, PRIVATE_QUARANTINE);
+            self.save(engine, key).await?;
+        }
+        let data = engine.config().app.data_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            let private = checked::private_dir(&data)?;
+            recover_ordinary(&source, &quarantine, &private, &identity)
+        })
+        .await
+        .map_err(|e| EngineError::Io(format!("upload removal recovery task panicked: {e}")))?
     }
 
     fn checked_quarantine(&self, key: &str, data_dir: &Path) -> Result<PathBuf, EngineError> {
@@ -169,45 +202,28 @@ pub(super) async fn pending_sources(
         if cancel.is_cancelled() {
             return Err(EngineError::Canceled);
         }
-        // All journals suppress duplicate delivery. Only the original checked
-        // invocation can approve and acknowledge its own outstanding removals.
-        let recover = recover && !key[JOURNAL_PREFIX.len()..].contains(':');
-        let mut candidate = None;
-        let recovered = async {
-            let journal = Journal::parse(&key, &raw)?;
-            let source = decode_path(&journal.source)?;
-            let identity = journal.identity;
-            let quarantine = recover.then(|| {
-                let path = &journal.quarantine;
-                decode_path(path.strip_prefix(PRIVATE_QUARANTINE).unwrap_or(path))
-            });
-            if identity.sha256.is_some() {
-                candidate = Some((source.clone(), journal));
-            }
-            let Some(quarantine) = quarantine else {
-                return Ok(());
-            };
-            let quarantine = quarantine?;
-            let data = engine.config().app.data_dir.clone();
-            tokio::task::spawn_blocking(move || {
-                let private = checked::private_dir(&data)?;
-                recover_ordinary(&source, &quarantine, &private, &identity)
-            })
-            .await
-            .map_err(|e| EngineError::Io(format!("upload removal recovery task panicked: {e}")))?
-        }
-        .await;
-        match recovered {
-            Ok(()) if recover => {
-                engine.storage().delete_app_metadata(&key).await?;
+        let (source, mut journal) = match Journal::parse(&key, &raw) {
+            Ok(entry) => entry,
+            Err(err) => {
+                tracing::warn!(key, %err, "preserving invalid upload removal journal");
                 continue;
             }
-            Ok(()) => {}
-            Err(err) => {
-                tracing::warn!(key, %err, "preserving unresolved upload removal journal");
+        };
+        // Only the original checked invocation can acknowledge its own removals.
+        if recover && !key[JOURNAL_PREFIX.len()..].contains(':') {
+            match journal.recover(engine, &key, source.clone()).await {
+                Ok(()) => {
+                    engine.storage().delete_app_metadata(&key).await?;
+                    continue;
+                }
+                Err(err) => {
+                    tracing::warn!(key, %err, "preserving unresolved upload removal journal")
+                }
             }
         }
-        pending.extend(candidate);
+        if journal.identity.sha256.is_some() {
+            pending.push((source, journal));
+        }
     }
     Ok(pending)
 }
@@ -472,7 +488,7 @@ fn recovery_action(
         Some(meta) if identity.matches(quarantine, &meta, cancel)? => Ok(Recovery::Quarantined),
         // A fallback reservation can outlive its source. Only offer to
         // restore an empty file if we can identify the truncated original.
-        Some(meta) if meta.len() == 0 && identity.size > 0 => {
+        Some(meta) if meta.len() == 0 && identity.size > 0 && identity.sha256.is_some() => {
             match Recovery::source(source, identity, true, cancel)? {
                 Recovery::Source { matched: false, .. } if cancel.is_some() => {
                     if !identity.same_file(quarantine, &meta) {

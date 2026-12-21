@@ -988,12 +988,23 @@ def test_unreadable_album_member_retains_its_removal_journal(
             assert runner.run(args, env=env).returncode != 0
             assert not first.exists() and second.exists()
             conn.execute("DROP TRIGGER stop_after_first")
+            # Older journals put the temporary name beside the source.
+            legacy = (
+                directory.resolve() / ".tdln-rm-0123456789abcdef0123456789abcdef.tmp"
+            )
+            conn.execute(
+                "UPDATE app_metadata SET value_json = json_set(value_json, '$.quarantine', ?) "
+                "WHERE key GLOB 'upload_rm_recovery:*' AND json_extract(value_json, '$.source') = ?",
+                (str(legacy), str(second.resolve())),
+            )
+            conn.commit()
             second.chmod(0)
             try:
                 runner.run(["up", "-p", str(other)], env=env, check=True)
-                assert conn.execute(
-                    "SELECT count(*) FROM app_metadata WHERE key GLOB 'upload_rm_recovery:*'"
-                ).fetchone() == (1,)
+                ((raw,),) = conn.execute(
+                    "SELECT value_json FROM app_metadata WHERE key GLOB 'upload_rm_recovery:*'"
+                )
+                assert json.loads(raw)["quarantine"] == f"\0tdln-private-v1:{legacy}"
             finally:
                 second.chmod(0o600)
             runner.run(args, env=env)

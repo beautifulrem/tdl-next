@@ -142,14 +142,6 @@ pub(super) fn inspect_staged(
 }
 
 impl Journal {
-    async fn save(&self, engine: &EngineHandle, key: &str) -> Result<(), EngineError> {
-        engine
-            .storage()
-            .save_app_metadata(key, &self.encode()?, tdl_core::now_unix_ms())
-            .await?;
-        Ok(())
-    }
-
     // Persist the identity before either operation on the private name.
     // A retry must distinguish a successful rollback from a missing source.
     pub(super) async fn finish_staged(
@@ -296,8 +288,7 @@ impl Entry {
         data_dir: &Path,
         cancel: &CancelToken,
     ) -> Result<Self, EngineError> {
-        let journal = Journal::parse(&key, &raw)?;
-        let source = decode_path(&journal.source)?;
+        let (source, journal) = Journal::parse(&key, &raw)?;
         let quarantine = journal.checked_quarantine(&key, data_dir)?;
         let action = journal.checked_action(&source, &quarantine, cancel)?;
         let restore_dir = matches!(action, Recovery::Restore(_))
