@@ -173,7 +173,7 @@ pub(super) struct Inputs {
 }
 
 impl Inputs {
-    pub(super) fn new(opts: &UploadOptions) -> Result<Self, EngineError> {
+    fn new(opts: &UploadOptions) -> Result<Self, EngineError> {
         let mut named = BTreeMap::new();
         let mut roots = Vec::new();
         for path in &opts.paths {
@@ -191,9 +191,10 @@ impl Inputs {
             }
         }
         let extensions = ExtensionFilter::new(&opts.include_exts, &opts.exclude_exts)?;
+        // A filtered explicit path can still be selected through a directory.
+        named.retain(|_, path| extensions.matches(&path.to_string_lossy()));
         let thumbnails = named
             .keys()
-            .filter(|file| extensions.matches(&file.to_string_lossy()))
             .flat_map(|file| discover::thumbnail_paths(file))
             .collect();
         Ok(Self {
@@ -204,26 +205,98 @@ impl Inputs {
         })
     }
 
-    pub(super) fn find(&self, source: &Path) -> Option<PathBuf> {
-        let path = self.named.get(source).cloned().or_else(|| {
-            self.roots.iter().find_map(|(dir, input)| {
-                let relative = source.strip_prefix(dir).ok()?;
-                let mut path = input.clone();
-                path.extend(relative);
-                Some(path)
+    pub(super) async fn load(
+        engine: &EngineHandle,
+        opts: &UploadOptions,
+        cancel: &CancelToken,
+    ) -> Result<Self, EngineError> {
+        let mut inputs = Self::new(opts)?;
+        if inputs.roots.is_empty() || matches!(inputs.extensions, ExtensionFilter::All) {
+            return Ok(inputs);
+        }
+        // Keep only journal names under the filtered roots. A short thumb
+        // needs evidence of the media extension before it can be selected.
+        let roots: Vec<_> = inputs.roots.iter().map(|(dir, _)| dir.clone()).collect();
+        let names = engine
+            .storage()
+            .filter_app_metadata_prefix(JOURNAL_PREFIX, move |key, raw| {
+                let (source, _) = legacy_source(&key, &raw)?;
+                roots
+                    .iter()
+                    .any(|dir| source.starts_with(dir))
+                    .then_some(source)
             })
+            .await?;
+        let (mut thumbs, documents): (HashSet<_>, HashSet<_>) =
+            names.into_iter().partition(|p| is_thumbnail(p));
+        for file in documents {
+            inputs.index_document(file, &thumbs);
+        }
+        thumbs.retain(|path| inputs.find(path).is_none());
+        if thumbs.is_empty() {
+            return Ok(inputs);
+        }
+        let token = cancel.clone();
+        tokio::task::spawn_blocking(move || inputs.index_siblings(thumbs, &token))
+            .await
+            .map_err(|e| EngineError::Io(e.to_string()))?
+    }
+
+    fn index_document(&mut self, path: PathBuf, pending: &HashSet<PathBuf>) {
+        let thumb = path.with_extension("thumb");
+        if pending.contains(&thumb) && self.extensions.matches(&path.to_string_lossy()) {
+            self.thumbnails.insert(thumb);
+        }
+    }
+
+    fn index_siblings(
+        mut self,
+        pending: HashSet<PathBuf>,
+        cancel: &CancelToken,
+    ) -> Result<Self, EngineError> {
+        let mut seen = HashSet::new();
+        for thumb in &pending {
+            let Some(parent) = thumb.parent().filter(|p| seen.insert(*p)) else {
+                continue;
+            };
+            let Ok(dir) = restore_parent(thumb) else {
+                continue;
+            };
+            let Ok(entries) = dir.entries() else { continue };
+            for entry in entries.flatten() {
+                if cancel.is_cancelled() {
+                    return Err(EngineError::Canceled);
+                }
+                let path = parent.join(entry.file_name());
+                if !is_thumbnail(&path) && entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                    self.index_document(path, &pending);
+                }
+            }
+        }
+        Ok(self)
+    }
+
+    pub(super) fn find(&self, source: &Path) -> Option<PathBuf> {
+        if let Some(path) = self.named.get(source) {
+            return Some(path.clone());
+        }
+        let path = self.roots.iter().find_map(|(dir, input)| {
+            let relative = source.strip_prefix(dir).ok()?;
+            Some(input.join(relative))
         });
         path.filter(|p| {
             let name = p.to_string_lossy();
             let selected = self.extensions.matches(&name);
             // A directory retry can have only clip.bin.thumb left in the
             // journal. Its media name still identifies the selected extension.
-            if !self.named.contains_key(source)
-                && let Some(media) = name.strip_suffix(".thumb")
-            {
+            if let Some(media) = name.strip_suffix(".thumb") {
                 match self.extensions {
                     ExtensionFilter::Include(_) => selected || self.extensions.matches(media),
-                    ExtensionFilter::Exclude(_) => selected && self.extensions.matches(media),
+                    ExtensionFilter::Exclude(_) => {
+                        selected
+                            && Path::new(media).extension().is_some()
+                            && self.extensions.matches(media)
+                    }
                     ExtensionFilter::All => true,
                 }
             } else {
@@ -239,19 +312,25 @@ pub(super) fn is_thumbnail(source: &Path) -> bool {
     source.extension().is_some_and(|ext| ext == "thumb")
 }
 
+fn legacy_source(key: &str, raw: &str) -> Option<(PathBuf, FileIdentity)> {
+    let (source, journal) = Journal::parse(key, raw).ok()?;
+    journal.legacy_stage(key, &source)?;
+    Some((source, journal.identity))
+}
+
 async fn candidates(
     engine: &EngineHandle,
     opts: &UploadOptions,
+    cancel: &CancelToken,
 ) -> Result<Vec<(String, String, discover::DiscoveredFile)>, EngineError> {
-    let inputs = Inputs::new(opts)?;
+    let inputs = Inputs::load(engine, opts, cancel).await?;
     if inputs.named.is_empty() && inputs.roots.is_empty() {
         return Ok(Vec::new());
     }
     engine
         .storage()
         .filter_app_metadata_prefix(JOURNAL_PREFIX, move |key, raw| {
-            let (source, journal) = Journal::parse(&key, &raw).ok()?;
-            journal.legacy_stage(&key, &source)?;
+            let (source, identity) = legacy_source(&key, &raw)?;
             let path = inputs.find(&source)?;
             Some((
                 key,
@@ -259,7 +338,7 @@ async fn candidates(
                 discover::DiscoveredFile {
                     path,
                     canon_path: source,
-                    identity: journal.identity,
+                    identity,
                 },
             ))
         })
@@ -282,7 +361,7 @@ pub(super) async fn confirmed_inputs(
     }
     let mut records = BTreeMap::new();
     let mut files = Vec::new();
-    for (key, raw, file) in candidates(engine, opts).await? {
+    for (key, raw, file) in candidates(engine, opts, cancel).await? {
         if is_thumbnail(&file.canon_path) {
             continue;
         }
@@ -328,7 +407,7 @@ impl LegacyCleanup {
         reserved: &HashSet<&Path>,
         cancel: &CancelToken,
     ) -> Result<Vec<Self>, EngineError> {
-        let mut rows = candidates(engine, opts).await?;
+        let mut rows = candidates(engine, opts, cancel).await?;
         rows.retain(|(_, _, file)| !reserved.contains(file.canon_path.as_path()));
         if rows.is_empty() {
             return Ok(Vec::new());

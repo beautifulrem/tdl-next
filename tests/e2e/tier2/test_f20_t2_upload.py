@@ -1147,10 +1147,21 @@ def test_legacy_cleanup_finds_an_implicit_thumbnail(
                     [*args, flag, ext, "--dry-run", "--plan"], env=env
                 ).assert_exit(2)
             args.extend(["--include", "bin"])
+            preview = ["--dry-run", "--plan", "--json"]
+            named = ["up", "-p", str(thumb), "--rm", "--include", "bin"]
+            runner.run([*named, *preview], env=env).assert_exit(5)
+            args.extend(["-p", str(thumb)])
         paths = {str(staged): str(thumb.resolve())}
         retry = runner.run(args, env=env).assert_exit(0 if directory else 5).json()
         assert retry["partial"] and retry["blocked_restorations"] == paths
         assert not retry["skipped_idempotent"] and not thumb.exists()
+        if suffix == ".thumb":
+            source.write_bytes(b"new document")
+            filtered = ["up", "--rm", "--dry-run", "--plan", "--json", "-p", str(root)]
+            runner.run([*filtered, "--include", "txt"], env=env).assert_exit(2)
+            listed = runner.run([*filtered, "--include", "bin"], env=env, check=True)
+            assert listed.json()["restorations"] == paths
+            assert not listed.json()["dry_run_count"]
         preview = runner.run([*args, "--dry-run", "--plan"], env=env, check=True)
         assert not preview.json()["dry_run_count"]
         assert preview.json()["restorations"] == paths

@@ -366,7 +366,11 @@ pub(super) async fn pending_sources(
     if entries.is_empty() {
         return Ok(pending);
     }
-    let inputs = recover.then(|| legacy::Inputs::new(opts)).transpose()?;
+    let inputs = if recover {
+        Some(legacy::Inputs::load(engine, opts, cancel).await?)
+    } else {
+        None
+    };
     for (key, raw) in entries {
         if cancel.is_cancelled() {
             return Err(EngineError::Canceled);
