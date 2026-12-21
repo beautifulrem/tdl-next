@@ -579,8 +579,11 @@ fn sync_directory(parent: &Path) -> std::io::Result<()> {
 
 /// A writer can publish into a directory it can search but cannot list.
 /// Reserve the more expensive fallback for recovery of a visible file.
-pub(crate) fn sync_recovered_publication(path: &Path) -> Result<(), StorageError> {
-    let parent = parent_dir_or_dot(path)?;
+pub(crate) fn sync_recovered_publication(
+    path: &Path,
+    _meta: &std::fs::Metadata,
+) -> std::io::Result<()> {
+    let parent = parent_dir_or_dot(path).map_err(std::io::Error::other)?;
     let Err(error) = sync_directory(parent) else {
         return Ok(());
     };
@@ -591,21 +594,19 @@ pub(crate) fn sync_recovered_publication(path: &Path) -> Result<(), StorageError
                 .read(true)
                 .custom_flags(libc::O_SEARCH)
                 .open(parent)?;
-            dir.sync_all().map_err(Into::into)
+            dir.sync_all()
         }
         #[cfg(target_os = "linux")]
         ErrorKind::PermissionDenied | ErrorKind::Unsupported | ErrorKind::InvalidInput => {
             // Linux cannot fsync an O_PATH descriptor. Sync the filesystem
             // through the verified file only if it also contains the parent.
-            let (file, meta) = open_regular_file_nofollow(path)?;
+            let (file, meta) = open_regular_file_verified_io(path, _meta)?;
             if meta.dev() != parent.metadata()?.dev() {
-                return Err(error.into());
+                return Err(std::io::Error::other(error));
             }
-            rustix::fs::syncfs(file)
-                .map_err(std::io::Error::from)
-                .map_err(Into::into)
+            rustix::fs::syncfs(file).map_err(Into::into)
         }
-        _ => Err(error.into()),
+        _ => Err(error),
     }
 }
 

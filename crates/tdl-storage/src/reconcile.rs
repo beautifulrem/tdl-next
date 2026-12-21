@@ -5,14 +5,18 @@ use std::path::Path;
 use tdl_core::{ChunkBitmap, TransferKind, TransferState, TransferTask};
 
 use crate::error::StorageError;
-use crate::fs_sec::{symlink_metadata_stable, sync_recovered_publication};
+use crate::fs_sec::{
+    open_regular_file_verified_io, symlink_metadata_stable, sync_recovered_publication,
+};
 use crate::handle::StorageHandle;
-use crate::models::{ReconcileReport, compute_part_header_crc32};
+use crate::models::{ReconcileReport, TaskClaimSpec, compute_part_header_crc32};
 
 #[derive(Clone, Copy)]
 pub(crate) enum FsInspection {
     UnsafePath,
     FinalizedComplete,
+    SyncPending,
+    FileSynced,
     ResetBitmap,
     KeepBitmap,
     NoBitmap,
@@ -31,7 +35,10 @@ pub(crate) async fn reconcile_storage(
     for task in tasks {
         let id = task.id;
         let inspection = if task.kind == TransferKind::Download {
-            inspect_download(storage, &task).await?
+            match inspect_download(storage, &task).await? {
+                FsInspection::SyncPending => FsInspection::KeepBitmap,
+                result => result,
+            }
         } else {
             FsInspection::NoBitmap
         };
@@ -76,6 +83,11 @@ impl StorageHandle {
             return Ok(false);
         }
         let inspection = inspect_download(self, &task).await?;
+        if matches!(inspection, FsInspection::SyncPending) {
+            return Err(StorageError::Io(
+                "file saved, sync pending. Check the destination filesystem and resume".into(),
+            ));
+        }
         if !matches!(inspection, FsInspection::FinalizedComplete) {
             return Ok(false);
         }
@@ -121,10 +133,21 @@ async fn inspect_download(
     .await
     .map_err(|e| StorageError::Io(format!("reconcile inspection panicked: {e}")))?;
 
+    // Ordinary downloads support filesystems without directory sync. A checked
+    // transfer must still satisfy the original publication requirement.
+    if matches!(inspection, FsInspection::FileSynced) {
+        let key = TaskClaimSpec::download_policy_key(task.id);
+        if storage.get_app_metadata(&key).await?.as_deref() == Some(TaskClaimSpec::CHECKED_DOWNLOAD)
+        {
+            return Ok(FsInspection::SyncPending);
+        }
+    }
     // A crash between rename and the Completed transition leaves only the destination.
     // Never certify it from its length and header when chunk checksums are available.
-    let inspection = if matches!(inspection, FsInspection::FinalizedComplete)
-        && let Some(dest) = &task.destination
+    let inspection = if matches!(
+        inspection,
+        FsInspection::FinalizedComplete | FsInspection::FileSynced
+    ) && let Some(dest) = &task.destination
     {
         match storage
             .verify_download_chunks(task.id, dest.clone(), task.bitmap.clone())
@@ -147,6 +170,21 @@ enum HeaderCheck {
     Mismatch,
     UnsafePath,
     TransientIo(std::io::Error),
+}
+
+fn sync_failed(dest: &Path, meta: &Metadata, err: std::io::Error) -> FsInspection {
+    tracing::warn!(%err, "could not sync published download directory during reconciliation");
+    // Reopen the named file without following links. A file sync is a fallback
+    // only for unavailable directory operations, never for a disk I/O error.
+    if matches!(
+        err.kind(),
+        ErrorKind::PermissionDenied | ErrorKind::InvalidInput | ErrorKind::Unsupported
+    ) && let Ok((file, _)) = open_regular_file_verified_io(dest, meta)
+        && file.sync_all().is_ok()
+    {
+        return FsInspection::FileSynced;
+    }
+    FsInspection::SyncPending
 }
 
 fn inspect_download_paths(
@@ -179,11 +217,10 @@ fn inspect_download_paths(
                 match header {
                     HeaderCheck::Match => {
                         // The writer may have returned the published name before sync finished.
-                        if let Err(err) = sync_recovered_publication(dest) {
-                            tracing::warn!(%err, "could not sync published download during reconciliation");
-                            return FsInspection::KeepBitmap;
-                        }
-                        return FsInspection::FinalizedComplete;
+                        return match sync_recovered_publication(dest, meta) {
+                            Ok(()) => FsInspection::FinalizedComplete,
+                            Err(err) => sync_failed(dest, meta, err),
+                        };
                     }
                     HeaderCheck::UnsafePath => return FsInspection::UnsafePath,
                     HeaderCheck::TransientIo(_) => return FsInspection::KeepBitmap,
@@ -301,6 +338,30 @@ pub fn validate_part_for_resume(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn file_sync_fallback_requires_an_unsupported_operation_and_the_same_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dest = dir.path().join("published");
+        std::fs::write(&dest, b"bytes").expect("publish");
+        let meta = dest.metadata().expect("metadata");
+        let retry = |kind: ErrorKind| sync_failed(&dest, &meta, kind.into());
+        assert!(matches!(
+            retry(ErrorKind::Unsupported),
+            FsInspection::FileSynced
+        ));
+        assert!(matches!(
+            retry(ErrorKind::StorageFull),
+            FsInspection::SyncPending
+        ));
+        std::fs::rename(&dest, dir.path().join("original")).expect("move");
+        std::fs::write(&dest, b"other").expect("replace");
+        assert!(matches!(
+            retry(ErrorKind::PermissionDenied),
+            FsInspection::SyncPending
+        ));
+    }
 
     #[test]
     fn published_download_can_be_reconciled_after_becoming_read_only() {
@@ -436,7 +497,7 @@ mod tests {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             assert!(matches!(recovered, FsInspection::FinalizedComplete));
             #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-            assert!(matches!(recovered, FsInspection::KeepBitmap));
+            assert!(matches!(recovered, FsInspection::FileSynced));
         }
         assert!(matches!(
             inspect_download_paths(Some(&part), Some(&dest), &done_bitmap, Some(crc), false),
