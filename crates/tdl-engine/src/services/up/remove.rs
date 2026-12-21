@@ -1165,6 +1165,16 @@ fn restore_into(
     let name = source
         .file_name()
         .ok_or_else(|| checked::removal_changed(source))?;
+    // An adjacent legacy stage moves with its source directory. Resolve
+    // both names through that same handle even if the path is reused.
+    let stage = if quarantine.parent() == source.parent() {
+        StagedEntry {
+            path: quarantine,
+            dir: parent.try_clone()?,
+        }
+    } else {
+        private_entry(quarantine)?
+    };
     // The handle pins the move, but the receipt names the path. Check both
     // before moving and before acknowledging a successful restoration.
     let pinned = OsIdentity::directory(parent)?;
@@ -1177,17 +1187,21 @@ fn restore_into(
         Err(e) => Err(e.into()),
     };
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    match crate::disk::rename_noreplace_at(rustix::fs::CWD, quarantine, parent, Path::new(name)) {
+    match crate::disk::rename_noreplace_at(
+        &stage.dir,
+        Path::new(stage.name()),
+        parent,
+        Path::new(name),
+    ) {
         Err(e) if e.kind() == ErrorKind::Unsupported => {}
         result => return finish(result),
     }
     // Unix hard_link uses linkat without following the final symlink.
     // Directories still require a no-replace rename.
-    let meta = std::fs::symlink_metadata(quarantine)?;
-    if meta.is_dir() || !checked::can_restore(&meta) {
+    let meta = stage.dir.symlink_metadata(stage.name())?;
+    if meta.is_dir() || (!cfg!(unix) && !meta.is_file()) {
         return Err(checked::changed_quarantine(quarantine));
     }
-    let stage = private_entry(quarantine)?;
     let outcome = finish(stage.dir.hard_link(stage.name(), parent, name))?;
     // The source is already visible. Report it even if the private alias
     // must be removed by a subsequent checked run.
