@@ -256,15 +256,42 @@ async fn resume_request(
     )))
 }
 
-async fn report_download(c: &Ctx, result: KernelDownloadResult) {
-    let path = result.destination.display();
-    let pending = result.sync_error.is_some();
-    let message = if pending {
-        format!("File saved, sync pending. Restart tdln to verify '{path}'")
-    } else {
-        format!("Downloaded '{path}' ({} bytes)", result.total_bytes)
+pub(super) async fn report_download(
+    c: &Ctx,
+    name: &str,
+    result: Result<KernelDownloadResult, EngineError>,
+) {
+    let pending = |path: &Path| {
+        format!(
+            "File saved, sync pending. Restart tdln to verify '{}'",
+            path.display()
+        )
     };
-    c.banner(pending, message).await;
+    let (is_error, message) = match result {
+        Ok(file) if file.sync_error.is_some() => (true, pending(&file.destination)),
+        Ok(file) => {
+            let path = file.destination.display();
+            (
+                false,
+                format!("Downloaded '{path}' ({} bytes)", file.total_bytes),
+            )
+        }
+        Err(EngineError::PartialDownload { summary, source }) if !summary.completed.is_empty() => {
+            let file = &summary.completed[0];
+            let saved = if file.sync_error.is_some() {
+                pending(&file.destination)
+            } else {
+                format!("File saved at '{}'", file.destination.display())
+            };
+            (true, format!("{saved} ({source})"))
+        }
+        // Pause and cancel already reported their own banner.
+        Err(err) if err.is_canceled() => return,
+        // Keep recovery instructions visible in the single-line status bar.
+        Err(EngineError::InvalidInput(reason)) => (true, format!("{reason} ({name})")),
+        Err(err) => (true, format!("Download '{name}' failed: {err}")),
+    };
+    c.banner(is_error, message).await;
 }
 
 /// Resumes a persisted `Paused`/`Failed` download; uploads and forwards are refused because
@@ -301,22 +328,12 @@ pub(super) async fn resume_task(
     drop(op_guard);
     let dl_res = eng.resume_download(request, item_cancel.clone()).await;
     drop(resume_slot);
-    if let Ok(res) = dl_res {
-        report_download(&c, res).await;
-    } else if let Err(err) = dl_res
-        && !err.is_canceled()
-        && !item_cancel.is_cancelled()
-        && !matches!(
-            err,
-            EngineError::InvalidState(tid, TransferState::Canceled) if tid == id
-        )
-    {
-        // Keep recovery instructions visible in the single-line status bar.
-        let message = match err {
-            EngineError::InvalidInput(reason) => format!("{reason} ({name})"),
-            _ => format!("Download '{name}' failed: {err}"),
-        };
-        c.banner(true, message).await;
+    match &dl_res {
+        Err(EngineError::InvalidState(tid, TransferState::Canceled)) if *tid == id => {}
+        Err(err)
+            if item_cancel.is_cancelled()
+                && !matches!(err, EngineError::PartialDownload { .. }) => {}
+        _ => report_download(&c, &name, dl_res).await,
     }
     refresh_tasks_and_history(&c).await;
 }
@@ -348,7 +365,7 @@ pub(super) async fn start_media_download(
         format!("Starting download '{rel_name}' from {peer_title}"),
     )
     .await;
-    match eng
+    let result = eng
         .run_download(
             KernelDownloadRequest {
                 task_id: None,
@@ -364,15 +381,7 @@ pub(super) async fn start_media_download(
             },
             dl_cancel,
         )
-        .await
-    {
-        Ok(res) => report_download(&c, res).await,
-        // Pause/cancel report their own banner; don't overwrite it with the cancellation error.
-        Err(err) if err.is_canceled() => {}
-        Err(err) => {
-            c.banner(true, format!("Download '{rel_name}' failed: {err}"))
-                .await;
-        }
-    }
+        .await;
+    report_download(&c, &rel_name, result).await;
     refresh_tasks_and_history(&c).await;
 }
