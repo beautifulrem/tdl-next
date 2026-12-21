@@ -286,7 +286,11 @@ async fn published_download_warns_when_sync_is_pending() {
         let dir = part.parent().expect("download directory");
         let permissions = dir.metadata().expect("directory").permissions();
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o300)).expect("deny sync");
-        if std::fs::File::open(dir).is_err() {
+        if std::fs::File::open(dir).is_ok() {
+            eprintln!(
+                "Skipping pending sync assertions because this user can read a 0300 directory"
+            );
+        } else {
             wait_for_app(&mut dl.app, &mut dl.worker, |app| {
                 app.status
                     .as_ref()
