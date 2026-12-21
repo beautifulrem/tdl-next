@@ -159,7 +159,7 @@ impl Journal {
         quarantine: PathBuf,
         restore: Option<FileIdentity>,
         recovery: &mut UploadRecovery,
-    ) -> Result<(), EngineError> {
+    ) -> Result<RemovalOutcome, EngineError> {
         if !self.verified {
             self.verified = restore.is_none();
             self.restoring = restore;
@@ -178,20 +178,17 @@ impl Journal {
         .await
         .map_err(|e| EngineError::Io(e.to_string()))??;
         let Some((staged, source, outcome)) = moved else {
-            return Ok(());
+            return Ok(RemovalOutcome::Removed);
         };
+        if outcome == RemovalOutcome::BlockedRestore {
+            return Ok(outcome);
+        }
         // Keep the journal for acknowledgement, but report this run's rollback
         // even when the original upload was an idempotent skip.
-        let (paths, error) = if outcome == RemovalOutcome::BlockedRestore {
-            (
-                &mut recovery.blocked_restorations,
-                occupied_source(&source, &staged),
-            )
-        } else {
-            (&mut recovery.restorations, removal_changed(&source))
-        };
-        paths.insert(staged.display().to_string(), source.display().to_string());
-        Err(error)
+        recovery
+            .restorations
+            .insert(staged.display().to_string(), source.display().to_string());
+        Err(removal_changed(&source))
     }
 
     fn checked_action(
@@ -417,11 +414,12 @@ impl Entry {
             self.journal.save(engine, &self.key).await?;
         }
         let token = cancel.clone();
-        let (mut done, result) = tokio::task::spawn_blocking(move || self.finish(&token))
+        let (mut done, mut result) = tokio::task::spawn_blocking(move || self.finish(&token))
             .await
             .map_err(|e| EngineError::Io(e.to_string()))??;
         if let RemovalOutcome::Staged { restore } = result {
-            done.journal
+            result = done
+                .journal
                 .finish_staged(
                     engine,
                     &done.key,
@@ -430,7 +428,8 @@ impl Entry {
                     recovery,
                 )
                 .await?;
-        } else if result == RemovalOutcome::BlockedRestore {
+        }
+        if result == RemovalOutcome::BlockedRestore {
             done.action = Recovery::BlockedRestore;
         }
         Ok(done)

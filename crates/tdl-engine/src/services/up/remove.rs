@@ -279,7 +279,7 @@ pub(super) async fn remove_batch(
             parent: journal.source_parent,
         });
         let private = private.clone();
-        let (result, quarantine) = tokio::task::spawn_blocking(move || {
+        let (mut result, quarantine) = tokio::task::spawn_blocking(move || {
             let result = with_staging(&quarantine, &private, |stage| {
                 execute_removal(&source, stage, &identity, checked)
             })?;
@@ -288,15 +288,25 @@ pub(super) async fn remove_batch(
         .await
         .map_err(|e| EngineError::Io(format!("upload source removal task panicked: {e}")))??;
         if let RemovalOutcome::Staged { restore } = result {
-            journal
-                .finish_staged(engine, &key, quarantine, restore, &mut summary.recovery)
+            result = journal
+                .finish_staged(
+                    engine,
+                    &key,
+                    quarantine.clone(),
+                    restore,
+                    &mut summary.recovery,
+                )
                 .await?;
         }
+        if result == RemovalOutcome::BlockedRestore {
+            summary.recovery.blocked_restorations.insert(
+                quarantine.display().to_string(),
+                file.canon_path.display().to_string(),
+            );
+            return Err(occupied_source(&file.canon_path, &quarantine));
+        }
         // The unlink has taken effect even if clearing its journal fails.
-        if matches!(
-            result,
-            RemovalOutcome::Staged { .. } | RemovalOutcome::Removed
-        ) {
+        if result == RemovalOutcome::Removed {
             summary.removed_files.push(file.path.clone());
         }
         engine.storage().delete_app_metadata(&key).await?;
