@@ -171,9 +171,12 @@ impl Inputs {
 
     pub(super) fn find(&self, source: &Path) -> Option<PathBuf> {
         let path = self.named.get(source).cloned().or_else(|| {
-            self.roots
-                .iter()
-                .find_map(|(dir, input)| Some(input.join(source.strip_prefix(dir).ok()?)))
+            self.roots.iter().find_map(|(dir, input)| {
+                let relative = source.strip_prefix(dir).ok()?;
+                let mut path = input.clone();
+                path.extend(relative);
+                Some(path)
+            })
         })?;
         self.extensions
             .matches(&path.to_string_lossy())

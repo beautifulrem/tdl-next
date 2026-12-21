@@ -363,6 +363,10 @@ pub(super) async fn pending_sources(
         .storage()
         .list_app_metadata_prefix(JOURNAL_PREFIX)
         .await?;
+    if entries.is_empty() {
+        return Ok(pending);
+    }
+    let inputs = recover.then(|| legacy::Inputs::new(opts)).transpose()?;
     for (key, raw) in entries {
         if cancel.is_cancelled() {
             return Err(EngineError::Canceled);
@@ -375,30 +379,33 @@ pub(super) async fn pending_sources(
             }
         };
         // Only the original checked invocation can acknowledge its own removals.
-        if recover && !key[JOURNAL_PREFIX.len()..].contains(':') {
+        if let Some(inputs) = &inputs
+            && !key[JOURNAL_PREFIX.len()..].contains(':')
+        {
             let input = confirmed.get(&key).filter(|(original, _)| *original == raw);
             match journal.recover(engine, &key, source.clone(), cancel).await {
                 Ok(Some(outcome)) => {
-                    let pending_link = matches!(
+                    let keep_journal = matches!(
                         outcome,
                         RemovalOutcome::BlockedRestore | RemovalOutcome::RestoredWithAlias(_)
                     );
-                    if pending_link
+                    if keep_journal
                         || matches!(
                             outcome,
                             RemovalOutcome::Restored | RemovalOutcome::PreviouslyRestored
                         )
                     {
-                        if let Some(path) = legacy::Inputs::new(opts)?.find(&source) {
+                        if let Some(path) = inputs.find(&source) {
                             let stage = journal.ordinary_quarantine()?;
                             outcome.record_restore(&path, &stage, &mut summary.recovery)?;
-                            pending.handled.insert(source);
                         }
+                        // A restored sidecar can be picked up without being named.
+                        pending.handled.insert(source);
                     } else if input.is_some() && entry_metadata(&source)?.is_none() {
                         summary.skipped_idempotent += 1;
                         pending.handled.insert(source);
                     }
-                    if !pending_link {
+                    if !keep_journal {
                         engine.storage().delete_app_metadata(&key).await?;
                     }
                     continue;
@@ -906,8 +913,10 @@ fn recover_ordinary(
         if meta.is_symlink() || FileIdentity::from_path(path, &meta) != file {
             return Err(checked::changed_quarantine(path));
         }
-        if identity.sha256.is_some() && meta.is_file() {
-            file.fingerprint(path, Some(cancel), None)?;
+        if identity.sha256.is_some() && checked::can_restore(&meta) {
+            if meta.is_file() {
+                file.fingerprint(path, Some(cancel), None)?;
+            }
             return Ok(RemovalOutcome::PendingRestore(path.to_owned(), file));
         }
         restore_into(&parent, path, source)
@@ -1602,7 +1611,21 @@ mod tests {
         assert!(recover_entry(&source, &staged, &file.identity).is_err());
         assert_eq!(std::fs::read(&source).expect("occupied"), b"new source");
         std::fs::rename(&source, dir.path().join("moved")).expect("vacate");
-        recover_entry(&source, &staged, &file.identity).expect("restore");
+        let pending = recover_entry(&source, &staged, &file.identity).expect("inspect");
+        let RemovalOutcome::PendingRestore(path, identity) = pending else {
+            panic!("restore needs a journal entry");
+        };
+        assert_eq!(path, staged);
+        assert!(!source.exists());
+        assert_eq!(
+            checked::restored_source(identity, &source, &path, &CancelToken::new()),
+            Ok(Recovery::Restore(identity))
+        );
+        let parent = restore_parent(&source).expect("open parent");
+        assert_eq!(
+            restore_into(&parent, &path, &source),
+            Ok(RemovalOutcome::Restored)
+        );
         assert_eq!(std::fs::read(source.join("child")).expect("child"), b"kept");
         assert!(!staged.exists());
     }

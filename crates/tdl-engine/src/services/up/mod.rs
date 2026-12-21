@@ -194,6 +194,8 @@ pub(crate) async fn submit_upload(
     };
     let mut delivery = batch_ctx.delivery;
     let token = cancel.clone();
+    let recovered =
+        summary.skipped_idempotent != 0 || summary.recovery != UploadRecovery::default();
     let prepared = tokio::task::spawn_blocking(move || {
         let preflight = mode == BatchMode::Preflight;
         let mut paths = opts.paths;
@@ -202,20 +204,32 @@ pub(crate) async fn submit_upload(
                 !remove::legacy::missing_source(path).is_some_and(|p| pending.handled.contains(&p))
             });
         }
+        let protected = |path: &Path| {
+            !pending.handled.is_empty() && path.ancestors().any(|p| pending.handled.contains(p))
+        };
         let mut items = collect_upload_files(&paths, &extensions, preflight)?
             .into_iter()
             // A retry that acknowledges a completed restoration must not
             // immediately send the replacement and apply --rm to it.
-            .filter(|file| !pending.handled.contains(&file.canon_path))
+            .filter(|file| !protected(&file.canon_path))
             .map(|file| {
                 if token.is_cancelled() {
                     return Err(EngineError::Canceled);
                 }
-                prepare_upload_item(file, opts.photo, preflight)
+                let item = prepare_upload_item(file, opts.photo, preflight)?;
+                if let Some(thumb) = &item.thumb
+                    && protected(&thumb.canon_path)
+                {
+                    return Err(EngineError::InvalidInput(format!(
+                        "review the restored thumbnail '{}' before retrying the upload",
+                        thumb.path.display()
+                    )));
+                }
+                Ok(item)
             })
             .collect::<Result<Vec<_>, _>>()?;
         // A saved plan needs the empty inventory to report which files disappeared.
-        if items.is_empty() && pending.handled.is_empty() && !preflight {
+        if items.is_empty() && !recovered && !preflight {
             return Err(EngineError::InvalidInput(
                 "no eligible files found to upload".to_string(),
             ));

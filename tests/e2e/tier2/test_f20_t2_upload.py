@@ -1034,7 +1034,7 @@ def test_checked_cleanup_requires_durable_verification_before_unlink(
 _REMOVALS = "SELECT value_json FROM app_metadata WHERE key GLOB 'upload_rm_recovery:*'"
 
 
-def _interrupt_ordinary_removal(runner, env, db, source):
+def _interrupt_ordinary_removal(runner, env, db, source, *, pending=None):
     db.execute(
         "CREATE TRIGGER interrupt BEFORE DELETE ON app_metadata "
         "WHEN OLD.key GLOB 'upload_rm_recovery:*' "
@@ -1042,8 +1042,47 @@ def _interrupt_ordinary_removal(runner, env, db, source):
     )
     runner.run(["up", "-p", str(source), "--rm"], env=env).assert_exit(5)
     db.execute("DROP TRIGGER interrupt")
-    ((raw,),) = db.execute(_REMOVALS)
+    ((raw,),) = db.execute(
+        _REMOVALS + " AND json_extract(value_json, '$.source') = ?",
+        (str((pending or source).resolve()),),
+    )
     return raw, json.loads(raw)
+
+
+@pytest.mark.parametrize("thumbnail", [False, True])
+def test_ordinary_retry_cannot_send_contents_of_a_restored_entry(
+    runner: TdlRunner, thumbnail: bool
+) -> None:
+    root = runner.sandbox.workdir / "input"
+    source, _ = write_media_file(root / "clip.bin", 4096, seed=41)
+    entry = source.with_suffix(".thumb") if thumbnail else source
+    if thumbnail:
+        entry.write_bytes(make_minimal_jpeg(66))
+    with (
+        authenticated_cluster(runner) as (cluster, env),
+        closing(sqlite3.connect(tdln_db(runner.sandbox))) as db,
+    ):
+        _, journal = _interrupt_ordinary_removal(runner, env, db, source, pending=entry)
+        staged = Path(journal["quarantine"])
+        args = ["up", "--rm", "-p", str(source), "--json"]
+        if thumbnail:
+            entry.unlink(missing_ok=True)
+            source.write_bytes(b"fresh")
+            staged.write_bytes(make_minimal_jpeg(87))
+            result = runner.run(args, env=env).assert_exit(2)
+            assert "restored thumbnail" in result.stderr
+            assert entry.read_bytes() == make_minimal_jpeg(87)
+            assert source.read_bytes() == b"fresh"
+        else:
+            staged.mkdir()
+            (staged / "keep").write_bytes(b"replacement")
+            _, intent = _interrupt_ordinary_removal(runner, env, db, source)
+            assert intent["restoring"]
+            result = runner.run(args, env=env, check=True).json()
+            assert result["previously_restored_files"] == [str(source)]
+            assert not result["uploaded"] and not result["removed_files"]
+            assert (entry / "keep").read_bytes() == b"replacement"
+        assert len(cluster.state.sent_media) == 1
 
 
 def _legacy_removal(runner, env, db, source):
