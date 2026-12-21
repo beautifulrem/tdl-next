@@ -13,6 +13,7 @@ use crate::services::up::{
     discover, plan,
 };
 use crate::{CancelToken, EngineError, EngineHandle};
+use std::collections::{BTreeMap, HashSet, btree_map::Entry};
 use std::path::{Path, PathBuf};
 
 impl Journal {
@@ -50,10 +51,7 @@ impl Journal {
     }
 }
 
-fn missing_source(paths: &[PathBuf]) -> Option<PathBuf> {
-    let [input] = paths else {
-        return None;
-    };
+pub(in crate::services::up) fn missing_source(input: &Path) -> Option<PathBuf> {
     if crate::disk::strip_trailing_for_lstat(input).as_os_str() != input.as_os_str()
         || !matches!(entry_metadata(input), Ok(None))
     {
@@ -96,70 +94,149 @@ pub(super) struct LegacyCleanup {
     restore: Option<(PathBuf, FileIdentity)>,
 }
 
-// An ordinary retry has no approved plan. Require the exact single delivery
-// receipt, including its original target, caption, file identity and digest.
-pub(in crate::services::up) async fn retry(
+// Checked recovery requires an explicitly named file. Ordinary retries can
+// also reconstruct missing members of a directory from delivery receipts.
+async fn candidates(
+    engine: &EngineHandle,
+    paths: &[PathBuf],
+    mode: BatchMode,
+) -> Result<Vec<(String, String, discover::DiscoveredFile)>, EngineError> {
+    let mut named = BTreeMap::new();
+    let mut roots = Vec::new();
+    for path in paths {
+        if let Some(source) = missing_source(path) {
+            named.insert(source, path.clone());
+        } else if !mode.checked()
+            && let Ok(meta) = crate::disk::strip_trailing_for_lstat(path).symlink_metadata()
+            && !meta.is_symlink()
+            && let Ok(canon) = path.canonicalize()
+        {
+            if meta.is_dir() {
+                roots.push((canon, path.clone()));
+            } else {
+                named.insert(canon, path.clone());
+            }
+        }
+    }
+    if named.is_empty() && roots.is_empty() {
+        return Ok(Vec::new());
+    }
+    engine
+        .storage()
+        .filter_app_metadata_prefix(JOURNAL_PREFIX, move |key, raw| {
+            let (source, journal) = Journal::parse(&key, &raw).ok()?;
+            journal.legacy_stage(&key, &source)?;
+            let path = named.get(&source).cloned().or_else(|| {
+                roots
+                    .iter()
+                    .find_map(|(dir, input)| Some(input.join(source.strip_prefix(dir).ok()?)))
+            })?;
+            Some((
+                key,
+                raw,
+                discover::DiscoveredFile {
+                    path,
+                    canon_path: source,
+                    identity: journal.identity,
+                },
+            ))
+        })
+        .await
+        .map_err(Into::into)
+}
+
+// An ordinary retry has no approved plan. Only recover requested documents
+// backed by an exact delivery receipt, including target, caption and digest.
+pub(super) async fn retry(
     engine: &EngineHandle,
     ctx: &UploadBatchCtx<'_>,
     opts: &UploadOptions,
+    summary: &mut UploadSummary,
+    handled: &mut HashSet<PathBuf>,
     cancel: &CancelToken,
-) -> Result<Option<UploadSummary>, EngineError> {
+) -> Result<HashSet<String>, EngineError> {
+    let mut deferred = HashSet::new();
     if opts.restart || opts.photo || !opts.include_exts.is_empty() || !opts.exclude_exts.is_empty()
     {
-        return Ok(None);
+        return Ok(deferred);
     }
-    let Some(record) = LegacyCleanup::inspect(engine, &opts.paths, ctx.mode, cancel).await? else {
-        return Ok(None);
-    };
-    let (source, journal) = Journal::parse(&record.key, &record.raw)?;
-    let batch = [discover::document(discover::DiscoveredFile {
-        path: opts.paths[0].clone(),
-        canon_path: source,
-        identity: journal.identity,
-    })?];
-    let (_, _lock, receipts) = plan::batch_receipts(engine, ctx, &batch, ctx.mode, cancel).await?;
-    let receipt = UploadIdemRecord::matching(receipts, &batch, true)?;
-    if !receipt.is_some_and(|r| r.completed && r.source_identities == [journal.identity]) {
-        return Ok(None);
+    let mut records = BTreeMap::new();
+    let mut files = Vec::new();
+    for (key, raw, file) in candidates(engine, &opts.paths, ctx.mode).await? {
+        if let Entry::Vacant(entry) = records.entry(file.canon_path.clone()) {
+            entry.insert((key, raw));
+            files.push(discover::document(file)?);
+        }
     }
-    let mut summary = UploadSummary {
-        skipped_idempotent: 1,
-        ..Default::default()
+    let mut batches = if ctx.group && files.len() > 1 {
+        plan::take_previous_albums(engine, ctx, &mut files, &[], cancel).await?
+    } else {
+        Vec::new()
     };
-    record.describe(&opts.paths[0], &mut summary.recovery);
-    record
-        .finish(engine, &opts.paths, summary, cancel)
-        .await
-        .map(Some)
+    batches.extend(files.into_iter().map(|f| vec![f]));
+    for batch in batches {
+        let (_, _lock, receipts) =
+            plan::batch_receipts(engine, ctx, &batch, ctx.mode, cancel).await?;
+        let receipt = UploadIdemRecord::matching(receipts, &batch, true)?;
+        if !receipt.is_some_and(|r| {
+            r.completed
+                && r.source_identities
+                    .into_iter()
+                    .eq(batch.iter().map(|i| i.file.identity))
+        }) {
+            continue;
+        }
+        for item in batch {
+            let file = item.file;
+            let (key, raw) = records
+                .remove(&file.canon_path)
+                .expect("one journal per input");
+            if let Some(record) =
+                LegacyCleanup::inspect_entry(key.clone(), raw, &file.path, ctx.mode, cancel).await?
+            {
+                record.finish(engine, &file.path, summary, cancel).await?;
+                summary.skipped_idempotent += 1;
+                handled.insert(file.canon_path);
+            } else {
+                // Only the normal sweep may remove a still-live album member.
+                deferred.insert(key);
+            }
+        }
+    }
+    Ok(deferred)
 }
 
 impl LegacyCleanup {
-    // Require the caller to name the missing input. The adjacent temporary
-    // name can move with the original directory, even when its path is reused.
     pub(super) async fn inspect(
         engine: &EngineHandle,
         paths: &[PathBuf],
         mode: BatchMode,
         cancel: &CancelToken,
     ) -> Result<Option<Self>, EngineError> {
-        let Some(source) = missing_source(paths) else {
+        if paths.len() != 1 {
+            return Ok(None);
+        }
+        let records = candidates(engine, paths, mode).await?;
+        let Some((key, raw, file)) = records.into_iter().next() else {
             return Ok(None);
         };
-        let original = source.clone();
-        let records = engine
-            .storage()
-            .filter_app_metadata_prefix(JOURNAL_PREFIX, move |key, raw| {
-                let (source, journal) = Journal::parse(&key, &raw).ok()?;
-                if source != original {
-                    return None;
-                }
-                let staged = journal.legacy_stage(&key, &source)?;
-                Some((key, raw, staged, journal))
-            })
-            .await?;
-        let Some((key, raw, staged, journal)) = records.into_iter().next() else {
+        Self::inspect_entry(key, raw, &file.path, mode, cancel).await
+    }
+
+    async fn inspect_entry(
+        key: String,
+        raw: String,
+        input: &Path,
+        mode: BatchMode,
+        cancel: &CancelToken,
+    ) -> Result<Option<Self>, EngineError> {
+        let (source, journal) = Journal::parse(&key, &raw)?;
+        let Some(staged) = journal.legacy_stage(&key, &source) else {
             return Ok(None);
         };
+        if missing_source(input).as_ref() != Some(&source) {
+            return Ok(None);
+        }
         let token = cancel.clone();
         let result = tokio::task::spawn_blocking(move || {
             let dir = match journal.source_parent {
@@ -213,18 +290,26 @@ impl LegacyCleanup {
     pub(super) async fn finish(
         mut self,
         engine: &EngineHandle,
-        paths: &[PathBuf],
-        summary: UploadSummary,
+        input: &Path,
+        summary: &mut UploadSummary,
         cancel: &CancelToken,
-    ) -> Result<UploadSummary, EngineError> {
+    ) -> Result<(), EngineError> {
         let _lock = acquire_lock(engine, cancel).await?;
         let changed = || EngineError::execution_change(serde_json::json!({"field":"cleanup_id"}));
-        let current = Self::inspect(engine, paths, BatchMode::Preflight, cancel).await?;
+        let storage = engine.storage();
+        let raw = storage
+            .get_app_metadata(&self.key)
+            .await?
+            .ok_or_else(changed)?;
+        if raw != self.raw {
+            return Err(changed());
+        }
+        let current =
+            Self::inspect_entry(self.key.clone(), raw, input, BatchMode::Preflight, cancel).await?;
         if current.as_ref() != Some(&self) {
             return Err(changed());
         }
-        let storage = engine.storage();
-        if let Some((stage, identity)) = self.restore {
+        if let Some((stage, identity)) = self.restore.clone() {
             let (source, mut journal) = Journal::parse(&self.key, &self.raw)?;
             journal.source_parent = Some(self.parent);
             journal.restoring = Some(identity);
@@ -241,11 +326,10 @@ impl LegacyCleanup {
                 .restore_legacy(engine, source, stage, identity, cancel)
                 .await?;
         }
-        let result = match storage.delete_app_metadata_if(&self.key, &self.raw).await {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(changed()),
-            Err(e) => Err(e.into()),
-        };
-        summary.finish(result)
+        self.describe(input, &mut summary.recovery);
+        if !storage.delete_app_metadata_if(&self.key, &self.raw).await? {
+            return Err(changed());
+        }
+        Ok(())
     }
 }

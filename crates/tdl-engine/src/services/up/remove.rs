@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use tdl_core::TransferId;
 use tdl_storage::{decode_path, encode_path};
 
-use super::BatchMode;
 use super::discover::{PreparedUploadItem, UploadFile};
+use super::{BatchMode, UploadBatchCtx, UploadOptions, UploadSummary};
 use crate::CancelToken;
 use crate::engine::EngineHandle;
 use crate::error::EngineError;
@@ -313,20 +313,35 @@ enum Recovery {
     Source { placeholder: bool, matched: bool },
 }
 
+#[derive(Default)]
+pub(super) struct PendingSources {
+    pub(super) entries: Vec<PendingSource>,
+    pub(super) restored: HashSet<PathBuf>,
+    pub(super) handled: HashSet<PathBuf>,
+}
+
 /// An unresolved source can be rediscovered as a different batch after the
 /// other album members have been removed. Keep its exact confirmed identity.
 pub(super) async fn pending_sources(
     engine: &EngineHandle,
-    recover: bool,
+    ctx: &UploadBatchCtx<'_>,
+    opts: &UploadOptions,
+    summary: &mut UploadSummary,
     cancel: &CancelToken,
-) -> Result<(Vec<PendingSource>, HashSet<PathBuf>), EngineError> {
+) -> Result<PendingSources, EngineError> {
+    let mut pending = PendingSources::default();
+    let recover = ctx.mode == BatchMode::Execute;
+    // Match receipts before acquiring the removal lock, in normal batch order.
+    let deferred = if recover && opts.remove {
+        legacy::retry(engine, ctx, opts, summary, &mut pending.handled, cancel).await?
+    } else {
+        HashSet::new()
+    };
     let _lock = if recover {
         Some(acquire_lock(engine, cancel).await?)
     } else {
         None
     };
-    let mut pending = Vec::new();
-    let mut restored = HashSet::new();
     let entries = engine
         .storage()
         .list_app_metadata_prefix(JOURNAL_PREFIX)
@@ -348,7 +363,10 @@ pub(super) async fn pending_sources(
                 Ok(true) => {
                     engine.storage().delete_app_metadata(&key).await?;
                     if journal.restoring.is_some() {
-                        restored.insert(source);
+                        pending.restored.insert(source);
+                    } else if deferred.contains(&key) && entry_metadata(&source)?.is_none() {
+                        summary.skipped_idempotent += 1;
+                        pending.handled.insert(source);
                     }
                     continue;
                 }
@@ -360,10 +378,10 @@ pub(super) async fn pending_sources(
             }
         }
         if journal.identity.sha256.is_some() {
-            pending.push((source, journal));
+            pending.entries.push((source, journal));
         }
     }
-    Ok((pending, restored))
+    Ok(pending)
 }
 
 pub(super) struct Removal<'a> {
@@ -375,8 +393,8 @@ pub(super) struct Removal<'a> {
 pub(super) async fn remove_batch(
     engine: &EngineHandle,
     files: Vec<Removal<'_>>,
-    ctx: &super::UploadBatchCtx<'_>,
-    summary: &mut super::UploadSummary,
+    ctx: &UploadBatchCtx<'_>,
+    summary: &mut UploadSummary,
     cancel: &CancelToken,
 ) -> Result<(), EngineError> {
     if files.is_empty() {

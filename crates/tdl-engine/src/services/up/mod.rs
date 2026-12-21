@@ -187,24 +187,30 @@ pub(crate) async fn submit_upload(
         caption_entities: &caption_entities,
         restart: opts.restart,
     };
-    if mode == BatchMode::Execute
-        && opts.remove
-        && let Some(summary) = remove::legacy::retry(engine, &batch_ctx, &opts, &cancel).await?
-    {
-        return Ok(summary);
-    }
-
-    let (pending, restored) = pending_sources(engine, mode == BatchMode::Execute, &cancel).await?;
+    let mut summary = UploadSummary::default();
+    let pending = match pending_sources(engine, &batch_ctx, &opts, &mut summary, &cancel).await {
+        Ok(files) => files,
+        Err(err) => return summary.finish(Err(err)),
+    };
     let mut delivery = batch_ctx.delivery;
     let token = cancel.clone();
-    let (prepared, delivery) = tokio::task::spawn_blocking(move || {
+    let prepared = tokio::task::spawn_blocking(move || {
         let preflight = mode == BatchMode::Preflight;
-        let mut items = collect_upload_files(&opts.paths, &extensions, preflight)?
+        let mut paths = opts.paths;
+        if !pending.handled.is_empty() {
+            paths.retain(|path| {
+                !remove::legacy::missing_source(path).is_some_and(|p| pending.handled.contains(&p))
+            });
+        }
+        let mut items = collect_upload_files(&paths, &extensions, preflight)?
             .into_iter()
             // A retry that acknowledges a completed restoration must not
             // immediately send the replacement and apply --rm to it.
             .filter(|file| {
-                if restored.contains(&file.canon_path) {
+                if pending.handled.contains(&file.canon_path) {
+                    return false;
+                }
+                if pending.restored.contains(&file.canon_path) {
                     delivery.restored.push(file.path.display().to_string());
                     return false;
                 }
@@ -218,24 +224,34 @@ pub(crate) async fn submit_upload(
             })
             .collect::<Result<Vec<_>, _>>()?;
         // A saved plan needs the empty inventory to report which files disappeared.
-        if items.is_empty() && delivery.restored.is_empty() && !preflight {
+        if items.is_empty()
+            && delivery.restored.is_empty()
+            && pending.handled.is_empty()
+            && !preflight
+        {
             return Err(EngineError::InvalidInput(
                 "no eligible files found to upload".to_string(),
             ));
         }
         if !opts.restart {
-            delivery.mark_delivered(&mut items, pending, mode, &token)?;
+            delivery.mark_delivered(&mut items, pending.entries, mode, &token)?;
         }
         Ok::<_, EngineError>((items, delivery))
     })
     .await
-    .map_err(|e| EngineError::Io(format!("upload item preparation task panicked: {e}")))??;
+    .map_err(|e| EngineError::Io(format!("upload item preparation task panicked: {e}")))
+    .flatten();
+    let (prepared, delivery) = match prepared {
+        Ok(items) => items,
+        Err(err) => return summary.finish(Err(err)),
+    };
 
     batch_ctx.delivery = delivery;
 
     run_batches(
         engine,
         batch_ctx,
+        summary,
         prepared,
         preview,
         opts.expected_plan,
@@ -382,6 +398,7 @@ async fn group_remaining(
 async fn run_batches(
     engine: &EngineHandle,
     mut batch_ctx: UploadBatchCtx<'_>,
+    mut summary: UploadSummary,
     items: Vec<PreparedUploadItem>,
     preview: Option<&mut Vec<UploadPreviewItem>>,
     expected: Option<TransferPlan>,
@@ -398,16 +415,16 @@ async fn run_batches(
         ThumbRefs::default()
     };
     let batches = if regroup {
-        group_remaining(engine, &mut batch_ctx, items, cancel).await?
+        match group_remaining(engine, &mut batch_ctx, items, cancel).await {
+            Ok(batches) => batches,
+            Err(err) => return summary.finish(Err(err)),
+        }
     } else {
         group_upload_batches(items, batch_ctx.group)
     };
     // Ordinary uploads only fingerprint and lock one batch at a time.
     if batch_ctx.mode == BatchMode::Execute {
-        let mut summary = UploadSummary {
-            skipped_idempotent: batch_ctx.delivery.skipped.len(),
-            ..Default::default()
-        };
+        summary.skipped_idempotent += batch_ctx.delivery.skipped.len();
         summary.recovery.previously_restored_files =
             std::mem::take(&mut batch_ctx.delivery.restored);
         let result = async {

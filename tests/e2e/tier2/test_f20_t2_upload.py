@@ -9,6 +9,7 @@ from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
 import pytest
 
@@ -1130,6 +1131,65 @@ def test_single_file_retry_recovers_only_its_confirmed_legacy_removal(
             assert not source.exists()
         assert not db.execute(_REMOVALS).fetchone() and not staged.exists()
         assert len(cluster.state.sent_media) == 1
+
+
+@pytest.mark.parametrize("directory", [False, True])
+@pytest.mark.parametrize("group,live", [(False, False), (True, False), (True, True)])
+def test_batch_retry_recovers_legacy_removals_without_sending_replacements(
+    runner: TdlRunner, directory: bool, group: bool, live: bool
+) -> None:
+    root = runner.sandbox.workdir / "batch"
+    first, _ = write_media_file(root / "nested/a.bin", 4096, seed=38)
+    second, _ = write_media_file(root / "b.bin", 4096, seed=39)
+    with (
+        authenticated_cluster(runner) as (cluster, env),
+        closing(sqlite3.connect(tdln_db(runner.sandbox))) as db,
+    ):
+        args = ["up", "--json"]
+        if group:
+            args.append("--group")
+        runner.run([*args, "-p", str(root)], env=env, check=True)
+        sent = len(cluster.state.sent_media)
+        # Recreate v0.2.4 journals for the confirmed files in discovery order.
+        rows = db.execute(
+            "SELECT value_json FROM app_metadata WHERE key GLOB 'upload_idem:*' ORDER BY rowid"
+        )
+        identities = [
+            item for (raw,) in rows for item in json.loads(raw)["source_identities"]
+        ]
+        stages = {}
+        for path, identity in zip(sorted([first, second]), identities, strict=True):
+            stages[path] = path.with_name(f".tdln-rm-{uuid4().hex}.tmp")
+            journal = {
+                "source": str(path),
+                "quarantine": str(stages[path]),
+                "identity": identity,
+            }
+            db.execute(
+                "INSERT INTO app_metadata VALUES (?, ?, 0)",
+                (f"upload_rm_recovery:{uuid4()}", json.dumps(journal)),
+            )
+            if path == first or not live:
+                path.unlink()
+        db.commit()
+        replacement = stages[first]
+        replacement.write_bytes(b"replacement")
+        fresh, _ = write_media_file(root / "new.bin", 4096, seed=40)
+        paths = [root] if directory else [second, fresh, first]
+        args.append("--rm")
+        for path in paths:
+            args.extend(["-p", str(path)])
+        done = runner.run(args, env=env, check=True).json()
+        if live:
+            assert "unconfirmed_removals" not in done
+        else:
+            assert done["partial"] and done["unconfirmed_removals"] == [str(second)]
+        assert done["restorations"] == {str(replacement): str(first)}
+        assert done["skipped_idempotent"] == 2 and len(done["uploaded"]) == 1
+        assert done["removed_files"] == [str(fresh)] and not fresh.exists()
+        assert first.read_bytes() == b"replacement" and not second.exists()
+        assert not replacement.exists() and not db.execute(_REMOVALS).fetchone()
+        assert len(cluster.state.sent_media) == sent + 1
 
 
 def test_missing_legacy_removal_can_be_acknowledged_by_plan(runner: TdlRunner) -> None:

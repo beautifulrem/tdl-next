@@ -501,10 +501,11 @@ pub(in crate::services::up) async fn resume(
     let (receipt, _locks) = expected.begin(plan, engine, cancel).await?;
     if let Some(record) = legacy {
         view.summary.receipt = Some(receipt);
-        return record
-            .finish(engine, &opts.paths, view.summary, cancel)
-            .await
-            .map(Some);
+        view.summary.recovery = Default::default();
+        let result = record
+            .finish(engine, &opts.paths[0], &mut view.summary, cancel)
+            .await;
+        return view.summary.finish(result).map(Some);
     }
     #[cfg(any(unix, windows))]
     {
