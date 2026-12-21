@@ -1,7 +1,7 @@
 //! Upload identity, receipt compatibility and per-batch lock lifetime.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -394,6 +394,67 @@ fn album_layouts(
     Ok(layouts)
 }
 
+fn metadata(mut id: FileIdentity) -> FileIdentity {
+    id.sha256 = None;
+    id
+}
+
+fn album_members(raw: &str, scope: &str) -> Option<Vec<FileIdentity>> {
+    let record = serde_json::from_str::<UploadIdemRecord>(raw).ok()?;
+    if !(2..=MAX_GROUP_SIZE).contains(&record.source_identities.len())
+        || record.album_scope.is_some_and(|s| s != scope)
+    {
+        return None;
+    }
+    Some(record.source_identities)
+}
+
+impl UploadIdemRecord {
+    pub(super) async fn pending_start(
+        &self,
+        engine: &EngineHandle,
+        ctx: &UploadBatchCtx<'_>,
+        items: &[PreparedUploadItem],
+        recorded: &[Vec<PreparedUploadItem>],
+        pending: &[PreparedUploadItem],
+    ) -> Result<PathBuf, EngineError> {
+        let first = &pending[0];
+        let path = &first.file.path;
+        if self.standalone {
+            return Ok(path.clone());
+        }
+        let start = super::discover::pending_group_start(items, recorded, first);
+        if ctx.group || pending.len() > 1 || start == *path {
+            return Ok(start);
+        }
+        // Older singles can follow a grouped restart. A changed file invalidates
+        // the album key but its unchanged siblings are still unsafe to resend.
+        let fresh: HashSet<_> = items
+            .iter()
+            .rev()
+            .take_while(|i| i.file.path >= start)
+            .filter(|i| !i.cleanup_pending)
+            .map(|i| metadata(i.file.identity))
+            .collect();
+        let prefix = format!("upload_idem:{}:", ctx.namespace.as_str());
+        let scope = ctx.album_scope();
+        let matches = engine
+            .storage()
+            .filter_app_metadata_prefix(&prefix, move |_, raw| {
+                let mut members = album_members(&raw, &scope)?.into_iter();
+                members
+                    .any(|id| fresh.contains(&metadata(id)))
+                    .then_some(())
+            })
+            .await?;
+        Ok(if matches.is_empty() {
+            path.clone()
+        } else {
+            start
+        })
+    }
+}
+
 // A new file can split a previous album in both current layouts. Discovery
 // metadata identifies candidate groups without hashing all fresh inputs.
 async fn album_candidates(
@@ -403,10 +464,6 @@ async fn album_candidates(
     unreserved: usize,
     cancel: &CancelToken,
 ) -> Result<Vec<(Vec<usize>, bool)>, EngineError> {
-    let metadata = |mut id: FileIdentity| {
-        id.sha256 = None;
-        id
-    };
     let mut index = HashMap::new();
     let mut aliases: HashMap<usize, Vec<usize>> = HashMap::new();
     for (i, item) in items.iter().enumerate() {
@@ -431,14 +488,7 @@ async fn album_candidates(
             if token.is_cancelled() {
                 return None;
             }
-            let record = serde_json::from_str::<UploadIdemRecord>(&raw).ok()?;
-            if !(2..=MAX_GROUP_SIZE).contains(&record.source_identities.len())
-                || record.album_scope.is_some_and(|s| s != scope)
-            {
-                return None;
-            }
-            let indices = record
-                .source_identities
+            let indices = album_members(&raw, &scope)?
                 .into_iter()
                 .map(|id| index.get(&metadata(id)).copied())
                 .collect::<Option<Vec<_>>>()?;

@@ -764,7 +764,7 @@ def test_pending_batch_does_not_block_an_earlier_independent_upload(
             )
             runner.run(pending, env=env).assert_exit(5)
             db.execute("DROP TRIGGER stop")
-            if first == 19:
+            if first == 19 or (first == 9 and not group):
                 # A legacy receipt cannot tell us whether this was the first send.
                 db.execute(
                     "UPDATE app_metadata SET value_json = json_remove(value_json, '$.standalone') "

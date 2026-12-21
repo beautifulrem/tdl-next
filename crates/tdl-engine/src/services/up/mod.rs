@@ -239,39 +239,37 @@ async fn take_recorded(
     let mut recorded = Vec::new();
     for batch in group_upload_batches(std::mem::take(items), group) {
         let prior = plan_batch(engine, ctx, batch, BatchMode::Preview, cancel).await?;
-        if let Some(receipt) = prior.receipt {
-            let pending = &mut ctx.delivery.pending_batches;
-            let key = prior.files.iter().find_map(|i| pending.get(&i.file.path));
-            if key.is_some_and(|k| *k != prior.idem_key) {
-                return Err(plan::incomplete_delivery());
-            }
+        let Some(receipt) = prior.receipt else {
+            items.extend(prior.files);
+            continue;
+        };
+        let pending = &mut ctx.delivery.pending_batches;
+        let key = prior.files.iter().find_map(|i| pending.get(&i.file.path));
+        if key.is_some_and(|k| *k != prior.idem_key) {
+            return Err(plan::incomplete_delivery());
+        }
+        if !receipt.completed && key.is_none() {
             // An independent single will be checked under its own lock. An
             // overlapping album could hide that turn, so keep its cutoff.
             let single = !ctx.group && prior.files.len() == 1 && receipt.standalone;
-            let independent = original && single && !prior.files[0].receipt_required;
-            if !receipt.completed && key.is_none() {
-                if original && !independent {
-                    // Only earlier, independent batches may run. Don't send a
-                    // fragment of the album that would include this member.
-                    ctx.delivery.unconfirmed_from.get_or_insert_with(|| {
-                        if receipt.standalone {
-                            return prior.files[0].file.path.clone();
-                        }
-                        discover::pending_group_start(items, &recorded, &prior.files[0])
-                    });
-                } else if group || single {
-                    pending.extend(
-                        prior
-                            .files
-                            .iter()
-                            .map(|i| (i.file.path.clone(), prior.idem_key.clone())),
-                    );
+            let independent = single && !prior.files[0].receipt_required;
+            if original && !independent {
+                if ctx.delivery.unconfirmed_from.is_none() {
+                    let start = receipt
+                        .pending_start(engine, ctx, items, &recorded, &prior.files)
+                        .await?;
+                    ctx.delivery.unconfirmed_from = Some(start);
                 }
+            } else if group || single {
+                pending.extend(
+                    prior
+                        .files
+                        .iter()
+                        .map(|i| (i.file.path.clone(), prior.idem_key.clone())),
+                );
             }
-            recorded.push(prior.files);
-        } else {
-            items.extend(prior.files);
         }
+        recorded.push(prior.files);
     }
     Ok(recorded)
 }
