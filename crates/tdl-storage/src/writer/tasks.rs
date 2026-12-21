@@ -5,7 +5,7 @@ use super::{SeqGuard, WriterConfig, require_one_row};
 use crate::error::StorageError;
 use crate::models::{TaskClaimOutcome, TaskClaimPrecondition, TaskClaimSpec, u64_to_i64};
 use crate::path_codec::{CHECKED_STAGING, encode_path};
-use crate::queries::load_task_row;
+use crate::queries::{load_task_row, query_app_metadata};
 
 pub(super) fn task_exists(conn: &Connection, id: TransferId) -> Result<bool, StorageError> {
     Ok(conn
@@ -47,6 +47,7 @@ fn upsert_task_and_bitmap_in_tx(
     tx: &Connection,
     task: &TransferTask,
     part_header_crc32: Option<u32>,
+    checked: bool,
 ) -> Result<(), StorageError> {
     let media_json = task
         .media
@@ -55,6 +56,7 @@ fn upsert_task_and_bitmap_in_tx(
         .transpose()
         .map_err(|e| StorageError::Sqlite(format!("serialize media_json: {e}")))?;
     let dest_str = task.destination.as_ref().map(|p| encode_path(p));
+    let staging_prefix = if checked { CHECKED_STAGING } else { "" };
     let staging_str = task.staging_path.as_ref().map(|p| encode_path(p));
     let total_size_i64 = u64_to_i64(task.bitmap.total_size(), "total_size")?;
     let completed_i64 = u64_to_i64(task.bitmap.completed_bytes(), "completed_bytes")?;
@@ -77,7 +79,7 @@ fn upsert_task_and_bitmap_in_tx(
                  id, namespace, kind, state, total_size, media_json,
                  destination, staging_path, created_at_ms, updated_at_ms, rate_limit_until_ms,
                  attempt, last_error
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8 || ?9, ?10, ?11, ?12, ?13, ?14)
              ON CONFLICT(id) DO UPDATE SET
                  namespace = excluded.namespace,
                  kind = excluded.kind,
@@ -99,6 +101,7 @@ fn upsert_task_and_bitmap_in_tx(
             total_size_i64,
             media_json,
             dest_str,
+            staging_prefix,
             staging_str,
             task.created_at_ms,
             task.updated_at_ms,
@@ -151,7 +154,12 @@ pub(crate) fn upsert_task_tx(
     cfg: &WriterConfig,
 ) -> Result<(), StorageError> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    upsert_task_and_bitmap_in_tx(&tx, task, part_header_crc32)?;
+    // Stream finalization rewrites the whole task with a decoded staging path.
+    let checked = task.kind == TransferKind::Download
+        && task.staging_path.is_some()
+        && query_app_metadata(&tx, &TaskClaimSpec::download_policy_key(task.id))?.as_deref()
+            == Some(TaskClaimSpec::CHECKED_DOWNLOAD);
+    upsert_task_and_bitmap_in_tx(&tx, task, part_header_crc32, checked)?;
 
     commit_task(tx, cfg, Some(task.id))
 }
@@ -218,9 +226,10 @@ fn guard_download_claim(
     key: &str,
     policy: Option<&str>,
     restart: bool,
-) -> Result<(), StorageError> {
+) -> Result<bool, StorageError> {
     let required = TaskClaimSpec::CHECKED_DOWNLOAD;
-    if policy == Some(required) {
+    let checked = policy == Some(required);
+    if checked {
         tx.execute_batch(&format!(
             "CREATE TRIGGER IF NOT EXISTS require_download_plan
              BEFORE UPDATE OF state ON tasks
@@ -234,13 +243,13 @@ fn guard_download_claim(
     }
     // Only a fresh preflight or an explicit restart can lift the guard. The
     // replacement policy is saved below in the same transaction as the claim.
-    if policy == Some(required) || restart {
+    if checked || restart {
         tx.execute(
             "DELETE FROM app_metadata WHERE key = ?1 AND value_json = ?2",
             params![key, required],
         )?;
     }
-    Ok(())
+    Ok(checked)
 }
 
 /// Atomically validates ownership/active/terminal preconditions, transitions `spec.task` into
@@ -285,21 +294,18 @@ pub(crate) fn claim_task_running_tx(
     }
     claimed.transition_to(TransferState::Running, spec.now_ms)?;
     claimed.last_error = None;
-    if let (TransferKind::Download, Some((key, policy))) = (claimed.kind, &spec.metadata_update) {
-        guard_download_claim(&tx, key, policy.as_deref(), spec.restart)?;
-    }
-    upsert_task_and_bitmap_in_tx(&tx, &claimed, spec.part_header_crc32)?;
+    let checked = if let (TransferKind::Download, Some((key, policy))) =
+        (claimed.kind, &spec.metadata_update)
+    {
+        guard_download_claim(&tx, key, policy.as_deref(), spec.restart)?
+    } else {
+        false
+    };
+    upsert_task_and_bitmap_in_tx(&tx, &claimed, spec.part_header_crc32, checked)?;
     record_run_start(&tx, claimed.id, spec.now_ms)?;
 
     match spec.metadata_update {
         Some((key, Some(value))) => {
-            if claimed.kind == TransferKind::Download && value == TaskClaimSpec::CHECKED_DOWNLOAD {
-                tx.execute(
-                    "UPDATE tasks SET staging_path = ?1 || staging_path WHERE id = ?2",
-                    params![CHECKED_STAGING, claimed.id.to_string()],
-                )
-                .and_then(require_one_row)?;
-            }
             super::session::upsert_app_metadata_in_tx(&tx, &key, &value, spec.now_ms)?;
         }
         Some((key, None)) => super::delete_app_metadata_tx(&tx, &key)?,

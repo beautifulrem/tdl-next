@@ -220,6 +220,41 @@ async fn missing_task_rejects_a_resume_but_accepts_a_new_claim() {
 }
 
 #[tokio::test]
+async fn checked_staging_survives_stream_finalization() {
+    let dir = tempdir().expect("tempdir");
+    let store = StorageHandle::open_in_dir(dir.path()).await.expect("open");
+    let mut task = TransferTask::new(Namespace::default(), TransferKind::Download, 0, 100);
+    task.staging_path = Some(dir.path().join("stream.part"));
+    let key = TaskClaimSpec::download_policy_key(task.id);
+    let claim = store
+        .claim_task_running(TaskClaimSpec {
+            task,
+            precondition: TaskClaimPrecondition::Absent,
+            restart: false,
+            part_header_crc32: None,
+            metadata_update: Some((key, Some(TaskClaimSpec::CHECKED_DOWNLOAD.into()))),
+            now_ms: 100,
+        })
+        .await
+        .expect("claim");
+    let TaskClaimOutcome::Claimed { mut task, .. } = claim else {
+        panic!("expected a new claim");
+    };
+    task.bitmap = ChunkBitmap::new(3);
+    task.bitmap.mark_range_done(0, 3);
+    store.upsert_task_with_crc(&task, None).await.expect("EOF");
+
+    // Older readers must still see an unusable staging name after the upsert.
+    let db = rusqlite::Connection::open(store.db_path()).expect("database");
+    let raw: String = db
+        .query_row("SELECT staging_path FROM tasks", [], |row| row.get(0))
+        .expect("staging path");
+    assert!(raw.starts_with('\0'));
+    assert_eq!(store.get_task(task.id).await.expect("read"), Some(*task));
+    store.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
 async fn ignored_claim_write_leaves_the_previous_task_and_metadata_intact() {
     let (_dir, writer, reader, seed) = paused_upload().await;
     let db = rusqlite::Connection::open(writer.db_path()).expect("database");
