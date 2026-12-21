@@ -571,6 +571,11 @@ async fn collect_download_candidates(
 /// rewritten name cannot collide with another item's final or rewritten target.
 pub(crate) type BatchDestinations = Arc<std::sync::Mutex<BTreeSet<PathBuf>>>;
 
+pub(crate) enum DownloadTarget<'a> {
+    File(Option<&'a BatchDestinations>),
+    CloneStage,
+}
+
 pub(crate) fn check_unique_destination(
     seen: &mut BTreeSet<PathBuf>,
     path: &Path,

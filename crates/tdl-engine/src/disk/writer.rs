@@ -441,7 +441,13 @@ fn disk_writer_actor(
                 let published = res.is_ok();
                 let _ = reply.send(res);
                 if published {
-                    let status = tdl_storage::sync_publication(paths.final_path.as_path());
+                    // A staged clone consumes the synced bytes immediately and removes
+                    // the private name. It never needs that name to survive a restart.
+                    let status = if paths.temporary {
+                        Ok(())
+                    } else {
+                        tdl_storage::sync_publication(paths.final_path.as_path())
+                    };
                     drop(guards);
                     let _ = synced.send(status.map_err(EngineError::from));
                 }

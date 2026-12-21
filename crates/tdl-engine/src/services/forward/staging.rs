@@ -7,7 +7,7 @@ use tdl_storage::{decode_path, encode_path};
 
 use super::{Delivery, ForwardOptions, ForwardTarget, resolve_cloned_text};
 use crate::scheduler::{KernelDownloadRequest, KernelUploadRequest};
-use crate::services::dl::ReviewedDestination;
+use crate::services::dl::{DownloadTarget, ReviewedDestination};
 use crate::services::file_identity::FileIdentity;
 use crate::services::{MAX_GROUP_SIZE, media_display_name, retry_rpc, verify_delivery};
 use crate::{CancelToken, EngineError, EngineHandle};
@@ -187,7 +187,7 @@ async fn stage_and_upload_item(
     stage.save(engine).await?;
     let up_res = async {
         let download = engine
-            .run_download_with_rewrite(
+            .run_download_to(
                 KernelDownloadRequest {
                     task_id: Some(stage.download),
                     namespace: opts.namespace.clone(),
@@ -200,7 +200,7 @@ async fn stage_and_upload_item(
                     pause_on_cancel: false,
                     takeout: None,
                 },
-                None,
+                DownloadTarget::CloneStage,
                 opts.expected_plan
                     .as_ref()
                     .map(|_| ReviewedDestination::new(staged_path.clone(), None)),

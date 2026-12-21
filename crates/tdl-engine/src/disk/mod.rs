@@ -110,6 +110,7 @@ pub struct StagingPaths {
     pub part_path: SafePath,
     pub final_path: SafePath,
     pub(crate) reviewed: Option<Arc<crate::services::dl::ReviewedDestination>>,
+    pub(crate) temporary: bool,
 }
 
 impl StagingPaths {
@@ -166,6 +167,7 @@ pub fn resolve_download_paths(
         part_path,
         final_path,
         reviewed: None,
+        temporary: false,
     })
 }
 

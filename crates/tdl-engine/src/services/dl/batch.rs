@@ -1,6 +1,6 @@
 use super::{
-    BatchDestinations, CandidateItem, DownloadOptions, DownloadSummary, destination_exists_error,
-    record_failure, rewrite,
+    BatchDestinations, CandidateItem, DownloadOptions, DownloadSummary, DownloadTarget,
+    destination_exists_error, record_failure, rewrite,
 };
 use crate::engine::RetryKeyGuard;
 use crate::scheduler::{KernelDownloadRequest, KernelDownloadResult};
@@ -279,7 +279,12 @@ async fn run_download_item(
         takeout: shared.takeout.clone(),
     };
     let result = engine
-        .run_download_with_rewrite(req, shared.rewrite.as_ref(), item.reviewed, item_cancel)
+        .run_download_to(
+            req,
+            DownloadTarget::File(shared.rewrite.as_ref()),
+            item.reviewed,
+            item_cancel,
+        )
         .await?;
     guard.completed(task_id).await;
     Ok(result)

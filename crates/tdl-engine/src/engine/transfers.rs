@@ -16,6 +16,7 @@ use crate::error::EngineError;
 use crate::scheduler::{
     KernelDownloadRequest, KernelDownloadResult, KernelUploadRequest, UploadedFileHandle,
 };
+use crate::services::dl::DownloadTarget;
 use crate::transfer_lock::TransferLocks;
 
 pub(crate) struct ActiveDownloadPathsGuard {
@@ -313,7 +314,7 @@ impl EngineHandle {
         req: KernelDownloadRequest,
         cancel: CancelToken,
     ) -> Result<KernelDownloadResult, EngineError> {
-        self.run_download_with_rewrite(req, None, None, cancel)
+        self.run_download_to(req, DownloadTarget::File(None), None, cancel)
             .await
     }
 
@@ -347,14 +348,14 @@ impl EngineHandle {
         req.restart = false;
         req.overwrite = false;
         let batch = rewrite.then(crate::services::dl::BatchDestinations::default);
-        self.run_download_with_rewrite(req, batch.as_ref(), None, cancel)
+        self.run_download_to(req, DownloadTarget::File(batch.as_ref()), None, cancel)
             .await
     }
 
-    pub(crate) async fn run_download_with_rewrite(
+    pub(crate) async fn run_download_to(
         &self,
         req: KernelDownloadRequest,
-        rewrite: Option<&crate::services::dl::BatchDestinations>,
+        target: DownloadTarget<'_>,
         reviewed: Option<Arc<crate::services::dl::ReviewedDestination>>,
         cancel: CancelToken,
     ) -> Result<KernelDownloadResult, EngineError> {
@@ -398,7 +399,10 @@ impl EngineHandle {
         .map_err(|e| EngineError::Io(format!("resolve download paths task panicked: {e}")))??;
         let paths_for_reg = resolved_paths.clone();
         let pause_on_cancel = req.pause_on_cancel;
-        let rewrite_engine = rewrite.map(|batch| (self, batch));
+        let (rewrite_engine, temporary) = match target {
+            DownloadTarget::File(rewrite) => (rewrite.map(|batch| (self, batch)), false),
+            DownloadTarget::CloneStage => (None, true),
+        };
         self.run_tracked_task(
             task_id,
             req.namespace.clone(),
@@ -417,6 +421,7 @@ impl EngineHandle {
                 };
                 // Reserving a legacy partial can replace the entire path pair.
                 resolved_paths.reviewed = reviewed;
+                resolved_paths.temporary = temporary;
                 self.inner
                     .kernel
                     .execute_download(
