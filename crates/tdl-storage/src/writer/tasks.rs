@@ -211,8 +211,8 @@ fn finish_run_duration(
 }
 
 // Older clients ignore an unfamiliar rewrite policy and overwrite it after
-// claiming the task. Install this guard with the first checked claim so those
-// clients can still use the database, but cannot take over a checked download.
+// claiming the task. Their startup reconciliation can also certify a visible
+// destination without retrying a failed sync. Both paths must honor the guard.
 fn guard_download_claim(
     tx: &Connection,
     key: &str,
@@ -224,8 +224,9 @@ fn guard_download_claim(
         tx.execute_batch(&format!(
             "CREATE TRIGGER IF NOT EXISTS require_download_plan
              BEFORE UPDATE OF state ON tasks
-             WHEN NEW.kind = 'download' AND NEW.state = 'running'
-               AND OLD.state IN ('paused', 'failed', 'queued')
+             WHEN NEW.kind = 'download'
+               AND (NEW.state = 'completed' OR
+                    (NEW.state = 'running' AND OLD.state IN ('paused', 'failed', 'queued')))
                AND EXISTS (SELECT 1 FROM app_metadata
                            WHERE key = 'download_rewrite:' || OLD.id AND value_json = '{required}')
              BEGIN SELECT RAISE(ABORT, 'Resume with tdln dl --expect-plan FILE'); END;"
@@ -341,6 +342,12 @@ pub(crate) fn transition_task(
         task.last_error = None;
     }
 
+    // Release the plan guard in this transaction before writing Completed.
+    // A failed transition rolls the deletion back along with the task state.
+    if task.kind == TransferKind::Download && task.state.is_terminal() {
+        crate::chunk_checks::clear(tx, task.id)?;
+        super::delete_app_metadata_tx(tx, &TaskClaimSpec::download_policy_key(task.id))?;
+    }
     tx.prepare_cached(
         "UPDATE tasks
          SET state = ?1,
@@ -380,10 +387,6 @@ pub(crate) fn transition_task(
     }
     if task.kind == TransferKind::Upload && task.state.is_terminal() {
         super::delete_app_metadata_tx(tx, &format!("upload_state:{}", task.id))?;
-    }
-    if task.kind == TransferKind::Download && task.state.is_terminal() {
-        crate::chunk_checks::clear(tx, task.id)?;
-        super::delete_app_metadata_tx(tx, &TaskClaimSpec::download_policy_key(task.id))?;
     }
     Ok(task)
 }

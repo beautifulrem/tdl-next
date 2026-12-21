@@ -66,6 +66,12 @@ def test_checked_reconciliation_finishes_a_published_file_without_resuming(
             for expected in (stored, "completed"):
                 if expected == "completed":
                     db.execute("DROP TRIGGER block_completion")
+                    # Older clients would certify a visible file without syncing it.
+                    with pytest.raises(sqlite3.IntegrityError, match="expect-plan"):
+                        db.execute(
+                            "UPDATE tasks SET state='completed' WHERE kind='download'"
+                        )
+                    db.rollback()
                 plan.write_text(
                     runner.run(
                         [*upload, "--dry-run", "--plan"], env=env, check=True
