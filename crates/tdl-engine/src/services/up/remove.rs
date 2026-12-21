@@ -381,6 +381,16 @@ pub(super) async fn pending_sources(
                     }
                     continue;
                 }
+                Ok(false) if journal.restoring.is_some() => {
+                    if let Some(path) = legacy::Inputs::new(opts)?.find(&source) {
+                        let stage = journal.ordinary_quarantine()?;
+                        RemovalOutcome::BlockedRestore.record_restore(
+                            &path,
+                            &stage,
+                            &mut summary.recovery,
+                        )?;
+                    }
+                }
                 Ok(false) => {}
                 Err(EngineError::Canceled) => return Err(EngineError::Canceled),
                 Err(err) => {
@@ -388,20 +398,8 @@ pub(super) async fn pending_sources(
                 }
             }
             if let Some((_, path)) = input
-                && journal.source_parent.is_none()
-                && let Some(stage) = journal.legacy_stage(&key, &source)
-                && legacy::missing_source(path).as_ref() == Some(&source)
-                && entry_metadata(&stage.with_extension("stage"))?.is_none()
+                && journal.report_missing(&key, &source, path, &mut summary.recovery)?
             {
-                let name = path.display().to_string();
-                if entry_metadata(&stage)?.is_some() {
-                    summary
-                        .recovery
-                        .blocked_restorations
-                        .insert(stage.display().to_string(), name);
-                } else {
-                    summary.recovery.unconfirmed_removals.push(name);
-                }
                 summary.skipped_idempotent += 1;
                 pending.handled.insert(source);
                 continue;

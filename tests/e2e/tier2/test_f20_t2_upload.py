@@ -1328,6 +1328,23 @@ def test_legacy_replacement_survives_failed_acknowledgement(
         if alias == "intent":
             # Replay the state after persisting the intent but before its rename.
             source.rename(staged)
+            source.write_bytes(b"another occupant")
+            conflict = {str(staged): str(source)}
+            blocked = runner.run([*args, "--dry-run", "--plan"], env=env, check=True)
+            assert blocked.json()["blocked_restorations"] == conflict
+            assert not blocked.json()["dry_run_count"]
+            saved.write_text(blocked.stdout)
+            for cmd in [checked, args]:
+                report = runner.run(cmd, env=env).assert_exit(5).json()
+                assert report["partial"] and report["blocked_restorations"] == conflict
+                assert not report["uploaded"] and not report["removed_files"]
+                assert source.read_bytes() == b"another occupant"
+                assert (
+                    staged.read_bytes() == b"replacement"
+                    and db.execute(_REMOVALS).fetchone()
+                )
+            source.unlink()
+            runner.run(checked, env=env).assert_exit(1)
             fresh = runner.run([*args, "--dry-run", "--plan"], env=env, check=True)
             assert fresh.json()["restorations"] == preview.json()["restorations"]
             saved.write_text(fresh.stdout)
