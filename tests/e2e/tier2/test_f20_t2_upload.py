@@ -144,6 +144,19 @@ def _stage_pending(conn: sqlite3.Connection, source: Path) -> Path:
     return source.rename(slot.split(":", 1)[1])
 
 
+def _interrupt_restore_ack(runner: TdlRunner, env, db, checked):
+    db.execute(
+        "CREATE TRIGGER stop_restore BEFORE DELETE ON app_metadata "
+        "WHEN OLD.key GLOB 'upload_rm_recovery:*' "
+        "AND json_extract(OLD.value_json, '$.restoring') IS NOT NULL "
+        "BEGIN SELECT RAISE(ABORT, 'restore acknowledgement failed'); END"
+    )
+    try:
+        return runner.run(checked, env=env).assert_exit(5).json()
+    finally:
+        db.execute("DROP TRIGGER stop_restore")
+
+
 def test_occupied_restore_keeps_its_journal_while_other_cleanup_finishes(
     runner: TdlRunner, sandbox: Sandbox
 ) -> None:
@@ -196,14 +209,14 @@ def test_occupied_restore_keeps_its_journal_while_other_cleanup_finishes(
         assert len(cluster.state.sent_media) == 2
 
 
-@pytest.mark.parametrize("occupied", [False, True])
+@pytest.mark.parametrize("change", ["occupy", "vacate", "move_parent"])
 def test_restoration_conflict_changes_while_waiting_for_cleanup(
-    runner: TdlRunner, sandbox: Sandbox, occupied: bool
+    runner: TdlRunner, sandbox: Sandbox, change: str
 ) -> None:
     fcntl = pytest.importorskip("fcntl")
     with authenticated_cluster(runner) as (cluster, env):
-        write_media_file(sandbox.workdir / "album/c.bin", 4096, seed=52)
-        preview, checked, saved, _ = _interrupt_album(runner, env, "album")
+        write_media_file(sandbox.workdir / "album/other/c.bin", 4096, seed=52)
+        preview, checked, saved, _ = _interrupt_album(runner, env, "album", nested=True)
         db_path = tdln_db(sandbox)
         with closing(sqlite3.connect(db_path)) as db:
             rows = db.execute(_CHECKED_JOURNALS + " ORDER BY key")
@@ -213,8 +226,12 @@ def test_restoration_conflict_changes_while_waiting_for_cleanup(
             )
             source.write_bytes(b"replacement")
             staged = _stage_pending(db, source)
+            if change == "move_parent":
+                saved.write_text(runner.run(preview, env=env, check=True).stdout)
+                _interrupt_restore_ack(runner, env, db, checked)
+                assert source.read_bytes() == b"replacement" and not staged.exists()
         (account,) = db_path.parent.glob("tdln.transfer.*.lock")
-        if occupied:
+        if change == "vacate":
             source.write_bytes(b"occupied")
         saved.write_text(runner.run(preview, env=env, check=True).stdout)
         with (
@@ -234,7 +251,10 @@ def test_restoration_conflict_changes_while_waiting_for_cleanup(
                 time.sleep(0.02)
             else:
                 pytest.fail("cleanup did not finish preflight")
-            if occupied:
+            if change == "move_parent":
+                source.parent.rename(sandbox.workdir / "moved")
+                source.parent.mkdir()
+            elif change == "vacate":
                 source.rename(source.with_suffix(".saved"))
             else:
                 source.write_bytes(b"occupied")
@@ -242,12 +262,21 @@ def test_restoration_conflict_changes_while_waiting_for_cleanup(
         error = json.loads(result.stderr.splitlines()[-1])
         assert error["code"] == "plan_changed" and error["phase"] == "execution"
         assert error["changes"][0]["field"] == "blocked_restorations"
-        assert not other.exists() and staged.read_bytes() == b"replacement"
+        assert not other.exists()
         summary = result.json()
         assert summary["partial"] and summary["removed_files"] == [str(other)]
-        if occupied:
+        if change == "move_parent":
+            assert not source.exists() and not staged.exists()
+            assert (
+                sandbox.workdir / "moved" / source.name
+            ).read_bytes() == b"replacement"
+            assert summary["blocked_restorations"] == {str(staged): str(source)}
+            assert "previously_restored_files" not in summary
+        elif change == "vacate":
+            assert staged.read_bytes() == b"replacement"
             assert not source.exists() and "blocked_restorations" not in summary
         else:
+            assert staged.read_bytes() == b"replacement"
             assert source.read_bytes() == b"occupied"
             assert summary["blocked_restorations"] == {str(staged): str(source)}
         assert len(cluster.state.sent_media) == 1
@@ -357,14 +386,7 @@ def test_checked_cleanup_restores_only_the_reviewed_replacement(
         assert source.read_bytes() == b"keep" and staged.read_bytes() == b"REPLACEMENT"
         source.rename(source.with_suffix(".saved"))
         with closing(sqlite3.connect(tdln_db(sandbox))) as db:
-            db.execute(
-                "CREATE TRIGGER stop_restore BEFORE DELETE ON app_metadata "
-                "WHEN OLD.key GLOB 'upload_rm_recovery:checked:*' "
-                "AND json_extract(OLD.value_json, '$.source') LIKE '%b.bin' "
-                "BEGIN SELECT RAISE(ABORT, 'restore acknowledgement failed'); END"
-            )
-            done = runner.run(checked, env=env).assert_exit(5).json()
-            db.execute("DROP TRIGGER stop_restore")
+            done = _interrupt_restore_ack(runner, env, db, checked)
         assert done["partial"]
         assert done["restorations"] == retry.json()["restorations"]
         assert not done["removed_files"] and not done["uploaded"]
@@ -1528,14 +1550,8 @@ def test_legacy_replacement_survives_failed_acknowledgement(
         saved = root / "plan.json"
         preview = runner.run([*args, "--dry-run", "--plan"], env=env, check=True)
         saved.write_text(preview.stdout)
-        db.execute(
-            "CREATE TRIGGER stop_restore BEFORE DELETE ON app_metadata "
-            "WHEN OLD.key GLOB 'upload_rm_recovery:*' "
-            "BEGIN SELECT RAISE(ABORT, 'lost acknowledgement'); END"
-        )
         checked = [*args, "--expect-plan", str(saved)]
-        done = runner.run(checked, env=env).assert_exit(5).json()
-        db.execute("DROP TRIGGER stop_restore")
+        done = _interrupt_restore_ack(runner, env, db, checked)
         assert (
             done["partial"] and done["restorations"] == preview.json()["restorations"]
         )

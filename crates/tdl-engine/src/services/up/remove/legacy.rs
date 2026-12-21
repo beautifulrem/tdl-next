@@ -480,28 +480,26 @@ impl LegacyCleanup {
         let staged = journal.ordinary_quarantine()?;
         let (parent, action) = match (journal.source_parent, journal.restoring) {
             (Some(parent), Some(approved)) => {
-                let action = match recovery_parent(source, Some(parent))? {
-                    Some(_dir) => recorded_action(approved, source, &staged, cancel),
-                    None => Ok(Recovery::BlockedParent),
-                };
-                (parent, action.map(Some))
+                let check = journal.inspect_restore(source, cancel, || {
+                    recorded_action(approved, source, &staged, cancel)
+                });
+                (parent, check.map(|(action, _)| Some(action)))
             }
             _ => {
                 let dir = restore_parent(source)?;
                 let parent = OsIdentity::directory(&dir)?;
-                (
-                    parent,
-                    inspect_stage(source, &staged, &journal.identity, cancel),
-                )
+                let inspected = inspect_stage(source, &staged, &journal.identity, cancel);
+                if inspected.is_ok() && recovery_parent(source, Some(parent))?.is_none() {
+                    (parent, Ok(Some(Recovery::BlockedParent)))
+                } else {
+                    (parent, inspected)
+                }
             }
         };
         let action = match action {
             Err(EngineError::UnsafePath(reason)) => Some(Recovery::BlockedStage(reason)),
             other => other?,
         };
-        if action != Some(Recovery::BlockedParent) {
-            verified_parent(source, Some(parent))?;
-        }
         Ok(Some(Self {
             key,
             raw,

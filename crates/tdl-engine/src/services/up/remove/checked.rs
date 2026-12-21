@@ -196,26 +196,23 @@ impl Journal {
         if self.verified && entry_metadata(quarantine)?.is_none() {
             return Ok((Recovery::PreviouslyRemoved, None));
         }
-        let mut action = match self.restoring {
-            Some(identity) => Recovery::Restore(identity),
-            None => recovery_action(source, quarantine, &self.identity, true, cancel)?,
-        };
+        if let Some(identity) = self.restoring {
+            if self.verified {
+                return Err(changed_quarantine(quarantine));
+            }
+            return self.inspect_restore(source, cancel, || {
+                restored_source(identity, source, quarantine, cancel)
+            });
+        }
+        let action = recovery_action(source, quarantine, &self.identity, true, cancel)?;
         if self.verified && action != Recovery::Quarantined {
             return Err(changed_quarantine(quarantine));
         }
         let parent = match action {
-            Recovery::Restore(_) => {
-                let Some(dir) = recovery_parent(source, self.source_parent)? else {
-                    return Ok((Recovery::BlockedParent, None));
-                };
-                // A completed restore may have moved with its parent. Verify
-                // the directory before interpreting either recorded name.
-                if let Some(identity) = self.restoring {
-                    action = restored_source(identity, source, quarantine, cancel)?;
-                    verified_parent(source, self.source_parent)?;
-                }
-                matches!(action, Recovery::Restore(_)).then_some(dir)
-            }
+            Recovery::Restore(_) => match recovery_parent(source, self.source_parent)? {
+                Some(dir) => Some(dir),
+                None => return Ok((Recovery::BlockedParent, None)),
+            },
             Recovery::Source { matched: true, .. } => {
                 verified_parent(source, self.source_parent)?;
                 None
@@ -369,16 +366,15 @@ impl Entry {
         Some(path.to_owned())
     }
 
-    fn finish(self, cancel: &CancelToken) -> Result<(Self, RemovalOutcome), EngineError> {
+    fn finish(mut self, cancel: &CancelToken) -> Result<(Self, RemovalOutcome), EngineError> {
         let recheck = || {
             self.journal
                 .checked_action(&self.source, &self.quarantine, cancel)
                 .map(|(action, _)| action)
         };
         let current = recheck()?;
-        if current.blocked()
-            && (current == self.action || matches!(self.action, Recovery::Restore(_)))
-        {
+        if current.blocked() && (!self.action.blocked() || current == self.action) {
+            self.action = current;
             return Ok((self, RemovalOutcome::BlockedRestore));
         }
         if current != self.action {

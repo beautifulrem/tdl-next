@@ -130,6 +130,29 @@ pub(super) struct Journal {
 }
 
 impl Journal {
+    // Inspect only the directory that received the original approval. If it
+    // moves during a long read, even a failed name lookup can be a conflict.
+    fn inspect_restore(
+        &self,
+        source: &Path,
+        cancel: &CancelToken,
+        verify: impl FnOnce() -> Result<Recovery, EngineError>,
+    ) -> Result<(Recovery, Option<Dir>), EngineError> {
+        let Some(dir) = recovery_parent(source, self.source_parent)? else {
+            return Ok((Recovery::BlockedParent, None));
+        };
+        let verified = verify();
+        if cancel.is_cancelled() {
+            return Err(EngineError::Canceled);
+        }
+        if recovery_parent(source, self.source_parent)?.is_none() {
+            return Ok((Recovery::BlockedParent, None));
+        }
+        let action = verified?;
+        let parent = matches!(action, Recovery::Restore(_)).then_some(dir);
+        Ok((action, parent))
+    }
+
     pub(super) fn matches_delivery(&self, item: &PreparedUploadItem) -> bool {
         // An interrupted legacy restore holds this name until its recorded
         // replacement is accounted for, even if another file now occupies it.
