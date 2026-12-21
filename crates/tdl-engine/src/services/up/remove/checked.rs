@@ -568,7 +568,7 @@ async fn finish(
         if cancel.is_cancelled() {
             return Err(EngineError::Canceled);
         }
-        if let Some(error) = record.conflict() {
+        if let Some(error) = record.conflict(engine, cancel).await? {
             record.describe(&mut summary.recovery);
             if result.is_ok() {
                 result = Err(error);

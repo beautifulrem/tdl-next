@@ -424,7 +424,7 @@ impl LegacyCleanup {
                 if records.contains_key(&source) {
                     continue;
                 }
-                match Self::inspect_entry(key, raw, input, &source, &token) {
+                match Self::inspect_entry(key, raw, input, &token) {
                     Ok(Some(record)) => {
                         records.insert(source, record);
                     }
@@ -445,10 +445,10 @@ impl LegacyCleanup {
         key: String,
         raw: String,
         input: PathBuf,
-        source: &Path,
         cancel: &CancelToken,
     ) -> Result<Option<Self>, EngineError> {
-        let (_, journal) = Journal::parse(&key, &raw)?;
+        let (source, journal) = Journal::parse(&key, &raw)?;
+        let source = source.as_path();
         if journal.restoring.is_none() && missing_source(&input).as_deref() != Some(source) {
             return Ok(None);
         }
@@ -498,9 +498,36 @@ impl LegacyCleanup {
         }
     }
 
-    pub(super) fn conflict(&self) -> Option<EngineError> {
-        (self.action == Some(Recovery::BlockedRestore))
-            .then(|| occupied_source(&self.input, &self.staged))
+    pub(super) async fn conflict(
+        &self,
+        engine: &EngineHandle,
+        cancel: &CancelToken,
+    ) -> Result<Option<EngineError>, EngineError> {
+        if self.action != Some(Recovery::BlockedRestore) {
+            return Ok(None);
+        }
+        // A different cleanup may have run since we locked the journal.
+        // A newly vacant destination needs a fresh approval.
+        let raw = engine
+            .storage()
+            .get_app_metadata(&self.key)
+            .await?
+            .filter(|raw| *raw == self.raw)
+            .ok_or_else(cleanup_changed)?;
+        let key = self.key.clone();
+        let input = self.input.clone();
+        let token = cancel.clone();
+        let current =
+            tokio::task::spawn_blocking(move || Self::inspect_entry(key, raw, input, &token))
+                .await
+                .map_err(|e| EngineError::Io(e.to_string()))?;
+        match current {
+            Ok(Some(record)) if record == *self => {
+                Ok(Some(occupied_source(&self.input, &self.staged)))
+            }
+            Ok(_) | Err(EngineError::UnsafePath(_)) => Err(cleanup_changed()),
+            Err(error) => Err(error),
+        }
     }
 
     pub(super) async fn apply(

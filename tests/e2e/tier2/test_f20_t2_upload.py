@@ -1418,7 +1418,7 @@ def test_legacy_replacement_is_restored_only_as_reviewed(runner: TdlRunner) -> N
         for alias in (None, "adjacent", "local")
         for checked in (False, True)
     ]
-    + [("intent", False)],
+    + [("intent", False), ("changed", False)],
 )
 def test_legacy_replacement_survives_failed_acknowledgement(
     runner: TdlRunner, alias: str | None, checked_retry: bool
@@ -1449,10 +1449,30 @@ def test_legacy_replacement_survives_failed_acknowledgement(
         assert source.read_bytes() == b"replacement" and not staged.exists()
         assert json.loads(db.execute(_REMOVALS).fetchone()[0])["restoring"]
         runner.run(checked, env=env).assert_exit(1)
-        if alias == "intent":
+        if alias in ("intent", "changed"):
             # Replay the state after persisting the intent but before its rename.
             source.rename(staged)
             source.write_bytes(b"another occupant")
+            if alias == "changed":
+                first, _ = write_media_file(source.with_name("0.bin"), 4096, seed=53)
+                _legacy_removal(runner, env, db, first)
+                batch = [*args, "-p", str(first)]
+                plan = runner.run([*batch, "--dry-run", "--plan"], env=env, check=True)
+                saved.write_text(plan.stdout)
+                db.execute(
+                    "CREATE TRIGGER change_blocked AFTER DELETE ON app_metadata "
+                    "WHEN OLD.key GLOB 'upload_rm_recovery:*' BEGIN UPDATE app_metadata "
+                    "SET value_json=value_json||' ' WHERE key GLOB 'upload_rm_recovery:*'; END"
+                )
+                result = runner.run([*batch, "--expect-plan", str(saved)], env=env)
+                report = result.assert_exit(1).json()
+                assert report["partial"] and "blocked_restorations" not in report
+                assert (
+                    "plan_changed" in result.stderr and db.execute(_REMOVALS).fetchone()
+                )
+                assert source.read_bytes() == b"another occupant"
+                assert staged.read_bytes() == b"replacement"
+                return
             conflict = {str(staged): str(source)}
             blocked = runner.run([*args, "--dry-run", "--plan"], env=env, check=True)
             assert blocked.json()["blocked_restorations"] == conflict
