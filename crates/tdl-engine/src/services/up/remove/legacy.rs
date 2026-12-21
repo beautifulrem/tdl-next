@@ -607,15 +607,21 @@ impl LegacyCleanup {
             self.raw = intent;
             let outcome = journal
                 .restore_recorded(engine, source, self.staged.clone(), Some(action), cancel)
-                .await;
-            // Legacy staging is adjacent to the source. Its parent can move
-            // after the final approval check, even during the rename.
-            if let Err(EngineError::UnsafePath(_) | EngineError::Io(_)) = &outcome
-                && recovery_parent(&self.staged, Some(self.parent))?.is_none()
-            {
-                return Err(cleanup_changed());
+                .await
+                .and_then(|result| {
+                    result.record_restore(&self.input, &self.staged, &mut summary.recovery)
+                });
+            // An observed conflict invalidates the approval even if the
+            // original directory is back by the time we handle the error.
+            match outcome {
+                Err(EngineError::UnsafePath(_)) => return Err(cleanup_changed()),
+                Err(EngineError::Io(_))
+                    if recovery_parent(&self.staged, Some(self.parent))?.is_none() =>
+                {
+                    return Err(cleanup_changed());
+                }
+                other => other?,
             }
-            outcome?.record_restore(&self.input, &self.staged, &mut summary.recovery)?;
         } else if !stage_missing(&self.staged)? {
             // A later entry may have changed while we restored an earlier one.
             return Err(cleanup_changed());
