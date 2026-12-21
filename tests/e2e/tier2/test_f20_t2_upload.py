@@ -1112,11 +1112,13 @@ def _legacy_removal(runner, env, db, source, *, pending=None):
     return staged, journal
 
 
-@pytest.mark.parametrize("suffix", [".thumb", ".bin.thumb"])
+@pytest.mark.parametrize(
+    "suffix,directory", [(".thumb", False), (".bin.thumb", False), (".bin.thumb", True)]
+)
 def test_legacy_cleanup_finds_an_implicit_thumbnail(
-    runner: TdlRunner, suffix: str
+    runner: TdlRunner, suffix: str, directory: bool
 ) -> None:
-    root = runner.sandbox.workdir
+    root = runner.sandbox.workdir / "input"
     source, _ = write_media_file(root / "clip.bin", 4096, seed=47)
     thumb = source.with_suffix(suffix)
     thumb.write_bytes(make_minimal_jpeg(66))
@@ -1127,15 +1129,21 @@ def test_legacy_cleanup_finds_an_implicit_thumbnail(
         staged, _ = _legacy_removal(runner, env, db, source, pending=thumb)
         thumb.unlink(missing_ok=True)
         staged.write_bytes(make_minimal_jpeg(87))
-        args = ["up", "-p", str(source), "--rm", "--json"]
+        args = ["up", "-p", str(root if directory else source), "--rm", "--json"]
+        if directory:
+            for flag, ext in [("--include", "txt"), ("--exclude", "bin")]:
+                runner.run(
+                    [*args, flag, ext, "--dry-run", "--plan"], env=env
+                ).assert_exit(2)
+            args.extend(["--include", "bin"])
         paths = {str(staged): str(thumb.resolve())}
-        retry = runner.run(args, env=env).assert_exit(5).json()
+        retry = runner.run(args, env=env).assert_exit(0 if directory else 5).json()
         assert retry["partial"] and retry["blocked_restorations"] == paths
         assert not retry["skipped_idempotent"] and not thumb.exists()
         preview = runner.run([*args, "--dry-run", "--plan"], env=env, check=True)
         assert not preview.json()["dry_run_count"]
         assert preview.json()["restorations"] == paths
-        saved = root / "plan.json"
+        saved = runner.sandbox.workdir / "plan.json"
         saved.write_text(preview.stdout)
         done = runner.run(
             [*args, "--expect-plan", str(saved)], env=env, check=True

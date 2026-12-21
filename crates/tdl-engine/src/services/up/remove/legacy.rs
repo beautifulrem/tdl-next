@@ -213,8 +213,24 @@ impl Inputs {
                 Some(path)
             })
         });
-        path.filter(|p| self.extensions.matches(&p.to_string_lossy()))
-            .or_else(|| self.thumbnails.contains(source).then(|| source.to_owned()))
+        path.filter(|p| {
+            let name = p.to_string_lossy();
+            let selected = self.extensions.matches(&name);
+            // A directory retry can have only clip.bin.thumb left in the
+            // journal. Its media name still identifies the selected extension.
+            if !self.named.contains_key(source)
+                && let Some(media) = name.strip_suffix(".thumb")
+            {
+                match self.extensions {
+                    ExtensionFilter::Include(_) => selected || self.extensions.matches(media),
+                    ExtensionFilter::Exclude(_) => selected && self.extensions.matches(media),
+                    ExtensionFilter::All => true,
+                }
+            } else {
+                selected
+            }
+        })
+        .or_else(|| self.thumbnails.contains(source).then(|| source.to_owned()))
     }
 }
 
