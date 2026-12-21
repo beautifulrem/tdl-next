@@ -1348,9 +1348,17 @@ def test_legacy_replacement_is_restored_only_as_reviewed(runner: TdlRunner) -> N
         assert len(cluster.state.sent_media) == 1
 
 
-@pytest.mark.parametrize("alias", [None, "adjacent", "local", "intent"])
+@pytest.mark.parametrize(
+    ("alias", "checked_retry"),
+    [
+        (alias, checked)
+        for alias in (None, "adjacent", "local")
+        for checked in (False, True)
+    ]
+    + [("intent", False)],
+)
 def test_legacy_replacement_survives_failed_acknowledgement(
-    runner: TdlRunner, alias: str | None
+    runner: TdlRunner, alias: str | None, checked_retry: bool
 ) -> None:
     root = runner.sandbox.workdir
     source, _ = write_media_file(root / "original/a.bin", 4096, seed=36)
@@ -1437,7 +1445,19 @@ def test_legacy_replacement_survives_failed_acknowledgement(
                 staged = staged.with_suffix(".stage") / staged.name
                 staged.parent.mkdir(mode=0o700)
             os.link(source, staged)
-        retry = runner.run(args, env=env, check=True).json()
+        if checked_retry:
+            again = runner.run([*args, "--dry-run", "--plan"], env=env, check=True)
+            assert again.json()["previously_restored_files"] == [str(source)]
+            assert not again.json()["dry_run_count"]
+            saved.write_text(again.stdout)
+            if alias:
+                staged.unlink()
+                runner.run(checked, env=env).assert_exit(1)
+                assert db.execute(_REMOVALS).fetchone()
+                os.link(source, staged)
+        retry = runner.run(
+            checked if checked_retry else args, env=env, check=True
+        ).json()
         assert retry["previously_restored_files"] == [str(source)]
         assert not retry["uploaded"] and not retry["removed_files"]
         assert not staged.exists()

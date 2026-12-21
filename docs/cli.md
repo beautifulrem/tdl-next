@@ -376,7 +376,7 @@ If a replacement reached private storage just before an interruption, review `re
 
 If another file occupies a pending restoration's destination, the plan and the failed retry list both paths under `blocked_restorations`. This includes approved v0.2.4 recovery. Executing a plan with a blocked path keeps both entries and the journal, finishes independent cleanup, reports `partial: true` and exits with code 5. Check the paths, move the occupying entry to safety and preview again. A conflict that appears or clears invalidates the old plan. If a name becomes occupied during execution, the command preserves both paths. Check the receipt for completed work before retrying.
 
-If restoration succeeded but removing the staging link failed, `restorations` lists the restored file. The next ordinary retry can verify both names and retire the staging link without sending the replacement.
+If restoration succeeded but removing the staging link failed, `restorations` lists the restored file. For a v0.2.4 recovery, an ordinary retry or a new recovery plan can verify both names and retire the staging link without sending the replacement. A new plan lists the file in `previously_restored_files`.
 
 With `--json-errors`, an invalid, unsupported or failed preview returns `invalid_plan` (exit 2). A mismatch returns `plan_changed` (exit 1, `retryable: false`) with `changes` keyed by field and zero-based index. Each array reports up to 32 differences and an `omitted` count for the rest. Check `phase` before retrying.
 

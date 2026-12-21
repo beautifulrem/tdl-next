@@ -236,9 +236,9 @@ impl Journal {
     ) -> Result<Option<RemovalOutcome>, EngineError> {
         let quarantine = self.ordinary_quarantine()?;
         let identity = self.identity;
-        if let Some(replacement) = self.restoring {
+        if self.restoring.is_some() {
             return self
-                .restore_recorded(engine, source, quarantine, replacement, cancel)
+                .restore_recorded(engine, source, quarantine, None, cancel)
                 .await
                 .map(Some);
         }
@@ -290,7 +290,7 @@ impl Journal {
             self.restoring = Some(replacement);
             self.save(engine, key).await?;
             return self
-                .restore_recorded(engine, source, stage, replacement, cancel)
+                .restore_recorded(engine, source, stage, None, cancel)
                 .await
                 .map(Some);
         }

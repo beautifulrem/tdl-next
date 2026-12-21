@@ -52,9 +52,10 @@ impl Journal {
         engine: &EngineHandle,
         source: PathBuf,
         staged: PathBuf,
-        replacement: FileIdentity,
+        expected: Option<Recovery>,
         cancel: &CancelToken,
     ) -> Result<RemovalOutcome, EngineError> {
+        let replacement = self.restoring.ok_or_else(cleanup_changed)?;
         let parent = self.source_parent;
         let data = engine.config().app.data_dir.clone();
         let token = cancel.clone();
@@ -62,14 +63,16 @@ impl Journal {
             let dir = verified_parent(&source, parent)?;
             let private = super::checked::private_dir(&data)?;
             let slot = super::ordinary_stage(&source, &staged, &private)?;
-            let restore = || match restored_source(replacement, &source, &staged, &token)? {
+            let restore = || match recorded_action(replacement, &source, &staged, &token)? {
+                action if expected.as_ref().is_some_and(|planned| *planned != action) => {
+                    Err(cleanup_changed())
+                }
                 Recovery::Restore(_) => restore_into(&dir, &staged, &source),
-                Recovery::PreviouslyRestored { linked } => {
-                    if !linked && (slot == staged || entry_metadata(&slot)?.is_none()) {
-                        return Ok(RemovalOutcome::PreviouslyRestored);
-                    }
-                    // A link-based restore can stop before retiring the alias.
-                    // Verify it again in private staging, without moving the source.
+                Recovery::PreviouslyRestored { linked: false } => {
+                    Ok(RemovalOutcome::PreviouslyRestored)
+                }
+                Recovery::PreviouslyRestored { linked: true } => {
+                    // Recheck the alias in private staging, without moving the source.
                     super::recover_ordinary(&source, &staged, &private, &replacement, None, &token)
                         .map(|_| RemovalOutcome::PreviouslyRestored)
                 }
@@ -84,6 +87,31 @@ impl Journal {
         .await
         .map_err(|e| EngineError::Io(e.to_string()))?
     }
+}
+
+fn recorded_action(
+    identity: FileIdentity,
+    source: &Path,
+    staged: &Path,
+    cancel: &CancelToken,
+) -> Result<Recovery, EngineError> {
+    let mut action = restored_source(identity, source, staged, cancel);
+    // Cleanup can stop after moving the adjacent link into private staging.
+    // Include that link in the same decision at preview and execution.
+    if let Ok(Recovery::PreviouslyRestored { linked }) = &mut action
+        && source.parent() == staged.parent()
+        && entry_metadata(&staged.with_extension("stage"))?.is_some()
+    {
+        let local = super::local_stage(staged);
+        restore_parent(&local)?;
+        if let Some(meta) = entry_metadata(&local)? {
+            if *linked || !identity.same_file(&local, &meta) {
+                return Err(super::checked::changed_quarantine(&local));
+            }
+            *linked = true;
+        }
+    }
+    action
 }
 
 pub(in crate::services::up) fn missing_source(input: &Path) -> Option<PathBuf> {
@@ -320,10 +348,7 @@ impl LegacyCleanup {
         };
         let parent = OsIdentity::directory(&dir)?;
         let action = match journal.restoring {
-            Some(approved) => match restored_source(approved, source, &staged, cancel)? {
-                Recovery::PreviouslyRestored { .. } => return Ok(None),
-                action => Some(action),
-            },
+            Some(approved) => Some(recorded_action(approved, source, &staged, cancel)?),
             None => inspect_stage(source, &staged, &journal.identity, cancel)?,
         };
         verified_parent(source, Some(parent))?;
@@ -339,7 +364,9 @@ impl LegacyCleanup {
 
     pub(super) fn describe(&self, recovery: &mut UploadRecovery) {
         let name = self.input.display().to_string();
-        if let Some(action) = &self.action {
+        if let Some(Recovery::PreviouslyRestored { .. }) = self.action {
+            recovery.previously_restored_files.push(name);
+        } else if let Some(action) = &self.action {
             let paths = if *action == Recovery::BlockedRestore {
                 &mut recovery.blocked_restorations
             } else {
@@ -394,14 +421,22 @@ impl LegacyCleanup {
     ) -> Result<(), EngineError> {
         let storage = engine.storage();
         let (source, mut journal) = Journal::parse(&self.key, &self.raw)?;
-        if missing_source(&self.input).as_ref() != Some(&source) {
+        let current = if matches!(self.action, Some(Recovery::PreviouslyRestored { .. })) {
+            self.input.canonicalize().ok()
+        } else {
+            missing_source(&self.input)
+        };
+        if current.as_ref() != Some(&source) {
             return Err(cleanup_changed());
         }
         verified_parent(&source, Some(self.parent))?;
-        if let Some(Recovery::Restore(identity)) = self.action {
-            journal.source_parent = Some(self.parent);
-            journal.restoring = Some(identity);
-            journal.protect_quarantine();
+        if let Some(action) = self.action {
+            if let Recovery::Restore(identity) = action {
+                journal.source_parent = Some(self.parent);
+                journal.restoring = Some(identity);
+                journal.protect_quarantine();
+            }
+            // Recheck the row before retiring a link as well as before a rename.
             let intent = journal.encode()?;
             if !storage
                 .replace_app_metadata_if(&self.key, &self.raw, &intent, tdl_core::now_unix_ms())
@@ -411,7 +446,7 @@ impl LegacyCleanup {
             }
             self.raw = intent;
             journal
-                .restore_recorded(engine, source, self.staged.clone(), identity, cancel)
+                .restore_recorded(engine, source, self.staged.clone(), Some(action), cancel)
                 .await?
                 .record_restore(&self.input, &self.staged, &mut summary.recovery)?;
         } else if !stage_missing(&self.staged)? {

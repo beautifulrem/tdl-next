@@ -14,7 +14,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - Skip restored files and directories before checking their contents on an ordinary upload retry, even after a failed acknowledgement. If an upload would use a just-restored thumbnail, stop before sending and include the thumbnail in the partial receipt.
 - Resume a saved download in the TUI to retry a pending sync and verify the file without downloading it again. If directory sync is unavailable, ordinary downloads can finish recovery after syncing and checking the named file. Disk errors keep the task pending.
-- Resume an interrupted v0.2.4 `up --rm` using the original files or directories. A matching receipt prevents duplicate uploads. If the source directory cannot be identified, review a recovery plan before restoring staged replacements or acknowledging missing files. Partial receipts report occupied paths and files restored before a staging link cleanup failed.
+- Resume an interrupted v0.2.4 `up --rm` using the original files or directories. A matching receipt prevents duplicate uploads. If the source directory cannot be identified, review a recovery plan before restoring staged replacements or acknowledging missing files. A new recovery plan can acknowledge completed restores and clean up leftover staging links without resending files. Partial receipts report occupied paths and files restored before a staging link cleanup failed.
 
 ## [0.2.4] - 2026-12-16
 
