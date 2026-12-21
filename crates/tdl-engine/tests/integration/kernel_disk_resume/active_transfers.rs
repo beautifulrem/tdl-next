@@ -244,6 +244,13 @@ async fn dropping_before_the_claim_reply_retires_the_committed_task() {
         assert!(!matches!(ev, EngineEvent::TaskAdded { task_id, .. } if task_id == id));
     }
     drop(running);
+    engine.drain_transfers(Duration::from_secs(2)).await;
+    let task = engine
+        .get_task(id)
+        .await
+        .expect("read task")
+        .expect("claim");
+    assert_eq!(task.state, TransferState::Paused);
     engine
         .cancel_task(id)
         .await
