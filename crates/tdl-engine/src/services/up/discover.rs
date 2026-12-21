@@ -98,15 +98,21 @@ pub(super) fn collect_upload_files(
 
         let meta = std::fs::symlink_metadata(&path).map_err(io_error)?;
         if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err(EngineError::UnsafePath(format!(
-                "upload source '{}' must be a regular non-symlink file",
-                path.display()
-            )));
-        }
-        if meta.len() == 0 {
-            return Err(invalid_input(
+            return Err(input_error(
                 &path,
                 preflight,
+                EngineError::UnsafePath,
+                format!(
+                    "upload source '{}' must be a regular non-symlink file",
+                    path.display()
+                ),
+            ));
+        }
+        if meta.len() == 0 {
+            return Err(input_error(
+                &path,
+                preflight,
+                EngineError::InvalidInput,
                 format!("cannot upload empty 0-byte file '{}'", path.display()),
             ));
         }
@@ -141,9 +147,14 @@ fn discovery_error(path: &Path, preflight: bool, error: std::io::Error) -> Engin
     EngineError::from_io_with_path(path, error)
 }
 
-fn invalid_input(path: &Path, preflight: bool, message: String) -> EngineError {
+fn input_error(
+    path: &Path,
+    preflight: bool,
+    ordinary: fn(String) -> EngineError,
+    message: String,
+) -> EngineError {
     if !preflight {
-        return EngineError::InvalidInput(message);
+        return ordinary(message);
     }
     EngineError::PlanChanged {
         phase: "preflight",
@@ -161,19 +172,26 @@ fn walk_upload_path_depth(
     handled: &HashSet<PathBuf>,
 ) -> Result<(), EngineError> {
     if depth > MAX_UPLOAD_WALK_DEPTH {
-        return Err(EngineError::UnsafePath(format!(
-            "upload directory nesting exceeded limit ({MAX_UPLOAD_WALK_DEPTH}) at '{}'",
-            path.display()
-        )));
+        return Err(input_error(
+            path,
+            preflight,
+            EngineError::UnsafePath,
+            format!(
+                "upload directory nesting exceeded limit ({MAX_UPLOAD_WALK_DEPTH}) at '{}'",
+                path.display()
+            ),
+        ));
     }
     let path = crate::disk::strip_trailing_for_lstat(path);
     let io_error = |e| discovery_error(path, preflight, e);
     let meta = std::fs::symlink_metadata(path).map_err(io_error)?;
     if meta.file_type().is_symlink() {
-        return Err(EngineError::UnsafePath(format!(
-            "upload path '{}' must not be a symlink",
-            path.display()
-        )));
+        return Err(input_error(
+            path,
+            preflight,
+            EngineError::UnsafePath,
+            format!("upload path '{}' must not be a symlink", path.display()),
+        ));
     }
     // Only skip internal staging names during recursive traversal.
     if depth > 0
@@ -203,10 +221,15 @@ fn walk_upload_path_depth(
         }
         return Ok(());
     }
-    Err(EngineError::UnsafePath(format!(
-        "upload path '{}' is neither a file nor directory",
-        path.display()
-    )))
+    Err(input_error(
+        path,
+        preflight,
+        EngineError::UnsafePath,
+        format!(
+            "upload path '{}' is neither a file nor directory",
+            path.display()
+        ),
+    ))
 }
 
 fn is_staging_entry(name: &str, meta: &std::fs::Metadata) -> bool {
@@ -253,26 +276,33 @@ fn find_and_validate_thumb(
         return Ok(None);
     };
     if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(EngineError::UnsafePath(format!(
-            "thumbnail '{}' must be a regular non-symlink file",
-            thumb_path.display()
-        )));
+        return Err(input_error(
+            &thumb_path,
+            preflight,
+            EngineError::UnsafePath,
+            format!(
+                "thumbnail '{}' must be a regular non-symlink file",
+                thumb_path.display()
+            ),
+        ));
     }
     let thumb_canon_path = std::fs::canonicalize(&thumb_path)
         .map_err(|e| discovery_error(&thumb_path, preflight, e))?;
     if meta.len() == 0 {
-        return Err(invalid_input(
+        return Err(input_error(
             &thumb_path,
             preflight,
+            EngineError::InvalidInput,
             format!("invalid empty thumbnail file '{}'", thumb_path.display()),
         ));
     }
     let prefix = mime::sniff_file_prefix(&thumb_path)?;
     let (detected_mime, _) = mime::detect_mime_and_ext(&prefix, None);
     if !detected_mime.starts_with("image/") {
-        return Err(invalid_input(
+        return Err(input_error(
             &thumb_path,
             preflight,
+            EngineError::InvalidInput,
             format!(
                 "invalid thumbnail file '{}': expected image magic bytes, detected {detected_mime}",
                 thumb_path.display()
@@ -354,9 +384,10 @@ pub(super) fn prepare_upload_item(
 
     item.kind = if photo && mime_type.starts_with("image/") && mime_type != "image/webp" {
         if file.identity.size > 10 * 1024 * 1024 {
-            return Err(invalid_input(
+            return Err(input_error(
                 &file.path,
                 preflight,
+                EngineError::InvalidInput,
                 format!(
                     "{upload_name}: Telegram rejects photos larger than 10 MiB; drop --photo to send it as a document"
                 ),

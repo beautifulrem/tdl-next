@@ -438,6 +438,40 @@ def test_checked_upload_all_batches(runner: TdlRunner, sandbox: Sandbox) -> None
         )
 
 
+@pytest.mark.skipif(os.name != "posix", reason="requires symlinks")
+@pytest.mark.parametrize("thumbnail", [False, True])
+def test_checked_upload_rejects_replaced_input_type(
+    runner: TdlRunner, sandbox: Sandbox, thumbnail: bool
+) -> None:
+    with authenticated_cluster(runner) as (cluster, env):
+        source = sandbox.workdir / "clip.bin"
+        source.write_bytes(b"document")
+        target = source.with_suffix(".thumb") if thumbnail else source
+        if thumbnail:
+            target.write_bytes(bytes.fromhex("ffd8ffe00010ffd9"))
+        args = ["up", "-p", str(source), "--rm", "--json", "--json-errors"]
+        plan = sandbox.workdir / "plan.json"
+        plan.write_text(
+            runner.run([*args, "--dry-run", "--plan"], env=env, check=True).stdout
+        )
+        held = target.rename(sandbox.workdir / "held")
+        target.symlink_to(held)
+        cluster.clear_audit()
+        result = runner.run([*args, "--expect-plan", str(plan)], env=env)
+        _assert_changed(result, "dry_run_items")
+        assert json.loads(result.stderr.splitlines()[-1])["changes"][0][
+            "source_path"
+        ] == str(target)
+        ordinary = runner.run(args, env=env).assert_exit(5)
+        assert json.loads(ordinary.stderr.splitlines()[-1])["code"] == "unsafe_path"
+        assert target.is_symlink() and held.exists() and source.exists()
+        _assert_no_transfer_rows(sandbox)
+        assert not any(
+            rpc.startswith(("upload.", "messages.send"))
+            for rpc in cluster.state.rpc_names
+        )
+
+
 def test_checked_upload_receipt_change(runner: TdlRunner, sandbox: Sandbox) -> None:
     with authenticated_cluster(runner) as (cluster, env):
         source = sandbox.workdir / "item.bin"
