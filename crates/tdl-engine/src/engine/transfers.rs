@@ -345,7 +345,13 @@ impl EngineHandle {
             .task_id
             .ok_or_else(|| EngineError::InvalidInput("missing resume task id".into()))?;
         let rewrite = self.inner.kernel.resume_rewrite(id).await?;
-        if let Some(file) = self.retry_publication(id, &req, &cancel).await? {
+        if let Some(task) = self.get_task(id).await?
+            && let Some(file) = self
+                .inner
+                .kernel
+                .retry_publication(task, &req, &cancel)
+                .await?
+        {
             return Ok(file);
         }
         req.restart = false;
@@ -353,40 +359,6 @@ impl EngineHandle {
         let batch = rewrite.then(crate::services::dl::BatchDestinations::default);
         self.run_download_to(req, DownloadTarget::File(batch.as_ref()), None, cancel)
             .await
-    }
-
-    // A rename may have succeeded before the sync or completion write failed.
-    // Only reconcile the original file, under the same lock as publication.
-    async fn retry_publication(
-        &self,
-        id: TransferId,
-        req: &KernelDownloadRequest,
-        cancel: &CancelToken,
-    ) -> Result<Option<KernelDownloadResult>, EngineError> {
-        let Some(task) = self.get_task(id).await? else {
-            return Ok(None);
-        };
-        let destination = req.base_dir.join(&req.relative_path);
-        if !task.bitmap.is_complete()
-            || task.destination.as_ref() != Some(&destination)
-            || task.media.as_ref() != Some(&req.media)
-        {
-            return Ok(None);
-        }
-        let _lock = crate::disk::acquire_destination_lock(&destination, cancel).await?;
-        let total_bytes = task.bitmap.total_size();
-        let verified = self
-            .storage()
-            .finish_published_download(task, tdl_core::now_unix_ms())
-            .await?;
-        Ok(verified.then_some(KernelDownloadResult {
-            task_id: id,
-            destination,
-            total_bytes,
-            resumed_bytes: total_bytes,
-            mtime: None,
-            sync_error: None,
-        }))
     }
 
     pub(crate) async fn run_download_to(

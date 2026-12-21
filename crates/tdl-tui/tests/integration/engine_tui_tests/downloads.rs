@@ -164,7 +164,7 @@ async fn worker_chats_lazy_load_download_and_pause_resume_lifecycle() {
 
 struct StalledDownload {
     _tmp: tempfile::TempDir,
-    storage: StorageHandle,
+    engine: Arc<EngineHandle>,
     worker: tdl_tui::WorkerHandle,
     app: TuiApp,
     cancel: CancelToken,
@@ -172,7 +172,7 @@ struct StalledDownload {
 
 impl StalledDownload {
     async fn start(cluster: &MockTelegramCluster, file_id: i64, name: &str, seed: u8) -> Self {
-        let (tmp, _, storage, worker, app, cancel) = start_media_download(
+        let (tmp, engine, _, worker, app, cancel) = start_media_download(
             cluster,
             file_id,
             MockTelegramCluster::deterministic_bytes(4 * 1024 * 1024, seed),
@@ -182,7 +182,7 @@ impl StalledDownload {
         .await;
         Self {
             _tmp: tmp,
-            storage,
+            engine,
             worker,
             app,
             cancel,
@@ -195,7 +195,8 @@ impl StalledDownload {
         tokio::time::timeout(Duration::from_secs(8), async {
             loop {
                 let mut tasks = self
-                    .storage
+                    .engine
+                    .storage()
                     .list_tasks(None, None)
                     .await
                     .expect("list tasks");
@@ -330,6 +331,19 @@ async fn published_download_warns_when_sync_is_pending() {
                 .send(UiCommand::ResumeTask(id))
                 .await
                 .expect("retry publication");
+            wait_for_app(&mut dl.app, &mut dl.worker, |app| {
+                app.status
+                    .as_ref()
+                    .is_some_and(|s| s.message.starts_with("Downloaded "))
+            })
+            .await;
+            let snapshot = dl.engine.snapshot().await;
+            assert!(
+                snapshot
+                    .tasks
+                    .iter()
+                    .any(|task| { task.task_id == id && task.state == TransferState::Completed })
+            );
             assert_eq!(dl.wait_for_state(TransferState::Completed).await.id, id);
             assert!(
                 cluster
@@ -379,7 +393,8 @@ async fn worker_exit_during_stalled_download_persists_paused_not_running() {
     dl.stop().await;
 
     let task = dl
-        .storage
+        .engine
+        .storage()
         .get_task(id)
         .await
         .expect("get task")

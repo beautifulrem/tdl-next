@@ -40,6 +40,41 @@ async fn verify_download_paths(paths: &StagingPaths, overwrite: bool) -> Result<
 }
 
 impl TransferKernel {
+    // A rename may have succeeded before the sync or completion write failed.
+    // Only reconcile the original file, under the same lock as publication.
+    pub(crate) async fn retry_publication(
+        &self,
+        task: TransferTask,
+        req: &KernelDownloadRequest,
+        cancel: &crate::CancelToken,
+    ) -> Result<Option<KernelDownloadResult>, EngineError> {
+        let id = task.id;
+        let destination = req.base_dir.join(&req.relative_path);
+        if !task.bitmap.is_complete()
+            || task.destination.as_ref() != Some(&destination)
+            || task.media.as_ref() != Some(&req.media)
+        {
+            return Ok(None);
+        }
+        let _lock = crate::disk::acquire_destination_lock(&destination, cancel).await?;
+        let total_bytes = task.bitmap.total_size();
+        let from = task.state;
+        let now = tdl_core::now_unix_ms();
+        let verified = self.storage.finish_published_download(task, now).await?;
+        if !verified {
+            return Ok(None);
+        }
+        self.emit_state_changed(id, from, TransferState::Completed, None, now);
+        Ok(Some(KernelDownloadResult {
+            task_id: id,
+            destination,
+            total_bytes,
+            resumed_bytes: total_bytes,
+            mtime: None,
+            sync_error: None,
+        }))
+    }
+
     pub(crate) async fn resume_rewrite(&self, id: TransferId) -> Result<bool, EngineError> {
         match self
             .storage
