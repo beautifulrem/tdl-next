@@ -10,6 +10,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - Save a successful JSON preview and pass it to `dl`, `up` or `fwd` with `--expect-plan FILE` to catch changed inputs, destinations or skip decisions before execution ([#8](https://github.com/beautifulrem/tdl-next/issues/8)). Checked receipts link results to preview items. Scoped `tdln schema` queries include the transfer JSON Schema. Use `up --dry-run --plan` to fingerprint files and thumbnails for a reusable plan. Ordinary upload previews keep their lightweight listing.
 
+### Fixed
+
+- On Linux and macOS, startup can finish syncing a saved download in a directory that allows access to named files but denies listing its contents.
+
 ## [0.2.4] - 2026-12-16
 
 ### Highlights

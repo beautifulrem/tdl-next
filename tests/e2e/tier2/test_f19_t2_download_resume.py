@@ -6,6 +6,7 @@ import select
 import signal
 import sqlite3
 import subprocess
+import sys
 import time
 from contextlib import closing
 from pathlib import Path
@@ -93,7 +94,16 @@ def test_download_reports_a_rename_when_the_directory_cannot_sync(
                     and "pause refused" in reason
                 )
                 db.execute("DROP TRIGGER block_pause")
-            runner.run(["up", "-p", item["destination"]], env=env, check=True)
+            # Reconciliation must work even if the directory stays write/search only.
+            if sys.platform in {"linux", "darwin"}:
+                out.chmod(0o300)
+            try:
+                runner.run(["up", "-p", item["destination"]], env=env, check=True)
+            finally:
+                out.chmod(0o700)
+            assert db.execute(
+                "SELECT state FROM tasks WHERE id=?", (item["task_id"],)
+            ).fetchone() == ("completed",)
             assert db.execute(retry).fetchone() is None
 
 

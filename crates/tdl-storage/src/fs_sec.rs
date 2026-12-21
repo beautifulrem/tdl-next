@@ -564,15 +564,49 @@ fn write_and_persist_atomic(
 /// Flush the parent directory where supported. The file itself is synced
 /// before the rename, while the writer still owns its writable handle.
 pub fn sync_publication(path: &Path) -> Result<(), StorageError> {
+    sync_directory(parent_dir_or_dot(path)?).map_err(Into::into)
+}
+
+fn sync_directory(parent: &Path) -> std::io::Result<()> {
     if cfg!(windows) {
         // Reopening a published file for writing cannot flush its parent
         // directory and may fail once a reader has opened the new name.
         return Ok(());
     }
     // Require a directory even if the parent was just replaced.
-    let file = File::open(parent_dir_or_dot(path)?.join("."))?;
-    file.sync_all()?;
-    Ok(())
+    File::open(parent.join("."))?.sync_all()
+}
+
+/// A writer can publish into a directory it can search but cannot list.
+/// Reserve the more expensive fallback for recovery of a visible file.
+pub(crate) fn sync_recovered_publication(path: &Path) -> Result<(), StorageError> {
+    let parent = parent_dir_or_dot(path)?;
+    let Err(error) = sync_directory(parent) else {
+        return Ok(());
+    };
+    match error.kind() {
+        #[cfg(target_os = "macos")]
+        ErrorKind::PermissionDenied => {
+            let dir = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_SEARCH)
+                .open(parent)?;
+            dir.sync_all().map_err(Into::into)
+        }
+        #[cfg(target_os = "linux")]
+        ErrorKind::PermissionDenied | ErrorKind::Unsupported | ErrorKind::InvalidInput => {
+            // Linux cannot fsync an O_PATH descriptor. Sync the filesystem
+            // through the verified file only if it also contains the parent.
+            let (file, meta) = open_regular_file_nofollow(path)?;
+            if meta.dev() != parent.metadata()?.dev() {
+                return Err(error.into());
+            }
+            rustix::fs::syncfs(file)
+                .map_err(std::io::Error::from)
+                .map_err(Into::into)
+        }
+        _ => Err(error.into()),
+    }
 }
 
 #[cfg(all(test, windows))]

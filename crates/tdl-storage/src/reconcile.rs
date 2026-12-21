@@ -5,7 +5,7 @@ use std::path::Path;
 use tdl_core::{ChunkBitmap, TransferKind, TransferTask};
 
 use crate::error::StorageError;
-use crate::fs_sec::symlink_metadata_stable;
+use crate::fs_sec::{symlink_metadata_stable, sync_recovered_publication};
 use crate::handle::StorageHandle;
 use crate::models::{ReconcileReport, compute_part_header_crc32};
 
@@ -153,7 +153,7 @@ fn inspect_download_paths(
                 match header {
                     HeaderCheck::Match => {
                         // The writer may have returned the published name before sync finished.
-                        if let Err(err) = crate::sync_publication(dest) {
+                        if let Err(err) = sync_recovered_publication(dest) {
                             tracing::warn!(%err, "could not sync published download during reconciliation");
                             return FsInspection::KeepBitmap;
                         }
@@ -402,14 +402,17 @@ mod tests {
             assert!(matches!(dest_insp, FsInspection::KeepBitmap));
         }
 
-        // 4. A readable destination with an unsyncable parent is still unfinished.
+        // 4. A searchable directory need not be listable to finish a pending sync.
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300)).expect("chmod 300");
-        let cannot_sync = std::fs::File::open(&dir).is_err();
-        let unsynced =
+        let cannot_list = std::fs::File::open(&dir).is_err();
+        let recovered =
             inspect_download_paths(Some(&part), Some(&dest), &done_bitmap, Some(crc), false);
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("chmod 700");
-        if cannot_sync {
-            assert!(matches!(unsynced, FsInspection::KeepBitmap));
+        if cannot_list {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            assert!(matches!(recovered, FsInspection::FinalizedComplete));
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            assert!(matches!(recovered, FsInspection::KeepBitmap));
         }
         assert!(matches!(
             inspect_download_paths(Some(&part), Some(&dest), &done_bitmap, Some(crc), false),
