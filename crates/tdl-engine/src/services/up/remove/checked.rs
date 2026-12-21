@@ -278,6 +278,10 @@ pub(super) fn changed_quarantine(path: &Path) -> EngineError {
     ))
 }
 
+pub(super) fn cleanup_changed() -> EngineError {
+    EngineError::execution_change(serde_json::json!({"field":"cleanup_id"}))
+}
+
 pub(super) fn removal_changed(source: &Path) -> EngineError {
     EngineError::execution_change(serde_json::json!({
         "field": "would_remove_files", "source_path": source.display().to_string()
@@ -465,15 +469,25 @@ pub(in crate::services::up) async fn resume(
 ) -> Result<Option<UploadSummary>, EngineError> {
     let entries = engine.storage().list_app_metadata_prefix(prefix).await?;
     let id = fingerprint(&entries);
-    let mut legacy = None;
+    let mut legacy = Vec::new();
     let (mut view, pending, cleanup_id) = if entries.is_empty() {
-        let Some(record) = LegacyCleanup::inspect(engine, &opts.paths, mode, cancel).await? else {
+        legacy = LegacyCleanup::inspect(engine, opts, mode, cancel).await?;
+        if legacy.is_empty() {
             return Ok(None);
-        };
+        }
         let mut view = UploadPreview::default();
-        record.describe(&opts.paths[0], &mut view.summary.recovery);
-        let cleanup_id = record.cleanup_id(prefix);
-        legacy = Some(record);
+        for record in &legacy {
+            record.describe(&mut view.summary.recovery);
+        }
+        let cleanup_id = match legacy.as_slice() {
+            [one] => one.cleanup_id(prefix),
+            records => fingerprint(
+                records
+                    .iter()
+                    .map(|r| r.cleanup_id(prefix))
+                    .collect::<Vec<_>>(),
+            ),
+        };
         (view, Vec::new(), cleanup_id)
     } else {
         let token = cancel.clone();
@@ -499,13 +513,13 @@ pub(in crate::services::up) async fn resume(
     }
     let expected = opts.expected_plan.as_ref().expect("checked cleanup");
     let (receipt, _locks) = expected.begin(plan, engine, cancel).await?;
-    if let Some(record) = legacy {
-        view.summary.receipt = Some(receipt);
-        view.summary.recovery = Default::default();
-        let result = record
-            .finish(engine, &opts.paths[0], &mut view.summary, cancel)
-            .await;
-        return view.summary.finish(result).map(Some);
+    let mut summary = UploadSummary {
+        receipt: Some(receipt),
+        ..Default::default()
+    };
+    if !legacy.is_empty() {
+        let result = LegacyCleanup::finish(legacy, engine, opts, &mut summary, cancel).await;
+        return summary.finish(result).map(Some);
     }
     #[cfg(any(unix, windows))]
     {
@@ -518,10 +532,6 @@ pub(in crate::services::up) async fn resume(
         );
         check_volume(engine, paths, cancel).await?;
     }
-    let mut summary = UploadSummary {
-        receipt: Some(receipt),
-        ..Default::default()
-    };
     let result = finish(engine, prefix, id, pending, &mut summary, cancel).await;
     summary.finish(result).map(Some)
 }
@@ -536,9 +546,7 @@ async fn finish(
 ) -> Result<(), EngineError> {
     let _lock = acquire_lock(engine, cancel).await?;
     if fingerprint(engine.storage().list_app_metadata_prefix(prefix).await?) != id {
-        return Err(EngineError::execution_change(
-            serde_json::json!({"field":"cleanup_id"}),
-        ));
+        return Err(cleanup_changed());
     }
     // Leave blocked entries in the journal and finish independent work.
     let mut result = Ok(());

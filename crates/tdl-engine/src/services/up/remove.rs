@@ -263,9 +263,7 @@ impl Journal {
         }
         let source_parent = self.source_parent;
         if source_parent.is_none()
-            && (self.legacy_stage(key, &source).is_none()
-                || (entry_metadata(&quarantine)?.is_none()
-                    && entry_metadata(&quarantine.with_extension("stage"))?.is_none()))
+            && (self.legacy_stage(key, &source).is_none() || legacy::stage_missing(&quarantine)?)
         {
             return Ok(false);
         }
@@ -340,10 +338,10 @@ pub(super) async fn pending_sources(
     let mut pending = PendingSources::default();
     let recover = ctx.mode == BatchMode::Execute;
     // Match receipts before acquiring the removal lock, in normal batch order.
-    let deferred = if recover && opts.remove {
-        legacy::retry(engine, ctx, opts, summary, &mut pending.handled, cancel).await?
+    let confirmed = if recover && opts.remove {
+        legacy::confirmed_inputs(engine, ctx, opts, cancel).await?
     } else {
-        HashSet::new()
+        HashMap::new()
     };
     let _lock = if recover {
         Some(acquire_lock(engine, cancel).await?)
@@ -367,12 +365,13 @@ pub(super) async fn pending_sources(
         };
         // Only the original checked invocation can acknowledge its own removals.
         if recover && !key[JOURNAL_PREFIX.len()..].contains(':') {
+            let input = confirmed.get(&key).filter(|(original, _)| *original == raw);
             match journal.recover(engine, &key, source.clone(), cancel).await {
                 Ok(true) => {
                     engine.storage().delete_app_metadata(&key).await?;
                     if journal.restoring.is_some() {
                         pending.restored.insert(source);
-                    } else if deferred.contains(&key) && entry_metadata(&source)?.is_none() {
+                    } else if input.is_some() && entry_metadata(&source)?.is_none() {
                         summary.skipped_idempotent += 1;
                         pending.handled.insert(source);
                     }
@@ -383,6 +382,25 @@ pub(super) async fn pending_sources(
                 Err(err) => {
                     tracing::warn!(key, %err, "preserving unresolved upload removal journal")
                 }
+            }
+            if let Some((_, path)) = input
+                && journal.source_parent.is_none()
+                && let Some(stage) = journal.legacy_stage(&key, &source)
+                && legacy::missing_source(path).as_ref() == Some(&source)
+                && entry_metadata(&stage.with_extension("stage"))?.is_none()
+            {
+                let name = path.display().to_string();
+                if entry_metadata(&stage)?.is_some() {
+                    summary
+                        .recovery
+                        .blocked_restorations
+                        .insert(stage.display().to_string(), name);
+                } else {
+                    summary.recovery.unconfirmed_removals.push(name);
+                }
+                summary.skipped_idempotent += 1;
+                pending.handled.insert(source);
+                continue;
             }
         }
         if journal.identity.sha256.is_some() {

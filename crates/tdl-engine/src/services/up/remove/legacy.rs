@@ -2,10 +2,11 @@
 
 use super::{
     JOURNAL_PREFIX, Journal, Recovery, RemovalOutcome, acquire_lock,
-    checked::{inspect_staged, restored_source},
+    checked::{cleanup_changed, inspect_staged, restored_source},
     entry_metadata, occupied_source, restore_parent, restore_source, unresolved_removal,
     verified_parent,
 };
+use crate::services::ExtensionFilter;
 use crate::services::file_identity::{FileIdentity, OsIdentity};
 use crate::services::plan::fingerprint;
 use crate::services::up::{
@@ -13,7 +14,7 @@ use crate::services::up::{
     discover, plan,
 };
 use crate::{CancelToken, EngineError, EngineHandle};
-use std::collections::{BTreeMap, HashSet, btree_map::Entry};
+use std::collections::{BTreeMap, HashMap, btree_map::Entry};
 use std::path::{Path, PathBuf};
 
 impl Journal {
@@ -61,6 +62,11 @@ pub(in crate::services::up) fn missing_source(input: &Path) -> Option<PathBuf> {
     Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?))
 }
 
+pub(super) fn stage_missing(stage: &Path) -> Result<bool, EngineError> {
+    Ok(entry_metadata(stage)?.is_none()
+        && entry_metadata(&stage.with_extension("stage"))?.is_none())
+}
+
 fn inspect_stage(
     source: &Path,
     staged: PathBuf,
@@ -90,24 +96,22 @@ fn inspect_stage(
 pub(super) struct LegacyCleanup {
     key: String,
     raw: String,
+    input: PathBuf,
     parent: OsIdentity,
     restore: Option<(PathBuf, FileIdentity)>,
 }
 
-// Checked recovery requires an explicitly named file. Ordinary retries can
-// also reconstruct missing members of a directory from delivery receipts.
+// Keep both the requested spelling and the canonical name used by receipts.
 async fn candidates(
     engine: &EngineHandle,
     paths: &[PathBuf],
-    mode: BatchMode,
 ) -> Result<Vec<(String, String, discover::DiscoveredFile)>, EngineError> {
     let mut named = BTreeMap::new();
     let mut roots = Vec::new();
     for path in paths {
         if let Some(source) = missing_source(path) {
             named.insert(source, path.clone());
-        } else if !mode.checked()
-            && let Ok(meta) = crate::disk::strip_trailing_for_lstat(path).symlink_metadata()
+        } else if let Ok(meta) = crate::disk::strip_trailing_for_lstat(path).symlink_metadata()
             && !meta.is_symlink()
             && let Ok(canon) = path.canonicalize()
         {
@@ -145,24 +149,22 @@ async fn candidates(
         .map_err(Into::into)
 }
 
-// An ordinary retry has no approved plan. Only recover requested documents
-// backed by an exact delivery receipt, including target, caption and digest.
-pub(super) async fn retry(
+// Use receipts only to avoid resending and to report unresolved cleanup.
+// The parent of a missing file can have been replaced since delivery.
+pub(super) async fn confirmed_inputs(
     engine: &EngineHandle,
     ctx: &UploadBatchCtx<'_>,
     opts: &UploadOptions,
-    summary: &mut UploadSummary,
-    handled: &mut HashSet<PathBuf>,
     cancel: &CancelToken,
-) -> Result<HashSet<String>, EngineError> {
-    let mut deferred = HashSet::new();
+) -> Result<HashMap<String, (String, PathBuf)>, EngineError> {
+    let mut confirmed = HashMap::new();
     if opts.restart || opts.photo || !opts.include_exts.is_empty() || !opts.exclude_exts.is_empty()
     {
-        return Ok(deferred);
+        return Ok(confirmed);
     }
     let mut records = BTreeMap::new();
     let mut files = Vec::new();
-    for (key, raw, file) in candidates(engine, &opts.paths, ctx.mode).await? {
+    for (key, raw, file) in candidates(engine, &opts.paths).await? {
         if let Entry::Vacant(entry) = records.entry(file.canon_path.clone()) {
             entry.insert((key, raw));
             files.push(discover::document(file)?);
@@ -191,85 +193,89 @@ pub(super) async fn retry(
             let (key, raw) = records
                 .remove(&file.canon_path)
                 .expect("one journal per input");
-            if let Some(record) =
-                LegacyCleanup::inspect_entry(key.clone(), raw, &file.path, ctx.mode, cancel).await?
-            {
-                record.finish(engine, &file.path, summary, cancel).await?;
-                summary.skipped_idempotent += 1;
-                handled.insert(file.canon_path);
-            } else {
-                // Only the normal sweep may remove a still-live album member.
-                deferred.insert(key);
-            }
+            confirmed.insert(key, (raw, file.path));
         }
     }
-    Ok(deferred)
+    Ok(confirmed)
 }
 
 impl LegacyCleanup {
     pub(super) async fn inspect(
         engine: &EngineHandle,
-        paths: &[PathBuf],
+        opts: &UploadOptions,
         mode: BatchMode,
         cancel: &CancelToken,
-    ) -> Result<Option<Self>, EngineError> {
-        if paths.len() != 1 {
-            return Ok(None);
+    ) -> Result<Vec<Self>, EngineError> {
+        let rows = candidates(engine, &opts.paths).await?;
+        if rows.is_empty() {
+            return Ok(Vec::new());
         }
-        let records = candidates(engine, paths, mode).await?;
-        let Some((key, raw, file)) = records.into_iter().next() else {
-            return Ok(None);
-        };
-        Self::inspect_entry(key, raw, &file.path, mode, cancel).await
-    }
-
-    async fn inspect_entry(
-        key: String,
-        raw: String,
-        input: &Path,
-        mode: BatchMode,
-        cancel: &CancelToken,
-    ) -> Result<Option<Self>, EngineError> {
-        let (source, journal) = Journal::parse(&key, &raw)?;
-        let Some(staged) = journal.legacy_stage(&key, &source) else {
-            return Ok(None);
-        };
-        if missing_source(input).as_ref() != Some(&source) {
-            return Ok(None);
-        }
+        let extensions = ExtensionFilter::new(&opts.include_exts, &opts.exclude_exts)?;
         let token = cancel.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            let dir = match journal.source_parent {
-                Some(parent) => verified_parent(&source, Some(parent))?,
-                None => restore_parent(&source)?,
-            };
-            let parent = OsIdentity::directory(&dir)?;
-            let restore = inspect_stage(&source, staged, &journal.identity, &token)?;
-            if let Some(approved) = journal.restoring
-                && restore.as_ref().map(|(_, file)| *file) != Some(approved)
-            {
-                return Err(EngineError::UnsafePath(
-                    "staged replacement changed after approval".into(),
-                ));
+        tokio::task::spawn_blocking(move || {
+            let mut records = BTreeMap::new();
+            for (key, raw, file) in rows {
+                if token.is_cancelled() {
+                    return Err(EngineError::Canceled);
+                }
+                let input = file.path;
+                let source = file.canon_path;
+                if !extensions.matches(&input.to_string_lossy())
+                    || missing_source(&input).as_ref() != Some(&source)
+                    || records.contains_key(&source)
+                {
+                    continue;
+                }
+                match Self::inspect_entry(key, raw, input, &source, &token) {
+                    Ok(record) => {
+                        records.insert(source, record);
+                    }
+                    Err(EngineError::UnsafePath(_)) if mode == BatchMode::Preflight => {}
+                    Err(err) => return Err(err),
+                }
             }
-            verified_parent(&source, Some(parent))?;
-            Ok(Self {
-                key,
-                raw,
-                parent,
-                restore,
-            })
+            Ok(records.into_values().collect())
         })
         .await
-        .map_err(|e| EngineError::Io(e.to_string()))?;
-        match result {
-            Err(EngineError::UnsafePath(_)) if mode != BatchMode::Snapshot => Ok(None),
-            other => other.map(Some),
-        }
+        .map_err(|e| EngineError::Io(e.to_string()))?
     }
 
-    pub(super) fn describe(&self, original: &Path, recovery: &mut UploadRecovery) {
-        let name = original.display().to_string();
+    // Only a cleanup plan can bind an unrecorded parent. Include the open
+    // directory and staged bytes in the approval, and recheck both under lock.
+    fn inspect_entry(
+        key: String,
+        raw: String,
+        input: PathBuf,
+        source: &Path,
+        cancel: &CancelToken,
+    ) -> Result<Self, EngineError> {
+        let (_, journal) = Journal::parse(&key, &raw)?;
+        let staged = journal.ordinary_quarantine()?;
+        let dir = match journal.source_parent {
+            Some(parent) => verified_parent(source, Some(parent))?,
+            None => restore_parent(source)?,
+        };
+        let parent = OsIdentity::directory(&dir)?;
+        let restore = inspect_stage(source, staged, &journal.identity, cancel)?;
+        if let Some(approved) = journal.restoring
+            && restore.as_ref().map(|(_, file)| *file) != Some(approved)
+        {
+            return Err(EngineError::UnsafePath(
+                "staged replacement changed after approval".into(),
+            ));
+        }
+        verified_parent(source, Some(parent))?;
+        Ok(Self {
+            key,
+            raw,
+            input,
+            parent,
+            restore,
+        })
+    }
+
+    pub(super) fn describe(&self, recovery: &mut UploadRecovery) {
+        let name = self.input.display().to_string();
         if let Some((path, _)) = &self.restore {
             recovery
                 .restorations
@@ -288,29 +294,38 @@ impl LegacyCleanup {
     }
 
     pub(super) async fn finish(
-        mut self,
+        records: Vec<Self>,
         engine: &EngineHandle,
-        input: &Path,
+        opts: &UploadOptions,
         summary: &mut UploadSummary,
         cancel: &CancelToken,
     ) -> Result<(), EngineError> {
         let _lock = acquire_lock(engine, cancel).await?;
-        let changed = || EngineError::execution_change(serde_json::json!({"field":"cleanup_id"}));
+        if Self::inspect(engine, opts, BatchMode::Preflight, cancel).await? != records {
+            return Err(cleanup_changed());
+        }
+        for record in records {
+            if cancel.is_cancelled() {
+                return Err(EngineError::Canceled);
+            }
+            record.apply(engine, summary, cancel).await?;
+        }
+        Ok(())
+    }
+
+    async fn apply(
+        mut self,
+        engine: &EngineHandle,
+        summary: &mut UploadSummary,
+        cancel: &CancelToken,
+    ) -> Result<(), EngineError> {
         let storage = engine.storage();
-        let raw = storage
-            .get_app_metadata(&self.key)
-            .await?
-            .ok_or_else(changed)?;
-        if raw != self.raw {
-            return Err(changed());
+        let (source, mut journal) = Journal::parse(&self.key, &self.raw)?;
+        if missing_source(&self.input).as_ref() != Some(&source) {
+            return Err(cleanup_changed());
         }
-        let current =
-            Self::inspect_entry(self.key.clone(), raw, input, BatchMode::Preflight, cancel).await?;
-        if current.as_ref() != Some(&self) {
-            return Err(changed());
-        }
+        verified_parent(&source, Some(self.parent))?;
         if let Some((stage, identity)) = self.restore.clone() {
-            let (source, mut journal) = Journal::parse(&self.key, &self.raw)?;
             journal.source_parent = Some(self.parent);
             journal.restoring = Some(identity);
             journal.protect_quarantine();
@@ -319,16 +334,19 @@ impl LegacyCleanup {
                 .replace_app_metadata_if(&self.key, &self.raw, &intent, tdl_core::now_unix_ms())
                 .await?
             {
-                return Err(changed());
+                return Err(cleanup_changed());
             }
             self.raw = intent;
             journal
                 .restore_legacy(engine, source, stage, identity, cancel)
                 .await?;
+        } else if !stage_missing(&journal.ordinary_quarantine()?)? {
+            // A later entry may have changed while we restored an earlier one.
+            return Err(cleanup_changed());
         }
-        self.describe(input, &mut summary.recovery);
+        self.describe(&mut summary.recovery);
         if !storage.delete_app_metadata_if(&self.key, &self.raw).await? {
-            return Err(changed());
+            return Err(cleanup_changed());
         }
         Ok(())
     }

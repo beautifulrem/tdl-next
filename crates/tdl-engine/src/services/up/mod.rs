@@ -75,7 +75,7 @@ pub struct UploadRecovery {
     /// Staged replacements and the vacant source paths they return to.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub restorations: BTreeMap<String, String>,
-    /// Staged replacements whose original paths are occupied. Neither entry is touched.
+    /// Restorations blocked by an occupied name or an unverified directory.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub blocked_restorations: BTreeMap<String, String>,
     /// Verified deletions by an earlier interrupted cleanup.

@@ -1086,7 +1086,7 @@ def test_recovery_unlinks_only_the_verified_legacy_stage(
 
 
 @pytest.mark.parametrize("replacement", [False, True])
-def test_single_file_retry_recovers_only_its_confirmed_legacy_removal(
+def test_single_file_retry_reports_only_its_confirmed_legacy_removal(
     runner: TdlRunner, replacement: bool
 ) -> None:
     root = runner.sandbox.workdir
@@ -1123,13 +1123,13 @@ def test_single_file_retry_recovers_only_its_confirmed_legacy_removal(
         done = runner.run(retry, env=env, check=True).json()
         assert done["skipped_idempotent"] == 1
         assert not done["uploaded"] and not done["removed_files"]
+        assert done["partial"] and not source.exists()
         if replacement:
-            assert done["restorations"] == {str(staged): str(source)}
-            assert source.read_bytes() == b"replacement"
+            assert done["blocked_restorations"] == {str(staged): str(source)}
+            assert staged.read_bytes() == b"replacement"
         else:
-            assert done["partial"] and done["unconfirmed_removals"] == [str(source)]
-            assert not source.exists()
-        assert not db.execute(_REMOVALS).fetchone() and not staged.exists()
+            assert done["unconfirmed_removals"] == [str(source)]
+        assert "source_parent" not in json.loads(db.execute(_REMOVALS).fetchone()[0])
         assert len(cluster.state.sent_media) == 1
 
 
@@ -1184,9 +1184,31 @@ def test_batch_retry_recovers_legacy_removals_without_sending_replacements(
             assert "unconfirmed_removals" not in done
         else:
             assert done["partial"] and done["unconfirmed_removals"] == [str(second)]
-        assert done["restorations"] == {str(replacement): str(first)}
+        assert done["partial"] and not first.exists()
+        assert done["blocked_restorations"] == {str(replacement): str(first)}
         assert done["skipped_idempotent"] == 2 and len(done["uploaded"]) == 1
         assert done["removed_files"] == [str(fresh)] and not fresh.exists()
+        if directory:
+            filtered = [*args, "--include", "txt", "--dry-run", "--plan"]
+            runner.run(filtered, env=env).assert_exit(2)
+            assert not first.exists() and replacement.read_bytes() == b"replacement"
+        preview = runner.run([*args, "--dry-run", "--plan"], env=env, check=True)
+        assert preview.json()["dry_run_count"] == 0
+        assert preview.json()["restorations"] == done["blocked_restorations"]
+        plan = root.parent / "cleanup.json"
+        plan.write_text(preview.stdout)
+        checked = [*args, "--expect-plan", str(plan)]
+        moved = first.parent.rename(root / "moved")
+        first.parent.mkdir()
+        replacement.write_bytes(b"replacement")
+        runner.run(checked, env=env).assert_exit(1)
+        assert len(db.execute(_REMOVALS).fetchall()) == (1 if live else 2)
+        replacement.unlink()
+        first.parent.rmdir()
+        moved.rename(first.parent)
+        result = runner.run(checked, env=env, check=True).json()
+        assert result["restorations"] == done["blocked_restorations"]
+        assert result.get("unconfirmed_removals") == done.get("unconfirmed_removals")
         assert first.read_bytes() == b"replacement" and not second.exists()
         assert not replacement.exists() and not db.execute(_REMOVALS).fetchone()
         assert len(cluster.state.sent_media) == sent + 1
@@ -1418,6 +1440,14 @@ def test_ordinary_recovery_waits_for_the_original_source_directory(
                 str(staged) in result.stderr and str(source.resolve()) in result.stderr
             )
             assert staged.read_bytes() == b"replacement"
+            for path in [source, folder]:
+                args = ["up", "--rm", "--json", "-p", str(path)]
+                blocked = runner.run(args, env=env, check=True).json()
+                assert blocked["blocked_restorations"] == {str(staged): str(source)}
+                assert "source_parent" not in json.loads(
+                    db.execute(_REMOVALS).fetchone()[0]
+                )
+                assert not source.exists() and staged.read_bytes() == live.read_bytes()
             staged.unlink()
             os.link(live, staged)
             runner.run(retry, env=env, check=True)
@@ -1432,7 +1462,12 @@ def test_ordinary_recovery_waits_for_the_original_source_directory(
         if staging.startswith("legacy"):
             # A changed stage cannot identify the directory on an unrelated upload.
             assert staged.read_bytes() == b"replacement" and not source.exists()
-            runner.run(["up", "--rm", "-p", str(source)], env=env, check=True)
+            args = ["up", "--rm", "--json", "-p", str(source)]
+            plan = folder.parent / "recovery.json"
+            plan.write_text(
+                runner.run([*args, "--dry-run", "--plan"], env=env, check=True).stdout
+            )
+            runner.run([*args, "--expect-plan", str(plan)], env=env, check=True)
         assert source.read_bytes() == b"replacement" and not staged.exists()
         assert not db.execute(_REMOVALS).fetchone()
         assert len(cluster.state.sent_media) == 2

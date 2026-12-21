@@ -13,7 +13,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Fixed
 
 - Resume a saved download in the TUI to retry a pending sync and verify the file without downloading it again. If directory sync is unavailable, ordinary downloads can finish recovery after syncing and checking the named file. Disk errors keep the task pending.
-- Retrying an interrupted v0.2.4 `up --rm` with the original files or directories can finish cleanup from matching document and album receipts. A saved plan can restore a staged replacement to a vacant path. Recovery preserves other hard links and reports unconfirmed deletions.
+- Resume an interrupted v0.2.4 `up --rm` using the original files or directories. A matching receipt prevents duplicate uploads. If the source directory cannot be identified, review a recovery plan before restoring staged replacements or acknowledging missing files.
 
 ## [0.2.4] - 2026-12-16
 
