@@ -257,7 +257,7 @@ async fn take_recorded(
                         if single {
                             return prior.files[0].file.path.clone();
                         }
-                        discover::pending_group_start(items, &recorded, &prior.files[0], ctx.group)
+                        discover::pending_group_start(items, &recorded, &prior.files[0])
                     });
                 } else if group || single {
                     pending.extend(

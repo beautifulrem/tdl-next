@@ -781,12 +781,13 @@ def test_pending_batch_does_not_block_an_earlier_independent_upload(
 
 
 @pytest.mark.parametrize("recorded", [False, True])
+@pytest.mark.parametrize("group", [False, True])
 def test_held_document_separates_photos_before_a_legacy_pending_send(
-    runner: TdlRunner, recorded: bool
+    runner: TdlRunner, recorded: bool, group: bool
 ) -> None:
     with authenticated_cluster(runner) as (cluster, env):
         _, _, _, held = _interrupt_album(runner, env, "album")
-        for i, name in enumerate(["aa.jpg", "c.jpg"]):
+        for i, name in enumerate(["aa.jpg", "ab.jpg", "c.jpg"]):
             held.with_name(name).write_bytes(make_minimal_jpeg(i + 1))
         args = ["up", "--photo", "--json", "-p"]
         runner.run([*args, "album/c.jpg"], env=env, check=True)
@@ -801,11 +802,16 @@ def test_held_document_separates_photos_before_a_legacy_pending_send(
         if recorded:
             runner.run(["up", "--restart", "-p", "album/b.bin"], env=env, check=True)
         before = len(cluster.state.sent_media)
-        result = runner.run([*args, "album"], env=env).assert_exit(4)
+        retry = [*args, "album"]
+        if group:
+            retry.append("--group")
+        result = runner.run(retry, env=env).assert_exit(4)
         assert [item["source_path"] for item in result.json()["uploaded"]] == [
-            "album/aa.jpg"
+            "album/aa.jpg",
+            "album/ab.jpg",
         ]
-        assert len(cluster.state.sent_media) == before + 1
+        runner.run(retry, env=env).assert_exit(4)
+        assert len(cluster.state.sent_media) == before + (1 if group else 2)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires SIGSTOP and SIGCONT")
