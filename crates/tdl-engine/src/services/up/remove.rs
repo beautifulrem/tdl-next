@@ -170,10 +170,9 @@ impl Journal {
         if entry_metadata(parent)?.is_none() {
             return Ok(None);
         }
-        // A tagged record without a parent was migrated while the directory
-        // was missing. Wait for the original file or one of its staging names.
-        if self.quarantine.starts_with(PRIVATE_QUARANTINE)
-            && entry_metadata(quarantine)?.is_none()
+        // The directory may already have been replaced before the first
+        // upgrade. Only bind it when a recorded entry is present.
+        if entry_metadata(quarantine)?.is_none()
             && entry_metadata(&local_stage(quarantine))?.is_none()
             && !entry_metadata(source)?.is_some_and(|m| self.identity.same_file(source, &m))
         {
