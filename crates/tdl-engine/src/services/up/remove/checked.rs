@@ -458,6 +458,7 @@ fn missing_source(paths: &[PathBuf]) -> Option<PathBuf> {
 async fn missing_legacy(
     engine: &EngineHandle,
     paths: &[PathBuf],
+    mode: BatchMode,
 ) -> Result<Option<(String, String, OsIdentity)>, EngineError> {
     let Some(source) = missing_source(paths) else {
         return Ok(None);
@@ -476,6 +477,11 @@ async fn missing_legacy(
     let dir = super::restore_parent(&source)?;
     for path in [&source, &staged, &staged.with_extension("stage")] {
         let meta = dir.symlink_metadata(path.file_name().expect("file name"));
+        if meta.is_ok() && path != &source && mode == BatchMode::Snapshot {
+            return Err(EngineError::UnsafePath(super::unresolved_removal(
+                &source, path,
+            )));
+        }
         if !matches!(meta, Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
             return Ok(None);
         }
@@ -509,7 +515,7 @@ pub(in crate::services::up) async fn resume(
     let entries = engine.storage().list_app_metadata_prefix(prefix).await?;
     let id = fingerprint(&entries);
     let (mut view, pending, legacy) = if entries.is_empty() {
-        let Some(record) = missing_legacy(engine, &opts.paths).await? else {
+        let Some(record) = missing_legacy(engine, &opts.paths, mode).await? else {
             return Ok(None);
         };
         let mut view = UploadPreview::default();
@@ -550,7 +556,7 @@ pub(in crate::services::up) async fn resume(
     if let Some(record) = legacy {
         let _lock = acquire_lock(engine, cancel).await?;
         let (key, raw, _) = &record;
-        if missing_legacy(engine, &opts.paths).await?.as_ref() != Some(&record)
+        if missing_legacy(engine, &opts.paths, mode).await?.as_ref() != Some(&record)
             || !engine.storage().delete_app_metadata_if(key, raw).await?
         {
             return Err(EngineError::execution_change(

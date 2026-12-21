@@ -1078,11 +1078,16 @@ def test_missing_legacy_removal_requires_an_explicit_plan(runner: TdlRunner) -> 
             result = runner.run(checked, env=env).assert_exit(1)
             assert json.loads(result.stderr.splitlines()[-1])["code"] == "plan_changed"
             assert path.read_bytes() == b"keep" and db.execute(_REMOVALS).fetchone()
-            path.unlink()
+            if path == source:
+                path.unlink()
+        blocked = runner.run([*preview, "--plan"], env=env).assert_exit(5)
+        assert str(staged) in json.loads(blocked.stderr.splitlines()[-1])["message"]
+        preserved = staged.rename(root / "preserved.bin")
         done = runner.run(checked, env=env, check=True).json()
         assert done["partial"] and done["unconfirmed_removals"] == [str(source)]
         assert not done["removed_files"] and not db.execute(_REMOVALS).fetchone()
         runner.run(checked, env=env).assert_exit(1)
+        assert preserved.read_bytes() == b"keep"
         assert len(cluster.state.sent_media) == 1
 
 
@@ -1140,10 +1145,13 @@ def test_ordinary_recovery_waits_for_the_original_source_directory(
         if staging == "legacy-replaced":
             # A copied directory has the same staging name but different files.
             staged.write_bytes(live.read_bytes())
-        runner.run(retry, env=env, check=True)
+        result = runner.run(retry, env=env, check=True)
         assert not source.exists() and live.read_bytes() == b"replacement"
         assert db.execute(_REMOVALS).fetchone()
         if staging == "legacy-replaced":
+            assert (
+                str(staged) in result.stderr and str(source.resolve()) in result.stderr
+            )
             assert staged.read_bytes() == b"replacement"
             staged.unlink()
             os.link(live, staged)

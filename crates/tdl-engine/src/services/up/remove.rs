@@ -242,6 +242,12 @@ impl Journal {
                 self.save(engine, key).await?;
             }
             if self.source_parent.is_none() {
+                for path in [&quarantine, &quarantine.with_extension("stage")] {
+                    if entry_metadata(path)?.is_some() {
+                        engine.bus().warn(unresolved_removal(&source, path));
+                        break;
+                    }
+                }
                 return Ok(false);
             }
         }
@@ -620,6 +626,14 @@ fn recovery_action(
         }
         Some(meta) => Recovery::replacement(source, quarantine, &meta, cancel),
     }
+}
+
+fn unresolved_removal(source: &Path, staged: &Path) -> String {
+    format!(
+        "unresolved upload cleanup for '{}'. Verify the original directory and preserve any replacement at '{}' before acknowledging the record",
+        source.display(),
+        staged.display()
+    )
 }
 
 fn occupied_source(source: &Path, quarantine: &Path) -> EngineError {
