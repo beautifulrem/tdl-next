@@ -41,7 +41,7 @@ impl Journal {
                     // A link-based restore can stop before retiring the alias.
                     // Verify it again in private staging, without moving the source.
                     let private = super::checked::private_dir(&data)?;
-                    super::recover_ordinary(&source, &staged, &private, &replacement, None)
+                    super::recover_ordinary(&source, &staged, &private, &replacement, None, &token)
                 }
                 _ => Err(occupied_source(&source, &staged)),
             }

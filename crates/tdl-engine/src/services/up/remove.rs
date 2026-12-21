@@ -270,9 +270,17 @@ impl Journal {
             return Ok(false);
         }
         let data = engine.config().app.data_dir.clone();
+        let token = cancel.clone();
         let result = tokio::task::spawn_blocking(move || {
             let private = checked::private_dir(&data)?;
-            recover_ordinary(&source, &quarantine, &private, &identity, source_parent)
+            recover_ordinary(
+                &source,
+                &quarantine,
+                &private,
+                &identity,
+                source_parent,
+                &token,
+            )
         })
         .await
         .map_err(|e| EngineError::Io(format!("upload removal recovery task panicked: {e}")))?;
@@ -812,6 +820,7 @@ fn recover_ordinary(
     private: &Path,
     identity: &FileIdentity,
     expected_parent: Option<OsIdentity>,
+    cancel: &CancelToken,
 ) -> Result<(), EngineError> {
     // Older journals named an entry directly beside the source. Move it
     // before unlinking and reuse the same private name after a second crash.
@@ -837,7 +846,7 @@ fn recover_ordinary(
         // its parent. Only unlink the verified stage, never touch the source.
         if let Some(meta) = entry_metadata(path)?
             && identity.same_file(path, &meta)
-            && identity.matches(path, &meta, None)?
+            && identity.matches(path, &meta, Some(cancel))?
         {
             return Ok(Recovery::Quarantined);
         }
@@ -854,7 +863,11 @@ fn recover_ordinary(
                 _ => rename_source(recorded, stage, &parent)?,
             }
         }
-        inspect(&staged)?
+        let action = inspect(&staged)?;
+        if cancel.is_cancelled() {
+            return Err(EngineError::Canceled);
+        }
+        action
             .apply(source, stage, identity, expected_parent, None)
             .map(drop)
     })
@@ -1105,6 +1118,7 @@ mod tests {
             path.parent().expect("parent"),
             identity,
             parent_id(source),
+            &CancelToken::new(),
         )
     }
 
@@ -1452,6 +1466,21 @@ mod tests {
         };
         std::fs::hard_link(&quarantine, &source).expect("second name");
         assert!(!original_entry());
+        let private = upload_dir();
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        assert_eq!(
+            recover_ordinary(
+                &source,
+                &quarantine,
+                private.path(),
+                &file.identity,
+                None,
+                &cancel
+            ),
+            Err(EngineError::Canceled)
+        );
+        assert!(source.exists() && quarantine.exists());
         std::fs::remove_file(&source).expect("remove second name");
         assert!(original_entry());
         let action = recovery_action(&source, &quarantine, &file.identity, None).expect("verify");
