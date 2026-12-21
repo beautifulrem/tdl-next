@@ -500,12 +500,14 @@ impl LegacyCleanup {
         }
     }
 
-    pub(super) async fn conflict(
-        &self,
+    pub(super) async fn finish(
+        self,
         engine: &EngineHandle,
+        summary: &mut UploadSummary,
         cancel: &CancelToken,
     ) -> Result<Option<EngineError>, EngineError> {
         if self.action != Some(Recovery::BlockedRestore) {
+            self.apply(engine, summary, cancel).await?;
             return Ok(None);
         }
         // A different cleanup may have run since we locked the journal.
@@ -524,7 +526,8 @@ impl LegacyCleanup {
                 .await
                 .map_err(|e| EngineError::Io(e.to_string()))?;
         match current {
-            Ok(Some(record)) if record == *self => {
+            Ok(Some(record)) if record == self => {
+                self.describe(&mut summary.recovery);
                 Ok(Some(occupied_source(&self.input, &self.staged)))
             }
             Ok(_) | Err(EngineError::UnsafePath(_)) => Err(cleanup_changed()),
@@ -532,7 +535,7 @@ impl LegacyCleanup {
         }
     }
 
-    pub(super) async fn apply(
+    async fn apply(
         mut self,
         engine: &EngineHandle,
         summary: &mut UploadSummary,

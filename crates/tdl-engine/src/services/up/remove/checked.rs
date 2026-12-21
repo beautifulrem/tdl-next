@@ -591,14 +591,9 @@ async fn finish(
         if cancel.is_cancelled() {
             return Err(EngineError::Canceled);
         }
-        match record.conflict(engine, cancel).await {
-            Ok(None) => record.apply(engine, summary, cancel).await?,
-            Ok(Some(error)) => {
-                record.describe(&mut summary.recovery);
-                if result.is_ok() {
-                    result = Err(error);
-                }
-            }
+        match record.finish(engine, summary, cancel).await {
+            Ok(Some(error)) if result.is_ok() => result = Err(error),
+            Ok(_) => {}
             Err(error @ EngineError::PlanChanged { .. }) => result = Err(error),
             Err(error) => return Err(error),
         }

@@ -1457,7 +1457,7 @@ def test_legacy_replacement_is_restored_only_as_reviewed(runner: TdlRunner) -> N
         for alias in (None, "adjacent", "local")
         for checked in (False, True)
     ]
-    + [("intent", False), ("changed", False)],
+    + [("intent", False), ("changed", False), ("changed-ready", False)],
 )
 def test_legacy_replacement_survives_failed_acknowledgement(
     runner: TdlRunner, alias: str | None, checked_retry: bool
@@ -1488,21 +1488,23 @@ def test_legacy_replacement_survives_failed_acknowledgement(
         assert source.read_bytes() == b"replacement" and not staged.exists()
         assert json.loads(db.execute(_REMOVALS).fetchone()[0])["restoring"]
         runner.run(checked, env=env).assert_exit(1)
-        if alias in ("intent", "changed"):
+        if alias in ("intent", "changed", "changed-ready"):
             # Replay the state after persisting the intent but before its rename.
             source.rename(staged)
             source.write_bytes(b"another occupant")
-            if alias == "changed":
+            if alias != "intent":
                 first, _ = write_media_file(source.with_name("0.bin"), 4096, seed=53)
                 _legacy_removal(runner, env, db, first)
                 last, _ = write_media_file(source.with_name("z.bin"), 4096, seed=54)
                 later, _ = _legacy_removal(runner, env, db, last)
                 later.write_bytes(b"independent")
+                if alias == "changed-ready":
+                    source.unlink()
                 batch = [*args, "-p", str(first), "-p", str(last)]
                 plan = runner.run([*batch, "--dry-run", "--plan"], env=env, check=True)
                 saved.write_text(plan.stdout)
                 db.execute(
-                    "CREATE TRIGGER change_blocked AFTER DELETE ON app_metadata "
+                    "CREATE TRIGGER change_middle AFTER DELETE ON app_metadata "
                     "WHEN OLD.key GLOB 'upload_rm_recovery:*' BEGIN UPDATE app_metadata "
                     "SET value_json=value_json||' ' WHERE key GLOB 'upload_rm_recovery:*' "
                     "AND json_extract(value_json, '$.source') LIKE '%a.bin'; END"
@@ -1515,7 +1517,10 @@ def test_legacy_replacement_survives_failed_acknowledgement(
                 assert (
                     "plan_changed" in result.stderr and db.execute(_REMOVALS).fetchone()
                 )
-                assert source.read_bytes() == b"another occupant"
+                if alias == "changed-ready":
+                    assert not source.exists()
+                else:
+                    assert source.read_bytes() == b"another occupant"
                 assert staged.read_bytes() == b"replacement"
                 return
             conflict = {str(staged): str(source)}
