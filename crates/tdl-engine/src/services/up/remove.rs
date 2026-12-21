@@ -202,8 +202,8 @@ impl Journal {
         let staged = quarantine
             .file_name()
             .ok_or_else(|| checked::changed_quarantine(quarantine))?;
-        if !self.identity.same_entry_at(&dir, name)?
-            && !self.identity.same_entry_at(&dir, staged)?
+        if !self.identity.unique_entry_at(&dir, name)?
+            && !self.identity.unique_entry_at(&dir, staged)?
         {
             let local = local_stage(Path::new(staged));
             let child = local.parent().expect("local staging directory");
@@ -212,7 +212,7 @@ impl Journal {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                 Err(e) => return Err(e.into()),
             };
-            if !self.identity.same_entry_at(&staging, staged)? {
+            if !self.identity.unique_entry_at(&staging, staged)? {
                 return Ok(None);
             }
         }
@@ -1365,9 +1365,12 @@ mod tests {
         let staged = stage(&quarantine);
         let original_entry = || {
             file.identity
-                .same_entry_at(&staged.dir, staged.name())
+                .unique_entry_at(&staged.dir, staged.name())
                 .expect("staged identity")
         };
+        std::fs::hard_link(&quarantine, &source).expect("second name");
+        assert!(!original_entry());
+        std::fs::remove_file(&source).expect("remove second name");
         assert!(original_entry());
         let action = recovery_action(&source, &quarantine, &file.identity, None).expect("verify");
         let original = dir.path().join("saved.bin");

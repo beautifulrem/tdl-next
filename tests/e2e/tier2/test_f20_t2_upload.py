@@ -1146,6 +1146,13 @@ def test_ordinary_recovery_waits_for_the_original_source_directory(
         if staging == "legacy-replaced":
             assert staged.read_bytes() == b"replacement"
             staged.unlink()
+            os.link(live, staged)
+            runner.run(retry, env=env, check=True)
+            assert not source.exists() and staged.samefile(live)
+            assert "source_parent" not in json.loads(
+                db.execute(_REMOVALS).fetchone()[0]
+            )
+            staged.unlink()
         folder.rmdir()
         moved.rename(folder)
         runner.run(retry, env=env, check=True)

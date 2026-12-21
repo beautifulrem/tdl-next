@@ -73,7 +73,8 @@ impl FileIdentity {
         meta.is_file() && self.os.is_some() && self.os == Self::from_path(path, meta).os
     }
 
-    pub(super) fn same_entry_at(
+    /// A hard link identifies the file, but cannot identify its original parent.
+    pub(super) fn unique_entry_at(
         &self,
         dir: &cap_std::fs::Dir,
         name: &std::ffi::OsStr,
@@ -84,7 +85,10 @@ impl FileIdentity {
             Err(e) => return Err(e),
         };
         #[cfg(unix)]
-        return Ok(self.same_entry(&meta));
+        {
+            use cap_std::fs::MetadataExt as _;
+            Ok(meta.nlink() == 1 && self.same_entry(&meta))
+        }
         #[cfg(windows)]
         {
             use cap_std::fs::{OpenOptions, OpenOptionsExt as _};
@@ -95,7 +99,9 @@ impl FileIdentity {
             options
                 .access_mode(0)
                 .custom_flags(winx::file::Flags::FILE_FLAG_OPEN_REPARSE_POINT.bits());
-            self.same_entry(&dir.open_with(name, &options)?.into_std())
+            let file = dir.open_with(name, &options)?.into_std();
+            let info = winx::winapi_util::file::information(&file)?;
+            Ok(info.number_of_links() == 1 && self.same_entry(&file)?)
         }
     }
 
