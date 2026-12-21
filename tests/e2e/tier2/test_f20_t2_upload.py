@@ -1495,17 +1495,23 @@ def test_legacy_replacement_survives_failed_acknowledgement(
             if alias == "changed":
                 first, _ = write_media_file(source.with_name("0.bin"), 4096, seed=53)
                 _legacy_removal(runner, env, db, first)
-                batch = [*args, "-p", str(first)]
+                last, _ = write_media_file(source.with_name("z.bin"), 4096, seed=54)
+                later, _ = _legacy_removal(runner, env, db, last)
+                later.write_bytes(b"independent")
+                batch = [*args, "-p", str(first), "-p", str(last)]
                 plan = runner.run([*batch, "--dry-run", "--plan"], env=env, check=True)
                 saved.write_text(plan.stdout)
                 db.execute(
                     "CREATE TRIGGER change_blocked AFTER DELETE ON app_metadata "
                     "WHEN OLD.key GLOB 'upload_rm_recovery:*' BEGIN UPDATE app_metadata "
-                    "SET value_json=value_json||' ' WHERE key GLOB 'upload_rm_recovery:*'; END"
+                    "SET value_json=value_json||' ' WHERE key GLOB 'upload_rm_recovery:*' "
+                    "AND json_extract(value_json, '$.source') LIKE '%a.bin'; END"
                 )
                 result = runner.run([*batch, "--expect-plan", str(saved)], env=env)
                 report = result.assert_exit(1).json()
                 assert report["partial"] and "blocked_restorations" not in report
+                assert report["restorations"] == {str(later): str(last)}
+                assert last.read_bytes() == b"independent" and not later.exists()
                 assert (
                     "plan_changed" in result.stderr and db.execute(_REMOVALS).fetchone()
                 )
