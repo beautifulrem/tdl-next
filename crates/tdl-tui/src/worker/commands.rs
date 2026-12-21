@@ -263,7 +263,7 @@ pub(super) async fn report_download(
 ) {
     let pending = |path: &Path| {
         format!(
-            "File saved, sync pending. Restart tdln to verify '{}'",
+            "File saved, sync pending. Resume to verify '{}'",
             path.display()
         )
     };

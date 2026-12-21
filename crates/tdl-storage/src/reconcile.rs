@@ -2,7 +2,7 @@ use std::fs::Metadata;
 use std::io::{ErrorKind, Read};
 use std::path::Path;
 
-use tdl_core::{ChunkBitmap, TransferKind, TransferTask};
+use tdl_core::{ChunkBitmap, TransferKind, TransferState, TransferTask};
 
 use crate::error::StorageError;
 use crate::fs_sec::{symlink_metadata_stable, sync_recovered_publication};
@@ -36,21 +36,13 @@ pub(crate) async fn reconcile_storage(
             FsInspection::NoBitmap
         };
         let active = task.state.is_active();
-        if active
+        let needs_update = active
             || !matches!(
                 inspection,
                 FsInspection::KeepBitmap | FsInspection::NoBitmap
-            )
-        {
-            let _guards = storage.inner.lock_task(id).await;
-            let applied = storage
-                .run_write(move |conn, cfg| {
-                    crate::writer::reconcile_task_tx(conn, cfg, task, inspection, now_ms)
-                })
-                .await?;
-            if !applied {
-                continue;
-            }
+            );
+        if needs_update && !storage.apply_inspection(task, inspection, now_ms).await? {
+            continue;
         }
         match inspection {
             FsInspection::UnsafePath => report.failed_unsafe_paths.push(id),
@@ -68,6 +60,40 @@ pub(crate) async fn reconcile_storage(
         }
     }
     Ok(report)
+}
+
+impl StorageHandle {
+    /// Retry publication for one stopped download without resetting progress or
+    /// reconciling other tasks that may still have active writers.
+    pub async fn finish_published_download(
+        &self,
+        task: TransferTask,
+        now_ms: i64,
+    ) -> Result<bool, StorageError> {
+        if task.kind != TransferKind::Download
+            || !matches!(task.state, TransferState::Paused | TransferState::Failed)
+        {
+            return Ok(false);
+        }
+        let inspection = inspect_download(self, &task).await?;
+        if !matches!(inspection, FsInspection::FinalizedComplete) {
+            return Ok(false);
+        }
+        self.apply_inspection(task, inspection, now_ms).await
+    }
+
+    async fn apply_inspection(
+        &self,
+        task: TransferTask,
+        inspection: FsInspection,
+        now_ms: i64,
+    ) -> Result<bool, StorageError> {
+        let _guards = self.inner.lock_task(task.id).await;
+        self.run_write(move |conn, cfg| {
+            crate::writer::reconcile_task_tx(conn, cfg, task, inspection, now_ms)
+        })
+        .await
+    }
 }
 
 async fn inspect_download(
@@ -329,9 +355,7 @@ mod tests {
             .await
             .expect("replan");
         let applied = storage
-            .run_write(move |conn, cfg| {
-                crate::writer::reconcile_task_tx(conn, cfg, snapshot, result, 120)
-            })
+            .apply_inspection(snapshot, result, 120)
             .await
             .expect("repair");
         assert!(!applied);

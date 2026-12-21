@@ -286,7 +286,8 @@ async fn published_download_warns_when_sync_is_pending() {
         let dir = part.parent().expect("download directory");
         let permissions = dir.metadata().expect("directory").permissions();
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o300)).expect("deny sync");
-        if std::fs::File::open(dir).is_ok() {
+        let can_sync = std::fs::File::open(dir).is_ok();
+        if can_sync {
             eprintln!(
                 "Skipping pending sync assertions because this user can read a 0300 directory"
             );
@@ -301,6 +302,43 @@ async fn published_download_warns_when_sync_is_pending() {
             assert_eq!(dl.wait_for_state(TransferState::Paused).await.id, id);
         }
         std::fs::set_permissions(dir, permissions).expect("restore permissions");
+        if !can_sync {
+            cluster.clear_audit_log().await;
+            let path = dir.join("sync.bin");
+            if resume {
+                // A file of the same length must still pass the stored chunk checks.
+                let mut bytes = std::fs::read(&path).expect("saved download");
+                bytes[2 * 1024 * 1024] ^= 1;
+                std::fs::write(&path, &bytes).expect("change middle chunk");
+                dl.worker
+                    .cmd_tx
+                    .send(UiCommand::ResumeTask(id))
+                    .await
+                    .expect("resume");
+                wait_for_app(&mut dl.app, &mut dl.worker, |app| {
+                    app.status
+                        .as_ref()
+                        .is_some_and(|s| s.message.contains("overwrite is disabled"))
+                })
+                .await;
+                assert_eq!(std::fs::read(&path).expect("preserved file"), bytes);
+                bytes[2 * 1024 * 1024] ^= 1;
+                std::fs::write(&path, bytes).expect("repair file");
+            }
+            dl.worker
+                .cmd_tx
+                .send(UiCommand::ResumeTask(id))
+                .await
+                .expect("retry publication");
+            assert_eq!(dl.wait_for_state(TransferState::Completed).await.id, id);
+            assert!(
+                cluster
+                    .audit_log()
+                    .await
+                    .iter()
+                    .all(|entry| entry.rpc_name != "upload.getFile")
+            );
+        }
         dl.stop().await;
     }
 }
