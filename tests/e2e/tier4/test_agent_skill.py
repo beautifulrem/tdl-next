@@ -449,6 +449,12 @@ def test_checked_upload_receipt_change(runner: TdlRunner, sandbox: Sandbox) -> N
         summary = runner.run(checked, env=env, check=True).json()
         assert summary["skipped_idempotent"] == 1
         assert not source.exists()
+        missing = runner.run(checked, env=env)
+        _assert_changed(missing, "dry_run_items")
+        assert json.loads(missing.stderr.splitlines()[-1])["changes"] == [
+            {"field": "dry_run_items", "source_path": str(source), "missing": True}
+        ]
+        runner.run(args, env=env).assert_exit(5)
         assert not any(
             rpc.startswith(("upload.", "messages.send"))
             for rpc in cluster.state.rpc_names

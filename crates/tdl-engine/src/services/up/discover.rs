@@ -69,10 +69,11 @@ pub(super) struct PreparedUploadItem {
 pub(super) fn collect_upload_files(
     paths: &[PathBuf],
     extensions: &ExtensionFilter,
+    preflight: bool,
 ) -> Result<Vec<DiscoveredFile>, EngineError> {
     let mut collected: Vec<PathBuf> = Vec::new();
     for p in paths {
-        walk_upload_path_depth(p, &mut collected, 0)?;
+        walk_upload_path_depth(p, &mut collected, 0, preflight)?;
     }
 
     collected.sort();
@@ -84,14 +85,13 @@ pub(super) fn collect_upload_files(
             continue;
         }
 
-        let canon = std::fs::canonicalize(&path)
-            .map_err(|e| EngineError::from_io_with_path(path.display().to_string(), e))?;
+        let io_error = |e| discovery_error(&path, preflight, e);
+        let canon = std::fs::canonicalize(&path).map_err(io_error)?;
         if !seen_canon.insert(canon.clone()) {
             continue;
         }
 
-        let meta = std::fs::symlink_metadata(&path)
-            .map_err(|e| EngineError::from_io_with_path(path.display().to_string(), e))?;
+        let meta = std::fs::symlink_metadata(&path).map_err(io_error)?;
         if meta.file_type().is_symlink() || !meta.is_file() {
             return Err(EngineError::UnsafePath(format!(
                 "upload source '{}' must be a regular non-symlink file",
@@ -125,10 +125,22 @@ fn should_skip_discovered_path(path: &Path, extensions: &ExtensionFilter) -> boo
         || !extensions.matches(&name)
 }
 
+fn discovery_error(path: &Path, preflight: bool, error: std::io::Error) -> EngineError {
+    let path = path.display().to_string();
+    if preflight && error.kind() == std::io::ErrorKind::NotFound {
+        return EngineError::PlanChanged {
+            phase: "preflight",
+            changes: serde_json::json!([{"field":"dry_run_items","source_path":path,"missing":true}]),
+        };
+    }
+    EngineError::from_io_with_path(path, error)
+}
+
 fn walk_upload_path_depth(
     path: &Path,
     out: &mut Vec<PathBuf>,
     depth: usize,
+    preflight: bool,
 ) -> Result<(), EngineError> {
     if depth > MAX_UPLOAD_WALK_DEPTH {
         return Err(EngineError::UnsafePath(format!(
@@ -137,9 +149,8 @@ fn walk_upload_path_depth(
         )));
     }
     let path = crate::disk::strip_trailing_for_lstat(path);
-    let p_str = path.display().to_string();
-    let meta =
-        std::fs::symlink_metadata(path).map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
+    let io_error = |e| discovery_error(path, preflight, e);
+    let meta = std::fs::symlink_metadata(path).map_err(io_error)?;
     if meta.file_type().is_symlink() {
         return Err(EngineError::UnsafePath(format!(
             "upload path '{}' must not be a symlink",
@@ -159,13 +170,13 @@ fn walk_upload_path_depth(
     }
     if meta.is_dir() {
         let mut entries: Vec<PathBuf> = std::fs::read_dir(path)
-            .map_err(|e| EngineError::from_io_with_path(&p_str, e))?
+            .map_err(io_error)?
             .map(|entry| entry.map(|e| e.path()))
             .collect::<Result<_, _>>()
-            .map_err(|e| EngineError::from_io_with_path(&p_str, e))?;
+            .map_err(io_error)?;
         entries.sort();
         for entry in entries {
-            walk_upload_path_depth(&entry, out, depth + 1)?;
+            walk_upload_path_depth(&entry, out, depth + 1, preflight)?;
         }
         return Ok(());
     }
@@ -397,7 +408,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("upload.bin");
         std::fs::write(&path, b"document").expect("source");
-        let file = collect_upload_files(std::slice::from_ref(&path), &ExtensionFilter::All)
+        let file = collect_upload_files(std::slice::from_ref(&path), &ExtensionFilter::All, false)
             .expect("discover")
             .pop()
             .expect("file");
@@ -415,17 +426,21 @@ mod tests {
         ] {
             std::fs::write(tmp.path().join(name), b"data").expect("write");
         }
-        let collected = collect_upload_files(&[tmp.path().to_path_buf()], &ExtensionFilter::All)
-            .expect("collect dir");
+        let collected =
+            collect_upload_files(&[tmp.path().to_path_buf()], &ExtensionFilter::All, false)
+                .expect("collect dir");
         assert_eq!(collected.len(), 1);
         assert_eq!(
             collected[0].path.file_name().and_then(|n| n.to_str()),
             Some("movie.part")
         );
         // An explicitly named .part file is still uploaded.
-        let explicit =
-            collect_upload_files(&[tmp.path().join("movie.part")], &ExtensionFilter::All)
-                .expect("collect explicit");
+        let explicit = collect_upload_files(
+            &[tmp.path().join("movie.part")],
+            &ExtensionFilter::All,
+            false,
+        )
+        .expect("collect explicit");
         assert_eq!(explicit.len(), 1);
     }
 
@@ -450,8 +465,9 @@ mod tests {
             link_dir.join("."),
             PathBuf::from(format!("{}/", link_file.display())),
         ] {
-            let err = collect_upload_files(std::slice::from_ref(&bad), &ExtensionFilter::All)
-                .expect_err("symlink with trailing slash/dot must be rejected");
+            let err =
+                collect_upload_files(std::slice::from_ref(&bad), &ExtensionFilter::All, false)
+                    .expect_err("symlink with trailing slash/dot must be rejected");
             assert!(
                 matches!(err, EngineError::UnsafePath(_)),
                 "expected UnsafePath for {}, got {err:?}",
@@ -496,7 +512,7 @@ mod tests {
         if std::fs::write(&non_utf8_thumb, b"thumb").is_ok()
             && std::fs::write(&non_utf8_excluded, b"").is_ok()
         {
-            let found = collect_upload_files(&[tmp.path().to_path_buf()], &exclude_tmp)
+            let found = collect_upload_files(&[tmp.path().to_path_buf()], &exclude_tmp, false)
                 .expect("discovery must skip non-UTF-8 .thumb and excluded files");
             assert_eq!(found.len(), 1);
             assert_eq!(found[0].path, keep);

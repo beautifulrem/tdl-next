@@ -567,7 +567,7 @@ mod tests {
     use tdl_protocol::PeerIdKind;
 
     fn prepare(file: std::path::PathBuf) -> [PreparedUploadItem; 1] {
-        let file = collect_upload_files(&[file], &ExtensionFilter::All)
+        let file = collect_upload_files(&[file], &ExtensionFilter::All, false)
             .expect("collect")
             .pop()
             .expect("file");

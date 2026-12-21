@@ -177,7 +177,8 @@ pub(crate) async fn submit_upload(
 
     let token = cancel.clone();
     let (prepared, delivery) = tokio::task::spawn_blocking(move || {
-        let mut items = collect_upload_files(&opts.paths, &extensions)?
+        let preflight = mode == BatchMode::Preflight;
+        let mut items = collect_upload_files(&opts.paths, &extensions, preflight)?
             .into_iter()
             .map(|file| {
                 if token.is_cancelled() {
@@ -187,7 +188,7 @@ pub(crate) async fn submit_upload(
             })
             .collect::<Result<Vec<_>, _>>()?;
         // A saved plan needs the empty inventory to report which files disappeared.
-        if items.is_empty() && mode != BatchMode::Preflight {
+        if items.is_empty() && !preflight {
             return Err(EngineError::InvalidInput(
                 "no eligible files found to upload".to_string(),
             ));
@@ -728,7 +729,7 @@ mod tests {
         let file_path = tmp.path().join("clip.bin");
         std::fs::write(&file_path, b"payload").expect("write");
         let mut item = prepare_upload_item(
-            collect_upload_files(&[file_path], &ExtensionFilter::All)
+            collect_upload_files(&[file_path], &ExtensionFilter::All, false)
                 .expect("collect")
                 .pop()
                 .expect("file"),
@@ -768,11 +769,12 @@ mod tests {
         let thumb_path = tmp.path().join("d.thumb");
         let original_thumb = [0xff, 0xd8, 0xff, 0xe0, 0, 16, 0xff, 0xd9];
         std::fs::write(&thumb_path, original_thumb).expect("write thumb");
-        let items: Vec<_> = collect_upload_files(&[tmp.path().into()], &ExtensionFilter::All)
-            .expect("discover")
-            .into_iter()
-            .map(|f| prepare_upload_item(f, false).expect("prepare"))
-            .collect();
+        let items: Vec<_> =
+            collect_upload_files(&[tmp.path().into()], &ExtensionFilter::All, false)
+                .expect("discover")
+                .into_iter()
+                .map(|f| prepare_upload_item(f, false).expect("prepare"))
+                .collect();
         let mut refs = ThumbRefs::from_items(&items);
         let mut preview_refs = refs.clone();
         let mut batches = group_upload_batches(items, false);

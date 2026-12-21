@@ -876,7 +876,7 @@ mod tests {
     use crate::services::ExtensionFilter;
 
     fn discover(path: &Path) -> DiscoveredFile {
-        let mut file = collect_upload_files(&[path.to_path_buf()], &ExtensionFilter::All)
+        let mut file = collect_upload_files(&[path.to_path_buf()], &ExtensionFilter::All, false)
             .expect("discover")
             .pop()
             .expect("file");
@@ -908,7 +908,7 @@ mod tests {
         std::fs::write(local.join("child"), b"keep").expect("child");
         let ordinary = dir.path().join("regular.tmp");
         std::fs::write(&ordinary, b"ordinary").expect("write");
-        let files = collect_upload_files(&[dir.path().to_owned()], &ExtensionFilter::All)
+        let files = collect_upload_files(&[dir.path().to_owned()], &ExtensionFilter::All, false)
             .expect("discover");
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].path, ordinary);
