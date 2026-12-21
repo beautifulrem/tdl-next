@@ -85,7 +85,7 @@ pub(crate) use preview::ReviewedDestination;
 pub struct DownloadSummary {
     pub plan: Option<TransferPlan>,
     pub receipt: Option<PlanReceipt>,
-    /// First checked execution error. The receipt records each affected item.
+    /// First plan or publication error to return with the visible files.
     pub plan_error: Option<EngineError>,
     pub takeout_warning: Option<&'static str>,
     pub completed: Vec<KernelDownloadResult>,
@@ -297,8 +297,9 @@ async fn execute_download_plan(
     .await;
     // Keep a publication error even if cancellation arrived after that
     // worker was collected or while the remaining workers were draining.
+    let keep_published = summary.receipt.is_some() || summary.plan_error.is_some();
     if let Some(source) = summary.plan_error.take().or(batch.err()) {
-        if summary.receipt.is_some() && !summary.completed.is_empty() {
+        if keep_published && !summary.completed.is_empty() {
             return Err(EngineError::PartialDownload {
                 source: Box::new(source),
                 summary: Box::new(summary),

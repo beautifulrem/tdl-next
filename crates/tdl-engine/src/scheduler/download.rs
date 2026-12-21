@@ -148,10 +148,18 @@ impl TransferKernel {
                         err.clone()
                     }
                     Err(err) => {
+                        // The fallback Failed row must retain both the pending sync
+                        // and the reason the Paused transition could not be saved.
+                        let err = match &published.sync_error {
+                            Some(sync) => EngineError::Storage(format!(
+                                "sync pending for published download {task_id} ({sync}), could not record pause ({err})"
+                            )),
+                            None => err,
+                        };
                         let err = self
                             .fail_task_and_emit(&mut task, err, &claim_tracker)
                             .await;
-                        if ordinary_download {
+                        if ordinary_download && published.sync_error.is_none() {
                             return Err(err);
                         }
                         Box::new(err)

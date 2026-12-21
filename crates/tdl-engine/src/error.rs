@@ -20,7 +20,7 @@ pub enum EngineError {
         changes: serde_json::Value,
     },
 
-    /// Published files from a checked batch that subsequently stopped.
+    /// Files already published before the download reported an error.
     #[error("{source}")]
     PartialDownload {
         source: Box<Self>,

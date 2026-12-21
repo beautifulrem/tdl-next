@@ -206,27 +206,29 @@ fn finish_item(
         .remove(&id)
         .expect("every spawned download is registered");
     dispatched[class] -= 1;
-    if let Some(receipt) = &mut summary.receipt {
-        if let Err(EngineError::PartialDownload {
-            source,
-            summary: published,
-        }) = result
-        {
-            let warning = if source.is_canceled() {
-                "interrupted during download sync".to_owned()
-            } else {
-                let warning = source.to_string();
-                summary.plan_error.get_or_insert(*source);
-                warning
-            };
-            for item in published.completed {
+    if let Err(EngineError::PartialDownload {
+        source,
+        summary: published,
+    }) = result
+    {
+        let warning = if source.is_canceled() {
+            "interrupted during download sync".to_owned()
+        } else {
+            let warning = source.to_string();
+            summary.plan_error.get_or_insert(*source);
+            warning
+        };
+        if let Some(receipt) = &mut summary.receipt {
+            for item in &published.completed {
                 receipt.outcomes.push(serde_json::json!({
                     "plan_index": idx, "task_id": item.task_id, "warning": warning
                 }));
-                summary.completed.push(item);
             }
-            return;
         }
+        summary.completed.extend(published.completed);
+        return;
+    }
+    if let Some(receipt) = &mut summary.receipt {
         receipt.outcomes.push(match &result {
             Ok(item) => serde_json::json!({"plan_index": idx, "task_id": item.task_id}),
             Err(error) => {

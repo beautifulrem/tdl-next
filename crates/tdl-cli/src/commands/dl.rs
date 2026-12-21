@@ -226,7 +226,7 @@ async fn preview(
 impl DlSummaryJson {
     fn new(summary: DownloadSummary, partial: bool) -> Self {
         Self {
-            partial: partial && summary.receipt.is_some(),
+            partial,
             receipt: summary.receipt,
             completed: summary
                 .completed
@@ -260,8 +260,14 @@ fn render_dl_summary_to<W1: Write, W2: Write>(
     stderr: &mut W2,
 ) -> Result<CliExit, CliError> {
     let partial = partial || !summary.failed.is_empty();
+    let pending = summary
+        .completed
+        .iter()
+        .filter(|c| c.sync_error.is_some())
+        .count();
     if output.json || output.jsonl {
-        let json_summary = DlSummaryJson::new(summary, partial);
+        let mark_partial = partial && (summary.receipt.is_some() || pending > 0);
+        let json_summary = DlSummaryJson::new(summary, mark_partial);
         if output.jsonl {
             for item in &json_summary.completed {
                 write_json_to(stdout, &output, item)?;
@@ -271,11 +277,6 @@ fn render_dl_summary_to<W1: Write, W2: Write>(
     } else {
         let paint = Paint::stdout(&output);
         let failed = summary.failed.len();
-        let pending = summary
-            .completed
-            .iter()
-            .filter(|c| c.sync_error.is_some())
-            .count();
         let outcome = if !partial && pending == 0 && !summary.completed.is_empty() {
             Outcome::Ok
         } else {

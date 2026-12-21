@@ -30,8 +30,9 @@ pytestmark = pytest.mark.tier2
     os.name != "posix" or os.geteuid() == 0, reason="requires directory permissions"
 )
 @pytest.mark.parametrize("checked", [False, True])
+@pytest.mark.parametrize("fail_pause", [False, True])
 def test_download_reports_a_rename_when_the_directory_cannot_sync(
-    runner: TdlRunner, sandbox: Sandbox, checked: bool
+    runner: TdlRunner, sandbox: Sandbox, checked: bool, fail_pause: bool
 ) -> None:
     out = sandbox.workdir / "out"
     out.mkdir()
@@ -51,13 +52,19 @@ def test_download_reports_a_rename_when_the_directory_cannot_sync(
                 runner.run([*args, "--dry-run", "--json"], env=env, check=True).stdout
             )
             args.extend(["--expect-plan", str(plan)])
+        if fail_pause:
+            with closing(sqlite3.connect(tdln_db(sandbox))) as db:
+                db.execute(
+                    "CREATE TRIGGER block_pause BEFORE UPDATE OF state ON tasks "
+                    "WHEN NEW.state='paused' BEGIN SELECT RAISE(ABORT,'pause refused'); END"
+                )
         cluster.faults.inject_stall("upload.getFile", stall_seconds=1, times=1)
         proc = runner.spawn([*args, "--progress-jsonl"], env=env)
         assert wait_for_cluster_rpc(cluster, "upload.getFile")
         # Permit rename but deny opening the directory for the following sync.
         out.chmod(0o300)
         try:
-            result = runner.collect(proc).assert_exit(5 if checked else 0)
+            result = runner.collect(proc).assert_exit(5 if checked or fail_pause else 0)
         finally:
             out.chmod(0o700)
         item, summary = result.jsonl()
@@ -65,16 +72,27 @@ def test_download_reports_a_rename_when_the_directory_cannot_sync(
         assert item["sync_pending"] is True
         assert sha256_file(Path(item["destination"])) == digest
         last = json.loads(result.stderr.splitlines()[-1])
-        if checked:
+        if checked or fail_pause:
             assert last["category"] == "storage" and summary["partial"]
-            assert summary["outcomes"][0]["warning"]
         else:
             assert last["type"] == "warning" and item["task_id"] in last["message"]
             assert str(out) not in result.stderr
+        if checked:
+            assert summary["outcomes"][0]["warning"]
         assert item["task_id"] != first["task_id"]
         with closing(sqlite3.connect(tdln_db(sandbox))) as db:
             retry = "SELECT value_json FROM app_metadata WHERE key GLOB 'dl_retry:*'"
             assert db.execute(retry).fetchone() == (item["task_id"],)
+            if fail_pause:
+                state, reason = db.execute(
+                    "SELECT state, last_error FROM tasks WHERE id=?", (item["task_id"],)
+                ).fetchone()
+                assert (
+                    state == "failed"
+                    and "sync pending" in reason
+                    and "pause refused" in reason
+                )
+                db.execute("DROP TRIGGER block_pause")
             runner.run(["up", "-p", item["destination"]], env=env, check=True)
             assert db.execute(retry).fetchone() is None
 
