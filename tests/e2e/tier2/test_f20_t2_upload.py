@@ -774,6 +774,7 @@ def test_held_document_separates_photos_before_a_legacy_pending_send(
         assert len(cluster.state.sent_media) == before + 1
 
 
+@pytest.mark.skipif(os.name != "posix", reason="requires SIGSTOP and SIGCONT")
 @pytest.mark.parametrize("earlier", [0, 1, 9])
 def test_ungrouped_retry_waits_for_a_provisional_receipt(
     runner: TdlRunner, earlier: int
