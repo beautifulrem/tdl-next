@@ -192,6 +192,13 @@ impl Inputs {
                 } else {
                     named.insert(canon, path.clone());
                 }
+            } else if let Some((parent, name)) = path.parent().zip(path.file_name())
+                && matches!(parent.try_exists(), Ok(false))
+                && let Ok(source) = tdl_core::SafePath::preview_contained(parent, Path::new(name))
+            {
+                // Match a recorded restore without creating its missing parent.
+                // This advisory path never authorizes a filesystem operation.
+                named.insert(source, path.clone());
             }
         }
         let extensions = ExtensionFilter::new(&opts.include_exts, &opts.exclude_exts)?;

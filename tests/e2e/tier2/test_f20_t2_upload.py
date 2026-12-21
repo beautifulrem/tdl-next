@@ -1570,14 +1570,17 @@ def test_legacy_replacement_survives_failed_acknowledgement(
             staged.unlink()
             held.rename(staged)
             original = source.parent.rename(root / "moved")
-            source.parent.mkdir()
-            os.link(original / staged.name, staged)
-            runner.run(checked, env=env).assert_exit(1)
-            assert not source.exists() and staged.read_bytes() == b"replacement"
             other, _ = write_media_file(root / "later.bin", 4096, seed=56)
             later, _ = _legacy_removal(runner, env, db, other)
             later.write_bytes(b"independent")
             batch = [*args, "-p", str(other)]
+            missing = runner.run([*batch, "--dry-run", "--plan"], env=env, check=True)
+            assert missing.json()["blocked_restorations"] == conflict
+            assert not source.parent.exists()
+            source.parent.mkdir()
+            os.link(original / staged.name, staged)
+            runner.run(checked, env=env).assert_exit(1)
+            assert not source.exists() and staged.read_bytes() == b"replacement"
             review = runner.run([*batch, "--dry-run", "--plan"], env=env, check=True)
             assert review.json()["blocked_restorations"] == conflict
             path = root / "batch.json"
