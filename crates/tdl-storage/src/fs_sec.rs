@@ -557,17 +557,18 @@ fn write_and_persist_atomic(
         tmp.persist(target)
             .map_err(|e| StorageError::Io(e.error.to_string()))?;
     }
-    #[cfg(not(windows))]
     let _ = sync_publication(target);
     Ok(true)
 }
 
-/// Flush a published name before recording completion. Windows flushes a
-/// writable file handle because it has no equivalent directory fsync.
+/// Flush the parent directory where supported. The file itself is synced
+/// before the rename, while the writer still owns its writable handle.
 pub fn sync_publication(path: &Path) -> Result<(), StorageError> {
-    #[cfg(windows)]
-    let file = open_regular_file_rw_nofollow(path)?.0;
-    #[cfg(not(windows))]
+    if cfg!(windows) {
+        // Reopening a published file for writing cannot flush its parent
+        // directory and may fail once a reader has opened the new name.
+        return Ok(());
+    }
     // Require a directory even if the parent was just replaced.
     let file = File::open(parent_dir_or_dot(path)?.join("."))?;
     file.sync_all()?;

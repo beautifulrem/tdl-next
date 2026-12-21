@@ -276,6 +276,23 @@ pub fn validate_part_for_resume(
 mod tests {
     use super::*;
 
+    #[test]
+    fn published_download_can_be_reconciled_after_becoming_read_only() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dest = dir.path().join("download.bin");
+        std::fs::write(&dest, b"abc").expect("publish");
+        let original = dest.metadata().expect("metadata").permissions();
+        let mut readonly = original.clone();
+        readonly.set_readonly(true);
+        std::fs::set_permissions(&dest, readonly).expect("read only");
+        let mut bitmap = ChunkBitmap::new(3);
+        bitmap.mark_range_done(0, 3);
+        let crc = compute_part_header_crc32(b"abc");
+        let result = inspect_download_paths(None, Some(&dest), &bitmap, Some(crc), false);
+        std::fs::set_permissions(dest, original).expect("restore permissions");
+        assert!(matches!(result, FsInspection::FinalizedComplete));
+    }
+
     #[tokio::test]
     async fn stale_inspection_cannot_finalize_a_different_destination() {
         let dir = tempfile::tempdir().expect("tempdir");
