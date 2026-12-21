@@ -183,9 +183,10 @@ impl Journal {
     }
 
     fn legacy_parent(
-        &self,
+        identity: FileIdentity,
         source: &Path,
         quarantine: &Path,
+        cancel: &CancelToken,
     ) -> Result<Option<OsIdentity>, EngineError> {
         let parent = source
             .parent()
@@ -202,9 +203,14 @@ impl Journal {
         let staged = quarantine
             .file_name()
             .ok_or_else(|| checked::changed_quarantine(quarantine))?;
-        if !self.identity.unique_entry_at(&dir, name)?
-            && !self.identity.unique_entry_at(&dir, staged)?
-        {
+        // A recreated source can reuse the old inode. Its name alone must
+        // not authorize moving a different entry out of quarantine.
+        let original = identity.unique_entry_at(&dir, name)?
+            && matches!(
+                Recovery::source(source, &identity, false, Some(cancel))?,
+                Recovery::Source { matched: true, .. }
+            );
+        if !original && !identity.unique_entry_at(&dir, staged)? {
             let local = local_stage(Path::new(staged));
             let child = local.parent().expect("local staging directory");
             let staging = match tdl_core::open_dir_nofollow_deletable(&dir, child) {
@@ -212,7 +218,7 @@ impl Journal {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                 Err(e) => return Err(e.into()),
             };
-            if !self.identity.unique_entry_at(&staging, staged)? {
+            if !identity.unique_entry_at(&staging, staged)? {
                 return Ok(None);
             }
         }
@@ -225,13 +231,21 @@ impl Journal {
         engine: &EngineHandle,
         key: &str,
         source: PathBuf,
+        cancel: &CancelToken,
     ) -> Result<bool, EngineError> {
         let quarantine = self.ordinary_quarantine()?;
         let identity = self.identity;
         if quarantine.parent() == source.parent() {
             let previous = self.source_parent;
             if previous.is_none() {
-                self.source_parent = self.legacy_parent(&source, &quarantine)?;
+                let source = source.clone();
+                let quarantine = quarantine.clone();
+                let cancel = cancel.clone();
+                self.source_parent = tokio::task::spawn_blocking(move || {
+                    Self::legacy_parent(identity, &source, &quarantine, &cancel)
+                })
+                .await
+                .map_err(|e| EngineError::Io(e.to_string()))??;
             }
             // Older clients discard records if both names are gone.
             let tagged = self.quarantine.starts_with(PRIVATE_QUARANTINE);
@@ -321,12 +335,13 @@ pub(super) async fn pending_sources(
         };
         // Only the original checked invocation can acknowledge its own removals.
         if recover && !key[JOURNAL_PREFIX.len()..].contains(':') {
-            match journal.recover(engine, &key, source.clone()).await {
+            match journal.recover(engine, &key, source.clone(), cancel).await {
                 Ok(true) => {
                     engine.storage().delete_app_metadata(&key).await?;
                     continue;
                 }
                 Ok(false) => {}
+                Err(EngineError::Canceled) => return Err(EngineError::Canceled),
                 Err(err) => {
                     tracing::warn!(key, %err, "preserving unresolved upload removal journal")
                 }
@@ -1249,6 +1264,11 @@ mod tests {
         let quarantine = dir.path().join("quarantine.tmp");
         std::fs::write(&source, b"first").expect("write first");
         let file = discover(&source);
+        let legacy_parent = || {
+            Journal::legacy_parent(file.identity, &source, &quarantine, &CancelToken::new())
+                .expect("inspect source")
+        };
+        assert_eq!(legacy_parent(), parent_id(&source));
         let saved = std::fs::FileTimes::new().set_modified(
             std::fs::metadata(&source)
                 .expect("meta")
@@ -1262,6 +1282,7 @@ mod tests {
             .expect("open")
             .set_times(saved)
             .expect("restore mtime");
+        assert_eq!(legacy_parent(), None);
         assert_eq!(
             remove_entry(&source, &quarantine, &file.identity).expect("restore"),
             RemovalOutcome::Restored
