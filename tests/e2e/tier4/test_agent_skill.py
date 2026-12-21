@@ -422,6 +422,14 @@ def test_checked_upload_all_batches(runner: TdlRunner, sandbox: Sandbox) -> None
         assert all(it["task_id"] for it in sent["outcomes"])
         assert sent["plan_id"] == preview.json()["plan_id"]
         assert not list(folder.iterdir())
+        cluster.clear_audit()
+        _assert_changed(runner.run([*args, "--rm", *check], env=env), "dry_run_items")
+        empty = runner.run(args, env=env).assert_exit(2)
+        assert "no eligible files" in empty.stderr
+        assert not any(
+            rpc.startswith(("upload.", "messages.send"))
+            for rpc in cluster.state.rpc_names
+        )
 
 
 def test_checked_upload_receipt_change(runner: TdlRunner, sandbox: Sandbox) -> None:

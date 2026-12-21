@@ -186,7 +186,8 @@ pub(crate) async fn submit_upload(
                 prepare_upload_item(file, opts.photo)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        if items.is_empty() {
+        // A saved plan needs the empty inventory to report which files disappeared.
+        if items.is_empty() && mode != BatchMode::Preflight {
             return Err(EngineError::InvalidInput(
                 "no eligible files found to upload".to_string(),
             ));
