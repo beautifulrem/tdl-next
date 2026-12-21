@@ -503,9 +503,9 @@ pub(super) async fn plan_batch(
         ctx.raw_caption,
         &batch,
     );
-    // Regrouping during an ordinary run also reads candidate receipts. Wait
-    // for a concurrent sender to settle its provisional record first.
-    let lock = if ctx.mode == BatchMode::Execute {
+    // Regrouping only reserves candidates. Wait for a concurrent sender and
+    // recheck its receipt when this batch actually reaches execution.
+    let lock = if mode == BatchMode::Execute {
         acquire_upload_idem_lock(engine, &idem_key, ItemLockMode::Exclusive, cancel).await?
     } else {
         None

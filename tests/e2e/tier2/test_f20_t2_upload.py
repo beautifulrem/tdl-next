@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import sqlite3
 import time
 from contextlib import closing
@@ -773,7 +774,10 @@ def test_held_document_separates_photos_before_a_legacy_pending_send(
         assert len(cluster.state.sent_media) == before + 1
 
 
-def test_ungrouped_retry_waits_for_a_provisional_receipt(runner: TdlRunner) -> None:
+@pytest.mark.parametrize("earlier", [0, 1, 9])
+def test_ungrouped_retry_waits_for_a_provisional_receipt(
+    runner: TdlRunner, earlier: int
+) -> None:
     with authenticated_cluster(runner) as (cluster, env):
         _, _, _, held = _interrupt_album(runner, env, "album")
         write_media_file(held.with_name("c.bin"), 4096, seed=44)
@@ -782,10 +786,24 @@ def test_ungrouped_retry_waits_for_a_provisional_receipt(runner: TdlRunner) -> N
         cluster.faults.inject_stall("messages.sendMedia", stall_seconds=1, times=1)
         first = runner.spawn(args, env=env)
         assert wait_for_cluster_rpc(cluster, "messages.sendMedia")
-        retry = runner.run(args, env=env)
+        # Hold the last single through regrouping. A retry can deliver earlier
+        # files but must wait for the sender before deciding about c.bin.
+        first.send_signal(signal.SIGSTOP)
+        try:
+            cluster.clear_audit()
+            paths = [f"album/aa{i}.bin" for i in range(earlier)]
+            for i, path in enumerate(paths):
+                write_media_file(runner.sandbox.workdir / path, 4096, seed=i)
+            retry = runner.spawn(args, env=env)
+            if earlier:
+                assert wait_for_cluster_rpc(cluster, "messages.sendMedia")
+        finally:
+            first.send_signal(signal.SIGCONT)
         runner.collect(first).assert_ok()
-        assert retry.assert_ok().json()["skipped_idempotent"] == 2
-        assert len(cluster.state.sent_media) == 2
+        summary = runner.collect(retry).assert_ok().json()
+        assert [i["source_path"] for i in summary["uploaded"]] == paths
+        assert summary["skipped_idempotent"] == 2
+        assert len(cluster.state.sent_media) == 2 + earlier
 
 
 def test_album_reads_cleanup_left_by_a_concurrent_upload(runner: TdlRunner) -> None:

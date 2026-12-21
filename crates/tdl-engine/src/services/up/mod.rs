@@ -245,12 +245,16 @@ async fn take_recorded(
             if key.is_some_and(|k| *k != prior.idem_key) {
                 return Err(plan::incomplete_delivery());
             }
-            if !receipt.completed && key.is_none() {
+            // An independent single will be checked under its own lock. An
+            // overlapping album could hide that turn, so keep its cutoff.
+            let single = !ctx.group && receipt.standalone;
+            let independent = original && single && !prior.files[0].receipt_required;
+            if !receipt.completed && key.is_none() && !independent {
                 if original {
                     // Only earlier, independent batches may run. Don't send a
                     // fragment of the album that would include this member.
                     ctx.delivery.unconfirmed_from.get_or_insert_with(|| {
-                        if !ctx.group && receipt.standalone {
+                        if single {
                             return prior.files[0].file.path.clone();
                         }
                         discover::pending_group_start(items, &recorded, &prior.files[0], ctx.group)
