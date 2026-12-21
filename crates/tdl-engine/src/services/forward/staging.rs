@@ -206,7 +206,16 @@ async fn stage_and_upload_item(
                     .map(|_| ReviewedDestination::new(staged_path.clone(), None)),
                 cancel.child_token(),
             )
-            .await?;
+            .await;
+        if let Err(EngineError::PartialDownload { source, .. }) = download {
+            // The renamed file belongs to this clone. Record it for cleanup
+            // without returning a soon-to-be-deleted path to the caller.
+            if let Err(err) = stage.record_file(engine, &staged_path).await {
+                tracing::warn!(%err, "could not record published clone for cleanup");
+            }
+            return Err(*source);
+        }
+        let download = download?;
         stage.record_file(engine, &download.destination).await?;
         engine
             .run_upload(

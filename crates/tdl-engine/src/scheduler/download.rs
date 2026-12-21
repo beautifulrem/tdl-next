@@ -152,7 +152,7 @@ impl TransferKernel {
                         let err = self
                             .fail_task_and_emit(&mut task, err, &claim_tracker)
                             .await;
-                        if paths.reviewed.is_none() {
+                        if paths.reviewed.is_none() && !paths.temporary {
                             return Err(err);
                         }
                         Box::new(err)

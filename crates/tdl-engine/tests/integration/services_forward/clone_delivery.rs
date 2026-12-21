@@ -103,6 +103,54 @@ async fn canceling_a_clone_forward_mid_upload_leaves_no_resumable_upload() {
 }
 
 #[tokio::test]
+async fn failed_clone_publication_does_not_report_a_temporary_download() {
+    let cluster = protected_album_source().await;
+    let (_tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let token = engine
+        .login_code_start("+15550001001")
+        .await
+        .expect("start login");
+    engine
+        .login_code_complete(&token, "12345")
+        .await
+        .expect("login");
+    let mut opts = staged_clone();
+    opts.dry_run = true;
+    let preview = engine
+        .submit_forward(opts.clone(), engine.cancel_token())
+        .await
+        .expect("preview");
+    opts.dry_run = false;
+    let db = engine.storage();
+    let conn = rusqlite::Connection::open(db.db_path()).expect("open");
+    conn.execute_batch(
+        "CREATE TRIGGER reject_completion BEFORE UPDATE OF state ON tasks
+         WHEN NEW.kind = 'download' AND NEW.state = 'completed'
+         BEGIN SELECT RAISE(ABORT, 'cannot complete clone'); END;",
+    )
+    .expect("block completion");
+    for plan in [None, Some(preview.plan.expect("clone plan"))] {
+        opts.expected_plan = plan;
+        let err = engine
+            .submit_forward(opts.clone(), engine.cancel_token())
+            .await
+            .expect_err("completion failed");
+        assert!(
+            matches!(err, EngineError::Storage(ref message) if message.contains("cannot complete clone")),
+            "{err:?}"
+        );
+        assert!(
+            db.list_app_metadata_prefix("clone_staging:")
+                .await
+                .expect("journal")
+                .is_empty()
+        );
+    }
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
 async fn failed_clone_journal_update_cleans_the_file_before_returning() {
     let cluster = protected_album_source().await;
     let (_tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
