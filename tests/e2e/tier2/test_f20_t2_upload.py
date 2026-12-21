@@ -1412,9 +1412,12 @@ def test_batch_retry_recovers_legacy_removals_without_sending_replacements(
         assert len(cluster.state.sent_media) == sent + 1
 
 
-@pytest.mark.parametrize("missing_parent", [False, True])
+@pytest.mark.parametrize(
+    "blocker",
+    ["reservation", "missing_parent", "file_parent", "redirected", "occupied"],
+)
 def test_uncertain_legacy_stage_does_not_block_an_independent_restore(
-    runner: TdlRunner, missing_parent: bool
+    runner: TdlRunner, blocker: str
 ) -> None:
     folder = runner.sandbox.workdir / "legacy"
     first, _ = write_media_file(folder / "old/a.bin", 4096, seed=58)
@@ -1427,13 +1430,20 @@ def test_uncertain_legacy_stage_does_not_block_an_independent_restore(
         ready, _ = _legacy_removal(runner, env, db, last)
         ready.write_bytes(b"replacement")
         args = ["up", "--rm", "--json"]
-        if missing_parent:
-            uncertain.write_bytes(b"keep")
-            moved = first.parent.rename(folder.parent / "away")
-            args.extend(["-p", str(first), "-p", str(last)])
-        else:
+        if blocker == "reservation":
             uncertain.touch()  # An old rename reservation cannot prove what was removed.
             args.extend(["-p", str(folder)])
+        else:
+            uncertain.write_bytes(b"keep")
+            args.extend(["-p", str(first), "-p", str(last)])
+            if blocker == "occupied":
+                first.write_bytes(b"occupant")
+            else:
+                moved = first.parent.rename(folder.parent / "away")
+                if blocker == "file_parent":
+                    first.parent.write_bytes(b"unrelated")
+                elif blocker == "redirected":
+                    first.parent.symlink_to(moved, target_is_directory=True)
         preview = runner.run([*args, "--dry-run", "--plan"], env=env, check=True)
         blocked = {str(uncertain): str(first)}
         assert preview.json()["blocked_restorations"] == blocked
@@ -1447,23 +1457,29 @@ def test_uncertain_legacy_stage_does_not_block_an_independent_restore(
         assert done["partial"] and done["blocked_restorations"] == blocked
         assert done["restorations"] == {str(ready): str(last)}
         assert last.read_bytes() == b"replacement" and not ready.exists()
-        assert not first.exists()
         assert len(db.execute(_REMOVALS).fetchall()) == 1
-        if missing_parent:
-            assert (
-                not first.parent.exists()
-                and (moved / uncertain.name).read_bytes() == b"keep"
-            )
-            moved.rename(first.parent)
-            runner.run([*args, "--expect-plan", str(plan)], env=env).assert_exit(1)
-            fresh = runner.run([*args, "--dry-run", "--plan"], env=env, check=True)
-            plan.write_text(fresh.stdout)
-            runner.run([*args, "--expect-plan", str(plan)], env=env, check=True)
-            assert (
-                first.read_bytes() == b"keep" and not db.execute(_REMOVALS).fetchone()
-            )
+        assert len(cluster.state.sent_media) == 2
+        if blocker == "reservation":
+            assert not first.exists() and uncertain.read_bytes() == b""
+            return
+        if blocker == "occupied":
+            assert first.read_bytes() == b"occupant"
+            first.rename(folder.parent / "occupant")
         else:
-            assert uncertain.read_bytes() == b""
+            if blocker == "file_parent":
+                assert first.parent.read_bytes() == b"unrelated"
+                first.parent.unlink()
+            elif blocker == "redirected":
+                assert first.parent.readlink() == moved
+                first.parent.unlink()
+            assert not first.parent.exists()
+            moved.rename(first.parent)
+        assert not first.exists() and uncertain.read_bytes() == b"keep"
+        runner.run([*args, "--expect-plan", str(plan)], env=env).assert_exit(1)
+        fresh = runner.run([*args, "--dry-run", "--plan"], env=env, check=True)
+        plan.write_text(fresh.stdout)
+        runner.run([*args, "--expect-plan", str(plan)], env=env, check=True)
+        assert first.read_bytes() == b"keep" and not db.execute(_REMOVALS).fetchone()
         assert len(cluster.state.sent_media) == 2
 
 

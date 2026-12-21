@@ -181,25 +181,29 @@ impl Inputs {
         let mut named = BTreeMap::new();
         let mut roots = Vec::new();
         for path in &opts.paths {
-            if let Some(source) = missing_source(path) {
-                named.insert(source, path.clone());
-            } else if let Ok(meta) = crate::disk::strip_trailing_for_lstat(path).symlink_metadata()
+            let input = crate::disk::strip_trailing_for_lstat(path);
+            let absolute = std::path::absolute(path)?;
+            if let Ok(meta) = input.symlink_metadata()
                 && !meta.is_symlink()
                 && let Ok(canon) = path.canonicalize()
             {
                 if meta.is_dir() {
                     roots.push((canon, path.clone()));
-                } else {
-                    named.insert(canon, path.clone());
+                    continue;
                 }
-            } else if let Some((parent, name)) = path.parent().zip(path.file_name())
-                && matches!(parent.try_exists(), Ok(false))
-                && let Ok(source) = tdl_core::SafePath::preview_contained(parent, Path::new(name))
+                named.insert(canon, path.clone());
+            } else if input.as_os_str() != path.as_os_str() {
+                continue;
+            } else if let Some(dir) = absolute.ancestors().skip(1).find(|p| p.is_dir())
+                && let Ok(root) = dir.canonicalize()
+                && let Ok(relative) = absolute.strip_prefix(dir)
             {
-                // Match a recorded restore without creating its missing parent.
-                // This advisory path never authorizes a filesystem operation.
-                named.insert(source, path.clone());
+                // Resolve only the existing directory prefix, never a leaf symlink.
+                named.insert(root.join(relative), path.clone());
             }
+            // A redirected parent can hide the path recorded before the move.
+            // Matching this name does not authorize access through the link.
+            named.entry(absolute).or_insert_with(|| path.clone());
         }
         let extensions = ExtensionFilter::new(&opts.include_exts, &opts.exclude_exts)?;
         // A filtered explicit path can still be selected through a directory.
@@ -475,32 +479,33 @@ impl LegacyCleanup {
         let (source, journal) = Journal::parse(&key, &raw)?;
         let source = source.as_path();
         let staged = journal.ordinary_quarantine()?;
-        let (parent, action) = match (journal.source_parent, journal.restoring) {
-            (Some(parent), Some(approved)) => {
-                let check = journal.inspect_restore(source, cancel, || {
+        let mut parent = journal.source_parent;
+        let action = if let Some(approved) = journal.restoring {
+            journal
+                .inspect_restore(source, cancel, || {
                     recorded_action(approved, source, &staged, cancel)
-                });
-                (Some(parent), check.map(|(action, _)| Some(action)))
-            }
-            // The input matches an old journal, but no directory can be
-            // bound to this preview. Leave the journal for a fresh approval.
-            _ if source
-                .parent()
-                .is_some_and(|dir| matches!(dir.try_exists(), Ok(false))) =>
-            {
-                (None, Ok(Some(Recovery::BlockedParent)))
-            }
-            _ if missing_source(&input).as_deref() != Some(source) => return Ok(None),
-            _ => {
-                let dir = restore_parent(source)?;
-                let parent = Some(OsIdentity::directory(&dir)?);
-                let inspected = inspect_stage(source, &staged, &journal.identity, cancel);
-                if matches!(inspected, Ok(_) | Err(EngineError::Io(_)))
-                    && recovery_parent(source, parent)?.is_none()
-                {
-                    (parent, Ok(Some(Recovery::BlockedParent)))
-                } else {
-                    (parent, inspected)
+                })
+                .map(|(action, _)| Some(action))
+        } else {
+            match restore_parent(source) {
+                Err(EngineError::UnsafePath(_)) => Ok(Some(Recovery::BlockedParent)),
+                Err(error) => return Err(error),
+                Ok(_) if missing_source(&input).as_deref() != Some(source) => {
+                    if entry_metadata(source)?.is_none() || stage_missing(&staged)? {
+                        return Ok(None);
+                    }
+                    Ok(Some(Recovery::BlockedRestore))
+                }
+                Ok(dir) => {
+                    parent = Some(OsIdentity::directory(&dir)?);
+                    let inspected = inspect_stage(source, &staged, &journal.identity, cancel);
+                    if matches!(inspected, Ok(_) | Err(EngineError::Io(_)))
+                        && recovery_parent(source, parent)?.is_none()
+                    {
+                        Ok(Some(Recovery::BlockedParent))
+                    } else {
+                        inspected
+                    }
                 }
             }
         };
