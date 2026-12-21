@@ -416,18 +416,17 @@ impl UploadIdemRecord {
         ctx: &UploadBatchCtx<'_>,
         items: &[PreparedUploadItem],
         recorded: &[Vec<PreparedUploadItem>],
-        pending: &[PreparedUploadItem],
+        first: &PreparedUploadItem,
     ) -> Result<PathBuf, EngineError> {
-        let first = &pending[0];
         let path = &first.file.path;
         if self.standalone {
             return Ok(path.clone());
         }
         let start = super::discover::pending_group_start(items, recorded, first);
-        if ctx.group || pending.len() > 1 || start == *path {
+        if ctx.group || start == *path {
             return Ok(start);
         }
-        // Older singles can follow a grouped restart. A changed file invalidates
+        // Older sends can follow a grouped restart. A changed file invalidates
         // the album key but its unchanged siblings are still unsafe to resend.
         let fresh: HashSet<_> = items
             .iter()

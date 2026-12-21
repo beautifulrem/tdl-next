@@ -256,7 +256,7 @@ async fn take_recorded(
             if original && !independent {
                 if ctx.delivery.unconfirmed_from.is_none() {
                     let start = receipt
-                        .pending_start(engine, ctx, items, &recorded, &prior.files)
+                        .pending_start(engine, ctx, items, &recorded, &prior.files[0])
                         .await?;
                     ctx.delivery.unconfirmed_from = Some(start);
                 }

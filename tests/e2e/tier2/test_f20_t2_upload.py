@@ -732,6 +732,7 @@ def test_regrouped_retry_waits_for_an_album_restart(
     [
         (1, 1, False, False),
         (9, 1, False, False),
+        (9, 2, False, False),
         (9, 1, True, False),
         (9, 2, True, False),
         (10, 1, True, False),
@@ -751,7 +752,7 @@ def test_pending_batch_does_not_block_an_earlier_independent_upload(
         for i, path in enumerate(paths):
             write_media_file(runner.sandbox.workdir / path, 4096, seed=i)
         flags = ["--group"] if group else []
-        pending = ["up", *flags]
+        pending = ["up", "--group"] if last > 1 else ["up", *flags]
         if include_held:
             pending.extend(["--restart", "-p", "album/b.bin"])
         for path in paths[first:]:
