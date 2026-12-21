@@ -46,11 +46,12 @@ impl UploadIdemRecord {
     fn matching(
         [shared, legacy]: Receipts,
         batch: &[PreparedUploadItem],
+        fingerprinted: bool,
     ) -> Result<Option<Self>, EngineError> {
         let decode = |row: Option<(String, i64)>| {
             row.map(|(raw, _)| Self::decode(&raw, batch))
                 .transpose()
-                .map(|record| record.filter(|r| r.matches_content(batch)))
+                .map(|record| record.filter(|r| !fingerprinted || r.matches_content(batch)))
         };
         let Some(current) = decode(shared)? else {
             return decode(legacy);
@@ -197,6 +198,10 @@ impl BatchMode {
     pub(super) fn checked(self) -> bool {
         matches!(self, Self::Snapshot | Self::Preflight)
     }
+
+    fn probing(self, ctx: &UploadBatchCtx<'_>) -> bool {
+        self == Self::Preview && ctx.mode == Self::Execute
+    }
 }
 
 // General and an implicit group post share the same delivery identity.
@@ -245,7 +250,7 @@ impl PlannedBatch {
             acquire_upload_idem_lock(engine, &self.idem_key, ItemLockMode::Exclusive, cancel)
                 .await?;
         let receipts = read_receipts(engine, ctx, &self.idem_key, &self.files).await?;
-        if UploadIdemRecord::matching(receipts, &self.files)? != self.receipt {
+        if UploadIdemRecord::matching(receipts, &self.files, true)? != self.receipt {
             return Err(EngineError::execution_change(serde_json::json!({
                 "field": "upload_receipt", "source_path": self.files[0].file.path.display().to_string()
             })));
@@ -319,17 +324,31 @@ impl PreparedUploadItem {
     }
 }
 
-async fn fingerprint_batch(
+async fn inspect_batch(
     mut batch: Vec<PreparedUploadItem>,
-    part_size: Option<i32>,
-    checked_removal: bool,
+    receipts: Receipts,
+    ctx: &UploadBatchCtx<'_>,
+    mode: BatchMode,
+    part_size: i32,
     cancel: CancelToken,
-) -> Result<Vec<PreparedUploadItem>, EngineError> {
+) -> Result<(Vec<PreparedUploadItem>, Option<UploadIdemRecord>), EngineError> {
+    let part_size = matches!(mode, BatchMode::Execute | BatchMode::Preflight).then_some(part_size);
+    let checked_removal = ctx.remove && mode.checked();
+    let defer = mode.probing(ctx) && !ctx.group;
     tokio::task::spawn_blocking(move || {
-        for item in &mut batch {
-            item.fingerprint(&cancel, part_size, checked_removal)?;
-        }
-        Ok(batch)
+        let inspected = batch
+            .iter_mut()
+            .try_for_each(|item| item.fingerprint(&cancel, part_size, checked_removal));
+        // A concurrent cleanup can remove a later file after discovery.
+        // Reserve the candidate intact. Only its locked execution may
+        // decide to send, skip or remove it after checking the bytes.
+        let fingerprinted = match inspected {
+            Ok(()) => true,
+            Err(e) if defer && !e.is_canceled() => false,
+            Err(e) => return Err(e),
+        };
+        let receipt = UploadIdemRecord::matching(receipts, &batch, fingerprinted)?;
+        Ok((batch, receipt))
     })
     .await
     .map_err(|e| EngineError::Io(format!("upload fingerprint task failed: {e}")))?
@@ -531,15 +550,15 @@ pub(super) async fn plan_batch(
         && batch
             .iter()
             .any(|i| pending.contains_key(&i.file.canon_path));
-    let batch = if mode == BatchMode::Preview && !check_cleanup && absent {
-        batch
+    let (batch, receipt) = if mode == BatchMode::Preview && !check_cleanup && absent {
+        (batch, None)
     } else {
-        let part_size = matches!(mode, BatchMode::Execute | BatchMode::Preflight)
-            .then_some(engine.config().app.part_size);
-        fingerprint_batch(
+        inspect_batch(
             batch,
-            part_size,
-            ctx.remove && mode.checked(),
+            receipts,
+            ctx,
+            mode,
+            engine.config().app.part_size,
             cancel.clone(),
         )
         .await?
@@ -555,11 +574,9 @@ pub(super) async fn plan_batch(
             "a previous upload was delivered but source cleanup is pending. Resolve the cleanup error or use --restart to resend".into()
         ));
     }
-    let receipt = UploadIdemRecord::matching(receipts, &batch)?;
     // An ordinary regrouping probe can reserve a pending batch intact.
     // Its actual turn rechecks delivery under the batch lock.
-    let probing = mode == BatchMode::Preview && ctx.mode == BatchMode::Execute;
-    if !probing && receipt.as_ref().is_some_and(|rec| !rec.completed) {
+    if !mode.probing(ctx) && receipt.as_ref().is_some_and(|rec| !rec.completed) {
         return Err(incomplete_delivery());
     }
     Ok(PlannedBatch {
@@ -616,14 +633,37 @@ mod tests {
                 current.map(|r| (r.to_owned(), 2)),
                 Some((old.to_owned(), updated)),
             ];
-            let record = UploadIdemRecord::matching(receipts, &batch)
-                .expect("valid receipt")
-                .expect("matching receipt");
-            assert_eq!(record.completed, completed);
+            for fingerprinted in [false, true] {
+                let record = UploadIdemRecord::matching(receipts.clone(), &batch, fingerprinted)
+                    .expect("valid receipt")
+                    .expect("matching receipt");
+                assert_eq!(record.completed, completed);
+            }
         }
         for current in [None, Some((shared, 2))] {
-            assert!(UploadIdemRecord::matching([current, Some(("{".into(), 3))], &batch).is_err());
+            assert!(
+                UploadIdemRecord::matching([current, Some(("{".into(), 3))], &batch, true).is_err()
+            );
         }
+        // A reservation can keep an unread candidate together, but its
+        // receipt cannot authorize a skip when the actual bytes differ.
+        let mut changed = batch.clone();
+        changed[0].file.identity.sha256 = Some([1; 32]);
+        restarted.source_identities = vec![changed[0].file.identity];
+        restarted.thumb_digests = vec![None];
+        let raw = serde_json::to_string(&restarted).expect("serialize");
+        let receipts = [Some((raw, 2)), None];
+        assert!(
+            UploadIdemRecord::matching(receipts.clone(), &batch, false)
+                .expect("reserve")
+                .is_some()
+        );
+        changed[0].file.identity.sha256 = Some([2; 32]);
+        assert!(
+            UploadIdemRecord::matching(receipts, &changed, true)
+                .expect("verify")
+                .is_none()
+        );
     }
 
     #[test]
