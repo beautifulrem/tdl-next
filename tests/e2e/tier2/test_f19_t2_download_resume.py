@@ -138,9 +138,11 @@ def test_checked_cancel_reports_published_downloads(
         plan.write_text(preview.stdout)
         if fail_write:
             with closing(sqlite3.connect(tdln_db(sandbox))) as db:
+                # The signal can arrive on either side of directory sync.
                 db.execute(
-                    "CREATE TRIGGER block_completion BEFORE UPDATE OF state ON tasks "
-                    "WHEN NEW.state = 'completed' BEGIN SELECT RAISE(ABORT, 'write failed'); END"
+                    "CREATE TRIGGER block_result BEFORE UPDATE OF state ON tasks "
+                    "WHEN NEW.state IN ('completed', 'paused') "
+                    "BEGIN SELECT RAISE(ABORT, 'write failed'); END"
                 )
         proc = runner.spawn(
             [*args, "--expect-plan", str(plan), "--progress-jsonl"], env=env
