@@ -10,7 +10,7 @@ use tdl_core::TransferId;
 use tdl_storage::{decode_path, encode_path};
 
 use super::discover::{PreparedUploadItem, UploadFile};
-use super::{BatchMode, UploadBatchCtx, UploadOptions, UploadSummary};
+use super::{BatchMode, UploadBatchCtx, UploadOptions, UploadRecovery, UploadSummary};
 use crate::CancelToken;
 use crate::engine::EngineHandle;
 use crate::error::EngineError;
@@ -239,9 +239,13 @@ impl Journal {
         let quarantine = self.ordinary_quarantine()?;
         let identity = self.identity;
         if let Some(replacement) = self.restoring {
-            self.restore_legacy(engine, source, quarantine, replacement, cancel)
-                .await?;
-            return Ok(true);
+            return match self
+                .restore_legacy(engine, source, quarantine, replacement, cancel)
+                .await?
+            {
+                RemovalOutcome::RestoredWithAlias(error) => Err(error),
+                outcome => Ok(outcome == RemovalOutcome::Restored),
+            };
         }
         if quarantine.parent() == source.parent() {
             let previous = self.source_parent;
@@ -558,6 +562,31 @@ enum RemovalOutcome {
     Missing,
     Restored,
     RestoredWithAlias(EngineError),
+}
+
+impl RemovalOutcome {
+    // The link is already visible at the requested name. A failed unlink
+    // leaves a cleanup obligation, even though restoration succeeded.
+    fn record_restore(
+        self,
+        source: &Path,
+        staged: &Path,
+        recovery: &mut UploadRecovery,
+    ) -> Result<(), EngineError> {
+        let path = staged.display().to_string();
+        let name = source.display().to_string();
+        let result = match self {
+            Self::Restored => Ok(()),
+            Self::RestoredWithAlias(error) => Err(error),
+            Self::BlockedRestore => {
+                recovery.blocked_restorations.insert(path, name);
+                return Err(occupied_source(source, staged));
+            }
+            _ => unreachable!("restore never removes the source"),
+        };
+        recovery.restorations.insert(path, name);
+        result
+    }
 }
 
 fn execute_removal(
@@ -1466,6 +1495,19 @@ mod tests {
             assert_eq!(std::fs::read(&source).expect("source kept"), b"unsent");
             assert!(!q.exists());
         }
+    }
+
+    #[test]
+    fn failed_alias_cleanup_preserves_the_restoration_receipt() {
+        let mut recovery = UploadRecovery::default();
+        let error = EngineError::Io("alias still linked".into());
+        let result = RemovalOutcome::RestoredWithAlias(error.clone()).record_restore(
+            Path::new("source"),
+            Path::new("staged"),
+            &mut recovery,
+        );
+        assert_eq!(result, Err(error));
+        assert_eq!(recovery.restorations["staged"], "source");
     }
 
     #[test]

@@ -180,14 +180,7 @@ impl Journal {
         if outcome == RemovalOutcome::BlockedRestore {
             return Ok(outcome);
         }
-        // Keep the journal for acknowledgement, but report this run's rollback
-        // even when the original upload was an idempotent skip.
-        recovery
-            .restorations
-            .insert(staged.display().to_string(), source.display().to_string());
-        if let RemovalOutcome::RestoredWithAlias(error) = outcome {
-            return Err(error);
-        }
+        outcome.record_restore(&source, &staged, recovery)?;
         Err(removal_changed(&source))
     }
 

@@ -3,7 +3,7 @@
 use super::{
     JOURNAL_PREFIX, Journal, Recovery, RemovalOutcome, acquire_lock,
     checked::{cleanup_changed, inspect_staged, restored_source},
-    entry_metadata, occupied_source, restore_parent, restore_source, unresolved_removal,
+    entry_metadata, occupied_source, restore_into, restore_parent, unresolved_removal,
     verified_parent,
 };
 use crate::services::ExtensionFilter;
@@ -27,22 +27,23 @@ impl Journal {
         staged: PathBuf,
         replacement: FileIdentity,
         cancel: &CancelToken,
-    ) -> Result<(), EngineError> {
+    ) -> Result<RemovalOutcome, EngineError> {
         let parent = self.source_parent;
         let data = engine.config().app.data_dir.clone();
         let token = cancel.clone();
         tokio::task::spawn_blocking(move || {
             let dir = verified_parent(&source, parent)?;
             match restored_source(replacement, &source, &staged, &token)? {
-                Recovery::Restore(_) => restore_source(&dir, &staged, &source),
+                Recovery::Restore(_) => restore_into(&dir, &staged, &source),
                 Recovery::PreviouslyRestored { linked } => {
                     if !linked && entry_metadata(&super::local_stage(&staged))?.is_none() {
-                        return Ok(());
+                        return Ok(RemovalOutcome::Restored);
                     }
                     // A link-based restore can stop before retiring the alias.
                     // Verify it again in private staging, without moving the source.
                     let private = super::checked::private_dir(&data)?;
                     super::recover_ordinary(&source, &staged, &private, &replacement, None, &token)
+                        .map(|()| RemovalOutcome::Restored)
                 }
                 _ => Err(occupied_source(&source, &staged)),
             }
@@ -325,9 +326,9 @@ impl LegacyCleanup {
             return Err(cleanup_changed());
         }
         verified_parent(&source, Some(self.parent))?;
-        if let Some((stage, identity)) = self.restore.clone() {
+        if let Some((stage, identity)) = &self.restore {
             journal.source_parent = Some(self.parent);
-            journal.restoring = Some(identity);
+            journal.restoring = Some(*identity);
             journal.protect_quarantine();
             let intent = journal.encode()?;
             if !storage
@@ -338,13 +339,15 @@ impl LegacyCleanup {
             }
             self.raw = intent;
             journal
-                .restore_legacy(engine, source, stage, identity, cancel)
-                .await?;
+                .restore_legacy(engine, source, stage.clone(), *identity, cancel)
+                .await?
+                .record_restore(&self.input, stage, &mut summary.recovery)?;
         } else if !stage_missing(&journal.ordinary_quarantine()?)? {
             // A later entry may have changed while we restored an earlier one.
             return Err(cleanup_changed());
+        } else {
+            self.describe(&mut summary.recovery);
         }
-        self.describe(&mut summary.recovery);
         if !storage.delete_app_metadata_if(&self.key, &self.raw).await? {
             return Err(cleanup_changed());
         }
