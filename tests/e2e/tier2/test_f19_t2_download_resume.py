@@ -38,6 +38,12 @@ def test_download_reports_a_rename_when_the_directory_cannot_sync(
     args = ["dl", "-u", "https://t.me/c/2001/11", "-d", str(out)]
     with authenticated_cluster(runner) as (cluster, env):
         _, digest = seed_file(cluster, file_id=19605, size=8192)
+        # A second attempt after a terminal task gets a separate retry ID.
+        (first,) = runner.run([*args, "--json"], env=env, check=True).json()[
+            "completed"
+        ]
+        Path(first["destination"]).unlink()
+        cluster.clear_audit()
         if checked:
             plan = sandbox.workdir / "plan.json"
             plan.write_text(
@@ -63,6 +69,12 @@ def test_download_reports_a_rename_when_the_directory_cannot_sync(
         else:
             assert last["type"] == "warning" and item["task_id"] in last["message"]
             assert str(out) not in result.stderr
+        assert item["task_id"] != first["task_id"]
+        with closing(sqlite3.connect(tdln_db(sandbox))) as db:
+            retry = "SELECT value_json FROM app_metadata WHERE key GLOB 'dl_retry:*'"
+            assert db.execute(retry).fetchone() == (item["task_id"],)
+            runner.run(["up", "-p", item["destination"]], env=env, check=True)
+            assert db.execute(retry).fetchone() is None
 
 
 @pytest.mark.parametrize("stored", ["failed", "running", "paused"])

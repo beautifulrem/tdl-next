@@ -59,10 +59,9 @@ async fn resolve_planned_task_id(
     guard
         .retry_id(&shared.namespace, TransferKind::Download, |t| {
             t.destination.as_deref().is_none_or(|d| {
+                // A lost rename resets the bitmap but keeps the sniffed name.
                 d == dest_path
-                    || (shared.rewrite.is_some()
-                        && t.bitmap.is_complete()
-                        && rewrite::is_rewritten_destination(dest_path, d))
+                    || (shared.rewrite.is_some() && rewrite::is_rewritten_destination(dest_path, d))
             }) && t.media.as_ref().is_some_and(|m| {
                 m.origin == cand.media.origin
                     && m.location.payload_id() == cand.media.location.payload_id()
@@ -286,7 +285,9 @@ async fn run_download_item(
             item_cancel,
         )
         .await?;
-    guard.completed(task_id).await;
+    if result.sync_error.is_none() {
+        guard.completed(task_id).await;
+    }
     Ok(result)
 }
 

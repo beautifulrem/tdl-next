@@ -470,6 +470,16 @@ pub(crate) fn reconcile_task_tx(
         reset_progress(&tx, id, u64_to_i64(total, "total_size")?, None, now_ms)?;
     }
     commit_task(tx, cfg, reset.then_some(id))?;
+    // A published retry can become durable here instead of in its original batch.
+    // As in the batch, a stale terminal mapping must not prevent other recovery.
+    if matches!(inspection, FsInspection::FinalizedComplete)
+        && let Err(err) = conn.execute(
+            "DELETE FROM app_metadata WHERE key GLOB 'dl_retry:*' AND value_json = ?1",
+            [id.to_string()],
+        )
+    {
+        tracing::warn!(%id, %err, "could not retire reconciled download retry");
+    }
     Ok(true)
 }
 
