@@ -776,7 +776,13 @@ fn verified_parent(source: &Path, expected: Option<OsIdentity>) -> Result<Dir, E
     Ok(dir)
 }
 
-fn restore_into(parent: &Dir, quarantine: &Path, source: &Path) -> Result<(), EngineError> {
+fn restore_into(
+    parent: &Dir,
+    quarantine: &Path,
+    source: &Path,
+) -> Result<RemovalOutcome, EngineError> {
+    use std::io::ErrorKind;
+
     let name = source
         .file_name()
         .ok_or_else(|| checked::removal_changed(source))?;
@@ -785,20 +791,27 @@ fn restore_into(parent: &Dir, quarantine: &Path, source: &Path) -> Result<(), En
     let pinned = OsIdentity::directory(parent)?;
     let check_parent = || verified_parent(source, Some(pinned)).map(drop);
     check_parent()?;
+    let finish = |result: std::io::Result<()>| match result {
+        Ok(()) => check_parent().map(|()| RemovalOutcome::Restored),
+        // An occupant can disappear again before a second lookup.
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(RemovalOutcome::BlockedRestore),
+        Err(e) => Err(e.into()),
+    };
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     match crate::disk::rename_noreplace_at(rustix::fs::CWD, quarantine, parent, Path::new(name)) {
-        Ok(()) => return check_parent(),
-        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {}
-        Err(e) => return Err(e.into()),
+        Err(e) if e.kind() == ErrorKind::Unsupported => {}
+        result => return finish(result),
     }
     // Only an atomic no-replace rename can safely roll back a non-file.
     if !std::fs::symlink_metadata(quarantine)?.is_file() {
         return Err(checked::changed_quarantine(quarantine));
     }
     let stage = private_entry(quarantine)?;
-    stage.dir.hard_link(stage.name(), parent, name)?;
-    stage.dir.remove_file(stage.name())?;
-    check_parent()
+    let result = stage
+        .dir
+        .hard_link(stage.name(), parent, name)
+        .and_then(|()| stage.dir.remove_file(stage.name()));
+    finish(result)
 }
 
 fn restore_source(quarantine: &Path, source: &Path) -> Result<(), EngineError> {
@@ -998,10 +1011,11 @@ mod tests {
             })
         );
         let parent = restore_parent(&source).expect("parent");
-        assert!(restore_into(&parent, &staged, &source).is_err());
+        let outcome = restore_into(&parent, &staged, &source).expect("no-replace move");
         assert_eq!(recover(), Ok(Recovery::BlockedRestore));
         assert_eq!(std::fs::read(&source).expect("occupied"), b"original");
         std::fs::rename(&source, root.join("moved")).expect("vacate");
+        assert_eq!(outcome, RemovalOutcome::BlockedRestore);
         assert!(recover_entry(&source, &staged, &file.identity).is_err());
         assert_eq!(
             recover().expect("review interrupted move"),

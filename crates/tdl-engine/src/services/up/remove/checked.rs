@@ -168,7 +168,10 @@ impl Journal {
         let parent = self.source_parent;
         tokio::task::spawn_blocking(move || {
             if let Some(source) = source {
-                restore_into(&verified_parent(&source, parent)?, &quarantine, &source)?;
+                let dir = verified_parent(&source, parent)?;
+                if restore_into(&dir, &quarantine, &source)? == RemovalOutcome::BlockedRestore {
+                    return Err(occupied_source(&source, &quarantine));
+                }
                 return Err(removal_changed(&source));
             }
             private_entry(&quarantine)?.remove()
@@ -360,14 +363,12 @@ impl Entry {
             return Err(removal_changed(&self.source));
         }
         if let Some(parent) = &self.restore_dir {
-            if let Err(error) = restore_into(parent, &self.quarantine, &self.source) {
-                // The name may have been taken between inspection and the no-replace move.
-                if recheck()? == Recovery::BlockedRestore {
-                    return Ok((self, RemovalOutcome::BlockedRestore));
-                }
-                return Err(error);
-            }
-            return Ok((self, RemovalOutcome::Restored));
+            let outcome = match restore_into(parent, &self.quarantine, &self.source) {
+                // Some filesystems report a different error for an occupied name.
+                Err(_) if recheck()? == Recovery::BlockedRestore => RemovalOutcome::BlockedRestore,
+                other => other?,
+            };
+            return Ok((self, outcome));
         }
         let removed = self.removal();
         let result = current.apply(
