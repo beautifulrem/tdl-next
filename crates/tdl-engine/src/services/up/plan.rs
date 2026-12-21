@@ -26,8 +26,8 @@ pub(super) struct UploadIdemRecord {
     pub(super) thumb_digests: Vec<Option<[u8; 32]>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) album_scope: Option<String>,
-    // A pending single may be the tail of an album restart. Older receipts
-    // give no proof that earlier files are safe to send independently.
+    // This pending send did not follow an earlier grouped delivery.
+    // Older receipts give no such guarantee.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) standalone: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

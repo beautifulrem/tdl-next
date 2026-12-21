@@ -247,14 +247,14 @@ async fn take_recorded(
             }
             // An independent single will be checked under its own lock. An
             // overlapping album could hide that turn, so keep its cutoff.
-            let single = !ctx.group && receipt.standalone;
+            let single = !ctx.group && prior.files.len() == 1 && receipt.standalone;
             let independent = original && single && !prior.files[0].receipt_required;
             if !receipt.completed && key.is_none() {
                 if original && !independent {
                     // Only earlier, independent batches may run. Don't send a
                     // fragment of the album that would include this member.
                     ctx.delivery.unconfirmed_from.get_or_insert_with(|| {
-                        if single {
+                        if receipt.standalone {
                             return prior.files[0].file.path.clone();
                         }
                         discover::pending_group_start(items, &recorded, &prior.files[0])
@@ -338,18 +338,28 @@ async fn group_remaining(
     batches.extend(delivered);
     let earlier = plan::take_previous_albums(engine, ctx, &mut items, &batches, cancel).await?;
     batches.extend(earlier);
-    ctx.delivery
-        .skipped
-        .extend(items.extract_if(.., |i| i.cleanup_pending));
-    // A previous retry may have grouped the files left after individual sends.
-    batches.extend(take_recorded(engine, ctx, &mut items, false, cancel).await?);
-    if !ctx.group {
-        batches.extend(take_recorded(engine, ctx, &mut items, true, cancel).await?);
+    // Preserve album slots before an uncertain delivery. Otherwise fresh
+    // files can still be grouped across held or individually sent members.
+    let mut remaining = if ctx.group && ctx.delivery.unconfirmed_from.is_some() {
+        group_upload_batches(items, true)
+    } else {
+        vec![items]
+    };
+    for items in &mut remaining {
+        ctx.delivery
+            .skipped
+            .extend(items.extract_if(.., |i| i.cleanup_pending));
+        batches.extend(take_recorded(engine, ctx, items, false, cancel).await?);
+        if !ctx.group {
+            batches.extend(take_recorded(engine, ctx, items, true, cancel).await?);
+        }
     }
     for item in batches.iter_mut().flatten() {
         item.receipt_required = true;
     }
-    batches.extend(group_upload_batches(items, ctx.group));
+    for items in remaining {
+        batches.extend(group_upload_batches(items, ctx.group));
+    }
     batches.sort_by(|a, b| a[0].file.path.cmp(&b[0].file.path));
     Ok(batches)
 }

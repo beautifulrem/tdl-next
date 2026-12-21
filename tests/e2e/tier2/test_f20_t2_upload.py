@@ -732,9 +732,12 @@ def test_regrouped_retry_waits_for_an_album_restart(
     [
         (1, 1, False, False),
         (9, 1, False, False),
+        (9, 1, True, False),
+        (9, 2, True, False),
         (10, 1, True, False),
         (10, 2, True, False),
         (10, 1, True, True),
+        (19, 2, True, False),
     ],
 )
 def test_pending_batch_does_not_block_an_earlier_independent_upload(
@@ -761,6 +764,13 @@ def test_pending_batch_does_not_block_an_earlier_independent_upload(
             )
             runner.run(pending, env=env).assert_exit(5)
             db.execute("DROP TRIGGER stop")
+            if first == 19:
+                # A legacy receipt cannot tell us whether this was the first send.
+                db.execute(
+                    "UPDATE app_metadata SET value_json = json_remove(value_json, '$.standalone') "
+                    "WHERE key GLOB 'upload_idem:*' AND json_extract(value_json, '$.completed') = 0"
+                )
+                db.commit()
         args = ["up", "-p", "album", "--json", *flags]
         runner.run([*args, "--dry-run", "--plan"], env=env).assert_exit(4)
         assert len(cluster.state.sent_media) == 2
@@ -768,11 +778,16 @@ def test_pending_batch_does_not_block_an_earlier_independent_upload(
         summary = result.json()
         assert summary["partial"]
         assert [f["source_path"] for f in summary["uploaded"]] == paths[:first]
-        sent = 2 + (1 if group else first)
+        if first == 19:
+            # The held file took one slot in the first album. The second
+            # complete album must stay together before the pending pair.
+            sizes = [len(f["sent_message_ids"]) for f in summary["uploaded"]]
+            assert sizes == [9] * 9 + [10] * 10
+        sent = 2 + ((first + 9) // 10 if group else first)
         assert "--restart" in result.stderr and len(cluster.state.sent_media) == sent
         runner.run(args, env=env).assert_exit(4)
         assert len(cluster.state.sent_media) == sent
-        if group and not include_held:
+        if group and not include_held and first == 10:
             # Restart shifts the boundary. The new album must not hide the pending one.
             runner.run([*args, "--restart"], env=env, check=True)
             runner.run([*args, "--rm", "-c", "me"], env=env).assert_exit(4)

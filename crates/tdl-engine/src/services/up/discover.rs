@@ -407,6 +407,13 @@ pub(super) fn pending_group_start(
         .map(|i| &i.file.path)
         .max()
         .map_or(0, |path| items.partition_point(|i| &i.file.path <= path));
+    // Removing a held member from an older batch must not shift the
+    // cutoff into a complete album that had no held members of its own.
+    if let Some(album) = items[start..].last_chunk::<MAX_GROUP_SIZE>()
+        && album.iter().all(|i| !i.cleanup_pending)
+    {
+        return pending.file.path.clone();
+    }
     let prefix = items[start..]
         .iter()
         .filter(|i| !i.cleanup_pending)
