@@ -146,16 +146,27 @@ def test_occupied_restore_keeps_its_journal_while_other_cleanup_finishes(
         other, _ = write_media_file(sandbox.workdir / "album/c.bin", 4096, seed=51)
         preview, checked, saved, source = _interrupt_album(runner, env, "album")
         source.write_bytes(b"replacement")
+        legacy, _ = write_media_file(source.with_name("legacy.bin"), 4096, seed=48)
         with closing(sqlite3.connect(tdln_db(sandbox))) as db:
             staged = _stage_pending(db, source)
+            old_stage, _ = _legacy_removal(runner, env, db, legacy)
+        old_stage.write_bytes(b"independent")
+        restore = {str(old_stage): str(legacy.relative_to(sandbox.workdir))}
         source.write_bytes(b"occupied")
         blocked = {str(staged): str(source.resolve())}
         plan = runner.run(preview, env=env, check=True)
         assert plan.json()["blocked_restorations"] == blocked
+        assert plan.json()["restorations"] == restore
         assert plan.json()["would_remove_files"] == [str(other.resolve())]
         saved.write_text(plan.stdout)
+        old_stage.write_bytes(b"updated")
+        runner.run(checked, env=env).assert_exit(1)
+        assert other.exists() and not legacy.exists()
+        saved.write_text(runner.run(preview, env=env, check=True).stdout)
         result = runner.run(checked, env=env).assert_exit(5).json()
         assert result["partial"] and result["blocked_restorations"] == blocked
+        assert result["restorations"] == restore and legacy.read_bytes() == b"updated"
+        assert not old_stage.exists()
         assert result["removed_files"] == [str(other.resolve())] and not other.exists()
         assert (
             staged.read_bytes() == b"replacement" and source.read_bytes() == b"occupied"
@@ -177,7 +188,7 @@ def test_occupied_restore_keeps_its_journal_while_other_cleanup_finishes(
         saved.write_text(retry.stdout)
         runner.run(checked, env=env, check=True)
         assert source.read_bytes() == b"replacement" and not staged.exists()
-        assert len(cluster.state.sent_media) == 1
+        assert len(cluster.state.sent_media) == 2
 
 
 @pytest.mark.parametrize("occupied", [False, True])

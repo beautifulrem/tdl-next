@@ -462,35 +462,38 @@ pub(in crate::services::up) async fn resume(
 ) -> Result<Option<UploadSummary>, EngineError> {
     let entries = engine.storage().list_app_metadata_prefix(prefix).await?;
     let id = fingerprint(&entries);
-    let mut legacy = Vec::new();
-    let (mut view, pending, cleanup_id) = if entries.is_empty() {
-        legacy = LegacyCleanup::inspect(engine, opts, mode, cancel).await?;
-        if legacy.is_empty() {
-            return Ok(None);
-        }
-        let mut view = UploadPreview::default();
-        for record in &legacy {
-            record.describe(&mut view.summary.recovery);
-        }
-        let cleanup_id = match legacy.as_slice() {
-            [one] => one.cleanup_id(prefix),
-            records => fingerprint(
-                records
-                    .iter()
-                    .map(|r| r.cleanup_id(prefix))
-                    .collect::<Vec<_>>(),
-            ),
-        };
-        (view, Vec::new(), cleanup_id)
+    let (mut view, pending) = if entries.is_empty() {
+        (UploadPreview::default(), Vec::new())
     } else {
         let token = cancel.clone();
         let data_dir = engine.config().app.data_dir.clone();
-        let (view, pending) =
-            tokio::task::spawn_blocking(move || inspect_cleanup(entries, &data_dir, &token))
-                .await
-                .map_err(|e| EngineError::Io(e.to_string()))??;
-        let cleanup_id = fingerprint((&id, pending.iter().map(|e| &e.action).collect::<Vec<_>>()));
-        (view, pending, cleanup_id)
+        tokio::task::spawn_blocking(move || inspect_cleanup(entries, &data_dir, &token))
+            .await
+            .map_err(|e| EngineError::Io(e.to_string()))??
+    };
+    // A checked journal owns both names. Independent legacy entries can
+    // still be reviewed and finished while a checked restore is blocked.
+    let reserved = pending
+        .iter()
+        .flat_map(|e| [e.source.as_path(), e.quarantine.as_path()])
+        .collect();
+    let legacy = LegacyCleanup::inspect(engine, opts, mode, &reserved, cancel).await?;
+    let mut ids = Vec::new();
+    if !pending.is_empty() {
+        ids.push(fingerprint((
+            &id,
+            pending.iter().map(|e| &e.action).collect::<Vec<_>>(),
+        )));
+    }
+    for record in &legacy {
+        record.describe(&mut view.summary.recovery);
+        ids.push(record.cleanup_id(prefix));
+    }
+    // Preserve existing approval IDs when there is only one kind of work.
+    let cleanup_id = match ids.len() {
+        0 => return Ok(None),
+        1 => ids.pop(),
+        _ => Some(fingerprint(ids)),
     };
     let plan = view.snapshot(
         engine,
@@ -498,7 +501,7 @@ pub(in crate::services::up) async fn resume(
         true,
         opts.restart,
         &[],
-        Some(cleanup_id),
+        cleanup_id,
     );
     if mode == BatchMode::Snapshot {
         view.summary.plan = Some(plan);
@@ -510,10 +513,6 @@ pub(in crate::services::up) async fn resume(
         receipt: Some(receipt),
         ..Default::default()
     };
-    if !legacy.is_empty() {
-        let result = LegacyCleanup::finish(legacy, engine, opts, &mut summary, cancel).await;
-        return summary.finish(result).map(Some);
-    }
     #[cfg(any(unix, windows))]
     {
         let mut paths = view.summary.would_remove_files;
@@ -525,22 +524,23 @@ pub(in crate::services::up) async fn resume(
         );
         check_volume(engine, paths, cancel).await?;
     }
-    let result = finish(engine, prefix, id, pending, &mut summary, cancel).await;
+    let _lock = acquire_lock(engine, cancel).await?;
+    if fingerprint(engine.storage().list_app_metadata_prefix(prefix).await?) != id
+        || LegacyCleanup::inspect(engine, opts, mode, &reserved, cancel).await? != legacy
+    {
+        return Err(cleanup_changed());
+    }
+    let result = finish(engine, pending, legacy, &mut summary, cancel).await;
     summary.finish(result).map(Some)
 }
 
 async fn finish(
     engine: &EngineHandle,
-    prefix: &str,
-    id: String,
     pending: Vec<Entry>,
+    legacy: Vec<LegacyCleanup>,
     summary: &mut UploadSummary,
     cancel: &CancelToken,
 ) -> Result<(), EngineError> {
-    let _lock = acquire_lock(engine, cancel).await?;
-    if fingerprint(engine.storage().list_app_metadata_prefix(prefix).await?) != id {
-        return Err(cleanup_changed());
-    }
     // Leave blocked entries in the journal and finish independent work.
     let mut result = Ok(());
     for entry in pending {
@@ -563,6 +563,19 @@ async fn finish(
         }
         summary.removed_files.extend(path);
         engine.storage().delete_app_metadata(&done.key).await?;
+    }
+    for record in legacy {
+        if cancel.is_cancelled() {
+            return Err(EngineError::Canceled);
+        }
+        if let Some(error) = record.conflict() {
+            record.describe(&mut summary.recovery);
+            if result.is_ok() {
+                result = Err(error);
+            }
+        } else {
+            record.apply(engine, summary, cancel).await?;
+        }
     }
     result
 }

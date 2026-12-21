@@ -1,7 +1,7 @@
 //! Recovery for ordinary journals written before source directories were recorded.
 
 use super::{
-    JOURNAL_PREFIX, Journal, Recovery, RemovalOutcome, acquire_lock,
+    JOURNAL_PREFIX, Journal, Recovery, RemovalOutcome,
     checked::{cleanup_changed, inspect_staged, restored_source},
     entry_metadata, occupied_source, restore_into, restore_parent, unresolved_removal,
     verified_parent,
@@ -325,9 +325,11 @@ impl LegacyCleanup {
         engine: &EngineHandle,
         opts: &UploadOptions,
         mode: BatchMode,
+        reserved: &HashSet<&Path>,
         cancel: &CancelToken,
     ) -> Result<Vec<Self>, EngineError> {
-        let rows = candidates(engine, opts).await?;
+        let mut rows = candidates(engine, opts).await?;
+        rows.retain(|(_, _, file)| !reserved.contains(file.canon_path.as_path()));
         if rows.is_empty() {
             return Ok(Vec::new());
         }
@@ -417,33 +419,12 @@ impl LegacyCleanup {
         }
     }
 
-    pub(super) async fn finish(
-        records: Vec<Self>,
-        engine: &EngineHandle,
-        opts: &UploadOptions,
-        summary: &mut UploadSummary,
-        cancel: &CancelToken,
-    ) -> Result<(), EngineError> {
-        let _lock = acquire_lock(engine, cancel).await?;
-        if Self::inspect(engine, opts, BatchMode::Preflight, cancel).await? != records {
-            return Err(cleanup_changed());
-        }
-        let mut result = Ok(());
-        for record in records {
-            if cancel.is_cancelled() {
-                return Err(EngineError::Canceled);
-            }
-            if record.action == Some(Recovery::BlockedRestore) {
-                record.describe(&mut summary.recovery);
-                result = Err(occupied_source(&record.input, &record.staged));
-                continue;
-            }
-            record.apply(engine, summary, cancel).await?;
-        }
-        result
+    pub(super) fn conflict(&self) -> Option<EngineError> {
+        (self.action == Some(Recovery::BlockedRestore))
+            .then(|| occupied_source(&self.input, &self.staged))
     }
 
-    async fn apply(
+    pub(super) async fn apply(
         mut self,
         engine: &EngineHandle,
         summary: &mut UploadSummary,
