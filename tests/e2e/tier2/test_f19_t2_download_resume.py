@@ -26,6 +26,45 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.tier2
 
 
+@pytest.mark.skipif(
+    os.name != "posix" or os.geteuid() == 0, reason="requires directory permissions"
+)
+@pytest.mark.parametrize("checked", [False, True])
+def test_download_reports_a_rename_when_the_directory_cannot_sync(
+    runner: TdlRunner, sandbox: Sandbox, checked: bool
+) -> None:
+    out = sandbox.workdir / "out"
+    out.mkdir()
+    args = ["dl", "-u", "https://t.me/c/2001/11", "-d", str(out)]
+    with authenticated_cluster(runner) as (cluster, env):
+        _, digest = seed_file(cluster, file_id=19605, size=8192)
+        if checked:
+            plan = sandbox.workdir / "plan.json"
+            plan.write_text(
+                runner.run([*args, "--dry-run", "--json"], env=env, check=True).stdout
+            )
+            args.extend(["--expect-plan", str(plan)])
+        cluster.faults.inject_stall("upload.getFile", stall_seconds=1, times=1)
+        proc = runner.spawn([*args, "--progress-jsonl"], env=env)
+        assert wait_for_cluster_rpc(cluster, "upload.getFile")
+        # Permit rename but deny opening the directory for the following sync.
+        out.chmod(0o300)
+        try:
+            result = runner.collect(proc).assert_exit(5 if checked else 0)
+        finally:
+            out.chmod(0o700)
+        item, summary = result.jsonl()
+        assert summary["completed"] == [item]
+        assert sha256_file(Path(item["destination"])) == digest
+        last = json.loads(result.stderr.splitlines()[-1])
+        if checked:
+            assert last["category"] == "storage" and summary["partial"]
+            assert summary["outcomes"][0]["warning"]
+        else:
+            assert last["type"] == "warning" and item["task_id"] in last["message"]
+            assert str(out) not in result.stderr
+
+
 @pytest.mark.parametrize("stored", ["failed", "running", "paused"])
 def test_checked_reconciliation_finishes_a_published_file_without_resuming(
     runner: TdlRunner, sandbox: Sandbox, stored: str

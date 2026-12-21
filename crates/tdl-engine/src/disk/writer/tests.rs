@@ -97,7 +97,7 @@ async fn cancellation_keeps_the_published_path_during_directory_sync() {
 }
 
 #[tokio::test]
-async fn finalize_reports_sync_failure_after_publication() {
+async fn finalize_keeps_the_published_path_on_sync_failure() {
     let (writer, command, release) = stalled_writer();
     let finalize = tokio::spawn(writer.finalize(false, None));
     let DiskCmd::Finalize { reply, synced, .. } = command.await.expect("writer took request")
@@ -106,9 +106,12 @@ async fn finalize_reports_sync_failure_after_publication() {
     };
     let error = EngineError::Io("directory sync failed".into());
     reply.send(Ok("published.bin".into())).expect("publish");
-    synced.send(Err(error.clone())).expect("sync");
+    synced.send(Err(error)).expect("sync");
     release.send(()).expect("release");
-    assert_eq!(finalize.await.expect("finalize"), Err(error));
+    assert_eq!(
+        finalize.await.expect("finalize"),
+        Ok("published.bin".into())
+    );
 }
 
 #[tokio::test]

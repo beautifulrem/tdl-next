@@ -67,6 +67,8 @@ pub struct KernelDownloadResult {
     pub total_bytes: u64,
     pub resumed_bytes: u64,
     pub mtime: Option<i32>,
+    /// Non-fatal sync failure after an ordinary download published this path.
+    pub sync_error: Option<Box<EngineError>>,
 }
 
 /// Kernel chunked upload execution request.
@@ -96,7 +98,6 @@ pub struct UploadedFileHandle {
 pub(super) struct FinalizedDownload {
     pub(super) result: KernelDownloadResult,
     pub(super) final_progress: TaskProgressSnapshot,
-    pub(super) sync: Result<(), EngineError>,
 }
 
 /// A fully transferred `.part` file not yet published to its destination, so `--rewrite-ext`

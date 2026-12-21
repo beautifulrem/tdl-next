@@ -291,13 +291,16 @@ impl BoundedDiskWriter {
     }
 
     /// Finalizes the `.part` file (`fsync`, `mtime`, TOCTOU `reverify`, atomic `rename`).
+    /// Once renamed, return the published path even if the directory sync fails.
     pub async fn finalize(
         self,
         overwrite: bool,
         mtime_unix: Option<i32>,
     ) -> Result<PathBuf, EngineError> {
         let (path, sync) = self.finalize_to(overwrite, mtime_unix, None, None).await?;
-        sync?;
+        if let Err(err) = sync {
+            tracing::warn!(%err, path = %path.display(), "could not sync published file");
+        }
         Ok(path)
     }
 

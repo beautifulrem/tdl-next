@@ -138,10 +138,17 @@ pub(super) async fn run(
         },
         move |summary, partial| {
             // Human progress already renders the engine notice.
-            if args.progress_jsonl
-                && let Some(warning) = summary.takeout_warning
-            {
-                super::write_warning(&output, true, warning)?;
+            if args.progress_jsonl {
+                if let Some(warning) = summary.takeout_warning {
+                    super::write_warning(&output, true, warning)?;
+                }
+                for item in &summary.completed {
+                    if item.sync_error.is_some() {
+                        let warning =
+                            format!("published download {} but sync failed", item.task_id);
+                        super::write_warning(&output, true, &warning)?;
+                    }
+                }
             }
             render_dl_summary_to(
                 summary,
@@ -434,6 +441,7 @@ mod tests {
                 total_bytes: 4096,
                 resumed_bytes: 0,
                 mtime: None,
+                sync_error: None,
             }],
             takeout_warning: None,
             skipped_existing: 1,
@@ -583,6 +591,7 @@ mod tests {
                 total_bytes: 1024,
                 resumed_bytes: 0,
                 mtime: None,
+                sync_error: None,
             }],
             ..Default::default()
         };

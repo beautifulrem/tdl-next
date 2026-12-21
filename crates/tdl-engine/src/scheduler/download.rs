@@ -121,8 +121,10 @@ impl TransferKernel {
                         destination: Some(finalized.result.destination.clone()),
                     });
                 }
+                let mut published = finalized.result;
                 let state = finalized.final_progress.state;
-                let reason = finalized.sync.as_ref().err().map(ToString::to_string);
+                let sync_error = published.sync_error.take();
+                let reason = sync_error.as_deref().map(ToString::to_string);
                 let source = match self
                     .persist_transition(task_id, TransferState::Running, state, reason, None)
                     .await
@@ -132,28 +134,37 @@ impl TransferKernel {
                         self.pool
                             .bus()
                             .emit_progress(finalized.final_progress, true);
-                        finalized.sync.err().filter(|err| !err.is_canceled())
+                        let Some(err) = sync_error.filter(|e| !e.is_canceled()) else {
+                            return Ok(published);
+                        };
+                        if paths.reviewed.is_none() {
+                            // Ordinary downloads have always returned the published name.
+                            self.pool.bus().warn(format!(
+                                "published '{}' but could not sync it: {err}",
+                                published.destination.display()
+                            ));
+                            published.sync_error = Some(err);
+                            return Ok(published);
+                        }
+                        err
                     }
-                    Err(err) => Some(
-                        self.fail_task_and_emit(&mut task, err, &claim_tracker)
-                            .await,
-                    ),
+                    Err(err) => {
+                        let err = self
+                            .fail_task_and_emit(&mut task, err, &claim_tracker)
+                            .await;
+                        if paths.reviewed.is_none() {
+                            return Err(err);
+                        }
+                        Box::new(err)
+                    }
                 };
-                if let Some(source) = source {
-                    if paths.reviewed.is_some() {
-                        // Publication succeeded. Keep the row for reconciliation
-                        // and return the exact published name, including extension rewrites.
-                        return Err(EngineError::PartialDownload {
-                            source: Box::new(source),
-                            summary: Box::new(crate::DownloadSummary {
-                                completed: vec![finalized.result],
-                                ..Default::default()
-                            }),
-                        });
-                    }
-                    return Err(source);
-                }
-                Ok(finalized.result)
+                Err(EngineError::PartialDownload {
+                    source,
+                    summary: Box::new(crate::DownloadSummary {
+                        completed: vec![published],
+                        ..Default::default()
+                    }),
+                })
             }
             Err(EngineError::Canceled) => {
                 self.handle_transfer_cancel(
@@ -285,9 +296,9 @@ impl TransferKernel {
                 total_bytes: final_progress.total_bytes,
                 resumed_bytes: staged.resumed_bytes,
                 mtime: staged.mtime,
+                sync_error: sync.err().map(Box::new),
             },
             final_progress,
-            sync,
         })
     }
 
