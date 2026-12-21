@@ -191,7 +191,6 @@ impl Journal {
     fn legacy_parent(
         identity: FileIdentity,
         source: &Path,
-        quarantine: &Path,
         cancel: &CancelToken,
     ) -> Result<Option<OsIdentity>, EngineError> {
         let parent = source
@@ -206,29 +205,17 @@ impl Journal {
         let name = source
             .file_name()
             .ok_or_else(|| checked::removal_changed(source))?;
-        let staged = quarantine
-            .file_name()
-            .ok_or_else(|| checked::changed_quarantine(quarantine))?;
-        // A recreated source can reuse the old inode. Its name alone must
-        // not authorize moving a different entry out of quarantine.
-        let original = identity.unique_entry_at(&dir, name)?
+        // Either name can reuse the old inode. A verified stage can be
+        // cleaned independently, but cannot authorize restoring other bytes.
+        if identity.unique_entry_at(&dir, name)?
             && matches!(
                 Recovery::source(source, &identity, false, Some(cancel))?,
                 Recovery::Source { matched: true, .. }
-            );
-        if !original && !identity.unique_entry_at(&dir, staged)? {
-            let local = local_stage(Path::new(staged));
-            let child = local.parent().expect("local staging directory");
-            let staging = match tdl_core::open_dir_nofollow_deletable(&dir, child) {
-                Ok(child) => child,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                Err(e) => return Err(e.into()),
-            };
-            if !identity.unique_entry_at(&staging, staged)? {
-                return Ok(None);
-            }
+            )
+        {
+            return Ok(Some(OsIdentity::directory(&dir)?));
         }
-        Ok(Some(OsIdentity::directory(&dir)?))
+        Ok(None)
     }
 
     /// Returns false when a moved legacy entry still needs its original directory.
@@ -250,10 +237,9 @@ impl Journal {
             let previous = self.source_parent;
             if previous.is_none() {
                 let source = source.clone();
-                let quarantine = quarantine.clone();
                 let cancel = cancel.clone();
                 self.source_parent = tokio::task::spawn_blocking(move || {
-                    Self::legacy_parent(identity, &source, &quarantine, &cancel)
+                    Self::legacy_parent(identity, &source, &cancel)
                 })
                 .await
                 .map_err(|e| EngineError::Io(e.to_string()))??;
@@ -1294,7 +1280,7 @@ mod tests {
         std::fs::write(&source, b"first").expect("write first");
         let file = discover(&source);
         let legacy_parent = || {
-            Journal::legacy_parent(file.identity, &source, &quarantine, &CancelToken::new())
+            Journal::legacy_parent(file.identity, &source, &CancelToken::new())
                 .expect("inspect source")
         };
         assert_eq!(legacy_parent(), parent_id(&source));

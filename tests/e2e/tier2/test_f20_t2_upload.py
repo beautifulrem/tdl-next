@@ -1094,8 +1094,13 @@ def test_single_file_retry_recovers_only_its_confirmed_legacy_removal(
         authenticated_cluster(runner) as (cluster, env),
         closing(sqlite3.connect(tdln_db(runner.sandbox))) as db,
     ):
+        if replacement:
+            # Reuse the recorded file number deterministically on every filesystem.
+            held = root / "original-inode"
+            os.link(source, held)
         staged, _ = _legacy_removal(runner, env, db, source)
         if replacement:
+            held.rename(staged)
             staged.write_bytes(b"replacement")
         retry = ["up", "--rm", "--json", "-p", str(source)]
         for extra in [["--caption", "other"], ["-c", "testchannel"], ["--restart"]]:
@@ -1317,6 +1322,10 @@ def test_ordinary_recovery_waits_for_the_original_source_directory(
         folder.rmdir()
         moved.rename(folder)
         runner.run(retry, env=env, check=True)
+        if staging.startswith("legacy"):
+            # A changed stage cannot identify the directory on an unrelated upload.
+            assert staged.read_bytes() == b"replacement" and not source.exists()
+            runner.run(["up", "--rm", "-p", str(source)], env=env, check=True)
         assert source.read_bytes() == b"replacement" and not staged.exists()
         assert not db.execute(_REMOVALS).fetchone()
         assert len(cluster.state.sent_media) == 2
