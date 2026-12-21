@@ -366,13 +366,14 @@ async fn acquire_lock(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 enum RemovalOutcome {
     Staged { restore: Option<FileIdentity> },
     BlockedRestore,
     Removed,
     Missing,
     Restored,
+    RestoredWithAlias(EngineError),
 }
 
 struct CheckedRemoval {
@@ -833,11 +834,17 @@ fn restore_into(
         return Err(checked::changed_quarantine(quarantine));
     }
     let stage = private_entry(quarantine)?;
-    let result = stage
-        .dir
-        .hard_link(stage.name(), parent, name)
-        .and_then(|()| stage.dir.remove_file(stage.name()));
-    finish(result)
+    let outcome = finish(stage.dir.hard_link(stage.name(), parent, name))?;
+    // The source is already visible. Report it even if the private alias
+    // must be removed by a subsequent checked run.
+    if outcome == RemovalOutcome::Restored
+        && let Err(error) = stage.dir.remove_file(stage.name())
+    {
+        return Ok(RemovalOutcome::RestoredWithAlias(
+            EngineError::from_io_with_path(quarantine.display().to_string(), error),
+        ));
+    }
+    Ok(outcome)
 }
 
 fn restore_source(quarantine: &Path, source: &Path) -> Result<(), EngineError> {

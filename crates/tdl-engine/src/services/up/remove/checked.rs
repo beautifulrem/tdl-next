@@ -180,6 +180,9 @@ impl Journal {
         recovery
             .restorations
             .insert(staged.display().to_string(), source.display().to_string());
+        if let RemovalOutcome::RestoredWithAlias(error) = outcome {
+            return Err(error);
+        }
         Err(removal_changed(&source))
     }
 
@@ -419,6 +422,10 @@ impl Entry {
                     recovery,
                 )
                 .await?;
+        }
+        if let RemovalOutcome::RestoredWithAlias(error) = result {
+            done.record(recovery);
+            return Err(error);
         }
         if result == RemovalOutcome::BlockedRestore {
             done.action = Recovery::BlockedRestore;
