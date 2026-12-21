@@ -210,11 +210,24 @@ impl Inputs {
             .matches(&path.to_string_lossy())
             .then_some(path)
     }
+
+    // Sidecars have their own removal journals, but no separate delivery.
+    pub(super) fn thumbnail(&self, source: &Path) -> bool {
+        source.extension().is_some_and(|ext| ext == "thumb")
+            && (self.find(source).is_some()
+                || self.named.keys().any(|file| {
+                    self.extensions.matches(&file.to_string_lossy())
+                        && discover::thumbnail_paths(file)
+                            .iter()
+                            .any(|path| path == source)
+                }))
+    }
 }
 
 async fn candidates(
     engine: &EngineHandle,
     opts: &UploadOptions,
+    mode: BatchMode,
 ) -> Result<Vec<(String, String, discover::DiscoveredFile)>, EngineError> {
     let inputs = Inputs::new(opts)?;
     if inputs.named.is_empty() && inputs.roots.is_empty() {
@@ -225,7 +238,9 @@ async fn candidates(
         .filter_app_metadata_prefix(JOURNAL_PREFIX, move |key, raw| {
             let (source, journal) = Journal::parse(&key, &raw).ok()?;
             journal.legacy_stage(&key, &source)?;
-            let path = inputs.find(&source)?;
+            let path = inputs.find(&source).or_else(|| {
+                (mode.checked() && inputs.thumbnail(&source)).then(|| source.clone())
+            })?;
             Some((
                 key,
                 raw,
@@ -255,7 +270,7 @@ pub(super) async fn confirmed_inputs(
     }
     let mut records = BTreeMap::new();
     let mut files = Vec::new();
-    for (key, raw, file) in candidates(engine, opts).await? {
+    for (key, raw, file) in candidates(engine, opts, ctx.mode).await? {
         if let Entry::Vacant(entry) = records.entry(file.canon_path.clone()) {
             entry.insert((key, raw));
             files.push(discover::document(file)?);
@@ -297,7 +312,7 @@ impl LegacyCleanup {
         mode: BatchMode,
         cancel: &CancelToken,
     ) -> Result<Vec<Self>, EngineError> {
-        let rows = candidates(engine, opts).await?;
+        let rows = candidates(engine, opts, mode).await?;
         if rows.is_empty() {
             return Ok(Vec::new());
         }

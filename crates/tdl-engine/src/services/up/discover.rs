@@ -226,12 +226,18 @@ fn is_staging_entry(name: &str, meta: &std::fs::Metadata) -> bool {
     id.is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+pub(super) fn thumbnail_paths(file: &Path) -> [PathBuf; 2] {
+    [
+        file.with_extension("thumb"),
+        file.with_added_extension("thumb"),
+    ]
+}
+
 fn find_and_validate_thumb(
     file_path: &Path,
     preflight: bool,
 ) -> Result<Option<UploadFile>, EngineError> {
-    let stem_thumb = file_path.with_extension("thumb");
-    let full_thumb = file_path.with_added_extension("thumb");
+    let [stem_thumb, full_thumb] = thumbnail_paths(file_path);
 
     let candidate = if let Ok(meta) = std::fs::symlink_metadata(&stem_thumb) {
         Some((stem_thumb, meta))

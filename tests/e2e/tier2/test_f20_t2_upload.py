@@ -1099,8 +1099,8 @@ def test_ordinary_retry_cannot_send_contents_of_a_restored_entry(
         assert len(cluster.state.sent_media) == (1 if thumbnail else 2)
 
 
-def _legacy_removal(runner, env, db, source):
-    raw, journal = _interrupt_ordinary_removal(runner, env, db, source)
+def _legacy_removal(runner, env, db, source, *, pending=None):
+    raw, journal = _interrupt_ordinary_removal(runner, env, db, source, pending=pending)
     journal.pop("source_parent")
     staged = Path(journal["source"]).with_name(Path(journal["quarantine"]).name)
     journal["quarantine"] = str(staged)
@@ -1110,6 +1110,39 @@ def _legacy_removal(runner, env, db, source):
     )
     db.commit()
     return staged, journal
+
+
+@pytest.mark.parametrize("suffix", [".thumb", ".bin.thumb"])
+def test_legacy_cleanup_finds_an_implicit_thumbnail(
+    runner: TdlRunner, suffix: str
+) -> None:
+    root = runner.sandbox.workdir
+    source, _ = write_media_file(root / "clip.bin", 4096, seed=47)
+    thumb = source.with_suffix(suffix)
+    thumb.write_bytes(make_minimal_jpeg(66))
+    with (
+        authenticated_cluster(runner) as (cluster, env),
+        closing(sqlite3.connect(tdln_db(runner.sandbox))) as db,
+    ):
+        staged, _ = _legacy_removal(runner, env, db, source, pending=thumb)
+        thumb.unlink(missing_ok=True)
+        staged.write_bytes(make_minimal_jpeg(87))
+        args = ["up", "-p", str(source), "--rm", "--json"]
+        paths = {str(staged): str(thumb.resolve())}
+        retry = runner.run(args, env=env).assert_exit(5).json()
+        assert retry["partial"] and retry["blocked_restorations"] == paths
+        assert not retry["skipped_idempotent"] and not thumb.exists()
+        preview = runner.run([*args, "--dry-run", "--plan"], env=env, check=True)
+        assert not preview.json()["dry_run_count"]
+        assert preview.json()["restorations"] == paths
+        saved = root / "plan.json"
+        saved.write_text(preview.stdout)
+        done = runner.run(
+            [*args, "--expect-plan", str(saved)], env=env, check=True
+        ).json()
+        assert done["restorations"] == paths and not done["uploaded"]
+        assert thumb.read_bytes() == make_minimal_jpeg(87) and not staged.exists()
+        assert len(cluster.state.sent_media) == 1
 
 
 @pytest.mark.parametrize("local", [False, True])
