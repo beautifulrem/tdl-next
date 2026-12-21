@@ -14,7 +14,7 @@ use crate::services::up::{
     discover, plan,
 };
 use crate::{CancelToken, EngineError, EngineHandle};
-use std::collections::{BTreeMap, HashMap, btree_map::Entry};
+use std::collections::{BTreeMap, HashMap, HashSet, btree_map::Entry};
 use std::path::{Path, PathBuf};
 
 impl Journal {
@@ -167,6 +167,7 @@ pub(super) struct LegacyCleanup {
 // Keep both the requested spelling and the canonical name used by receipts.
 pub(super) struct Inputs {
     named: BTreeMap<PathBuf, PathBuf>,
+    thumbnails: HashSet<PathBuf>,
     roots: Vec<(PathBuf, PathBuf)>,
     extensions: ExtensionFilter,
 }
@@ -190,8 +191,14 @@ impl Inputs {
             }
         }
         let extensions = ExtensionFilter::new(&opts.include_exts, &opts.exclude_exts)?;
+        let thumbnails = named
+            .keys()
+            .filter(|file| extensions.matches(&file.to_string_lossy()))
+            .flat_map(|file| discover::thumbnail_paths(file))
+            .collect();
         Ok(Self {
             named,
+            thumbnails,
             roots,
             extensions,
         })
@@ -205,29 +212,20 @@ impl Inputs {
                 path.extend(relative);
                 Some(path)
             })
-        })?;
-        self.extensions
-            .matches(&path.to_string_lossy())
-            .then_some(path)
+        });
+        path.filter(|p| self.extensions.matches(&p.to_string_lossy()))
+            .or_else(|| self.thumbnails.contains(source).then(|| source.to_owned()))
     }
+}
 
-    // Sidecars have their own removal journals, but no separate delivery.
-    pub(super) fn thumbnail(&self, source: &Path) -> bool {
-        source.extension().is_some_and(|ext| ext == "thumb")
-            && (self.find(source).is_some()
-                || self.named.keys().any(|file| {
-                    self.extensions.matches(&file.to_string_lossy())
-                        && discover::thumbnail_paths(file)
-                            .iter()
-                            .any(|path| path == source)
-                }))
-    }
+// Sidecars have their own removal journals, but no separate delivery.
+pub(super) fn is_thumbnail(source: &Path) -> bool {
+    source.extension().is_some_and(|ext| ext == "thumb")
 }
 
 async fn candidates(
     engine: &EngineHandle,
     opts: &UploadOptions,
-    mode: BatchMode,
 ) -> Result<Vec<(String, String, discover::DiscoveredFile)>, EngineError> {
     let inputs = Inputs::new(opts)?;
     if inputs.named.is_empty() && inputs.roots.is_empty() {
@@ -238,9 +236,7 @@ async fn candidates(
         .filter_app_metadata_prefix(JOURNAL_PREFIX, move |key, raw| {
             let (source, journal) = Journal::parse(&key, &raw).ok()?;
             journal.legacy_stage(&key, &source)?;
-            let path = inputs.find(&source).or_else(|| {
-                (mode.checked() && inputs.thumbnail(&source)).then(|| source.clone())
-            })?;
+            let path = inputs.find(&source)?;
             Some((
                 key,
                 raw,
@@ -270,7 +266,10 @@ pub(super) async fn confirmed_inputs(
     }
     let mut records = BTreeMap::new();
     let mut files = Vec::new();
-    for (key, raw, file) in candidates(engine, opts, ctx.mode).await? {
+    for (key, raw, file) in candidates(engine, opts).await? {
+        if is_thumbnail(&file.canon_path) {
+            continue;
+        }
         if let Entry::Vacant(entry) = records.entry(file.canon_path.clone()) {
             entry.insert((key, raw));
             files.push(discover::document(file)?);
@@ -312,7 +311,7 @@ impl LegacyCleanup {
         mode: BatchMode,
         cancel: &CancelToken,
     ) -> Result<Vec<Self>, EngineError> {
-        let rows = candidates(engine, opts, mode).await?;
+        let rows = candidates(engine, opts).await?;
         if rows.is_empty() {
             return Ok(Vec::new());
         }

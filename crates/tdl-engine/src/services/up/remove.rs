@@ -398,10 +398,7 @@ pub(super) async fn pending_sources(
                         // Report actual restores even for implicit thumbnails.
                         // An unrelated occupied name must not block this upload.
                         let path = inputs.find(&source);
-                        if outcome != RemovalOutcome::BlockedRestore
-                            || path.is_some()
-                            || inputs.thumbnail(&source)
-                        {
+                        if outcome != RemovalOutcome::BlockedRestore || path.is_some() {
                             outcome.record_restore(
                                 path.as_deref().unwrap_or(&source),
                                 &journal.ordinary_quarantine()?,
@@ -424,10 +421,12 @@ pub(super) async fn pending_sources(
                     tracing::warn!(key, %err, "preserving unresolved upload removal journal")
                 }
             }
-            let path = input
-                .map(|(_, path)| path)
-                .or_else(|| (opts.remove && inputs.thumbnail(&source)).then_some(&source));
-            if let Some(path) = path
+            let path = match input {
+                Some((_, path)) => Some(path.clone()),
+                None if opts.remove && legacy::is_thumbnail(&source) => inputs.find(&source),
+                None => None,
+            };
+            if let Some(path) = path.as_deref()
                 && journal.report_missing(&key, &source, path, &mut summary.recovery)?
             {
                 summary.skipped_idempotent += usize::from(input.is_some());
