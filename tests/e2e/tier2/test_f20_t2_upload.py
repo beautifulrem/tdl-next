@@ -1487,9 +1487,26 @@ def test_ordinary_recovery_waits_for_the_original_source_directory(
             runner.run([*args, "--expect-plan", str(plan)], env=env, check=True)
         else:
             args = ["up", "--rm", "--json", "-p", str(folder)]
+            if staging == "private":
+                db.execute(
+                    "CREATE TRIGGER stop_ack BEFORE DELETE ON app_metadata "
+                    "WHEN OLD.key GLOB 'upload_rm_recovery:*' "
+                    "BEGIN SELECT RAISE(ABORT, 'ack failed'); END"
+                )
+                partial = runner.run(args, env=env).assert_exit(5).json()
+                assert partial["partial"] and partial["restorations"] == {
+                    str(staged): str(source)
+                }
+                assert json.loads(db.execute(_REMOVALS).fetchone()[0])["restoring"]
+                db.execute("DROP TRIGGER stop_ack")
             done = runner.run(args, env=env, check=True).json()
             assert not done["uploaded"] and not done["removed_files"]
-            assert done["previously_restored_files"] == [str(source)]
+            if staging == "private":
+                assert done["previously_restored_files"] == [str(source)]
+            else:
+                assert done["restorations"] == {str(staged): str(source)}
+            if staging == "local":
+                assert not staged.parent.exists()
         assert source.read_bytes() == b"replacement" and not staged.exists()
         assert not db.execute(_REMOVALS).fetchone()
         assert len(cluster.state.sent_media) == 2

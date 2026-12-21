@@ -206,16 +206,7 @@ pub(crate) async fn submit_upload(
             .into_iter()
             // A retry that acknowledges a completed restoration must not
             // immediately send the replacement and apply --rm to it.
-            .filter(|file| {
-                if pending.handled.contains(&file.canon_path) {
-                    return false;
-                }
-                if pending.restored.contains(&file.canon_path) {
-                    delivery.restored.push(file.path.display().to_string());
-                    return false;
-                }
-                true
-            })
+            .filter(|file| !pending.handled.contains(&file.canon_path))
             .map(|file| {
                 if token.is_cancelled() {
                     return Err(EngineError::Canceled);
@@ -224,11 +215,7 @@ pub(crate) async fn submit_upload(
             })
             .collect::<Result<Vec<_>, _>>()?;
         // A saved plan needs the empty inventory to report which files disappeared.
-        if items.is_empty()
-            && delivery.restored.is_empty()
-            && pending.handled.is_empty()
-            && !preflight
-        {
+        if items.is_empty() && pending.handled.is_empty() && !preflight {
             return Err(EngineError::InvalidInput(
                 "no eligible files found to upload".to_string(),
             ));
@@ -425,8 +412,6 @@ async fn run_batches(
     // Ordinary uploads only fingerprint and lock one batch at a time.
     if batch_ctx.mode == BatchMode::Execute {
         summary.skipped_idempotent += batch_ctx.delivery.skipped.len();
-        summary.recovery.previously_restored_files =
-            std::mem::take(&mut batch_ctx.delivery.restored);
         let result = async {
             let cutoff = &batch_ctx.delivery.unconfirmed_from;
             for batch in batches {

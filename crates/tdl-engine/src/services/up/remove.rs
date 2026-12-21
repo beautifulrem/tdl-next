@@ -29,7 +29,6 @@ pub(super) struct DeliveryScope {
     pub(super) destination: String,
     caption_id: String,
     pub(super) skipped: Vec<PreparedUploadItem>,
-    pub(super) restored: Vec<String>,
     // Check incomplete journals and unreadable sources again at batch admission.
     pub(super) unresolved: HashMap<PathBuf, Vec<Journal>>,
     // Pending deliveries must not be hidden by another batch layout.
@@ -56,7 +55,6 @@ impl DeliveryScope {
             destination,
             caption_id: fingerprint(raw_caption),
             skipped: Vec::new(),
-            restored: Vec::new(),
             unresolved: HashMap::new(),
             pending_batches: HashMap::new(),
             unconfirmed_from: None,
@@ -240,7 +238,7 @@ impl Journal {
         let identity = self.identity;
         if let Some(replacement) = self.restoring {
             return self
-                .restore_legacy(engine, source, quarantine, replacement, cancel)
+                .restore_recorded(engine, source, quarantine, replacement, cancel)
                 .await
                 .map(Some);
         }
@@ -270,10 +268,11 @@ impl Journal {
         }
         let data = engine.config().app.data_dir.clone();
         let token = cancel.clone();
+        let original = source.clone();
         let result = tokio::task::spawn_blocking(move || {
             let private = checked::private_dir(&data)?;
             recover_ordinary(
-                &source,
+                &original,
                 &quarantine,
                 &private,
                 &identity,
@@ -283,6 +282,18 @@ impl Journal {
         })
         .await
         .map_err(|e| EngineError::Io(format!("upload removal recovery task panicked: {e}")))?;
+        if let Ok(RemovalOutcome::PendingRestore(stage, replacement)) = result {
+            // The rename and its acknowledgement cannot be atomic. Record
+            // the replacement before it can appear in the next upload scan.
+            self.quarantine = encode_path(&stage);
+            self.protect_quarantine();
+            self.restoring = Some(replacement);
+            self.save(engine, key).await?;
+            return self
+                .restore_recorded(engine, source, stage, replacement, cancel)
+                .await
+                .map(Some);
+        }
         if let Err(EngineError::UnsafePath(message)) = &result
             && source_parent.is_none()
         {
@@ -323,7 +334,6 @@ enum Recovery {
 #[derive(Default)]
 pub(super) struct PendingSources {
     pub(super) entries: Vec<PendingSource>,
-    pub(super) restored: HashSet<PathBuf>,
     pub(super) handled: HashSet<PathBuf>,
 }
 
@@ -368,22 +378,28 @@ pub(super) async fn pending_sources(
         if recover && !key[JOURNAL_PREFIX.len()..].contains(':') {
             let input = confirmed.get(&key).filter(|(original, _)| *original == raw);
             match journal.recover(engine, &key, source.clone(), cancel).await {
-                Ok(Some(
-                    outcome @ (RemovalOutcome::BlockedRestore
-                    | RemovalOutcome::RestoredWithAlias(_)),
-                )) => {
-                    if let Some(path) = legacy::Inputs::new(opts)?.find(&source) {
-                        let stage = journal.ordinary_quarantine()?;
-                        outcome.record_restore(&path, &stage, &mut summary.recovery)?;
-                    }
-                }
                 Ok(Some(outcome)) => {
-                    engine.storage().delete_app_metadata(&key).await?;
-                    if outcome == RemovalOutcome::Restored {
-                        pending.restored.insert(source);
+                    let pending_link = matches!(
+                        outcome,
+                        RemovalOutcome::BlockedRestore | RemovalOutcome::RestoredWithAlias(_)
+                    );
+                    if pending_link
+                        || matches!(
+                            outcome,
+                            RemovalOutcome::Restored | RemovalOutcome::PreviouslyRestored
+                        )
+                    {
+                        if let Some(path) = legacy::Inputs::new(opts)?.find(&source) {
+                            let stage = journal.ordinary_quarantine()?;
+                            outcome.record_restore(&path, &stage, &mut summary.recovery)?;
+                            pending.handled.insert(source);
+                        }
                     } else if input.is_some() && entry_metadata(&source)?.is_none() {
                         summary.skipped_idempotent += 1;
                         pending.handled.insert(source);
+                    }
+                    if !pending_link {
+                        engine.storage().delete_app_metadata(&key).await?;
                     }
                     continue;
                 }
@@ -551,10 +567,12 @@ async fn acquire_lock(
 #[derive(Debug, PartialEq, Eq)]
 enum RemovalOutcome {
     Staged { restore: Option<FileIdentity> },
+    PendingRestore(PathBuf, FileIdentity),
     BlockedRestore,
     Removed,
     Missing,
     Restored,
+    PreviouslyRestored,
     RestoredWithAlias(EngineError),
 }
 
@@ -571,6 +589,10 @@ impl RemovalOutcome {
         let name = source.display().to_string();
         let result = match self {
             Self::Restored => Ok(()),
+            Self::PreviouslyRestored => {
+                recovery.previously_restored_files.push(name);
+                return Ok(());
+            }
             Self::RestoredWithAlias(error) => Err(error),
             Self::BlockedRestore => {
                 recovery.blocked_restorations.insert(path, name);
@@ -879,6 +901,17 @@ fn recover_ordinary(
         Some(_) => verified_parent(source, expected_parent)?,
         None => restore_parent(source)?,
     };
+    let restore = |path: &Path, mut file: FileIdentity| {
+        let meta = entry_metadata(path)?.ok_or_else(|| checked::changed_quarantine(path))?;
+        if meta.is_symlink() || FileIdentity::from_path(path, &meta) != file {
+            return Err(checked::changed_quarantine(path));
+        }
+        if identity.sha256.is_some() && meta.is_file() {
+            file.fingerprint(path, Some(cancel), None)?;
+            return Ok(RemovalOutcome::PendingRestore(path.to_owned(), file));
+        }
+        restore_into(&parent, path, source)
+    };
     let inspect = |path: &Path| {
         if expected_parent.is_some() {
             return recovery_action(source, path, identity, None);
@@ -899,7 +932,7 @@ fn recover_ordinary(
                 return Err(checked::changed_quarantine(recorded));
             }
             match inspect(recorded)? {
-                Recovery::Restore(_) => return restore_into(&parent, recorded, source),
+                Recovery::Restore(file) => return restore(recorded, file),
                 Recovery::BlockedRestore => return Err(occupied_source(source, recorded)),
                 _ => rename_source(recorded, stage, &parent)?,
             }
@@ -908,7 +941,10 @@ fn recover_ordinary(
         if cancel.is_cancelled() {
             return Err(EngineError::Canceled);
         }
-        action.apply(source, stage, identity, expected_parent, None)
+        match action {
+            Recovery::Restore(file) => restore(&staged, file),
+            action => action.apply(source, stage, identity, expected_parent, None),
+        }
     })
 }
 

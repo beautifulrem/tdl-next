@@ -45,9 +45,9 @@ impl Journal {
         Ok(true)
     }
 
-    // An approved legacy restore may be interrupted on either side of the
+    // A recorded restore may be interrupted on either side of the
     // rename. Never reinterpret a later occupant as an input to remove.
-    pub(super) async fn restore_legacy(
+    pub(super) async fn restore_recorded(
         &self,
         engine: &EngineHandle,
         source: PathBuf,
@@ -60,19 +60,25 @@ impl Journal {
         let token = cancel.clone();
         tokio::task::spawn_blocking(move || {
             let dir = verified_parent(&source, parent)?;
-            match restored_source(replacement, &source, &staged, &token)? {
+            let private = super::checked::private_dir(&data)?;
+            let slot = super::ordinary_stage(&source, &staged, &private)?;
+            let restore = || match restored_source(replacement, &source, &staged, &token)? {
                 Recovery::Restore(_) => restore_into(&dir, &staged, &source),
                 Recovery::PreviouslyRestored { linked } => {
-                    if !linked && entry_metadata(&super::local_stage(&staged))?.is_none() {
-                        return Ok(RemovalOutcome::Restored);
+                    if !linked && (slot == staged || entry_metadata(&slot)?.is_none()) {
+                        return Ok(RemovalOutcome::PreviouslyRestored);
                     }
                     // A link-based restore can stop before retiring the alias.
                     // Verify it again in private staging, without moving the source.
-                    let private = super::checked::private_dir(&data)?;
                     super::recover_ordinary(&source, &staged, &private, &replacement, None, &token)
-                        .map(|_| RemovalOutcome::Restored)
+                        .map(|_| RemovalOutcome::PreviouslyRestored)
                 }
                 _ => Ok(RemovalOutcome::BlockedRestore),
+            };
+            if slot == staged {
+                super::with_staging(&staged, &private, |_| restore())
+            } else {
+                restore()
             }
         })
         .await
@@ -402,7 +408,7 @@ impl LegacyCleanup {
             }
             self.raw = intent;
             journal
-                .restore_legacy(engine, source, self.staged.clone(), identity, cancel)
+                .restore_recorded(engine, source, self.staged.clone(), identity, cancel)
                 .await?
                 .record_restore(&self.input, &self.staged, &mut summary.recovery)?;
         } else if !stage_missing(&self.staged)? {
