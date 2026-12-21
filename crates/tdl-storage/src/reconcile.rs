@@ -217,7 +217,7 @@ fn inspect_download_paths(
                 match header {
                     HeaderCheck::Match => {
                         // The writer may have returned the published name before sync finished.
-                        return match sync_recovered_publication(dest, meta) {
+                        return match sync_recovered_publication(dest) {
                             Ok(()) => FsInspection::FinalizedComplete,
                             Err(err) => sync_failed(dest, meta, err),
                         };
@@ -494,9 +494,9 @@ mod tests {
             inspect_download_paths(Some(&part), Some(&dest), &done_bitmap, Some(crc), false);
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("chmod 700");
         if cannot_list {
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(target_os = "macos")]
             assert!(matches!(recovered, FsInspection::FinalizedComplete));
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            #[cfg(not(target_os = "macos"))]
             assert!(matches!(recovered, FsInspection::FileSynced));
         }
         assert!(matches!(

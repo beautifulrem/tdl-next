@@ -577,37 +577,22 @@ fn sync_directory(parent: &Path) -> std::io::Result<()> {
     File::open(parent.join("."))?.sync_all()
 }
 
-/// A writer can publish into a directory it can search but cannot list.
-/// Reserve the more expensive fallback for recovery of a visible file.
-pub(crate) fn sync_recovered_publication(
-    path: &Path,
-    _meta: &std::fs::Metadata,
-) -> std::io::Result<()> {
+/// Retry only the parent directory, never the entire filesystem.
+pub(crate) fn sync_recovered_publication(path: &Path) -> std::io::Result<()> {
     let parent = parent_dir_or_dot(path).map_err(std::io::Error::other)?;
-    let Err(error) = sync_directory(parent) else {
-        return Ok(());
-    };
-    match error.kind() {
-        #[cfg(target_os = "macos")]
-        ErrorKind::PermissionDenied => {
-            let dir = OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_SEARCH)
-                .open(parent)?;
-            dir.sync_all()
-        }
-        #[cfg(target_os = "linux")]
-        ErrorKind::PermissionDenied | ErrorKind::Unsupported | ErrorKind::InvalidInput => {
-            // Linux cannot fsync an O_PATH descriptor. Sync the filesystem
-            // through the verified file only if it also contains the parent.
-            let (file, meta) = open_regular_file_verified_io(path, _meta)?;
-            if meta.dev() != parent.metadata()?.dev() {
-                return Err(std::io::Error::other(error));
-            }
-            rustix::fs::syncfs(file).map_err(Into::into)
-        }
-        _ => Err(error),
+    let result = sync_directory(parent);
+    #[cfg(target_os = "macos")]
+    if result
+        .as_ref()
+        .is_err_and(|e| e.kind() == ErrorKind::PermissionDenied)
+    {
+        return OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_SEARCH)
+            .open(parent)?
+            .sync_all();
     }
+    result
 }
 
 #[cfg(all(test, windows))]

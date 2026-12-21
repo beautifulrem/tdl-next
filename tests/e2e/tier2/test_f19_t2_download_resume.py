@@ -94,17 +94,24 @@ def test_download_reports_a_rename_when_the_directory_cannot_sync(
                     and "pause refused" in reason
                 )
                 db.execute("DROP TRIGGER block_pause")
-            # Reconciliation must work even if the directory stays write/search only.
+            # A checked transfer still needs directory sync before completion.
+            cluster.clear_audit()
             if sys.platform in {"linux", "darwin"}:
                 out.chmod(0o300)
+            reconcile = ["up", "-p", item["destination"]]
             try:
-                runner.run(["up", "-p", item["destination"]], env=env, check=True)
+                runner.run(reconcile, env=env, check=True)
             finally:
                 out.chmod(0o700)
+            if checked and sys.platform == "linux":
+                assert db.execute(retry).fetchone() == (item["task_id"],)
+                runner.run(reconcile, env=env, check=True)
+                assert len(cluster.state.sent_media) == 1
             assert db.execute(
                 "SELECT state FROM tasks WHERE id=?", (item["task_id"],)
             ).fetchone() == ("completed",)
             assert db.execute(retry).fetchone() is None
+            assert "upload.getFile" not in cluster.state.rpc_names
 
 
 @pytest.mark.parametrize("stored", ["failed", "running", "paused"])

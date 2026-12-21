@@ -3573,7 +3573,6 @@ dependencies = [
  "proptest",
  "ring",
  "rusqlite",
- "rustix",
  "same-file",
  "serde",
  "serde_json",
