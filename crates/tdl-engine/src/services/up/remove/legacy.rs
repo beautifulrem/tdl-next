@@ -163,7 +163,7 @@ pub(super) struct LegacyCleanup {
     key: String,
     raw: String,
     input: PathBuf,
-    parent: OsIdentity,
+    parent: Option<OsIdentity>,
     staged: PathBuf,
     action: Option<Recovery>,
 }
@@ -474,23 +474,29 @@ impl LegacyCleanup {
     ) -> Result<Option<Self>, EngineError> {
         let (source, journal) = Journal::parse(&key, &raw)?;
         let source = source.as_path();
-        if journal.restoring.is_none() && missing_source(&input).as_deref() != Some(source) {
-            return Ok(None);
-        }
         let staged = journal.ordinary_quarantine()?;
         let (parent, action) = match (journal.source_parent, journal.restoring) {
             (Some(parent), Some(approved)) => {
                 let check = journal.inspect_restore(source, cancel, || {
                     recorded_action(approved, source, &staged, cancel)
                 });
-                (parent, check.map(|(action, _)| Some(action)))
+                (Some(parent), check.map(|(action, _)| Some(action)))
             }
+            // The input matches an old journal, but no directory can be
+            // bound to this preview. Leave the journal for a fresh approval.
+            _ if source
+                .parent()
+                .is_some_and(|dir| matches!(dir.try_exists(), Ok(false))) =>
+            {
+                (None, Ok(Some(Recovery::BlockedParent)))
+            }
+            _ if missing_source(&input).as_deref() != Some(source) => return Ok(None),
             _ => {
                 let dir = restore_parent(source)?;
-                let parent = OsIdentity::directory(&dir)?;
+                let parent = Some(OsIdentity::directory(&dir)?);
                 let inspected = inspect_stage(source, &staged, &journal.identity, cancel);
                 if matches!(inspected, Ok(_) | Err(EngineError::Io(_)))
-                    && recovery_parent(source, Some(parent))?.is_none()
+                    && recovery_parent(source, parent)?.is_none()
                 {
                     (parent, Ok(Some(Recovery::BlockedParent)))
                 } else {
@@ -585,14 +591,12 @@ impl LegacyCleanup {
         } else {
             missing_source(&self.input)
         };
-        if current.as_ref() != Some(&source)
-            || recovery_parent(&source, Some(self.parent))?.is_none()
-        {
+        if current.as_ref() != Some(&source) || recovery_parent(&source, self.parent)?.is_none() {
             return Err(cleanup_changed());
         }
         if let Some(action) = self.action {
             if let Recovery::Restore(identity) = action {
-                journal.source_parent = Some(self.parent);
+                journal.source_parent = self.parent;
                 journal.restoring = Some(identity);
                 journal.protect_quarantine();
             }
@@ -616,7 +620,7 @@ impl LegacyCleanup {
             match outcome {
                 Err(EngineError::UnsafePath(_)) => return Err(cleanup_changed()),
                 Err(EngineError::Io(_))
-                    if recovery_parent(&self.staged, Some(self.parent))?.is_none() =>
+                    if recovery_parent(&self.staged, self.parent)?.is_none() =>
                 {
                     return Err(cleanup_changed());
                 }
