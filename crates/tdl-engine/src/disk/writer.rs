@@ -295,19 +295,21 @@ impl BoundedDiskWriter {
         overwrite: bool,
         mtime_unix: Option<i32>,
     ) -> Result<PathBuf, EngineError> {
-        self.finalize_to(overwrite, mtime_unix, None, None).await
+        let (path, _) = self.finalize_to(overwrite, mtime_unix, None, None).await?;
+        Ok(path)
     }
 
     /// Like [`Self::finalize`], but publishes the staged bytes under a reserved `target`
     /// (`--rewrite-ext`): the destination is re-verified and the rename is atomic, while the
     /// target's reservation guards stay held inside the actor until the rename completes.
+    /// Returns the published path and whether the directory sync attempt finished.
     pub(crate) async fn finalize_to(
         self,
         overwrite: bool,
         mtime_unix: Option<i32>,
         target: Option<Box<RewriteTarget>>,
         cancel: Option<CancelToken>,
-    ) -> Result<PathBuf, EngineError> {
+    ) -> Result<(PathBuf, bool), EngineError> {
         let result = self
             .request(|reply| DiskCmd::Finalize {
                 overwrite,
@@ -318,19 +320,21 @@ impl BoundedDiskWriter {
             })
             .await;
         // Once published, only the best-effort directory sync remains.
-        // A slow sync must not consume the cancellation budget for recording
-        // completion. A failed or lost reply still requires a full close.
-        if result.is_ok()
+        // Keep the cancellation budget for recording the published path.
+        let sync_finished = if result.is_ok()
             && let Some(cancel) = cancel
         {
             tokio::select! {
-                () = self.tx.closed() => {}
-                () = cancel.cancelled() => {}
+                biased;
+                () = self.tx.closed() => true,
+                () = cancel.cancelled() => false,
             }
         } else {
+            // A failed or lost reply still requires a full close.
             self.close().await;
-        }
-        result
+            true
+        };
+        result.map(|path| (path, sync_finished))
     }
 }
 

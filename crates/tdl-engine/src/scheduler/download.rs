@@ -121,14 +121,11 @@ impl TransferKernel {
                         destination: Some(finalized.result.destination.clone()),
                     });
                 }
+                let state = finalized.final_progress.state;
+                let reason = (state == TransferState::Paused)
+                    .then(|| "interrupted during download directory sync".into());
                 if let Err(err) = self
-                    .persist_transition(
-                        task_id,
-                        TransferState::Running,
-                        TransferState::Completed,
-                        None,
-                        None,
-                    )
+                    .persist_transition(task_id, TransferState::Running, state, reason, None)
                     .await
                 {
                     let source = self
@@ -147,7 +144,7 @@ impl TransferKernel {
                     }
                     return Err(source);
                 }
-                claim_tracker.mark_settled(TransferState::Completed);
+                claim_tracker.mark_settled(state);
                 self.pool
                     .bus()
                     .emit_progress(finalized.final_progress, true);
@@ -261,7 +258,7 @@ impl TransferKernel {
             }
             task.destination = Some(dest);
         }
-        let dest = staged
+        let (dest, sync_finished) = staged
             .writer
             .finalize_to(
                 overwrite,
@@ -270,15 +267,21 @@ impl TransferKernel {
                 Some(cancel.clone()),
             )
             .await?;
+        let mut final_progress = staged.final_progress;
+        if !sync_finished {
+            // The rename is visible to the caller. Leave the row eligible for
+            // startup reconciliation in case the directory entry did not survive.
+            final_progress.state = TransferState::Paused;
+        }
         Ok(FinalizedDownload {
             result: KernelDownloadResult {
                 task_id: task.id,
                 destination: dest,
-                total_bytes: staged.final_progress.total_bytes,
+                total_bytes: final_progress.total_bytes,
                 resumed_bytes: staged.resumed_bytes,
                 mtime: staged.mtime,
             },
-            final_progress: staged.final_progress,
+            final_progress,
         })
     }
 

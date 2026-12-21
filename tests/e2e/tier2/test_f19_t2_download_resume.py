@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.tier2
 
 
-@pytest.mark.parametrize("stored", ["failed", "running"])
+@pytest.mark.parametrize("stored", ["failed", "running", "paused"])
 def test_checked_reconciliation_finishes_a_published_file_without_resuming(
     runner: TdlRunner, sandbox: Sandbox, stored: str
 ) -> None:
@@ -47,6 +47,10 @@ def test_checked_reconciliation_finishes_a_published_file_without_resuming(
                 .assert_exit(5)
                 .json()
             )
+            if stored == "paused":
+                # A signal during directory sync leaves the published file for reconciliation.
+                db.execute("UPDATE tasks SET state = 'paused' WHERE state = 'failed'")
+                db.commit()
             ((task_id, state, dest),) = db.execute(
                 "SELECT id, state, destination FROM tasks"
             )

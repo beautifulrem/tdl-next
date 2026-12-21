@@ -85,7 +85,10 @@ async fn cancellation_keeps_the_published_path_during_directory_sync() {
     cancel.cancel();
     let result = tokio::time::timeout(Duration::from_secs(1), finalize).await;
     release.send(()).expect("release");
-    assert_eq!(result.expect("interrupted").expect("finalize"), Ok(path));
+    assert_eq!(
+        result.expect("interrupted").expect("finalize"),
+        Ok((path, false))
+    );
 }
 
 #[tokio::test]
