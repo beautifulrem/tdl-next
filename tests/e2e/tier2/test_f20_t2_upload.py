@@ -4,6 +4,7 @@ import json
 import os
 import signal
 import sqlite3
+import sys
 import time
 from contextlib import closing
 from pathlib import Path
@@ -1122,6 +1123,8 @@ def _interrupt_ordinary_removal(runner, env, db, source, *, pending=None):
 def test_ordinary_retry_cannot_send_contents_of_a_restored_entry(
     runner: TdlRunner, thumbnail: bool
 ) -> None:
+    if not thumbnail and sys.platform not in {"linux", "darwin"}:
+        pytest.skip("directory restoration requires atomic no-replace rename")
     root = runner.sandbox.workdir / "input"
     source, _ = write_media_file(root / "clip.bin", 4096, seed=41)
     entry = source.with_suffix(".thumb") if thumbnail else source
@@ -1150,8 +1153,7 @@ def test_ordinary_retry_cannot_send_contents_of_a_restored_entry(
             staged.mkdir()
             (staged / "keep").write_bytes(b"replacement")
             (staged / "empty").touch()
-            if os.name == "posix":
-                (staged / "link").symlink_to("keep")
+            (staged / "link").symlink_to("keep")
             _, intent = _interrupt_ordinary_removal(runner, env, db, source)
             assert intent["restoring"]
             fresh, _ = write_media_file(root / "fresh.bin", 4096, seed=42)
@@ -1164,8 +1166,7 @@ def test_ordinary_retry_cannot_send_contents_of_a_restored_entry(
             ]
             assert not fresh.exists() and (entry / "empty").is_file()
             assert (entry / "keep").read_bytes() == b"replacement"
-            if os.name == "posix":
-                assert (entry / "link").is_symlink()
+            assert (entry / "link").is_symlink()
         assert len(cluster.state.sent_media) == (1 if thumbnail else 2)
 
 
