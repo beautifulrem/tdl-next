@@ -137,26 +137,30 @@ pub(super) async fn run(
             }
         },
         move |summary, partial| {
-            // Human progress already renders the engine notice.
+            // Flush published paths before a diagnostic can block or fail on stderr.
+            let mut warnings = Vec::new();
             if args.progress_jsonl {
-                if let Some(warning) = summary.takeout_warning {
-                    super::write_warning(&output, true, warning)?;
-                }
+                warnings.extend(summary.takeout_warning.map(str::to_owned));
                 for item in &summary.completed {
                     if item.sync_error.is_some() {
-                        let warning =
-                            format!("published download {} but sync failed", item.task_id);
-                        super::write_warning(&output, true, &warning)?;
+                        warnings.push(format!(
+                            "published download {} but sync did not finish",
+                            item.task_id
+                        ));
                     }
                 }
             }
-            render_dl_summary_to(
+            let exit = render_dl_summary_to(
                 summary,
                 partial,
                 output,
                 &mut io::stdout().lock(),
                 &mut io::stderr(),
-            )
+            )?;
+            for warning in warnings {
+                super::write_warning(&output, true, &warning)?;
+            }
+            Ok(exit)
         },
     )
     .await

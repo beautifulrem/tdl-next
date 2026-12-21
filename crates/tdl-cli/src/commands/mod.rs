@@ -144,7 +144,7 @@ where
     let Some(completed) = completed else {
         return Err(status.expect_err("transfer stopped without a summary"));
     };
-    if !checked && completed.1.is_none() {
+    if !checked && !progress_jsonl && completed.1.is_none() {
         status?;
         return report(completed.0, false);
     }
