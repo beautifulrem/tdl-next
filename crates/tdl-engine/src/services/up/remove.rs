@@ -161,6 +161,27 @@ impl Journal {
         Ok((decode_path(&journal.source)?, journal))
     }
 
+    fn ordinary_quarantine(&self) -> Result<PathBuf, EngineError> {
+        let path = self
+            .quarantine
+            .strip_prefix(PRIVATE_QUARANTINE)
+            .unwrap_or(&self.quarantine);
+        Ok(decode_path(path)?)
+    }
+
+    // v0.2.4 generated independent IDs for the ordinary key and adjacent file.
+    fn legacy_stage(key: &str, raw: &str, source: &Path) -> Option<PathBuf> {
+        key[JOURNAL_PREFIX.len()..].parse::<TransferId>().ok()?;
+        let (file, journal) = Self::parse(key, raw).ok()?;
+        if file != source || journal.source_parent.is_some() || journal.identity.sha256.is_none() {
+            return None;
+        }
+        let staged = journal.ordinary_quarantine().ok()?;
+        let stem = staged.file_stem()?.to_str()?;
+        let id = stem.strip_prefix(".tdln-rm-")?.parse().ok()?;
+        (staged == quarantine_path(source.parent()?, id)).then_some(staged)
+    }
+
     fn legacy_parent(
         &self,
         source: &Path,
@@ -205,8 +226,7 @@ impl Journal {
         key: &str,
         source: PathBuf,
     ) -> Result<bool, EngineError> {
-        let tagged = self.quarantine.strip_prefix(PRIVATE_QUARANTINE);
-        let quarantine = decode_path(tagged.unwrap_or(&self.quarantine))?;
+        let quarantine = self.ordinary_quarantine()?;
         let identity = self.identity;
         if quarantine.parent() == source.parent() {
             let previous = self.source_parent;
@@ -214,8 +234,9 @@ impl Journal {
                 self.source_parent = self.legacy_parent(&source, &quarantine)?;
             }
             // Older clients discard records if both names are gone.
-            if identity.sha256.is_some() && (tagged.is_none() || previous != self.source_parent) {
-                if tagged.is_none() {
+            let tagged = self.quarantine.starts_with(PRIVATE_QUARANTINE);
+            if identity.sha256.is_some() && (!tagged || previous != self.source_parent) {
+                if !tagged {
                     self.quarantine.insert_str(0, PRIVATE_QUARANTINE);
                 }
                 self.save(engine, key).await?;

@@ -1029,6 +1029,63 @@ def test_checked_cleanup_requires_durable_verification_before_unlink(
         assert len(cluster.state.sent_media) == 1
 
 
+_REMOVALS = "SELECT value_json FROM app_metadata WHERE key GLOB 'upload_rm_recovery:*'"
+
+
+def _interrupt_ordinary_removal(runner, env, db, source):
+    db.execute(
+        "CREATE TRIGGER interrupt BEFORE DELETE ON app_metadata "
+        "WHEN OLD.key GLOB 'upload_rm_recovery:*' "
+        "BEGIN SELECT RAISE(ABORT, 'interrupted cleanup'); END"
+    )
+    runner.run(["up", "-p", str(source), "--rm"], env=env).assert_exit(5)
+    db.execute("DROP TRIGGER interrupt")
+    ((raw,),) = db.execute(_REMOVALS)
+    return raw, json.loads(raw)
+
+
+def test_missing_legacy_removal_requires_an_explicit_plan(runner: TdlRunner) -> None:
+    root = runner.sandbox.workdir
+    source, _ = write_media_file(root / "original/a.bin", 4096, seed=36)
+    with (
+        authenticated_cluster(runner) as (cluster, env),
+        closing(sqlite3.connect(tdln_db(runner.sandbox))) as db,
+    ):
+        raw, journal = _interrupt_ordinary_removal(runner, env, db, source)
+        journal.pop("source_parent")
+        staged = Path(journal["source"]).with_name(Path(journal["quarantine"]).name)
+        journal["quarantine"] = str(staged)
+        db.execute(
+            "UPDATE app_metadata SET value_json = ? WHERE value_json = ?",
+            (json.dumps(journal), raw),
+        )
+        db.commit()
+        args = ["up", "--rm", "--json", "--json-errors", "-p"]
+        preview = [*args, str(source), "--dry-run"]
+        runner.run(preview, env=env).assert_exit(5)
+        directory = [*args, str(source) + "/", "--dry-run", "--plan"]
+        runner.run(directory, env=env).assert_exit(5)
+        plan = runner.run([*preview, "--plan"], env=env, check=True)
+        fields = plan.json()
+        assert fields["unconfirmed_removals"] == [str(source)]
+        assert fields["dry_run_count"] == fields["would_remove_count"] == 0
+        assert json.loads(db.execute(_REMOVALS).fetchone()[0]) == journal
+        saved = root / "plan.json"
+        saved.write_text(plan.stdout)
+        checked = [*args, str(source), "--expect-plan", str(saved)]
+        for path in [source, staged]:
+            path.write_bytes(b"keep")
+            result = runner.run(checked, env=env).assert_exit(1)
+            assert json.loads(result.stderr.splitlines()[-1])["code"] == "plan_changed"
+            assert path.read_bytes() == b"keep" and db.execute(_REMOVALS).fetchone()
+            path.unlink()
+        done = runner.run(checked, env=env, check=True).json()
+        assert done["partial"] and done["unconfirmed_removals"] == [str(source)]
+        assert not done["removed_files"] and not db.execute(_REMOVALS).fetchone()
+        runner.run(checked, env=env).assert_exit(1)
+        assert len(cluster.state.sent_media) == 1
+
+
 @pytest.mark.parametrize(
     "staging", ["missing", "private", "local", "adjacent", "legacy", "legacy-replaced"]
 )
@@ -1045,24 +1102,13 @@ def test_ordinary_recovery_waits_for_the_original_source_directory(
         authenticated_cluster(runner) as (cluster, env),
         closing(sqlite3.connect(tdln_db(sandbox))) as db,
     ):
-        db.execute(
-            "CREATE TRIGGER interrupt BEFORE DELETE ON app_metadata "
-            "WHEN OLD.key GLOB 'upload_rm_recovery:*' "
-            "BEGIN SELECT RAISE(ABORT, 'interrupted cleanup'); END"
-        )
-        runner.run(["up", "-p", str(source), "--rm"], env=env).assert_exit(5)
-        db.execute("DROP TRIGGER interrupt")
-        query = (
-            "SELECT value_json FROM app_metadata WHERE key GLOB 'upload_rm_recovery:*'"
-        )
-        (raw,) = db.execute(query).fetchone()
-        journal = json.loads(raw)
+        raw, journal = _interrupt_ordinary_removal(runner, env, db, source)
         staged = Path(journal["quarantine"])
         retry = ["up", "-p", str(other)]
         if staging == "missing":
             folder.rmdir()
             runner.run(retry, env=env, check=True)
-            assert not folder.exists() and not db.execute(query).fetchone()
+            assert not folder.exists() and not db.execute(_REMOVALS).fetchone()
             assert len(cluster.state.sent_media) == 2
             return
         original = Path(journal["source"]).parent
@@ -1087,7 +1133,7 @@ def test_ordinary_recovery_waits_for_the_original_source_directory(
         if staging != "legacy-replaced":
             runner.run(retry, env=env, check=True)
             assert not folder.exists()
-            (raw,) = db.execute(query).fetchone()
+            (raw,) = db.execute(_REMOVALS).fetchone()
             if staging == "legacy":
                 assert json.loads(raw)["quarantine"] == f"\0tdln-private-v1:{staged}"
         folder.mkdir()
@@ -1096,7 +1142,7 @@ def test_ordinary_recovery_waits_for_the_original_source_directory(
             staged.write_bytes(live.read_bytes())
         runner.run(retry, env=env, check=True)
         assert not source.exists() and live.read_bytes() == b"replacement"
-        assert db.execute(query).fetchone()
+        assert db.execute(_REMOVALS).fetchone()
         if staging == "legacy-replaced":
             assert staged.read_bytes() == b"replacement"
             staged.unlink()
@@ -1104,7 +1150,7 @@ def test_ordinary_recovery_waits_for_the_original_source_directory(
         moved.rename(folder)
         runner.run(retry, env=env, check=True)
         assert source.read_bytes() == b"replacement" and not staged.exists()
-        assert not db.execute(query).fetchone()
+        assert not db.execute(_REMOVALS).fetchone()
         assert len(cluster.state.sent_media) == 2
 
 
