@@ -172,15 +172,30 @@ impl Journal {
         if entry_metadata(parent)?.is_none() {
             return Ok(None);
         }
-        // The directory may already have been replaced before the first
-        // upgrade. Only bind it when a recorded entry is present.
-        if entry_metadata(quarantine)?.is_none()
-            && entry_metadata(&local_stage(quarantine))?.is_none()
-            && !entry_metadata(source)?.is_some_and(|m| self.identity.same_file(source, &m))
+        // A copy of this directory can contain the same staging names.
+        // Identify the original file through the directory we will pin.
+        let dir = restore_parent(source)?;
+        let name = source
+            .file_name()
+            .ok_or_else(|| checked::removal_changed(source))?;
+        let staged = quarantine
+            .file_name()
+            .ok_or_else(|| checked::changed_quarantine(quarantine))?;
+        if !self.identity.same_entry_at(&dir, name)?
+            && !self.identity.same_entry_at(&dir, staged)?
         {
-            return Ok(None);
+            let local = local_stage(Path::new(staged));
+            let child = local.parent().expect("local staging directory");
+            let staging = match tdl_core::open_dir_nofollow_deletable(&dir, child) {
+                Ok(child) => child,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e.into()),
+            };
+            if !self.identity.same_entry_at(&staging, staged)? {
+                return Ok(None);
+            }
         }
-        Ok(Some(OsIdentity::directory(&restore_parent(source)?)?))
+        Ok(Some(OsIdentity::directory(&dir)?))
     }
 
     /// Returns false when a moved legacy entry still needs its original directory.
@@ -1326,25 +1341,28 @@ mod tests {
         std::fs::write(&source, b"original").expect("write");
         let file = discover(&source);
         std::fs::rename(&source, &quarantine).expect("simulate interrupted rename");
+        let staged = stage(&quarantine);
+        let original_entry = || {
+            file.identity
+                .same_entry_at(&staged.dir, staged.name())
+                .expect("staged identity")
+        };
+        assert!(original_entry());
         let action = recovery_action(&source, &quarantine, &file.identity, None).expect("verify");
         let original = dir.path().join("saved.bin");
         std::fs::rename(&quarantine, &original).expect("move verified file");
         std::fs::write(&quarantine, b"keep").expect("replacement");
+        assert!(!original_entry());
         assert!(
             action
-                .apply(
-                    &source,
-                    &stage(&quarantine),
-                    &file.identity,
-                    parent_id(&source),
-                    None
-                )
+                .apply(&source, &staged, &file.identity, parent_id(&source), None)
                 .is_err()
         );
         assert_eq!(std::fs::read(&quarantine).expect("preserved"), b"keep");
         std::fs::rename(&quarantine, dir.path().join("kept.bin")).expect("move replacement");
         std::fs::rename(original, &quarantine).expect("return verified file");
         recover_entry(&source, &quarantine, &file.identity).expect("recover");
+        assert!(!original_entry());
         assert!(!source.exists() && !quarantine.exists());
     }
 

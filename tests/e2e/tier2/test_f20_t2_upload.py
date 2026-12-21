@@ -1038,6 +1038,9 @@ def test_ordinary_recovery_waits_for_the_original_source_directory(
     folder = sandbox.workdir / "original"
     source, _ = write_media_file(folder / "a.bin", 4096, seed=36)
     other, _ = write_media_file(sandbox.workdir / "other.bin", 4096, seed=37)
+    original_file = sandbox.workdir / "original.bin"
+    if staging.startswith("legacy"):
+        os.link(source, original_file)
     with (
         authenticated_cluster(runner) as (cluster, env),
         closing(sqlite3.connect(tdln_db(sandbox))) as db,
@@ -1067,6 +1070,7 @@ def test_ordinary_recovery_waits_for_the_original_source_directory(
             staged = original / staged.name
             if staging.startswith("legacy"):
                 journal.pop("source_parent")
+                original_file.rename(staged)
             if staging == "local":
                 staged = staged.with_suffix(".stage") / staged.name
                 staged.parent.mkdir(mode=0o700)
@@ -1087,9 +1091,15 @@ def test_ordinary_recovery_waits_for_the_original_source_directory(
             if staging == "legacy":
                 assert json.loads(raw)["quarantine"] == f"\0tdln-private-v1:{staged}"
         folder.mkdir()
+        if staging == "legacy-replaced":
+            # A copied directory has the same staging name but different files.
+            staged.write_bytes(live.read_bytes())
         runner.run(retry, env=env, check=True)
         assert not source.exists() and live.read_bytes() == b"replacement"
         assert db.execute(query).fetchone()
+        if staging == "legacy-replaced":
+            assert staged.read_bytes() == b"replacement"
+            staged.unlink()
         folder.rmdir()
         moved.rename(folder)
         runner.run(retry, env=env, check=True)

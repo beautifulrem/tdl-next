@@ -73,6 +73,32 @@ impl FileIdentity {
         meta.is_file() && self.os.is_some() && self.os == Self::from_path(path, meta).os
     }
 
+    pub(super) fn same_entry_at(
+        &self,
+        dir: &cap_std::fs::Dir,
+        name: &std::ffi::OsStr,
+    ) -> std::io::Result<bool> {
+        let meta = match dir.symlink_metadata(name) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        #[cfg(unix)]
+        return Ok(self.same_entry(&meta));
+        #[cfg(windows)]
+        {
+            use cap_std::fs::{OpenOptions, OpenOptionsExt as _};
+            if !meta.is_file() {
+                return Ok(false);
+            }
+            let mut options = OpenOptions::new();
+            options
+                .access_mode(0)
+                .custom_flags(winx::file::Flags::FILE_FLAG_OPEN_REPARSE_POINT.bits());
+            self.same_entry(&dir.open_with(name, &options)?.into_std())
+        }
+    }
+
     #[cfg(unix)]
     pub(super) fn same_entry(&self, meta: &cap_std::fs::Metadata) -> bool {
         use cap_std::fs::MetadataExt as _;
