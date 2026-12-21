@@ -437,14 +437,12 @@ impl LegacyCleanup {
                 if token.is_cancelled() {
                     return Err(EngineError::Canceled);
                 }
-                let input = file.path;
-                let source = file.canon_path;
-                if records.contains_key(&source) {
+                let Entry::Vacant(slot) = records.entry(file.canon_path) else {
                     continue;
-                }
-                match Self::inspect_entry(key, raw, input, &token) {
+                };
+                match Self::inspect_entry(key, raw, file.path, &token) {
                     Ok(Some(record)) => {
-                        records.insert(source, record);
+                        slot.insert(record);
                     }
                     Ok(None) => {}
                     Err(EngineError::UnsafePath(_)) if mode == BatchMode::Preflight => {}
@@ -452,13 +450,11 @@ impl LegacyCleanup {
                 }
             }
             // Preserve the original diagnostic if no independent work is available.
+            let mut actions = records.values().map(|r| &r.action);
             if legacy_only
                 && mode == BatchMode::Snapshot
-                && records
-                    .values()
-                    .all(|r| matches!(r.action, Some(Recovery::BlockedStage(_))))
-                && let Some(record) = records.values().next()
-                && let Some(Recovery::BlockedStage(reason)) = &record.action
+                && let Some(Some(Recovery::BlockedStage(reason))) = actions.next()
+                && actions.all(|action| matches!(action, Some(Recovery::BlockedStage(_))))
             {
                 return Err(EngineError::UnsafePath(reason.clone()));
             }
