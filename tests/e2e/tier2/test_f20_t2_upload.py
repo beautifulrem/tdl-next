@@ -20,6 +20,7 @@ from helpers_cluster import (
     sha256_file,
     uploaded_hashes,
 )
+from helpers_media import make_minimal_jpeg
 from helpers_pty import wait_for_cluster_rpc
 from helpers_state import tdln_db
 
@@ -742,6 +743,34 @@ def test_pending_batch_does_not_block_an_earlier_independent_upload(
             runner.run([*args, "--rm", "-c", "me"], env=env).assert_exit(4)
             assert len(cluster.state.sent_media) == 5
             assert all((runner.sandbox.workdir / path).exists() for path in paths)
+
+
+@pytest.mark.parametrize("recorded", [False, True])
+def test_held_document_separates_photos_before_a_legacy_pending_send(
+    runner: TdlRunner, recorded: bool
+) -> None:
+    with authenticated_cluster(runner) as (cluster, env):
+        _, _, _, held = _interrupt_album(runner, env, "album")
+        for i, name in enumerate(["aa.jpg", "c.jpg"]):
+            held.with_name(name).write_bytes(make_minimal_jpeg(i + 1))
+        args = ["up", "--photo", "--json", "-p"]
+        runner.run([*args, "album/c.jpg"], env=env, check=True)
+        with closing(sqlite3.connect(tdln_db(runner.sandbox))) as db:
+            # A pending single written before the standalone flag.
+            db.execute(
+                "UPDATE app_metadata SET value_json = json_set(value_json, "
+                "'$.completed', json('false'), '$.sent_message_ids', json('[]')) "
+                "WHERE key GLOB 'upload_idem:*' AND json_array_length(value_json, '$.sent_message_ids') = 1"
+            )
+            db.commit()
+        if recorded:
+            runner.run(["up", "--restart", "-p", "album/b.bin"], env=env, check=True)
+        before = len(cluster.state.sent_media)
+        result = runner.run([*args, "album"], env=env).assert_exit(4)
+        assert [item["source_path"] for item in result.json()["uploaded"]] == [
+            "album/aa.jpg"
+        ]
+        assert len(cluster.state.sent_media) == before + 1
 
 
 def test_ungrouped_retry_waits_for_a_provisional_receipt(runner: TdlRunner) -> None:

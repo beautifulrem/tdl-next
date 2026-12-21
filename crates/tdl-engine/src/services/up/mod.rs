@@ -252,15 +252,7 @@ async fn take_recorded(
                         if !ctx.group && receipt.standalone {
                             return prior.files[0].file.path.clone();
                         }
-                        let prefix = items
-                            .iter()
-                            .filter(|i| !i.cleanup_pending)
-                            .chain(&prior.files[..1])
-                            .collect();
-                        let last = group_upload_batches(prefix, true)
-                            .pop()
-                            .expect("pending album");
-                        last[0].file.path.clone()
+                        discover::pending_group_start(items, &recorded, &prior.files[0], ctx.group)
                     });
                 } else if group {
                     pending.extend(

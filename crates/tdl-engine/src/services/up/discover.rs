@@ -357,6 +357,37 @@ pub(super) fn group_upload_batches<T: Borrow<PreparedUploadItem>>(
     batches
 }
 
+// Only a grouped retry can join files across an incompatible held item.
+// Check both lists because the held item may have its own receipt.
+pub(super) fn pending_group_start(
+    items: &[PreparedUploadItem],
+    recorded: &[Vec<PreparedUploadItem>],
+    pending: &PreparedUploadItem,
+    group: bool,
+) -> PathBuf {
+    let mut start = 0;
+    if !group {
+        let separator = items
+            .iter()
+            .chain(recorded.iter().flatten())
+            .filter(|i| i.cleanup_pending && !i.kind.can_group_with(&pending.kind))
+            .map(|i| &i.file.path)
+            .max();
+        if let Some(path) = separator {
+            start = items.partition_point(|i| &i.file.path <= path);
+        }
+    }
+    let prefix = items[start..]
+        .iter()
+        .filter(|i| !i.cleanup_pending)
+        .chain(std::iter::once(pending))
+        .collect();
+    let last = group_upload_batches(prefix, true)
+        .pop()
+        .expect("pending album");
+    last[0].file.path.clone()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
