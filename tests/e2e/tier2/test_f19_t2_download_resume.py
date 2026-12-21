@@ -90,10 +90,14 @@ def test_checked_reconciliation_finishes_a_published_file_without_resuming(
                 # A signal during directory sync leaves the published file for reconciliation.
                 db.execute("UPDATE tasks SET state = 'paused' WHERE state = 'failed'")
                 db.commit()
-            ((task_id, state, dest),) = db.execute(
-                "SELECT id, state, destination FROM tasks"
+            ((task_id, state, dest, staging),) = db.execute(
+                "SELECT id, state, destination, staging_path FROM tasks"
             )
             assert state == stored and sha256_file(Path(dest)) == digest
+            # Legacy readers must see an inaccessible stage, not a missing
+            # one that lets them attempt completion and abort the entire scan.
+            with pytest.raises(ValueError, match="null"):
+                os.stat(staging)
             assert receipt["partial"] and not receipt["failed"]
             (item,) = receipt["completed"]
             (outcome,) = receipt["outcomes"]

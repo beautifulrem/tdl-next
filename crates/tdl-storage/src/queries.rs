@@ -9,7 +9,7 @@ use crate::models::{
     CachedPeerRecord, DcEndpointRecord, NamespaceRecord, TransferHistoryEntry, i64_to_u64,
     peer_kind_from_str, transfer_kind_from_str, transfer_state_from_str,
 };
-use crate::path_codec::decode_path;
+use crate::path_codec::{CHECKED_STAGING, decode_path};
 
 fn collect_rows<T>(
     stmt: &mut rusqlite::Statement<'_>,
@@ -371,7 +371,7 @@ fn parse_task_row(r: &Row<'_>) -> Result<TransferTask, StorageError> {
             .transpose()?,
         staging_path: r
             .get::<_, Option<String>>(7)?
-            .map(|value| decode_path(&value))
+            .map(|value| decode_path(value.strip_prefix(CHECKED_STAGING).unwrap_or(&value)))
             .transpose()?,
         bitmap,
         created_at_ms: r.get(8)?,

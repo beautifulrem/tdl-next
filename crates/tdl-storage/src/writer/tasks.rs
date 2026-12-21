@@ -4,7 +4,7 @@ use tdl_core::{MediaDescriptor, Namespace, TransferId, TransferKind, TransferSta
 use super::{SeqGuard, WriterConfig, require_one_row};
 use crate::error::StorageError;
 use crate::models::{TaskClaimOutcome, TaskClaimPrecondition, TaskClaimSpec, u64_to_i64};
-use crate::path_codec::encode_path;
+use crate::path_codec::{CHECKED_STAGING, encode_path};
 use crate::queries::load_task_row;
 
 pub(super) fn task_exists(conn: &Connection, id: TransferId) -> Result<bool, StorageError> {
@@ -293,6 +293,13 @@ pub(crate) fn claim_task_running_tx(
 
     match spec.metadata_update {
         Some((key, Some(value))) => {
+            if claimed.kind == TransferKind::Download && value == TaskClaimSpec::CHECKED_DOWNLOAD {
+                tx.execute(
+                    "UPDATE tasks SET staging_path = ?1 || staging_path WHERE id = ?2",
+                    params![CHECKED_STAGING, claimed.id.to_string()],
+                )
+                .and_then(require_one_row)?;
+            }
             super::session::upsert_app_metadata_in_tx(&tx, &key, &value, spec.now_ms)?;
         }
         Some((key, None)) => super::delete_app_metadata_tx(&tx, &key)?,
