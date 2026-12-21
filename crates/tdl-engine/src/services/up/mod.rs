@@ -233,7 +233,6 @@ async fn take_recorded(
     ctx: &mut UploadBatchCtx<'_>,
     items: &mut Vec<PreparedUploadItem>,
     group: bool,
-    pending: &mut HashMap<PathBuf, String>,
     cancel: &CancelToken,
 ) -> Result<Vec<Vec<PreparedUploadItem>>, EngineError> {
     let original = items.iter().any(|i| i.cleanup_pending);
@@ -241,6 +240,7 @@ async fn take_recorded(
     for batch in group_upload_batches(std::mem::take(items), group) {
         let prior = plan_batch(engine, ctx, batch, BatchMode::Preview, cancel).await?;
         if let Some(receipt) = prior.receipt {
+            let pending = &mut ctx.delivery.pending_batches;
             let key = prior.files.iter().find_map(|i| pending.get(&i.file.path));
             if key.is_some_and(|k| *k != prior.idem_key) {
                 return Err(plan::incomplete_delivery());
@@ -249,8 +249,8 @@ async fn take_recorded(
             // overlapping album could hide that turn, so keep its cutoff.
             let single = !ctx.group && receipt.standalone;
             let independent = original && single && !prior.files[0].receipt_required;
-            if !receipt.completed && key.is_none() && !independent {
-                if original {
+            if !receipt.completed && key.is_none() {
+                if original && !independent {
                     // Only earlier, independent batches may run. Don't send a
                     // fragment of the album that would include this member.
                     ctx.delivery.unconfirmed_from.get_or_insert_with(|| {
@@ -259,7 +259,7 @@ async fn take_recorded(
                         }
                         discover::pending_group_start(items, &recorded, &prior.files[0], ctx.group)
                     });
-                } else if group {
+                } else if group || single {
                     pending.extend(
                         prior
                             .files
@@ -285,8 +285,7 @@ async fn group_remaining(
     // Filtering held files can shift every album boundary. Check both complete
     // layouts before a later single-file receipt can split either album.
     let held: Vec<_> = items.extract_if(.., |i| i.cleanup_pending).collect();
-    let mut pending = HashMap::new();
-    let mut delivered = take_recorded(engine, ctx, &mut items, true, &mut pending, cancel).await?;
+    let mut delivered = take_recorded(engine, ctx, &mut items, true, cancel).await?;
     for item in delivered.iter_mut().flatten() {
         item.receipt_required = true;
     }
@@ -294,7 +293,7 @@ async fn group_remaining(
     items.extend(held);
     items.extend(delivered.iter().flatten().cloned());
     items.sort_by(|a, b| a.file.path.cmp(&b.file.path));
-    let original = take_recorded(engine, ctx, &mut items, true, &mut pending, cancel).await?;
+    let original = take_recorded(engine, ctx, &mut items, true, cancel).await?;
     // Prefer the original layout if it accounts for every filtered delivery.
     // Each source then has one complete receipt for removal.
     if items.iter().all(|i| !i.receipt_required) {
@@ -333,9 +332,9 @@ async fn group_remaining(
         .skipped
         .extend(items.extract_if(.., |i| i.cleanup_pending));
     // A previous retry may have grouped the files left after individual sends.
-    batches.extend(take_recorded(engine, ctx, &mut items, false, &mut pending, cancel).await?);
+    batches.extend(take_recorded(engine, ctx, &mut items, false, cancel).await?);
     if !ctx.group {
-        batches.extend(take_recorded(engine, ctx, &mut items, true, &mut pending, cancel).await?);
+        batches.extend(take_recorded(engine, ctx, &mut items, true, cancel).await?);
     }
     for item in batches.iter_mut().flatten() {
         item.receipt_required = true;

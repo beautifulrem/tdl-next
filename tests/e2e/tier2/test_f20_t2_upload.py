@@ -806,6 +806,31 @@ def test_ungrouped_retry_waits_for_a_provisional_receipt(
         assert len(cluster.state.sent_media) == 2 + earlier
 
 
+def test_ungrouped_retry_can_send_after_a_provisional_receipt_is_rolled_back(
+    runner: TdlRunner,
+) -> None:
+    with authenticated_cluster(runner) as (cluster, env):
+        _, _, _, held = _interrupt_album(runner, env, "album")
+        write_media_file(held.with_name("c.bin"), 4096, seed=43)
+        args = ["up", "-p", "album", "--json"]
+        cluster.clear_audit()
+        cluster.faults.inject_flood_wait("messages.sendMedia", seconds=2, times=1)
+        cluster.faults.add_rule(
+            FaultRule(
+                rpc_name="messages.sendMedia",
+                error_code=403,
+                error_message="CHAT_WRITE_FORBIDDEN",
+            )
+        )
+        first = runner.spawn(args, env=env)
+        assert wait_for_cluster_rpc(cluster, "messages.sendMedia")
+        retry = runner.run(args, env=env)
+        assert "CHAT_WRITE_FORBIDDEN" in runner.collect(first).assert_exit(5).stderr
+        summary = retry.assert_ok().json()
+        assert [i["source_path"] for i in summary["uploaded"]] == ["album/c.bin"]
+        assert summary["skipped_idempotent"] == 1 and len(cluster.state.sent_media) == 2
+
+
 def test_album_reads_cleanup_left_by_a_concurrent_upload(runner: TdlRunner) -> None:
     with authenticated_cluster(runner) as (cluster, env):
         root = runner.sandbox.workdir

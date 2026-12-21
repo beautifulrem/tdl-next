@@ -28,6 +28,8 @@ pub(super) struct DeliveryScope {
     pub(super) skipped: Vec<PreparedUploadItem>,
     // Ordinary journals have no destination. Check them at batch admission.
     pub(super) unresolved: HashMap<PathBuf, Vec<FileIdentity>>,
+    // Pending deliveries must not be hidden by another batch layout.
+    pub(super) pending_batches: HashMap<PathBuf, String>,
     // A pending original album can overlap a different filtered batch.
     pub(super) unconfirmed_from: Option<PathBuf>,
 }
@@ -49,6 +51,7 @@ impl DeliveryScope {
             destination,
             skipped: Vec::new(),
             unresolved: HashMap::new(),
+            pending_batches: HashMap::new(),
             unconfirmed_from: None,
         }
     }

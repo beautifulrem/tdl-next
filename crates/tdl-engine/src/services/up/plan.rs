@@ -487,7 +487,7 @@ pub(super) async fn take_previous_albums(
 pub(super) async fn plan_batch(
     engine: &EngineHandle,
     ctx: &UploadBatchCtx<'_>,
-    batch: Vec<PreparedUploadItem>,
+    mut batch: Vec<PreparedUploadItem>,
     mode: BatchMode,
     cancel: &CancelToken,
 ) -> Result<PlannedBatch, EngineError> {
@@ -511,6 +511,18 @@ pub(super) async fn plan_batch(
         None
     };
     let receipts = read_receipts(engine, ctx, &idem_key, &batch).await?;
+    // A concurrent sender rolls back a provisional receipt on definite
+    // rejection. Only the same single can become fresh under its own lock.
+    let absent = receipts.iter().all(Option::is_none);
+    if mode == BatchMode::Execute
+        && !ctx.group
+        && absent
+        && let [item] = batch.as_mut_slice()
+        && !item.cleanup_pending
+        && ctx.delivery.pending_batches.get(&item.file.path) == Some(&idem_key)
+    {
+        item.receipt_required = false;
+    }
     // Regrouping probes candidate albums before execution. Only the actual
     // batch should stop an ordinary upload on a matching unresolved journal.
     let pending = &ctx.delivery.unresolved;
@@ -519,20 +531,19 @@ pub(super) async fn plan_batch(
         && batch
             .iter()
             .any(|i| pending.contains_key(&i.file.canon_path));
-    let batch =
-        if mode == BatchMode::Preview && !check_cleanup && receipts.iter().all(Option::is_none) {
-            batch
-        } else {
-            let part_size = matches!(mode, BatchMode::Execute | BatchMode::Preflight)
-                .then_some(engine.config().app.part_size);
-            fingerprint_batch(
-                batch,
-                part_size,
-                ctx.remove && mode.checked(),
-                cancel.clone(),
-            )
-            .await?
-        };
+    let batch = if mode == BatchMode::Preview && !check_cleanup && absent {
+        batch
+    } else {
+        let part_size = matches!(mode, BatchMode::Execute | BatchMode::Preflight)
+            .then_some(engine.config().app.part_size);
+        fingerprint_batch(
+            batch,
+            part_size,
+            ctx.remove && mode.checked(),
+            cancel.clone(),
+        )
+        .await?
+    };
     if check_cleanup
         && batch.iter().any(|i| {
             pending
