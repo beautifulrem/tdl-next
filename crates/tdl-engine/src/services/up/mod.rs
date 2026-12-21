@@ -194,7 +194,7 @@ pub(crate) async fn submit_upload(
             ));
         }
         if !opts.restart {
-            delivery.mark_delivered(&mut items, pending, &token)?;
+            delivery.mark_delivered(&mut items, pending, mode, &token)?;
         }
         Ok::<_, EngineError>((items, delivery))
     })
@@ -362,7 +362,10 @@ async fn run_batches(
     expected: Option<TransferPlan>,
     cancel: &CancelToken,
 ) -> Result<UploadSummary, EngineError> {
-    let regroup = items.iter().any(|item| item.cleanup_pending);
+    let unresolved = &batch_ctx.delivery.unresolved;
+    let regroup = items
+        .iter()
+        .any(|item| item.cleanup_pending || unresolved.contains_key(&item.file.canon_path));
     // A held member still needs its thumbnail even if it leaves the batch.
     let mut thumbs = if batch_ctx.remove {
         ThumbRefs::from_items(&items)

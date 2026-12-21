@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use tdl_core::TransferId;
 use tdl_storage::{decode_path, encode_path};
 
+use super::BatchMode;
 use super::discover::{PreparedUploadItem, UploadFile};
 use crate::CancelToken;
 use crate::engine::EngineHandle;
@@ -27,7 +28,7 @@ pub(super) struct DeliveryScope {
     pub(super) destination: String,
     caption_id: String,
     pub(super) skipped: Vec<PreparedUploadItem>,
-    // Journals without a complete delivery scope must be checked at batch admission.
+    // Check incomplete journals and unreadable sources again at batch admission.
     pub(super) unresolved: HashMap<PathBuf, Vec<FileIdentity>>,
     // Pending deliveries must not be hidden by another batch layout.
     pub(super) pending_batches: HashMap<PathBuf, String>,
@@ -63,6 +64,7 @@ impl DeliveryScope {
         &mut self,
         items: &mut [PreparedUploadItem],
         entries: Vec<PendingSource>,
+        mode: BatchMode,
         cancel: &CancelToken,
     ) -> Result<(), EngineError> {
         let mut pending = HashMap::<_, Vec<_>>::new();
@@ -85,17 +87,29 @@ impl DeliveryScope {
             return Ok(());
         }
         for item in items {
-            if let Some(records) = pending.get(&item.file.canon_path) {
-                item.fingerprint(cancel, None, false)?;
-                // A sent sidecar may already be gone after shared --rm.
-                // Never suppress a new or modified thumbnail.
-                let thumb = item.thumb_digest();
-                item.cleanup_pending = records.iter().any(|r| {
-                    r.photo == item.kind.is_photo()
-                        && r.identity == item.file.identity
-                        && (thumb.is_none() || r.thumb_digest == thumb)
-                });
+            let Some(records) = pending.get(&item.file.canon_path) else {
+                continue;
+            };
+            if let Err(err) = item.fingerprint(cancel, None, false) {
+                if mode != BatchMode::Execute || err.is_canceled() {
+                    return Err(err);
+                }
+                // Let earlier batches proceed. A transient read failure
+                // must not make this delivery eligible for a second send.
+                self.unresolved
+                    .entry(item.file.canon_path.clone())
+                    .or_default()
+                    .extend(records.iter().map(|r| r.identity));
+                continue;
             }
+            // A sent sidecar may already be gone after shared --rm.
+            // Never suppress a new or modified thumbnail.
+            let thumb = item.thumb_digest();
+            item.cleanup_pending = records.iter().any(|r| {
+                r.photo == item.kind.is_photo()
+                    && r.identity == item.file.identity
+                    && (thumb.is_none() || r.thumb_digest == thumb)
+            });
         }
         Ok(())
     }
