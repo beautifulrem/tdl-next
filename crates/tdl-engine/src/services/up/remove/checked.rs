@@ -2,8 +2,7 @@
 
 use super::{
     CheckedRemoval, JOURNAL_PREFIX, Journal, Recovery, RemovalOutcome, acquire_lock,
-    entry_metadata, occupied_source, recovery_action, remove_quarantined, restore_into,
-    verified_parent,
+    entry_metadata, occupied_source, private_entry, recovery_action, restore_into, verified_parent,
 };
 use crate::services::file_identity::FileIdentity;
 use crate::services::plan::fingerprint;
@@ -51,6 +50,16 @@ fn mount_id(path: &Path) -> Result<u64, EngineError> {
     Ok(std::fs::symlink_metadata(path)?.dev())
 }
 
+#[cfg(unix)]
+pub(super) fn same_mount(source: &Path, root: &Path) -> Result<bool, EngineError> {
+    Ok(mount_id(source)? == mount_id(root)?)
+}
+
+#[cfg(windows)]
+pub(super) fn same_mount(source: &Path, root: &Path) -> Result<bool, EngineError> {
+    Ok(std::fs::canonicalize(source)?.components().next() == root.components().next())
+}
+
 /// Check every planned move before sending the first batch. The rename itself
 /// remains authoritative if a mount changes or a filesystem refuses the move.
 #[cfg(any(unix, windows))]
@@ -66,17 +75,11 @@ pub(in crate::services::up) async fn check_volume(
     let cancel = cancel.clone();
     tokio::task::spawn_blocking(move || {
         let root = private_dir(&dir)?;
-        #[cfg(unix)]
-        let mount = mount_id(&root)?;
         for path in paths {
             if cancel.is_cancelled() {
                 return Err(EngineError::Canceled);
             }
-            #[cfg(unix)]
-            let same = mount_id(&path)? == mount;
-            #[cfg(windows)]
-            let same = std::fs::canonicalize(&path)?.components().next() == root.components().next();
-            if !same {
+            if !same_mount(&path, &root)? {
                 return Err(EngineError::UnsafePath(format!(
                     "checked --rm requires '{}' and the private data directory on the same filesystem mount. Preview again without --rm",
                     path.display()
@@ -168,7 +171,7 @@ impl Journal {
                 restore_into(&verified_parent(&source, parent)?, &quarantine, &source)?;
                 return Err(removal_changed(&source));
             }
-            remove_quarantined(&quarantine)
+            private_entry(&quarantine)?.remove()
         })
         .await
         .map_err(|e| EngineError::Io(e.to_string()))?
@@ -369,7 +372,7 @@ impl Entry {
         let removed = self.removal();
         let result = current.apply(
             &self.source,
-            &self.quarantine,
+            &private_entry(&self.quarantine)?,
             &self.journal.identity,
             Some(CheckedRemoval {
                 cancel: cancel.clone(),

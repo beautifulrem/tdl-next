@@ -10,7 +10,7 @@ use tdl_storage::{decode_path, encode_path};
 
 use super::discover::{PreparedUploadItem, UploadFile};
 use crate::CancelToken;
-use crate::disk::{move_file_checked, rename_noreplace};
+use crate::disk::move_file_checked;
 use crate::engine::EngineHandle;
 use crate::error::EngineError;
 use crate::services::file_identity::{FileIdentity, OsIdentity};
@@ -177,7 +177,10 @@ pub(super) async fn pending_sources(
             let journal = Journal::parse(&key, &raw)?;
             let source = decode_path(&journal.source)?;
             let identity = journal.identity;
-            let quarantine = recover.then(|| decode_path(&journal.quarantine));
+            let quarantine = recover.then(|| {
+                let path = &journal.quarantine;
+                decode_path(path.strip_prefix(PRIVATE_QUARANTINE).unwrap_or(path))
+            });
             if identity.sha256.is_some() {
                 candidate = Some((source.clone(), journal));
             }
@@ -185,11 +188,13 @@ pub(super) async fn pending_sources(
                 return Ok(());
             };
             let quarantine = quarantine?;
-            tokio::task::spawn_blocking(move || recover_entry(&source, &quarantine, &identity))
-                .await
-                .map_err(|e| {
-                    EngineError::Io(format!("upload removal recovery task panicked: {e}"))
-                })?
+            let data = engine.config().app.data_dir.clone();
+            tokio::task::spawn_blocking(move || {
+                let private = checked::private_dir(&data)?;
+                recover_ordinary(&source, &quarantine, &private, &identity)
+            })
+            .await
+            .map_err(|e| EngineError::Io(format!("upload removal recovery task panicked: {e}")))?
         }
         .await;
         match recovered {
@@ -226,28 +231,31 @@ pub(super) async fn remove_batch(
     // finish journaling the whole batch before removing any of its members.
     let _lock = acquire_lock(engine, cancel).await?;
     let prefix = ctx.removal_prefix;
-    // Move checked sources into the private database directory before the
-    // last fingerprint and unlink. Input-directory writers cannot swap that name.
-    let private = prefix
-        .map(|_| checked::private_dir(&engine.config().app.data_dir))
-        .transpose()?;
+    let private = checked::private_dir(&engine.config().app.data_dir)?;
     let mut entries = Vec::with_capacity(files.len());
     let mut pending = Vec::with_capacity(files.len());
     for Removal { file, thumb_digest } in files {
         let id = TransferId::new();
-        let parent = private
-            .as_deref()
-            .unwrap_or_else(|| file.canon_path.parent().expect("canonical source"));
-        let quarantine = quarantine_path(parent, id);
+        let local =
+            prefix.is_none() && !checked::same_mount(&file.canon_path, &private).unwrap_or(false);
+        let quarantine = if local {
+            let parent = file.canon_path.parent().expect("canonical source");
+            local_stage(&quarantine_path(parent, id))
+        } else {
+            quarantine_path(&private, id)
+        };
         let journal = Journal {
             source: encode_path(&file.canon_path),
             source_parent: file.removal_parent,
             display_path: prefix.map(|_| file.path.display().to_string()),
             destination: prefix.map(|_| ctx.delivery.destination.clone()),
             thumb_digest: prefix.and(thumb_digest),
-            quarantine: match prefix {
-                Some(_) => format!("{PRIVATE_QUARANTINE}{}", encode_path(&quarantine)),
-                None => encode_path(&quarantine),
+            // Older clients mistake a not-yet-created local directory for
+            // an already removed source and can resend the rest of an album.
+            quarantine: if local || prefix.is_some() {
+                format!("{PRIVATE_QUARANTINE}{}", encode_path(&quarantine))
+            } else {
+                encode_path(&quarantine)
             },
             identity: file.identity,
             verified: false,
@@ -270,9 +278,12 @@ pub(super) async fn remove_batch(
             cancel: cancel.clone(),
             parent: journal.source_parent,
         });
+        let private = private.clone();
         let (result, quarantine) = tokio::task::spawn_blocking(move || {
-            execute_removal(&source, &quarantine, &identity, checked)
-                .map(|result| (result, quarantine))
+            let result = with_staging(&quarantine, &private, |stage| {
+                execute_removal(&source, stage, &identity, checked)
+            })?;
+            Ok::<_, EngineError>((result, quarantine))
         })
         .await
         .map_err(|e| EngineError::Io(format!("upload source removal task panicked: {e}")))??;
@@ -345,7 +356,7 @@ struct CheckedRemoval {
 
 fn execute_removal(
     source: &Path,
-    quarantine: &Path,
+    stage: &StagedEntry<'_>,
     identity: &FileIdentity,
     checked: Option<CheckedRemoval>,
 ) -> Result<RemovalOutcome, EngineError> {
@@ -361,7 +372,7 @@ fn execute_removal(
     } else {
         None
     };
-    match rename_source(source, quarantine, parent.as_ref()) {
+    match rename_source(source, stage, parent) {
         Ok(()) => {}
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             if checked.is_some() {
@@ -376,6 +387,7 @@ fn execute_removal(
             ));
         }
     }
+    let quarantine = stage.path;
     let metadata = std::fs::symlink_metadata(quarantine)
         .map_err(|e| EngineError::from_io_with_path(quarantine.display().to_string(), e));
     if let Some(check) = checked {
@@ -386,7 +398,7 @@ fn execute_removal(
         if !meta.is_file() || !identity.matches(quarantine, &meta, None)? {
             return Ok(RemovalOutcome::Restored);
         }
-        remove_ordinary_file(quarantine, identity)?;
+        stage.remove_ordinary(identity)?;
         Ok(RemovalOutcome::Removed)
     };
     let outcome = remove().map_err(|err| restore_after_error(source, quarantine, err))?;
@@ -407,20 +419,35 @@ fn restore_after_error(source: &Path, quarantine: &Path, err: EngineError) -> En
     }
 }
 
-// Ordinary cleanup stages in the source directory. Check the name again
-// after hashing the open file, including when resuming an older journal.
-fn remove_ordinary_file(path: &Path, identity: &FileIdentity) -> Result<(), EngineError> {
-    if !identity.same_file(path, &std::fs::symlink_metadata(path)?) {
-        return Err(checked::changed_quarantine(path));
-    }
-    remove_quarantined(path)
+// Rename, recheck and unlink through the same private directory handle.
+struct StagedEntry<'a> {
+    path: &'a Path,
+    dir: Dir,
 }
 
-fn remove_quarantined(path: &Path) -> Result<(), EngineError> {
-    #[cfg(windows)]
-    clear_windows_readonly(path)?;
-    std::fs::remove_file(path)
-        .map_err(|e| EngineError::from_io_with_path(path.display().to_string(), e))
+impl StagedEntry<'_> {
+    fn name(&self) -> &std::ffi::OsStr {
+        self.path.file_name().expect("quarantine name")
+    }
+
+    fn remove_ordinary(&self, identity: &FileIdentity) -> Result<(), EngineError> {
+        #[cfg(unix)]
+        let same = identity.same_entry(&self.dir.symlink_metadata(self.name())?);
+        #[cfg(windows)]
+        let same = identity.same_file(self.path, &std::fs::symlink_metadata(self.path)?);
+        if !same {
+            return Err(checked::changed_quarantine(self.path));
+        }
+        self.remove()
+    }
+
+    fn remove(&self) -> Result<(), EngineError> {
+        #[cfg(windows)]
+        clear_windows_readonly(self.path)?;
+        self.dir
+            .remove_file(self.name())
+            .map_err(|e| EngineError::from_io_with_path(self.path.display().to_string(), e))
+    }
 }
 
 fn recovery_action(
@@ -520,7 +547,7 @@ impl Recovery {
     fn apply(
         self,
         source: &Path,
-        quarantine: &Path,
+        stage: &StagedEntry<'_>,
         identity: &FileIdentity,
         checked: Option<CheckedRemoval>,
     ) -> Result<RemovalOutcome, EngineError> {
@@ -530,27 +557,27 @@ impl Recovery {
                 if linked {
                     // The original name already points at the restored file.
                     // Unlink only the private alias, without changing permissions.
-                    std::fs::remove_file(quarantine)?;
+                    stage.dir.remove_file(stage.name())?;
                 }
                 Ok(RemovalOutcome::Restored)
             }
             Self::Quarantined if checked.is_some() => Ok(RemovalOutcome::Staged { restore: None }),
-            Self::Quarantined => {
-                remove_ordinary_file(quarantine, identity).map(|()| RemovalOutcome::Removed)
-            }
+            Self::Quarantined => stage
+                .remove_ordinary(identity)
+                .map(|()| RemovalOutcome::Removed),
             Self::Restore(_) => {
-                restore_source(quarantine, source).map(|()| RemovalOutcome::Restored)
+                restore_source(stage.path, source).map(|()| RemovalOutcome::Restored)
             }
-            Self::BlockedRestore => Err(occupied_source(source, quarantine)),
+            Self::BlockedRestore => Err(occupied_source(source, stage.path)),
             Self::Source {
                 placeholder,
                 matched,
             } => {
                 if placeholder {
-                    remove_quarantined(quarantine)?;
+                    stage.remove()?;
                 }
                 if matched {
-                    execute_removal(source, quarantine, identity, checked)
+                    execute_removal(source, stage, identity, checked)
                 } else {
                     Ok(RemovalOutcome::Missing)
                 }
@@ -559,14 +586,45 @@ impl Recovery {
     }
 }
 
-fn recover_entry(
+fn ordinary_stage(source: &Path, recorded: &Path, private: &Path) -> Result<PathBuf, EngineError> {
+    let name = recorded
+        .file_name()
+        .ok_or_else(|| checked::changed_quarantine(recorded))?;
+    if recorded.parent() == Some(private) {
+        return Ok(recorded.to_owned());
+    }
+    let adjacent = source.with_file_name(name);
+    let local = local_stage(&adjacent);
+    if recorded != adjacent && recorded != local {
+        return Err(checked::changed_quarantine(recorded));
+    }
+    Ok(local)
+}
+
+fn recover_ordinary(
     source: &Path,
-    quarantine: &Path,
+    recorded: &Path,
+    private: &Path,
     identity: &FileIdentity,
 ) -> Result<(), EngineError> {
-    recovery_action(source, quarantine, identity, None)?
-        .apply(source, quarantine, identity, None)?;
-    Ok(())
+    // Older journals named an entry directly beside the source. Move it
+    // before unlinking and reuse the same private name after a second crash.
+    let staged = ordinary_stage(source, recorded, private)?;
+    with_staging(&staged, private, |stage| {
+        if staged != recorded && entry_metadata(recorded)?.is_some() {
+            if entry_metadata(&staged)?.is_some() {
+                return Err(checked::changed_quarantine(recorded));
+            }
+            match recovery_action(source, recorded, identity, None)? {
+                Recovery::Restore(_) => return restore_source(recorded, source),
+                Recovery::BlockedRestore => return Err(occupied_source(source, recorded)),
+                _ => rename_source(recorded, stage, None)?,
+            }
+        }
+        recovery_action(source, &staged, identity, None)?
+            .apply(source, stage, identity, None)
+            .map(drop)
+    })
 }
 
 #[cfg(windows)]
@@ -596,45 +654,88 @@ fn quarantine_path(parent: &Path, id: TransferId) -> PathBuf {
     parent.join(format!(".tdln-rm-{}.tmp", id.as_uuid().simple()))
 }
 
-fn private_entry(path: &Path) -> std::io::Result<(Dir, &std::ffi::OsStr)> {
+fn local_stage(path: &Path) -> PathBuf {
+    path.with_extension("stage")
+        .join(path.file_name().expect("quarantine name"))
+}
+
+fn with_staging<T>(
+    path: &Path,
+    private: &Path,
+    run: impl FnOnce(&StagedEntry<'_>) -> Result<T, EngineError>,
+) -> Result<T, EngineError> {
+    if path.parent() == Some(private) {
+        return run(&private_entry(path)?);
+    }
+    let parent = path.parent().expect("local staging directory");
+    let builder = &mut std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(builder, 0o700);
+    if let Err(err) = builder.create(parent)
+        && err.kind() != std::io::ErrorKind::AlreadyExists
+    {
+        return Err(err.into());
+    }
+    // Never follow links or change permissions on a pre-existing directory.
+    let dir = restore_parent(path)?;
+    #[cfg(unix)]
+    {
+        use cap_std::fs::MetadataExt as _;
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = dir.dir_metadata()?;
+        if meta.mode() & 0o077 != 0 || meta.uid() != private.metadata()?.uid() {
+            return Err(checked::changed_quarantine(path));
+        }
+    }
+    let pinned = OsIdentity::directory(&dir)?;
+    let result = run(&StagedEntry { path, dir });
+    // A pending file must survive for the next recovery attempt.
+    if verified_parent(path, Some(pinned)).is_ok() {
+        let _ = std::fs::remove_dir(parent);
+    }
+    result
+}
+
+fn private_entry(path: &Path) -> std::io::Result<StagedEntry<'_>> {
     let dir = Dir::open_ambient_dir(
         path.parent().expect("quarantine path"),
         cap_std::ambient_authority(),
     )?;
-    Ok((dir, path.file_name().expect("quarantine name")))
+    Ok(StagedEntry { path, dir })
 }
 
-fn rename_source(source: &Path, quarantine: &Path, parent: Option<&Dir>) -> std::io::Result<()> {
+fn rename_source(
+    source: &Path,
+    stage: &StagedEntry<'_>,
+    parent: Option<Dir>,
+) -> std::io::Result<()> {
     let name = source.file_name().expect("canonical source");
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let result = match parent {
-        Some(dir) => {
-            crate::disk::rename_noreplace_at(dir, Path::new(name), rustix::fs::CWD, quarantine)
-        }
-        None => rename_noreplace(source, quarantine),
+    let staged = stage.name();
+    let private = &stage.dir;
+    let parent = match parent {
+        Some(parent) => parent,
+        None => private_entry(source)?.dir,
     };
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let result =
+        crate::disk::rename_noreplace_at(&parent, Path::new(name), private, Path::new(staged));
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let result = rename_noreplace(source, quarantine);
+    let result = crate::disk::rename_noreplace(source, stage.path);
     match result {
         Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
             // Reserve the fallback name only after the journal is durable.
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(quarantine)?;
-            let moved = match parent {
-                Some(dir) => private_entry(quarantine)
-                    .and_then(|(private, staged)| dir.rename(name, &private, staged)),
-                None => std::fs::rename(source, quarantine),
-            };
-            if let Err(err) = moved {
-                if let Err(cleanup) = std::fs::remove_file(quarantine)
+            private.open_with(
+                staged,
+                cap_std::fs::OpenOptions::new().write(true).create_new(true),
+            )?;
+            if let Err(err) = parent.rename(name, private, staged) {
+                if let Err(cleanup) = private.remove_file(staged)
                     && cleanup.kind() != std::io::ErrorKind::NotFound
                 {
                     // Keep the journal even when the source itself was already missing.
                     return Err(std::io::Error::other(format!(
                         "{err}; removing reserved placeholder '{}' also failed: {cleanup}",
-                        quarantine.display()
+                        stage.path.display()
                     )));
                 }
                 return Err(err);
@@ -694,9 +795,9 @@ fn restore_into(parent: &Dir, quarantine: &Path, source: &Path) -> Result<(), En
     if !std::fs::symlink_metadata(quarantine)?.is_file() {
         return Err(checked::changed_quarantine(quarantine));
     }
-    let (private, staged) = private_entry(quarantine)?;
-    private.hard_link(staged, parent, name)?;
-    private.remove_file(staged)?;
+    let stage = private_entry(quarantine)?;
+    stage.dir.hard_link(stage.name(), parent, name)?;
+    stage.dir.remove_file(stage.name())?;
     check_parent()
 }
 
@@ -737,11 +838,26 @@ mod tests {
         file
     }
 
+    fn recover_entry(
+        source: &Path,
+        path: &Path,
+        identity: &FileIdentity,
+    ) -> Result<(), EngineError> {
+        recover_ordinary(source, path, path.parent().expect("parent"), identity)
+    }
+
+    fn stage(path: &Path) -> StagedEntry<'_> {
+        private_entry(path).expect("open staging directory")
+    }
+
     #[test]
     fn recursive_upload_ignores_the_actual_quarantine_path() {
         let dir = tempfile::tempdir().expect("tempdir");
         let quarantine = quarantine_path(dir.path(), TransferId::new());
         std::fs::write(&quarantine, b"pending removal").expect("write");
+        let local = local_stage(&quarantine);
+        std::fs::create_dir_all(&local).expect("staged directory");
+        std::fs::write(local.join("child"), b"keep").expect("child");
         let ordinary = dir.path().join("regular.tmp");
         std::fs::write(&ordinary, b"ordinary").expect("write");
         let files = collect_upload_files(&[dir.path().to_owned()], &ExtensionFilter::All)
@@ -749,6 +865,36 @@ mod tests {
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].path, ordinary);
         assert_eq!(discover(&quarantine).path, quarantine);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ordinary_removal_uses_the_original_private_directory() {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().canonicalize().expect("root");
+        let source = root.join("source.bin");
+        let local = local_stage(&quarantine_path(&root, TransferId::new()));
+        let parent = local.parent().expect("local directory");
+        std::fs::write(&source, b"original").expect("write");
+        let file = discover(&source);
+        with_staging(&local, &root, |stage| {
+            assert_eq!(parent.metadata()?.mode() & 0o077, 0);
+            rename_source(&source, stage, None)?;
+            let action = recovery_action(&source, &local, &file.identity, None)?;
+            std::fs::rename(parent, root.join("moved"))?;
+            std::fs::create_dir(parent)?;
+            std::fs::write(&local, b"keep")?;
+            action.apply(&source, stage, &file.identity, None)
+        })
+        .expect("finish removal in pinned directory");
+        assert_eq!(std::fs::read(&local).expect("replacement"), b"keep");
+        assert_eq!(
+            std::fs::read_dir(root.join("moved"))
+                .expect("moved")
+                .count(),
+            0
+        );
     }
 
     #[test]
@@ -776,7 +922,7 @@ mod tests {
         assert_eq!(
             action.apply(
                 &source,
-                &quarantine,
+                &stage(&quarantine),
                 &file.identity,
                 Some(CheckedRemoval {
                     cancel: token.clone(),
@@ -799,7 +945,7 @@ mod tests {
         );
         std::fs::rename(&quarantine, &source).expect("return source");
         assert_eq!(
-            execute_removal(&source, &quarantine, &file.identity, None).expect("remove"),
+            execute_removal(&source, &stage(&quarantine), &file.identity, None).expect("remove"),
             RemovalOutcome::Removed
         );
         assert!(!source.exists() && !quarantine.exists());
@@ -878,7 +1024,7 @@ mod tests {
         let file = discover(&source);
         std::fs::write(&source, b"replacement").expect("write replacement");
         assert_eq!(
-            execute_removal(&source, &quarantine, &file.identity, None).expect("restore"),
+            execute_removal(&source, &stage(&quarantine), &file.identity, None).expect("restore"),
             RemovalOutcome::Restored
         );
         assert_eq!(std::fs::read(&source).expect("read source"), b"replacement");
@@ -906,7 +1052,7 @@ mod tests {
             .set_times(saved)
             .expect("restore mtime");
         assert_eq!(
-            execute_removal(&source, &quarantine, &file.identity, None).expect("restore"),
+            execute_removal(&source, &stage(&quarantine), &file.identity, None).expect("restore"),
             RemovalOutcome::Restored
         );
         assert_eq!(std::fs::read(&source).expect("read source"), b"other");
@@ -1018,7 +1164,7 @@ mod tests {
         std::fs::write(&quarantine, b"keep").expect("replacement");
         assert!(
             action
-                .apply(&source, &quarantine, &file.identity, None)
+                .apply(&source, &stage(&quarantine), &file.identity, None)
                 .is_err()
         );
         assert_eq!(std::fs::read(&quarantine).expect("preserved"), b"keep");
@@ -1058,7 +1204,7 @@ mod tests {
         std::fs::set_permissions(&source, permissions).expect("set readonly");
         let file = discover(&source);
         assert_eq!(
-            execute_removal(&source, &quarantine, &file.identity, None).expect("remove"),
+            execute_removal(&source, &stage(&quarantine), &file.identity, None).expect("remove"),
             RemovalOutcome::Removed
         );
 

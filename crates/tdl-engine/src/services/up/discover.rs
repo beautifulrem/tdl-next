@@ -146,23 +146,14 @@ fn walk_upload_path_depth(
             path.display()
         )));
     }
+    // Only skip internal staging names during recursive traversal.
+    if depth > 0
+        && let Some(name) = path.file_name().and_then(|n| n.to_str())
+        && is_staging_entry(name, &meta)
+    {
+        return Ok(());
+    }
     if meta.is_file() {
-        // Internal staging artifacts (`.tdln.<id>.part`, `.tdln-rm-<id>.tmp`) are skipped
-        // only during recursive traversal — an explicitly listed path is still uploaded.
-        if depth > 0
-            && let Some(name) = path.file_name().and_then(|n| n.to_str())
-            && let Some(id) = name
-                .strip_prefix(".tdln.")
-                .and_then(|n| n.strip_suffix(".part"))
-                .or_else(|| {
-                    name.strip_prefix(".tdln-rm-")
-                        .and_then(|n| n.strip_suffix(".tmp"))
-                })
-            && id.len() == 32
-            && id.bytes().all(|b| b.is_ascii_hexdigit())
-        {
-            return Ok(());
-        }
         out.push(path.to_path_buf());
         return Ok(());
     }
@@ -182,6 +173,23 @@ fn walk_upload_path_depth(
         "upload path '{}' is neither a file nor directory",
         path.display()
     )))
+}
+
+fn is_staging_entry(name: &str, meta: &std::fs::Metadata) -> bool {
+    let id = if meta.is_dir() {
+        name.strip_prefix(".tdln-rm-")
+            .and_then(|n| n.strip_suffix(".stage"))
+    } else if meta.is_file() {
+        name.strip_prefix(".tdln.")
+            .and_then(|n| n.strip_suffix(".part"))
+            .or_else(|| {
+                name.strip_prefix(".tdln-rm-")
+                    .and_then(|n| n.strip_suffix(".tmp"))
+            })
+    } else {
+        None
+    };
+    id.is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 fn find_and_validate_thumb(file_path: &Path) -> Result<Option<UploadFile>, EngineError> {

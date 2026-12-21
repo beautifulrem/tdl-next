@@ -73,6 +73,12 @@ impl FileIdentity {
         meta.is_file() && self.os.is_some() && self.os == Self::from_path(path, meta).os
     }
 
+    #[cfg(unix)]
+    pub(super) fn same_entry(&self, meta: &cap_std::fs::Metadata) -> bool {
+        use cap_std::fs::MetadataExt as _;
+        meta.is_file() && self.os == Some(OsIdentity::Pair((meta.dev(), meta.ino())))
+    }
+
     /// The upload receipt key predates content digests. Keep its field order
     /// stable so a retry can find confirmations written by earlier releases.
     pub(super) fn hash_metadata(&self, hasher: &mut Sha256) {

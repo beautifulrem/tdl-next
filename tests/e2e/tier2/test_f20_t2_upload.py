@@ -883,11 +883,16 @@ def test_partial_album_cleanup_cannot_resend_the_remaining_file(
             ]
             assert not first.exists() and second.exists()
             conn.execute("DROP TRIGGER interrupt_cleanup")
+            entries = conn.execute(
+                "SELECT value_json FROM app_metadata WHERE key GLOB 'upload_rm_recovery:*'"
+            )
+            journals = [json.loads(raw) for (raw,) in entries]
+            assert len(journals) == 2
+            assert all(
+                Path(row["quarantine"]).parent == db.resolve().parent
+                for row in journals
+            )
             if blocked:
-                entries = conn.execute(
-                    "SELECT value_json FROM app_metadata WHERE key GLOB 'upload_rm_recovery:*'"
-                )
-                journals = [json.loads(raw) for (raw,) in entries]
                 (journal,) = [
                     row for row in journals if Path(row["source"]).name == second.name
                 ]

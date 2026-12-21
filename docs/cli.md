@@ -185,14 +185,14 @@ For `--chat` and `--to`, a positive numeric ID must identify a single peer type.
 
 | Option | Description |
 |---|---|
-| `-p`, `--path <PATH>` | Local file or directory path(s), comma-separated or repeated. Recursive traversal skips internal staging artifacts (`.tdln.<id>.part`, `.tdln-rm-<id>.tmp`); naming them explicitly still uploads them. |
+| `-p`, `--path <PATH>` | Local file or directory path(s), comma-separated or repeated. Recursive traversal skips internal staging artifacts (`.tdln.<id>.part`, `.tdln-rm-<id>.tmp`, and `.tdln-rm-<id>.stage` directories). You can still name a file explicitly. |
 | `-c`, `--chat <CHAT>` | Target peer (`me`/`self`, `@username`, numeric ID, or URL; defaults to Saved Messages). |
 | `--topic <ID>` | Destination forum topic or thread ID (`>= 0`). Requires `--chat`. Since v0.2.0, `--topic 1` (General) and omitting `--topic` share an upload receipt. Older clients can use separate receipts. Check the chat before retrying across that version boundary. |
 | `-i`, `--include <EXT>` | Upload only matching extensions (conflicts with `--exclude`). |
 | `-e`, `--exclude <EXT>` | Skip matching extensions (conflicts with `--include`). |
 | `--photo` | Upload images as compressed photos rather than documents. |
 | `--group` | Batch uploads into albums of up to 10 items. |
-| `--rm` | Delete local sources only after confirmed delivery. Uploads hash sources with SHA-256, verify each part before sending, and recheck the file before deletion. A `.thumb` sidecar shared by several batches is deleted only when this run confirmed sending the same bytes. Older receipts still prevent duplicate sends, but neither receipts nor recovery journals without digests authorize deletion. Ordinary cleanup stages files next to their sources. Use it only when no other writer can replace these entries between verification and deletion. In a shared directory, use checked cleanup with private staging or omit `--rm`. Uploads interrupted before upgrading or changing part size may restart from zero. |
+| `--rm` | Delete local sources only after confirmed delivery. Uploads hash sources with SHA-256, verify each part before sending, and recheck the file before deletion. A `.thumb` sidecar shared by several batches is deleted only when this run confirmed sending the same bytes. Older receipts still prevent duplicate sends, but neither receipts nor recovery journals without digests authorize deletion. Ordinary cleanup stages files in the private data directory. On another mount it uses a private subdirectory beside the source. Keep those directories private. Omit `--rm` if other writers can change their contents. Uploads interrupted before upgrading or changing part size may restart from zero. |
 | `--restart` | Ignore cached upload resume state and re-upload from scratch. |
 | `--caption <TEXT>` | Literal caption string parsed as Telegram HTML. |
 | `--dry-run` | Preview planned upload batches without uploading, sending, or removing files. |
