@@ -154,15 +154,7 @@ impl Journal {
         let tagged = self.quarantine.strip_prefix(PRIVATE_QUARANTINE);
         let quarantine = decode_path(tagged.unwrap_or(&self.quarantine))?;
         let identity = self.identity;
-        let parent = source
-            .parent()
-            .ok_or_else(|| checked::removal_changed(&source))?;
-        // The unlink may have succeeded before the journal was cleared.
-        // Any migrated local staging name is below the same missing parent.
-        if entry_metadata(parent)?.is_none() && entry_metadata(&quarantine)?.is_none() {
-            return Ok(());
-        }
-        if quarantine.parent() == Some(parent) {
+        if quarantine.parent() == source.parent() {
             // Pin the directory before moving a legacy adjacent entry.
             if self.source_parent.is_none() {
                 self.source_parent = Some(OsIdentity::directory(&restore_parent(&source)?)?);
@@ -683,6 +675,15 @@ fn recover_ordinary(
     // Older journals named an entry directly beside the source. Move it
     // before unlinking and reuse the same private name after a second crash.
     let staged = ordinary_stage(source, recorded, private)?;
+    // Only the separate data directory stays in place when the source
+    // directory moves. Local and legacy staging names can move with it.
+    if recorded.parent() == Some(private)
+        && let Some(parent) = source.parent()
+        && entry_metadata(parent)?.is_none()
+        && entry_metadata(recorded)?.is_none()
+    {
+        return Ok(());
+    }
     let parent = verified_parent(source, expected_parent)?;
     with_staging(&staged, private, |stage| {
         if staged != recorded && entry_metadata(recorded)?.is_some() {

@@ -998,9 +998,9 @@ def test_checked_cleanup_requires_durable_verification_before_unlink(
         assert len(cluster.state.sent_media) == 1
 
 
-@pytest.mark.parametrize("staged_replacement", [False, True])
+@pytest.mark.parametrize("staging", ["missing", "private", "local", "adjacent"])
 def test_ordinary_recovery_waits_for_the_original_source_directory(
-    runner: TdlRunner, sandbox: Sandbox, staged_replacement: bool
+    runner: TdlRunner, sandbox: Sandbox, staging: str
 ) -> None:
     folder = sandbox.workdir / "original"
     source, _ = write_media_file(folder / "a.bin", 4096, seed=36)
@@ -1020,21 +1020,36 @@ def test_ordinary_recovery_waits_for_the_original_source_directory(
             "SELECT value_json FROM app_metadata WHERE key GLOB 'upload_rm_recovery:*'"
         )
         (raw,) = db.execute(query).fetchone()
-        staged = Path(json.loads(raw)["quarantine"])
+        journal = json.loads(raw)
+        staged = Path(journal["quarantine"])
         retry = ["up", "-p", str(other)]
-        if not staged_replacement:
+        if staging == "missing":
             folder.rmdir()
             runner.run(retry, env=env, check=True)
             assert not folder.exists() and not db.execute(query).fetchone()
             assert len(cluster.state.sent_media) == 2
             return
+        original = Path(journal["source"]).parent
+        if staging in {"local", "adjacent"}:
+            staged = original / staged.name
+            if staging == "local":
+                staged = staged.with_suffix(".stage") / staged.name
+                staged.parent.mkdir(mode=0o700)
+            prefix = "\0tdln-private-v1:" if staging == "local" else ""
+            journal["quarantine"] = prefix + str(staged)
+            db.execute(
+                "UPDATE app_metadata SET value_json = ? WHERE value_json = ?",
+                (json.dumps(journal), raw),
+            )
+            db.commit()
         staged.write_bytes(b"replacement")
         moved = folder.rename(folder.with_name("moved"))
+        live = staged if staging == "private" else moved / staged.relative_to(original)
         runner.run(retry, env=env, check=True)
         assert not folder.exists() and db.execute(query).fetchone()
         folder.mkdir()
         runner.run(retry, env=env, check=True)
-        assert not source.exists() and staged.read_bytes() == b"replacement"
+        assert not source.exists() and live.read_bytes() == b"replacement"
         assert db.execute(query).fetchone()
         folder.rmdir()
         moved.rename(folder)
