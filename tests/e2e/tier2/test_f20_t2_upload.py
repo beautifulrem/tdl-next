@@ -1430,12 +1430,12 @@ def test_uncertain_legacy_stage_does_not_block_an_independent_restore(
         ready, _ = _legacy_removal(runner, env, db, last)
         ready.write_bytes(b"replacement")
         args = ["up", "--rm", "--json"]
+        requested = first
         if blocker == "reservation":
             uncertain.touch()  # An old rename reservation cannot prove what was removed.
             args.extend(["-p", str(folder)])
         else:
             uncertain.write_bytes(b"keep")
-            args.extend(["-p", str(first), "-p", str(last)])
             if blocker == "occupied":
                 first.write_bytes(b"occupant")
             else:
@@ -1444,8 +1444,10 @@ def test_uncertain_legacy_stage_does_not_block_an_independent_restore(
                     first.parent.write_bytes(b"unrelated")
                 elif blocker == "redirected":
                     first.parent.symlink_to(moved, target_is_directory=True)
+                    requested = folder / ".." / folder.name / "old" / first.name
+            args.extend(["-p", str(requested), "-p", str(last)])
         preview = runner.run([*args, "--dry-run", "--plan"], env=env, check=True)
-        blocked = {str(uncertain): str(first)}
+        blocked = {str(uncertain): str(requested)}
         assert preview.json()["blocked_restorations"] == blocked
         plan = folder.parent / "approve.json"
         plan.write_text(preview.stdout)

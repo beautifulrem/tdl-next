@@ -15,7 +15,7 @@ use crate::services::up::{
 };
 use crate::{CancelToken, EngineError, EngineHandle};
 use std::collections::{BTreeMap, HashMap, HashSet, btree_map::Entry};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 impl Journal {
     pub(super) fn report_missing(
@@ -201,9 +201,22 @@ impl Inputs {
                 // Resolve only the existing directory prefix, never a leaf symlink.
                 named.insert(root.join(relative), path.clone());
             }
-            // A redirected parent can hide the path recorded before the move.
-            // Matching this name does not authorize access through the link.
-            named.entry(absolute).or_insert_with(|| path.clone());
+            // Also match the name recorded before a parent was redirected.
+            // A ".." after a symlink refers to the target's parent.
+            let mut recorded = PathBuf::new();
+            for part in absolute.components() {
+                match part {
+                    Component::ParentDir if recorded.is_symlink() => {
+                        recorded.push(part);
+                        recorded = recorded.canonicalize().unwrap_or(recorded);
+                    }
+                    Component::ParentDir if recorded.is_dir() => {
+                        recorded.pop();
+                    }
+                    _ => recorded.push(part),
+                }
+            }
+            named.entry(recorded).or_insert_with(|| path.clone());
         }
         let extensions = ExtensionFilter::new(&opts.include_exts, &opts.exclude_exts)?;
         // A filtered explicit path can still be selected through a directory.
