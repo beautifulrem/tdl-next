@@ -313,11 +313,23 @@ impl BoundedDiskWriter {
                 overwrite,
                 mtime_unix,
                 target,
-                cancel,
+                cancel: cancel.clone(),
                 reply,
             })
             .await;
-        self.close().await;
+        // Once published, only the best-effort directory sync remains.
+        // A slow sync must not consume the cancellation budget for recording
+        // completion. A failed or lost reply still requires a full close.
+        if result.is_ok()
+            && let Some(cancel) = cancel
+        {
+            tokio::select! {
+                () = self.tx.closed() => {}
+                () = cancel.cancelled() => {}
+            }
+        } else {
+            self.close().await;
+        }
         result
     }
 }
@@ -410,7 +422,11 @@ fn disk_writer_actor(
                     mtime_unix,
                     cancel.as_ref(),
                 );
+                let published = res.is_ok();
                 let _ = reply.send(res);
+                if published && let Some(parent) = paths.final_path.as_path().parent() {
+                    let _ = File::open(parent).and_then(|dir| dir.sync_all());
+                }
                 return;
             }
         }
@@ -597,13 +613,6 @@ fn finalize_file(
         _ => overwrite,
     };
     crate::disk::move_file_checked(part_p, final_p, overwrite, || paths.overwrite_disabled())?;
-
-    if let Some(parent) = final_p.parent()
-        && let Ok(dir) = File::open(parent)
-    {
-        let _ = dir.sync_all();
-    }
-
     Ok(final_p.to_path_buf())
 }
 

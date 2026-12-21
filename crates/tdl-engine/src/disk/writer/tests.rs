@@ -27,14 +27,17 @@ fn final_stream_header_distinguishes_empty_input_from_a_short_read() {
     );
 }
 
-#[tokio::test]
-async fn finalize_waits_for_writer_exit_even_when_the_reply_is_lost() {
+fn stalled_writer() -> (
+    BoundedDiskWriter,
+    oneshot::Receiver<DiskCmd>,
+    std::sync::mpsc::Sender<()>,
+) {
     let (tx, mut rx) = mpsc::channel(1);
-    let (dropped, reply_lost) = oneshot::channel();
+    let (sent, command) = oneshot::channel();
     let (release, wait) = std::sync::mpsc::channel();
     let join = std::thread::spawn(move || {
-        drop(rx.blocking_recv().expect("finalize request"));
-        dropped.send(()).expect("notify test");
+        let request = rx.blocking_recv().expect("finalize request");
+        assert!(sent.send(request).is_ok());
         wait.recv_timeout(Duration::from_secs(5))
             .expect("release writer");
     });
@@ -44,8 +47,14 @@ async fn finalize_waits_for_writer_exit_even_when_the_reply_is_lost() {
         bytes_sem: Arc::new(Semaphore::new(1)),
         max_buffered_bytes: 1,
     };
+    (writer, command, release)
+}
+
+#[tokio::test]
+async fn finalize_waits_for_writer_exit_even_when_the_reply_is_lost() {
+    let (writer, command, release) = stalled_writer();
     let mut finalize = tokio::spawn(writer.finalize(false, None));
-    reply_lost.await.expect("writer took request");
+    drop(command.await.expect("writer took request"));
     assert!(
         tokio::time::timeout(Duration::from_millis(20), &mut finalize)
             .await
@@ -56,6 +65,27 @@ async fn finalize_waits_for_writer_exit_even_when_the_reply_is_lost() {
         finalize.await.expect("finalize"),
         Err(EngineError::Io(_))
     ));
+}
+
+#[tokio::test]
+async fn cancellation_keeps_the_published_path_during_directory_sync() {
+    let (writer, command, release) = stalled_writer();
+    let cancel = CancelToken::new();
+    let mut finalize = tokio::spawn(writer.finalize_to(false, None, None, Some(cancel.clone())));
+    let DiskCmd::Finalize { reply, .. } = command.await.expect("writer took request") else {
+        panic!("expected finalize");
+    };
+    let path = PathBuf::from("published.bin");
+    reply.send(Ok(path.clone())).expect("publish");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), &mut finalize)
+            .await
+            .is_err()
+    );
+    cancel.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(1), finalize).await;
+    release.send(()).expect("release");
+    assert_eq!(result.expect("interrupted").expect("finalize"), Ok(path));
 }
 
 #[tokio::test]
