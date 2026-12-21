@@ -408,6 +408,12 @@ def test_checked_upload_all_batches(runner: TdlRunner, sandbox: Sandbox) -> None
             _assert_changed(
                 runner.run([*args, "--rm", *check], env=env), "dry_run_items"
             )
+            file.write_bytes(b"")
+            empty_input = runner.run([*args, "--rm", *check], env=env)
+            _assert_changed(empty_input, "dry_run_items")
+            change = json.loads(empty_input.stderr.splitlines()[-1])["changes"][0]
+            assert change["source_path"] == str(file)
+            runner.run(args, env=env).assert_exit(2)
             file.write_bytes(original)
             os.utime(file, ns=(stat.st_atime_ns, stat.st_mtime_ns))
         assert first.exists() and last.exists() and thumb.exists()

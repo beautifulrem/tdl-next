@@ -98,12 +98,12 @@ pub(super) fn collect_upload_files(
                 path.display()
             )));
         }
-        let size = meta.len();
-        if size == 0 {
-            return Err(EngineError::InvalidInput(format!(
-                "cannot upload empty 0-byte file '{}'",
-                path.display()
-            )));
+        if meta.len() == 0 {
+            return Err(invalid_input(
+                &path,
+                preflight,
+                format!("cannot upload empty 0-byte file '{}'", path.display()),
+            ));
         }
         out.push(DiscoveredFile {
             identity: FileIdentity::from_path(&path, &meta),
@@ -134,6 +134,18 @@ fn discovery_error(path: &Path, preflight: bool, error: std::io::Error) -> Engin
         };
     }
     EngineError::from_io_with_path(path, error)
+}
+
+fn invalid_input(path: &Path, preflight: bool, message: String) -> EngineError {
+    if !preflight {
+        return EngineError::InvalidInput(message);
+    }
+    EngineError::PlanChanged {
+        phase: "preflight",
+        changes: serde_json::json!([{
+            "field": "dry_run_items", "source_path": path.display().to_string(), "reason": message
+        }]),
+    }
 }
 
 fn walk_upload_path_depth(
@@ -203,7 +215,10 @@ fn is_staging_entry(name: &str, meta: &std::fs::Metadata) -> bool {
     id.is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-fn find_and_validate_thumb(file_path: &Path) -> Result<Option<UploadFile>, EngineError> {
+fn find_and_validate_thumb(
+    file_path: &Path,
+    preflight: bool,
+) -> Result<Option<UploadFile>, EngineError> {
     let stem_thumb = file_path.with_extension("thumb");
     let full_thumb = file_path.with_added_extension("thumb");
 
@@ -227,20 +242,25 @@ fn find_and_validate_thumb(file_path: &Path) -> Result<Option<UploadFile>, Engin
         )));
     }
     let thumb_canon_path = std::fs::canonicalize(&thumb_path)
-        .map_err(|e| EngineError::from_io_with_path(thumb_path.display().to_string(), e))?;
+        .map_err(|e| discovery_error(&thumb_path, preflight, e))?;
     if meta.len() == 0 {
-        return Err(EngineError::InvalidInput(format!(
-            "invalid empty thumbnail file '{}'",
-            thumb_path.display()
-        )));
+        return Err(invalid_input(
+            &thumb_path,
+            preflight,
+            format!("invalid empty thumbnail file '{}'", thumb_path.display()),
+        ));
     }
     let prefix = mime::sniff_file_prefix(&thumb_path)?;
     let (detected_mime, _) = mime::detect_mime_and_ext(&prefix, None);
     if !detected_mime.starts_with("image/") {
-        return Err(EngineError::InvalidInput(format!(
-            "invalid thumbnail file '{}': expected image magic bytes, detected {detected_mime}",
-            thumb_path.display()
-        )));
+        return Err(invalid_input(
+            &thumb_path,
+            preflight,
+            format!(
+                "invalid thumbnail file '{}': expected image magic bytes, detected {detected_mime}",
+                thumb_path.display()
+            ),
+        ));
     }
     Ok(Some(UploadFile {
         upload_name: thumb_path
@@ -274,6 +294,7 @@ fn audio_duration_secs(path: &Path) -> Result<Option<i32>, EngineError> {
 pub(super) fn prepare_upload_item(
     file: DiscoveredFile,
     photo: bool,
+    preflight: bool,
 ) -> Result<PreparedUploadItem, EngineError> {
     let upload_name = file
         .path
@@ -291,9 +312,13 @@ pub(super) fn prepare_upload_item(
 
     let kind = if photo && mime_type.starts_with("image/") && mime_type != "image/webp" {
         if file.identity.size > 10 * 1024 * 1024 {
-            return Err(EngineError::InvalidInput(format!(
-                "{upload_name}: Telegram rejects photos larger than 10 MiB; drop --photo to send it as a document"
-            )));
+            return Err(invalid_input(
+                &file.path,
+                preflight,
+                format!(
+                    "{upload_name}: Telegram rejects photos larger than 10 MiB; drop --photo to send it as a document"
+                ),
+            ));
         }
         UploadKind::Photo
     } else if mime_type.starts_with("video/") {
@@ -325,7 +350,7 @@ pub(super) fn prepare_upload_item(
     let thumb = if kind.is_photo() {
         None
     } else {
-        find_and_validate_thumb(&file.path)?
+        find_and_validate_thumb(&file.path, preflight)?
     };
 
     Ok(PreparedUploadItem {
@@ -413,7 +438,7 @@ mod tests {
             .pop()
             .expect("file");
         std::fs::remove_file(&path).expect("source removed while resolving target");
-        assert!(prepare_upload_item(file, false).is_err());
+        assert!(prepare_upload_item(file, false, false).is_err());
     }
 
     #[test]

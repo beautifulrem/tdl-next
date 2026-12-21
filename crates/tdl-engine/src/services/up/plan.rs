@@ -582,7 +582,7 @@ mod tests {
             .expect("collect")
             .pop()
             .expect("file");
-        [prepare_upload_item(file, false).expect("prepare")]
+        [prepare_upload_item(file, false, false).expect("prepare")]
     }
 
     #[test]

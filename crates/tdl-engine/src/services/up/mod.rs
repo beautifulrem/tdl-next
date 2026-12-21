@@ -184,7 +184,7 @@ pub(crate) async fn submit_upload(
                 if token.is_cancelled() {
                     return Err(EngineError::Canceled);
                 }
-                prepare_upload_item(file, opts.photo)
+                prepare_upload_item(file, opts.photo, preflight)
             })
             .collect::<Result<Vec<_>, _>>()?;
         // A saved plan needs the empty inventory to report which files disappeared.
@@ -737,6 +737,7 @@ mod tests {
                 .pop()
                 .expect("file"),
             false,
+            false,
         )
         .expect("prepare");
         let prior: UploadIdemRecord = serde_json::from_value(serde_json::json!({
@@ -776,7 +777,7 @@ mod tests {
             collect_upload_files(&[tmp.path().into()], &ExtensionFilter::All, false)
                 .expect("discover")
                 .into_iter()
-                .map(|f| prepare_upload_item(f, false).expect("prepare"))
+                .map(|f| prepare_upload_item(f, false, false).expect("prepare"))
                 .collect();
         let mut refs = ThumbRefs::from_items(&items);
         let mut preview_refs = refs.clone();
