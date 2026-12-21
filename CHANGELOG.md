@@ -12,6 +12,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Keep `retry_after` in JSON rate-limit errors after a partial upload or download.
 - Skip restored files and directories before checking their contents on an ordinary upload retry, even after a failed acknowledgement. If an upload would use a just-restored thumbnail, stop before sending and include the thumbnail in the partial receipt.
 - Resume a saved download in the TUI to retry a pending sync and verify the file without downloading it again. If directory sync is unavailable, ordinary downloads can finish recovery after syncing and checking the named file. Linux recovery limits syncing to the affected file and directory. Disk errors keep the task pending.
 - Retry interrupted v0.2.4 `up --rm` operations with the original files or directories. Matching receipts prevent duplicate uploads. Long verification reads honor cancellation. Directory filters also match thumbnails by media name.

@@ -175,14 +175,20 @@ impl CliError {
         matches!(self.engine_error(), Some(EngineError::Protocol(_)))
     }
 
-    /// The typed engine error inside this CLI error, unwrapping the serve wrapper too.
+    /// The underlying error supplies the machine code, retry hints and plan details.
     pub(crate) fn engine_error(&self) -> Option<&EngineError> {
-        match self {
-            Self::Engine(err) => Some(err),
+        let mut error = match self {
+            Self::Engine(err) => err,
             #[cfg(feature = "serve")]
-            Self::Serve(ServeError::Engine(err)) => Some(err),
-            _ => None,
+            Self::Serve(ServeError::Engine(err)) => err,
+            _ => return None,
+        };
+        while let EngineError::PartialDownload { source, .. }
+        | EngineError::PartialUpload { source, .. } = error
+        {
+            error = source;
         }
+        Some(error)
     }
 
     pub fn is_silent(&self) -> bool {
@@ -480,6 +486,18 @@ mod tests {
         for (seconds, premium) in [(0, false), (37, true)] {
             let error = EngineError::RateLimited { seconds, premium };
             check(CliError::Engine(error.clone()), true, Some(seconds));
+            for partial in [
+                EngineError::PartialUpload {
+                    source: Box::new(error.clone()),
+                    summary: Box::default(),
+                },
+                EngineError::PartialDownload {
+                    source: Box::new(error.clone()),
+                    summary: Box::default(),
+                },
+            ] {
+                check(CliError::Engine(partial), true, Some(seconds));
+            }
             #[cfg(feature = "serve")]
             check(
                 CliError::Serve(tdl_serve::ServeError::Engine(error)),
