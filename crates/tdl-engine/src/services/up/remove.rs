@@ -159,24 +159,53 @@ impl Journal {
         Ok((decode_path(&journal.source)?, journal))
     }
 
+    fn legacy_parent(
+        &self,
+        source: &Path,
+        quarantine: &Path,
+    ) -> Result<Option<OsIdentity>, EngineError> {
+        let parent = source
+            .parent()
+            .ok_or_else(|| checked::removal_changed(source))?;
+        if entry_metadata(parent)?.is_none() {
+            return Ok(None);
+        }
+        // A tagged record without a parent was migrated while the directory
+        // was missing. Wait for the original file or one of its staging names.
+        if self.quarantine.starts_with(PRIVATE_QUARANTINE)
+            && entry_metadata(quarantine)?.is_none()
+            && entry_metadata(&local_stage(quarantine))?.is_none()
+            && !entry_metadata(source)?.is_some_and(|m| self.identity.same_file(source, &m))
+        {
+            return Ok(None);
+        }
+        Ok(Some(OsIdentity::directory(&restore_parent(source)?)?))
+    }
+
+    /// Returns false when a moved legacy entry still needs its original directory.
     async fn recover(
         &mut self,
         engine: &EngineHandle,
         key: &str,
         source: PathBuf,
-    ) -> Result<(), EngineError> {
+    ) -> Result<bool, EngineError> {
         let tagged = self.quarantine.strip_prefix(PRIVATE_QUARANTINE);
         let quarantine = decode_path(tagged.unwrap_or(&self.quarantine))?;
         let identity = self.identity;
         if quarantine.parent() == source.parent() {
-            // Pin the directory before moving a legacy adjacent entry.
-            if self.source_parent.is_none() {
-                self.source_parent = Some(OsIdentity::directory(&restore_parent(&source)?)?);
+            let previous = self.source_parent;
+            if previous.is_none() {
+                self.source_parent = self.legacy_parent(&source, &quarantine)?;
             }
             // Older clients discard records if both names are gone.
-            if tagged.is_none() && identity.sha256.is_some() {
-                self.quarantine.insert_str(0, PRIVATE_QUARANTINE);
+            if identity.sha256.is_some() && (tagged.is_none() || previous != self.source_parent) {
+                if tagged.is_none() {
+                    self.quarantine.insert_str(0, PRIVATE_QUARANTINE);
+                }
                 self.save(engine, key).await?;
+            }
+            if self.source_parent.is_none() {
+                return Ok(false);
             }
         }
         let source_parent = self.source_parent;
@@ -186,7 +215,8 @@ impl Journal {
             recover_ordinary(&source, &quarantine, &private, &identity, source_parent)
         })
         .await
-        .map_err(|e| EngineError::Io(format!("upload removal recovery task panicked: {e}")))?
+        .map_err(|e| EngineError::Io(format!("upload removal recovery task panicked: {e}")))??;
+        Ok(true)
     }
 
     fn checked_quarantine(&self, key: &str, data_dir: &Path) -> Result<PathBuf, EngineError> {
@@ -249,10 +279,11 @@ pub(super) async fn pending_sources(
         // Only the original checked invocation can acknowledge its own removals.
         if recover && !key[JOURNAL_PREFIX.len()..].contains(':') {
             match journal.recover(engine, &key, source.clone()).await {
-                Ok(()) => {
+                Ok(true) => {
                     engine.storage().delete_app_metadata(&key).await?;
                     continue;
                 }
+                Ok(false) => {}
                 Err(err) => {
                     tracing::warn!(key, %err, "preserving unresolved upload removal journal")
                 }

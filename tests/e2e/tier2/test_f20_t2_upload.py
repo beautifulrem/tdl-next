@@ -1004,7 +1004,9 @@ def test_checked_cleanup_requires_durable_verification_before_unlink(
         assert len(cluster.state.sent_media) == 1
 
 
-@pytest.mark.parametrize("staging", ["missing", "private", "local", "adjacent"])
+@pytest.mark.parametrize(
+    "staging", ["missing", "private", "local", "adjacent", "legacy"]
+)
 def test_ordinary_recovery_waits_for_the_original_source_directory(
     runner: TdlRunner, sandbox: Sandbox, staging: str
 ) -> None:
@@ -1036,8 +1038,10 @@ def test_ordinary_recovery_waits_for_the_original_source_directory(
             assert len(cluster.state.sent_media) == 2
             return
         original = Path(journal["source"]).parent
-        if staging in {"local", "adjacent"}:
+        if staging != "private":
             staged = original / staged.name
+            if staging == "legacy":
+                journal.pop("source_parent")
             if staging == "local":
                 staged = staged.with_suffix(".stage") / staged.name
                 staged.parent.mkdir(mode=0o700)
@@ -1052,7 +1056,10 @@ def test_ordinary_recovery_waits_for_the_original_source_directory(
         moved = folder.rename(folder.with_name("moved"))
         live = staged if staging == "private" else moved / staged.relative_to(original)
         runner.run(retry, env=env, check=True)
-        assert not folder.exists() and db.execute(query).fetchone()
+        assert not folder.exists()
+        (raw,) = db.execute(query).fetchone()
+        if staging == "legacy":
+            assert json.loads(raw)["quarantine"] == f"\0tdln-private-v1:{staged}"
         folder.mkdir()
         runner.run(retry, env=env, check=True)
         assert not source.exists() and live.read_bytes() == b"replacement"
