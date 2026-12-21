@@ -377,6 +377,7 @@ async fn album_candidates(
     engine: &EngineHandle,
     ctx: &UploadBatchCtx<'_>,
     items: &[&PreparedUploadItem],
+    unreserved: usize,
     cancel: &CancelToken,
 ) -> Result<Vec<(Vec<usize>, bool)>, EngineError> {
     let metadata = |mut id: FileIdentity| {
@@ -391,6 +392,13 @@ async fn album_candidates(
             .and_modify(|&mut first| aliases.entry(first).or_default().push(i))
             .or_insert(i);
     }
+    // An alias may name a reserved file as well as a fresh one. Expand only
+    // receipts that could explain at least one still-unclaimed input.
+    let fresh: HashSet<_> = items[..unreserved]
+        .iter()
+        .filter(|i| !i.cleanup_pending)
+        .map(|i| index[&metadata(i.file.identity)])
+        .collect();
     let prefix = format!("upload_idem:{}:", ctx.namespace.as_str());
     let scope = ctx.album_scope();
     let token = cancel.clone();
@@ -406,11 +414,12 @@ async fn album_candidates(
             {
                 return None;
             }
-            record
+            let indices = record
                 .source_identities
                 .into_iter()
                 .map(|id| index.get(&metadata(id)).copied())
-                .collect::<Option<Vec<_>>>()
+                .collect::<Option<Vec<_>>>()?;
+            indices.iter().any(|i| fresh.contains(i)).then_some(indices)
         })
         .await?;
     if cancel.is_cancelled() {
@@ -446,7 +455,7 @@ pub(super) async fn take_previous_albums(
         .chain(&ctx.delivery.skipped)
         .collect();
     let mut claimed: HashSet<_> = (items.len()..all.len()).collect();
-    for (indices, ambiguous) in album_candidates(engine, ctx, &all, cancel).await? {
+    for (indices, ambiguous) in album_candidates(engine, ctx, &all, items.len(), cancel).await? {
         if indices
             .iter()
             .all(|&i| i >= items.len() || all[i].cleanup_pending)

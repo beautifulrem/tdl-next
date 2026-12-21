@@ -464,6 +464,24 @@ def test_pending_cleanup_cannot_hide_an_album_restart(
         assert not any(rpc.startswith("upload.") for rpc in cluster.state.rpc_names)
 
 
+def test_confirmed_hard_link_album_leaves_fresh_files_eligible(
+    runner: TdlRunner,
+) -> None:
+    with authenticated_cluster(runner) as (cluster, env):
+        _, _, _, held = _interrupt_album(runner, env, "album")
+        source, _ = write_media_file(held.with_name("c0.bin"), 4096, seed=46)
+        for i in range(1, 10):
+            os.link(source, held.with_name(f"c{i}.bin"))
+        args = ["up", "-p", "album", "--group", "--json"]
+        runner.run(args, env=env, check=True)
+        write_media_file(held.with_name("d.bin"), 4096, seed=47)
+        preview = runner.run([*args, "--dry-run", "--plan"], env=env, check=True).json()
+        assert [i["source_path"] for i in preview["dry_run_items"]] == ["album/d.bin"]
+        result = runner.run(args, env=env, check=True).json()
+        assert [i["source_path"] for i in result["uploaded"]] == ["album/d.bin"]
+        assert result["skipped_idempotent"] == 11 and len(cluster.state.sent_media) == 3
+
+
 @pytest.mark.parametrize("legacy", [False, True])
 def test_other_destination_cannot_block_a_retry_with_hard_links(
     runner: TdlRunner, legacy: bool
