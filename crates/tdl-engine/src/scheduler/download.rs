@@ -122,6 +122,7 @@ impl TransferKernel {
                     });
                 }
                 let mut published = finalized.result;
+                let ordinary_download = paths.reviewed.is_none() && !paths.temporary;
                 let state = finalized.final_progress.state;
                 let sync_error = published.sync_error.take();
                 let reason = sync_error.as_deref().map(ToString::to_string);
@@ -137,7 +138,7 @@ impl TransferKernel {
                         let Some(err) = sync_error else {
                             return Ok(published);
                         };
-                        if paths.reviewed.is_none() {
+                        if ordinary_download {
                             // Ordinary downloads have always returned the published name.
                             self.pool.bus().warn(format!(
                                 "published '{}' but sync did not finish: {err}",
@@ -152,7 +153,7 @@ impl TransferKernel {
                         let err = self
                             .fail_task_and_emit(&mut task, err, &claim_tracker)
                             .await;
-                        if paths.reviewed.is_none() && !paths.temporary {
+                        if ordinary_download {
                             return Err(err);
                         }
                         Box::new(err)
