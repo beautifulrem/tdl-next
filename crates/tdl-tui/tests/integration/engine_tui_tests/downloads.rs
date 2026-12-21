@@ -267,6 +267,40 @@ async fn canceling_a_running_download_discards_its_part_file() {
     dl.cancel_and_check(id, &part).await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn published_download_warns_when_sync_is_pending() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let cluster = MockTelegramCluster::start().await;
+    for resume in [false, true] {
+        let mut dl = StalledDownload::start(&cluster, 9010, "sync.bin", 0xCF).await;
+        let (id, part) = dl.running_part().await;
+        if resume {
+            let tx = dl.worker.cmd_tx.clone();
+            tx.send(UiCommand::PauseTask(id)).await.expect("pause");
+            dl.wait_for_state(TransferState::Paused).await;
+            tx.send(UiCommand::ResumeTask(id)).await.expect("resume");
+            dl.running_part().await;
+        }
+        let dir = part.parent().expect("download directory");
+        let permissions = dir.metadata().expect("directory").permissions();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o300)).expect("deny sync");
+        if std::fs::File::open(dir).is_err() {
+            wait_for_app(&mut dl.app, &mut dl.worker, |app| {
+                app.status
+                    .as_ref()
+                    .is_some_and(|s| s.is_error && s.message.contains("sync pending"))
+            })
+            .await;
+            assert!(dir.join("sync.bin").is_file());
+            assert_eq!(dl.wait_for_state(TransferState::Paused).await.id, id);
+        }
+        std::fs::set_permissions(dir, permissions).expect("restore permissions");
+        dl.stop().await;
+    }
+}
+
 #[tokio::test]
 async fn pausing_a_running_download_reports_paused_not_failed() {
     let cluster = MockTelegramCluster::start().await;
