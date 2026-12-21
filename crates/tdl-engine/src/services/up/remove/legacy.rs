@@ -585,10 +585,11 @@ impl LegacyCleanup {
         } else {
             missing_source(&self.input)
         };
-        if current.as_ref() != Some(&source) {
+        if current.as_ref() != Some(&source)
+            || recovery_parent(&source, Some(self.parent))?.is_none()
+        {
             return Err(cleanup_changed());
         }
-        verified_parent(&source, Some(self.parent))?;
         if let Some(action) = self.action {
             if let Recovery::Restore(identity) = action {
                 journal.source_parent = Some(self.parent);

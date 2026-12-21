@@ -1386,8 +1386,14 @@ mod tests {
         std::fs::create_dir(&original).expect("source directory");
         std::fs::write(&staged, b"replacement").expect("stage");
         let parent = restore_parent(&source).expect("pin directory");
+        let expected = Some(OsIdentity::directory(&parent).expect("original directory"));
         std::fs::rename(&original, &renamed).expect("move directory");
         std::fs::create_dir(&original).expect("different directory");
+        assert!(
+            recovery_parent(&source, expected)
+                .expect("check replacement")
+                .is_none()
+        );
         assert!(restore_into(&parent, &staged, &source).is_err());
         assert!(!source.exists() && !renamed.join("input.bin").exists());
         assert_eq!(
