@@ -795,10 +795,10 @@ def test_pending_batch_does_not_block_an_earlier_independent_upload(
             assert all((runner.sandbox.workdir / path).exists() for path in paths)
 
 
-@pytest.mark.parametrize("recorded", [False, True])
+@pytest.mark.parametrize("recorded", ["none", "held", "spanning"])
 @pytest.mark.parametrize("group", [False, True])
 def test_held_document_separates_photos_before_a_legacy_pending_send(
-    runner: TdlRunner, recorded: bool, group: bool
+    runner: TdlRunner, recorded: str, group: bool
 ) -> None:
     with authenticated_cluster(runner) as (cluster, env):
         _, _, _, held = _interrupt_album(runner, env, "album")
@@ -814,8 +814,18 @@ def test_held_document_separates_photos_before_a_legacy_pending_send(
                 "WHERE key GLOB 'upload_idem:*' AND json_array_length(value_json, '$.sent_message_ids') = 1"
             )
             db.commit()
-        if recorded:
+        if recorded == "held":
             runner.run(["up", "--restart", "-p", "album/b.bin"], env=env, check=True)
+        if recorded == "spanning":
+            # This confirmed album sorts first but ends after the pending photo.
+            for i, name in enumerate(["a0.jpg", "z.jpg"]):
+                held.with_name(name).write_bytes(make_minimal_jpeg(i + 4))
+            held.with_name("y.bin").write_bytes(b"later document")
+            runner.run(
+                [*args, "album/a0.jpg", "-p", "album/z.jpg", "--group"],
+                env=env,
+                check=True,
+            )
         before = len(cluster.state.sent_media)
         retry = [*args, "album"]
         if group:

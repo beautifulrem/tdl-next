@@ -394,15 +394,21 @@ async fn run_batches(
             ..Default::default()
         };
         let result = async {
+            let cutoff = &batch_ctx.delivery.unconfirmed_from;
             for batch in batches {
-                if let Some(first) = &batch_ctx.delivery.unconfirmed_from
+                // A reconstructed album can span the cutoff and still sort
+                // ahead of independent files. Leave the whole album alone.
+                if let Some(first) = cutoff
                     && batch.iter().any(|i| i.file.path >= *first)
                 {
-                    return Err(plan::incomplete_delivery());
+                    continue;
                 }
                 let plan =
                     plan_batch(engine, &batch_ctx, batch, BatchMode::Execute, cancel).await?;
                 execute_batch(engine, &batch_ctx, plan, &mut thumbs, &mut summary, cancel).await?;
+            }
+            if cutoff.is_some() {
+                return Err(plan::incomplete_delivery());
             }
             Ok(())
         }
