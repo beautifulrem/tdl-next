@@ -13,6 +13,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Fixed
 
 - Resume a saved download in the TUI to retry a pending sync and verify the file without downloading it again. On Linux and macOS, recovery also works in a directory that allows access to named files but denies listing its contents.
+- Interrupted upload cleanup can remove a verified staging name from an older release while preserving other hard links and any new file at the original path.
 
 ## [0.2.4] - 2026-12-16
 

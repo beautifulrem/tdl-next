@@ -1045,6 +1045,45 @@ def _interrupt_ordinary_removal(runner, env, db, source):
     return raw, json.loads(raw)
 
 
+def _legacy_removal(runner, env, db, source):
+    raw, journal = _interrupt_ordinary_removal(runner, env, db, source)
+    journal.pop("source_parent")
+    staged = Path(journal["source"]).with_name(Path(journal["quarantine"]).name)
+    journal["quarantine"] = str(staged)
+    db.execute(
+        "UPDATE app_metadata SET value_json = ? WHERE value_json = ?",
+        (json.dumps(journal), raw),
+    )
+    db.commit()
+    return staged, journal
+
+
+@pytest.mark.parametrize("local", [False, True])
+def test_recovery_unlinks_only_the_verified_legacy_stage(
+    runner: TdlRunner, local: bool
+) -> None:
+    root = runner.sandbox.workdir
+    source, _ = write_media_file(root / "original/a.bin", 4096, seed=36)
+    alias = root / "keep.bin"
+    os.link(source, alias)
+    expected = alias.read_bytes()
+    with (
+        authenticated_cluster(runner) as (cluster, env),
+        closing(sqlite3.connect(tdln_db(runner.sandbox))) as db,
+    ):
+        staged, _ = _legacy_removal(runner, env, db, source)
+        if local:
+            staged = staged.with_suffix(".stage") / staged.name
+            staged.parent.mkdir(mode=0o700)
+        os.link(alias, staged)
+        source.write_bytes(b"new contents")
+        other, _ = write_media_file(root / "other.bin", 4096, seed=37)
+        runner.run(["up", "-p", str(other)], env=env, check=True)
+        assert alias.read_bytes() == expected and source.read_bytes() == b"new contents"
+        assert not staged.exists() and not db.execute(_REMOVALS).fetchone()
+        assert len(cluster.state.sent_media) == 2
+
+
 def test_missing_legacy_removal_requires_an_explicit_plan(runner: TdlRunner) -> None:
     root = runner.sandbox.workdir
     source, _ = write_media_file(root / "original/a.bin", 4096, seed=36)
@@ -1052,15 +1091,7 @@ def test_missing_legacy_removal_requires_an_explicit_plan(runner: TdlRunner) -> 
         authenticated_cluster(runner) as (cluster, env),
         closing(sqlite3.connect(tdln_db(runner.sandbox))) as db,
     ):
-        raw, journal = _interrupt_ordinary_removal(runner, env, db, source)
-        journal.pop("source_parent")
-        staged = Path(journal["source"]).with_name(Path(journal["quarantine"]).name)
-        journal["quarantine"] = str(staged)
-        db.execute(
-            "UPDATE app_metadata SET value_json = ? WHERE value_json = ?",
-            (json.dumps(journal), raw),
-        )
-        db.commit()
+        staged, journal = _legacy_removal(runner, env, db, source)
         args = ["up", "--rm", "--json", "--json-errors", "-p"]
         preview = [*args, str(source), "--dry-run"]
         runner.run(preview, env=env).assert_exit(5)

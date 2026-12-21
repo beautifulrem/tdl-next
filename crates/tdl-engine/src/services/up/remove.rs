@@ -170,13 +170,12 @@ impl Journal {
     }
 
     // v0.2.4 generated independent IDs for the ordinary key and adjacent file.
-    fn legacy_stage(key: &str, raw: &str, source: &Path) -> Option<PathBuf> {
+    fn legacy_stage(&self, key: &str, source: &Path) -> Option<PathBuf> {
         key[JOURNAL_PREFIX.len()..].parse::<TransferId>().ok()?;
-        let (file, journal) = Self::parse(key, raw).ok()?;
-        if file != source || journal.source_parent.is_some() || journal.identity.sha256.is_none() {
+        if self.source_parent.is_some() || self.identity.sha256.is_none() {
             return None;
         }
-        let staged = journal.ordinary_quarantine().ok()?;
+        let staged = self.ordinary_quarantine().ok()?;
         let stem = staged.file_stem()?.to_str()?;
         let id = stem.strip_prefix(".tdln-rm-")?.parse().ok()?;
         (staged == quarantine_path(source.parent()?, id)).then_some(staged)
@@ -255,25 +254,28 @@ impl Journal {
                 }
                 self.save(engine, key).await?;
             }
-            if self.source_parent.is_none() {
-                for path in [&quarantine, &quarantine.with_extension("stage")] {
-                    if entry_metadata(path)?.is_some() {
-                        engine.bus().warn(unresolved_removal(&source, path));
-                        break;
-                    }
-                }
-                return Ok(false);
-            }
         }
         let source_parent = self.source_parent;
+        if source_parent.is_none()
+            && (self.legacy_stage(key, &source).is_none()
+                || (entry_metadata(&quarantine)?.is_none()
+                    && entry_metadata(&quarantine.with_extension("stage"))?.is_none()))
+        {
+            return Ok(false);
+        }
         let data = engine.config().app.data_dir.clone();
-        tokio::task::spawn_blocking(move || {
+        let result = tokio::task::spawn_blocking(move || {
             let private = checked::private_dir(&data)?;
             recover_ordinary(&source, &quarantine, &private, &identity, source_parent)
         })
         .await
-        .map_err(|e| EngineError::Io(format!("upload removal recovery task panicked: {e}")))??;
-        Ok(true)
+        .map_err(|e| EngineError::Io(format!("upload removal recovery task panicked: {e}")))?;
+        if let Err(EngineError::UnsafePath(message)) = &result
+            && source_parent.is_none()
+        {
+            engine.bus().warn(message.clone());
+        }
+        result.map(|()| true)
     }
 
     fn checked_quarantine(&self, key: &str, data_dir: &Path) -> Result<PathBuf, EngineError> {
@@ -795,19 +797,36 @@ fn recover_ordinary(
     {
         return Ok(());
     }
-    let parent = verified_parent(source, expected_parent)?;
+    let parent = match expected_parent {
+        Some(_) => verified_parent(source, expected_parent)?,
+        None => restore_parent(source)?,
+    };
+    let inspect = |path: &Path| {
+        if expected_parent.is_some() {
+            return recovery_action(source, path, identity, None);
+        }
+        // An extra link can identify a delivered file but cannot identify
+        // its parent. Only unlink the verified stage, never touch the source.
+        if let Some(meta) = entry_metadata(path)?
+            && identity.same_file(path, &meta)
+            && identity.matches(path, &meta, None)?
+        {
+            return Ok(Recovery::Quarantined);
+        }
+        Err(EngineError::UnsafePath(unresolved_removal(source, path)))
+    };
     with_staging(&staged, private, |stage| {
         if staged != recorded && entry_metadata(recorded)?.is_some() {
             if entry_metadata(&staged)?.is_some() {
                 return Err(checked::changed_quarantine(recorded));
             }
-            match recovery_action(source, recorded, identity, None)? {
+            match inspect(recorded)? {
                 Recovery::Restore(_) => return restore_source(&parent, recorded, source),
                 Recovery::BlockedRestore => return Err(occupied_source(source, recorded)),
                 _ => rename_source(recorded, stage, &parent)?,
             }
         }
-        recovery_action(source, &staged, identity, None)?
+        inspect(&staged)?
             .apply(source, stage, identity, expected_parent, None)
             .map(drop)
     })

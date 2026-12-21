@@ -467,7 +467,11 @@ async fn missing_legacy(
     let records = engine
         .storage()
         .filter_app_metadata_prefix(JOURNAL_PREFIX, move |key, raw| {
-            let staged = Journal::legacy_stage(&key, &raw, &original)?;
+            let (source, journal) = Journal::parse(&key, &raw).ok()?;
+            if source != original {
+                return None;
+            }
+            let staged = journal.legacy_stage(&key, &source)?;
             Some((key, raw, staged))
         })
         .await?;
