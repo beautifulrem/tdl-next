@@ -91,6 +91,7 @@ zeroize = "1"
 
 same-file = "1"
 unicode-normalization = "0.1"
+winx = "0.36.5"
 
 # Serialization, URLs, time, errors & observability
 url = "2.5"

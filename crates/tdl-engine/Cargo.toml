@@ -46,6 +46,7 @@ unicode-normalization.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 same-file.workspace = true
+winx.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true

@@ -457,23 +457,38 @@ impl StagedEntry<'_> {
         self.path.file_name().expect("quarantine name")
     }
 
+    #[cfg(unix)]
     fn remove_ordinary(&self, identity: &FileIdentity) -> Result<(), EngineError> {
-        #[cfg(unix)]
-        let same = identity.same_entry(&self.dir.symlink_metadata(self.name())?);
-        #[cfg(windows)]
-        let same = identity.same_file(self.path, &std::fs::symlink_metadata(self.path)?);
-        if !same {
+        if !identity.same_entry(&self.dir.symlink_metadata(self.name())?) {
             return Err(checked::changed_quarantine(self.path));
         }
         self.remove()
     }
 
-    fn remove(&self) -> Result<(), EngineError> {
-        #[cfg(windows)]
-        clear_windows_readonly(self.path)?;
-        self.dir
-            .remove_file(self.name())
+    #[cfg(windows)]
+    fn remove_ordinary(&self, identity: &FileIdentity) -> Result<(), EngineError> {
+        // A local staging directory inherits the source directory's ACL.
+        // Bind deletion to the file we verified even if its name is reused.
+        let file = crate::disk::open_regular_file(self.path, "upload quarantine")?;
+        if !identity.same_entry(&file)? {
+            return Err(checked::changed_quarantine(self.path));
+        }
+        remove_windows_file(&file)
             .map_err(|e| EngineError::from_io_with_path(self.path.display().to_string(), e))
+    }
+
+    fn remove(&self) -> Result<(), EngineError> {
+        let result = self.dir.remove_file(self.name());
+        // Prefer the native unlink that preserves read-only hard links.
+        #[cfg(windows)]
+        let result = match result {
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                let file = crate::disk::open_regular_file(self.path, "upload quarantine")?;
+                remove_windows_file(&file)
+            }
+            result => result,
+        };
+        result.map_err(|e| EngineError::from_io_with_path(self.path.display().to_string(), e))
     }
 }
 
@@ -582,9 +597,8 @@ impl Recovery {
             Self::PreviouslyRemoved => Ok(RemovalOutcome::Missing),
             Self::PreviouslyRestored { linked } => {
                 if linked {
-                    // The original name already points at the restored file.
-                    // Unlink only the private alias, without changing permissions.
-                    stage.dir.remove_file(stage.name())?;
+                    // The restored source and private alias share permissions.
+                    stage.remove()?;
                 }
                 Ok(RemovalOutcome::Restored)
             }
@@ -655,26 +669,29 @@ fn recover_ordinary(
 }
 
 #[cfg(windows)]
-fn clear_windows_readonly(path: &Path) -> Result<(), EngineError> {
-    let meta = std::fs::symlink_metadata(path)
-        .map_err(|e| EngineError::from_io_with_path(path.display().to_string(), e))?;
-    if meta.file_type().is_symlink() {
-        return Err(EngineError::UnsafePath(format!(
-            "refusing to change permissions on symlink quarantine '{}'",
-            path.display()
-        )));
+fn remove_windows_file(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::windows::io::AsHandle as _;
+    use winx::file::{AccessMode, Flags, ShareMode, reopen_file};
+
+    let reopen = |access, flags| reopen_file(file.as_handle(), access, ShareMode::all(), flags);
+    let delete = || reopen(AccessMode::DELETE, Flags::FILE_FLAG_DELETE_ON_CLOSE);
+    let original = file.metadata()?.permissions();
+    if !original.readonly() {
+        return delete().map(drop);
     }
-    let mut permissions = meta.permissions();
-    if permissions.readonly() {
-        #[expect(
-            clippy::permissions_set_readonly_false,
-            reason = "Windows requires clearing the read-only attribute before deletion"
-        )]
-        permissions.set_readonly(false);
-        std::fs::set_permissions(path, permissions)
-            .map_err(|e| EngineError::from_io_with_path(path.display().to_string(), e))?;
-    }
-    Ok(())
+    // Both names share the attribute. Restore it on the same file before
+    // closing the deletion handle, including when the delete request failed.
+    let attrs = reopen(AccessMode::FILE_WRITE_ATTRIBUTES, Flags::empty())?;
+    let mut writable = original.clone();
+    #[expect(
+        clippy::permissions_set_readonly_false,
+        reason = "Windows requires clearing the read-only attribute before deletion"
+    )]
+    writable.set_readonly(false);
+    attrs.set_permissions(writable)?;
+    let deletion = delete();
+    attrs.set_permissions(original)?;
+    deletion.map(drop)
 }
 
 fn quarantine_path(parent: &Path, id: TransferId) -> PathBuf {
@@ -840,11 +857,9 @@ fn restore_into(
     // The source is already visible. Report it even if the private alias
     // must be removed by a subsequent checked run.
     if outcome == RemovalOutcome::Restored
-        && let Err(error) = stage.dir.remove_file(stage.name())
+        && let Err(error) = stage.remove()
     {
-        return Ok(RemovalOutcome::RestoredWithAlias(
-            EngineError::from_io_with_path(quarantine.display().to_string(), error),
-        ));
+        return Ok(RemovalOutcome::RestoredWithAlias(error));
     }
     Ok(outcome)
 }
@@ -1239,6 +1254,56 @@ mod tests {
         recover_entry(&source, &staged, &file.identity).expect("restore");
         assert_eq!(std::fs::read(source.join("child")).expect("child"), b"kept");
         assert!(!staged.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn restoring_a_readonly_file_preserves_its_attributes_and_other_links() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use winx::file::ShareMode;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().canonicalize().expect("root");
+        let source = root.join("source.bin");
+        let staged = root.join("quarantine.tmp");
+        std::fs::write(&staged, b"original").expect("write");
+        let mut permissions = staged.metadata().expect("metadata").permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&staged, permissions).expect("set readonly");
+        let parent = restore_parent(&source).expect("parent");
+        assert_eq!(
+            restore_into(&parent, &staged, &source).expect("restore"),
+            RemovalOutcome::Restored
+        );
+        assert!(!staged.exists());
+        assert!(
+            source
+                .metadata()
+                .expect("restored")
+                .permissions()
+                .readonly()
+        );
+
+        // Exercise the handle fallback even on filesystems with native
+        // read-only unlink. Reusing the old name must not target its new file.
+        std::fs::hard_link(&source, &staged).expect("alias");
+        let file = crate::disk::open_regular_file(&staged, "alias").expect("open alias");
+        let reader = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode((ShareMode::FILE_SHARE_READ | ShareMode::FILE_SHARE_WRITE).bits())
+            .open(&source)
+            .expect("block deletion");
+        assert!(remove_windows_file(&file).is_err());
+        assert!(source.metadata().expect("blocked").permissions().readonly());
+        drop(reader);
+
+        let moved = root.join("moved.tmp");
+        std::fs::rename(&staged, &moved).expect("move alias");
+        std::fs::write(&staged, b"keep").expect("replacement");
+        remove_windows_file(&file).expect("unlink alias");
+        drop(file);
+        assert!(!moved.exists() && source.metadata().expect("source").permissions().readonly());
+        assert_eq!(std::fs::read(&staged).expect("read"), b"keep");
     }
 
     #[cfg(windows)]

@@ -79,6 +79,12 @@ impl FileIdentity {
         meta.is_file() && self.os == Some(OsIdentity::Pair((meta.dev(), meta.ino())))
     }
 
+    #[cfg(windows)]
+    pub(super) fn same_entry(&self, file: &std::fs::File) -> std::io::Result<bool> {
+        let handle = same_file::Handle::from_file(file.try_clone()?)?;
+        Ok(self.os == Some(OsIdentity::from_handle(handle)))
+    }
+
     /// The upload receipt key predates content digests. Keep its field order
     /// stable so a retry can find confirmations written by earlier releases.
     pub(super) fn hash_metadata(&self, hasher: &mut Sha256) {
