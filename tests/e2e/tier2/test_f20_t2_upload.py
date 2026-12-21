@@ -1213,7 +1213,10 @@ def test_legacy_replacement_is_restored_only_as_reviewed(runner: TdlRunner) -> N
         assert len(cluster.state.sent_media) == 1
 
 
-def test_legacy_replacement_survives_failed_acknowledgement(runner: TdlRunner) -> None:
+@pytest.mark.parametrize("alias", [None, "adjacent", "local"])
+def test_legacy_replacement_survives_failed_acknowledgement(
+    runner: TdlRunner, alias: str | None
+) -> None:
     root = runner.sandbox.workdir
     source, _ = write_media_file(root / "original/a.bin", 4096, seed=36)
     with (
@@ -1240,13 +1243,30 @@ def test_legacy_replacement_survives_failed_acknowledgement(runner: TdlRunner) -
         assert source.read_bytes() == b"replacement" and not staged.exists()
         assert json.loads(db.execute(_REMOVALS).fetchone()[0])["restoring"]
         runner.run(checked, env=env).assert_exit(1)
-        other, _ = write_media_file(root / "other.bin", 4096, seed=37)
-        runner.run(["up", "-p", str(other)], env=env, check=True)
+        if not alias:
+            saved_file = source.rename(root / "returned.bin")
+            source.write_bytes(b"another occupant")
+            blocked = runner.run(args, env=env).assert_exit(2)
+            assert "cleanup is pending" in blocked.stderr
+            assert source.read_bytes() == b"another occupant"
+            assert db.execute(_REMOVALS).fetchone()
+            source.unlink()
+            saved_file.rename(source)
+        else:
+            # Interruption between linking the replacement and retiring its alias.
+            if alias == "local":
+                staged = staged.with_suffix(".stage") / staged.name
+                staged.parent.mkdir(mode=0o700)
+            os.link(source, staged)
+        retry = runner.run(args, env=env, check=True).json()
+        assert retry["previously_restored_files"] == [str(source)]
+        assert not retry["uploaded"] and not retry["removed_files"]
+        assert not staged.exists()
         assert (
             source.read_bytes() == b"replacement"
             and not db.execute(_REMOVALS).fetchone()
         )
-        assert len(cluster.state.sent_media) == 2
+        assert len(cluster.state.sent_media) == 1
 
 
 @pytest.mark.parametrize(

@@ -20,18 +20,28 @@ impl Journal {
     // rename. Never reinterpret a later occupant as an input to remove.
     pub(super) async fn restore_legacy(
         &self,
+        engine: &EngineHandle,
         source: PathBuf,
         staged: PathBuf,
         replacement: FileIdentity,
         cancel: &CancelToken,
     ) -> Result<(), EngineError> {
         let parent = self.source_parent;
+        let data = engine.config().app.data_dir.clone();
         let token = cancel.clone();
         tokio::task::spawn_blocking(move || {
             let dir = verified_parent(&source, parent)?;
             match restored_source(replacement, &source, &staged, &token)? {
                 Recovery::Restore(_) => restore_source(&dir, &staged, &source),
-                Recovery::PreviouslyRestored { linked: false } => Ok(()),
+                Recovery::PreviouslyRestored { linked } => {
+                    if !linked && entry_metadata(&super::local_stage(&staged))?.is_none() {
+                        return Ok(());
+                    }
+                    // A link-based restore can stop before retiring the alias.
+                    // Verify it again in private staging, without moving the source.
+                    let private = super::checked::private_dir(&data)?;
+                    super::recover_ordinary(&source, &staged, &private, &replacement, None)
+                }
                 _ => Err(occupied_source(&source, &staged)),
             }
         })
@@ -218,7 +228,7 @@ impl LegacyCleanup {
             }
             self.raw = intent;
             journal
-                .restore_legacy(source, stage, identity, cancel)
+                .restore_legacy(engine, source, stage, identity, cancel)
                 .await?;
         }
         let result = match storage.delete_app_metadata_if(&self.key, &self.raw).await {

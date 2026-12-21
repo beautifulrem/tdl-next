@@ -1,7 +1,7 @@
 pub(super) mod checked;
 pub(super) mod legacy;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use cap_std::fs::Dir;
@@ -29,6 +29,7 @@ pub(super) struct DeliveryScope {
     pub(super) destination: String,
     caption_id: String,
     pub(super) skipped: Vec<PreparedUploadItem>,
+    pub(super) restored: Vec<String>,
     // Check incomplete journals and unreadable sources again at batch admission.
     pub(super) unresolved: HashMap<PathBuf, Vec<Journal>>,
     // Pending deliveries must not be hidden by another batch layout.
@@ -55,6 +56,7 @@ impl DeliveryScope {
             destination,
             caption_id: fingerprint(raw_caption),
             skipped: Vec::new(),
+            restored: Vec::new(),
             unresolved: HashMap::new(),
             pending_batches: HashMap::new(),
             unconfirmed_from: None,
@@ -131,6 +133,11 @@ pub(super) struct Journal {
 
 impl Journal {
     pub(super) fn matches_delivery(&self, item: &PreparedUploadItem) -> bool {
+        // An interrupted legacy restore holds this name until its recorded
+        // replacement is accounted for, even if another file now occupies it.
+        if self.destination.is_none() && self.restoring.is_some() {
+            return true;
+        }
         if self.identity != item.file.identity {
             return false;
         }
@@ -229,7 +236,7 @@ impl Journal {
         let quarantine = self.ordinary_quarantine()?;
         let identity = self.identity;
         if let Some(replacement) = self.restoring {
-            self.restore_legacy(source, quarantine, replacement, cancel)
+            self.restore_legacy(engine, source, quarantine, replacement, cancel)
                 .await?;
             return Ok(true);
         }
@@ -309,13 +316,14 @@ pub(super) async fn pending_sources(
     engine: &EngineHandle,
     recover: bool,
     cancel: &CancelToken,
-) -> Result<Vec<PendingSource>, EngineError> {
+) -> Result<(Vec<PendingSource>, HashSet<PathBuf>), EngineError> {
     let _lock = if recover {
         Some(acquire_lock(engine, cancel).await?)
     } else {
         None
     };
     let mut pending = Vec::new();
+    let mut restored = HashSet::new();
     let entries = engine
         .storage()
         .list_app_metadata_prefix(JOURNAL_PREFIX)
@@ -336,6 +344,9 @@ pub(super) async fn pending_sources(
             match journal.recover(engine, &key, source.clone(), cancel).await {
                 Ok(true) => {
                     engine.storage().delete_app_metadata(&key).await?;
+                    if journal.restoring.is_some() {
+                        restored.insert(source);
+                    }
                     continue;
                 }
                 Ok(false) => {}
@@ -349,7 +360,7 @@ pub(super) async fn pending_sources(
             pending.push((source, journal));
         }
     }
-    Ok(pending)
+    Ok((pending, restored))
 }
 
 pub(super) struct Removal<'a> {
