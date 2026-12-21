@@ -1071,6 +1071,10 @@ def test_ordinary_retry_cannot_send_contents_of_a_restored_entry(
             staged.write_bytes(make_minimal_jpeg(87))
             result = runner.run(args, env=env).assert_exit(2)
             assert "restored thumbnail" in result.stderr
+            receipt = result.json()
+            assert receipt["partial"]
+            assert receipt["restorations"] == {str(staged): str(entry.resolve())}
+            assert not receipt["uploaded"] and not receipt["removed_files"]
             assert entry.read_bytes() == make_minimal_jpeg(87)
             assert source.read_bytes() == b"fresh"
         else:

@@ -395,11 +395,16 @@ pub(super) async fn pending_sources(
                             RemovalOutcome::Restored | RemovalOutcome::PreviouslyRestored
                         )
                     {
-                        if let Some(path) = inputs.find(&source) {
-                            let stage = journal.ordinary_quarantine()?;
-                            outcome.record_restore(&path, &stage, &mut summary.recovery)?;
+                        // Report actual restores even for implicit thumbnails.
+                        // An unrelated occupied name must not block this upload.
+                        let path = inputs.find(&source);
+                        if outcome != RemovalOutcome::BlockedRestore || path.is_some() {
+                            outcome.record_restore(
+                                path.as_deref().unwrap_or(&source),
+                                &journal.ordinary_quarantine()?,
+                                &mut summary.recovery,
+                            )?;
                         }
-                        // A restored sidecar can be picked up without being named.
                         pending.handled.insert(source);
                     } else if input.is_some() && entry_metadata(&source)?.is_none() {
                         summary.skipped_idempotent += 1;
