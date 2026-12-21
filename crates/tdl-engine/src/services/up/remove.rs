@@ -186,7 +186,10 @@ impl Journal {
     // v0.2.4 generated independent IDs for the ordinary key and adjacent file.
     fn legacy_stage(&self, key: &str, source: &Path) -> Option<PathBuf> {
         key[JOURNAL_PREFIX.len()..].parse::<TransferId>().ok()?;
-        if self.source_parent.is_some() || self.identity.sha256.is_none() {
+        // An approved restore binds the parent and replacement together.
+        if self.source_parent.is_some() != self.restoring.is_some()
+            || self.identity.sha256.is_none()
+        {
             return None;
         }
         let staged = self.ordinary_quarantine().ok()?;

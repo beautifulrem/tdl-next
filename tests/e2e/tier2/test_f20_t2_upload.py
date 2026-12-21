@@ -1213,7 +1213,7 @@ def test_legacy_replacement_is_restored_only_as_reviewed(runner: TdlRunner) -> N
         assert len(cluster.state.sent_media) == 1
 
 
-@pytest.mark.parametrize("alias", [None, "adjacent", "local"])
+@pytest.mark.parametrize("alias", [None, "adjacent", "local", "intent"])
 def test_legacy_replacement_survives_failed_acknowledgement(
     runner: TdlRunner, alias: str | None
 ) -> None:
@@ -1243,6 +1243,33 @@ def test_legacy_replacement_survives_failed_acknowledgement(
         assert source.read_bytes() == b"replacement" and not staged.exists()
         assert json.loads(db.execute(_REMOVALS).fetchone()[0])["restoring"]
         runner.run(checked, env=env).assert_exit(1)
+        if alias == "intent":
+            # Replay the state after persisting the intent but before its rename.
+            source.rename(staged)
+            fresh = runner.run([*args, "--dry-run", "--plan"], env=env, check=True)
+            assert fresh.json()["restorations"] == preview.json()["restorations"]
+            saved.write_text(fresh.stdout)
+            held = staged.rename(root / "approved.bin")
+            staged.write_bytes(b"other bytes")
+            runner.run([*args, "--dry-run", "--plan"], env=env).assert_exit(5)
+            runner.run(checked, env=env).assert_exit(1)
+            assert staged.read_bytes() == b"other bytes" and not source.exists()
+            staged.unlink()
+            held.rename(staged)
+            original = source.parent.rename(root / "moved")
+            source.parent.mkdir()
+            os.link(original / staged.name, staged)
+            runner.run(checked, env=env).assert_exit(1)
+            assert not source.exists() and staged.read_bytes() == b"replacement"
+            staged.unlink()
+            source.parent.rmdir()
+            original.rename(source.parent)
+            done = runner.run(checked, env=env, check=True).json()
+            assert done["restorations"] == fresh.json()["restorations"]
+            assert source.read_bytes() == b"replacement" and not staged.exists()
+            assert not db.execute(_REMOVALS).fetchone()
+            assert len(cluster.state.sent_media) == 1
+            return
         if not alias:
             saved_file = source.rename(root / "returned.bin")
             source.write_bytes(b"another occupant")

@@ -154,17 +154,27 @@ impl LegacyCleanup {
                     return None;
                 }
                 let staged = journal.legacy_stage(&key, &source)?;
-                Some((key, raw, staged, journal.identity))
+                Some((key, raw, staged, journal))
             })
             .await?;
-        let Some((key, raw, staged, identity)) = records.into_iter().next() else {
+        let Some((key, raw, staged, journal)) = records.into_iter().next() else {
             return Ok(None);
         };
         let token = cancel.clone();
         let result = tokio::task::spawn_blocking(move || {
-            let dir = restore_parent(&source)?;
+            let dir = match journal.source_parent {
+                Some(parent) => verified_parent(&source, Some(parent))?,
+                None => restore_parent(&source)?,
+            };
             let parent = OsIdentity::directory(&dir)?;
-            let restore = inspect_stage(&source, staged, &identity, &token)?;
+            let restore = inspect_stage(&source, staged, &journal.identity, &token)?;
+            if let Some(approved) = journal.restoring
+                && restore.as_ref().map(|(_, file)| *file) != Some(approved)
+            {
+                return Err(EngineError::UnsafePath(
+                    "staged replacement changed after approval".into(),
+                ));
+            }
             verified_parent(&source, Some(parent))?;
             Ok(Self {
                 key,
