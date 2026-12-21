@@ -14,6 +14,7 @@ use crate::disk::move_file_checked;
 use crate::engine::EngineHandle;
 use crate::error::EngineError;
 use crate::services::file_identity::{FileIdentity, OsIdentity};
+use crate::services::plan::fingerprint;
 
 const JOURNAL_PREFIX: &str = "upload_rm_recovery:";
 // v0.2.4 records the pending identity before opening the quarantine path.
@@ -25,8 +26,9 @@ type PendingSource = (PathBuf, Journal);
 
 pub(super) struct DeliveryScope {
     pub(super) destination: String,
+    caption_id: String,
     pub(super) skipped: Vec<PreparedUploadItem>,
-    // Ordinary journals have no destination. Check them at batch admission.
+    // Journals without a complete delivery scope must be checked at batch admission.
     pub(super) unresolved: HashMap<PathBuf, Vec<FileIdentity>>,
     // Pending deliveries must not be hidden by another batch layout.
     pub(super) pending_batches: HashMap<PathBuf, String>,
@@ -39,8 +41,9 @@ impl DeliveryScope {
         engine: &EngineHandle,
         peer: &tdl_protocol::PeerRefData,
         topic: Option<i32>,
+        raw_caption: &str,
     ) -> Self {
-        let destination = crate::services::plan::fingerprint((
+        let destination = fingerprint((
             engine.session_owner(),
             &engine.config().app.namespace,
             peer.kind.as_str(),
@@ -49,6 +52,7 @@ impl DeliveryScope {
         ));
         Self {
             destination,
+            caption_id: fingerprint(raw_caption),
             skipped: Vec::new(),
             unresolved: HashMap::new(),
             pending_batches: HashMap::new(),
@@ -64,13 +68,18 @@ impl DeliveryScope {
     ) -> Result<(), EngineError> {
         let mut pending = HashMap::<_, Vec<_>>::new();
         for (path, record) in entries {
-            if record.destination.is_none() {
-                self.unresolved
+            match (&record.destination, &record.caption_id) {
+                (Some(peer), _) if peer != &self.destination => continue,
+                (Some(_), Some(caption)) => {
+                    if caption == &self.caption_id {
+                        pending.entry(path).or_default().push(record);
+                    }
+                }
+                _ => self
+                    .unresolved
                     .entry(path)
                     .or_default()
-                    .push(record.identity);
-            } else if record.destination.as_ref() == Some(&self.destination) {
-                pending.entry(path).or_default().push(record);
+                    .push(record.identity),
             }
         }
         if pending.is_empty() {
@@ -83,7 +92,9 @@ impl DeliveryScope {
                 // Never suppress a new or modified thumbnail.
                 let thumb = item.thumb_digest();
                 item.cleanup_pending = records.iter().any(|r| {
-                    r.identity == item.file.identity && (thumb.is_none() || r.thumb_digest == thumb)
+                    r.photo == item.kind.is_photo()
+                        && r.identity == item.file.identity
+                        && (thumb.is_none() || r.thumb_digest == thumb)
                 });
             }
         }
@@ -101,6 +112,10 @@ pub(super) struct Journal {
     display_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     destination: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    caption_id: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    photo: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     thumb_digest: Option<[u8; 32]>,
     quarantine: String,
@@ -234,6 +249,7 @@ pub(super) async fn pending_sources(
 pub(super) struct Removal<'a> {
     pub(super) file: &'a UploadFile,
     pub(super) thumb_digest: Option<[u8; 32]>,
+    pub(super) photo: bool,
 }
 
 pub(super) async fn remove_batch(
@@ -253,7 +269,8 @@ pub(super) async fn remove_batch(
     let private = checked::private_dir(&engine.config().app.data_dir)?;
     let mut entries = Vec::with_capacity(files.len());
     let mut pending = Vec::with_capacity(files.len());
-    for Removal { file, thumb_digest } in files {
+    for removal in files {
+        let file = removal.file;
         let id = TransferId::new();
         let local =
             prefix.is_none() && !checked::same_mount(&file.canon_path, &private).unwrap_or(false);
@@ -268,7 +285,9 @@ pub(super) async fn remove_batch(
             source_parent: file.removal_parent,
             display_path: prefix.map(|_| file.path.display().to_string()),
             destination: prefix.map(|_| ctx.delivery.destination.clone()),
-            thumb_digest: prefix.and(thumb_digest),
+            caption_id: prefix.map(|_| ctx.delivery.caption_id.clone()),
+            photo: prefix.is_some() && removal.photo,
+            thumb_digest: prefix.and(removal.thumb_digest),
             // Older clients mistake a not-yet-created local directory for
             // an already removed source and can resend the rest of an album.
             quarantine: if local || prefix.is_some() {

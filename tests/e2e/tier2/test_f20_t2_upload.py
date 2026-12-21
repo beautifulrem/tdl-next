@@ -437,6 +437,40 @@ def test_checked_cleanup_recovery_is_scoped_and_never_resends(
             assert remaining == [preserved.parent.resolve()] * 2
 
 
+def test_pending_cleanup_respects_caption_and_photo_mode(runner: TdlRunner) -> None:
+    with authenticated_cluster(runner) as (cluster, env):
+        root = runner.sandbox.workdir
+        image = root / "album/c.jpg"
+        image.parent.mkdir()
+        image.write_bytes(make_minimal_jpeg(42))
+        preview, checked, saved, held = _interrupt_album(runner, env, "album")
+        args = ["up", "-p", "album/c.jpg", "--json"]
+        for flags, caption, kind in (
+            (["--caption", "new caption"], "new caption", "document"),
+            (["--photo"], "", "photo"),
+        ):
+            changed = [*args, *flags]
+            plan = runner.run([*changed, "--dry-run", "--plan"], env=env, check=True)
+            assert plan.json()["dry_run_count"] == 1
+            saved.write_text(plan.stdout)
+            runner.run([*changed, "--expect-plan", str(saved)], env=env, check=True)
+            sent = cluster.state.sent_media[-1]
+            assert sent["caption"] == caption and sent["media_kind"] == kind
+            assert (
+                runner.run(changed, env=env, check=True).json()["skipped_idempotent"]
+                == 1
+            )
+        assert runner.run(args, env=env, check=True).json()["skipped_idempotent"] == 1
+        assert image.exists() and held.exists() and len(cluster.state.sent_media) == 3
+        saved.write_text(runner.run(preview, env=env, check=True).stdout)
+        runner.run(checked, env=env, check=True)
+        assert (
+            not image.exists()
+            and not held.exists()
+            and len(cluster.state.sent_media) == 3
+        )
+
+
 @pytest.mark.parametrize("pending_size", [None, 2, 1])
 def test_pending_cleanup_cannot_hide_an_album_restart(
     runner: TdlRunner, sandbox: Sandbox, pending_size: int | None

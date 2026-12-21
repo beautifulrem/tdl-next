@@ -153,7 +153,8 @@ pub(crate) async fn submit_upload(
         expected.check_upload_allowed()?;
     }
     let target_peer = resolve_peer_str(engine, opts.chat.as_deref().unwrap_or(""), &cancel).await?;
-    let mut delivery = DeliveryScope::new(engine, &target_peer, topic_id);
+    let raw_caption = opts.caption.as_deref().unwrap_or("");
+    let mut delivery = DeliveryScope::new(engine, &target_peer, topic_id, raw_caption);
     // An album may include a file another run sends on its own. Coordinate
     // before reading cleanup journals, through the final receipt and removal.
     let _album_lock = if preview.is_none() {
@@ -168,7 +169,6 @@ pub(crate) async fn submit_upload(
     };
     let pending = pending_sources(engine, mode == BatchMode::Execute, &cancel).await?;
 
-    let raw_caption = opts.caption.as_deref().unwrap_or("");
     let (caption, caption_entities) = if !raw_caption.trim().is_empty() {
         html::parse_telegram_html(raw_caption)?
     } else {
@@ -583,6 +583,7 @@ fn batch_removals<'a>(
             files.push(Removal {
                 file: &item.file,
                 thumb_digest: item.thumb_digest(),
+                photo: item.kind.is_photo(),
             });
         }
     }
@@ -600,6 +601,7 @@ fn batch_removals<'a>(
             files.push(Removal {
                 file: thumb,
                 thumb_digest: None,
+                photo: false,
             });
         }
     }
