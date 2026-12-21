@@ -1263,7 +1263,6 @@ mod tests {
     #[test]
     fn restoring_a_readonly_file_preserves_its_attributes_and_other_links() {
         use std::os::windows::fs::OpenOptionsExt as _;
-        use winx::file::ShareMode;
 
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().canonicalize().expect("root");
@@ -1287,19 +1286,20 @@ mod tests {
                 .readonly()
         );
 
-        // Exercise the handle fallback even on filesystems with native
-        // read-only unlink. Reusing the old name must not target its new file.
+        // Deny delete sharing on the alias itself. A reader of a different
+        // hard link need not prevent this name from being unlinked.
         std::fs::hard_link(&source, &staged).expect("alias");
-        let file = crate::disk::open_regular_file(&staged, "alias").expect("open alias");
         let reader = std::fs::OpenOptions::new()
             .read(true)
-            .share_mode((ShareMode::FILE_SHARE_READ | ShareMode::FILE_SHARE_WRITE).bits())
-            .open(&source)
+            .share_mode(0)
+            .open(&staged)
             .expect("block deletion");
-        assert!(remove_windows_file(&file).is_err());
-        assert!(source.metadata().expect("blocked").permissions().readonly());
+        assert!(remove_windows_file(&reader).is_err());
         drop(reader);
+        assert!(staged.metadata().expect("blocked").permissions().readonly());
 
+        // Reusing the old name must not target its new file.
+        let file = crate::disk::open_regular_file(&staged, "alias").expect("open alias");
         let moved = root.join("moved.tmp");
         std::fs::rename(&staged, &moved).expect("move alias");
         std::fs::write(&staged, b"keep").expect("replacement");
