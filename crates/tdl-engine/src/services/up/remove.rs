@@ -1,5 +1,5 @@
 pub(super) mod checked;
-mod legacy;
+pub(super) mod legacy;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

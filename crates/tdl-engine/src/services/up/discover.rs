@@ -291,11 +291,9 @@ fn audio_duration_secs(path: &Path) -> Result<Option<i32>, EngineError> {
     Ok((!duration.is_zero()).then(|| duration.as_secs_f64().round().max(1.0) as i32))
 }
 
-pub(super) fn prepare_upload_item(
-    file: DiscoveredFile,
-    photo: bool,
-    preflight: bool,
-) -> Result<PreparedUploadItem, EngineError> {
+// Receipt lookup can reconstruct a document from a cleanup journal after
+// its bytes have gone. Only live inputs proceed to media and thumb detection.
+pub(super) fn document(file: DiscoveredFile) -> Result<PreparedUploadItem, EngineError> {
     let upload_name = file
         .path
         .file_name()
@@ -307,10 +305,37 @@ pub(super) fn prepare_upload_item(
         .and_then(|s| s.to_str())
         .unwrap_or(upload_name)
         .to_owned();
+    Ok(PreparedUploadItem {
+        file: UploadFile {
+            upload_name: upload_name.to_owned(),
+            path: file.path,
+            canon_path: file.canon_path,
+            identity: file.identity,
+            removal_parent: None,
+            mime_type: "application/octet-stream",
+            checks: None,
+            task_id: None,
+        },
+        thumb: None,
+        cleanup_pending: false,
+        receipt_required: false,
+        stem,
+        kind: UploadKind::Document,
+    })
+}
+
+pub(super) fn prepare_upload_item(
+    file: DiscoveredFile,
+    photo: bool,
+    preflight: bool,
+) -> Result<PreparedUploadItem, EngineError> {
+    let mut item = document(file)?;
+    let file = &item.file;
+    let upload_name = &file.upload_name;
     let prefix = mime::sniff_file_prefix(&file.path)?;
     let (mime_type, _) = mime::detect_mime_and_ext(&prefix, Some(upload_name));
 
-    let kind = if photo && mime_type.starts_with("image/") && mime_type != "image/webp" {
+    item.kind = if photo && mime_type.starts_with("image/") && mime_type != "image/webp" {
         if file.identity.size > 10 * 1024 * 1024 {
             return Err(invalid_input(
                 &file.path,
@@ -338,7 +363,7 @@ pub(super) fn prepare_upload_item(
     {
         UploadKind::Audio(AudioMeta {
             duration_secs,
-            title: Some(stem.clone()),
+            title: Some(item.stem.clone()),
             performer: None,
             voice: false,
         })
@@ -347,29 +372,11 @@ pub(super) fn prepare_upload_item(
     };
 
     // MTProto `InputMediaUploadedPhoto` has no thumb field, so only non-photo items pair `.thumb`.
-    let thumb = if kind.is_photo() {
-        None
-    } else {
-        find_and_validate_thumb(&file.path, preflight)?
-    };
-
-    Ok(PreparedUploadItem {
-        file: UploadFile {
-            upload_name: upload_name.to_owned(),
-            path: file.path,
-            canon_path: file.canon_path,
-            identity: file.identity,
-            removal_parent: None,
-            mime_type,
-            checks: None,
-            task_id: None,
-        },
-        thumb,
-        cleanup_pending: false,
-        receipt_required: false,
-        stem,
-        kind,
-    })
+    if !item.kind.is_photo() {
+        item.thumb = find_and_validate_thumb(&file.path, preflight)?;
+    }
+    item.file.mime_type = mime_type;
+    Ok(item)
 }
 
 pub(super) fn group_upload_batches<T: Borrow<PreparedUploadItem>>(

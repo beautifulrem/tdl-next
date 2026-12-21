@@ -368,7 +368,9 @@ tdln dl -f out.json -d ./media --continue --skip-same --expect-plan plan.json --
 
 恢复预览和回执会区分先前的删除和本次的 `removed_files`。如果上次已在私有目录核实并删除文件，但清理日志尚未清除，原路径会列在 `previously_removed_files` 中。如果源文件消失或被替换，且没有经过核实的暂存副本，回执会在 `unconfirmed_removals` 中列出原路径。即使清理命令成功退出，回执也会标记 `partial: true`。
 
-如果旧版 `up --rm` 在删除文件后中断，源文件和暂存文件都已消失，清理记录仍可能保留。请先核实消息已送达，且原目录已归位。只指定这一个缺失的文件，运行 `tdln up -p FILE --rm --dry-run --plan --json > cleanup.json`。确认 `unconfirmed_removals` 列出的正是该文件，且上传和删除数量均为零，再运行 `tdln up -p FILE --rm --expect-plan cleanup.json --json`。这只会确认并清除该条记录，不会发送或删除文件。由于无法核实先前的删除，回执仍会标记 `partial: true`。
+如果 v0.2.4 的 `up --rm` 在清理时中断，可以用原命令重试这一个缺失的文档。文件路径、目标聊天、话题、说明文字、文件身份和内容摘要均与送达回执一致时，会继续清理，不会重发。照片、有缩略图的文件、带筛选条件或带 `--restart` 的命令不使用这条规则。若源文件和暂存文件都已消失，无法核实之前的删除，回执会列出 `unconfirmed_removals` 并标记 `partial: true`。
+
+如果没有匹配的回执，请先核实消息已送达，且原目录已归位。只指定这一个缺失的文件，运行 `tdln up -p FILE --rm --dry-run --plan --json > cleanup.json`。确认上传和删除数量均为零，核对 `unconfirmed_removals` 或 `restorations` 后再运行 `tdln up -p FILE --rm --expect-plan cleanup.json --json`。
 
 旧版会把暂存文件放在源文件旁边。常规恢复会核验文件身份和内容，只删除核验通过的暂存名称，保留其他硬链接。如果暂存的是另一份非空普通文件，请先确认原目录已归位，再按上一步预览缺失的输入。核对 `restorations` 中的暂存路径和还原路径后再执行计划。恢复时会重新核验内容，只还原到空闲的原路径。如果提示暂存路径仍有冲突，请停止其他上传并保留两处文件后再排查。
 

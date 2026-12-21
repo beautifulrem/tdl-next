@@ -154,7 +154,7 @@ pub(crate) async fn submit_upload(
     }
     let target_peer = resolve_peer_str(engine, opts.chat.as_deref().unwrap_or(""), &cancel).await?;
     let raw_caption = opts.caption.as_deref().unwrap_or("");
-    let mut delivery = DeliveryScope::new(engine, &target_peer, topic_id, raw_caption);
+    let delivery = DeliveryScope::new(engine, &target_peer, topic_id, raw_caption);
     // An album may include a file another run sends on its own. Coordinate
     // before reading cleanup journals, through the final receipt and removal.
     let _album_lock = if preview.is_none() {
@@ -167,14 +167,35 @@ pub(crate) async fn submit_upload(
     } else {
         None
     };
-    let pending = pending_sources(engine, mode == BatchMode::Execute, &cancel).await?;
-
     let (caption, caption_entities) = if !raw_caption.trim().is_empty() {
         html::parse_telegram_html(raw_caption)?
     } else {
         (String::new(), Vec::new())
     };
 
+    let mut batch_ctx = UploadBatchCtx {
+        mode,
+        removal_prefix: removal_prefix.as_deref(),
+        delivery,
+        namespace: &opts.namespace,
+        raw_caption,
+        remove: opts.remove,
+        group: opts.group,
+        target_peer: &target_peer,
+        topic_id,
+        caption: &caption,
+        caption_entities: &caption_entities,
+        restart: opts.restart,
+    };
+    if mode == BatchMode::Execute
+        && opts.remove
+        && let Some(summary) = remove::legacy::retry(engine, &batch_ctx, &opts, &cancel).await?
+    {
+        return Ok(summary);
+    }
+
+    let pending = pending_sources(engine, mode == BatchMode::Execute, &cancel).await?;
+    let mut delivery = batch_ctx.delivery;
     let token = cancel.clone();
     let (prepared, delivery) = tokio::task::spawn_blocking(move || {
         let preflight = mode == BatchMode::Preflight;
@@ -201,20 +222,7 @@ pub(crate) async fn submit_upload(
     .await
     .map_err(|e| EngineError::Io(format!("upload item preparation task panicked: {e}")))??;
 
-    let batch_ctx = UploadBatchCtx {
-        mode,
-        removal_prefix: removal_prefix.as_deref(),
-        delivery,
-        namespace: &opts.namespace,
-        raw_caption,
-        remove: opts.remove,
-        group: opts.group,
-        target_peer: &target_peer,
-        topic_id,
-        caption: &caption,
-        caption_entities: &caption_entities,
-        restart: opts.restart,
-    };
+    batch_ctx.delivery = delivery;
 
     run_batches(
         engine,

@@ -43,7 +43,7 @@ impl UploadBatchCtx<'_> {
 }
 
 impl UploadIdemRecord {
-    fn matching(
+    pub(super) fn matching(
         [shared, legacy]: Receipts,
         batch: &[PreparedUploadItem],
         fingerprinted: bool,
@@ -552,13 +552,13 @@ pub(super) async fn take_previous_albums(
     Ok(albums)
 }
 
-pub(super) async fn plan_batch(
+pub(super) async fn batch_receipts(
     engine: &EngineHandle,
     ctx: &UploadBatchCtx<'_>,
-    mut batch: Vec<PreparedUploadItem>,
+    batch: &[PreparedUploadItem],
     mode: BatchMode,
     cancel: &CancelToken,
-) -> Result<PlannedBatch, EngineError> {
+) -> Result<(String, Option<ItemLock>, Receipts), EngineError> {
     if cancel.is_cancelled() {
         return Err(EngineError::Canceled);
     }
@@ -569,7 +569,7 @@ pub(super) async fn plan_batch(
         ctx.target_peer,
         effective_topic(ctx.topic_id),
         ctx.raw_caption,
-        &batch,
+        batch,
     );
     // Regrouping only reserves candidates. Wait for a concurrent sender and
     // recheck its receipt when this batch actually reaches execution.
@@ -578,7 +578,18 @@ pub(super) async fn plan_batch(
     } else {
         None
     };
-    let receipts = read_receipts(engine, ctx, &idem_key, &batch).await?;
+    let receipts = read_receipts(engine, ctx, &idem_key, batch).await?;
+    Ok((idem_key, lock, receipts))
+}
+
+pub(super) async fn plan_batch(
+    engine: &EngineHandle,
+    ctx: &UploadBatchCtx<'_>,
+    mut batch: Vec<PreparedUploadItem>,
+    mode: BatchMode,
+    cancel: &CancelToken,
+) -> Result<PlannedBatch, EngineError> {
+    let (idem_key, lock, receipts) = batch_receipts(engine, ctx, &batch, mode, cancel).await?;
     // A concurrent sender rolls back a provisional receipt on definite
     // rejection. Only the same single can become fresh under its own lock.
     let absent = receipts.iter().all(Option::is_none);

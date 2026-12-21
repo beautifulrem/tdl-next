@@ -1084,7 +1084,50 @@ def test_recovery_unlinks_only_the_verified_legacy_stage(
         assert len(cluster.state.sent_media) == 2
 
 
-def test_missing_legacy_removal_requires_an_explicit_plan(runner: TdlRunner) -> None:
+@pytest.mark.parametrize("replacement", [False, True])
+def test_single_file_retry_recovers_only_its_confirmed_legacy_removal(
+    runner: TdlRunner, replacement: bool
+) -> None:
+    root = runner.sandbox.workdir
+    source, _ = write_media_file(root / "original/a.bin", 4096, seed=36)
+    with (
+        authenticated_cluster(runner) as (cluster, env),
+        closing(sqlite3.connect(tdln_db(runner.sandbox))) as db,
+    ):
+        staged, _ = _legacy_removal(runner, env, db, source)
+        if replacement:
+            staged.write_bytes(b"replacement")
+        retry = ["up", "--rm", "--json", "-p", str(source)]
+        for extra in [["--caption", "other"], ["-c", "testchannel"], ["--restart"]]:
+            runner.run([*retry, *extra], env=env).assert_exit(5)
+            assert not source.exists() and db.execute(_REMOVALS).fetchone()
+        # A matching path and caption alone cannot establish delivery.
+        ((key, raw),) = db.execute(
+            "SELECT key, value_json FROM app_metadata WHERE key GLOB 'upload_idem:*'"
+        )
+        changed = json.loads(raw)
+        changed["source_identities"][0]["sha256"] = [0] * 32
+        update = "UPDATE app_metadata SET value_json=? WHERE key=?"
+        db.execute(update, (json.dumps(changed), key))
+        db.commit()
+        runner.run(retry, env=env).assert_exit(5)
+        assert not source.exists() and db.execute(_REMOVALS).fetchone()
+        db.execute(update, (raw, key))
+        db.commit()
+        done = runner.run(retry, env=env, check=True).json()
+        assert done["skipped_idempotent"] == 1
+        assert not done["uploaded"] and not done["removed_files"]
+        if replacement:
+            assert done["restorations"] == {str(staged): str(source)}
+            assert source.read_bytes() == b"replacement"
+        else:
+            assert done["partial"] and done["unconfirmed_removals"] == [str(source)]
+            assert not source.exists()
+        assert not db.execute(_REMOVALS).fetchone() and not staged.exists()
+        assert len(cluster.state.sent_media) == 1
+
+
+def test_missing_legacy_removal_can_be_acknowledged_by_plan(runner: TdlRunner) -> None:
     root = runner.sandbox.workdir
     source, _ = write_media_file(root / "original/a.bin", 4096, seed=36)
     with (

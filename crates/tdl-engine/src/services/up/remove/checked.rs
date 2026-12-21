@@ -471,7 +471,8 @@ pub(in crate::services::up) async fn resume(
             return Ok(None);
         };
         let mut view = UploadPreview::default();
-        let cleanup_id = record.preview(prefix, &opts.paths[0], &mut view.summary.recovery);
+        record.describe(&opts.paths[0], &mut view.summary.recovery);
+        let cleanup_id = record.cleanup_id(prefix);
         legacy = Some(record);
         (view, Vec::new(), cleanup_id)
     } else {

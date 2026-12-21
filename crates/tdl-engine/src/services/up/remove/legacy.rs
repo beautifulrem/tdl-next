@@ -8,7 +8,10 @@ use super::{
 };
 use crate::services::file_identity::{FileIdentity, OsIdentity};
 use crate::services::plan::fingerprint;
-use crate::services::up::{BatchMode, UploadRecovery, UploadSummary};
+use crate::services::up::{
+    BatchMode, UploadBatchCtx, UploadIdemRecord, UploadOptions, UploadRecovery, UploadSummary,
+    discover, plan,
+};
 use crate::{CancelToken, EngineError, EngineHandle};
 use std::path::{Path, PathBuf};
 
@@ -83,6 +86,43 @@ pub(super) struct LegacyCleanup {
     restore: Option<(PathBuf, FileIdentity)>,
 }
 
+// An ordinary retry has no approved plan. Require the exact single delivery
+// receipt, including its original target, caption, file identity and digest.
+pub(in crate::services::up) async fn retry(
+    engine: &EngineHandle,
+    ctx: &UploadBatchCtx<'_>,
+    opts: &UploadOptions,
+    cancel: &CancelToken,
+) -> Result<Option<UploadSummary>, EngineError> {
+    if opts.restart || opts.photo || !opts.include_exts.is_empty() || !opts.exclude_exts.is_empty()
+    {
+        return Ok(None);
+    }
+    let Some(record) = LegacyCleanup::inspect(engine, &opts.paths, ctx.mode, cancel).await? else {
+        return Ok(None);
+    };
+    let (source, journal) = Journal::parse(&record.key, &record.raw)?;
+    let batch = [discover::document(discover::DiscoveredFile {
+        path: opts.paths[0].clone(),
+        canon_path: source,
+        identity: journal.identity,
+    })?];
+    let (_, _lock, receipts) = plan::batch_receipts(engine, ctx, &batch, ctx.mode, cancel).await?;
+    let receipt = UploadIdemRecord::matching(receipts, &batch, true)?;
+    if !receipt.is_some_and(|r| r.completed && r.source_identities == [journal.identity]) {
+        return Ok(None);
+    }
+    let mut summary = UploadSummary {
+        skipped_idempotent: 1,
+        ..Default::default()
+    };
+    record.describe(&opts.paths[0], &mut summary.recovery);
+    record
+        .finish(engine, &opts.paths, summary, cancel)
+        .await
+        .map(Some)
+}
+
 impl LegacyCleanup {
     // Require the caller to name the missing input. The adjacent temporary
     // name can move with the original directory, even when its path is reused.
@@ -131,22 +171,22 @@ impl LegacyCleanup {
         }
     }
 
-    pub(super) fn preview(
-        &self,
-        prefix: &str,
-        original: &Path,
-        recovery: &mut UploadRecovery,
-    ) -> String {
-        let binding = (&self.key, &self.raw, self.parent);
+    pub(super) fn describe(&self, original: &Path, recovery: &mut UploadRecovery) {
         let name = original.display().to_string();
-        if let Some((path, replacement)) = &self.restore {
+        if let Some((path, _)) = &self.restore {
             recovery
                 .restorations
                 .insert(path.display().to_string(), name);
-            fingerprint((prefix, binding, replacement))
         } else {
             recovery.unconfirmed_removals.push(name);
-            fingerprint((prefix, binding))
+        }
+    }
+
+    pub(super) fn cleanup_id(&self, prefix: &str) -> String {
+        let binding = (&self.key, &self.raw, self.parent);
+        match &self.restore {
+            Some((_, replacement)) => fingerprint((prefix, binding, replacement)),
+            None => fingerprint((prefix, binding)),
         }
     }
 

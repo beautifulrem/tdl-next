@@ -13,8 +13,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Fixed
 
 - Resume a saved download in the TUI to retry a pending sync and verify the file without downloading it again. On Linux and macOS, recovery also works in a directory that allows access to named files but denies listing its contents.
-- Interrupted upload cleanup can remove a verified staging name from an older release while preserving other hard links and any new file at the original path.
-- Review a staged replacement from an older `up --rm` with a saved plan and restore it to its vacant original path without sending it.
+- Retrying an interrupted v0.2.4 `up --rm` for one missing document can finish cleanup from a matching delivery receipt. A saved plan can restore a staged replacement to a vacant path. Recovery preserves other hard links and reports unconfirmed deletions.
 
 ## [0.2.4] - 2026-12-16
 
