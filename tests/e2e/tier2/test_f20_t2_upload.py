@@ -1390,6 +1390,39 @@ def test_batch_retry_recovers_legacy_removals_without_sending_replacements(
         assert len(cluster.state.sent_media) == sent + 1
 
 
+def test_uncertain_legacy_stage_does_not_block_an_independent_restore(
+    runner: TdlRunner,
+) -> None:
+    folder = runner.sandbox.workdir / "legacy"
+    first, _ = write_media_file(folder / "a.bin", 4096, seed=58)
+    last, _ = write_media_file(folder / "z.bin", 4096, seed=59)
+    with (
+        authenticated_cluster(runner) as (cluster, env),
+        closing(sqlite3.connect(tdln_db(runner.sandbox))) as db,
+    ):
+        uncertain, _ = _legacy_removal(runner, env, db, first)
+        ready, _ = _legacy_removal(runner, env, db, last)
+        uncertain.touch()  # An old rename reservation cannot prove what was removed.
+        ready.write_bytes(b"replacement")
+        args = ["up", "-p", str(folder), "--rm", "--json"]
+        preview = runner.run([*args, "--dry-run", "--plan"], env=env, check=True)
+        blocked = {str(uncertain): str(first)}
+        assert preview.json()["blocked_restorations"] == blocked
+        plan = folder.parent / "approve.json"
+        plan.write_text(preview.stdout)
+        done = (
+            runner.run([*args, "--expect-plan", str(plan)], env=env)
+            .assert_exit(5)
+            .json()
+        )
+        assert done["partial"] and done["blocked_restorations"] == blocked
+        assert done["restorations"] == {str(ready): str(last)}
+        assert last.read_bytes() == b"replacement" and not ready.exists()
+        assert not first.exists() and uncertain.read_bytes() == b""
+        assert len(db.execute(_REMOVALS).fetchall()) == 1
+        assert len(cluster.state.sent_media) == 2
+
+
 def test_missing_legacy_removal_can_be_acknowledged_by_plan(runner: TdlRunner) -> None:
     root = runner.sandbox.workdir
     source, _ = write_media_file(root / "original/a.bin", 4096, seed=36)

@@ -422,6 +422,7 @@ impl LegacyCleanup {
     ) -> Result<Vec<Self>, EngineError> {
         let mut rows = candidates(engine, opts, cancel).await?;
         rows.retain(|(_, _, file)| !reserved.contains(file.canon_path.as_path()));
+        let legacy_only = reserved.is_empty();
         if rows.is_empty() {
             return Ok(Vec::new());
         }
@@ -446,6 +447,17 @@ impl LegacyCleanup {
                     Err(err) => return Err(err),
                 }
             }
+            // Preserve the original diagnostic if no independent work is available.
+            if legacy_only
+                && mode == BatchMode::Snapshot
+                && records
+                    .values()
+                    .all(|r| matches!(r.action, Some(Recovery::BlockedStage(_))))
+                && let Some(record) = records.values().next()
+                && let Some(Recovery::BlockedStage(reason)) = &record.action
+            {
+                return Err(EngineError::UnsafePath(reason.clone()));
+            }
             Ok(records.into_values().collect())
         })
         .await
@@ -469,19 +481,23 @@ impl LegacyCleanup {
         let (parent, action) = match (journal.source_parent, journal.restoring) {
             (Some(parent), Some(approved)) => {
                 let action = match recovery_parent(source, Some(parent))? {
-                    Some(_dir) => recorded_action(approved, source, &staged, cancel)?,
-                    None => Recovery::BlockedParent,
+                    Some(_dir) => recorded_action(approved, source, &staged, cancel),
+                    None => Ok(Recovery::BlockedParent),
                 };
-                (parent, Some(action))
+                (parent, action.map(Some))
             }
             _ => {
                 let dir = restore_parent(source)?;
                 let parent = OsIdentity::directory(&dir)?;
                 (
                     parent,
-                    inspect_stage(source, &staged, &journal.identity, cancel)?,
+                    inspect_stage(source, &staged, &journal.identity, cancel),
                 )
             }
+        };
+        let action = match action {
+            Err(EngineError::UnsafePath(reason)) => Some(Recovery::BlockedStage(reason)),
+            other => other?,
         };
         if action != Some(Recovery::BlockedParent) {
             verified_parent(source, Some(parent))?;

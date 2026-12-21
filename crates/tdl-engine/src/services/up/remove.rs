@@ -329,6 +329,7 @@ enum Recovery {
     Restore(FileIdentity),
     BlockedRestore,
     BlockedParent,
+    BlockedStage(String),
     Source { placeholder: bool, matched: bool },
 }
 
@@ -790,14 +791,17 @@ fn occupied_source(source: &Path, quarantine: &Path) -> EngineError {
 
 impl Recovery {
     fn blocked(&self) -> bool {
-        matches!(self, Self::BlockedRestore | Self::BlockedParent)
+        matches!(
+            self,
+            Self::BlockedRestore | Self::BlockedParent | Self::BlockedStage(_)
+        )
     }
 
     fn conflict(&self, source: &Path, staged: &Path) -> EngineError {
-        if *self == Self::BlockedParent {
-            changed_parent(source)
-        } else {
-            occupied_source(source, staged)
+        match self {
+            Self::BlockedParent => changed_parent(source),
+            Self::BlockedStage(reason) => EngineError::UnsafePath(reason.clone()),
+            _ => occupied_source(source, staged),
         }
     }
 
@@ -873,7 +877,9 @@ impl Recovery {
                 let parent = verified_parent(source, expected_parent)?;
                 restore_into(&parent, stage.path, source)
             }
-            Self::BlockedRestore | Self::BlockedParent => Err(self.conflict(source, stage.path)),
+            Self::BlockedRestore | Self::BlockedParent | Self::BlockedStage(_) => {
+                Err(self.conflict(source, stage.path))
+            }
             Self::Source {
                 placeholder,
                 matched,
