@@ -1162,19 +1162,22 @@ fn recovery_parent(
     source: &Path,
     expected: Option<OsIdentity>,
 ) -> Result<Option<Dir>, EngineError> {
+    use std::io::ErrorKind;
+
+    // The no-follow walk checks each component and the open directory's identity.
+    let error = match verified_parent(source, expected) {
+        Ok(dir) => return Ok(Some(dir)),
+        Err(EngineError::UnsafePath(_)) => return Ok(None),
+        Err(error) => error,
+    };
+    // Distinguish a changed path from an I/O failure in an intact directory.
     let parent = source
         .parent()
         .ok_or_else(|| checked::removal_changed(source))?;
     match parent.canonicalize() {
-        Ok(path) if path != parent => return Ok(None),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
-        _ => {}
-    }
-    match verified_parent(source, expected) {
-        Ok(dir) => Ok(Some(dir)),
-        Err(EngineError::UnsafePath(_)) => Ok(None),
-        Err(error) => Err(error),
+        Ok(path) if path != parent || path.metadata().is_ok_and(|m| !m.is_dir()) => Ok(None),
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(None),
+        _ => Err(error),
     }
 }
 
@@ -1425,6 +1428,17 @@ mod tests {
         let parent = restore_parent(&source).expect("pin directory");
         let expected = Some(OsIdentity::directory(&parent).expect("original directory"));
         std::fs::rename(&original, &renamed).expect("move directory");
+        std::fs::write(&original, b"new file").expect("replace parent with a file");
+        assert!(
+            recovery_parent(&source, expected)
+                .expect("check file")
+                .is_none()
+        );
+        assert_eq!(
+            std::fs::read(&original).expect("untouched file"),
+            b"new file"
+        );
+        std::fs::remove_file(&original).expect("clear the file");
         std::fs::create_dir(&original).expect("different directory");
         assert!(
             recovery_parent(&source, expected)

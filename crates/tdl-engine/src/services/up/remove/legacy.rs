@@ -489,7 +489,9 @@ impl LegacyCleanup {
                 let dir = restore_parent(source)?;
                 let parent = OsIdentity::directory(&dir)?;
                 let inspected = inspect_stage(source, &staged, &journal.identity, cancel);
-                if inspected.is_ok() && recovery_parent(source, Some(parent))?.is_none() {
+                if matches!(inspected, Ok(_) | Err(EngineError::Io(_)))
+                    && recovery_parent(source, Some(parent))?.is_none()
+                {
                     (parent, Ok(Some(Recovery::BlockedParent)))
                 } else {
                     (parent, inspected)
