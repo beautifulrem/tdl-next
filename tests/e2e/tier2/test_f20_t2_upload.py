@@ -234,6 +234,33 @@ def test_restoration_conflict_changes_while_waiting_for_cleanup(
         assert len(cluster.state.sent_media) == 1
 
 
+def test_checked_removal_reports_a_replacement_restored_after_delivery(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    with authenticated_cluster(runner) as (cluster, env):
+        source, _ = write_media_file(sandbox.workdir / "source.bin", 8192, seed=37)
+        args = ["up", "-p", source.name, "--rm", "--json"]
+        preview = [*args, "--dry-run", "--plan"]
+        saved = sandbox.workdir / "plan.json"
+        saved.write_text(runner.run(preview, env=env, check=True).stdout)
+        cluster.faults.inject_stall("messages.sendMedia", stall_seconds=1, times=1)
+        proc = runner.spawn(
+            [*args, "--expect-plan", str(saved), "--json-errors"], env=env
+        )
+        assert wait_for_cluster_rpc(cluster, "messages.sendMedia")
+        source.write_bytes(b"replacement")
+        result = runner.collect(proc).assert_exit(1)
+        assert json.loads(result.stderr.splitlines()[-1])["code"] == "plan_changed"
+        summary = result.json()
+        assert summary["partial"] and not summary["removed_files"]
+        ((staged, restored),) = summary["restorations"].items()
+        assert not Path(staged).exists() and restored == str(source.resolve())
+        assert source.read_bytes() == b"replacement"
+        retry = runner.run(preview, env=env, check=True).json()
+        assert retry["previously_restored_files"] == [restored]
+        assert len(cluster.state.sent_media) == 1
+
+
 @pytest.mark.parametrize("linked", [False, True])
 def test_checked_cleanup_restores_only_the_reviewed_replacement(
     runner: TdlRunner, sandbox: Sandbox, linked: bool

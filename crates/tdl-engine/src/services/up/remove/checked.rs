@@ -158,6 +158,7 @@ impl Journal {
         key: &str,
         quarantine: PathBuf,
         restore: Option<FileIdentity>,
+        recovery: &mut UploadRecovery,
     ) -> Result<(), EngineError> {
         if !self.verified {
             self.verified = restore.is_none();
@@ -166,18 +167,31 @@ impl Journal {
         }
         let source = restore.map(|_| decode_path(&self.source)).transpose()?;
         let parent = self.source_parent;
-        tokio::task::spawn_blocking(move || {
+        let moved = tokio::task::spawn_blocking(move || {
             if let Some(source) = source {
                 let dir = verified_parent(&source, parent)?;
-                if restore_into(&dir, &quarantine, &source)? == RemovalOutcome::BlockedRestore {
-                    return Err(occupied_source(&source, &quarantine));
-                }
-                return Err(removal_changed(&source));
+                let outcome = restore_into(&dir, &quarantine, &source)?;
+                return Ok(Some((quarantine, source, outcome)));
             }
-            private_entry(&quarantine)?.remove()
+            private_entry(&quarantine)?.remove().map(|()| None)
         })
         .await
-        .map_err(|e| EngineError::Io(e.to_string()))?
+        .map_err(|e| EngineError::Io(e.to_string()))??;
+        let Some((staged, source, outcome)) = moved else {
+            return Ok(());
+        };
+        // Keep the journal for acknowledgement, but report this run's rollback
+        // even when the original upload was an idempotent skip.
+        let (paths, error) = if outcome == RemovalOutcome::BlockedRestore {
+            (
+                &mut recovery.blocked_restorations,
+                occupied_source(&source, &staged),
+            )
+        } else {
+            (&mut recovery.restorations, removal_changed(&source))
+        };
+        paths.insert(staged.display().to_string(), source.display().to_string());
+        Err(error)
     }
 
     fn checked_action(
@@ -395,6 +409,7 @@ impl Entry {
     async fn commit(
         mut self,
         engine: &EngineHandle,
+        recovery: &mut UploadRecovery,
         cancel: &CancelToken,
     ) -> Result<Self, EngineError> {
         if let Recovery::Restore(identity) = self.action {
@@ -407,7 +422,13 @@ impl Entry {
             .map_err(|e| EngineError::Io(e.to_string()))??;
         if let RemovalOutcome::Staged { restore } = result {
             done.journal
-                .finish_staged(engine, &done.key, done.quarantine.clone(), restore)
+                .finish_staged(
+                    engine,
+                    &done.key,
+                    done.quarantine.clone(),
+                    restore,
+                    recovery,
+                )
                 .await?;
         } else if result == RemovalOutcome::BlockedRestore {
             done.action = Recovery::BlockedRestore;
@@ -498,7 +519,7 @@ async fn finish(
     let mut result = Ok(());
     for entry in pending {
         let blocked = entry.action == Recovery::BlockedRestore;
-        let done = match entry.commit(engine, cancel).await {
+        let done = match entry.commit(engine, &mut summary.recovery, cancel).await {
             Err(error @ EngineError::PlanChanged { .. }) if blocked => {
                 result = Err(error);
                 continue;

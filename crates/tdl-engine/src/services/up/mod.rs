@@ -646,7 +646,7 @@ async fn execute_batch(
 
     if ctx.remove {
         let removals = batch_removals(&plan.files, plan.receipt.as_ref(), thumbs, false);
-        remove_batch(engine, removals, ctx, &mut summary.removed_files, cancel).await?;
+        remove_batch(engine, removals, ctx, summary, cancel).await?;
     }
     Ok(())
 }

@@ -221,7 +221,7 @@ pub(super) async fn remove_batch(
     engine: &EngineHandle,
     files: Vec<Removal<'_>>,
     ctx: &super::UploadBatchCtx<'_>,
-    removed: &mut Vec<PathBuf>,
+    summary: &mut super::UploadSummary,
     cancel: &CancelToken,
 ) -> Result<(), EngineError> {
     if files.is_empty() {
@@ -289,7 +289,7 @@ pub(super) async fn remove_batch(
         .map_err(|e| EngineError::Io(format!("upload source removal task panicked: {e}")))??;
         if let RemovalOutcome::Staged { restore } = result {
             journal
-                .finish_staged(engine, &key, quarantine, restore)
+                .finish_staged(engine, &key, quarantine, restore, &mut summary.recovery)
                 .await?;
         }
         // The unlink has taken effect even if clearing its journal fails.
@@ -297,7 +297,7 @@ pub(super) async fn remove_batch(
             result,
             RemovalOutcome::Staged { .. } | RemovalOutcome::Removed
         ) {
-            removed.push(file.path.clone());
+            summary.removed_files.push(file.path.clone());
         }
         engine.storage().delete_app_metadata(&key).await?;
         if result == RemovalOutcome::Restored {
