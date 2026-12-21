@@ -665,11 +665,17 @@ def test_regrouped_retry_waits_for_an_album_restart(
 
 
 @pytest.mark.parametrize(
-    "first, last, include_held",
-    [(1, 1, False), (10, 1, False), (10, 2, False), (10, 1, True)],
+    "first, last, group, include_held",
+    [
+        (1, 1, False, False),
+        (9, 1, False, False),
+        (10, 1, True, False),
+        (10, 2, True, False),
+        (10, 1, True, True),
+    ],
 )
 def test_pending_batch_does_not_block_an_earlier_independent_upload(
-    runner: TdlRunner, first: int, last: int, include_held: bool
+    runner: TdlRunner, first: int, last: int, group: bool, include_held: bool
 ) -> None:
     with authenticated_cluster(runner) as (cluster, env):
         _interrupt_album(runner, env, "album")
@@ -678,7 +684,7 @@ def test_pending_batch_does_not_block_an_earlier_independent_upload(
             paths[:first] = [f"album/a{i:02}.bin" for i in range(first)]
         for i, path in enumerate(paths):
             write_media_file(runner.sandbox.workdir / path, 4096, seed=i)
-        flags = ["--group"] if first > 1 else []
+        flags = ["--group"] if group else []
         pending = ["up", *flags]
         if include_held:
             pending.extend(["--restart", "-p", "album/b.bin"])
@@ -699,10 +705,11 @@ def test_pending_batch_does_not_block_an_earlier_independent_upload(
         summary = result.json()
         assert summary["partial"]
         assert [f["source_path"] for f in summary["uploaded"]] == paths[:first]
-        assert "--restart" in result.stderr and len(cluster.state.sent_media) == 3
+        sent = 2 + (1 if group else first)
+        assert "--restart" in result.stderr and len(cluster.state.sent_media) == sent
         runner.run(args, env=env).assert_exit(4)
-        assert len(cluster.state.sent_media) == 3
-        if flags and not include_held:
+        assert len(cluster.state.sent_media) == sent
+        if group and not include_held:
             # Restart shifts the boundary. The new album must not hide the pending one.
             runner.run([*args, "--restart"], env=env, check=True)
             runner.run([*args, "--rm", "-c", "me"], env=env).assert_exit(4)

@@ -248,6 +248,9 @@ async fn take_recorded(
                     // Only earlier, independent batches may run. Don't send a
                     // fragment of the album that would include this member.
                     ctx.delivery.unconfirmed_from.get_or_insert_with(|| {
+                        if !ctx.group && receipt.standalone {
+                            return prior.files[0].file.path.clone();
+                        }
                         let prefix = items
                             .iter()
                             .filter(|i| !i.cleanup_pending)

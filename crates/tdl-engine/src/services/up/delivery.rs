@@ -210,6 +210,7 @@ pub(super) async fn upload_and_send_batch(
         source_identities: batch.iter().map(|item| item.file.identity).collect(),
         thumb_digests: batch.iter().map(PreparedUploadItem::thumb_digest).collect(),
         album_scope: in_album.then(|| ctx.album_scope()),
+        standalone: !in_album && (!ctx.group || summary.uploaded.is_empty()),
         superseded_legacy: None,
     };
     // A rejected restart must not make an old confirmation look newer.
@@ -264,6 +265,7 @@ pub(super) async fn upload_and_send_batch(
     record.completed = delivery.is_ok();
     // Telegram has confirmed delivery even if persisting the receipt fails.
     if record.completed {
+        record.standalone = false;
         record.superseded_legacy = legacy.map(crate::services::plan::fingerprint);
         summary.record_delivery(ctx.target_peer, batch, &sent_ids);
     }
