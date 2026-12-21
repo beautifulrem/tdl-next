@@ -78,11 +78,15 @@ impl Journal {
                 }
                 _ => Ok(RemovalOutcome::BlockedRestore),
             };
-            if slot == staged {
+            let outcome = if slot == staged {
                 super::with_staging(&staged, &private, |_| restore())
             } else {
                 restore()
+            }?;
+            if outcome == RemovalOutcome::PreviouslyRestored {
+                verified_parent(&source, parent)?;
             }
+            Ok(outcome)
         })
         .await
         .map_err(|e| EngineError::Io(e.to_string()))?

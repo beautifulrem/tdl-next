@@ -212,6 +212,7 @@ impl Journal {
                 // the directory before interpreting either recorded name.
                 if let Some(identity) = self.restoring {
                     action = restored_source(identity, source, quarantine, cancel)?;
+                    verified_parent(source, self.source_parent)?;
                 }
                 matches!(action, Recovery::Restore(_)).then_some(dir)
             }
@@ -255,7 +256,9 @@ pub(super) fn restored_source(
         cfg!(unix) && !meta.is_file() && identity == FileIdentity::from_path(path, meta)
     };
     let restored = if meta.is_file() {
+        // Fingerprinting verifies the open file. Its name can change during the read.
         identity.matches(source, &meta, Some(cancel))?
+            && entry_metadata(source)?.is_some_and(|now| identity.same_file(source, &now))
     } else {
         special(source, &meta)
     };

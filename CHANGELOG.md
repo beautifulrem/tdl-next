@@ -15,7 +15,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Skip restored files and directories before checking their contents on an ordinary upload retry, even after a failed acknowledgement. If an upload would use a just-restored thumbnail, stop before sending and include the thumbnail in the partial receipt.
 - Resume a saved download in the TUI to retry a pending sync and verify the file without downloading it again. If directory sync is unavailable, ordinary downloads can finish recovery after syncing and checking the named file. Linux recovery limits syncing to the affected file and directory. Disk errors keep the task pending.
 - Retry interrupted v0.2.4 `up --rm` operations with the original files or directories. Matching receipts prevent duplicate uploads. Long verification reads honor cancellation. Directory filters also match thumbnails by media name.
-- Review a recovery plan when the original directory is unknown. An occupied path or a missing, replaced or redirected directory no longer prevents independent restores. If the conflict clears during cleanup, preview again. Receipts identify blocked paths and restored files even if a staging link remains.
+- Review a recovery plan when the original directory is unknown. An occupied path or a missing, replaced or redirected directory no longer prevents independent restores. Recovery rechecks the file and its directory after verification. If a conflict clears during cleanup, preview again. Receipts identify blocked paths and restored files even if a staging link remains.
 
 ## [0.2.4] - 2026-12-16
 

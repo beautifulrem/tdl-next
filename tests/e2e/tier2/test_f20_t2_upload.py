@@ -368,6 +368,14 @@ def test_checked_cleanup_restores_only_the_reviewed_replacement(
         assert done["restorations"] == retry.json()["restorations"]
         assert not done["removed_files"] and not done["uploaded"]
         assert not staged.exists() and source.read_bytes() == b"REPLACEMENT"
+        # The same file number under a replacement parent cannot acknowledge the restore.
+        original = source.parent.rename(sandbox.workdir / "moved")
+        source.parent.mkdir()
+        os.link(original / source.name, source)
+        runner.run(preview, env=env).assert_exit(5)
+        source.unlink()
+        source.parent.rmdir()
+        original.rename(source.parent)
         moved = source.rename(source.with_suffix(".moved"))
         blocked = runner.run(preview, env=env).assert_exit(5)
         assert "manual recovery" in blocked.stderr
