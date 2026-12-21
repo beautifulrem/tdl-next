@@ -189,12 +189,12 @@ impl Journal {
         source: &Path,
         quarantine: &Path,
         cancel: &CancelToken,
-    ) -> Result<Recovery, EngineError> {
+    ) -> Result<(Recovery, Option<cap_std::fs::Dir>), EngineError> {
         if cancel.is_cancelled() {
             return Err(EngineError::Canceled);
         }
         if self.verified && entry_metadata(quarantine)?.is_none() {
-            return Ok(Recovery::PreviouslyRemoved);
+            return Ok((Recovery::PreviouslyRemoved, None));
         }
         let action = match self.restoring {
             Some(identity) => restored_source(identity, source, quarantine, cancel)?,
@@ -203,13 +203,20 @@ impl Journal {
         if self.verified && action != Recovery::Quarantined {
             return Err(changed_quarantine(quarantine));
         }
-        if matches!(
-            action,
-            Recovery::Source { matched: true, .. } | Recovery::PreviouslyRestored { .. }
-        ) {
-            verified_parent(source, self.source_parent)?;
-        }
-        Ok(action)
+        let parent = match action {
+            Recovery::Restore(_) => match verified_parent(source, self.source_parent) {
+                Ok(dir) => Some(dir),
+                // A vacant name in a replacement directory is still unavailable.
+                Err(EngineError::UnsafePath(_)) => return Ok((Recovery::BlockedRestore, None)),
+                Err(error) => return Err(error),
+            },
+            Recovery::Source { matched: true, .. } | Recovery::PreviouslyRestored { .. } => {
+                verified_parent(source, self.source_parent)?;
+                None
+            }
+            _ => None,
+        };
+        Ok((action, parent))
     }
 }
 
@@ -298,10 +305,7 @@ impl Entry {
     ) -> Result<Self, EngineError> {
         let (source, journal) = Journal::parse(&key, &raw)?;
         let quarantine = journal.checked_quarantine(&key, data_dir)?;
-        let action = journal.checked_action(&source, &quarantine, cancel)?;
-        let restore_dir = matches!(action, Recovery::Restore(_))
-            .then(|| verified_parent(&source, journal.source_parent))
-            .transpose()?;
+        let (action, restore_dir) = journal.checked_action(&source, &quarantine, cancel)?;
         Ok(Self {
             key,
             source,
@@ -359,6 +363,7 @@ impl Entry {
         let recheck = || {
             self.journal
                 .checked_action(&self.source, &self.quarantine, cancel)
+                .map(|(action, _)| action)
         };
         let current = recheck()?;
         if current == Recovery::BlockedRestore
@@ -392,6 +397,13 @@ impl Entry {
             return Err(removal_changed(&self.source));
         }
         Ok((self, result))
+    }
+
+    fn blocked_parent(&self) -> Option<EngineError> {
+        if self.action != Recovery::BlockedRestore {
+            return None;
+        }
+        verified_parent(&self.source, self.journal.source_parent).err()
     }
 
     fn conflict_changed(&self) -> EngineError {
@@ -478,6 +490,15 @@ pub(in crate::services::up) async fn resume(
         .flat_map(|e| [e.source.as_path(), e.quarantine.as_path()])
         .collect();
     let legacy = LegacyCleanup::inspect(engine, opts, mode, &reserved, cancel).await?;
+    // Preserve the original error for a preview with no independent work.
+    if mode == BatchMode::Snapshot
+        && legacy.is_empty()
+        && view.summary.would_remove_files.is_empty()
+        && view.summary.recovery.restorations.is_empty()
+        && let Some(error) = pending.iter().find_map(Entry::blocked_parent)
+    {
+        return Err(error);
+    }
     let mut ids = Vec::new();
     if !pending.is_empty() {
         ids.push(fingerprint((
@@ -557,7 +578,9 @@ async fn finish(
             if !blocked {
                 result = Err(done.conflict_changed());
             } else if result.is_ok() {
-                result = Err(occupied_source(&done.source, &done.quarantine));
+                result = Err(done
+                    .blocked_parent()
+                    .unwrap_or_else(|| occupied_source(&done.source, &done.quarantine)));
             }
             continue;
         }

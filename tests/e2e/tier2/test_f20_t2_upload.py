@@ -275,6 +275,44 @@ def test_checked_removal_reports_a_replacement_restored_after_delivery(
         assert len(cluster.state.sent_media) == 1
 
 
+def test_replaced_parent_keeps_checked_restore_out_of_independent_legacy_cleanup(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    with (
+        authenticated_cluster(runner) as (cluster, env),
+        closing(sqlite3.connect(tdln_db(sandbox))) as db,
+    ):
+        preview, checked, saved, source = _interrupt_album(runner, env, "album")
+        source.write_bytes(b"replacement")
+        staged = _stage_pending(db, source)
+        original = source.parent.rename(sandbox.workdir / "original")
+        source.parent.mkdir()
+        legacy, _ = write_media_file(source.with_name("later.bin"), 4096, seed=55)
+        old_stage, _ = _legacy_removal(runner, env, db, legacy)
+        old_stage.write_bytes(b"independent")
+        blocked = {str(staged): str(source)}
+        restore = {str(old_stage): str(legacy.relative_to(sandbox.workdir))}
+        plan = runner.run(preview, env=env, check=True)
+        assert plan.json()["blocked_restorations"] == blocked
+        assert plan.json()["restorations"] == restore
+        saved.write_text(plan.stdout)
+        result = runner.run(checked, env=env).assert_exit(5)
+        assert "directory changed" in result.stderr
+        receipt = result.json()
+        assert receipt["partial"] and receipt["blocked_restorations"] == blocked
+        assert (
+            receipt["restorations"] == restore and legacy.read_bytes() == b"independent"
+        )
+        assert not source.exists() and staged.read_bytes() == b"replacement"
+        source.parent.rename(sandbox.workdir / "later")
+        original.rename(source.parent)
+        runner.run(checked, env=env).assert_exit(1)
+        saved.write_text(runner.run(preview, env=env, check=True).stdout)
+        runner.run(checked, env=env, check=True)
+        assert source.read_bytes() == b"replacement" and not staged.exists()
+        assert len(cluster.state.sent_media) == 2
+
+
 @pytest.mark.parametrize("linked", [False, True])
 def test_checked_cleanup_restores_only_the_reviewed_replacement(
     runner: TdlRunner, sandbox: Sandbox, linked: bool
