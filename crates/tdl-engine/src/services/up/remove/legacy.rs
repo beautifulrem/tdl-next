@@ -282,7 +282,9 @@ impl Inputs {
         }
         let path = self.roots.iter().find_map(|(dir, input)| {
             let relative = source.strip_prefix(dir).ok()?;
-            Some(input.join(relative))
+            let mut path = input.clone();
+            path.extend(relative);
+            Some(path)
         });
         path.filter(|p| {
             let name = p.to_string_lossy();

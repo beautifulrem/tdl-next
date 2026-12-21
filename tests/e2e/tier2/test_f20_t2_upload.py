@@ -1135,7 +1135,8 @@ def test_ordinary_retry_cannot_send_contents_of_a_restored_entry(
             _, intent = _interrupt_ordinary_removal(runner, env, db, source)
             assert intent["restoring"]
             fresh, _ = write_media_file(root / "fresh.bin", 4096, seed=42)
-            args = ["up", "--rm", "-p", str(root), "--json"]
+            # Retrying the restored directory itself must preserve its exact spelling.
+            args = ["up", "--rm", "-p", str(source), "-p", str(root), "--json"]
             result = runner.run(args, env=env, check=True).json()
             assert result["previously_restored_files"] == [str(source)]
             assert len(result["uploaded"]) == 1 and result["removed_files"] == [
