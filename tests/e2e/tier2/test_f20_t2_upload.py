@@ -998,8 +998,9 @@ def test_checked_cleanup_requires_durable_verification_before_unlink(
         assert len(cluster.state.sent_media) == 1
 
 
+@pytest.mark.parametrize("staged_replacement", [False, True])
 def test_ordinary_recovery_waits_for_the_original_source_directory(
-    runner: TdlRunner, sandbox: Sandbox
+    runner: TdlRunner, sandbox: Sandbox, staged_replacement: bool
 ) -> None:
     folder = sandbox.workdir / "original"
     source, _ = write_media_file(folder / "a.bin", 4096, seed=36)
@@ -1020,10 +1021,18 @@ def test_ordinary_recovery_waits_for_the_original_source_directory(
         )
         (raw,) = db.execute(query).fetchone()
         staged = Path(json.loads(raw)["quarantine"])
+        retry = ["up", "-p", str(other)]
+        if not staged_replacement:
+            folder.rmdir()
+            runner.run(retry, env=env, check=True)
+            assert not folder.exists() and not db.execute(query).fetchone()
+            assert len(cluster.state.sent_media) == 2
+            return
         staged.write_bytes(b"replacement")
         moved = folder.rename(folder.with_name("moved"))
+        runner.run(retry, env=env, check=True)
+        assert not folder.exists() and db.execute(query).fetchone()
         folder.mkdir()
-        retry = ["up", "-p", str(other)]
         runner.run(retry, env=env, check=True)
         assert not source.exists() and staged.read_bytes() == b"replacement"
         assert db.execute(query).fetchone()

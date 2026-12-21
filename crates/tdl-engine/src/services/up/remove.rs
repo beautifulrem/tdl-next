@@ -154,18 +154,26 @@ impl Journal {
         let tagged = self.quarantine.strip_prefix(PRIVATE_QUARANTINE);
         let quarantine = decode_path(tagged.unwrap_or(&self.quarantine))?;
         let identity = self.identity;
-        // An older adjacent staging name moved with its directory. Bind
-        // the parent before moving that entry to private storage.
-        if self.source_parent.is_none() && quarantine.parent() == source.parent() {
-            self.source_parent = Some(OsIdentity::directory(&restore_parent(&source)?)?);
+        let parent = source
+            .parent()
+            .ok_or_else(|| checked::removal_changed(&source))?;
+        // The unlink may have succeeded before the journal was cleared.
+        // Any migrated local staging name is below the same missing parent.
+        if entry_metadata(parent)?.is_none() && entry_metadata(&quarantine)?.is_none() {
+            return Ok(());
+        }
+        if quarantine.parent() == Some(parent) {
+            // Pin the directory before moving a legacy adjacent entry.
+            if self.source_parent.is_none() {
+                self.source_parent = Some(OsIdentity::directory(&restore_parent(&source)?)?);
+            }
+            // Older clients discard records if both names are gone.
+            if tagged.is_none() && identity.sha256.is_some() {
+                self.quarantine.insert_str(0, PRIVATE_QUARANTINE);
+                self.save(engine, key).await?;
+            }
         }
         let source_parent = self.source_parent;
-        // Protect a legacy journal before moving either name into a private
-        // subdirectory. Older clients discard records if both names are gone.
-        if tagged.is_none() && identity.sha256.is_some() && quarantine.parent() == source.parent() {
-            self.quarantine.insert_str(0, PRIVATE_QUARANTINE);
-            self.save(engine, key).await?;
-        }
         let data = engine.config().app.data_dir.clone();
         tokio::task::spawn_blocking(move || {
             let private = checked::private_dir(&data)?;
