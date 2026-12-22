@@ -144,6 +144,18 @@ impl StorageHandle {
     ) -> Result<bool, StorageError> {
         check_cancel(cancel)?;
         let _guards = self.inner.lock_task(task.id).await;
+        // Keep filesystem work out of the SQLite writer transaction. A failed
+        // unlink does not undo publication or require another download.
+        if matches!(inspection, FsInspection::FinalizedComplete) {
+            let snapshot = task.clone();
+            let storage = self.clone();
+            let token = cancel.cloned();
+            tokio::task::spawn_blocking(move || {
+                if let Err(error) = remove_published_link(&storage, &snapshot, token.as_ref()) {
+                    tracing::warn!(id = %snapshot.id, %error, "could not retire published staging link");
+                }
+            }).await.map_err(|e| StorageError::Io(e.to_string()))?;
+        }
         let cancel = cancel.cloned();
         self.run_write(move |conn, cfg| {
             crate::writer::reconcile_task_tx(conn, cfg, task, inspection, now_ms, cancel.as_ref())
@@ -241,6 +253,46 @@ fn same_link(part: &Path, file: &Path, stage: &Metadata, dest: &Metadata) -> boo
     return crate::fs_sec::same_inode(stage, dest);
     #[cfg(windows)]
     return same_file::is_same_file(part, file).unwrap_or(false);
+}
+
+// Accept only the task-private name or its original <filename>.part.
+fn staging_names(task: &TransferTask) -> Option<(&Path, &Path)> {
+    let part = task.staging_path.as_deref()?;
+    let dest = task.destination.as_deref()?;
+    let name = part.file_name()?;
+    if part.parent() != dest.parent() || name.eq_ignore_ascii_case(dest.file_name()?) {
+        return None;
+    }
+    let legacy =
+        part.extension().is_some_and(|ext| ext == "part") && part.file_stem() == dest.file_name();
+    (legacy || name == std::ffi::OsStr::new(&task.id.download_part_name())).then_some((part, dest))
+}
+
+fn remove_published_link(
+    storage: &StorageHandle,
+    task: &TransferTask,
+    cancel: Option<&CancellationToken>,
+) -> Result<(), StorageError> {
+    let Some((part, dest)) = staging_names(task) else {
+        return Ok(());
+    };
+    let stage = match symlink_metadata_stable(part) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        other => other?,
+    };
+    let target = symlink_metadata_stable(dest)?;
+    if !same_link(part, dest, &stage, &target) {
+        return Ok(());
+    }
+    let unused = storage
+        .inner
+        .read_pool
+        .query_blocking(|conn| crate::queries::staging_available(conn, task, part))?;
+    if unused {
+        check_cancel(cancel)?;
+        crate::fs_sec::unlink_staging_alias(part, dest, &target)?;
+    }
+    Ok(())
 }
 
 /// A visible publication candidate for a checked preview. Execution must
@@ -442,11 +494,12 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn interrupted_hard_link_publication_requires_the_same_file() {
+    #[tokio::test]
+    async fn interrupted_hard_link_publication_requires_the_same_file() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let part = dir.path().join("download.part");
-        let dest = dir.path().join("download");
+        let base = dir.path().canonicalize().expect("canonical directory");
+        let part = base.join("download.part");
+        let dest = base.join("download");
         let mut bitmap = ChunkBitmap::new(3);
         bitmap.mark_range_done(0, 3);
         let crc = compute_part_header_crc32(b"abc");
@@ -458,6 +511,24 @@ mod tests {
         std::fs::remove_file(&dest).expect("clear");
         std::fs::hard_link(&part, &dest).expect("publish");
         assert!(matches!(inspect(), FsInspection::FinalizedComplete));
+
+        let storage = StorageHandle::open_in_dir(&base).await.expect("open");
+        let mut task = TransferTask::new(
+            tdl_core::Namespace::default(),
+            TransferKind::Download,
+            3,
+            100,
+        );
+        task.state = TransferState::Paused;
+        task.destination = Some(dest.clone());
+        task.staging_path = Some(part.clone());
+        task.bitmap = bitmap;
+        storage.upsert_task(&task).await.expect("save task");
+        let report = storage.reconcile_on_startup(120).await.expect("recover");
+        assert_eq!(report.finalized_completed, [task.id]);
+        assert!(!part.try_exists().expect("stage"));
+        assert_eq!(std::fs::read(dest).expect("destination"), b"abc");
+        storage.shutdown().await.expect("shutdown");
     }
 
     #[test]

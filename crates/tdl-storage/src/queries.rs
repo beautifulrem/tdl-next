@@ -348,6 +348,26 @@ pub(crate) fn load_task_row(
     query_opt_row(&mut stmt, params![task_id.to_string()], parse_task_row)
 }
 
+/// A stale task or another transfer's output must not authorize unlinking.
+pub(crate) fn staging_available(
+    conn: &Connection,
+    task: &TransferTask,
+    part: &std::path::Path,
+) -> Result<bool, StorageError> {
+    if load_task_row(conn, task.id)?.as_ref() != Some(task) {
+        return Ok(false);
+    }
+    let path = crate::encode_path(part);
+    let shared: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM tasks WHERE id != ?1 AND
+             (destination = ?2 COLLATE NOCASE OR staging_path IN (?2, ?3)))
+         OR EXISTS (SELECT 1 FROM transfer_history WHERE task_id != ?1 AND destination = ?2 COLLATE NOCASE)",
+        params![task.id.to_string(), path, format!("{CHECKED_STAGING}{path}")],
+        |row| row.get(0),
+    )?;
+    Ok(!shared)
+}
+
 fn corrupt_field(field: &str, err: impl std::fmt::Display) -> StorageError {
     StorageError::DatabaseCorrupted(format!("corrupt {field}: {err}"))
 }

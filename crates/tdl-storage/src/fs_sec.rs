@@ -610,6 +610,36 @@ pub(crate) fn sync_recovered_publication(path: &Path) -> std::io::Result<()> {
     result
 }
 
+pub(crate) fn unlink_staging_alias(
+    part: &Path,
+    dest: &Path,
+    expected: &std::fs::Metadata,
+) -> Result<(), StorageError> {
+    let (Some(parent), Some(name)) = (part.parent(), part.file_name()) else {
+        return Ok(());
+    };
+    let safe = tdl_core::SafePath::resolve_contained(parent, Path::new(name))?;
+    if safe.as_path() != part {
+        return Ok(());
+    }
+    let current = symlink_metadata_stable(dest)?;
+    #[cfg(unix)]
+    if same_inode(&current, expected) && safe.remove_existing_file_if_same(expected)? {
+        sync_directory(parent)?;
+    }
+    #[cfg(windows)]
+    {
+        let (file, _) = open_regular_file_verified(safe.as_path(), expected)?;
+        if current.is_file()
+            && same_file::Handle::from_file(file.try_clone()?)?
+                == same_file::Handle::from_path(dest)?
+        {
+            remove_windows_file(&file)?;
+        }
+    }
+    Ok(())
+}
+
 /// Remove the Windows directory entry identified by the open file handle.
 #[cfg(windows)]
 pub fn remove_windows_file(file: &std::fs::File) -> std::io::Result<()> {

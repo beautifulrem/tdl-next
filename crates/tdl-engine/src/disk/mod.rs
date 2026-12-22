@@ -162,12 +162,8 @@ impl StagingPaths {
     }
 }
 
-fn private_part_name(task_id: TransferId) -> String {
-    format!(".tdln.{}.part", task_id.as_uuid().simple())
-}
-
 pub(crate) fn is_private_staging(id: TransferId, part: &Path) -> bool {
-    part.file_name().and_then(|s| s.to_str()) == Some(private_part_name(id).as_str())
+    part.file_name().and_then(|s| s.to_str()) == Some(id.download_part_name().as_str())
 }
 
 /// Resolves safe, containment-checked destination and task-isolated `.part` staging paths.
@@ -187,7 +183,7 @@ pub fn resolve_download_paths(
         SafePath::resolve_contained(base_dir, rel_path)?
     };
 
-    let part_name = private_part_name(task_id);
+    let part_name = task_id.download_part_name();
     let part_rel = match final_path.relative_path().parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.join(part_name),
         _ => PathBuf::from(part_name),

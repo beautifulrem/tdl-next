@@ -41,6 +41,11 @@ impl TransferId {
     pub const fn as_uuid(self) -> Uuid {
         self.0
     }
+
+    /// Task-private staging name shared by download writers and recovery.
+    pub fn download_part_name(self) -> String {
+        format!(".tdln.{}.part", self.0.simple())
+    }
 }
 
 impl Default for TransferId {

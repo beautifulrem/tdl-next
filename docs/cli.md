@@ -406,7 +406,7 @@ On Windows, the client flushes file data before renaming. It skips directory syn
 
 On Unix, only checked downloads test directory sync before fetching file data. If this fails, repair the destination and reuse the plan if its inputs still match. Ordinary downloads sync the file before renaming it and try directory sync afterward. Temporary clones sync the file before upload and skip both directory operations.
 
-A disk I/O error or full disk during directory sync after rename fails the task in both modes. The command exits with code 5 and returns a partial receipt with the saved path. If recording the task state also fails, the error reports both failures. On systems that publish by hard link, a cleanup error can leave the staging name linked to the saved file. Editing either name changes the same file.
+A disk I/O error or full disk during directory sync after rename fails the task in both modes. The command exits with code 5 and returns a partial receipt with the saved path. If recording the task state also fails, the error reports both failures. On systems that publish by hard link, a cleanup error can leave the staging name linked to the saved file. Editing either name changes the same file. During recovery, the client tries to unlink the staging name after verification. A replacement, a name still used by another task or an unlink failure can leave it in place.
 
 Free space or repair the filesystem first. Startup recovery retries sync and verifies the file. If the directory still reports a storage error, the task stays unfinished. Checked downloads always require directory sync on Unix.
 

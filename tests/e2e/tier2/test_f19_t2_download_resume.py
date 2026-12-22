@@ -339,6 +339,12 @@ def test_checked_retry_only_verifies_the_published_file(
                 ).fetchone() == ("failed",)
                 return
             path.write_bytes(original)
+            if mapped:
+                # Interruption after linking the final name but before unlinking the stage.
+                (stage,) = db.execute(
+                    "SELECT staging_path FROM tasks WHERE id=?", (item["task_id"],)
+                ).fetchone()
+                os.link(path, stage.split(":", 1)[1])
             plan.write_text(
                 runner.run([*args, "--dry-run"], env=env, check=True).stdout
             )
@@ -348,6 +354,7 @@ def test_checked_retry_only_verifies_the_published_file(
             assert verified["resumed_bytes"] == len(original)
             assert result["outcomes"] == [{"plan_index": 0, "task_id": item["task_id"]}]
             assert path.stat().st_ino == stat.st_ino and sha256_file(path) == digest
+            assert not part_files(path.parent)
             assert "upload.getFile" not in cluster.state.rpc_names
             assert not db.execute(
                 "SELECT 1 FROM app_metadata WHERE key GLOB 'dl_retry:*'"
