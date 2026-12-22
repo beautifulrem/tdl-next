@@ -923,6 +923,37 @@ def test_pending_batch_does_not_block_an_earlier_independent_upload(
             assert all((runner.sandbox.workdir / path).exists() for path in paths)
 
 
+def test_identity_free_album_limits_retries_before_an_uncertain_pair(
+    runner: TdlRunner,
+) -> None:
+    with authenticated_cluster(runner) as (cluster, env):
+        _, _, _, held = _interrupt_album(runner, env, "album")
+        for i in range(11):
+            write_media_file(held.with_name(f"c{i:02}.bin"), 4096, seed=102 + i)
+        args = ["up", "-p", "album", "--json"]
+        sent = runner.run([*args, "--group", "--restart"], env=env, check=True).json()[
+            "uploaded"
+        ]
+        # The first album has a v0.1.x confirmation. The final pair lost its acknowledgement.
+        album = {"completed": True, "sent_message_ids": sent[0]["sent_message_ids"]}
+        assert len(album["sent_message_ids"]) == 10
+        rows = " WHERE key GLOB 'upload_idem:*' AND json_extract(value_json, '$.sent_message_ids[0]') = ?"
+        with closing(sqlite3.connect(tdln_db(runner.sandbox))) as db:
+            db.execute(
+                "UPDATE app_metadata SET value_json = ?" + rows,
+                (json.dumps(album), album["sent_message_ids"][0]),
+            )
+            db.execute(
+                "UPDATE app_metadata SET value_json = json_set(value_json, '$.completed', json('false'), '$.sent_message_ids', json('[]'))"
+                + rows,
+                (sent[-1]["sent_message_ids"][0],),
+            )
+            db.commit()
+        held.with_name("c08.bin").write_bytes(b"edited")
+        runner.run(args, env=env).assert_exit(4)
+        assert len(cluster.state.sent_media) == 3
+
+
 @pytest.mark.parametrize("recorded", ["none", "held", "spanning"])
 @pytest.mark.parametrize("group", [False, True])
 def test_held_document_separates_photos_before_a_legacy_pending_send(

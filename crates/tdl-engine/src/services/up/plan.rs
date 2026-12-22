@@ -421,7 +421,14 @@ fn album_layouts(
 
 fn album_receipt(raw: &str, scope: &str) -> Option<UploadIdemRecord> {
     let record = serde_json::from_str::<UploadIdemRecord>(raw).ok()?;
-    if !(2..=MAX_GROUP_SIZE).contains(&record.source_identities.len())
+    // v0.1.x recorded only message IDs. Such an album can limit an
+    // uncertain retry, but cannot identify a file to skip or remove.
+    let count = if record.source_identities.is_empty() {
+        record.sent_message_ids.len()
+    } else {
+        record.source_identities.len()
+    };
+    if !(2..=MAX_GROUP_SIZE).contains(&count)
         || record.album_scope.as_deref().is_some_and(|s| s != scope)
     {
         return None;
@@ -499,9 +506,8 @@ impl UploadIdemRecord {
         let matches = engine
             .storage()
             .filter_app_metadata_prefix(&prefix, move |_, raw| {
-                let mut members = album_receipt(&raw, &scope)?.source_identities.into_iter();
-                members
-                    .any(|id| fresh.contains(&metadata(id)))
+                let members = album_receipt(&raw, &scope)?.source_identities;
+                (members.is_empty() || members.into_iter().any(|id| fresh.contains(&metadata(id))))
                     .then_some(())
             })
             .await?;
