@@ -165,6 +165,9 @@ impl TransferPlan {
         let locks = engine
             .acquire_transfer_locks(&engine.config().app.namespace, cancel)
             .await?;
+        // A local login can update both the stored revision and the live
+        // binding while this plan waits. The approved owner must still match.
+        self.check_account(engine)?;
         Ok((receipt, locks))
     }
 
