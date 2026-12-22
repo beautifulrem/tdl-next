@@ -630,6 +630,7 @@ def test_checked_overwrite_only_replaces_the_reviewed_file(
             args.extend(["--expect-plan", str(plan)])
         runner.run(args, env=env, check=True)
         assert sha256_file(target) == digest
+        assert not list(out.glob(".tdln-rm-*.stage"))
         assert ("upload.getFile" in cluster.state.rpc_names) == start_over
 
 

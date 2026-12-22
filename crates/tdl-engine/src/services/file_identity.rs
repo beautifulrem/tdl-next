@@ -86,15 +86,27 @@ impl FileIdentity {
         }
     }
 
-    #[cfg(unix)]
-    pub(super) fn from_entry(meta: &cap_std::fs::Metadata) -> Self {
-        use cap_std::fs::MetadataExt as _;
-        let os = OsIdentity::Pair((meta.dev(), meta.ino()));
-        Self::from_parts(Some(os), meta.len(), meta.modified().map(|t| t.into_std()))
+    pub(super) fn from_entry(
+        _dir: &cap_std::fs::Dir,
+        _name: &std::ffi::OsStr,
+        _meta: &cap_std::fs::Metadata,
+    ) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        {
+            use cap_std::fs::MetadataExt as _;
+            let os = OsIdentity::Pair((_meta.dev(), _meta.ino()));
+            Ok(Self::from_parts(
+                Some(os),
+                _meta.len(),
+                _meta.modified().map(|t| t.into_std()),
+            ))
+        }
+        #[cfg(windows)]
+        Self::from_open(Self::entry_file(_dir, _name)?)
     }
 
     #[cfg(windows)]
-    pub(super) fn from_open(file: File) -> std::io::Result<Self> {
+    fn from_open(file: File) -> std::io::Result<Self> {
         let meta = file.metadata()?;
         let os = OsIdentity::from_handle(same_file::Handle::from_file(file)?);
         Ok(Self::from_parts(Some(os), meta.len(), meta.modified()))

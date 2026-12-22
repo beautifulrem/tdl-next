@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use sha2::{Digest as _, Sha256};
-use tdl_core::{SafePath, TransferId, validate_path_segment};
+use tdl_core::{DisplacedFile, SafePath, TransferId, validate_path_segment};
 
 use crate::CancelToken;
 use crate::error::EngineError;
@@ -122,6 +122,37 @@ impl StagingPaths {
         (!self.temporary).then_some(self.final_path.as_path())
     }
 
+    fn sync_published(
+        &self,
+        saved: Option<(DisplacedFile, File)>,
+        expected_len: u64,
+    ) -> std::io::Result<()> {
+        let sync = self
+            .persistent_destination()
+            .map_or(Ok(()), tdl_storage::sync_publication);
+        let Some((previous, published)) = saved else {
+            return sync;
+        };
+        // Keep the old entry until the new name is durable. A writer can
+        // still edit the old file or take over the new name during sync.
+        let verified = || -> Result<(), EngineError> {
+            sync?;
+            verify_download_file(&published, self.final_path.as_path(), expected_len)?;
+            self.reviewed
+                .as_ref()
+                .expect("checked overwrite")
+                .verify_displaced(&previous)?;
+            previous.discard()?;
+            Ok(())
+        };
+        verified().map_err(|err| {
+            std::io::Error::other(format!(
+                "{err}, check previous destination at '{}'",
+                previous.path().display()
+            ))
+        })
+    }
+
     pub(crate) fn reverify(&self) -> Result<(), EngineError> {
         self.final_path.reverify()?;
         self.part_path.reverify()?;
@@ -137,6 +168,46 @@ impl StagingPaths {
             self.final_path.as_path().display()
         ))
     }
+}
+
+fn ensure_regular_staging_file(meta: &std::fs::Metadata, part_p: &Path) -> Result<(), EngineError> {
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(EngineError::UnsafePath(format!(
+            "staging path '{}' is not a regular file",
+            part_p.display()
+        )));
+    }
+    Ok(())
+}
+
+fn verify_download_file(file: &File, path: &Path, expected_len: u64) -> Result<(), EngineError> {
+    let name = path.display();
+
+    // Check the name against the synced descriptor before publishing and
+    // before retiring the previous destination after directory sync.
+    let opened = file.metadata()?;
+    let named = std::fs::symlink_metadata(path)?;
+    ensure_regular_staging_file(&named, path)?;
+    #[cfg(unix)]
+    let same = {
+        use std::os::unix::fs::MetadataExt as _;
+        (opened.dev(), opened.ino()) == (named.dev(), named.ino())
+    };
+    #[cfg(windows)]
+    let same =
+        same_file::Handle::from_file(file.try_clone()?)? == same_file::Handle::from_path(path)?;
+    #[cfg(any(unix, windows))]
+    if !same {
+        return Err(EngineError::UnsafePath(format!(
+            "download file '{name}' was replaced"
+        )));
+    }
+    if opened.len() != expected_len || named.len() != expected_len {
+        return Err(EngineError::Integrity(format!(
+            "download file '{name}' changed length (expected {expected_len})"
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) fn is_private_staging(id: TransferId, part: &Path) -> bool {

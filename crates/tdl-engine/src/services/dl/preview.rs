@@ -171,10 +171,27 @@ impl ReviewedDestination {
     }
 
     pub(crate) fn allow_overwrite(&self, target: &Path) -> Result<bool, EngineError> {
+        self.check_state(target, destination_state(target)?)
+    }
+
+    pub(crate) fn verify_displaced(
+        &self,
+        saved: &tdl_core::DisplacedFile,
+    ) -> Result<(), EngineError> {
+        let meta = saved.metadata()?;
+        let actual = if meta.is_file() {
+            let (dir, name) = saved.entry();
+            fingerprint(FileIdentity::from_entry(dir, name.as_os_str(), &meta)?)
+        } else {
+            "not a regular file".into()
+        };
+        self.check_state(&self.path, Some(actual)).map(drop)
+    }
+
+    fn check_state(&self, target: &Path, actual: Option<String>) -> Result<bool, EngineError> {
         // Sniffing may change the extension. An alternate path was never
         // inspected, so it can only be published with a no-replace rename.
         let expected = self.state.as_ref().filter(|_| target == self.path);
-        let actual = destination_state(target)?;
         if expected != actual.as_ref() {
             return Err(EngineError::execution_change(json!({
                 "field": "destination_state", "destination": target.display().to_string(),
@@ -243,4 +260,29 @@ impl CandidateItem {
             verify_task_id: self.verify_task_id,
         })
     }
+}
+
+#[test]
+fn checked_overwrite_verifies_the_entry_moved_after_the_path_check() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let target =
+        tdl_core::SafePath::resolve_contained(dir.path(), Path::new("out.bin")).expect("path");
+    let path = target.as_path();
+    std::fs::write(path, b"approved").expect("original");
+    let reviewed = ReviewedDestination::new(
+        path.to_owned(),
+        destination_state(path).expect("stat"),
+        None,
+    );
+    assert!(reviewed.allow_overwrite(path).expect("match"));
+
+    std::fs::rename(path, dir.path().join("original")).expect("move");
+    std::fs::write(path, b"incoming").expect("replacement");
+    let saved = target.displace().expect("preserve");
+    assert!(matches!(
+        reviewed.verify_displaced(&saved),
+        Err(EngineError::PlanChanged { .. })
+    ));
+    saved.restore().expect("restore");
+    assert_eq!(std::fs::read(path).expect("incoming"), b"incoming");
 }

@@ -1,15 +1,15 @@
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use bytes::Bytes;
-use tdl_core::{ByteRange, ChunkBitmap};
+use tdl_core::{ByteRange, ChunkBitmap, DisplacedFile};
 use tdl_storage::compute_part_header_crc32;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
-use super::{RewriteTarget, StagingPaths};
+use super::{RewriteTarget, StagingPaths, ensure_regular_staging_file, verify_download_file};
 use crate::CancelToken;
 use crate::config::DiskIoConfig;
 use crate::error::EngineError;
@@ -439,29 +439,21 @@ fn disk_writer_actor(
                     mtime_unix,
                     cancel.as_ref(),
                 );
-                let published = res.is_ok();
-                let _ = reply.send(res);
-                if published {
-                    let status = paths
-                        .persistent_destination()
-                        .map_or(Ok(()), tdl_storage::sync_publication);
-                    drop(guards);
-                    let _ = synced.send(status);
-                }
+                let saved = match res {
+                    Err(err) => {
+                        let _ = reply.send(Err(err));
+                        return;
+                    }
+                    Ok(saved) => saved,
+                };
+                let _ = reply.send(Ok(paths.final_path.as_path().to_owned()));
+                let status = paths.sync_published(saved, expected_len);
+                drop(guards);
+                let _ = synced.send(status);
                 return;
             }
         }
     }
-}
-
-fn ensure_regular_staging_file(meta: &std::fs::Metadata, part_p: &Path) -> Result<(), EngineError> {
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(EngineError::UnsafePath(format!(
-            "staging path '{}' is not a regular file",
-            part_p.display()
-        )));
-    }
-    Ok(())
 }
 
 fn create_and_preallocate_staging(
@@ -580,10 +572,9 @@ fn finalize_file(
     overwrite: bool,
     mtime_unix: Option<i32>,
     cancel: Option<&CancelToken>,
-) -> Result<PathBuf, EngineError> {
-    let part_p = paths.part_path.as_path();
+) -> Result<Option<(DisplacedFile, File)>, EngineError> {
     let final_p = paths.final_path.as_path();
-    let part_str = part_p.display().to_string();
+    let part_str = paths.part_path.as_path().display().to_string();
 
     if let Some(ts) = mtime_unix
         && ts >= 0
@@ -594,47 +585,57 @@ fn finalize_file(
     }
     file.sync_all()
         .map_err(|e| EngineError::from_io_with_path(&part_str, e))?;
-    paths.reverify()?;
-
-    // The name we publish must still refer to the file we synced, including after
-    // extension detection. Check identity while the original descriptor is live.
-    let opened = file.metadata()?;
-    let named = std::fs::symlink_metadata(part_p)?;
-    ensure_regular_staging_file(&named, part_p)?;
-    #[cfg(unix)]
-    let same = {
-        use std::os::unix::fs::MetadataExt as _;
-        (opened.dev(), opened.ino()) == (named.dev(), named.ino())
-    };
-    #[cfg(windows)]
-    let same =
-        same_file::Handle::from_file(file.try_clone()?)? == same_file::Handle::from_path(part_p)?;
-    #[cfg(any(unix, windows))]
-    if !same {
-        return Err(EngineError::UnsafePath(format!(
-            "staging file '{part_str}' was replaced"
-        )));
-    }
-    if opened.len() != expected_len || named.len() != expected_len {
-        return Err(EngineError::Integrity(format!(
-            "staging file '{part_str}' changed length before publication (expected {expected_len})"
-        )));
-    }
-    drop(file);
-
-    // A pause or cancellation can arrive during sync_all. Once the rename
-    // succeeds, return the published path even if the caller cancels later.
     if cancel.is_some_and(CancelToken::is_cancelled) {
         return Err(EngineError::Canceled);
     }
-    let overwrite = match (overwrite, &paths.reviewed) {
-        (true, Some(reviewed)) => reviewed.allow_overwrite(final_p)?,
-        _ => overwrite,
+
+    let publish = |file: File| {
+        paths.reverify()?;
+        verify_download_file(&file, paths.part_path.as_path(), expected_len)?;
+        drop(file);
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err(EngineError::Canceled);
+        }
+        // A checked transfer always requires a free name for the final move.
+        super::move_file_checked(
+            &paths.part_path,
+            final_p,
+            overwrite && paths.reviewed.is_none(),
+            || paths.overwrite_disabled(),
+        )
     };
-    crate::disk::move_file_checked(&paths.part_path, final_p, overwrite, || {
-        paths.overwrite_disabled()
-    })?;
-    Ok(final_p.to_path_buf())
+    if let Some(reviewed) = &paths.reviewed
+        && overwrite
+        && reviewed.allow_overwrite(final_p)?
+    {
+        paths.final_path.reverify()?;
+        let published = file.try_clone()?;
+        let saved = match paths.final_path.displace() {
+            Ok(saved) => saved,
+            Err(err) => {
+                // A disappearing destination also invalidates the plan.
+                reviewed.allow_overwrite(final_p)?;
+                return Err(err.into());
+            }
+        };
+        let result = saved
+            .sync()
+            .map_err(EngineError::from)
+            .and_then(|()| reviewed.verify_displaced(&saved))
+            .and_then(|()| publish(file));
+        if let Err(err) = result {
+            if let Err(restore) = saved.restore() {
+                return Err(EngineError::execution_change(serde_json::json!({
+                    "field": "destination_state", "destination": final_p.display().to_string(),
+                    "recovery_path": saved.path().display().to_string(),
+                    "reason": format!("{err}, rollback failed: {restore}")
+                })));
+            }
+            return Err(err);
+        }
+        return Ok(Some((saved, published)));
+    }
+    publish(file).map(|()| None)
 }
 
 #[cfg(test)]

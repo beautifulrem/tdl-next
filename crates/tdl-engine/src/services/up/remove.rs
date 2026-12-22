@@ -768,14 +768,8 @@ impl<'a> StagedEntry<'a> {
         Ok(file)
     }
 
-    fn identity(&self, _meta: &Metadata) -> Result<FileIdentity, EngineError> {
-        #[cfg(unix)]
-        return Ok(FileIdentity::from_entry(_meta));
-        #[cfg(windows)]
-        Ok(FileIdentity::from_open(FileIdentity::entry_file(
-            &self.dir,
-            self.name(),
-        )?)?)
+    fn identity(&self, meta: &Metadata) -> Result<FileIdentity, EngineError> {
+        Ok(FileIdentity::from_entry(&self.dir, self.name(), meta)?)
     }
 
     fn inspect(

@@ -1,5 +1,6 @@
 use super::*;
 use crate::disk::resolve_download_paths;
+use std::path::Path;
 use tdl_core::TransferId;
 
 #[test]
