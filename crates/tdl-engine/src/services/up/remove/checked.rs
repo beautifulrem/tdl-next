@@ -55,14 +55,25 @@ fn mount_id(path: &Path) -> Result<u64, EngineError> {
     Ok(std::fs::symlink_metadata(path)?.dev())
 }
 
-#[cfg(unix)]
-pub(super) fn same_mount(source: &Path, root: &Path) -> Result<bool, EngineError> {
-    Ok(mount_id(source)? == mount_id(root)?)
+#[cfg(windows)]
+fn mount_id(path: &Path) -> Result<u64, EngineError> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    // A volume can be mounted below a directory on the same drive.
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(winx::file::Flags::FILE_FLAG_BACKUP_SEMANTICS.bits())
+        .open(path)?;
+    Ok(winx::winapi_util::file::information(&file)?.volume_serial_number())
 }
 
-#[cfg(windows)]
+#[cfg(any(unix, windows))]
 pub(super) fn same_mount(source: &Path, root: &Path) -> Result<bool, EngineError> {
-    Ok(std::fs::canonicalize(source)?.components().next() == root.components().next())
+    #[cfg(windows)]
+    if std::fs::canonicalize(source)?.components().next() != root.components().next() {
+        return Ok(false);
+    }
+    Ok(mount_id(source)? == mount_id(root)?)
 }
 
 /// Check every planned move before sending the first batch. The rename itself
@@ -596,6 +607,21 @@ async fn finish(
         }
     }
     result
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_mount_check_accepts_files_and_directories_on_the_same_volume() {
+    let temp = tempfile::tempdir().expect("directory");
+    let root = std::fs::canonicalize(temp.path()).expect("canonical root");
+    let source = root.join("upload");
+    let file = std::fs::File::create(&source).expect("file");
+    let info = winx::winapi_util::file::information(&file).expect("volume");
+    assert_eq!(
+        mount_id(&root).expect("directory"),
+        info.volume_serial_number()
+    );
+    assert!(same_mount(&source, &root).expect("compare"));
 }
 
 #[cfg(unix)]
