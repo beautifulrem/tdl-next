@@ -114,6 +114,39 @@ pub struct StagingPaths {
 }
 
 impl StagingPaths {
+    fn prepare_staging_dir(&self) -> Result<(), EngineError> {
+        self.part_path.create_parent_dirs_checked()?;
+        self.part_path.reverify()?;
+        // Staging and publication share a parent. Check it before fetching
+        // media, then sync again after the rename.
+        let Some(path) = self.persistent_destination() else {
+            return Ok(());
+        };
+        // On macOS sync_all requests a device cache flush. A capability
+        // check needs only fsync. Keep the full flush after publication.
+        #[cfg(target_os = "macos")]
+        let probe = File::open(path.with_file_name(".")).and_then(|dir| {
+            rustix::io::retry_on_intr(|| rustix::fs::fsync(&dir)).map_err(Into::into)
+        });
+        #[cfg(not(target_os = "macos"))]
+        let probe = tdl_storage::sync_publication(path);
+        if let Err(err) = probe
+            && (self.reviewed.is_some() || !tdl_storage::directory_sync_unavailable(&err))
+        {
+            return Err(EngineError::from_io_with_path(
+                path.display().to_string(),
+                err,
+            ));
+        }
+        Ok(())
+    }
+
+    fn persistent_destination(&self) -> Option<&Path> {
+        // A clone consumes the synced file immediately, then removes it.
+        // Only a persistent download needs its name to survive a restart.
+        (!self.temporary).then_some(self.final_path.as_path())
+    }
+
     pub(crate) fn reverify(&self) -> Result<(), EngineError> {
         self.final_path.reverify()?;
         self.part_path.reverify()?;

@@ -442,13 +442,9 @@ fn disk_writer_actor(
                 let published = res.is_ok();
                 let _ = reply.send(res);
                 if published {
-                    // A staged clone consumes the synced bytes immediately and removes
-                    // the private name. It never needs that name to survive a restart.
-                    let status = if paths.temporary {
-                        Ok(())
-                    } else {
-                        tdl_storage::sync_publication(paths.final_path.as_path())
-                    };
+                    let status = paths
+                        .persistent_destination()
+                        .map_or(Ok(()), tdl_storage::sync_publication);
                     drop(guards);
                     let _ = synced.send(status);
                 }
@@ -512,8 +508,7 @@ fn open_staging_file(
     total_size: u64,
     mode: StagingOpenMode,
 ) -> Result<(File, HeaderTracker), EngineError> {
-    paths.part_path.create_parent_dirs_checked()?;
-    paths.part_path.reverify()?;
+    paths.prepare_staging_dir()?;
     let part_p = paths.part_path.as_path();
     let part_str = part_p.display().to_string();
 

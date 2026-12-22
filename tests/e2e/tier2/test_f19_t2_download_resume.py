@@ -114,6 +114,31 @@ def test_download_reports_a_rename_when_the_directory_cannot_sync(
             assert "upload.getFile" not in cluster.state.rpc_names
 
 
+@pytest.mark.skipif(
+    os.name != "posix" or os.geteuid() == 0, reason="requires directory permissions"
+)
+def test_checked_download_requires_directory_sync_before_fetching(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    out = sandbox.workdir / "out"
+    out.mkdir()
+    args = ["dl", "-u", "https://t.me/c/2001/11", "-d", str(out), "--json"]
+    with authenticated_cluster(runner) as (cluster, env):
+        _, digest = seed_file(cluster, file_id=19607, size=8192)
+        plan = sandbox.workdir / "plan.json"
+        plan.write_text(runner.run([*args, "--dry-run"], env=env, check=True).stdout)
+        checked = [*args, "--expect-plan", str(plan)]
+        out.chmod(0o300)
+        try:
+            runner.run(checked, env=env).assert_exit(5)
+        finally:
+            out.chmod(0o700)
+        assert "upload.getFile" not in cluster.state.rpc_names
+        assert not list(out.iterdir())
+        (item,) = runner.run(checked, env=env, check=True).json()["completed"]
+        assert sha256_file(Path(item["destination"])) == digest
+
+
 def test_publication_retry_reports_completion_in_a_fresh_process(
     runner: TdlRunner, sandbox: Sandbox
 ) -> None:
