@@ -635,6 +635,14 @@ fn finalize_file(
                     "reason": format!("{err}, rollback failed: {restore}")
                 })));
             }
+            // The displacement was durable. Flush both directories again
+            // before reporting that the original name was restored.
+            saved.sync().map_err(|sync| {
+                EngineError::Storage(format!(
+                    "{err}, restored the previous file at '{}' but could not sync rollback: {sync}",
+                    final_p.display()
+                ))
+            })?;
             return Err(err);
         }
         return Ok(Some((saved, published)));

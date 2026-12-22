@@ -95,8 +95,13 @@ impl OnCancel {
         tokio::select! {
             biased;
             () = cancel.cancelled() => {
-                if matches!(self, Self::Drain) {
-                    let _ = tokio::time::timeout(SIGNAL_SHUTDOWN_TIMEOUT, fut).await;
+                // An interrupted transfer can discover a failed rollback or
+                // a changed plan while settling, even without a receipt.
+                if matches!(self, Self::Drain)
+                    && let Ok(Err(err @ (EngineError::Storage(_) | EngineError::PlanChanged { .. }))) =
+                        tokio::time::timeout(SIGNAL_SHUTDOWN_TIMEOUT, fut).await
+                {
+                    return Err(CliError::Engine(err));
                 }
                 Err(cancel_error(sig_num))
             }
@@ -356,6 +361,21 @@ mod tests {
         .await;
         assert!(matches!(result, Err(CliError::Usage(_))));
         assert!(drained);
+    }
+
+    #[tokio::test]
+    async fn interrupted_rollback_reports_the_storage_failure() {
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        let result = OnCancel::Drain
+            .run::<()>(&cancel, &AtomicI32::new(2), async {
+                Err(EngineError::Storage("rollback sync failed".into()))
+            })
+            .await;
+        assert!(matches!(
+            result,
+            Err(CliError::Engine(EngineError::Storage(_)))
+        ));
     }
 
     #[tokio::test]
