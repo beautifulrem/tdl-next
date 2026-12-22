@@ -100,6 +100,7 @@ pub struct UploadedFileHandle {
 pub(super) struct FinalizedDownload {
     pub(super) result: KernelDownloadResult,
     pub(super) final_progress: TaskProgressSnapshot,
+    pub(super) pending_sync: Option<std::fs::File>,
 }
 
 /// A fully transferred `.part` file not yet published to its destination, so `--rewrite-ext`

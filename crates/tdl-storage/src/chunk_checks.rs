@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::check_cancel;
 use crate::writer::ChunkDoneUpdate;
-use crate::{StorageError, StorageHandle, open_regular_file_nofollow};
+use crate::{DownloadPublication, StorageError, StorageHandle, open_regular_file_nofollow};
 
 pub(crate) fn valid_chunk_len(len: u64) -> bool {
     (1..=MAX_DOWNLOAD_CHUNK_SIZE as u64).contains(&len)
@@ -197,27 +197,49 @@ impl StorageHandle {
             .await
     }
 
-    // Explicit file-only recovery requires every byte to pass verification.
+    // The writer still holds the synced file during immediate recovery.
+    // A later file-only retry must instead prove every byte from stored checks.
     pub(crate) async fn sync_verified_download(
         &self,
         task: &tdl_core::TransferTask,
         path: PathBuf,
         cancel: &CancellationToken,
-    ) -> Result<(), StorageError> {
+        original: Option<std::fs::File>,
+    ) -> Result<DownloadPublication, StorageError> {
         let checks = self.download_checks(task.id, Some(cancel)).await?;
         let cancel = cancel.clone();
         let bitmap = task.bitmap.clone();
         tokio::task::spawn_blocking(move || {
-            let (mut file, meta) = open_regular_file_nofollow(&path)?;
+            let retry = original.is_none();
+            let (mut file, meta) = if let Some(mut file) = original {
+                file.rewind()?;
+                let meta = file.metadata()?;
+                (file, meta)
+            } else {
+                open_regular_file_nofollow(&path)?
+            };
             let (damaged, covered) = check_ranges(&mut file, &bitmap, checks, Some(&cancel))?;
             check_cancel(Some(&cancel))?;
-            if covered != bitmap.total_size() || !damaged.ranges().is_empty() {
+            if (retry && covered != bitmap.total_size()) || !damaged.ranges().is_empty() {
                 return Err(StorageError::Io(
                     "cannot verify the entire published file".into(),
                 ));
             }
-            file.sync_all()?;
-            confirm_file(&path, file, &meta, covered)
+            // An explicit retry has already attempted the directory flush.
+            let sync = (!retry).then(|| crate::fs_sec::sync_recovered_publication(&path));
+            let result = match sync {
+                Some(Ok(())) => DownloadPublication::Complete,
+                Some(Err(err)) if !crate::directory_sync_unavailable(&err) => {
+                    return Err(err.into());
+                }
+                _ => {
+                    check_cancel(Some(&cancel))?;
+                    file.sync_all()?;
+                    DownloadPublication::FileOnly
+                }
+            };
+            confirm_file(&path, file, &meta, bitmap.total_size())?;
+            Ok(result)
         })
         .await
         .map_err(|e| StorageError::Io(format!("download sync task failed: {e}")))?

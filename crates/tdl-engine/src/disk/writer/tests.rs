@@ -228,7 +228,7 @@ fn fresh_publication_requires_the_synced_file_at_the_final_name() {
     std::fs::rename(published, dir.path().join("elsewhere")).expect("move");
     std::fs::write(published, []).expect("same length replacement");
     assert!(matches!(
-        paths.sync_published(&file, saved, 0),
+        paths.sync_published(file, saved, 0),
         Err(PublicationError::Verification(EngineError::UnsafePath(_)))
     ));
 }

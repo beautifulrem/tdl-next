@@ -454,8 +454,7 @@ fn disk_writer_actor(
                     Ok(saved) => saved,
                 };
                 let _ = reply.send(Ok(paths.final_path.as_path().to_owned()));
-                let status = paths.sync_published(&file, saved, expected_len);
-                drop(file);
+                let status = paths.sync_published(file, saved, expected_len);
                 drop(guards);
                 let _ = synced.send(status);
                 return;

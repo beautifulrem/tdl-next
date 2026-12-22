@@ -70,22 +70,23 @@ async fn validate_partial(
 fn publication_status(
     path: &Path,
     sync: Option<Result<(), PublicationError>>,
-) -> (TransferState, Option<EngineError>) {
+) -> (TransferState, Option<EngineError>, Option<std::fs::File>) {
     match sync {
-        Some(Ok(())) => (TransferState::Completed, None),
-        None => (TransferState::Paused, Some(EngineError::Canceled)),
-        Some(Err(PublicationError::Verification(err))) => (TransferState::Failed, Some(err)),
-        Some(Err(PublicationError::Directory(err)))
+        Some(Ok(())) => (TransferState::Completed, None, None),
+        None => (TransferState::Paused, Some(EngineError::Canceled), None),
+        Some(Err(PublicationError::Verification(err))) => (TransferState::Failed, Some(err), None),
+        Some(Err(PublicationError::Directory(err, file)))
             if tdl_storage::directory_sync_unavailable(&err) =>
         {
-            (TransferState::Paused, Some(err.into()))
+            (TransferState::Paused, Some(err.into()), file)
         }
-        Some(Err(PublicationError::Directory(err))) => (
+        Some(Err(PublicationError::Directory(err, _))) => (
             TransferState::Failed,
             Some(EngineError::from_io_with_path(
                 path.display().to_string(),
                 err,
             )),
+            None,
         ),
     }
 }
@@ -104,13 +105,12 @@ fn publication_distinguishes_disk_errors_from_unavailable_directory_sync() {
     assert_eq!(status(ErrorKind::Unsupported).0, TransferState::Paused);
     assert_eq!(status(ErrorKind::Other).0, TransferState::Failed);
     let changed = EngineError::execution_change(serde_json::json!({"field":"destination_state"}));
-    assert_eq!(
-        publication_status(Path::new("file.bin"), Some(Err(changed.clone().into()))),
-        (TransferState::Failed, Some(changed))
-    );
+    let (state, error, _) =
+        publication_status(Path::new("file.bin"), Some(Err(changed.clone().into())));
+    assert_eq!((state, error), (TransferState::Failed, Some(changed)));
     assert!(matches!(
         status(ErrorKind::StorageFull),
-        (TransferState::Failed, Some(EngineError::DiskFull { path, .. })) if path == "file.bin"
+        (TransferState::Failed, Some(EngineError::DiskFull { path, .. }), _) if path == "file.bin"
     ));
 }
 
@@ -170,7 +170,7 @@ impl TransferKernel {
         let now = tdl_core::now_unix_ms();
         let file_only_sync = match self
             .storage
-            .finish_published_download(task, now, cancel, true)
+            .finish_published_download(task, now, cancel, None)
             .await
         {
             Ok(DownloadPublication::Complete) => false,
@@ -299,14 +299,11 @@ impl TransferKernel {
                         // A denied or unsupported directory flush can be recovered
                         // immediately. Keep the paused row until verification and
                         // the completion transaction both succeed.
-                        if ordinary_download
-                            && state == TransferState::Paused
-                            && !cancel.is_cancelled()
-                        {
+                        if ordinary_download && let Some(file) = finalized.pending_sync {
                             let now = tdl_core::now_unix_ms();
                             match self
                                 .storage
-                                .finish_published_download(saved, now, cancel, false)
+                                .finish_published_download(saved, now, cancel, Some(file))
                                 .await
                             {
                                 Ok(DownloadPublication::Unfinished) => {}
@@ -476,9 +473,10 @@ impl TransferKernel {
             )
             .await?;
         let mut final_progress = staged.final_progress;
-        let (state, sync_error) = publication_status(&dest, sync);
+        let (state, sync_error, pending_sync) = publication_status(&dest, sync);
         final_progress.state = state;
         Ok(FinalizedDownload {
+            pending_sync,
             result: KernelDownloadResult {
                 task_id: task.id,
                 destination: dest,

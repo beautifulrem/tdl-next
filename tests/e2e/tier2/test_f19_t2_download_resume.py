@@ -75,7 +75,7 @@ def test_download_reports_a_rename_when_the_directory_cannot_sync(
         if failure == "read":
             (part,) = part_files(out)
             part.chmod(0o200)
-        pending = checked or failure is not None
+        pending = checked or failure in {"paused", "completed"}
         out.chmod(0o300)
         try:
             result = runner.collect(proc).assert_exit(5 if pending else 0)

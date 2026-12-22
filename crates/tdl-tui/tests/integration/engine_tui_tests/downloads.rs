@@ -271,7 +271,7 @@ async fn canceling_a_running_download_discards_its_part_file() {
 #[cfg(unix)]
 #[tokio::test]
 async fn published_download_warns_when_sync_is_pending() {
-    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::fs::{FileExt as _, PermissionsExt as _};
 
     let cluster = MockTelegramCluster::start().await;
     for resume in [false, true] {
@@ -292,7 +292,11 @@ async fn published_download_warns_when_sync_is_pending() {
         }
         let dir = part.parent().expect("download directory");
         let permissions = dir.metadata().expect("directory").permissions();
-        let file_permissions = part.metadata().expect("staged file").permissions();
+        let staged = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&part)
+            .expect("open part");
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o300)).expect("deny sync");
         let can_sync = std::fs::File::open(dir).is_ok();
         if can_sync {
@@ -300,9 +304,13 @@ async fn published_download_warns_when_sync_is_pending() {
                 "Skipping pending sync assertions because this user can read a 0300 directory"
             );
         } else {
-            // Also block immediate verification of the published file.
-            std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o200))
-                .expect("deny file read");
+            // Corrupt an already written range to interrupt file-only verification.
+            wait_for_app(&mut dl.app, &mut dl.worker, |_| {
+                let mut byte = [0];
+                staged.read_exact_at(&mut byte, 0).is_ok() && byte[0] == 0xCF
+            })
+            .await;
+            staged.write_all_at(&[0], 0).expect("change first byte");
             wait_for_app(&mut dl.app, &mut dl.worker, |app| {
                 app.status
                     .as_ref()
@@ -311,12 +319,12 @@ async fn published_download_warns_when_sync_is_pending() {
             .await;
             assert!(dir.join("sync.bin").is_file());
             assert_eq!(dl.wait_for_state(TransferState::Paused).await.id, id);
+            staged.write_all_at(&[0xCF], 0).expect("repair first byte");
         }
         std::fs::set_permissions(dir, permissions).expect("restore permissions");
         if !can_sync {
             cluster.clear_audit_log().await;
             let path = dir.join("sync.bin");
-            std::fs::set_permissions(&path, file_permissions).expect("restore file read");
             if resume {
                 // A file of the same length must still pass the stored chunk checks.
                 let mut bytes = std::fs::read(&path).expect("saved download");

@@ -91,10 +91,16 @@ pub(crate) type RewriteTarget = (SafePath, crate::engine::ActiveDownloadPathsGua
 /// Only directory sync errors can qualify for a file-only retry.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum PublicationError {
-    #[error(transparent)]
-    Directory(#[from] std::io::Error),
+    #[error("{0}")]
+    Directory(std::io::Error, Option<File>),
     #[error(transparent)]
     Verification(#[from] EngineError),
+}
+
+impl From<std::io::Error> for PublicationError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Directory(error, None)
+    }
 }
 
 /// Contained staging `.part` and final destination paths inside the same parent directory.
@@ -124,7 +130,7 @@ impl StagingPaths {
 
     fn sync_published(
         &self,
-        published: &File,
+        published: File,
         saved: Option<DisplacedFile>,
         expected_len: u64,
     ) -> Result<(), PublicationError> {
@@ -132,8 +138,9 @@ impl StagingPaths {
             .persistent_destination()
             .map_or(Ok(()), tdl_storage::sync_publication);
         let Some(previous) = saved else {
-            verify_download_file(published, self.final_path.as_path(), expected_len)?;
-            return sync.map_err(Into::into);
+            verify_download_file(&published, self.final_path.as_path(), expected_len)?;
+            // A writable directory can deny reopening the newly published file.
+            return sync.map_err(|err| PublicationError::Directory(err, Some(published)));
         };
         let recovery = previous.path().display();
         sync.map_err(|err| {
@@ -145,7 +152,7 @@ impl StagingPaths {
         // Keep the old entry until the new name is durable. A writer can
         // still edit the old file or take over the new name during sync.
         let verified = || -> Result<(), EngineError> {
-            verify_download_file(published, self.final_path.as_path(), expected_len)?;
+            verify_download_file(&published, self.final_path.as_path(), expected_len)?;
             self.reviewed
                 .as_ref()
                 .expect("checked overwrite")

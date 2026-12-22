@@ -95,7 +95,7 @@ impl StorageHandle {
         task: TransferTask,
         now_ms: i64,
         cancel: &CancellationToken,
-        explicit_retry: bool,
+        original: Option<std::fs::File>,
     ) -> Result<DownloadPublication, StorageError> {
         use DownloadPublication::{Complete, FileOnly, Unfinished};
         let (TransferKind::Download, TransferState::Paused | TransferState::Failed, Some(path)) =
@@ -103,31 +103,34 @@ impl StorageHandle {
         else {
             return Ok(Unfinished);
         };
-        // Inspection can block on a slow flush. It cannot commit a state change,
-        // so cancellation can return the saved path without waiting for the disk.
-        let inspection = cancel
-            .run_until_cancelled(inspect_download(self, &task, Some(cancel)))
-            .await
-            .ok_or(StorageError::Canceled)??;
-        let result = match inspection {
-            FsInspection::FinalizedComplete => Complete,
-            FsInspection::FileSynced => FileOnly,
-            // Automatic recovery leaves real directory errors pending. Only a selected
-            // ordinary retry may accept a fully verified, synced file instead.
-            FsInspection::SyncPending
-                if explicit_retry && !self.checked_download(task.id).await? =>
-            {
-                self.sync_verified_download(&task, path.clone(), cancel)
-                    .await?;
-                FileOnly
+        if !task.bitmap.is_complete() {
+            return Ok(Unfinished);
+        }
+        // Verification can wait on the disk, but never commits a state change.
+        let verify = async {
+            if original.is_none() {
+                match inspect_download(self, &task, Some(cancel)).await? {
+                    FsInspection::FinalizedComplete => return Ok(Complete),
+                    FsInspection::FileSynced => return Ok(FileOnly),
+                    FsInspection::SyncPending => {}
+                    _ => return Ok(Unfinished),
+                }
             }
-            FsInspection::SyncPending => {
+            if self.checked_download(task.id).await? {
                 return Err(StorageError::Io(
                     "file saved, sync pending. Check the destination filesystem and resume".into(),
                 ));
             }
-            _ => return Ok(Unfinished),
+            self.sync_verified_download(&task, path.clone(), cancel, original)
+                .await
         };
+        let result = cancel
+            .run_until_cancelled(verify)
+            .await
+            .ok_or(StorageError::Canceled)??;
+        if result == Unfinished {
+            return Ok(Unfinished);
+        }
         if self
             .apply_inspection(task, FsInspection::FinalizedComplete, now_ms, Some(cancel))
             .await?
@@ -576,7 +579,7 @@ mod tests {
         task.bitmap.mark_range_done(0, 6);
         storage.upsert_task(&task).await.expect("seed");
         let cancel = CancellationToken::new();
-        let verify = || storage.sync_verified_download(&task, path.clone(), &cancel);
+        let verify = || storage.sync_verified_download(&task, path.clone(), &cancel, None);
         // A complete bitmap can still contain unchecked legacy ranges.
         for (offset, bytes) in [(0, b"ab"), (4, b"ef"), (2, b"cd")] {
             assert!(verify().await.is_err());
@@ -591,7 +594,7 @@ mod tests {
         stopped.cancel();
         assert_eq!(
             storage
-                .sync_verified_download(&task, path.clone(), &stopped)
+                .sync_verified_download(&task, path.clone(), &stopped, None)
                 .await,
             Err(StorageError::Canceled)
         );
