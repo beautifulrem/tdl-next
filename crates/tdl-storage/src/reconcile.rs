@@ -201,12 +201,23 @@ fn inspect_download_paths(
         return FsInspection::UnsafePath;
     }
 
-    let staging_missing = match &staging_meta {
-        Ok(None) => true,
-        Ok(Some(_)) => false,
-        Err(err) => err.kind() == ErrorKind::NotFound,
+    // An interrupted no-replace link can leave both names. A separate
+    // staging file, even with identical bytes, is still work in progress.
+    let published = match (&staging_meta, &destination_meta) {
+        (Ok(None), _) => true,
+        (Err(err), _) => err.kind() == ErrorKind::NotFound,
+        #[cfg(unix)]
+        (Ok(Some(part)), Ok(Some(dest))) if staging_path != destination => {
+            use std::os::unix::fs::MetadataExt;
+            (part.dev(), part.ino()) == (dest.dev(), dest.ino())
+        }
+        #[cfg(windows)]
+        (Ok(Some(_)), Ok(Some(_))) if staging_path != destination => staging_path
+            .zip(destination)
+            .is_some_and(|(part, dest)| same_file::is_same_file(part, dest).unwrap_or(false)),
+        _ => false,
     };
-    if staging_missing && bitmap.is_complete() && (bitmap.total_size() != 0 || confirmed_empty) {
+    if published && bitmap.is_complete() && (bitmap.total_size() != 0 || confirmed_empty) {
         match (destination, &destination_meta) {
             (Some(dest), Ok(Some(meta))) if meta.len() == bitmap.total_size() => {
                 let header = part_header_crc32.map_or(HeaderCheck::Match, |crc| {
@@ -359,6 +370,24 @@ mod tests {
             retry(ErrorKind::PermissionDenied),
             FsInspection::SyncPending
         ));
+    }
+
+    #[test]
+    fn interrupted_hard_link_publication_requires_the_same_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let part = dir.path().join("download.part");
+        let dest = dir.path().join("download");
+        let mut bitmap = ChunkBitmap::new(3);
+        bitmap.mark_range_done(0, 3);
+        let crc = compute_part_header_crc32(b"abc");
+        let inspect =
+            || inspect_download_paths(Some(&part), Some(&dest), &bitmap, Some(crc), false);
+        std::fs::write(&part, b"abc").expect("stage");
+        std::fs::write(&dest, b"abc").expect("unrelated file");
+        assert!(!matches!(inspect(), FsInspection::FinalizedComplete));
+        std::fs::remove_file(&dest).expect("clear");
+        std::fs::hard_link(&part, &dest).expect("publish");
+        assert!(matches!(inspect(), FsInspection::FinalizedComplete));
     }
 
     #[test]

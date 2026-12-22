@@ -391,7 +391,7 @@ For a partial checked download, `partial` is `true`. Inspect `completed` and `ou
 
 Persistent downloads check the destination directory before fetching file data. An I/O error or full disk stops the transfer before it can replace a file. Checked downloads also stop if directory sync is unavailable. Fix the directory and reuse the plan if its inputs still match. A temporary clone syncs its file before upload and skips both directory syncs.
 
-A disk I/O error or full disk after rename fails the task in both modes. The command exits with code 5 and returns a partial receipt with the saved path. Free space or repair the destination filesystem before retrying. If recording the task state also fails, the error reports both failures.
+A disk I/O error or full disk after rename fails the task in both modes. The command exits with code 5 and returns a partial receipt with the saved path. Free space or repair the destination filesystem before retrying. If recording the task state also fails, the error reports both failures. On systems that publish by hard link, a cleanup error can leave the staging name linked to the saved file. The receipt still includes the destination. Editing either name changes the same file.
 
 At startup, the client retries sync and verifies the saved file before marking it complete. While sync is still pending, an ordinary retry for the same media and destination checks the saved file first, even with `--overwrite` or `--rewrite-ext`. Use `--restart` only to discard progress. Once the task completes, `--overwrite` starts a new transfer.
 

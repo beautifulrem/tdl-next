@@ -33,8 +33,8 @@ pub(crate) fn open_regular_file(path: &Path, label: &str) -> Result<File, Engine
 
 /// Moves `src` to `dst`, replacing an existing destination only when `overwrite` is `true`.
 ///
-/// Prefer a single no-replace rename. On filesystems without it, a hard link
-/// still claims the destination atomically before the staging name is removed.
+/// Prefer a single no-replace rename. In the hard-link fallback, creating
+/// the destination publishes the file. Removing the staging name is best effort.
 pub(crate) fn move_file_checked(
     src: &Path,
     dst: &Path,
@@ -47,15 +47,15 @@ pub(crate) fn move_file_checked(
         std::fs::rename(src, dst)
     } else {
         match rename_noreplace(src, dst) {
-            Err(err) if err.kind() == ErrorKind::Unsupported => std::fs::hard_link(src, dst)
-                .and_then(|()| match std::fs::remove_file(src) {
-                    Ok(()) => Ok(()),
-                    Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-                    Err(err) => Err(std::io::Error::other(format!(
-                        "published file but could not remove staging name '{}': {err}",
-                        src.display()
-                    ))),
-                }),
+            Err(err) if err.kind() == ErrorKind::Unsupported => {
+                std::fs::hard_link(src, dst).inspect(|()| {
+                    if let Err(err) = std::fs::remove_file(src)
+                        && err.kind() != ErrorKind::NotFound
+                    {
+                        tracing::warn!(%err, staging = %src.display(), "published file but could not remove staging name");
+                    }
+                })
+            }
             result => result,
         }
     };
