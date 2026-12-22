@@ -50,13 +50,40 @@ pub fn has_cli_no_color_flag(args: &[OsString]) -> bool {
     args_before_separator(args).any(|arg| arg == "--no-color")
 }
 
+/// Run the command on a worker, leaving the main thread available to bound
+/// a final diagnostic even when the OS cannot create another thread.
+pub fn run_process(rt: tokio::runtime::Runtime, args: Vec<OsString>) -> io::Result<CliExit> {
+    let (fallback, interrupted) = tokio::sync::oneshot::channel();
+    let command = rt.spawn(run_args(args, Some(fallback)));
+    let (result, pending) = rt.block_on(async {
+        tokio::select! {
+            result = command => (result, false),
+            Ok(code) = interrupted => (Ok(code), true),
+        }
+    });
+    if pending {
+        rt.shutdown_timeout(config::SIGNAL_SHUTDOWN_TIMEOUT);
+    }
+    match result {
+        Ok(code) => Ok(code),
+        Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+        Err(err) => Err(io::Error::other(err)),
+    }
+}
+
 /// Parses `args` and executes the CLI asynchronously, returning a deterministic [`CliExit`].
 pub async fn run_cli_args<I, T>(args: I) -> CliExit
 where
     I: IntoIterator<Item = T>,
     T: Into<OsString>,
 {
-    let raw_args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    run_args(args.into_iter().map(Into::into).collect(), None).await
+}
+
+async fn run_args(
+    raw_args: Vec<OsString>,
+    fallback: Option<tokio::sync::oneshot::Sender<CliExit>>,
+) -> CliExit {
     if raw_args.len() <= 1
         && std::env::var_os(notice::CHECK_CHILD_ENV).as_deref() == Some(std::ffi::OsStr::new("1"))
     {
@@ -119,6 +146,7 @@ where
                 json_errors,
                 out_cfg,
                 proxy_endpoint,
+                fallback,
             )
             .await
         }
@@ -167,6 +195,7 @@ async fn report_failure(
     json_errors: bool,
     out_cfg: OutputConfig,
     proxy_endpoint: Option<String>,
+    fallback: Option<tokio::sync::oneshot::Sender<CliExit>>,
 ) -> CliExit {
     let err = match (err, sig) {
         (CliError::Engine(tdl_engine::EngineError::Canceled), Some(s)) => CliError::Signal(s),
@@ -203,8 +232,22 @@ async fn report_failure(
         }
     };
     if sig.is_some() {
-        if let Ok(rx) = cancel::spawn_writer(report) {
-            let _ = tokio::time::timeout(config::SIGNAL_SHUTDOWN_TIMEOUT, rx).await;
+        let report = Arc::new(report);
+        let writer = Arc::clone(&report);
+        match (cancel::spawn_writer(move || writer()), fallback) {
+            (Ok(rx), _) => {
+                let _ = tokio::time::timeout(config::SIGNAL_SHUTDOWN_TIMEOUT, rx).await;
+            }
+            (Err(_), Some(fallback)) => {
+                // The main thread now owns the deadline. No new worker is needed.
+                let _ = fallback.send(code);
+                report();
+            }
+            (Err(_), None) => {
+                // Embedded callers own their runtime and its shutdown policy.
+                let task = tokio::task::spawn_blocking(move || report());
+                let _ = tokio::time::timeout(config::SIGNAL_SHUTDOWN_TIMEOUT, task).await;
+            }
         }
     } else {
         report();

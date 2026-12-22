@@ -11,11 +11,5 @@ fn main() -> std::io::Result<ExitCode> {
         .thread_stack_size(8 * 1024 * 1024)
         .build()?;
     let args: Vec<OsString> = std::env::args_os().collect();
-    rt.block_on(async move {
-        match tokio::spawn(tdl_cli::run_cli_args(args)).await {
-            Ok(code) => Ok(code.into_exit_code()),
-            Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
-            Err(err) => Err(std::io::Error::other(err)),
-        }
-    })
+    tdl_cli::run_process(rt, args).map(tdl_cli::CliExit::into_exit_code)
 }
