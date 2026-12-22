@@ -302,6 +302,9 @@ impl BoundedDiskWriter {
     ) -> Result<PathBuf, EngineError> {
         let (path, sync) = self.finalize_to(overwrite, mtime_unix, None, None).await?;
         if let Some(Err(err)) = sync {
+            if let PublicationError::Verification(error) = err {
+                return Err(error);
+            }
             tracing::warn!(%err, path = %path.display(), "could not sync published file");
         }
         Ok(path)
@@ -436,7 +439,7 @@ fn disk_writer_actor(
                     (guard, lock)
                 });
                 let res = finalize_file(
-                    file,
+                    &file,
                     &paths,
                     expected_len,
                     overwrite,
@@ -451,7 +454,8 @@ fn disk_writer_actor(
                     Ok(saved) => saved,
                 };
                 let _ = reply.send(Ok(paths.final_path.as_path().to_owned()));
-                let status = paths.sync_published(saved, expected_len);
+                let status = paths.sync_published(&file, saved, expected_len);
+                drop(file);
                 drop(guards);
                 let _ = synced.send(status);
                 return;
@@ -570,13 +574,13 @@ fn map_core_open_err(path: &str, err: tdl_core::CoreError) -> EngineError {
 }
 
 fn finalize_file(
-    file: File,
+    file: &File,
     paths: &StagingPaths,
     expected_len: u64,
     overwrite: bool,
     mtime_unix: Option<i32>,
     cancel: Option<&CancelToken>,
-) -> Result<Option<(DisplacedFile, File)>, EngineError> {
+) -> Result<Option<DisplacedFile>, EngineError> {
     let final_p = paths.final_path.as_path();
     let part_str = paths.part_path.as_path().display().to_string();
 
@@ -593,10 +597,9 @@ fn finalize_file(
         return Err(EngineError::Canceled);
     }
 
-    let publish = |file: File| {
+    let publish = || {
         paths.reverify()?;
-        verify_download_file(&file, paths.part_path.as_path(), expected_len)?;
-        drop(file);
+        verify_download_file(file, paths.part_path.as_path(), expected_len)?;
         if cancel.is_some_and(CancelToken::is_cancelled) {
             return Err(EngineError::Canceled);
         }
@@ -613,7 +616,6 @@ fn finalize_file(
         && reviewed.allow_overwrite(final_p)?
     {
         paths.final_path.reverify()?;
-        let published = file.try_clone()?;
         let saved = match paths.final_path.displace() {
             Ok(saved) => saved,
             Err(err) => {
@@ -626,7 +628,7 @@ fn finalize_file(
             .sync()
             .map_err(EngineError::from)
             .and_then(|()| reviewed.verify_displaced(&saved))
-            .and_then(|()| publish(file));
+            .and_then(|()| publish());
         if let Err(err) = result {
             if let Err(restore) = saved.restore() {
                 return Err(EngineError::execution_change(serde_json::json!({
@@ -645,9 +647,9 @@ fn finalize_file(
             })?;
             return Err(err);
         }
-        return Ok(Some((saved, published)));
+        return Ok(Some(saved));
     }
-    publish(file).map(|()| None)
+    publish().map(|()| None)
 }
 
 #[cfg(test)]

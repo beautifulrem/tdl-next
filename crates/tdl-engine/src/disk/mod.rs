@@ -124,13 +124,15 @@ impl StagingPaths {
 
     fn sync_published(
         &self,
-        saved: Option<(DisplacedFile, File)>,
+        published: &File,
+        saved: Option<DisplacedFile>,
         expected_len: u64,
     ) -> Result<(), PublicationError> {
         let sync = self
             .persistent_destination()
             .map_or(Ok(()), tdl_storage::sync_publication);
-        let Some((previous, published)) = saved else {
+        let Some(previous) = saved else {
+            verify_download_file(published, self.final_path.as_path(), expected_len)?;
             return sync.map_err(Into::into);
         };
         let recovery = previous.path().display();
@@ -143,7 +145,7 @@ impl StagingPaths {
         // Keep the old entry until the new name is durable. A writer can
         // still edit the old file or take over the new name during sync.
         let verified = || -> Result<(), EngineError> {
-            verify_download_file(&published, self.final_path.as_path(), expected_len)?;
+            verify_download_file(published, self.final_path.as_path(), expected_len)?;
             self.reviewed
                 .as_ref()
                 .expect("checked overwrite")
@@ -204,8 +206,7 @@ fn ensure_regular_staging_file(meta: &std::fs::Metadata, part_p: &Path) -> Resul
 fn verify_download_file(file: &File, path: &Path, expected_len: u64) -> Result<(), EngineError> {
     let name = path.display();
 
-    // Check the name against the synced descriptor before publishing and
-    // before retiring the previous destination after directory sync.
+    // Match both the staging name and the published name to the synced file.
     let opened = file.metadata()?;
     let named = std::fs::symlink_metadata(path)?;
     ensure_regular_staging_file(&named, path)?;

@@ -217,6 +217,22 @@ async fn finalize_refuses_a_replaced_staging_file() {
     assert_eq!(std::fs::read(part).expect("replacement"), [4; 4096]);
 }
 
+#[test]
+fn fresh_publication_requires_the_synced_file_at_the_final_name() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = resolve_download_paths(dir.path(), Path::new("out.bin"), TransferId::new(), false)
+        .expect("paths");
+    let file = File::create(paths.part_path.as_path()).expect("staging file");
+    let saved = finalize_file(&file, &paths, 0, false, None, None).expect("publish");
+    let published = paths.final_path.as_path();
+    std::fs::rename(published, dir.path().join("elsewhere")).expect("move");
+    std::fs::write(published, []).expect("same length replacement");
+    assert!(matches!(
+        paths.sync_published(&file, saved, 0),
+        Err(PublicationError::Verification(EngineError::UnsafePath(_)))
+    ));
+}
+
 #[tokio::test]
 async fn bounded_disk_writer_writes_crc_and_finalizes_atomically() {
     let dir = tempfile::tempdir().expect("tempdir");
