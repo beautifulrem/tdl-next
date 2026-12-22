@@ -163,8 +163,11 @@ impl Journal {
         let parent = self.source_parent;
         let moved = tokio::task::spawn_blocking(move || {
             if let Some(source) = source {
-                let dir = verified_parent(&source, parent)?;
-                let outcome = restore_into(&dir, &private_entry(&quarantine)?, &source)?;
+                // The parent can change while the restore intent is saved.
+                let outcome = match recovery_parent(&source, parent)? {
+                    Some(dir) => restore_into(&dir, &private_entry(&quarantine)?, &source)?,
+                    None => RemovalOutcome::BlockedParent,
+                };
                 return Ok(Some((quarantine, source, outcome)));
             }
             private_entry(&quarantine)?.remove().map(|()| None)
@@ -174,7 +177,7 @@ impl Journal {
         let Some((staged, source, outcome)) = moved else {
             return Ok(RemovalOutcome::Removed);
         };
-        if outcome == RemovalOutcome::BlockedRestore {
+        if outcome.blocked_restore().is_some() {
             return Ok(outcome);
         }
         outcome.record_restore(&source, &staged, recovery)?;
@@ -436,8 +439,10 @@ impl Entry {
             done.record(recovery);
             return Err(error);
         }
-        if result == RemovalOutcome::BlockedRestore && !done.action.blocked() {
-            done.action = Recovery::BlockedRestore;
+        if let Some(blocked) = result.blocked_restore()
+            && !done.action.blocked()
+        {
+            done.action = blocked;
         }
         Ok(done)
     }

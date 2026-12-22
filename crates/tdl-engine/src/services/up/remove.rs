@@ -560,12 +560,12 @@ pub(super) async fn remove_batch(
                 )
                 .await?;
         }
-        if result == RemovalOutcome::BlockedRestore {
+        if let Some(blocked) = result.blocked_restore() {
             summary.recovery.blocked_restorations.insert(
                 quarantine.display().to_string(),
                 file.canon_path.display().to_string(),
             );
-            return Err(occupied_source(&file.canon_path, &quarantine));
+            return Err(blocked.conflict(&file.canon_path, &quarantine));
         }
         // The unlink has taken effect even if clearing its journal fails.
         if result == RemovalOutcome::Removed {
@@ -617,6 +617,7 @@ enum RemovalOutcome {
     Staged { restore: Option<FileIdentity> },
     PendingRestore(PathBuf, FileIdentity),
     BlockedRestore,
+    BlockedParent,
     Removed,
     Missing,
     Restored,
@@ -625,6 +626,14 @@ enum RemovalOutcome {
 }
 
 impl RemovalOutcome {
+    fn blocked_restore(&self) -> Option<Recovery> {
+        match self {
+            Self::BlockedRestore => Some(Recovery::BlockedRestore),
+            Self::BlockedParent => Some(Recovery::BlockedParent),
+            _ => None,
+        }
+    }
+
     // The link is already visible at the requested name. A failed unlink
     // leaves a cleanup obligation, even though restoration succeeded.
     fn record_restore(
