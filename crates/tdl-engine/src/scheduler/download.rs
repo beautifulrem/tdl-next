@@ -134,6 +134,15 @@ impl TransferKernel {
             verified?;
             return Ok(None);
         }
+        // Recovery never claims a new attempt. A fresh subscriber still needs
+        // the task and its size before it can apply the terminal state.
+        self.pool.bus().emit(EngineEvent::TaskAdded {
+            task_id: id,
+            namespace: req.namespace.clone(),
+            kind: TransferKind::Download,
+            total_bytes,
+            destination: Some(destination.clone()),
+        });
         self.emit_state_changed(id, from, TransferState::Completed, None, now);
         Ok(Some(KernelDownloadResult {
             task_id: id,

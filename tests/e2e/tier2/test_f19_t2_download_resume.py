@@ -114,6 +114,39 @@ def test_download_reports_a_rename_when_the_directory_cannot_sync(
             assert "upload.getFile" not in cluster.state.rpc_names
 
 
+def test_publication_retry_reports_completion_in_a_fresh_process(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    args = ["dl", "-u", "https://t.me/c/2001/11", "--overwrite", "--progress-jsonl"]
+    with (
+        authenticated_cluster(runner) as (cluster, env),
+        closing(sqlite3.connect(tdln_db(sandbox))) as db,
+    ):
+        seed_file(cluster, file_id=19606, size=8192)
+        db.execute(
+            "CREATE TRIGGER block_completion BEFORE UPDATE OF state ON tasks "
+            "WHEN NEW.state='completed' BEGIN SELECT RAISE(ABORT,'interrupted'); END"
+        )
+        runner.run(args, env=env).assert_exit(5)
+        (task_id,) = db.execute("SELECT id FROM tasks WHERE state='failed'").fetchone()
+        # Let startup reconciliation fail, then allow the command to finish the retry.
+        cluster.clear_audit()
+        cluster.faults.inject_stall("channels.getMessages", stall_seconds=1, times=1)
+        proc = runner.spawn(args, env=env)
+        assert wait_for_cluster_rpc(cluster, "channels.getMessages")
+        db.execute("DROP TRIGGER block_completion")
+        done = runner.collect(proc).assert_exit(0)
+        assert "upload.getFile" not in cluster.state.rpc_names
+        assert done.jsonl()[0]["resumed_bytes"] == 8192
+        (completed,) = [
+            e
+            for e in map(json.loads, done.stderr.splitlines())
+            if e["type"] == "progress" and e["state"] == "completed"
+        ]
+        assert completed["task_id"] == task_id
+        assert completed["bytes_done"] == completed["total_bytes"] == 8192
+
+
 @pytest.mark.parametrize(
     "stored,rewrite",
     [("failed", False), ("running", False), ("paused", False), ("failed", True)],
