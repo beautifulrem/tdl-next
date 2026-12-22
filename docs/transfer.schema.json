@@ -187,6 +187,7 @@
               "thumb_task_id": { "type": ["string", "null"] },
               "sent_message_id": { "type": "integer" },
               "sent_message_ids": { "$ref": "#/$defs/messageIds" },
+              "source_message_ids": { "$ref": "#/$defs/messageIds" },
               "staged": {
                 "type": "array",
                 "items": {

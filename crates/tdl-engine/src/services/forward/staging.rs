@@ -9,7 +9,7 @@ use super::{Delivery, ForwardOptions, ForwardTarget, resolve_cloned_text};
 use crate::scheduler::{KernelDownloadRequest, KernelUploadRequest};
 use crate::services::dl::{DownloadTarget, ReviewedDestination};
 use crate::services::file_identity::FileIdentity;
-use crate::services::{MAX_GROUP_SIZE, media_display_name, retry_rpc, verify_delivery};
+use crate::services::{MAX_GROUP_SIZE, media_display_name, retry_rpc};
 use crate::{CancelToken, EngineError, EngineHandle};
 
 const PREFIX: &str = "clone_staging:";
@@ -299,6 +299,7 @@ pub(super) async fn clone_media_via_staging(
         for (chunk_offset, chunk) in media_msgs.chunks(MAX_GROUP_SIZE).enumerate() {
             let in_album = chunk.len() > 1;
             let mut descriptors = Vec::with_capacity(chunk.len());
+            let mut staged = Vec::new();
             for (local_idx, m) in chunk.iter().enumerate() {
                 if cancel.is_cancelled() {
                     return Err(EngineError::Canceled);
@@ -314,7 +315,7 @@ pub(super) async fn clone_media_via_staging(
                     cancel,
                 )
                 .await?;
-                delivery.staged.extend(tasks);
+                staged.extend(tasks);
                 if in_album
                     && !desc.is_photo
                     && desc.video_meta.is_none()
@@ -335,8 +336,8 @@ pub(super) async fn clone_media_via_staging(
                 engine.backend().send_media(req.clone())
             })
             .await?;
-            verify_delivery(&batch_ids, req.items.len())?;
-            delivery.sent.extend(batch_ids);
+            delivery.confirm_clone(chunk, batch_ids)?;
+            delivery.staged.extend(staged);
         }
         Ok(())
     }

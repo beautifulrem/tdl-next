@@ -34,6 +34,13 @@ pub enum EngineError {
         summary: Box<crate::UploadSummary>,
     },
 
+    /// Confirmed messages from a checked forward that subsequently stopped.
+    #[error("{source}")]
+    PartialForward {
+        source: Box<Self>,
+        summary: Box<crate::ForwardSummary>,
+    },
+
     #[error("path safety violation: {0}")]
     UnsafePath(String),
 
@@ -82,14 +89,23 @@ pub enum EngineError {
 }
 
 impl EngineError {
+    /// The failure that stopped the transfer, without any attached receipts.
+    pub fn underlying(&self) -> &Self {
+        let mut error = self;
+        while let Self::PartialDownload { source, .. }
+        | Self::PartialUpload { source, .. }
+        | Self::PartialForward { source, .. } = error
+        {
+            error = source;
+        }
+        error
+    }
+
     /// Stable detail shared by process errors and individual transfer outcomes.
     pub fn detail_code(&self) -> Option<&'static str> {
-        Some(match self {
+        Some(match self.underlying() {
             Self::InvalidPlan(_) => "invalid_plan",
             Self::PlanChanged { .. } => "plan_changed",
-            Self::PartialDownload { source, .. } | Self::PartialUpload { source, .. } => {
-                return source.detail_code();
-            }
             Self::NotFound(_) => "not_found",
             Self::DiskFull { .. } => "disk_full",
             Self::InvalidState(..) => "invalid_state",
@@ -116,21 +132,12 @@ impl EngineError {
 
     /// Returns true if the operation was cooperatively canceled.
     pub fn is_canceled(&self) -> bool {
-        match self {
-            Self::PartialDownload { source, .. } | Self::PartialUpload { source, .. } => {
-                source.is_canceled()
-            }
-            Self::Canceled => true,
-            _ => false,
-        }
+        matches!(self.underlying(), Self::Canceled)
     }
 
     /// Returns true if this error represents a transient or rate-limited condition.
     pub fn is_retryable(&self) -> bool {
-        match self {
-            Self::PartialDownload { source, .. } | Self::PartialUpload { source, .. } => {
-                source.is_retryable()
-            }
+        match self.underlying() {
             Self::RateLimited { .. } | Self::Protocol(_) => true,
             Self::HttpStatus {
                 status,

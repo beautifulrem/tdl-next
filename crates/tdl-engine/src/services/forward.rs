@@ -331,13 +331,38 @@ pub(crate) async fn submit_forward(
         summary.dry_run_count = 0;
     }
 
-    deliver_units(engine, &opts, units, target, summary, &cancel).await
+    match deliver_units(engine, &opts, units, target, &mut summary, &cancel).await {
+        Ok(()) => Ok(summary),
+        Err(source) if summary.receipt.is_some() && !summary.sent_message_ids.is_empty() => {
+            summary.partial = true;
+            Err(EngineError::PartialForward {
+                source: Box::new(source),
+                summary: Box::new(summary),
+            })
+        }
+        Err(err) => Err(err),
+    }
 }
 
 #[derive(Default)]
 struct Delivery {
     sent: Vec<i32>,
+    sources: Vec<i32>,
     staged: Vec<serde_json::Value>,
+}
+
+impl Delivery {
+    // Text and media can travel in separate requests within one plan item.
+    fn confirm_clone(
+        &mut self,
+        messages: &[&MessageSummary],
+        ids: Vec<i32>,
+    ) -> Result<(), EngineError> {
+        super::verify_delivery(&ids, messages.len())?;
+        self.sources.extend(messages.iter().map(|m| m.id));
+        self.sent.extend(ids);
+        Ok(())
+    }
 }
 
 async fn deliver_units(
@@ -345,40 +370,44 @@ async fn deliver_units(
     opts: &ForwardOptions,
     units: Vec<ForwardUnit>,
     target: ForwardTarget<'_>,
-    mut summary: ForwardSummary,
+    summary: &mut ForwardSummary,
     cancel: &CancelToken,
-) -> Result<ForwardSummary, EngineError> {
+) -> Result<(), EngineError> {
     for unit in units {
         if cancel.is_cancelled() {
             return Err(EngineError::Canceled);
         }
 
-        let delivery = if unit.mode(target.mode) == ForwardMode::Direct
+        let mut delivery = Delivery::default();
+        let result = if unit.mode(target.mode) == ForwardMode::Direct
             && let Some(sent) = try_direct_forward(engine, opts, &unit, target, cancel).await?
         {
             summary.forwarded_count += sent.len();
-            Delivery {
-                sent,
-                ..Default::default()
-            }
+            delivery.sent = sent;
+            Ok(())
         } else {
-            let cloned = clone_unit(engine, opts, &unit, target, cancel).await?;
-            summary.cloned_count += cloned.sent.len();
-            cloned
+            let result = clone_unit(engine, opts, &unit, target, &mut delivery, cancel).await;
+            summary.cloned_count += delivery.sent.len();
+            result
         };
         if let Some(receipt) = &mut summary.receipt
             && !delivery.sent.is_empty()
         {
-            receipt.outcomes.push(json!({
+            let mut outcome = json!({
                 "plan_index": receipt.outcomes.len(),
                 "sent_message_ids": delivery.sent,
                 "staged": delivery.staged,
-            }));
+            });
+            if result.is_err() {
+                outcome["source_message_ids"] = json!(delivery.sources);
+            }
+            receipt.outcomes.push(outcome);
         }
         summary.sent_message_ids.extend(delivery.sent);
+        result?;
     }
 
-    Ok(summary)
+    Ok(())
 }
 
 async fn collect_forward_units(
@@ -459,16 +488,14 @@ async fn clone_unit(
     opts: &ForwardOptions,
     unit: &ForwardUnit,
     target: ForwardTarget<'_>,
+    delivery: &mut Delivery,
     cancel: &CancelToken,
-) -> Result<Delivery, EngineError> {
-    let mut delivery = Delivery {
-        sent: clone_text_messages(engine, opts, unit, target, cancel).await?,
-        ..Default::default()
-    };
+) -> Result<(), EngineError> {
+    clone_text_messages(engine, opts, unit, target, delivery, cancel).await?;
 
     let media_msgs: Vec<&MessageSummary> = unit.msgs.iter().filter(|m| m.media.is_some()).collect();
     if media_msgs.is_empty() {
-        return Ok(delivery);
+        return Ok(());
     }
 
     let remaining_start_idx = if !unit.has_protected_content()
@@ -481,17 +508,8 @@ async fn clone_unit(
                 )
             })
         }) {
-        match try_clone_existing_media(
-            engine,
-            opts,
-            &media_msgs,
-            target,
-            &mut delivery.sent,
-            cancel,
-        )
-        .await?
-        {
-            None => return Ok(delivery),
+        match try_clone_existing_media(engine, opts, &media_msgs, target, delivery, cancel).await? {
+            None => return Ok(()),
             Some(resume_idx) => resume_idx,
         }
     } else {
@@ -504,12 +522,10 @@ async fn clone_unit(
         &media_msgs[remaining_start_idx..],
         remaining_start_idx,
         target,
-        &mut delivery,
+        delivery,
         cancel,
     )
-    .await?;
-
-    Ok(delivery)
+    .await
 }
 
 fn emit_skip_empty_clone_notice(engine: &EngineHandle, from_peer_id: i64, msg_id: i32) {
@@ -523,9 +539,9 @@ async fn clone_text_messages(
     opts: &ForwardOptions,
     unit: &ForwardUnit,
     target: ForwardTarget<'_>,
+    delivery: &mut Delivery,
     cancel: &CancelToken,
-) -> Result<Vec<i32>, EngineError> {
-    let mut sent_ids = Vec::new();
+) -> Result<(), EngineError> {
     for m in unit.msgs.iter().filter(|m| m.media.is_none()) {
         if m.text.is_empty() {
             emit_skip_empty_clone_notice(engine, unit.from_peer.id, m.id);
@@ -544,10 +560,9 @@ async fn clone_text_messages(
             engine.backend().send_text_message(req.clone())
         })
         .await?;
-        super::verify_delivery(&ids, 1)?;
-        sent_ids.extend(ids);
+        delivery.confirm_clone(&[m], ids)?;
     }
-    Ok(sent_ids)
+    Ok(())
 }
 
 /// Attempts server-side copy of existing photo/document media. Returns `Ok(None)` when all
@@ -557,7 +572,7 @@ async fn try_clone_existing_media(
     opts: &ForwardOptions,
     media_msgs: &[&MessageSummary],
     target: ForwardTarget<'_>,
-    sent_ids: &mut Vec<i32>,
+    delivery: &mut Delivery,
     cancel: &CancelToken,
 ) -> Result<Option<usize>, EngineError> {
     for (chunk_idx, chunk) in media_msgs.chunks(MAX_GROUP_SIZE).enumerate() {
@@ -590,10 +605,7 @@ async fn try_clone_existing_media(
         })
         .await?
         {
-            Ok(ids) => {
-                super::verify_delivery(&ids, req.items.len())?;
-                sent_ids.extend(ids);
-            }
+            Ok(ids) => delivery.confirm_clone(chunk, ids)?,
             Err(ProtocolError::ForwardsRestricted) => {
                 if opts.expected_plan.is_some() {
                     return Err(EngineError::execution_change(json!({

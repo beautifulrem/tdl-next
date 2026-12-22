@@ -176,7 +176,8 @@ def test_agent_download_preview(runner: TdlRunner, sandbox: Sandbox) -> None:
 
 def _assert_changed(result: CliResult, field: str, phase: str = "preflight") -> None:
     result.assert_exit(1)
-    assert not result.stdout
+    if phase == "preflight":
+        assert not result.stdout
     error = json.loads(result.stderr.splitlines()[-1])
     assert error["code"] == "plan_changed" and error["retryable"] is False
     assert error["phase"] == phase
@@ -561,17 +562,76 @@ def test_checked_forward_rejects_fallback(runner: TdlRunner, sandbox: Sandbox) -
                 remaining=None,
             )
         )
-        _assert_changed(
-            runner.run([*args, "--expect-plan", str(saved), "--json-errors"], env=env),
-            "mode",
-            "execution",
+        result = runner.run(
+            [*args, "--expect-plan", str(saved), "--json-errors"], env=env
         )
-        assert len(cluster.state.forwarded_messages) == 1
+        _assert_changed(result, "mode", "execution")
+        (sent,) = cluster.state.forwarded_messages
+        receipt = result.json()
+        assert receipt["partial"] and receipt["forwarded_count"] == 1
+        assert receipt["plan_id"] == json.loads(saved.read_text())["plan_id"]
+        assert receipt["sent_message_ids"] == sent["msg_ids"]
+        assert receipt["outcomes"] == [
+            {"plan_index": 0, "sent_message_ids": sent["msg_ids"], "staged": []}
+        ]
         assert not any(
             rpc.startswith(("upload.", "messages.send"))
             for rpc in cluster.state.rpc_names
         )
         assert runner.run(args, env=env, check=True).json()["cloned_count"] == 2
+
+
+@pytest.mark.parametrize("staged", [False, True])
+def test_checked_clone_keeps_confirmed_chunk_on_failure(
+    runner: TdlRunner, sandbox: Sandbox, staged: bool
+) -> None:
+    with authenticated_cluster(runner) as (cluster, env):
+        # One unit requires two sends. Fail the final single-item request.
+        for mid in range(11, 22):
+            seed_file(
+                cluster,
+                file_id=49600 + mid,
+                msg_id=mid,
+                size=1024,
+                grouped_id=123,
+                noforwards=staged,
+            )
+        args = ["fwd", "--from", "https://t.me/c/2001/15", "--mode", "clone"]
+        if staged:
+            args.append("--desc")
+        saved = sandbox.workdir / "clone.json"
+        preview = runner.run([*args, "--dry-run", "--json"], env=env, check=True)
+        saved.write_text(preview.stdout)
+        cluster.faults.add_rule(
+            FaultRule(
+                rpc_name="messages.sendMedia",
+                action="rpc_error",
+                error_code=403,
+                error_message="CHAT_WRITE_FORBIDDEN",
+                remaining=None,
+            )
+        )
+        result = runner.run(
+            [*args, "--expect-plan", str(saved), "--jsonl", "--json-errors"], env=env
+        )
+        result.assert_exit(5)
+        assert json.loads(result.stderr.splitlines()[-1])["code"] == "permission_denied"
+        (sent,) = cluster.state.sent_media
+        (receipt,) = result.jsonl()
+        (outcome,) = receipt["outcomes"]
+        assert receipt["partial"] and receipt["cloned_count"] == 10
+        assert receipt["plan_id"] == preview.json()["plan_id"]
+        assert outcome["plan_index"] == 0
+        confirmed = preview.json()["dry_run_items"][0]["message_ids"][:10]
+        assert outcome["source_message_ids"] == confirmed
+        assert (
+            receipt["sent_message_ids"]
+            == outcome["sent_message_ids"]
+            == sent["msg_ids"]
+        )
+        assert [item["message_id"] for item in outcome["staged"]] == (
+            confirmed if staged else []
+        )
 
 
 def test_checked_clone_staging_progress(runner: TdlRunner, sandbox: Sandbox) -> None:

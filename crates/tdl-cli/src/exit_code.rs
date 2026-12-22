@@ -177,18 +177,13 @@ impl CliError {
 
     /// The underlying error supplies the machine code, retry hints and plan details.
     pub(crate) fn engine_error(&self) -> Option<&EngineError> {
-        let mut error = match self {
+        let error = match self {
             Self::Engine(err) => err,
             #[cfg(feature = "serve")]
             Self::Serve(ServeError::Engine(err)) => err,
             _ => return None,
         };
-        while let EngineError::PartialDownload { source, .. }
-        | EngineError::PartialUpload { source, .. } = error
-        {
-            error = source;
-        }
-        Some(error)
+        Some(error.underlying())
     }
 
     pub fn is_silent(&self) -> bool {
@@ -228,7 +223,9 @@ fn engine_error_exit(err: &EngineError, interrupted_signal: Option<i32>) -> CliE
         },
         EngineError::InvalidInput(_) | EngineError::InvalidPlan(_) => CliExit::Usage,
         EngineError::PlanChanged { .. } => CliExit::General,
-        EngineError::PartialDownload { source, .. } | EngineError::PartialUpload { source, .. } => {
+        EngineError::PartialDownload { source, .. }
+        | EngineError::PartialUpload { source, .. }
+        | EngineError::PartialForward { source, .. } => {
             engine_error_exit(source, interrupted_signal)
         }
         EngineError::AuthError(_) | EngineError::InvalidPassword { .. } => CliExit::Auth,
@@ -492,6 +489,10 @@ mod tests {
                     summary: Box::default(),
                 },
                 EngineError::PartialDownload {
+                    source: Box::new(error.clone()),
+                    summary: Box::default(),
+                },
+                EngineError::PartialForward {
                     source: Box::new(error.clone()),
                     summary: Box::default(),
                 },

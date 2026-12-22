@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicI32;
 
 use tdl_core::AppConfig;
-use tdl_engine::{ForwardMode, ForwardOptions, ForwardSummary, TransferPlan};
+use tdl_engine::{EngineError, ForwardMode, ForwardOptions, ForwardSummary, TransferPlan};
 
 use crate::cancel::OnCancel;
 use crate::cli::{ForwardArgs, ForwardModeArg};
@@ -55,9 +55,12 @@ pub(super) async fn run(
             args.progress_jsonl,
             checked,
             |engine, app, cancel| async move {
-                submit(engine, app, cancel)
-                    .await
-                    .map(|summary| (summary, None))
+                match submit(engine, app, cancel).await {
+                    Err(EngineError::PartialForward { summary, source }) => {
+                        Ok((*summary, Some(*source)))
+                    }
+                    other => other.map(|summary| (summary, None)),
+                }
             },
             move |mut summary, partial| {
                 summary.partial = partial;
