@@ -183,7 +183,10 @@ pub(crate) async fn report_transfer<T: Send + 'static>(
 ) -> Result<CliExit, CliError> {
     // Keep the original error on the caller. A late signal alone does not
     // make a completed receipt partial, but a failed storage flush does.
-    let shutdown = status.err().filter(|e| !matches!(e, CliError::Signal(_)));
+    let (shutdown, signal) = match status {
+        Err(signal @ CliError::Signal(_)) => (None, Some(signal)),
+        other => (other.err(), None),
+    };
     let partial = failure.is_some() || shutdown.is_some();
     let rendered = match spawn_writer(move || report(summary, partial)) {
         Ok(rx) => wait_for_writer(rx, cancel).await,
@@ -196,11 +199,12 @@ pub(crate) async fn report_transfer<T: Send + 'static>(
     {
         return Err(error);
     }
-    match rendered {
-        Some(Err(error)) if !error.is_silent() => Err(error),
+    match (rendered, signal) {
+        (Some(Err(error)), _) if !error.is_silent() => Err(error),
+        (_, Some(signal)) => Err(signal),
         _ if cancel.is_cancelled() => Err(cancel_error(sig)),
-        Some(output) => output,
-        None => Err(CliError::General(
+        (Some(output), _) => output,
+        (None, _) => Err(CliError::General(
             "receipt writer terminated unexpectedly".into(),
         )),
     }
@@ -300,7 +304,15 @@ mod tests {
                 sig.store(signal, Ordering::Release);
                 Ok(())
             };
-            let result = finish_command(close, &CancelToken::new(), &sig, Ok(())).await;
+            // The watcher stores the signal before it cancels the token.
+            let cancel = CancelToken::new();
+            let result = finish_command(close, &cancel, &sig, Ok(())).await;
+            assert!(matches!(result, Err(CliError::Signal(s)) if s == signal));
+            let result = report_transfer(result, ((), None), &cancel, &sig, |(), partial| {
+                assert!(!partial);
+                Ok(CliExit::Ok)
+            })
+            .await;
             assert!(matches!(result, Err(CliError::Signal(s)) if s == signal));
         }
     }
