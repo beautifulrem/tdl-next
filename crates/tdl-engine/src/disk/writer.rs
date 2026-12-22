@@ -631,7 +631,9 @@ fn finalize_file(
         (true, Some(reviewed)) => reviewed.allow_overwrite(final_p)?,
         _ => overwrite,
     };
-    crate::disk::move_file_checked(part_p, final_p, overwrite, || paths.overwrite_disabled())?;
+    crate::disk::move_file_checked(&paths.part_path, final_p, overwrite, || {
+        paths.overwrite_disabled()
+    })?;
     Ok(final_p.to_path_buf())
 }
 

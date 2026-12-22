@@ -29,6 +29,9 @@ url.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["process"] }
+
 [target.'cfg(windows)'.dependencies]
 cap-primitives.workspace = true
 io-lifetimes.workspace = true

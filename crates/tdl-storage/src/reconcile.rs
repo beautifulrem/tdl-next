@@ -288,9 +288,12 @@ fn remove_published_link(
         .inner
         .read_pool
         .query_blocking(|conn| crate::queries::staging_available(conn, task, part))?;
-    if unused {
+    if unused && let (Some(parent), Some(name)) = (part.parent(), part.file_name()) {
         check_cancel(cancel)?;
-        crate::fs_sec::unlink_staging_alias(part, dest, &target)?;
+        let safe = tdl_core::SafePath::resolve_contained(parent, Path::new(name))?;
+        if safe.as_path() == part && crate::fs_sec::unlink_staging_alias(&safe, dest, &target)? {
+            crate::fs_sec::sync_publication(dest)?;
+        }
     }
     Ok(())
 }

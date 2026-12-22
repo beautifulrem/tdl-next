@@ -36,22 +36,22 @@ pub(crate) fn open_regular_file(path: &Path, label: &str) -> Result<File, Engine
 /// Prefer a single no-replace rename. In the hard-link fallback, creating
 /// the destination publishes the file. Removing the staging name is best effort.
 pub(crate) fn move_file_checked(
-    src: &Path,
+    staging: &SafePath,
     dst: &Path,
     overwrite: bool,
     on_conflict: impl FnOnce() -> EngineError,
 ) -> Result<(), EngineError> {
     use std::io::ErrorKind;
 
+    let src = staging.as_path();
     let result = if overwrite {
         std::fs::rename(src, dst)
     } else {
         match rename_noreplace(src, dst) {
             Err(err) if err.kind() == ErrorKind::Unsupported => {
+                let expected = std::fs::symlink_metadata(src)?;
                 std::fs::hard_link(src, dst).inspect(|()| {
-                    if let Err(err) = std::fs::remove_file(src)
-                        && err.kind() != ErrorKind::NotFound
-                    {
+                    if let Err(err) = tdl_storage::unlink_staging_alias(staging, dst, &expected) {
                         tracing::warn!(%err, staging = %src.display(), "published file but could not remove staging name");
                     }
                 })
@@ -74,23 +74,7 @@ pub(crate) fn rename_noreplace(src: &Path, dst: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) fn rename_noreplace_at(
-    source_parent: impl std::os::fd::AsFd,
-    src: &Path,
-    parent: impl std::os::fd::AsFd,
-    dst: &Path,
-) -> std::io::Result<()> {
-    use rustix::fs::{RenameFlags, renameat_with};
-    use rustix::io::Errno;
-
-    match renameat_with(source_parent, src, parent, dst, RenameFlags::NOREPLACE) {
-        // Linux can report EINVAL when the filesystem does not support this flag.
-        Err(e @ (Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP)) => {
-            Err(std::io::Error::new(std::io::ErrorKind::Unsupported, e))
-        }
-        result => result.map_err(Into::into),
-    }
-}
+pub(crate) use tdl_core::rename_noreplace_at;
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn rename_noreplace(_src: &Path, _dst: &Path) -> std::io::Result<()> {

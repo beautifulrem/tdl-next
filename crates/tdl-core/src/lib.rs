@@ -35,8 +35,11 @@ pub use domain::{
 pub use error::CoreError;
 pub use export::ExportStreamParser;
 pub use links::{LinkTarget, MessageSourceInput, parse_message_source, parse_peer_url};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use path::rename_noreplace_at;
 pub use path::{
-    SafePath, open_dir_nofollow_deletable, sanitize_filename_component, validate_path_segment,
+    DisplacedFile, SafePath, open_dir_nofollow_deletable, sanitize_filename_component,
+    validate_path_segment,
 };
 pub use tdata::{
     DBI_MTP_AUTHORIZATION, LOCAL_ENCRYPT_SALT_SIZE, TdataAccount, TdataReader, account_data_prefix,

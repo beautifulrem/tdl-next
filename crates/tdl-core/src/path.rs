@@ -8,7 +8,11 @@ use std::sync::Arc;
 
 use crate::error::CoreError;
 
+mod displaced;
 mod filename;
+pub use displaced::DisplacedFile;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use displaced::rename_noreplace_at;
 pub(crate) use filename::{
     is_reserved_filename_char, is_windows_reserved_name, truncate_utf8_floor,
 };
@@ -259,22 +263,11 @@ impl SafePath {
         }
         #[cfg(unix)]
         if let Some(expected) = expected {
-            use std::os::unix::fs::MetadataExt as _;
-            let same_identity = (
-                cap_fs_ext::MetadataExt::dev(&meta),
-                cap_fs_ext::MetadataExt::ino(&meta),
-            ) == (expected.dev(), expected.ino());
-            let same_modified = match (meta.modified(), expected.modified()) {
-                (Ok(actual), Ok(original)) => actual.into_std() == original,
-                _ => false,
-            };
-            let same_created = match (meta.created(), expected.created()) {
-                (Ok(actual), Ok(original)) => actual.into_std() == original,
-                _ => false,
-            };
-            if !same_identity || !same_modified || !same_created || meta.len() != expected.len() {
+            if !displaced::same_entry(&meta, expected) {
                 return Ok(false);
             }
+            let saved = DisplacedFile::take(parent, self.as_path())?;
+            return saved.discard_if_same(expected);
         }
         #[cfg(not(unix))]
         if expected.is_some() {

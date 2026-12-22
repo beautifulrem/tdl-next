@@ -610,22 +610,17 @@ pub(crate) fn sync_recovered_publication(path: &Path) -> std::io::Result<()> {
     result
 }
 
-pub(crate) fn unlink_staging_alias(
-    part: &Path,
+/// Remove only the extra staging name of a published hard link.
+/// The caller flushes the parent with the rest of the publication.
+pub fn unlink_staging_alias(
+    safe: &tdl_core::SafePath,
     dest: &Path,
     expected: &std::fs::Metadata,
-) -> Result<(), StorageError> {
-    let (Some(parent), Some(name)) = (part.parent(), part.file_name()) else {
-        return Ok(());
-    };
-    let safe = tdl_core::SafePath::resolve_contained(parent, Path::new(name))?;
-    if safe.as_path() != part {
-        return Ok(());
-    }
+) -> Result<bool, StorageError> {
     let current = symlink_metadata_stable(dest)?;
     #[cfg(unix)]
-    if same_inode(&current, expected) && safe.remove_existing_file_if_same(expected)? {
-        sync_directory(parent)?;
+    if current.nlink() >= 2 && same_inode(&current, expected) {
+        return Ok(safe.remove_existing_file_if_same(&current)?);
     }
     #[cfg(windows)]
     {
@@ -635,9 +630,10 @@ pub(crate) fn unlink_staging_alias(
                 == same_file::Handle::from_path(dest)?
         {
             remove_windows_file(&file)?;
+            return Ok(true);
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 /// Remove the Windows directory entry identified by the open file handle.

@@ -3453,6 +3453,7 @@ dependencies = [
  "md5",
  "pbkdf2",
  "proptest",
+ "rustix",
  "serde",
  "serde_json",
  "sha1",

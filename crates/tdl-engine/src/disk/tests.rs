@@ -179,8 +179,9 @@ fn non_overwriting_move_is_atomic_under_concurrency() {
     std::thread::scope(|scope| {
         let handles: Vec<_> = (0..8)
             .map(|index| {
-                let src = dir.path().join(format!("src-{index}.bin"));
-                std::fs::write(&src, format!("payload-{index}")).expect("write src");
+                let name = format!("src-{index}.bin");
+                let src = SafePath::resolve_contained(dir.path(), Path::new(&name)).expect("stage");
+                std::fs::write(src.as_path(), format!("payload-{index}")).expect("write src");
                 let dst = &dst;
                 let successes = &successes;
                 scope.spawn(move || {
@@ -196,7 +197,7 @@ fn non_overwriting_move_is_atomic_under_concurrency() {
                         }
                         Err(EngineError::InvalidInput(_)) => {
                             assert_eq!(
-                                std::fs::read_to_string(src).expect("loser"),
+                                std::fs::read_to_string(src.as_path()).expect("loser"),
                                 format!("payload-{index}")
                             );
                         }
@@ -288,9 +289,9 @@ async fn destination_lock_serializes_processes() {
 #[test]
 fn move_file_checked_refuses_to_clobber_existing_destination_without_overwrite() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let src = dir.path().join("staged.part");
+    let src = SafePath::resolve_contained(dir.path(), Path::new("staged.part")).expect("stage");
     let dst = dir.path().join("dest.bin");
-    std::fs::write(&src, b"new-bytes").expect("write src");
+    std::fs::write(src.as_path(), b"new-bytes").expect("write src");
     std::fs::write(&dst, b"existing-bytes").expect("write dst");
 
     let err = move_file_checked(&src, &dst, false, || {
@@ -299,18 +300,26 @@ fn move_file_checked_refuses_to_clobber_existing_destination_without_overwrite()
     .expect_err("must reject existing destination when overwrite=false");
     assert!(matches!(err, EngineError::InvalidInput(ref m) if m == "already exists"));
     assert_eq!(std::fs::read(&dst).expect("read dst"), b"existing-bytes");
-    assert_eq!(std::fs::read(&src).expect("read src"), b"new-bytes");
+    assert_eq!(
+        std::fs::read(src.as_path()).expect("read src"),
+        b"new-bytes"
+    );
 
     // Moving to an unoccupied destination succeeds atomically and removes src.
-    let dst2 = dir.path().join("fresh.bin");
-    move_file_checked(&src, &dst2, false, || panic!("unexpected conflict"))
-        .expect("non-overwrite move to absent target succeeds");
-    assert!(!src.exists());
-    assert_eq!(std::fs::read(&dst2).expect("read dst2"), b"new-bytes");
+    let dst2 = SafePath::resolve_contained(dir.path(), Path::new("fresh.bin")).expect("fresh");
+    move_file_checked(&src, dst2.as_path(), false, || {
+        panic!("unexpected conflict")
+    })
+    .expect("non-overwrite move to absent target succeeds");
+    assert!(!src.as_path().exists());
+    assert_eq!(
+        std::fs::read(dst2.as_path()).expect("read dst2"),
+        b"new-bytes"
+    );
 
     // Moving with overwrite=true replaces existing target.
     move_file_checked(&dst2, &dst, true, || panic!("unexpected conflict"))
         .expect("overwrite move succeeds");
-    assert!(!dst2.exists());
+    assert!(!dst2.as_path().exists());
     assert_eq!(std::fs::read(&dst).expect("read dst"), b"new-bytes");
 }

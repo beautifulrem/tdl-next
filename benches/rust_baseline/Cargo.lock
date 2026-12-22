@@ -3199,6 +3199,7 @@ dependencies = [
  "io-lifetimes 3.0.2",
  "md5",
  "pbkdf2",
+ "rustix",
  "serde",
  "serde_json",
  "sha1",

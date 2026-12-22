@@ -89,6 +89,25 @@ fn remove_existing_file_if_same_preserves_a_replacement() {
         std::fs::read(safe.as_path()).expect("read replacement"),
         b"replacement"
     );
+
+    // The name can also change after the first check, before the move.
+    let moved = safe.displace().expect("move actual occupant");
+    assert!(!moved.discard_if_same(&original).expect("roll back"));
+    assert_eq!(
+        std::fs::read(safe.as_path()).expect("restored"),
+        b"replacement"
+    );
+    let moved = safe.displace().expect("move once more");
+    std::fs::write(safe.as_path(), b"new arrival").expect("occupy path");
+    let preserved = moved.path().to_owned();
+    let err = moved.discard_if_same(&original).expect_err("preserve both");
+    assert!(err.to_string().contains(&preserved.display().to_string()));
+    drop(moved);
+    assert_eq!(std::fs::read(&preserved).expect("backup"), b"replacement");
+    assert_eq!(
+        std::fs::read(safe.as_path()).expect("new file"),
+        b"new arrival"
+    );
 }
 
 #[test]
