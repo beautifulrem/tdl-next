@@ -899,11 +899,23 @@ def test_f19_t2_sigkill_continue_and_restart_resume(
         ), terminal
 
         cluster.faults.clear()
-        runner.run(
-            ["dl", "-u", "https://t.me/c/2001/11", "-d", str(out_dir), "--continue"],
-            env=env,
-            check=True,
+        # An older partial can have a bitmap and header but no range checks.
+        with closing(sqlite3.connect(tdln_db(sandbox))) as db:
+            assert db.execute(
+                "DELETE FROM app_metadata WHERE key GLOB 'download_crc:*'"
+            ).rowcount
+            db.commit()
+        args = ["dl", "-u", "https://t.me/c/2001/11", "-d", str(out_dir), "--continue"]
+        saved = sandbox.workdir / "resume.json"
+        saved.write_text(
+            runner.run([*args, "--dry-run", "--json"], env=env, check=True).stdout
         )
+        cluster.clear_audit()
+        rejected = runner.run([*args, "--expect-plan", str(saved)], env=env)
+        assert "--restart" in rejected.assert_exit(2).stderr
+        assert "upload.getFile" not in cluster.state.rpc_names
+        receipt = runner.run([*args, "--json"], env=env, check=True).json()
+        assert receipt["completed"][0]["resumed_bytes"] == committed
         files = non_part_files(out_dir, recursive=False)
         assert len(files) == 1
         assert sha256_file(files[0]) == expected_sha

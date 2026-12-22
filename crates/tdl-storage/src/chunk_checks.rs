@@ -124,8 +124,8 @@ fn load(
     Ok(checks)
 }
 
-// Checks are stored by increasing offset. Keep track of the verified prefix
-// separately from bad ranges because older files can have unchecked gaps.
+// Track coverage separately from damage. A paused download may contain
+// disjoint completed ranges, and older files can have unchecked gaps.
 fn check_ranges(
     file: &mut std::fs::File,
     bitmap: &ChunkBitmap,
@@ -135,7 +135,7 @@ fn check_ranges(
     let mut buf = Vec::new();
     let mut damaged = ChunkBitmap::new(bitmap.total_size());
     let mut pos = 0;
-    let mut covered = 0;
+    let mut covered = ChunkBitmap::new(bitmap.total_size());
     for check in checks {
         check_cancel(cancel)?;
         let ChunkCheck { offset, len, crc32 } = check;
@@ -148,13 +148,12 @@ fn check_ranges(
         buf.resize(len as usize, 0);
         file.read_exact(&mut buf)?;
         pos = offset + len;
+        covered.mark_range_done(offset, len);
         if crc32fast::hash(&buf) != crc32 {
             damaged.mark_range_done(offset, len);
-        } else if offset <= covered {
-            covered = covered.max(pos);
         }
     }
-    Ok((damaged, covered))
+    Ok((damaged, covered.completed_bytes()))
 }
 
 // The open handle can still read the old bytes after a name is replaced.
@@ -237,7 +236,8 @@ impl StorageHandle {
             .map(|(valid, _)| valid)
     }
 
-    pub(crate) async fn verify_chunks(
+    /// Return reusable ranges and the number of original bytes with recorded checks.
+    pub async fn verify_chunks(
         &self,
         id: TransferId,
         path: PathBuf,

@@ -48,6 +48,23 @@ async fn verify_download_paths(paths: &StagingPaths, overwrite: bool) -> Result<
     .map_err(|e| EngineError::Io(format!("verify download paths task panicked: {e}")))?
 }
 
+async fn validate_partial(
+    part: &Path,
+    bitmap: ChunkBitmap,
+    crc: Option<u32>,
+) -> Result<bool, EngineError> {
+    let path = part.to_owned();
+    tokio::task::spawn_blocking(move || {
+        tdl_storage::try_validate_part_for_resume(&path, &bitmap, crc)
+    })
+    .await
+    .map_err(|e| EngineError::Io(format!("validate partial download: {e}")))?
+    .map_err(|err| match err.kind() {
+        std::io::ErrorKind::InvalidInput => EngineError::UnsafePath(part.display().to_string()),
+        _ => EngineError::from_io_with_path(part.display().to_string(), err),
+    })
+}
+
 // A visible rename alone cannot establish durability. Keep the retry ID
 // and checksums for both interruptions and storage failures.
 fn publication_status(
@@ -488,13 +505,7 @@ impl TransferKernel {
         if !bitmap.contains_range(0, bitmap.total_size().min(4096)) {
             return Ok(false);
         }
-        let path = path.to_owned();
-        tokio::task::spawn_blocking(move || {
-            tdl_storage::try_validate_part_for_resume(&path, &bitmap, Some(crc))
-        })
-        .await
-        .map_err(|e| EngineError::Io(format!("validate legacy partial: {e}")))?
-        .map_err(EngineError::from)
+        validate_partial(path, bitmap, Some(crc)).await
     }
 
     async fn prepare_download_claim(
@@ -582,40 +593,27 @@ impl TransferKernel {
             .as_ref()
             .is_some_and(|media| media.location.payload_id() == req.media.location.payload_id());
         let same_staging = existing.staging_path.as_deref() == Some(part);
-        let resume_valid = if known_size == 0
+        if known_size == 0
             || !same_payload
             || !same_staging
             || stored_bm.total_size() != known_size
+            || (!legacy && !validate_partial(part, stored_bm.clone(), stored_crc).await?)
         {
-            false
-        } else if legacy {
-            true
-        } else {
-            let part_path = part.to_owned();
-            let bm_check = stored_bm.clone();
-            tokio::task::spawn_blocking(move || {
-                tdl_storage::try_validate_part_for_resume(&part_path, &bm_check, stored_crc)
-                    .map_err(|e| {
-                        if e.kind() == std::io::ErrorKind::InvalidInput {
-                            EngineError::UnsafePath(part_path.display().to_string())
-                        } else {
-                            EngineError::from_io_with_path(part_path.display().to_string(), e)
-                        }
-                    })
-            })
-            .await
-            .map_err(|e| EngineError::Io(format!("validate part task panicked: {e}")))??
-        };
-
-        if resume_valid {
-            existing.bitmap = self
-                .storage
-                .verify_download_chunks(id, part.to_owned(), stored_bm)
-                .await?;
-            Ok(stored_crc)
-        } else {
             existing.bitmap = ChunkBitmap::new(known_size);
-            Ok(None)
+            return Ok(None);
         }
+
+        let completed = stored_bm.completed_bytes();
+        let (valid, covered) = self
+            .storage
+            .verify_chunks(id, part.to_owned(), stored_bm, None)
+            .await?;
+        if paths.reviewed.is_some() && covered != completed {
+            return Err(EngineError::InvalidInput(
+                "partial download lacks chunk checksums. Preview and run with --restart".into(),
+            ));
+        }
+        existing.bitmap = valid;
+        Ok(stored_crc)
     }
 }
