@@ -3,7 +3,7 @@ use super::{
     ClaimRequest, FinalizedDownload, KernelDownloadRequest, KernelDownloadResult, StagedDownload,
     TransferKernel, claim_precondition,
 };
-use crate::disk::StagingPaths;
+use crate::disk::{PublicationError, StagingPaths};
 use crate::engine::{ClaimTracker, EngineHandle, TaskControl};
 use crate::error::EngineError;
 use crate::events::EngineEvent;
@@ -43,15 +43,18 @@ async fn verify_download_paths(paths: &StagingPaths, overwrite: bool) -> Result<
 // and checksums for both interruptions and storage failures.
 fn publication_status(
     path: &Path,
-    sync: Option<std::io::Result<()>>,
+    sync: Option<Result<(), PublicationError>>,
 ) -> (TransferState, Option<EngineError>) {
     match sync {
         Some(Ok(())) => (TransferState::Completed, None),
         None => (TransferState::Paused, Some(EngineError::Canceled)),
-        Some(Err(err)) if tdl_storage::directory_sync_unavailable(&err) => {
+        Some(Err(PublicationError::Verification(err))) => (TransferState::Failed, Some(err)),
+        Some(Err(PublicationError::Directory(err)))
+            if tdl_storage::directory_sync_unavailable(&err) =>
+        {
             (TransferState::Paused, Some(err.into()))
         }
-        Some(Err(err)) => (
+        Some(Err(PublicationError::Directory(err))) => (
             TransferState::Failed,
             Some(EngineError::from_io_with_path(
                 path.display().to_string(),
@@ -65,11 +68,20 @@ fn publication_status(
 fn publication_distinguishes_disk_errors_from_unavailable_directory_sync() {
     use std::io::ErrorKind;
 
-    let status =
-        |kind: ErrorKind| publication_status(Path::new("file.bin"), Some(Err(kind.into())));
+    let status = |kind: ErrorKind| {
+        publication_status(
+            Path::new("file.bin"),
+            Some(Err(std::io::Error::from(kind).into())),
+        )
+    };
     assert_eq!(status(ErrorKind::PermissionDenied).0, TransferState::Paused);
     assert_eq!(status(ErrorKind::Unsupported).0, TransferState::Paused);
     assert_eq!(status(ErrorKind::Other).0, TransferState::Failed);
+    let changed = EngineError::execution_change(serde_json::json!({"field":"destination_state"}));
+    assert_eq!(
+        publication_status(Path::new("file.bin"), Some(Err(changed.clone().into()))),
+        (TransferState::Failed, Some(changed))
+    );
     assert!(matches!(
         status(ErrorKind::StorageFull),
         (TransferState::Failed, Some(EngineError::DiskFull { path, .. })) if path == "file.bin"

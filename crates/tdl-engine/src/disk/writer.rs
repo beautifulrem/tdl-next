@@ -9,7 +9,10 @@ use tdl_core::{ByteRange, ChunkBitmap, DisplacedFile};
 use tdl_storage::compute_part_header_crc32;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
-use super::{RewriteTarget, StagingPaths, ensure_regular_staging_file, verify_download_file};
+use super::{
+    PublicationError, RewriteTarget, StagingPaths, ensure_regular_staging_file,
+    verify_download_file,
+};
 use crate::CancelToken;
 use crate::config::DiskIoConfig;
 use crate::error::EngineError;
@@ -31,7 +34,7 @@ enum DiskCmd {
         mtime_unix: Option<i32>,
         target: Option<Box<RewriteTarget>>,
         cancel: Option<CancelToken>,
-        synced: oneshot::Sender<std::io::Result<()>>,
+        synced: oneshot::Sender<Result<(), PublicationError>>,
         reply: oneshot::Sender<Result<PathBuf, EngineError>>,
     },
 }
@@ -315,7 +318,7 @@ impl BoundedDiskWriter {
         mtime_unix: Option<i32>,
         target: Option<Box<RewriteTarget>>,
         cancel: Option<CancelToken>,
-    ) -> Result<(PathBuf, Option<std::io::Result<()>>), EngineError> {
+    ) -> Result<(PathBuf, Option<Result<(), PublicationError>>), EngineError> {
         let (synced, rx) = oneshot::channel();
         let result = self
             .request(|reply| DiskCmd::Finalize {
@@ -333,8 +336,9 @@ impl BoundedDiskWriter {
         }
         let path = result?;
         let sync = async {
-            rx.await
-                .unwrap_or_else(|_| Err(std::io::Error::other("disk writer dropped sync result")))
+            rx.await.unwrap_or_else(|_| {
+                Err(std::io::Error::other("disk writer dropped sync result").into())
+            })
         };
         // Keep the cancellation budget for recording the published path.
         let status = if let Some(cancel) = cancel {

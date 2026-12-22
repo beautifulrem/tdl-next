@@ -109,7 +109,7 @@ async fn finalize_keeps_the_published_path_on_sync_failure() {
     };
     let error = std::io::Error::other("directory sync failed");
     reply.send(Ok("published.bin".into())).expect("publish");
-    synced.send(Err(error)).expect("sync");
+    synced.send(Err(error.into())).expect("sync");
     release.send(()).expect("release");
     assert_eq!(
         finalize.await.expect("finalize"),

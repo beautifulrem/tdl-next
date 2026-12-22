@@ -88,6 +88,15 @@ pub(crate) fn rename_noreplace(_src: &Path, _dst: &Path) -> std::io::Result<()> 
 /// cross-process destination lock that must stay held until the staged bytes are published.
 pub(crate) type RewriteTarget = (SafePath, crate::engine::ActiveDownloadPathsGuard, ItemLock);
 
+/// Only directory sync errors can qualify for a file-only retry.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum PublicationError {
+    #[error(transparent)]
+    Directory(#[from] std::io::Error),
+    #[error(transparent)]
+    Verification(#[from] EngineError),
+}
+
 /// Contained staging `.part` and final destination paths inside the same parent directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StagingPaths {
@@ -126,17 +135,23 @@ impl StagingPaths {
         &self,
         saved: Option<(DisplacedFile, File)>,
         expected_len: u64,
-    ) -> std::io::Result<()> {
+    ) -> Result<(), PublicationError> {
         let sync = self
             .persistent_destination()
             .map_or(Ok(()), tdl_storage::sync_publication);
         let Some((previous, published)) = saved else {
-            return sync;
+            return sync.map_err(Into::into);
         };
+        let recovery = previous.path().display();
+        sync.map_err(|err| {
+            std::io::Error::new(
+                err.kind(),
+                format!("{err}, check previous destination at '{recovery}'"),
+            )
+        })?;
         // Keep the old entry until the new name is durable. A writer can
         // still edit the old file or take over the new name during sync.
         let verified = || -> Result<(), EngineError> {
-            sync?;
             verify_download_file(&published, self.final_path.as_path(), expected_len)?;
             self.reviewed
                 .as_ref()
@@ -145,11 +160,26 @@ impl StagingPaths {
             previous.discard()?;
             Ok(())
         };
-        verified().map_err(|err| {
-            std::io::Error::other(format!(
-                "{err}, check previous destination at '{}'",
-                previous.path().display()
-            ))
+        verified().map_err(|mut err| {
+            match &mut err {
+                EngineError::PlanChanged { changes, .. } => {
+                    if let Some(change) = changes
+                        .get_mut(0)
+                        .and_then(serde_json::Value::as_object_mut)
+                    {
+                        change.insert("recovery_path".into(), recovery.to_string().into());
+                    }
+                }
+                EngineError::UnsafePath(msg)
+                | EngineError::Integrity(msg)
+                | EngineError::PermissionDenied(msg)
+                | EngineError::Io(msg)
+                | EngineError::DiskFull { detail: msg, .. } => {
+                    msg.push_str(&format!(", check previous destination at '{recovery}'"));
+                }
+                _ => {}
+            }
+            PublicationError::Verification(err)
         })
     }
 
