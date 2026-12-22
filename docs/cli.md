@@ -369,6 +369,8 @@ Use `--dry-run --json` or `--dry-run --jsonl` for downloads and forwards. For up
 - Checked `up --rm` moves each confirmed source into the private data directory before the final content check and deletion. If this check fails or is canceled, the staged file stays there for the next checked preview. Keep that directory private to `tdln`. Both paths must be on the same mount, including on Linux systems with bind mounts. If the mount differs or cannot be verified, preview and run without `--rm`.
 - Forward preflight compares message content, albums, target, edits and delivery mode. Direct forwarding sends message IDs to Telegram. A source edit after preflight can reach the destination because this request cannot require a specific revision. A checked direct forward stops if the server requires cloning. A checked server-side copy stops if staging becomes necessary.
 
+#### Recovering upload cleanup
+
 If a checked `up --rm` stops during cleanup after delivery, repeat the same command with `--dry-run --plan --json` in place of `--expect-plan FILE`. A plan with `cleanup_id` covers only pending cleanup for that account and invocation. Review `would_remove_files` and pass this fresh plan to `--expect-plan`. It sends nothing and leaves other cleanup records alone. When a cleanup path differs from the original upload path, `cleanup_sources` maps the path in `would_remove_files` or `removed_files` back to that original path. Preview again for any remaining uploads. Without `--plan`, `up --dry-run` previews the ordinary upload and excludes checked cleanup. Ordinary uploads automatically recover only ordinary cleanup records.
 
 Upload deduplication uses the canonical path. Distinct hard links are separate inputs, so retry with the original paths after an uncertain delivery.
@@ -392,6 +394,8 @@ Linux and macOS first try an atomic no-replace rename. Directories require this 
 If another file occupies a pending restoration's destination, the plan and the failed retry list both paths under `blocked_restorations`. This also applies to v0.2.4 records before the first approval when a staged entry remains. Executing a plan with a blocked path keeps both entries and the journal, finishes independent cleanup, reports `partial: true` and exits with code 5. Check the paths, move the occupying entry to safety and preview again. A conflict that appears or clears invalidates the old plan. If a name becomes occupied during execution, the command preserves both paths. Check the receipt for completed work before retrying.
 
 If restoration succeeded but removing the staging link failed, `restorations` lists the restored file. For a v0.2.4 recovery, an ordinary retry or a new recovery plan can verify both names and retire the staging link without sending the replacement. A new plan lists the file in `previously_restored_files`.
+
+#### Handling errors and partial results
 
 With `--json-errors`, an invalid, unsupported or failed preview returns `invalid_plan` (exit 2). A mismatch returns `plan_changed` (exit 1, `retryable: false`) with `changes` keyed by field and zero-based index. Each array reports up to 32 differences and an `omitted` count for the rest. Check `phase` before retrying.
 
