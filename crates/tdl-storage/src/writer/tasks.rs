@@ -419,6 +419,7 @@ pub(crate) fn reconcile_task_tx(
     task: TransferTask,
     inspection: crate::reconcile::FsInspection,
     now_ms: i64,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
 ) -> Result<bool, StorageError> {
     use crate::reconcile::FsInspection;
     use TransferState::{Completed, Failed, Paused, Queued, Running};
@@ -460,6 +461,8 @@ pub(crate) fn reconcile_task_tx(
     if reset {
         reset_progress(&tx, id, u64_to_i64(total, "total_size")?, None, now_ms)?;
     }
+    // The retry may have been canceled while waiting for SQLite's writer.
+    crate::error::check_cancel(cancel)?;
     commit_task(tx, cfg, reset.then_some(id))?;
     // A published retry can become durable here instead of in its original batch.
     // As in the batch, a stale terminal mapping must not prevent other recovery.

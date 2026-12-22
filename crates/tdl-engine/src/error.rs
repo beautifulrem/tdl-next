@@ -259,6 +259,7 @@ impl From<ProtocolError> for EngineError {
 impl From<StorageError> for EngineError {
     fn from(err: StorageError) -> Self {
         match err {
+            StorageError::Canceled => Self::Canceled,
             StorageError::UnsafePath(msg) => Self::UnsafePath(msg),
             StorageError::SecretNotFound(ns) => Self::NotFound(format!("secret for '{ns}'")),
             StorageError::Domain(c) => Self::from(c),

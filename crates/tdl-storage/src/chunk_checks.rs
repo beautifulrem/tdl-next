@@ -7,7 +7,9 @@ use std::path::PathBuf;
 use rusqlite::{Connection, params};
 use tdl_core::{ChunkBitmap, TransferId};
 use tdl_protocol::{MAX_DOWNLOAD_CHUNK_SIZE, MAX_PLANNED_CHUNKS};
+use tokio_util::sync::CancellationToken;
 
+use crate::error::check_cancel;
 use crate::writer::ChunkDoneUpdate;
 use crate::{StorageError, StorageHandle, open_regular_file_nofollow};
 
@@ -71,13 +73,18 @@ pub(crate) fn clear(tx: &Connection, id: TransferId) -> rusqlite::Result<()> {
     Ok(())
 }
 
-fn load(conn: &Connection, id: TransferId) -> Result<Vec<ChunkCheck>, StorageError> {
+fn load(
+    conn: &Connection,
+    id: TransferId,
+    cancel: Option<&CancellationToken>,
+) -> Result<Vec<ChunkCheck>, StorageError> {
     let mut stmt = conn.prepare_cached(
         "SELECT value_json FROM app_metadata WHERE key >= ?1 AND key < ?2 ORDER BY key;",
     )?;
     let mut rows = stmt.query(bounds(id))?;
     let mut checks = Vec::new();
     while let Some(row) = rows.next()? {
+        check_cancel(cancel)?;
         let check: ChunkCheck = serde_json::from_str(
             row.get_ref(0)?
                 .as_str()
@@ -100,12 +107,14 @@ fn check_ranges(
     file: &mut std::fs::File,
     bitmap: &ChunkBitmap,
     checks: Vec<ChunkCheck>,
+    cancel: Option<&CancellationToken>,
 ) -> Result<(ChunkBitmap, u64), StorageError> {
     let mut buf = Vec::new();
     let mut damaged = ChunkBitmap::new(bitmap.total_size());
     let mut pos = 0;
     let mut covered = 0;
     for check in checks {
+        check_cancel(cancel)?;
         let ChunkCheck { offset, len, crc32 } = check;
         if len > bitmap.total_size().saturating_sub(offset) || !bitmap.contains_range(offset, len) {
             continue;
@@ -126,8 +135,16 @@ fn check_ranges(
 }
 
 impl StorageHandle {
-    async fn download_checks(&self, id: TransferId) -> Result<Vec<ChunkCheck>, StorageError> {
-        self.inner.read_pool.query(move |conn| load(conn, id)).await
+    async fn download_checks(
+        &self,
+        id: TransferId,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<Vec<ChunkCheck>, StorageError> {
+        let cancel = cancel.cloned();
+        self.inner
+            .read_pool
+            .query(move |conn| load(conn, id, cancel.as_ref()))
+            .await
     }
 
     // Explicit file-only recovery requires every byte to pass verification.
@@ -135,12 +152,15 @@ impl StorageHandle {
         &self,
         task: &tdl_core::TransferTask,
         path: PathBuf,
+        cancel: &CancellationToken,
     ) -> Result<(), StorageError> {
-        let checks = self.download_checks(task.id).await?;
+        let checks = self.download_checks(task.id, Some(cancel)).await?;
+        let cancel = cancel.clone();
         let bitmap = task.bitmap.clone();
         tokio::task::spawn_blocking(move || {
             let (mut file, meta) = open_regular_file_nofollow(&path)?;
-            let (damaged, covered) = check_ranges(&mut file, &bitmap, checks)?;
+            let (damaged, covered) = check_ranges(&mut file, &bitmap, checks, Some(&cancel))?;
+            check_cancel(Some(&cancel))?;
             if covered != bitmap.total_size() || !damaged.ranges().is_empty() {
                 return Err(StorageError::Io(
                     "cannot verify the entire published file".into(),
@@ -176,14 +196,25 @@ impl StorageHandle {
         path: PathBuf,
         bitmap: ChunkBitmap,
     ) -> Result<ChunkBitmap, StorageError> {
-        let checks = self.download_checks(id).await?;
+        self.verify_chunks(id, path, bitmap, None).await
+    }
+
+    pub(crate) async fn verify_chunks(
+        &self,
+        id: TransferId,
+        path: PathBuf,
+        bitmap: ChunkBitmap,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<ChunkBitmap, StorageError> {
+        let checks = self.download_checks(id, cancel).await?;
         if checks.is_empty() {
             return Ok(bitmap);
         }
+        let cancel = cancel.cloned();
         // Do not tie up a SQLite reader while scanning the staging file.
         tokio::task::spawn_blocking(move || {
             let (mut file, _) = open_regular_file_nofollow(&path)?;
-            let (mut damaged, _) = check_ranges(&mut file, &bitmap, checks)?;
+            let (mut damaged, _) = check_ranges(&mut file, &bitmap, checks, cancel.as_ref())?;
             if damaged.ranges().is_empty() {
                 return Ok(bitmap);
             }

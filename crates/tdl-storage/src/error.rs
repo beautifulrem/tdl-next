@@ -5,6 +5,9 @@ use thiserror::Error;
 /// Never embeds raw secret material (`auth_key`, `api_hash`, passphrases, or tokens).
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum StorageError {
+    #[error("operation canceled")]
+    Canceled,
+
     #[error("unsafe filesystem path: {0}")]
     UnsafePath(String),
 
@@ -43,6 +46,15 @@ pub enum StorageError {
 
     #[error("I/O error: {0}")]
     Io(String),
+}
+
+pub(crate) fn check_cancel(
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+) -> Result<(), StorageError> {
+    if cancel.is_some_and(|token| token.is_cancelled()) {
+        return Err(StorageError::Canceled);
+    }
+    Ok(())
 }
 
 impl StorageError {

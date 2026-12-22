@@ -3,8 +3,9 @@ use std::io::{ErrorKind, Read};
 use std::path::Path;
 
 use tdl_core::{ChunkBitmap, TransferKind, TransferState, TransferTask};
+use tokio_util::sync::CancellationToken;
 
-use crate::error::StorageError;
+use crate::error::{StorageError, check_cancel};
 use crate::fs_sec::{
     open_regular_file_verified_io, symlink_metadata_stable, sync_recovered_publication,
 };
@@ -43,7 +44,7 @@ pub(crate) async fn reconcile_storage(
     for task in tasks {
         let id = task.id;
         let inspection = if task.kind == TransferKind::Download {
-            match inspect_download(storage, &task).await? {
+            match inspect_download(storage, &task, None).await? {
                 FsInspection::SyncPending => FsInspection::KeepBitmap,
                 FsInspection::FileSynced => FsInspection::FinalizedComplete,
                 result => result,
@@ -57,7 +58,11 @@ pub(crate) async fn reconcile_storage(
                 inspection,
                 FsInspection::KeepBitmap | FsInspection::NoBitmap
             );
-        if needs_update && !storage.apply_inspection(task, inspection, now_ms).await? {
+        if needs_update
+            && !storage
+                .apply_inspection(task, inspection, now_ms, None)
+                .await?
+        {
             continue;
         }
         match inspection {
@@ -85,6 +90,7 @@ impl StorageHandle {
         &self,
         task: TransferTask,
         now_ms: i64,
+        cancel: &CancellationToken,
     ) -> Result<DownloadPublication, StorageError> {
         use DownloadPublication::{Complete, FileOnly, Unfinished};
         let (TransferKind::Download, TransferState::Paused | TransferState::Failed, Some(path)) =
@@ -92,13 +98,14 @@ impl StorageHandle {
         else {
             return Ok(Unfinished);
         };
-        let result = match inspect_download(self, &task).await? {
+        let result = match inspect_download(self, &task, Some(cancel)).await? {
             FsInspection::FinalizedComplete => Complete,
             FsInspection::FileSynced => FileOnly,
             // Startup leaves real directory errors pending. Only a selected
             // ordinary retry may accept a fully verified, synced file instead.
             FsInspection::SyncPending if !self.checked_download(task.id).await? => {
-                self.sync_verified_download(&task, path.clone()).await?;
+                self.sync_verified_download(&task, path.clone(), cancel)
+                    .await?;
                 FileOnly
             }
             FsInspection::SyncPending => {
@@ -109,7 +116,7 @@ impl StorageHandle {
             _ => return Ok(Unfinished),
         };
         if self
-            .apply_inspection(task, FsInspection::FinalizedComplete, now_ms)
+            .apply_inspection(task, FsInspection::FinalizedComplete, now_ms, Some(cancel))
             .await?
         {
             Ok(result)
@@ -128,10 +135,13 @@ impl StorageHandle {
         task: TransferTask,
         inspection: FsInspection,
         now_ms: i64,
+        cancel: Option<&CancellationToken>,
     ) -> Result<bool, StorageError> {
+        check_cancel(cancel)?;
         let _guards = self.inner.lock_task(task.id).await;
+        let cancel = cancel.cloned();
         self.run_write(move |conn, cfg| {
-            crate::writer::reconcile_task_tx(conn, cfg, task, inspection, now_ms)
+            crate::writer::reconcile_task_tx(conn, cfg, task, inspection, now_ms, cancel.as_ref())
         })
         .await
     }
@@ -140,7 +150,9 @@ impl StorageHandle {
 async fn inspect_download(
     storage: &StorageHandle,
     task: &TransferTask,
+    cancel: Option<&CancellationToken>,
 ) -> Result<FsInspection, StorageError> {
+    check_cancel(cancel)?;
     let part_header_crc32 = storage
         .get_bitmap_with_crc(task.id)
         .await?
@@ -175,7 +187,7 @@ async fn inspect_download(
     ) && let Some(dest) = &task.destination
     {
         match storage
-            .verify_download_chunks(task.id, dest.clone(), task.bitmap.clone())
+            .verify_chunks(task.id, dest.clone(), task.bitmap.clone(), cancel)
             .await
         {
             Ok(verified) if verified.is_complete() => inspection,
@@ -446,7 +458,8 @@ mod tests {
         );
         task.bitmap.mark_range_done(0, 6);
         storage.upsert_task(&task).await.expect("seed");
-        let verify = || storage.sync_verified_download(&task, path.clone());
+        let cancel = CancellationToken::new();
+        let verify = || storage.sync_verified_download(&task, path.clone(), &cancel);
         // A complete bitmap can still contain unchecked legacy ranges.
         for (offset, bytes) in [(0, b"ab"), (4, b"ef"), (2, b"cd")] {
             assert!(verify().await.is_err());
@@ -457,6 +470,14 @@ mod tests {
             storage.flush().await.expect("flush");
         }
         verify().await.expect("verified all ranges");
+        let stopped = cancel.child_token();
+        stopped.cancel();
+        assert_eq!(
+            storage
+                .sync_verified_download(&task, path.clone(), &stopped)
+                .await,
+            Err(StorageError::Canceled)
+        );
         std::fs::write(&path, b"abXXef").expect("corrupt middle");
         assert!(verify().await.is_err());
         storage.shutdown().await.expect("shutdown");
@@ -486,7 +507,7 @@ mod tests {
             .await
             .expect("read")
             .expect("snapshot");
-        let result = inspect_download(&storage, &snapshot)
+        let result = inspect_download(&storage, &snapshot, None)
             .await
             .expect("inspect");
         assert!(matches!(result, FsInspection::FinalizedComplete));
@@ -498,7 +519,7 @@ mod tests {
             .await
             .expect("replan");
         let applied = storage
-            .apply_inspection(snapshot, result, 120)
+            .apply_inspection(snapshot, result, 120, None)
             .await
             .expect("repair");
         assert!(!applied);

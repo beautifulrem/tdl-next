@@ -126,7 +126,11 @@ impl TransferKernel {
             crate::services::dl::check_unique_destination(&mut seen, &destination)?;
         }
         let now = tdl_core::now_unix_ms();
-        let file_only_sync = match self.storage.finish_published_download(task, now).await {
+        let file_only_sync = match self
+            .storage
+            .finish_published_download(task, now, cancel)
+            .await
+        {
             Ok(DownloadPublication::Complete) => false,
             Ok(DownloadPublication::FileOnly) => true,
             other => {
