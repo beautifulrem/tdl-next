@@ -90,10 +90,12 @@ async fn cancellation_keeps_the_published_path_during_directory_sync() {
     cancel.cancel();
     let result = tokio::time::timeout(Duration::from_secs(1), finalize).await;
     release.send(()).expect("release");
-    assert_eq!(
-        result.expect("interrupted").expect("finalize"),
-        Ok((path, Err(EngineError::Canceled)))
-    );
+    let (published, sync) = result
+        .expect("interrupted")
+        .expect("finalize")
+        .expect("published");
+    assert_eq!(published, path);
+    assert!(sync.is_none());
 }
 
 #[tokio::test]
@@ -104,7 +106,7 @@ async fn finalize_keeps_the_published_path_on_sync_failure() {
     else {
         panic!("expected finalize");
     };
-    let error = EngineError::Io("directory sync failed".into());
+    let error = std::io::Error::other("directory sync failed");
     reply.send(Ok("published.bin".into())).expect("publish");
     synced.send(Err(error)).expect("sync");
     release.send(()).expect("release");

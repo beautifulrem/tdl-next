@@ -176,10 +176,8 @@ fn sync_failed(dest: &Path, meta: &Metadata, err: std::io::Error) -> FsInspectio
     tracing::warn!(%err, "could not sync published download directory during reconciliation");
     // Reopen the named file without following links. A file sync is a fallback
     // only for unavailable directory operations, never for a disk I/O error.
-    if matches!(
-        err.kind(),
-        ErrorKind::PermissionDenied | ErrorKind::InvalidInput | ErrorKind::Unsupported
-    ) && let Ok((file, _)) = open_regular_file_verified_io(dest, meta)
+    if crate::directory_sync_unavailable(&err)
+        && let Ok((file, _)) = open_regular_file_verified_io(dest, meta)
         && file.sync_all().is_ok()
     {
         return FsInspection::FileSynced;

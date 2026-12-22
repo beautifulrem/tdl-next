@@ -563,8 +563,16 @@ fn write_and_persist_atomic(
 
 /// Flush the parent directory where supported. The file itself is synced
 /// before the rename, while the writer still owns its writable handle.
-pub fn sync_publication(path: &Path) -> Result<(), StorageError> {
-    sync_directory(parent_dir_or_dot(path)?).map_err(Into::into)
+pub fn sync_publication(path: &Path) -> std::io::Result<()> {
+    sync_directory(parent_dir_or_dot(path).map_err(std::io::Error::other)?)
+}
+
+/// Only unavailable directory operations permit file-only recovery.
+pub fn directory_sync_unavailable(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::PermissionDenied | ErrorKind::InvalidInput | ErrorKind::Unsupported
+    )
 }
 
 fn sync_directory(parent: &Path) -> std::io::Result<()> {

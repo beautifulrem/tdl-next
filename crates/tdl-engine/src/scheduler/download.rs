@@ -39,6 +39,43 @@ async fn verify_download_paths(paths: &StagingPaths, overwrite: bool) -> Result<
     .map_err(|e| EngineError::Io(format!("verify download paths task panicked: {e}")))?
 }
 
+// A visible rename alone cannot establish durability. Keep the retry ID
+// and checksums for both interruptions and storage failures.
+fn publication_status(
+    path: &Path,
+    sync: Option<std::io::Result<()>>,
+) -> (TransferState, Option<EngineError>) {
+    match sync {
+        Some(Ok(())) => (TransferState::Completed, None),
+        None => (TransferState::Paused, Some(EngineError::Canceled)),
+        Some(Err(err)) if tdl_storage::directory_sync_unavailable(&err) => {
+            (TransferState::Paused, Some(err.into()))
+        }
+        Some(Err(err)) => (
+            TransferState::Failed,
+            Some(EngineError::from_io_with_path(
+                path.display().to_string(),
+                err,
+            )),
+        ),
+    }
+}
+
+#[test]
+fn publication_distinguishes_disk_errors_from_unavailable_directory_sync() {
+    use std::io::ErrorKind;
+
+    let status =
+        |kind: ErrorKind| publication_status(Path::new("file.bin"), Some(Err(kind.into())));
+    assert_eq!(status(ErrorKind::PermissionDenied).0, TransferState::Paused);
+    assert_eq!(status(ErrorKind::Unsupported).0, TransferState::Paused);
+    assert_eq!(status(ErrorKind::Other).0, TransferState::Failed);
+    assert!(matches!(
+        status(ErrorKind::StorageFull),
+        (TransferState::Failed, Some(EngineError::DiskFull { path, .. })) if path == "file.bin"
+    ));
+}
+
 impl TransferKernel {
     // A rename may have succeeded before the sync or completion write failed.
     // Only reconcile the original file, under the same lock as publication.
@@ -172,8 +209,9 @@ impl TransferKernel {
                         let Some(err) = &published.sync_error else {
                             return Ok(published);
                         };
-                        if ordinary_download {
-                            // Ordinary downloads have always returned the published name.
+                        if ordinary_download && state == TransferState::Paused {
+                            // Preserve ordinary results for unsupported directory sync
+                            // and cancellation, but surface actual storage failures.
                             self.pool.bus().warn(format!(
                                 "published '{}' but sync did not finish: {err}",
                                 published.destination.display()
@@ -183,11 +221,10 @@ impl TransferKernel {
                         err.clone()
                     }
                     Err(err) => {
-                        // The fallback Failed row must retain both the pending sync
-                        // and the reason the Paused transition could not be saved.
+                        // Preserve the sync failure if writing the state also fails.
                         let err = match &published.sync_error {
                             Some(sync) => EngineError::Storage(format!(
-                                "sync pending for published download {task_id} ({sync}), could not record pause ({err})"
+                                "sync pending for published download {task_id} ({sync}), could not record {state} state ({err})"
                             )),
                             None => err,
                         };
@@ -326,11 +363,8 @@ impl TransferKernel {
             )
             .await?;
         let mut final_progress = staged.final_progress;
-        if sync.is_err() {
-            // The rename is visible to the caller. Leave the row eligible for
-            // startup reconciliation in case the directory entry did not survive.
-            final_progress.state = TransferState::Paused;
-        }
+        let (state, sync_error) = publication_status(&dest, sync);
+        final_progress.state = state;
         Ok(FinalizedDownload {
             result: KernelDownloadResult {
                 task_id: task.id,
@@ -338,7 +372,7 @@ impl TransferKernel {
                 total_bytes: final_progress.total_bytes,
                 resumed_bytes: staged.resumed_bytes,
                 mtime: staged.mtime,
-                sync_error: sync.err().map(Box::new),
+                sync_error: sync_error.map(Box::new),
             },
             final_progress,
         })
