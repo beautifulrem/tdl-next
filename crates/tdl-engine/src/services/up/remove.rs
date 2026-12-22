@@ -416,10 +416,9 @@ pub(super) async fn pending_sources(
             let input = confirmed.get(&key).filter(|(original, _)| *original == raw);
             match journal.recover(engine, &key, source.clone(), cancel).await {
                 Ok(Some(outcome)) => {
-                    let keep_journal = matches!(
-                        outcome,
-                        RemovalOutcome::BlockedRestore | RemovalOutcome::RestoredWithAlias(_)
-                    );
+                    let blocked = outcome.blocked_restore().is_some();
+                    let keep_journal =
+                        blocked || matches!(outcome, RemovalOutcome::RestoredWithAlias(_));
                     if keep_journal
                         || matches!(
                             outcome,
@@ -429,7 +428,7 @@ pub(super) async fn pending_sources(
                         // Report actual restores even for implicit thumbnails.
                         // An unrelated occupied name must not block this upload.
                         let path = inputs.find(&source);
-                        if outcome != RemovalOutcome::BlockedRestore || path.is_some() {
+                        if !blocked || path.is_some() {
                             outcome.record_restore(
                                 path.as_deref().unwrap_or(&source),
                                 &journal.ordinary_quarantine()?,
@@ -560,12 +559,8 @@ pub(super) async fn remove_batch(
                 )
                 .await?;
         }
-        if let Some(blocked) = result.blocked_restore() {
-            summary.recovery.blocked_restorations.insert(
-                quarantine.display().to_string(),
-                file.canon_path.display().to_string(),
-            );
-            return Err(blocked.conflict(&file.canon_path, &quarantine));
+        if result.blocked_restore().is_some() {
+            return result.record_restore(&file.canon_path, &quarantine, &mut summary.recovery);
         }
         // The unlink has taken effect even if clearing its journal fails.
         if result == RemovalOutcome::Removed {
@@ -644,6 +639,10 @@ impl RemovalOutcome {
     ) -> Result<(), EngineError> {
         let path = staged.display().to_string();
         let name = source.display().to_string();
+        if let Some(blocked) = self.blocked_restore() {
+            recovery.blocked_restorations.insert(path, name);
+            return Err(blocked.conflict(source, staged));
+        }
         let result = match self {
             Self::Restored => Ok(()),
             Self::PreviouslyRestored => {
@@ -651,10 +650,6 @@ impl RemovalOutcome {
                 return Ok(());
             }
             Self::RestoredWithAlias(error) => Err(error),
-            Self::BlockedRestore => {
-                recovery.blocked_restorations.insert(path, name);
-                return Err(occupied_source(source, staged));
-            }
             _ => unreachable!("restore never removes the source"),
         };
         recovery.restorations.insert(path, name);
@@ -1265,13 +1260,16 @@ fn restore_into(
     // The handle pins the move, but the receipt names the path. Check both
     // before moving and before acknowledging a successful restoration.
     let pinned = OsIdentity::directory(parent)?;
-    let check_parent = || verified_parent(source, Some(pinned)).map(drop);
-    check_parent()?;
+    let parent_changed = || recovery_parent(source, Some(pinned)).map(|dir| dir.is_none());
+    if parent_changed()? {
+        return Ok(RemovalOutcome::BlockedParent);
+    }
     let finish = |result: std::io::Result<()>| match result {
-        Ok(()) => check_parent().map(|()| RemovalOutcome::Restored),
+        Ok(()) if parent_changed()? => Ok(RemovalOutcome::BlockedParent),
+        Ok(()) => Ok(RemovalOutcome::Restored),
         // An occupant can disappear again before a second lookup.
         Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(RemovalOutcome::BlockedRestore),
-        Err(e) => Err(e.into()),
+        Err(e) => Err(EngineError::from(e)),
     };
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     match crate::disk::rename_noreplace_at(
@@ -1304,6 +1302,7 @@ fn restore_source(parent: &Dir, stage: &StagedEntry<'_>, source: &Path) -> Resul
     match restore_into(parent, stage, source)? {
         RemovalOutcome::Restored => Ok(()),
         RemovalOutcome::RestoredWithAlias(error) => Err(error),
+        RemovalOutcome::BlockedParent => Err(changed_parent(source)),
         RemovalOutcome::BlockedRestore => Err(EngineError::InvalidInput(format!(
             "refusing to overwrite '{}' while restoring upload source",
             source.display()
@@ -1541,7 +1540,10 @@ mod tests {
                 .expect("check replacement")
                 .is_none()
         );
-        assert!(restore_into(&parent, &stage(&staged), &source).is_err());
+        assert_eq!(
+            restore_into(&parent, &stage(&staged), &source),
+            Ok(RemovalOutcome::BlockedParent)
+        );
         assert!(!source.exists() && !renamed.join("input.bin").exists());
         assert_eq!(
             std::fs::read(&staged).expect("still staged"),
