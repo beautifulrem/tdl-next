@@ -3583,6 +3583,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "winx",
  "zeroize",
  "zstd",
 ]

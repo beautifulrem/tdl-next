@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use cap_std::fs::Dir;
 use serde::{Deserialize, Serialize};
 use tdl_core::TransferId;
+#[cfg(windows)]
+use tdl_storage::remove_windows_file;
 use tdl_storage::{decode_path, encode_path};
 
 use super::discover::{PreparedUploadItem, UploadFile};
@@ -1006,32 +1008,6 @@ fn recover_ordinary(
             action => action.apply(source, stage, identity, expected_parent, None),
         }
     })
-}
-
-#[cfg(windows)]
-fn remove_windows_file(file: &std::fs::File) -> std::io::Result<()> {
-    use std::os::windows::io::AsHandle as _;
-    use winx::file::{AccessMode, Flags, ShareMode, reopen_file};
-
-    let reopen = |access, flags| reopen_file(file.as_handle(), access, ShareMode::all(), flags);
-    let delete = || reopen(AccessMode::DELETE, Flags::FILE_FLAG_DELETE_ON_CLOSE);
-    let original = file.metadata()?.permissions();
-    if !original.readonly() {
-        return delete().map(drop);
-    }
-    // Both names share the attribute. Restore it on the same file before
-    // closing the deletion handle, including when the delete request failed.
-    let attrs = reopen(AccessMode::FILE_WRITE_ATTRIBUTES, Flags::empty())?;
-    let mut writable = original.clone();
-    #[expect(
-        clippy::permissions_set_readonly_false,
-        reason = "Windows requires clearing the read-only attribute before deletion"
-    )]
-    writable.set_readonly(false);
-    attrs.set_permissions(writable)?;
-    let deletion = delete();
-    attrs.set_permissions(original)?;
-    deletion.map(drop)
 }
 
 fn quarantine_path(parent: &Path, id: TransferId) -> PathBuf {

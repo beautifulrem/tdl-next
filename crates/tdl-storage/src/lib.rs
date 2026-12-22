@@ -23,6 +23,8 @@ pub use backup::{
     NamespaceBackupBundle, NamespaceBackupEntry, RecoverReport, has_encrypted_backup_magic,
 };
 pub use error::StorageError;
+#[cfg(windows)]
+pub use fs_sec::remove_windows_file;
 pub use fs_sec::{
     directory_sync_unavailable, ensure_secure_dir, open_regular_file_nofollow,
     open_regular_file_rw_nofollow, open_secure_rw, reject_symlink_entry, strip_trailing_for_lstat,
