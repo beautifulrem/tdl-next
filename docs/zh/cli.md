@@ -356,11 +356,13 @@ tdln dl -f out.json -d ./media --continue --skip-same --expect-plan plan.json --
 - 下载计划包含会话类型、媒体身份、目标文件元数据和逐项跳过原因。模板中的 `.DownloadDate` 可能导致每次预览路径都不同。使用 `--expect-plan` 时，如果刷新文件引用导致媒体版本或大小变化，下载会停止。克隆转发的中转下载也遵守此规则。
 - 带计划的下载中断后，只有实际任务未变时才能复用原来的 `tdln dl --expect-plan FILE` 命令。如果部分文件已完成或计划有变化，用 `--dry-run --json` 重新预览剩余任务，核对后把新计划传给 `--expect-plan`。TUI 和不支持计划的旧版客户端都无法续传此类任务。如需丢弃进度从头下载，请在支持计划的版本中使用 `--restart`。
 - 降级前，请先用支持计划的客户端完成尚未结束的带计划下载和上传清理。旧版客户端无法将受保护的下载标为完成、续传或取消。全程使用原数据目录和命名空间（`-n`）。
-  1. 停止其他传输并修复存储故障。预览（`--dry-run`）会跳过同步。
-  2. 任选一种方式重试同步和校验。
-     - 有终端且客户端支持 TUI 时，重新运行 `tdln tui --view history`，等首次刷新完成后按 `q` 退出。
+  1. 停止其他传输并修复存储故障。从 JSON 或 JSONL 的最终汇总中收集所有待核对的 `task_id`，包括 `completed[]` 中标记 `sync_pending: true` 的条目和 `outcomes[]` 中含 `warning` 的条目。记录完成状态失败时，可能只有警告，没有 `sync_pending`。
+  2. 任选一种方式重试同步和校验。预览（`--dry-run`）会跳过这一步。
+     - 有终端且客户端支持 TUI 时，运行 `tdln tui --view history`，保持界面开启，在另一个终端执行第 3 步。启动恢复还没结束时 History 就可能刷新，而且只显示最近最多 200 条记录，不显示任务 ID。
      - 无终端时，如果能安全保管所有命名空间的登录凭据，可以在降级前创建加密备份。通过密钥管理工具提供非空的 `TDLN_BACKUP_PASSPHRASE`，然后执行 `tdln backup --encrypt -d "/existing/private/directory/" --json`。请指定传输目录以外已存在的私有目录，确认 `encrypted` 为 `true`，并妥善保管备份。备份成功不能证明下载已经完成。
-  3. **必须按任务 ID 逐一核对**，即使上一步命令执行成功也不能省略。History 只显示最近最多 200 条记录，不显示任务 ID，找不到或无法区分同名文件时可直接跳过列表。运行 `sqlite3 -readonly "/path/to/tdln.sqlite" "SELECT state, destination FROM tasks WHERE kind='download' AND id='TASK_ID';"`，替换为实际数据目录里的数据库路径和回执中每个标记 `sync_pending: true` 的 `task_id`。只有每条查询都返回 `completed` 且目标路径与回执一致，才能降级。查不到记录或结果不符时，请保留当前版本并排查原因。
+  3. **必须按任务 ID 逐一核对**。在 `sqlite3 -readonly "/path/to/tdln.sqlite" "SELECT state, destination FROM tasks WHERE kind='download' AND id='TASK_ID';"` 中指定数据目录里的数据库路径，并将 `TASK_ID` 逐一替换为实际 ID。
+     - 普通路径要核对 `destination` 是否与回执一致。非 UTF-8 路径的显示文本会丢失信息。将查询中的 `destination` 改为 `hex(destination)`，把十六进制结果解码为字节。若开头是 NUL 字节，后接 `tdln-path-v1:`，再把剩余的 ASCII 十六进制文本解码一次。用结果与原始文件系统路径比对，Unix 按原始字节比对，Windows 按大端 UTF-16 码元比对。
+     - 启动恢复期间重复查询。使用 TUI 时，等所有任务都返回 `completed` 且路径正确，再按 `q` 退出。若缺少 ID 或记录、路径不符或恢复停滞，请保留当前版本，排查后再降级。
 - `tdln` 取得目标锁后会复核路径。新文件和改写扩展名后的新路径都不能覆盖已有文件。对预览时已有的文件，`--overwrite` 在替换前会再次核对元数据。该锁只能协调 `tdln` 进程，其他程序仍可能在核对与重命名之间改动文件。目录有其他程序写入时，建议省略 `--overwrite`。
 - 只有 `up --dry-run --plan` 生成可复用的上传计划。普通预览在核对已有回执或待清理文件时仍可能读取全部内容。执行前校验全部批次，逐批加锁后复核发送回执，不处理无关的历史清理记录。如果 General 话题的新旧回执对送达状态的记录不一致，不论时间先后，都会停止重试和清理。请先核对目标聊天。`--restart` 会再发一份，确认送达后仅取代发送时看到的那条旧记录。即使全部跳过，也应检查 `would_remove_files`。
 - 带计划的 `up --rm` 会把确认送达的源文件移入私有数据目录，再做最后一次内容校验和删除。如果校验失败或中途取消，文件会留在私有目录，等待下次带计划的预览核对。请确保只有 `tdln` 会写入该目录。两端必须位于同一挂载点，Linux 上的绑定挂载也算独立挂载点。跨挂载点或无法核实挂载信息时，请去掉 `--rm` 后重新预览并执行。
