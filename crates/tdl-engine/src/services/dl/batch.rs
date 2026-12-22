@@ -1,6 +1,6 @@
 use super::{
     BatchDestinations, CandidateItem, DownloadOptions, DownloadSummary, DownloadTarget,
-    destination_exists_error, matches_retry, record_failure,
+    RETRY_PREFIX, destination_exists_error, matches_retry, record_failure,
 };
 use crate::engine::RetryKeyGuard;
 use crate::scheduler::{KernelDownloadRequest, KernelDownloadResult};
@@ -20,6 +20,9 @@ async fn resolve_planned_task_id(
     cand: &CandidateItem,
     guard: &RetryKeyGuard<'_>,
 ) -> Result<TransferId, EngineError> {
+    if let Some(id) = cand.verify_task_id {
+        return Ok(id);
+    }
     // A new or unfinished transfer already has the correct deterministic ID.
     if !shared.restart
         && shared
@@ -376,7 +379,7 @@ async fn run_download_item(
     // Another process may have started or paused this retry while the item
     // was queued. Resolve it only now and hold one key through cleanup.
     let engine = &shared.engine;
-    let guard = engine.acquire_retry_key(format!("dl_retry:{}", item.det_id), item.det_id)?;
+    let guard = engine.acquire_retry_key(format!("{RETRY_PREFIX}{}", item.det_id), item.det_id)?;
     let _lock = if let Some(base) = transfer_lock_path(engine.storage(), engine.config()) {
         let path = base.with_file_name(format!("tdln.retry.{}.lock", item.det_id));
         let lock = tokio::task::spawn_blocking(move || try_item_lock(&path))

@@ -142,6 +142,14 @@ impl TransferPlan {
         let operation = current.0["operation"].as_str().expect("operation");
         Self::validate(&self.0, operation)?;
         self.compare_fields(&current.0)?;
+        // Reconcile reviewed publications under their own destination locks.
+        // A global scan here could retire their retry IDs before execution.
+        let reserved = current.0["dry_run_items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item.get("verify_task_id")?.as_str()?.parse().ok())
+            .collect();
         let receipt = PlanReceipt {
             receipt_version: PLAN_VERSION,
             plan_id: current.0["plan_id"].as_str().expect("plan ID").to_owned(),
@@ -153,7 +161,7 @@ impl TransferPlan {
             return Err(EngineError::Canceled);
         }
         engine.ensure_current_session().await?;
-        engine.reconcile_or_warn().await;
+        engine.reconcile_or_warn(&reserved).await;
         let locks = engine
             .acquire_transfer_locks(&engine.config().app.namespace, cancel)
             .await?;

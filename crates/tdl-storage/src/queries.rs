@@ -89,6 +89,7 @@ pub(crate) enum TaskFilter {
     All,
     State(&'static str),
     Unfinished,
+    CheckedPublications,
 }
 
 pub(crate) fn query_list_tasks(
@@ -118,6 +119,13 @@ pub(crate) fn query_list_tasks(
         task_select!(),
         " WHERE t.namespace = ?1 AND t.state NOT IN ('completed', 'canceled') ORDER BY t.created_at_ms ASC, t.id ASC;"
     );
+    const SQL_CHECKED: &str = concat!(
+        task_select!(),
+        " JOIN app_metadata a ON a.key = 'download_rewrite:' || t.id
+          WHERE t.namespace = ?1 AND t.kind = 'download' AND a.value_json = ?2
+            AND t.state IN ('running', 'paused', 'failed') AND t.destination IS NOT NULL
+            AND b.completed_bytes = t.total_size"
+    );
     let sql = match (ns_q, filter) {
         (None, TaskFilter::All) => SQL_ALL,
         (Some(_), TaskFilter::All) => SQL_BY_NS,
@@ -125,9 +133,15 @@ pub(crate) fn query_list_tasks(
         (Some(_), TaskFilter::State(_)) => SQL_BY_NS_STATE,
         (None, TaskFilter::Unfinished) => SQL_UNFINISHED,
         (Some(_), TaskFilter::Unfinished) => SQL_NS_UNFINISHED,
+        (_, TaskFilter::CheckedPublications) => SQL_CHECKED,
     };
     let mut stmt = conn.prepare_cached(sql)?;
     match (ns_q, filter) {
+        (ns, TaskFilter::CheckedPublications) => collect_rows(
+            &mut stmt,
+            params![ns, crate::models::TaskClaimSpec::CHECKED_DOWNLOAD],
+            parse_task_row,
+        ),
         (None, TaskFilter::State(st)) => collect_rows(&mut stmt, params![st], parse_task_row),
         (Some(ns), TaskFilter::State(st)) => {
             collect_rows(&mut stmt, params![ns, st], parse_task_row)

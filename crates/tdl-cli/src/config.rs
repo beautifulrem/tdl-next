@@ -304,7 +304,7 @@ async fn open_engine(
 
         let init = async {
             if preset.reconcile() {
-                engine.reconcile_or_warn().await;
+                engine.reconcile_or_warn(&Default::default()).await;
             }
             if preset == BootstrapPreset::Transfer
                 && let Err(error) = engine.backfill_profile().await

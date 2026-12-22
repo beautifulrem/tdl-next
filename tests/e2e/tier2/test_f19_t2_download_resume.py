@@ -267,6 +267,91 @@ def test_checked_reconciliation_finishes_a_published_file_without_resuming(
             assert "upload.getFile" not in cluster.state.rpc_names
 
 
+@pytest.mark.parametrize("flags", [[], ["--overwrite"], ["--skip-same"]])
+@pytest.mark.parametrize("mapped", [False, True])
+def test_checked_rewrite_retry_only_verifies_the_published_file(
+    runner: TdlRunner, sandbox: Sandbox, flags: list[str], mapped: bool
+) -> None:
+    with authenticated_cluster(runner) as (cluster, env):
+        _, digest = seed_file(
+            cluster, file_id=19608, size=65536, magic_prefix=b"\x89PNG\r\n\x1a\n"
+        )
+        args = [
+            "dl",
+            "-u",
+            "https://t.me/c/2001/11",
+            "--template",
+            "saved.bin",
+            "--rewrite-ext",
+            "--json",
+            "--json-errors",
+            *flags,
+        ]
+        if mapped:
+            prior = runner.run(args, env=env, check=True).json()["completed"][0]
+            Path(prior["destination"]).unlink()
+        plan = sandbox.workdir / "retry.json"
+        check = [*args, "--expect-plan", str(plan)]
+        plan.write_text(runner.run([*args, "--dry-run"], env=env, check=True).stdout)
+        with closing(sqlite3.connect(tdln_db(sandbox))) as db:
+            blocked = (
+                "'completed','failed'" if "--skip-same" in flags else "'completed'"
+            )
+            db.execute(
+                "CREATE TRIGGER interrupt BEFORE UPDATE OF state ON tasks "
+                f"WHEN NEW.state IN ({blocked}) BEGIN SELECT RAISE(ABORT, 'interrupted'); END"
+            )
+            (item,) = runner.run(check, env=env).assert_exit(5).json()["completed"]
+            db.execute("DROP TRIGGER interrupt")
+            path = Path(item["destination"])
+            assert path.name == "saved.png"
+            cluster.clear_audit()
+            runner.run(check, env=env).assert_exit(1)
+            preview = runner.run([*args, "--dry-run"], env=env, check=True)
+            (row,) = preview.json()["dry_run_items"]
+            assert row["destination"] == str(path) and row["destination_state"]
+            assert row["verify_task_id"] == item["task_id"]
+            if not mapped and not flags:
+                text = runner.run(
+                    [a for a in args if a != "--json"] + ["--dry-run"],
+                    env=env,
+                    check=True,
+                ).stdout
+                assert "1 to verify" in text and "saved.png" in text
+            plan.write_text(preview.stdout)
+            original = path.read_bytes()
+            stat = path.stat()
+            path.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+            os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+            missing = mapped and not flags
+            if missing:
+                db.execute("DELETE FROM app_metadata WHERE key GLOB 'download_crc:*'")
+                db.commit()
+            refused = runner.run(check, env=env).assert_exit(1)
+            assert json.loads(refused.stderr.splitlines()[-1])["code"] == "plan_changed"
+            assert sha256_file(path) != digest
+            assert "upload.getFile" not in cluster.state.rpc_names
+            if missing:
+                assert db.execute(
+                    "SELECT state FROM tasks WHERE id=?", (item["task_id"],)
+                ).fetchone() == ("failed",)
+                return
+            path.write_bytes(original)
+            plan.write_text(
+                runner.run([*args, "--dry-run"], env=env, check=True).stdout
+            )
+            result = runner.run(check, env=env, check=True).json()
+            (verified,) = result["completed"]
+            assert verified["task_id"] == item["task_id"]
+            assert verified["resumed_bytes"] == len(original)
+            assert result["outcomes"] == [{"plan_index": 0, "task_id": item["task_id"]}]
+            assert path.stat().st_ino == stat.st_ino and sha256_file(path) == digest
+            assert "upload.getFile" not in cluster.state.rpc_names
+            assert not db.execute(
+                "SELECT 1 FROM app_metadata WHERE key GLOB 'dl_retry:*'"
+            ).fetchone()
+
+
 def test_resume_refetches_only_the_corrupt_middle_chunk(
     runner: TdlRunner, sandbox: Sandbox
 ) -> None:

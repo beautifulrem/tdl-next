@@ -201,7 +201,16 @@ async fn preview(
     if output.json || output.jsonl {
         write_json(&output, &summary.plan)?;
     } else {
+        let mut verify = 0;
         for item in &items {
+            if let Some(id) = item.verify_task_id {
+                verify += 1;
+                write_stdout_line(&tdl_core::text::sanitize_single_line(&format!(
+                    "dry-run: verify {id} -> {}",
+                    item.destination.display()
+                )))?;
+                continue;
+            }
             let size = item
                 .total_bytes
                 .map(format_binary_bytes)
@@ -213,9 +222,14 @@ async fn preview(
                 item.destination.display()
             )))?;
         }
+        let verification = if verify == 0 {
+            String::new()
+        } else {
+            format!("{verify} to verify, ")
+        };
         write_stdout_line(&format!(
-            "dry-run: {} to download, {} existing, {} filtered out, {} deleted, {} failed",
-            items.len(),
+            "dry-run: {} to download, {verification}{} existing, {} filtered out, {} deleted, {} failed",
+            items.len() - verify,
             summary.skipped_existing,
             summary.skipped_filtered,
             summary.skipped_deleted,

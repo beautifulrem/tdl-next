@@ -431,6 +431,15 @@ impl EngineHandle {
                 {
                     return Ok(file);
                 }
+                if let Some(id) = resolved_paths
+                    .reviewed
+                    .as_ref()
+                    .and_then(|r| r.verify_task_id)
+                {
+                    return Err(EngineError::execution_change(serde_json::json!({
+                        "field": "verify_task_id", "expected": id, "reason": "publication_changed"
+                    })));
+                }
                 kernel
                     .execute_download(
                         req,

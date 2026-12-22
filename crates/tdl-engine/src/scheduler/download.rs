@@ -108,13 +108,22 @@ impl TransferKernel {
         if let Some(reviewed) = &paths.reviewed {
             // The previous attempt may already have published a sniffed
             // extension while the name in the saved plan is still vacant.
-            reviewed.allow_overwrite(&destination)?;
-            return Ok(None);
-        }
-        // A checked download cannot be adopted by an ordinary retry.
-        let was_rewritten = self.resume_rewrite(id).await?;
-        if destination != planned && !was_rewritten {
-            return Ok(None);
+            if reviewed.verify_task_id.is_none() {
+                reviewed.allow_overwrite(&destination)?;
+                return Ok(None);
+            }
+            if reviewed.verify_task_id != Some(id)
+                || destination != planned
+                || !self.storage.checked_download(id).await?
+            {
+                return Ok(None);
+            }
+        } else {
+            // A checked download cannot be adopted by an ordinary retry.
+            let was_rewritten = self.resume_rewrite(id).await?;
+            if destination != planned && !was_rewritten {
+                return Ok(None);
+            }
         }
         verify_download_paths(paths, true).await?;
         let total_bytes = task.bitmap.total_size();

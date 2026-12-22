@@ -29,6 +29,8 @@ pub use serve::ServeSession;
 pub(crate) use serve::prepare_serve_session;
 use sources::{DialogSourceSpec, collect_message_sources, fetch_dialog_message_groups};
 
+const RETRY_PREFIX: &str = "dl_retry:";
+
 /// Headless options for `EngineHandle::submit_download`.
 #[derive(Debug, Clone)]
 pub struct DownloadOptions {
@@ -99,6 +101,7 @@ pub struct DownloadSummary {
 #[derive(Debug)]
 struct CandidateItem {
     reviewed: Option<Arc<ReviewedDestination>>,
+    verify_task_id: Option<TransferId>,
     peer_kind: &'static str,
     peer_id: i64,
     msg_id: i32,
@@ -395,6 +398,7 @@ impl PendingDownload {
     ) -> CandidateItem {
         CandidateItem {
             reviewed: None,
+            verify_task_id: None,
             peer_kind: peer.kind.as_str(),
             peer_id: peer.id,
             msg_id: self.msg_id,
@@ -478,6 +482,7 @@ async fn collect_download_candidates(
     let preview = plan_ctx.preflight;
     let mut seen_messages: HashSet<(PeerIdKind, i64, i32)> = HashSet::new();
     let mut candidates = DownloadCandidates::default();
+    let publications = Arc::new(preview::pending_rewrites(engine, plan_ctx).await?);
     let mut dir_index = RewriteIndex::default();
     let now_secs = tdl_core::now_unix_ms() / 1000;
 
@@ -514,6 +519,7 @@ async fn collect_download_candidates(
         let peer = spec.peer;
         let skip_same = opts.skip_same;
         let rewrite_ext = opts.rewrite_ext;
+        let publications = publications.clone();
         let token = cancel.clone();
         let skipped_existing;
         (candidates, dir_index, skipped_existing) =
@@ -524,17 +530,19 @@ async fn collect_download_candidates(
                         return Err(EngineError::Canceled);
                     }
                     let final_path = item.resolve(&base_dir, preview)?;
+                    let mut candidate = item.into_candidate(&namespace, &peer, final_path);
+                    candidate.select_publication(&publications);
                     if skip_same
+                        && candidate.verify_task_id.is_none()
                         && let Some(existing) = existing_post_rewrite(
-                            &final_path,
-                            item.media_desc.mime_type.as_deref(),
-                            item.media_desc.size,
+                            &candidate.final_path,
+                            candidate.media.mime_type.as_deref(),
+                            candidate.media.size,
                             rewrite_ext,
                             &mut dir_index,
                         )
                     {
                         if preview {
-                            let candidate = item.into_candidate(&namespace, &peer, final_path);
                             candidates.skipped_items.push(candidate.skipped(&existing)?);
                         }
                         candidates
@@ -542,9 +550,7 @@ async fn collect_download_candidates(
                             .insert(dest_collision_key(&existing).into_path());
                         skipped += 1;
                     } else {
-                        candidates
-                            .items
-                            .push(item.into_candidate(&namespace, &peer, final_path));
+                        candidates.items.push(candidate);
                     }
                 }
                 Ok((candidates, dir_index, skipped))

@@ -431,14 +431,21 @@ impl EngineHandle {
     }
 
     /// Unrelated interrupted tasks must not block an otherwise valid transfer.
-    pub async fn reconcile_or_warn(&self) {
-        if let Err(error) = self.reconcile_on_startup().await {
+    pub async fn reconcile_or_warn(&self, reserved: &HashSet<TransferId>) {
+        if let Err(error) = self.reconcile_with_reservations(reserved).await {
             tracing::warn!(%error, "startup reconciliation was incomplete");
         }
     }
 
     /// Runs startup SQLite/filesystem reconciliation for interrupted tasks and `.part` staging files.
     pub async fn reconcile_on_startup(&self) -> Result<ReconcileReport, EngineError> {
+        self.reconcile_with_reservations(&HashSet::new()).await
+    }
+
+    async fn reconcile_with_reservations(
+        &self,
+        reserved: &HashSet<TransferId>,
+    ) -> Result<ReconcileReport, EngineError> {
         self.ensure_running()?;
         let lock_path = transfer_lock_path(&self.inner.storage, &self.inner.config);
         let _lock_guard = match try_exclusive_transfer_lock(lock_path).await? {
@@ -453,7 +460,7 @@ impl EngineHandle {
         let report = self
             .inner
             .storage
-            .reconcile_on_startup(tdl_core::now_unix_ms())
+            .reconcile_with_reservations(tdl_core::now_unix_ms(), reserved)
             .await?;
         crate::services::forward::recover_interrupted_clones(self).await?;
         Ok(report)

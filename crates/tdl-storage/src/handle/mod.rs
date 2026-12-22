@@ -1,7 +1,7 @@
 mod transfers;
 
-use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -549,7 +549,17 @@ impl StorageHandle {
 
     /// Reconciles active/interrupted tasks and `.part` staging files against SQLite bitmaps on startup.
     pub async fn reconcile_on_startup(&self, now_ms: i64) -> Result<ReconcileReport, StorageError> {
-        reconcile_storage(self, now_ms).await
+        self.reconcile_with_reservations(now_ms, &HashSet::new())
+            .await
+    }
+
+    /// Leave publication checks for the reserved downloads to their plan's workers.
+    pub async fn reconcile_with_reservations(
+        &self,
+        now_ms: i64,
+        reserved: &HashSet<TransferId>,
+    ) -> Result<ReconcileReport, StorageError> {
+        reconcile_storage(self, now_ms, reserved).await
     }
 
     /// Release one owner's handle and drain storage only if no other owner

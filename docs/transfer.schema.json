@@ -35,6 +35,7 @@
         "destination": { "type": "string" },
         "destination_state": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/id" }] },
         "path_id": { "type": "string" },
+        "verify_task_id": { "type": "string" },
         "total_bytes": { "type": ["integer", "null"], "minimum": 0 }
       }
     },

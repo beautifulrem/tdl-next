@@ -159,6 +159,15 @@ impl StorageHandle {
         self.filtered_tasks(namespace, TaskFilter::Unfinished).await
     }
 
+    /// Checked downloads with all bytes recorded, pending publication or acknowledgement.
+    pub async fn checked_publications(
+        &self,
+        namespace: &Namespace,
+    ) -> Result<Vec<TransferTask>, StorageError> {
+        self.filtered_tasks(Some(namespace), TaskFilter::CheckedPublications)
+            .await
+    }
+
     async fn filtered_tasks(
         &self,
         namespace: Option<&Namespace>,

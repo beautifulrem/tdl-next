@@ -203,7 +203,7 @@ async fn stage_and_upload_item(
                 DownloadTarget::CloneStage,
                 opts.expected_plan
                     .as_ref()
-                    .map(|_| ReviewedDestination::new(staged_path.clone(), None)),
+                    .map(|_| ReviewedDestination::new(staged_path.clone(), None, None)),
                 cancel.child_token(),
             )
             .await;

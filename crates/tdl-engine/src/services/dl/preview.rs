@@ -1,10 +1,11 @@
 //! Read-only download observations shared by dry runs and guarded execution.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use tdl_core::TransferId;
+use tdl_core::{TransferId, TransferTask};
 
 use super::{
     CandidateItem, DownloadCandidates, DownloadOptions, DownloadSummary, destination_exists_error,
@@ -14,7 +15,7 @@ use crate::services::plan::{TransferPlan, fingerprint};
 use crate::{CancelToken, EngineError, EngineHandle};
 
 /// One planned download as `EngineHandle::preview_download` reports it, resolved without
-/// creating directories, touching transfer storage, or fetching media chunks.
+/// creating directories, writing transfer storage, or fetching media chunks.
 #[derive(Debug, serde::Serialize)]
 pub struct DownloadPreviewItem {
     pub peer_kind: &'static str,
@@ -26,6 +27,42 @@ pub struct DownloadPreviewItem {
     pub total_bytes: Option<u64>,
     pub destination_state: Option<String>,
     pub path_id: TransferId,
+    /// Only verify a previously published file. Never download or replace it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verify_task_id: Option<TransferId>,
+}
+
+// A retry can have a different task ID after an earlier completed download.
+// Keep the original path ID for locking and plan comparison.
+pub(super) async fn pending_rewrites(
+    engine: &EngineHandle,
+    ctx: &super::DownloadPlanCtx<'_>,
+) -> Result<HashMap<TransferId, TransferTask>, EngineError> {
+    if !ctx.preflight || !ctx.opts.rewrite_ext || ctx.opts.restart {
+        return Ok(HashMap::new());
+    }
+    let storage = engine.storage();
+    let tasks = storage.checked_publications(&ctx.opts.namespace).await?;
+    if tasks.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let retries: HashMap<TransferId, TransferId> = storage
+        .filter_app_metadata_prefix(super::RETRY_PREFIX, |key, value| {
+            Some((
+                value.parse().ok()?,
+                key.strip_prefix(super::RETRY_PREFIX)?.parse().ok()?,
+            ))
+        })
+        .await?
+        .into_iter()
+        .collect();
+    Ok(tasks
+        .into_iter()
+        .map(|task| {
+            let path_id = retries.get(&task.id).copied().unwrap_or(task.id);
+            (path_id, task)
+        })
+        .collect())
 }
 
 impl DownloadCandidates {
@@ -57,6 +94,7 @@ impl DownloadCandidates {
                 candidate.reviewed = Some(ReviewedDestination::new(
                     item.destination,
                     item.destination_state,
+                    item.verify_task_id,
                 ));
             }
         }
@@ -98,6 +136,7 @@ impl DownloadSummary {
 pub(crate) struct ReviewedDestination {
     path: PathBuf,
     state: Option<String>,
+    pub(crate) verify_task_id: Option<TransferId>,
 }
 
 impl ReviewedDestination {
@@ -108,8 +147,16 @@ impl ReviewedDestination {
         }))
     }
 
-    pub(in crate::services) fn new(path: PathBuf, state: Option<String>) -> Arc<Self> {
-        Arc::new(Self { path, state })
+    pub(in crate::services) fn new(
+        path: PathBuf,
+        state: Option<String>,
+        verify_task_id: Option<TransferId>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            path,
+            state,
+            verify_task_id,
+        })
     }
 
     pub(crate) fn verify_path(&self, resolved: &Path) -> Result<(), EngineError> {
@@ -134,7 +181,7 @@ impl ReviewedDestination {
                 "expected": expected, "actual": actual
             })));
         }
-        Ok(expected.is_some())
+        Ok(expected.is_some() && self.verify_task_id.is_none())
     }
 }
 
@@ -150,6 +197,21 @@ fn destination_state(path: &Path) -> Result<Option<String>, EngineError> {
 }
 
 impl CandidateItem {
+    pub(super) fn select_publication(&mut self, pending: &HashMap<TransferId, TransferTask>) {
+        if let Some(task) = pending.get(&self.det_id)
+            && let Some(path) = &task.destination
+            && path != &self.final_path
+            && super::matches_retry(task, &self.media, &self.final_path, true)
+            && let Some(name) = path.file_name()
+            && std::fs::symlink_metadata(path)
+                .is_ok_and(|m| m.is_file() && m.len() == task.bitmap.total_size())
+        {
+            self.rel_path.set_file_name(name);
+            self.final_path.clone_from(path);
+            self.verify_task_id = Some(task.id);
+        }
+    }
+
     pub(super) fn skipped(&self, existing: &Path) -> Result<Value, EngineError> {
         Ok(json!({
             "decision": "existing", "peer_kind": self.peer_kind,
@@ -165,7 +227,7 @@ impl CandidateItem {
 
     pub(super) fn preview(&self, overwrite: bool) -> Result<DownloadPreviewItem, EngineError> {
         let state = destination_state(&self.final_path)?;
-        if state.is_some() && !overwrite {
+        if state.is_some() && !overwrite && self.verify_task_id.is_none() {
             return Err(destination_exists_error(&self.final_path));
         }
         Ok(DownloadPreviewItem {
@@ -177,6 +239,7 @@ impl CandidateItem {
             total_bytes: self.media.size,
             destination_state: state,
             path_id: self.det_id,
+            verify_task_id: self.verify_task_id,
         })
     }
 }

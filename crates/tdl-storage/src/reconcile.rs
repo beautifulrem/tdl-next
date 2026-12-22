@@ -34,6 +34,7 @@ pub(crate) enum FsInspection {
 pub(crate) async fn reconcile_storage(
     storage: &StorageHandle,
     now_ms: i64,
+    reserved: &std::collections::HashSet<tdl_core::TransferId>,
 ) -> Result<ReconcileReport, StorageError> {
     // Batched marks carry the `.part` header CRC, which is only read back from SQLite.
     storage.flush().await?;
@@ -43,7 +44,10 @@ pub(crate) async fn reconcile_storage(
 
     for task in tasks {
         let id = task.id;
-        let inspection = if task.kind == TransferKind::Download {
+        let inspection = if reserved.contains(&id) {
+            // Pause an interrupted writer without consuming the approved file.
+            FsInspection::KeepBitmap
+        } else if task.kind == TransferKind::Download {
             match inspect_download(storage, &task, None).await? {
                 FsInspection::SyncPending => FsInspection::KeepBitmap,
                 FsInspection::FileSynced => FsInspection::FinalizedComplete,
@@ -125,7 +129,8 @@ impl StorageHandle {
         }
     }
 
-    async fn checked_download(&self, id: tdl_core::TransferId) -> Result<bool, StorageError> {
+    /// Whether a download still requires plan-aware recovery.
+    pub async fn checked_download(&self, id: tdl_core::TransferId) -> Result<bool, StorageError> {
         let key = TaskClaimSpec::download_policy_key(id);
         Ok(self.get_app_metadata(&key).await?.as_deref() == Some(TaskClaimSpec::CHECKED_DOWNLOAD))
     }
