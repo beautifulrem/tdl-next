@@ -134,13 +134,15 @@ fn create_and_sync_directories(
         path.create_parent_dirs_checked()?;
         path.reverify()?;
     }
-    // Each directory entry belongs to its parent. Flush children first.
-    for dir in dirs.iter().rev() {
+    // Each entry belongs to its parent, including the first existing
+    // ancestor. Flush shared parents once, children before parents.
+    let to_sync: BTreeSet<_> = dirs.iter().filter_map(|dir| dir.parent()).collect();
+    for parent in to_sync.into_iter().rev() {
         if cancel.is_cancelled() {
             return Err(EngineError::Canceled);
         }
-        tdl_storage::sync_publication(dir)
-            .map_err(|err| EngineError::from_io_with_path(dir.display().to_string(), err))?;
+        tdl_storage::sync_directory(parent)
+            .map_err(|err| EngineError::from_io_with_path(parent.display().to_string(), err))?;
     }
     Ok(())
 }

@@ -575,7 +575,9 @@ pub fn directory_sync_unavailable(error: &std::io::Error) -> bool {
     )
 }
 
-fn sync_directory(parent: &Path) -> std::io::Result<()> {
+/// Flush entries in this directory. This is a no-op on Windows, where
+/// the writer flushes the file but cannot guarantee directory durability.
+pub fn sync_directory(parent: &Path) -> std::io::Result<()> {
     if cfg!(windows) {
         // Reopening a published file for writing cannot flush its parent
         // directory and may fail once a reader has opened the new name.

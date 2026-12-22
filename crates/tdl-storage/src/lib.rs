@@ -26,7 +26,8 @@ pub use error::StorageError;
 pub use fs_sec::{
     directory_sync_unavailable, ensure_secure_dir, open_regular_file_nofollow,
     open_regular_file_rw_nofollow, open_secure_rw, reject_symlink_entry, strip_trailing_for_lstat,
-    sync_publication, try_open_secure_rw, validate_file_target_path, verify_strict_db_files,
+    sync_directory, sync_publication, try_open_secure_rw, validate_file_target_path,
+    verify_strict_db_files,
 };
 pub use handle::StorageHandle;
 pub use migrations::LATEST_SCHEMA_VERSION;
