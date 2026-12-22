@@ -119,18 +119,22 @@ impl TransferKernel {
         verify_download_paths(paths, true).await?;
         let total_bytes = task.bitmap.total_size();
         let from = task.state;
+        // Claim the name before the storage transaction can mark this task
+        // completed. A failed check must leave it available for publication.
+        let destinations = || rewrite.map(|batch| batch.lock().unwrap_or_else(|p| p.into_inner()));
+        if let Some(mut seen) = destinations() {
+            crate::services::dl::check_unique_destination(&mut seen, &destination)?;
+        }
         let now = tdl_core::now_unix_ms();
-        let verified = self.storage.finish_published_download(task, now).await?;
-        if !verified {
+        let verified = self.storage.finish_published_download(task, now).await;
+        if !matches!(verified, Ok(true)) {
+            if let Some(mut seen) = destinations() {
+                seen.remove(&crate::disk::dest_collision_key(&destination).into_path());
+            }
+            verified?;
             return Ok(None);
         }
         self.emit_state_changed(id, from, TransferState::Completed, None, now);
-        if let Some(batch) = rewrite {
-            crate::services::dl::check_unique_destination(
-                &mut batch.lock().unwrap_or_else(|p| p.into_inner()),
-                &destination,
-            )?;
-        }
         Ok(Some(KernelDownloadResult {
             task_id: id,
             destination,

@@ -280,6 +280,8 @@ async fn unclaimed_transfer_cancel_does_not_mutate_foreign_or_active_tasks() {
 
 #[tokio::test]
 async fn overwrite_retry_verifies_an_already_published_download() {
+    use crate::services::dl::{BatchDestinations, DownloadTarget, check_unique_destination};
+
     let tmp = tempdir().expect("tempdir");
     let base = tmp.path().canonicalize().expect("base");
     let backend = InMemBackend::new(8192);
@@ -304,6 +306,23 @@ async fn overwrite_retry_verifies_an_already_published_download() {
     if let FileLocation::Document { file_reference, .. } = &mut req.media.location {
         file_reference.push(42);
     }
+    // A different item in this batch has already claimed the saved name.
+    let batch = BatchDestinations::default();
+    check_unique_destination(&mut batch.lock().expect("batch"), &first.destination)
+        .expect("first reservation");
+    let err = engine
+        .run_download_to(
+            req.clone(),
+            DownloadTarget::File(Some(&batch)),
+            None,
+            engine.cancel_token(),
+        )
+        .await
+        .expect_err("duplicate destination");
+    assert!(err.to_string().contains("duplicate destination"));
+    let blocked = engine.get_task(id).await.expect("query").expect("task");
+    assert_eq!(blocked.state, TransferState::Failed);
+
     let retry = engine
         .run_download(req, engine.cancel_token())
         .await
