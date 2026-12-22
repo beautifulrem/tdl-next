@@ -243,11 +243,9 @@ async fn report_failure(
                 let _ = fallback.send(code);
                 report();
             }
-            (Err(_), None) => {
-                // Embedded callers own their runtime and its shutdown policy.
-                let task = tokio::task::spawn_blocking(move || report());
-                let _ = tokio::time::timeout(config::SIGNAL_SHUTDOWN_TIMEOUT, task).await;
-            }
+            // An embedded caller has no shutdown guard. Trying to spawn
+            // another worker here can panic under the same resource limit.
+            (Err(_), None) => return code,
         }
     } else {
         report();
