@@ -2,7 +2,7 @@
 //! task-scoped metadata so existing databases and legacy partial downloads still work.
 
 use std::io::{Read, Seek, SeekFrom};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, params};
 use tdl_core::{ChunkBitmap, TransferId};
@@ -134,6 +134,34 @@ fn check_ranges(
     Ok((damaged, covered))
 }
 
+// The open handle can still read the old bytes after a name is replaced.
+fn confirm_file(
+    path: &Path,
+    file: std::fs::File,
+    before: &std::fs::Metadata,
+    size: u64,
+) -> Result<(), StorageError> {
+    let current = crate::fs_sec::symlink_metadata_stable(path)?;
+    #[cfg(unix)]
+    let same = {
+        use std::os::unix::fs::MetadataExt;
+        crate::fs_sec::same_inode(&current, &file.metadata()?)
+            && (current.ctime(), current.ctime_nsec()) == (before.ctime(), before.ctime_nsec())
+    };
+    #[cfg(windows)]
+    let same = same_file::Handle::from_file(file)? == same_file::Handle::from_path(path)?;
+    if !same
+        || !current.is_file()
+        || current.len() != size
+        || current.modified()? != before.modified()?
+    {
+        return Err(StorageError::Io(
+            "published file changed during verification".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl StorageHandle {
     async fn download_checks(
         &self,
@@ -167,22 +195,7 @@ impl StorageHandle {
                 ));
             }
             file.sync_all()?;
-            let current = crate::fs_sec::symlink_metadata_stable(&path)?;
-            #[cfg(unix)]
-            if !crate::fs_sec::same_inode(&current, &meta) {
-                return Err(StorageError::UnsafePath(
-                    "published file replaced during verification".into(),
-                ));
-            }
-            if !current.is_file()
-                || current.len() != covered
-                || current.modified()? != meta.modified()?
-            {
-                return Err(StorageError::Io(
-                    "published file changed during verification".into(),
-                ));
-            }
-            Ok(())
+            confirm_file(&path, file, &meta, covered)
         })
         .await
         .map_err(|e| StorageError::Io(format!("download sync task failed: {e}")))?
@@ -196,7 +209,9 @@ impl StorageHandle {
         path: PathBuf,
         bitmap: ChunkBitmap,
     ) -> Result<ChunkBitmap, StorageError> {
-        self.verify_chunks(id, path, bitmap, None).await
+        self.verify_chunks(id, path, bitmap, None)
+            .await
+            .map(|(valid, _)| valid)
     }
 
     pub(crate) async fn verify_chunks(
@@ -205,18 +220,21 @@ impl StorageHandle {
         path: PathBuf,
         bitmap: ChunkBitmap,
         cancel: Option<&CancellationToken>,
-    ) -> Result<ChunkBitmap, StorageError> {
+    ) -> Result<(ChunkBitmap, u64), StorageError> {
         let checks = self.download_checks(id, cancel).await?;
         if checks.is_empty() {
-            return Ok(bitmap);
+            return Ok((bitmap, 0));
         }
         let cancel = cancel.cloned();
         // Do not tie up a SQLite reader while scanning the staging file.
         tokio::task::spawn_blocking(move || {
-            let (mut file, _) = open_regular_file_nofollow(&path)?;
-            let (mut damaged, _) = check_ranges(&mut file, &bitmap, checks, cancel.as_ref())?;
+            let (mut file, meta) = open_regular_file_nofollow(&path)?;
+            let (mut damaged, covered) = check_ranges(&mut file, &bitmap, checks, cancel.as_ref())?;
             if damaged.ranges().is_empty() {
-                return Ok(bitmap);
+                if bitmap.is_complete() {
+                    confirm_file(&path, file, &meta, bitmap.total_size())?;
+                }
+                return Ok((bitmap, covered));
             }
             for gap in bitmap.missing_ranges() {
                 damaged.mark_range_done(gap.start, gap.len());
@@ -225,7 +243,7 @@ impl StorageHandle {
             for range in damaged.missing_ranges() {
                 valid.mark_range_done(range.start, range.len());
             }
-            Ok(valid)
+            Ok((valid, covered))
         })
         .await
         .map_err(|e| StorageError::Io(format!("download verification task failed: {e}")))?

@@ -190,8 +190,14 @@ async fn inspect_download(
             .verify_chunks(task.id, dest.clone(), task.bitmap.clone(), cancel)
             .await
         {
-            Ok(verified) if verified.is_complete() => inspection,
-            Ok(_) => FsInspection::ResetBitmap,
+            Ok((verified, _)) if !verified.is_complete() => FsInspection::ResetBitmap,
+            Ok((_, covered))
+                if covered != task.bitmap.total_size()
+                    && storage.checked_download(task.id).await? =>
+            {
+                FsInspection::KeepBitmap
+            }
+            Ok(_) => inspection,
             Err(StorageError::UnsafePath(_)) => FsInspection::UnsafePath,
             Err(StorageError::Io(_)) => FsInspection::KeepBitmap,
             Err(err) => return Err(err),
