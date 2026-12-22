@@ -128,15 +128,8 @@ impl StagingPaths {
         else {
             return Ok(());
         };
-        // On macOS sync_all requests a device cache flush. A capability
-        // check needs only fsync. Keep the full flush after publication.
-        #[cfg(target_os = "macos")]
-        let probe = File::open(path.with_file_name(".")).and_then(|dir| {
-            rustix::io::retry_on_intr(|| rustix::fs::fsync(&dir)).map_err(Into::into)
-        });
-        #[cfg(not(target_os = "macos"))]
-        let probe = tdl_storage::sync_publication(path);
-        probe.map_err(|err| EngineError::from_io_with_path(path.display().to_string(), err))
+        tdl_storage::sync_publication(path)
+            .map_err(|err| EngineError::from_io_with_path(path.display().to_string(), err))
     }
 
     fn persistent_destination(&self) -> Option<&Path> {
