@@ -1,7 +1,7 @@
 //! Recovery for ordinary journals written before source directories were recorded.
 
 use super::{
-    JOURNAL_PREFIX, Journal, Recovery, RemovalOutcome,
+    JOURNAL_PREFIX, Journal, Recovery, RemovalOutcome, StagedEntry,
     checked::{cleanup_changed, inspect_staged, restored_source},
     entry_metadata, recovery_parent, restore_into, restore_parent, unresolved_removal,
     verified_parent,
@@ -62,31 +62,39 @@ impl Journal {
         tokio::task::spawn_blocking(move || {
             let dir = verified_parent(&source, parent)?;
             let private = super::checked::private_dir(&data)?;
-            let slot = super::ordinary_stage(&source, &staged, &private)?;
-            let restore = || match recorded_action(replacement, &source, &staged, &token)? {
-                action if expected.as_ref().is_some_and(|planned| *planned != action) => {
-                    Err(cleanup_changed())
+            let adjacent = super::ordinary_stage(&source, &staged, &private)? != staged;
+            let restore = |stage: &StagedEntry<'_>| {
+                let action = recorded_action(replacement, &source, stage, &token)?;
+                if expected.as_ref().is_some_and(|planned| *planned != action) {
+                    return Err(cleanup_changed());
                 }
-                Recovery::Restore(_) => restore_into(&dir, &staged, &source),
-                Recovery::PreviouslyRestored { linked: false } => {
-                    Ok(RemovalOutcome::PreviouslyRestored)
+                match action {
+                    Recovery::Restore(_) => restore_into(&dir, stage, &source),
+                    Recovery::PreviouslyRestored { linked } => {
+                        if linked && adjacent {
+                            // Move the adjacent alias into private staging before unlinking.
+                            super::recover_ordinary(
+                                &source,
+                                &staged,
+                                &private,
+                                &replacement,
+                                None,
+                                &token,
+                            )?;
+                        } else if linked {
+                            stage.remove_ordinary(&replacement)?;
+                        }
+                        verified_parent(&source, parent)?;
+                        Ok(RemovalOutcome::PreviouslyRestored)
+                    }
+                    _ => Ok(RemovalOutcome::BlockedRestore),
                 }
-                Recovery::PreviouslyRestored { linked: true } => {
-                    // Recheck the alias in private staging, without moving the source.
-                    super::recover_ordinary(&source, &staged, &private, &replacement, None, &token)
-                        .map(|_| RemovalOutcome::PreviouslyRestored)
-                }
-                _ => Ok(RemovalOutcome::BlockedRestore),
             };
-            let outcome = if slot == staged {
-                super::with_staging(&staged, &private, |_| restore())
+            if adjacent {
+                restore(&StagedEntry::adjacent(&staged, &dir)?)
             } else {
-                restore()
-            }?;
-            if outcome == RemovalOutcome::PreviouslyRestored {
-                verified_parent(&source, parent)?;
+                super::with_staging(&staged, &private, restore)
             }
-            Ok(outcome)
         })
         .await
         .map_err(|e| EngineError::Io(e.to_string()))?
@@ -96,10 +104,11 @@ impl Journal {
 fn recorded_action(
     identity: FileIdentity,
     source: &Path,
-    staged: &Path,
+    stage: &StagedEntry<'_>,
     cancel: &CancelToken,
 ) -> Result<Recovery, EngineError> {
-    let mut action = restored_source(identity, source, staged, cancel);
+    let staged = stage.path;
+    let mut action = restored_source(identity, source, stage, cancel);
     // Cleanup can stop after moving the adjacent link into private staging.
     // Include that link in the same decision at preview and execution.
     if let Ok(Recovery::PreviouslyRestored { linked }) = &mut action
@@ -107,9 +116,12 @@ fn recorded_action(
         && entry_metadata(&staged.with_extension("stage"))?.is_some()
     {
         let local = super::local_stage(staged);
-        restore_parent(&local)?;
-        if let Some(meta) = entry_metadata(&local)? {
-            if *linked || !identity.same_file(&local, &meta) {
+        let entry = StagedEntry {
+            path: &local,
+            dir: restore_parent(&local)?,
+        };
+        if let Some(meta) = entry.metadata()? {
+            if *linked || !entry.same_file(&identity, &meta)? {
                 return Err(super::checked::changed_quarantine(&local));
             }
             *linked = true;
@@ -135,15 +147,16 @@ pub(super) fn stage_missing(stage: &Path) -> Result<bool, EngineError> {
 
 fn inspect_stage(
     source: &Path,
-    staged: &Path,
+    stage: &StagedEntry<'_>,
     identity: &FileIdentity,
     cancel: &CancelToken,
 ) -> Result<Option<Recovery>, EngineError> {
+    let staged = stage.path;
     let local = staged.with_extension("stage");
     if entry_metadata(source)?.is_some() || entry_metadata(&local)?.is_some() {
         return Err(EngineError::UnsafePath(unresolved_removal(source, &local)));
     }
-    let Some(meta) = entry_metadata(staged)? else {
+    let Some(meta) = stage.metadata()? else {
         return Ok(None);
     };
     // An empty file may be a reservation left by the old rename fallback.
@@ -151,7 +164,7 @@ fn inspect_stage(
         && meta.len() != 0
         && let RemovalOutcome::Staged {
             restore: Some(file),
-        } = inspect_staged(staged, &meta, identity, cancel)?
+        } = inspect_staged(stage, &meta, identity, cancel)?
     {
         return Ok(Some(Recovery::Restore(file)));
     }
@@ -491,8 +504,13 @@ impl LegacyCleanup {
         let mut parent = journal.source_parent;
         let action = if let Some(approved) = journal.restoring {
             journal
-                .inspect_restore(source, cancel, || {
-                    recorded_action(approved, source, &staged, cancel)
+                .inspect_restore(source, cancel, |dir| {
+                    recorded_action(
+                        approved,
+                        source,
+                        &StagedEntry::adjacent(&staged, dir)?,
+                        cancel,
+                    )
                 })
                 .map(|(action, _)| Some(action))
         } else {
@@ -507,7 +525,8 @@ impl LegacyCleanup {
                 }
                 Ok(dir) => {
                     parent = Some(OsIdentity::directory(&dir)?);
-                    let inspected = inspect_stage(source, &staged, &journal.identity, cancel);
+                    let entry = StagedEntry::adjacent(&staged, &dir)?;
+                    let inspected = inspect_stage(source, &entry, &journal.identity, cancel);
                     if matches!(inspected, Ok(_) | Err(EngineError::Io(_)))
                         && recovery_parent(source, parent)?.is_none()
                     {

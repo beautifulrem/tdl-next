@@ -2,17 +2,17 @@
 
 use super::legacy::LegacyCleanup;
 use super::{
-    JOURNAL_PREFIX, Journal, Recovery, RemovalOutcome, acquire_lock, changed_parent,
+    JOURNAL_PREFIX, Journal, Recovery, RemovalOutcome, StagedEntry, acquire_lock, changed_parent,
     entry_metadata, private_entry, recovery_action, recovery_parent, restore_into, verified_parent,
 };
-use crate::services::file_identity::FileIdentity;
+use crate::services::file_identity::{FileIdentity, metadata};
 use crate::services::plan::fingerprint;
 use crate::services::up::{BatchMode, UploadOptions, UploadPreview, UploadRecovery, UploadSummary};
 use crate::{CancelToken, EngineError, EngineHandle};
 use std::path::{Path, PathBuf};
 use tdl_storage::{decode_path, encode_path};
 
-pub(super) fn can_restore(meta: &std::fs::Metadata) -> bool {
+pub(super) fn can_restore(meta: &cap_std::fs::Metadata) -> bool {
     cfg!(any(target_os = "linux", target_os = "macos"))
         || meta.is_file()
         || (cfg!(unix) && !meta.is_dir())
@@ -127,18 +127,15 @@ pub(in crate::services::up) fn prefix(
 // A failed or interrupted read cannot authorize either unlink or rollback.
 // Keep the private name and its journal for the next checked preview.
 pub(super) fn inspect_staged(
-    path: &Path,
-    meta: &std::fs::Metadata,
+    stage: &StagedEntry<'_>,
+    meta: &cap_std::fs::Metadata,
     identity: &FileIdentity,
     cancel: &CancelToken,
 ) -> Result<RemovalOutcome, EngineError> {
     if !can_restore(meta) {
-        return Err(changed_quarantine(path));
+        return Err(changed_quarantine(stage.path));
     }
-    let mut staged = FileIdentity::from_path(path, meta);
-    if meta.is_file() {
-        staged.fingerprint(path, Some(cancel), None)?;
-    }
+    let staged = stage.inspect(meta, Some(cancel))?;
     // Persist even a non-file replacement before returning it. Without a
     // marker the next preview cannot distinguish a rollback from a lost file.
     Ok(RemovalOutcome::Staged {
@@ -167,7 +164,7 @@ impl Journal {
         let moved = tokio::task::spawn_blocking(move || {
             if let Some(source) = source {
                 let dir = verified_parent(&source, parent)?;
-                let outcome = restore_into(&dir, &quarantine, &source)?;
+                let outcome = restore_into(&dir, &private_entry(&quarantine)?, &source)?;
                 return Ok(Some((quarantine, source, outcome)));
             }
             private_entry(&quarantine)?.remove().map(|()| None)
@@ -187,26 +184,26 @@ impl Journal {
     fn checked_action(
         &self,
         source: &Path,
-        quarantine: &Path,
+        stage: &StagedEntry<'_>,
         cancel: &CancelToken,
     ) -> Result<(Recovery, Option<cap_std::fs::Dir>), EngineError> {
         if cancel.is_cancelled() {
             return Err(EngineError::Canceled);
         }
-        if self.verified && entry_metadata(quarantine)?.is_none() {
+        if self.verified && stage.metadata()?.is_none() {
             return Ok((Recovery::PreviouslyRemoved, None));
         }
         if let Some(identity) = self.restoring {
             if self.verified {
-                return Err(changed_quarantine(quarantine));
+                return Err(changed_quarantine(stage.path));
             }
-            return self.inspect_restore(source, cancel, || {
-                restored_source(identity, source, quarantine, cancel)
+            return self.inspect_restore(source, cancel, |_| {
+                restored_source(identity, source, stage, cancel)
             });
         }
-        let action = recovery_action(source, quarantine, &self.identity, true, cancel)?;
+        let action = recovery_action(source, stage, &self.identity, true, cancel)?;
         if self.verified && action != Recovery::Quarantined {
-            return Err(changed_quarantine(quarantine));
+            return Err(changed_quarantine(stage.path));
         }
         let parent = match action {
             Recovery::Restore(_) => match recovery_parent(source, self.source_parent)? {
@@ -228,10 +225,10 @@ impl Journal {
 pub(super) fn restored_source(
     identity: FileIdentity,
     source: &Path,
-    quarantine: &Path,
+    stage: &StagedEntry<'_>,
     cancel: &CancelToken,
 ) -> Result<Recovery, EngineError> {
-    let staged = entry_metadata(quarantine)?;
+    let staged = stage.metadata()?;
     let unverified = || {
         EngineError::UnsafePath(format!(
             "cannot verify restoration of '{}', manual recovery required",
@@ -241,23 +238,20 @@ pub(super) fn restored_source(
     let Some(meta) = entry_metadata(source)? else {
         // The journal identifies the replacement even if the move never started.
         let meta = staged.ok_or_else(unverified)?;
-        let action = Recovery::replacement(source, quarantine, &meta, Some(cancel))?;
+        let action = Recovery::replacement(source, stage, &meta, Some(cancel))?;
         if action != Recovery::Restore(identity) {
-            return Err(changed_quarantine(quarantine));
+            return Err(changed_quarantine(stage.path));
         }
         return Ok(action);
     };
     // Neither a rename nor a no-follow link changes the entry's inode.
     // Never open a special file to verify either name.
-    let special = |path: &Path, meta: &std::fs::Metadata| {
-        cfg!(unix) && !meta.is_file() && identity == FileIdentity::from_path(path, meta)
-    };
     let restored = if meta.is_file() {
         // Fingerprinting verifies the open file. Its name can change during the read.
         identity.matches(source, &meta, Some(cancel))?
             && entry_metadata(source)?.is_some_and(|now| identity.same_file(source, &now))
     } else {
-        special(source, &meta)
+        cfg!(unix) && identity == FileIdentity::from_path(source, &meta)
     };
     if !restored {
         if staged.is_some() {
@@ -265,11 +259,10 @@ pub(super) fn restored_source(
         }
         return Err(unverified());
     }
-    if staged
-        .as_ref()
-        .is_some_and(|m| !identity.same_file(quarantine, m) && !special(quarantine, m))
+    if let Some(m) = &staged
+        && stage.identity(m)? != metadata(identity)
     {
-        return Err(changed_quarantine(quarantine));
+        return Err(changed_quarantine(stage.path));
     }
     Ok(Recovery::PreviouslyRestored {
         linked: staged.is_some(),
@@ -310,7 +303,8 @@ impl Entry {
     ) -> Result<Self, EngineError> {
         let (source, journal) = Journal::parse(&key, &raw)?;
         let quarantine = journal.checked_quarantine(&key, data_dir)?;
-        let (action, restore_dir) = journal.checked_action(&source, &quarantine, cancel)?;
+        let (action, restore_dir) =
+            journal.checked_action(&source, &private_entry(&quarantine)?, cancel)?;
         Ok(Self {
             key,
             source,
@@ -367,9 +361,10 @@ impl Entry {
     }
 
     fn finish(mut self, cancel: &CancelToken) -> Result<(Self, RemovalOutcome), EngineError> {
+        let stage = private_entry(&self.quarantine)?;
         let recheck = || {
             self.journal
-                .checked_action(&self.source, &self.quarantine, cancel)
+                .checked_action(&self.source, &stage, cancel)
                 .map(|(action, _)| action)
         };
         let current = recheck()?;
@@ -384,7 +379,7 @@ impl Entry {
             return Err(removal_changed(&self.source));
         }
         if let Some(parent) = &self.restore_dir {
-            let outcome = match restore_into(parent, &self.quarantine, &self.source) {
+            let outcome = match restore_into(parent, &stage, &self.source) {
                 // Some filesystems report a different error for an occupied name.
                 Err(_) if recheck()?.blocked() => RemovalOutcome::BlockedRestore,
                 other => other?,
@@ -394,7 +389,7 @@ impl Entry {
         let removed = self.removal();
         let result = current.apply(
             &self.source,
-            &private_entry(&self.quarantine)?,
+            &stage,
             &self.journal.identity,
             self.journal.source_parent,
             Some(cancel),
@@ -612,7 +607,7 @@ fn interrupted_link_restore_checks_the_symlink_itself() {
         .hard_link(entry.name(), &entry.dir, "source")
         .expect("link without following");
     assert_eq!(
-        restored_source(id, &source, &staged, &CancelToken::new()),
+        restored_source(id, &source, &entry, &CancelToken::new()),
         Ok(Recovery::PreviouslyRestored { linked: true })
     );
 }

@@ -4,7 +4,7 @@ pub(super) mod legacy;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use cap_std::fs::Dir;
+use cap_std::fs::{Dir, Metadata};
 use serde::{Deserialize, Serialize};
 use tdl_core::TransferId;
 #[cfg(windows)]
@@ -138,12 +138,12 @@ impl Journal {
         &self,
         source: &Path,
         cancel: &CancelToken,
-        verify: impl FnOnce() -> Result<Recovery, EngineError>,
+        verify: impl FnOnce(&Dir) -> Result<Recovery, EngineError>,
     ) -> Result<(Recovery, Option<Dir>), EngineError> {
         let Some(dir) = recovery_parent(source, self.source_parent)? else {
             return Ok((Recovery::BlockedParent, None));
         };
-        let verified = verify();
+        let verified = verify(&dir);
         if cancel.is_cancelled() {
             return Err(EngineError::Canceled);
         }
@@ -682,23 +682,19 @@ fn execute_removal(
             ));
         }
     }
-    let quarantine = stage.path;
-    let metadata = std::fs::symlink_metadata(quarantine)
-        .map_err(|e| EngineError::from_io_with_path(quarantine.display().to_string(), e));
     if let Some(cancel) = checked {
-        return checked::inspect_staged(quarantine, &metadata?, identity, cancel);
+        return checked::inspect_staged(stage, &stage.required_metadata()?, identity, cancel);
     }
     let remove = || {
-        let meta = metadata?;
-        if !meta.is_file() || !identity.matches(quarantine, &meta, None)? {
+        if !stage.matches(identity, &stage.required_metadata()?, None)? {
             return Ok(RemovalOutcome::Restored);
         }
         stage.remove_ordinary(identity)?;
         Ok(RemovalOutcome::Removed)
     };
-    let outcome = remove().map_err(|err| restore_after_error(&parent, source, quarantine, err))?;
+    let outcome = remove().map_err(|err| restore_after_error(&parent, source, stage, err))?;
     if outcome == RemovalOutcome::Restored {
-        restore_source(&parent, quarantine, source)?;
+        restore_source(&parent, stage, source)?;
     }
     Ok(outcome)
 }
@@ -706,15 +702,15 @@ fn execute_removal(
 fn restore_after_error(
     parent: &Dir,
     source: &Path,
-    quarantine: &Path,
+    stage: &StagedEntry<'_>,
     err: EngineError,
 ) -> EngineError {
-    match restore_source(parent, quarantine, source) {
+    match restore_source(parent, stage, source) {
         Ok(()) => err,
         Err(restore) => EngineError::Io(format!(
             "{err}; restoring '{}' from '{}' also failed: {restore}",
             source.display(),
-            quarantine.display()
+            stage.path.display()
         )),
     }
 }
@@ -725,9 +721,93 @@ struct StagedEntry<'a> {
     dir: Dir,
 }
 
-impl StagedEntry<'_> {
+impl<'a> StagedEntry<'a> {
+    // Legacy stages live beside the source and move with its directory.
+    fn adjacent(path: &'a Path, parent: &Dir) -> std::io::Result<Self> {
+        Ok(Self {
+            path,
+            dir: parent.try_clone()?,
+        })
+    }
+
     fn name(&self) -> &std::ffi::OsStr {
         self.path.file_name().expect("quarantine name")
+    }
+
+    fn metadata(&self) -> Result<Option<Metadata>, EngineError> {
+        optional_entry(self.path, self.dir.symlink_metadata(self.name()))
+    }
+
+    fn required_metadata(&self) -> Result<Metadata, EngineError> {
+        self.metadata()?
+            .ok_or_else(|| checked::changed_quarantine(self.path))
+    }
+
+    fn open(&self) -> Result<std::fs::File, EngineError> {
+        #[cfg(unix)]
+        let file = {
+            use rustix::fs::{Mode, OFlags, openat};
+            let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+            std::fs::File::from(
+                openat(&self.dir, self.name(), flags, Mode::empty())
+                    .map_err(std::io::Error::from)?,
+            )
+        };
+        #[cfg(windows)]
+        let file = {
+            use cap_std::fs::{OpenOptions, OpenOptionsExt as _};
+            let mut options = OpenOptions::new();
+            options
+                .read(true)
+                .custom_flags(winx::file::Flags::FILE_FLAG_OPEN_REPARSE_POINT.bits());
+            self.dir.open_with(self.name(), &options)?.into_std()
+        };
+        if !file.metadata()?.is_file() {
+            return Err(checked::changed_quarantine(self.path));
+        }
+        Ok(file)
+    }
+
+    fn identity(&self, _meta: &Metadata) -> Result<FileIdentity, EngineError> {
+        #[cfg(unix)]
+        return Ok(FileIdentity::from_entry(_meta));
+        #[cfg(windows)]
+        Ok(FileIdentity::from_open(FileIdentity::entry_file(
+            &self.dir,
+            self.name(),
+        )?)?)
+    }
+
+    fn inspect(
+        &self,
+        meta: &Metadata,
+        cancel: Option<&CancelToken>,
+    ) -> Result<FileIdentity, EngineError> {
+        let mut file = self.identity(meta)?;
+        if meta.is_file()
+            && let Some(token) = cancel
+        {
+            file.fingerprint_open(self.path, self.open()?, Some(token), None)?;
+        }
+        Ok(file)
+    }
+
+    fn same_file(&self, identity: &FileIdentity, meta: &Metadata) -> Result<bool, EngineError> {
+        #[cfg(unix)]
+        return Ok(identity.same_entry(meta));
+        #[cfg(windows)]
+        Ok(meta.is_file()
+            && identity.same_entry(&FileIdentity::entry_file(&self.dir, self.name())?)?)
+    }
+
+    fn matches(
+        &self,
+        identity: &FileIdentity,
+        meta: &Metadata,
+        cancel: Option<&CancelToken>,
+    ) -> Result<bool, EngineError> {
+        Ok(meta.is_file()
+            && identity.matches_with(self.path, self.identity(meta)?, cancel, || self.open())?)
     }
 
     #[cfg(unix)]
@@ -742,7 +822,7 @@ impl StagedEntry<'_> {
     fn remove_ordinary(&self, identity: &FileIdentity) -> Result<(), EngineError> {
         // A local staging directory inherits the source directory's ACL.
         // Bind deletion to the file we verified even if its name is reused.
-        let file = crate::disk::open_regular_file(self.path, "upload quarantine")?;
+        let file = self.open()?;
         if !identity.same_entry(&file)? {
             return Err(checked::changed_quarantine(self.path));
         }
@@ -756,7 +836,7 @@ impl StagedEntry<'_> {
         #[cfg(windows)]
         let result = match result {
             Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
-                let file = crate::disk::open_regular_file(self.path, "upload quarantine")?;
+                let file = self.open()?;
                 remove_windows_file(&file)
             }
             result => result,
@@ -767,7 +847,7 @@ impl StagedEntry<'_> {
 
 fn recovery_action(
     source: &Path,
-    quarantine: &Path,
+    stage: &StagedEntry<'_>,
     identity: &FileIdentity,
     checked: bool,
     cancel: &CancelToken,
@@ -775,26 +855,24 @@ fn recovery_action(
     // Both modes can cancel verification. Only a checked plan can approve
     // a replacement here, including a symlink or a truncated original.
     let approval = checked.then_some(cancel);
-    match entry_metadata(quarantine)? {
+    match stage.metadata()? {
         None => Recovery::source(source, identity, false, cancel),
-        Some(meta) if !meta.is_file() => Recovery::replacement(source, quarantine, &meta, approval),
-        Some(meta) if identity.matches(quarantine, &meta, Some(cancel))? => {
-            Ok(Recovery::Quarantined)
-        }
+        Some(meta) if !meta.is_file() => Recovery::replacement(source, stage, &meta, approval),
+        Some(meta) if stage.matches(identity, &meta, Some(cancel))? => Ok(Recovery::Quarantined),
         // A fallback reservation can outlive its source. Only offer to
         // restore an empty file if we can identify the truncated original.
         Some(meta) if meta.len() == 0 && identity.size > 0 && identity.sha256.is_some() => {
             match Recovery::source(source, identity, true, cancel)? {
                 Recovery::Source { matched: false, .. } if checked => {
-                    if !identity.same_file(quarantine, &meta) {
-                        return Err(checked::changed_quarantine(quarantine));
+                    if !stage.same_file(identity, &meta)? {
+                        return Err(checked::changed_quarantine(stage.path));
                     }
-                    Recovery::replacement(source, quarantine, &meta, approval)
+                    Recovery::replacement(source, stage, &meta, approval)
                 }
                 action => Ok(action),
             }
         }
-        Some(meta) => Recovery::replacement(source, quarantine, &meta, approval),
+        Some(meta) => Recovery::replacement(source, stage, &meta, approval),
     }
 }
 
@@ -832,8 +910,8 @@ impl Recovery {
 
     fn replacement(
         source: &Path,
-        quarantine: &Path,
-        meta: &std::fs::Metadata,
+        stage: &StagedEntry<'_>,
+        meta: &Metadata,
         checked: Option<&CancelToken>,
     ) -> Result<Self, EngineError> {
         // Ordinary journals never restore symlinks. Private staging can
@@ -845,20 +923,14 @@ impl Recovery {
         if !supported {
             return Err(EngineError::UnsafePath(format!(
                 "cannot restore '{}' to '{}', manual recovery required",
-                quarantine.display(),
+                stage.path.display(),
                 source.display()
             )));
         }
         if entry_metadata(source)?.is_some() {
             return Ok(Self::BlockedRestore);
         }
-        let mut replacement = FileIdentity::from_path(quarantine, meta);
-        if let Some(cancel) = checked
-            && meta.is_file()
-        {
-            replacement.fingerprint(quarantine, Some(cancel), None)?;
-        }
-        Ok(Self::Restore(replacement))
+        Ok(Self::Restore(stage.inspect(meta, checked)?))
     }
 
     fn source(
@@ -900,7 +972,7 @@ impl Recovery {
                 .map(|()| RemovalOutcome::Removed),
             Self::Restore(_) => {
                 let parent = verified_parent(source, expected_parent)?;
-                restore_into(&parent, stage.path, source)
+                restore_into(&parent, stage, source)
             }
             Self::BlockedRestore | Self::BlockedParent | Self::BlockedStage(_) => {
                 Err(self.conflict(source, stage.path))
@@ -961,50 +1033,55 @@ fn recover_ordinary(
         Some(_) => verified_parent(source, expected_parent)?,
         None => restore_parent(source)?,
     };
-    let restore = |path: &Path, mut file: FileIdentity| {
-        let meta = entry_metadata(path)?.ok_or_else(|| checked::changed_quarantine(path))?;
-        if meta.is_symlink() || FileIdentity::from_path(path, &meta) != file {
-            return Err(checked::changed_quarantine(path));
+    let restore = |stage: &StagedEntry<'_>, mut file: FileIdentity| {
+        let meta = stage.required_metadata()?;
+        if meta.is_symlink() || stage.identity(&meta)? != file {
+            return Err(checked::changed_quarantine(stage.path));
         }
         if identity.sha256.is_some() && checked::can_restore(&meta) {
             if meta.is_file() {
-                file.fingerprint(path, Some(cancel), None)?;
+                file.fingerprint_open(stage.path, stage.open()?, Some(cancel), None)?;
             }
-            return Ok(RemovalOutcome::PendingRestore(path.to_owned(), file));
+            return Ok(RemovalOutcome::PendingRestore(stage.path.to_owned(), file));
         }
-        restore_into(&parent, path, source)
+        restore_into(&parent, stage, source)
     };
-    let inspect = |path: &Path| {
+    let inspect = |stage: &StagedEntry<'_>| {
         if expected_parent.is_some() {
-            return recovery_action(source, path, identity, false, cancel);
+            return recovery_action(source, stage, identity, false, cancel);
         }
         // An extra link can identify a delivered file but cannot identify
         // its parent. Only unlink the verified stage, never touch the source.
-        if let Some(meta) = entry_metadata(path)?
-            && identity.same_file(path, &meta)
-            && identity.matches(path, &meta, Some(cancel))?
+        if let Some(meta) = stage.metadata()?
+            && stage.same_file(identity, &meta)?
+            && stage.matches(identity, &meta, Some(cancel))?
         {
             return Ok(Recovery::Quarantined);
         }
-        Err(EngineError::UnsafePath(unresolved_removal(source, path)))
+        Err(EngineError::UnsafePath(unresolved_removal(
+            source, stage.path,
+        )))
     };
     with_staging(&staged, private, |stage| {
-        if staged != recorded && entry_metadata(recorded)?.is_some() {
-            if entry_metadata(&staged)?.is_some() {
-                return Err(checked::changed_quarantine(recorded));
-            }
-            match inspect(recorded)? {
-                Recovery::Restore(file) => return restore(recorded, file),
-                Recovery::BlockedRestore => return Err(occupied_source(source, recorded)),
-                _ => rename_source(recorded, stage, &parent)?,
+        if staged != recorded {
+            let adjacent = StagedEntry::adjacent(recorded, &parent)?;
+            if adjacent.metadata()?.is_some() {
+                if stage.metadata()?.is_some() {
+                    return Err(checked::changed_quarantine(recorded));
+                }
+                match inspect(&adjacent)? {
+                    Recovery::Restore(file) => return restore(&adjacent, file),
+                    Recovery::BlockedRestore => return Err(occupied_source(source, recorded)),
+                    _ => rename_source(recorded, stage, &parent)?,
+                }
             }
         }
-        let action = inspect(&staged)?;
+        let action = inspect(stage)?;
         if cancel.is_cancelled() {
             return Err(EngineError::Canceled);
         }
         match action {
-            Recovery::Restore(file) => restore(&staged, file),
+            Recovery::Restore(file) => restore(stage, file),
             action => action.apply(source, stage, identity, expected_parent, None),
         }
     })
@@ -1174,7 +1251,7 @@ fn recovery_parent(
 
 fn restore_into(
     parent: &Dir,
-    quarantine: &Path,
+    stage: &StagedEntry<'_>,
     source: &Path,
 ) -> Result<RemovalOutcome, EngineError> {
     use std::io::ErrorKind;
@@ -1182,16 +1259,6 @@ fn restore_into(
     let name = source
         .file_name()
         .ok_or_else(|| checked::removal_changed(source))?;
-    // An adjacent legacy stage moves with its source directory. Resolve
-    // both names through that same handle even if the path is reused.
-    let stage = if quarantine.parent() == source.parent() {
-        StagedEntry {
-            path: quarantine,
-            dir: parent.try_clone()?,
-        }
-    } else {
-        private_entry(quarantine)?
-    };
     // The handle pins the move, but the receipt names the path. Check both
     // before moving and before acknowledging a successful restoration.
     let pinned = OsIdentity::directory(parent)?;
@@ -1217,7 +1284,7 @@ fn restore_into(
     // Directories still require a no-replace rename.
     let meta = stage.dir.symlink_metadata(stage.name())?;
     if meta.is_dir() || (!cfg!(unix) && !meta.is_file()) {
-        return Err(checked::changed_quarantine(quarantine));
+        return Err(checked::changed_quarantine(stage.path));
     }
     let outcome = finish(stage.dir.hard_link(stage.name(), parent, name))?;
     // The source is already visible. Report it even if the private alias
@@ -1230,8 +1297,8 @@ fn restore_into(
     Ok(outcome)
 }
 
-fn restore_source(parent: &Dir, quarantine: &Path, source: &Path) -> Result<(), EngineError> {
-    match restore_into(parent, quarantine, source)? {
+fn restore_source(parent: &Dir, stage: &StagedEntry<'_>, source: &Path) -> Result<(), EngineError> {
+    match restore_into(parent, stage, source)? {
         RemovalOutcome::Restored => Ok(()),
         RemovalOutcome::RestoredWithAlias(error) => Err(error),
         RemovalOutcome::BlockedRestore => Err(EngineError::InvalidInput(format!(
@@ -1243,7 +1310,11 @@ fn restore_source(parent: &Dir, quarantine: &Path, source: &Path) -> Result<(), 
 }
 
 pub(super) fn entry_metadata(path: &Path) -> Result<Option<std::fs::Metadata>, EngineError> {
-    match std::fs::symlink_metadata(path) {
+    optional_entry(path, std::fs::symlink_metadata(path))
+}
+
+fn optional_entry<T>(path: &Path, metadata: std::io::Result<T>) -> Result<Option<T>, EngineError> {
+    match metadata {
         Ok(meta) => Ok(Some(meta)),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(EngineError::from_io_with_path(
@@ -1337,7 +1408,7 @@ mod tests {
             assert_eq!(parent.metadata()?.mode() & 0o077, 0);
             rename_source(&source, stage, &restore_parent(&source)?)?;
             let action =
-                recovery_action(&source, &local, &file.identity, false, &CancelToken::new())?;
+                recovery_action(&source, stage, &file.identity, false, &CancelToken::new())?;
             std::fs::rename(parent, root.join("moved"))?;
             std::fs::create_dir(parent)?;
             std::fs::write(&local, b"keep")?;
@@ -1351,6 +1422,28 @@ mod tests {
                 .count(),
             0
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ordinary_rollback_restores_the_changed_source_from_the_open_stage() {
+        let dir = upload_dir();
+        let root = dir.path();
+        let source = root.join("source.bin");
+        let local = local_stage(&quarantine_path(root, TransferId::new()));
+        let parent = local.parent().expect("local directory");
+        std::fs::write(&source, b"sent").expect("original");
+        let file = discover(&source);
+        std::fs::write(&source, b"unsent change").expect("edit");
+        let outcome = with_staging(&local, root, |stage| {
+            std::fs::rename(parent, root.join("moved"))?;
+            std::fs::create_dir(parent)?;
+            std::fs::write(&local, b"unrelated")?;
+            execute_removal(&source, stage, &file.identity, parent_id(&source), None)
+        });
+        assert_eq!(outcome, Ok(RemovalOutcome::Restored));
+        assert_eq!(std::fs::read(&source).expect("restored"), b"unsent change");
+        assert_eq!(std::fs::read(&local).expect("replacement"), b"unrelated");
     }
 
     #[test]
@@ -1372,7 +1465,7 @@ mod tests {
         std::fs::write(&source, b"original").expect("write");
         let file = discover(&source);
         let token = CancelToken::new();
-        let action = recovery_action(&source, &quarantine, &file.identity, true, &token)
+        let action = recovery_action(&source, &stage(&quarantine), &file.identity, true, &token)
             .expect("checked cleanup");
         token.cancel();
         assert_eq!(
@@ -1388,9 +1481,14 @@ mod tests {
         assert_eq!(std::fs::read(&source).expect("restored"), b"original");
         assert!(!quarantine.exists());
         std::fs::rename(&source, &quarantine).expect("stage");
-        let meta = quarantine.metadata().expect("staged file");
+        let staged = stage(&quarantine);
         assert_eq!(
-            checked::inspect_staged(&quarantine, &meta, &file.identity, &token),
+            checked::inspect_staged(
+                &staged,
+                &staged.required_metadata().expect("file"),
+                &file.identity,
+                &token
+            ),
             Err(EngineError::Canceled)
         );
         assert_eq!(
@@ -1440,7 +1538,7 @@ mod tests {
                 .expect("check replacement")
                 .is_none()
         );
-        assert!(restore_into(&parent, &staged, &source).is_err());
+        assert!(restore_into(&parent, &stage(&staged), &source).is_err());
         assert!(!source.exists() && !renamed.join("input.bin").exists());
         assert_eq!(
             std::fs::read(&staged).expect("still staged"),
@@ -1448,7 +1546,7 @@ mod tests {
         );
         std::fs::remove_dir(&original).expect("remove empty replacement");
         std::fs::rename(&renamed, &original).expect("return directory");
-        restore_into(&parent, &staged, &source).expect("restore");
+        restore_into(&parent, &stage(&staged), &source).expect("restore");
         assert_eq!(std::fs::read(source).expect("read"), b"replacement");
     }
 
@@ -1465,15 +1563,21 @@ mod tests {
         let meta = staged.symlink_metadata().expect("link metadata");
         let token = CancelToken::new();
         let entry = FileIdentity::from_path(&staged, &meta);
-        let recover = || recovery_action(&source, &staged, &file.identity, true, &token);
+        let recover = || recovery_action(&source, &stage(&staged), &file.identity, true, &token);
+        let slot = stage(&staged);
         assert_eq!(
-            checked::inspect_staged(&staged, &meta, &file.identity, &token),
+            checked::inspect_staged(
+                &slot,
+                &slot.required_metadata().expect("link"),
+                &file.identity,
+                &token
+            ),
             Ok(RemovalOutcome::Staged {
                 restore: Some(entry)
             })
         );
         let parent = restore_parent(&source).expect("parent");
-        let outcome = restore_into(&parent, &staged, &source).expect("no-replace move");
+        let outcome = restore_into(&parent, &stage(&staged), &source).expect("no-replace move");
         assert_eq!(recover(), Ok(Recovery::BlockedRestore));
         assert_eq!(std::fs::read(&source).expect("occupied"), b"original");
         std::fs::rename(&source, root.join("moved")).expect("vacate");
@@ -1483,7 +1587,7 @@ mod tests {
             recover().expect("review interrupted move"),
             Recovery::Restore(entry)
         );
-        restore_into(&parent, &staged, &source).expect("restore the staged entry");
+        restore_into(&parent, &stage(&staged), &source).expect("restore the staged entry");
         assert_eq!(
             source.read_link().expect("restored link"),
             Path::new("missing")
@@ -1553,7 +1657,7 @@ mod tests {
             restore_after_error(
                 &parent,
                 &source,
-                &quarantine,
+                &stage(&quarantine),
                 EngineError::Io("read failed".into()),
             )
         };
@@ -1600,8 +1704,15 @@ mod tests {
         std::fs::write(&quarantine, b"").expect("placeholder");
         let file = discover(&source);
         let token = CancelToken::new();
-        let inspect =
-            || recovery_action(&file.canon_path, &quarantine, &file.identity, true, &token);
+        let inspect = || {
+            recovery_action(
+                &file.canon_path,
+                &stage(&quarantine),
+                &file.identity,
+                true,
+                &token,
+            )
+        };
         assert!(matches!(
             inspect(),
             Ok(Recovery::Source { matched: true, .. })
@@ -1687,14 +1798,8 @@ mod tests {
         }
         std::fs::remove_file(&source).expect("remove second name");
         assert!(original_entry());
-        let action = recovery_action(
-            &source,
-            &quarantine,
-            &file.identity,
-            false,
-            &CancelToken::new(),
-        )
-        .expect("verify");
+        let action = recovery_action(&source, &staged, &file.identity, false, &CancelToken::new())
+            .expect("verify");
         let original = dir.path().join("saved.bin");
         std::fs::rename(&quarantine, &original).expect("move verified file");
         std::fs::write(&quarantine, b"keep").expect("replacement");
@@ -1732,12 +1837,12 @@ mod tests {
         assert_eq!(path, staged);
         assert!(!source.exists());
         assert_eq!(
-            checked::restored_source(identity, &source, &path, &CancelToken::new()),
+            checked::restored_source(identity, &source, &stage(&path), &CancelToken::new()),
             Ok(Recovery::Restore(identity))
         );
         let parent = restore_parent(&source).expect("open parent");
         assert_eq!(
-            restore_into(&parent, &path, &source),
+            restore_into(&parent, &stage(&path), &source),
             Ok(RemovalOutcome::Restored)
         );
         assert_eq!(std::fs::read(source.join("child")).expect("child"), b"kept");
@@ -1759,7 +1864,7 @@ mod tests {
         std::fs::set_permissions(&staged, permissions).expect("set readonly");
         let parent = restore_parent(&source).expect("parent");
         assert_eq!(
-            restore_into(&parent, &staged, &source).expect("restore"),
+            restore_into(&parent, &stage(&staged), &source).expect("restore"),
             RemovalOutcome::Restored
         );
         assert!(!staged.exists());

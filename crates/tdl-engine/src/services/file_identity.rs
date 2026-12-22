@@ -1,3 +1,4 @@
+use std::fs::File;
 use std::io::Read as _;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
@@ -46,6 +47,11 @@ pub(super) struct FileIdentity {
     pub(super) sha256: Option<[u8; 32]>,
 }
 
+pub(super) fn metadata(mut id: FileIdentity) -> FileIdentity {
+    id.sha256 = None;
+    id
+}
+
 impl FileIdentity {
     pub(super) fn from_path(_path: &Path, meta: &std::fs::Metadata) -> Self {
         #[cfg(unix)]
@@ -59,14 +65,52 @@ impl FileIdentity {
             .map(OsIdentity::from_handle);
         #[cfg(not(any(unix, windows)))]
         let os = None;
-        let (mtime_secs, mtime_subsec_nanos) = modified_parts(meta);
+        Self::from_parts(os, meta.len(), meta.modified())
+    }
+
+    fn from_parts(
+        os: Option<OsIdentity>,
+        size: u64,
+        modified: std::io::Result<std::time::SystemTime>,
+    ) -> Self {
+        let mtime = modified
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .unwrap_or_default();
         Self {
             os,
-            size: meta.len(),
-            mtime_secs,
-            mtime_subsec_nanos,
+            size,
+            mtime_secs: mtime.as_secs() as i64,
+            mtime_subsec_nanos: mtime.subsec_nanos(),
             sha256: None,
         }
+    }
+
+    #[cfg(unix)]
+    pub(super) fn from_entry(meta: &cap_std::fs::Metadata) -> Self {
+        use cap_std::fs::MetadataExt as _;
+        let os = OsIdentity::Pair((meta.dev(), meta.ino()));
+        Self::from_parts(Some(os), meta.len(), meta.modified().map(|t| t.into_std()))
+    }
+
+    #[cfg(windows)]
+    pub(super) fn from_open(file: File) -> std::io::Result<Self> {
+        let meta = file.metadata()?;
+        let os = OsIdentity::from_handle(same_file::Handle::from_file(file)?);
+        Ok(Self::from_parts(Some(os), meta.len(), meta.modified()))
+    }
+
+    #[cfg(windows)]
+    pub(super) fn entry_file(
+        dir: &cap_std::fs::Dir,
+        name: &std::ffi::OsStr,
+    ) -> std::io::Result<File> {
+        use cap_std::fs::{OpenOptions, OpenOptionsExt as _};
+        let mut options = OpenOptions::new();
+        options
+            .access_mode(0)
+            .custom_flags(winx::file::Flags::FILE_FLAG_OPEN_REPARSE_POINT.bits());
+        Ok(dir.open_with(name, &options)?.into_std())
     }
 
     pub(super) fn same_file(&self, path: &Path, meta: &std::fs::Metadata) -> bool {
@@ -91,15 +135,10 @@ impl FileIdentity {
         }
         #[cfg(windows)]
         {
-            use cap_std::fs::{OpenOptions, OpenOptionsExt as _};
             if !meta.is_file() {
                 return Ok(false);
             }
-            let mut options = OpenOptions::new();
-            options
-                .access_mode(0)
-                .custom_flags(winx::file::Flags::FILE_FLAG_OPEN_REPARSE_POINT.bits());
-            let file = dir.open_with(name, &options)?.into_std();
+            let file = Self::entry_file(dir, name)?;
             let info = winx::winapi_util::file::information(&file)?;
             Ok(info.number_of_links() == 1 && self.same_entry(&file)?)
         }
@@ -135,12 +174,22 @@ impl FileIdentity {
         cancel: Option<&CancelToken>,
         part_size: Option<i32>,
     ) -> Result<Option<UploadChecks>, EngineError> {
+        let file = crate::disk::open_regular_file(path, "upload input")?;
+        self.fingerprint_open(path, file, cancel, part_size)
+    }
+
+    pub(super) fn fingerprint_open(
+        &mut self,
+        path: &Path,
+        mut f: File,
+        cancel: Option<&CancelToken>,
+        part_size: Option<i32>,
+    ) -> Result<Option<UploadChecks>, EngineError> {
         let mut checks = part_size.map(|part_size| UploadChecks {
             size: self.size,
             part_size,
             hashes: Vec::new(),
         });
-        let mut f = crate::disk::open_regular_file(path, "upload input")?;
         let mut h = Sha256::new();
         let mut buf = vec![0_u8; part_size.unwrap_or(128 * 1024) as usize];
         let mut remaining = self.size;
@@ -165,13 +214,11 @@ impl FileIdentity {
             }
             remaining -= n as u64;
         }
-        let meta = f.metadata()?;
-        if Self::from_path(path, &meta)
-            != (Self {
-                sha256: None,
-                ..*self
-            })
-        {
+        #[cfg(unix)]
+        let current = Self::from_path(path, &f.metadata()?);
+        #[cfg(windows)]
+        let current = Self::from_open(f)?;
+        if current != metadata(*self) {
             return Err(changed());
         }
         self.sha256 = Some(h.finalize().into());
@@ -186,36 +233,33 @@ impl FileIdentity {
         meta: &std::fs::Metadata,
         cancel: Option<&CancelToken>,
     ) -> Result<bool, EngineError> {
+        self.matches_with(path, Self::from_path(path, meta), cancel, || {
+            crate::disk::open_regular_file(path, "upload input")
+        })
+    }
+
+    pub(super) fn matches_with(
+        &self,
+        path: &Path,
+        mut current: Self,
+        cancel: Option<&CancelToken>,
+        open: impl FnOnce() -> Result<File, EngineError>,
+    ) -> Result<bool, EngineError> {
         if self.sha256.is_none() {
             return Ok(false);
         }
-        let mut current = Self::from_path(path, meta);
         if self.os.is_some() && current.os.is_none() {
             return Err(EngineError::Io(format!(
                 "cannot verify upload file identity at '{}'",
                 path.display()
             )));
         }
-        if current
-            != (Self {
-                sha256: None,
-                ..*self
-            })
-        {
+        if current != metadata(*self) {
             return Ok(false);
         }
-        current.fingerprint(path, cancel, None)?;
+        current.fingerprint_open(path, open()?, cancel, None)?;
         Ok(self == &current)
     }
-}
-
-fn modified_parts(meta: &std::fs::Metadata) -> (i64, u32) {
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .unwrap_or_default();
-    (mtime.as_secs() as i64, mtime.subsec_nanos())
 }
 
 #[cfg(test)]

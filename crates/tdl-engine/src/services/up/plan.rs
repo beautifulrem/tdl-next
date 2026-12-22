@@ -11,7 +11,7 @@ use tdl_protocol::{PeerRefData, encode_hex_lower};
 
 use super::{PreparedUploadItem, UploadBatchCtx};
 use crate::scheduler::select_upload_part_size;
-use crate::services::file_identity::{FileIdentity, OsIdentity};
+use crate::services::file_identity::{FileIdentity, OsIdentity, metadata};
 use crate::services::plan::fingerprint;
 use crate::services::{MAX_GROUP_SIZE, peer_kind_tag, verify_delivery};
 use crate::transfer_lock::{ItemLock, ItemLockMode, acquire_item_lock, transfer_lock_path};
@@ -415,11 +415,6 @@ fn album_layouts(
         }
     }
     Ok(layouts)
-}
-
-fn metadata(mut id: FileIdentity) -> FileIdentity {
-    id.sha256 = None;
-    id
 }
 
 fn album_receipt(raw: &str, scope: &str) -> Option<UploadIdemRecord> {
