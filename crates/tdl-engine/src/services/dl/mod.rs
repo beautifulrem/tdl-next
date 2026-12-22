@@ -303,7 +303,12 @@ async fn execute_download_plan(
     // worker was collected or while the remaining workers were draining.
     let keep_published = summary.receipt.is_some() || summary.plan_error.is_some();
     if let Some(source) = summary.plan_error.take().or(batch.err()) {
-        if keep_published && !summary.completed.is_empty() {
+        // Preserve the ordinary receipt when a signal interrupts sync after rename.
+        let pending = summary
+            .completed
+            .iter()
+            .any(|file| file.sync_error.is_some());
+        if pending || (keep_published && !summary.completed.is_empty()) {
             return Err(EngineError::PartialDownload {
                 source: Box::new(source),
                 summary: Box::new(summary),
