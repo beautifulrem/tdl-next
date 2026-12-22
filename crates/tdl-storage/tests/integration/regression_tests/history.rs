@@ -250,7 +250,33 @@ async fn checked_staging_survives_stream_finalization() {
         .query_row("SELECT staging_path FROM tasks", [], |row| row.get(0))
         .expect("staging path");
     assert!(raw.starts_with('\0'));
-    assert_eq!(store.get_task(task.id).await.expect("read"), Some(*task));
+    assert_eq!(
+        store.get_task(task.id).await.expect("read").as_ref(),
+        Some(task.as_ref())
+    );
+    store
+        .update_task_state(task.id, TransferState::Failed, None, None, 200)
+        .await
+        .expect("interrupted publication");
+    // Older restart code cancels a mapped retry before starting a fresh task.
+    // Only a plan-aware transition releases the policy before changing state.
+    for state in ["running", "completed", "canceled"] {
+        let err = db
+            .execute("UPDATE tasks SET state = ?1", [state])
+            .expect_err("unapproved transition");
+        assert!(err.to_string().contains("--expect-plan"), "{state}: {err}");
+    }
+    store
+        .update_task_state_via(
+            task.id,
+            &[TransferState::Queued],
+            TransferState::Canceled,
+            None,
+            None,
+            300,
+        )
+        .await
+        .expect("explicit cancellation");
     store.shutdown().await.expect("shutdown");
 }
 

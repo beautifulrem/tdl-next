@@ -218,9 +218,6 @@ fn finish_run_duration(
     Ok(end.saturating_sub(start).max(0))
 }
 
-// Older clients ignore an unfamiliar rewrite policy and overwrite it after
-// claiming the task. Their startup reconciliation can also certify a visible
-// destination without retrying a failed sync. Both paths must honor the guard.
 fn guard_download_claim(
     tx: &Connection,
     key: &str,
@@ -229,18 +226,6 @@ fn guard_download_claim(
 ) -> Result<bool, StorageError> {
     let required = TaskClaimSpec::CHECKED_DOWNLOAD;
     let checked = policy == Some(required);
-    if checked {
-        tx.execute_batch(&format!(
-            "CREATE TRIGGER IF NOT EXISTS require_download_plan
-             BEFORE UPDATE OF state ON tasks
-             WHEN NEW.kind = 'download'
-               AND (NEW.state = 'completed' OR
-                    (NEW.state = 'running' AND OLD.state IN ('paused', 'failed', 'queued')))
-               AND EXISTS (SELECT 1 FROM app_metadata
-                           WHERE key = 'download_rewrite:' || OLD.id AND value_json = '{required}')
-             BEGIN SELECT RAISE(ABORT, 'Resume with tdln dl --expect-plan FILE'); END;"
-        ))?;
-    }
     // Only a fresh preflight or an explicit restart can lift the guard. The
     // replacement policy is saved below in the same transaction as the claim.
     if checked || restart {
@@ -355,7 +340,7 @@ pub(crate) fn transition_task(
         task.last_error = None;
     }
 
-    // Release the plan guard in this transaction before writing Completed.
+    // Release the plan guard in this transaction before completing or canceling.
     // A failed transition rolls the deletion back along with the task state.
     if task.kind == TransferKind::Download && task.state.is_terminal() {
         crate::chunk_checks::clear(tx, task.id)?;
