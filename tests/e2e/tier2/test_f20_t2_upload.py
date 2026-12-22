@@ -672,33 +672,35 @@ def test_confirmed_hard_link_album_leaves_fresh_files_eligible(
         assert result["skipped_idempotent"] == 11 and len(cluster.state.sent_media) == 3
 
 
-@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("legacy, copies", [(False, 1), (True, 1), (True, 9)])
 def test_other_destination_cannot_block_a_retry_with_hard_links(
-    runner: TdlRunner, legacy: bool
+    runner: TdlRunner, legacy: bool, copies: int
 ) -> None:
     with authenticated_cluster(runner) as (cluster, env):
         _, _, _, held = _interrupt_album(runner, env, "album")
-        first, _ = write_media_file(held.with_name("c.bin"), 4096, seed=46)
-        second, _ = write_media_file(held.with_name("e.bin"), 4096, seed=47)
-        runner.run(
-            ["up", "-p", str(first), "-p", str(second), "--group", "-c", "testchannel"],
-            env=env,
-            check=True,
-        )
+        other = ["up", "--group", "-c", "testchannel", "--json"]
+        for i in range(4):
+            source, _ = write_media_file(held.with_name(f"f{i}.bin"), 4096, seed=46 + i)
+            other.extend(["-p", str(source)])
+            for j in range(copies):
+                os.link(source, held.with_name(f"z{i}-{j}.bin"))
+        runner.run(other, env=env, check=True)
         if legacy:
             with closing(sqlite3.connect(tdln_db(runner.sandbox))) as db:
                 db.execute(
-                    "UPDATE app_metadata SET value_json = json_remove(value_json, '$.album_scope') "
+                    "UPDATE app_metadata SET value_json = "
+                    "json_remove(value_json, '$.album_scope', '$.member_ids') "
                     "WHERE key GLOB 'upload_idem:*'"
                 )
                 db.commit()
-        os.link(first, held.with_name("z.bin"))
         args = ["up", "-p", "album", "--group", "--json"]
         preview = runner.run([*args, "--dry-run", "--plan"], env=env, check=True)
-        assert preview.json()["dry_run_count"] == 3
+        count = 4 * (1 + copies)
+        assert preview.json()["dry_run_count"] == count
         result = runner.run(args, env=env, check=True).json()
-        assert len(result["uploaded"]) == 3 and result["skipped_idempotent"] == 1
-        assert len(cluster.state.sent_media) == 3 and held.exists()
+        assert len(result["uploaded"]) == count and result["skipped_idempotent"] == 1
+        assert runner.run(other, env=env, check=True).json()["skipped_idempotent"] == 4
+        assert len(cluster.state.sent_media) == 2 + (count + 9) // 10 and held.exists()
 
 
 @pytest.mark.parametrize("restart", [False, True])

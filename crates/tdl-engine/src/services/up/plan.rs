@@ -391,32 +391,55 @@ fn ambiguous_album(mode: BatchMode) -> EngineError {
     )
 }
 
-// Hard links have the same identity but distinct receipt keys. Check the
-// possible names against this upload before treating a receipt as ambiguous.
-fn album_layouts(
-    indices: Vec<usize>,
-    aliases: &HashMap<usize, Vec<usize>>,
-    mode: BatchMode,
-) -> Result<Vec<Vec<usize>>, EngineError> {
-    let mut layouts = vec![indices];
-    for pos in 0..layouts[0].len() {
-        let Some(names) = aliases.get(&layouts[0][pos]) else {
+// Old receipts do not name their destination. Check the complete key before
+// treating hard links as a conflict. Walk one ordered layout at a time so
+// unrelated receipts never allocate the product of all possible aliases.
+async fn album_layout(
+    ctx: &UploadBatchCtx<'_>,
+    key: &str,
+    choices: &[&[usize]],
+    items: &[&PreparedUploadItem],
+    cancel: &CancelToken,
+) -> Result<Option<(Vec<usize>, bool)>, EngineError> {
+    if choices.iter().all(|names| names.len() == 1) {
+        return Ok(Some((
+            choices.iter().map(|names| names[0]).collect(),
+            false,
+        )));
+    }
+    // Upload discovery sorts the paths before forming an album. A single
+    // input cannot occupy two slots, even if several members share an inode.
+    let mut next = vec![0; choices.len()];
+    let mut layout = Vec::<usize>::with_capacity(choices.len());
+    loop {
+        tokio::task::coop::consume_budget().await;
+        if cancel.is_cancelled() {
+            return Err(EngineError::Canceled);
+        }
+        let pos = layout.len();
+        let Some(&i) = choices[pos].get(next[pos]) else {
+            next[pos] = 0;
+            if layout.pop().is_none() {
+                return Ok(None);
+            }
             continue;
         };
-        let count = layouts.len();
-        // Bound the work even when every input has multiple hard links.
-        if count.saturating_mul(names.len() + 1) > 1 << MAX_GROUP_SIZE {
-            return Err(ambiguous_album(mode));
+        next[pos] += 1;
+        if layout
+            .last()
+            .is_some_and(|&prev| items[prev].file.path >= items[i].file.path)
+        {
+            continue;
         }
-        for &name in names {
-            for i in 0..count {
-                let mut alternative = layouts[i].clone();
-                alternative[pos] = name;
-                layouts.push(alternative);
+        layout.push(i);
+        if layout.len() == choices.len() {
+            let batch: Vec<_> = layout.iter().map(|&index| items[index].clone()).collect();
+            if ctx.idem_key(&batch) == key || legacy_key(ctx, &batch).as_deref() == Some(key) {
+                return Ok(Some((layout, true)));
             }
+            layout.pop();
         }
     }
-    Ok(layouts)
 }
 
 fn album_receipt(raw: &str, scope: &str) -> Option<UploadIdemRecord> {
@@ -444,13 +467,13 @@ impl UploadIdemRecord {
         ctx: &UploadBatchCtx<'_>,
         key: &str,
         items: &[&PreparedUploadItem],
-        index: &HashMap<FileIdentity, usize>,
+        index: &HashMap<FileIdentity, Vec<usize>>,
     ) -> Option<Vec<String>> {
         let start = self
             .source_identities
             .iter()
             .enumerate()
-            .find_map(|(pos, &id)| index.get(&metadata(id))?.checked_sub(pos))?;
+            .find_map(|(pos, &id)| index.get(&metadata(id))?.first()?.checked_sub(pos))?;
         let mut batch = Vec::new();
         for (i, &id) in self.source_identities.iter().enumerate() {
             let mut item = (*items.get(start + i)?).clone();
@@ -521,7 +544,7 @@ impl UploadIdemRecord {
 
 #[derive(Default)]
 struct AlbumCandidates {
-    layouts: Vec<(Vec<usize>, bool)>,
+    layouts: BTreeSet<(Vec<usize>, bool)>,
     members: HashMap<FileIdentity, Arc<HashSet<String>>>,
 }
 
@@ -534,13 +557,12 @@ async fn album_candidates(
     unreserved: usize,
     cancel: &CancelToken,
 ) -> Result<AlbumCandidates, EngineError> {
-    let mut index = HashMap::new();
-    let mut aliases: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut index: HashMap<_, Vec<usize>> = HashMap::new();
     for (i, item) in items.iter().enumerate() {
         index
             .entry(metadata(item.file.identity))
-            .and_modify(|&mut first| aliases.entry(first).or_default().push(i))
-            .or_insert(i);
+            .or_default()
+            .push(i);
     }
     // An alias may name a reserved file as well as a fresh one. Expand only
     // receipts that could explain at least one still-unclaimed input.
@@ -570,15 +592,15 @@ async fn album_candidates(
         return Err(EngineError::Canceled);
     }
     let mut result = AlbumCandidates::default();
-    let mut groups = BTreeSet::new();
     for (key, record) in candidates {
-        if let Some(indices) = record
+        if let Some(choices) = record
             .source_identities
             .iter()
-            .map(|&id| index.get(&metadata(id)).copied())
+            .map(|&id| index.get(&metadata(id)).map(Vec::as_slice))
             .collect::<Option<Vec<_>>>()
+            && let Some(layout) = album_layout(ctx, &key, &choices, items, cancel).await?
         {
-            groups.insert(indices);
+            result.layouts.insert(layout);
         }
         let ids = match record.member_ids {
             Some(ids) if record.album_scope.is_some() => Some(ids),
@@ -591,13 +613,6 @@ async fn album_candidates(
             let members = result.members.entry(metadata(identity)).or_default();
             Arc::make_mut(members).insert(id);
         }
-    }
-    for indices in groups {
-        let layouts = album_layouts(indices, &aliases, ctx.mode)?;
-        let ambiguous = layouts.len() > 1;
-        result
-            .layouts
-            .extend(layouts.into_iter().map(|paths| (paths, ambiguous)));
     }
     Ok(result)
 }
