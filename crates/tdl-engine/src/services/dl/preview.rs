@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use tdl_core::{TransferId, TransferTask};
@@ -181,7 +182,10 @@ impl ReviewedDestination {
         let meta = saved.metadata()?;
         let actual = if meta.is_file() {
             let (dir, name) = saved.entry();
-            fingerprint(FileIdentity::from_entry(dir, name.as_os_str(), &meta)?)
+            destination_id(
+                FileIdentity::from_entry(dir, name.as_os_str(), &meta)?,
+                meta.modified().map(|t| t.into_std()),
+            )
         } else {
             "not a regular file".into()
         };
@@ -202,9 +206,21 @@ impl ReviewedDestination {
     }
 }
 
+fn destination_id(identity: FileIdentity, modified: std::io::Result<SystemTime>) -> String {
+    // Upload receipts historically clamp pre-epoch times to zero. Distinguish
+    // those times in download plans without changing existing receipt keys.
+    match modified.unwrap_or(UNIX_EPOCH).duration_since(UNIX_EPOCH) {
+        Ok(_) => fingerprint(identity),
+        Err(before) => fingerprint((identity, before.duration())),
+    }
+}
+
 fn destination_state(path: &Path) -> Result<Option<String>, EngineError> {
     match std::fs::symlink_metadata(path) {
-        Ok(meta) => Ok(Some(fingerprint(FileIdentity::from_path(path, &meta)))),
+        Ok(meta) => Ok(Some(destination_id(
+            FileIdentity::from_path(path, &meta),
+            meta.modified(),
+        ))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(EngineError::from_io_with_path(
             path.display().to_string(),

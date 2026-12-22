@@ -607,7 +607,8 @@ def test_checked_overwrite_only_replaces_the_reviewed_file(
     original = out / "file.bin"
     target = out / ("file.png" if rewrite else "file.bin")
     if existing:
-        original.write_bytes(b"reviewed")
+        original.write_bytes(b"previously")
+        os.utime(original, (-2, -2))
     args = [
         "dl",
         "-u",
@@ -638,6 +639,8 @@ def test_checked_overwrite_only_replaces_the_reviewed_file(
         proc = runner.spawn([*args, "--expect-plan", str(plan)], env=env)
         assert wait_for_cluster_rpc(cluster, "upload.getFile")
         target.write_bytes(b"unreviewed")
+        # Even a same-length edit before the Unix epoch invalidates approval.
+        os.utime(target, (-1, -1))
         result = runner.collect(proc).assert_exit(1)
         error = json.loads(result.stderr.splitlines()[-1])
         assert error["code"] == "plan_changed" and error["phase"] == "execution"
