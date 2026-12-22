@@ -28,7 +28,16 @@ async fn verify_download_paths(paths: &StagingPaths, overwrite: bool) -> Result<
         paths_check.reverify()?;
         let path = paths_check.final_path.as_path();
         if let Some(reviewed) = &paths_check.reviewed {
-            return reviewed.verify_path(path);
+            reviewed.verify_path(path)?;
+            // Reject an unusable directory before claiming a protected task
+            // or changing an existing partial. Verification retries sync the
+            // published name themselves and temporary clones need no flush.
+            if !paths_check.temporary && reviewed.verify_task_id.is_none() {
+                tdl_storage::sync_publication(path).map_err(|err| {
+                    EngineError::from_io_with_path(path.display().to_string(), err)
+                })?;
+            }
+            return Ok(());
         }
         if !overwrite && path.exists() {
             return Err(paths_check.overwrite_disabled());

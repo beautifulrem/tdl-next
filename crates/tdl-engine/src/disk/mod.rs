@@ -113,16 +113,7 @@ impl StagingPaths {
         if self.reviewed.is_none() {
             self.part_path.create_parent_dirs_checked()?;
         }
-        self.part_path.reverify()?;
-        // Only a checked plan requires directory sync before fetching media.
-        let Some(path) = self
-            .persistent_destination()
-            .filter(|_| self.reviewed.is_some())
-        else {
-            return Ok(());
-        };
-        tdl_storage::sync_publication(path)
-            .map_err(|err| EngineError::from_io_with_path(path.display().to_string(), err))
+        self.part_path.reverify().map_err(Into::into)
     }
 
     fn persistent_destination(&self) -> Option<&Path> {

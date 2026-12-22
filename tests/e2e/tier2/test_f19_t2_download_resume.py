@@ -143,6 +143,8 @@ def test_checked_download_requires_directory_sync_before_fetching(
             root.chmod(0o700)
         assert "upload.getFile" not in cluster.state.rpc_names
         assert not any(p.is_file() for p in root.rglob("*"))
+        with closing(sqlite3.connect(tdln_db(sandbox))) as db:
+            assert not db.execute("SELECT 1 FROM tasks WHERE kind='download'").fetchone()
         (item,) = runner.run(checked, env=env, check=True).json()["completed"]
         assert sha256_file(Path(item["destination"])) == digest
         with closing(sqlite3.connect(tdln_db(sandbox))) as db:
