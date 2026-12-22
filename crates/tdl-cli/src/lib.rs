@@ -124,7 +124,10 @@ where
         }
     };
     // After the result and any `error:` line, so the notice never splits them.
-    if let Some(notice) = notice {
+    // A shutdown error can take precedence over a signal in the exit code.
+    if let Some(notice) = notice
+        && cancel::interrupted_signal(&sig_num).is_none()
+    {
         notice.finish(code).await;
     }
     code
