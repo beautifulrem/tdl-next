@@ -345,15 +345,7 @@ impl EngineHandle {
             .task_id
             .ok_or_else(|| EngineError::InvalidInput("missing resume task id".into()))?;
         let rewrite = self.inner.kernel.resume_rewrite(id).await?;
-        if let Some(task) = self.get_task(id).await?
-            && let Some(file) = self
-                .inner
-                .kernel
-                .retry_publication(task, &req, &cancel)
-                .await?
-        {
-            return Ok(file);
-        }
+        self.ensure_current_session().await?;
         req.restart = false;
         req.overwrite = false;
         let batch = rewrite.then(crate::services::dl::BatchDestinations::default);
@@ -379,12 +371,12 @@ impl EngineHandle {
         let create_base_dir = req.create_base_dir;
         // A restart discards progress, but an interrupted legacy download
         // can still own a partial under its old <filename>.part name.
-        let stored_staging = self
+        let stored = self
             .storage()
             .get_task(task_id)
             .await?
-            .filter(|task| !task.state.is_terminal())
-            .and_then(|task| task.staging_path);
+            .filter(|task| !task.state.is_terminal());
+        let stored_staging = stored.as_ref().and_then(|task| task.staging_path.clone());
         let (mut resolved_paths, has_part) = tokio::task::spawn_blocking(move || {
             let paths = crate::disk::resolve_download_paths_for_resume(
                 &base_dir,
@@ -408,10 +400,11 @@ impl EngineHandle {
         .map_err(|e| EngineError::Io(format!("resolve download paths task panicked: {e}")))??;
         let paths_for_reg = resolved_paths.clone();
         let pause_on_cancel = req.pause_on_cancel;
-        let (rewrite_engine, temporary) = match target {
-            DownloadTarget::File(rewrite) => (rewrite.map(|batch| (self, batch)), false),
+        let (rewrite, temporary) = match target {
+            DownloadTarget::File(rewrite) => (rewrite, false),
             DownloadTarget::CloneStage => (None, true),
         };
+        let kernel = &self.inner.kernel;
         self.run_tracked_task(
             task_id,
             req.namespace.clone(),
@@ -431,13 +424,19 @@ impl EngineHandle {
                 // Reserving a legacy partial can replace the entire path pair.
                 resolved_paths.reviewed = reviewed;
                 resolved_paths.temporary = temporary;
-                self.inner
-                    .kernel
+                if let Some(task) = stored
+                    && let Some(file) = kernel
+                        .retry_publication(task, &req, &resolved_paths, rewrite, &ctrl.cancel)
+                        .await?
+                {
+                    return Ok(file);
+                }
+                kernel
                     .execute_download(
                         req,
                         task_id,
                         resolved_paths,
-                        rewrite_engine,
+                        rewrite.map(|batch| (self, batch)),
                         ctrl,
                         claim_tracker,
                     )

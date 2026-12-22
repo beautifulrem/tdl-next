@@ -7,7 +7,7 @@ use crate::disk::StagingPaths;
 use crate::engine::{ClaimTracker, EngineHandle, TaskControl};
 use crate::error::EngineError;
 use crate::events::EngineEvent;
-use crate::services::dl::BatchDestinations;
+use crate::services::dl::{BatchDestinations, matches_retry};
 use std::path::Path;
 use std::sync::Arc;
 use tdl_core::{ChunkBitmap, TransferId, TransferKind, TransferState, TransferTask};
@@ -83,17 +83,35 @@ impl TransferKernel {
         &self,
         task: TransferTask,
         req: &KernelDownloadRequest,
+        paths: &StagingPaths,
+        rewrite: Option<&BatchDestinations>,
         cancel: &crate::CancelToken,
     ) -> Result<Option<KernelDownloadResult>, EngineError> {
         let id = task.id;
-        let destination = req.base_dir.join(&req.relative_path);
-        if !task.bitmap.is_complete()
-            || task.destination.as_ref() != Some(&destination)
-            || task.media.as_ref() != Some(&req.media)
+        let planned = paths.final_path.as_path();
+        if req.restart
+            || paths.temporary
+            || paths.reviewed.is_some()
+            || !task.bitmap.is_complete()
+            || task.namespace != req.namespace
+            || req
+                .media
+                .size
+                .is_some_and(|n| n != task.bitmap.total_size())
+            || !matches_retry(&task, &req.media, planned, rewrite.is_some())
         {
             return Ok(None);
         }
+        let Some(destination) = task.destination.clone() else {
+            return Ok(None);
+        };
         let _lock = crate::disk::acquire_destination_lock(&destination, cancel).await?;
+        // A checked download cannot be adopted by an ordinary retry.
+        let was_rewritten = self.resume_rewrite(id).await?;
+        if destination != planned && !was_rewritten {
+            return Ok(None);
+        }
+        verify_download_paths(paths, true).await?;
         let total_bytes = task.bitmap.total_size();
         let from = task.state;
         let now = tdl_core::now_unix_ms();
@@ -102,6 +120,12 @@ impl TransferKernel {
             return Ok(None);
         }
         self.emit_state_changed(id, from, TransferState::Completed, None, now);
+        if let Some(batch) = rewrite {
+            crate::services::dl::check_unique_destination(
+                &mut batch.lock().unwrap_or_else(|p| p.into_inner()),
+                &destination,
+            )?;
+        }
         Ok(Some(KernelDownloadResult {
             task_id: id,
             destination,

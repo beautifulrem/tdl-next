@@ -12,7 +12,7 @@ use batch::run_download_batch;
 use serde_json::{Value, json};
 use tdl_core::{
     CompiledTemplate, FileTemplateContext, MediaDescriptor, Namespace, SafePath, TemplateRenderer,
-    TransferId,
+    TransferId, TransferTask,
 };
 use tdl_protocol::PeerIdKind;
 
@@ -575,6 +575,21 @@ pub(crate) type BatchDestinations = Arc<std::sync::Mutex<BTreeSet<PathBuf>>>;
 pub(crate) enum DownloadTarget<'a> {
     File(Option<&'a BatchDestinations>),
     CloneStage,
+}
+
+// A file reference or DC can change between attempts. Match the selected
+// rendition and the original name, including an extension sniffed on disk.
+pub(crate) fn matches_retry(
+    task: &TransferTask,
+    media: &MediaDescriptor,
+    planned: &Path,
+    rewrite: bool,
+) -> bool {
+    task.destination.as_deref().is_none_or(|path| {
+        path == planned || (rewrite && rewrite::is_rewritten_destination(planned, path))
+    }) && task.media.as_ref().is_some_and(|stored| {
+        stored.origin == media.origin && stored.location.payload_id() == media.location.payload_id()
+    })
 }
 
 pub(crate) fn check_unique_destination(

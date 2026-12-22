@@ -1,6 +1,6 @@
 use super::{
     BatchDestinations, CandidateItem, DownloadOptions, DownloadSummary, DownloadTarget,
-    destination_exists_error, record_failure, rewrite,
+    destination_exists_error, matches_retry, record_failure,
 };
 use crate::engine::RetryKeyGuard;
 use crate::scheduler::{KernelDownloadRequest, KernelDownloadResult};
@@ -55,17 +55,9 @@ async fn resolve_planned_task_id(
             .await?;
         return Ok(cand.det_id);
     }
-    let dest_path = cand.final_path.as_path();
     guard
         .retry_id(&shared.namespace, TransferKind::Download, |t| {
-            t.destination.as_deref().is_none_or(|d| {
-                // A lost rename resets the bitmap but keeps the sniffed name.
-                d == dest_path
-                    || (shared.rewrite.is_some() && rewrite::is_rewritten_destination(dest_path, d))
-            }) && t.media.as_ref().is_some_and(|m| {
-                m.origin == cand.media.origin
-                    && m.location.payload_id() == cand.media.location.payload_id()
-            })
+            matches_retry(t, &cand.media, &cand.final_path, shared.rewrite.is_some())
         })
         .await
 }

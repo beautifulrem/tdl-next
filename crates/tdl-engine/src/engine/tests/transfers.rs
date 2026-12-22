@@ -279,6 +279,43 @@ async fn unclaimed_transfer_cancel_does_not_mutate_foreign_or_active_tasks() {
 }
 
 #[tokio::test]
+async fn overwrite_retry_verifies_an_already_published_download() {
+    let tmp = tempdir().expect("tempdir");
+    let base = tmp.path().canonicalize().expect("base");
+    let backend = InMemBackend::new(8192);
+    let loc = backend.doc_location(72);
+    let engine = open_in_mem_engine_with(&base.join("state"), AppConfig::default(), backend).await;
+    let id = TransferId::new();
+    let mut req = download_req(id, base, "saved.bin", 8192, loc);
+    let first = engine
+        .run_download(req.clone(), engine.cancel_token())
+        .await
+        .expect("publish");
+    // Simulate a failed acknowledgement after the rename.
+    let mut task = engine.get_task(id).await.expect("query").expect("task");
+    task.state = TransferState::Failed;
+    engine
+        .storage()
+        .upsert_task(&task)
+        .await
+        .expect("failed publication");
+
+    // Refreshing a file reference changes the route, not the selected bytes.
+    if let FileLocation::Document { file_reference, .. } = &mut req.media.location {
+        file_reference.push(42);
+    }
+    let retry = engine
+        .run_download(req, engine.cancel_token())
+        .await
+        .expect("retry");
+    assert_eq!(retry.destination, first.destination);
+    assert_eq!(retry.resumed_bytes, first.total_bytes);
+    let saved = engine.get_task(id).await.expect("query").expect("task");
+    assert_eq!(saved.state, TransferState::Completed);
+    engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
 async fn queued_download_cannot_replace_a_legacy_partial_changed_during_the_wait() {
     for restart in [false, true] {
         let tmp = tempdir().expect("tempdir");
