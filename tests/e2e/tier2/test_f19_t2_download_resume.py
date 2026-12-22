@@ -114,13 +114,20 @@ def test_download_reports_a_rename_when_the_directory_cannot_sync(
             assert "upload.getFile" not in cluster.state.rpc_names
 
 
-@pytest.mark.parametrize("stored", ["failed", "running", "paused"])
+@pytest.mark.parametrize(
+    "stored,rewrite",
+    [("failed", False), ("running", False), ("paused", False), ("failed", True)],
+)
 def test_checked_reconciliation_finishes_a_published_file_without_resuming(
-    runner: TdlRunner, sandbox: Sandbox, stored: str
+    runner: TdlRunner, sandbox: Sandbox, stored: str, rewrite: bool
 ) -> None:
     with authenticated_cluster(runner) as (cluster, env):
-        _, digest = seed_file(cluster, file_id=19604, size=65536)
+        _, digest = seed_file(
+            cluster, file_id=19604, size=65536, magic_prefix=b"\x89PNG\r\n\x1a\n"
+        )
         args = ["dl", "-u", "https://t.me/c/2001/11", "--json"]
+        if rewrite:
+            args.extend(["--template", "file.bin", "--rewrite-ext", "--overwrite"])
         plan = sandbox.workdir / "plan.json"
         plan.write_text(runner.run([*args, "--dry-run"], env=env, check=True).stdout)
         with closing(sqlite3.connect(tdln_db(sandbox))) as db:
@@ -155,6 +162,19 @@ def test_checked_reconciliation_finishes_a_published_file_without_resuming(
             assert "interrupted" in outcome["warning"]
             upload = ["up", "-p", dest, "--json"]
             cluster.clear_audit()
+            if rewrite:
+                # The planned .bin is still vacant. The recorded .png is not.
+                assert Path(dest).name == "file.png"
+                retried = runner.run(
+                    [*args, "--expect-plan", str(plan), "--json-errors"], env=env
+                )
+                retried.assert_exit(1)
+                assert (
+                    json.loads(retried.stderr.splitlines()[-1])["code"]
+                    == "plan_changed"
+                )
+                assert "upload.getFile" not in cluster.state.rpc_names
+                assert not part_files(Path(dest).parent)
             for expected in (stored, "completed"):
                 if expected == "completed":
                     db.execute("DROP TRIGGER block_completion")

@@ -91,7 +91,6 @@ impl TransferKernel {
         let planned = paths.final_path.as_path();
         if req.restart
             || paths.temporary
-            || paths.reviewed.is_some()
             || !task.bitmap.is_complete()
             || task.namespace != req.namespace
             || req
@@ -106,6 +105,12 @@ impl TransferKernel {
             return Ok(None);
         };
         let _lock = crate::disk::acquire_destination_lock(&destination, cancel).await?;
+        if let Some(reviewed) = &paths.reviewed {
+            // The previous attempt may already have published a sniffed
+            // extension while the name in the saved plan is still vacant.
+            reviewed.allow_overwrite(&destination)?;
+            return Ok(None);
+        }
         // A checked download cannot be adopted by an ordinary retry.
         let was_rewritten = self.resume_rewrite(id).await?;
         if destination != planned && !was_rewritten {
