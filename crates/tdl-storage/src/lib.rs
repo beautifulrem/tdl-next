@@ -37,7 +37,7 @@ pub use models::{
     TaskStateUpdateOutcome, TransferHistoryEntry, compute_part_header_crc32,
 };
 pub use path_codec::{decode_path, encode_path};
-pub use reconcile::{try_validate_part_for_resume, validate_part_for_resume};
+pub use reconcile::{DownloadPublication, try_validate_part_for_resume, validate_part_for_resume};
 pub use secrets::{
     AccountCredentials, SecretBackendKind, SecretBackendMode, SecretBackendStatus, SecretStore,
     SecretStoreUse, ServeAuthToken,

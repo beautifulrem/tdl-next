@@ -38,6 +38,8 @@ struct DlItemJson {
     resumed_bytes: u64,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     sync_pending: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    file_only_sync: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -140,19 +142,7 @@ pub(super) async fn run(
         },
         move |summary, partial| {
             // Flush published paths before a diagnostic can block or fail on stderr.
-            let mut warnings = Vec::new();
-            if args.progress_jsonl {
-                warnings.extend(summary.takeout_warning.map(str::to_owned));
-                for item in &summary.completed {
-                    // Checked receipts already include the warning in the item's outcome.
-                    if summary.receipt.is_none() && item.sync_error.is_some() {
-                        warnings.push(format!(
-                            "published download {} but sync did not finish",
-                            item.task_id
-                        ));
-                    }
-                }
-            }
+            let warnings = download_warnings(&summary, args.progress_jsonl);
             let exit = render_dl_summary_to(
                 summary,
                 partial,
@@ -161,12 +151,33 @@ pub(super) async fn run(
                 &mut io::stderr(),
             )?;
             for warning in warnings {
-                super::write_warning(&output, true, &warning)?;
+                super::write_warning(&output, args.progress_jsonl, &warning)?;
             }
             Ok(exit)
         },
     )
     .await
+}
+
+fn download_warnings(summary: &DownloadSummary, progress_jsonl: bool) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if progress_jsonl {
+        warnings.extend(summary.takeout_warning.map(str::to_owned));
+    }
+    for item in &summary.completed {
+        if item.file_only_sync {
+            warnings.push(format!(
+                "download {} verified and synced, but directory sync failed. The name may be lost on power failure",
+                item.task_id
+            ));
+        } else if progress_jsonl && summary.receipt.is_none() && item.sync_error.is_some() {
+            warnings.push(format!(
+                "published download {} but sync did not finish",
+                item.task_id
+            ));
+        }
+    }
+    warnings
 }
 
 async fn preview(
@@ -237,6 +248,7 @@ impl DlSummaryJson {
                     total_bytes: c.total_bytes,
                     resumed_bytes: c.resumed_bytes,
                     sync_pending: c.sync_error.is_some(),
+                    file_only_sync: c.file_only_sync,
                 })
                 .collect(),
             skipped_existing: summary.skipped_existing,
@@ -444,25 +456,22 @@ mod tests {
 
     use super::*;
 
-    fn sample_partial_summary() -> DownloadSummary {
-        sample_partial_summary_with(TransferId::new())
+    fn sample_download(total_bytes: u64) -> KernelDownloadResult {
+        KernelDownloadResult {
+            task_id: TransferId::new(),
+            destination: PathBuf::from("downloads/2001_10_ok.bin"),
+            total_bytes,
+            resumed_bytes: 0,
+            mtime: None,
+            sync_error: None,
+            file_only_sync: false,
+        }
     }
 
-    fn sample_partial_summary_with(task_id: TransferId) -> DownloadSummary {
+    fn sample_partial_summary() -> DownloadSummary {
         DownloadSummary {
-            completed: vec![KernelDownloadResult {
-                task_id,
-                destination: PathBuf::from("downloads/2001_10_ok.bin"),
-                total_bytes: 4096,
-                resumed_bytes: 0,
-                mtime: None,
-                sync_error: None,
-            }],
-            takeout_warning: None,
+            completed: vec![sample_download(4096)],
             skipped_existing: 1,
-            skipped_filtered: 0,
-            skipped_deleted: 0,
-            deleted_ids: Vec::new(),
             failed: vec![(
                 "2001/20".to_string(),
                 "item not found: LOCATION_INVALID".to_string(),
@@ -471,8 +480,22 @@ mod tests {
         }
     }
 
-    /// `--json` is the pretty summary and a newline; `--jsonl` is one compact line per
-    /// completed file, then the compact summary.
+    #[test]
+    fn file_only_retry_reports_completion_without_claiming_directory_sync() {
+        let mut summary = sample_partial_summary();
+        summary.completed[0].file_only_sync = true;
+        let warnings = download_warnings(&summary, true);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("directory sync failed"));
+        assert!(!warnings[0].contains("ok.bin"));
+        let data = serde_json::to_value(DlSummaryJson::new(summary, false)).expect("serialize");
+        let item = &data["completed"][0];
+        assert_eq!(item["file_only_sync"], true);
+        assert!(item.get("sync_pending").is_none());
+    }
+
+    /// `--json` prints the pretty summary with a newline. `--jsonl` prints one
+    /// compact line per completed file, then the compact summary.
     #[test]
     fn json_and_jsonl_summaries_keep_their_exact_bytes() {
         let summary = sample_partial_summary();
@@ -480,7 +503,7 @@ mod tests {
         let render = |json: bool, jsonl: bool| {
             let mut stdout = Vec::new();
             render_dl_summary_to(
-                sample_partial_summary_with(task_id),
+                summary.clone(),
                 false,
                 OutputConfig::detect_with(json, jsonl, true, false, false, |_| None),
                 &mut stdout,
@@ -600,14 +623,7 @@ mod tests {
     #[test]
     fn clean_download_summary_returns_exit_ok_with_empty_stderr() {
         let summary = DownloadSummary {
-            completed: vec![KernelDownloadResult {
-                task_id: TransferId::new(),
-                destination: PathBuf::from("downloads/2001_10_ok.bin"),
-                total_bytes: 1024,
-                resumed_bytes: 0,
-                mtime: None,
-                sync_error: None,
-            }],
+            completed: vec![sample_download(1024)],
             ..Default::default()
         };
         let mut stdout = Vec::new();

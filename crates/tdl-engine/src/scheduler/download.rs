@@ -11,7 +11,7 @@ use crate::services::dl::{BatchDestinations, matches_retry};
 use std::path::Path;
 use std::sync::Arc;
 use tdl_core::{ChunkBitmap, TransferId, TransferKind, TransferState, TransferTask};
-use tdl_storage::{TaskClaimPrecondition, TaskClaimSpec};
+use tdl_storage::{DownloadPublication, TaskClaimPrecondition, TaskClaimSpec};
 
 async fn verify_download_paths(paths: &StagingPaths, overwrite: bool) -> Result<(), EngineError> {
     let paths_check = paths.clone();
@@ -126,14 +126,17 @@ impl TransferKernel {
             crate::services::dl::check_unique_destination(&mut seen, &destination)?;
         }
         let now = tdl_core::now_unix_ms();
-        let verified = self.storage.finish_published_download(task, now).await;
-        if !matches!(verified, Ok(true)) {
-            if let Some(mut seen) = destinations() {
-                seen.remove(&crate::disk::dest_collision_key(&destination).into_path());
+        let file_only_sync = match self.storage.finish_published_download(task, now).await {
+            Ok(DownloadPublication::Complete) => false,
+            Ok(DownloadPublication::FileOnly) => true,
+            other => {
+                if let Some(mut seen) = destinations() {
+                    seen.remove(&crate::disk::dest_collision_key(&destination).into_path());
+                }
+                other?;
+                return Ok(None);
             }
-            verified?;
-            return Ok(None);
-        }
+        };
         // Recovery never claims a new attempt. A fresh subscriber still needs
         // the task and its size before it can apply the terminal state.
         self.pool.bus().emit(EngineEvent::TaskAdded {
@@ -151,6 +154,7 @@ impl TransferKernel {
             resumed_bytes: total_bytes,
             mtime: None,
             sync_error: None,
+            file_only_sync,
         }))
     }
 
@@ -415,6 +419,7 @@ impl TransferKernel {
                 resumed_bytes: staged.resumed_bytes,
                 mtime: staged.mtime,
                 sync_error: sync_error.map(Box::new),
+                file_only_sync: false,
             },
             final_progress,
         })

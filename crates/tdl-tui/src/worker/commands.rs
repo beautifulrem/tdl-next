@@ -269,6 +269,13 @@ pub(super) async fn report_download(
     };
     let (is_error, message) = match result {
         Ok(file) if file.sync_error.is_some() => (true, pending(&file.destination)),
+        Ok(file) if file.file_only_sync => (
+            true,
+            format!(
+                "File verified and synced, directory sync failed: '{}'",
+                file.destination.display()
+            ),
+        ),
         Ok(file) => {
             let path = file.destination.display();
             (

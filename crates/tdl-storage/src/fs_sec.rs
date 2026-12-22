@@ -252,6 +252,11 @@ pub fn verify_strict_db_files(db_path: &Path) -> Result<(), StorageError> {
     Ok(())
 }
 
+#[cfg(unix)]
+pub(crate) fn same_inode(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    (a.dev(), a.ino()) == (b.dev(), b.ino())
+}
+
 /// Opens `path` for reading and verifies the opened descriptor is a regular non-symlink file.
 pub fn open_regular_file_nofollow(path: &Path) -> Result<(File, std::fs::Metadata), StorageError> {
     let meta = symlink_metadata_stable(path)?;
@@ -326,7 +331,7 @@ fn open_regular_file_with(
         ));
     }
     #[cfg(unix)]
-    if (lstat_meta.dev(), lstat_meta.ino()) != (fd_meta.dev(), fd_meta.ino()) {
+    if !same_inode(lstat_meta, &fd_meta) {
         return Err(std::io::Error::new(
             ErrorKind::InvalidInput,
             format!(
@@ -567,7 +572,7 @@ pub fn sync_publication(path: &Path) -> std::io::Result<()> {
     sync_directory(parent_dir_or_dot(path).map_err(std::io::Error::other)?)
 }
 
-/// Only unavailable directory operations permit file-only recovery.
+/// Directory operations for which automatic recovery can use a file sync.
 pub fn directory_sync_unavailable(error: &std::io::Error) -> bool {
     matches!(
         error.kind(),

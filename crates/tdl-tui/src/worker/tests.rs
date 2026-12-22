@@ -184,6 +184,7 @@ async fn failed_pause_reports_the_published_download() {
                 resumed_bytes: 0,
                 mtime: None,
                 sync_error: Some(Box::new(EngineError::Io("sync failed".into()))),
+                file_only_sync: false,
             }],
             ..Default::default()
         }),

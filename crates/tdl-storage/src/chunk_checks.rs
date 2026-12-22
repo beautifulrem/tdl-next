@@ -94,7 +94,80 @@ fn load(conn: &Connection, id: TransferId) -> Result<Vec<ChunkCheck>, StorageErr
     Ok(checks)
 }
 
+// Checks are stored by increasing offset. Keep track of the verified prefix
+// separately from bad ranges because older files can have unchecked gaps.
+fn check_ranges(
+    file: &mut std::fs::File,
+    bitmap: &ChunkBitmap,
+    checks: Vec<ChunkCheck>,
+) -> Result<(ChunkBitmap, u64), StorageError> {
+    let mut buf = Vec::new();
+    let mut damaged = ChunkBitmap::new(bitmap.total_size());
+    let mut pos = 0;
+    let mut covered = 0;
+    for check in checks {
+        let ChunkCheck { offset, len, crc32 } = check;
+        if len > bitmap.total_size().saturating_sub(offset) || !bitmap.contains_range(offset, len) {
+            continue;
+        }
+        if pos != offset {
+            file.seek(SeekFrom::Start(offset))?;
+        }
+        buf.resize(len as usize, 0);
+        file.read_exact(&mut buf)?;
+        pos = offset + len;
+        if crc32fast::hash(&buf) != crc32 {
+            damaged.mark_range_done(offset, len);
+        } else if offset <= covered {
+            covered = covered.max(pos);
+        }
+    }
+    Ok((damaged, covered))
+}
+
 impl StorageHandle {
+    async fn download_checks(&self, id: TransferId) -> Result<Vec<ChunkCheck>, StorageError> {
+        self.inner.read_pool.query(move |conn| load(conn, id)).await
+    }
+
+    // Explicit file-only recovery requires every byte to pass verification.
+    pub(crate) async fn sync_verified_download(
+        &self,
+        task: &tdl_core::TransferTask,
+        path: PathBuf,
+    ) -> Result<(), StorageError> {
+        let checks = self.download_checks(task.id).await?;
+        let bitmap = task.bitmap.clone();
+        tokio::task::spawn_blocking(move || {
+            let (mut file, meta) = open_regular_file_nofollow(&path)?;
+            let (damaged, covered) = check_ranges(&mut file, &bitmap, checks)?;
+            if covered != bitmap.total_size() || !damaged.ranges().is_empty() {
+                return Err(StorageError::Io(
+                    "cannot verify the entire published file".into(),
+                ));
+            }
+            file.sync_all()?;
+            let current = crate::fs_sec::symlink_metadata_stable(&path)?;
+            #[cfg(unix)]
+            if !crate::fs_sec::same_inode(&current, &meta) {
+                return Err(StorageError::UnsafePath(
+                    "published file replaced during verification".into(),
+                ));
+            }
+            if !current.is_file()
+                || current.len() != covered
+                || current.modified()? != meta.modified()?
+            {
+                return Err(StorageError::Io(
+                    "published file changed during verification".into(),
+                ));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| StorageError::Io(format!("download sync task failed: {e}")))?
+    }
+
     /// Verify the recorded chunks of an idle download before reusing its bytes. Older
     /// ranges without a checksum keep their length and header validation.
     pub async fn verify_download_chunks(
@@ -103,37 +176,14 @@ impl StorageHandle {
         path: PathBuf,
         bitmap: ChunkBitmap,
     ) -> Result<ChunkBitmap, StorageError> {
-        let checks = self
-            .inner
-            .read_pool
-            .query(move |conn| load(conn, id))
-            .await?;
+        let checks = self.download_checks(id).await?;
         if checks.is_empty() {
             return Ok(bitmap);
         }
         // Do not tie up a SQLite reader while scanning the staging file.
         tokio::task::spawn_blocking(move || {
             let (mut file, _) = open_regular_file_nofollow(&path)?;
-            let mut buf = Vec::new();
-            let mut damaged = ChunkBitmap::new(bitmap.total_size());
-            let mut pos = 0;
-            for check in checks {
-                let ChunkCheck { offset, len, crc32 } = check;
-                if len > bitmap.total_size().saturating_sub(offset)
-                    || !bitmap.contains_range(offset, len)
-                {
-                    continue;
-                }
-                if pos != offset {
-                    file.seek(SeekFrom::Start(offset))?;
-                }
-                buf.resize(len as usize, 0);
-                file.read_exact(&mut buf)?;
-                pos = offset + len;
-                if crc32fast::hash(&buf) != crc32 {
-                    damaged.mark_range_done(offset, len);
-                }
-            }
+            let (mut damaged, _) = check_ranges(&mut file, &bitmap, checks)?;
             if damaged.ranges().is_empty() {
                 return Ok(bitmap);
             }

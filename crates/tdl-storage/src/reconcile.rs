@@ -11,6 +11,14 @@ use crate::fs_sec::{
 use crate::handle::StorageHandle;
 use crate::models::{ReconcileReport, TaskClaimSpec, compute_part_header_crc32};
 
+/// Outcome of an explicit retry under the download destination lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DownloadPublication {
+    Unfinished,
+    Complete,
+    FileOnly,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum FsInspection {
     UnsafePath,
@@ -37,6 +45,7 @@ pub(crate) async fn reconcile_storage(
         let inspection = if task.kind == TransferKind::Download {
             match inspect_download(storage, &task).await? {
                 FsInspection::SyncPending => FsInspection::KeepBitmap,
+                FsInspection::FileSynced => FsInspection::FinalizedComplete,
                 result => result,
             }
         } else {
@@ -76,22 +85,42 @@ impl StorageHandle {
         &self,
         task: TransferTask,
         now_ms: i64,
-    ) -> Result<bool, StorageError> {
-        if task.kind != TransferKind::Download
-            || !matches!(task.state, TransferState::Paused | TransferState::Failed)
+    ) -> Result<DownloadPublication, StorageError> {
+        use DownloadPublication::{Complete, FileOnly, Unfinished};
+        let (TransferKind::Download, TransferState::Paused | TransferState::Failed, Some(path)) =
+            (task.kind, task.state, &task.destination)
+        else {
+            return Ok(Unfinished);
+        };
+        let result = match inspect_download(self, &task).await? {
+            FsInspection::FinalizedComplete => Complete,
+            FsInspection::FileSynced => FileOnly,
+            // Startup leaves real directory errors pending. Only a selected
+            // ordinary retry may accept a fully verified, synced file instead.
+            FsInspection::SyncPending if !self.checked_download(task.id).await? => {
+                self.sync_verified_download(&task, path.clone()).await?;
+                FileOnly
+            }
+            FsInspection::SyncPending => {
+                return Err(StorageError::Io(
+                    "file saved, sync pending. Check the destination filesystem and resume".into(),
+                ));
+            }
+            _ => return Ok(Unfinished),
+        };
+        if self
+            .apply_inspection(task, FsInspection::FinalizedComplete, now_ms)
+            .await?
         {
-            return Ok(false);
+            Ok(result)
+        } else {
+            Ok(Unfinished)
         }
-        let inspection = inspect_download(self, &task).await?;
-        if matches!(inspection, FsInspection::SyncPending) {
-            return Err(StorageError::Io(
-                "file saved, sync pending. Check the destination filesystem and resume".into(),
-            ));
-        }
-        if !matches!(inspection, FsInspection::FinalizedComplete) {
-            return Ok(false);
-        }
-        self.apply_inspection(task, inspection, now_ms).await
+    }
+
+    async fn checked_download(&self, id: tdl_core::TransferId) -> Result<bool, StorageError> {
+        let key = TaskClaimSpec::download_policy_key(id);
+        Ok(self.get_app_metadata(&key).await?.as_deref() == Some(TaskClaimSpec::CHECKED_DOWNLOAD))
     }
 
     async fn apply_inspection(
@@ -135,12 +164,8 @@ async fn inspect_download(
 
     // Ordinary downloads support filesystems without directory sync. A checked
     // transfer must still satisfy the original publication requirement.
-    if matches!(inspection, FsInspection::FileSynced) {
-        let key = TaskClaimSpec::download_policy_key(task.id);
-        if storage.get_app_metadata(&key).await?.as_deref() == Some(TaskClaimSpec::CHECKED_DOWNLOAD)
-        {
-            return Ok(FsInspection::SyncPending);
-        }
+    if matches!(inspection, FsInspection::FileSynced) && storage.checked_download(task.id).await? {
+        return Ok(FsInspection::SyncPending);
     }
     // A crash between rename and the Completed transition leaves only the destination.
     // Never certify it from its length and header when chunk checksums are available.
@@ -153,7 +178,7 @@ async fn inspect_download(
             .verify_download_chunks(task.id, dest.clone(), task.bitmap.clone())
             .await
         {
-            Ok(verified) if verified.is_complete() => FsInspection::FinalizedComplete,
+            Ok(verified) if verified.is_complete() => inspection,
             Ok(_) => FsInspection::ResetBitmap,
             Err(StorageError::UnsafePath(_)) => FsInspection::UnsafePath,
             Err(StorageError::Io(_)) => FsInspection::KeepBitmap,
@@ -174,8 +199,8 @@ enum HeaderCheck {
 
 fn sync_failed(dest: &Path, meta: &Metadata, err: std::io::Error) -> FsInspection {
     tracing::warn!(%err, "could not sync published download directory during reconciliation");
-    // Reopen the named file without following links. A file sync is a fallback
-    // only for unavailable directory operations, never for a disk I/O error.
+    // Automatic recovery only accepts file sync for unavailable directory
+    // operations. Real I/O failures require an explicit retry.
     if crate::directory_sync_unavailable(&err)
         && let Ok((file, _)) = open_regular_file_verified_io(dest, meta)
         && file.sync_all().is_ok()
@@ -208,8 +233,7 @@ fn inspect_download_paths(
         (Err(err), _) => err.kind() == ErrorKind::NotFound,
         #[cfg(unix)]
         (Ok(Some(part)), Ok(Some(dest))) if staging_path != destination => {
-            use std::os::unix::fs::MetadataExt;
-            (part.dev(), part.ino()) == (dest.dev(), dest.ino())
+            crate::fs_sec::same_inode(part, dest)
         }
         #[cfg(windows)]
         (Ok(Some(_)), Ok(Some(_))) if staging_path != destination => staging_path
@@ -405,6 +429,37 @@ mod tests {
         let result = inspect_download_paths(None, Some(&dest), &bitmap, Some(crc), false);
         std::fs::set_permissions(dest, original).expect("restore permissions");
         assert!(matches!(result, FsInspection::FinalizedComplete));
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn file_only_retry_requires_checksums_for_every_byte() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = StorageHandle::open_in_dir(dir.path()).await.expect("open");
+        let path = dir.path().join("published");
+        std::fs::write(&path, b"abcdef").expect("publish");
+        let mut task = TransferTask::new(
+            tdl_core::Namespace::default(),
+            TransferKind::Download,
+            6,
+            100,
+        );
+        task.bitmap.mark_range_done(0, 6);
+        storage.upsert_task(&task).await.expect("seed");
+        let verify = || storage.sync_verified_download(&task, path.clone());
+        // A complete bitmap can still contain unchecked legacy ranges.
+        for (offset, bytes) in [(0, b"ab"), (4, b"ef"), (2, b"cd")] {
+            assert!(verify().await.is_err());
+            storage
+                .mark_download_chunk_done(task.id, 6, offset, bytes, None, 110)
+                .await
+                .expect("mark");
+            storage.flush().await.expect("flush");
+        }
+        verify().await.expect("verified all ranges");
+        std::fs::write(&path, b"abXXef").expect("corrupt middle");
+        assert!(verify().await.is_err());
+        storage.shutdown().await.expect("shutdown");
     }
 
     #[tokio::test]
