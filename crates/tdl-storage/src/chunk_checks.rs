@@ -24,6 +24,29 @@ pub(crate) struct ChunkCheck {
     crc32: u32,
 }
 
+/// An unknown-size stream has no usable bitmap until EOF. Keep only its
+/// range checks in memory, then commit them with the final size.
+#[derive(Debug, Default)]
+pub struct StreamChecks(pub(crate) Vec<ChunkCheck>);
+
+impl StreamChecks {
+    pub fn record(&mut self, offset: u64, bytes: &[u8]) -> Result<(), StorageError> {
+        let len = bytes.len() as u64;
+        if self.0.len() == MAX_PLANNED_CHUNKS || !valid_chunk_len(len) {
+            return Err(tdl_core::CoreError::InvalidChunkSpec(format!(
+                "invalid stream checksum range at {offset} with length {len}"
+            ))
+            .into());
+        }
+        self.0.push(ChunkCheck {
+            offset,
+            len,
+            crc32: crc32fast::hash(bytes),
+        });
+        Ok(())
+    }
+}
+
 impl ChunkDoneUpdate {
     pub(crate) fn check(&self) -> Option<ChunkCheck> {
         self.chunk_crc32.map(|crc32| ChunkCheck {

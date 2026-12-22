@@ -22,6 +22,7 @@ pub use backup::{
     BACKUP_BUNDLE_VERSION, BackupManager, BackupOptions, MAX_BACKUP_UNCOMPRESSED_BYTES,
     NamespaceBackupBundle, NamespaceBackupEntry, RecoverReport, has_encrypted_backup_magic,
 };
+pub use chunk_checks::StreamChecks;
 pub use error::StorageError;
 #[cfg(windows)]
 pub use fs_sec::remove_windows_file;

@@ -151,6 +151,7 @@ pub(crate) fn upsert_task_tx(
     conn: &mut Connection,
     task: &TransferTask,
     part_header_crc32: Option<u32>,
+    checks: &[crate::chunk_checks::ChunkCheck],
     cfg: &WriterConfig,
 ) -> Result<(), StorageError> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -160,6 +161,7 @@ pub(crate) fn upsert_task_tx(
         && query_app_metadata(&tx, &TaskClaimSpec::download_policy_key(task.id))?.as_deref()
             == Some(TaskClaimSpec::CHECKED_DOWNLOAD);
     upsert_task_and_bitmap_in_tx(&tx, task, part_header_crc32, checked)?;
+    crate::chunk_checks::save(&tx, task.id, checks, task.updated_at_ms)?;
 
     commit_task(tx, cfg, Some(task.id))
 }

@@ -17,6 +17,7 @@ use crate::scheduler::retry::FloodHandler;
 
 struct StreamState {
     checked: bool,
+    checks: tdl_storage::StreamChecks,
     offset: u64,
     chunks_done: u64,
     mtime: Option<i32>,
@@ -60,6 +61,7 @@ impl StreamState {
     fn new(initial_refreshes: u32, checked: bool) -> Self {
         Self {
             checked,
+            checks: Default::default(),
             offset: 0,
             chunks_done: 0,
             mtime: None,
@@ -116,6 +118,7 @@ impl StreamState {
     }
 
     fn reset_payload(&mut self) {
+        self.checks = Default::default();
         self.offset = 0;
         self.chunks_done = 0;
         self.mtime = None;
@@ -192,6 +195,9 @@ impl TransferKernel {
                         continue;
                     };
                     if !chunk.bytes.is_empty() {
+                        if state.checked {
+                            state.checks.record(state.offset, &chunk.bytes)?;
+                        }
                         let writer = writer_opt
                             .as_ref()
                             .ok_or_else(|| EngineError::Io("disk writer closed".into()))?;
@@ -205,7 +211,7 @@ impl TransferKernel {
                     }
                     if eof {
                         return self
-                            .finalize_unknown_size_download(task, writer_opt, &state)
+                            .finalize_unknown_size_download(task, writer_opt, state)
                             .await;
                     }
                 }
@@ -294,7 +300,7 @@ impl TransferKernel {
         &self,
         task: &mut TransferTask,
         writer_opt: &mut Option<BoundedDiskWriter>,
-        state: &StreamState,
+        state: StreamState,
     ) -> Result<StagedDownload, EngineError> {
         let offset = state.offset;
         self.clear_rate_limit_and_flush(task).await?;
@@ -312,11 +318,13 @@ impl TransferKernel {
             // Startup recovery distinguishes an observed EOF from an unknown size.
             media.size = Some(0);
         }
-        self.storage.upsert_task_with_crc(task, header_crc).await?;
+        let final_progress = state.snapshot(task, TransferState::Completed);
+        self.storage
+            .upsert_task_with_checks(task, header_crc, state.checks)
+            .await?;
         let writer = writer_opt
             .take()
             .ok_or_else(|| EngineError::Io("disk writer closed".into()))?;
-        let final_progress = state.snapshot(task, TransferState::Completed);
         Ok(StagedDownload {
             writer,
             final_progress,

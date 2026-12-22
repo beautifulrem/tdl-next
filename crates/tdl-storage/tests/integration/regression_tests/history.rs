@@ -242,7 +242,13 @@ async fn checked_staging_survives_stream_finalization() {
     };
     task.bitmap = ChunkBitmap::new(3);
     task.bitmap.mark_range_done(0, 3);
-    store.upsert_task_with_crc(&task, None).await.expect("EOF");
+    let mut checks = tdl_storage::StreamChecks::default();
+    checks.record(0, b"ab").expect("first chunk");
+    checks.record(2, b"c").expect("last chunk");
+    store
+        .upsert_task_with_checks(&task, None, checks)
+        .await
+        .expect("EOF");
 
     // Older readers must still see an unusable staging name after the upsert.
     let db = rusqlite::Connection::open(store.db_path()).expect("database");
@@ -258,6 +264,13 @@ async fn checked_staging_survives_stream_finalization() {
         .update_task_state(task.id, TransferState::Failed, None, None, 200)
         .await
         .expect("interrupted publication");
+    let saved = dir.path().join("stream");
+    std::fs::write(&saved, b"abx").expect("changed last byte");
+    let valid = store
+        .verify_download_chunks(task.id, saved, task.bitmap.clone())
+        .await
+        .expect("verify");
+    assert_eq!(valid.completed_bytes(), 2);
     // Older restart code cancels a mapped retry before starting a fresh task.
     // Only a plan-aware transition releases the policy before changing state.
     for state in ["running", "completed", "canceled"] {
