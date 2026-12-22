@@ -145,6 +145,7 @@ fn dialogs_and_chat_media_key_by_peer_kind_and_id() {
             grouped_id: None,
             date: 1_700_000_000,
             text: "channel msg".to_string(),
+            geo_id: None,
             media: None,
             views: None,
             forwards: None,

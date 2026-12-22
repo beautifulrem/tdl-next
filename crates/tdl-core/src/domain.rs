@@ -321,6 +321,7 @@ mod tests {
             grouped_id: Some(77),
             date: 1_700_000_000,
             text: "caption".into(),
+            geo_id: None,
             media: Some(tdl_protocol::MediaSummary {
                 file_name: Some("video.mp4".into()),
                 mime_type: Some("video/mp4".into()),

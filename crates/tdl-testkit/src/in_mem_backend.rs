@@ -144,6 +144,7 @@ impl InMemBackend {
             grouped_id: None,
             date: 1_704_110_400_i32.saturating_add(msg_id),
             text: format!("bench message {msg_id}"),
+            geo_id: None,
             media: Some(MediaSummary {
                 file_name: Some(name.to_string()),
                 mime_type: Some("application/octet-stream".to_string()),

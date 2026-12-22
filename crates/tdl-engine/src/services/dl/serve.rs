@@ -204,6 +204,7 @@ mod tests {
                     grouped_id: None,
                     date: 1_700_000_000,
                     text: String::new(),
+                    geo_id: None,
                     media: Some(MediaSummary {
                         location: FileLocation::Document {
                             dc_id: 1,

@@ -115,10 +115,14 @@ impl ForwardUnit {
     fn content_id(&self) -> String {
         // Exclude access hashes, expiring references and changing view counters.
         let mut attributes = Vec::new();
+        let mut locations = Vec::new();
         let content: Vec<_> = self
             .msgs
             .iter()
             .map(|m| {
+                if let Some(geo_id) = m.geo_id {
+                    locations.push((m.id, geo_id));
+                }
                 let media = m.media.as_ref().map(|media| {
                     // Staged clones copy these attributes. Keep the existing
                     // fingerprint for messages without audio or video metadata.
@@ -135,7 +139,9 @@ impl ForwardUnit {
                 (m.id, &m.text, &m.entities, media)
             })
             .collect();
-        if attributes.is_empty() {
+        if !locations.is_empty() {
+            fingerprint((content, attributes, locations))
+        } else if attributes.is_empty() {
             fingerprint(content)
         } else {
             fingerprint((content, attributes))
@@ -680,5 +686,11 @@ async fn forward_content_tracks_media_attributes_but_ignores_refreshed_reference
         performer: None,
         voice: false,
     });
+    assert_ne!(unit.content_id(), original);
+
+    unit.msgs[0].media = None;
+    unit.msgs[0].geo_id = Some([1; 32]);
+    let original = unit.content_id();
+    unit.msgs[0].geo_id = Some([2; 32]);
     assert_ne!(unit.content_id(), original);
 }

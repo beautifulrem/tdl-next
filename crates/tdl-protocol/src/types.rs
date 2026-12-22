@@ -482,6 +482,9 @@ pub struct MessageSummary {
     pub grouped_id: Option<i64>,
     pub date: i32,
     pub text: String,
+    /// Forward plans compare location content without exporting the coordinates.
+    #[serde(skip)]
+    pub geo_id: Option<[u8; 32]>,
     pub media: Option<MediaSummary>,
     pub views: Option<i32>,
     pub forwards: Option<i32>,
