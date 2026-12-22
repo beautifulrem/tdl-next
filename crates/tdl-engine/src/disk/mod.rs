@@ -121,9 +121,11 @@ impl StagingPaths {
             self.part_path.create_parent_dirs_checked()?;
         }
         self.part_path.reverify()?;
-        // Staging and publication share a parent. Check it before fetching
-        // media, then sync again after the rename.
-        let Some(path) = self.persistent_destination() else {
+        // Only a checked plan requires directory sync before fetching media.
+        let Some(path) = self
+            .persistent_destination()
+            .filter(|_| self.reviewed.is_some())
+        else {
             return Ok(());
         };
         // On macOS sync_all requests a device cache flush. A capability
@@ -134,15 +136,7 @@ impl StagingPaths {
         });
         #[cfg(not(target_os = "macos"))]
         let probe = tdl_storage::sync_publication(path);
-        if let Err(err) = probe
-            && (self.reviewed.is_some() || !tdl_storage::directory_sync_unavailable(&err))
-        {
-            return Err(EngineError::from_io_with_path(
-                path.display().to_string(),
-                err,
-            ));
-        }
-        Ok(())
+        probe.map_err(|err| EngineError::from_io_with_path(path.display().to_string(), err))
     }
 
     fn persistent_destination(&self) -> Option<&Path> {

@@ -403,7 +403,7 @@ After approval, checked downloads create missing output directories, including t
 
 On Windows, the client flushes file data before renaming. It skips directory sync. A successful receipt on Windows cannot guarantee that a new directory entry survives a power loss.
 
-On Unix, persistent downloads check directory sync support before fetching file data. An I/O error or full disk stops the transfer before it can replace a file. Checked downloads also stop if directory sync is unavailable. Fix the directory and reuse the plan if its inputs still match. A temporary clone syncs its file before upload and skips both directory syncs.
+On Unix, only checked downloads test directory sync before fetching file data. If this fails, repair the destination and reuse the plan if its inputs still match. Ordinary downloads sync the file before renaming it and try directory sync afterward. Temporary clones sync the file before upload and skip both directory operations.
 
 A disk I/O error or full disk after rename fails the task in both modes. The command exits with code 5 and returns a partial receipt with the saved path. Free space or repair the destination filesystem before retrying. If recording the task state also fails, the error reports both failures. On systems that publish by hard link, a cleanup error can leave the staging name linked to the saved file. The receipt still includes the destination. Editing either name changes the same file.
 
