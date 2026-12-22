@@ -115,7 +115,11 @@ pub struct StagingPaths {
 
 impl StagingPaths {
     fn prepare_staging_dir(&self) -> Result<(), EngineError> {
-        self.part_path.create_parent_dirs_checked()?;
+        // Checked batches have already synced their parents. Never replace
+        // a directory that went missing while the file was queued.
+        if self.reviewed.is_none() {
+            self.part_path.create_parent_dirs_checked()?;
+        }
         self.part_path.reverify()?;
         // Staging and publication share a parent. Check it before fetching
         // media, then sync again after the rename.

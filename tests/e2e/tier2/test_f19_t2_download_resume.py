@@ -117,26 +117,38 @@ def test_download_reports_a_rename_when_the_directory_cannot_sync(
 @pytest.mark.skipif(
     os.name != "posix" or os.geteuid() == 0, reason="requires directory permissions"
 )
+@pytest.mark.parametrize("nested", [False, True])
 def test_checked_download_requires_directory_sync_before_fetching(
-    runner: TdlRunner, sandbox: Sandbox
+    runner: TdlRunner, sandbox: Sandbox, nested: bool
 ) -> None:
-    out = sandbox.workdir / "out"
-    out.mkdir()
+    root = sandbox.workdir / "out"
+    root.mkdir()
+    out = root / "new/base" if nested else root
     args = ["dl", "-u", "https://t.me/c/2001/11", "-d", str(out), "--json"]
+    if nested:
+        args.extend(["--template", "sub/dir/file.bin"])
     with authenticated_cluster(runner) as (cluster, env):
         _, digest = seed_file(cluster, file_id=19607, size=8192)
         plan = sandbox.workdir / "plan.json"
         plan.write_text(runner.run([*args, "--dry-run"], env=env, check=True).stdout)
         checked = [*args, "--expect-plan", str(plan)]
-        out.chmod(0o300)
+        root.chmod(0o300)
         try:
             runner.run(checked, env=env).assert_exit(5)
+            if nested:
+                # The directory now exists but its parent still cannot sync.
+                assert (out / "sub/dir").is_dir()
+                runner.run(checked, env=env).assert_exit(5)
         finally:
-            out.chmod(0o700)
+            root.chmod(0o700)
         assert "upload.getFile" not in cluster.state.rpc_names
-        assert not list(out.iterdir())
+        assert not any(p.is_file() for p in root.rglob("*"))
         (item,) = runner.run(checked, env=env, check=True).json()["completed"]
         assert sha256_file(Path(item["destination"])) == digest
+        with closing(sqlite3.connect(tdln_db(sandbox))) as db:
+            assert not db.execute(
+                "SELECT 1 FROM app_metadata WHERE key GLOB 'dl_dir_sync:*'"
+            ).fetchone()
 
 
 def test_publication_retry_reports_completion_in_a_fresh_process(

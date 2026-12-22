@@ -8,11 +8,11 @@ use crate::takeout::TakeoutLease;
 use crate::transfer_lock::{transfer_lock_path, try_item_lock};
 use crate::{CancelToken, EngineError, EngineHandle};
 use std::{
-    collections::{HashMap, VecDeque},
-    path::PathBuf,
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    path::{Path, PathBuf},
     sync::Arc,
 };
-use tdl_core::{Namespace, TransferId, TransferKind};
+use tdl_core::{Namespace, SafePath, TransferId, TransferKind};
 use tokio::task::{Id, JoinError, JoinSet};
 
 async fn resolve_planned_task_id(
@@ -91,6 +91,129 @@ fn next_item(
         .min()?;
     let (_, item) = queues[class].pop_front()?;
     Some((idx, class, item))
+}
+
+type ReviewedParents = BTreeMap<PathBuf, (PathBuf, Arc<super::ReviewedDestination>)>;
+
+// Collect the missing suffix of each approved parent, including -d itself.
+fn pending_directories(
+    parents: &ReviewedParents,
+    cancel: &CancelToken,
+) -> Result<BTreeSet<PathBuf>, EngineError> {
+    let mut dirs = BTreeSet::new();
+    for parent in parents.keys() {
+        if cancel.is_cancelled() {
+            return Err(EngineError::Canceled);
+        }
+        for dir in parent.ancestors() {
+            if dirs.contains(dir) || dir.try_exists()? {
+                break;
+            }
+            dirs.insert(dir.to_owned());
+        }
+    }
+    Ok(dirs)
+}
+
+fn create_and_sync_directories(
+    base: &Path,
+    parents: ReviewedParents,
+    dirs: &BTreeSet<PathBuf>,
+    cancel: &CancelToken,
+) -> Result<(), EngineError> {
+    for (parent, (relative, reviewed)) in parents {
+        if !dirs.contains(&parent) {
+            continue;
+        }
+        if cancel.is_cancelled() {
+            return Err(EngineError::Canceled);
+        }
+        reviewed.verify_path(&SafePath::preview_contained(base, &relative)?)?;
+        let path = SafePath::resolve_contained_or_create_base(base, &relative)?;
+        reviewed.verify_path(path.as_path())?;
+        path.create_parent_dirs_checked()?;
+        path.reverify()?;
+    }
+    // Each directory entry belongs to its parent. Flush children first.
+    for dir in dirs.iter().rev() {
+        if cancel.is_cancelled() {
+            return Err(EngineError::Canceled);
+        }
+        tdl_storage::sync_publication(dir)
+            .map_err(|err| EngineError::from_io_with_path(dir.display().to_string(), err))?;
+    }
+    Ok(())
+}
+
+pub(super) async fn prepare_checked_directories(
+    engine: &EngineHandle,
+    base: &Path,
+    planned: &[CandidateItem],
+    cancel: &CancelToken,
+) -> Result<(), EngineError> {
+    const DIR_SYNC: &str = "dl_dir_sync:";
+    if planned.is_empty() {
+        return Ok(());
+    }
+    let mut parents = ReviewedParents::new();
+    for item in planned {
+        let parent = item.final_path.parent().expect("download parent");
+        parents.entry(parent.to_owned()).or_insert_with(|| {
+            (
+                item.rel_path.clone(),
+                item.reviewed.clone().expect("checked destination"),
+            )
+        });
+    }
+    let token = cancel.clone();
+    let (mut dirs, parents) = tokio::task::spawn_blocking(move || {
+        let dirs = pending_directories(&parents, &token)?;
+        Ok::<_, EngineError>((dirs, parents))
+    })
+    .await
+    .map_err(|e| EngineError::Io(e.to_string()))??;
+    // Observe names first. Another process must have logged a newly
+    // visible directory before creating it, or already synced its parent.
+    let storage = engine.storage();
+    let pending = storage
+        .filter_app_metadata_prefix(DIR_SYNC, |key, _| {
+            tdl_storage::decode_path(key.strip_prefix(DIR_SYNC)?).ok()
+        })
+        .await?;
+    dirs.extend(pending.into_iter().filter(|dir| {
+        dir.parent().is_some()
+            && parents
+                .range::<PathBuf, _>(dir..)
+                .next()
+                .is_some_and(|(parent, _)| parent.starts_with(dir))
+    }));
+    if dirs.is_empty() {
+        return Ok(());
+    }
+
+    // Mark the entire chain before mkdir. A later batch may take over the
+    // same name, so only acknowledge records written by this attempt.
+    let generation = TransferId::new().to_string();
+    let keys: Vec<_> = dirs
+        .iter()
+        .map(|dir| format!("{DIR_SYNC}{}", tdl_storage::encode_path(dir)))
+        .collect();
+    let entries = keys
+        .iter()
+        .map(|key| (key.clone(), generation.clone()))
+        .collect();
+    storage
+        .save_app_metadata_batch(entries, tdl_core::now_unix_ms())
+        .await?;
+    let base = base.to_owned();
+    let token = cancel.clone();
+    tokio::task::spawn_blocking(move || create_and_sync_directories(&base, parents, &dirs, &token))
+        .await
+        .map_err(|e| EngineError::Io(e.to_string()))??;
+    for key in keys {
+        storage.delete_app_metadata_if(&key, &generation).await?;
+    }
+    Ok(())
 }
 
 pub(super) async fn run_download_batch(
@@ -271,7 +394,7 @@ async fn run_download_item(
         media: item.media,
         base_dir: shared.base_dir.clone(),
         relative_path: item.rel_path,
-        create_base_dir: true,
+        create_base_dir: item.reviewed.is_none(),
         overwrite: shared.overwrite,
         restart: shared.restart,
         pause_on_cancel: true,

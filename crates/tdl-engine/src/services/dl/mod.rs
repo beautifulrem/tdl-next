@@ -278,6 +278,7 @@ async fn execute_download_plan(
         let (receipt, locks) = expected.begin(current, engine, cancel).await?;
         _checked_locks = locks;
         summary.receipt = Some(receipt);
+        batch::prepare_checked_directories(engine, &opts.dir, &planned, cancel).await?;
         (planned, None)
     } else {
         candidates.plan(None, opts.overwrite, &mut summary, cancel)?

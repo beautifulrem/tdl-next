@@ -471,7 +471,7 @@ fn create_and_preallocate_staging(
 ) -> Result<File, EngineError> {
     let f = paths
         .part_path
-        .open_staged_new()
+        .open_staged_in_existing_dir()
         .map_err(|err| map_core_open_err(part_str, err))?;
     #[cfg(not(windows))]
     let created_meta = f.metadata().ok();
@@ -594,7 +594,6 @@ fn finalize_file(
     }
     file.sync_all()
         .map_err(|e| EngineError::from_io_with_path(&part_str, e))?;
-    paths.final_path.create_parent_dirs_checked()?;
     paths.reverify()?;
 
     // The name we publish must still refer to the file we synced, including after

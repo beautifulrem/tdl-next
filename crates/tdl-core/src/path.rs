@@ -297,6 +297,11 @@ impl SafePath {
     /// for reading and writing. Existing files and final-path symlinks are refused.
     pub fn open_staged_new(&self) -> Result<File, CoreError> {
         self.create_parent_dirs_checked()?;
+        self.open_staged_in_existing_dir()
+    }
+
+    /// Creates a staging file without recreating an already verified parent.
+    pub fn open_staged_in_existing_dir(&self) -> Result<File, CoreError> {
         self.reverify()?;
         self.open_staged_new_verified()
     }

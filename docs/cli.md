@@ -389,6 +389,8 @@ With `--json-errors`, an invalid, unsupported or failed preview returns `invalid
 
 For a partial checked download, `partial` is `true`. Inspect `completed` and `outcomes` for published files and individual failures. For both ordinary and checked downloads, `sync_pending: true` on a JSON or JSONL file item means the file is visible but sync is unfinished. The field is absent after a successful sync. If a signal interrupts the sync after a rename, the checked receipt lists the file and a warning. The task keeps its retry ID until completion. Checked download outcomes include `task_id` and `warning` if syncing or recording completion fails.
 
+After approval, checked downloads create missing output directories and sync each new entry in its parent, including entries in the `-d` path. An interrupted directory sync is retried when a later checked run uses that directory. Previewing creates no directories.
+
 Persistent downloads check the destination directory before fetching file data. An I/O error or full disk stops the transfer before it can replace a file. Checked downloads also stop if directory sync is unavailable. Fix the directory and reuse the plan if its inputs still match. A temporary clone syncs its file before upload and skips both directory syncs.
 
 A disk I/O error or full disk after rename fails the task in both modes. The command exits with code 5 and returns a partial receipt with the saved path. Free space or repair the destination filesystem before retrying. If recording the task state also fails, the error reports both failures. On systems that publish by hard link, a cleanup error can leave the staging name linked to the saved file. The receipt still includes the destination. Editing either name changes the same file.
