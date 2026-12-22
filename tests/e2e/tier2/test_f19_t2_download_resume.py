@@ -30,10 +30,19 @@ pytestmark = pytest.mark.tier2
 @pytest.mark.skipif(
     os.name != "posix" or os.geteuid() == 0, reason="requires directory permissions"
 )
-@pytest.mark.parametrize("checked", [False, True])
-@pytest.mark.parametrize("fail_pause", [False, True])
+@pytest.mark.parametrize(
+    "checked, failure",
+    [
+        (False, None),
+        (True, None),
+        (False, "read"),
+        (False, "paused"),
+        (True, "paused"),
+        (False, "completed"),
+    ],
+)
 def test_download_reports_a_rename_when_the_directory_cannot_sync(
-    runner: TdlRunner, sandbox: Sandbox, checked: bool, fail_pause: bool
+    runner: TdlRunner, sandbox: Sandbox, checked: bool, failure: str | None
 ) -> None:
     out = sandbox.workdir / "out"
     out.mkdir()
@@ -53,47 +62,67 @@ def test_download_reports_a_rename_when_the_directory_cannot_sync(
                 runner.run([*args, "--dry-run", "--json"], env=env, check=True).stdout
             )
             args.extend(["--expect-plan", str(plan)])
-        if fail_pause:
+        if failure in {"paused", "completed"}:
             with closing(sqlite3.connect(tdln_db(sandbox))) as db:
                 db.execute(
-                    "CREATE TRIGGER block_pause BEFORE UPDATE OF state ON tasks "
-                    "WHEN NEW.state='paused' BEGIN SELECT RAISE(ABORT,'pause refused'); END"
+                    "CREATE TRIGGER block_state BEFORE UPDATE OF state ON tasks "
+                    f"WHEN NEW.state='{failure}' BEGIN SELECT RAISE(ABORT,'write refused'); END"
                 )
         cluster.faults.inject_stall("upload.getFile", stall_seconds=1, times=1)
         proc = runner.spawn([*args, "--progress-jsonl"], env=env)
         assert wait_for_cluster_rpc(cluster, "upload.getFile")
         # Permit rename but deny opening the directory for the following sync.
+        if failure == "read":
+            (part,) = part_files(out)
+            part.chmod(0o200)
+        pending = checked or failure is not None
         out.chmod(0o300)
         try:
-            result = runner.collect(proc).assert_exit(5 if checked or fail_pause else 0)
+            result = runner.collect(proc).assert_exit(5 if pending else 0)
         finally:
             out.chmod(0o700)
         item, summary = result.jsonl()
         assert summary["completed"] == [item]
-        assert item["sync_pending"] is True
+        if failure == "read":
+            Path(item["destination"]).chmod(0o600)
         assert sha256_file(Path(item["destination"])) == digest
         last = json.loads(result.stderr.splitlines()[-1])
-        if checked or fail_pause:
-            assert last["category"] == "storage" and summary["partial"]
-        else:
-            assert last["type"] == "warning" and item["task_id"] in last["message"]
-            assert str(out) not in result.stderr
-        if checked:
-            assert summary["outcomes"][0]["warning"]
         assert item["task_id"] != first["task_id"]
         with closing(sqlite3.connect(tdln_db(sandbox))) as db:
             retry = "SELECT value_json FROM app_metadata WHERE key GLOB 'dl_retry:*'"
+            state, reason = db.execute(
+                "SELECT state, last_error FROM tasks WHERE id=?", (item["task_id"],)
+            ).fetchone()
+            assert db.execute(
+                "SELECT count(*) FROM transfer_history WHERE task_id=? AND final_state='completed'",
+                (item["task_id"],),
+            ).fetchone() == (int(not pending),)
+            if not pending:
+                assert state == "completed" and db.execute(retry).fetchone() is None
+                assert "sync_pending" not in item and not summary.get("partial")
+                if item.get("file_only_sync"):
+                    assert (
+                        last["type"] == "warning" and item["task_id"] in last["message"]
+                    )
+                    assert str(out) not in result.stderr
+                else:
+                    assert sys.platform == "darwin" and last["state"] == "completed"
+                return
+            assert item["sync_pending"] and "file_only_sync" not in item
+            assert last["category"] == "storage" and summary["partial"]
+            if checked:
+                assert summary["outcomes"][0]["warning"]
             assert db.execute(retry).fetchone() == (item["task_id"],)
-            if fail_pause:
-                state, reason = db.execute(
-                    "SELECT state, last_error FROM tasks WHERE id=?", (item["task_id"],)
-                ).fetchone()
+            if failure == "paused":
                 assert (
                     state == "failed"
                     and "sync pending" in reason
-                    and "pause refused" in reason
+                    and "write refused" in reason
                 )
-                db.execute("DROP TRIGGER block_pause")
+            else:
+                assert state == "paused"
+            if failure in {"paused", "completed"}:
+                db.execute("DROP TRIGGER block_state")
             # A checked transfer still needs directory sync before completion.
             cluster.clear_audit()
             if sys.platform in {"linux", "darwin"}:

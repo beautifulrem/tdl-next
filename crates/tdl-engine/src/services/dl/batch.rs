@@ -413,9 +413,7 @@ async fn run_download_item(
             item_cancel,
         )
         .await?;
-    if result.sync_error.is_none() {
-        guard.completed(task_id).await;
-    }
+    guard.completed(task_id).await;
     Ok(result)
 }
 

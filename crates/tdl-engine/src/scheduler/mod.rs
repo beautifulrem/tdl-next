@@ -69,7 +69,7 @@ pub struct KernelDownloadResult {
     pub mtime: Option<i32>,
     /// The path is visible but sync failed or was interrupted.
     pub sync_error: Option<Box<EngineError>>,
-    /// An ordinary retry verified and synced the file despite a directory sync failure.
+    /// An ordinary download verified and synced the file despite a directory sync failure.
     pub file_only_sync: bool,
 }
 

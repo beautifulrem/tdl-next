@@ -12,7 +12,7 @@ use crate::fs_sec::{
 use crate::handle::StorageHandle;
 use crate::models::{ReconcileReport, TaskClaimSpec, compute_part_header_crc32};
 
-/// Outcome of an explicit retry under the download destination lock.
+/// Outcome of publication recovery under the download destination lock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DownloadPublication {
     Unfinished,
@@ -95,6 +95,7 @@ impl StorageHandle {
         task: TransferTask,
         now_ms: i64,
         cancel: &CancellationToken,
+        explicit_retry: bool,
     ) -> Result<DownloadPublication, StorageError> {
         use DownloadPublication::{Complete, FileOnly, Unfinished};
         let (TransferKind::Download, TransferState::Paused | TransferState::Failed, Some(path)) =
@@ -102,12 +103,20 @@ impl StorageHandle {
         else {
             return Ok(Unfinished);
         };
-        let result = match inspect_download(self, &task, Some(cancel)).await? {
+        // Inspection can block on a slow flush. It cannot commit a state change,
+        // so cancellation can return the saved path without waiting for the disk.
+        let inspection = cancel
+            .run_until_cancelled(inspect_download(self, &task, Some(cancel)))
+            .await
+            .ok_or(StorageError::Canceled)??;
+        let result = match inspection {
             FsInspection::FinalizedComplete => Complete,
             FsInspection::FileSynced => FileOnly,
-            // Startup leaves real directory errors pending. Only a selected
+            // Automatic recovery leaves real directory errors pending. Only a selected
             // ordinary retry may accept a fully verified, synced file instead.
-            FsInspection::SyncPending if !self.checked_download(task.id).await? => {
+            FsInspection::SyncPending
+                if explicit_retry && !self.checked_download(task.id).await? =>
+            {
                 self.sync_verified_download(&task, path.clone(), cancel)
                     .await?;
                 FileOnly

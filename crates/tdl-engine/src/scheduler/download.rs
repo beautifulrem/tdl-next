@@ -153,7 +153,7 @@ impl TransferKernel {
         let now = tdl_core::now_unix_ms();
         let file_only_sync = match self
             .storage
-            .finish_published_download(task, now, cancel)
+            .finish_published_download(task, now, cancel, true)
             .await
         {
             Ok(DownloadPublication::Complete) => false,
@@ -268,32 +268,53 @@ impl TransferKernel {
                         destination: Some(finalized.result.destination.clone()),
                     });
                 }
-                let published = finalized.result;
+                let mut published = finalized.result;
                 let ordinary_download = paths.reviewed.is_none() && !paths.temporary;
-                let state = finalized.final_progress.state;
+                let mut progress = finalized.final_progress;
+                let state = progress.state;
                 let reason = published.sync_error.as_deref().map(ToString::to_string);
                 let source = match self
                     .persist_transition(task_id, TransferState::Running, state, reason, None)
                     .await
                 {
-                    Ok(_) => {
+                    Ok(saved) => {
                         claim_tracker.mark_settled(state);
-                        self.pool
-                            .bus()
-                            .emit_progress(finalized.final_progress, true);
-                        let Some(err) = &published.sync_error else {
-                            return Ok(published);
-                        };
-                        if ordinary_download && state == TransferState::Paused {
-                            // Preserve ordinary results for unsupported directory sync
-                            // and cancellation, but surface actual storage failures.
-                            self.pool.bus().warn(format!(
-                                "published '{}' but sync did not finish: {err}",
-                                published.destination.display()
-                            ));
-                            return Ok(published);
+                        // A denied or unsupported directory flush can be recovered
+                        // immediately. Keep the paused row until verification and
+                        // the completion transaction both succeed.
+                        if ordinary_download
+                            && state == TransferState::Paused
+                            && !cancel.is_cancelled()
+                        {
+                            let now = tdl_core::now_unix_ms();
+                            match self
+                                .storage
+                                .finish_published_download(saved, now, cancel, false)
+                                .await
+                            {
+                                Ok(DownloadPublication::Unfinished) => {}
+                                Ok(done) => {
+                                    published.file_only_sync =
+                                        matches!(done, DownloadPublication::FileOnly);
+                                    published.sync_error = None;
+                                    progress.state = TransferState::Completed;
+                                    claim_tracker.mark_settled(progress.state);
+                                    self.emit_state_changed(
+                                        task_id,
+                                        state,
+                                        progress.state,
+                                        None,
+                                        now,
+                                    );
+                                }
+                                Err(err) => published.sync_error = Some(Box::new(err.into())),
+                            }
                         }
-                        err.clone()
+                        self.pool.bus().emit_progress(progress, true);
+                        match &published.sync_error {
+                            Some(err) => err.clone(),
+                            None => return Ok(published),
+                        }
                     }
                     Err(err) => {
                         // Preserve the sync failure if writing the state also fails.

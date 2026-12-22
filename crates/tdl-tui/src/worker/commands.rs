@@ -261,14 +261,7 @@ pub(super) async fn report_download(
     name: &str,
     result: Result<KernelDownloadResult, EngineError>,
 ) {
-    let pending = |path: &Path| {
-        format!(
-            "File saved, sync pending. Resume to verify '{}'",
-            path.display()
-        )
-    };
     let (is_error, message) = match result {
-        Ok(file) if file.sync_error.is_some() => (true, pending(&file.destination)),
         Ok(file) if file.file_only_sync => (
             true,
             format!(
@@ -285,10 +278,11 @@ pub(super) async fn report_download(
         }
         Err(EngineError::PartialDownload { summary, source }) if !summary.completed.is_empty() => {
             let file = &summary.completed[0];
+            let path = file.destination.display();
             let saved = if file.sync_error.is_some() {
-                pending(&file.destination)
+                format!("File saved, sync pending. Resume to verify '{path}'")
             } else {
-                format!("File saved at '{}'", file.destination.display())
+                format!("File saved at '{path}'")
             };
             (true, format!("{saved} ({source})"))
         }

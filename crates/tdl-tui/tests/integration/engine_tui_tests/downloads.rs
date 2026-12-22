@@ -280,12 +280,19 @@ async fn published_download_warns_when_sync_is_pending() {
         if resume {
             let tx = dl.worker.cmd_tx.clone();
             tx.send(UiCommand::PauseTask(id)).await.expect("pause");
-            dl.wait_for_state(TransferState::Paused).await;
+            let paused = dl.wait_for_state(TransferState::Paused).await;
             tx.send(UiCommand::ResumeTask(id)).await.expect("resume");
-            dl.running_part().await;
+            // The part already exists. Wait for the resumed writer to reopen it.
+            wait_for_app(&mut dl.app, &mut dl.worker, |app| {
+                app.filtered_active_transfers()
+                    .iter()
+                    .any(|s| s.task_id == id && s.bytes_done > paused.bitmap.completed_bytes())
+            })
+            .await;
         }
         let dir = part.parent().expect("download directory");
         let permissions = dir.metadata().expect("directory").permissions();
+        let file_permissions = part.metadata().expect("staged file").permissions();
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o300)).expect("deny sync");
         let can_sync = std::fs::File::open(dir).is_ok();
         if can_sync {
@@ -293,6 +300,9 @@ async fn published_download_warns_when_sync_is_pending() {
                 "Skipping pending sync assertions because this user can read a 0300 directory"
             );
         } else {
+            // Also block immediate verification of the published file.
+            std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o200))
+                .expect("deny file read");
             wait_for_app(&mut dl.app, &mut dl.worker, |app| {
                 app.status
                     .as_ref()
@@ -306,6 +316,7 @@ async fn published_download_warns_when_sync_is_pending() {
         if !can_sync {
             cluster.clear_audit_log().await;
             let path = dir.join("sync.bin");
+            std::fs::set_permissions(&path, file_permissions).expect("restore file read");
             if resume {
                 // A file of the same length must still pass the stored chunk checks.
                 let mut bytes = std::fs::read(&path).expect("saved download");
