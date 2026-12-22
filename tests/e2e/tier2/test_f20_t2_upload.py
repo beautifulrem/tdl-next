@@ -209,6 +209,49 @@ def test_occupied_restore_keeps_its_journal_while_other_cleanup_finishes(
         assert len(cluster.state.sent_media) == 2
 
 
+def _wait_for_shared_lock(fcntl, guard):
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        try:
+            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        fcntl.flock(guard, fcntl.LOCK_UN)
+        time.sleep(0.02)
+    pytest.fail("checked upload did not finish preflight")
+
+
+def test_checked_upload_rechecks_files_excluded_by_pending_cleanup(
+    runner: TdlRunner,
+) -> None:
+    fcntl = pytest.importorskip("fcntl")
+    with authenticated_cluster(runner) as (cluster, env):
+        _, _, saved, held = _interrupt_album(runner, env, "album")
+        write_media_file(held.with_name("c.bin"), 4096, seed=57)
+        args = ["up", "-p", "album", "--json", "--json-errors"]
+        plan = runner.run([*args, "--dry-run", "--plan"], env=env, check=True)
+        assert plan.json()["skipped_idempotent"] == 1
+        saved.write_text(plan.stdout)
+        data = tdln_db(runner.sandbox).parent
+        (account,) = data.glob("tdln.transfer.*.lock")
+        # The shared global lock is taken after plan comparison, before the account lock.
+        with (
+            account.open("r+b") as lock,
+            (data / "tdln.transfer.lock").open("r+b") as guard,
+        ):
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            proc = runner.spawn([*args, "--expect-plan", str(saved)], env=env)
+            _wait_for_shared_lock(fcntl, guard)
+            before = held.stat()
+            held.write_bytes(b"x" * before.st_size)
+            os.utime(held, ns=(before.st_atime_ns, before.st_mtime_ns))
+        result = runner.collect(proc).assert_exit(1)
+        error = json.loads(result.stderr.splitlines()[-1])
+        assert error["code"] == "plan_changed" and error["phase"] == "execution"
+        assert error["changes"][0]["field"] == "source_id"
+        assert len(cluster.state.sent_media) == 1 and held.exists()
+
+
 @pytest.mark.parametrize("change", ["occupy", "vacate", "move_parent"])
 def test_restoration_conflict_changes_while_waiting_for_cleanup(
     runner: TdlRunner, sandbox: Sandbox, change: str
@@ -241,16 +284,7 @@ def test_restoration_conflict_changes_while_waiting_for_cleanup(
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             proc = runner.spawn(checked, env=env)
             # Checked execution takes the shared account lock after comparing the plan.
-            deadline = time.monotonic() + 10
-            while time.monotonic() < deadline:
-                try:
-                    fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    break
-                fcntl.flock(guard, fcntl.LOCK_UN)
-                time.sleep(0.02)
-            else:
-                pytest.fail("cleanup did not finish preflight")
+            _wait_for_shared_lock(fcntl, guard)
             if change == "move_parent":
                 source.parent.rename(sandbox.workdir / "moved")
                 source.parent.mkdir()

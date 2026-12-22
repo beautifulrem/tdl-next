@@ -533,6 +533,10 @@ impl UploadPreview {
         let (receipt, _locks) = expected.begin(current, engine, cancel).await?;
         #[cfg(any(unix, windows))]
         remove::checked::check_volume(engine, self.summary.would_remove_files, cancel).await?;
+        // Pending cleanup can exclude files from all executable batches.
+        if !ctx.delivery.skipped.is_empty() {
+            plan::verify_skipped_inputs(&ctx.delivery.skipped, cancel.clone()).await?;
+        }
         let mut summary = UploadSummary {
             receipt: Some(receipt),
             skipped_idempotent: ctx.delivery.skipped.len(),
