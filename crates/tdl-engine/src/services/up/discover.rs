@@ -1,6 +1,7 @@
 use std::borrow::Borrow;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use lofty::{config::ParseOptions, file::AudioFile, probe::Probe};
 use tdl_protocol::{AudioMeta, VideoMeta};
@@ -62,6 +63,7 @@ pub(super) struct PreparedUploadItem {
     pub(super) thumb: Option<UploadFile>,
     pub(super) cleanup_pending: bool,
     pub(super) receipt_required: bool,
+    pub(super) prior_members: Option<Arc<HashSet<String>>>,
     pub(super) stem: String,
     pub(super) kind: UploadKind,
 }
@@ -366,6 +368,7 @@ pub(super) fn document(file: DiscoveredFile) -> Result<PreparedUploadItem, Engin
         thumb: None,
         cleanup_pending: false,
         receipt_required: false,
+        prior_members: None,
         stem,
         kind: UploadKind::Document,
     })

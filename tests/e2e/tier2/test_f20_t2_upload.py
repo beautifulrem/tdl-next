@@ -1013,6 +1013,41 @@ def test_album_reads_cleanup_left_by_a_concurrent_upload(runner: TdlRunner) -> N
         assert retry["skipped_idempotent"] == 1 and (root / "b.bin").exists()
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("group", [False, True])
+def test_changed_album_does_not_resend_unchanged_siblings_on_retry(
+    runner: TdlRunner, group: bool, legacy: bool
+) -> None:
+    with authenticated_cluster(runner) as (cluster, env):
+        _, _, _, held = _interrupt_album(runner, env, "album")
+        sibling, _ = write_media_file(held.with_name("c.bin"), 4096, seed=45)
+        changed, _ = write_media_file(held.with_name("d.bin"), 4096, seed=46)
+        args = ["up", "-p", "album", "--json"]
+        runner.run([*args, "--group", "--restart"], env=env, check=True)
+        if legacy:
+            with closing(sqlite3.connect(tdln_db(runner.sandbox))) as db:
+                db.execute(
+                    "UPDATE app_metadata SET value_json = json_remove(value_json, "
+                    "'$.album_scope', '$.member_ids') WHERE key GLOB 'upload_idem:*'"
+                )
+                db.commit()
+        else:
+            changed = changed.rename(held.with_name("e.bin"))
+        changed.write_bytes(b"replacement")
+        if group:
+            args.append("--group")
+        for flags in (["--dry-run", "--plan"], ["--rm"]):
+            result = runner.run([*args, *flags], env=env)
+            assert "ambiguous" in result.assert_exit(2).stderr
+        assert len(cluster.state.sent_media) == 2
+        assert held.exists() and sibling.exists() and changed.exists()
+        sibling.unlink()
+        retry = runner.run(args, env=env, check=True).json()
+        assert [i["source_path"] for i in retry["uploaded"]] == [
+            f"album/{changed.name}"
+        ]
+
+
 @pytest.mark.parametrize("filtered", [False, True])
 def test_changed_album_cannot_resend_a_confirmed_member(
     runner: TdlRunner, filtered: bool

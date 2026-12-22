@@ -210,6 +210,7 @@ pub(super) async fn upload_and_send_batch(
         source_identities: batch.iter().map(|item| item.file.identity).collect(),
         thumb_digests: batch.iter().map(PreparedUploadItem::thumb_digest).collect(),
         album_scope: in_album.then(|| ctx.album_scope()),
+        member_ids: in_album.then(|| batch.iter().map(PreparedUploadItem::member_id).collect()),
         standalone: !ctx.group || summary.uploaded.is_empty(),
         superseded_legacy: None,
     };

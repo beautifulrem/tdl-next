@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -26,6 +27,8 @@ pub(super) struct UploadIdemRecord {
     pub(super) thumb_digests: Vec<Option<[u8; 32]>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) album_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) member_ids: Option<Vec<String>>,
     // This pending send did not follow an earlier grouped delivery.
     // Older receipts give no such guarantee.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -39,6 +42,16 @@ type Receipts = [Option<(String, i64)>; 2];
 impl UploadBatchCtx<'_> {
     pub(super) fn album_scope(&self) -> String {
         fingerprint((&self.delivery.destination, self.raw_caption))
+    }
+
+    fn idem_key(&self, batch: &[PreparedUploadItem]) -> String {
+        compute_upload_idem_key(
+            self.namespace,
+            self.target_peer,
+            effective_topic(self.topic_id),
+            self.raw_caption,
+            batch,
+        )
     }
 }
 
@@ -296,6 +309,16 @@ impl PlannedBatch {
 }
 
 impl PreparedUploadItem {
+    // A member can block a duplicate send, never authorize a skip or removal.
+    pub(super) fn member_id(&self) -> String {
+        fingerprint((
+            tdl_storage::encode_path(&self.file.canon_path),
+            self.file.identity,
+            self.kind.is_photo(),
+            self.thumb_digest(),
+        ))
+    }
+
     pub(super) fn thumb_digest(&self) -> Option<[u8; 32]> {
         self.thumb.as_ref().and_then(|thumb| thumb.identity.sha256)
     }
@@ -399,17 +422,44 @@ fn metadata(mut id: FileIdentity) -> FileIdentity {
     id
 }
 
-fn album_members(raw: &str, scope: &str) -> Option<Vec<FileIdentity>> {
+fn album_receipt(raw: &str, scope: &str) -> Option<UploadIdemRecord> {
     let record = serde_json::from_str::<UploadIdemRecord>(raw).ok()?;
     if !(2..=MAX_GROUP_SIZE).contains(&record.source_identities.len())
-        || record.album_scope.is_some_and(|s| s != scope)
+        || record.album_scope.as_deref().is_some_and(|s| s != scope)
     {
         return None;
     }
-    Some(record.source_identities)
+    Some(record)
 }
 
 impl UploadIdemRecord {
+    // A v0.2.4 receipt has no member IDs. Try the original contiguous
+    // layout, but require the entire old key to prove the paths and target.
+    fn recover_member_ids(
+        &self,
+        ctx: &UploadBatchCtx<'_>,
+        key: &str,
+        items: &[&PreparedUploadItem],
+        index: &HashMap<FileIdentity, usize>,
+    ) -> Option<Vec<String>> {
+        let start = self
+            .source_identities
+            .iter()
+            .enumerate()
+            .find_map(|(pos, &id)| index.get(&metadata(id))?.checked_sub(pos))?;
+        let mut batch = Vec::new();
+        for (i, &id) in self.source_identities.iter().enumerate() {
+            let mut item = (*items.get(start + i)?).clone();
+            item.file.identity = id;
+            if let Some(thumb) = &mut item.thumb {
+                thumb.identity.sha256 = *self.thumb_digests.get(i)?;
+            }
+            batch.push(item);
+        }
+        (ctx.idem_key(&batch) == key || legacy_key(ctx, &batch).as_deref() == Some(key))
+            .then(|| batch.iter().map(PreparedUploadItem::member_id).collect())
+    }
+
     pub(super) async fn pending_start(
         &self,
         engine: &EngineHandle,
@@ -440,7 +490,7 @@ impl UploadIdemRecord {
         let matches = engine
             .storage()
             .filter_app_metadata_prefix(&prefix, move |_, raw| {
-                let mut members = album_members(&raw, &scope)?.into_iter();
+                let mut members = album_receipt(&raw, &scope)?.source_identities.into_iter();
                 members
                     .any(|id| fresh.contains(&metadata(id)))
                     .then_some(())
@@ -454,6 +504,12 @@ impl UploadIdemRecord {
     }
 }
 
+#[derive(Default)]
+struct AlbumCandidates {
+    layouts: Vec<(Vec<usize>, bool)>,
+    members: HashMap<FileIdentity, Arc<HashSet<String>>>,
+}
+
 // A new file can split a previous album in both current layouts. Discovery
 // metadata identifies candidate groups without hashing all fresh inputs.
 async fn album_candidates(
@@ -462,7 +518,7 @@ async fn album_candidates(
     items: &[&PreparedUploadItem],
     unreserved: usize,
     cancel: &CancelToken,
-) -> Result<Vec<(Vec<usize>, bool)>, EngineError> {
+) -> Result<AlbumCandidates, EngineError> {
     let mut index = HashMap::new();
     let mut aliases: HashMap<usize, Vec<usize>> = HashMap::new();
     for (i, item) in items.iter().enumerate() {
@@ -476,34 +532,59 @@ async fn album_candidates(
     let fresh: HashSet<_> = items[..unreserved]
         .iter()
         .filter(|i| !i.cleanup_pending)
-        .map(|i| index[&metadata(i.file.identity)])
+        .map(|i| metadata(i.file.identity))
         .collect();
     let prefix = format!("upload_idem:{}:", ctx.namespace.as_str());
     let scope = ctx.album_scope();
     let token = cancel.clone();
     let candidates = engine
         .storage()
-        .filter_app_metadata_prefix(&prefix, move |_, raw| {
+        .filter_app_metadata_prefix(&prefix, move |key, raw| {
             if token.is_cancelled() {
                 return None;
             }
-            let indices = album_members(&raw, &scope)?
-                .into_iter()
-                .map(|id| index.get(&metadata(id)).copied())
-                .collect::<Option<Vec<_>>>()?;
-            indices.iter().any(|i| fresh.contains(i)).then_some(indices)
+            let record = album_receipt(&raw, &scope)?;
+            record
+                .source_identities
+                .iter()
+                .any(|&id| fresh.contains(&metadata(id)))
+                .then_some((key, record))
         })
         .await?;
     if cancel.is_cancelled() {
         return Err(EngineError::Canceled);
     }
-    let mut groups = Vec::new();
-    for indices in candidates.into_iter().collect::<BTreeSet<_>>() {
+    let mut result = AlbumCandidates::default();
+    let mut groups = BTreeSet::new();
+    for (key, record) in candidates {
+        if let Some(indices) = record
+            .source_identities
+            .iter()
+            .map(|&id| index.get(&metadata(id)).copied())
+            .collect::<Option<Vec<_>>>()
+        {
+            groups.insert(indices);
+        }
+        let ids = match record.member_ids {
+            Some(ids) if record.album_scope.is_some() => Some(ids),
+            _ => record.recover_member_ids(ctx, &key, items, &index),
+        };
+        let Some(ids) = ids else {
+            continue;
+        };
+        for (identity, id) in record.source_identities.into_iter().zip(ids) {
+            let members = result.members.entry(metadata(identity)).or_default();
+            Arc::make_mut(members).insert(id);
+        }
+    }
+    for indices in groups {
         let layouts = album_layouts(indices, &aliases, ctx.mode)?;
         let ambiguous = layouts.len() > 1;
-        groups.extend(layouts.into_iter().map(|paths| (paths, ambiguous)));
+        result
+            .layouts
+            .extend(layouts.into_iter().map(|paths| (paths, ambiguous)));
     }
-    Ok(groups)
+    Ok(result)
 }
 
 /// Only the normal receipt check can confirm the paths, destination, caption,
@@ -527,7 +608,8 @@ pub(super) async fn take_previous_albums(
         .chain(&ctx.delivery.skipped)
         .collect();
     let mut claimed: HashSet<_> = (items.len()..all.len()).collect();
-    for (indices, ambiguous) in album_candidates(engine, ctx, &all, items.len(), cancel).await? {
+    let candidates = album_candidates(engine, ctx, &all, items.len(), cancel).await?;
+    for (indices, ambiguous) in candidates.layouts {
         if indices
             .iter()
             .all(|&i| i >= items.len() || all[i].cleanup_pending)
@@ -547,7 +629,16 @@ pub(super) async fn take_previous_albums(
     *items = std::mem::take(items)
         .into_iter()
         .enumerate()
-        .filter_map(|(i, item)| (!claimed.contains(&i)).then_some(item))
+        .filter_map(|(i, mut item)| {
+            if claimed.contains(&i) {
+                return None;
+            }
+            item.prior_members = candidates
+                .members
+                .get(&metadata(item.file.identity))
+                .cloned();
+            Some(item)
+        })
         .collect();
     Ok(albums)
 }
@@ -564,13 +655,7 @@ pub(super) async fn batch_receipts(
     }
     // General is an ordinary group post. Use the same batch lock,
     // transfer IDs and receipt regardless of how it was selected.
-    let idem_key = compute_upload_idem_key(
-        ctx.namespace,
-        ctx.target_peer,
-        effective_topic(ctx.topic_id),
-        ctx.raw_caption,
-        batch,
-    );
+    let idem_key = ctx.idem_key(batch);
     // Regrouping only reserves candidates. Wait for a concurrent sender and
     // recheck its receipt when this batch actually reaches execution.
     let lock = if mode == BatchMode::Execute {
@@ -606,10 +691,9 @@ pub(super) async fn plan_batch(
     // batch should stop an ordinary upload on a matching unresolved journal.
     let pending = &ctx.delivery.unresolved;
     let check_cleanup = mode == ctx.mode
-        && !pending.is_empty()
         && batch
             .iter()
-            .any(|i| pending.contains_key(&i.file.canon_path));
+            .any(|i| i.prior_members.is_some() || pending.contains_key(&i.file.canon_path));
     let (batch, receipt) = if mode == BatchMode::Preview && !check_cleanup && absent {
         (batch, None)
     } else {
@@ -633,6 +717,16 @@ pub(super) async fn plan_batch(
         return Err(EngineError::InvalidInput(
             "a previous upload was delivered but source cleanup is pending. Resolve the cleanup error or use --restart to resend".into()
         ));
+    }
+    if check_cleanup
+        && receipt.is_none()
+        && batch.iter().any(|i| {
+            i.prior_members
+                .as_ref()
+                .is_some_and(|ids| ids.contains(&i.member_id()))
+        })
+    {
+        return Err(ambiguous_album(ctx.mode));
     }
     // An ordinary regrouping probe can reserve a pending batch intact.
     // Its actual turn rechecks delivery under the batch lock.
