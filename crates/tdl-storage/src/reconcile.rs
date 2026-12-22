@@ -233,6 +233,34 @@ fn sync_failed(dest: &Path, meta: &Metadata, err: std::io::Error) -> FsInspectio
     FsInspection::SyncPending
 }
 
+fn same_link(part: &Path, file: &Path, stage: &Metadata, dest: &Metadata) -> bool {
+    if part == file || !stage.is_file() || !dest.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    return crate::fs_sec::same_inode(stage, dest);
+    #[cfg(windows)]
+    return same_file::is_same_file(part, file).unwrap_or(false);
+}
+
+/// A visible publication candidate for a checked preview. Execution must
+/// still verify the recorded bytes and sync the destination under lock.
+pub fn published_download_path(task: &TransferTask) -> Option<&Path> {
+    let path = task.destination.as_deref()?;
+    let dest = symlink_metadata_stable(path).ok()?;
+    if !dest.is_file() || dest.len() != task.bitmap.total_size() || !task.bitmap.is_complete() {
+        return None;
+    }
+    if let Some(part) = task.staging_path.as_deref() {
+        match symlink_metadata_stable(part) {
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Ok(stage) if same_link(part, path, &stage, &dest) => {}
+            _ => return None,
+        }
+    }
+    Some(path)
+}
+
 fn inspect_download_paths(
     staging_path: Option<&Path>,
     destination: Option<&Path>,
@@ -254,14 +282,9 @@ fn inspect_download_paths(
     let published = match (&staging_meta, &destination_meta) {
         (Ok(None), _) => true,
         (Err(err), _) => err.kind() == ErrorKind::NotFound,
-        #[cfg(unix)]
-        (Ok(Some(part)), Ok(Some(dest))) if staging_path != destination => {
-            crate::fs_sec::same_inode(part, dest)
-        }
-        #[cfg(windows)]
-        (Ok(Some(_)), Ok(Some(_))) if staging_path != destination => staging_path
+        (Ok(Some(part)), Ok(Some(dest))) => staging_path
             .zip(destination)
-            .is_some_and(|(part, dest)| same_file::is_same_file(part, dest).unwrap_or(false)),
+            .is_some_and(|(stage, file)| same_link(stage, file, part, dest)),
         _ => false,
     };
     if published && bitmap.is_complete() && (bitmap.total_size() != 0 || confirmed_empty) {

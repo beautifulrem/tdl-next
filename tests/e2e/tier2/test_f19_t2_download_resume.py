@@ -269,8 +269,9 @@ def test_checked_reconciliation_finishes_a_published_file_without_resuming(
 
 @pytest.mark.parametrize("flags", [[], ["--overwrite"], ["--skip-same"]])
 @pytest.mark.parametrize("mapped", [False, True])
-def test_checked_rewrite_retry_only_verifies_the_published_file(
-    runner: TdlRunner, sandbox: Sandbox, flags: list[str], mapped: bool
+@pytest.mark.parametrize("rewrite", [False, True])
+def test_checked_retry_only_verifies_the_published_file(
+    runner: TdlRunner, sandbox: Sandbox, flags: list[str], mapped: bool, rewrite: bool
 ) -> None:
     with authenticated_cluster(runner) as (cluster, env):
         _, digest = seed_file(
@@ -282,11 +283,12 @@ def test_checked_rewrite_retry_only_verifies_the_published_file(
             "https://t.me/c/2001/11",
             "--template",
             "saved.bin",
-            "--rewrite-ext",
             "--json",
             "--json-errors",
             *flags,
         ]
+        if rewrite:
+            args.append("--rewrite-ext")
         if mapped:
             prior = runner.run(args, env=env, check=True).json()["completed"][0]
             Path(prior["destination"]).unlink()
@@ -304,7 +306,7 @@ def test_checked_rewrite_retry_only_verifies_the_published_file(
             (item,) = runner.run(check, env=env).assert_exit(5).json()["completed"]
             db.execute("DROP TRIGGER interrupt")
             path = Path(item["destination"])
-            assert path.name == "saved.png"
+            assert path.name == ("saved.png" if rewrite else "saved.bin")
             cluster.clear_audit()
             runner.run(check, env=env).assert_exit(1)
             preview = runner.run([*args, "--dry-run"], env=env, check=True)
@@ -317,7 +319,7 @@ def test_checked_rewrite_retry_only_verifies_the_published_file(
                     env=env,
                     check=True,
                 ).stdout
-                assert "1 to verify" in text and "saved.png" in text
+                assert "1 to verify" in text and path.name in text
             plan.write_text(preview.stdout)
             original = path.read_bytes()
             stat = path.stat()

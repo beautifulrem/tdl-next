@@ -34,11 +34,11 @@ pub struct DownloadPreviewItem {
 
 // A retry can have a different task ID after an earlier completed download.
 // Keep the original path ID for locking and plan comparison.
-pub(super) async fn pending_rewrites(
+pub(super) async fn pending_publications(
     engine: &EngineHandle,
     ctx: &super::DownloadPlanCtx<'_>,
 ) -> Result<HashMap<TransferId, TransferTask>, EngineError> {
-    if !ctx.preflight || !ctx.opts.rewrite_ext || ctx.opts.restart {
+    if !ctx.preflight || ctx.opts.restart {
         return Ok(HashMap::new());
     }
     let storage = engine.storage();
@@ -197,17 +197,18 @@ fn destination_state(path: &Path) -> Result<Option<String>, EngineError> {
 }
 
 impl CandidateItem {
-    pub(super) fn select_publication(&mut self, pending: &HashMap<TransferId, TransferTask>) {
+    pub(super) fn select_publication(
+        &mut self,
+        pending: &HashMap<TransferId, TransferTask>,
+        rewrite: bool,
+    ) {
         if let Some(task) = pending.get(&self.det_id)
-            && let Some(path) = &task.destination
-            && path != &self.final_path
-            && super::matches_retry(task, &self.media, &self.final_path, true)
+            && super::matches_retry(task, &self.media, &self.final_path, rewrite)
+            && let Some(path) = tdl_storage::published_download_path(task)
             && let Some(name) = path.file_name()
-            && std::fs::symlink_metadata(path)
-                .is_ok_and(|m| m.is_file() && m.len() == task.bitmap.total_size())
         {
             self.rel_path.set_file_name(name);
-            self.final_path.clone_from(path);
+            self.final_path = path.to_owned();
             self.verify_task_id = Some(task.id);
         }
     }

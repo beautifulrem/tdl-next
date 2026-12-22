@@ -482,7 +482,7 @@ async fn collect_download_candidates(
     let preview = plan_ctx.preflight;
     let mut seen_messages: HashSet<(PeerIdKind, i64, i32)> = HashSet::new();
     let mut candidates = DownloadCandidates::default();
-    let publications = Arc::new(preview::pending_rewrites(engine, plan_ctx).await?);
+    let publications = Arc::new(preview::pending_publications(engine, plan_ctx).await?);
     let mut dir_index = RewriteIndex::default();
     let now_secs = tdl_core::now_unix_ms() / 1000;
 
@@ -531,7 +531,7 @@ async fn collect_download_candidates(
                     }
                     let final_path = item.resolve(&base_dir, preview)?;
                     let mut candidate = item.into_candidate(&namespace, &peer, final_path);
-                    candidate.select_publication(&publications);
+                    candidate.select_publication(&publications, rewrite_ext);
                     if skip_same
                         && candidate.verify_task_id.is_none()
                         && let Some(existing) = existing_post_rewrite(
