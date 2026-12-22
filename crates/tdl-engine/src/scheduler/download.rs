@@ -7,7 +7,7 @@ use crate::disk::{PublicationError, StagingPaths};
 use crate::engine::{ClaimTracker, EngineHandle, TaskControl};
 use crate::error::EngineError;
 use crate::events::EngineEvent;
-use crate::services::dl::{BatchDestinations, matches_retry};
+use crate::services::dl::{BatchDestinations, matches_publication};
 use std::path::Path;
 use std::sync::Arc;
 use tdl_core::{ChunkBitmap, TransferId, TransferKind, TransferState, TransferTask};
@@ -112,13 +112,8 @@ impl TransferKernel {
         let planned = paths.final_path.as_path();
         if req.restart
             || paths.temporary
-            || !task.bitmap.is_complete()
             || task.namespace != req.namespace
-            || req
-                .media
-                .size
-                .is_some_and(|n| n != task.bitmap.total_size())
-            || !matches_retry(&task, &req.media, planned, rewrite.is_some())
+            || !matches_publication(&task, &req.media, planned, rewrite.is_some())
         {
             return Ok(None);
         }

@@ -586,7 +586,7 @@ pub(crate) enum DownloadTarget<'a> {
 
 // A file reference or DC can change between attempts. Match the selected
 // rendition and the original name, including an extension sniffed on disk.
-pub(crate) fn matches_retry(
+fn matches_retry(
     task: &TransferTask,
     media: &MediaDescriptor,
     planned: &Path,
@@ -597,6 +597,21 @@ pub(crate) fn matches_retry(
     }) && task.media.as_ref().is_some_and(|stored| {
         stored.origin == media.origin && stored.location.payload_id() == media.location.payload_id()
     })
+}
+
+/// A retry can reset an incomplete transfer after a size change. A
+/// verification-only plan must describe the bytes already published.
+pub(crate) fn matches_publication(
+    task: &TransferTask,
+    media: &MediaDescriptor,
+    planned: &Path,
+    rewrite: bool,
+) -> bool {
+    task.bitmap.is_complete()
+        && media
+            .size
+            .is_none_or(|size| size == task.bitmap.total_size())
+        && matches_retry(task, media, planned, rewrite)
 }
 
 pub(crate) fn check_unique_destination(

@@ -144,7 +144,9 @@ def test_checked_download_requires_directory_sync_before_fetching(
         assert "upload.getFile" not in cluster.state.rpc_names
         assert not any(p.is_file() for p in root.rglob("*"))
         with closing(sqlite3.connect(tdln_db(sandbox))) as db:
-            assert not db.execute("SELECT 1 FROM tasks WHERE kind='download'").fetchone()
+            assert not db.execute(
+                "SELECT 1 FROM tasks WHERE kind='download'"
+            ).fetchone()
         (item,) = runner.run(checked, env=env, check=True).json()["completed"]
         assert sha256_file(Path(item["destination"])) == digest
         with closing(sqlite3.connect(tdln_db(sandbox))) as db:
@@ -276,7 +278,7 @@ def test_checked_retry_only_verifies_the_published_file(
     runner: TdlRunner, sandbox: Sandbox, flags: list[str], mapped: bool, rewrite: bool
 ) -> None:
     with authenticated_cluster(runner) as (cluster, env):
-        _, digest = seed_file(
+        media, digest = seed_file(
             cluster, file_id=19608, size=65536, magic_prefix=b"\x89PNG\r\n\x1a\n"
         )
         args = [
@@ -324,6 +326,12 @@ def test_checked_retry_only_verifies_the_published_file(
                 assert "1 to verify" in text and path.name in text
             plan.write_text(preview.stdout)
             original = path.read_bytes()
+            if "--overwrite" in flags and not rewrite:
+                media.data = original[:4096]
+                resized = runner.run([*args, "--dry-run"], env=env, check=True).json()
+                (fresh,) = resized["dry_run_items"]
+                assert fresh["total_bytes"] == 4096 and "verify_task_id" not in fresh
+                media.data = original
             stat = path.stat()
             path.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
             os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))

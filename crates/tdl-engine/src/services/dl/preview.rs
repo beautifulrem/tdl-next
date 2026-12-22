@@ -220,7 +220,7 @@ impl CandidateItem {
         rewrite: bool,
     ) {
         if let Some(task) = pending.get(&self.det_id)
-            && super::matches_retry(task, &self.media, &self.final_path, rewrite)
+            && super::matches_publication(task, &self.media, &self.final_path, rewrite)
             && let Some(path) = tdl_storage::published_download_path(task)
             && let Some(name) = path.file_name()
         {
