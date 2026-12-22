@@ -114,11 +114,17 @@ impl ForwardUnit {
 
     fn content_id(&self) -> String {
         // Exclude access hashes, expiring references and changing view counters.
+        let mut attributes = Vec::new();
         let content: Vec<_> = self
             .msgs
             .iter()
             .map(|m| {
                 let media = m.media.as_ref().map(|media| {
+                    // Staged clones copy these attributes. Keep the existing
+                    // fingerprint for messages without audio or video metadata.
+                    if media.video_meta.is_some() || media.audio_meta.is_some() {
+                        attributes.push((m.id, media.video_meta, &media.audio_meta));
+                    }
                     (
                         media.location.payload_id(),
                         media.size,
@@ -129,7 +135,11 @@ impl ForwardUnit {
                 (m.id, &m.text, &m.entities, media)
             })
             .collect();
-        fingerprint(content)
+        if attributes.is_empty() {
+            fingerprint(content)
+        } else {
+            fingerprint((content, attributes))
+        }
     }
 }
 
@@ -639,4 +649,36 @@ fn resolve_cloned_text(
         return (String::new(), Vec::new());
     }
     (msg.text.clone(), msg.entities.clone())
+}
+
+#[tokio::test]
+async fn forward_content_tracks_media_attributes_but_ignores_refreshed_references() {
+    use tdl_protocol::{AudioMeta, ChatBackend};
+    let mut backend = tdl_testkit::InMemBackend::new(1);
+    let from_peer = PeerRefData {
+        id: 42,
+        kind: PeerIdKind::Channel,
+        access_hash: Some(555),
+    };
+    backend.seed_message(from_peer.clone(), 7, 1, 4096, "track.mp3");
+    let msgs = backend
+        .get_messages(&from_peer, &[7])
+        .await
+        .expect("message");
+    let mut unit = ForwardUnit {
+        from_peer,
+        from_noforwards: true,
+        msgs,
+    };
+    let original = unit.content_id();
+    let media = unit.msgs[0].media.as_mut().expect("audio");
+    media.location = media.location.with_file_reference(vec![9]);
+    assert_eq!(unit.content_id(), original);
+    unit.msgs[0].media.as_mut().expect("audio").audio_meta = Some(AudioMeta {
+        duration_secs: 5,
+        title: Some("updated".into()),
+        performer: None,
+        voice: false,
+    });
+    assert_ne!(unit.content_id(), original);
 }
