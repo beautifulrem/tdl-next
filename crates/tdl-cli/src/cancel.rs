@@ -204,6 +204,9 @@ pub(crate) async fn report_transfer<T: Send + 'static>(
     {
         return Err(error);
     }
+    // The watcher may have recorded a signal during the write without
+    // having canceled the token yet.
+    let signal = signal.or_else(|| interrupted_signal(sig).map(CliError::Signal));
     match (rendered, signal) {
         (Some(Err(error)), _) if !error.is_silent() => Err(error),
         (_, Some(signal)) => Err(signal),
@@ -299,6 +302,21 @@ mod tests {
             assert_eq!(observed.await.expect("reported transfer"), (17, false));
             assert!(start.elapsed() < SIGNAL_SHUTDOWN_TIMEOUT + Duration::from_secs(1));
         }
+    }
+
+    #[tokio::test]
+    async fn signal_recorded_during_reporting_overrides_writer_success() {
+        let sig = Arc::new(AtomicI32::new(0));
+        let recording = Arc::clone(&sig);
+        let cancel = CancelToken::new();
+        let result = report_transfer(Ok(()), ((), None), &cancel, &sig, move |(), partial| {
+            assert!(!partial);
+            recording.store(2, Ordering::Release);
+            Ok(CliExit::Ok)
+        })
+        .await;
+        assert!(!cancel.is_cancelled());
+        assert!(matches!(result, Err(CliError::Signal(2))));
     }
 
     #[tokio::test]
