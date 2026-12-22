@@ -50,8 +50,8 @@ pub fn has_cli_no_color_flag(args: &[OsString]) -> bool {
     args_before_separator(args).any(|arg| arg == "--no-color")
 }
 
-/// Run the command on a worker, leaving the main thread available to bound
-/// a final diagnostic even when the OS cannot create another thread.
+/// Run the command on a dedicated multithreaded runtime, leaving the main
+/// thread available to bound a final diagnostic if a writer cannot start.
 pub fn run_process(rt: tokio::runtime::Runtime, args: Vec<OsString>) -> io::Result<CliExit> {
     let (fallback, interrupted) = tokio::sync::oneshot::channel();
     let command = rt.spawn(run_args(args, Some(fallback)));
@@ -72,6 +72,11 @@ pub fn run_process(rt: tokio::runtime::Runtime, args: Vec<OsString>) -> io::Resu
 }
 
 /// Parses `args` and executes the CLI asynchronously, returning a deterministic [`CliExit`].
+///
+/// After a signal, if the OS cannot start the diagnostic thread, this embedded
+/// entry point returns the exit status without emitting the text or `--json-errors`
+/// record. Use [`run_process`] for the CLI's bounded fallback. Always check the
+/// status because a closed or blocked stderr can still prevent delivery.
 pub async fn run_cli_args<I, T>(args: I) -> CliExit
 where
     I: IntoIterator<Item = T>,
