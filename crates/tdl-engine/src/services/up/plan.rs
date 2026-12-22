@@ -433,7 +433,7 @@ fn album_receipt(raw: &str, scope: &str) -> Option<UploadIdemRecord> {
 }
 
 impl UploadIdemRecord {
-    // A v0.2.4 receipt has no member IDs. Try the original contiguous
+    // Older receipts have no member IDs. Try the original contiguous
     // layout, but require the entire old key to prove the paths and target.
     fn recover_member_ids(
         &self,
@@ -452,12 +452,24 @@ impl UploadIdemRecord {
             let mut item = (*items.get(start + i)?).clone();
             item.file.identity = id;
             if let Some(thumb) = &mut item.thumb {
-                thumb.identity.sha256 = *self.thumb_digests.get(i)?;
+                thumb.identity.sha256 = self.thumb_digests.get(i).copied().flatten();
             }
             batch.push(item);
         }
-        (ctx.idem_key(&batch) == key || legacy_key(ctx, &batch).as_deref() == Some(key))
-            .then(|| batch.iter().map(PreparedUploadItem::member_id).collect())
+        if ctx.idem_key(&batch) != key && legacy_key(ctx, &batch).as_deref() != Some(key) {
+            return None;
+        }
+        // Receipts predating content checks still bind both paths and their
+        // metadata. Keep the stronger content check whenever a digest exists.
+        Some(
+            batch
+                .iter()
+                .map(|item| match item.file.identity.sha256 {
+                    Some(_) => item.member_id(),
+                    None => ctx.idem_key(std::slice::from_ref(item)),
+                })
+                .collect(),
+        )
     }
 
     pub(super) async fn pending_start(
@@ -721,9 +733,9 @@ pub(super) async fn plan_batch(
     if check_cleanup
         && receipt.is_none()
         && batch.iter().any(|i| {
-            i.prior_members
-                .as_ref()
-                .is_some_and(|ids| ids.contains(&i.member_id()))
+            i.prior_members.as_ref().is_some_and(|ids| {
+                ids.contains(&i.member_id()) || ids.contains(&ctx.idem_key(std::slice::from_ref(i)))
+            })
         })
     {
         return Err(ambiguous_album(ctx.mode));

@@ -1013,22 +1013,34 @@ def test_album_reads_cleanup_left_by_a_concurrent_upload(runner: TdlRunner) -> N
         assert retry["skipped_idempotent"] == 1 and (root / "b.bin").exists()
 
 
-@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("record", ["current", "legacy", "metadata"])
 @pytest.mark.parametrize("group", [False, True])
 def test_changed_album_does_not_resend_unchanged_siblings_on_retry(
-    runner: TdlRunner, group: bool, legacy: bool
+    runner: TdlRunner, group: bool, record: str
 ) -> None:
     with authenticated_cluster(runner) as (cluster, env):
         _, _, _, held = _interrupt_album(runner, env, "album")
         sibling, _ = write_media_file(held.with_name("c.bin"), 4096, seed=45)
         changed, _ = write_media_file(held.with_name("d.bin"), 4096, seed=46)
+        if record == "metadata" and group:
+            sibling.with_suffix(".thumb").write_bytes(make_minimal_jpeg(42))
         args = ["up", "-p", "album", "--json"]
         runner.run([*args, "--group", "--restart"], env=env, check=True)
-        if legacy:
+        if record != "current":
             with closing(sqlite3.connect(tdln_db(runner.sandbox))) as db:
+                key, raw = db.execute(
+                    "SELECT key, value_json FROM app_metadata WHERE key GLOB 'upload_idem:*' "
+                    "AND json_array_length(value_json, '$.source_identities') = 3"
+                ).fetchone()
+                previous = json.loads(raw)
+                del previous["album_scope"], previous["member_ids"]
+                if record == "metadata":
+                    del previous["thumb_digests"]
+                    for identity in previous["source_identities"]:
+                        del identity["sha256"]
                 db.execute(
-                    "UPDATE app_metadata SET value_json = json_remove(value_json, "
-                    "'$.album_scope', '$.member_ids') WHERE key GLOB 'upload_idem:*'"
+                    "UPDATE app_metadata SET value_json=? WHERE key=?",
+                    (json.dumps(previous), key),
                 )
                 db.commit()
         else:
