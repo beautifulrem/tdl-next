@@ -244,7 +244,8 @@ def test_batch_file_directory_conflict_follows_plan_order(
         assert preview["failed"][0]["source"] == f"2001/{loser}"
         assert "file/directory conflict" in preview["failed"][0]["error"]
         actual = runner.run(args, env=env).assert_exit(1).json()
-        assert actual["failed"] == preview["failed"]
+        assert actual["failed"][0].items() >= preview["failed"][0].items()
+        assert actual["failed"][0]["code"] == "usage"
         assert len(actual["completed"]) == 2
         for filename in [captions[winner - 11], "report-old"]:
             assert sha256_file(out / filename) == digests[filename]

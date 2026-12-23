@@ -105,7 +105,7 @@ pub struct DownloadSummary {
     pub skipped_filtered: usize,
     pub skipped_deleted: usize,
     pub deleted_ids: Vec<String>,
-    pub failed: Vec<(String, String)>,
+    pub failed: Vec<(String, EngineError)>,
     /// The plan a dry run produced.
     pub plan: Option<TransferPlan>,
 }
@@ -250,10 +250,8 @@ fn record_failure(
     key: String,
     err: EngineError,
 ) {
-    summary.failed.push((key, err.to_string()));
-    if first_err.is_none() {
-        *first_err = Some(err);
-    }
+    first_err.get_or_insert_with(|| err.clone());
+    summary.failed.push((key, err));
 }
 
 async fn execute_download_plan(

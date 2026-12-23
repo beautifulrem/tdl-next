@@ -101,7 +101,7 @@ pub(crate) async fn collect_message_sources(
     export_media_only: bool,
     bare_peer_verb: &str,
     cancel: &CancelToken,
-) -> Result<(Vec<DialogSourceSpec>, Vec<(String, String)>), EngineError> {
+) -> Result<(Vec<DialogSourceSpec>, Vec<(String, EngineError)>), EngineError> {
     let mut grouped = BTreeMap::new();
     let mut add = |peer: PeerRefData, ids: &[i32], single| {
         let key = (peer.id, peer_kind_tag(peer.kind));
@@ -112,7 +112,6 @@ pub(crate) async fn collect_message_sources(
         dialog.items.extend(ids.iter().map(|&id| (id, single)));
     };
     let mut failed_sources = Vec::new();
-    let mut first_recoverable_err = None;
     let partial = allow_partial && sources.len() > 1;
 
     for raw in sources {
@@ -140,17 +139,16 @@ pub(crate) async fn collect_message_sources(
         };
         match result {
             Err(err @ (EngineError::NotFound(_) | EngineError::PermissionDenied(_))) if partial => {
-                failed_sources.push((raw.clone(), err.to_string()));
-                first_recoverable_err.get_or_insert(err);
+                failed_sources.push((raw.clone(), err));
             }
             other => other?,
         }
     }
 
     if grouped.is_empty()
-        && let Some(err) = first_recoverable_err
+        && let Some((_, err)) = failed_sources.first()
     {
-        return Err(err);
+        return Err(err.clone());
     }
     Ok((grouped.into_values().collect(), failed_sources))
 }

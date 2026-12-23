@@ -10,7 +10,7 @@ use serde::Serialize;
 use tdl_core::{AppConfig, format_binary_bytes};
 #[cfg(feature = "serve")]
 use tdl_engine::{CancelToken, EngineHandle};
-use tdl_engine::{DownloadOptions, DownloadSummary, DownloadedItem, TransferPlan};
+use tdl_engine::{DownloadOptions, DownloadSummary, DownloadedItem, EngineError, TransferPlan};
 #[cfg(feature = "serve")]
 use tdl_serve::{ServeConfig, ServeTimeouts, start_serve_session};
 
@@ -24,7 +24,7 @@ use crate::commands::{run_bootstrapped, run_with_inline_progress};
 use crate::config::BootstrapPreset;
 #[cfg(feature = "serve")]
 use crate::config::SIGNAL_SHUTDOWN_TIMEOUT;
-use crate::exit_code::{CliError, CliExit};
+use crate::exit_code::{CliError, CliExit, retry_after};
 use crate::output::{
     OutputConfig, write_diag_line, write_json, write_json_to, write_line, write_stdout_line,
 };
@@ -34,6 +34,26 @@ use crate::style::{Ink, Outcome, Paint, count, nonzero};
 struct DlFailedJson {
     source: String,
     error: String,
+    code: &'static str,
+    retryable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry_after: Option<u64>,
+}
+
+impl From<(String, EngineError)> for DlFailedJson {
+    fn from((source, err): (String, EngineError)) -> Self {
+        let error = err.to_string();
+        let retryable = err.is_retryable();
+        let retry_after = retry_after(&err);
+        let err = CliError::from(err);
+        Self {
+            source,
+            error,
+            code: err.machine_code(err.exit_code(None)),
+            retryable,
+            retry_after,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -205,11 +225,7 @@ fn render_dl_summary_to<W1: Write, W2: Write>(
             skipped_filtered: summary.skipped_filtered,
             skipped_deleted: summary.skipped_deleted,
             deleted_ids: summary.deleted_ids,
-            failed: summary
-                .failed
-                .into_iter()
-                .map(|(source, error)| DlFailedJson { source, error })
-                .collect(),
+            failed: summary.failed.into_iter().map(Into::into).collect(),
             incomplete: summary.incomplete,
         };
         if output.jsonl {
@@ -258,7 +274,7 @@ fn render_dl_summary_to<W1: Write, W2: Write>(
             )?;
             for (source, error) in &summary.failed {
                 let clean_source = tdl_core::text::sanitize_single_line(source);
-                let clean_error = tdl_core::text::sanitize_single_line(error);
+                let clean_error = tdl_core::text::sanitize_single_line(&error.to_string());
                 write_diag_line(
                     stderr,
                     &format!(
@@ -408,7 +424,7 @@ mod tests {
             deleted_ids: Vec::new(),
             failed: vec![(
                 "2001/20".to_string(),
-                "item not found: LOCATION_INVALID".to_string(),
+                EngineError::NotFound("LOCATION_INVALID".to_string()),
             )],
             ..Default::default()
         }
@@ -434,7 +450,7 @@ mod tests {
         let item = format!(
             r#"{{"task_id":"{task_id}","destination":"downloads/2001_10_ok.bin","total_bytes":4096,"resumed_bytes":0,"peer_kind":"channel","peer_id":2001,"message_id":10}}"#
         );
-        let failed = r#"[{"source":"2001/20","error":"item not found: LOCATION_INVALID"}]"#;
+        let failed = r#"[{"source":"2001/20","error":"not found: LOCATION_INVALID","code":"not_found","retryable":false}]"#;
         assert_eq!(
             render(false, true),
             format!(
@@ -444,7 +460,7 @@ mod tests {
         assert_eq!(
             render(true, false),
             format!(
-                "{{\n  \"completed\": [\n    {{\n      \"task_id\": \"{task_id}\",\n      \"destination\": \"downloads/2001_10_ok.bin\",\n      \"total_bytes\": 4096,\n      \"resumed_bytes\": 0,\n      \"peer_kind\": \"channel\",\n      \"peer_id\": 2001,\n      \"message_id\": 10\n    }}\n  ],\n  \"skipped_existing\": 1,\n  \"skipped_filtered\": 0,\n  \"skipped_deleted\": 0,\n  \"deleted_ids\": [],\n  \"failed\": [\n    {{\n      \"source\": \"2001/20\",\n      \"error\": \"item not found: LOCATION_INVALID\"\n    }}\n  ],\n  \"incomplete\": false\n}}\n"
+                "{{\n  \"completed\": [\n    {{\n      \"task_id\": \"{task_id}\",\n      \"destination\": \"downloads/2001_10_ok.bin\",\n      \"total_bytes\": 4096,\n      \"resumed_bytes\": 0,\n      \"peer_kind\": \"channel\",\n      \"peer_id\": 2001,\n      \"message_id\": 10\n    }}\n  ],\n  \"skipped_existing\": 1,\n  \"skipped_filtered\": 0,\n  \"skipped_deleted\": 0,\n  \"deleted_ids\": [],\n  \"failed\": [\n    {{\n      \"source\": \"2001/20\",\n      \"error\": \"not found: LOCATION_INVALID\",\n      \"code\": \"not_found\",\n      \"retryable\": false\n    }}\n  ],\n  \"incomplete\": false\n}}\n"
             )
         );
     }
@@ -469,7 +485,7 @@ mod tests {
         assert_eq!(parsed["failed"][0]["source"], "2001/20");
         assert_eq!(
             parsed["failed"][0]["error"],
-            "item not found: LOCATION_INVALID"
+            "not found: LOCATION_INVALID"
         );
 
         // 2. --jsonl mode emits item line + summary line with failed and returns General (1)
