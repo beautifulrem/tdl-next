@@ -59,7 +59,8 @@ impl FileIdentity {
     }
 
     /// Hashes the file's current contents into `sha256`, failing if the metadata captured in
-    /// `self` no longer describes the file when the read finishes. When `part_size` is given,
+    /// `self` no longer describes the file when the read finishes, or if a digest from an earlier
+    /// call no longer matches. When `part_size` is given,
     /// the same single pass also records a per-part digest so wire payloads can be verified
     /// before every send without a second read.
     pub(super) fn fingerprint(
@@ -90,19 +91,21 @@ impl FileIdentity {
             }
             remaining -= n as u64;
         }
+        let digest = h.finalize().into();
         let meta = f.metadata()?;
         if Self::from_path(path, &meta)
             != (Self {
                 sha256: None,
                 ..*self
             })
+            || self.sha256.is_some_and(|known| known != digest)
         {
             return Err(EngineError::Integrity(format!(
                 "upload input '{}' changed during inspection",
                 path.display()
             )));
         }
-        self.sha256 = Some(h.finalize().into());
+        self.sha256 = Some(digest);
         Ok(checks)
     }
 
@@ -148,6 +151,29 @@ fn modified_parts(meta: &std::fs::Metadata) -> (i64, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_second_fingerprint_rejects_an_edit_that_keeps_size_and_time() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("clip.bin");
+        std::fs::write(&path, b"first").expect("write");
+        let meta = std::fs::metadata(&path).expect("metadata");
+        let mut identity = FileIdentity::from_path(&path, &meta);
+        for _ in 0..2 {
+            identity.fingerprint(&path, None, None).expect("unchanged");
+        }
+        std::fs::write(&path, b"other").expect("rewrite");
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .and_then(|file| file.set_modified(meta.modified()?))
+            .expect("restore mtime");
+        assert!(matches!(
+            identity.fingerprint(&path, None, None),
+            Err(EngineError::Integrity(_))
+        ));
+    }
+
     #[test]
     fn file_identity_accepts_legacy_pair_records() {
         let legacy: FileIdentity = serde_json::from_value(serde_json::json!({

@@ -465,6 +465,7 @@ def test_checked_upload_after_delivery(runner: TdlRunner, sandbox: Sandbox) -> N
         saved.write_text(runner.run(make_plan, env=env, check=True).stdout)
         summary = runner.run(checked, env=env, check=True).json()
         assert summary["skipped_idempotent"] == 1 and not source.exists()
+        _assert_changed(runner.run(checked, env=env), "skipped_items")
         _assert_nothing_uploaded(cluster)
 
 

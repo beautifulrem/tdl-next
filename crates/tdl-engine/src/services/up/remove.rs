@@ -24,13 +24,14 @@ struct Journal {
 /// other album members have been removed. Keep its exact confirmed identity.
 pub(super) async fn pending_sources(
     engine: &EngineHandle,
+    preview: bool,
     recover: bool,
     cancel: &CancelToken,
 ) -> Result<HashMap<PathBuf, Vec<FileIdentity>>, EngineError> {
-    let _lock = if recover {
-        Some(acquire_lock(engine, cancel).await?)
-    } else {
+    let _lock = if preview {
         None
+    } else {
+        Some(acquire_lock(engine, cancel).await?)
     };
     let mut pending = HashMap::<PathBuf, Vec<FileIdentity>>::new();
     let entries = engine

@@ -364,11 +364,11 @@ tdln up -p ./videos -c me --rm --expect-plan plan.json --json --json-errors
 
 The run makes a fresh preview and compares every field with the plan. If anything differs, it exits `1` with code `plan_changed` before transferring or removing anything, and `changes` in the `--json-errors` record lists the differing fields. A file that is not a valid plan, or a plan with `failed` items, exits `2` with code `invalid_plan`.
 
-- The fresh preview and the comparison happen once, before the first transfer. Later changes, including an edit after the preview has read a file, are handled as in any other transfer. For example, `--overwrite` also replaces a file that changes while the batch is running, and a directory that another program swaps for a link is followed.
+- The comparison happens once, before the first transfer. After that, the transfer behaves like any other. For example, `--overwrite` also replaces a file that changes while the batch is running, and a directory that another program swaps for a link is followed.
 - Keep the output unedited, at most 64 MiB, and outside the input and output directories. The dry-run JSON and `plan_changed` errors can contain your account ID and local paths, so protect logs too. `plan_id` detects accidental edits. It is not a signature.
 - After an interrupted or partial run, make and review a new plan. `--skip-same` skips files that are already in place.
 - Templates that use `.DownloadDate` can produce a different path each time.
-- For uploads, a checked run does not finish `--rm` cleanup left by an earlier run. An ordinary `tdln up` does.
+- An upload stops if a file no longer has the content that was compared. A checked run does not finish `--rm` cleanup left by an earlier run. An ordinary `tdln up` does.
 - For forwards, `content_id` covers text, formatting and files, but not custom emoji, polls, contacts or locations. If the server rejects a planned `direct` forward, the run fails instead of falling back to `clone`. `fwd` keeps no record of what it sent, so check the destination before repeating a partial run.
 
 ## JSON output
