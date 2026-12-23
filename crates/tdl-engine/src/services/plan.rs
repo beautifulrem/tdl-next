@@ -140,7 +140,14 @@ fn item_id(item: &Value) -> String {
     id.retain(|field, _| {
         matches!(
             field.as_str(),
-            "peer_id" | "from_peer_id" | "message_id" | "message_ids" | "source" | "source_path"
+            "peer_kind"
+                | "peer_id"
+                | "from_peer_kind"
+                | "from_peer_id"
+                | "message_id"
+                | "message_ids"
+                | "source"
+                | "source_path"
         )
     });
     Value::Object(id).to_string()
@@ -248,6 +255,17 @@ mod tests {
         assert_eq!(
             saved.changes(&regrouped),
             [json!({"field": "items", "reordered": true})]
+        );
+    }
+
+    #[test]
+    fn a_chat_and_a_channel_with_one_id_are_different_items() {
+        let item = |kind, size| json!({"peer_kind": kind, "peer_id": 7, "message_id": 1, "total_bytes": size});
+        let saved = plan(json!({"items": [item("chat", 5), item("channel", 5)]}));
+        let current = plan(json!({"items": [item("chat", 6), item("channel", 5)]}));
+        assert_eq!(
+            saved.changes(&current),
+            [json!({"field": "items", "expected": item("chat", 5), "actual": item("chat", 6)})]
         );
     }
 }
