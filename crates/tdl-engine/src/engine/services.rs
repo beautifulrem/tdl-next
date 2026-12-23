@@ -108,11 +108,25 @@ impl EngineHandle {
         opts: UploadOptions,
         cancel: CancelToken,
     ) -> Result<UploadSummary, EngineError> {
+        let mut summary = UploadSummary::default();
+        self.submit_upload_into(opts, cancel, &mut summary).await?;
+        Ok(summary)
+    }
+
+    /// Like [`Self::submit_upload`], but `summary` keeps what was sent if the run fails
+    /// or this future is dropped.
+    pub async fn submit_upload_into(
+        &self,
+        opts: UploadOptions,
+        cancel: CancelToken,
+        summary: &mut UploadSummary,
+    ) -> Result<(), EngineError> {
+        *summary = UploadSummary::default();
         self.run_service(&cancel, |cancel| async move {
             let _locks = self
                 .acquire_transfer_locks(&opts.namespace, &cancel)
                 .await?;
-            crate::services::up::submit_upload(self, opts, cancel, None).await
+            crate::services::up::submit_upload(self, opts, cancel, None, summary).await
         })
         .await
     }
@@ -129,8 +143,9 @@ impl EngineHandle {
             self.validate_transfer_namespace(&opts.namespace)?;
             self.ensure_current_session().await?;
             let mut items = Vec::new();
-            let summary =
-                crate::services::up::submit_upload(self, opts, cancel, Some(&mut items)).await?;
+            let mut summary = UploadSummary::default();
+            crate::services::up::submit_upload(self, opts, cancel, Some(&mut items), &mut summary)
+                .await?;
             self.ensure_current_session().await?;
             Ok((items, summary))
         })

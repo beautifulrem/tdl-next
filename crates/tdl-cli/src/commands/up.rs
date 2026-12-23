@@ -3,7 +3,7 @@ use std::sync::atomic::AtomicI32;
 
 use serde::Serialize;
 use tdl_core::AppConfig;
-use tdl_engine::{TransferPlan, UploadOptions};
+use tdl_engine::{TransferPlan, UploadOptions, UploadSummary, UploadedItemResult};
 
 use crate::cancel::OnCancel;
 use crate::cli::UploadArgs;
@@ -22,11 +22,45 @@ struct UpItemJson {
     sent_message_ids: Vec<i32>,
 }
 
+impl From<UploadedItemResult> for UpItemJson {
+    fn from(item: UploadedItemResult) -> Self {
+        Self {
+            source_path: item.source_path.display().to_string(),
+            thumb_path: item.thumb_path.map(|p| p.display().to_string()),
+            target_peer_id: item.target.id,
+            target_peer_kind: item.target.kind.as_str(),
+            sent_message_ids: item.sent_message_ids,
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct UpSummaryJson {
     uploaded: Vec<UpItemJson>,
     skipped_idempotent: usize,
+    skipped: Vec<UpItemJson>,
     removed_files: Vec<String>,
+    incomplete: bool,
+}
+
+fn write_summary_json(output: &OutputConfig, summary: UploadSummary) -> Result<(), CliError> {
+    let summary = UpSummaryJson {
+        uploaded: summary.uploaded.into_iter().map(Into::into).collect(),
+        skipped_idempotent: summary.skipped_idempotent,
+        skipped: summary.skipped.into_iter().map(Into::into).collect(),
+        removed_files: summary
+            .removed_files
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect(),
+        incomplete: summary.incomplete,
+    };
+    if output.jsonl {
+        for item in &summary.uploaded {
+            write_json(output, item)?;
+        }
+    }
+    write_json(output, &summary)
 }
 
 pub(super) async fn run(
@@ -61,44 +95,29 @@ pub(super) async fn run(
         return preview(opts, app, output, sig_num).await;
     }
 
-    let summary =
-        run_with_inline_progress(
-            app,
-            output,
-            sig_num,
-            args.progress_jsonl,
-            |engine, _boot_app, cancel| async move {
-                Box::pin(engine.submit_upload(opts, cancel)).await
-            },
-        )
-        .await?;
-
-    if output.json || output.jsonl {
-        let json_summary = UpSummaryJson {
-            uploaded: summary
-                .uploaded
-                .into_iter()
-                .map(|u| UpItemJson {
-                    source_path: u.source_path.display().to_string(),
-                    thumb_path: u.thumb_path.as_ref().map(|p| p.display().to_string()),
-                    target_peer_id: u.target.id,
-                    target_peer_kind: u.target.kind.as_str(),
-                    sent_message_ids: u.sent_message_ids,
-                })
-                .collect(),
-            skipped_idempotent: summary.skipped_idempotent,
-            removed_files: summary
-                .removed_files
-                .iter()
-                .map(|p| p.display().to_string())
-                .collect(),
-        };
-        if output.jsonl {
-            for item in &json_summary.uploaded {
-                write_json(&output, item)?;
-            }
+    let mut summary = UploadSummary::default();
+    let result = &mut summary;
+    let outcome = run_with_inline_progress(
+        app,
+        output,
+        sig_num,
+        args.progress_jsonl,
+        |engine, _boot_app, cancel| async move {
+            Box::pin(engine.submit_upload_into(opts, cancel, result)).await
+        },
+    )
+    .await;
+    let json = output.json || output.jsonl;
+    if let Err(err) = outcome {
+        if json && !(summary.uploaded.is_empty() && summary.skipped.is_empty()) {
+            // The reason the run stopped matters more than a closed stdout.
+            let _ = write_summary_json(&output, summary);
         }
-        write_json(&output, &json_summary)?;
+        return Err(err);
+    }
+
+    if json {
+        write_summary_json(&output, summary)?;
     } else {
         write_stdout_line(&Paint::stdout(&output).receipt(
             Outcome::Ok,
