@@ -1,7 +1,7 @@
 //! Saved dry runs. A plan is only compared with a fresh preview, so options and paths always
 //! come from the command being run.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
 use std::path::PathBuf;
 
@@ -131,19 +131,77 @@ impl TransferPlan {
     }
 }
 
-// One inserted item can shift every later index, so each list reports a bounded number.
+/// Names a list item by the message or file it stands for, not by its position.
+fn item_id(item: &Value) -> String {
+    let Value::Object(fields) = item else {
+        return item.to_string();
+    };
+    let mut id = fields.clone();
+    id.retain(|field, _| {
+        matches!(
+            field.as_str(),
+            "peer_kind"
+                | "peer_id"
+                | "from_peer_kind"
+                | "from_peer_id"
+                | "message_id"
+                | "message_ids"
+                | "source"
+                | "source_path"
+        )
+    });
+    Value::Object(id).to_string()
+}
+
 fn list_changes(field: &str, before: &[Value], after: &[Value], changes: &mut Vec<Value>) {
-    let mut different =
-        (0..before.len().max(after.len())).filter(|&i| before.get(i) != after.get(i));
-    changes.extend(different.by_ref().take(MAX_ITEM_CHANGES).map(|i| {
-        json!({
-            "field": field, "index": i, "expected": before.get(i), "actual": after.get(i)
-        })
-    }));
+    let by_id = |items: &[Value]| -> BTreeMap<String, Value> {
+        let mut items = items.to_vec();
+        for item in items.iter_mut().filter_map(Value::as_object_mut) {
+            // One file more or less renumbers every later batch.
+            item.remove("batch");
+        }
+        items.into_iter().map(|i| (item_id(&i), i)).collect()
+    };
+    let (before, after) = (by_id(before), by_id(after));
+    let ids: BTreeSet<_> = before.keys().chain(after.keys()).collect();
+    let mut different = ids
+        .into_iter()
+        .filter(|&id| before.get(id) != after.get(id))
+        .peekable();
+    if different.peek().is_none() {
+        // The same items in another order or in other albums.
+        changes.push(json!({ "field": field, "reordered": true }));
+    }
+    changes.extend(
+        different.by_ref().take(MAX_ITEM_CHANGES).map(
+            |id| json!({ "field": field, "expected": before.get(id), "actual": after.get(id) }),
+        ),
+    );
     let omitted = different.count();
     if omitted > 0 {
         changes.push(json!({ "field": field, "omitted": omitted }));
     }
+}
+
+/// One line for people. The JSON error record has the full values.
+pub(crate) fn describe_changes(changes: &Value) -> String {
+    let describe = |change: &Value| {
+        let field = change["field"].as_str().unwrap_or_default();
+        let (before, after) = (&change["expected"], &change["actual"]);
+        match (before.is_object(), after.is_object()) {
+            (true, true) => format!("{field} changed {}", item_id(before)),
+            (true, false) => format!("{field} removed {}", item_id(before)),
+            (false, true) => format!("{field} added {}", item_id(after)),
+            (false, false) => field.to_owned(),
+        }
+    };
+    let changes: Vec<_> = changes
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(describe)
+        .collect();
+    changes.join(", ")
 }
 
 #[cfg(test)]
@@ -161,19 +219,15 @@ mod tests {
     fn changes_cover_added_and_removed_fields_and_bound_long_lists() {
         let saved = plan(json!({"account_id": 7, "gone": 1, "items": (0..40).collect::<Vec<_>>()}));
         let current =
-            plan(json!({"account_id": 7, "new": 2, "items": (1..41).collect::<Vec<_>>()}));
+            plan(json!({"account_id": 7, "new": 2, "items": (40..80).collect::<Vec<_>>()}));
         let changes = saved.changes(&current);
         assert_eq!(
             changes[0],
             json!({"field": "gone", "expected": 1, "actual": null})
         );
         assert_eq!(
-            changes[1],
-            json!({"field": "items", "index": 0, "expected": 0, "actual": 1})
-        );
-        assert_eq!(
             changes[1 + MAX_ITEM_CHANGES],
-            json!({"field": "items", "omitted": 40 - MAX_ITEM_CHANGES})
+            json!({"field": "items", "omitted": 80 - MAX_ITEM_CHANGES})
         );
         assert_eq!(changes.len(), MAX_ITEM_CHANGES + 3);
         assert!(matches!(
@@ -186,5 +240,32 @@ mod tests {
             unknown.approve(&unknown),
             Err(EngineError::InvalidPlan(_))
         ));
+    }
+
+    #[test]
+    fn one_removed_item_does_not_make_the_rest_look_changed() {
+        let item = |id, size, batch| json!({"peer_id": 7, "message_id": id, "total_bytes": size, "batch": batch});
+        let saved = plan(json!({"items": [item(1, 5, 1), item(2, 5, 2), item(3, 5, 3)]}));
+        let current = plan(json!({"items": [item(2, 5, 1), item(3, 6, 2), item(4, 5, 3)]}));
+        assert_eq!(
+            describe_changes(&saved.changes(&current).into()),
+            r#"items removed {"message_id":1,"peer_id":7}, items changed {"message_id":3,"peer_id":7}, items added {"message_id":4,"peer_id":7}"#
+        );
+        let regrouped = plan(json!({"items": [item(1, 5, 1), item(2, 5, 1), item(3, 5, 1)]}));
+        assert_eq!(
+            saved.changes(&regrouped),
+            [json!({"field": "items", "reordered": true})]
+        );
+    }
+
+    #[test]
+    fn a_chat_and_a_channel_with_one_id_are_different_items() {
+        let item = |kind, size| json!({"peer_kind": kind, "peer_id": 7, "message_id": 1, "total_bytes": size});
+        let saved = plan(json!({"items": [item("chat", 5), item("channel", 5)]}));
+        let current = plan(json!({"items": [item("chat", 6), item("channel", 5)]}));
+        assert_eq!(
+            saved.changes(&current),
+            [json!({"field": "items", "expected": item("chat", 5), "actual": item("chat", 6)})]
+        );
     }
 }
