@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use batch::run_download_batch;
 use preview::DestinationState;
+use serde::Serialize;
 use serde_json::{Value, json};
 use tdl_core::{
     CompiledTemplate, FileTemplateContext, MediaDescriptor, Namespace, SafePath, TemplateRenderer,
@@ -20,7 +21,6 @@ use tdl_protocol::PeerIdKind;
 use crate::CancelToken;
 use crate::engine::{EngineHandle, dest_collision_key};
 use crate::error::EngineError;
-use crate::scheduler::KernelDownloadResult;
 use crate::services::plan::TransferPlan;
 use crate::services::{ExtensionFilter, media_display_name};
 use crate::takeout::TakeoutLease;
@@ -81,11 +81,26 @@ impl Default for DownloadOptions {
 
 pub use preview::DownloadPreviewItem;
 
+/// A finished download and the message it came from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DownloadedItem {
+    pub task_id: TransferId,
+    #[serde(serialize_with = "crate::services::serialize_path_display")]
+    pub destination: PathBuf,
+    pub total_bytes: u64,
+    pub resumed_bytes: u64,
+    pub peer_kind: &'static str,
+    pub peer_id: i64,
+    pub message_id: i32,
+}
+
 /// Summary returned by `EngineHandle::submit_download`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DownloadSummary {
     pub takeout_warning: Option<&'static str>,
-    pub completed: Vec<KernelDownloadResult>,
+    pub completed: Vec<DownloadedItem>,
+    /// Downloads started but stopped before every item was tried.
+    pub incomplete: bool,
     pub skipped_existing: usize,
     pub skipped_filtered: usize,
     pub skipped_deleted: usize,
@@ -113,7 +128,8 @@ pub(crate) async fn submit_download(
     mut opts: DownloadOptions,
     cancel: CancelToken,
     preview: Option<&mut Vec<DownloadPreviewItem>>,
-) -> Result<DownloadSummary, EngineError> {
+    summary: &mut DownloadSummary,
+) -> Result<(), EngineError> {
     if opts.sources.is_empty() {
         return Err(EngineError::InvalidInput(
             "no urls or files provided".to_string(),
@@ -152,7 +168,7 @@ pub(crate) async fn submit_download(
             .map_err(|e| EngineError::Io(format!("output directory task panicked: {e}")))??;
     }
 
-    let (dialog_specs, initial_failed) =
+    let (dialog_specs, failed) =
         collect_message_sources(engine, &opts.sources, true, true, "downloaded", &cancel).await?;
     if dialog_specs.is_empty() {
         return Err(EngineError::InvalidInput(
@@ -177,25 +193,23 @@ pub(crate) async fn submit_download(
         compiled_template: &compiled_template,
     };
 
-    let mut res = execute_download_plan(
+    summary.failed = failed;
+    let res = execute_download_plan(
         engine,
         &plan_ctx,
         dialog_specs,
-        initial_failed,
         takeout_lease.clone(),
         &cancel,
         preview,
+        summary,
     )
     .await;
 
     if let Some(arc_lease) = takeout_lease
         && let Ok(lease) = Arc::try_unwrap(arc_lease)
     {
-        let success = res.as_ref().is_ok_and(|s| s.failed.is_empty());
-        let warning = lease.finish_with_notice(success, engine.bus()).await;
-        if let Ok(summary) = &mut res {
-            summary.takeout_warning = warning;
-        }
+        let success = res.is_ok() && summary.failed.is_empty();
+        summary.takeout_warning = lease.finish_with_notice(success, engine.bus()).await;
     }
 
     res
@@ -246,15 +260,13 @@ async fn execute_download_plan(
     engine: &EngineHandle,
     plan_ctx: &DownloadPlanCtx<'_>,
     dialog_specs: Vec<DialogSourceSpec>,
-    initial_failed: Vec<(String, String)>,
     takeout_lease: Option<Arc<TakeoutLease>>,
     cancel: &CancelToken,
     preview: Option<&mut Vec<DownloadPreviewItem>>,
-) -> Result<DownloadSummary, EngineError> {
-    let mut summary = DownloadSummary {
-        failed: initial_failed,
-        ..DownloadSummary::default()
-    };
+    result: &mut DownloadSummary,
+) -> Result<(), EngineError> {
+    // Filled in again once the downloads start.
+    let mut summary = std::mem::take(result);
 
     let mut candidates = collect_download_candidates(
         engine,
@@ -288,7 +300,8 @@ async fn execute_download_plan(
         if let Some(preview) = preview {
             *preview = items;
             summary.plan = Some(current);
-            return Ok(summary);
+            *result = summary;
+            return Ok(());
         }
         if let Some(expected) = &plan_ctx.opts.expected_plan {
             expected.approve(&current)?;
@@ -297,24 +310,27 @@ async fn execute_download_plan(
 
     super::emit_deleted_messages_notice(engine, summary.skipped_deleted, &summary.deleted_ids);
 
+    summary.incomplete = true;
+    *result = summary;
     run_download_batch(
         engine,
         plan_ctx.opts,
         (planned, rewrite),
         takeout_lease,
-        &mut summary,
+        result,
         &mut first_err,
         cancel,
     )
     .await?;
+    result.incomplete = false;
 
-    if summary.completed.is_empty()
+    if result.completed.is_empty()
         && let Some(err) = first_err
     {
         return Err(err);
     }
 
-    Ok(summary)
+    Ok(())
 }
 
 /// Batch candidates plus every existing file counted as skipped by `--skip-same`, so a

@@ -58,11 +58,26 @@ impl EngineHandle {
         opts: DownloadOptions,
         cancel: CancelToken,
     ) -> Result<DownloadSummary, EngineError> {
+        let mut summary = DownloadSummary::default();
+        self.submit_download_into(opts, cancel, &mut summary)
+            .await?;
+        Ok(summary)
+    }
+
+    /// Like [`Self::submit_download`], but `summary` keeps the finished items if the batch
+    /// fails or this future is dropped.
+    pub async fn submit_download_into(
+        &self,
+        opts: DownloadOptions,
+        cancel: CancelToken,
+        summary: &mut DownloadSummary,
+    ) -> Result<(), EngineError> {
+        *summary = DownloadSummary::default();
         self.run_service(&cancel, |cancel| async move {
             let _locks = self
                 .acquire_transfer_locks(&opts.namespace, &cancel)
                 .await?;
-            crate::services::dl::submit_download(self, opts, cancel, None).await
+            crate::services::dl::submit_download(self, opts, cancel, None, summary).await
         })
         .await
     }
@@ -80,8 +95,15 @@ impl EngineHandle {
             self.validate_transfer_namespace(&opts.namespace)?;
             self.ensure_current_session().await?;
             let mut items = Vec::new();
-            let summary =
-                crate::services::dl::submit_download(self, opts, cancel, Some(&mut items)).await?;
+            let mut summary = DownloadSummary::default();
+            crate::services::dl::submit_download(
+                self,
+                opts,
+                cancel,
+                Some(&mut items),
+                &mut summary,
+            )
+            .await?;
             self.ensure_current_session().await?;
             Ok((items, summary))
         })

@@ -49,7 +49,9 @@ pub use services::chat::{
     ChatDialogRecord, ChatExportOptions, ChatExportSummary, ChatExportType, ChatTopicRecord,
     ChatUsersOptions, ChatUsersSummary, format_chats_json, format_chats_jsonl, format_chats_table,
 };
-pub use services::dl::{DownloadOptions, DownloadPreviewItem, DownloadSummary, ServeSession};
+pub use services::dl::{
+    DownloadOptions, DownloadPreviewItem, DownloadSummary, DownloadedItem, ServeSession,
+};
 pub use services::doctor::{
     ConnectivityDiagnostics, DoctorReport, NtpDiagnostics, RedactedConfigReport,
     RedactedProxyReport, SecretDiagnostics, StorageDiagnostics, format_doctor_table,
