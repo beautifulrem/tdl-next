@@ -111,9 +111,12 @@ def test_partial_album_cleanup_cannot_resend_the_remaining_file(
                     assert second.exists() and quarantine.read_bytes() == b"keep"
                 # An unrelated replacement at the same name is a new upload.
                 second.write_bytes(b"new contents")
-                runner.run(args, env=env, check=True)
+                sent = runner.run(args, env=env, check=True)
+                assert str(quarantine) in sent.stderr
                 assert len(cluster.state.sent_media) == 2
                 assert second.exists() and quarantine.read_bytes() == b"keep"
+                quarantine.unlink()
+                assert not runner.run(args, env=env, check=True).stderr
                 return
             other, _ = write_media_file(sandbox.workdir / "other.bin", 1024, seed=33)
             checked = ["up", "-p", str(other), "-c", "testchannel"]

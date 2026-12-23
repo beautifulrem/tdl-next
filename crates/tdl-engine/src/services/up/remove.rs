@@ -47,6 +47,7 @@ pub(super) async fn pending_sources(
             return Err(EngineError::Canceled);
         }
         let mut candidate = None;
+        let mut moved_to = None;
         let recovered = async {
             let journal: Journal = serde_json::from_str(&raw).map_err(|e| {
                 EngineError::Io(format!("invalid upload removal journal '{key}': {e}"))
@@ -59,6 +60,7 @@ pub(super) async fn pending_sources(
                 return Ok(None);
             }
             let quarantine = decode_path(&journal.quarantine)?;
+            moved_to = Some(quarantine.clone());
             let cancel = cancel.clone();
             tokio::task::spawn_blocking(move || {
                 let deleted = recover_entry(&source, &quarantine, &journal.identity, &cancel)?;
@@ -90,6 +92,13 @@ pub(super) async fn pending_sources(
             Err(EngineError::Canceled) => return Err(EngineError::Canceled),
             Err(err) => {
                 tracing::warn!(key, %err, "preserving unresolved upload removal journal");
+                // The hidden name may hold the only copy of the file.
+                if let Some(path) = moved_to.filter(|path| path.exists()) {
+                    engine.bus().warn(format!(
+                        "an earlier `up --rm` left a source file at '{}'. Check it, then move or delete it ({err})",
+                        path.display()
+                    ));
+                }
             }
         }
         if let Some((path, identity)) = candidate {
