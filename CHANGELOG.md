@@ -19,6 +19,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - The JSON output of `dl --dry-run` and `fwd --dry-run` now includes your account ID and namespace, and `dl` previews list each skipped message. Check it before you share a preview.
 - When output is not a terminal, the progress line for a finished upload starts with `uploaded:` instead of `done:`, because its message has not been sent yet.
 
+### Fixed
+
+- `dl` no longer needs `--overwrite` to save a new file to a FAT or exFAT disk on macOS. Every download there failed with "Operation not supported" after the last byte.
+
 ## [0.2.4] - 2026-12-16
 
 ### Highlights

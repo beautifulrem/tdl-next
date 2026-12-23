@@ -284,6 +284,27 @@ async fn destination_lock_serializes_processes() {
 }
 
 #[test]
+fn placeholder_rename_never_replaces_or_leaves_a_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src = dir.path().join("staged.part");
+    let dst = dir.path().join("dest.bin");
+    std::fs::write(&src, b"new-bytes").expect("write src");
+    std::fs::write(&dst, b"existing-bytes").expect("write dst");
+    let err = rename_over_placeholder(&src, &dst).expect_err("occupied");
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read(&dst).expect("read dst"), b"existing-bytes");
+
+    std::fs::remove_file(&dst).expect("free the name");
+    rename_over_placeholder(&src, &dst).expect("move");
+    assert_eq!(std::fs::read(&dst).expect("read dst"), b"new-bytes");
+
+    // The source is gone now, so a failed move must release the name again.
+    let unused = dir.path().join("unused.bin");
+    rename_over_placeholder(&src, &unused).expect_err("missing source");
+    assert!(!unused.exists());
+}
+
+#[test]
 fn move_file_checked_refuses_to_clobber_existing_destination_without_overwrite() {
     let dir = tempfile::tempdir().expect("tempdir");
     let src = dir.path().join("staged.part");
