@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import signal
 import sqlite3
 import time
@@ -16,7 +15,6 @@ from helpers_cluster import (
     seed_file,
 )
 from helpers_media import non_part_files, part_files
-from helpers_pty import wait_for_cluster_rpc
 from helpers_state import tdln_db
 
 if TYPE_CHECKING:
@@ -24,27 +22,6 @@ if TYPE_CHECKING:
     from harness.cli import TdlRunner
 
 pytestmark = pytest.mark.tier2
-
-
-def test_checked_download_rejects_media_replaced_during_refresh(
-    runner: TdlRunner, sandbox: Sandbox
-) -> None:
-    with authenticated_cluster(runner) as (cluster, env):
-        seed_file(cluster, file_id=17132, size=16384)
-        out = sandbox.workdir / "checked"
-        args = ["dl", "-u", "https://t.me/c/2001/11", "-d", str(out), "--size", "4096"]
-        args.extend(["-t", "1", "--json", "--json-errors"])
-        plan = sandbox.workdir / "plan.json"
-        plan.write_text(runner.run([*args, "--dry-run"], env=env, check=True).stdout)
-        cluster.clear_audit()
-        cluster.faults.inject_stall("upload.getFile", stall_seconds=1, times=1)
-        cluster.faults.inject_file_reference_expired()
-        proc = runner.spawn([*args, "--expect-plan", str(plan)], env=env)
-        assert wait_for_cluster_rpc(cluster, "upload.getFile")
-        seed_file(cluster, file_id=17133, size=16384)
-        result = runner.collect(proc).assert_exit(6)
-        assert json.loads(result.stderr.splitlines()[-1])["code"] == "not_found"
-        assert result.json()["partial"] and not non_part_files(out)
 
 
 def test_f17_t2_multiple_consecutive_fileref_expirations_recover(

@@ -7,7 +7,6 @@ use crate::scheduler::{KernelDownloadRequest, KernelDownloadResult};
 use crate::takeout::TakeoutLease;
 use crate::transfer_lock::{transfer_lock_path, try_item_lock};
 use crate::{CancelToken, EngineError, EngineHandle};
-use serde_json::json;
 use std::{collections::VecDeque, path::PathBuf, sync::Arc};
 use tdl_core::{Namespace, TransferId, TransferKind};
 use tokio::task::JoinSet;
@@ -75,8 +74,7 @@ struct DownloadBatchShared {
     takeout: Option<Arc<TakeoutLease>>,
 }
 
-type ItemResult = Result<KernelDownloadResult, EngineError>;
-type BatchResult = (usize, (usize, String), ItemResult);
+type BatchResult = (usize, String, Result<KernelDownloadResult, EngineError>);
 
 fn next_item(
     queues: &mut [VecDeque<(usize, CandidateItem)>; 2],
@@ -144,22 +142,20 @@ pub(super) async fn run_download_batch(
                 break;
             };
             if cancel.is_cancelled() {
-                return Err(cancel_batch(&batch_cancel, &mut join_set, summary, first_err).await);
+                return Err(cancel_batch(&batch_cancel, &mut join_set).await);
             }
             if !delay.is_zero() && idx > 0 {
                 tokio::select! {
                     () = tokio::time::sleep(delay) => {}
                     () = cancel.cancelled() => {
-                        return Err(
-                            cancel_batch(&batch_cancel, &mut join_set, summary, first_err).await,
-                        );
+                        return Err(cancel_batch(&batch_cancel, &mut join_set).await);
                     }
                 }
             }
 
             let batch_shared = Arc::clone(&shared);
             let item_cancel = batch_cancel.clone();
-            let item_key = (idx, format!("{}/{}", item.peer_id, item.msg_id));
+            let item_key = format!("{}/{}", item.peer_id, item.msg_id);
             dispatched[class] += 1;
             join_set.spawn(async move {
                 let res = run_download_item(batch_shared, item, item_cancel).await;
@@ -174,10 +170,11 @@ pub(super) async fn run_download_batch(
             dispatched[*class] -= 1;
         }
         match joined {
+            Ok((_, _, Ok(res))) => summary.completed.push(res),
             Ok((_, _, Err(EngineError::Canceled))) => {
-                return Err(cancel_batch(&batch_cancel, &mut join_set, summary, first_err).await);
+                return Err(cancel_batch(&batch_cancel, &mut join_set).await);
             }
-            Ok((_, item, res)) => record_result(summary, first_err, item, res),
+            Ok((_, key, Err(err))) => record_failure(summary, first_err, key, err),
             Err(join_err) => record_failure(
                 summary,
                 first_err,
@@ -188,29 +185,6 @@ pub(super) async fn run_download_batch(
     }
 
     Ok(())
-}
-
-/// Adds a finished item to the summary and, in a checked run, to its receipt.
-fn record_result(
-    summary: &mut DownloadSummary,
-    first_err: &mut Option<EngineError>,
-    (index, key): (usize, String),
-    result: ItemResult,
-) {
-    if let Some(receipt) = &mut summary.receipt {
-        receipt.outcomes.push(match &result {
-            Ok(file) => json!({"plan_index": index, "task_id": file.task_id}),
-            Err(err) => json!({
-                "plan_index": index,
-                "code": err.code().unwrap_or("download_failed"),
-                "retryable": err.is_retryable()
-            }),
-        });
-    }
-    match result {
-        Ok(file) => summary.completed.push(file),
-        Err(err) => record_failure(summary, first_err, key, err),
-    }
 }
 
 async fn run_download_item(
@@ -234,12 +208,6 @@ async fn run_download_item(
     if item_cancel.is_cancelled() {
         return Err(EngineError::Canceled);
     }
-    if let Some(reviewed) = item.reviewed.clone() {
-        let path = item.final_path.clone();
-        tokio::task::spawn_blocking(move || reviewed.recheck(&path))
-            .await
-            .map_err(|e| EngineError::Io(e.to_string()))??;
-    }
     let task_id = resolve_planned_task_id(&shared, &item, &guard).await?;
     let req = KernelDownloadRequest {
         task_id: Some(task_id),
@@ -254,32 +222,24 @@ async fn run_download_item(
         takeout: shared.takeout.clone(),
     };
     let result = engine
-        .run_download_with_rewrite(req, shared.rewrite.as_ref(), item.reviewed, item_cancel)
+        .run_download_with_rewrite(req, shared.rewrite.as_ref(), item_cancel)
         .await?;
     guard.completed(task_id).await;
     Ok(result)
 }
 
 /// Cancels the items still running and waits for each to persist its paused state, instead of
-/// aborting them mid-transfer. Items that finished in the meantime still count.
+/// aborting them mid-transfer.
 async fn cancel_batch(
     batch_cancel: &CancelToken,
     join_set: &mut JoinSet<BatchResult>,
-    summary: &mut DownloadSummary,
-    first_err: &mut Option<EngineError>,
 ) -> EngineError {
     batch_cancel.cancel();
     let mut result = EngineError::Canceled;
     while let Some(joined) = join_set.join_next().await {
-        let Ok((_, item, res)) = joined else {
-            continue;
-        };
-        match &res {
-            Err(EngineError::Canceled) => continue,
-            Err(err @ EngineError::Storage(_)) => result = err.clone(),
-            _ => {}
+        if let Ok((_, _, Err(err @ EngineError::Storage(_)))) = joined {
+            result = err;
         }
-        record_result(summary, first_err, item, res);
     }
     result
 }

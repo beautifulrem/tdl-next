@@ -10,7 +10,7 @@ use serde::Serialize;
 use tdl_core::{AppConfig, format_binary_bytes};
 #[cfg(feature = "serve")]
 use tdl_engine::{CancelToken, EngineHandle};
-use tdl_engine::{DownloadOptions, DownloadSummary, PlanReceipt, TransferPlan};
+use tdl_engine::{DownloadOptions, DownloadSummary, TransferPlan};
 #[cfg(feature = "serve")]
 use tdl_serve::{ServeConfig, ServeTimeouts, start_serve_session};
 
@@ -20,7 +20,7 @@ use crate::cancel::{cancel_error, interrupted_signal};
 use crate::cli::DownloadArgs;
 #[cfg(feature = "serve")]
 use crate::commands::run_session;
-use crate::commands::{run_bootstrapped, run_transfer};
+use crate::commands::{run_bootstrapped, run_with_inline_progress};
 use crate::config::BootstrapPreset;
 #[cfg(feature = "serve")]
 use crate::config::SIGNAL_SHUTDOWN_TIMEOUT;
@@ -46,16 +46,12 @@ struct DlFailedJson {
 
 #[derive(Debug, Serialize)]
 struct DlSummaryJson {
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    partial: bool,
     completed: Vec<DlItemJson>,
     skipped_existing: usize,
     skipped_filtered: usize,
     skipped_deleted: usize,
     deleted_ids: Vec<String>,
     failed: Vec<DlFailedJson>,
-    #[serde(flatten)]
-    receipt: Option<PlanReceipt>,
 }
 
 #[cfg(feature = "serve")]
@@ -117,30 +113,26 @@ pub(super) async fn run(
         return preview(opts, app, output, sig_num, args.progress_jsonl).await;
     }
 
-    run_transfer(
-        app,
-        output,
-        sig_num,
-        args.progress_jsonl,
-        opts.expected_plan.is_some(),
-        |engine, cancel| async move {
-            let mut summary = Box::pin(engine.submit_download(opts, cancel)).await?;
-            let error = summary.error.take();
-            Ok((summary, error))
-        },
-        |summary, partial| {
-            // Human progress already renders the engine notice.
-            if args.progress_jsonl
-                && let Some(warning) = summary.takeout_warning
-            {
-                super::write_warning(&output, true, warning)?;
-            }
-            let mut stdout = io::stdout().lock();
-            let mut stderr = io::stderr().lock();
-            render_dl_summary_to(summary, partial, output, &mut stdout, &mut stderr)
-        },
-    )
-    .await
+    let summary =
+        run_with_inline_progress(
+            app,
+            output,
+            sig_num,
+            args.progress_jsonl,
+            |engine, _boot_app, cancel| async move {
+                Box::pin(engine.submit_download(opts, cancel)).await
+            },
+        )
+        .await?;
+    // Human progress already renders the engine notice.
+    if args.progress_jsonl
+        && let Some(warning) = summary.takeout_warning
+    {
+        super::write_warning(&output, true, warning)?;
+    }
+    let mut stdout = io::stdout().lock();
+    let mut stderr = io::stderr().lock();
+    render_dl_summary_to(summary, output, &mut stdout, &mut stderr)
 }
 
 async fn preview(
@@ -199,7 +191,6 @@ async fn preview(
 
 fn render_dl_summary_to<W1: Write, W2: Write>(
     summary: DownloadSummary,
-    partial: bool,
     output: OutputConfig,
     stdout: &mut W1,
     stderr: &mut W2,
@@ -208,7 +199,6 @@ fn render_dl_summary_to<W1: Write, W2: Write>(
 
     if output.json || output.jsonl {
         let json_summary = DlSummaryJson {
-            partial,
             completed: summary
                 .completed
                 .iter()
@@ -228,7 +218,6 @@ fn render_dl_summary_to<W1: Write, W2: Write>(
                 .into_iter()
                 .map(|(source, error)| DlFailedJson { source, error })
                 .collect(),
-            receipt: summary.receipt,
         };
         if output.jsonl {
             for item in &json_summary.completed {
@@ -239,7 +228,7 @@ fn render_dl_summary_to<W1: Write, W2: Write>(
     } else {
         let paint = Paint::stdout(&output);
         let failed = summary.failed.len();
-        let outcome = if !partial && failed == 0 && !summary.completed.is_empty() {
+        let outcome = if failed == 0 && !summary.completed.is_empty() {
             Outcome::Ok
         } else {
             Outcome::Partial
@@ -441,7 +430,6 @@ mod tests {
             let mut stdout = Vec::new();
             render_dl_summary_to(
                 sample_partial_summary_with(task_id),
-                false,
                 OutputConfig::detect_with(json, jsonl, true, false, false, |_| None),
                 &mut stdout,
                 &mut Vec::new(),
@@ -474,7 +462,6 @@ mod tests {
         let mut stderr = Vec::new();
         let exit = render_dl_summary_to(
             sample_partial_summary(),
-            false,
             OutputConfig::detect_with(true, false, true, false, false, |_| None),
             &mut stdout,
             &mut stderr,
@@ -496,7 +483,6 @@ mod tests {
         let mut stderr = Vec::new();
         let exit = render_dl_summary_to(
             sample_partial_summary(),
-            false,
             OutputConfig::detect_with(false, true, true, false, false, |_| None),
             &mut stdout,
             &mut stderr,
@@ -518,7 +504,6 @@ mod tests {
         let mut stderr = Vec::new();
         let exit = render_dl_summary_to(
             sample_partial_summary(),
-            false,
             OutputConfig::detect_with(false, false, true, false, false, |_| None),
             &mut stdout,
             &mut stderr,
@@ -550,7 +535,6 @@ mod tests {
         let mut stderr = Vec::new();
         let exit = render_dl_summary_to(
             summary,
-            false,
             OutputConfig::detect_with(false, false, true, false, false, |_| None),
             &mut stdout,
             &mut stderr,

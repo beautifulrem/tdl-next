@@ -10,7 +10,6 @@ use tdl_core::{SafePath, TransferId, validate_path_segment};
 
 use crate::CancelToken;
 use crate::error::EngineError;
-use crate::services::dl::ReviewedDestination;
 use crate::transfer_lock::{ItemLock, acquire_item_lock, try_item_lock};
 
 pub use writer::BoundedDiskWriter;
@@ -100,8 +99,6 @@ pub(crate) type RewriteTarget = (SafePath, crate::engine::ActiveDownloadPathsGua
 pub struct StagingPaths {
     pub part_path: SafePath,
     pub final_path: SafePath,
-    /// Set by checked downloads. Takes the place of the overwrite option.
-    pub(crate) reviewed: Option<Arc<ReviewedDestination>>,
 }
 
 fn private_part_name(task_id: TransferId) -> String {
@@ -139,7 +136,6 @@ pub fn resolve_download_paths(
     Ok(StagingPaths {
         part_path,
         final_path,
-        reviewed: None,
     })
 }
 

@@ -13,7 +13,6 @@ import pytest
 from harness.mock_dc_client import FaultRule
 from helpers_cluster import authenticated_cluster, seed_file, sha256_file
 from helpers_media import non_part_files, part_files
-from helpers_pty import wait_for_cluster_rpc
 from helpers_state import tdln_db, wait_chunks_committed
 
 if TYPE_CHECKING:
@@ -65,84 +64,6 @@ def test_resume_refetches_only_the_corrupt_middle_chunk(
         assert receipt["completed"][0]["resumed_bytes"] == 2 * block
         assert cluster.state.rpc_names.count("upload.getFile") == 1
         assert not staged.exists()
-
-
-@pytest.mark.parametrize("limit", [1, 2])
-def test_checked_cancel_reports_published_downloads(
-    runner: TdlRunner, sandbox: Sandbox, limit: int
-) -> None:
-    with authenticated_cluster(runner) as (cluster, env):
-        args = ["dl", "--limit", str(limit), "--delay", "20s"]
-        for mid in (11, 12):
-            seed_file(cluster, file_id=49800 + mid, msg_id=mid, size=16384)
-            args.extend(["-u", f"https://t.me/c/2001/{mid}"])
-        plan = sandbox.workdir / "batch.json"
-        preview = runner.run([*args, "--dry-run", "--json"], env=env, check=True)
-        plan.write_text(preview.stdout)
-        proc = runner.spawn(
-            [*args, "--expect-plan", str(plan), "--progress-jsonl"], env=env
-        )
-        # With two slots the first result is waiting in the join set during the delay.
-        deadline = time.monotonic() + 10
-        with closing(sqlite3.connect(tdln_db(sandbox))) as db:
-            while not db.execute(
-                "SELECT 1 FROM tasks WHERE state = 'completed'"
-            ).fetchone():
-                assert proc.poll() is None and time.monotonic() < deadline
-                time.sleep(0.02)
-        result = runner.collect(proc, sig=signal.SIGINT, timeout=15).assert_exit(130)
-        item, receipt = result.jsonl()
-        assert receipt["plan_id"] == preview.json()["plan_id"]
-        assert receipt["completed"] == [item] and receipt["partial"]
-        assert receipt["outcomes"] == [{"plan_index": 0, "task_id": item["task_id"]}]
-        error = json.loads(result.stderr.splitlines()[-1])
-        assert error["category"] == "signal"
-        assert cluster.state.rpc_names.count("upload.getFile") == 1
-
-
-@pytest.mark.parametrize("rewrite", [False, True])
-@pytest.mark.parametrize("existing", [False, True])
-def test_checked_overwrite_only_replaces_the_reviewed_file(
-    runner: TdlRunner, sandbox: Sandbox, rewrite: bool, existing: bool
-) -> None:
-    out = sandbox.workdir / "out"
-    out.mkdir()
-    target = out / ("photo.png" if rewrite else "photo.bin")
-    if existing:
-        target.write_bytes(b"reviewed")
-    args = ["dl", "-u", "https://t.me/c/2001/11", "-d", str(out), "--overwrite"]
-    args.extend(["--template", "photo.bin", "--json", "--json-errors"])
-    if rewrite:
-        args.append("--rewrite-ext")
-    with authenticated_cluster(runner) as (cluster, env):
-        _, digest = seed_file(
-            cluster,
-            file_id=19103,
-            size=16384,
-            file_name="photo.bin",
-            magic_prefix=b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR",
-        )
-        plan = sandbox.workdir / "plan.json"
-        plan.write_text(runner.run([*args, "--dry-run"], env=env, check=True).stdout)
-        cluster.faults.inject_stall("upload.getFile", stall_seconds=1, times=1)
-        proc = runner.spawn([*args, "--expect-plan", str(plan)], env=env)
-        assert wait_for_cluster_rpc(cluster, "upload.getFile")
-        target.write_bytes(b"created while downloading")
-        result = runner.collect(proc)
-        result.assert_exit(1)
-        error = json.loads(result.stderr.splitlines()[-1])
-        assert error["code"] == "plan_changed" and error["phase"] == "execution"
-        assert target.read_bytes() == b"created while downloading"
-        assert result.json()["partial"] and not result.json()["completed"]
-
-        plan.write_text(runner.run([*args, "--dry-run"], env=env, check=True).stdout)
-        again = runner.run([*args, "--expect-plan", str(plan)], env=env)
-        if rewrite:
-            # The preview never inspects a name that --rewrite-ext picks from the content.
-            again.assert_exit(1)
-        else:
-            again.assert_ok()
-            assert sha256_file(target) == digest
 
 
 def test_rewrite_conflict_reuses_staging(runner: TdlRunner, sandbox: Sandbox) -> None:

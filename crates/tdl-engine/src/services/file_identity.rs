@@ -136,7 +136,7 @@ impl FileIdentity {
     }
 }
 
-fn modified_parts(meta: &std::fs::Metadata) -> (i64, u32) {
+pub(super) fn modified_parts(meta: &std::fs::Metadata) -> (i64, u32) {
     let mtime = meta
         .modified()
         .ok()

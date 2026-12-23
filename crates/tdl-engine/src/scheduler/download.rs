@@ -27,9 +27,6 @@ async fn verify_download_paths(paths: &StagingPaths, overwrite: bool) -> Result<
         }
         paths_check.final_path.reverify()?;
         paths_check.part_path.reverify()?;
-        if let Some(reviewed) = &paths_check.reviewed {
-            return reviewed.recheck(paths_check.final_path.as_path());
-        }
         if !overwrite && paths_check.final_path.as_path().exists() {
             return Err(EngineError::InvalidInput(format!(
                 "destination '{}' already exists and overwrite is disabled",

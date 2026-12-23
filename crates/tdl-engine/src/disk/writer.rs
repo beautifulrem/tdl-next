@@ -593,22 +593,11 @@ fn finalize_file(
     if cancel.is_some_and(CancelToken::is_cancelled) {
         return Err(EngineError::Canceled);
     }
-    let overwrite = match &paths.reviewed {
-        Some(reviewed) => reviewed.may_replace(final_p)?,
-        None => overwrite,
-    };
     crate::disk::move_file_checked(part_p, final_p, overwrite, || {
         format!(
             "destination '{}' already exists and overwrite is disabled",
             final_p.display()
         )
-    })
-    .map_err(|err| match (&paths.reviewed, err) {
-        // The destination appeared after the check above.
-        (Some(reviewed), err @ EngineError::InvalidInput(_)) => {
-            reviewed.may_replace(final_p).err().unwrap_or(err)
-        }
-        (_, err) => err,
     })?;
 
     if let Some(parent) = final_p.parent()

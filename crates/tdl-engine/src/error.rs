@@ -14,12 +14,9 @@ pub enum EngineError {
     #[error("invalid expected plan: {0}")]
     InvalidPlan(&'static str),
 
-    /// The approved plan no longer matches. Nothing was transferred if `phase` is `preflight`.
-    #[error("transfer plan changed during {phase}: {changes}")]
-    PlanChanged {
-        phase: &'static str,
-        changes: serde_json::Value,
-    },
+    /// A fresh preview differs from the approved plan. Nothing was transferred.
+    #[error("transfer plan changed: {0}")]
+    PlanChanged(serde_json::Value),
 
     #[error("path safety violation: {0}")]
     UnsafePath(String),
@@ -69,35 +66,6 @@ pub enum EngineError {
 }
 
 impl EngineError {
-    pub(crate) fn execution_change(change: serde_json::Value) -> Self {
-        Self::PlanChanged {
-            phase: "execution",
-            changes: vec![change].into(),
-        }
-    }
-
-    /// A stable machine-readable code for errors that need more detail than their category.
-    pub fn code(&self) -> Option<&'static str> {
-        Some(match self {
-            Self::RateLimited { .. }
-            | Self::HttpStatus { status: 429, .. }
-            | Self::HttpStatus {
-                status: 403,
-                retry_after: Some(_),
-                ..
-            } => "rate_limited",
-            Self::InvalidPlan(_) => "invalid_plan",
-            Self::PlanChanged { .. } => "plan_changed",
-            Self::NotFound(_) => "not_found",
-            Self::DiskFull { .. } => "disk_full",
-            Self::InvalidState(..) => "invalid_state",
-            Self::UnsafePath(_) => "unsafe_path",
-            Self::PermissionDenied(_) => "permission_denied",
-            Self::Canceled => "canceled",
-            _ => return None,
-        })
-    }
-
     pub(crate) fn transfer_in_progress(id: TransferId) -> Self {
         Self::InvalidInput(format!(
             "task {id} already has an active transfer in progress"

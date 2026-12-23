@@ -16,7 +16,6 @@ use crate::error::EngineError;
 use crate::scheduler::{
     KernelDownloadRequest, KernelDownloadResult, KernelUploadRequest, UploadedFileHandle,
 };
-use crate::services::dl::ReviewedDestination;
 use crate::transfer_lock::TransferLocks;
 
 pub(crate) struct ActiveDownloadPathsGuard {
@@ -314,8 +313,7 @@ impl EngineHandle {
         req: KernelDownloadRequest,
         cancel: CancelToken,
     ) -> Result<KernelDownloadResult, EngineError> {
-        self.run_download_with_rewrite(req, None, None, cancel)
-            .await
+        self.run_download_with_rewrite(req, None, cancel).await
     }
 
     /// Re-dispatches a persisted download with its original extension policy. Never opts into overwriting existing files.
@@ -354,7 +352,7 @@ impl EngineHandle {
         req.restart = false;
         req.overwrite = false;
         let batch = rewrite.then(crate::services::dl::BatchDestinations::default);
-        self.run_download_with_rewrite(req, batch.as_ref(), None, cancel)
+        self.run_download_with_rewrite(req, batch.as_ref(), cancel)
             .await
     }
 
@@ -362,7 +360,6 @@ impl EngineHandle {
         &self,
         req: KernelDownloadRequest,
         rewrite: Option<&crate::services::dl::BatchDestinations>,
-        reviewed: Option<Arc<ReviewedDestination>>,
         cancel: CancelToken,
     ) -> Result<KernelDownloadResult, EngineError> {
         if cancel.is_cancelled() || self.inner.root_cancel.is_cancelled() {
@@ -422,8 +419,6 @@ impl EngineHandle {
                 } else {
                     None
                 };
-                // The reservation can switch to fresh paths, so attach this afterwards.
-                resolved_paths.reviewed = reviewed;
                 self.inner
                     .kernel
                     .execute_download(

@@ -13,7 +13,6 @@ use tdl_protocol::encode_hex_lower;
 
 use crate::{EngineError, EngineHandle};
 
-/// Version of both the plan document and the receipt fields.
 const PLAN_VERSION: u8 = 1;
 const MAX_PLAN_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_ITEM_CHANGES: usize = 32;
@@ -22,16 +21,6 @@ const MAX_ITEM_CHANGES: usize = 32;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
 pub struct TransferPlan(Map<String, Value>);
-
-/// Added to the summary of a checked run. `plan_index` in each outcome addresses
-/// `dry_run_items` in the plan.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct PlanReceipt {
-    receipt_version: u8,
-    plan_id: Value,
-    operation: Value,
-    pub(super) outcomes: Vec<Value>,
-}
 
 pub(crate) fn fingerprint(value: impl Serialize) -> String {
     let bytes = serde_json::to_vec(&value).expect("serializable plan fields");
@@ -109,21 +98,13 @@ impl TransferPlan {
         Self(doc)
     }
 
-    /// Starts a receipt if `current` is still exactly what was approved.
-    pub(super) fn approve(&self, current: &Self) -> Result<PlanReceipt, EngineError> {
+    /// Fails with the differences unless `current` is exactly what was approved.
+    pub(super) fn approve(&self, current: &Self) -> Result<(), EngineError> {
         let changes = self.changes(current);
-        if !changes.is_empty() {
-            return Err(EngineError::PlanChanged {
-                phase: "preflight",
-                changes: changes.into(),
-            });
+        if changes.is_empty() {
+            return Ok(());
         }
-        Ok(PlanReceipt {
-            receipt_version: PLAN_VERSION,
-            plan_id: current.0["plan_id"].clone(),
-            operation: current.0["operation"].clone(),
-            outcomes: Vec::new(),
-        })
+        Err(EngineError::PlanChanged(changes.into()))
     }
 
     fn changes(&self, current: &Self) -> Vec<Value> {

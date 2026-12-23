@@ -174,13 +174,11 @@ def test_agent_download_preview(runner: TdlRunner, sandbox: Sandbox) -> None:
         assert again["skipped_existing"] == 1 and again["dry_run_count"] == 0
 
 
-def _assert_changed(result: CliResult, field: str, phase: str = "preflight") -> None:
+def _assert_changed(result: CliResult, field: str) -> None:
     result.assert_exit(1)
-    if phase == "preflight":
-        assert not result.stdout
+    assert not result.stdout
     error = json.loads(result.stderr.splitlines()[-1])
     assert error["code"] == "plan_changed" and error["retryable"] is False
-    assert error["phase"] == phase
     assert field in {change["field"] for change in error["changes"]}
 
 
@@ -262,12 +260,10 @@ def test_checked_download(runner: TdlRunner, sandbox: Sandbox) -> None:
             [*base, *check, "-t", "1"], env=env, check=True
         ).jsonl()
         assert cluster.state.rpc_names.count("channels.getMessages") == 1
-        assert summary["plan_id"] == plan["plan_id"] and summary["receipt_version"] == 1
         assert len(items) == 2 and summary["completed"] == items
-        destinations = {it["task_id"]: it["destination"] for it in items}
-        for outcome in summary["outcomes"]:
-            planned = plan["dry_run_items"][outcome["plan_index"]]
-            assert destinations[outcome["task_id"]] == planned["destination"]
+        assert {it["destination"] for it in items} == {
+            it["destination"] for it in plan["dry_run_items"]
+        }
 
 
 def test_checked_skip_same(runner: TdlRunner, sandbox: Sandbox) -> None:
@@ -434,14 +430,19 @@ def test_agent_progress_while_running(runner: TdlRunner, sandbox: Sandbox) -> No
                 remaining=None,
             )
         )
-        pair = [
-            "dl",
-            "-u",
-            "https://t.me/testchannel/11",
-            "-u",
-            "https://t.me/testchannel/12",
-        ]
-        partial = runner.run([*pair, "-d", "./partial", "--progress-jsonl"], env=env)
+        partial = runner.run(
+            [
+                "dl",
+                "-u",
+                "https://t.me/testchannel/11",
+                "-u",
+                "https://t.me/testchannel/12",
+                "-d",
+                "./partial",
+                "--progress-jsonl",
+            ],
+            env=env,
+        )
         assert partial.returncode == 1 and partial.stdout.strip()
         assert json.loads(partial.stderr.splitlines()[-1])["type"] == "error"
         item, summary = partial.jsonl()
@@ -450,21 +451,6 @@ def test_agent_progress_while_running(runner: TdlRunner, sandbox: Sandbox) -> No
         assert events[-1]["code"] == "batch_failed" and events[-1]["exit_code"] == 1
         assert events[-1]["retryable"] is False and "retry_after" not in events[-1]
         assert any(e.get("state") == "failed" for e in events)
-        saved = sandbox.workdir / "pair.json"
-        saved.write_text(
-            runner.run([*pair, "--dry-run", "--json"], env=env, check=True).stdout
-        )
-        checked = runner.run(
-            [*pair, "--expect-plan", str(saved), "--progress-jsonl"], env=env
-        )
-        item, summary = checked.jsonl()
-        assert summary["partial"]
-        assert len(summary["completed"]) == len(summary["failed"]) == 1
-        by_index = {o["plan_index"]: o for o in summary["outcomes"]}
-        assert by_index[0]["task_id"] == item["task_id"]
-        error = json.loads(checked.stderr.splitlines()[-1])
-        assert checked.returncode == error["exit_code"] != 0
-        assert by_index[1]["retryable"] == error["retryable"]
         runner.run([*args, "--dry-run"], env=env).assert_exit(2)
 
 

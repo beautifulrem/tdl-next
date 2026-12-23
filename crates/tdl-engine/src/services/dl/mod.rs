@@ -21,7 +21,7 @@ use crate::CancelToken;
 use crate::engine::{EngineHandle, dest_collision_key};
 use crate::error::EngineError;
 use crate::scheduler::KernelDownloadResult;
-use crate::services::plan::{PlanReceipt, TransferPlan};
+use crate::services::plan::TransferPlan;
 use crate::services::{ExtensionFilter, media_display_name};
 use crate::takeout::TakeoutLease;
 
@@ -80,7 +80,6 @@ impl Default for DownloadOptions {
 }
 
 pub use preview::DownloadPreviewItem;
-pub(crate) use preview::ReviewedDestination;
 
 /// Summary returned by `EngineHandle::submit_download`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -94,10 +93,6 @@ pub struct DownloadSummary {
     pub failed: Vec<(String, String)>,
     /// The plan a dry run produced.
     pub plan: Option<TransferPlan>,
-    /// Set once a run has passed the check against its expected plan.
-    pub receipt: Option<PlanReceipt>,
-    /// The error that ended a checked run, returned here so its receipt is not lost.
-    pub error: Option<EngineError>,
 }
 
 #[derive(Debug)]
@@ -110,7 +105,7 @@ struct CandidateItem {
     final_path: PathBuf,
     det_id: TransferId,
     /// Set by dry runs and checked runs.
-    reviewed: Option<Arc<ReviewedDestination>>,
+    destination_state: Option<DestinationState>,
 }
 
 pub(crate) async fn submit_download(
@@ -290,13 +285,13 @@ async fn execute_download_plan(
             return Ok(summary);
         }
         if let Some(expected) = &plan_ctx.opts.expected_plan {
-            summary.receipt = Some(expected.approve(&current)?);
+            expected.approve(&current)?;
         }
     }
 
     super::emit_deleted_messages_notice(engine, summary.skipped_deleted, &summary.deleted_ids);
 
-    let batch = run_download_batch(
+    run_download_batch(
         engine,
         plan_ctx.opts,
         (planned, rewrite),
@@ -305,18 +300,15 @@ async fn execute_download_plan(
         &mut first_err,
         cancel,
     )
-    .await;
+    .await?;
 
-    let error = batch
-        .err()
-        .or(first_err.filter(|_| summary.completed.is_empty() || summary.receipt.is_some()));
-    match error {
-        Some(err) if summary.receipt.is_none() => Err(err),
-        error => {
-            summary.error = error;
-            Ok(summary)
-        }
+    if summary.completed.is_empty()
+        && let Some(err) = first_err
+    {
+        return Err(err);
     }
+
+    Ok(summary)
 }
 
 /// Batch candidates plus every existing file counted as skipped by `--skip-same`, so a
@@ -359,10 +351,7 @@ impl DownloadCandidates {
                 Err(err) => err,
                 Ok(()) if state.is_some() && !overwrite => destination_exists_error(path),
                 Ok(()) => {
-                    if preflight {
-                        let path = path.clone();
-                        item.reviewed = Some(Arc::new(ReviewedDestination { path, state }));
-                    }
+                    item.destination_state = state;
                     planned.push(item);
                     continue;
                 }
@@ -411,7 +400,7 @@ impl PendingDownload {
             rel_path: self.rel_path,
             det_id: compute_dl_task_id(ns, peer, self.msg_id, &final_path),
             final_path,
-            reviewed: None,
+            destination_state: None,
         }
     }
 }

@@ -90,9 +90,8 @@ impl CliExit {
         if let Some(seconds) = wait {
             record["retry_after"] = seconds.into();
         }
-        if let Some(EngineError::PlanChanged { phase, changes }) = engine {
-            record["message"] = format!("transfer plan changed during {phase}").into();
-            record["phase"] = (*phase).into();
+        if let Some(EngineError::PlanChanged(changes)) = engine {
+            record["message"] = "transfer plan changed".into();
             record["changes"] = changes.clone();
         }
         record
@@ -193,11 +192,30 @@ impl CliError {
     /// A stable machine-readable code for `--json-errors`, finer than the exit category
     /// when the error kind is known.
     pub(crate) fn machine_code(&self, exit: CliExit) -> &'static str {
-        if let Some(code) = self.engine_error().and_then(EngineError::code) {
-            return code;
-        }
         match self {
-            Self::Core(CoreError::UnsafePath(_)) => "unsafe_path",
+            _ if matches!(
+                self.engine_error(),
+                Some(EngineError::RateLimited { .. })
+                    | Some(EngineError::HttpStatus { status: 429, .. })
+                    | Some(EngineError::HttpStatus {
+                        status: 403,
+                        retry_after: Some(_),
+                        ..
+                    })
+            ) =>
+            {
+                "rate_limited"
+            }
+            Self::Engine(EngineError::NotFound(_)) => "not_found",
+            Self::Engine(EngineError::DiskFull { .. }) => "disk_full",
+            Self::Engine(EngineError::InvalidState(..)) => "invalid_state",
+            Self::Engine(EngineError::UnsafePath(_)) | Self::Core(CoreError::UnsafePath(_)) => {
+                "unsafe_path"
+            }
+            Self::Engine(EngineError::PermissionDenied(_)) => "permission_denied",
+            Self::Engine(EngineError::Canceled) => "canceled",
+            Self::Engine(EngineError::InvalidPlan(_)) => "invalid_plan",
+            Self::Engine(EngineError::PlanChanged(_)) => "plan_changed",
             _ => exit.category(),
         }
     }
@@ -210,7 +228,7 @@ fn engine_error_exit(err: &EngineError, interrupted_signal: Option<i32>) -> CliE
             None => CliExit::General,
         },
         EngineError::InvalidInput(_) | EngineError::InvalidPlan(_) => CliExit::Usage,
-        EngineError::PlanChanged { .. } => CliExit::General,
+        EngineError::PlanChanged(_) => CliExit::General,
         EngineError::AuthError(_) | EngineError::InvalidPassword { .. } => CliExit::Auth,
         EngineError::Protocol(_)
         | EngineError::HttpStatus { .. }
@@ -332,13 +350,7 @@ mod tests {
             (EngineError::Canceled, General),
             (EngineError::InvalidInput(s()), Usage),
             (EngineError::InvalidPlan(""), Usage),
-            (
-                EngineError::PlanChanged {
-                    phase: "preflight",
-                    changes: serde_json::Value::Null,
-                },
-                General,
-            ),
+            (EngineError::PlanChanged(serde_json::Value::Null), General),
             (EngineError::UnsafePath(s()), Storage),
             (EngineError::NotFound(s()), Integrity),
             (EngineError::PermissionDenied(s()), Storage),

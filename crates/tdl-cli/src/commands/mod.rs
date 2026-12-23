@@ -132,52 +132,6 @@ where
     .await
 }
 
-/// Runs a transfer and reports its summary. A checked run that stops early returns its error
-/// next to the summary, so that the receipt is printed before the command fails.
-pub(crate) async fn run_transfer<F, Fut, T>(
-    app: AppConfig,
-    output: OutputConfig,
-    sig_num: Arc<AtomicI32>,
-    progress_jsonl: bool,
-    checked: bool,
-    op: F,
-    report: impl FnOnce(T, bool) -> Result<CliExit, CliError>,
-) -> Result<CliExit, CliError>
-where
-    F: FnOnce(EngineHandle, CancelToken) -> Fut,
-    Fut: Future<Output = Result<(T, Option<EngineError>), EngineError>>,
-{
-    // A signal replaces the result of the session, so keep the summary outside it.
-    let mut finished = None;
-    let slot = &mut finished;
-    let status = run_with_inline_progress(
-        app,
-        output,
-        sig_num,
-        progress_jsonl,
-        |engine, _, cancel| async move {
-            *slot = Some(op(engine, cancel).await?);
-            Ok(())
-        },
-    )
-    .await;
-    match finished {
-        Some((summary, error)) if checked => {
-            // A signal after the last item leaves a complete receipt.
-            let failed = matches!(&status, Err(err) if !matches!(err, CliError::Signal(_)));
-            let printed = report(summary, failed || error.is_some());
-            if let Some(err) = error.filter(|err| !err.is_canceled() || status.is_ok()) {
-                return Err(err.into());
-            }
-            status.and(printed)
-        }
-        Some((summary, _)) => status.and_then(|()| report(summary, false)),
-        None => Err(status
-            .err()
-            .unwrap_or_else(|| CliError::General("the transfer ended without a summary".into()))),
-    }
-}
-
 /// Top-level async dispatcher for parsed `Cli` commands. A command that may end with an
 /// update notice leaves it in `notice`, for the caller to show once the result is printed.
 pub(crate) async fn dispatch(

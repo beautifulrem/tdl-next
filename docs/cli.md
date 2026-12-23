@@ -352,14 +352,12 @@ tdln dl -f out.json -d ./media --skip-same --dry-run --json > plan.json
 tdln dl -f out.json -d ./media --skip-same --expect-plan plan.json --json
 ```
 
-The run makes a fresh preview and compares every field with the plan. If anything differs, or the preview had `failed` items, it stops before downloading anything.
+The run makes a fresh preview and compares every field with the plan. If anything differs, it exits `1` with code `plan_changed` before downloading anything, and `changes` lists the differing fields. A file that is not a valid plan, or a plan with `failed` items, exits `2` with code `invalid_plan`.
 
-- **Saving:** keep the output unedited, at most 64 MiB, and outside the download directory. Plans contain your account ID and local paths. `plan_id` detects accidental edits. It is not a signature.
-- **Errors:** a file that is not a valid plan exits `2` with code `invalid_plan`. A file that cannot be read exits `5`. A difference exits `1` with code `plan_changed`, a `phase`, and the differing fields in `changes`. `preflight` means that nothing was downloaded. `execution` means that something changed later, so check the receipt for files that are already in place.
-- **Receipts:** the summary adds `plan_id` and `outcomes`. Each `plan_index` is a zero-based position in the plan's `dry_run_items`. If a checked run fails or is interrupted after the comparison, it still prints a summary with `partial: true`. The exit code and error come from the first failure, even if other items finished. An ordinary run that is interrupted prints no summary.
-- **Retrying:** make and review a new plan. `--skip-same` skips files that are already in place.
-- **Overwriting:** `--overwrite` replaces a file only if its type, size and modification time still match the plan just before the download is moved into place. No system offers a conditional rename, so a change by another program in that instant goes unnoticed. A name that `--rewrite-ext` picks from the content is not in the plan, so it must be free.
-- **Templates:** `.DownloadDate` can produce a different path each time.
+- The comparison happens once, before the first transfer. After that, the download behaves like any other. For example, `--overwrite` also replaces a file that changes while the batch is running.
+- Keep the output unedited, at most 64 MiB, and outside the download directory. Plans contain your account ID and local paths. `plan_id` detects accidental edits. It is not a signature.
+- After an interrupted or partial run, make and review a new plan. `--skip-same` skips files that are already in place.
+- Templates that use `.DownloadDate` can produce a different path each time.
 
 ## JSON output
 
