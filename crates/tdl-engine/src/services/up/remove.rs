@@ -55,8 +55,9 @@ pub(super) async fn pending_sources(
                 return Ok(());
             }
             let quarantine = decode_path(&journal.quarantine)?;
+            let cancel = cancel.clone();
             tokio::task::spawn_blocking(move || {
-                recover_entry(&source, &quarantine, &journal.identity)
+                recover_entry(&source, &quarantine, &journal.identity, &cancel)
             })
             .await
             .map_err(|e| EngineError::Io(format!("upload removal recovery task panicked: {e}")))?
@@ -68,6 +69,7 @@ pub(super) async fn pending_sources(
                 continue;
             }
             Ok(()) => {}
+            Err(EngineError::Canceled) => return Err(EngineError::Canceled),
             Err(err) => {
                 tracing::warn!(key, %err, "preserving unresolved upload removal journal");
             }
@@ -121,12 +123,12 @@ pub(super) async fn remove_batch(
     for (key, file, quarantine) in pending {
         let source = file.source.to_owned();
         let identity = file.identity;
-        let result =
-            tokio::task::spawn_blocking(move || execute_removal(&source, &quarantine, &identity))
-                .await
-                .map_err(|e| {
-                    EngineError::Io(format!("upload source removal task panicked: {e}"))
-                })??;
+        let cancel = cancel.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            execute_removal(&source, &quarantine, &identity, &cancel)
+        })
+        .await
+        .map_err(|e| EngineError::Io(format!("upload source removal task panicked: {e}")))??;
         engine.storage().delete_app_metadata(&key).await?;
         match result {
             RemovalOutcome::Removed => removed.push(file.display_path.to_owned()),
@@ -183,6 +185,7 @@ fn execute_removal(
     source: &Path,
     quarantine: &Path,
     identity: &FileIdentity,
+    cancel: &CancelToken,
 ) -> Result<RemovalOutcome, EngineError> {
     match rename_source(source, quarantine) {
         Ok(()) => {}
@@ -199,7 +202,7 @@ fn execute_removal(
     let remove = || {
         let meta = std::fs::symlink_metadata(quarantine)
             .map_err(|e| EngineError::from_io_with_path(quarantine.display().to_string(), e))?;
-        if !meta.is_file() || !identity.matches(quarantine, &meta)? {
+        if !meta.is_file() || !identity.matches(quarantine, &meta, cancel)? {
             return Ok(false);
         }
         remove_quarantined(quarantine)?;
@@ -237,6 +240,7 @@ fn recover_entry(
     source: &Path,
     quarantine: &Path,
     identity: &FileIdentity,
+    cancel: &CancelToken,
 ) -> Result<(), EngineError> {
     if let Some(meta) = entry_metadata(quarantine)? {
         if meta.file_type().is_symlink() {
@@ -245,7 +249,7 @@ fn recover_entry(
                 quarantine.display()
             )));
         }
-        if meta.is_file() && identity.matches(quarantine, &meta)? {
+        if meta.is_file() && identity.matches(quarantine, &meta, cancel)? {
             return remove_quarantined(quarantine);
         }
         if meta.is_file() && meta.len() == 0 && identity.size > 0 {
@@ -265,9 +269,9 @@ fn recover_entry(
     // Interrupted before the rename, with or without a reserved placeholder.
     if let Some(meta) = entry_metadata(source)?
         && meta.is_file()
-        && identity.matches(source, &meta)?
+        && identity.matches(source, &meta, cancel)?
     {
-        execute_removal(source, quarantine, identity)?;
+        execute_removal(source, quarantine, identity, cancel)?;
     }
     Ok(())
 }
@@ -376,7 +380,11 @@ mod tests {
         let file = discover(&path);
         let meta = std::fs::metadata(&path).expect("stat");
         std::fs::rename(&path, dir.path().join("moved.bin")).expect("move after stat");
-        assert!(file.identity.matches(&path, &meta).is_err());
+        assert!(
+            file.identity
+                .matches(&path, &meta, &CancelToken::new())
+                .is_err()
+        );
     }
 
     #[test]
@@ -387,10 +395,28 @@ mod tests {
         std::fs::write(&source, b"original").expect("write");
         let file = discover(&source);
         assert_eq!(
-            execute_removal(&source, &quarantine, &file.identity).expect("remove"),
+            execute_removal(&source, &quarantine, &file.identity, &CancelToken::new())
+                .expect("remove"),
             RemovalOutcome::Removed
         );
         assert!(!source.exists() && !quarantine.exists());
+    }
+
+    #[test]
+    fn canceling_the_check_puts_the_source_back() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("source.bin");
+        let quarantine = dir.path().join("quarantine.tmp");
+        std::fs::write(&source, b"original").expect("write");
+        let file = discover(&source);
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        assert!(matches!(
+            execute_removal(&source, &quarantine, &file.identity, &cancel),
+            Err(EngineError::Canceled)
+        ));
+        assert_eq!(std::fs::read(&source).expect("source"), b"original");
+        assert!(!quarantine.exists());
     }
 
     #[test]
@@ -402,7 +428,8 @@ mod tests {
         let file = discover(&source);
         std::fs::write(&source, b"replacement").expect("write replacement");
         assert_eq!(
-            execute_removal(&source, &quarantine, &file.identity).expect("restore"),
+            execute_removal(&source, &quarantine, &file.identity, &CancelToken::new())
+                .expect("restore"),
             RemovalOutcome::Restored
         );
         assert_eq!(std::fs::read(&source).expect("read source"), b"replacement");
@@ -430,7 +457,8 @@ mod tests {
             .set_times(saved)
             .expect("restore mtime");
         assert_eq!(
-            execute_removal(&source, &quarantine, &file.identity).expect("restore"),
+            execute_removal(&source, &quarantine, &file.identity, &CancelToken::new())
+                .expect("restore"),
             RemovalOutcome::Restored
         );
         assert_eq!(std::fs::read(&source).expect("read source"), b"other");
@@ -464,7 +492,7 @@ mod tests {
         let quarantine = dir.path().join("quarantine.tmp");
         std::fs::write(&source, b"original").expect("write");
         let file = discover(&source);
-        recover_entry(&source, &quarantine, &file.identity).expect("recover");
+        recover_entry(&source, &quarantine, &file.identity, &CancelToken::new()).expect("recover");
         assert!(!source.exists() && !quarantine.exists());
     }
 
@@ -476,7 +504,7 @@ mod tests {
         std::fs::write(&source, b"original").expect("write");
         std::fs::write(&quarantine, b"").expect("write placeholder");
         let file = discover(&source);
-        recover_entry(&source, &quarantine, &file.identity).expect("recover");
+        recover_entry(&source, &quarantine, &file.identity, &CancelToken::new()).expect("recover");
         assert!(!source.exists() && !quarantine.exists());
     }
 
@@ -489,7 +517,7 @@ mod tests {
         std::fs::write(&quarantine, b"").expect("placeholder");
         let file = discover(&source);
         std::fs::rename(&source, dir.path().join("moved.bin")).expect("move");
-        recover_entry(&source, &quarantine, &file.identity).expect("recover");
+        recover_entry(&source, &quarantine, &file.identity, &CancelToken::new()).expect("recover");
         assert!(!source.exists() && !quarantine.exists());
     }
 
@@ -506,7 +534,7 @@ mod tests {
             if moved {
                 std::fs::rename(&source, &q).expect("simulate interrupted rename");
             }
-            recover_entry(&source, &q, &legacy).expect("recover");
+            recover_entry(&source, &q, &legacy, &CancelToken::new()).expect("recover");
             assert_eq!(std::fs::read(&source).expect("source kept"), b"unsent");
             assert!(!q.exists());
         }
@@ -520,7 +548,7 @@ mod tests {
         std::fs::write(&source, b"original").expect("write");
         let file = discover(&source);
         std::fs::rename(&source, &quarantine).expect("simulate interrupted rename");
-        recover_entry(&source, &quarantine, &file.identity).expect("recover");
+        recover_entry(&source, &quarantine, &file.identity, &CancelToken::new()).expect("recover");
         assert!(!source.exists() && !quarantine.exists());
     }
 
@@ -536,7 +564,8 @@ mod tests {
         std::fs::set_permissions(&source, permissions).expect("set readonly");
         let file = discover(&source);
         assert_eq!(
-            execute_removal(&source, &quarantine, &file.identity).expect("remove"),
+            execute_removal(&source, &quarantine, &file.identity, &CancelToken::new())
+                .expect("remove"),
             RemovalOutcome::Removed
         );
 
@@ -555,6 +584,7 @@ mod tests {
             &recovery_source,
             &recovery_quarantine,
             &recovery_file.identity,
+            &CancelToken::new(),
         )
         .expect("recover readonly quarantine");
         assert!(!recovery_source.exists() && !recovery_quarantine.exists());
@@ -569,7 +599,7 @@ mod tests {
         let file = discover(&source);
         std::fs::rename(&source, &quarantine).expect("simulate interrupted rename");
         std::fs::write(&source, b"replacement").expect("write replacement");
-        recover_entry(&source, &quarantine, &file.identity).expect("recover");
+        recover_entry(&source, &quarantine, &file.identity, &CancelToken::new()).expect("recover");
         assert_eq!(std::fs::read(&source).expect("read source"), b"replacement");
         assert!(!quarantine.exists());
     }
