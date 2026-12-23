@@ -15,7 +15,7 @@ pub enum EngineError {
     InvalidPlan(&'static str),
 
     /// A fresh preview differs from the approved plan. Nothing was transferred.
-    #[error("transfer plan changed: {0}")]
+    #[error("transfer plan changed: {}", crate::services::plan::describe_changes(.0))]
     PlanChanged(serde_json::Value),
 
     #[error("path safety violation: {0}")]
