@@ -206,7 +206,7 @@ def _committed_bytes(sandbox: Sandbox, out_dir: Path) -> int:
         for staging_path, completed in rows:
             if not staging_path:
                 continue
-            p = Path(staging_path.removeprefix("\x00tdln-checked-v1:")).resolve()
+            p = Path(staging_path).resolve()
             if p.is_relative_to(out_root) and p.is_file():
                 best = max(best, int(completed))
     return best

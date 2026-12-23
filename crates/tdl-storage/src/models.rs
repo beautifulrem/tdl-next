@@ -312,15 +312,6 @@ pub struct TaskClaimSpec {
     pub now_ms: i64,
 }
 
-impl TaskClaimSpec {
-    /// A checked download needs a fresh preflight, even without extension rewriting.
-    pub const CHECKED_DOWNLOAD: &'static str = r#"{"requires_plan":true}"#;
-
-    pub fn download_policy_key(id: TransferId) -> String {
-        format!("download_rewrite:{id}")
-    }
-}
-
 /// Outcome of an atomic [`crate::StorageHandle::claim_task_running`] attempt.
 #[derive(Debug, Clone)]
 pub enum TaskClaimOutcome {

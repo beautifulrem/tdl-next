@@ -8,20 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
-- Save a successful JSON preview and pass it to `dl`, `up` or `fwd` with `--expect-plan FILE` to catch changed inputs, destinations or skip decisions before execution ([#8](https://github.com/beautifulrem/tdl-next/issues/8)). Checked receipts link results to preview items. Scoped `tdln schema` queries include the transfer JSON Schema. Use `up --dry-run --plan` to fingerprint files and thumbnails for a reusable plan. Ordinary upload previews keep their lightweight listing. If a source or thumbnail becomes a symlink, checked uploads stop with a preflight `plan_changed` error.
-
-### Fixed
-
-- Keep `retry_after` in JSON rate-limit errors after a partial upload, download or checked forward.
-- Report confirmed message IDs when a checked forward stops, including the delivered part of a cloned album.
-- Skip restored files and directories before checking their contents on an ordinary upload retry, even after a failed acknowledgement. If an upload would use a just-restored thumbnail, stop before sending and include the thumbnail in the partial receipt.
-- Resume a saved download in the TUI or retry a pending ordinary download with `--overwrite`. Both check the saved file before downloading again. If directory sync is denied or unsupported, ordinary downloads verify the saved file and record completion before reporting success. A warning and `file_only_sync: true` indicate that only the file was synced. Linux recovery limits syncing to the affected file and directory. Only checked downloads probe the directory before fetching data. Disk errors after rename return code 5 with the saved path and task ID. If the directory still fails to sync, an explicit ordinary retry can finish with a warning and `file_only_sync: true` after checking every chunk and syncing the file. JSONL progress reports completion when a fresh process finishes a retry. Temporary clones sync file contents only.
-- Keep pending checked downloads protected across downgrades. Older clients cannot mark them complete or cancel a retry to overwrite the saved file. Finish pending work in a plan-aware client before downgrading.
-- Re-preview interrupted checked downloads, including files renamed by `--rewrite-ext`. Entries with `verify_task_id` only verify the saved file, even with `--overwrite`.
-- On Unix, sync new output directory entries for checked downloads up to the first existing ancestor. Retry interrupted directory syncs before fetching file data. Windows flushes file data only.
-- Keep the published download in the receipt when a no-replace hard link succeeds but removing the staging name fails. Recovery attempts to remove the staging link after verifying both names still point to the same file.
-- Retry interrupted v0.2.4 `up --rm` operations with the original files or directories. Matching receipts prevent duplicate uploads. Long verification reads honor cancellation. Directory filters also match thumbnails by media name.
-- Review a recovery plan when the original directory is unknown. Occupied names, missing or redirected directories and unsafe staging entries no longer prevent independent restores. Read errors still stop the preview. Recovery keeps both names of an adjacent restore in the original directory and rechecks paths after verification. If a conflict clears during cleanup, preview again. Previews report missing parents for named files. Receipts identify blocked paths and restored files even if a staging link remains.
+- Save a dry run and pass it to `dl`, `up` or `fwd` with `--expect-plan FILE`. The command stops before transferring or deleting anything if a fresh preview differs, and its receipt links each result to the plan ([#8](https://github.com/beautifulrem/tdl-next/issues/8)). For uploads, `up --dry-run --plan` also hashes the files and thumbnails. See [Checking a saved plan](docs/cli.md#checking-a-saved-plan).
 
 ## [0.2.4] - 2026-12-16
 

@@ -2,11 +2,7 @@ use super::*;
 use tdl_core::TransferId;
 use tdl_tui::WorkerHandle;
 
-async fn assert_resume_rejected(
-    worker: &mut WorkerHandle,
-    id: TransferId,
-    expected: &str,
-) -> String {
+async fn assert_resume_rejected(worker: &mut WorkerHandle, id: TransferId, expected: &str) {
     worker
         .cmd_tx
         .send(UiCommand::ResumeTask(id))
@@ -24,13 +20,13 @@ async fn assert_resume_rejected(
                     message.contains(expected),
                     "unexpected resume error: {message}"
                 );
-                return message;
+                return;
             }
         }
         panic!("worker closed before resume rejection");
     })
     .await
-    .expect("missing rejection banner")
+    .expect("missing rejection banner");
 }
 
 // A Paused row alone cannot distinguish an untouched task from a completed
@@ -152,21 +148,6 @@ async fn worker_resume_serializes_with_pause_cancel_and_duplicate_resume() {
 
     let seed_paused =
         |name: &str| paused_download(tmp.path(), name, loc.clone(), payload.len() as u64);
-
-    let (checked, dest, part) = seed_paused("checked.bin");
-    storage.upsert_task(&checked).await.expect("seed");
-    storage
-        .save_app_metadata(
-            &format!("download_rewrite:{}", checked.id),
-            r#"{"requires_plan":true}"#,
-            checked.updated_at_ms,
-        )
-        .await
-        .expect("checked policy");
-    let message = assert_resume_rejected(&mut worker, checked.id, "--expect-plan").await;
-    assert!(message.starts_with("Resume with tdln dl --expect-plan FILE"));
-    assert!(!dest.exists());
-    assert_eq!(std::fs::read(part).expect("staging"), b"partial");
 
     // 0) Resume of a paused download whose destination is occupied must surface the conflict
     //    and leave the task Paused with its .part untouched (never stuck Queued).

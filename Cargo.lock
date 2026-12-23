@@ -3453,7 +3453,6 @@ dependencies = [
  "md5",
  "pbkdf2",
  "proptest",
- "rustix",
  "serde",
  "serde_json",
  "sha1",
@@ -3501,7 +3500,6 @@ dependencies = [
  "tokio-util",
  "tracing",
  "unicode-normalization",
- "winx",
  "zeroize",
  "zip",
 ]
@@ -3570,7 +3568,6 @@ dependencies = [
  "base64",
  "crc32fast",
  "keyring",
- "libc",
  "proptest",
  "ring",
  "rusqlite",
@@ -3584,7 +3581,6 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
- "winx",
  "zeroize",
  "zstd",
 ]

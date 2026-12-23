@@ -26,16 +26,16 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.tier2
 
 
-@pytest.mark.parametrize("change", ["none", "size", "payload", "staged_clone"])
-def test_checked_download_revalidates_refreshed_media(
-    runner: TdlRunner, sandbox: Sandbox, change: str
+@pytest.mark.parametrize("command", ["dl", "fwd"])
+def test_checked_transfer_rejects_media_replaced_during_refresh(
+    runner: TdlRunner, sandbox: Sandbox, command: str
 ) -> None:
     with authenticated_cluster(runner) as (cluster, env):
-        staged = change == "staged_clone"
-        seed_file(cluster, file_id=17132, size=16384, noforwards=staged)
+        seed_file(cluster, file_id=17132, size=16384, noforwards=command == "fwd")
         out = sandbox.workdir / "checked"
         url = "https://t.me/c/2001/11"
-        args = ["fwd", "--from", url] if staged else ["dl", "-u", url, "-d", str(out)]
+        source = ["-u", url, "-d", str(out)] if command == "dl" else ["--from", url]
+        args = [command, *source]
         args.extend(["--size", "4096", "-t", "1", "--json", "--json-errors"])
         plan = sandbox.workdir / "plan.json"
         plan.write_text(runner.run([*args, "--dry-run"], env=env, check=True).stdout)
@@ -44,20 +44,11 @@ def test_checked_download_revalidates_refreshed_media(
         cluster.faults.inject_file_reference_expired()
         proc = runner.spawn([*args, "--expect-plan", str(plan)], env=env)
         assert wait_for_cluster_rpc(cluster, "upload.getFile")
-        if change in ("size", "staged_clone"):
-            seed_file(cluster, file_id=17132, size=8192, noforwards=staged)
-        elif change == "payload":
-            seed_file(cluster, file_id=17133, size=16384)
-        result = runner.collect(proc)
-        assert cluster.state.rpc_names.count("channels.getMessages") >= 2
-        if change == "none":
-            assert result.assert_ok().json()["completed"][0]["total_bytes"] == 16384
-        else:
-            result.assert_exit(1)
-            error = json.loads(result.stderr.splitlines()[-1])
-            assert error["code"] == "plan_changed" and error["phase"] == "execution"
-            assert not result.stdout and not cluster.state.sent_media
-            assert not out.exists() or not non_part_files(out)
+        seed_file(cluster, file_id=17133, size=16384, noforwards=command == "fwd")
+        result = runner.collect(proc).assert_exit(6)
+        assert json.loads(result.stderr.splitlines()[-1])["code"] == "not_found"
+        assert result.json()["partial"] and not cluster.state.sent_media
+        assert not out.exists() or not non_part_files(out)
 
 
 def test_f17_t2_multiple_consecutive_fileref_expirations_recover(

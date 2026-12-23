@@ -101,20 +101,6 @@ pub(crate) fn open_writer_connection(
         configure_writer_pragmas(conn)?;
         verify_quick_check(conn)?;
         run_migrations(conn, now_ms)?;
-        // Older clients reconcile on open and cancel mapped retry IDs on
-        // restart. Install the guard before either can inherit a pending task.
-        let required = crate::models::TaskClaimSpec::CHECKED_DOWNLOAD;
-        conn.execute_batch(&format!(
-            "CREATE TRIGGER IF NOT EXISTS protect_checked_download
-             BEFORE UPDATE OF state ON tasks
-             WHEN OLD.kind = 'download'
-               AND (NEW.state IN ('completed', 'canceled') OR
-                    (NEW.state = 'running' AND OLD.state IN ('paused', 'failed', 'queued')))
-               AND EXISTS (SELECT 1 FROM app_metadata
-                           WHERE key = 'download_rewrite:' || OLD.id AND value_json = '{required}')
-             BEGIN SELECT RAISE(ABORT, 'Resume with tdln dl --expect-plan FILE'); END;
-             DROP TRIGGER IF EXISTS require_download_plan;"
-        ))?;
         enforce_db_sidecar_permissions(db_path)?;
         Ok(())
     })

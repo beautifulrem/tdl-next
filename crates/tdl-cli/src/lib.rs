@@ -50,45 +50,13 @@ pub fn has_cli_no_color_flag(args: &[OsString]) -> bool {
     args_before_separator(args).any(|arg| arg == "--no-color")
 }
 
-/// Run the command on a dedicated multithreaded runtime, leaving the main
-/// thread available to bound a final diagnostic if a writer cannot start.
-pub fn run_process(rt: tokio::runtime::Runtime, args: Vec<OsString>) -> io::Result<CliExit> {
-    let (fallback, interrupted) = tokio::sync::oneshot::channel();
-    let command = rt.spawn(run_args(args, Some(fallback)));
-    let (result, pending) = rt.block_on(async {
-        tokio::select! {
-            result = command => (result, false),
-            Ok(code) = interrupted => (Ok(code), true),
-        }
-    });
-    if pending {
-        rt.shutdown_timeout(config::SIGNAL_SHUTDOWN_TIMEOUT);
-    }
-    match result {
-        Ok(code) => Ok(code),
-        Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
-        Err(err) => Err(io::Error::other(err)),
-    }
-}
-
 /// Parses `args` and executes the CLI asynchronously, returning a deterministic [`CliExit`].
-///
-/// After a signal, if the OS cannot start the diagnostic thread, this embedded
-/// entry point returns the exit status without emitting the text or `--json-errors`
-/// record. Use [`run_process`] for the CLI's bounded fallback. Always check the
-/// status because a closed or blocked stderr can still prevent delivery.
 pub async fn run_cli_args<I, T>(args: I) -> CliExit
 where
     I: IntoIterator<Item = T>,
     T: Into<OsString>,
 {
-    run_args(args.into_iter().map(Into::into).collect(), None).await
-}
-
-async fn run_args(
-    raw_args: Vec<OsString>,
-    fallback: Option<tokio::sync::oneshot::Sender<CliExit>>,
-) -> CliExit {
+    let raw_args: Vec<OsString> = args.into_iter().map(Into::into).collect();
     if raw_args.len() <= 1
         && std::env::var_os(notice::CHECK_CHILD_ENV).as_deref() == Some(std::ffi::OsStr::new("1"))
     {
@@ -144,23 +112,16 @@ async fn run_args(
             }
             code
         }
-        Err(err) => {
-            report_failure(
-                err,
-                cancel::interrupted_signal(&sig_num),
-                json_errors,
-                out_cfg,
-                proxy_endpoint,
-                fallback,
-            )
-            .await
-        }
+        Err(err) => report_failure(
+            err,
+            cancel::interrupted_signal(&sig_num),
+            json_errors,
+            &out_cfg,
+            proxy_endpoint.as_deref(),
+        ),
     };
     // After the result and any `error:` line, so the notice never splits them.
-    // A shutdown error can take precedence over a signal in the exit code.
-    if let Some(notice) = notice
-        && cancel::interrupted_signal(&sig_num).is_none()
-    {
+    if let Some(notice) = notice {
         notice.finish(code).await;
     }
     code
@@ -194,38 +155,30 @@ fn styled_command(out_cfg: &OutputConfig) -> clap::Command {
         .before_help(wordmark)
 }
 
-async fn report_failure(
+fn report_failure(
     err: CliError,
     sig: Option<i32>,
     json_errors: bool,
-    out_cfg: OutputConfig,
-    proxy_endpoint: Option<String>,
-    fallback: Option<tokio::sync::oneshot::Sender<CliExit>>,
+    out_cfg: &OutputConfig,
+    proxy_endpoint: Option<&str>,
 ) -> CliExit {
     let err = match (err, sig) {
         (CliError::Engine(tdl_engine::EngineError::Canceled), Some(s)) => CliError::Signal(s),
         (other, _) => other,
     };
     let code = err.exit_code(sig);
-    if err.is_silent() {
-        return code;
-    }
-    let report = move || {
-        if sig.is_some() && out_cfg.stderr_is_tty {
-            connecting::retire();
-            progress::finish_frame();
-        }
+    if !err.is_silent() {
         if json_errors {
             code.report_json(err.machine_code(code), &err.to_string(), err.engine_error());
         } else {
             let mut stderr = io::stderr().lock();
             let detected = system_proxy::active();
             let hint = if err.is_connection_failure() {
-                connecting::connection_hint(proxy_endpoint.as_deref(), detected.as_ref())
+                connecting::connection_hint(proxy_endpoint, detected.as_ref())
             } else {
                 String::new()
             };
-            let paint = style::Paint::stderr(&out_cfg);
+            let paint = style::Paint::stderr(out_cfg);
             let msg = tdl_core::text::sanitize_single_line(&err.to_string());
             let _ = writeln!(
                 stderr,
@@ -235,25 +188,6 @@ async fn report_failure(
             );
             let _ = stderr.flush();
         }
-    };
-    if sig.is_some() {
-        let report = Arc::new(report);
-        let writer = Arc::clone(&report);
-        match (cancel::spawn_writer(move || writer()), fallback) {
-            (Ok(rx), _) => {
-                let _ = tokio::time::timeout(config::SIGNAL_SHUTDOWN_TIMEOUT, rx).await;
-            }
-            (Err(_), Some(fallback)) => {
-                // The main thread now owns the deadline. No new worker is needed.
-                let _ = fallback.send(code);
-                report();
-            }
-            // An embedded caller has no shutdown guard. Trying to spawn
-            // another worker here can panic under the same resource limit.
-            (Err(_), None) => return code,
-        }
-    } else {
-        report();
     }
     code
 }

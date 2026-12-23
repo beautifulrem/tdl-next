@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 import signal
 import sqlite3
 import time
@@ -16,7 +15,6 @@ from helpers_cluster import (
     seed_file,
     seed_forward_target,
 )
-from helpers_pty import wait_for_cluster_rpc
 from helpers_state import tdln_db
 
 if TYPE_CHECKING:
@@ -149,29 +147,6 @@ def test_f21_t2_thread_zero_does_not_crash_or_send_invalid_reply_to(
             assert rec["reply_to_msg_id"] is None
             assert rec["reply_to_top_id"] is None
             assert rec["has_reply_to"] is False
-
-
-@pytest.mark.skipif(
-    os.name != "posix" or os.geteuid() == 0, reason="requires directory permissions"
-)
-def test_clone_uses_synced_bytes_without_syncing_the_temporary_directory(
-    runner: TdlRunner, sandbox: Sandbox
-) -> None:
-    with authenticated_cluster(runner) as (cluster, env):
-        seed_file(cluster, file_id=21201, msg_id=11, size=65536, noforwards=True)
-        cluster.faults.inject_stall("upload.getFile", stall_seconds=1, times=1)
-        cluster.faults.inject_stall("upload.saveFilePart", stall_seconds=1, times=1)
-        args = ["fwd", "--from", "https://t.me/c/2001/11", "--mode", "clone", "--json"]
-        proc = runner.spawn(args, env=env)
-        assert wait_for_cluster_rpc(cluster, "upload.getFile")
-        (stage,) = (tdln_db(sandbox).parent / "staging").glob("clone_*")
-        stage.chmod(0o300)
-        try:
-            assert wait_for_cluster_rpc(cluster, "upload.saveFilePart")
-        finally:
-            stage.chmod(0o700)
-        assert runner.collect(proc).assert_exit(0).json()["cloned_count"] == 1
-        assert len(cluster.state.sent_media) == 1 and not stage.exists()
 
 
 @pytest.mark.parametrize(

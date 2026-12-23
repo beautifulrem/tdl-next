@@ -8,14 +8,12 @@ mod state;
 mod sys;
 
 use std::io::{self, IsTerminal, Write};
-use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use tokio::sync::broadcast::error::RecvError;
 
-use tdl_engine::{CancelToken, EngineHandle};
+use tdl_engine::EngineHandle;
 
-use crate::cancel::{spawn_renderer, wait_for_writer};
 use crate::output::OutputConfig;
 use crate::style::Paint;
 
@@ -38,14 +36,12 @@ pub struct InlineRenderOptions {
 /// Background inline progress consumer subscribed to `EngineHandle::subscribe()`.
 #[derive(Debug)]
 pub(crate) struct InlineProgressTask {
-    // A blocked renderer must not keep the engine's SQLite writer alive.
-    _engine: Arc<EngineHandle>,
-    stop_tx: tokio::sync::oneshot::Sender<()>,
-    join: Option<tokio::sync::oneshot::Receiver<()>>,
+    tty_inline: bool,
+    stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    join: Option<tokio::task::JoinHandle<()>>,
 }
 
 struct ProgressDisplay {
-    engine: Weak<EngineHandle>,
     state: InlineProgressState,
     opts: InlineRenderOptions,
     tty_inline: bool,
@@ -58,30 +54,22 @@ struct ProgressDisplay {
 
 impl Drop for ProgressDisplay {
     fn drop(&mut self) {
-        if self.cursor.is_some() {
-            finish_frame();
+        // Lift the final frame into scrollback before the guard restores the cursor.
+        if !self.last_rendered.is_empty() {
+            let mut err = io::stderr().lock();
+            let _ = err.write_all(b"\n");
+            let _ = err.flush();
         }
-    }
-}
-
-// Either the renderer or the final error writer can finish a stalled frame.
-// Restore the cursor and start a fresh line together, before the error record.
-pub(crate) fn finish_frame() {
-    let mut err = io::stderr().lock();
-    if crate::term::restore_cursor_if_hidden() {
-        let _ = writeln!(err);
     }
 }
 
 impl ProgressDisplay {
     fn apply(&mut self, event: tdl_engine::EngineEvent) {
         if self.jsonl {
-            if let Some(line) = jsonl::apply(&mut self.state, event) {
-                let _ = write_plain_stderr(&self.engine, &line);
-            }
+            jsonl::apply(&mut self.state, event);
         } else if let Some(line) = self.state.apply_event(event, self.opts.debug) {
             if !self.tty_inline {
-                let _ = write_plain_stderr(&self.engine, &line.plain());
+                let _ = write_plain_stderr(&line.plain());
             } else if line.kind != LogKind::Debug {
                 self.log.push(line);
             }
@@ -96,7 +84,7 @@ impl ProgressDisplay {
             if !self.log.is_empty() {
                 let width = usize::from(stderr_terminal_size().0);
                 for line in self.log.drain(..) {
-                    let _ = write_plain_stderr(&self.engine, &line.row(width).render(&self.paint));
+                    let _ = write_plain_stderr(&line.row(width).render(&self.paint));
                 }
             }
             return;
@@ -132,28 +120,20 @@ impl ProgressDisplay {
         }
         out.push_str("\x1b[J");
 
-        let Some(mut err) = progress_stderr(&self.engine) else {
-            return;
-        };
         crate::connecting::retire();
         self.cursor
             .get_or_insert_with(crate::term::CursorHideGuard::new);
+        let mut err = io::stderr().lock();
         let _ = err.write_all(out.as_bytes());
         let _ = err.flush();
         self.last_rendered = lines;
     }
 
-    async fn resync(&mut self) {
-        let Some(engine) = self.engine.upgrade() else {
-            return;
-        };
+    async fn resync(&mut self, engine: &EngineHandle) {
         let snap = engine.snapshot().await;
-        drop(engine);
         if self.jsonl {
             self.state.replace_snapshot(snap.tasks, snap.pool);
-            for line in jsonl::resync(&self.state) {
-                let _ = write_plain_stderr(&self.engine, &line);
-            }
+            jsonl::resync(&self.state);
         } else {
             self.state.reconcile_snapshot(snap.tasks, snap.pool);
         }
@@ -187,13 +167,11 @@ impl InlineProgressTask {
             && io::stderr().is_terminal()
             && !output.term_dumb
             && crate::style::vt_supported();
-        let mut rx = engine.subscribe();
-        let owner = Arc::new(engine);
-        let engine = Arc::downgrade(&owner);
+        let rx = engine.subscribe();
 
-        let render = async move {
+        let join = tokio::spawn(async move {
+            let mut rx = rx;
             let mut display = ProgressDisplay {
-                engine,
                 state: InlineProgressState::default(),
                 paint: Paint::new(opts.color),
                 opts,
@@ -218,7 +196,7 @@ impl InlineProgressTask {
                             // Drain retained notices and completion logs before reconciling,
                             // so an old event cannot revive an evicted row.
                             if lagged && rx.is_empty() {
-                                display.resync().await;
+                                display.resync(&engine).await;
                                 lagged = false;
                             }
                             if !tty_inline || last_draw.is_some_and(|d| d.elapsed() < tick_dur) {
@@ -228,7 +206,7 @@ impl InlineProgressTask {
                         Err(RecvError::Lagged(_)) => {
                             if jsonl {
                                 rx = rx.resubscribe();
-                                display.resync().await;
+                                display.resync(&engine).await;
                             } else {
                                 lagged = true;
                             }
@@ -247,53 +225,51 @@ impl InlineProgressTask {
                 last_draw = Some(Instant::now());
             }
             if display.drain(&mut rx) || lagged {
-                display.resync().await;
+                display.resync(&engine).await;
             }
             display.state.settled = true;
             display.draw();
-        };
+        });
+
         Self {
-            _engine: owner,
-            stop_tx,
-            join: spawn_renderer(render).ok(),
+            tty_inline,
+            stop_tx: Some(stop_tx),
+            join: Some(join),
         }
     }
 
-    pub(crate) async fn finish(self, cancel: &CancelToken) {
-        let _ = self.stop_tx.send(());
-        if let Some(join) = self.join
-            && wait_for_writer(join, cancel).await.is_none()
-            && !cancel.is_cancelled()
+    pub(crate) async fn finish(mut self) {
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(join) = self.join.take()
+            && let Err(err) = join.await
         {
-            tracing::debug!("inline progress task stopped unexpectedly");
+            tracing::debug!(%err, "inline progress task stopped unexpectedly");
         }
     }
 }
 
-fn progress_stderr(owner: &Weak<EngineHandle>) -> Option<io::StderrLock<'static>> {
-    // finish() drops the owner before reporting the final error. Check under
-    // the same lock so a delayed progress write cannot follow that record.
-    let err = io::stderr().lock();
-    (owner.strong_count() != 0).then_some(err)
+impl Drop for InlineProgressTask {
+    fn drop(&mut self) {
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(());
+            if self.tty_inline {
+                crate::term::restore_cursor_if_hidden();
+            }
+        }
+    }
 }
 
-fn write_plain_stderr(owner: &Weak<EngineHandle>, msg: &str) -> io::Result<()> {
-    let Some(mut err) = progress_stderr(owner) else {
-        return Ok(());
-    };
+fn write_plain_stderr(msg: &str) -> io::Result<()> {
     crate::connecting::retire();
+    let mut err = io::stderr().lock();
     writeln!(err, "{msg}")?;
     err.flush()
 }
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn detached_progress_cannot_write_another_frame_or_line() {
-        let owner = super::Weak::new();
-        assert!(super::progress_stderr(&owner).is_none());
-    }
-
     #[cfg(not(windows))]
     #[test]
     fn non_windows_stderr_vt_supported_is_true() {

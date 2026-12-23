@@ -1,12 +1,13 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicI32;
 
+use serde::Serialize;
 use tdl_core::AppConfig;
-use tdl_engine::{EngineError, ForwardMode, ForwardOptions, ForwardSummary, TransferPlan};
+use tdl_engine::{ForwardMode, ForwardOptions, ForwardSummary, TransferPlan};
 
 use crate::cancel::OnCancel;
 use crate::cli::{ForwardArgs, ForwardModeArg};
-use crate::commands::{run_bootstrapped, run_with_inline_progress};
+use crate::commands::{run_bootstrapped, run_transfer};
 use crate::config::BootstrapPreset;
 use crate::exit_code::{CliError, CliExit};
 use crate::output::{OutputConfig, write_json, write_stdout_line};
@@ -28,7 +29,6 @@ pub(super) async fn run(
     };
 
     let opts = ForwardOptions {
-        expected_plan: TransferPlan::load(args.expect_plan, "forward").await?,
         namespace: app.namespace.clone(),
         from: args.from,
         to: args.to,
@@ -41,56 +41,61 @@ pub(super) async fn run(
         desc: args.desc,
         drop_author: args.drop_author,
         drop_captions: args.drop_captions,
+        expected_plan: TransferPlan::load(args.expect_plan, "forward").await?,
     };
 
-    let checked = opts.expected_plan.is_some();
-    let submit = |engine: tdl_engine::EngineHandle, _, cancel| async move {
-        Box::pin(engine.submit_forward(opts, cancel)).await
-    };
-    if !args.dry_run {
-        return run_with_inline_progress(
+    if args.dry_run {
+        let summary = run_bootstrapped(
+            OnCancel::Drain,
             app,
-            output,
+            BootstrapPreset::Preview,
             sig_num,
-            args.progress_jsonl,
-            checked,
-            |engine, app, cancel| async move {
-                match submit(engine, app, cancel).await {
-                    Err(EngineError::PartialForward { summary, source }) => {
-                        Ok((*summary, Some(*source)))
-                    }
-                    other => other.map(|summary| (summary, None)),
-                }
-            },
-            move |mut summary, partial| {
-                summary.partial = partial;
-                report_forward(summary, output)
-            },
+            |engine, _, cancel| async move { Box::pin(engine.submit_forward(opts, cancel)).await },
         )
-        .await;
+        .await?;
+        if output.json || output.jsonl {
+            write_json(&output, &summary.plan)?;
+        } else {
+            render_forward_text(&summary, false, &output)?;
+        }
+        return Ok(CliExit::Ok);
     }
-    let summary = run_bootstrapped(
-        OnCancel::Drain,
+    run_transfer(
         app,
-        BootstrapPreset::Preview,
+        output,
         sig_num,
-        submit,
+        args.progress_jsonl,
+        opts.expected_plan.is_some(),
+        |engine, cancel| async move {
+            let mut summary = Box::pin(engine.submit_forward(opts, cancel)).await?;
+            let error = summary.error.take();
+            Ok((summary, error))
+        },
+        |summary, partial| {
+            if output.json || output.jsonl {
+                write_json(&output, &ForwardJson { partial, summary })?;
+            } else {
+                render_forward_text(&summary, partial, &output)?;
+            }
+            Ok(CliExit::Ok)
+        },
     )
-    .await?;
-    report_forward(summary, output)
+    .await
 }
 
-fn report_forward(summary: ForwardSummary, output: OutputConfig) -> Result<CliExit, CliError> {
-    match (output.json || output.jsonl, &summary.plan) {
-        (false, _) => render_forward_text(&summary, &output),
-        (true, Some(plan)) => write_json(&output, plan),
-        (true, None) => write_json(&output, &summary),
-    }?;
-
-    Ok(CliExit::Ok)
+#[derive(Serialize)]
+struct ForwardJson {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    partial: bool,
+    #[serde(flatten)]
+    summary: ForwardSummary,
 }
 
-fn render_forward_text(summary: &ForwardSummary, output: &OutputConfig) -> Result<(), CliError> {
+fn render_forward_text(
+    summary: &ForwardSummary,
+    partial: bool,
+    output: &OutputConfig,
+) -> Result<(), CliError> {
     let paint = Paint::stdout(output);
     for item in &summary.dry_run_items {
         let ids = item
@@ -124,7 +129,7 @@ fn render_forward_text(summary: &ForwardSummary, output: &OutputConfig) -> Resul
     }
     let sent = summary.forwarded_count + summary.cloned_count;
     write_stdout_line(&paint.receipt(
-        if summary.partial {
+        if partial {
             Outcome::Partial
         } else {
             Outcome::Ok

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import os
 import signal
 import sqlite3
 import time
@@ -17,7 +16,6 @@ from helpers_cluster import (
     bootstrap_authenticated_cluster,
     sha256_file,
 )
-from helpers_pty import wait_for_cluster_rpc
 from helpers_state import tdln_db
 
 if TYPE_CHECKING:
@@ -43,31 +41,9 @@ def test_general_topic_upload_shares_receipt_with_default(
             result = runner.run([*retry, *extra], env=env, check=True).json()
             assert result["skipped_idempotent"] == 1
             assert len(cluster.state.sent_media) == 1
-        with closing(sqlite3.connect(tdln_db(sandbox))) as db:
-            receipt = (
-                "SELECT value_json, updated_at_ms FROM app_metadata "
-                "WHERE key GLOB 'upload_idem:*'"
-            )
-            # Simulate a clock correction after the first send.
-            db.execute(
-                "UPDATE app_metadata SET updated_at_ms = updated_at_ms + 86400000 "
-                "WHERE key GLOB 'upload_idem:*'"
-            )
-            db.commit()
-            (saved,) = db.execute(receipt)
-            cluster.faults.add_rule(
-                FaultRule(
-                    rpc_name="messages.sendMedia",
-                    error_code=406,
-                    error_message="TOPIC_CLOSED",
-                )
-            )
-            runner.run([*retry, "--restart"], env=env).assert_exit(5)
-            assert db.execute(receipt).fetchone() == saved
-            runner.run([*retry, "--restart"], env=env, check=True)
-            assert db.execute(receipt).fetchone()[1] > saved[1]
-        assert len(cluster.state.sent_media) == 2
         runner.run([*args, "--topic", "12"], env=env, check=True)
+        assert len(cluster.state.sent_media) == 2
+        runner.run([*retry, "--restart"], env=env, check=True)
         assert len(cluster.state.sent_media) == 3
         runner.run([*first, "--rm"], env=env, check=True)
         assert not source.exists() and len(cluster.state.sent_media) == 3
@@ -123,24 +99,12 @@ def test_existing_upload_receipt_is_not_treated_as_a_new_send(
 
 @pytest.mark.parametrize("block_first_write", [True, False])
 @pytest.mark.parametrize("failure", ["FAIL, 'simulated write failure'", "IGNORE"])
-@pytest.mark.parametrize("checked", [False, True])
 def test_upload_receipt_write_failure_does_not_repeat_delivery(
-    runner: TdlRunner,
-    sandbox: Sandbox,
-    block_first_write: bool,
-    failure: str,
-    checked: bool,
+    runner: TdlRunner, sandbox: Sandbox, block_first_write: bool, failure: str
 ) -> None:
     source, _ = write_media_file(sandbox.workdir / "receipt.bin", 65536, seed=255)
     args = ["up", "-p", str(source), "-c", "testchannel", "--rm"]
     with authenticated_cluster(runner) as (cluster, env):
-        attempt = args
-        if checked:
-            plan = sandbox.workdir / "plan.json"
-            plan.write_text(
-                runner.run([*args, "--dry-run", "--plan"], env=env, check=True).stdout
-            )
-            attempt = [*args, "--expect-plan", str(plan), "--json", "--json-errors"]
         db = tdln_db(sandbox)
         with closing(sqlite3.connect(db)) as conn:
             condition = (
@@ -153,18 +117,10 @@ def test_upload_receipt_write_failure_does_not_repeat_delivery(
                 f"WHEN NEW.key GLOB 'upload_idem:*' AND {condition} "
                 f"BEGIN SELECT RAISE({failure}); END"
             )
-            failed = runner.run(attempt, env=env)
+            failed = runner.run(args, env=env)
             assert failed.returncode != 0
             assert source.is_file()
             assert len(cluster.state.sent_media) == (0 if block_first_write else 1)
-            if checked and not block_first_write:
-                summary = failed.json()
-                assert summary["partial"] and not summary["removed_files"]
-                assert summary["uploaded"][0]["sent_message_ids"] == [
-                    summary["outcomes"][0]["sent_message_id"]
-                ]
-            else:
-                assert not failed.stdout
             conn.execute("DROP TRIGGER reject_receipt")
 
         retry = runner.run(args, env=env)
@@ -177,97 +133,6 @@ def test_upload_receipt_write_failure_does_not_repeat_delivery(
             assert general.returncode != 0 and "--restart" in general.stderr
             assert source.exists()
         assert len(cluster.state.sent_media) == 1
-
-
-@pytest.mark.parametrize("output", ["--json", "--jsonl"])
-@pytest.mark.parametrize(
-    "change", ["receipt", "source", "thumb", "missing", "replaced", "symlink"]
-)
-def test_checked_upload_rechecks_concurrent_receipt_under_lock(
-    runner: TdlRunner, sandbox: Sandbox, change: str, output: str
-) -> None:
-    fcntl = pytest.importorskip("fcntl")
-    folder = sandbox.workdir / "race"
-    first, _ = write_media_file(folder / "a.bin", 8192, seed=266)
-    source, _ = write_media_file(folder / "b.bin", 8192, seed=267)
-    thumb = source.with_suffix(".thumb")
-    thumb.write_bytes(bytes.fromhex("ffd8ffe00010ffd9"))
-    with authenticated_cluster(runner) as (cluster, env):
-
-        def checked(name: str, *args: str) -> list[str]:
-            cmd = ["up", "-p", *args, output, "--json-errors"]
-            plan = sandbox.workdir / name
-            plan.write_text(
-                runner.run([*cmd, "--dry-run", "--plan"], env=env, check=True).stdout
-            )
-            return [*cmd, "--expect-plan", str(plan)]
-
-        single = checked("single.json", str(source))
-        if change != "receipt":
-            runner.run(single, env=env, check=True)
-        both = checked("both.json", str(folder), "--rm")
-        cluster.clear_audit()
-        # Stop between batches after the whole plan has passed preflight.
-        lockfile = tdln_db(sandbox).with_name("upload-rm.lock")
-        lockfile.touch(mode=0o600)
-        with lockfile.open("r+b") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            proc = runner.spawn(both, env=env)
-            assert wait_for_cluster_rpc(cluster, "messages.sendMedia")
-            if change == "receipt":
-                runner.run(single, env=env, check=True)
-            elif change in ("missing", "symlink"):
-                first.rename(sandbox.workdir / "moved.bin")
-                if change == "symlink":
-                    first.symlink_to(source)
-            elif change == "replaced":
-                first.write_bytes(b"replacement")
-            else:
-                path = source if change == "source" else thumb
-                saved = path.stat()
-                path.write_bytes(path.read_bytes()[:-1] + b"!")
-                os.utime(path, ns=(saved.st_atime_ns, saved.st_mtime_ns))
-        blocked = runner.collect(proc).assert_exit(1)
-        error = json.loads(blocked.stderr.splitlines()[-1])
-        assert error["code"] == "plan_changed" and error["phase"] == "execution"
-        field = {
-            "receipt": "upload_receipt",
-            "missing": "would_remove_files",
-            "replaced": "would_remove_files",
-            "symlink": "would_remove_files",
-        }.get(change, "source_id")
-        assert error["changes"][0]["field"] == field
-        if output == "--jsonl":
-            item, summary = blocked.jsonl()
-            assert summary["uploaded"] == [item]
-        else:
-            summary = blocked.json()
-        assert summary["partial"]
-        assert summary["removed_files"] == (
-            [] if field == "would_remove_files" else [str(first)]
-        )
-        assert (
-            summary["plan_id"]
-            == json.loads((sandbox.workdir / "both.json").read_text())["plan_id"]
-        )
-        (sent,) = summary["uploaded"]
-        (outcome,) = summary["outcomes"]
-        assert sent["source_path"] == str(first) and outcome["plan_index"] == 0
-        assert sent["sent_message_ids"] == [outcome["sent_message_id"]]
-        if change == "symlink":
-            assert first.readlink() == source
-            retry = checked("recovery.json", str(folder), "--rm")
-            done = runner.run(retry, env=env, check=True).json()
-            assert done["unconfirmed_removals"] == [str(first)]
-            assert not done["removed_files"] and first.readlink() == source
-        elif change == "replaced":
-            retry = checked("recovery.json", str(folder), "--rm")
-            done = runner.run(retry, env=env, check=True).json()
-            assert done["previously_restored_files"] == [str(first.resolve())]
-            assert first.read_bytes() == b"replacement" and not done["removed_files"]
-        else:
-            assert not first.exists()
-        assert len(cluster.state.sent_media) == 2 and source.exists() and thumb.exists()
 
 
 def test_interrupted_send_requires_a_deliberate_restart(

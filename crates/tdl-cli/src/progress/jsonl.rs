@@ -8,10 +8,10 @@
 use serde_json::json;
 use tdl_engine::{EngineEvent, TaskProgressSnapshot};
 
-use super::InlineProgressState;
+use super::{InlineProgressState, write_plain_stderr};
 
-fn progress(s: &TaskProgressSnapshot) -> String {
-    json!({
+fn emit(s: &TaskProgressSnapshot) {
+    let line = json!({
         "schema_version": 1,
         "type": "progress",
         "task_id": s.task_id.to_string(),
@@ -26,18 +26,20 @@ fn progress(s: &TaskProgressSnapshot) -> String {
         "active_workers": s.active_workers,
         "target_workers": s.target_workers,
         "updated_at_ms": s.updated_at_ms,
-    })
-    .to_string()
+    });
+    let _ = write_plain_stderr(&line.to_string());
 }
 
-pub(super) fn apply(state: &mut InlineProgressState, event: EngineEvent) -> Option<String> {
+pub(super) fn apply(state: &mut InlineProgressState, event: EngineEvent) {
     let id = match event {
         EngineEvent::TaskAdded { task_id, .. } | EngineEvent::TaskStateChanged { task_id, .. } => {
             task_id
         }
         EngineEvent::TransferProgress(snap) => {
-            let (snap, changed) = state.record_progress(snap, true)?;
-            return changed.then(|| progress(snap));
+            if let Some((snap, true)) = state.record_progress(snap, true) {
+                emit(snap);
+            }
+            return;
         }
         EngineEvent::RateLimitWait {
             task_id,
@@ -54,22 +56,28 @@ pub(super) fn apply(state: &mut InlineProgressState, event: EngineEvent) -> Opti
                 "until_ms": until_ms,
                 "premium": premium,
             });
-            return Some(line.to_string());
+            let _ = write_plain_stderr(&line.to_string());
+            return;
         }
         EngineEvent::TaskDestinationChanged { .. }
         | EngineEvent::LogNotice { .. }
-        | EngineEvent::Error { .. } => return None,
+        | EngineEvent::Error { .. } => return,
     };
     // Emit only the accepted snapshot, not a delayed raw event or its freeform message.
     let previous = state.tasks.get(&id).cloned();
     state.apply_event(event, false);
-    let current = state.tasks.get(&id)?;
-    (Some(current) != previous.as_ref()).then(|| progress(current))
+    if let Some(s) = state.tasks.get(&id)
+        && Some(s) != previous.as_ref()
+    {
+        emit(s);
+    }
 }
 
 /// Lag recovery marker plus a full snapshot replay, so a consumer that missed events can
 /// rebuild state without guessing which tasks are still live.
-pub(super) fn resync(state: &InlineProgressState) -> impl Iterator<Item = String> {
-    std::iter::once(r#"{"schema_version":1,"type":"resync"}"#.to_owned())
-        .chain(state.tasks.values().map(progress))
+pub(super) fn resync(state: &InlineProgressState) {
+    let _ = write_plain_stderr(r#"{"schema_version":1,"type":"resync"}"#);
+    for s in state.tasks.values() {
+        emit(s);
+    }
 }

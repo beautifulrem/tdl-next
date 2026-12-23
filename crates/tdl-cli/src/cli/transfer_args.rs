@@ -96,7 +96,7 @@ pub struct DownloadArgs {
     #[arg(long, conflicts_with = "takeout")]
     pub dry_run: bool,
 
-    /// Require a matching saved JSON dry run before downloading
+    /// Stop before downloading unless a fresh preview matches this saved JSON dry run
     #[arg(long, value_name = "FILE", value_hint = ValueHint::FilePath, conflicts_with_all = ["dry_run", "takeout"])]
     pub expect_plan: Option<PathBuf>,
 
@@ -199,12 +199,12 @@ pub struct UploadArgs {
     #[arg(long)]
     pub dry_run: bool,
 
-    /// Fingerprint files and thumbnails and print a reusable JSON plan (requires --dry-run)
+    /// Hash files and thumbnails and print a JSON plan for --expect-plan (requires --dry-run)
     // A conflicting flag can waive clap's requirement for --dry-run.
     #[arg(long, requires_all = UPLOAD_PLAN_REQUIRES, conflicts_with_all = ["expect_plan", "progress_jsonl"])]
     pub plan: bool,
 
-    /// Require a matching saved JSON dry run before uploading or removing files
+    /// Stop before uploading or removing files unless a fresh preview matches this saved plan
     #[arg(long, value_name = "FILE", value_hint = ValueHint::FilePath, conflicts_with = "dry_run")]
     pub expect_plan: Option<PathBuf>,
 
@@ -256,7 +256,7 @@ pub struct ForwardArgs {
     #[arg(long = "dry-run")]
     pub dry_run: bool,
 
-    /// Require a matching saved JSON dry run before forwarding or cloning
+    /// Stop before sending unless a fresh preview matches this saved JSON dry run
     #[arg(long, value_name = "FILE", value_hint = ValueHint::FilePath, conflicts_with = "dry_run")]
     pub expect_plan: Option<PathBuf>,
 

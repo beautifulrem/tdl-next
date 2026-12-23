@@ -515,7 +515,6 @@ fn extract_messages_from_tl_filtered(
                     grouped_id: m.grouped_id,
                     date: m.date,
                     text: m.message,
-                    geo_id: m.media.and_then(geo_fingerprint),
                     media,
                     views: m.views,
                     forwards: m.forwards,
@@ -536,22 +535,6 @@ fn extract_messages_from_tl_filtered(
     }
 
     extracted
-}
-
-fn geo_fingerprint(mut media: tl::enums::MessageMedia) -> Option<[u8; 32]> {
-    use sha2::{Digest as _, Sha256};
-    use tl::Serializable as _;
-
-    let geo = match &mut media {
-        tl::enums::MessageMedia::Geo(m) => &mut m.geo,
-        tl::enums::MessageMedia::GeoLive(m) => &mut m.geo,
-        tl::enums::MessageMedia::Venue(m) => &mut m.geo,
-        _ => return None,
-    };
-    if let tl::enums::GeoPoint::Point(point) = geo {
-        point.access_hash = 0;
-    }
-    Some(Sha256::digest(media.to_bytes()).into())
 }
 
 fn extract_media(media: &tl::enums::MessageMedia, origin: OriginRef) -> Option<MediaSummary> {

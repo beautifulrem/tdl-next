@@ -1,31 +1,34 @@
-//! A saved preview is a precondition, never a source of executable options or paths.
+//! Saved dry runs. A plan is only compared with a fresh preview, so options and paths always
+//! come from the command being run.
 
+use std::collections::BTreeSet;
 use std::io::Read as _;
 use std::path::PathBuf;
 
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 use tdl_protocol::encode_hex_lower;
 
-use crate::transfer_lock::TransferLocks;
-use crate::{CancelToken, EngineError, EngineHandle};
+use crate::{EngineError, EngineHandle};
 
+/// Version of both the plan document and the receipt fields.
 pub const PLAN_VERSION: u8 = 1;
 const MAX_PLAN_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_ITEM_CHANGES: usize = 32;
 
+/// The JSON document printed by a dry run and accepted by `--expect-plan`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
-pub struct TransferPlan(Value);
+pub struct TransferPlan(Map<String, Value>);
 
-/// Only checked executions add these fields to the final summary. Indices address
-/// dry_run_items, independently of worker completion order and retry task IDs.
+/// Added to the summary of a checked run. `plan_index` in each outcome addresses
+/// `dry_run_items` in the plan.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PlanReceipt {
     receipt_version: u8,
-    plan_id: String,
-    operation: String,
+    plan_id: Value,
+    operation: Value,
     pub(super) outcomes: Vec<Value>,
 }
 
@@ -35,6 +38,7 @@ pub(crate) fn fingerprint(value: impl Serialize) -> String {
 }
 
 impl TransferPlan {
+    /// Reads the plan at `path` and checks that it is an unedited preview of `operation`.
     pub async fn load(
         path: Option<PathBuf>,
         operation: &'static str,
@@ -49,185 +53,139 @@ impl TransferPlan {
             if bytes.len() as u64 > MAX_PLAN_BYTES {
                 return Err(EngineError::InvalidPlan("maximum size is 64 MiB"));
             }
-            let mut fields: serde_json::Map<String, Value> = serde_json::from_slice(&bytes)
-                .map_err(|_| EngineError::InvalidPlan("expected one JSON object"))?;
-            drop(bytes);
-            let id = fields
-                .remove("plan_id")
-                .ok_or(EngineError::InvalidPlan("missing plan_id"))?;
-            let doc = Value::Object(fields);
-            Self::validate(&doc, operation)?;
-            // Reject edited snapshots before including any saved values in diagnostics.
-            let plan = Self::with_id(doc);
-            if id != plan.0["plan_id"] {
-                return Err(EngineError::InvalidPlan(
-                    "plan_id does not match the preview",
-                ));
-            }
-            Ok(Some(plan))
+            Self::parse(&bytes, operation).map(Some)
         })
         .await
         .map_err(|e| EngineError::Io(format!("reading expected plan: {e}")))?
     }
 
-    fn validate(doc: &Value, operation: &str) -> Result<(), EngineError> {
-        #[derive(Deserialize)]
-        struct Header<'a> {
-            plan_version: u8,
-            operation: &'a str,
-            dry_run: bool,
-            account_id: i64,
-        }
-        let header = Header::deserialize(doc)
-            .map_err(|_| EngineError::InvalidPlan("expected a versioned authenticated dry run"))?;
-        if header.plan_version != PLAN_VERSION {
-            return Err(EngineError::InvalidPlan("unsupported plan_version"));
-        }
-        if header.operation != operation || !header.dry_run || header.account_id <= 0 {
+    fn parse(bytes: &[u8], operation: &str) -> Result<Self, EngineError> {
+        let mut doc: Map<String, Value> = serde_json::from_slice(bytes)
+            .map_err(|_| EngineError::InvalidPlan("expected one JSON object"))?;
+        if doc.get("plan_version") != Some(&PLAN_VERSION.into()) {
             return Err(EngineError::InvalidPlan(
-                "expected a matching authenticated dry run",
+                "missing or unsupported plan_version",
             ));
         }
-        if !doc["dry_run_items"].is_array() {
-            return Err(EngineError::InvalidPlan("missing preview items"));
+        if doc.get("operation") != Some(&operation.into()) {
+            return Err(EngineError::InvalidPlan(
+                "the plan is for another operation",
+            ));
         }
-        if operation == "download" && !doc["failed"].as_array().is_some_and(Vec::is_empty) {
-            return Err(EngineError::InvalidPlan("download preview has failures"));
+        if doc.get("failed").is_some_and(|failed| failed != &json!([])) {
+            return Err(EngineError::InvalidPlan("the preview has failed items"));
         }
-        Ok(())
-    }
-
-    pub(super) fn new(engine: &EngineHandle, operation: &str, mut doc: Value) -> Self {
-        doc["plan_version"] = PLAN_VERSION.into();
-        doc["operation"] = operation.into();
-        Self::bind_account(&mut doc, engine);
-        doc["dry_run"] = true.into();
-        Self::with_id(doc)
-    }
-
-    fn with_id(mut doc: Value) -> Self {
-        doc["plan_id"] = fingerprint(&doc).into();
-        Self(doc)
-    }
-
-    fn bind_account(doc: &mut Value, engine: &EngineHandle) {
-        doc["namespace"] = engine.config().app.namespace.as_str().into();
-        doc["account_id"] = engine.session_owner().into();
-    }
-
-    pub(crate) fn check_account(&self, engine: &EngineHandle) -> Result<(), EngineError> {
-        let mut account = json!({});
-        Self::bind_account(&mut account, engine);
-        self.compare_fields(&account)
-    }
-
-    /// A cleanup-only approval must never reach normal file discovery, even
-    /// when another process already removed every input and its journal.
-    pub(super) fn check_upload_allowed(&self) -> Result<(), EngineError> {
-        if let Some(id) = self.0.get("cleanup_id") {
-            return Err(EngineError::PlanChanged {
-                phase: "preflight",
-                changes: json!([{"field":"cleanup_id", "expected":id, "actual":null}]),
-            });
-        }
-        Ok(())
-    }
-
-    pub(super) async fn begin(
-        &self,
-        current: Self,
-        engine: &EngineHandle,
-        cancel: &CancelToken,
-    ) -> Result<(PlanReceipt, TransferLocks), EngineError> {
-        let operation = current.0["operation"].as_str().expect("operation");
-        Self::validate(&self.0, operation)?;
-        self.compare_fields(&current.0)?;
-        // Reconcile reviewed publications under their own destination locks.
-        // A global scan here could retire their retry IDs before execution.
-        let reserved = current.0["dry_run_items"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|item| item.get("verify_task_id")?.as_str()?.parse().ok())
-            .collect();
-        let receipt = PlanReceipt {
-            receipt_version: PLAN_VERSION,
-            plan_id: current.0["plan_id"].as_str().expect("plan ID").to_owned(),
-            operation: operation.to_owned(),
-            outcomes: Vec::new(),
-        };
-        drop(current);
-        if cancel.is_cancelled() {
-            return Err(EngineError::Canceled);
-        }
-        engine.ensure_current_session().await?;
-        engine.reconcile_or_warn(&reserved).await;
-        let locks = engine
-            .acquire_transfer_locks(&engine.config().app.namespace, cancel)
-            .await?;
-        // A local login can update both the stored revision and the live
-        // binding while this plan waits. The approved owner must still match.
-        self.check_account(engine)?;
-        Ok((receipt, locks))
-    }
-
-    fn compare_fields(&self, actual: &Value) -> Result<(), EngineError> {
-        let mut changes = Vec::new();
-        for (field, value) in actual.as_object().expect("plan object") {
-            if field == "plan_id" || self.0.get(field) == Some(value) {
-                continue;
-            }
-            match (self.0[field].as_array(), value.as_array()) {
-                (Some(before), Some(after)) => compare_items(field, before, after, &mut changes),
-                _ => changes.push(json!({
-                    "field": field, "expected": self.0[field], "actual": value
-                })),
-            }
-        }
-        // Account checks compare a subset. A complete plan also rejects fields
-        // that disappeared since the preview.
-        if actual.get("plan_id").is_some() {
-            for field in self
-                .0
-                .as_object()
-                .expect("saved plan")
-                .keys()
-                .filter(|key| actual.get(*key).is_none())
-                .take(MAX_ITEM_CHANGES)
-            {
-                changes.push(json!({"field":field, "missing":true}));
-            }
-        }
-        if !changes.is_empty() {
-            return Err(EngineError::PlanChanged {
-                phase: "preflight",
-                changes: Value::Array(changes),
-            });
-        }
-        if let Some(id) = actual.get("plan_id")
-            && self.0["plan_id"] != *id
-        {
+        let id = doc.remove("plan_id");
+        let plan = Self::with_id(doc);
+        if id.as_ref() != plan.0.get("plan_id") {
             return Err(EngineError::InvalidPlan(
                 "plan_id does not match the preview",
             ));
         }
-        Ok(())
+        Ok(plan)
+    }
+
+    pub(super) fn new(engine: &EngineHandle, operation: &str, preview: Value) -> Self {
+        let Value::Object(mut doc) = preview else {
+            unreachable!("a preview is a JSON object");
+        };
+        doc.insert("plan_version".into(), PLAN_VERSION.into());
+        doc.insert("operation".into(), operation.into());
+        doc.insert(
+            "namespace".into(),
+            engine.config().app.namespace.as_str().into(),
+        );
+        doc.insert("account_id".into(), engine.session_owner().into());
+        doc.insert("dry_run".into(), true.into());
+        Self::with_id(doc)
+    }
+
+    fn with_id(mut doc: Map<String, Value>) -> Self {
+        let id = fingerprint(&doc);
+        doc.insert("plan_id".into(), id.into());
+        Self(doc)
+    }
+
+    /// Starts a receipt if `current` is still exactly what was approved.
+    pub(super) fn approve(&self, current: &Self) -> Result<PlanReceipt, EngineError> {
+        let changes = self.changes(current);
+        if !changes.is_empty() {
+            return Err(EngineError::PlanChanged {
+                phase: "preflight",
+                changes: changes.into(),
+            });
+        }
+        Ok(PlanReceipt {
+            receipt_version: PLAN_VERSION,
+            plan_id: current.0["plan_id"].clone(),
+            operation: current.0["operation"].clone(),
+            outcomes: Vec::new(),
+        })
+    }
+
+    fn changes(&self, current: &Self) -> Vec<Value> {
+        let mut changes = Vec::new();
+        let fields: BTreeSet<_> = self.0.keys().chain(current.0.keys()).collect();
+        for field in fields.into_iter().filter(|field| *field != "plan_id") {
+            match (self.0.get(field), current.0.get(field)) {
+                (before, after) if before == after => {}
+                (Some(Value::Array(before)), Some(Value::Array(after))) => {
+                    list_changes(field, before, after, &mut changes);
+                }
+                (before, after) => changes.push(json!({
+                    "field": field, "expected": before, "actual": after
+                })),
+            }
+        }
+        changes
     }
 }
 
-// A shifted or reordered batch can differ at every index. Bound the diagnostic
-// without letting a truncated list turn into a successful comparison.
-fn compare_items(field: &str, before: &[Value], after: &[Value], changes: &mut Vec<Value>) {
+// One inserted item can shift every later index, so each list reports a bounded number.
+fn list_changes(field: &str, before: &[Value], after: &[Value], changes: &mut Vec<Value>) {
     let mut different =
         (0..before.len().max(after.len())).filter(|&i| before.get(i) != after.get(i));
-    for i in different.by_ref().take(MAX_ITEM_CHANGES) {
-        changes.push(json!({
-            "field": field, "index": i,
-            "expected": before.get(i), "actual": after.get(i)
-        }));
-    }
+    changes.extend(different.by_ref().take(MAX_ITEM_CHANGES).map(|i| {
+        json!({
+            "field": field, "index": i, "expected": before.get(i), "actual": after.get(i)
+        })
+    }));
     let omitted = different.count();
-    if omitted != 0 {
+    if omitted > 0 {
         changes.push(json!({ "field": field, "omitted": omitted }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plan(doc: Value) -> TransferPlan {
+        let Value::Object(doc) = doc else {
+            panic!("object")
+        };
+        TransferPlan::with_id(doc)
+    }
+
+    #[test]
+    fn changes_cover_added_and_removed_fields_and_bound_long_lists() {
+        let saved = plan(json!({"gone": 1, "items": (0..40).collect::<Vec<_>>()}));
+        let current = plan(json!({"new": 2, "items": (1..41).collect::<Vec<_>>()}));
+        let changes = saved.changes(&current);
+        assert_eq!(
+            changes[0],
+            json!({"field": "gone", "expected": 1, "actual": null})
+        );
+        assert_eq!(
+            changes[1],
+            json!({"field": "items", "index": 0, "expected": 0, "actual": 1})
+        );
+        assert_eq!(
+            changes[1 + MAX_ITEM_CHANGES],
+            json!({"field": "items", "omitted": 40 - MAX_ITEM_CHANGES})
+        );
+        assert_eq!(changes.len(), MAX_ITEM_CHANGES + 3);
+        assert!(saved.approve(&current).is_err());
+        assert!(saved.changes(&saved).is_empty());
     }
 }

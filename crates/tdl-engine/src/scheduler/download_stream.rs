@@ -7,7 +7,7 @@ use super::download_common::{
     ChunkEndpointState, ChunkRequest, ChunkRetryCounters, ChunkRetryPolicy, FetchAttempt,
     fetch_chunk_resilient, refresh_file_reference_with_flood_retry,
 };
-use super::resume::{clamp_unknown_size_limit, refreshed_download_media};
+use super::resume::{clamp_unknown_size_limit, select_matching_media};
 use super::{KernelDownloadRequest, StagedDownload, TransferKernel};
 use crate::CancelToken;
 use crate::disk::{BoundedDiskWriter, StagingPaths};
@@ -16,8 +16,6 @@ use crate::events::TaskProgressSnapshot;
 use crate::scheduler::retry::FloodHandler;
 
 struct StreamState {
-    checked: bool,
-    checks: tdl_storage::StreamChecks,
     offset: u64,
     chunks_done: u64,
     mtime: Option<i32>,
@@ -58,10 +56,8 @@ impl StreamState {
         }
     }
 
-    fn new(initial_refreshes: u32, checked: bool) -> Self {
+    fn new(initial_refreshes: u32) -> Self {
         Self {
-            checked,
-            checks: Default::default(),
             offset: 0,
             chunks_done: 0,
             mtime: None,
@@ -118,7 +114,6 @@ impl StreamState {
     }
 
     fn reset_payload(&mut self) {
-        self.checks = Default::default();
         self.offset = 0;
         self.chunks_done = 0;
         self.mtime = None;
@@ -138,9 +133,8 @@ impl TransferKernel {
     ) -> Result<StagedDownload, EngineError> {
         let mut writer_opt =
             Some(BoundedDiskWriter::open(paths.clone(), 0, false, &self.config.disk).await?);
-        let state = StreamState::new(initial_refreshes, paths.reviewed.is_some());
         let res = self
-            .run_unknown_size_download_inner(req, task, &mut writer_opt, state, cancel)
+            .run_unknown_size_download_inner(req, task, &mut writer_opt, initial_refreshes, cancel)
             .await;
         if let Some(w) = writer_opt {
             w.close().await;
@@ -153,7 +147,7 @@ impl TransferKernel {
         req: &KernelDownloadRequest,
         task: &mut TransferTask,
         writer_opt: &mut Option<BoundedDiskWriter>,
-        mut state: StreamState,
+        initial_refreshes: u32,
         cancel: &CancelToken,
     ) -> Result<StagedDownload, EngineError> {
         let endpoint = ChunkEndpointState::new(req.media.location.clone());
@@ -164,6 +158,7 @@ impl TransferKernel {
             overwrite_cdn: true,
         };
         let part_size = self.config.app.part_size;
+        let mut state = StreamState::new(initial_refreshes);
 
         loop {
             let req_limit = clamp_unknown_size_limit(state.offset, part_size)?;
@@ -195,9 +190,6 @@ impl TransferKernel {
                         continue;
                     };
                     if !chunk.bytes.is_empty() {
-                        if state.checked {
-                            state.checks.record(state.offset, &chunk.bytes)?;
-                        }
                         let writer = writer_opt
                             .as_ref()
                             .ok_or_else(|| EngineError::Io("disk writer closed".into()))?;
@@ -211,7 +203,7 @@ impl TransferKernel {
                     }
                     if eof {
                         return self
-                            .finalize_unknown_size_download(task, writer_opt, state)
+                            .finalize_unknown_size_download(task, writer_opt, &state)
                             .await;
                     }
                 }
@@ -264,9 +256,11 @@ impl TransferKernel {
         )
         .await?;
         let cur_loc = endpoint.location().await;
-        let previous_size = task.media.as_ref().and_then(|m| m.size);
-        let chosen = refreshed_download_media(&refreshed, &cur_loc, previous_size, state.checked)?;
+        let chosen = select_matching_media(&refreshed, &cur_loc).ok_or_else(|| {
+            EngineError::NotFound("refreshed origin returned no matching media".into())
+        })?;
         let payload_changed = cur_loc.payload_id() != chosen.location.payload_id();
+        let previous_size = task.media.as_ref().and_then(|m| m.size);
         if let Some(media) = task.media.as_mut() {
             // A later refresh can omit the size; retain it only for the same payload.
             if payload_changed || chosen.size.is_some() {
@@ -300,7 +294,7 @@ impl TransferKernel {
         &self,
         task: &mut TransferTask,
         writer_opt: &mut Option<BoundedDiskWriter>,
-        state: StreamState,
+        state: &StreamState,
     ) -> Result<StagedDownload, EngineError> {
         let offset = state.offset;
         self.clear_rate_limit_and_flush(task).await?;
@@ -318,13 +312,11 @@ impl TransferKernel {
             // Startup recovery distinguishes an observed EOF from an unknown size.
             media.size = Some(0);
         }
-        let final_progress = state.snapshot(task, TransferState::Completed);
-        self.storage
-            .upsert_task_with_checks(task, header_crc, state.checks)
-            .await?;
+        self.storage.upsert_task_with_crc(task, header_crc).await?;
         let writer = writer_opt
             .take()
             .ok_or_else(|| EngineError::Io("disk writer closed".into()))?;
+        let final_progress = state.snapshot(task, TransferState::Completed);
         Ok(StagedDownload {
             writer,
             final_progress,

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use tdl_core::{
     MediaDescriptor, TransferId, TransferKind, TransferState, sanitize_filename_component,
 };
-use tdl_engine::{CancelToken, EngineError, KernelDownloadRequest, KernelDownloadResult};
+use tdl_engine::{CancelToken, KernelDownloadRequest};
 use tdl_protocol::MessageSummary;
 use tokio::sync::oneshot;
 
@@ -256,45 +256,6 @@ async fn resume_request(
     )))
 }
 
-pub(super) async fn report_download(
-    c: &Ctx,
-    name: &str,
-    result: Result<KernelDownloadResult, EngineError>,
-) {
-    let (is_error, message) = match result {
-        Ok(file) if file.file_only_sync => (
-            true,
-            format!(
-                "File verified and synced, directory sync failed: '{}'",
-                file.destination.display()
-            ),
-        ),
-        Ok(file) => {
-            let path = file.destination.display();
-            (
-                false,
-                format!("Downloaded '{path}' ({} bytes)", file.total_bytes),
-            )
-        }
-        Err(EngineError::PartialDownload { summary, source }) if !summary.completed.is_empty() => {
-            let file = &summary.completed[0];
-            let path = file.destination.display();
-            let saved = if file.sync_error.is_some() {
-                format!("File saved, sync pending. Resume to verify '{path}'")
-            } else {
-                format!("File saved at '{path}'")
-            };
-            (true, format!("{saved} ({source})"))
-        }
-        // Pause and cancel already reported their own banner.
-        Err(err) if err.is_canceled() => return,
-        // Keep recovery instructions visible in the single-line status bar.
-        Err(EngineError::InvalidInput(reason)) => (true, format!("{reason} ({name})")),
-        Err(err) => (true, format!("Download '{name}' failed: {err}")),
-    };
-    c.banner(is_error, message).await;
-}
-
 /// Resumes a persisted `Paused`/`Failed` download; uploads and forwards are refused because
 /// their target chat is not stored with the task.
 pub(super) async fn resume_task(
@@ -329,12 +290,16 @@ pub(super) async fn resume_task(
     drop(op_guard);
     let dl_res = eng.resume_download(request, item_cancel.clone()).await;
     drop(resume_slot);
-    match &dl_res {
-        Err(EngineError::InvalidState(tid, TransferState::Canceled)) if *tid == id => {}
-        Err(err)
-            if item_cancel.is_cancelled()
-                && !matches!(err, EngineError::PartialDownload { .. }) => {}
-        _ => report_download(&c, &name, dl_res).await,
+    if let Err(err) = dl_res
+        && !err.is_canceled()
+        && !item_cancel.is_cancelled()
+        && !matches!(
+            err,
+            tdl_engine::EngineError::InvalidState(tid, TransferState::Canceled) if tid == id
+        )
+    {
+        c.banner(true, format!("Download '{name}' failed: {err}"))
+            .await;
     }
     refresh_tasks_and_history(&c).await;
 }
@@ -366,7 +331,7 @@ pub(super) async fn start_media_download(
         format!("Starting download '{rel_name}' from {peer_title}"),
     )
     .await;
-    let result = eng
+    match eng
         .run_download(
             KernelDownloadRequest {
                 task_id: None,
@@ -382,7 +347,22 @@ pub(super) async fn start_media_download(
             },
             dl_cancel,
         )
-        .await;
-    report_download(&c, &rel_name, result).await;
+        .await
+    {
+        Ok(res) => {
+            let message = format!(
+                "Downloaded '{}' ({} bytes)",
+                res.destination.display(),
+                res.total_bytes
+            );
+            c.banner(false, message).await;
+        }
+        // Pause/cancel report their own banner; don't overwrite it with the cancellation error.
+        Err(err) if err.is_canceled() => {}
+        Err(err) => {
+            c.banner(true, format!("Download '{rel_name}' failed: {err}"))
+                .await;
+        }
+    }
     refresh_tasks_and_history(&c).await;
 }

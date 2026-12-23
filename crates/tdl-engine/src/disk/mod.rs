@@ -6,11 +6,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use sha2::{Digest as _, Sha256};
-use tdl_core::{DisplacedFile, SafePath, TransferId, validate_path_segment};
+use tdl_core::{SafePath, TransferId, validate_path_segment};
 
 use crate::CancelToken;
 use crate::error::EngineError;
-use crate::transfer_lock::{ItemLock, ItemLockMode, acquire_item_lock, try_item_lock};
+use crate::services::dl::ReviewedDestination;
+use crate::transfer_lock::{ItemLock, acquire_item_lock, try_item_lock};
 
 pub use writer::BoundedDiskWriter;
 pub(crate) use writer::StagingOpenMode;
@@ -33,35 +34,35 @@ pub(crate) fn open_regular_file(path: &Path, label: &str) -> Result<File, Engine
 
 /// Moves `src` to `dst`, replacing an existing destination only when `overwrite` is `true`.
 ///
-/// Prefer a single no-replace rename. In the hard-link fallback, creating
-/// the destination publishes the file. Removing the staging name is best effort.
+/// Prefer a single no-replace rename. On filesystems without it, a hard link
+/// still claims the destination atomically before the staging name is removed.
 pub(crate) fn move_file_checked(
-    staging: &SafePath,
+    src: &Path,
     dst: &Path,
     overwrite: bool,
-    on_conflict: impl FnOnce() -> EngineError,
+    exists_msg: impl FnOnce() -> String,
 ) -> Result<(), EngineError> {
     use std::io::ErrorKind;
 
-    let src = staging.as_path();
     let result = if overwrite {
         std::fs::rename(src, dst)
     } else {
         match rename_noreplace(src, dst) {
-            Err(err) if err.kind() == ErrorKind::Unsupported => {
-                let expected = std::fs::symlink_metadata(src)?;
-                std::fs::hard_link(src, dst).inspect(|()| {
-                    if let Err(err) = tdl_storage::unlink_staging_alias(staging, dst, &expected) {
-                        tracing::warn!(%err, staging = %src.display(), "published file but could not remove staging name");
-                    }
-                })
-            }
+            Err(err) if err.kind() == ErrorKind::Unsupported => std::fs::hard_link(src, dst)
+                .and_then(|()| match std::fs::remove_file(src) {
+                    Ok(()) => Ok(()),
+                    Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+                    Err(err) => Err(std::io::Error::other(format!(
+                        "published file but could not remove staging name '{}': {err}",
+                        src.display()
+                    ))),
+                }),
             result => result,
         }
     };
     result.map_err(|err| {
         if !overwrite && err.kind() == ErrorKind::AlreadyExists {
-            on_conflict()
+            EngineError::InvalidInput(exists_msg())
         } else {
             EngineError::from_io_with_path(dst.display().to_string(), err)
         }
@@ -70,11 +71,17 @@ pub(crate) fn move_file_checked(
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn rename_noreplace(src: &Path, dst: &Path) -> std::io::Result<()> {
-    rename_noreplace_at(rustix::fs::CWD, src, rustix::fs::CWD, dst)
-}
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    use rustix::io::Errno;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use tdl_core::rename_noreplace_at;
+    match renameat_with(CWD, src, CWD, dst, RenameFlags::NOREPLACE) {
+        // Linux can report EINVAL when the filesystem does not support this flag.
+        Err(e @ (Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP)) => {
+            Err(std::io::Error::new(std::io::ErrorKind::Unsupported, e))
+        }
+        result => result.map_err(Into::into),
+    }
+}
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn rename_noreplace(_src: &Path, _dst: &Path) -> std::io::Result<()> {
@@ -88,159 +95,21 @@ pub(crate) fn rename_noreplace(_src: &Path, _dst: &Path) -> std::io::Result<()> 
 /// cross-process destination lock that must stay held until the staged bytes are published.
 pub(crate) type RewriteTarget = (SafePath, crate::engine::ActiveDownloadPathsGuard, ItemLock);
 
-/// Only directory sync errors can qualify for a file-only retry.
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum PublicationError {
-    #[error("{0}")]
-    Directory(std::io::Error, Option<File>),
-    #[error(transparent)]
-    Verification(#[from] EngineError),
-}
-
-impl From<std::io::Error> for PublicationError {
-    fn from(error: std::io::Error) -> Self {
-        Self::Directory(error, None)
-    }
-}
-
 /// Contained staging `.part` and final destination paths inside the same parent directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StagingPaths {
     pub part_path: SafePath,
     pub final_path: SafePath,
-    pub(crate) reviewed: Option<Arc<crate::services::dl::ReviewedDestination>>,
-    pub(crate) temporary: bool,
+    /// Set by checked downloads. Takes the place of the overwrite option.
+    pub(crate) reviewed: Option<Arc<ReviewedDestination>>,
 }
 
-impl StagingPaths {
-    fn prepare_staging_dir(&self) -> Result<(), EngineError> {
-        // Checked batches have already synced their parents. Never replace
-        // a directory that went missing while the file was queued.
-        if self.reviewed.is_none() {
-            self.part_path.create_parent_dirs_checked()?;
-        }
-        self.part_path.reverify().map_err(Into::into)
-    }
-
-    fn persistent_destination(&self) -> Option<&Path> {
-        // A clone consumes the synced file immediately, then removes it.
-        // Only a persistent download needs its name to survive a restart.
-        (!self.temporary).then_some(self.final_path.as_path())
-    }
-
-    fn sync_published(
-        &self,
-        published: File,
-        saved: Option<DisplacedFile>,
-        expected_len: u64,
-    ) -> Result<(), PublicationError> {
-        let sync = self
-            .persistent_destination()
-            .map_or(Ok(()), tdl_storage::sync_publication);
-        let Some(previous) = saved else {
-            verify_download_file(&published, self.final_path.as_path(), expected_len)?;
-            // A writable directory can deny reopening the newly published file.
-            return sync.map_err(|err| PublicationError::Directory(err, Some(published)));
-        };
-        let recovery = previous.path().display();
-        sync.map_err(|err| {
-            std::io::Error::new(
-                err.kind(),
-                format!("{err}, check previous destination at '{recovery}'"),
-            )
-        })?;
-        // Keep the old entry until the new name is durable. A writer can
-        // still edit the old file or take over the new name during sync.
-        let verified = || -> Result<(), EngineError> {
-            verify_download_file(&published, self.final_path.as_path(), expected_len)?;
-            self.reviewed
-                .as_ref()
-                .expect("checked overwrite")
-                .verify_displaced(&previous)?;
-            previous.discard()?;
-            Ok(())
-        };
-        verified().map_err(|mut err| {
-            match &mut err {
-                EngineError::PlanChanged { changes, .. } => {
-                    if let Some(change) = changes
-                        .get_mut(0)
-                        .and_then(serde_json::Value::as_object_mut)
-                    {
-                        change.insert("recovery_path".into(), recovery.to_string().into());
-                    }
-                }
-                EngineError::UnsafePath(msg)
-                | EngineError::Integrity(msg)
-                | EngineError::PermissionDenied(msg)
-                | EngineError::Io(msg)
-                | EngineError::DiskFull { detail: msg, .. } => {
-                    msg.push_str(&format!(", check previous destination at '{recovery}'"));
-                }
-                _ => {}
-            }
-            PublicationError::Verification(err)
-        })
-    }
-
-    pub(crate) fn reverify(&self) -> Result<(), EngineError> {
-        self.final_path.reverify()?;
-        self.part_path.reverify()?;
-        Ok(())
-    }
-
-    pub(crate) fn overwrite_disabled(&self) -> EngineError {
-        if self.reviewed.is_some() {
-            return crate::services::dl::ReviewedDestination::appeared(self.final_path.as_path());
-        }
-        EngineError::InvalidInput(format!(
-            "destination '{}' already exists and overwrite is disabled",
-            self.final_path.as_path().display()
-        ))
-    }
-}
-
-fn ensure_regular_staging_file(meta: &std::fs::Metadata, part_p: &Path) -> Result<(), EngineError> {
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(EngineError::UnsafePath(format!(
-            "staging path '{}' is not a regular file",
-            part_p.display()
-        )));
-    }
-    Ok(())
-}
-
-fn verify_download_file(file: &File, path: &Path, expected_len: u64) -> Result<(), EngineError> {
-    let name = path.display();
-
-    // Match both the staging name and the published name to the synced file.
-    let opened = file.metadata()?;
-    let named = std::fs::symlink_metadata(path)?;
-    ensure_regular_staging_file(&named, path)?;
-    #[cfg(unix)]
-    let same = {
-        use std::os::unix::fs::MetadataExt as _;
-        (opened.dev(), opened.ino()) == (named.dev(), named.ino())
-    };
-    #[cfg(windows)]
-    let same =
-        same_file::Handle::from_file(file.try_clone()?)? == same_file::Handle::from_path(path)?;
-    #[cfg(any(unix, windows))]
-    if !same {
-        return Err(EngineError::UnsafePath(format!(
-            "download file '{name}' was replaced"
-        )));
-    }
-    if opened.len() != expected_len || named.len() != expected_len {
-        return Err(EngineError::Integrity(format!(
-            "download file '{name}' changed length (expected {expected_len})"
-        )));
-    }
-    Ok(())
+fn private_part_name(task_id: TransferId) -> String {
+    format!(".tdln.{}.part", task_id.as_uuid().simple())
 }
 
 pub(crate) fn is_private_staging(id: TransferId, part: &Path) -> bool {
-    part.file_name().and_then(|s| s.to_str()) == Some(id.download_part_name().as_str())
+    part.file_name().and_then(|s| s.to_str()) == Some(private_part_name(id).as_str())
 }
 
 /// Resolves safe, containment-checked destination and task-isolated `.part` staging paths.
@@ -260,7 +129,7 @@ pub fn resolve_download_paths(
         SafePath::resolve_contained(base_dir, rel_path)?
     };
 
-    let part_name = task_id.download_part_name();
+    let part_name = private_part_name(task_id);
     let part_rel = match final_path.relative_path().parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.join(part_name),
         _ => PathBuf::from(part_name),
@@ -271,7 +140,6 @@ pub fn resolve_download_paths(
         part_path,
         final_path,
         reviewed: None,
-        temporary: false,
     })
 }
 
@@ -367,12 +235,7 @@ pub(crate) async fn acquire_destination_lock(
     final_path: &Path,
     cancel: &CancelToken,
 ) -> Result<ItemLock, EngineError> {
-    acquire_item_lock(
-        &destination_lock_path(final_path),
-        ItemLockMode::Exclusive,
-        cancel,
-    )
-    .await
+    acquire_item_lock(&destination_lock_path(final_path), cancel).await
 }
 
 pub(crate) fn try_acquire_destination_lock(

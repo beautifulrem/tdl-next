@@ -14,31 +14,11 @@ pub enum EngineError {
     #[error("invalid expected plan: {0}")]
     InvalidPlan(&'static str),
 
+    /// The approved plan no longer matches. Nothing was transferred if `phase` is `preflight`.
     #[error("transfer plan changed during {phase}: {changes}")]
     PlanChanged {
         phase: &'static str,
         changes: serde_json::Value,
-    },
-
-    /// Files already published before the download reported an error.
-    #[error("{source}")]
-    PartialDownload {
-        source: Box<Self>,
-        summary: Box<crate::DownloadSummary>,
-    },
-
-    /// Confirmed effects of an upload that subsequently stopped.
-    #[error("{source}")]
-    PartialUpload {
-        source: Box<Self>,
-        summary: Box<crate::UploadSummary>,
-    },
-
-    /// Confirmed messages from a checked forward that subsequently stopped.
-    #[error("{source}")]
-    PartialForward {
-        source: Box<Self>,
-        summary: Box<crate::ForwardSummary>,
     },
 
     #[error("path safety violation: {0}")]
@@ -89,21 +69,23 @@ pub enum EngineError {
 }
 
 impl EngineError {
-    /// The failure that stopped the transfer, without any attached receipts.
-    pub fn underlying(&self) -> &Self {
-        let mut error = self;
-        while let Self::PartialDownload { source, .. }
-        | Self::PartialUpload { source, .. }
-        | Self::PartialForward { source, .. } = error
-        {
-            error = source;
+    pub(crate) fn execution_change(change: serde_json::Value) -> Self {
+        Self::PlanChanged {
+            phase: "execution",
+            changes: vec![change].into(),
         }
-        error
     }
 
-    /// Stable detail shared by process errors and individual transfer outcomes.
-    pub fn detail_code(&self) -> Option<&'static str> {
-        Some(match self.underlying() {
+    /// A stable machine-readable code for errors that need more detail than their category.
+    pub fn code(&self) -> Option<&'static str> {
+        Some(match self {
+            Self::RateLimited { .. }
+            | Self::HttpStatus { status: 429, .. }
+            | Self::HttpStatus {
+                status: 403,
+                retry_after: Some(_),
+                ..
+            } => "rate_limited",
             Self::InvalidPlan(_) => "invalid_plan",
             Self::PlanChanged { .. } => "plan_changed",
             Self::NotFound(_) => "not_found",
@@ -112,16 +94,8 @@ impl EngineError {
             Self::UnsafePath(_) => "unsafe_path",
             Self::PermissionDenied(_) => "permission_denied",
             Self::Canceled => "canceled",
-            Self::RateLimited { .. } => "rate_limited",
             _ => return None,
         })
-    }
-
-    pub(crate) fn execution_change(change: serde_json::Value) -> Self {
-        Self::PlanChanged {
-            phase: "execution",
-            changes: serde_json::Value::Array(vec![change]),
-        }
     }
 
     pub(crate) fn transfer_in_progress(id: TransferId) -> Self {
@@ -132,12 +106,12 @@ impl EngineError {
 
     /// Returns true if the operation was cooperatively canceled.
     pub fn is_canceled(&self) -> bool {
-        matches!(self.underlying(), Self::Canceled)
+        matches!(self, Self::Canceled)
     }
 
     /// Returns true if this error represents a transient or rate-limited condition.
     pub fn is_retryable(&self) -> bool {
-        match self.underlying() {
+        match self {
             Self::RateLimited { .. } | Self::Protocol(_) => true,
             Self::HttpStatus {
                 status,
@@ -259,7 +233,6 @@ impl From<ProtocolError> for EngineError {
 impl From<StorageError> for EngineError {
     fn from(err: StorageError) -> Self {
         match err {
-            StorageError::Canceled => Self::Canceled,
             StorageError::UnsafePath(msg) => Self::UnsafePath(msg),
             StorageError::SecretNotFound(ns) => Self::NotFound(format!("secret for '{ns}'")),
             StorageError::Domain(c) => Self::from(c),

@@ -20,9 +20,7 @@ use crate::services::chat::{
 use crate::services::dl::{DownloadOptions, DownloadPreviewItem, DownloadSummary, ServeSession};
 use crate::services::doctor::DoctorReport;
 use crate::services::forward::{ForwardOptions, ForwardSummary};
-use crate::services::plan::TransferPlan;
 use crate::services::up::{UploadOptions, UploadPreviewItem, UploadSummary};
-use crate::transfer_lock::TransferLocks;
 
 impl EngineHandle {
     pub(crate) fn weak_inner(&self) -> std::sync::Weak<super::EngineInner> {
@@ -53,26 +51,6 @@ impl EngineHandle {
         }
     }
 
-    /// Checked transfers defer the shared lock until after the read-only plan
-    /// matches, so startup recovery can still take the exclusive lock then.
-    async fn start_transfer(
-        &self,
-        namespace: &Namespace,
-        expected: Option<&TransferPlan>,
-        cancel: &CancelToken,
-    ) -> Result<Option<TransferLocks>, EngineError> {
-        if let Some(plan) = expected {
-            self.validate_transfer_namespace(namespace)?;
-            self.ensure_current_session().await?;
-            plan.check_account(self)?;
-            Ok(None)
-        } else {
-            self.acquire_transfer_locks(namespace, cancel)
-                .await
-                .map(Some)
-        }
-    }
-
     /// Executes the headless `dl` pipeline (URLs, JSON exports, `--group`, filters, templates,
     /// `--rewrite-ext`, post-rewrite `--skip-same`, `--continue`/`--restart`, takeout).
     pub async fn submit_download(
@@ -82,7 +60,7 @@ impl EngineHandle {
     ) -> Result<DownloadSummary, EngineError> {
         self.run_service(&cancel, |cancel| async move {
             let _locks = self
-                .start_transfer(&opts.namespace, opts.expected_plan.as_ref(), &cancel)
+                .acquire_transfer_locks(&opts.namespace, &cancel)
                 .await?;
             crate::services::dl::submit_download(self, opts, cancel, None).await
         })
@@ -132,7 +110,7 @@ impl EngineHandle {
     ) -> Result<UploadSummary, EngineError> {
         self.run_service(&cancel, |cancel| async move {
             let _locks = self
-                .start_transfer(&opts.namespace, opts.expected_plan.as_ref(), &cancel)
+                .acquire_transfer_locks(&opts.namespace, &cancel)
                 .await?;
             crate::services::up::submit_upload(self, opts, cancel, None).await
         })
@@ -175,7 +153,7 @@ impl EngineHandle {
                 return Ok(summary);
             }
             let _locks = self
-                .start_transfer(&opts.namespace, opts.expected_plan.as_ref(), &cancel)
+                .acquire_transfer_locks(&opts.namespace, &cancel)
                 .await?;
             crate::services::forward::submit_forward(self, opts, cancel).await
         })

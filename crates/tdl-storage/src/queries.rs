@@ -9,7 +9,7 @@ use crate::models::{
     CachedPeerRecord, DcEndpointRecord, NamespaceRecord, TransferHistoryEntry, i64_to_u64,
     peer_kind_from_str, transfer_kind_from_str, transfer_state_from_str,
 };
-use crate::path_codec::{CHECKED_STAGING, decode_path};
+use crate::path_codec::decode_path;
 
 fn collect_rows<T>(
     stmt: &mut rusqlite::Statement<'_>,
@@ -89,7 +89,6 @@ pub(crate) enum TaskFilter {
     All,
     State(&'static str),
     Unfinished,
-    CheckedPublications,
 }
 
 pub(crate) fn query_list_tasks(
@@ -119,13 +118,6 @@ pub(crate) fn query_list_tasks(
         task_select!(),
         " WHERE t.namespace = ?1 AND t.state NOT IN ('completed', 'canceled') ORDER BY t.created_at_ms ASC, t.id ASC;"
     );
-    const SQL_CHECKED: &str = concat!(
-        task_select!(),
-        " JOIN app_metadata a ON a.key = 'download_rewrite:' || t.id
-          WHERE t.namespace = ?1 AND t.kind = 'download' AND a.value_json = ?2
-            AND t.state IN ('running', 'paused', 'failed') AND t.destination IS NOT NULL
-            AND b.completed_bytes = t.total_size"
-    );
     let sql = match (ns_q, filter) {
         (None, TaskFilter::All) => SQL_ALL,
         (Some(_), TaskFilter::All) => SQL_BY_NS,
@@ -133,15 +125,9 @@ pub(crate) fn query_list_tasks(
         (Some(_), TaskFilter::State(_)) => SQL_BY_NS_STATE,
         (None, TaskFilter::Unfinished) => SQL_UNFINISHED,
         (Some(_), TaskFilter::Unfinished) => SQL_NS_UNFINISHED,
-        (_, TaskFilter::CheckedPublications) => SQL_CHECKED,
     };
     let mut stmt = conn.prepare_cached(sql)?;
     match (ns_q, filter) {
-        (ns, TaskFilter::CheckedPublications) => collect_rows(
-            &mut stmt,
-            params![ns, crate::models::TaskClaimSpec::CHECKED_DOWNLOAD],
-            parse_task_row,
-        ),
         (None, TaskFilter::State(st)) => collect_rows(&mut stmt, params![st], parse_task_row),
         (Some(ns), TaskFilter::State(st)) => {
             collect_rows(&mut stmt, params![ns, st], parse_task_row)
@@ -294,18 +280,15 @@ pub(crate) fn query_app_metadata(
     Ok(stmt.query_row(params![key], |r| r.get(0)).optional()?)
 }
 
-pub(crate) fn query_app_metadata_prefix<T>(
+pub(crate) fn query_app_metadata_prefix(
     conn: &Connection,
     prefix: &str,
-    mut select: impl FnMut(String, String) -> Option<T>,
-) -> Result<Vec<T>, StorageError> {
+) -> Result<Vec<(String, String)>, StorageError> {
     let mut stmt = conn.prepare_cached(
         "SELECT key, value_json FROM app_metadata WHERE substr(key, 1, length(?1)) = ?1 ORDER BY key;",
     )?;
-    let rows = stmt.query_map([prefix], |r| Ok(select(r.get(0)?, r.get(1)?)))?;
-    rows.filter_map(Result::transpose)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(Into::into)
+    let rows = stmt.query_map([prefix], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
 }
 
 pub(crate) fn query_journal_mode(conn: &Connection) -> Result<String, StorageError> {
@@ -348,26 +331,6 @@ pub(crate) fn load_task_row(
     query_opt_row(&mut stmt, params![task_id.to_string()], parse_task_row)
 }
 
-/// A stale task or another transfer's output must not authorize unlinking.
-pub(crate) fn staging_available(
-    conn: &Connection,
-    task: &TransferTask,
-    part: &std::path::Path,
-) -> Result<bool, StorageError> {
-    if load_task_row(conn, task.id)?.as_ref() != Some(task) {
-        return Ok(false);
-    }
-    let path = crate::encode_path(part);
-    let shared: bool = conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM tasks WHERE id != ?1 AND
-             (destination = ?2 COLLATE NOCASE OR staging_path IN (?2, ?3)))
-         OR EXISTS (SELECT 1 FROM transfer_history WHERE task_id != ?1 AND destination = ?2 COLLATE NOCASE)",
-        params![task.id.to_string(), path, format!("{CHECKED_STAGING}{path}")],
-        |row| row.get(0),
-    )?;
-    Ok(!shared)
-}
-
 fn corrupt_field(field: &str, err: impl std::fmt::Display) -> StorageError {
     StorageError::DatabaseCorrupted(format!("corrupt {field}: {err}"))
 }
@@ -405,7 +368,7 @@ fn parse_task_row(r: &Row<'_>) -> Result<TransferTask, StorageError> {
             .transpose()?,
         staging_path: r
             .get::<_, Option<String>>(7)?
-            .map(|value| decode_path(value.strip_prefix(CHECKED_STAGING).unwrap_or(&value)))
+            .map(|value| decode_path(&value))
             .transpose()?,
         bitmap,
         created_at_ms: r.get(8)?,

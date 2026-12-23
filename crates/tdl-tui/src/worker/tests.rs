@@ -28,14 +28,13 @@ async fn dialog_engine(
         .expect("engine")
 }
 
-struct Offline;
-impl tdl_testkit::InMemHooks for Offline {}
-
 #[tokio::test]
 async fn failed_skip_can_be_retried_and_success_is_confirmed_on_disk() {
     use crate::tests::{mono_app, release_offer};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+    struct Offline;
+    impl tdl_testkit::InMemHooks for Offline {}
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = dialog_engine(&dir, Arc::new(Offline)).await;
     let storage = engine.storage().clone();
@@ -166,37 +165,6 @@ fn test_context(engine: EngineHandle) -> (Ctx, mpsc::Receiver<WorkerUpdate>) {
         session_recheck: Arc::default(),
     };
     (ctx, rx)
-}
-
-#[tokio::test]
-async fn failed_pause_reports_the_published_download() {
-    use tdl_engine::{DownloadSummary, EngineError, KernelDownloadResult};
-
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let (ctx, mut rx) = test_context(dialog_engine(&tmp, Arc::new(Offline)).await);
-    let err = EngineError::PartialDownload {
-        source: Box::new(EngineError::Storage("pause refused".into())),
-        summary: Box::new(DownloadSummary {
-            completed: vec![KernelDownloadResult {
-                task_id: TransferId::new(),
-                destination: "saved.png".into(),
-                total_bytes: 3,
-                resumed_bytes: 0,
-                mtime: None,
-                sync_error: Some(Box::new(EngineError::Io("sync failed".into()))),
-                file_only_sync: false,
-            }],
-            ..Default::default()
-        }),
-    };
-    commands::report_download(&ctx, "original.bin", Err(err)).await;
-    assert!(matches!(
-        rx.try_recv(),
-        Ok(WorkerUpdate::StatusBanner { is_error: true, message, .. })
-            if message.contains("sync pending") && message.contains("saved.png")
-                && message.contains("pause refused")
-    ));
-    ctx.storage.shutdown().await.expect("shutdown");
 }
 
 #[tokio::test]

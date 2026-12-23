@@ -3,15 +3,15 @@ use super::{
     ClaimRequest, FinalizedDownload, KernelDownloadRequest, KernelDownloadResult, StagedDownload,
     TransferKernel, claim_precondition,
 };
-use crate::disk::{PublicationError, StagingPaths};
+use crate::disk::StagingPaths;
 use crate::engine::{ClaimTracker, EngineHandle, TaskControl};
 use crate::error::EngineError;
 use crate::events::EngineEvent;
-use crate::services::dl::{BatchDestinations, matches_publication};
+use crate::services::dl::BatchDestinations;
 use std::path::Path;
 use std::sync::Arc;
 use tdl_core::{ChunkBitmap, TransferId, TransferKind, TransferState, TransferTask};
-use tdl_storage::{DownloadPublication, TaskClaimPrecondition, TaskClaimSpec};
+use tdl_storage::{TaskClaimPrecondition, TaskClaimSpec};
 
 async fn verify_download_paths(paths: &StagingPaths, overwrite: bool) -> Result<(), EngineError> {
     let paths_check = paths.clone();
@@ -25,22 +25,16 @@ async fn verify_download_paths(paths: &StagingPaths, overwrite: bool) -> Result<
                 base.display()
             )));
         }
-        paths_check.reverify()?;
-        let path = paths_check.final_path.as_path();
+        paths_check.final_path.reverify()?;
+        paths_check.part_path.reverify()?;
         if let Some(reviewed) = &paths_check.reviewed {
-            reviewed.verify_path(path)?;
-            // Reject an unusable directory before claiming a protected task
-            // or changing an existing partial. Verification retries sync the
-            // published name themselves and temporary clones need no flush.
-            if !paths_check.temporary && reviewed.verify_task_id.is_none() {
-                tdl_storage::sync_publication(path).map_err(|err| {
-                    EngineError::from_io_with_path(path.display().to_string(), err)
-                })?;
-            }
-            return Ok(());
+            return reviewed.recheck(paths_check.final_path.as_path());
         }
-        if !overwrite && path.exists() {
-            return Err(paths_check.overwrite_disabled());
+        if !overwrite && paths_check.final_path.as_path().exists() {
+            return Err(EngineError::InvalidInput(format!(
+                "destination '{}' already exists and overwrite is disabled",
+                paths_check.final_path.as_path().display()
+            )));
         }
         Ok(())
     })
@@ -48,176 +42,7 @@ async fn verify_download_paths(paths: &StagingPaths, overwrite: bool) -> Result<
     .map_err(|e| EngineError::Io(format!("verify download paths task panicked: {e}")))?
 }
 
-async fn validate_partial(
-    part: &Path,
-    bitmap: ChunkBitmap,
-    crc: Option<u32>,
-) -> Result<bool, EngineError> {
-    let path = part.to_owned();
-    tokio::task::spawn_blocking(move || {
-        tdl_storage::try_validate_part_for_resume(&path, &bitmap, crc)
-    })
-    .await
-    .map_err(|e| EngineError::Io(format!("validate partial download: {e}")))?
-    .map_err(|err| match err.kind() {
-        std::io::ErrorKind::InvalidInput => EngineError::UnsafePath(part.display().to_string()),
-        _ => EngineError::from_io_with_path(part.display().to_string(), err),
-    })
-}
-
-// A visible rename alone cannot establish durability. Keep the retry ID
-// and checksums for both interruptions and storage failures.
-fn publication_status(
-    path: &Path,
-    sync: Option<Result<(), PublicationError>>,
-) -> (TransferState, Option<EngineError>, Option<std::fs::File>) {
-    match sync {
-        Some(Ok(())) => (TransferState::Completed, None, None),
-        None => (TransferState::Paused, Some(EngineError::Canceled), None),
-        Some(Err(PublicationError::Verification(err))) => (TransferState::Failed, Some(err), None),
-        Some(Err(PublicationError::Directory(err, file)))
-            if tdl_storage::directory_sync_unavailable(&err) =>
-        {
-            (TransferState::Paused, Some(err.into()), file)
-        }
-        Some(Err(PublicationError::Directory(err, _))) => (
-            TransferState::Failed,
-            Some(EngineError::from_io_with_path(
-                path.display().to_string(),
-                err,
-            )),
-            None,
-        ),
-    }
-}
-
-#[test]
-fn publication_distinguishes_disk_errors_from_unavailable_directory_sync() {
-    use std::io::ErrorKind;
-
-    let status = |kind: ErrorKind| {
-        publication_status(
-            Path::new("file.bin"),
-            Some(Err(std::io::Error::from(kind).into())),
-        )
-    };
-    assert_eq!(status(ErrorKind::PermissionDenied).0, TransferState::Paused);
-    assert_eq!(status(ErrorKind::Unsupported).0, TransferState::Paused);
-    assert_eq!(status(ErrorKind::Other).0, TransferState::Failed);
-    let changed = EngineError::execution_change(serde_json::json!({"field":"destination_state"}));
-    let (state, error, _) =
-        publication_status(Path::new("file.bin"), Some(Err(changed.clone().into())));
-    assert_eq!((state, error), (TransferState::Failed, Some(changed)));
-    assert!(matches!(
-        status(ErrorKind::StorageFull),
-        (TransferState::Failed, Some(EngineError::DiskFull { path, .. }), _) if path == "file.bin"
-    ));
-}
-
 impl TransferKernel {
-    // A rename may have succeeded before the sync or completion write failed.
-    // Only reconcile the original file, under the same lock as publication.
-    pub(crate) async fn retry_publication(
-        &self,
-        task: TransferTask,
-        req: &KernelDownloadRequest,
-        paths: &StagingPaths,
-        rewrite: Option<&BatchDestinations>,
-        cancel: &crate::CancelToken,
-    ) -> Result<Option<KernelDownloadResult>, EngineError> {
-        let id = task.id;
-        let planned = paths.final_path.as_path();
-        if req.restart
-            || paths.temporary
-            || task.namespace != req.namespace
-            || !matches_publication(&task, &req.media, planned, rewrite.is_some())
-        {
-            return Ok(None);
-        }
-        let Some(destination) = task.destination.clone() else {
-            return Ok(None);
-        };
-        let _lock = crate::disk::acquire_destination_lock(&destination, cancel).await?;
-        if let Some(reviewed) = &paths.reviewed {
-            // The previous attempt may already have published a sniffed
-            // extension while the name in the saved plan is still vacant.
-            if reviewed.verify_task_id.is_none() {
-                reviewed.allow_overwrite(&destination)?;
-                return Ok(None);
-            }
-            if reviewed.verify_task_id != Some(id)
-                || destination != planned
-                || !self.storage.checked_download(id).await?
-            {
-                return Ok(None);
-            }
-        } else {
-            // A checked download cannot be adopted by an ordinary retry.
-            let was_rewritten = self.resume_rewrite(id).await?;
-            if destination != planned && !was_rewritten {
-                return Ok(None);
-            }
-        }
-        verify_download_paths(paths, true).await?;
-        let total_bytes = task.bitmap.total_size();
-        let from = task.state;
-        // Claim the name before the storage transaction can mark this task
-        // completed. A failed check must leave it available for publication.
-        let destinations = || rewrite.map(|batch| batch.lock().unwrap_or_else(|p| p.into_inner()));
-        if let Some(mut seen) = destinations() {
-            crate::services::dl::check_unique_destination(&mut seen, &destination)?;
-        }
-        let now = tdl_core::now_unix_ms();
-        let file_only_sync = match self
-            .storage
-            .finish_published_download(task, now, cancel, None)
-            .await
-        {
-            Ok(DownloadPublication::Complete) => false,
-            Ok(DownloadPublication::FileOnly) => true,
-            other => {
-                if let Some(mut seen) = destinations() {
-                    seen.remove(&crate::disk::dest_collision_key(&destination).into_path());
-                }
-                other?;
-                return Ok(None);
-            }
-        };
-        // Recovery never claims a new attempt. A fresh subscriber still needs
-        // the task and its size before it can apply the terminal state.
-        self.pool.bus().emit(EngineEvent::TaskAdded {
-            task_id: id,
-            namespace: req.namespace.clone(),
-            kind: TransferKind::Download,
-            total_bytes,
-            destination: Some(destination.clone()),
-        });
-        self.emit_state_changed(id, from, TransferState::Completed, None, now);
-        Ok(Some(KernelDownloadResult {
-            task_id: id,
-            destination,
-            total_bytes,
-            resumed_bytes: total_bytes,
-            mtime: None,
-            sync_error: None,
-            file_only_sync,
-        }))
-    }
-
-    pub(crate) async fn resume_rewrite(&self, id: TransferId) -> Result<bool, EngineError> {
-        match self
-            .storage
-            .get_app_metadata(&TaskClaimSpec::download_policy_key(id))
-            .await?
-            .as_deref()
-        {
-            Some(TaskClaimSpec::CHECKED_DOWNLOAD) => Err(EngineError::InvalidInput(
-                "Resume with tdln dl --expect-plan FILE or start over with --restart".into(),
-            )),
-            policy => Ok(policy == Some("true")),
-        }
-    }
-
     /// Executes a chunked download (known-size parallel or unknown-size streaming) with
     /// crash-consistent `.part` staging, `ChunkBitmap` persistence, atomic rename, and
     /// optional `--rewrite-ext` before persisting `Completed` and `transfer_history`.
@@ -253,17 +78,15 @@ impl TransferKernel {
                     let mut spec = self
                         .prepare_download_claim(&req, task_id, &paths, tdl_core::now_unix_ms())
                         .await?;
-                    let policy = if paths.reviewed.is_some() {
-                        Some(TaskClaimSpec::CHECKED_DOWNLOAD)
-                    } else {
-                        rewrite_engine.is_some().then_some("true")
-                    };
-                    if policy.is_some()
+                    // Persist the --rewrite-ext decision with the claim so a later resume
+                    // re-applies it; a retry without rewrite clears the flag in the same
+                    // transaction (skipped entirely for a brand-new non-rewrite task).
+                    if rewrite_engine.is_some()
                         || !matches!(spec.precondition, TaskClaimPrecondition::Absent)
                     {
                         spec.metadata_update = Some((
-                            TaskClaimSpec::download_policy_key(task_id),
-                            policy.map(str::to_owned),
+                            format!("download_rewrite:{task_id}"),
+                            rewrite_engine.is_some().then(|| "true".to_string()),
                         ));
                     }
                     Ok((spec, ()))
@@ -285,75 +108,25 @@ impl TransferKernel {
                         destination: Some(finalized.result.destination.clone()),
                     });
                 }
-                let mut published = finalized.result;
-                let ordinary_download = paths.reviewed.is_none() && !paths.temporary;
-                let mut progress = finalized.final_progress;
-                let state = progress.state;
-                let reason = published.sync_error.as_deref().map(ToString::to_string);
-                let source = match self
-                    .persist_transition(task_id, TransferState::Running, state, reason, None)
+                if let Err(err) = self
+                    .persist_transition(
+                        task_id,
+                        TransferState::Running,
+                        TransferState::Completed,
+                        None,
+                        None,
+                    )
                     .await
                 {
-                    Ok(saved) => {
-                        claim_tracker.mark_settled(state);
-                        // A denied or unsupported directory flush can be recovered
-                        // immediately. Keep the paused row until verification and
-                        // the completion transaction both succeed.
-                        if ordinary_download && let Some(file) = finalized.pending_sync {
-                            let now = tdl_core::now_unix_ms();
-                            match self
-                                .storage
-                                .finish_published_download(saved, now, cancel, Some(file))
-                                .await
-                            {
-                                Ok(DownloadPublication::Unfinished) => {}
-                                Ok(done) => {
-                                    published.file_only_sync =
-                                        matches!(done, DownloadPublication::FileOnly);
-                                    published.sync_error = None;
-                                    progress.state = TransferState::Completed;
-                                    claim_tracker.mark_settled(progress.state);
-                                    self.emit_state_changed(
-                                        task_id,
-                                        state,
-                                        progress.state,
-                                        None,
-                                        now,
-                                    );
-                                }
-                                Err(err) => published.sync_error = Some(Box::new(err.into())),
-                            }
-                        }
-                        self.pool.bus().emit_progress(progress, true);
-                        match &published.sync_error {
-                            Some(err) => err.clone(),
-                            None => return Ok(published),
-                        }
-                    }
-                    Err(err) => {
-                        // Preserve the sync failure if writing the state also fails.
-                        let err = match &published.sync_error {
-                            Some(sync) => EngineError::Storage(format!(
-                                "sync pending for published download {task_id} ({sync}), could not record {state} state ({err})"
-                            )),
-                            None => err,
-                        };
-                        let err = self
-                            .fail_task_and_emit(&mut task, err, &claim_tracker)
-                            .await;
-                        if ordinary_download && published.sync_error.is_none() {
-                            return Err(err);
-                        }
-                        Box::new(err)
-                    }
-                };
-                Err(EngineError::PartialDownload {
-                    source,
-                    summary: Box::new(crate::DownloadSummary {
-                        completed: vec![published],
-                        ..Default::default()
-                    }),
-                })
+                    return Err(self
+                        .fail_task_and_emit(&mut task, err, &claim_tracker)
+                        .await);
+                }
+                claim_tracker.mark_settled(TransferState::Completed);
+                self.pool
+                    .bus()
+                    .emit_progress(finalized.final_progress, true);
+                Ok(finalized.result)
             }
             Err(EngineError::Canceled) => {
                 self.handle_transfer_cancel(
@@ -425,8 +198,11 @@ impl TransferKernel {
             let paths = paths.clone();
             let engine = engine.clone();
             let planned = tokio::task::spawn_blocking(move || {
-                let target =
-                    crate::services::dl::rewrite::prepare_rewrite(&engine, &paths, overwrite)?;
+                let target = crate::services::dl::rewrite::prepare_rewrite(
+                    &engine,
+                    &paths,
+                    overwrite && paths.reviewed.is_none(),
+                )?;
                 let path = target
                     .as_ref()
                     .map_or(paths.final_path.as_path(), |t| t.0.as_path());
@@ -463,7 +239,7 @@ impl TransferKernel {
             }
             task.destination = Some(dest);
         }
-        let (dest, sync) = staged
+        let dest = staged
             .writer
             .finalize_to(
                 overwrite,
@@ -472,21 +248,15 @@ impl TransferKernel {
                 Some(cancel.clone()),
             )
             .await?;
-        let mut final_progress = staged.final_progress;
-        let (state, sync_error, pending_sync) = publication_status(&dest, sync);
-        final_progress.state = state;
         Ok(FinalizedDownload {
-            pending_sync,
             result: KernelDownloadResult {
                 task_id: task.id,
                 destination: dest,
-                total_bytes: final_progress.total_bytes,
+                total_bytes: staged.final_progress.total_bytes,
                 resumed_bytes: staged.resumed_bytes,
                 mtime: staged.mtime,
-                sync_error: sync_error.map(Box::new),
-                file_only_sync: false,
             },
-            final_progress,
+            final_progress: staged.final_progress,
         })
     }
 
@@ -503,7 +273,13 @@ impl TransferKernel {
         if !bitmap.contains_range(0, bitmap.total_size().min(4096)) {
             return Ok(false);
         }
-        validate_partial(path, bitmap, Some(crc)).await
+        let path = path.to_owned();
+        tokio::task::spawn_blocking(move || {
+            tdl_storage::try_validate_part_for_resume(&path, &bitmap, Some(crc))
+        })
+        .await
+        .map_err(|e| EngineError::Io(format!("validate legacy partial: {e}")))?
+        .map_err(EngineError::from)
     }
 
     async fn prepare_download_claim(
@@ -538,7 +314,7 @@ impl TransferKernel {
         let (mut task, part_header_crc32) =
             if let Some(mut task) = existing.filter(|_| !req.restart) {
                 let crc = self
-                    .resume_download_progress(&mut task, req, paths, legacy)
+                    .resume_download_progress(&mut task, req, part, legacy)
                     .await?;
                 (task, crc)
             } else {
@@ -569,16 +345,10 @@ impl TransferKernel {
         &self,
         existing: &mut TransferTask,
         req: &KernelDownloadRequest,
-        paths: &StagingPaths,
+        part: &Path,
         legacy: bool,
     ) -> Result<Option<u32>, EngineError> {
         let id = existing.id;
-        // Check under the destination lock before reusing a partial, including
-        // CLI retries that did not go through the TUI resume entrypoint.
-        if paths.reviewed.is_none() {
-            self.resume_rewrite(id).await?;
-        }
-        let part = paths.part_path.as_path();
         let known_size = req.media.size.unwrap_or(0);
         let (stored_bm, stored_crc) = self
             .storage
@@ -591,27 +361,40 @@ impl TransferKernel {
             .as_ref()
             .is_some_and(|media| media.location.payload_id() == req.media.location.payload_id());
         let same_staging = existing.staging_path.as_deref() == Some(part);
-        if known_size == 0
+        let resume_valid = if known_size == 0
             || !same_payload
             || !same_staging
             || stored_bm.total_size() != known_size
-            || (!legacy && !validate_partial(part, stored_bm.clone(), stored_crc).await?)
         {
-            existing.bitmap = ChunkBitmap::new(known_size);
-            return Ok(None);
-        }
+            false
+        } else if legacy {
+            true
+        } else {
+            let part_path = part.to_owned();
+            let bm_check = stored_bm.clone();
+            tokio::task::spawn_blocking(move || {
+                tdl_storage::try_validate_part_for_resume(&part_path, &bm_check, stored_crc)
+                    .map_err(|e| {
+                        if e.kind() == std::io::ErrorKind::InvalidInput {
+                            EngineError::UnsafePath(part_path.display().to_string())
+                        } else {
+                            EngineError::from_io_with_path(part_path.display().to_string(), e)
+                        }
+                    })
+            })
+            .await
+            .map_err(|e| EngineError::Io(format!("validate part task panicked: {e}")))??
+        };
 
-        let completed = stored_bm.completed_bytes();
-        let (valid, covered) = self
-            .storage
-            .verify_chunks(id, part.to_owned(), stored_bm, None)
-            .await?;
-        if paths.reviewed.is_some() && covered != completed {
-            return Err(EngineError::InvalidInput(
-                "partial download lacks chunk checksums. Preview and run with --restart".into(),
-            ));
+        if resume_valid {
+            existing.bitmap = self
+                .storage
+                .verify_download_chunks(id, part.to_owned(), stored_bm)
+                .await?;
+            Ok(stored_crc)
+        } else {
+            existing.bitmap = ChunkBitmap::new(known_size);
+            Ok(None)
         }
-        existing.bitmap = valid;
-        Ok(stored_crc)
     }
 }

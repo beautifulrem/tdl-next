@@ -294,30 +294,6 @@ fn extract_messages_resolves_cross_peer_channel_replies_and_media_origin() {
 }
 
 #[test]
-fn live_location_tracks_edits_but_ignores_access_hashes() {
-    let location = |lat, access_hash, heading| {
-        geo_fingerprint(tl::enums::MessageMedia::GeoLive(
-            tl::types::MessageMediaGeoLive {
-                geo: tl::enums::GeoPoint::Point(tl::types::GeoPoint {
-                    long: 0.0,
-                    lat,
-                    access_hash,
-                    accuracy_radius: None,
-                }),
-                heading: Some(heading),
-                period: 900,
-                proximity_notification_radius: None,
-            },
-        ))
-        .expect("live location")
-    };
-    let original = location(0.0, 10, 90);
-    assert_eq!(original, location(0.0, 11, 90));
-    assert_ne!(original, location(0.5, 10, 90));
-    assert_ne!(original, location(0.0, 10, 180));
-}
-
-#[test]
 fn select_largest_photo_size_prefers_max_area_and_falls_back_to_cached() {
     let unsorted = vec![
         tl::enums::PhotoSize::Size(tl::types::PhotoSize {

@@ -16,7 +16,7 @@ use crate::error::EngineError;
 use crate::scheduler::{
     KernelDownloadRequest, KernelDownloadResult, KernelUploadRequest, UploadedFileHandle,
 };
-use crate::services::dl::DownloadTarget;
+use crate::services::dl::ReviewedDestination;
 use crate::transfer_lock::TransferLocks;
 
 pub(crate) struct ActiveDownloadPathsGuard {
@@ -314,7 +314,7 @@ impl EngineHandle {
         req: KernelDownloadRequest,
         cancel: CancelToken,
     ) -> Result<KernelDownloadResult, EngineError> {
-        self.run_download_to(req, DownloadTarget::File(None), None, cancel)
+        self.run_download_with_rewrite(req, None, None, cancel)
             .await
     }
 
@@ -344,20 +344,25 @@ impl EngineHandle {
         let id = req
             .task_id
             .ok_or_else(|| EngineError::InvalidInput("missing resume task id".into()))?;
-        let rewrite = self.inner.kernel.resume_rewrite(id).await?;
-        self.ensure_current_session().await?;
+        let rewrite = self
+            .inner
+            .storage
+            .get_app_metadata(&format!("download_rewrite:{id}"))
+            .await?
+            .as_deref()
+            == Some("true");
         req.restart = false;
         req.overwrite = false;
         let batch = rewrite.then(crate::services::dl::BatchDestinations::default);
-        self.run_download_to(req, DownloadTarget::File(batch.as_ref()), None, cancel)
+        self.run_download_with_rewrite(req, batch.as_ref(), None, cancel)
             .await
     }
 
-    pub(crate) async fn run_download_to(
+    pub(crate) async fn run_download_with_rewrite(
         &self,
         req: KernelDownloadRequest,
-        target: DownloadTarget<'_>,
-        reviewed: Option<Arc<crate::services::dl::ReviewedDestination>>,
+        rewrite: Option<&crate::services::dl::BatchDestinations>,
+        reviewed: Option<Arc<ReviewedDestination>>,
         cancel: CancelToken,
     ) -> Result<KernelDownloadResult, EngineError> {
         if cancel.is_cancelled() || self.inner.root_cancel.is_cancelled() {
@@ -371,12 +376,12 @@ impl EngineHandle {
         let create_base_dir = req.create_base_dir;
         // A restart discards progress, but an interrupted legacy download
         // can still own a partial under its old <filename>.part name.
-        let stored = self
+        let stored_staging = self
             .storage()
             .get_task(task_id)
             .await?
-            .filter(|task| !task.state.is_terminal());
-        let stored_staging = stored.as_ref().and_then(|task| task.staging_path.clone());
+            .filter(|task| !task.state.is_terminal())
+            .and_then(|task| task.staging_path);
         let (mut resolved_paths, has_part) = tokio::task::spawn_blocking(move || {
             let paths = crate::disk::resolve_download_paths_for_resume(
                 &base_dir,
@@ -398,13 +403,10 @@ impl EngineHandle {
         })
         .await
         .map_err(|e| EngineError::Io(format!("resolve download paths task panicked: {e}")))??;
+        resolved_paths.reviewed = reviewed;
         let paths_for_reg = resolved_paths.clone();
         let pause_on_cancel = req.pause_on_cancel;
-        let (rewrite, temporary) = match target {
-            DownloadTarget::File(rewrite) => (rewrite, false),
-            DownloadTarget::CloneStage => (None, true),
-        };
-        let kernel = &self.inner.kernel;
+        let rewrite_engine = rewrite.map(|batch| (self, batch));
         self.run_tracked_task(
             task_id,
             req.namespace.clone(),
@@ -421,31 +423,13 @@ impl EngineHandle {
                 } else {
                     None
                 };
-                // Reserving a legacy partial can replace the entire path pair.
-                resolved_paths.reviewed = reviewed;
-                resolved_paths.temporary = temporary;
-                if let Some(task) = stored
-                    && let Some(file) = kernel
-                        .retry_publication(task, &req, &resolved_paths, rewrite, &ctrl.cancel)
-                        .await?
-                {
-                    return Ok(file);
-                }
-                if let Some(id) = resolved_paths
-                    .reviewed
-                    .as_ref()
-                    .and_then(|r| r.verify_task_id)
-                {
-                    return Err(EngineError::execution_change(serde_json::json!({
-                        "field": "verify_task_id", "expected": id, "reason": "publication_changed"
-                    })));
-                }
-                kernel
+                self.inner
+                    .kernel
                     .execute_download(
                         req,
                         task_id,
                         resolved_paths,
-                        rewrite.map(|batch| (self, batch)),
+                        rewrite_engine,
                         ctrl,
                         claim_tracker,
                     )

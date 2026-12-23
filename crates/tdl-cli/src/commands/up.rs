@@ -3,13 +3,11 @@ use std::sync::atomic::AtomicI32;
 
 use serde::Serialize;
 use tdl_core::AppConfig;
-use tdl_engine::{
-    EngineError, PlanReceipt, TransferPlan, UploadOptions, UploadRecovery, UploadSummary,
-};
+use tdl_engine::{PlanReceipt, TransferPlan, UploadOptions, UploadSummary};
 
 use crate::cancel::OnCancel;
 use crate::cli::UploadArgs;
-use crate::commands::{run_bootstrapped, run_with_inline_progress};
+use crate::commands::{run_bootstrapped, run_transfer};
 use crate::config::BootstrapPreset;
 use crate::exit_code::{CliError, CliExit};
 use crate::output::{OutputConfig, write_json, write_stdout_line};
@@ -32,8 +30,6 @@ struct UpSummaryJson {
     skipped_idempotent: usize,
     removed_files: Vec<String>,
     #[serde(flatten)]
-    recovery: UploadRecovery,
-    #[serde(flatten)]
     receipt: Option<PlanReceipt>,
 }
 
@@ -50,8 +46,6 @@ pub(super) async fn run(
     }
 
     let opts = UploadOptions {
-        expected_plan: TransferPlan::load(args.expect_plan, "upload").await?,
-        fingerprint_preview: args.plan,
         namespace: app.namespace.clone(),
         paths: args.paths,
         include_exts: args.ext_filter.include,
@@ -63,50 +57,38 @@ pub(super) async fn run(
         group: args.group,
         remove: args.rm,
         restart: args.restart,
+        plan: args.plan,
+        expected_plan: TransferPlan::load(args.expect_plan, "upload").await?,
     };
 
     if args.dry_run {
         return preview(opts, app, output, sig_num).await;
     }
 
-    run_with_inline_progress(
+    run_transfer(
         app,
         output,
         sig_num,
         args.progress_jsonl,
         opts.expected_plan.is_some(),
-        |engine, _boot_app, cancel| async move {
-            match Box::pin(engine.submit_upload(opts, cancel)).await {
-                Err(EngineError::PartialUpload { summary, source })
-                    if summary.receipt.is_some() || output.json || output.jsonl =>
-                {
-                    Ok((*summary, Some(*source)))
-                }
-                other => other.map(|summary| (summary, None)),
-            }
+        |engine, cancel| async move {
+            let mut summary = Box::pin(engine.submit_upload(opts, cancel)).await?;
+            let error = summary.error.take();
+            Ok((summary, error))
         },
-        move |summary, partial| {
-            render_upload(summary, &output, partial)?;
-            Ok(CliExit::Ok)
-        },
+        |summary, partial| render_summary(summary, partial, output),
     )
     .await
 }
 
-fn render_upload(
+fn render_summary(
     summary: UploadSummary,
-    output: &OutputConfig,
     partial: bool,
-) -> Result<(), CliError> {
-    let recovery = summary.recovery;
-    let partial = partial
-        || !recovery.unconfirmed_removals.is_empty()
-        || !recovery.blocked_restorations.is_empty();
+    output: OutputConfig,
+) -> Result<CliExit, CliError> {
     if output.json || output.jsonl {
         let json_summary = UpSummaryJson {
             partial,
-            recovery,
-            receipt: summary.receipt,
             uploaded: summary
                 .uploaded
                 .into_iter()
@@ -124,15 +106,16 @@ fn render_upload(
                 .iter()
                 .map(|p| p.display().to_string())
                 .collect(),
+            receipt: summary.receipt,
         };
         if output.jsonl {
             for item in &json_summary.uploaded {
-                write_json(output, item)?;
+                write_json(&output, item)?;
             }
         }
-        write_json(output, &json_summary)?;
+        write_json(&output, &json_summary)?;
     } else {
-        write_stdout_line(&Paint::stdout(output).receipt(
+        write_stdout_line(&Paint::stdout(&output).receipt(
             if partial {
                 Outcome::Partial
             } else {
@@ -146,26 +129,11 @@ fn render_upload(
                 nonzero(summary.removed_files.len(), |n| {
                     format!("{} removed locally", count(n, "file"))
                 }),
-                nonzero(recovery.restorations.len(), |n| {
-                    format!("{} restored", count(n, "file"))
-                }),
-                nonzero(recovery.blocked_restorations.len(), |n| {
-                    format!("{} blocked", count(n, "restoration"))
-                }),
-                nonzero(recovery.previously_removed_files.len(), |n| {
-                    format!("{} removed earlier", count(n, "file"))
-                }),
-                nonzero(recovery.previously_restored_files.len(), |n| {
-                    format!("{} restored earlier", count(n, "file"))
-                }),
-                nonzero(recovery.unconfirmed_removals.len(), |n| {
-                    format!("{} unconfirmed", count(n, "removal"))
-                }),
             ],
         ))?;
     }
 
-    Ok(())
+    Ok(CliExit::Ok)
 }
 
 async fn preview(
@@ -184,37 +152,36 @@ async fn preview(
         |engine, _, cancel| async move { Box::pin(engine.preview_upload(opts, cancel)).await },
     )
     .await?;
-    match (output.json || output.jsonl, &summary.plan) {
-        (_, Some(plan)) => write_json(&output, plan)?,
-        (true, None) => write_json(&output, &summary.inventory(&items, remove, restart))?,
-        (false, None) => {
-            let uploads = items.iter().map(|item| {
-                format!(
-                    "dry-run: {} -> {} {} (batch {})",
-                    item.source_path.display(),
-                    item.target_peer_kind,
-                    item.target_peer_id,
-                    item.batch
-                )
-            });
-            let planned = summary
-                .would_remove_files
-                .iter()
-                .map(|p| format!("dry-run: would remove {}", p.display()));
-            for line in uploads.chain(planned) {
-                write_stdout_line(&tdl_core::text::sanitize_single_line(&line))?;
-            }
-            write_stdout_line(&format!(
-                "dry-run: {} to upload, {} already uploaded{}",
-                items.len(),
-                summary.skipped_idempotent,
-                if remove {
-                    "; source removal requested"
-                } else {
-                    ""
-                }
-            ))?;
+    if let Some(plan) = &summary.plan {
+        write_json(&output, plan)?;
+    } else if output.json || output.jsonl {
+        write_json(&output, &summary.listing(&items, remove, restart))?;
+    } else {
+        for item in &items {
+            write_stdout_line(&tdl_core::text::sanitize_single_line(&format!(
+                "dry-run: {} -> {} {} (batch {})",
+                item.source_path.display(),
+                item.target_peer_kind,
+                item.target_peer_id,
+                item.batch
+            )))?;
         }
+        for path in &summary.would_remove_files {
+            write_stdout_line(&tdl_core::text::sanitize_single_line(&format!(
+                "dry-run: would remove {}",
+                path.display()
+            )))?;
+        }
+        write_stdout_line(&format!(
+            "dry-run: {} to upload, {} already uploaded{}",
+            items.len(),
+            summary.skipped_idempotent,
+            if remove {
+                "; source removal requested"
+            } else {
+                ""
+            }
+        ))?;
     }
     Ok(CliExit::Ok)
 }

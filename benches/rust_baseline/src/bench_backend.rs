@@ -227,7 +227,6 @@ pub fn make_synthetic_messages(n: usize) -> Vec<MessageSummary> {
             grouped_id: None,
             date: 1_704_110_400 + i as i32,
             text: format!("Synthetic message payload #{}", i + 1),
-            geo_id: None,
             media: Some(MediaSummary {
                 file_name: Some(format!("media_{:04}{ext}", i + 1)),
                 mime_type: Some("video/mp4".to_string()),

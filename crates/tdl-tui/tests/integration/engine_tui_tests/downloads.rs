@@ -164,7 +164,7 @@ async fn worker_chats_lazy_load_download_and_pause_resume_lifecycle() {
 
 struct StalledDownload {
     _tmp: tempfile::TempDir,
-    engine: Arc<EngineHandle>,
+    storage: StorageHandle,
     worker: tdl_tui::WorkerHandle,
     app: TuiApp,
     cancel: CancelToken,
@@ -172,7 +172,7 @@ struct StalledDownload {
 
 impl StalledDownload {
     async fn start(cluster: &MockTelegramCluster, file_id: i64, name: &str, seed: u8) -> Self {
-        let (tmp, engine, _, worker, app, cancel) = start_media_download(
+        let (tmp, _, storage, worker, app, cancel) = start_media_download(
             cluster,
             file_id,
             MockTelegramCluster::deterministic_bytes(4 * 1024 * 1024, seed),
@@ -182,7 +182,7 @@ impl StalledDownload {
         .await;
         Self {
             _tmp: tmp,
-            engine,
+            storage,
             worker,
             app,
             cancel,
@@ -195,8 +195,7 @@ impl StalledDownload {
         tokio::time::timeout(Duration::from_secs(8), async {
             loop {
                 let mut tasks = self
-                    .engine
-                    .storage()
+                    .storage
                     .list_tasks(None, None)
                     .await
                     .expect("list tasks");
@@ -268,114 +267,6 @@ async fn canceling_a_running_download_discards_its_part_file() {
     dl.cancel_and_check(id, &part).await;
 }
 
-#[cfg(unix)]
-#[tokio::test]
-async fn published_download_warns_when_sync_is_pending() {
-    use std::os::unix::fs::{FileExt as _, PermissionsExt as _};
-
-    let cluster = MockTelegramCluster::start().await;
-    for resume in [false, true] {
-        let mut dl = StalledDownload::start(&cluster, 9010, "sync.bin", 0xCF).await;
-        let (id, part) = dl.running_part().await;
-        if resume {
-            let tx = dl.worker.cmd_tx.clone();
-            tx.send(UiCommand::PauseTask(id)).await.expect("pause");
-            let paused = dl.wait_for_state(TransferState::Paused).await;
-            tx.send(UiCommand::ResumeTask(id)).await.expect("resume");
-            // The part already exists. Wait for the resumed writer to reopen it.
-            wait_for_app(&mut dl.app, &mut dl.worker, |app| {
-                app.filtered_active_transfers()
-                    .iter()
-                    .any(|s| s.task_id == id && s.bytes_done > paused.bitmap.completed_bytes())
-            })
-            .await;
-        }
-        let dir = part.parent().expect("download directory");
-        let permissions = dir.metadata().expect("directory").permissions();
-        let staged = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&part)
-            .expect("open part");
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o300)).expect("deny sync");
-        let can_sync = std::fs::File::open(dir).is_ok();
-        if can_sync {
-            eprintln!(
-                "Skipping pending sync assertions because this user can read a 0300 directory"
-            );
-        } else {
-            // Corrupt an already written range to interrupt file-only verification.
-            wait_for_app(&mut dl.app, &mut dl.worker, |_| {
-                let mut byte = [0];
-                staged.read_exact_at(&mut byte, 0).is_ok() && byte[0] == 0xCF
-            })
-            .await;
-            staged.write_all_at(&[0], 0).expect("change first byte");
-            wait_for_app(&mut dl.app, &mut dl.worker, |app| {
-                app.status
-                    .as_ref()
-                    .is_some_and(|s| s.is_error && s.message.contains("sync pending"))
-            })
-            .await;
-            assert!(dir.join("sync.bin").is_file());
-            assert_eq!(dl.wait_for_state(TransferState::Paused).await.id, id);
-            staged.write_all_at(&[0xCF], 0).expect("repair first byte");
-        }
-        std::fs::set_permissions(dir, permissions).expect("restore permissions");
-        if !can_sync {
-            cluster.clear_audit_log().await;
-            let path = dir.join("sync.bin");
-            if resume {
-                // A file of the same length must still pass the stored chunk checks.
-                let mut bytes = std::fs::read(&path).expect("saved download");
-                bytes[2 * 1024 * 1024] ^= 1;
-                std::fs::write(&path, &bytes).expect("change middle chunk");
-                dl.worker
-                    .cmd_tx
-                    .send(UiCommand::ResumeTask(id))
-                    .await
-                    .expect("resume");
-                wait_for_app(&mut dl.app, &mut dl.worker, |app| {
-                    app.status
-                        .as_ref()
-                        .is_some_and(|s| s.message.contains("overwrite is disabled"))
-                })
-                .await;
-                assert_eq!(std::fs::read(&path).expect("preserved file"), bytes);
-                bytes[2 * 1024 * 1024] ^= 1;
-                std::fs::write(&path, bytes).expect("repair file");
-            }
-            dl.worker
-                .cmd_tx
-                .send(UiCommand::ResumeTask(id))
-                .await
-                .expect("retry publication");
-            wait_for_app(&mut dl.app, &mut dl.worker, |app| {
-                app.status
-                    .as_ref()
-                    .is_some_and(|s| s.message.starts_with("Downloaded "))
-            })
-            .await;
-            let snapshot = dl.engine.snapshot().await;
-            assert!(
-                snapshot
-                    .tasks
-                    .iter()
-                    .any(|task| { task.task_id == id && task.state == TransferState::Completed })
-            );
-            assert_eq!(dl.wait_for_state(TransferState::Completed).await.id, id);
-            assert!(
-                cluster
-                    .audit_log()
-                    .await
-                    .iter()
-                    .all(|entry| entry.rpc_name != "upload.getFile")
-            );
-        }
-        dl.stop().await;
-    }
-}
-
 #[tokio::test]
 async fn pausing_a_running_download_reports_paused_not_failed() {
     let cluster = MockTelegramCluster::start().await;
@@ -412,8 +303,7 @@ async fn worker_exit_during_stalled_download_persists_paused_not_running() {
     dl.stop().await;
 
     let task = dl
-        .engine
-        .storage()
+        .storage
         .get_task(id)
         .await
         .expect("get task")

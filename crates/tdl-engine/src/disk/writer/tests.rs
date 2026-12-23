@@ -1,6 +1,5 @@
 use super::*;
 use crate::disk::resolve_download_paths;
-use std::path::Path;
 use tdl_core::TransferId;
 
 #[test]
@@ -28,17 +27,14 @@ fn final_stream_header_distinguishes_empty_input_from_a_short_read() {
     );
 }
 
-fn stalled_writer() -> (
-    BoundedDiskWriter,
-    oneshot::Receiver<DiskCmd>,
-    std::sync::mpsc::Sender<()>,
-) {
+#[tokio::test]
+async fn finalize_waits_for_writer_exit_even_when_the_reply_is_lost() {
     let (tx, mut rx) = mpsc::channel(1);
-    let (sent, command) = oneshot::channel();
+    let (dropped, reply_lost) = oneshot::channel();
     let (release, wait) = std::sync::mpsc::channel();
     let join = std::thread::spawn(move || {
-        let request = rx.blocking_recv().expect("finalize request");
-        assert!(sent.send(request).is_ok());
+        drop(rx.blocking_recv().expect("finalize request"));
+        dropped.send(()).expect("notify test");
         wait.recv_timeout(Duration::from_secs(5))
             .expect("release writer");
     });
@@ -48,14 +44,8 @@ fn stalled_writer() -> (
         bytes_sem: Arc::new(Semaphore::new(1)),
         max_buffered_bytes: 1,
     };
-    (writer, command, release)
-}
-
-#[tokio::test]
-async fn finalize_waits_for_writer_exit_even_when_the_reply_is_lost() {
-    let (writer, command, release) = stalled_writer();
     let mut finalize = tokio::spawn(writer.finalize(false, None));
-    drop(command.await.expect("writer took request"));
+    reply_lost.await.expect("writer took request");
     assert!(
         tokio::time::timeout(Duration::from_millis(20), &mut finalize)
             .await
@@ -66,55 +56,6 @@ async fn finalize_waits_for_writer_exit_even_when_the_reply_is_lost() {
         finalize.await.expect("finalize"),
         Err(EngineError::Io(_))
     ));
-}
-
-#[tokio::test]
-async fn cancellation_keeps_the_published_path_during_directory_sync() {
-    let (writer, command, release) = stalled_writer();
-    let cancel = CancelToken::new();
-    let mut finalize = tokio::spawn(writer.finalize_to(false, None, None, Some(cancel.clone())));
-    let DiskCmd::Finalize {
-        reply,
-        synced: _pending,
-        ..
-    } = command.await.expect("writer took request")
-    else {
-        panic!("expected finalize");
-    };
-    let path = PathBuf::from("published.bin");
-    reply.send(Ok(path.clone())).expect("publish");
-    assert!(
-        tokio::time::timeout(Duration::from_millis(20), &mut finalize)
-            .await
-            .is_err()
-    );
-    cancel.cancel();
-    let result = tokio::time::timeout(Duration::from_secs(1), finalize).await;
-    release.send(()).expect("release");
-    let (published, sync) = result
-        .expect("interrupted")
-        .expect("finalize")
-        .expect("published");
-    assert_eq!(published, path);
-    assert!(sync.is_none());
-}
-
-#[tokio::test]
-async fn finalize_keeps_the_published_path_on_sync_failure() {
-    let (writer, command, release) = stalled_writer();
-    let finalize = tokio::spawn(writer.finalize(false, None));
-    let DiskCmd::Finalize { reply, synced, .. } = command.await.expect("writer took request")
-    else {
-        panic!("expected finalize");
-    };
-    let error = std::io::Error::other("directory sync failed");
-    reply.send(Ok("published.bin".into())).expect("publish");
-    synced.send(Err(error.into())).expect("sync");
-    release.send(()).expect("release");
-    assert_eq!(
-        finalize.await.expect("finalize"),
-        Ok("published.bin".into())
-    );
 }
 
 #[tokio::test]
@@ -215,22 +156,6 @@ async fn finalize_refuses_a_replaced_staging_file() {
     ));
     assert!(!paths.final_path.as_path().exists());
     assert_eq!(std::fs::read(part).expect("replacement"), [4; 4096]);
-}
-
-#[test]
-fn fresh_publication_requires_the_synced_file_at_the_final_name() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let paths = resolve_download_paths(dir.path(), Path::new("out.bin"), TransferId::new(), false)
-        .expect("paths");
-    let file = File::create(paths.part_path.as_path()).expect("staging file");
-    let saved = finalize_file(&file, &paths, 0, false, None, None).expect("publish");
-    let published = paths.final_path.as_path();
-    std::fs::rename(published, dir.path().join("elsewhere")).expect("move");
-    std::fs::write(published, []).expect("same length replacement");
-    assert!(matches!(
-        paths.sync_published(file, saved, 0),
-        Err(PublicationError::Verification(EngineError::UnsafePath(_)))
-    ));
 }
 
 #[tokio::test]

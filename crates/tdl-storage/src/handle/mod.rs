@@ -1,7 +1,7 @@
 mod transfers;
 
+use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -460,46 +460,15 @@ impl StorageHandle {
             .await
     }
 
-    /// Read a key and its optional alias from the same snapshot, with their update times.
-    pub async fn get_app_metadata_pair(
-        &self,
-        key: &str,
-        alias: Option<&str>,
-    ) -> Result<[Option<(String, i64)>; 2], StorageError> {
-        let keys = (key.to_owned(), alias.map(str::to_owned));
-        self.inner.read_pool.query(move |conn| {
-            let mut stmt = conn.prepare_cached(
-                "SELECT key != ?1, value_json, updated_at_ms FROM app_metadata WHERE key IN (?1, ?2)"
-            )?;
-            let mut rows = stmt.query(keys)?;
-            let mut values = [None, None];
-            while let Some(row) = rows.next()? {
-                let alias: bool = row.get(0)?;
-                values[usize::from(alias)] = Some((row.get(1)?, row.get(2)?));
-            }
-            Ok(values)
-        }).await
-    }
-
     /// Loads all metadata entries whose keys start with `prefix`.
     pub async fn list_app_metadata_prefix(
         &self,
         prefix: &str,
     ) -> Result<Vec<(String, String)>, StorageError> {
-        self.filter_app_metadata_prefix(prefix, |key, raw| Some((key, raw)))
-            .await
-    }
-
-    /// Select metadata in key order without buffering unrelated values in memory.
-    pub async fn filter_app_metadata_prefix<T: Send + 'static>(
-        &self,
-        prefix: &str,
-        select: impl FnMut(String, String) -> Option<T> + Send + 'static,
-    ) -> Result<Vec<T>, StorageError> {
         let prefix = prefix.to_string();
         self.inner
             .read_pool
-            .query(move |conn| query_app_metadata_prefix(conn, &prefix, select))
+            .query(move |conn| query_app_metadata_prefix(conn, &prefix))
             .await
     }
 
@@ -549,17 +518,7 @@ impl StorageHandle {
 
     /// Reconciles active/interrupted tasks and `.part` staging files against SQLite bitmaps on startup.
     pub async fn reconcile_on_startup(&self, now_ms: i64) -> Result<ReconcileReport, StorageError> {
-        self.reconcile_with_reservations(now_ms, &HashSet::new())
-            .await
-    }
-
-    /// Leave publication checks for the reserved downloads to their plan's workers.
-    pub async fn reconcile_with_reservations(
-        &self,
-        now_ms: i64,
-        reserved: &HashSet<TransferId>,
-    ) -> Result<ReconcileReport, StorageError> {
-        reconcile_storage(self, now_ms, reserved).await
+        reconcile_storage(self, now_ms).await
     }
 
     /// Release one owner's handle and drain storage only if no other owner

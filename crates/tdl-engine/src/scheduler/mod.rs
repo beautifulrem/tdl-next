@@ -67,10 +67,6 @@ pub struct KernelDownloadResult {
     pub total_bytes: u64,
     pub resumed_bytes: u64,
     pub mtime: Option<i32>,
-    /// The path is visible but sync failed or was interrupted.
-    pub sync_error: Option<Box<EngineError>>,
-    /// An ordinary download verified and synced the file despite a directory sync failure.
-    pub file_only_sync: bool,
 }
 
 /// Kernel chunked upload execution request.
@@ -100,7 +96,6 @@ pub struct UploadedFileHandle {
 pub(super) struct FinalizedDownload {
     pub(super) result: KernelDownloadResult,
     pub(super) final_progress: TaskProgressSnapshot,
-    pub(super) pending_sync: Option<std::fs::File>,
 }
 
 /// A fully transferred `.part` file not yet published to its destination, so `--rewrite-ext`

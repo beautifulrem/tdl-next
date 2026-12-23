@@ -277,7 +277,6 @@ fn seed_chats(app: &mut TuiApp) {
                 grouped_id: None,
                 date: 1_700_000_100,
                 text: "media".to_string(),
-                geo_id: None,
                 media: Some(MediaSummary {
                     file_name: Some("中文媒體_テスト.bin".to_string()),
                     mime_type: Some("application/octet-stream".to_string()),

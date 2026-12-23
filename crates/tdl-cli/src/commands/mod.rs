@@ -20,7 +20,7 @@ use std::sync::atomic::AtomicI32;
 use tdl_core::AppConfig;
 use tdl_engine::{CancelToken, EngineError, EngineHandle};
 
-use crate::cancel::{OnCancel, finish_command, report_transfer, spawn_cancel_watcher};
+use crate::cancel::{OnCancel, finish_command, spawn_cancel_watcher};
 use crate::cli::{AccountArgs, AccountCommands, Cli, Commands};
 use crate::config::{
     BootstrapPreset, bootstrap, build_app_config, build_app_config_with, storage_path_warning,
@@ -101,54 +101,79 @@ pub(crate) async fn run_with_inline_progress<F, Fut, T>(
     output: OutputConfig,
     sig_num: Arc<AtomicI32>,
     progress_jsonl: bool,
-    checked: bool,
     op: F,
-    report: impl FnOnce(T, bool) -> Result<CliExit, CliError> + Send + 'static,
-) -> Result<CliExit, CliError>
+) -> Result<T, CliError>
 where
     F: FnOnce(EngineHandle, AppConfig, CancelToken) -> Fut,
-    Fut: Future<Output = Result<(T, Option<EngineError>), EngineError>>,
-    T: Send + 'static,
+    Fut: Future<Output = Result<T, EngineError>>,
 {
-    // Keep watching for signals until the final receipt has been flushed.
-    let cancel = CancelToken::new();
-    let (sig, _guard) = spawn_cancel_watcher(cancel.clone(), sig_num);
-    // Reconciliation can reset interrupted tasks before a failed preflight.
-    let preset = if checked {
-        BootstrapPreset::Preview
-    } else {
-        BootstrapPreset::Transfer
-    };
-    let boot = bootstrap(app, preset, &cancel, &sig).await?;
-    let progress = InlineProgressTask::spawn(
-        boot.engine.clone(),
-        output,
-        InlineRenderOptions {
-            color: output.color_stderr(),
-            debug: boot.app.debug,
-            disable_progress_ps: boot.app.disable_progress_ps,
+    run_session(
+        app,
+        BootstrapPreset::Transfer,
+        sig_num,
+        |engine, boot_app, cancel, sig| async move {
+            let progress = InlineProgressTask::spawn(
+                engine.clone(),
+                output,
+                InlineRenderOptions {
+                    color: output.color_stderr(),
+                    debug: boot_app.debug,
+                    disable_progress_ps: boot_app.disable_progress_ps,
+                },
+                progress_jsonl,
+            );
+            let res = OnCancel::Drain
+                .run(&cancel, &sig, op(engine, boot_app, cancel.clone()))
+                .await;
+            progress.finish().await;
+            res
         },
+    )
+    .await
+}
+
+/// Runs a transfer and reports its summary. A checked run that stops early returns its error
+/// next to the summary, so that the receipt is printed before the command fails.
+pub(crate) async fn run_transfer<F, Fut, T>(
+    app: AppConfig,
+    output: OutputConfig,
+    sig_num: Arc<AtomicI32>,
+    progress_jsonl: bool,
+    checked: bool,
+    op: F,
+    report: impl FnOnce(T, bool) -> Result<CliExit, CliError>,
+) -> Result<CliExit, CliError>
+where
+    F: FnOnce(EngineHandle, CancelToken) -> Fut,
+    Fut: Future<Output = Result<(T, Option<EngineError>), EngineError>>,
+{
+    // A signal replaces the result of the session, so keep the summary outside it.
+    let mut finished = None;
+    let slot = &mut finished;
+    let status = run_with_inline_progress(
+        app,
+        output,
+        sig_num,
         progress_jsonl,
-    );
-    // Preserve a completed transfer across cancellation drain and shutdown.
-    let mut completed = None;
-    let work = op(boot.engine.clone(), boot.app.clone(), cancel.clone());
-    let res = OnCancel::Drain
-        .run(&cancel, &sig, async {
-            completed = Some(work.await?);
+        |engine, _, cancel| async move {
+            *slot = Some(op(engine, cancel).await?);
             Ok(())
-        })
-        .await;
-    progress.finish(&cancel).await;
-    let status = finish_command(boot.shutdown(), &cancel, &sig, res).await;
-    let Some(completed) = completed else {
-        return Err(status.expect_err("transfer stopped without a summary"));
-    };
-    if !checked && !progress_jsonl && completed.1.is_none() {
-        status?;
-        return report(completed.0, false);
+        },
+    )
+    .await;
+    match finished {
+        Some((summary, error)) if checked => {
+            let printed = report(summary, error.is_some());
+            if let Some(err) = error.filter(|err| !err.is_canceled() || status.is_ok()) {
+                return Err(err.into());
+            }
+            status.and(printed)
+        }
+        Some((summary, _)) => status.and_then(|()| report(summary, false)),
+        None => Err(status
+            .err()
+            .unwrap_or_else(|| CliError::General("the transfer ended without a summary".into()))),
     }
-    report_transfer(status, completed, &cancel, &sig, report).await
 }
 
 /// Top-level async dispatcher for parsed `Cli` commands. A command that may end with an
@@ -279,11 +304,12 @@ fn prepare_output(
                 command: AccountCommands::Ls(_)
             })
     );
-    if fullscreen || app.debug || skips_telegram_connect || progress_jsonl {
-        return Ok(None);
-    }
-    Ok(ConnectIndicator::spawn(
-        output,
-        crate::connecting::route_label(proxy, detected.as_ref()),
-    ))
+    Ok(
+        (!(fullscreen || app.debug || skips_telegram_connect || progress_jsonl)).then(|| {
+            ConnectIndicator::spawn(
+                output,
+                crate::connecting::route_label(proxy, detected.as_ref()),
+            )
+        }),
+    )
 }

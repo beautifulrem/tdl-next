@@ -252,11 +252,6 @@ pub fn verify_strict_db_files(db_path: &Path) -> Result<(), StorageError> {
     Ok(())
 }
 
-#[cfg(unix)]
-pub(crate) fn same_inode(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
-    (a.dev(), a.ino()) == (b.dev(), b.ino())
-}
-
 /// Opens `path` for reading and verifies the opened descriptor is a regular non-symlink file.
 pub fn open_regular_file_nofollow(path: &Path) -> Result<(File, std::fs::Metadata), StorageError> {
     let meta = symlink_metadata_stable(path)?;
@@ -331,7 +326,7 @@ fn open_regular_file_with(
         ));
     }
     #[cfg(unix)]
-    if !same_inode(lstat_meta, &fd_meta) {
+    if (lstat_meta.dev(), lstat_meta.ino()) != (fd_meta.dev(), fd_meta.ino()) {
         return Err(std::io::Error::new(
             ErrorKind::InvalidInput,
             format!(
@@ -562,105 +557,15 @@ fn write_and_persist_atomic(
         tmp.persist(target)
             .map_err(|e| StorageError::Io(e.error.to_string()))?;
     }
-    let _ = sync_publication(target);
+    sync_dir(parent);
     Ok(true)
 }
 
-/// Flush the parent directory where supported. The file itself is synced
-/// before the rename, while the writer still owns its writable handle.
-pub fn sync_publication(path: &Path) -> std::io::Result<()> {
-    sync_directory(parent_dir_or_dot(path).map_err(std::io::Error::other)?)
-}
-
-/// Directory operations for which automatic recovery can use a file sync.
-pub fn directory_sync_unavailable(error: &std::io::Error) -> bool {
-    matches!(
-        error.kind(),
-        ErrorKind::PermissionDenied | ErrorKind::InvalidInput | ErrorKind::Unsupported
-    )
-}
-
-/// Flush entries in this directory. This is a no-op on Windows, where
-/// the writer flushes the file but cannot guarantee directory durability.
-pub fn sync_directory(parent: &Path) -> std::io::Result<()> {
-    if cfg!(windows) {
-        // Reopening a published file for writing cannot flush its parent
-        // directory and may fail once a reader has opened the new name.
-        return Ok(());
+/// Best-effort directory `fsync` for rename durability.
+pub(crate) fn sync_dir(dir: &Path) {
+    if let Ok(d) = File::open(dir) {
+        let _ = d.sync_all();
     }
-    // Require a directory even if the parent was just replaced.
-    File::open(parent.join("."))?.sync_all()
-}
-
-/// Retry only the parent directory, never the entire filesystem.
-pub(crate) fn sync_recovered_publication(path: &Path) -> std::io::Result<()> {
-    let parent = parent_dir_or_dot(path).map_err(std::io::Error::other)?;
-    let result = sync_directory(parent);
-    #[cfg(target_os = "macos")]
-    if result
-        .as_ref()
-        .is_err_and(|e| e.kind() == ErrorKind::PermissionDenied)
-    {
-        return OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_SEARCH)
-            .open(parent)?
-            .sync_all();
-    }
-    result
-}
-
-/// Remove only the extra staging name of a published hard link.
-/// The caller flushes the parent with the rest of the publication.
-pub fn unlink_staging_alias(
-    safe: &tdl_core::SafePath,
-    dest: &Path,
-    expected: &std::fs::Metadata,
-) -> Result<bool, StorageError> {
-    let current = symlink_metadata_stable(dest)?;
-    #[cfg(unix)]
-    if current.nlink() >= 2 && same_inode(&current, expected) {
-        return Ok(safe.remove_existing_file_if_same(&current)?);
-    }
-    #[cfg(windows)]
-    {
-        let (file, _) = open_regular_file_verified(safe.as_path(), expected)?;
-        if current.is_file()
-            && same_file::Handle::from_file(file.try_clone()?)?
-                == same_file::Handle::from_path(dest)?
-        {
-            remove_windows_file(&file)?;
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// Remove the Windows directory entry identified by the open file handle.
-#[cfg(windows)]
-pub fn remove_windows_file(file: &std::fs::File) -> std::io::Result<()> {
-    use std::os::windows::io::AsHandle as _;
-    use winx::file::{AccessMode, Flags, ShareMode, reopen_file};
-
-    let reopen = |access, flags| reopen_file(file.as_handle(), access, ShareMode::all(), flags);
-    let delete = || reopen(AccessMode::DELETE, Flags::FILE_FLAG_DELETE_ON_CLOSE);
-    let original = file.metadata()?.permissions();
-    if !original.readonly() {
-        return delete().map(drop);
-    }
-    // Both names share the attribute. Restore it on the same file before
-    // closing the deletion handle, including when the delete request failed.
-    let attrs = reopen(AccessMode::FILE_WRITE_ATTRIBUTES, Flags::empty())?;
-    let mut writable = original.clone();
-    #[expect(
-        clippy::permissions_set_readonly_false,
-        reason = "Windows requires clearing the read-only attribute before deletion"
-    )]
-    writable.set_readonly(false);
-    attrs.set_permissions(writable)?;
-    let deletion = delete();
-    attrs.set_permissions(original)?;
-    deletion.map(drop)
 }
 
 #[cfg(all(test, windows))]

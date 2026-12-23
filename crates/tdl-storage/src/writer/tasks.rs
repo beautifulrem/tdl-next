@@ -4,8 +4,8 @@ use tdl_core::{MediaDescriptor, Namespace, TransferId, TransferKind, TransferSta
 use super::{SeqGuard, WriterConfig, require_one_row};
 use crate::error::StorageError;
 use crate::models::{TaskClaimOutcome, TaskClaimPrecondition, TaskClaimSpec, u64_to_i64};
-use crate::path_codec::{CHECKED_STAGING, encode_path};
-use crate::queries::{load_task_row, query_app_metadata};
+use crate::path_codec::encode_path;
+use crate::queries::load_task_row;
 
 pub(super) fn task_exists(conn: &Connection, id: TransferId) -> Result<bool, StorageError> {
     Ok(conn
@@ -47,7 +47,6 @@ fn upsert_task_and_bitmap_in_tx(
     tx: &Connection,
     task: &TransferTask,
     part_header_crc32: Option<u32>,
-    checked: bool,
 ) -> Result<(), StorageError> {
     let media_json = task
         .media
@@ -56,7 +55,6 @@ fn upsert_task_and_bitmap_in_tx(
         .transpose()
         .map_err(|e| StorageError::Sqlite(format!("serialize media_json: {e}")))?;
     let dest_str = task.destination.as_ref().map(|p| encode_path(p));
-    let staging_prefix = if checked { CHECKED_STAGING } else { "" };
     let staging_str = task.staging_path.as_ref().map(|p| encode_path(p));
     let total_size_i64 = u64_to_i64(task.bitmap.total_size(), "total_size")?;
     let completed_i64 = u64_to_i64(task.bitmap.completed_bytes(), "completed_bytes")?;
@@ -79,7 +77,7 @@ fn upsert_task_and_bitmap_in_tx(
                  id, namespace, kind, state, total_size, media_json,
                  destination, staging_path, created_at_ms, updated_at_ms, rate_limit_until_ms,
                  attempt, last_error
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8 || ?9, ?10, ?11, ?12, ?13, ?14)
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(id) DO UPDATE SET
                  namespace = excluded.namespace,
                  kind = excluded.kind,
@@ -101,7 +99,6 @@ fn upsert_task_and_bitmap_in_tx(
             total_size_i64,
             media_json,
             dest_str,
-            staging_prefix,
             staging_str,
             task.created_at_ms,
             task.updated_at_ms,
@@ -151,17 +148,10 @@ pub(crate) fn upsert_task_tx(
     conn: &mut Connection,
     task: &TransferTask,
     part_header_crc32: Option<u32>,
-    checks: &[crate::chunk_checks::ChunkCheck],
     cfg: &WriterConfig,
 ) -> Result<(), StorageError> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    // Stream finalization rewrites the whole task with a decoded staging path.
-    let checked = task.kind == TransferKind::Download
-        && task.staging_path.is_some()
-        && query_app_metadata(&tx, &TaskClaimSpec::download_policy_key(task.id))?.as_deref()
-            == Some(TaskClaimSpec::CHECKED_DOWNLOAD);
-    upsert_task_and_bitmap_in_tx(&tx, task, part_header_crc32, checked)?;
-    crate::chunk_checks::save(&tx, task.id, checks, task.updated_at_ms)?;
+    upsert_task_and_bitmap_in_tx(&tx, task, part_header_crc32)?;
 
     commit_task(tx, cfg, Some(task.id))
 }
@@ -220,25 +210,6 @@ fn finish_run_duration(
     Ok(end.saturating_sub(start).max(0))
 }
 
-fn guard_download_claim(
-    tx: &Connection,
-    key: &str,
-    policy: Option<&str>,
-    restart: bool,
-) -> Result<bool, StorageError> {
-    let required = TaskClaimSpec::CHECKED_DOWNLOAD;
-    let checked = policy == Some(required);
-    // Only a fresh preflight or an explicit restart can lift the guard. The
-    // replacement policy is saved below in the same transaction as the claim.
-    if checked || restart {
-        tx.execute(
-            "DELETE FROM app_metadata WHERE key = ?1 AND value_json = ?2",
-            params![key, required],
-        )?;
-    }
-    Ok(checked)
-}
-
 /// Atomically validates ownership/active/terminal preconditions, transitions `spec.task` into
 /// [`TransferState::Running`], upserts `tasks` + `chunk_bitmaps` (and any `metadata_update`),
 /// and commits inside a single `BEGIN IMMEDIATE` transaction so concurrent processes cannot
@@ -281,22 +252,21 @@ pub(crate) fn claim_task_running_tx(
     }
     claimed.transition_to(TransferState::Running, spec.now_ms)?;
     claimed.last_error = None;
-    let checked = if let (TransferKind::Download, Some((key, policy))) =
-        (claimed.kind, &spec.metadata_update)
-    {
-        guard_download_claim(&tx, key, policy.as_deref(), spec.restart)?
-    } else {
-        false
-    };
-    upsert_task_and_bitmap_in_tx(&tx, &claimed, spec.part_header_crc32, checked)?;
+    upsert_task_and_bitmap_in_tx(&tx, &claimed, spec.part_header_crc32)?;
     record_run_start(&tx, claimed.id, spec.now_ms)?;
 
-    match spec.metadata_update {
-        Some((key, Some(value))) => {
-            super::session::upsert_app_metadata_in_tx(&tx, &key, &value, spec.now_ms)?;
+    if let Some((key, val_opt)) = spec.metadata_update {
+        match val_opt {
+            Some(val) => {
+                tx.prepare_cached(super::APP_METADATA_UPSERT_SQL)?
+                    .execute(params![key, val, spec.now_ms])
+                    .and_then(require_one_row)?;
+            }
+            None => {
+                tx.prepare_cached("DELETE FROM app_metadata WHERE key = ?1;")?
+                    .execute(params![key])?;
+            }
         }
-        Some((key, None)) => super::delete_app_metadata_tx(&tx, &key)?,
-        None => {}
     }
 
     commit_task(tx, cfg, Some(claimed.id))?;
@@ -317,8 +287,6 @@ pub(crate) fn transition_task(
 ) -> Result<TransferTask, StorageError> {
     let previous = task.state;
     let previous_update_ms = task.updated_at_ms;
-    // Validate intermediate hops in memory. Reconciliation of an already
-    // published file writes Completed directly, without a new Running claim.
     for &hop in via.iter().chain([&next]) {
         task.transition_to(hop, now_ms)?;
     }
@@ -342,12 +310,6 @@ pub(crate) fn transition_task(
         task.last_error = None;
     }
 
-    // Release the plan guard in this transaction before completing or canceling.
-    // A failed transition rolls the deletion back along with the task state.
-    if task.kind == TransferKind::Download && task.state.is_terminal() {
-        crate::chunk_checks::clear(tx, task.id)?;
-        super::delete_app_metadata_tx(tx, &TaskClaimSpec::download_policy_key(task.id))?;
-    }
     tx.prepare_cached(
         "UPDATE tasks
          SET state = ?1,
@@ -386,7 +348,13 @@ pub(crate) fn transition_task(
             .and_then(require_one_row)?;
     }
     if task.kind == TransferKind::Upload && task.state.is_terminal() {
-        super::delete_app_metadata_tx(tx, &format!("upload_state:{}", task.id))?;
+        tx.prepare_cached("DELETE FROM app_metadata WHERE key = ?1;")?
+            .execute(params![format!("upload_state:{}", task.id)])?;
+    }
+    if task.kind == TransferKind::Download && task.state.is_terminal() {
+        crate::chunk_checks::clear(tx, task.id)?;
+        tx.prepare_cached("DELETE FROM app_metadata WHERE key = ?1;")?
+            .execute(params![format!("download_rewrite:{}", task.id)])?;
     }
     Ok(task)
 }
@@ -421,7 +389,6 @@ pub(crate) fn reconcile_task_tx(
     task: TransferTask,
     inspection: crate::reconcile::FsInspection,
     now_ms: i64,
-    cancel: Option<&tokio_util::sync::CancellationToken>,
 ) -> Result<bool, StorageError> {
     use crate::reconcile::FsInspection;
     use TransferState::{Completed, Failed, Paused, Queued, Running};
@@ -463,19 +430,7 @@ pub(crate) fn reconcile_task_tx(
     if reset {
         reset_progress(&tx, id, u64_to_i64(total, "total_size")?, None, now_ms)?;
     }
-    // The retry may have been canceled while waiting for SQLite's writer.
-    crate::error::check_cancel(cancel)?;
     commit_task(tx, cfg, reset.then_some(id))?;
-    // A published retry can become durable here instead of in its original batch.
-    // As in the batch, a stale terminal mapping must not prevent other recovery.
-    if matches!(inspection, FsInspection::FinalizedComplete)
-        && let Err(err) = conn.execute(
-            "DELETE FROM app_metadata WHERE key GLOB 'dl_retry:*' AND value_json = ?1",
-            [id.to_string()],
-        )
-    {
-        tracing::warn!(%id, %err, "could not retire reconciled download retry");
-    }
     Ok(true)
 }
 

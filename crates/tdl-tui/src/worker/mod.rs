@@ -538,11 +538,7 @@ async fn quiesce_worker_tasks(
     } else {
         let _ = tokio::time::timeout(drain, drain_tasks).await;
     }
-    if !bg_tasks.is_empty() {
-        bg_tasks.shutdown().await;
-        // Aborting a transfer hands its final state write to the engine.
-        ctx.engine.drain_transfers(drain).await;
-    }
+    bg_tasks.shutdown().await;
     if let Err(err) = ctx.storage.flush().await
         && !ctx.tx.is_closed()
     {

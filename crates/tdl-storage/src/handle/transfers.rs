@@ -31,23 +31,10 @@ impl StorageHandle {
         task: &TransferTask,
         part_header_crc32: Option<u32>,
     ) -> Result<(), StorageError> {
-        self.upsert_task_with_checks(task, part_header_crc32, crate::StreamChecks::default())
-            .await
-    }
-
-    /// Store the observed length, completed bitmap and verified ranges atomically.
-    pub async fn upsert_task_with_checks(
-        &self,
-        task: &TransferTask,
-        part_header_crc32: Option<u32>,
-        checks: crate::StreamChecks,
-    ) -> Result<(), StorageError> {
         let _guards = self.inner.lock_task(task.id).await;
         let task = task.clone();
-        self.run_write(move |conn, cfg| {
-            upsert_task_tx(conn, &task, part_header_crc32, &checks.0, cfg)
-        })
-        .await
+        self.run_write(move |conn, cfg| upsert_task_tx(conn, &task, part_header_crc32, cfg))
+            .await
     }
 
     /// Atomically validates ownership/active/terminal rules, transitions `spec.task` to
@@ -170,15 +157,6 @@ impl StorageHandle {
         namespace: Option<&Namespace>,
     ) -> Result<Vec<TransferTask>, StorageError> {
         self.filtered_tasks(namespace, TaskFilter::Unfinished).await
-    }
-
-    /// Checked downloads with all bytes recorded, pending publication or acknowledgement.
-    pub async fn checked_publications(
-        &self,
-        namespace: &Namespace,
-    ) -> Result<Vec<TransferTask>, StorageError> {
-        self.filtered_tasks(Some(namespace), TaskFilter::CheckedPublications)
-            .await
     }
 
     async fn filtered_tasks(

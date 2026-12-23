@@ -167,18 +167,11 @@ fn describe(cmd: &Command, parent: Option<&Command>) -> Value {
         "args": args,
         "subcommands": children,
     });
-    if cmd
-        .get_arguments()
-        .any(|a| a.get_long() == Some("expect-plan"))
-    {
-        description["plan_version"] = tdl_engine::PLAN_VERSION.into();
-        description["receipt_version"] = tdl_engine::PLAN_VERSION.into();
-        // Include the schema once on direct queries, never three times in the full tree.
-        if parent.is_none() {
-            description["transfer_schema"] =
-                serde_json::from_str(include_str!("../../../../docs/transfer.schema.json"))
-                    .expect("embedded transfer schema");
-        }
+    // A query for one transfer command includes the schema. The full tree would repeat it.
+    if parent.is_none() && cmd.get_arguments().any(|a| a.get_id() == "expect_plan") {
+        description["transfer_schema"] =
+            serde_json::from_str(include_str!("../../../../docs/transfer.schema.json"))
+                .expect("embedded transfer schema");
     }
     description
 }

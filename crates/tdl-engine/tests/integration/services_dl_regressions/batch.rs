@@ -211,9 +211,6 @@ async fn stopping_a_batch_pauses_every_running_item() {
     let app = AppConfig {
         limit: 4,
         threads: 1,
-        // At 100 ms per chunk even the first file needs 25.6 s, longer
-        // than the deadline for observing all four workers below.
-        part_size: 16 * 1024,
         ..AppConfig::default()
     };
     let (tmp, engine, backend) = setup_engine(&cluster, app).await;
@@ -239,22 +236,19 @@ async fn stopping_a_batch_pauses_every_running_item() {
             )
             .await
         });
-        let mut ids = HashSet::new();
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while ids.len() < 4 {
-                if let EngineEvent::TransferProgress(p) = rx.recv().await.expect("event") {
-                    assert!(p.bytes_done < p.total_bytes);
-                    ids.insert(p.task_id);
-                }
+        let mut ids = Vec::new();
+        let mut seen = HashSet::new();
+        while ids.len() < 4 {
+            if let EngineEvent::TransferProgress(p) = rx.recv().await.expect("event")
+                && seen.insert(p.task_id)
+            {
+                ids.push(p.task_id);
             }
-        })
-        .await
-        .expect("all four downloads made progress");
+        }
 
         // Every item is mid-transfer here.
         if pause_one {
-            let id = *ids.iter().next().expect("running task");
-            engine.pause_task(id).await.expect("pause one item");
+            engine.pause_task(ids[0]).await.expect("pause one item");
         } else {
             caller.cancel();
         }

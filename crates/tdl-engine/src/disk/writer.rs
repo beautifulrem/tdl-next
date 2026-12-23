@@ -1,18 +1,15 @@
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use bytes::Bytes;
-use tdl_core::{ByteRange, ChunkBitmap, DisplacedFile};
+use tdl_core::{ByteRange, ChunkBitmap};
 use tdl_storage::compute_part_header_crc32;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
-use super::{
-    PublicationError, RewriteTarget, StagingPaths, ensure_regular_staging_file,
-    verify_download_file,
-};
+use super::{RewriteTarget, StagingPaths};
 use crate::CancelToken;
 use crate::config::DiskIoConfig;
 use crate::error::EngineError;
@@ -34,7 +31,6 @@ enum DiskCmd {
         mtime_unix: Option<i32>,
         target: Option<Box<RewriteTarget>>,
         cancel: Option<CancelToken>,
-        synced: oneshot::Sender<Result<(), PublicationError>>,
         reply: oneshot::Sender<Result<PathBuf, EngineError>>,
     },
 }
@@ -294,66 +290,35 @@ impl BoundedDiskWriter {
     }
 
     /// Finalizes the `.part` file (`fsync`, `mtime`, TOCTOU `reverify`, atomic `rename`).
-    /// Once renamed, return the published path even if the directory sync fails.
     pub async fn finalize(
         self,
         overwrite: bool,
         mtime_unix: Option<i32>,
     ) -> Result<PathBuf, EngineError> {
-        let (path, sync) = self.finalize_to(overwrite, mtime_unix, None, None).await?;
-        if let Some(Err(err)) = sync {
-            if let PublicationError::Verification(error) = err {
-                return Err(error);
-            }
-            tracing::warn!(%err, path = %path.display(), "could not sync published file");
-        }
-        Ok(path)
+        self.finalize_to(overwrite, mtime_unix, None, None).await
     }
 
     /// Like [`Self::finalize`], but publishes the staged bytes under a reserved `target`
     /// (`--rewrite-ext`): the destination is re-verified and the rename is atomic, while the
     /// target's reservation guards stay held inside the actor until the rename completes.
-    /// Once published, keep the path and the original sync result. Only a
-    /// cancellation that interrupts the wait leaves that result unknown.
     pub(crate) async fn finalize_to(
         self,
         overwrite: bool,
         mtime_unix: Option<i32>,
         target: Option<Box<RewriteTarget>>,
         cancel: Option<CancelToken>,
-    ) -> Result<(PathBuf, Option<Result<(), PublicationError>>), EngineError> {
-        let (synced, rx) = oneshot::channel();
+    ) -> Result<PathBuf, EngineError> {
         let result = self
             .request(|reply| DiskCmd::Finalize {
                 overwrite,
                 mtime_unix,
                 target,
-                cancel: cancel.clone(),
-                synced,
+                cancel,
                 reply,
             })
             .await;
-        // A failed or lost reply still requires a full close.
-        if result.is_err() || cancel.is_none() {
-            self.close().await;
-        }
-        let path = result?;
-        let sync = async {
-            rx.await.unwrap_or_else(|_| {
-                Err(std::io::Error::other("disk writer dropped sync result").into())
-            })
-        };
-        // Keep the cancellation budget for recording the published path.
-        let status = if let Some(cancel) = cancel {
-            tokio::select! {
-                biased;
-                status = sync => Some(status),
-                () = cancel.cancelled() => None,
-            }
-        } else {
-            Some(sync.await)
-        };
-        Ok((path, status))
+        self.close().await;
+        result
     }
 }
 
@@ -429,38 +394,37 @@ fn disk_writer_actor(
                 mtime_unix,
                 target,
                 cancel,
-                synced,
                 reply,
             } => {
                 let mut paths = paths;
-                let guards = target.map(|t| {
+                let _guards = target.map(|t| {
                     let (dest, guard, lock) = *t;
                     paths.final_path = dest;
                     (guard, lock)
                 });
                 let res = finalize_file(
-                    &file,
+                    file,
                     &paths,
                     expected_len,
                     overwrite,
                     mtime_unix,
                     cancel.as_ref(),
                 );
-                let saved = match res {
-                    Err(err) => {
-                        let _ = reply.send(Err(err));
-                        return;
-                    }
-                    Ok(saved) => saved,
-                };
-                let _ = reply.send(Ok(paths.final_path.as_path().to_owned()));
-                let status = paths.sync_published(file, saved, expected_len);
-                drop(guards);
-                let _ = synced.send(status);
+                let _ = reply.send(res);
                 return;
             }
         }
     }
+}
+
+fn ensure_regular_staging_file(meta: &std::fs::Metadata, part_p: &Path) -> Result<(), EngineError> {
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(EngineError::UnsafePath(format!(
+            "staging path '{}' is not a regular file",
+            part_p.display()
+        )));
+    }
+    Ok(())
 }
 
 fn create_and_preallocate_staging(
@@ -470,7 +434,7 @@ fn create_and_preallocate_staging(
 ) -> Result<File, EngineError> {
     let f = paths
         .part_path
-        .open_staged_in_existing_dir()
+        .open_staged_new()
         .map_err(|err| map_core_open_err(part_str, err))?;
     #[cfg(not(windows))]
     let created_meta = f.metadata().ok();
@@ -507,7 +471,8 @@ fn open_staging_file(
     total_size: u64,
     mode: StagingOpenMode,
 ) -> Result<(File, HeaderTracker), EngineError> {
-    paths.prepare_staging_dir()?;
+    paths.part_path.create_parent_dirs_checked()?;
+    paths.part_path.reverify()?;
     let part_p = paths.part_path.as_path();
     let part_str = part_p.display().to_string();
 
@@ -573,15 +538,16 @@ fn map_core_open_err(path: &str, err: tdl_core::CoreError) -> EngineError {
 }
 
 fn finalize_file(
-    file: &File,
+    file: File,
     paths: &StagingPaths,
     expected_len: u64,
     overwrite: bool,
     mtime_unix: Option<i32>,
     cancel: Option<&CancelToken>,
-) -> Result<Option<DisplacedFile>, EngineError> {
+) -> Result<PathBuf, EngineError> {
+    let part_p = paths.part_path.as_path();
     let final_p = paths.final_path.as_path();
-    let part_str = paths.part_path.as_path().display().to_string();
+    let part_str = part_p.display().to_string();
 
     if let Some(ts) = mtime_unix
         && ts >= 0
@@ -592,63 +558,59 @@ fn finalize_file(
     }
     file.sync_all()
         .map_err(|e| EngineError::from_io_with_path(&part_str, e))?;
+    paths.final_path.create_parent_dirs_checked()?;
+    paths.final_path.reverify()?;
+    paths.part_path.reverify()?;
+
+    // The name we publish must still refer to the file we synced, including after
+    // extension detection. Check identity while the original descriptor is live.
+    let opened = file.metadata()?;
+    let named = std::fs::symlink_metadata(part_p)?;
+    ensure_regular_staging_file(&named, part_p)?;
+    #[cfg(unix)]
+    let same = {
+        use std::os::unix::fs::MetadataExt as _;
+        (opened.dev(), opened.ino()) == (named.dev(), named.ino())
+    };
+    #[cfg(windows)]
+    let same =
+        same_file::Handle::from_file(file.try_clone()?)? == same_file::Handle::from_path(part_p)?;
+    #[cfg(any(unix, windows))]
+    if !same {
+        return Err(EngineError::UnsafePath(format!(
+            "staging file '{part_str}' was replaced"
+        )));
+    }
+    if opened.len() != expected_len || named.len() != expected_len {
+        return Err(EngineError::Integrity(format!(
+            "staging file '{part_str}' changed length before publication (expected {expected_len})"
+        )));
+    }
+    drop(file);
+
+    // A pause or cancellation can arrive during sync_all. Once the rename
+    // succeeds, return the published path even if the caller cancels later.
     if cancel.is_some_and(CancelToken::is_cancelled) {
         return Err(EngineError::Canceled);
     }
-
-    let publish = || {
-        paths.reverify()?;
-        verify_download_file(file, paths.part_path.as_path(), expected_len)?;
-        if cancel.is_some_and(CancelToken::is_cancelled) {
-            return Err(EngineError::Canceled);
-        }
-        // A checked transfer always requires a free name for the final move.
-        super::move_file_checked(
-            &paths.part_path,
-            final_p,
-            overwrite && paths.reviewed.is_none(),
-            || paths.overwrite_disabled(),
-        )
+    let overwrite = match &paths.reviewed {
+        Some(reviewed) => reviewed.may_replace(final_p)?,
+        None => overwrite,
     };
-    if let Some(reviewed) = &paths.reviewed
-        && overwrite
-        && reviewed.allow_overwrite(final_p)?
+    crate::disk::move_file_checked(part_p, final_p, overwrite, || {
+        format!(
+            "destination '{}' already exists and overwrite is disabled",
+            final_p.display()
+        )
+    })?;
+
+    if let Some(parent) = final_p.parent()
+        && let Ok(dir) = File::open(parent)
     {
-        paths.final_path.reverify()?;
-        let saved = match paths.final_path.displace() {
-            Ok(saved) => saved,
-            Err(err) => {
-                // A disappearing destination also invalidates the plan.
-                reviewed.allow_overwrite(final_p)?;
-                return Err(err.into());
-            }
-        };
-        let result = saved
-            .sync()
-            .map_err(EngineError::from)
-            .and_then(|()| reviewed.verify_displaced(&saved))
-            .and_then(|()| publish());
-        if let Err(err) = result {
-            if let Err(restore) = saved.restore() {
-                return Err(EngineError::execution_change(serde_json::json!({
-                    "field": "destination_state", "destination": final_p.display().to_string(),
-                    "recovery_path": saved.path().display().to_string(),
-                    "reason": format!("{err}, rollback failed: {restore}")
-                })));
-            }
-            // The displacement was durable. Flush both directories again
-            // before reporting that the original name was restored.
-            saved.sync().map_err(|sync| {
-                EngineError::Storage(format!(
-                    "{err}, restored the previous file at '{}' but could not sync rollback: {sync}",
-                    final_p.display()
-                ))
-            })?;
-            return Err(err);
-        }
-        return Ok(Some(saved));
+        let _ = dir.sync_all();
     }
-    publish().map(|()| None)
+
+    Ok(final_p.to_path_buf())
 }
 
 #[cfg(test)]

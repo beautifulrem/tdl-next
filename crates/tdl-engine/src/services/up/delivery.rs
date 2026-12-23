@@ -1,13 +1,10 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use serde_json::json;
 use tdl_core::TransferKind;
-use tdl_protocol::{
-    PeerRefData, ProtocolError, SendMediaRequest, UploadedFileDescriptor, encode_hex_lower,
-};
+use tdl_protocol::{ProtocolError, SendMediaRequest, UploadedFileDescriptor, encode_hex_lower};
 
 use super::discover::{PreparedUploadItem, UploadFile, UploadKind};
-use super::{PlannedBatch, UploadBatchCtx, UploadIdemRecord, UploadSummary, UploadedItemResult};
+use super::{UploadBatchCtx, UploadIdemRecord};
 use crate::services::{deterministic_transfer_id, retry_rpc, verify_delivery};
 use crate::{CancelToken, EngineError, EngineHandle, KernelUploadRequest};
 
@@ -68,7 +65,6 @@ async fn upload_single_file(
         .run_checked_upload(req, Some(checks), cancel.child_token())
         .await?;
     guard.completed(task_id).await;
-    file.task_id = Some(task_id);
     Ok(res.descriptor)
 }
 
@@ -149,41 +145,13 @@ fn delivery_rejected(err: &ProtocolError) -> bool {
     )
 }
 
-impl UploadSummary {
-    fn record_delivery(
-        &mut self,
-        target: &PeerRefData,
-        batch: &[PreparedUploadItem],
-        sent_ids: &[i32],
-    ) {
-        for (item, sent) in batch.iter().zip(sent_ids) {
-            if let Some(receipt) = &mut self.receipt {
-                receipt.outcomes.push(json!({
-                    "plan_index": receipt.outcomes.len(),
-                    "task_id": item.file.task_id,
-                    "thumb_task_id": item.thumb.as_ref().and_then(|thumb| thumb.task_id),
-                    "sent_message_id": sent,
-                }));
-            }
-            self.uploaded.push(UploadedItemResult {
-                source_path: item.file.path.clone(),
-                thumb_path: item.thumb.as_ref().map(|t| t.path.clone()),
-                target: target.clone(),
-                sent_message_ids: sent_ids.to_vec(),
-            });
-        }
-    }
-}
-
 pub(super) async fn upload_and_send_batch(
     engine: &EngineHandle,
     ctx: &UploadBatchCtx<'_>,
-    plan: &mut PlannedBatch,
-    summary: &mut UploadSummary,
+    idem_key: &str,
+    batch: &mut [PreparedUploadItem],
     cancel: &CancelToken,
-) -> Result<(), EngineError> {
-    let idem_key = &plan.idem_key;
-    let batch = &mut plan.files;
+) -> Result<Vec<i32>, EngineError> {
     let descriptors = upload_descriptors(engine, ctx, idem_key, batch, cancel).await?;
     let in_album = batch.len() > 1;
     let send_req = SendMediaRequest {
@@ -208,28 +176,16 @@ pub(super) async fn upload_and_send_batch(
         completed: false,
         sent_message_ids: Vec::new(),
         source_identities: batch.iter().map(|item| item.file.identity).collect(),
-        thumb_digests: batch.iter().map(PreparedUploadItem::thumb_digest).collect(),
-        album_scope: in_album.then(|| ctx.album_scope()),
-        member_ids: in_album.then(|| batch.iter().map(PreparedUploadItem::member_id).collect()),
-        standalone: !ctx.group || summary.uploaded.is_empty(),
-        superseded_legacy: None,
+        thumb_digests: batch
+            .iter()
+            .map(|i| i.thumb.as_ref().and_then(|t| t.identity.sha256))
+            .collect(),
     };
-    // A rejected restart must not make an old confirmation look newer.
-    let [previous, legacy] = engine
-        .storage()
-        .get_app_metadata_pair(idem_key, super::plan::legacy_key(ctx, batch).as_deref())
-        .await?;
-    // Order attempts under the batch lock, even if the clock moved back.
-    let started = previous
-        .iter()
-        .chain(&legacy)
-        .fold(tdl_core::now_unix_ms(), |time, (_, prior)| {
-            time.max(prior.saturating_add(1))
-        });
+    let previous = engine.storage().get_app_metadata(idem_key).await?;
     let pending = serde_json::to_string(&record).map_err(|e| EngineError::Io(e.to_string()))?;
     engine
         .storage()
-        .save_app_metadata(idem_key, &pending, started)
+        .save_app_metadata(idem_key, &pending, tdl_core::now_unix_ms())
         .await?;
 
     let uncertain = AtomicBool::new(false);
@@ -248,7 +204,9 @@ pub(super) async fn upload_and_send_batch(
     let sent_ids = match send {
         Ok(ids) => ids,
         Err(err) if !uncertain.load(Ordering::Relaxed) => {
-            if let Err(rollback) = settle_receipt(engine, idem_key, &pending, previous).await {
+            if let Err(rollback) =
+                settle_receipt(engine, idem_key, &pending, previous.as_deref()).await
+            {
                 return Err(EngineError::Storage(format!(
                     "{err}. Could not roll back upload receipt ({rollback}). Check the destination before using --restart"
                 )));
@@ -264,34 +222,29 @@ pub(super) async fn upload_and_send_batch(
     };
     let delivery = verify_delivery(&sent_ids, batch.len());
     record.completed = delivery.is_ok();
-    // Telegram has confirmed delivery even if persisting the receipt fails.
-    if record.completed {
-        record.standalone = false;
-        record.superseded_legacy = legacy.map(crate::services::plan::fingerprint);
-        summary.record_delivery(ctx.target_peer, batch, &sent_ids);
-    }
     record.sent_message_ids = sent_ids;
     let rec_json = serde_json::to_string(&record).map_err(|e| EngineError::Io(e.to_string()))?;
-    settle_receipt(engine, idem_key, &pending, Some((rec_json, started)))
+    settle_receipt(engine, idem_key, &pending, Some(&rec_json))
         .await
         .map_err(|err| EngineError::Storage(format!(
             "could not save the delivery receipt ({err}). Check the destination before using --restart"
         )))?;
 
-    delivery
+    delivery?;
+    Ok(record.sent_message_ids)
 }
 
 async fn settle_receipt(
     engine: &EngineHandle,
     key: &str,
     pending: &str,
-    replacement: Option<(String, i64)>,
+    replacement: Option<&str>,
 ) -> Result<(), EngineError> {
     let storage = engine.storage();
     let changed = match replacement {
-        Some((value, updated)) => {
+        Some(value) => {
             storage
-                .replace_app_metadata_if(key, pending, &value, updated)
+                .replace_app_metadata_if(key, pending, value, tdl_core::now_unix_ms())
                 .await?
         }
         None => storage.delete_app_metadata_if(key, pending).await?,

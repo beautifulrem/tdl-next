@@ -5,10 +5,6 @@ use crate::error::StorageError;
 
 const ENCODED_PATH_PREFIX: &str = "\0tdln-path-v1:";
 
-// Older reconcilers keep the bitmap on an unreadable staging path. Mark
-// checked rows so they skip certification and can still inspect later tasks.
-pub(crate) const CHECKED_STAGING: &str = "\0tdln-checked-v1:";
-
 /// Encodes a path losslessly in a SQLite TEXT column. The NUL prefix cannot occur in a real
 /// filesystem path, so legacy UTF-8 rows remain unambiguous.
 pub fn encode_path(path: &Path) -> String {

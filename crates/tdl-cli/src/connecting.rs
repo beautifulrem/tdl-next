@@ -13,9 +13,8 @@ use std::time::{Duration, Instant};
 use tdl_core::brand;
 use tdl_protocol::net_status::{self, NetStatus};
 use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 
-use crate::cancel::spawn_renderer;
-use crate::config::SIGNAL_SHUTDOWN_TIMEOUT;
 use crate::output::OutputConfig;
 use crate::style::{Ink, Paint};
 use crate::system_proxy::DetectedProxy;
@@ -26,8 +25,8 @@ const SHOW_AFTER: Duration = Duration::from_millis(700);
 const SLOW_AFTER: Duration = Duration::from_secs(12);
 const FRAME: Duration = Duration::from_millis(80);
 
-/// Whether the indicator may still draw, and whether its line is on screen.
-/// When both locks are needed, always take stderr first.
+/// Whether the indicator may still draw, and whether its line is on screen. Only touched
+/// with stderr locked first, so a frame and a command's output never share a line.
 static LINE: Mutex<Line> = Mutex::new(Line {
     live: false,
     drawn: false,
@@ -77,18 +76,9 @@ fn erase(err: &mut StderrLock<'static>, line: &mut Line) {
     }
 }
 
-// A stalled progress writer may hold stderr. Once the indicator retires,
-// reporting a receipt and shutting down no longer need that lock.
-fn is_live() -> bool {
-    LINE.lock().unwrap_or_else(PoisonError::into_inner).live
-}
-
 /// Stops the indicator for good and erases its line. Command output calls this first: once
 /// a command prints, the status line would only tear its output.
 pub(crate) fn retire() {
-    if !is_live() {
-        return;
-    }
     with_line(|err, line| {
         line.live = false;
         erase(err, line);
@@ -116,9 +106,6 @@ pub(crate) fn suspend() -> SuspendGuard {
 }
 
 fn retire_generation(generation: u64) {
-    if !is_live() {
-        return;
-    }
     with_line(|err, line| {
         if line.retire_generation(generation) {
             clear_line(err);
@@ -130,28 +117,32 @@ fn retire_generation(generation: u64) {
 /// [`ConnectIndicator::finish`] once the command returns.
 #[derive(Debug)]
 pub(crate) struct ConnectIndicator {
-    stop: oneshot::Sender<()>,
-    task: oneshot::Receiver<()>,
+    generation: u64,
+    stop: Option<oneshot::Sender<()>>,
+    task: Option<JoinHandle<()>>,
 }
 
 impl ConnectIndicator {
     /// Starts the indicator. `route` names how Telegram is reached (`direct`, or the
     /// proxy and where it came from).
-    pub(crate) fn spawn(output: &OutputConfig, route: String) -> Option<Self> {
+    pub(crate) fn spawn(output: &OutputConfig, route: String) -> Self {
         if !io::stderr().is_terminal() || output.term_dumb || !crate::style::vt_supported() {
-            return None;
+            return Self {
+                generation: 0,
+                stop: None,
+                task: None,
+            };
         }
         let paint = Paint::stderr(output);
         let (stop_tx, mut stop_rx) = oneshot::channel();
         let generation = with_line(|_, line| line.begin());
-        let task = spawn_renderer(async move {
+        let task = tokio::spawn(async move {
             let mut status = net_status::subscribe();
             let mut tick = tokio::time::interval(FRAME);
             let mut frame = 0u64;
             let mut first_wait: Option<Instant> = None;
             loop {
                 tokio::select! {
-                    biased;
                     _ = &mut stop_rx => break,
                     _ = tick.tick() => {}
                     changed = status.changed() => if changed.is_err() { break },
@@ -198,19 +189,36 @@ impl ConnectIndicator {
                 }
             }
             retire_generation(generation);
-        })
-        .inspect_err(|_| retire_generation(generation))
-        .ok()?;
-        Some(Self {
-            stop: stop_tx,
-            task,
-        })
+        });
+        Self {
+            generation,
+            stop: Some(stop_tx),
+            task: Some(task),
+        }
     }
 
-    /// A renderer already writing to a stalled terminal cannot observe stop.
-    pub(crate) async fn finish(self) {
-        let _ = self.stop.send(());
-        let _ = tokio::time::timeout(SIGNAL_SHUTDOWN_TIMEOUT, self.task).await;
+    /// Stops the indicator and clears its line.
+    pub(crate) async fn finish(mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+        if self.generation != 0 {
+            retire_generation(self.generation);
+        }
+    }
+}
+
+impl Drop for ConnectIndicator {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+            if self.generation != 0 {
+                retire_generation(self.generation);
+            }
+        }
     }
 }
 
@@ -422,17 +430,6 @@ mod tests {
         assert_eq!(shown[3], " (via proxy socks5://127.0.0.1:1080)");
         assert_eq!(route_label(Some("direct"), None), "directly");
         assert!(connection_hint(Some("direct"), None).contains("direct connection"));
-    }
-
-    #[tokio::test]
-    async fn stopping_an_unresponsive_indicator_does_not_block_dispatch() {
-        let (stop, stopped) = oneshot::channel();
-        let (_writer, task) = oneshot::channel();
-        let indicator = ConnectIndicator { stop, task };
-        tokio::time::timeout(SIGNAL_SHUTDOWN_TIMEOUT * 2, indicator.finish())
-            .await
-            .expect("bounded shutdown");
-        stopped.await.expect("stop sent before waiting");
     }
 
     #[test]

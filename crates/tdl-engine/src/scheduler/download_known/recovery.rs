@@ -9,10 +9,9 @@ use crate::disk::BoundedDiskWriter;
 use crate::error::EngineError;
 use crate::events::TaskProgressSnapshot;
 use crate::events::{EngineEvent, NoticeLevel};
-use crate::scheduler::TransferKernel;
 use crate::scheduler::download_common::refresh_file_reference_with_flood_retry;
-use crate::scheduler::resume::refreshed_download_media;
 use crate::scheduler::retry::FloodHandler;
+use crate::scheduler::{TransferKernel, select_matching_media};
 
 impl TransferKernel {
     pub(super) async fn refresh_file_ref_single_flight(
@@ -56,9 +55,11 @@ impl TransferKernel {
         )
         .await?;
         let current_loc = shared.endpoint.location().await;
+        let chosen = select_matching_media(&refreshed, &current_loc).ok_or_else(|| {
+            EngineError::NotFound("refreshed origin returned no matching media".into())
+        })?;
+
         let old_total = shared.total_size.load(Ordering::Acquire);
-        let chosen =
-            refreshed_download_media(&refreshed, &current_loc, Some(old_total), shared.checked)?;
         let payload_changed = current_loc.payload_id() != chosen.location.payload_id();
         if payload_changed && chosen.size.is_none() {
             self.reset_download_epoch(shared, writer, chosen.location, None, outer_cancel)

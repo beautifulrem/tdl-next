@@ -464,7 +464,7 @@ mod tests {
         let mut conn =
             crate::migrations::open_writer_connection(&cfg.db_path, 100, None).expect("open");
         let task = TransferTask::new(Namespace::default(), TransferKind::Download, 8192, 100);
-        upsert_task_tx(&mut conn, &task, None, &[], &cfg).expect("seed task");
+        upsert_task_tx(&mut conn, &task, None, &cfg).expect("seed task");
         let chunk = |offset| ChunkDoneUpdate {
             task_id: task.id,
             total_size: 8192,
@@ -549,7 +549,7 @@ mod tests {
         let task = TransferTask::new(Namespace::default(), TransferKind::Download, 8192, 100);
         let cfg = writer_config(db_path.clone());
         let overlay = Arc::clone(&cfg.overlay);
-        upsert_task_tx(&mut { conn }, &task, None, &[], &cfg).expect("seed task");
+        upsert_task_tx(&mut { conn }, &task, None, &cfg).expect("seed task");
 
         let writer_conn =
             crate::migrations::open_writer_connection(&db_path, 101, None).expect("reopen");

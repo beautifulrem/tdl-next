@@ -94,7 +94,6 @@ impl AdversarialMock {
             grouped_id: None,
             date: 1_700_000_000 + id,
             text: format!("msg {id}"),
-            geo_id: None,
             media: Some(MediaSummary {
                 file_name: Some(format!("file_{id}.bin")),
                 mime_type: Some("application/octet-stream".to_string()),

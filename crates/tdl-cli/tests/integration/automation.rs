@@ -389,9 +389,8 @@ fn transfer_plans_are_discoverable_and_invalid_files_fail_before_login() {
         let cli = &doc["cli"];
         let defs = &cli["transfer_schema"]["$defs"];
         for kind in ["plan", "receipt"] {
-            let key = format!("{kind}_version");
-            assert_eq!(cli[&key], 1);
-            assert_eq!(defs[kind]["properties"][&key]["const"], cli[&key]);
+            let version = &defs[kind]["properties"][format!("{kind}_version")];
+            assert_eq!(version["const"], tdl_engine::PLAN_VERSION);
         }
         let option = cli["args"]
             .as_array()

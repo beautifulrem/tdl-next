@@ -91,7 +91,7 @@ impl CliExit {
             record["retry_after"] = seconds.into();
         }
         if let Some(EngineError::PlanChanged { phase, changes }) = engine {
-            record["message"] = "Transfer plan changed".into();
+            record["message"] = format!("transfer plan changed during {phase}").into();
             record["phase"] = (*phase).into();
             record["changes"] = changes.clone();
         }
@@ -175,15 +175,14 @@ impl CliError {
         matches!(self.engine_error(), Some(EngineError::Protocol(_)))
     }
 
-    /// The underlying error supplies the machine code, retry hints and plan details.
+    /// The typed engine error inside this CLI error, unwrapping the serve wrapper too.
     pub(crate) fn engine_error(&self) -> Option<&EngineError> {
-        let error = match self {
-            Self::Engine(err) => err,
+        match self {
+            Self::Engine(err) => Some(err),
             #[cfg(feature = "serve")]
-            Self::Serve(ServeError::Engine(err)) => err,
-            _ => return None,
-        };
-        Some(error.underlying())
+            Self::Serve(ServeError::Engine(err)) => Some(err),
+            _ => None,
+        }
     }
 
     pub fn is_silent(&self) -> bool {
@@ -194,21 +193,10 @@ impl CliError {
     /// A stable machine-readable code for `--json-errors`, finer than the exit category
     /// when the error kind is known.
     pub(crate) fn machine_code(&self, exit: CliExit) -> &'static str {
+        if let Some(code) = self.engine_error().and_then(EngineError::code) {
+            return code;
+        }
         match self {
-            _ if matches!(
-                self.engine_error(),
-                Some(EngineError::RateLimited { .. })
-                    | Some(EngineError::HttpStatus { status: 429, .. })
-                    | Some(EngineError::HttpStatus {
-                        status: 403,
-                        retry_after: Some(_),
-                        ..
-                    })
-            ) =>
-            {
-                "rate_limited"
-            }
-            Self::Engine(err) => err.detail_code().unwrap_or_else(|| exit.category()),
             Self::Core(CoreError::UnsafePath(_)) => "unsafe_path",
             _ => exit.category(),
         }
@@ -223,11 +211,6 @@ fn engine_error_exit(err: &EngineError, interrupted_signal: Option<i32>) -> CliE
         },
         EngineError::InvalidInput(_) | EngineError::InvalidPlan(_) => CliExit::Usage,
         EngineError::PlanChanged { .. } => CliExit::General,
-        EngineError::PartialDownload { source, .. }
-        | EngineError::PartialUpload { source, .. }
-        | EngineError::PartialForward { source, .. } => {
-            engine_error_exit(source, interrupted_signal)
-        }
         EngineError::AuthError(_) | EngineError::InvalidPassword { .. } => CliExit::Auth,
         EngineError::Protocol(_)
         | EngineError::HttpStatus { .. }
@@ -348,6 +331,14 @@ mod tests {
         vec![
             (EngineError::Canceled, General),
             (EngineError::InvalidInput(s()), Usage),
+            (EngineError::InvalidPlan(""), Usage),
+            (
+                EngineError::PlanChanged {
+                    phase: "preflight",
+                    changes: serde_json::Value::Null,
+                },
+                General,
+            ),
             (EngineError::UnsafePath(s()), Storage),
             (EngineError::NotFound(s()), Integrity),
             (EngineError::PermissionDenied(s()), Storage),
@@ -483,22 +474,6 @@ mod tests {
         for (seconds, premium) in [(0, false), (37, true)] {
             let error = EngineError::RateLimited { seconds, premium };
             check(CliError::Engine(error.clone()), true, Some(seconds));
-            for partial in [
-                EngineError::PartialUpload {
-                    source: Box::new(error.clone()),
-                    summary: Box::default(),
-                },
-                EngineError::PartialDownload {
-                    source: Box::new(error.clone()),
-                    summary: Box::default(),
-                },
-                EngineError::PartialForward {
-                    source: Box::new(error.clone()),
-                    summary: Box::default(),
-                },
-            ] {
-                check(CliError::Engine(partial), true, Some(seconds));
-            }
             #[cfg(feature = "serve")]
             check(
                 CliError::Serve(tdl_serve::ServeError::Engine(error)),

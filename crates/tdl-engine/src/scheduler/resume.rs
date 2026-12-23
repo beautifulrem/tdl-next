@@ -36,34 +36,6 @@ pub(super) fn clamp_unknown_size_limit(offset: u64, part_size: i32) -> Result<i3
     Ok(validate_download_chunk(offset, limit, false)?.limit)
 }
 
-/// Checked downloads may refresh routing credentials but must keep the
-/// approved rendition and size. Reject changes before replacing task state.
-pub(super) fn refreshed_download_media(
-    items: &[MediaSummary],
-    current: &FileLocation,
-    size: Option<u64>,
-    checked: bool,
-) -> Result<MediaSummary, EngineError> {
-    let chosen = select_matching_media(items, current);
-    if checked
-        && chosen.as_ref().is_none_or(|media| {
-            media.location.payload_id() != current.payload_id() || media.size != size
-        })
-    {
-        let identity =
-            |location: &FileLocation| crate::services::plan::fingerprint(location.payload_id());
-        return Err(EngineError::execution_change(serde_json::json!({
-            "field": "media",
-            "expected": {"media_id": identity(current), "total_bytes": size},
-            "actual": chosen.map(|media| serde_json::json!({
-                "media_id": identity(&media.location), "total_bytes": media.size
-            })),
-        })));
-    }
-    chosen
-        .ok_or_else(|| EngineError::NotFound("refreshed origin returned no matching media".into()))
-}
-
 pub(crate) fn select_matching_media(
     items: &[MediaSummary],
     current: &FileLocation,
@@ -97,44 +69,6 @@ pub(crate) fn select_matching_media(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn checked_refresh_keeps_the_selected_photo_rendition() {
-        let photo = |dc_id, thumb: &str| FileLocation::Photo {
-            dc_id,
-            id: 17,
-            access_hash: i64::from(dc_id),
-            file_reference: vec![dc_id as u8],
-            thumb_size: thumb.into(),
-        };
-        let original = photo(2, "x");
-        let mut fresh = MediaSummary {
-            file_name: None,
-            mime_type: None,
-            size: None,
-            location: photo(4, "x"),
-            origin: tdl_protocol::OriginRef::Unknown,
-            video_meta: None,
-            audio_meta: None,
-        };
-        let refresh = |media: &MediaSummary, checked| {
-            refreshed_download_media(std::slice::from_ref(media), &original, media.size, checked)
-        };
-        for size in [None, Some(4096)] {
-            fresh.size = size;
-            fresh.location = photo(4, "x");
-            assert_eq!(refresh(&fresh, true).expect("new route"), fresh);
-            fresh.location = photo(4, "y");
-            assert!(matches!(
-                refresh(&fresh, true),
-                Err(EngineError::PlanChanged {
-                    phase: "execution",
-                    ..
-                })
-            ));
-            assert_eq!(refresh(&fresh, false).expect("ordinary fallback"), fresh);
-        }
-    }
 
     #[test]
     fn unknown_size_limit_stays_within_mib_and_rejects_invalid_size() {

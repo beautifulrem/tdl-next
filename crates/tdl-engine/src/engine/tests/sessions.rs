@@ -89,68 +89,6 @@ async fn session_checks_wait_for_the_local_login_binding() {
 }
 
 #[tokio::test]
-async fn checked_upload_rechecks_the_account_after_waiting_for_transfer_locks() {
-    use crate::transfer_lock::{
-        ExclusiveTransferLock, account_lock_path, transfer_lock_path, try_exclusive_transfer_lock,
-    };
-    let tmp = tempdir().expect("tempdir");
-    let engine = open_in_mem_engine(tmp.path(), AppConfig::default()).await;
-    let ns = Namespace::default();
-    let revision = engine
-        .storage()
-        .session_revision(&ns)
-        .await
-        .expect("revision");
-    engine.bind_session(Some(1001), revision.clone());
-    let path = tmp.path().join("input.bin");
-    std::fs::write(&path, b"input").expect("write");
-    let mut opts = crate::UploadOptions {
-        paths: vec![path],
-        chat: Some("target".into()),
-        fingerprint_preview: true,
-        ..Default::default()
-    };
-    let (_, preview) = engine
-        .preview_upload(opts.clone(), engine.cancel_token())
-        .await
-        .expect("plan");
-    opts.expected_plan = Some(preview.plan.expect("saved plan"));
-    let guard =
-        try_exclusive_transfer_lock(account_lock_path(engine.storage(), engine.config(), &ns))
-            .await
-            .expect("lock");
-    assert!(matches!(guard, ExclusiveTransferLock::Acquired(Some(_))));
-    let run = engine.submit_upload(opts, engine.cancel_token());
-    tokio::pin!(run);
-    // The global lock precedes the account lock and follows plan comparison.
-    let global = transfer_lock_path(engine.storage(), engine.config());
-    let wait = async {
-        while !matches!(
-            try_exclusive_transfer_lock(global.clone())
-                .await
-                .expect("check"),
-            ExclusiveTransferLock::Contended
-        ) {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    };
-    tokio::select! {
-        result = &mut run => panic!("expected account lock contention: {result:?}"),
-        ready = tokio::time::timeout(Duration::from_secs(5), wait) => ready.expect("preflight"),
-    }
-    engine.bind_session(Some(1002), revision);
-    drop(guard);
-    let err = run.await.expect_err("different account");
-    assert!(matches!(
-        err,
-        EngineError::PlanChanged {
-            phase: "preflight",
-            ..
-        }
-    ));
-}
-
-#[tokio::test]
 async fn transfer_previews_reject_session_replacement_during_peer_resolution() {
     use crate::{DownloadOptions, ForwardOptions, UploadOptions};
     use tdl_protocol::{LinkTarget, PeerIdKind, PeerRefData, ProtocolError, SessionSnapshot};

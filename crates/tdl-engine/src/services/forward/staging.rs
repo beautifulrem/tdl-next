@@ -5,11 +5,10 @@ use tdl_core::{MediaDescriptor, SafePath, TransferId, TransferKind, sanitize_fil
 use tdl_protocol::{MessageEntityData, MessageSummary, SendMediaRequest};
 use tdl_storage::{decode_path, encode_path};
 
-use super::{Delivery, ForwardOptions, ForwardTarget, resolve_cloned_text};
+use super::{ForwardOptions, ForwardTarget, resolve_cloned_text};
 use crate::scheduler::{KernelDownloadRequest, KernelUploadRequest};
-use crate::services::dl::{DownloadTarget, ReviewedDestination};
 use crate::services::file_identity::FileIdentity;
-use crate::services::{MAX_GROUP_SIZE, media_display_name, retry_rpc};
+use crate::services::{MAX_GROUP_SIZE, media_display_name, retry_rpc, verify_delivery};
 use crate::{CancelToken, EngineError, EngineHandle};
 
 const PREFIX: &str = "clone_staging:";
@@ -156,13 +155,7 @@ async fn stage_and_upload_item(
     run_dir: &std::path::Path,
     (caption, caption_entities): (String, Vec<MessageEntityData>),
     cancel: &CancelToken,
-) -> Result<
-    (
-        tdl_protocol::UploadedFileDescriptor,
-        Option<serde_json::Value>,
-    ),
-    EngineError,
-> {
+) -> Result<tdl_protocol::UploadedFileDescriptor, EngineError> {
     let media_desc = MediaDescriptor::try_from(msg.clone())?;
     let raw_name = media_display_name(msg);
     let safe_name = sanitize_filename_component(&raw_name, 200)
@@ -187,7 +180,7 @@ async fn stage_and_upload_item(
     stage.save(engine).await?;
     let up_res = async {
         let download = engine
-            .run_download_to(
+            .run_download(
                 KernelDownloadRequest {
                     task_id: Some(stage.download),
                     namespace: opts.namespace.clone(),
@@ -200,22 +193,9 @@ async fn stage_and_upload_item(
                     pause_on_cancel: false,
                     takeout: None,
                 },
-                DownloadTarget::CloneStage,
-                opts.expected_plan
-                    .as_ref()
-                    .map(|_| ReviewedDestination::new(staged_path.clone(), None, None)),
                 cancel.child_token(),
             )
-            .await;
-        if let Err(EngineError::PartialDownload { source, .. }) = download {
-            // The renamed file belongs to this clone. Record it for cleanup
-            // without returning a soon-to-be-deleted path to the caller.
-            if let Err(err) = stage.record_file(engine, &staged_path).await {
-                tracing::warn!(%err, "could not record published clone for cleanup");
-            }
-            return Err(*source);
-        }
-        let download = download?;
+            .await?;
         stage.record_file(engine, &download.destination).await?;
         engine
             .run_upload(
@@ -254,14 +234,7 @@ async fn stage_and_upload_item(
         up_handle.descriptor.video_meta = med.video_meta;
         up_handle.descriptor.audio_meta = med.audio_meta.clone();
     }
-    let tasks = opts.expected_plan.as_ref().map(|_| {
-        serde_json::json!({
-            "message_id": msg.id,
-            "download_task_id": stage.download,
-            "upload_task_id": stage.upload,
-        })
-    });
-    Ok((up_handle.descriptor, tasks))
+    Ok(up_handle.descriptor)
 }
 
 pub(super) async fn clone_media_via_staging(
@@ -270,7 +243,7 @@ pub(super) async fn clone_media_via_staging(
     media_msgs: &[&MessageSummary],
     start_index: usize,
     target: ForwardTarget<'_>,
-    delivery: &mut Delivery,
+    sent_ids: &mut Vec<i32>,
     cancel: &CancelToken,
 ) -> Result<(), EngineError> {
     // Protected or re-upload fallback: stage inside `config.app.data_dir/staging` with RAII Drop cleanup.
@@ -299,13 +272,12 @@ pub(super) async fn clone_media_via_staging(
         for (chunk_offset, chunk) in media_msgs.chunks(MAX_GROUP_SIZE).enumerate() {
             let in_album = chunk.len() > 1;
             let mut descriptors = Vec::with_capacity(chunk.len());
-            let mut staged = Vec::new();
             for (local_idx, m) in chunk.iter().enumerate() {
                 if cancel.is_cancelled() {
                     return Err(EngineError::Canceled);
                 }
                 let idx = start_index + chunk_offset * MAX_GROUP_SIZE + local_idx;
-                let (mut desc, tasks) = stage_and_upload_item(
+                let mut desc = stage_and_upload_item(
                     engine,
                     opts,
                     m,
@@ -315,7 +287,6 @@ pub(super) async fn clone_media_via_staging(
                     cancel,
                 )
                 .await?;
-                staged.extend(tasks);
                 if in_album
                     && !desc.is_photo
                     && desc.video_meta.is_none()
@@ -336,8 +307,8 @@ pub(super) async fn clone_media_via_staging(
                 engine.backend().send_media(req.clone())
             })
             .await?;
-            delivery.confirm_clone(chunk, batch_ids)?;
-            delivery.staged.extend(staged);
+            verify_delivery(&batch_ids, req.items.len())?;
+            sent_ids.extend(batch_ids);
         }
         Ok(())
     }

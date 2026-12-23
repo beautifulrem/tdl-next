@@ -10,7 +10,7 @@ use serde::Serialize;
 use tdl_core::{AppConfig, format_binary_bytes};
 #[cfg(feature = "serve")]
 use tdl_engine::{CancelToken, EngineHandle};
-use tdl_engine::{DownloadOptions, DownloadSummary, EngineError, PlanReceipt, TransferPlan};
+use tdl_engine::{DownloadOptions, DownloadSummary, PlanReceipt, TransferPlan};
 #[cfg(feature = "serve")]
 use tdl_serve::{ServeConfig, ServeTimeouts, start_serve_session};
 
@@ -20,7 +20,7 @@ use crate::cancel::{cancel_error, interrupted_signal};
 use crate::cli::DownloadArgs;
 #[cfg(feature = "serve")]
 use crate::commands::run_session;
-use crate::commands::{run_bootstrapped, run_with_inline_progress};
+use crate::commands::{run_bootstrapped, run_transfer};
 use crate::config::BootstrapPreset;
 #[cfg(feature = "serve")]
 use crate::config::SIGNAL_SHUTDOWN_TIMEOUT;
@@ -36,10 +36,6 @@ struct DlItemJson {
     destination: String,
     total_bytes: u64,
     resumed_bytes: u64,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    sync_pending: bool,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    file_only_sync: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -70,7 +66,12 @@ struct ServeReadyJson {
     allowlist_count: usize,
 }
 
-fn download_sources(args: &DownloadArgs) -> Result<Vec<String>, CliError> {
+pub(super) async fn run(
+    args: DownloadArgs,
+    app: AppConfig,
+    output: OutputConfig,
+    sig_num: Arc<AtomicI32>,
+) -> Result<CliExit, CliError> {
     let mut sources = args.urls.clone();
     for f in &args.files {
         // Absolute so the source parser can never classify an explicit file as a
@@ -85,16 +86,6 @@ fn download_sources(args: &DownloadArgs) -> Result<Vec<String>, CliError> {
     if sources.is_empty() {
         return Err(CliError::Usage("no urls or files provided".to_string()));
     }
-    Ok(sources)
-}
-
-pub(super) async fn run(
-    args: DownloadArgs,
-    app: AppConfig,
-    output: OutputConfig,
-    sig_num: Arc<AtomicI32>,
-) -> Result<CliExit, CliError> {
-    let sources = download_sources(&args)?;
 
     #[cfg(feature = "serve")]
     if args.serve {
@@ -102,7 +93,6 @@ pub(super) async fn run(
     }
 
     let opts = DownloadOptions {
-        expected_plan: TransferPlan::load(args.expect_plan, "download").await?,
         namespace: app.namespace.clone(),
         dir: args.dir,
         template: app.dl_template.clone(),
@@ -120,64 +110,37 @@ pub(super) async fn run(
         continue_resume: args.continue_resume,
         restart: args.restart,
         overwrite: args.overwrite,
+        expected_plan: TransferPlan::load(args.expect_plan, "download").await?,
     };
 
     if args.dry_run {
         return preview(opts, app, output, sig_num, args.progress_jsonl).await;
     }
 
-    run_with_inline_progress(
+    run_transfer(
         app,
         output,
         sig_num,
         args.progress_jsonl,
         opts.expected_plan.is_some(),
-        |engine, _boot_app, cancel| async move {
-            match Box::pin(engine.submit_download(opts, cancel)).await {
-                Err(EngineError::PartialDownload { summary, source }) => {
-                    Ok((*summary, Some(*source)))
-                }
-                other => other.map(|summary| (summary, None)),
-            }
+        |engine, cancel| async move {
+            let mut summary = Box::pin(engine.submit_download(opts, cancel)).await?;
+            let error = summary.error.take();
+            Ok((summary, error))
         },
-        move |summary, partial| {
-            // Flush published paths before a diagnostic can block or fail on stderr.
-            let warnings = download_warnings(&summary, args.progress_jsonl);
-            let exit = render_dl_summary_to(
-                summary,
-                partial,
-                output,
-                &mut io::stdout().lock(),
-                &mut io::stderr(),
-            )?;
-            for warning in warnings {
-                super::write_warning(&output, args.progress_jsonl, &warning)?;
+        |summary, partial| {
+            // Human progress already renders the engine notice.
+            if args.progress_jsonl
+                && let Some(warning) = summary.takeout_warning
+            {
+                super::write_warning(&output, true, warning)?;
             }
-            Ok(exit)
+            let mut stdout = io::stdout().lock();
+            let mut stderr = io::stderr().lock();
+            render_dl_summary_to(summary, partial, output, &mut stdout, &mut stderr)
         },
     )
     .await
-}
-
-fn download_warnings(summary: &DownloadSummary, progress_jsonl: bool) -> Vec<String> {
-    let mut warnings = Vec::new();
-    if progress_jsonl {
-        warnings.extend(summary.takeout_warning.map(str::to_owned));
-    }
-    for item in &summary.completed {
-        if item.file_only_sync {
-            warnings.push(format!(
-                "download {} verified and synced, but directory sync failed. The name may be lost on power failure",
-                item.task_id
-            ));
-        } else if progress_jsonl && summary.receipt.is_none() && item.sync_error.is_some() {
-            warnings.push(format!(
-                "published download {} but sync did not finish",
-                item.task_id
-            ));
-        }
-    }
-    warnings
 }
 
 async fn preview(
@@ -201,16 +164,7 @@ async fn preview(
     if output.json || output.jsonl {
         write_json(&output, &summary.plan)?;
     } else {
-        let mut verify = 0;
         for item in &items {
-            if let Some(id) = item.verify_task_id {
-                verify += 1;
-                write_stdout_line(&tdl_core::text::sanitize_single_line(&format!(
-                    "dry-run: verify {id} -> {}",
-                    item.destination.display()
-                )))?;
-                continue;
-            }
             let size = item
                 .total_bytes
                 .map(format_binary_bytes)
@@ -222,14 +176,9 @@ async fn preview(
                 item.destination.display()
             )))?;
         }
-        let verification = if verify == 0 {
-            String::new()
-        } else {
-            format!("{verify} to verify, ")
-        };
         write_stdout_line(&format!(
-            "dry-run: {} to download, {verification}{} existing, {} filtered out, {} deleted, {} failed",
-            items.len() - verify,
+            "dry-run: {} to download, {} existing, {} filtered out, {} deleted, {} failed",
+            items.len(),
             summary.skipped_existing,
             summary.skipped_filtered,
             summary.skipped_deleted,
@@ -248,11 +197,18 @@ async fn preview(
     })
 }
 
-impl DlSummaryJson {
-    fn new(summary: DownloadSummary, partial: bool) -> Self {
-        Self {
+fn render_dl_summary_to<W1: Write, W2: Write>(
+    summary: DownloadSummary,
+    partial: bool,
+    output: OutputConfig,
+    stdout: &mut W1,
+    stderr: &mut W2,
+) -> Result<CliExit, CliError> {
+    let has_failures = !summary.failed.is_empty();
+
+    if output.json || output.jsonl {
+        let json_summary = DlSummaryJson {
             partial,
-            receipt: summary.receipt,
             completed: summary
                 .completed
                 .iter()
@@ -261,8 +217,6 @@ impl DlSummaryJson {
                     destination: c.destination.display().to_string(),
                     total_bytes: c.total_bytes,
                     resumed_bytes: c.resumed_bytes,
-                    sync_pending: c.sync_error.is_some(),
-                    file_only_sync: c.file_only_sync,
                 })
                 .collect(),
             skipped_existing: summary.skipped_existing,
@@ -274,26 +228,8 @@ impl DlSummaryJson {
                 .into_iter()
                 .map(|(source, error)| DlFailedJson { source, error })
                 .collect(),
-        }
-    }
-}
-
-fn render_dl_summary_to<W1: Write, W2: Write>(
-    summary: DownloadSummary,
-    partial: bool,
-    output: OutputConfig,
-    stdout: &mut W1,
-    stderr: &mut W2,
-) -> Result<CliExit, CliError> {
-    let partial = partial || !summary.failed.is_empty();
-    let pending = summary
-        .completed
-        .iter()
-        .filter(|c| c.sync_error.is_some())
-        .count();
-    if output.json || output.jsonl {
-        let mark_partial = partial && (summary.receipt.is_some() || pending > 0);
-        let json_summary = DlSummaryJson::new(summary, mark_partial);
+            receipt: summary.receipt,
+        };
         if output.jsonl {
             for item in &json_summary.completed {
                 write_json_to(stdout, &output, item)?;
@@ -303,7 +239,7 @@ fn render_dl_summary_to<W1: Write, W2: Write>(
     } else {
         let paint = Paint::stdout(&output);
         let failed = summary.failed.len();
-        let outcome = if !partial && pending == 0 && !summary.completed.is_empty() {
+        let outcome = if !partial && failed == 0 && !summary.completed.is_empty() {
             Outcome::Ok
         } else {
             Outcome::Partial
@@ -324,7 +260,6 @@ fn render_dl_summary_to<W1: Write, W2: Write>(
                     nonzero(summary.skipped_deleted, |n| {
                         format!("{n} deleted in Telegram")
                     }),
-                    nonzero(pending, |n| format!("{n} pending sync")),
                     nonzero(failed, |n| format!("{n} failed")),
                 ],
             ),
@@ -355,11 +290,11 @@ fn render_dl_summary_to<W1: Write, W2: Write>(
         }
     }
 
-    Ok(if partial {
-        CliExit::General
+    if !has_failures {
+        Ok(CliExit::Ok)
     } else {
-        CliExit::Ok
-    })
+        Ok(CliExit::General)
+    }
 }
 
 #[cfg(feature = "serve")]
@@ -470,22 +405,24 @@ mod tests {
 
     use super::*;
 
-    fn sample_download(total_bytes: u64) -> KernelDownloadResult {
-        KernelDownloadResult {
-            task_id: TransferId::new(),
-            destination: PathBuf::from("downloads/2001_10_ok.bin"),
-            total_bytes,
-            resumed_bytes: 0,
-            mtime: None,
-            sync_error: None,
-            file_only_sync: false,
-        }
+    fn sample_partial_summary() -> DownloadSummary {
+        sample_partial_summary_with(TransferId::new())
     }
 
-    fn sample_partial_summary() -> DownloadSummary {
+    fn sample_partial_summary_with(task_id: TransferId) -> DownloadSummary {
         DownloadSummary {
-            completed: vec![sample_download(4096)],
+            completed: vec![KernelDownloadResult {
+                task_id,
+                destination: PathBuf::from("downloads/2001_10_ok.bin"),
+                total_bytes: 4096,
+                resumed_bytes: 0,
+                mtime: None,
+            }],
+            takeout_warning: None,
             skipped_existing: 1,
+            skipped_filtered: 0,
+            skipped_deleted: 0,
+            deleted_ids: Vec::new(),
             failed: vec![(
                 "2001/20".to_string(),
                 "item not found: LOCATION_INVALID".to_string(),
@@ -494,22 +431,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn file_only_retry_reports_completion_without_claiming_directory_sync() {
-        let mut summary = sample_partial_summary();
-        summary.completed[0].file_only_sync = true;
-        let warnings = download_warnings(&summary, true);
-        assert_eq!(warnings.len(), 1);
-        assert!(warnings[0].contains("directory sync failed"));
-        assert!(!warnings[0].contains("ok.bin"));
-        let data = serde_json::to_value(DlSummaryJson::new(summary, false)).expect("serialize");
-        let item = &data["completed"][0];
-        assert_eq!(item["file_only_sync"], true);
-        assert!(item.get("sync_pending").is_none());
-    }
-
-    /// `--json` prints the pretty summary with a newline. `--jsonl` prints one
-    /// compact line per completed file, then the compact summary.
+    /// `--json` is the pretty summary and a newline; `--jsonl` is one compact line per
+    /// completed file, then the compact summary.
     #[test]
     fn json_and_jsonl_summaries_keep_their_exact_bytes() {
         let summary = sample_partial_summary();
@@ -517,7 +440,7 @@ mod tests {
         let render = |json: bool, jsonl: bool| {
             let mut stdout = Vec::new();
             render_dl_summary_to(
-                summary.clone(),
+                sample_partial_summary_with(task_id),
                 false,
                 OutputConfig::detect_with(json, jsonl, true, false, false, |_| None),
                 &mut stdout,
@@ -611,33 +534,16 @@ mod tests {
         assert!(err_str.contains("LOCATION_INVALID"));
     }
 
-    #[tokio::test]
-    async fn canceled_download_reports_a_receipt_write_failure() {
-        let cancel = tdl_engine::CancelToken::new();
-        cancel.cancel();
-        let result = crate::cancel::report_transfer(
-            Err(CliError::Signal(2)),
-            (sample_partial_summary(), Some(EngineError::Canceled)),
-            &cancel,
-            &AtomicI32::new(2),
-            |summary, partial| {
-                render_dl_summary_to(
-                    summary,
-                    partial,
-                    OutputConfig::detect_with(true, false, true, false, false, |_| None),
-                    &mut &mut [][..],
-                    &mut Vec::new(),
-                )
-            },
-        )
-        .await;
-        assert!(matches!(result, Err(CliError::Io(_))));
-    }
-
     #[test]
     fn clean_download_summary_returns_exit_ok_with_empty_stderr() {
         let summary = DownloadSummary {
-            completed: vec![sample_download(1024)],
+            completed: vec![KernelDownloadResult {
+                task_id: TransferId::new(),
+                destination: PathBuf::from("downloads/2001_10_ok.bin"),
+                total_bytes: 1024,
+                resumed_bytes: 0,
+                mtime: None,
+            }],
             ..Default::default()
         };
         let mut stdout = Vec::new();

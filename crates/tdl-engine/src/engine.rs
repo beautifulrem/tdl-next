@@ -1,7 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
 
 use tdl_core::{AppProfile, TransferId, TransferState};
 use tdl_protocol::{
@@ -430,22 +429,8 @@ impl EngineHandle {
         Ok(())
     }
 
-    /// Unrelated interrupted tasks must not block an otherwise valid transfer.
-    pub async fn reconcile_or_warn(&self, reserved: &HashSet<TransferId>) {
-        if let Err(error) = self.reconcile_with_reservations(reserved).await {
-            tracing::warn!(%error, "startup reconciliation was incomplete");
-        }
-    }
-
     /// Runs startup SQLite/filesystem reconciliation for interrupted tasks and `.part` staging files.
     pub async fn reconcile_on_startup(&self) -> Result<ReconcileReport, EngineError> {
-        self.reconcile_with_reservations(&HashSet::new()).await
-    }
-
-    async fn reconcile_with_reservations(
-        &self,
-        reserved: &HashSet<TransferId>,
-    ) -> Result<ReconcileReport, EngineError> {
         self.ensure_running()?;
         let lock_path = transfer_lock_path(&self.inner.storage, &self.inner.config);
         let _lock_guard = match try_exclusive_transfer_lock(lock_path).await? {
@@ -460,7 +445,7 @@ impl EngineHandle {
         let report = self
             .inner
             .storage
-            .reconcile_with_reservations(tdl_core::now_unix_ms(), reserved)
+            .reconcile_on_startup(tdl_core::now_unix_ms())
             .await?;
         crate::services::forward::recover_interrupted_clones(self).await?;
         Ok(report)
@@ -597,9 +582,15 @@ impl EngineHandle {
         }
     }
 
-    /// Wait up to `timeout` for in-process transfers and their cancellation writes to settle.
-    pub async fn drain_transfers(&self, timeout: Duration) {
-        let start = tokio::time::Instant::now();
+    /// Stops new operations and cancels transfers across all clones and range readers.
+    /// Finishes active takeout, flushes storage, and closes it when no owner remains.
+    pub async fn shutdown(self) -> Result<(), EngineError> {
+        self.inner.root_cancel.cancel();
+        self.persist_resolved_peers().await;
+
+        // Give in-process tasks a bounded window to unwind after cancellation before
+        // finishing takeout and flushing storage.
+        let drain_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
         while !self
             .inner
             .transfers
@@ -607,18 +598,10 @@ impl EngineHandle {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .is_empty()
-            && start.elapsed() < timeout
+            && tokio::time::Instant::now() < drain_deadline
         {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-    }
-
-    /// Stops new operations and cancels transfers across all clones and range readers.
-    /// Finishes active takeout, flushes storage, and closes it when no owner remains.
-    pub async fn shutdown(self) -> Result<(), EngineError> {
-        self.inner.root_cancel.cancel();
-        self.persist_resolved_peers().await;
-        self.drain_transfers(Duration::from_secs(2)).await;
 
         let takeout_mgrs = std::mem::take(&mut *self.inner.takeout_managers.lock().await);
         let mut takeout = Ok(());
