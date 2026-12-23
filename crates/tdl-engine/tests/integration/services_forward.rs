@@ -464,6 +464,9 @@ async fn forward_edit_skips_empty_unsupported_messages_and_ignores_tag_only_html
         .await
         .expect("forward with --edit");
     assert_eq!(res.cloned_count, 1);
+    // The skipped message is not reported as sent.
+    assert_eq!(res.items.len(), 1);
+    assert!(res.items[0].confirmed && res.items[0].message_ids == [2]);
     let sent = cluster.sent_records().await;
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].rpc_name, "messages.sendMessage");

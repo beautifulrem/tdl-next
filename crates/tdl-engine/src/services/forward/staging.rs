@@ -8,7 +8,7 @@ use tdl_storage::{decode_path, encode_path};
 use super::{ForwardMode, ForwardOptions, ForwardSummary, ForwardTarget, resolve_cloned_text};
 use crate::scheduler::{KernelDownloadRequest, KernelUploadRequest};
 use crate::services::file_identity::FileIdentity;
-use crate::services::{MAX_GROUP_SIZE, media_display_name, retry_rpc, verify_delivery};
+use crate::services::{MAX_GROUP_SIZE, media_display_name, retry_rpc};
 use crate::{CancelToken, EngineError, EngineHandle};
 
 const PREFIX: &str = "clone_staging:";
@@ -307,8 +307,7 @@ pub(super) async fn clone_media_via_staging(
                 engine.backend().send_media(req.clone())
             })
             .await?;
-            verify_delivery(&batch_ids, req.items.len())?;
-            summary.record_sent(ForwardMode::Clone, batch_ids);
+            summary.record_sent(ForwardMode::Clone, batch_ids, req.items.len())?;
         }
         Ok(())
     }

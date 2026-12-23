@@ -371,7 +371,7 @@ tdln up -p ./videos -c me --rm --expect-plan plan.json --json --json-errors
 - 中断或部分完成后，请重新生成并核对计划。`--skip-same` 可跳过已有文件。
 - 使用 `.DownloadDate` 的模板每次可能得到不同的路径。
 - 上传时，如果文件内容与比较时不同，命令会停止。带计划的上传不会处理先前遗留的 `--rm` 清理，普通的 `tdln up` 会处理。
-- 转发计划的 `content_id` 覆盖文本、格式和文件，不包括自定义表情、投票、联系人和位置。如果服务器拒绝计划中的 `direct` 转发，命令会失败，不会回退到 `clone`。`fwd` 不保存发送记录，重试未完成的批次时，请去掉 `items` 中已发送的消息。
+- 转发计划的 `content_id` 覆盖文本、格式和文件，不包括自定义表情、投票、联系人和位置。如果服务器拒绝计划中的 `direct` 转发，命令会失败，不会回退到 `clone`。`fwd` 不保存发送记录，建议加上 `--json`，重试未完成的批次时去掉 `items` 中已确认的消息。如果没有这份输出，请先检查目标聊天。
 
 ## JSON 输出
 
@@ -385,7 +385,7 @@ tdln up -p ./videos -c me --rm --expect-plan plan.json --json --json-errors
 | `dl` | `completed`（`task_id`, `destination`, `total_bytes`, `resumed_bytes`）, `skipped_existing`, `skipped_filtered`, `skipped_deleted`, `deleted_ids`, `failed`（`source`, `error`）；`--jsonl` 先逐项输出每个已完成条目，最后输出汇总对象 |
 | `dl --serve` | 启动时输出一行：`url`, `token`, `allowlist_count` |
 | `up` | `uploaded`（`source_path`, `thumb_path`, `target_peer_id`, `target_peer_kind`, `sent_message_ids`）, `skipped_idempotent`, `removed_files` |
-| `fwd` | `forwarded_count`, `cloned_count`, `dry_run_count`, `skipped_deleted`, `deleted_ids`, `sent_message_ids`, `items`（`from_peer_id`, `from_peer_kind`, `message_ids`, `sent_message_ids`, `confirmed`）, `incomplete`，可选 `dry_run_items`。如果批次提前停止，`incomplete` 为 `true`，`items` 只列出已处理到的消息和相册。重发 `confirmed: false` 的条目前，请先检查目标聊天。 |
+| `fwd` | `forwarded_count`, `cloned_count`, `dry_run_count`, `skipped_deleted`, `deleted_ids`, `sent_message_ids`, `items`（`from_peer_id`, `from_peer_kind`, `message_ids`, `sent_message_ids`, `confirmed`）, `incomplete`。`--dry-run` 改为输出[计划](#校验保存的计划)。如果批次提前停止，`incomplete` 为 `true`，`items` 只列出已处理到的消息和相册。重发 `confirmed: false` 的条目前，请先检查目标聊天。 |
 | `chat ls` | 数组，元素含 `id`、`target`、`type`、`visible_name`，可选 `username` 和 `topics`。论坛话题不可访问时，仍保留该会话，在 `topics_error` 中说明原因，并向标准错误输出警告。 |
 | `chat export` | `chat_id`, `output_path`, `exported_count` |
 | `chat users` | `chat_id`, `output_path`, `users_count`, `admins_count`, `kicked_count`, `banned_count`, `bots_count`, `skipped_buckets` |

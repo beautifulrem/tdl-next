@@ -157,6 +157,7 @@ impl EngineHandle {
         cancel: CancelToken,
         summary: &mut ForwardSummary,
     ) -> Result<(), EngineError> {
+        *summary = ForwardSummary::default();
         self.run_service(&cancel, |cancel| async move {
             if opts.dry_run {
                 self.validate_transfer_namespace(&opts.namespace)?;

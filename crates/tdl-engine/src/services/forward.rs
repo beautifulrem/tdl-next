@@ -81,7 +81,7 @@ pub struct ForwardedItem {
     pub from_peer_kind: &'static str,
     pub message_ids: Vec<i32>,
     pub sent_message_ids: Vec<i32>,
-    /// `false` if the batch stopped before all of it was confirmed.
+    /// `false` if the batch stopped before Telegram confirmed all of it.
     pub confirmed: bool,
 }
 
@@ -95,7 +95,7 @@ pub struct ForwardSummary {
     pub deleted_ids: Vec<String>,
     pub sent_message_ids: Vec<i32>,
     pub items: Vec<ForwardedItem>,
-    /// The batch stopped before its end.
+    /// Sending started but stopped before the end of the batch.
     pub incomplete: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub dry_run_items: Vec<ForwardDryRunItem>,
@@ -105,7 +105,14 @@ pub struct ForwardSummary {
 }
 
 impl ForwardSummary {
-    fn record_sent(&mut self, mode: ForwardMode, ids: Vec<i32>) {
+    /// Keeps the returned IDs even if some of the `expected` ones are missing.
+    fn record_sent(
+        &mut self,
+        mode: ForwardMode,
+        ids: Vec<i32>,
+        expected: usize,
+    ) -> Result<(), EngineError> {
+        let delivery = super::verify_delivery(&ids, expected);
         match mode {
             ForwardMode::Direct => self.forwarded_count += ids.len(),
             ForwardMode::Clone => self.cloned_count += ids.len(),
@@ -114,6 +121,7 @@ impl ForwardSummary {
             item.sent_message_ids.extend(&ids);
         }
         self.sent_message_ids.extend(ids);
+        delivery
     }
 }
 
@@ -231,8 +239,7 @@ async fn try_direct_forward(
     .await?
     {
         Ok(ids) => {
-            super::verify_delivery(&ids, unit.msgs.len())?;
-            summary.record_sent(ForwardMode::Direct, ids);
+            summary.record_sent(ForwardMode::Direct, ids, unit.msgs.len())?;
             Ok(true)
         }
         Err(ProtocolError::ForwardsRestricted | ProtocolError::DropAuthorForbidden)
@@ -345,7 +352,6 @@ pub(crate) async fn submit_forward(
         }
 
         // Recorded first, so an interrupted send is never missing from the summary.
-        let index = summary.items.len();
         summary.items.push(ForwardedItem {
             from_peer_id: unit.from_peer.id,
             from_peer_kind: unit.from_peer.kind.as_str(),
@@ -358,7 +364,13 @@ pub(crate) async fn submit_forward(
         {
             clone_unit(engine, &opts, &unit, target, summary, &cancel).await?;
         }
-        summary.items[index].confirmed = true;
+        // Cloning skips messages without text or media.
+        summary
+            .items
+            .pop_if(|item| item.sent_message_ids.is_empty());
+        if let Some(item) = summary.items.last_mut() {
+            item.confirmed = true;
+        }
     }
     summary.incomplete = false;
 
@@ -538,8 +550,7 @@ async fn clone_text_messages(
             engine.backend().send_text_message(req.clone())
         })
         .await?;
-        super::verify_delivery(&ids, 1)?;
-        summary.record_sent(ForwardMode::Clone, ids);
+        summary.record_sent(ForwardMode::Clone, ids, 1)?;
     }
     Ok(())
 }
@@ -585,8 +596,7 @@ async fn try_clone_existing_media(
         .await?
         {
             Ok(ids) => {
-                super::verify_delivery(&ids, req.items.len())?;
-                summary.record_sent(ForwardMode::Clone, ids);
+                summary.record_sent(ForwardMode::Clone, ids, req.items.len())?;
             }
             Err(ProtocolError::ForwardsRestricted) => {
                 return Ok(Some(chunk_idx * MAX_GROUP_SIZE));
