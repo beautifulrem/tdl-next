@@ -283,11 +283,13 @@ def test_checked_download_keeps_the_approved_directory(
         saved = sandbox.workdir / "plan.json"
         saved.write_text(runner.run([*args, "--dry-run"], env=env, check=True).stdout)
         cluster.faults.inject_stall("upload.getFile", stall_seconds=0.0, times=1)
-        cluster.faults.inject_stall("upload.getFile", stall_seconds=2.0, times=1)
+        cluster.faults.inject_stall("upload.getFile", stall_seconds=3.0, times=1)
         proc = runner.spawn([*args, "--expect-plan", str(saved)], env=env)
         wait_chunks_committed(sandbox, approved)
         alias.unlink()
         alias.symlink_to(other)
+        # The first item is still held, so the second starts after the change.
+        assert not list(approved.glob("*.bin"))
         runner.collect(proc, timeout=25).assert_ok()
         assert len(list(approved.glob("*.bin"))) == 2 and not list(other.iterdir())
 
