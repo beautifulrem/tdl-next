@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicI32;
 
 use tdl_core::AppConfig;
-use tdl_engine::{ForwardMode, ForwardOptions, ForwardSummary};
+use tdl_engine::{ForwardMode, ForwardOptions, ForwardSummary, TransferPlan};
 
 use crate::cancel::OnCancel;
 use crate::cli::{ForwardArgs, ForwardModeArg};
@@ -40,6 +40,7 @@ pub(super) async fn run(
         desc: args.desc,
         drop_author: args.drop_author,
         drop_captions: args.drop_captions,
+        expected_plan: TransferPlan::load(args.expect_plan, "forward").await?,
     };
 
     let submit = |engine: tdl_engine::EngineHandle, _, cancel| async move {
@@ -59,7 +60,10 @@ pub(super) async fn run(
     };
 
     if output.json || output.jsonl {
-        write_json(&output, &summary)?;
+        match &summary.plan {
+            Some(plan) => write_json(&output, plan)?,
+            None => write_json(&output, &summary)?,
+        }
     } else {
         render_forward_text(&summary, &output)?;
     }

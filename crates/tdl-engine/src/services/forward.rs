@@ -4,6 +4,7 @@ mod staging;
 pub(crate) use staging::recover_interrupted_clones;
 
 use serde::Serialize;
+use serde_json::json;
 use tdl_core::Namespace;
 use tdl_protocol::{
     ForwardRequest, MessageEntityData, MessageSummary, PeerIdKind, PeerRefData, ProtocolError,
@@ -14,6 +15,7 @@ use crate::CancelToken;
 use crate::engine::EngineHandle;
 use crate::error::EngineError;
 use crate::services::dl::sources::{collect_message_sources, fetch_dialog_message_groups};
+use crate::services::plan::{TransferPlan, fingerprint};
 use crate::services::{MAX_GROUP_SIZE, html, resolve_peer_str, retry_rpc, retry_rpc_raw};
 
 /// Forwarding strategy (`direct` vs `clone`).
@@ -51,6 +53,8 @@ pub struct ForwardOptions {
     pub desc: bool,
     pub drop_author: bool,
     pub drop_captions: bool,
+    /// Stop before sending anything unless a fresh preview matches this plan.
+    pub expected_plan: Option<TransferPlan>,
 }
 
 /// Planned dry-run forward/clone unit recorded when `ForwardOptions::dry_run` is enabled.
@@ -59,6 +63,8 @@ pub struct ForwardDryRunItem {
     pub from_peer_id: i64,
     pub from_peer_kind: &'static str,
     pub message_ids: Vec<i32>,
+    /// Digest of the text, formatting and files of these messages.
+    pub content_id: String,
     pub to_peer_id: i64,
     pub to_peer_kind: &'static str,
     pub to_peer_label: String,
@@ -79,6 +85,9 @@ pub struct ForwardSummary {
     pub sent_message_ids: Vec<i32>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub dry_run_items: Vec<ForwardDryRunItem>,
+    /// The plan a dry run produced.
+    #[serde(skip)]
+    pub plan: Option<TransferPlan>,
 }
 
 #[derive(Debug, Clone)]
@@ -92,6 +101,36 @@ impl ForwardUnit {
     fn has_protected_content(&self) -> bool {
         self.from_noforwards || self.msgs.iter().any(|m| m.noforwards)
     }
+
+    fn mode(&self, requested: ForwardMode) -> ForwardMode {
+        if self.has_protected_content() {
+            ForwardMode::Clone
+        } else {
+            requested
+        }
+    }
+
+    /// Leaves out access hashes, file references and counters, which change without an edit.
+    fn content_id(&self) -> String {
+        let messages: Vec<_> = self
+            .msgs
+            .iter()
+            .map(|m| {
+                let media = m.media.as_ref().map(|media| {
+                    (
+                        media.location.payload_id(),
+                        media.size,
+                        &media.file_name,
+                        &media.mime_type,
+                        media.video_meta,
+                        &media.audio_meta,
+                    )
+                });
+                (m.id, &m.text, &m.entities, media)
+            })
+            .collect();
+        fingerprint(messages)
+    }
 }
 
 fn record_dry_run_unit(
@@ -101,14 +140,17 @@ fn record_dry_run_unit(
     target: ForwardTarget<'_>,
     to_peer_label: &str,
     mode: ForwardMode,
-    silent: bool,
+    opts: &ForwardOptions,
 ) {
     let message_ids: Vec<i32> = if mode == ForwardMode::Clone {
         unit.msgs
             .iter()
             .filter_map(|m| {
                 if m.media.is_none() && m.text.is_empty() {
-                    emit_skip_empty_clone_notice(engine, unit.from_peer.id, m.id);
+                    // A checked run reports the skip when it sends the unit.
+                    if opts.dry_run {
+                        emit_skip_empty_clone_notice(engine, unit.from_peer.id, m.id);
+                    }
                     None
                 } else {
                     Some(m.id)
@@ -126,16 +168,18 @@ fn record_dry_run_unit(
         from_peer_id: unit.from_peer.id,
         from_peer_kind: unit.from_peer.kind.as_str(),
         message_ids,
+        content_id: unit.content_id(),
         to_peer_id: target.peer.id,
         to_peer_kind: target.peer.kind.as_str(),
         to_peer_label: to_peer_label.to_string(),
         topic_id: target.topic_id,
         mode,
-        silent,
+        silent: opts.silent,
     });
 }
 
-// A restricted forward falls back to cloning. Other failures stop the batch.
+// A restricted forward falls back to cloning, unless a plan was approved for direct mode.
+// Other failures stop the batch.
 async fn try_direct_forward(
     engine: &EngineHandle,
     opts: &ForwardOptions,
@@ -165,7 +209,11 @@ async fn try_direct_forward(
             summary.sent_message_ids.extend(ids);
             Ok(true)
         }
-        Err(ProtocolError::ForwardsRestricted | ProtocolError::DropAuthorForbidden) => Ok(false),
+        Err(ProtocolError::ForwardsRestricted | ProtocolError::DropAuthorForbidden)
+            if opts.expected_plan.is_none() =>
+        {
+            Ok(false)
+        }
         Err(err) => Err(EngineError::from(err)),
     }
 }
@@ -244,44 +292,77 @@ pub(crate) async fn submit_forward(
         edited_caption: edited_caption.as_ref(),
     };
 
+    if opts.dry_run || opts.expected_plan.is_some() {
+        for unit in &units {
+            if cancel.is_cancelled() {
+                return Err(EngineError::Canceled);
+            }
+            let mode = unit.mode(base_mode);
+            record_dry_run_unit(
+                engine,
+                &mut summary,
+                unit,
+                target,
+                to_peer_label,
+                mode,
+                &opts,
+            );
+        }
+        let current = forward_plan(engine, &opts, target, &summary);
+        if opts.dry_run {
+            summary.plan = Some(current);
+            return Ok(summary);
+        }
+        if let Some(expected) = &opts.expected_plan {
+            expected.approve(&current)?;
+        }
+        summary.dry_run_items.clear();
+        summary.dry_run_count = 0;
+    }
+
     for unit in units {
         if cancel.is_cancelled() {
             return Err(EngineError::Canceled);
         }
 
-        let has_protected = unit.has_protected_content();
-        let can_direct = base_mode == ForwardMode::Direct && !has_protected;
-
-        if opts.dry_run {
-            let mode = if can_direct {
-                ForwardMode::Direct
-            } else {
-                ForwardMode::Clone
-            };
-            record_dry_run_unit(
-                engine,
-                &mut summary,
-                &unit,
-                target,
-                to_peer_label,
-                mode,
-                opts.silent,
-            );
-            continue;
-        }
-
-        if can_direct
+        if unit.mode(base_mode) == ForwardMode::Direct
             && try_direct_forward(engine, &opts, &unit, target, &mut summary, &cancel).await?
         {
             continue;
         }
 
+        let has_protected = unit.has_protected_content();
         let cloned_ids = clone_unit(engine, &opts, &unit, target, has_protected, &cancel).await?;
         summary.cloned_count += cloned_ids.len();
         summary.sent_message_ids.extend(cloned_ids);
     }
 
     Ok(summary)
+}
+
+fn forward_plan(
+    engine: &EngineHandle,
+    opts: &ForwardOptions,
+    target: ForwardTarget<'_>,
+    summary: &ForwardSummary,
+) -> TransferPlan {
+    TransferPlan::new(
+        engine,
+        &opts.namespace,
+        "forward",
+        json!({
+            "dry_run_count": summary.dry_run_count,
+            "dry_run_items": summary.dry_run_items,
+            "skipped_deleted": summary.skipped_deleted,
+            "deleted_ids": summary.deleted_ids,
+            "forwarded_count": 0,
+            "cloned_count": 0,
+            "sent_message_ids": [],
+            "drop_author": opts.drop_author,
+            "drop_captions": opts.drop_captions,
+            "edit_id": target.edited_caption.map(fingerprint),
+        }),
+    )
 }
 
 async fn collect_forward_units(
@@ -514,4 +595,36 @@ fn resolve_cloned_text(
         return (String::new(), Vec::new());
     }
     (msg.text.clone(), msg.entities.clone())
+}
+
+#[tokio::test]
+async fn content_id_tracks_edits_but_not_refreshed_references() {
+    use tdl_protocol::{AudioMeta, ChatBackend};
+    let mut backend = tdl_testkit::InMemBackend::new(1);
+    let from_peer = PeerRefData {
+        id: 42,
+        kind: PeerIdKind::Channel,
+        access_hash: Some(555),
+    };
+    backend.seed_message(from_peer.clone(), 7, 1, 4096, "track.mp3");
+    let msgs = backend
+        .get_messages(&from_peer, &[7])
+        .await
+        .expect("message");
+    let mut unit = ForwardUnit {
+        from_peer,
+        from_noforwards: true,
+        msgs,
+    };
+    let original = unit.content_id();
+    let media = unit.msgs[0].media.as_mut().expect("audio");
+    media.location = media.location.with_file_reference(vec![9]);
+    assert_eq!(unit.content_id(), original);
+    unit.msgs[0].media.as_mut().expect("audio").audio_meta = Some(AudioMeta {
+        duration_secs: 5,
+        title: Some("updated".into()),
+        performer: None,
+        voice: false,
+    });
+    assert_ne!(unit.content_id(), original);
 }
