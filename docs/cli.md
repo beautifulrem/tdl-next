@@ -382,7 +382,7 @@ The run makes a fresh preview and compares every field with the plan. If anythin
 | `logout` | `namespace`, `remote_logged_out`, `local_purged` |
 | `dl` | `completed` (`task_id`, `destination`, `total_bytes`, `resumed_bytes`), `skipped_existing`, `skipped_filtered`, `skipped_deleted`, `deleted_ids`, `failed` (`source`, `error`); `--jsonl` emits each completed item followed by the summary object |
 | `dl --serve` | Single startup line: `url`, `token`, `allowlist_count` |
-| `up` | `uploaded` (`source_path`, `thumb_path`, `target_peer_id`, `target_peer_kind`, `sent_message_ids`), `skipped_idempotent`, `removed_files` |
+| `up` | `uploaded` (`source_path`, `thumb_path`, `target_peer_id`, `target_peer_kind`, `sent_message_ids`), `skipped_idempotent`, `skipped` (files an earlier run delivered, in the same form as `uploaded`), `removed_files`, `incomplete`. If the run stops after sending or skipping a file, this is still printed, with `incomplete` set to `true`. |
 | `fwd` | `forwarded_count`, `cloned_count`, `dry_run_count`, `skipped_deleted`, `deleted_ids`, `sent_message_ids`, `items` (`from_peer_id`, `from_peer_kind`, `message_ids`, `sent_message_ids`, `confirmed`), `incomplete`. `--dry-run` prints a [plan](#checking-a-saved-plan) instead. If the batch stops early, `incomplete` is `true` and `items` lists only the messages and albums it reached. Check the destination before resending one with `confirmed: false`. |
 | `chat ls` | Array of `id`, `target`, `type`, `visible_name`, optional `username` and `topics`. If a forum's topics are inaccessible, the dialog stays in the list with `topics_error` and the CLI prints a warning to stderr. |
 | `chat export` | `chat_id`, `output_path`, `exported_count` |

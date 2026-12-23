@@ -384,7 +384,7 @@ tdln up -p ./videos -c me --rm --expect-plan plan.json --json --json-errors
 | `logout` | `namespace`, `remote_logged_out`, `local_purged` |
 | `dl` | `completed`（`task_id`, `destination`, `total_bytes`, `resumed_bytes`）, `skipped_existing`, `skipped_filtered`, `skipped_deleted`, `deleted_ids`, `failed`（`source`, `error`）；`--jsonl` 先逐项输出每个已完成条目，最后输出汇总对象 |
 | `dl --serve` | 启动时输出一行：`url`, `token`, `allowlist_count` |
-| `up` | `uploaded`（`source_path`, `thumb_path`, `target_peer_id`, `target_peer_kind`, `sent_message_ids`）, `skipped_idempotent`, `removed_files` |
+| `up` | `uploaded`（`source_path`, `thumb_path`, `target_peer_id`, `target_peer_kind`, `sent_message_ids`）, `skipped_idempotent`, `skipped`（之前已送达的文件，格式与 `uploaded` 相同）, `removed_files`, `incomplete`。如果发送或跳过文件后提前停止，仍会输出结果，此时 `incomplete` 为 `true` |
 | `fwd` | `forwarded_count`, `cloned_count`, `dry_run_count`, `skipped_deleted`, `deleted_ids`, `sent_message_ids`, `items`（`from_peer_id`, `from_peer_kind`, `message_ids`, `sent_message_ids`, `confirmed`）, `incomplete`。`--dry-run` 改为输出[计划](#校验保存的计划)。如果批次提前停止，`incomplete` 为 `true`，`items` 只列出已处理到的消息和相册。重发 `confirmed: false` 的条目前，请先检查目标聊天。 |
 | `chat ls` | 数组，元素含 `id`、`target`、`type`、`visible_name`，可选 `username` 和 `topics`。论坛话题不可访问时，仍保留该会话，在 `topics_error` 中说明原因，并向标准错误输出警告。 |
 | `chat export` | `chat_id`, `output_path`, `exported_count` |

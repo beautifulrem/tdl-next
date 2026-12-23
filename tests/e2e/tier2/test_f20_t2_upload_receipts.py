@@ -97,13 +97,44 @@ def test_existing_upload_receipt_is_not_treated_as_a_new_send(
         assert len(cluster.state.sent_media) == 2
 
 
+def test_failed_upload_reports_what_was_sent(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    """Message IDs stay available from the failed run and from the retry that skips them."""
+    args = ["up", "-c", "testchannel", "--json"]
+    for seed, name in enumerate(("a.bin", "b.bin")):
+        write_media_file(sandbox.workdir / name, 4096, seed=seed)
+        args += ["-p", name]
+    with authenticated_cluster(runner) as (cluster, env):
+        # The first send succeeds and the second one is rejected.
+        cluster.faults.inject_stall("messages.sendMedia", stall_seconds=0.0, times=1)
+        cluster.faults.add_rule(
+            FaultRule(
+                rpc_name="messages.sendMedia",
+                action="rpc_error",
+                error_code=403,
+                error_message="CHAT_WRITE_FORBIDDEN",
+                remaining=1,
+            )
+        )
+        failed = runner.run(args, env=env)
+        retry = runner.run(args, env=env).assert_ok().json()
+
+    assert failed.returncode == 5, failed.stderr
+    summary = json.loads(failed.stdout)
+    assert summary["incomplete"] and not retry["incomplete"]
+    assert [item["source_path"] for item in summary["uploaded"]] == ["a.bin"]
+    assert retry["skipped"] == summary["uploaded"]
+    assert [item["source_path"] for item in retry["uploaded"]] == ["b.bin"]
+
+
 @pytest.mark.parametrize("block_first_write", [True, False])
 @pytest.mark.parametrize("failure", ["FAIL, 'simulated write failure'", "IGNORE"])
 def test_upload_receipt_write_failure_does_not_repeat_delivery(
     runner: TdlRunner, sandbox: Sandbox, block_first_write: bool, failure: str
 ) -> None:
     source, _ = write_media_file(sandbox.workdir / "receipt.bin", 65536, seed=255)
-    args = ["up", "-p", str(source), "-c", "testchannel", "--rm"]
+    args = ["up", "-p", str(source), "-c", "testchannel", "--rm", "--json"]
     with authenticated_cluster(runner) as (cluster, env):
         db = tdln_db(sandbox)
         with closing(sqlite3.connect(db)) as conn:
@@ -121,6 +152,7 @@ def test_upload_receipt_write_failure_does_not_repeat_delivery(
             assert failed.returncode != 0
             assert source.is_file()
             assert len(cluster.state.sent_media) == (0 if block_first_write else 1)
+            assert bool(failed.stdout) != block_first_write
             conn.execute("DROP TRIGGER reject_receipt")
 
         retry = runner.run(args, env=env)

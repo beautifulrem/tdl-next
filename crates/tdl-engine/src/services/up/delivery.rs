@@ -4,7 +4,7 @@ use tdl_core::TransferKind;
 use tdl_protocol::{ProtocolError, SendMediaRequest, UploadedFileDescriptor, encode_hex_lower};
 
 use super::discover::{PreparedUploadItem, UploadFile, UploadKind};
-use super::{UploadBatchCtx, UploadIdemRecord};
+use super::{UploadBatchCtx, UploadIdemRecord, UploadedItemResult, delivered_items};
 use crate::services::{deterministic_transfer_id, retry_rpc, verify_delivery};
 use crate::{CancelToken, EngineError, EngineHandle, KernelUploadRequest};
 
@@ -150,8 +150,9 @@ pub(super) async fn upload_and_send_batch(
     ctx: &UploadBatchCtx<'_>,
     idem_key: &str,
     batch: &mut [PreparedUploadItem],
+    uploaded: &mut Vec<UploadedItemResult>,
     cancel: &CancelToken,
-) -> Result<Vec<i32>, EngineError> {
+) -> Result<(), EngineError> {
     let descriptors = upload_descriptors(engine, ctx, idem_key, batch, cancel).await?;
     let in_album = batch.len() > 1;
     let send_req = SendMediaRequest {
@@ -221,6 +222,10 @@ pub(super) async fn upload_and_send_batch(
         }
     };
     let delivery = verify_delivery(&sent_ids, batch.len());
+    if delivery.is_ok() {
+        // Saving the receipt can still fail.
+        uploaded.extend(delivered_items(ctx, batch, &sent_ids));
+    }
     record.completed = delivery.is_ok();
     record.sent_message_ids = sent_ids;
     let rec_json = serde_json::to_string(&record).map_err(|e| EngineError::Io(e.to_string()))?;
@@ -230,8 +235,7 @@ pub(super) async fn upload_and_send_batch(
             "could not save the delivery receipt ({err}). Check the destination before using --restart"
         )))?;
 
-    delivery?;
-    Ok(record.sent_message_ids)
+    delivery
 }
 
 async fn settle_receipt(

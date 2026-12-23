@@ -83,11 +83,13 @@ async fn canceled_upload_stops_waiting_for_removal_recovery() {
     };
     let cancel = engine.cancel_token();
     // Poll the service through its first lock attempt before canceling.
+    let mut summary = Default::default();
     let mut upload = Box::pin(crate::services::up::submit_upload(
         &engine,
         opts,
         cancel.clone(),
         None,
+        &mut summary,
     ));
     tokio::select! {
         biased;

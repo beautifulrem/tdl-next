@@ -58,6 +58,10 @@ pub struct UploadedItemResult {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UploadSummary {
     pub uploaded: Vec<UploadedItemResult>,
+    /// Files an earlier run already delivered, with the message IDs from that run.
+    pub skipped: Vec<UploadedItemResult>,
+    /// Sending started but stopped before the last batch.
+    pub incomplete: bool,
     pub skipped_idempotent: usize,
     pub removed_files: Vec<PathBuf>,
     /// Files the requested batches would remove on success (preview only).
@@ -122,7 +126,8 @@ pub(crate) async fn submit_upload(
     opts: UploadOptions,
     cancel: CancelToken,
     mut preview: Option<&mut Vec<UploadPreviewItem>>,
-) -> Result<UploadSummary, EngineError> {
+    summary: &mut UploadSummary,
+) -> Result<(), EngineError> {
     if opts.paths.is_empty() {
         return Err(EngineError::InvalidInput(
             "missing upload paths".to_string(),
@@ -209,24 +214,35 @@ pub(crate) async fn submit_upload(
 
     if let Some(expected) = &opts.expected_plan {
         let mut items = Vec::new();
-        let current =
-            process_batches(engine, &batch_ctx, &mut batches, Some(&mut items), &cancel).await?;
+        let mut current = UploadSummary::default();
+        process_batches(
+            engine,
+            &batch_ctx,
+            &mut batches,
+            Some(&mut items),
+            &mut current,
+            &cancel,
+        )
+        .await?;
         expected.approve(&current.transfer_plan(engine, &batch_ctx, &items))?;
     }
-    let mut summary = process_batches(
+    summary.incomplete = true;
+    process_batches(
         engine,
         &batch_ctx,
         &mut batches,
         preview.as_deref_mut(),
+        summary,
         &cancel,
     )
     .await?;
+    summary.incomplete = false;
     if opts.plan
         && let Some(items) = preview
     {
         summary.plan = Some(summary.transfer_plan(engine, &batch_ctx, items));
     }
-    Ok(summary)
+    Ok(())
 }
 
 /// A preview leaves its file digests in `batches`, so the run that follows must read the
@@ -236,33 +252,24 @@ async fn process_batches(
     ctx: &UploadBatchCtx<'_>,
     batches: &mut [Vec<PreparedUploadItem>],
     mut preview: Option<&mut Vec<UploadPreviewItem>>,
+    summary: &mut UploadSummary,
     cancel: &CancelToken,
-) -> Result<UploadSummary, EngineError> {
+) -> Result<(), EngineError> {
     let mut thumbs = if ctx.remove {
         ThumbRefs::from_batches(batches)
     } else {
         ThumbRefs::default()
     };
-    let mut summary = UploadSummary::default();
 
     for (batch_index, batch) in batches.iter_mut().enumerate() {
         if cancel.is_cancelled() {
             return Err(EngineError::Canceled);
         }
         let preview = preview.as_deref_mut().map(|items| (items, batch_index));
-        process_batch(
-            engine,
-            ctx,
-            batch,
-            &mut thumbs,
-            &mut summary,
-            preview,
-            cancel,
-        )
-        .await?;
+        process_batch(engine, ctx, batch, &mut thumbs, summary, preview, cancel).await?;
     }
 
-    Ok(summary)
+    Ok(())
 }
 
 struct UploadBatchCtx<'a> {
@@ -330,6 +337,19 @@ fn preview_removals(
     );
 }
 
+fn delivered_items(
+    ctx: &UploadBatchCtx<'_>,
+    batch: &[PreparedUploadItem],
+    sent_ids: &[i32],
+) -> impl Iterator<Item = UploadedItemResult> {
+    batch.iter().map(|item| UploadedItemResult {
+        source_path: item.file.path.clone(),
+        thumb_path: item.thumb.as_ref().map(|t| t.path.clone()),
+        target: ctx.target_peer.clone(),
+        sent_message_ids: sent_ids.to_vec(),
+    })
+}
+
 async fn process_batch(
     engine: &EngineHandle,
     ctx: &UploadBatchCtx<'_>,
@@ -350,17 +370,17 @@ async fn process_batch(
     let prior = plan.receipt.as_ref();
     if prior.is_some() {
         summary.skipped_idempotent += plan.files.len();
-    } else if preview.is_none() {
-        let sent_ids =
-            upload_and_send_batch(engine, ctx, &plan.idem_key, &mut plan.files, cancel).await?;
-        summary
-            .uploaded
-            .extend(plan.files.iter().map(|item| UploadedItemResult {
-                source_path: item.file.path.clone(),
-                thumb_path: item.thumb.as_ref().map(|t| t.path.clone()),
-                target: ctx.target_peer.clone(),
-                sent_message_ids: sent_ids.clone(),
-            }));
+    }
+    match prior {
+        _ if preview.is_some() => {}
+        Some(receipt) => {
+            let sent = delivered_items(ctx, &plan.files, &receipt.sent_message_ids);
+            summary.skipped.extend(sent);
+        }
+        None => {
+            let (key, files) = (&plan.idem_key, &mut plan.files);
+            upload_and_send_batch(engine, ctx, key, files, &mut summary.uploaded, cancel).await?;
+        }
     }
 
     if ctx.remove {
