@@ -483,10 +483,7 @@ mod tests {
         assert_eq!(parsed["completed"].as_array().map(Vec::len), Some(1));
         assert_eq!(parsed["failed"].as_array().map(Vec::len), Some(1));
         assert_eq!(parsed["failed"][0]["source"], "2001/20");
-        assert_eq!(
-            parsed["failed"][0]["error"],
-            "not found: LOCATION_INVALID"
-        );
+        assert_eq!(parsed["failed"][0]["error"], "not found: LOCATION_INVALID");
 
         // 2. --jsonl mode emits item line + summary line with failed and returns General (1)
         let mut stdout = Vec::new();
