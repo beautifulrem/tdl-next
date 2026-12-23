@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use tdl_core::text::{format_rate, sanitize_single_line};
-use tdl_core::{TransferId, TransferState, format_binary_bytes};
+use tdl_core::{TransferId, TransferKind, TransferState, format_binary_bytes};
 use tdl_engine::{
     DcPoolTelemetry, EngineEvent, NoticeLevel, TaskProgressSnapshot, is_stale_transfer_update,
 };
@@ -14,6 +14,8 @@ use crate::style::Ink;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogKind {
     Done,
+    /// The file reached the server, but its message is not sent yet.
+    Uploaded,
     Failed,
     Canceled,
     Wait,
@@ -39,6 +41,7 @@ impl LogLine {
     pub(super) fn plain(&self) -> String {
         let prefix = match self.kind {
             LogKind::Done => "done: ",
+            LogKind::Uploaded => "uploaded: ",
             LogKind::Failed => "failed: ",
             LogKind::Canceled => "canceled: ",
             LogKind::Wait => "",
@@ -47,7 +50,7 @@ impl LogLine {
             LogKind::Debug => "debug: ",
         };
         match (&self.detail, self.kind) {
-            (Some(d), LogKind::Done) => format!("{prefix}{} ({d})", self.text),
+            (Some(d), LogKind::Done | LogKind::Uploaded) => format!("{prefix}{} ({d})", self.text),
             (Some(d), _) => format!("{prefix}{}: {d}", self.text),
             (None, _) => format!("{prefix}{}", self.text),
         }
@@ -56,7 +59,7 @@ impl LogLine {
     /// The styled line printed above live progress, fitted to `width` columns.
     pub(super) fn row(&self, width: usize) -> Row {
         let (glyph, ink) = match self.kind {
-            LogKind::Done => ("✓", Ink::Ok),
+            LogKind::Done | LogKind::Uploaded => ("✓", Ink::Ok),
             LogKind::Failed | LogKind::Error => ("✗", Ink::Err),
             LogKind::Canceled => ("⊘", Ink::Dim),
             LogKind::Wait => ("◷", Ink::Warn),
@@ -69,7 +72,7 @@ impl LogLine {
         let text_ink = match self.kind {
             LogKind::Error | LogKind::Warn | LogKind::Wait => Some(ink),
             LogKind::Canceled | LogKind::Debug => Some(Ink::Dim),
-            LogKind::Done | LogKind::Failed => None,
+            LogKind::Done | LogKind::Uploaded | LogKind::Failed => None,
         };
         row.push(&self.text, text_ink);
         if let Some(d) = &self.detail {
@@ -282,15 +285,13 @@ impl InlineProgressState {
             .unwrap_or_else(|| task_id.to_string());
         match to {
             TransferState::Completed => {
-                let bytes = self
-                    .tasks
-                    .get(&task_id)
-                    .map_or(0, |t| t.total_bytes.max(t.bytes_done));
-                Some(LogLine::new(
-                    LogKind::Done,
-                    name,
-                    Some(format_binary_bytes(bytes)),
-                ))
+                let task = self.tasks.get(&task_id);
+                let bytes = task.map_or(0, |t| t.total_bytes.max(t.bytes_done));
+                let kind = match task.map(|t| t.kind) {
+                    Some(TransferKind::Upload) => LogKind::Uploaded,
+                    _ => LogKind::Done,
+                };
+                Some(LogLine::new(kind, name, Some(format_binary_bytes(bytes))))
             }
             TransferState::Failed => {
                 let why = reason.unwrap_or("failed");

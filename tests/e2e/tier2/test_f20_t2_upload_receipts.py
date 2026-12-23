@@ -121,6 +121,8 @@ def test_failed_upload_reports_what_was_sent(
         retry = runner.run(args, env=env).assert_ok().json()
 
     assert failed.returncode == 5, failed.stderr
+    # b.bin reached the server, but it was not sent.
+    assert "uploaded: b.bin" in failed.stderr and "done:" not in failed.stderr
     summary = json.loads(failed.stdout)
     assert summary["incomplete"] and not retry["incomplete"]
     assert [item["source_path"] for item in summary["uploaded"]] == ["a.bin"]
