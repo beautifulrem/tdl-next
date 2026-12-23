@@ -91,6 +91,7 @@ impl UploadSummary {
     ) -> TransferPlan {
         let mut doc = self.listing(items, ctx.remove, ctx.restart);
         doc["skipped_items"] = json!(self.skipped_items);
+        doc["sources_id"] = json!(ctx.sources_id);
         doc["caption_id"] = fingerprint(ctx.raw_caption).into();
         TransferPlan::new(engine, ctx.namespace, "upload", doc)
     }
@@ -148,7 +149,7 @@ pub(crate) async fn submit_upload(
         tokio::task::spawn_blocking(move || collect_upload_files(&paths_for_scan, &extensions))
             .await
             .map_err(|e| EngineError::Io(format!("upload file discovery task panicked: {e}")))??;
-    if discovered.is_empty() {
+    if discovered.is_empty() && opts.expected_plan.is_none() {
         return Err(EngineError::InvalidInput(
             "no eligible files found to upload".to_string(),
         ));
@@ -176,6 +177,16 @@ pub(crate) async fn submit_upload(
     .map_err(|e| EngineError::Io(format!("upload item preparation task panicked: {e}")))??;
 
     let batches = group_upload_batches(prepared, opts.group);
+    // Relative paths can name other files when run from another directory.
+    let sources_id = (opts.plan || opts.expected_plan.is_some()).then(|| {
+        let paths: Vec<_> = batches
+            .iter()
+            .flatten()
+            .flat_map(|item| std::iter::once(&item.file).chain(&item.thumb))
+            .map(|file| file.canon_path.as_os_str().as_encoded_bytes())
+            .collect();
+        fingerprint(paths)
+    });
     let batch_ctx = UploadBatchCtx {
         namespace: &opts.namespace,
         raw_caption,
@@ -186,7 +197,7 @@ pub(crate) async fn submit_upload(
         caption: &caption,
         caption_entities: &caption_entities,
         restart: opts.restart,
-        fingerprint: opts.plan || opts.expected_plan.is_some(),
+        sources_id,
     };
 
     if let Some(expected) = &opts.expected_plan {
@@ -255,8 +266,8 @@ struct UploadBatchCtx<'a> {
     caption: &'a str,
     caption_entities: &'a [MessageEntityData],
     restart: bool,
-    /// Hash the files of previews too.
-    fingerprint: bool,
+    /// Digest of the canonical input paths. When set, previews hash file contents too.
+    sources_id: Option<String>,
 }
 
 /// Apply the same eligibility and shared-thumbnail rules to preview and execution.
@@ -353,7 +364,7 @@ async fn process_batch(
         let digest = |file: &UploadFile| {
             file.identity
                 .sha256
-                .filter(|_| ctx.fingerprint)
+                .filter(|_| ctx.sources_id.is_some())
                 .map(|digest| encode_hex_lower(&digest))
         };
         items.extend(plan.files.into_iter().map(|item| UploadPreviewItem {

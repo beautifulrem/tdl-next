@@ -115,8 +115,15 @@ def test_partial_album_cleanup_cannot_resend_the_remaining_file(
                 assert len(cluster.state.sent_media) == 2
                 assert second.exists() and quarantine.read_bytes() == b"keep"
                 return
+            other, _ = write_media_file(sandbox.workdir / "other.bin", 1024, seed=33)
+            checked = ["up", "-p", str(other), "-c", "testchannel"]
+            saved = sandbox.workdir / "plan.json"
+            plan = runner.run([*checked, "--dry-run", "--plan"], env=env, check=True)
+            saved.write_text(plan.stdout)
+            runner.run([*checked, "--expect-plan", str(saved)], env=env, check=True)
+            assert second.exists(), "a checked run must leave older cleanup alone"
             retry = runner.run([*args, "--rm"], env=env)
-            assert len(cluster.state.sent_media) == 1
+            assert len(cluster.state.sent_media) == 2
             assert not first.exists() and not second.exists()
             assert retry.returncode == 0 or "no eligible files" in retry.stderr
             assert not conn.execute(

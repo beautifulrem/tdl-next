@@ -7,6 +7,7 @@ import json
 import os
 import select
 import shlex
+import shutil
 import signal
 import sqlite3
 from pathlib import Path
@@ -21,6 +22,7 @@ from helpers_state import find_sqlite_dbs, wait_chunks_committed
 if TYPE_CHECKING:
     from conftest import Sandbox
     from harness.cli import CliResult, TdlRunner
+    from harness.mock_dc_client import MultiDcMockCluster
 
 pytestmark = pytest.mark.tier4
 
@@ -172,6 +174,12 @@ def test_agent_download_preview(runner: TdlRunner, sandbox: Sandbox) -> None:
             [*base, "--skip-same", "--dry-run", "--json"], env=env, check=True
         ).json()
         assert again["skipped_existing"] == 1 and again["dry_run_count"] == 0
+
+
+def _assert_nothing_uploaded(cluster: MultiDcMockCluster) -> None:
+    assert not any(
+        rpc.startswith(("upload.", "messages.send")) for rpc in cluster.state.rpc_names
+    )
 
 
 def _assert_changed(result: CliResult, field: str) -> None:
@@ -410,11 +418,25 @@ def test_checked_upload(runner: TdlRunner, sandbox: Sandbox) -> None:
             )
             file.write_bytes(original)
             os.utime(file, ns=(stat.st_atime_ns, stat.st_mtime_ns))
-        assert len(list(folder.iterdir())) == 3
-        assert not any(
-            rpc.startswith(("upload.", "messages.send"))
-            for rpc in cluster.state.rpc_names
+        # The same relative path names another copy when run from another directory.
+        copy = sandbox.workdir / "copy"
+        shutil.copytree(folder, copy / "files")
+        moved = ["-p", "files", *args[3:], "--rm"]
+        relative = runner.run(
+            ["up", *moved, "--dry-run", "--plan"], env=env, check=True
         )
+        saved.write_text(relative.stdout)
+        elsewhere = runner.run(["up", *moved, *check], env=env, cwd=copy)
+        _assert_changed(elsewhere, "sources_id")
+        saved.write_text(preview.stdout)
+        aside = sandbox.workdir / "aside"
+        folder.rename(aside)
+        folder.mkdir()
+        _assert_changed(runner.run([*args, "--rm", *check], env=env), "dry_run_items")
+        folder.rmdir()
+        aside.rename(folder)
+        assert len(list(folder.iterdir())) == 3
+        _assert_nothing_uploaded(cluster)
         sent = runner.run([*args, "--rm", *check], env=env, check=True).json()
         assert len(sent["uploaded"]) == 2 and not list(folder.iterdir())
 
@@ -431,6 +453,7 @@ def test_checked_upload_after_delivery(runner: TdlRunner, sandbox: Sandbox) -> N
         runner.run(args, env=env, check=True)
         cluster.clear_audit()
         _assert_changed(runner.run(checked, env=env), "skipped_idempotent")
+        _assert_nothing_uploaded(cluster)
         assert source.exists()
         saved.write_text(runner.run(make_plan, env=env, check=True).stdout)
         # Another run delivers new content under the same name.
@@ -442,10 +465,7 @@ def test_checked_upload_after_delivery(runner: TdlRunner, sandbox: Sandbox) -> N
         saved.write_text(runner.run(make_plan, env=env, check=True).stdout)
         summary = runner.run(checked, env=env, check=True).json()
         assert summary["skipped_idempotent"] == 1 and not source.exists()
-        assert not any(
-            rpc.startswith(("upload.", "messages.send"))
-            for rpc in cluster.state.rpc_names
-        )
+        _assert_nothing_uploaded(cluster)
 
 
 @pytest.mark.parametrize("mode", ["direct", "clone"])

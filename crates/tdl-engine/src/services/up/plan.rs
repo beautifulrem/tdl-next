@@ -192,7 +192,10 @@ pub(super) async fn plan_batch(
         && batch
             .iter()
             .any(|item| pending.contains_key(&item.file.canon_path));
-    let hash = verifying || ctx.fingerprint || has_pending || receipts.iter().any(Option::is_some);
+    let hash = verifying
+        || ctx.sources_id.is_some()
+        || has_pending
+        || receipts.iter().any(Option::is_some);
     let batch = if hash {
         let cancel = cancel.clone();
         tokio::task::spawn_blocking(move || {
