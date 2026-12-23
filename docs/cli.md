@@ -196,6 +196,8 @@ For `--chat` and `--to`, a positive numeric ID must identify a single peer type.
 | `--restart` | Ignore cached upload resume state and re-upload from scratch. |
 | `--caption <TEXT>` | Literal caption string parsed as Telegram HTML. |
 | `--dry-run` | Preview planned upload batches without uploading, sending, or removing files. |
+| `--plan` | With `--dry-run`, hash every file and thumbnail and print a JSON plan for `--expect-plan`. |
+| `--expect-plan <FILE>` | Upload only if a fresh preview matches this [saved plan](#checking-a-saved-plan) (conflicts with `--dry-run`). |
 | `--progress-jsonl` | Stream JSON Lines progress and errors on `stderr` (conflicts with `--dry-run`; defaults `stdout` to `--jsonl`). |
 
 Audio uploads include the duration rounded to the nearest second, with a minimum of one second. If the duration is unknown, `tdln` sends the file as a document. MP4 uploads advertise streaming only when the movie metadata (`moov`) precedes the first media payload (`mdat`).
@@ -353,12 +355,20 @@ tdln dl -f out.json -d ./media --skip-same --dry-run --json > plan.json
 tdln dl -f out.json -d ./media --skip-same --expect-plan plan.json --json --json-errors
 ```
 
-This works for `dl` and `fwd`. The run makes a fresh preview and compares every field with the plan. If anything differs, it exits `1` with code `plan_changed` before transferring anything, and `changes` in the `--json-errors` record lists the differing fields. A file that is not a valid plan, or a plan with `failed` items, exits `2` with code `invalid_plan`.
+`fwd` works the same way. For `up`, make the plan with `--dry-run --plan`, which also hashes the files and thumbnails, then replace both options:
+
+```sh
+tdln up -p ./videos -c me --rm --dry-run --plan > plan.json
+tdln up -p ./videos -c me --rm --expect-plan plan.json --json --json-errors
+```
+
+The run makes a fresh preview and compares every field with the plan. If anything differs, it exits `1` with code `plan_changed` before transferring or removing anything, and `changes` in the `--json-errors` record lists the differing fields. A file that is not a valid plan, or a plan with `failed` items, exits `2` with code `invalid_plan`.
 
 - The comparison happens once, before the first transfer. After that, the transfer behaves like any other. For example, `--overwrite` also replaces a file that changes while the batch is running, and a directory that another program swaps for a link is followed.
-- Keep the output unedited, at most 64 MiB, and outside the download directory. The dry-run JSON and `plan_changed` errors can contain your account ID and local paths, so protect logs too. `plan_id` detects accidental edits. It is not a signature.
+- Keep the output unedited, at most 64 MiB, and outside the input and output directories. The dry-run JSON and `plan_changed` errors can contain your account ID and local paths, so protect logs too. `plan_id` detects accidental edits. It is not a signature.
 - After an interrupted or partial run, make and review a new plan. `--skip-same` skips files that are already in place.
 - Templates that use `.DownloadDate` can produce a different path each time.
+- For uploads, a checked run does not finish `--rm` cleanup left by an earlier run. An ordinary `tdln up` does.
 - For forwards, `content_id` covers text, formatting and files, but not custom emoji, polls, contacts or locations. If the server rejects a planned `direct` forward, the run fails instead of falling back to `clone`. `fwd` keeps no record of what it sent, so check the destination before repeating a partial run.
 
 ## JSON output

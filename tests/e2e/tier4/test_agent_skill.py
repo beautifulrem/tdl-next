@@ -334,9 +334,10 @@ def test_agent_upload_preview(runner: TdlRunner, sandbox: Sandbox) -> None:
             "--json",
         ]
         cluster.clear_audit()
-        plan = runner.run(
-            [*example("up --dry-run "), "--rm"], env=env, check=True
-        ).json()
+        preview = runner.run([*example("up --dry-run "), "--rm"], env=env, check=True)
+        plan = preview.json()
+        assert "plan_id" not in plan
+        assert not any("source_sha256" in it for it in plan["dry_run_items"])
         assert (
             plan["dry_run"] and plan["dry_run_count"] == 2 and plan["remove_requested"]
         )
@@ -377,6 +378,74 @@ def test_agent_upload_preview(runner: TdlRunner, sandbox: Sandbox) -> None:
             and real["skipped_idempotent"] == 2
         )
         assert (videos / "c.txt").exists()
+
+
+def test_checked_upload(runner: TdlRunner, sandbox: Sandbox) -> None:
+    with authenticated_cluster(runner) as (cluster, env):
+        folder = sandbox.workdir / "files"
+        folder.mkdir()
+        first, last = folder / "a.bin", folder / "z.bin"
+        first.write_bytes(b"a" * 8192)
+        last.write_bytes(b"z" * 8192)
+        thumb = folder / "z.thumb"
+        thumb.write_bytes(bytes.fromhex("ffd8ffe00010ffd9"))
+        args = ["up", "-p", str(folder), "--caption", "private caption", "--json"]
+        saved = sandbox.workdir / "up.json"
+        make_plan = [*args, "--rm", "--dry-run", "--plan"]
+        preview = runner.run(make_plan, env=env, check=True)
+        saved.write_text(preview.stdout)
+        assert "private caption" not in preview.stdout
+        assert preview.json()["would_remove_count"] == 3
+        check = ["--expect-plan", str(saved), "--json-errors"]
+        cluster.clear_audit()
+        _assert_changed(runner.run([*args, *check], env=env), "remove_requested")
+        # Same size and modification time, so only the digest differs.
+        for file in (last, thumb):
+            original = file.read_bytes()
+            stat = file.stat()
+            file.write_bytes(original[:-1] + b"!")
+            os.utime(file, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+            _assert_changed(
+                runner.run([*args, "--rm", *check], env=env), "dry_run_items"
+            )
+            file.write_bytes(original)
+            os.utime(file, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        assert len(list(folder.iterdir())) == 3
+        assert not any(
+            rpc.startswith(("upload.", "messages.send"))
+            for rpc in cluster.state.rpc_names
+        )
+        sent = runner.run([*args, "--rm", *check], env=env, check=True).json()
+        assert len(sent["uploaded"]) == 2 and not list(folder.iterdir())
+
+
+def test_checked_upload_after_delivery(runner: TdlRunner, sandbox: Sandbox) -> None:
+    with authenticated_cluster(runner) as (cluster, env):
+        source = sandbox.workdir / "item.bin"
+        source.write_bytes(b"payload")
+        args = ["up", "-p", str(source), "--json"]
+        saved = sandbox.workdir / "plan.json"
+        checked = [*args, "--rm", "--expect-plan", str(saved), "--json-errors"]
+        make_plan = [*args, "--rm", "--dry-run", "--plan"]
+        saved.write_text(runner.run(make_plan, env=env, check=True).stdout)
+        runner.run(args, env=env, check=True)
+        cluster.clear_audit()
+        _assert_changed(runner.run(checked, env=env), "skipped_idempotent")
+        assert source.exists()
+        saved.write_text(runner.run(make_plan, env=env, check=True).stdout)
+        # Another run delivers new content under the same name.
+        source.write_bytes(b"changed")
+        runner.run(args, env=env, check=True)
+        cluster.clear_audit()
+        _assert_changed(runner.run(checked, env=env), "skipped_items")
+        assert source.exists()
+        saved.write_text(runner.run(make_plan, env=env, check=True).stdout)
+        summary = runner.run(checked, env=env, check=True).json()
+        assert summary["skipped_idempotent"] == 1 and not source.exists()
+        assert not any(
+            rpc.startswith(("upload.", "messages.send"))
+            for rpc in cluster.state.rpc_names
+        )
 
 
 @pytest.mark.parametrize("mode", ["direct", "clone"])

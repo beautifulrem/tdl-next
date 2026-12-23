@@ -10,6 +10,7 @@ use super::args::{ExtFilterArgs, TableOutputArgs};
 #[cfg(feature = "serve")]
 pub(crate) const PORT_REQUIRES: [&str; 1] = ["serve"];
 pub(crate) const UPLOAD_TOPIC_REQUIRES: [&str; 1] = ["chat"];
+pub(crate) const UPLOAD_PLAN_REQUIRES: [&str; 1] = ["dry_run"];
 
 #[derive(Debug, Args)]
 pub struct DownloadArgs {
@@ -197,6 +198,15 @@ pub struct UploadArgs {
     /// Preview planned batches without uploading or sending anything
     #[arg(long)]
     pub dry_run: bool,
+
+    /// Hash files and thumbnails and print a JSON plan for --expect-plan (requires --dry-run)
+    // A conflicting flag can waive clap's requirement for --dry-run.
+    #[arg(long, requires_all = UPLOAD_PLAN_REQUIRES, conflicts_with_all = ["expect_plan", "progress_jsonl"])]
+    pub plan: bool,
+
+    /// Stop before uploading or removing files unless a fresh preview matches this saved plan
+    #[arg(long, value_name = "FILE", value_hint = ValueHint::FilePath, conflicts_with = "dry_run")]
+    pub expect_plan: Option<PathBuf>,
 
     /// Stream JSON Lines progress and errors on stderr (defaults stdout to --jsonl)
     #[arg(long, conflicts_with = "dry_run")]
