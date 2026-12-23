@@ -8,7 +8,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
-- Save a `dl` or `fwd` preview made with `--dry-run --json` and pass it back with `--expect-plan FILE`. If a fresh preview differs, the command lists the changes and stops before transferring anything ([#8](https://github.com/beautifulrem/tdl-next/issues/8)). See [Checking a saved plan](docs/cli.md#checking-a-saved-plan).
+- Save a `dl` or `fwd` preview made with `--dry-run --json`, or an `up` preview made with `--dry-run --plan`, and pass it back with `--expect-plan FILE`. If a fresh preview differs, the command lists the changes and stops before transferring or removing anything ([#8](https://github.com/beautifulrem/tdl-next/issues/8)). See [Checking a saved plan](docs/cli.md#checking-a-saved-plan).
+
+### Changed
+
+- The JSON output of `dl --dry-run` and `fwd --dry-run` now includes your account ID and namespace, and `dl` previews list each skipped message. Check it before you share a preview.
 
 ## [0.2.4] - 2026-12-16
 

@@ -198,6 +198,8 @@ tdln up -p PATH... [OPTIONS]
 | `--restart` | 忽略缓存的上传续传状态，从头重新上传。 |
 | `--caption <TEXT>` | 按 Telegram HTML 解析的说明文字字面量。 |
 | `--dry-run` | 预览计划的上传批次，不上传、不发送消息、不删除文件。 |
+| `--plan` | 与 `--dry-run` 一起使用，计算所有文件和缩略图的摘要，输出供 `--expect-plan` 使用的 JSON 计划。 |
+| `--expect-plan <FILE>` | 仅当重新预览的结果与[保存的计划](#校验保存的计划)一致时才上传（与 `--dry-run` 互斥）。 |
 | `--progress-jsonl` | 在 `stderr` 输出 JSON Lines 进度和错误（与 `--dry-run` 互斥；`stdout` 默认为 `--jsonl`）。 |
 
 上传音频时，`tdln` 将时长四舍五入为整秒，最短为 1 秒。无法确定时长时，文件按普通文档发送。上传 MP4 时，只有影片元数据（`moov`）位于首个媒体数据块（`mdat`）之前，才会标记为支持流式播放。
@@ -355,12 +357,20 @@ tdln dl -f out.json -d ./media --skip-same --dry-run --json > plan.json
 tdln dl -f out.json -d ./media --skip-same --expect-plan plan.json --json --json-errors
 ```
 
-`dl` 和 `fwd` 都支持这种用法。执行时会重新预览，并逐项与计划比较。只要有差异，命令就会在传输之前以退出码 `1` 和错误码 `plan_changed` 停止，并在 `--json-errors` 记录的 `changes` 中列出差异字段。文件不是有效计划，或计划含有 `failed` 条目时，退出码为 `2`，错误码为 `invalid_plan`。
+`fwd` 的用法相同。`up` 需要用 `--dry-run --plan` 生成计划，其中包含文件和缩略图的摘要；执行时将这两个选项一起替换：
+
+```sh
+tdln up -p ./videos -c me --rm --dry-run --plan > plan.json
+tdln up -p ./videos -c me --rm --expect-plan plan.json --json --json-errors
+```
+
+执行时会重新预览，并逐项与计划比较。只要有差异，命令就会在传输和删除之前以退出码 `1` 和错误码 `plan_changed` 停止，并在 `--json-errors` 记录的 `changes` 中列出差异字段。文件不是有效计划，或计划含有 `failed` 条目时，退出码为 `2`，错误码为 `invalid_plan`。
 
 - 只在首次传输前比较一次。之后与普通传输相同，例如 `--overwrite` 也会替换批次运行期间改动过的文件；如果其他程序把输出目录换成链接，后续文件会写入链接指向的位置。
-- 保留原始输出，不要编辑，大小不超过 64 MiB，并放在下载目录之外。预览 JSON 和 `plan_changed` 错误可能包含账号 ID 和本地路径，请同样保护日志。`plan_id` 只能发现意外改动，不是签名。
+- 保留原始输出，不要编辑，大小不超过 64 MiB，并放在输入和输出目录之外。预览 JSON 和 `plan_changed` 错误可能包含账号 ID 和本地路径，请同样保护日志。`plan_id` 只能发现意外改动，不是签名。
 - 中断或部分完成后，请重新生成并核对计划。`--skip-same` 可跳过已有文件。
 - 使用 `.DownloadDate` 的模板每次可能得到不同的路径。
+- 上传时，如果文件内容与比较时不同，命令会停止。带计划的上传不会处理先前遗留的 `--rm` 清理，普通的 `tdln up` 会处理。
 - 转发计划的 `content_id` 覆盖文本、格式和文件，不包括自定义表情、投票、联系人和位置。如果服务器拒绝计划中的 `direct` 转发，命令会失败，不会回退到 `clone`。`fwd` 不记录已发送的消息，重试未完成的批次前请先检查目标聊天。
 
 ## JSON 输出

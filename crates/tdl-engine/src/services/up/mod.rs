@@ -7,17 +7,20 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
+use serde_json::{Value, json};
 use tdl_core::Namespace;
-use tdl_protocol::{MessageEntityData, PeerRefData};
+use tdl_protocol::{MessageEntityData, PeerRefData, encode_hex_lower};
 
 use crate::CancelToken;
 use crate::engine::EngineHandle;
 use crate::error::EngineError;
 use crate::services::file_identity::FileIdentity;
+use crate::services::plan::{TransferPlan, fingerprint};
 use crate::services::{ExtensionFilter, html, resolve_peer_str};
 use delivery::upload_and_send_batch;
 use discover::{
-    PreparedUploadItem, UploadKind, collect_upload_files, group_upload_batches, prepare_upload_item,
+    PreparedUploadItem, UploadFile, UploadKind, collect_upload_files, group_upload_batches,
+    prepare_upload_item,
 };
 use plan::{UploadIdemRecord, plan_batch};
 use remove::{Removal, pending_sources, remove_batch};
@@ -36,6 +39,10 @@ pub struct UploadOptions {
     pub group: bool,
     pub remove: bool,
     pub restart: bool,
+    /// Hash every input of a preview so that it yields a [`TransferPlan`].
+    pub plan: bool,
+    /// Stop before sending or removing anything unless a fresh preview matches this plan.
+    pub expected_plan: Option<TransferPlan>,
 }
 
 /// Per-file result recorded after `send_media` confirms delivery.
@@ -55,11 +62,44 @@ pub struct UploadSummary {
     pub removed_files: Vec<PathBuf>,
     /// Files the requested batches would remove on success (preview only).
     pub would_remove_files: Vec<PathBuf>,
+    /// Files an earlier run already delivered (preview only).
+    pub skipped_items: Vec<UploadPreviewItem>,
+    /// The plan a preview produced with [`UploadOptions::plan`].
+    pub plan: Option<TransferPlan>,
+}
+
+impl UploadSummary {
+    /// The JSON listing of a preview.
+    pub fn listing(&self, items: &[UploadPreviewItem], remove: bool, restart: bool) -> Value {
+        json!({
+            "dry_run": true,
+            "dry_run_count": items.len(),
+            "dry_run_items": items,
+            "skipped_idempotent": self.skipped_idempotent,
+            "remove_requested": remove,
+            "would_remove_count": self.would_remove_files.len(),
+            "would_remove_files": self.would_remove_files.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+            "restart": restart,
+        })
+    }
+
+    fn transfer_plan(
+        &self,
+        engine: &EngineHandle,
+        ctx: &UploadBatchCtx<'_>,
+        items: &[UploadPreviewItem],
+    ) -> TransferPlan {
+        let mut doc = self.listing(items, ctx.remove, ctx.restart);
+        doc["skipped_items"] = json!(self.skipped_items);
+        doc["sources_id"] = json!(ctx.sources_id);
+        doc["caption_id"] = fingerprint(ctx.raw_caption).into();
+        TransferPlan::new(engine, ctx.namespace, "upload", doc)
+    }
 }
 
 /// One planned upload as `EngineHandle::preview_upload` reports it, resolved without
 /// sending media, writing task state, or removing sources.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct UploadPreviewItem {
     #[serde(serialize_with = "crate::services::serialize_path_display")]
     pub source_path: PathBuf,
@@ -70,6 +110,11 @@ pub struct UploadPreviewItem {
     pub batch: usize,
     pub kind: &'static str,
     pub thumb_path: Option<String>,
+    /// Content digests, present in plans only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thumb_sha256: Option<String>,
 }
 
 pub(crate) async fn submit_upload(
@@ -95,14 +140,23 @@ pub(crate) async fn submit_upload(
         ));
     }
     let extensions = ExtensionFilter::new(&opts.include_exts, &opts.exclude_exts)?;
-    let pending = pending_sources(engine, preview.is_none(), &cancel).await?;
+    let checked = opts.expected_plan.is_some();
+    let previewing = preview.is_some();
+    // Finishing an earlier cleanup removes or restores files that no plan covers.
+    let recover = !previewing && !checked;
+    let pending = pending_sources(engine, previewing, recover, &cancel).await?;
 
-    let paths_for_scan = opts.paths;
-    let discovered =
-        tokio::task::spawn_blocking(move || collect_upload_files(&paths_for_scan, &extensions))
-            .await
-            .map_err(|e| EngineError::Io(format!("upload file discovery task panicked: {e}")))??;
-    if discovered.is_empty() {
+    let mut paths_for_scan = opts.paths;
+    let discovered = tokio::task::spawn_blocking(move || {
+        if checked {
+            // The comparison reports files that are gone.
+            paths_for_scan.retain(|path| path.try_exists().unwrap_or(true));
+        }
+        collect_upload_files(&paths_for_scan, &extensions)
+    })
+    .await
+    .map_err(|e| EngineError::Io(format!("upload file discovery task panicked: {e}")))??;
+    if discovered.is_empty() && !checked {
         return Err(EngineError::InvalidInput(
             "no eligible files found to upload".to_string(),
         ));
@@ -129,14 +183,17 @@ pub(crate) async fn submit_upload(
     .await
     .map_err(|e| EngineError::Io(format!("upload item preparation task panicked: {e}")))??;
 
-    let batches = group_upload_batches(prepared, opts.group);
-    let mut thumbs = if opts.remove {
-        ThumbRefs::from_batches(&batches)
-    } else {
-        ThumbRefs::default()
-    };
-    let mut summary = UploadSummary::default();
-
+    let mut batches = group_upload_batches(prepared, opts.group);
+    // Relative paths can name other files when run from another directory.
+    let sources_id = (opts.plan || checked).then(|| {
+        let paths: Vec<_> = batches
+            .iter()
+            .flatten()
+            .flat_map(|item| std::iter::once(&item.file).chain(&item.thumb))
+            .map(|file| file.canon_path.as_os_str().as_encoded_bytes())
+            .collect();
+        fingerprint(paths)
+    });
     let batch_ctx = UploadBatchCtx {
         namespace: &opts.namespace,
         raw_caption,
@@ -147,21 +204,60 @@ pub(crate) async fn submit_upload(
         caption: &caption,
         caption_entities: &caption_entities,
         restart: opts.restart,
+        sources_id,
     };
 
-    for (batch_index, batch) in batches.into_iter().enumerate() {
+    if let Some(expected) = &opts.expected_plan {
+        let mut items = Vec::new();
+        let current =
+            process_batches(engine, &batch_ctx, &mut batches, Some(&mut items), &cancel).await?;
+        expected.approve(&current.transfer_plan(engine, &batch_ctx, &items))?;
+    }
+    let mut summary = process_batches(
+        engine,
+        &batch_ctx,
+        &mut batches,
+        preview.as_deref_mut(),
+        &cancel,
+    )
+    .await?;
+    if opts.plan
+        && let Some(items) = preview
+    {
+        summary.plan = Some(summary.transfer_plan(engine, &batch_ctx, items));
+    }
+    Ok(summary)
+}
+
+/// A preview leaves its file digests in `batches`, so the run that follows must read the
+/// same content.
+async fn process_batches(
+    engine: &EngineHandle,
+    ctx: &UploadBatchCtx<'_>,
+    batches: &mut [Vec<PreparedUploadItem>],
+    mut preview: Option<&mut Vec<UploadPreviewItem>>,
+    cancel: &CancelToken,
+) -> Result<UploadSummary, EngineError> {
+    let mut thumbs = if ctx.remove {
+        ThumbRefs::from_batches(batches)
+    } else {
+        ThumbRefs::default()
+    };
+    let mut summary = UploadSummary::default();
+
+    for (batch_index, batch) in batches.iter_mut().enumerate() {
         if cancel.is_cancelled() {
             return Err(EngineError::Canceled);
         }
         let preview = preview.as_deref_mut().map(|items| (items, batch_index));
         process_batch(
             engine,
-            &batch_ctx,
+            ctx,
             batch,
             &mut thumbs,
             &mut summary,
             preview,
-            &cancel,
+            cancel,
         )
         .await?;
     }
@@ -179,6 +275,8 @@ struct UploadBatchCtx<'a> {
     caption: &'a str,
     caption_entities: &'a [MessageEntityData],
     restart: bool,
+    /// Digest of the canonical input paths. When set, previews hash file contents too.
+    sources_id: Option<String>,
 }
 
 /// Apply the same eligibility and shared-thumbnail rules to preview and execution.
@@ -235,13 +333,20 @@ fn preview_removals(
 async fn process_batch(
     engine: &EngineHandle,
     ctx: &UploadBatchCtx<'_>,
-    batch: Vec<PreparedUploadItem>,
+    batch: &mut Vec<PreparedUploadItem>,
     thumbs: &mut ThumbRefs,
     summary: &mut UploadSummary,
     preview: Option<(&mut Vec<UploadPreviewItem>, usize)>,
     cancel: &CancelToken,
 ) -> Result<(), EngineError> {
-    let mut plan = plan_batch(engine, ctx, batch, preview.is_none(), cancel).await?;
+    let mut plan = plan_batch(
+        engine,
+        ctx,
+        std::mem::take(batch),
+        preview.is_none(),
+        cancel,
+    )
+    .await?;
     let prior = plan.receipt.as_ref();
     if prior.is_some() {
         summary.skipped_idempotent += plan.files.len();
@@ -266,24 +371,36 @@ async fn process_batch(
             remove_batch(engine, removals, &mut summary.removed_files, cancel).await?;
         }
     }
-    if prior.is_none()
-        && let Some((items, batch_index)) = preview
-    {
-        items.extend(plan.files.into_iter().map(|item| UploadPreviewItem {
-            source_path: item.file.path,
+    if let Some((items, batch_index)) = preview {
+        let items = if prior.is_some() {
+            &mut summary.skipped_items
+        } else {
+            items
+        };
+        let digest = |file: &UploadFile| {
+            file.identity
+                .sha256
+                .filter(|_| ctx.sources_id.is_some())
+                .map(|digest| encode_hex_lower(&digest))
+        };
+        items.extend(plan.files.iter().map(|item| UploadPreviewItem {
+            source_sha256: digest(&item.file),
+            thumb_sha256: item.thumb.as_ref().and_then(digest),
+            source_path: item.file.path.clone(),
             total_bytes: item.file.identity.size,
             target_peer_id: ctx.target_peer.id,
             target_peer_kind: ctx.target_peer.kind.as_str(),
             topic_id: ctx.topic_id,
             batch: batch_index + 1,
-            kind: match item.kind {
+            kind: match &item.kind {
                 UploadKind::Photo => "photo",
                 UploadKind::Video(_) => "video",
                 UploadKind::Audio(_) => "audio",
                 UploadKind::Document => "document",
             },
-            thumb_path: item.thumb.map(|t| t.path.display().to_string()),
+            thumb_path: item.thumb.as_ref().map(|t| t.path.display().to_string()),
         }));
+        *batch = plan.files;
     }
     Ok(())
 }

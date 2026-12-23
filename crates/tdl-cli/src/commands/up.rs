@@ -3,7 +3,7 @@ use std::sync::atomic::AtomicI32;
 
 use serde::Serialize;
 use tdl_core::AppConfig;
-use tdl_engine::UploadOptions;
+use tdl_engine::{TransferPlan, UploadOptions};
 
 use crate::cancel::OnCancel;
 use crate::cli::UploadArgs;
@@ -53,6 +53,8 @@ pub(super) async fn run(
         group: args.group,
         remove: args.rm,
         restart: args.restart,
+        plan: args.plan,
+        expected_plan: TransferPlan::load(args.expect_plan, "upload").await?,
     };
 
     if args.dry_run {
@@ -131,20 +133,10 @@ async fn preview(
         |engine, _, cancel| async move { Box::pin(engine.preview_upload(opts, cancel)).await },
     )
     .await?;
-    if output.json || output.jsonl {
-        write_json(
-            &output,
-            &serde_json::json!({
-                "dry_run": true,
-                "dry_run_count": items.len(),
-                "dry_run_items": items,
-                "skipped_idempotent": summary.skipped_idempotent,
-                "remove_requested": remove,
-                "would_remove_count": summary.would_remove_files.len(),
-                "would_remove_files": summary.would_remove_files.iter().map(|p|p.display().to_string()).collect::<Vec<_>>(),
-                "restart": restart,
-            }),
-        )?;
+    if let Some(plan) = &summary.plan {
+        write_json(&output, plan)?;
+    } else if output.json || output.jsonl {
+        write_json(&output, &summary.listing(&items, remove, restart))?;
     } else {
         for item in &items {
             write_stdout_line(&tdl_core::text::sanitize_single_line(&format!(
