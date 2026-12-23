@@ -99,6 +99,14 @@ tdln up --dry-run -p ./videos -c me --group --include bin --json
 
 Inspect `side_effects` and `effects_by_flag` before acting; `--dry-run` takes precedence over `--rm`. Never treat discovery as authorization.
 
+To run only what the user reviewed, save the `dl --dry-run` output above as `plan.json` and show it to the user. After they approve it, repeat the command with `--expect-plan` in place of `--dry-run`:
+
+```sh
+tdln dl --expect-plan plan.json -f out.json -d ./preview --include mp4 --json --json-errors
+```
+
+`fwd` works the same way. `up` needs `--dry-run --plan`. Exit `1` with code `plan_changed` means that nothing was transferred or removed: show the user `changes` and make a new plan. After a partial run, also make a new plan. `tdln schema dl` (or `up`, `fwd`) has the JSON Schema of the result in `cli.output_schema`.
+
 Read both pipes concurrently. With `--progress-jsonl`, parse stderr by type (`progress`, `rate_limit`, `resync`, `warning`, `error`); stdout keeps final receipts. With `--json-errors` alone, only the last stderr line on failure is a JSON error. Branch on `exit_code`/`category`/`code`, not `message`. `retryable` is a hint for protocol errors, rate limits and transient HTTP responses, not partial batches; `retry_after` is an optional delay in seconds (Telegram waits or a valid HTTP `Retry-After` on retryable responses) — a hint about the failure, not permission to replay a send or deletion; check receipts first. Preview `dry_run_items` are advisory; inspect `failed` and skip counts as well. With `up --rm --dry-run`, check `would_remove_count` and `would_remove_files` even when `dry_run_count` is zero: a prior confirmed upload can still remove a matching source. The list covers this batch and assumes successful delivery; file identity, including the recorded SHA-256 digest, is rechecked when removing. The final receipt and exit status, not an individual `completed` event, determine success.
 
 ## 4. Export a chat, then batch-download (`chat`)
