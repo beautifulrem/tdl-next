@@ -146,7 +146,7 @@ pub(crate) async fn submit_download(
     };
     let compiled_template = TemplateRenderer::compile(template_str)?;
     if opts.expected_plan.is_some() {
-        // Later items must land in the approved directory even if a link to it is repointed.
+        // Repointing a link given as the output directory must not move later items.
         opts.dir = tokio::task::spawn_blocking(move || SafePath::preview_base(&opts.dir))
             .await
             .map_err(|e| EngineError::Io(format!("output directory task panicked: {e}")))??;

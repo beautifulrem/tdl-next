@@ -31,8 +31,8 @@ pub struct DownloadPreviewItem {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DestinationState {
     size: u64,
-    /// Nanoseconds since 1970, negative for earlier times.
-    modified_ns: Option<i64>,
+    /// Nanoseconds since 1970 as text, because the full range exceeds JSON integers.
+    modified_ns: Option<String>,
 }
 
 impl DestinationState {
@@ -42,8 +42,8 @@ impl DestinationState {
                 size: meta.len(),
                 modified_ns: meta.modified().ok().map(|time| {
                     match time.duration_since(UNIX_EPOCH) {
-                        Ok(after) => after.as_nanos() as i64,
-                        Err(before) => -(before.duration().as_nanos() as i64),
+                        Ok(after) => after.as_nanos().to_string(),
+                        Err(before) => format!("-{}", before.duration().as_nanos()),
                     }
                 }),
             })),
