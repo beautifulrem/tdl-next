@@ -90,6 +90,10 @@ impl CliExit {
         if let Some(seconds) = wait {
             record["retry_after"] = seconds.into();
         }
+        if let Some(EngineError::PlanChanged(changes)) = engine {
+            record["message"] = "transfer plan changed".into();
+            record["changes"] = changes.clone();
+        }
         record
     }
 }
@@ -210,6 +214,8 @@ impl CliError {
             }
             Self::Engine(EngineError::PermissionDenied(_)) => "permission_denied",
             Self::Engine(EngineError::Canceled) => "canceled",
+            Self::Engine(EngineError::InvalidPlan(_)) => "invalid_plan",
+            Self::Engine(EngineError::PlanChanged(_)) => "plan_changed",
             _ => exit.category(),
         }
     }
@@ -221,7 +227,8 @@ fn engine_error_exit(err: &EngineError, interrupted_signal: Option<i32>) -> CliE
             Some(sig) => CliExit::from_signal(sig),
             None => CliExit::General,
         },
-        EngineError::InvalidInput(_) => CliExit::Usage,
+        EngineError::InvalidInput(_) | EngineError::InvalidPlan(_) => CliExit::Usage,
+        EngineError::PlanChanged(_) => CliExit::General,
         EngineError::AuthError(_) | EngineError::InvalidPassword { .. } => CliExit::Auth,
         EngineError::Protocol(_)
         | EngineError::HttpStatus { .. }
@@ -342,6 +349,8 @@ mod tests {
         vec![
             (EngineError::Canceled, General),
             (EngineError::InvalidInput(s()), Usage),
+            (EngineError::InvalidPlan(""), Usage),
+            (EngineError::PlanChanged(serde_json::Value::Null), General),
             (EngineError::UnsafePath(s()), Storage),
             (EngineError::NotFound(s()), Integrity),
             (EngineError::PermissionDenied(s()), Storage),

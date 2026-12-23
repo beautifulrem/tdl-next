@@ -11,6 +11,13 @@ pub enum EngineError {
     #[error("invalid engine input or configuration: {0}")]
     InvalidInput(String),
 
+    #[error("invalid expected plan: {0}")]
+    InvalidPlan(&'static str),
+
+    /// A fresh preview differs from the approved plan. Nothing was transferred.
+    #[error("transfer plan changed: {0}")]
+    PlanChanged(serde_json::Value),
+
     #[error("path safety violation: {0}")]
     UnsafePath(String),
 

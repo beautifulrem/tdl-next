@@ -378,6 +378,35 @@ fn scoped_capabilities_resolve_paths_and_aliases_without_siblings() {
 }
 
 #[test]
+fn invalid_plans_fail_before_login() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path().join("missing-data");
+    let path = tmp.path().join("plan.json");
+    let file = path.to_str().expect("UTF-8");
+    let args = ["dl", "-u", "unused", "--expect-plan", file, "--json-errors"];
+    for invalid in [
+        "{",
+        "{}",
+        "[]",
+        "{}\n{}",
+        r#"{"plan_version":2,"secret":"sentinel"}"#,
+    ] {
+        std::fs::write(&path, invalid).expect("plan file");
+        let out = run_isolated(&tmp, &dir, &args);
+        assert_eq!(out.status.code(), Some(2));
+        assert!(out.stdout.is_empty());
+        let error = last_error_record(&out.stderr);
+        assert_eq!(error["code"], "invalid_plan");
+        assert!(!error.to_string().contains("sentinel"));
+    }
+    for conflict in ["--dry-run", "--takeout"] {
+        let out = run_isolated(&tmp, &dir, &[&args[..], &[conflict]].concat());
+        assert_eq!(last_error_record(&out.stderr)["code"], "usage");
+    }
+    assert!(!dir.exists());
+}
+
+#[test]
 fn schema_dependencies_match_the_parser() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let dir = tmp.path().join("missing");

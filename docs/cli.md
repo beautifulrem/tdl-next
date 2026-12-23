@@ -158,6 +158,7 @@ tdln dl (-u URL | -f FILE)... [OPTIONS]
 | `--restart` | | Discard saved progress and restart from byte 0 (conflicts with `--continue`). An already-completed destination remains overwrite-protected; use `--overwrite` to replace it. |
 | `--overwrite` | | Overwrite existing destination files. |
 | `--dry-run` | | Preview resolved destinations and conflicts without downloading anything (conflicts with `--takeout` and `--serve`). |
+| `--expect-plan <FILE>` | | Download only if a fresh preview matches this [saved plan](#checking-a-saved-plan) (conflicts with `--dry-run`, `--takeout` and `--serve`). |
 | `--progress-jsonl` | | Stream JSON Lines progress and errors on `stderr` (conflicts with `--dry-run` and `--serve`; defaults `stdout` to `--jsonl`). |
 | `--serve` | | Serve allowlisted media over HTTP on `127.0.0.1` instead of saving (`serve` feature; conflicts with download-only filter, grouping, and overwrite flags). |
 | `--port <PORT>` | `8080` | Loopback TCP port for `--serve` (`serve` feature). |
@@ -341,6 +342,22 @@ tdln dl -f out.json -d ./media --continue --skip-same --progress-jsonl > receipt
 - Upload plans and receipts pair `target_peer_id` with `target_peer_kind` (`user`, `chat` or `channel`). Forwarding plans include `from_peer_kind` and `to_peer_kind` alongside the numeric IDs.
 - Global `--json-errors` preserves `stdout` and exit status. On failure, parse only the final `stderr` line: `{"schema_version":1,"type":"error","category":"usage","code":"usage","exit_code":2,"retryable":false,"message":"Invalid arguments; see --help for usage"}`. Use `code`, not `message` (for example `batch_failed` or `unhealthy`). Other diagnostics may precede it. `retryable` is a hint for protocol errors, rate limits and transient HTTP responses, not partial batches. `retry_after` is an optional delay in seconds (Telegram waits or a valid HTTP `Retry-After` on retryable responses). It is a hint about the failure, not permission to replay a send or deletion; check receipts first.
 - `dl`/`up`/`fwd --progress-jsonl` streams compact JSON on `stderr`, implies `--json-errors`, suppresses debug logging, and defaults `stdout` to `--jsonl` unless `--json` is explicit. Incompatible with `--dry-run` and `--serve`. Drain both pipes concurrently. Use `type:progress` keyed by `task_id` (`kind`, `state`, `bytes_done`, `total_bytes`, `chunks_done`, `total_chunks`, `bytes_per_sec`, `eta_seconds`, `active_workers`, `target_workers`, `updated_at_ms`). Total `0` may mean unknown; timestamps may be `0` while queued. Download chunk counters track this attempt; a fully reused file can complete with 0/0 chunks. A task that finished staging but failed to publish can report `bytes_done` equal to `total_bytes` alongside `state:"failed"`. For a resumed download or upload `bytes_done` includes validated resumed bytes before the first successful new chunk or part. When a mid-transfer refresh shrinks, replaces, or resets the payload the task republishes a zeroed `bytes_done` snapshot carrying the new `total_bytes`/`total_chunks` before any replacement bytes, and a pending coalesced update is flushed ahead of a state change so `failed`/`paused` never carry stale counts. Snapshots can repeat or coalesce. Handle `rate_limit`, `resync` (snapshot replay after lag), `warning`, and `error`. A skipped item or server-side forward may emit no progress. Task completion does not confirm delivery: rely on the final receipt and exit status, including `resumed_bytes` in download receipts. After `resync` replace the previous task view; old finished tasks can be evicted. Use `stdout` for complete receipts.
+
+### Checking a saved plan
+
+Save a dry run, review it, then run the same command with `--expect-plan FILE` in place of `--dry-run`:
+
+```sh
+tdln dl -f out.json -d ./media --skip-same --dry-run --json > plan.json
+tdln dl -f out.json -d ./media --skip-same --expect-plan plan.json --json --json-errors
+```
+
+The run makes a fresh preview and compares every field with the plan. If anything differs, it exits `1` with code `plan_changed` before downloading anything, and `changes` in the `--json-errors` record lists the differing fields. A file that is not a valid plan, or a plan with `failed` items, exits `2` with code `invalid_plan`.
+
+- The comparison happens once, before the first transfer. After that, the download behaves like any other. For example, `--overwrite` also replaces a file that changes while the batch is running, and a directory that another program swaps for a link is followed.
+- Keep the output unedited, at most 64 MiB, and outside the download directory. The dry-run JSON and `plan_changed` errors can contain your account ID and local paths, so protect logs too. `plan_id` detects accidental edits. It is not a signature.
+- After an interrupted or partial run, make and review a new plan. `--skip-same` skips files that are already in place.
+- Templates that use `.DownloadDate` can produce a different path each time.
 
 ## JSON output
 

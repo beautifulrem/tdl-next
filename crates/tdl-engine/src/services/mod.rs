@@ -11,6 +11,7 @@ mod file_identity;
 pub(crate) mod forward;
 pub(crate) mod html;
 pub(crate) mod mime;
+pub(crate) mod plan;
 mod rpc_retry;
 pub(crate) mod up;
 pub(crate) mod update;

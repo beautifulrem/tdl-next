@@ -10,7 +10,7 @@ use serde::Serialize;
 use tdl_core::{AppConfig, format_binary_bytes};
 #[cfg(feature = "serve")]
 use tdl_engine::{CancelToken, EngineHandle};
-use tdl_engine::{DownloadOptions, DownloadSummary};
+use tdl_engine::{DownloadOptions, DownloadSummary, TransferPlan};
 #[cfg(feature = "serve")]
 use tdl_serve::{ServeConfig, ServeTimeouts, start_serve_session};
 
@@ -106,6 +106,7 @@ pub(super) async fn run(
         continue_resume: args.continue_resume,
         restart: args.restart,
         overwrite: args.overwrite,
+        expected_plan: TransferPlan::load(args.expect_plan, "download").await?,
     };
 
     if args.dry_run {
@@ -141,9 +142,6 @@ async fn preview(
     sig_num: Arc<AtomicI32>,
     progress_jsonl: bool,
 ) -> Result<CliExit, CliError> {
-    let rewrite_ext = opts.rewrite_ext;
-    let overwrite = opts.overwrite;
-    let restart = opts.restart;
     let (items, summary) = run_bootstrapped(
         OnCancel::Drop,
         app,
@@ -156,28 +154,7 @@ async fn preview(
         super::write_warning(&output, progress_jsonl, warning)?;
     }
     if output.json || output.jsonl {
-        write_json(
-            &output,
-            &serde_json::json!({
-                "dry_run": true,
-                "dry_run_count": items.len(),
-                "dry_run_items": items,
-                "skipped_existing": summary.skipped_existing,
-                "skipped_filtered": summary.skipped_filtered,
-                "skipped_deleted": summary.skipped_deleted,
-                "deleted_ids": summary.deleted_ids,
-                "failed": summary
-                    .failed
-                    .iter()
-                    .map(|(source, error)| {
-                        serde_json::json!({"source": source, "error": error})
-                    })
-                    .collect::<Vec<_>>(),
-                "rewrite_ext": rewrite_ext,
-                "overwrite": overwrite,
-                "restart": restart,
-            }),
-        )?;
+        write_json(&output, &summary.plan)?;
     } else {
         for item in &items {
             let size = item
@@ -439,6 +416,7 @@ mod tests {
                 "2001/20".to_string(),
                 "item not found: LOCATION_INVALID".to_string(),
             )],
+            ..Default::default()
         }
     }
 

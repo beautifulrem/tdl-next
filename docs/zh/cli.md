@@ -160,6 +160,7 @@ tdln dl (-u URL | -f FILE)... [OPTIONS]
 | `--restart` | | 丢弃已保存的进度，从第 0 字节重新开始（与 `--continue` 互斥）。已完成的目标文件仍受覆盖保护，如需替换请使用 `--overwrite`。 |
 | `--overwrite` | | 覆盖已存在的目标文件。 |
 | `--dry-run` | | 预览解析后的目标路径与冲突，不下载任何内容（与 `--takeout` 和 `--serve` 互斥）。 |
+| `--expect-plan <FILE>` | | 仅当重新预览的结果与[保存的计划](#校验保存的计划)一致时才下载（与 `--dry-run`、`--takeout` 和 `--serve` 互斥）。 |
 | `--progress-jsonl` | | 在 `stderr` 输出 JSON Lines 进度和错误（与 `--dry-run` 和 `--serve` 互斥；`stdout` 默认为 `--jsonl`）。 |
 | `--serve` | | 不保存文件，改为在 `127.0.0.1` 上通过 HTTP 提供白名单内的媒体（`serve` feature；与仅用于落盘下载的过滤、相册分组和覆盖参数互斥）。 |
 | `--port <PORT>` | `8080` | `--serve` 使用的本地回环 TCP 端口（`serve` feature）。 |
@@ -343,6 +344,22 @@ tdln dl -f out.json -d ./media --continue --skip-same --progress-jsonl > receipt
 - 上传计划和回执用 `target_peer_id` 与 `target_peer_kind`（`user`、`chat` 或 `channel`）共同标识目标。转发计划在数字 ID 之外还提供 `from_peer_kind` 和 `to_peer_kind`。
 - 全局 `--json-errors` 保持 `stdout` 和退出码不变。失败时只解析 `stderr` 最后一行：`{"schema_version":1,"type":"error","category":"usage","code":"usage","exit_code":2,"retryable":false,"message":"Invalid arguments; see --help for usage"}`。按 `code`（如 `batch_failed` 或 `unhealthy`）处理，不要依赖 `message` 文本。前面可能有其他诊断信息。`retryable` 是协议错误、限流与瞬时 HTTP 响应的重试提示，批量部分失败不提供。`retry_after` 是可选的等待秒数（Telegram 等待或可重试响应中合法的 HTTP `Retry-After`）。该提示不保证重复执行安全，重新发送或删除前先核对回执。
 - `dl`/`up`/`fwd --progress-jsonl` 向 `stderr` 输出紧凑 JSON 行，自动启用 `--json-errors`，关闭调试日志。除非显式使用 `--json`，否则 `stdout` 默认为 `--jsonl`。该选项与 `--dry-run` 和 `--serve` 互斥。并发读取两个管道。对 `type:progress` 按 `task_id` 跟踪（`kind`、`state`、`bytes_done`、`total_bytes`、`chunks_done`、`total_chunks`、`bytes_per_sec`、`eta_seconds`、`active_workers`、`target_workers`、`updated_at_ms`）。总量 `0` 可能表示未知，排队时时间戳可能为 `0`。下载的分块计数只统计本次尝试实际传输的分块；完全复用既有数据的下载可能以 0/0 分块完成。已完成暂存但发布失败的任务可能出现 `bytes_done` 等于 `total_bytes` 且 `state:"failed"` 的进度。续传下载或上传的 `bytes_done` 在首个新分块或分片成功前就包含已校验的续传字节。当传输中刷新导致文件缩小、替换或重置时，任务会先发布 `bytes_done` 归零、携带新 `total_bytes`/`total_chunks` 的快照，再接收任何新字节；合并未发出的进度也会先于状态变更刷新，因此 `failed`/`paused` 不会携带过期的字节数。快照可能重复或合并。还需处理 `rate_limit`、`resync`（落后时重放快照）、`warning` 和 `error`。跳过的项目和服务器直接转发可能没有进度。单个任务完成不代表消息送达，以最终回执和退出码为准；下载回执的 `resumed_bytes` 表示复用的字节数。`resync` 后应整体替换先前的任务视图，已完成的旧任务可能已被清除；完整回执以 `stdout` 为准。
+
+### 校验保存的计划
+
+保存预览结果并核对后，将 `--dry-run` 换成 `--expect-plan FILE`，其余参数保持不变：
+
+```sh
+tdln dl -f out.json -d ./media --skip-same --dry-run --json > plan.json
+tdln dl -f out.json -d ./media --skip-same --expect-plan plan.json --json --json-errors
+```
+
+执行时会重新预览，并逐项与计划比较。只要有差异，命令就会在下载之前以退出码 `1` 和错误码 `plan_changed` 停止，并在 `--json-errors` 记录的 `changes` 中列出差异字段。文件不是有效计划，或计划含有 `failed` 条目时，退出码为 `2`，错误码为 `invalid_plan`。
+
+- 只在首次传输前比较一次。之后与普通下载相同，例如 `--overwrite` 也会替换批次运行期间改动过的文件；如果其他程序把输出目录换成链接，后续文件会写入链接指向的位置。
+- 保留原始输出，不要编辑，大小不超过 64 MiB，并放在下载目录之外。预览 JSON 和 `plan_changed` 错误可能包含账号 ID 和本地路径，请同样保护日志。`plan_id` 只能发现意外改动，不是签名。
+- 中断或部分完成后，请重新生成并核对计划。`--skip-same` 可跳过已有文件。
+- 使用 `.DownloadDate` 的模板每次可能得到不同的路径。
 
 ## JSON 输出
 
