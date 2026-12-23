@@ -198,11 +198,8 @@ impl TransferKernel {
             let paths = paths.clone();
             let engine = engine.clone();
             let planned = tokio::task::spawn_blocking(move || {
-                let target = crate::services::dl::rewrite::prepare_rewrite(
-                    &engine,
-                    &paths,
-                    overwrite && paths.reviewed.is_none(),
-                )?;
+                let target =
+                    crate::services::dl::rewrite::prepare_rewrite(&engine, &paths, overwrite)?;
                 let path = target
                     .as_ref()
                     .map_or(paths.final_path.as_path(), |t| t.0.as_path());

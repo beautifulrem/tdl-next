@@ -198,8 +198,6 @@ tdln up -p PATH... [OPTIONS]
 | `--restart` | 忽略缓存的上传续传状态，从头重新上传。 |
 | `--caption <TEXT>` | 按 Telegram HTML 解析的说明文字字面量。 |
 | `--dry-run` | 预览计划的上传批次，不上传、不发送消息、不删除文件。 |
-| `--plan` | 与 `--dry-run` 一起使用，计算所有文件和缩略图的摘要，输出供 `--expect-plan` 使用的 JSON 计划。 |
-| `--expect-plan <FILE>` | 仅当重新预览的结果与[保存的计划](#校验保存的计划)一致时才上传（与 `--dry-run` 互斥）。 |
 | `--progress-jsonl` | 在 `stderr` 输出 JSON Lines 进度和错误（与 `--dry-run` 互斥；`stdout` 默认为 `--jsonl`）。 |
 
 上传音频时，`tdln` 将时长四舍五入为整秒，最短为 1 秒。无法确定时长时，文件按普通文档发送。上传 MP4 时，只有影片元数据（`moov`）位于首个媒体数据块（`mdat`）之前，才会标记为支持流式播放。
@@ -223,7 +221,6 @@ tdln fwd --from SOURCE... [OPTIONS]
 | `--mode <MODE>` | `direct` | `direct`（服务端转发；受限时自动改为克隆）或 `clone`（不带转发来源的副本）。`data_dir/staging/clone_*` 中的暂存文件不能续传。中断后，启动恢复会取消已记录的暂存任务，清理身份匹配的临时文件。如需重试，请重新运行 `tdln fwd`。 |
 | `--silent` | | 静默发送，不发出通知提示音。 |
 | `--dry-run` | | 预览计划执行的转发操作，不实际发送。 |
-| `--expect-plan <FILE>` | | 仅当重新预览的结果与[保存的计划](#校验保存的计划)一致时才转发（与 `--dry-run` 互斥）。 |
 | `--single` | | 只逐条发送来源中指定的消息。提供一条相册链接时只发送对应的一项。要逐项发送整本相册，请分别提供每一项的链接。 |
 | `--desc` | | 按消息 ID 跨聊天降序转发。未指定 `--single` 时，相册保持成组，按其中最大的消息 ID 排序。 |
 | `--drop-author` | | 去掉原作者标头。 |
@@ -339,7 +336,7 @@ tdln extension remove NAME... [--dry-run]
 ```sh
 tdln dl -f out.json -d ./media --continue --skip-same --dry-run --json --json-errors
 tdln up -p ./videos -c me --group --dry-run --json
-# 下面的命令会开始真实下载：
+# 检查计划无误后，下面的命令会开始真实下载：
 tdln dl -f out.json -d ./media --continue --skip-same --progress-jsonl > receipts.jsonl 2> events.jsonl
 ```
 
@@ -353,19 +350,18 @@ tdln dl -f out.json -d ./media --continue --skip-same --progress-jsonl > receipt
 保存预览结果并核对后，将 `--dry-run` 换成 `--expect-plan FILE`，其余参数保持不变：
 
 ```sh
-tdln up -p ./videos -c me --group --rm --dry-run --plan > plan.json
-tdln up -p ./videos -c me --group --rm --expect-plan plan.json --json
+tdln dl -f out.json -d ./media --skip-same --dry-run --json > plan.json
+tdln dl -f out.json -d ./media --skip-same --expect-plan plan.json --json
 ```
 
-`dl` 和 `fwd` 的计划来自 `--dry-run --json`。`up` 需要再加 `--plan`，以计算文件和缩略图的摘要。执行时会重新预览，并逐项与计划比较。只要有差异，或原预览含有 `failed` 条目，命令就会在传输和删除之前停止。`tdln schema dl`、`up` 和 `fwd` 在 `cli.transfer_schema` 中提供计划和回执的 JSON Schema。
+执行时会重新预览，并逐项与计划比较。只要有差异，或原预览含有 `failed` 条目，命令就会在下载之前停止。
 
-- **保存：** 保留原始输出，不要编辑，大小不超过 64 MiB，并放在输入和输出目录之外。计划包含账号 ID 和本地路径。`plan_id` 只能发现意外改动，不是签名。
-- **错误：** 计划文件不可用时退出 `2`，错误码为 `invalid_plan`。内容有差异时退出 `1`，错误码为 `plan_changed`，并附上 `phase` 和 `changes` 中的差异字段。`preflight` 表示尚未传输任何内容。`execution` 表示之后才发生变化，请查看回执，确认哪些条目已经完成。
-- **回执：** 汇总中增加 `plan_id` 和 `outcomes`。`plan_index` 是条目在计划 `dry_run_items` 中的位置，从 0 开始。通过比较后，即使执行失败或中断，也会输出带 `partial: true` 的汇总。没有对应结果的条目均未确认完成。普通执行中断时不输出汇总。
-- **重试：** 已完成的条目会改变下一次预览。请重新生成并核对计划。如果部分下载已经完成，可加上 `--skip-same`。
-- **下载：** 使用 `--overwrite` 时，只有文件类型、大小和修改时间仍与计划一致，才会替换原文件。`--rewrite-ext` 按内容选定的文件名不在计划中，因此该路径必须空闲。使用 `.DownloadDate` 的模板每次可能得到不同的路径。
-- **上传：** 比较计划时读取一次文件内容，发送前再读取一次。带计划的执行不会处理先前遗留的 `--rm` 清理，普通的 `tdln up` 会处理。
-- **转发：** `content_id` 覆盖文本、格式和文件，不包括投票、联系人和位置。带计划的执行不会从 `direct` 回退到 `clone`。直接转发只指定消息 ID，因此比较之后的编辑仍可能被 Telegram 发送。
+- **保存：** 保留原始输出，不要编辑，大小不超过 64 MiB，并放在下载目录之外。计划包含账号 ID 和本地路径。`plan_id` 只能发现意外改动，不是签名。
+- **错误：** 文件不是有效计划时退出 `2`，错误码为 `invalid_plan`。文件无法读取时退出 `5`。内容有差异时退出 `1`，错误码为 `plan_changed`，并附上 `phase` 和 `changes` 中的差异字段。`preflight` 表示尚未下载任何内容。`execution` 表示之后才发生变化，请查看回执，确认哪些文件已经就位。
+- **回执：** 汇总中增加 `plan_id` 和 `outcomes`。`plan_index` 是条目在计划 `dry_run_items` 中的位置，从 0 开始。通过比较后，即使执行失败或中断，也会输出带 `partial: true` 的汇总。退出码和错误来自首个失败的条目，即使其他条目已经完成。普通执行中断时不输出汇总。
+- **重试：** 请重新生成并核对计划。`--skip-same` 可跳过已有文件。
+- **覆盖：** 使用 `--overwrite` 时，下载结果移动到目标路径前会再次检查，只有文件类型、大小和修改时间仍与计划一致，才会替换原文件。各系统都不提供带条件的重命名，因此无法发现其他程序恰好在这一瞬间做出的改动。`--rewrite-ext` 按内容选定的文件名不在计划中，因此该路径必须空闲。
+- **模板：** `.DownloadDate` 每次可能得到不同的路径。
 
 ## JSON 输出
 

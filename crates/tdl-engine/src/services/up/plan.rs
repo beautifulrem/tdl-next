@@ -3,7 +3,6 @@
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use sha2::{Digest as _, Sha256};
 use tdl_core::Namespace;
 use tdl_protocol::{PeerRefData, encode_hex_lower};
@@ -193,36 +192,28 @@ pub(super) async fn plan_batch(
         && batch
             .iter()
             .any(|item| pending.contains_key(&item.file.canon_path));
-    let batch =
-        if verifying || ctx.fingerprint || receipts.iter().any(Option::is_some) || has_pending {
-            let cancel = cancel.clone();
-            tokio::task::spawn_blocking(move || {
-                let mut batch = batch;
-                let part_size =
-                    |size: u64| verifying.then(|| select_upload_part_size(configured, size));
-                for item in &mut batch {
-                    for file in std::iter::once(&mut item.file).chain(item.thumb.iter_mut()) {
-                        let reviewed = file.identity.sha256;
-                        file.checks = file.identity.fingerprint(
-                            &file.canon_path,
-                            Some(&cancel),
-                            part_size(file.identity.size),
-                        )?;
-                        if reviewed.is_some() && reviewed != file.identity.sha256 {
-                            return Err(EngineError::execution_change(json!({
-                                "field": "content",
-                                "source_path": file.path.display().to_string()
-                            })));
-                        }
-                    }
+    let batch = if verifying || receipts.iter().any(Option::is_some) || has_pending {
+        let cancel = cancel.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut batch = batch;
+            let part_size =
+                |size: u64| verifying.then(|| select_upload_part_size(configured, size));
+            for item in &mut batch {
+                for file in std::iter::once(&mut item.file).chain(item.thumb.iter_mut()) {
+                    file.checks = file.identity.fingerprint(
+                        &file.canon_path,
+                        Some(&cancel),
+                        part_size(file.identity.size),
+                    )?;
                 }
-                Ok::<_, EngineError>(batch)
-            })
-            .await
-            .map_err(|e| EngineError::Io(format!("upload fingerprint task failed: {e}")))??
-        } else {
-            batch
-        };
+            }
+            Ok::<_, EngineError>(batch)
+        })
+        .await
+        .map_err(|e| EngineError::Io(format!("upload fingerprint task failed: {e}")))??
+    } else {
+        batch
+    };
     if has_pending
         && batch.iter().any(|item| {
             pending

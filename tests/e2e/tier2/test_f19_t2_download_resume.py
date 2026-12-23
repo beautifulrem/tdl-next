@@ -129,20 +129,17 @@ def test_checked_overwrite_only_replaces_the_reviewed_file(
         assert wait_for_cluster_rpc(cluster, "upload.getFile")
         target.write_bytes(b"created while downloading")
         result = runner.collect(proc)
-        # The preview never inspects a name that --rewrite-ext picks from the content.
-        if rewrite:
-            result.assert_exit(2)
-        else:
-            result.assert_exit(1)
-            error = json.loads(result.stderr.splitlines()[-1])
-            assert error["code"] == "plan_changed" and error["phase"] == "execution"
+        result.assert_exit(1)
+        error = json.loads(result.stderr.splitlines()[-1])
+        assert error["code"] == "plan_changed" and error["phase"] == "execution"
         assert target.read_bytes() == b"created while downloading"
         assert result.json()["partial"] and not result.json()["completed"]
 
         plan.write_text(runner.run([*args, "--dry-run"], env=env, check=True).stdout)
         again = runner.run([*args, "--expect-plan", str(plan)], env=env)
         if rewrite:
-            again.assert_exit(2)
+            # The preview never inspects a name that --rewrite-ext picks from the content.
+            again.assert_exit(1)
         else:
             again.assert_ok()
             assert sha256_file(target) == digest

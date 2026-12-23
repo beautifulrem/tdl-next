@@ -163,7 +163,9 @@ where
     .await;
     match finished {
         Some((summary, error)) if checked => {
-            let printed = report(summary, error.is_some());
+            // A signal after the last item leaves a complete receipt.
+            let failed = matches!(&status, Err(err) if !matches!(err, CliError::Signal(_)));
+            let printed = report(summary, failed || error.is_some());
             if let Some(err) = error.filter(|err| !err.is_canceled() || status.is_ok()) {
                 return Err(err.into());
             }

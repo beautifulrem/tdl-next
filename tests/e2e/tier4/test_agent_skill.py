@@ -234,7 +234,7 @@ def test_checked_download(runner: TdlRunner, sandbox: Sandbox) -> None:
         check = ["--expect-plan", str(saved), "--progress-jsonl"]
         cluster.clear_audit()
         for override in (
-            {"operation": "upload"},
+            {"operation": "other"},
             {"plan_version": 99},
             {"failed": [{}]},
         ):
@@ -311,7 +311,7 @@ def test_agent_upload_preview(runner: TdlRunner, sandbox: Sandbox) -> None:
         ]
         cluster.clear_audit()
         plan = runner.run(
-            [*example("up --dry-run "), "--rm", "--plan"], env=env, check=True
+            [*example("up --dry-run "), "--rm"], env=env, check=True
         ).json()
         assert (
             plan["dry_run"] and plan["dry_run_count"] == 2 and plan["remove_requested"]
@@ -323,25 +323,6 @@ def test_agent_upload_preview(runner: TdlRunner, sandbox: Sandbox) -> None:
         assert plan["would_remove_count"] == 2
         assert {Path(p).name for p in plan["would_remove_files"]} == {"a.bin", "b.bin"}
         assert {it["batch"] for it in plan["dry_run_items"]} == {1}
-        listing = runner.run([*base, "--dry-run", "--rm"], env=env, check=True)
-        inventory = listing.json()
-        assert "plan_id" not in inventory and "plan_version" not in inventory
-        assert inventory["would_remove_files"] == plan["would_remove_files"]
-        assert inventory["dry_run_items"] == [
-            {k: v for k, v in item.items() if not k.endswith("_sha256")}
-            for item in plan["dry_run_items"]
-        ]
-        saved = sandbox.workdir / "inventory.json"
-        saved.write_text(listing.stdout)
-        for flags in ([], ["--progress-jsonl"], ["--expect-plan", str(saved)]):
-            conflict = runner.run(
-                [*base, "--rm", "--plan", *flags, "--json-errors"], env=env
-            ).assert_exit(2)
-            assert json.loads(conflict.stderr.splitlines()[-1])["code"] == "usage"
-        rejected = runner.run(
-            [*base, "--rm", "--expect-plan", str(saved), "--json-errors"], env=env
-        ).assert_exit(2)
-        assert json.loads(rejected.stderr.splitlines()[-1])["code"] == "invalid_plan"
         assert not any(
             rpc.startswith(("upload.", "messages.send", "messages.upload"))
             for rpc in cluster.state.rpc_names
@@ -351,13 +332,8 @@ def test_agent_upload_preview(runner: TdlRunner, sandbox: Sandbox) -> None:
 
         runner.run(base, env=env, check=True)
         cluster.clear_audit()
-        again = runner.run(
-            [*base, "--rm", "--dry-run", "--plan"], env=env, check=True
-        ).json()
+        again = runner.run([*base, "--rm", "--dry-run"], env=env, check=True).json()
         assert again["skipped_idempotent"] == 2 and again["dry_run_count"] == 0
-        inventory = runner.run([*base, "--rm", "--dry-run"], env=env, check=True).json()
-        assert inventory["skipped_idempotent"] == 2
-        assert inventory["would_remove_files"] == again["would_remove_files"]
         restart = runner.run(
             [*base, "--rm", "--restart", "--dry-run"], env=env, check=True
         ).json()
@@ -377,207 +353,6 @@ def test_agent_upload_preview(runner: TdlRunner, sandbox: Sandbox) -> None:
             and real["skipped_idempotent"] == 2
         )
         assert (videos / "c.txt").exists()
-
-
-def test_checked_upload_all_batches(runner: TdlRunner, sandbox: Sandbox) -> None:
-    with authenticated_cluster(runner) as (cluster, env):
-        folder = sandbox.workdir / "files"
-        folder.mkdir()
-        first, last = folder / "a.bin", folder / "z.bin"
-        first.write_bytes(b"a" * 8192)
-        last.write_bytes(b"z" * 8192)
-        thumb = folder / "z.thumb"
-        thumb.write_bytes(bytes.fromhex("ffd8ffe00010ffd9"))
-        args = ["up", "-p", str(folder), "--caption", "private caption", "--json"]
-        saved = sandbox.workdir / "up.json"
-        preview = runner.run(
-            [*args, "--dry-run", "--plan", "--rm"], env=env, check=True
-        )
-        saved.write_text(preview.stdout)
-        assert "private caption" not in preview.stdout
-        assert preview.json()["would_remove_count"] == 3
-        check = ["--expect-plan", str(saved), "--json-errors"]
-        cluster.clear_audit()
-        _assert_changed(runner.run([*args, *check], env=env), "remove_requested")
-        for file in (last, thumb):
-            original = file.read_bytes()
-            stat = file.stat()
-            file.write_bytes(original[:-1] + b"!")
-            os.utime(file, ns=(stat.st_atime_ns, stat.st_mtime_ns))
-            _assert_changed(
-                runner.run([*args, "--rm", *check], env=env), "dry_run_items"
-            )
-            file.write_bytes(original)
-            os.utime(file, ns=(stat.st_atime_ns, stat.st_mtime_ns))
-        assert first.exists() and last.exists() and thumb.exists()
-        _assert_no_transfer_rows(sandbox)
-        assert not any(
-            rpc.startswith(("upload.", "messages.send"))
-            for rpc in cluster.state.rpc_names
-        )
-        sent = runner.run([*args, "--rm", *check], env=env, check=True).json()
-        assert len(sent["uploaded"]) == len(sent["outcomes"]) == 2
-        assert [[it["sent_message_id"]] for it in sent["outcomes"]] == [
-            it["sent_message_ids"] for it in sent["uploaded"]
-        ]
-        assert sent["plan_id"] == preview.json()["plan_id"]
-        assert not list(folder.iterdir())
-
-
-def test_checked_upload_receipt_change(runner: TdlRunner, sandbox: Sandbox) -> None:
-    with authenticated_cluster(runner) as (cluster, env):
-        source = sandbox.workdir / "item.bin"
-        source.write_bytes(b"payload")
-        args = ["up", "-p", str(source), "--json"]
-        saved = sandbox.workdir / "plan.json"
-        checked = [*args, "--rm", "--expect-plan", str(saved), "--json-errors"]
-        preview = [*args, "--dry-run", "--plan", "--rm"]
-        saved.write_text(runner.run(preview, env=env, check=True).stdout)
-        runner.run(args, env=env, check=True)
-        cluster.clear_audit()
-        _assert_changed(runner.run(checked, env=env), "skipped_idempotent")
-        assert source.exists()
-        saved.write_text(runner.run(preview, env=env, check=True).stdout)
-        summary = runner.run(checked, env=env, check=True).json()
-        assert summary["skipped_idempotent"] == 1
-        assert not source.exists()
-        assert not any(
-            rpc.startswith(("upload.", "messages.send"))
-            for rpc in cluster.state.rpc_names
-        )
-
-
-@pytest.mark.parametrize("mode", ["direct", "clone"])
-def test_checked_forward(runner: TdlRunner, sandbox: Sandbox, mode: str) -> None:
-    with authenticated_cluster(runner) as (cluster, env):
-        for mid in (11, 12):
-            seed_file(cluster, file_id=49300 + mid, msg_id=mid, text="original")
-        args = ["fwd", "--mode", mode, "--json", "--single"]
-        for mid in (11, 12):
-            args.extend(["--from", f"https://t.me/c/2001/{mid}"])
-        saved = sandbox.workdir / "fwd.json"
-        preview = runner.run([*args, "--dry-run"], env=env, check=True)
-        saved.write_text(preview.stdout)
-        assert "original" not in preview.stdout
-        check = [*args, "--expect-plan", str(saved), "--json-errors"]
-        cluster.clear_audit()
-        _assert_changed(runner.run([*check, "--silent"], env=env), "dry_run_items")
-        _assert_changed(runner.run([*check, "--edit", "updated"], env=env), "edit_id")
-        seed_file(cluster, file_id=49312, msg_id=12, text="changed")
-        _assert_changed(runner.run(check, env=env), "dry_run_items")
-        assert not any(
-            rpc.startswith(("upload.", "messages.send", "messages.forward"))
-            for rpc in cluster.state.rpc_names
-        )
-        seed_file(cluster, file_id=49312, msg_id=12, text="original")
-        sent = runner.run(check, env=env, check=True).json()
-        assert sent["plan_id"] == preview.json()["plan_id"]
-        assert [r["plan_index"] for r in sent["outcomes"]] == [0, 1]
-        assert [r["sent_message_ids"][0] for r in sent["outcomes"]] == sent[
-            "sent_message_ids"
-        ]
-        assert sent["dry_run_count"] == 0
-
-
-def test_checked_forward_rejects_fallback(runner: TdlRunner, sandbox: Sandbox) -> None:
-    with authenticated_cluster(runner) as (cluster, env):
-        seed_file(cluster, file_id=49411, msg_id=11)
-        seed_file(cluster, file_id=49412, msg_id=12)
-        args = [
-            "fwd",
-            "--single",
-            "--from",
-            "https://t.me/c/2001/11",
-            "--from",
-            "https://t.me/c/2001/12",
-            "--json",
-        ]
-        saved = sandbox.workdir / "direct.json"
-        saved.write_text(runner.run([*args, "--dry-run"], env=env, check=True).stdout)
-        cluster.clear_audit()
-        cluster.faults.inject_stall(
-            "messages.forwardMessages", stall_seconds=0, times=1
-        )
-        cluster.faults.add_rule(
-            FaultRule(
-                rpc_name="messages.forwardMessages",
-                action="rpc_error",
-                error_code=400,
-                error_message="CHAT_FORWARDS_RESTRICTED",
-                remaining=None,
-            )
-        )
-        result = runner.run(
-            [*args, "--expect-plan", str(saved), "--json-errors"], env=env
-        )
-        _assert_changed(result, "mode", "execution")
-        (sent,) = cluster.state.forwarded_messages
-        receipt = result.json()
-        assert receipt["partial"] and receipt["forwarded_count"] == 1
-        assert receipt["plan_id"] == json.loads(saved.read_text())["plan_id"]
-        assert receipt["sent_message_ids"] == sent["msg_ids"]
-        assert receipt["outcomes"] == [
-            {
-                "plan_index": 0,
-                "source_message_ids": [11],
-                "sent_message_ids": sent["msg_ids"],
-            }
-        ]
-        assert not any(
-            rpc.startswith(("upload.", "messages.send"))
-            for rpc in cluster.state.rpc_names
-        )
-        assert runner.run(args, env=env, check=True).json()["cloned_count"] == 2
-
-
-@pytest.mark.parametrize("staged", [False, True])
-def test_checked_clone_keeps_confirmed_chunk_on_failure(
-    runner: TdlRunner, sandbox: Sandbox, staged: bool
-) -> None:
-    with authenticated_cluster(runner) as (cluster, env):
-        # One unit requires two sends. Fail the final single-item request.
-        for mid in range(11, 22):
-            seed_file(
-                cluster,
-                file_id=49600 + mid,
-                msg_id=mid,
-                size=1024,
-                grouped_id=123,
-                noforwards=staged,
-            )
-        args = ["fwd", "--from", "https://t.me/c/2001/15", "--mode", "clone"]
-        if staged:
-            args.append("--desc")
-        saved = sandbox.workdir / "clone.json"
-        preview = runner.run([*args, "--dry-run", "--json"], env=env, check=True)
-        saved.write_text(preview.stdout)
-        cluster.faults.add_rule(
-            FaultRule(
-                rpc_name="messages.sendMedia",
-                action="rpc_error",
-                error_code=403,
-                error_message="CHAT_WRITE_FORBIDDEN",
-                remaining=None,
-            )
-        )
-        result = runner.run(
-            [*args, "--expect-plan", str(saved), "--jsonl", "--json-errors"], env=env
-        )
-        result.assert_exit(5)
-        assert json.loads(result.stderr.splitlines()[-1])["code"] == "permission_denied"
-        (sent,) = cluster.state.sent_media
-        (receipt,) = result.jsonl()
-        (outcome,) = receipt["outcomes"]
-        assert receipt["partial"] and receipt["cloned_count"] == 10
-        assert receipt["plan_id"] == preview.json()["plan_id"]
-        assert outcome["plan_index"] == 0
-        confirmed = preview.json()["dry_run_items"][0]["message_ids"][:10]
-        assert outcome["source_message_ids"] == confirmed
-        assert (
-            receipt["sent_message_ids"]
-            == outcome["sent_message_ids"]
-            == sent["msg_ids"]
-        )
 
 
 def test_agent_progress_while_running(runner: TdlRunner, sandbox: Sandbox) -> None:
@@ -682,13 +457,14 @@ def test_agent_progress_while_running(runner: TdlRunner, sandbox: Sandbox) -> No
         checked = runner.run(
             [*pair, "--expect-plan", str(saved), "--progress-jsonl"], env=env
         )
-        checked.assert_exit(1)
         item, summary = checked.jsonl()
+        assert summary["partial"]
         assert len(summary["completed"]) == len(summary["failed"]) == 1
         by_index = {o["plan_index"]: o for o in summary["outcomes"]}
         assert by_index[0]["task_id"] == item["task_id"]
-        assert by_index[1]["code"] and isinstance(by_index[1]["retryable"], bool)
-        assert json.loads(checked.stderr.splitlines()[-1])["code"] == "batch_failed"
+        error = json.loads(checked.stderr.splitlines()[-1])
+        assert checked.returncode == error["exit_code"] != 0
+        assert by_index[1]["retryable"] == error["retryable"]
         runner.run([*args, "--dry-run"], env=env).assert_exit(2)
 
 

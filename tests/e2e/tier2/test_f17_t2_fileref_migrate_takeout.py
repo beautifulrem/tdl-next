@@ -26,17 +26,14 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.tier2
 
 
-@pytest.mark.parametrize("command", ["dl", "fwd"])
-def test_checked_transfer_rejects_media_replaced_during_refresh(
-    runner: TdlRunner, sandbox: Sandbox, command: str
+def test_checked_download_rejects_media_replaced_during_refresh(
+    runner: TdlRunner, sandbox: Sandbox
 ) -> None:
     with authenticated_cluster(runner) as (cluster, env):
-        seed_file(cluster, file_id=17132, size=16384, noforwards=command == "fwd")
+        seed_file(cluster, file_id=17132, size=16384)
         out = sandbox.workdir / "checked"
-        url = "https://t.me/c/2001/11"
-        source = ["-u", url, "-d", str(out)] if command == "dl" else ["--from", url]
-        args = [command, *source]
-        args.extend(["--size", "4096", "-t", "1", "--json", "--json-errors"])
+        args = ["dl", "-u", "https://t.me/c/2001/11", "-d", str(out), "--size", "4096"]
+        args.extend(["-t", "1", "--json", "--json-errors"])
         plan = sandbox.workdir / "plan.json"
         plan.write_text(runner.run([*args, "--dry-run"], env=env, check=True).stdout)
         cluster.clear_audit()
@@ -44,11 +41,10 @@ def test_checked_transfer_rejects_media_replaced_during_refresh(
         cluster.faults.inject_file_reference_expired()
         proc = runner.spawn([*args, "--expect-plan", str(plan)], env=env)
         assert wait_for_cluster_rpc(cluster, "upload.getFile")
-        seed_file(cluster, file_id=17133, size=16384, noforwards=command == "fwd")
+        seed_file(cluster, file_id=17133, size=16384)
         result = runner.collect(proc).assert_exit(6)
         assert json.loads(result.stderr.splitlines()[-1])["code"] == "not_found"
-        assert result.json()["partial"] and not cluster.state.sent_media
-        assert not out.exists() or not non_part_files(out)
+        assert result.json()["partial"] and not non_part_files(out)
 
 
 def test_f17_t2_multiple_consecutive_fileref_expirations_recover(

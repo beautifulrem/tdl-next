@@ -602,6 +602,10 @@ fn finalize_file(
             "destination '{}' already exists and overwrite is disabled",
             final_p.display()
         )
+    })
+    .map_err(|err| match &paths.reviewed {
+        Some(reviewed) => reviewed.may_replace(final_p).err().unwrap_or(err),
+        None => err,
     })?;
 
     if let Some(parent) = final_p.parent()

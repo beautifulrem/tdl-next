@@ -196,8 +196,6 @@ For `--chat` and `--to`, a positive numeric ID must identify a single peer type.
 | `--restart` | Ignore cached upload resume state and re-upload from scratch. |
 | `--caption <TEXT>` | Literal caption string parsed as Telegram HTML. |
 | `--dry-run` | Preview planned upload batches without uploading, sending, or removing files. |
-| `--plan` | With `--dry-run`, hash every file and thumbnail and print a JSON plan for `--expect-plan`. |
-| `--expect-plan <FILE>` | Upload only if a fresh preview matches this [saved plan](#checking-a-saved-plan) (conflicts with `--dry-run`). |
 | `--progress-jsonl` | Stream JSON Lines progress and errors on `stderr` (conflicts with `--dry-run`; defaults `stdout` to `--jsonl`). |
 
 Audio uploads include the duration rounded to the nearest second, with a minimum of one second. If the duration is unknown, `tdln` sends the file as a document. MP4 uploads advertise streaming only when the movie metadata (`moov`) precedes the first media payload (`mdat`).
@@ -221,7 +219,6 @@ tdln fwd --from SOURCE... [OPTIONS]
 | `--mode <MODE>` | `direct` | `direct` (server forward; auto-clones if restricted) or `clone` (headerless copy). Clone files in `data_dir/staging/clone_*` cannot be resumed. After an interruption, startup cancels the recorded staging tasks and removes identifiable temporary files. Re-run `tdln fwd` to retry. |
 | `--silent` | | Deliver silently without notification sound. |
 | `--dry-run` | | Preview planned forward actions without sending. |
-| `--expect-plan <FILE>` | | Forward only if a fresh preview matches this [saved plan](#checking-a-saved-plan) (conflicts with `--dry-run`). |
 | `--single` | | Send only the messages specified by the sources, each separately. One link to an album sends just that item. To send every item separately, supply each link. |
 | `--desc` | | Forward in descending message ID order across chats. Unless `--single` is set, each album stays together and sorts by its highest included ID. |
 | `--drop-author` | | Strip original author header. |
@@ -337,7 +334,7 @@ Unsigned binary extensions are blocked for security. `list` (`ls`) inspects `~/.
 ```sh
 tdln dl -f out.json -d ./media --continue --skip-same --dry-run --json --json-errors
 tdln up -p ./videos -c me --group --dry-run --json
-# This starts the real download:
+# After reviewing the plan, this starts the real download:
 tdln dl -f out.json -d ./media --continue --skip-same --progress-jsonl > receipts.jsonl 2> events.jsonl
 ```
 
@@ -351,19 +348,18 @@ tdln dl -f out.json -d ./media --continue --skip-same --progress-jsonl > receipt
 Save a dry run, review it, then run the same command with `--expect-plan FILE` in place of `--dry-run`:
 
 ```sh
-tdln up -p ./videos -c me --group --rm --dry-run --plan > plan.json
-tdln up -p ./videos -c me --group --rm --expect-plan plan.json --json
+tdln dl -f out.json -d ./media --skip-same --dry-run --json > plan.json
+tdln dl -f out.json -d ./media --skip-same --expect-plan plan.json --json
 ```
 
-`dl` and `fwd` plans come from `--dry-run --json`. For `up`, add `--plan` to hash the files and thumbnails. The run makes a fresh preview and compares every field with the plan. If anything differs, or the preview had `failed` items, it stops before transferring or deleting anything. `tdln schema dl`, `up` and `fwd` include the JSON Schema of plans and receipts as `cli.transfer_schema`.
+The run makes a fresh preview and compares every field with the plan. If anything differs, or the preview had `failed` items, it stops before downloading anything.
 
-- **Saving:** keep the output unedited, at most 64 MiB, and outside the input and output directories. Plans contain your account ID and local paths. `plan_id` detects accidental edits. It is not a signature.
-- **Errors:** an unusable file exits `2` with code `invalid_plan`. A difference exits `1` with code `plan_changed`, a `phase`, and the differing fields in `changes`. `preflight` means that nothing was transferred. `execution` means that something changed later, so check the receipt for items that already went through.
-- **Receipts:** the summary adds `plan_id` and `outcomes`. Each `plan_index` is a zero-based position in the plan's `dry_run_items`. If a checked run fails or is interrupted after the comparison, it still prints a summary with `partial: true`. Items without an outcome were not confirmed. An ordinary run that is interrupted prints no summary.
-- **Retrying:** a finished item changes the next preview. Make and review a new plan, with `--skip-same` if some downloads are already in place.
-- **Downloads:** `--overwrite` replaces a file only if its type, size and modification time still match the plan. A name that `--rewrite-ext` picks from the content is not in the plan, so it must be free. Templates that use `.DownloadDate` can produce a different path each time.
-- **Uploads:** file contents are read once to compare the plan and again before sending. A checked run does not finish `--rm` cleanup left by an earlier run. An ordinary `tdln up` does.
-- **Forwards:** `content_id` covers text, formatting and files, but not polls, contacts or locations. A checked run does not fall back from `direct` to `clone`. A direct forward names only message IDs, so Telegram can still deliver an edit made after the comparison.
+- **Saving:** keep the output unedited, at most 64 MiB, and outside the download directory. Plans contain your account ID and local paths. `plan_id` detects accidental edits. It is not a signature.
+- **Errors:** a file that is not a valid plan exits `2` with code `invalid_plan`. A file that cannot be read exits `5`. A difference exits `1` with code `plan_changed`, a `phase`, and the differing fields in `changes`. `preflight` means that nothing was downloaded. `execution` means that something changed later, so check the receipt for files that are already in place.
+- **Receipts:** the summary adds `plan_id` and `outcomes`. Each `plan_index` is a zero-based position in the plan's `dry_run_items`. If a checked run fails or is interrupted after the comparison, it still prints a summary with `partial: true`. The exit code and error come from the first failure, even if other items finished. An ordinary run that is interrupted prints no summary.
+- **Retrying:** make and review a new plan. `--skip-same` skips files that are already in place.
+- **Overwriting:** `--overwrite` replaces a file only if its type, size and modification time still match the plan just before the download is moved into place. No system offers a conditional rename, so a change by another program in that instant goes unnoticed. A name that `--rewrite-ext` picks from the content is not in the plan, so it must be free.
+- **Templates:** `.DownloadDate` can produce a different path each time.
 
 ## JSON output
 

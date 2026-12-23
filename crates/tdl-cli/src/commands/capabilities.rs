@@ -105,7 +105,6 @@ fn effects_by_flag(cmd: &Command) -> Value {
 fn requires(command: &str, arg: &str) -> &'static [&'static str] {
     match (command, arg) {
         ("upload", "topic") => &cli::UPLOAD_TOPIC_REQUIRES,
-        ("upload", "plan") => &cli::UPLOAD_PLAN_REQUIRES,
         #[cfg(feature = "serve")]
         ("download", "port") => &cli::PORT_REQUIRES,
         _ => &[],
@@ -153,7 +152,7 @@ fn describe(cmd: &Command, parent: Option<&Command>) -> Value {
         .filter(|c| visible(c))
         .map(|c| describe(c, Some(cmd)))
         .collect();
-    let mut description = json!({
+    json!({
         "name": cmd.get_name(),
         "aliases": cmd.get_all_aliases().collect::<Vec<_>>(),
         "about": cmd.get_about().map(ToString::to_string),
@@ -166,12 +165,5 @@ fn describe(cmd: &Command, parent: Option<&Command>) -> Value {
         "effects_by_flag": effects_by_flag(cmd),
         "args": args,
         "subcommands": children,
-    });
-    // A query for one transfer command includes the schema. The full tree would repeat it.
-    if parent.is_none() && cmd.get_arguments().any(|a| a.get_id() == "expect_plan") {
-        description["transfer_schema"] =
-            serde_json::from_str(include_str!("../../../../docs/transfer.schema.json"))
-                .expect("embedded transfer schema");
-    }
-    description
+    })
 }

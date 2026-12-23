@@ -403,7 +403,6 @@ impl EngineHandle {
         })
         .await
         .map_err(|e| EngineError::Io(format!("resolve download paths task panicked: {e}")))??;
-        resolved_paths.reviewed = reviewed;
         let paths_for_reg = resolved_paths.clone();
         let pause_on_cancel = req.pause_on_cancel;
         let rewrite_engine = rewrite.map(|batch| (self, batch));
@@ -423,6 +422,8 @@ impl EngineHandle {
                 } else {
                     None
                 };
+                // The reservation can switch to fresh paths, so attach this afterwards.
+                resolved_paths.reviewed = reviewed;
                 self.inner
                     .kernel
                     .execute_download(

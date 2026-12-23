@@ -309,7 +309,7 @@ async fn execute_download_plan(
 
     let error = batch
         .err()
-        .or(first_err.filter(|_| summary.completed.is_empty()));
+        .or(first_err.filter(|_| summary.completed.is_empty() || summary.receipt.is_some()));
     match error {
         Some(err) if summary.receipt.is_none() => Err(err),
         error => {

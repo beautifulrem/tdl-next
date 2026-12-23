@@ -1,13 +1,12 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicI32;
 
-use serde::Serialize;
 use tdl_core::AppConfig;
-use tdl_engine::{ForwardMode, ForwardOptions, ForwardSummary, TransferPlan};
+use tdl_engine::{ForwardMode, ForwardOptions, ForwardSummary};
 
 use crate::cancel::OnCancel;
 use crate::cli::{ForwardArgs, ForwardModeArg};
-use crate::commands::{run_bootstrapped, run_transfer};
+use crate::commands::{run_bootstrapped, run_with_inline_progress};
 use crate::config::BootstrapPreset;
 use crate::exit_code::{CliError, CliExit};
 use crate::output::{OutputConfig, write_json, write_stdout_line};
@@ -41,61 +40,34 @@ pub(super) async fn run(
         desc: args.desc,
         drop_author: args.drop_author,
         drop_captions: args.drop_captions,
-        expected_plan: TransferPlan::load(args.expect_plan, "forward").await?,
     };
 
-    if args.dry_run {
-        let summary = run_bootstrapped(
+    let submit = |engine: tdl_engine::EngineHandle, _, cancel| async move {
+        Box::pin(engine.submit_forward(opts, cancel)).await
+    };
+    let summary = if args.dry_run {
+        run_bootstrapped(
             OnCancel::Drain,
             app,
             BootstrapPreset::Preview,
             sig_num,
-            |engine, _, cancel| async move { Box::pin(engine.submit_forward(opts, cancel)).await },
+            submit,
         )
-        .await?;
-        if output.json || output.jsonl {
-            write_json(&output, &summary.plan)?;
-        } else {
-            render_forward_text(&summary, false, &output)?;
-        }
-        return Ok(CliExit::Ok);
+        .await?
+    } else {
+        run_with_inline_progress(app, output, sig_num, args.progress_jsonl, submit).await?
+    };
+
+    if output.json || output.jsonl {
+        write_json(&output, &summary)?;
+    } else {
+        render_forward_text(&summary, &output)?;
     }
-    run_transfer(
-        app,
-        output,
-        sig_num,
-        args.progress_jsonl,
-        opts.expected_plan.is_some(),
-        |engine, cancel| async move {
-            let mut summary = Box::pin(engine.submit_forward(opts, cancel)).await?;
-            let error = summary.error.take();
-            Ok((summary, error))
-        },
-        |summary, partial| {
-            if output.json || output.jsonl {
-                write_json(&output, &ForwardJson { partial, summary })?;
-            } else {
-                render_forward_text(&summary, partial, &output)?;
-            }
-            Ok(CliExit::Ok)
-        },
-    )
-    .await
+
+    Ok(CliExit::Ok)
 }
 
-#[derive(Serialize)]
-struct ForwardJson {
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    partial: bool,
-    #[serde(flatten)]
-    summary: ForwardSummary,
-}
-
-fn render_forward_text(
-    summary: &ForwardSummary,
-    partial: bool,
-    output: &OutputConfig,
-) -> Result<(), CliError> {
+fn render_forward_text(summary: &ForwardSummary, output: &OutputConfig) -> Result<(), CliError> {
     let paint = Paint::stdout(output);
     for item in &summary.dry_run_items {
         let ids = item
@@ -129,11 +101,7 @@ fn render_forward_text(
     }
     let sent = summary.forwarded_count + summary.cloned_count;
     write_stdout_line(&paint.receipt(
-        if partial {
-            Outcome::Partial
-        } else {
-            Outcome::Ok
-        },
+        Outcome::Ok,
         &if sent == 0 && summary.dry_run_count > 0 {
             format!(
                 "Dry run: {} would be forwarded",

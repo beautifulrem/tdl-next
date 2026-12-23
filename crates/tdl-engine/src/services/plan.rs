@@ -13,7 +13,7 @@ use tdl_protocol::encode_hex_lower;
 use crate::{EngineError, EngineHandle};
 
 /// Version of both the plan document and the receipt fields.
-pub const PLAN_VERSION: u8 = 1;
+const PLAN_VERSION: u8 = 1;
 const MAX_PLAN_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_ITEM_CHANGES: usize = 32;
 

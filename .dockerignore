@@ -13,7 +13,6 @@
 /scripts
 /tests
 /docs
-!/docs/transfer.schema.json
 *.md
 .venv
 **/.venv

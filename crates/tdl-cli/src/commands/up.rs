@@ -3,11 +3,11 @@ use std::sync::atomic::AtomicI32;
 
 use serde::Serialize;
 use tdl_core::AppConfig;
-use tdl_engine::{PlanReceipt, TransferPlan, UploadOptions, UploadSummary};
+use tdl_engine::UploadOptions;
 
 use crate::cancel::OnCancel;
 use crate::cli::UploadArgs;
-use crate::commands::{run_bootstrapped, run_transfer};
+use crate::commands::{run_bootstrapped, run_with_inline_progress};
 use crate::config::BootstrapPreset;
 use crate::exit_code::{CliError, CliExit};
 use crate::output::{OutputConfig, write_json, write_stdout_line};
@@ -24,13 +24,9 @@ struct UpItemJson {
 
 #[derive(Debug, Serialize)]
 struct UpSummaryJson {
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    partial: bool,
     uploaded: Vec<UpItemJson>,
     skipped_idempotent: usize,
     removed_files: Vec<String>,
-    #[serde(flatten)]
-    receipt: Option<PlanReceipt>,
 }
 
 pub(super) async fn run(
@@ -57,38 +53,26 @@ pub(super) async fn run(
         group: args.group,
         remove: args.rm,
         restart: args.restart,
-        plan: args.plan,
-        expected_plan: TransferPlan::load(args.expect_plan, "upload").await?,
     };
 
     if args.dry_run {
         return preview(opts, app, output, sig_num).await;
     }
 
-    run_transfer(
-        app,
-        output,
-        sig_num,
-        args.progress_jsonl,
-        opts.expected_plan.is_some(),
-        |engine, cancel| async move {
-            let mut summary = Box::pin(engine.submit_upload(opts, cancel)).await?;
-            let error = summary.error.take();
-            Ok((summary, error))
-        },
-        |summary, partial| render_summary(summary, partial, output),
-    )
-    .await
-}
+    let summary =
+        run_with_inline_progress(
+            app,
+            output,
+            sig_num,
+            args.progress_jsonl,
+            |engine, _boot_app, cancel| async move {
+                Box::pin(engine.submit_upload(opts, cancel)).await
+            },
+        )
+        .await?;
 
-fn render_summary(
-    summary: UploadSummary,
-    partial: bool,
-    output: OutputConfig,
-) -> Result<CliExit, CliError> {
     if output.json || output.jsonl {
         let json_summary = UpSummaryJson {
-            partial,
             uploaded: summary
                 .uploaded
                 .into_iter()
@@ -106,7 +90,6 @@ fn render_summary(
                 .iter()
                 .map(|p| p.display().to_string())
                 .collect(),
-            receipt: summary.receipt,
         };
         if output.jsonl {
             for item in &json_summary.uploaded {
@@ -116,11 +99,7 @@ fn render_summary(
         write_json(&output, &json_summary)?;
     } else {
         write_stdout_line(&Paint::stdout(&output).receipt(
-            if partial {
-                Outcome::Partial
-            } else {
-                Outcome::Ok
-            },
+            Outcome::Ok,
             &format!("Uploaded {}", count(summary.uploaded.len(), "file")),
             &[
                 nonzero(summary.skipped_idempotent, |n| {
@@ -152,10 +131,20 @@ async fn preview(
         |engine, _, cancel| async move { Box::pin(engine.preview_upload(opts, cancel)).await },
     )
     .await?;
-    if let Some(plan) = &summary.plan {
-        write_json(&output, plan)?;
-    } else if output.json || output.jsonl {
-        write_json(&output, &summary.listing(&items, remove, restart))?;
+    if output.json || output.jsonl {
+        write_json(
+            &output,
+            &serde_json::json!({
+                "dry_run": true,
+                "dry_run_count": items.len(),
+                "dry_run_items": items,
+                "skipped_idempotent": summary.skipped_idempotent,
+                "remove_requested": remove,
+                "would_remove_count": summary.would_remove_files.len(),
+                "would_remove_files": summary.would_remove_files.iter().map(|p|p.display().to_string()).collect::<Vec<_>>(),
+                "restart": restart,
+            }),
+        )?;
     } else {
         for item in &items {
             write_stdout_line(&tdl_core::text::sanitize_single_line(&format!(
