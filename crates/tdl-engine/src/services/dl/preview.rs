@@ -129,6 +129,7 @@ impl DownloadSummary {
             .collect();
         TransferPlan::new(
             engine,
+            &opts.namespace,
             "download",
             json!({
                 "dry_run_count": items.len(),

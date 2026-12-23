@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
+use tdl_core::Namespace;
 use tdl_protocol::encode_hex_lower;
 
 use crate::{EngineError, EngineHandle};
@@ -85,16 +86,18 @@ impl TransferPlan {
         Ok(plan)
     }
 
-    pub(super) fn new(engine: &EngineHandle, operation: &str, preview: Value) -> Self {
+    pub(super) fn new(
+        engine: &EngineHandle,
+        namespace: &Namespace,
+        operation: &str,
+        preview: Value,
+    ) -> Self {
         let Value::Object(mut doc) = preview else {
             unreachable!("a preview is a JSON object");
         };
         doc.insert("plan_version".into(), PLAN_VERSION.into());
         doc.insert("operation".into(), operation.into());
-        doc.insert(
-            "namespace".into(),
-            engine.config().app.namespace.as_str().into(),
-        );
+        doc.insert("namespace".into(), namespace.as_str().into());
         doc.insert("account_id".into(), engine.session_owner().into());
         doc.insert("dry_run".into(), true.into());
         Self::with_id(doc)
