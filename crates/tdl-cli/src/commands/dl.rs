@@ -6,6 +6,7 @@ use std::sync::atomic::AtomicI32;
 #[cfg(feature = "serve")]
 use std::time::Duration;
 
+use schemars::JsonSchema;
 use serde::Serialize;
 use tdl_core::{AppConfig, format_binary_bytes};
 #[cfg(feature = "serve")]
@@ -30,7 +31,7 @@ use crate::output::{
 };
 use crate::style::{Ink, Outcome, Paint, count, nonzero};
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, JsonSchema)]
 struct DlFailedJson {
     source: String,
     error: String,
@@ -56,8 +57,8 @@ impl From<(String, EngineError)> for DlFailedJson {
     }
 }
 
-#[derive(Debug, Serialize)]
-struct DlSummaryJson {
+#[derive(Debug, Serialize, JsonSchema)]
+pub(super) struct DlSummaryJson {
     completed: Vec<DownloadedItem>,
     skipped_existing: usize,
     skipped_filtered: usize,

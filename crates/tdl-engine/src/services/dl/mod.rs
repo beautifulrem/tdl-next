@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use batch::run_download_batch;
 use preview::DestinationState;
+use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::{Value, json};
 use tdl_core::{
@@ -82,10 +83,12 @@ impl Default for DownloadOptions {
 pub use preview::DownloadPreviewItem;
 
 /// A finished download and the message it came from.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct DownloadedItem {
+    #[schemars(with = "String")]
     pub task_id: TransferId,
     #[serde(serialize_with = "crate::services::serialize_path_display")]
+    #[schemars(with = "String")]
     pub destination: PathBuf,
     pub total_bytes: u64,
     pub resumed_bytes: u64,

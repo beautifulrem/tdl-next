@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicI32;
 
+use schemars::JsonSchema;
 use serde::Serialize;
 use tdl_core::AppConfig;
 use tdl_engine::{TransferPlan, UploadOptions, UploadSummary, UploadedItemResult};
@@ -13,7 +14,7 @@ use crate::exit_code::{CliError, CliExit};
 use crate::output::{OutputConfig, write_json, write_stdout_line};
 use crate::style::{Outcome, Paint, count, nonzero};
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, JsonSchema)]
 struct UpItemJson {
     source_path: String,
     thumb_path: Option<String>,
@@ -34,8 +35,8 @@ impl From<UploadedItemResult> for UpItemJson {
     }
 }
 
-#[derive(Debug, Serialize)]
-struct UpSummaryJson {
+#[derive(Debug, Serialize, JsonSchema)]
+pub(super) struct UpSummaryJson {
     uploaded: Vec<UpItemJson>,
     skipped_idempotent: usize,
     skipped: Vec<UpItemJson>,

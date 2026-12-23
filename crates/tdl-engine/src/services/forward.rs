@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 mod staging;
 pub(crate) use staging::recover_interrupted_clones;
 
+use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::json;
 use tdl_core::Namespace;
@@ -75,7 +76,7 @@ pub struct ForwardDryRunItem {
 }
 
 /// A message or album handed to Telegram.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct ForwardedItem {
     pub from_peer_id: i64,
     pub from_peer_kind: &'static str,
@@ -86,7 +87,7 @@ pub struct ForwardedItem {
 }
 
 /// Summary returned by `EngineHandle::submit_forward`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct ForwardSummary {
     pub forwarded_count: usize,
     pub cloned_count: usize,
@@ -98,6 +99,7 @@ pub struct ForwardSummary {
     /// Sending started but stopped before the end of the batch.
     pub incomplete: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[schemars(skip)]
     pub dry_run_items: Vec<ForwardDryRunItem>,
     /// The plan a dry run produced.
     #[serde(skip)]
