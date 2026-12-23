@@ -110,7 +110,7 @@ struct CandidateItem {
 
 pub(crate) async fn submit_download(
     engine: &EngineHandle,
-    opts: DownloadOptions,
+    mut opts: DownloadOptions,
     cancel: CancelToken,
     preview: Option<&mut Vec<DownloadPreviewItem>>,
 ) -> Result<DownloadSummary, EngineError> {
@@ -145,6 +145,12 @@ pub(crate) async fn submit_download(
         &opts.template
     };
     let compiled_template = TemplateRenderer::compile(template_str)?;
+    if opts.expected_plan.is_some() {
+        // Later items must land in the approved directory even if a link to it is repointed.
+        opts.dir = tokio::task::spawn_blocking(move || SafePath::preview_base(&opts.dir))
+            .await
+            .map_err(|e| EngineError::Io(format!("output directory task panicked: {e}")))??;
+    }
 
     let (dialog_specs, initial_failed) =
         collect_message_sources(engine, &opts.sources, true, true, "downloaded", &cancel).await?;

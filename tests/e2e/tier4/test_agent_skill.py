@@ -266,6 +266,32 @@ def test_checked_download(runner: TdlRunner, sandbox: Sandbox) -> None:
         }
 
 
+def test_checked_download_keeps_the_approved_directory(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    with authenticated_cluster(runner) as (cluster, env):
+        size = 2 * 1024 * 1024
+        seed_file(cluster, file_id=49111, msg_id=11, file_name="one.bin", size=size)
+        seed_file(cluster, file_id=49112, msg_id=12, file_name="two.bin")
+        approved, other = sandbox.workdir / "approved", sandbox.workdir / "other"
+        approved.mkdir()
+        other.mkdir()
+        alias = sandbox.workdir / "alias"
+        alias.symlink_to(approved)
+        links = "https://t.me/testchannel/11,https://t.me/testchannel/12"
+        args = ["dl", "-u", links, "-d", str(alias), "-l", "1", "--json"]
+        saved = sandbox.workdir / "plan.json"
+        saved.write_text(runner.run([*args, "--dry-run"], env=env, check=True).stdout)
+        cluster.faults.inject_stall("upload.getFile", stall_seconds=0.0, times=1)
+        cluster.faults.inject_stall("upload.getFile", stall_seconds=2.0, times=1)
+        proc = runner.spawn([*args, "--expect-plan", str(saved)], env=env)
+        wait_chunks_committed(sandbox, approved)
+        alias.unlink()
+        alias.symlink_to(other)
+        runner.collect(proc, timeout=25).assert_ok()
+        assert len(list(approved.glob("*.bin"))) == 2 and not list(other.iterdir())
+
+
 def test_checked_skip_same(runner: TdlRunner, sandbox: Sandbox) -> None:
     with authenticated_cluster(runner) as (cluster, env):
         seed_file(cluster, file_id=49211, msg_id=11, file_name="one.bin", size=8192)

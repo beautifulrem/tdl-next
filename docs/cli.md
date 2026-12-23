@@ -355,7 +355,7 @@ tdln dl -f out.json -d ./media --skip-same --expect-plan plan.json --json
 The run makes a fresh preview and compares every field with the plan. If anything differs, it exits `1` with code `plan_changed` before downloading anything, and `changes` lists the differing fields. A file that is not a valid plan, or a plan with `failed` items, exits `2` with code `invalid_plan`.
 
 - The comparison happens once, before the first transfer. After that, the download behaves like any other. For example, `--overwrite` also replaces a file that changes while the batch is running.
-- Keep the output unedited, at most 64 MiB, and outside the download directory. Plans contain your account ID and local paths. `plan_id` detects accidental edits. It is not a signature.
+- Keep the output unedited, at most 64 MiB, and outside the download directory. Plans and `plan_changed` errors can contain your account ID and local paths, so protect logs too. `plan_id` detects accidental edits. It is not a signature.
 - After an interrupted or partial run, make and review a new plan. `--skip-same` skips files that are already in place.
 - Templates that use `.DownloadDate` can produce a different path each time.
 

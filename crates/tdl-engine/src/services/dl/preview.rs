@@ -2,12 +2,12 @@
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::{CandidateItem, DownloadOptions, DownloadSummary};
-use crate::services::file_identity::modified_parts;
 use crate::services::plan::{TransferPlan, fingerprint};
 use crate::{EngineError, EngineHandle};
 
@@ -31,21 +31,22 @@ pub struct DownloadPreviewItem {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DestinationState {
     size: u64,
-    modified_secs: i64,
-    modified_nanos: u32,
+    /// Nanoseconds since 1970, negative for earlier times.
+    modified_ns: Option<i64>,
 }
 
 impl DestinationState {
     pub(super) fn read(path: &Path) -> Result<Option<Self>, EngineError> {
         match std::fs::symlink_metadata(path) {
-            Ok(meta) => {
-                let (modified_secs, modified_nanos) = modified_parts(&meta);
-                Ok(Some(Self {
-                    size: meta.len(),
-                    modified_secs,
-                    modified_nanos,
-                }))
-            }
+            Ok(meta) => Ok(Some(Self {
+                size: meta.len(),
+                modified_ns: meta.modified().ok().map(|time| {
+                    match time.duration_since(UNIX_EPOCH) {
+                        Ok(after) => after.as_nanos() as i64,
+                        Err(before) => -(before.duration().as_nanos() as i64),
+                    }
+                }),
+            })),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
             Err(e) => Err(EngineError::from_io_with_path(
                 path.display().to_string(),
@@ -107,4 +108,18 @@ impl DownloadSummary {
             }),
         )
     }
+}
+
+#[test]
+fn destination_state_tells_times_before_1970_apart() {
+    use std::time::Duration;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let path = tmp.path().join("old.bin");
+    let file = std::fs::File::create(&path).expect("create");
+    let state_at = |secs| {
+        file.set_modified(UNIX_EPOCH - Duration::from_secs(secs))
+            .expect("set mtime");
+        DestinationState::read(&path).expect("read")
+    };
+    assert_ne!(state_at(2), state_at(1));
 }
