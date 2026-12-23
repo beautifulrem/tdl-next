@@ -100,6 +100,12 @@ impl TransferPlan {
 
     /// Fails with the differences unless `current` is exactly what was approved.
     pub(super) fn approve(&self, current: &Self) -> Result<(), EngineError> {
+        // Two unknown accounts would compare as equal.
+        if self.0.get("account_id").is_none_or(Value::is_null) {
+            return Err(EngineError::InvalidPlan(
+                "the account is unknown. Log in again and make a new plan",
+            ));
+        }
         let changes = self.changes(current);
         if changes.is_empty() {
             return Ok(());
@@ -153,8 +159,9 @@ mod tests {
 
     #[test]
     fn changes_cover_added_and_removed_fields_and_bound_long_lists() {
-        let saved = plan(json!({"gone": 1, "items": (0..40).collect::<Vec<_>>()}));
-        let current = plan(json!({"new": 2, "items": (1..41).collect::<Vec<_>>()}));
+        let saved = plan(json!({"account_id": 7, "gone": 1, "items": (0..40).collect::<Vec<_>>()}));
+        let current =
+            plan(json!({"account_id": 7, "new": 2, "items": (1..41).collect::<Vec<_>>()}));
         let changes = saved.changes(&current);
         assert_eq!(
             changes[0],
@@ -169,7 +176,15 @@ mod tests {
             json!({"field": "items", "omitted": 40 - MAX_ITEM_CHANGES})
         );
         assert_eq!(changes.len(), MAX_ITEM_CHANGES + 3);
-        assert!(saved.approve(&current).is_err());
-        assert!(saved.changes(&saved).is_empty());
+        assert!(matches!(
+            saved.approve(&current),
+            Err(EngineError::PlanChanged(_))
+        ));
+        assert!(saved.approve(&saved).is_ok());
+        let unknown = plan(json!({"account_id": null}));
+        assert!(matches!(
+            unknown.approve(&unknown),
+            Err(EngineError::InvalidPlan(_))
+        ));
     }
 }

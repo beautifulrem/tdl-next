@@ -359,7 +359,7 @@ This works for `dl` and `fwd`. The run makes a fresh preview and compares every 
 - Keep the output unedited, at most 64 MiB, and outside the download directory. The dry-run JSON and `plan_changed` errors can contain your account ID and local paths, so protect logs too. `plan_id` detects accidental edits. It is not a signature.
 - After an interrupted or partial run, make and review a new plan. `--skip-same` skips files that are already in place.
 - Templates that use `.DownloadDate` can produce a different path each time.
-- For forwards, `content_id` covers text, formatting and files, but not polls, contacts or locations. If the server rejects a planned `direct` forward, the run fails instead of falling back to `clone`. `fwd` keeps no record of what it sent, so check the destination before repeating a partial run.
+- For forwards, `content_id` covers text, formatting and files, but not custom emoji, polls, contacts or locations. If the server rejects a planned `direct` forward, the run fails instead of falling back to `clone`. `fwd` keeps no record of what it sent, so check the destination before repeating a partial run.
 
 ## JSON output
 
