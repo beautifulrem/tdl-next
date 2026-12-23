@@ -55,7 +55,8 @@ async fn dl_mixed_partial_batch_returns_summary_while_total_failure_errors() {
     assert_eq!(mixed.failed.len(), 1);
     assert_eq!(mixed.failed[0].0, "7301/20");
     assert!(
-        mixed.failed[0].1.contains("LOCATION_INVALID") || mixed.failed[0].1.contains("not found"),
+        mixed.failed[0].1.to_string().contains("LOCATION_INVALID")
+            || mixed.failed[0].1.to_string().contains("not found"),
         "unexpected failure reason: {}",
         mixed.failed[0].1
     );
@@ -316,7 +317,10 @@ async fn batch_download_duplicate_template_and_missing_item_do_not_corrupt_or_ab
     assert_eq!(dup_summary.completed.len(), 1);
     assert_eq!(dup_summary.failed.len(), 1);
     assert!(
-        dup_summary.failed[0].1.contains("duplicate destination"),
+        dup_summary.failed[0]
+            .1
+            .to_string()
+            .contains("duplicate destination"),
         "unexpected failure reason: {}",
         dup_summary.failed[0].1
     );

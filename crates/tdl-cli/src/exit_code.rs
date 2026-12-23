@@ -80,14 +80,7 @@ impl CliExit {
             "message": tdl_core::text::sanitize_single_line(message),
             "retryable": engine.is_some_and(EngineError::is_retryable),
         });
-        let wait = match engine {
-            Some(EngineError::RateLimited { seconds, .. }) => Some(u64::from(*seconds)),
-            Some(err @ EngineError::HttpStatus { retry_after, .. }) if err.is_retryable() => {
-                *retry_after
-            }
-            _ => None,
-        };
-        if let Some(seconds) = wait {
+        if let Some(seconds) = engine.and_then(retry_after) {
             record["retry_after"] = seconds.into();
         }
         if let Some(EngineError::PlanChanged(changes)) = engine {
@@ -95,6 +88,15 @@ impl CliExit {
             record["changes"] = changes.clone();
         }
         record
+    }
+}
+
+/// Seconds to wait before a retry, if the server asked for a delay.
+pub(crate) fn retry_after(err: &EngineError) -> Option<u64> {
+    match err {
+        EngineError::RateLimited { seconds, .. } => Some(u64::from(*seconds)),
+        EngineError::HttpStatus { retry_after, .. } if err.is_retryable() => *retry_after,
+        _ => None,
     }
 }
 

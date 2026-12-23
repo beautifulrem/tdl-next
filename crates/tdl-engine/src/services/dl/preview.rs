@@ -86,7 +86,7 @@ impl DownloadSummary {
         let failed: Vec<_> = self
             .failed
             .iter()
-            .map(|(source, error)| json!({"source": source, "error": error}))
+            .map(|(source, error)| json!({"source": source, "error": error.to_string()}))
             .collect();
         TransferPlan::new(
             engine,

@@ -532,7 +532,12 @@ async fn concurrent_active_destination_guard_and_case_folded_batch_collision() {
             .expect("submit_download case collision");
         assert_eq!(summary.completed.len(), 1);
         assert_eq!(summary.failed.len(), 1);
-        assert!(summary.failed[0].1.contains("duplicate destination"));
+        assert!(
+            summary.failed[0]
+                .1
+                .to_string()
+                .contains("duplicate destination")
+        );
 
         eng_ci.shutdown().await.expect("shutdown");
         back_ci.shutdown().await;

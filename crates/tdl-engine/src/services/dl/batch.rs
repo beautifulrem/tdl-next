@@ -250,10 +250,10 @@ async fn cancel_batch(
             Ok((_, _, Ok(item))) => summary.completed.push(item),
             Ok((_, _, Err(EngineError::Canceled))) | Err(_) => {}
             Ok((_, key, Err(err))) => {
-                summary.failed.push((key, err.to_string()));
                 if matches!(err, EngineError::Storage(_)) {
-                    result = err;
+                    result = err.clone();
                 }
+                summary.failed.push((key, err));
             }
         }
     }

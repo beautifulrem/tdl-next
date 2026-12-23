@@ -82,7 +82,7 @@ exit "$status"
 ```
 
 - Exit `0`: every requested item succeeded or was skipped cleanly; verify destination files and byte counts in the summary. `--skip-same` in the example keeps reruns idempotent — already-published items are skipped by name and size; `--continue` alone resumes `.part` files but does not bypass overwrite protection, so a rerun without `--skip-same` still fails on finished destinations.
-- Exit `1` (partial failure): inspect `.failed` in the final JSONL line and rerun without `--restart` to resume unfinished items.
+- Exit `1` (partial failure): inspect `.failed` in the final JSONL line. Branch on each entry's `code` and `retryable`, not on `error`, and rerun without `--restart` to resume unfinished items.
 - Other non-zero exit: diagnose from `stderr` and the exit code. If a file finished before the batch was interrupted, the summary is still printed with `.incomplete` set to `true`. Otherwise `stdout` is empty. Exit `1` without a summary line can also be a total failure — check the status, `stderr`, and whether a final summary exists before treating it as partial.
 
 ### Discovery, previews and live progress
