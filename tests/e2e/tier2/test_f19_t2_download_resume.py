@@ -216,6 +216,36 @@ def test_queued_download_reuses_a_retry_paused_by_another_process(
             ).fetchone()
 
 
+def test_interrupted_batch_reports_finished_files(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    args = ["dl", "-l", "1", "-d", "out", "--json"]
+    with (
+        authenticated_cluster(runner) as (cluster, env),
+        closing(sqlite3.connect(tdln_db(sandbox))) as db,
+    ):
+        for msg_id in (11, 12):
+            seed_file(cluster, file_id=19300 + msg_id, msg_id=msg_id, size=4096)
+            args += ["-u", f"https://t.me/c/2001/{msg_id}"]
+        cluster.faults.inject_stall("upload.getFile", stall_seconds=0, times=1)
+        cluster.faults.inject_stall("upload.getFile", stall_seconds=10, times=1)
+        batch = runner.spawn(args, env=env)
+        deadline = time.monotonic() + 10
+        while (
+            db.execute("SELECT count(*) FROM tasks WHERE state='running'").fetchone(),
+            db.execute("SELECT count(*) FROM tasks WHERE state='completed'").fetchone(),
+        ) != ((1,), (1,)):
+            assert batch.poll() is None and time.monotonic() < deadline
+            time.sleep(0.02)
+        result = runner.collect(batch, sig=signal.SIGINT, timeout=15).assert_exit(130)
+
+    summary = result.json()
+    (done,) = summary["completed"]
+    assert (done["peer_kind"], done["peer_id"]) == ("channel", 2001)
+    assert os.path.exists(done["destination"])
+    assert summary["incomplete"]
+
+
 def test_f19_t2_sigkill_continue_and_restart_resume(
     runner: TdlRunner, sandbox: Sandbox
 ) -> None:

@@ -66,7 +66,7 @@ Useful filters and naming: `-i mp4,mkv` allowlist, `-e` denylist (mutually exclu
 
 ### Safe batch automation with `--jsonl`
 
-`tdln dl --jsonl` emits one compact JSON object per completed file (`task_id`, `destination`, `total_bytes`, `resumed_bytes`) and **one final summary line** (`completed`, `skipped_*`, `failed`). Never pipe directly to `jq 'select(.destination != null)'`: that drops `.failed` and masks `tdln`'s exit code. Instead, capture the output and check `tdln`'s exit status first:
+`tdln dl --jsonl` emits one compact JSON object per completed file (`task_id`, `destination`, `total_bytes`, `resumed_bytes`, `peer_kind`, `peer_id`, `message_id`) and **one final summary line** (`completed`, `skipped_*`, `failed`). Never pipe directly to `jq 'select(.destination != null)'`: that drops `.failed` and masks `tdln`'s exit code. Instead, capture the output and check `tdln`'s exit status first:
 
 ```sh
 status=0
@@ -83,7 +83,7 @@ exit "$status"
 
 - Exit `0`: every requested item succeeded or was skipped cleanly; verify destination files and byte counts in the summary. `--skip-same` in the example keeps reruns idempotent — already-published items are skipped by name and size; `--continue` alone resumes `.part` files but does not bypass overwrite protection, so a rerun without `--skip-same` still fails on finished destinations.
 - Exit `1` (partial failure): inspect `.failed` in the final JSONL line and rerun without `--restart` to resume unfinished items.
-- Other non-zero exit (total failure): `stdout` is empty; diagnose from `stderr` and the exit code. Exit `1` without a summary line can also be a total failure — check the status, `stderr`, and whether a final summary exists before treating it as partial.
+- Other non-zero exit: diagnose from `stderr` and the exit code. If a file finished before the batch was interrupted, the summary is still printed with `.incomplete` set to `true`. Otherwise `stdout` is empty. Exit `1` without a summary line can also be a total failure — check the status, `stderr`, and whether a final summary exists before treating it as partial.
 
 ### Discovery, previews and live progress
 
