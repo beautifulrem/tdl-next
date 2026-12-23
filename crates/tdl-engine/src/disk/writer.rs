@@ -603,9 +603,12 @@ fn finalize_file(
             final_p.display()
         )
     })
-    .map_err(|err| match &paths.reviewed {
-        Some(reviewed) => reviewed.may_replace(final_p).err().unwrap_or(err),
-        None => err,
+    .map_err(|err| match (&paths.reviewed, err) {
+        // The destination appeared after the check above.
+        (Some(reviewed), err @ EngineError::InvalidInput(_)) => {
+            reviewed.may_replace(final_p).err().unwrap_or(err)
+        }
+        (_, err) => err,
     })?;
 
     if let Some(parent) = final_p.parent()
