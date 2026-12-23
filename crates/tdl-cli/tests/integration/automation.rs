@@ -612,6 +612,11 @@ fn capabilities_keep_v1_command_and_argument_contract() {
                 && cmd["effects_by_flag"].is_object(),
             "{path}"
         );
+        assert_eq!(
+            cmd["output_schema"].is_object(),
+            matches!(path, "download" | "upload" | "forward"),
+            "{path}"
+        );
         let effects = strings(cmd, "side_effects");
         assert!(!effects.contains("unknown"), "{path}");
         let actual_aliases = strings(cmd, "aliases");

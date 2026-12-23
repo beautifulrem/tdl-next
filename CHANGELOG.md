@@ -12,6 +12,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - The JSON output of `fwd` lists each source message or album with the message IDs it was sent as. It is also printed when the batch fails or is interrupted, so a retry can leave out what was already sent.
 - The JSON output of `up` is also printed when the run fails or is interrupted after sending something. `skipped` lists the files an earlier run already delivered, with their message IDs.
 - The JSON output of `dl` names the chat and message of each finished file, and gives an error `code`, `retryable` and, if known, `retry_after` for each failed one. It is also printed when the batch is interrupted after a file finished.
+- `tdln schema` includes the JSON Schema of the `dl`, `up` and `fwd` results.
 
 ### Changed
 
