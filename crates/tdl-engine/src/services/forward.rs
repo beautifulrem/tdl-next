@@ -74,6 +74,17 @@ pub struct ForwardDryRunItem {
     pub silent: bool,
 }
 
+/// A message or album handed to Telegram.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ForwardedItem {
+    pub from_peer_id: i64,
+    pub from_peer_kind: &'static str,
+    pub message_ids: Vec<i32>,
+    pub sent_message_ids: Vec<i32>,
+    /// `false` if the batch stopped before all of it was confirmed.
+    pub confirmed: bool,
+}
+
 /// Summary returned by `EngineHandle::submit_forward`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct ForwardSummary {
@@ -83,11 +94,27 @@ pub struct ForwardSummary {
     pub skipped_deleted: usize,
     pub deleted_ids: Vec<String>,
     pub sent_message_ids: Vec<i32>,
+    pub items: Vec<ForwardedItem>,
+    /// The batch stopped before its end.
+    pub incomplete: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub dry_run_items: Vec<ForwardDryRunItem>,
     /// The plan a dry run produced.
     #[serde(skip)]
     pub plan: Option<TransferPlan>,
+}
+
+impl ForwardSummary {
+    fn record_sent(&mut self, mode: ForwardMode, ids: Vec<i32>) {
+        match mode {
+            ForwardMode::Direct => self.forwarded_count += ids.len(),
+            ForwardMode::Clone => self.cloned_count += ids.len(),
+        }
+        if let Some(item) = self.items.last_mut() {
+            item.sent_message_ids.extend(&ids);
+        }
+        self.sent_message_ids.extend(ids);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -205,8 +232,7 @@ async fn try_direct_forward(
     {
         Ok(ids) => {
             super::verify_delivery(&ids, unit.msgs.len())?;
-            summary.forwarded_count += unit.msgs.len();
-            summary.sent_message_ids.extend(ids);
+            summary.record_sent(ForwardMode::Direct, ids);
             Ok(true)
         }
         Err(ProtocolError::ForwardsRestricted | ProtocolError::DropAuthorForbidden)
@@ -246,7 +272,8 @@ pub(crate) async fn submit_forward(
     engine: &EngineHandle,
     opts: ForwardOptions,
     cancel: CancelToken,
-) -> Result<ForwardSummary, EngineError> {
+    summary: &mut ForwardSummary,
+) -> Result<(), EngineError> {
     if opts.from.is_empty() {
         return Err(EngineError::InvalidInput(
             "no --from sources provided".to_string(),
@@ -280,8 +307,7 @@ pub(crate) async fn submit_forward(
     // An empty `--to` resolves to Saved Messages.
     let to_peer_label = if raw_to.is_empty() { "self" } else { raw_to };
 
-    let mut summary = ForwardSummary::default();
-    let units = collect_forward_units(engine, &opts, source_specs, &mut summary, &cancel).await?;
+    let units = collect_forward_units(engine, &opts, source_specs, summary, &cancel).await?;
 
     super::emit_deleted_messages_notice(engine, summary.skipped_deleted, &summary.deleted_ids);
 
@@ -298,20 +324,12 @@ pub(crate) async fn submit_forward(
                 return Err(EngineError::Canceled);
             }
             let mode = unit.mode(base_mode);
-            record_dry_run_unit(
-                engine,
-                &mut summary,
-                unit,
-                target,
-                to_peer_label,
-                mode,
-                &opts,
-            );
+            record_dry_run_unit(engine, summary, unit, target, to_peer_label, mode, &opts);
         }
-        let current = forward_plan(engine, &opts, target, &summary);
+        let current = forward_plan(engine, &opts, target, summary);
         if opts.dry_run {
             summary.plan = Some(current);
-            return Ok(summary);
+            return Ok(());
         }
         if let Some(expected) = &opts.expected_plan {
             expected.approve(&current)?;
@@ -320,24 +338,31 @@ pub(crate) async fn submit_forward(
         summary.dry_run_count = 0;
     }
 
+    summary.incomplete = true;
     for unit in units {
         if cancel.is_cancelled() {
             return Err(EngineError::Canceled);
         }
 
-        if unit.mode(base_mode) == ForwardMode::Direct
-            && try_direct_forward(engine, &opts, &unit, target, &mut summary, &cancel).await?
+        // Recorded first, so an interrupted send is never missing from the summary.
+        let index = summary.items.len();
+        summary.items.push(ForwardedItem {
+            from_peer_id: unit.from_peer.id,
+            from_peer_kind: unit.from_peer.kind.as_str(),
+            message_ids: unit.msgs.iter().map(|m| m.id).collect(),
+            sent_message_ids: Vec::new(),
+            confirmed: false,
+        });
+        if unit.mode(base_mode) != ForwardMode::Direct
+            || !try_direct_forward(engine, &opts, &unit, target, summary, &cancel).await?
         {
-            continue;
+            clone_unit(engine, &opts, &unit, target, summary, &cancel).await?;
         }
-
-        let has_protected = unit.has_protected_content();
-        let cloned_ids = clone_unit(engine, &opts, &unit, target, has_protected, &cancel).await?;
-        summary.cloned_count += cloned_ids.len();
-        summary.sent_message_ids.extend(cloned_ids);
+        summary.items[index].confirmed = true;
     }
+    summary.incomplete = false;
 
-    Ok(summary)
+    Ok(())
 }
 
 fn forward_plan(
@@ -441,17 +466,17 @@ async fn clone_unit(
     opts: &ForwardOptions,
     unit: &ForwardUnit,
     target: ForwardTarget<'_>,
-    has_protected: bool,
+    summary: &mut ForwardSummary,
     cancel: &CancelToken,
-) -> Result<Vec<i32>, EngineError> {
-    let mut sent_ids = clone_text_messages(engine, opts, unit, target, cancel).await?;
+) -> Result<(), EngineError> {
+    clone_text_messages(engine, opts, unit, target, summary, cancel).await?;
 
     let media_msgs: Vec<&MessageSummary> = unit.msgs.iter().filter(|m| m.media.is_some()).collect();
     if media_msgs.is_empty() {
-        return Ok(sent_ids);
+        return Ok(());
     }
 
-    let remaining_start_idx = if !has_protected
+    let remaining_start_idx = if !unit.has_protected_content()
         && media_msgs.iter().all(|m| {
             m.media.as_ref().is_some_and(|med| {
                 matches!(
@@ -461,10 +486,8 @@ async fn clone_unit(
                 )
             })
         }) {
-        match try_clone_existing_media(engine, opts, &media_msgs, target, &mut sent_ids, cancel)
-            .await?
-        {
-            None => return Ok(sent_ids),
+        match try_clone_existing_media(engine, opts, &media_msgs, target, summary, cancel).await? {
+            None => return Ok(()),
             Some(resume_idx) => resume_idx,
         }
     } else {
@@ -477,12 +500,10 @@ async fn clone_unit(
         &media_msgs[remaining_start_idx..],
         remaining_start_idx,
         target,
-        &mut sent_ids,
+        summary,
         cancel,
     )
-    .await?;
-
-    Ok(sent_ids)
+    .await
 }
 
 fn emit_skip_empty_clone_notice(engine: &EngineHandle, from_peer_id: i64, msg_id: i32) {
@@ -496,9 +517,9 @@ async fn clone_text_messages(
     opts: &ForwardOptions,
     unit: &ForwardUnit,
     target: ForwardTarget<'_>,
+    summary: &mut ForwardSummary,
     cancel: &CancelToken,
-) -> Result<Vec<i32>, EngineError> {
-    let mut sent_ids = Vec::new();
+) -> Result<(), EngineError> {
     for m in unit.msgs.iter().filter(|m| m.media.is_none()) {
         if m.text.is_empty() {
             emit_skip_empty_clone_notice(engine, unit.from_peer.id, m.id);
@@ -518,9 +539,9 @@ async fn clone_text_messages(
         })
         .await?;
         super::verify_delivery(&ids, 1)?;
-        sent_ids.extend(ids);
+        summary.record_sent(ForwardMode::Clone, ids);
     }
-    Ok(sent_ids)
+    Ok(())
 }
 
 /// Attempts server-side copy of existing photo/document media. Returns `Ok(None)` when all
@@ -530,7 +551,7 @@ async fn try_clone_existing_media(
     opts: &ForwardOptions,
     media_msgs: &[&MessageSummary],
     target: ForwardTarget<'_>,
-    sent_ids: &mut Vec<i32>,
+    summary: &mut ForwardSummary,
     cancel: &CancelToken,
 ) -> Result<Option<usize>, EngineError> {
     for (chunk_idx, chunk) in media_msgs.chunks(MAX_GROUP_SIZE).enumerate() {
@@ -565,7 +586,7 @@ async fn try_clone_existing_media(
         {
             Ok(ids) => {
                 super::verify_delivery(&ids, req.items.len())?;
-                sent_ids.extend(ids);
+                summary.record_sent(ForwardMode::Clone, ids);
             }
             Err(ProtocolError::ForwardsRestricted) => {
                 return Ok(Some(chunk_idx * MAX_GROUP_SIZE));
