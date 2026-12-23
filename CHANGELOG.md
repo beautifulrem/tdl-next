@@ -8,7 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
-- Save a `dl --dry-run --json` preview and pass it back with `--expect-plan FILE`. If a fresh preview differs, the command lists the changes and stops before downloading anything ([#8](https://github.com/beautifulrem/tdl-next/issues/8)). See [Checking a saved plan](docs/cli.md#checking-a-saved-plan).
+- Save a `dl` or `fwd` preview made with `--dry-run --json` and pass it back with `--expect-plan FILE`. If a fresh preview differs, the command lists the changes and stops before transferring anything ([#8](https://github.com/beautifulrem/tdl-next/issues/8)). See [Checking a saved plan](docs/cli.md#checking-a-saved-plan).
 
 ## [0.2.4] - 2026-12-16
 
