@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import signal
 import sqlite3
 import time
@@ -263,6 +264,38 @@ def test_f21_t2_clone_failure_exits_nonzero(
             env=env,
         )
         assert res.returncode != 0
+
+
+@pytest.mark.parametrize("mode", ["direct", "clone"])
+def test_failed_batch_reports_what_was_sent(runner: TdlRunner, mode: str) -> None:
+    """A retry can leave out the confirmed messages instead of sending them twice."""
+    rpc = "messages.forwardMessages" if mode == "direct" else "messages.sendMedia"
+    with authenticated_cluster(runner) as (cluster, env):
+        args = ["fwd", "--mode", mode, "--json"]
+        for msg_id in (11, 12, 13):
+            seed_file(cluster, file_id=21200 + msg_id, msg_id=msg_id)
+            args += ["--from", f"https://t.me/c/2001/{msg_id}"]
+        # The first send succeeds and the second one is rejected.
+        cluster.faults.inject_stall(rpc, stall_seconds=0.0, times=1)
+        cluster.faults.add_rule(
+            FaultRule(
+                rpc_name=rpc,
+                action="rpc_error",
+                error_code=403,
+                error_message="CHAT_WRITE_FORBIDDEN",
+                remaining=1,
+            )
+        )
+        failed = runner.run(args, env=env)
+
+    assert failed.returncode == 5, failed.stderr
+    summary = json.loads(failed.stdout)
+    assert summary["incomplete"]
+    assert len(summary["sent_message_ids"]) == 1
+    assert [
+        (item["message_ids"], item["sent_message_ids"], item["confirmed"])
+        for item in summary["items"]
+    ] == [([11], summary["sent_message_ids"], True), ([12], [], False)]
 
 
 def test_f21_t2_private_c_url_and_comment_link_parsing(

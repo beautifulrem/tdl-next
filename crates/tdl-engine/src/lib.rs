@@ -54,7 +54,9 @@ pub use services::doctor::{
     ConnectivityDiagnostics, DoctorReport, NtpDiagnostics, RedactedConfigReport,
     RedactedProxyReport, SecretDiagnostics, StorageDiagnostics, format_doctor_table,
 };
-pub use services::forward::{ForwardDryRunItem, ForwardMode, ForwardOptions, ForwardSummary};
+pub use services::forward::{
+    ForwardDryRunItem, ForwardMode, ForwardOptions, ForwardSummary, ForwardedItem,
+};
 pub use services::mime::{ext_for_mime, fallback_media_name};
 pub use services::plan::TransferPlan;
 pub use services::up::{UploadOptions, UploadPreviewItem, UploadSummary, UploadedItemResult};
