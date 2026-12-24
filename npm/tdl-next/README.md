@@ -1,63 +1,71 @@
 <div align="center">
   <img src="https://raw.githubusercontent.com/beautifulrem/tdl-next/main/docs/assets/img/logo.png" width="128" alt="tdl-next logo">
   <h1>tdl-next</h1>
-  <p>Fast, resumable Telegram media transfers, chat exports, and streaming in Rust.</p>
+  <p>Fast, resumable Telegram media transfers from your terminal.</p>
 </div>
 
-Installs the **`tdln`** CLI (also exposed as `tdl-next`), coexisting cleanly alongside legacy Go `tdl` with isolated storage (`~/.tdl-next`) and `TDLN_*` environment variables.
+This package installs **`tdln`**, a command-line tool to download, upload, forward, export, and stream Telegram media.
 
 ## Install
 
-Use Node.js 22 or later for the npm launcher. The standalone `tdln` binary has no Node.js dependency.
+You need Node.js 22 or newer.
 
 ```sh
 npm install -g tdl-next
-tdln version
 ```
 
-Or run without installing globally:
+Or try it without installing:
 
 ```sh
-npx tdl-next doctor
-pnpm dlx tdl-next version
-bunx tdl-next tui
+npx tdl-next version
 ```
 
-npm downloads only the prebuilt native binary matching your platform via `optionalDependencies` — no compiler or postinstall network script is required:
-
-| Platform | Package |
-|---|---|
-| macOS (Apple Silicon) | `tdl-next-darwin-arm64` |
-| macOS (Intel) | `tdl-next-darwin-x64` |
-| Linux x64 (glibc >= 2.28) | `tdl-next-linux-x64-gnu` |
-| Linux arm64 (glibc >= 2.28) | `tdl-next-linux-arm64-gnu` |
-| Windows x64 | `tdl-next-windows-x64` |
-
-npm publishes tagged stable `vX.Y.Z` releases under `latest`; pre-releases and nightly builds are published on [GitHub Releases](https://github.com/beautifulrem/tdl-next/releases) (`scripts/install.sh --version nightly`).
+`tdl-next` is a second name for the same command.
 
 ## Quick start
 
 ```sh
-tdln login -T qr
-tdln dl -u https://t.me/telegram/458 -d ./downloads
+tdln login -T qr                          # sign in with a QR code
+tdln dl -u https://t.me/telegram/459      # download a message
+tdln tui                                  # open the fullscreen interface
 ```
 
-Upgrade npm installations with `npm update -g tdl-next` rather than `tdln update`.
+The [Quickstart](https://github.com/beautifulrem/tdl-next/blob/main/docs/quickstart.md) continues from here.
+
+## Supported systems
+
+npm downloads one ready-made binary for your system. Nothing is compiled, and there is no install script.
+
+| System | Package |
+|---|---|
+| macOS (Apple Silicon) | `tdl-next-darwin-arm64` |
+| macOS (Intel) | `tdl-next-darwin-x64` |
+| Linux x86-64 (glibc 2.28 or newer) | `tdl-next-linux-x64-gnu` |
+| Linux arm64 (glibc 2.28 or newer) | `tdl-next-linux-arm64-gnu` |
+| Windows x86-64 | `tdl-next-windows-x64` |
+
+To use your own `tdln` binary, set `TDLN_BINARY_PATH`. For other systems, pre-releases, and Docker, see the [installation guide](https://github.com/beautifulrem/tdl-next/blob/main/docs/installation.md).
+
+## Update
+
+```sh
+npm install -g tdl-next@latest
+```
 
 ## Agent skill
 
-This package bundles `skills/tdl-next/SKILL.md` following the [Agent Skills](https://agentskills.io) specification for Claude Code, Codex, Cursor, Pi, and compatible coding agents:
+The package contains an [Agent Skill](https://agentskills.io) for Claude Code, Codex, Cursor, Pi, and similar assistants:
 
 ```sh
-npx skills add beautifulrem/tdl-next   # install from GitHub (works with global installs)
-npx skills sync                        # sync after a project-local npm install tdl-next
+npx skills add beautifulrem/tdl-next   # from GitHub
+npx skills sync                        # if tdl-next is a dependency of your project
 ```
 
 ## Links
 
-- [Documentation and source](https://github.com/beautifulrem/tdl-next)
+- [Documentation](https://github.com/beautifulrem/tdl-next/blob/main/docs/README.md)
 - [CLI reference](https://github.com/beautifulrem/tdl-next/blob/main/docs/cli.md)
 - [Changelog](https://github.com/beautifulrem/tdl-next/blob/main/CHANGELOG.md)
-- [Issue tracker](https://github.com/beautifulrem/tdl-next/issues)
+- [Issues](https://github.com/beautifulrem/tdl-next/issues)
 
 Licensed under [AGPL-3.0-only](https://github.com/beautifulrem/tdl-next/blob/main/LICENSE).
