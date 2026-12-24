@@ -27,6 +27,8 @@ pub fn format_binary_bytes(n: u64) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileTemplateContext {
     pub dialog_id: i64,
+    /// Filled in only for a template that [uses it](CompiledTemplate::uses_dialog_title).
+    pub dialog_title: String,
     pub message_id: i32,
     pub message_date: i64,
     pub file_name: String,
@@ -48,6 +50,7 @@ impl FileTemplateContext {
     ) -> Self {
         Self {
             dialog_id,
+            dialog_title: String::new(),
             message_id,
             message_date,
             file_name: file_name.into(),
@@ -61,6 +64,7 @@ impl FileTemplateContext {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TemplateField {
     DialogID,
+    DialogTitle,
     MessageID,
     MessageDate,
     FileName,
@@ -73,6 +77,7 @@ impl TemplateField {
     fn parse(token: &str) -> Result<Self, CoreError> {
         match token {
             ".DialogID" => Ok(Self::DialogID),
+            ".DialogTitle" => Ok(Self::DialogTitle),
             ".MessageID" => Ok(Self::MessageID),
             ".MessageDate" => Ok(Self::MessageDate),
             ".FileName" => Ok(Self::FileName),
@@ -88,6 +93,7 @@ impl TemplateField {
     fn resolve(self, ctx: &FileTemplateContext) -> Cow<'_, str> {
         match self {
             Self::DialogID => Cow::Owned(ctx.dialog_id.to_string()),
+            Self::DialogTitle => Cow::Borrowed(&ctx.dialog_title),
             Self::MessageID => Cow::Owned(ctx.message_id.to_string()),
             Self::MessageDate => Cow::Owned(ctx.message_date.to_string()),
             Self::FileName => Cow::Borrowed(&ctx.file_name),
@@ -149,6 +155,19 @@ pub struct CompiledTemplate {
 }
 
 impl CompiledTemplate {
+    /// Whether rendering needs the chat title, which takes a request to look up.
+    pub fn uses_dialog_title(&self) -> bool {
+        self.segments.iter().any(|segment| {
+            matches!(
+                segment,
+                TemplateSegment::Placeholder {
+                    field: TemplateField::DialogTitle,
+                    ..
+                }
+            )
+        })
+    }
+
     /// Renders the compiled template against a [`FileTemplateContext`].
     pub fn render(&self, ctx: &FileTemplateContext) -> String {
         let mut out = String::new();
@@ -184,7 +203,7 @@ impl CompiledTemplate {
 
 /// Safe, non-Turing-complete placeholder template compiler and renderer.
 ///
-/// Supports `{{ .DialogID }}`, `{{ .MessageID }}`, `{{ .MessageDate }}`,
+/// Supports `{{ .DialogID }}`, `{{ .DialogTitle }}`, `{{ .MessageID }}`, `{{ .MessageDate }}`,
 /// `{{ .FileName }}`, `{{ .FileCaption }}`, `{{ .FileSize }}`, `{{ .DownloadDate }}`,
 /// single-argument helpers `filenamify`, `lower`, `upper`, the date helper
 /// `formatDate .MessageDate "%Y-%m-%d"`, and `{{- ... -}}` whitespace-trimming markers.
@@ -488,15 +507,18 @@ mod tests {
 
     #[test]
     fn renders_default_template_and_all_fields() {
-        let ctx = sample_ctx();
+        let ctx = FileTemplateContext {
+            dialog_title: "My Chat".to_string(),
+            ..sample_ctx()
+        };
         let default_rendered = render(DEFAULT_DL_TEMPLATE, &ctx);
         assert_eq!(default_rendered, "123456_789_My!Report!2026!.PDF");
 
-        let all_fields = "{{ .DialogID }}|{{ .MessageID }}|{{ .MessageDate }}|{{ .FileName }}|{{ .FileCaption }}|{{ .FileSize }}|{{ .DownloadDate }}";
+        let all_fields = "{{ .DialogID }}|{{ .DialogTitle }}|{{ .MessageID }}|{{ .MessageDate }}|{{ .FileName }}|{{ .FileCaption }}|{{ .FileSize }}|{{ .DownloadDate }}";
         let rendered = render(all_fields, &ctx);
         assert_eq!(
             rendered,
-            "123456|789|1700000000|My:Report/2026?.PDF|Release Notes|1.50 MB|1700000999"
+            "123456|My Chat|789|1700000000|My:Report/2026?.PDF|Release Notes|1.50 MB|1700000999"
         );
     }
 

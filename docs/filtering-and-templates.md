@@ -63,7 +63,7 @@ One folder per chat:
 
 ```sh
 tdln dl -f tdln-export.json \
-  --template '{{ .DialogID }}/{{ .MessageID }}_{{ filenamify .FileName }}'
+  --template '{{ filenamify .DialogTitle }}/{{ .DialogID }}_{{ .MessageID }}_{{ filenamify .FileName }}'
 ```
 
 One folder per month:
@@ -78,6 +78,7 @@ tdln dl -f tdln-export.json \
 | Field | Value |
 |---|---|
 | `.DialogID` | ID of the chat. |
+| `.DialogTitle` | Name of the chat. If it is renamed, new files get the new name. |
 | `.MessageID` | ID of the message. |
 | `.MessageDate` | Date of the message, in Unix seconds. |
 | `.FileName` | Original file name, or a generated one if the file has none. |
@@ -99,7 +100,7 @@ tdln dl -f tdln-export.json \
 When `filenamify` shortens a long name, it keeps the extension.
 
 > [!IMPORTANT]
-> Always use `filenamify` with `.FileName` and `.FileCaption`. Other people choose their content.
+> Always use `filenamify` with `.DialogTitle`, `.FileName` and `.FileCaption`. Other people choose their content.
 
 Each pair of braces holds one field, with at most one function in front: `{{ .MessageID }}` or `{{ lower .FileName }}`. Pipes, nested functions, and conditions do not work and exit with code `2`.
 

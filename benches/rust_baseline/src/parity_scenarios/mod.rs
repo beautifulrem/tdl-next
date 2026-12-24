@@ -335,6 +335,7 @@ fn run_template_render_1000(
     let items: Vec<FileTemplateContext> = (0..1000)
         .map(|i| FileTemplateContext {
             dialog_id: 10_000 + (i % 5) as i64,
+            dialog_title: String::new(),
             message_id: (i + 1) as i32,
             message_date: 1_704_110_400,
             file_name: names[i % names.len()].to_string(),
