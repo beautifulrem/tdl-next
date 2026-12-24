@@ -9,6 +9,7 @@
 - [发布渠道](#发布渠道)
 - [发布新版本](#发布新版本)
 - [检查发布结果](#检查发布结果)
+- [提交到 winget](#提交到-winget)
 - [出现问题时](#出现问题时)
 - [release.yml 的步骤](#releaseyml-的步骤)
 - [npm-publish.yml 的步骤](#npm-publishyml-的步骤)
@@ -24,6 +25,7 @@
 | GitHub Release | 有，最新的标为 `latest` | 标为预发布 | 名为 `nightly` 的预发布版，每次替换 |
 | Docker 标签 | `vX.Y.Z`，最新的同时是 `latest` | `vX.Y.Z-rc.N` | `edge` |
 | npm | `latest`，旧版本为 `backfill` | 无 | 无 |
+| Homebrew、Scoop | 最新的一个 | 无 | 无 |
 | 安装脚本 | 默认 | 使用 `--version` | 使用 `--version nightly` |
 | `tdln update` | 默认 | 使用 `--version` | 无 |
 
@@ -74,6 +76,18 @@ docker run --rm "ghcr.io/beautifulrem/tdl-next:$TAG" version
 npm view tdl-next dist-tags
 ```
 
+## 提交到 winget
+
+`release.yml` 会更新 [`packaging/winget`](../../packaging/winget) 中的清单，但不会把它们提交给微软。发布之后，在安装了 [`wingetcreate`](https://github.com/microsoft/winget-create) 的 Windows 上执行：
+
+```powershell
+git pull
+winget validate packaging\winget
+wingetcreate submit packaging\winget
+```
+
+这会在 [`microsoft/winget-pkgs`](https://github.com/microsoft/winget-pkgs) 创建一个拉取请求。合并之后，用户就能用 `winget` 安装。
+
 ## 出现问题时
 
 **npm 发布失败。** 重新运行即可，已经发布的包会跳过：
@@ -83,6 +97,8 @@ gh workflow run npm-publish.yml --ref main -f tag=v0.2.4
 ```
 
 加上 `-f dry_run=true`，可以只检查、不发布。
+
+**Homebrew 或 Scoop 仍是旧版本。** 更新清单的任务会推送到 `main`，如果 `main` 恰好同时有改动，它就会失败。重新运行失败的任务即可。
 
 **nightly 没有更新。** 如果测试过的提交比当前的 nightly 更旧，或者 `main` 上的工作流文件之后又有改动，这是正常现象。`main` 上下一个触发 CI 的提交会生成新的 nightly，只改动文档的提交不会触发。
 
@@ -96,6 +112,7 @@ gh workflow run npm-publish.yml --ref main -f tag=v0.2.4
 4. **发布** GitHub Release。
 5. **构建容器**：用 `scripts/Dockerfile.release` 构建 x86-64 和 arm64 镜像，启动一次作为测试，然后推送。
 6. **启动 `npm-publish.yml`，** 只针对稳定版。它必须是单独的工作流，因为 npm 的可信发布会检查最外层工作流的名称。
+7. **更新清单**：用 `scripts/update-packages.py` 更新 `main` 上 Homebrew（`Formula`）、Scoop（`bucket`）和 winget（`packaging/winget`）的清单，它们始终指向最新的稳定版。
 
 标签发布会依次等待，nightly 构建也一样。新的运行不会取消正在进行的发布。
 
