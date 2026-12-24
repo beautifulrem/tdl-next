@@ -227,8 +227,8 @@ For AI agents, the repository has a ready-made [agent skill](installation.md#ai-
 | `up` | `uploaded` (`source_path`, `thumb_path`, `target_peer_id`, `target_peer_kind`, `sent_message_ids`), `skipped_idempotent` (a count), `skipped` (files that an earlier run delivered, in the form of `uploaded`), `removed_files`, `incomplete` |
 | `fwd` | `forwarded_count`, `cloned_count`, `dry_run_count`, `skipped_deleted`, `deleted_ids`, `sent_message_ids`, `items` (`from_peer_id`, `from_peer_kind`, `message_ids`, `sent_message_ids`, `confirmed`), `incomplete` |
 | `chat ls` | One entry per chat: `id`, `target`, `type`, `visible_name`, and if present `username`, `topics`, `topics_error` |
-| `chat export` | `chat_id`, `output_path`, `exported_count` |
-| `chat users` | `chat_id`, `output_path`, `users_count`, `admins_count`, `kicked_count`, `banned_count`, `bots_count`, `skipped_buckets` |
+| `chat export` | `chat_id`, `output_path`, `exported_count`. With `-o -`: the export itself |
+| `chat users` | `chat_id`, `output_path`, `users_count`, `admins_count`, `kicked_count`, `banned_count`, `bots_count`, `skipped_buckets`. With `-o -`: the member list itself |
 | `backup` | `output_path`, `encrypted`, `namespaces_exported`, `bytes_written` |
 | `recover` | `namespaces_imported`, `sessions_imported`, `peers_imported` |
 | `update` | For a check: `current_version`, `latest_version`, `asset_name`, `asset_url`, `checksum_url`, `signature_url`, `update_available`, `forced`. After an installation: `check`, `updated`, `binary_path`, `sha256_hex`, `signature_verified`. With `--yes` on a current version: both, with `updated: false`. With `--notify`: `notify`. |

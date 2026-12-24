@@ -294,7 +294,7 @@ tdln chat users -c <CHAT> [-o <FILE>] [--raw]
 | `-T`、`--type <TYPE>` | 范围类型：`time`（默认）、`id` 或 `last`。 |
 | `-i`、`--input <INT>` | `time`（Unix 秒）和 `id` 使用 `开始,结束`，顺序不限；`last` 使用数量。不指定时，`time` 和 `id` 导出全部内容。 |
 | `--topic <ID>` | 只导出这个论坛话题或消息串。别名：`--reply`。 |
-| `-o`、`--output <FILE>` | 默认是 `tdln-export.json`。 |
+| `-o`、`--output <FILE>` | 默认是 `tdln-export.json`。`-` 表示把导出内容输出到 `stdout`，并且不输出其他内容。 |
 | `--all` | 包含没有媒体的消息。 |
 | `--with-content` | 加入每条消息的日期和文字。 |
 | `--raw` | 加入更多消息信息，例如计数和标记。它不是完整的 Telegram 对象。 |
@@ -302,7 +302,7 @@ tdln chat users -c <CHAT> [-o <FILE>] [--raw]
 
 文件包含聊天的 `id` 和 `type`（`user`、`chat` 或 `channel`），以及每条消息的 `id`、`type` 和 `file`。
 
-`chat users` 把[成员列表](guide.md#导出成员列表)导出到 `tdln-users.json`，也可以用 `-o` 指定其他文件。如果 Telegram 不提供某个列表，结果中的 `skipped_buckets` 会列出它的名称。`--raw` 加入更多信息。
+`chat users` 把[成员列表](guide.md#导出成员列表)导出到 `tdln-users.json`，也可以用 `-o` 指定其他文件。`-o -` 把列表输出到 `stdout`。如果 Telegram 不提供某个列表，结果中的 `skipped_buckets` 会列出它的名称。使用 `-o -` 时，`stderr` 上的警告会列出它的名称。`--raw` 加入更多信息。
 
 两种导出都只在新文件完整写好后才替换已有的文件。
 

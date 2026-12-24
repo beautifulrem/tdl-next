@@ -229,8 +229,8 @@ tdln schema chat export --json
 | `up` | `uploaded`（`source_path`、`thumb_path`、`target_peer_id`、`target_peer_kind`、`sent_message_ids`）、`skipped_idempotent`（数量）、`skipped`（以前已经送达的文件，格式与 `uploaded` 相同）、`removed_files`、`incomplete` |
 | `fwd` | `forwarded_count`、`cloned_count`、`dry_run_count`、`skipped_deleted`、`deleted_ids`、`sent_message_ids`、`items`（`from_peer_id`、`from_peer_kind`、`message_ids`、`sent_message_ids`、`confirmed`）、`incomplete` |
 | `chat ls` | 每个聊天一项：`id`、`target`、`type`、`visible_name`，以及可能出现的 `username`、`topics`、`topics_error` |
-| `chat export` | `chat_id`、`output_path`、`exported_count` |
-| `chat users` | `chat_id`、`output_path`、`users_count`、`admins_count`、`kicked_count`、`banned_count`、`bots_count`、`skipped_buckets` |
+| `chat export` | `chat_id`、`output_path`、`exported_count`。使用 `-o -` 时是导出内容本身 |
+| `chat users` | `chat_id`、`output_path`、`users_count`、`admins_count`、`kicked_count`、`banned_count`、`bots_count`、`skipped_buckets`。使用 `-o -` 时是成员列表本身 |
 | `backup` | `output_path`、`encrypted`、`namespaces_exported`、`bytes_written` |
 | `recover` | `namespaces_imported`、`sessions_imported`、`peers_imported` |
 | `update` | 检查更新：`current_version`、`latest_version`、`asset_name`、`asset_url`、`checksum_url`、`signature_url`、`update_available`、`forced`。安装后：`check`、`updated`、`binary_path`、`sha256_hex`、`signature_verified`。已是最新版本时使用 `--yes`：两组都有，且 `updated: false`。使用 `--notify`：`notify`。 |
