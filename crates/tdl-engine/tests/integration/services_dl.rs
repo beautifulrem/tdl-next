@@ -526,8 +526,11 @@ async fn incremental_download_takes_new_messages_and_retries_unfinished_ones() {
         let ids: Vec<_> = items.iter().map(|item| item.message_id).collect();
         assert_eq!(ids, [2, 3]);
     }
-    assert_eq!(run(&opts).await, (vec![2, 3], 0));
-    assert_eq!(run(&opts).await, (vec![], 0));
+    // A run that starts too early waits for the other one.
+    let (first, second) = tokio::join!(run(&opts), run(&opts));
+    let mut results = [first, second];
+    results.sort_unstable();
+    assert_eq!(results, [(vec![], 0), (vec![2, 3], 0)]);
 
     // Other filters and --restart look at the whole chat again.
     let filtered = DownloadOptions {

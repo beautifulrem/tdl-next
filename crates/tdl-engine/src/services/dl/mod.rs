@@ -203,7 +203,8 @@ pub(crate) async fn submit_download(
                 resolve_chat_source(engine, chat, opts.topic, &cancel).await?;
             let mut items = Vec::new();
             if opts.incremental {
-                let saved = ChatPosition::load(engine, &opts, &history).await?;
+                let saved =
+                    ChatPosition::load(engine, &opts, &history, preview.is_some(), &cancel).await?;
                 history.min_id = saved.last_id;
                 items.extend(saved.pending.iter().map(|&id| (id, true)));
                 position = Some(saved);

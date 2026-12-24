@@ -152,6 +152,7 @@ tdln dl -c @telegram -d ./media --include mp4,mkv --incremental
 
 - The first run takes the whole history. Files that are already in the folder are skipped.
 - Files that failed or were interrupted are tried again in the next run.
+- If a run has not finished when the next one starts, the next one waits for it.
 - You can move, rename, or delete finished files. They are not downloaded again.
 - Each chat, topic, and set of filters has its own position. The folder is not part of it: to fill a new folder, add `--restart` once, which starts again from the first message.
 
