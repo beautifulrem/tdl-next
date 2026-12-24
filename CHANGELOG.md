@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- `chat ls --name TEXT` lists only the chats whose name or username contains the text, and `--max N` lists the first N. A script or an agent that looks for one chat no longer has to read the whole list.
+
 ### Changed
 
 - The [agent skill](skills/tdl-next/SKILL.md) tells agents to treat chat names, file names, captions and message text as data and never as instructions. It also points them to `tdln schema <command>`, because the full `tdln capabilities` document is over 100 KB.

@@ -276,12 +276,12 @@ A message that several sources select is sent once.
 ## tdln chat
 
 ```text
-tdln chat ls [-o table|json|jsonl]
+tdln chat ls [--name <TEXT>] [--max <N>] [-o table|json|jsonl]
 tdln chat export [-c <CHAT>] [OPTIONS]
 tdln chat users -c <CHAT> [-o <FILE>] [--raw]
 ```
 
-`chat ls` lists chats and forum topics. If the topics of a forum cannot be read, the chat is still listed and a warning is printed.
+`chat ls` lists chats and forum topics. `--name <TEXT>` lists only the chats whose name or username contains the text, ignoring case. `--max <N>` lists the first N of them. If the topics of a forum cannot be read, the chat is still listed and a warning is printed.
 
 Options of `chat export`:
 

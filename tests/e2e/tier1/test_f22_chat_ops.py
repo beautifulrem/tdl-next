@@ -60,6 +60,42 @@ def test_f22_t1_chat_ls_table_json_and_jsonl(
         assert any(d["target"] == "-1000000002002" for d in dialogs_jsonl)
 
 
+def test_f22_t1_chat_ls_name_and_max_narrow_the_list(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    """`chat ls --name` matches names and usernames; `--max` keeps the first chats."""
+    with MultiDcMockCluster() as cluster:
+        cluster.state.channels[2002] = MockChannel(
+            id=2002,
+            access_hash=333344445555,
+            title="Mock Group",
+            username="quietroom",
+            megagroup=True,
+            broadcast=False,
+        )
+        env = bootstrap_authenticated_cluster(runner, cluster)
+
+        def ids(*args: str) -> list[int]:
+            res = runner.run(["chat", "ls", *args, "-o", "json"], env=env, check=True)
+            return [chat["id"] for chat in res.json()]
+
+        everything = ids()
+        assert {2001, 2002}.issubset(everything)
+        assert ids("--name", "mock GROUP") == [2002]
+        assert ids("--name", "QuietRoom") == [2002]
+        assert ids("--name", "no chat has this name") == []
+        assert ids("--max", "1") == everything[:1]
+        assert ids("--name", "o", "--max", "1") == ids("--name", "o")[:1]
+
+        res = runner.run(["chat", "ls", "--name", "quietroom"], env=env, check=True)
+        assert "Mock Group" in res.stdout
+        assert "Test Channel" not in res.stdout
+
+        res = runner.run(["chat", "ls", "--max", "0", "--json-errors"], env=env)
+        assert res.returncode == 2
+        assert res.stdout == ""
+
+
 def test_f22_t1_chat_ls_json_channel_group_and_forum_fields(
     runner: TdlRunner, sandbox: Sandbox
 ) -> None:

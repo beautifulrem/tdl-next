@@ -37,7 +37,7 @@ async fn run_ls(
     output: OutputConfig,
     sig_num: Arc<AtomicI32>,
 ) -> Result<CliExit, CliError> {
-    let chats = run_bootstrapped(
+    let mut chats = run_bootstrapped(
         OnCancel::Drain,
         app,
         BootstrapPreset::Preview,
@@ -45,6 +45,16 @@ async fn run_ls(
         |engine, _, cancel| async move { engine.list_chats(&cancel).await },
     )
     .await?;
+    if let Some(name) = &ls_args.name {
+        let name = name.to_lowercase();
+        chats.retain(|chat| {
+            chat.visible_name.to_lowercase().contains(&name)
+                || chat.username.to_lowercase().contains(&name)
+        });
+    }
+    if let Some(max) = ls_args.max {
+        chats.truncate(max.get());
+    }
 
     for warning in chats.iter().filter_map(|chat| chat.topics_error.as_deref()) {
         super::write_warning(&output, false, warning)?;
