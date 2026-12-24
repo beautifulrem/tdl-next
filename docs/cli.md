@@ -244,7 +244,7 @@ tdln up -p <PATH>... [OPTIONS]
 | `--expect-plan <FILE>` | Run only if a new preview matches this [saved plan](automation.md#run-only-a-reviewed-plan). Conflicts with `--dry-run`. |
 | `--progress-jsonl` | Print [progress events](automation.md#follow-progress-live) on `stderr`. Conflicts with `--dry-run`. |
 
-- Files in the [data directory](guide.md#where-tdln-keeps-its-data) of `tdln` are never uploaded. A path that contains one fails with exit code `5`.
+- Files in the [data directory](guide.md#where-tdln-keeps-its-data) of `tdln` are never uploaded. If the paths and filters select one, the command fails with exit code `5`.
 - An unfinished upload continues if the files and `--size` have not changed.
 - Audio is sent with its duration. If the duration cannot be determined, the file is sent as a document.
 - An MP4 video can be streamed only if its index (`moov`) comes before the media data.
