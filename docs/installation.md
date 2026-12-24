@@ -30,7 +30,7 @@ To choose a version or folder, add options after `sh -s --`:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/beautifulrem/tdl-next/main/scripts/install.sh | sh -s -- \
-  --version v0.2.4 --dir "$HOME/.local/bin"
+  --version v0.2.5 --dir "$HOME/.local/bin"
 ```
 
 | Option | Variable | Description |
@@ -53,7 +53,7 @@ Then open a new terminal, because the script adds `tdln` to your `PATH`. To pass
 
 ```powershell
 $script = irm https://raw.githubusercontent.com/beautifulrem/tdl-next/main/scripts/install.ps1
-& ([scriptblock]::Create($script)) -Version "v0.2.4" -InstallDir "$Env:LOCALAPPDATA\Programs\tdln"
+& ([scriptblock]::Create($script)) -Version "v0.2.5" -InstallDir "$Env:LOCALAPPDATA\Programs\tdln"
 ```
 
 | Parameter | Description |
