@@ -249,6 +249,8 @@ tdln update             # 安装新版本
 | Cargo | `cargo install --locked --git https://github.com/beautifulrem/tdl-next.git --tag vX.Y.Z tdl-cli` |
 | Docker | `docker pull ghcr.io/beautifulrem/tdl-next:latest` |
 
+如果 Homebrew 或 Scoop 还找不到新版本，请先运行 `brew update` 或 `scoop update`。
+
 有新版本时，`tdln` 也会主动提醒，每天最多一次。具体规则和关闭方法见[新版本提醒](cli.md#新版本提醒)。
 
 ## 卸载

@@ -247,6 +247,8 @@ Otherwise, update with the tool that installed it. `tdln update` prints the righ
 | Cargo | `cargo install --locked --git https://github.com/beautifulrem/tdl-next.git --tag vX.Y.Z tdl-cli` |
 | Docker | `docker pull ghcr.io/beautifulrem/tdl-next:latest` |
 
+If Homebrew or Scoop does not find a new release yet, run `brew update` or `scoop update` first.
+
 `tdln` also mentions new releases by itself, at most once a day. See [Release notices](cli.md#release-notices) for the rules and how to turn them off.
 
 ## Uninstalling
