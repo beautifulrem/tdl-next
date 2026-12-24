@@ -41,7 +41,7 @@ Go 版 `tdl` 未完成的下载无法继续。已完成的文件不受影响：�
 | `up --caption <EXPR>` | `up --caption <TEXT>`，使用 [Telegram HTML](filtering-and-templates.md#说明文字与-telegram-html)。没有默认的说明文字，而 Go 版 `tdl` 会加上文件名和 MIME 类型。 |
 | `forward --to <EXPR>`、`--edit <EXPR>` | `fwd --to <CHAT>`、`--edit <TEXT>`：普通的值，不是表达式。 |
 | `chat ls -f <EXPR>`、`chat export -f <EXPR>` | 没有表达式。使用[下载过滤](filtering-and-templates.md#过滤下载)，或[用 `jq` 编辑列表](filtering-and-templates.md#用-jq-过滤导出的列表)。 |
-| `--template` 使用 Go 函数和管道 | [字段](filtering-and-templates.md#字段)相同，每个字段最多用一个函数：`filenamify`、`lower` 或 `upper`。 |
+| `--template` 使用 Go 函数和管道 | [字段](filtering-and-templates.md#字段)相同，每个字段最多用一个函数：`filenamify`、`lower`、`upper` 或 `formatDate`。日期格式写作 `%Y-%m-%d`，不是 `2006-01-02`。 |
 | `--storage type=…,path=…` | 只支持 SQLite。用 `TDLN_DATA_DIR` 选择文件夹。 |
 | `-s` 最大 `1048576` | 最大 `524288`。 |
 | `--pool 0` 表示不限 | `1` 到 `64`。 |

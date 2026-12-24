@@ -65,7 +65,14 @@ tdln dl -f invoices.json
 
 ```sh
 tdln dl -f tdln-export.json \
-  --template '{{ .DialogID }}/{{ .MessageID }}_{{ filenamify .FileName }}'
+  --template '{{ filenamify .DialogTitle }}/{{ .DialogID }}_{{ .MessageID }}_{{ filenamify .FileName }}'
+```
+
+每个月一个文件夹：
+
+```sh
+tdln dl -f tdln-export.json \
+  --template '{{ formatDate .MessageDate "%Y-%m" }}/{{ .DialogID }}_{{ .MessageID }}_{{ filenamify .FileName }}'
 ```
 
 ### 字段
@@ -73,6 +80,7 @@ tdln dl -f tdln-export.json \
 | 字段 | 值 |
 |---|---|
 | `.DialogID` | 聊天的 ID。 |
+| `.DialogTitle` | 聊天的名称。聊天改名后，新文件使用新名称。 |
 | `.MessageID` | 消息的 ID。 |
 | `.MessageDate` | 消息的时间，Unix 秒。 |
 | `.FileName` | 原始文件名。没有文件名时自动生成一个。 |
@@ -87,13 +95,14 @@ tdln dl -f tdln-export.json \
 | `filenamify` | 安全的文件名：去掉保留字符、控制字符和 Windows 保留名称，最长 100 个字符。 |
 | `lower` | 转为小写。 |
 | `upper` | 转为大写。 |
+| `formatDate` | 本地时区的日期。格式写在字段后面，加引号，使用 `%Y-%m-%d` 这样的 [`strftime` 代码](https://docs.rs/jiff/latest/jiff/fmt/strtime/index.html#conversion-specifications)。默认格式是 `%Y%m%d%H%M%S`。只能用于 `.MessageDate` 和 `.DownloadDate`。 |
 
 `{{-` 和 `-}}` 会去掉相邻的空格。
 
-默认模板缩短过长的名称时会保留扩展名。在自定义模板中，`filenamify` 可能会截掉扩展名。
+`filenamify` 缩短过长的名称时会保留扩展名。
 
 > [!IMPORTANT]
-> `.FileName` 和 `.FileCaption` 的内容由他人决定，务必用 `filenamify` 处理。
+> `.DialogTitle`、`.FileName` 和 `.FileCaption` 的内容由他人决定，务必用 `filenamify` 处理。
 
 每对花括号中只能有一个字段，前面最多加一个函数：`{{ .MessageID }}` 或 `{{ lower .FileName }}`。管道、嵌套函数和条件都不支持，会以退出码 `2` 退出。
 

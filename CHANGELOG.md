@@ -13,6 +13,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - The JSON output of `up` is also printed when the run fails or is interrupted after sending something. `skipped` lists the files an earlier run already delivered, with their message IDs.
 - The JSON output of `dl` names the chat and message of each finished file, and gives an error `code`, `retryable` and, if known, `retry_after` for each failed one. It is also printed when the batch is interrupted after a file finished.
 - `tdln schema` includes the JSON Schema of the `dl`, `up` and `fwd` results.
+- File name templates can format dates. For example, a template that starts with `{{ formatDate .MessageDate "%Y-%m" }}/` puts each month in its own folder.
+- File name templates have `.DialogTitle`, the name of the chat.
 
 ### Changed
 
@@ -21,6 +23,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- `filenamify` in a custom `--template` keeps the extension when it shortens a name longer than 100 characters. It used to cut the extension off.
 - `dl` no longer needs `--overwrite` to save a new file to a FAT or exFAT disk on macOS. Every download there failed with "Operation not supported" after the last byte.
 - Ctrl+C stops the check of a large file before `up --rm` deletes it. The file stays, and the next `up` finishes the removal.
 - Repeating an `up --rm` that was interrupted while it deleted files now succeeds, sends what is left and lists the deleted files in `removed_files`. It used to finish the removal and then fail because those files were missing.

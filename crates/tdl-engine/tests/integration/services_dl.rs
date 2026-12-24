@@ -7,7 +7,9 @@ use tdl_engine::{
     ChatExportOptions, ChatExportType, DownloadOptions, EngineError, EngineEvent, ForwardMode,
     ForwardOptions, UploadOptions,
 };
-use tdl_testkit::{MockChannelSpec, MockMessageExtras, MockMessageSpec, MockTelegramCluster};
+use tdl_testkit::{
+    MockChannelSpec, MockChatSpec, MockMessageExtras, MockMessageSpec, MockTelegramCluster,
+};
 
 async fn download_channel() -> MockTelegramCluster {
     let cluster = MockTelegramCluster::start().await;
@@ -166,6 +168,52 @@ async fn rewritten_download_preserves_timestamp_notifies_deletions_and_skips_mat
     assert_eq!(sum_skip.skipped_existing, 1);
     assert_eq!(sum_skip.completed.len(), 0);
     assert_eq!(before_get_file, get_file_calls().await);
+
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
+async fn templates_can_name_folders_after_channels_and_groups() {
+    let cluster = channel_with_png().await;
+    cluster
+        .seed_chat(MockChatSpec {
+            id: 3001,
+            title: "Family: photos".into(),
+            noforwards: false,
+            photo_id: None,
+        })
+        .await;
+    cluster
+        .seed_message(MockMessageSpec::new(3001, 7, "group item").with_file(6050, "photo.bin"))
+        .await;
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let export = tmp.path().join("group.json");
+    std::fs::write(
+        &export,
+        r#"{"id":3001,"type":"chat","messages":[{"id":7,"type":"message","file":"photo.bin"}]}"#,
+    )
+    .expect("write export");
+
+    let dl_dir = tmp.path().join("downloads");
+    let summary = engine
+        .submit_download(
+            DownloadOptions {
+                dir: dl_dir.clone(),
+                template: "{{ filenamify .DialogTitle }}/{{ .FileName }}".to_string(),
+                sources: vec![
+                    "https://t.me/c/2001/50".to_string(),
+                    export.display().to_string(),
+                ],
+                ..Default::default()
+            },
+            engine.cancel_token(),
+        )
+        .await
+        .expect("download with chat titles");
+    assert_eq!(summary.completed.len(), 2);
+    assert!(dl_dir.join("DL Channel/photo.bin").exists());
+    assert!(dl_dir.join("Family! photos/photo.bin").exists());
 
     engine.shutdown().await.expect("shutdown");
     backend.shutdown().await;

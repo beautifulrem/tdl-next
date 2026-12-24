@@ -17,13 +17,13 @@ use tdl_core::{
     CompiledTemplate, FileTemplateContext, MediaDescriptor, Namespace, SafePath, TemplateRenderer,
     TransferId,
 };
-use tdl_protocol::PeerIdKind;
+use tdl_protocol::{DialogSummary, PeerIdKind, PeerRefData};
 
 use crate::CancelToken;
 use crate::engine::{EngineHandle, dest_collision_key};
 use crate::error::EngineError;
 use crate::services::plan::TransferPlan;
-use crate::services::{ExtensionFilter, media_display_name};
+use crate::services::{ExtensionFilter, media_display_name, retry_rpc};
 use crate::takeout::TakeoutLease;
 
 use rewrite::{RewriteIndex, compute_dl_task_id, existing_post_rewrite};
@@ -412,7 +412,7 @@ impl PendingDownload {
     fn into_candidate(
         self,
         ns: &Namespace,
-        peer: &tdl_protocol::PeerRefData,
+        peer: &PeerRefData,
         final_path: PathBuf,
     ) -> CandidateItem {
         CandidateItem {
@@ -428,16 +428,45 @@ impl PendingDownload {
     }
 }
 
-fn skipped_item(decision: &str, peer: &tdl_protocol::PeerRefData, message_id: i32) -> Value {
+fn skipped_item(decision: &str, peer: &PeerRefData, message_id: i32) -> Value {
     json!({
         "decision": decision, "peer_kind": peer.kind.as_str(),
         "peer_id": peer.id, "message_id": message_id
     })
 }
 
+/// Title of a chat for file names, or its ID when Telegram returns none. `dialogs` keeps the
+/// account's chat list for the next call.
+async fn dialog_title(
+    engine: &EngineHandle,
+    peer: &PeerRefData,
+    dialogs: &mut Vec<DialogSummary>,
+    cancel: &CancelToken,
+) -> Result<String, EngineError> {
+    let dialog = if peer.kind == PeerIdKind::Channel {
+        retry_rpc(engine, None, cancel, || {
+            engine.backend().get_channel_summary(peer)
+        })
+        .await?
+    } else {
+        if dialogs.is_empty() {
+            *dialogs = retry_rpc(engine, None, cancel, || engine.backend().list_dialogs()).await?;
+        }
+        dialogs
+            .iter()
+            .find(|d| (d.peer.kind, d.peer.id) == (peer.kind, peer.id))
+            .cloned()
+    };
+    Ok(dialog
+        .map(|d| d.title)
+        .filter(|title| !title.is_empty())
+        .unwrap_or_else(|| peer.id.to_string()))
+}
+
 fn filter_messages(
     plan_ctx: &DownloadPlanCtx<'_>,
     spec: &DialogSourceSpec,
+    dialog_title: &str,
     fetched: sources::FetchedDialogGroups,
     summary: &mut DownloadSummary,
     skipped: &mut Vec<Value>,
@@ -475,7 +504,7 @@ fn filter_messages(
             continue;
         }
 
-        let ctx = FileTemplateContext::from_raw(
+        let mut ctx = FileTemplateContext::from_raw(
             peer.id,
             m.id,
             i64::from(m.date),
@@ -484,6 +513,7 @@ fn filter_messages(
             size_opt.unwrap_or(0),
             now_secs,
         );
+        dialog_title.clone_into(&mut ctx.dialog_title);
         let rel_path = PathBuf::from(plan_ctx.compiled_template.render(&ctx));
         pending.push(PendingDownload {
             msg_id: m.id,
@@ -507,6 +537,7 @@ async fn collect_download_candidates(
     let mut seen_messages: HashSet<(PeerIdKind, i64, i32)> = HashSet::new();
     let mut candidates = DownloadCandidates::default();
     let mut dir_index = RewriteIndex::default();
+    let mut dialogs = Vec::new();
     let now_secs = tdl_core::now_unix_ms() / 1000;
 
     for spec in dialog_specs {
@@ -524,9 +555,16 @@ async fn collect_download_candidates(
             cancel,
         )
         .await?;
+        let uses_title = plan_ctx.compiled_template.uses_dialog_title();
+        let title = if uses_title && !fetched.groups.is_empty() {
+            dialog_title(engine, &spec.peer, &mut dialogs, cancel).await?
+        } else {
+            String::new()
+        };
         let pending = filter_messages(
             plan_ctx,
             &spec,
+            &title,
             fetched,
             summary,
             &mut candidates.skipped_items,

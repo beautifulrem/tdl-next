@@ -63,7 +63,14 @@ One folder per chat:
 
 ```sh
 tdln dl -f tdln-export.json \
-  --template '{{ .DialogID }}/{{ .MessageID }}_{{ filenamify .FileName }}'
+  --template '{{ filenamify .DialogTitle }}/{{ .DialogID }}_{{ .MessageID }}_{{ filenamify .FileName }}'
+```
+
+One folder per month:
+
+```sh
+tdln dl -f tdln-export.json \
+  --template '{{ formatDate .MessageDate "%Y-%m" }}/{{ .DialogID }}_{{ .MessageID }}_{{ filenamify .FileName }}'
 ```
 
 ### Fields
@@ -71,6 +78,7 @@ tdln dl -f tdln-export.json \
 | Field | Value |
 |---|---|
 | `.DialogID` | ID of the chat. |
+| `.DialogTitle` | Name of the chat. If it is renamed, new files get the new name. |
 | `.MessageID` | ID of the message. |
 | `.MessageDate` | Date of the message, in Unix seconds. |
 | `.FileName` | Original file name, or a generated one if the file has none. |
@@ -85,13 +93,14 @@ tdln dl -f tdln-export.json \
 | `filenamify` | A safe file name: no reserved characters, control characters, or reserved Windows names, and at most 100 characters. |
 | `lower` | Lowercase. |
 | `upper` | Uppercase. |
+| `formatDate` | A date in your time zone. Write the format after the field, in quotes, with [`strftime` codes](https://docs.rs/jiff/latest/jiff/fmt/strtime/index.html#conversion-specifications) such as `%Y-%m-%d`. The default is `%Y%m%d%H%M%S`. Only for `.MessageDate` and `.DownloadDate`. |
 
 `{{-` and `-}}` remove the spaces next to them.
 
-The default template keeps the extension when it shortens a long name. In your own template, `filenamify` can cut the extension off.
+When `filenamify` shortens a long name, it keeps the extension.
 
 > [!IMPORTANT]
-> Always use `filenamify` with `.FileName` and `.FileCaption`. Other people choose their content.
+> Always use `filenamify` with `.DialogTitle`, `.FileName` and `.FileCaption`. Other people choose their content.
 
 Each pair of braces holds one field, with at most one function in front: `{{ .MessageID }}` or `{{ lower .FileName }}`. Pipes, nested functions, and conditions do not work and exit with code `2`.
 
