@@ -241,14 +241,14 @@ where
     if let Some(formula) = homebrew_formula(&raw) {
         return InstallChannel::Homebrew { formula };
     }
-    // The folder that holds `apps` can have any name.
+    // Both can keep their packages in a folder with any name.
     if let Some((_, rest)) = lower.split_once("/apps/tdln/")
         && rest.starts_with(|c: char| c.is_ascii_digit())
         && rest.ends_with("/tdln.exe")
     {
         return InstallChannel::Scoop;
     }
-    if lower.contains("/winget/packages/") {
+    if lower.contains(&format!("/{WINGET_PACKAGE}_")) {
         return InstallChannel::Winget;
     }
     if in_cargo_bin(&raw, &get_env) {
@@ -511,6 +511,11 @@ mod tests {
             ),
             (
                 r"\\?\C:\Users\u\AppData\Local\Microsoft\WinGet\Packages\beautifulrem.tdl-next_Microsoft.Winget.Source_8wekyb3d8bbwe\tdln.exe",
+                InstallChannel::Winget,
+                "winget upgrade --exact --id beautifulrem.tdl-next",
+            ),
+            (
+                r"\\?\D:\Packages\beautifulrem.tdl-next_Microsoft.Winget.Source_8wekyb3d8bbwe\tdln.exe",
                 InstallChannel::Winget,
                 "winget upgrade --exact --id beautifulrem.tdl-next",
             ),
