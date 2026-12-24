@@ -76,6 +76,9 @@ An AI agent reads text that other people wrote, such as chat names, captions and
 | Setting | Effect |
 |---|---|
 | `TDLN_READ_ONLY=1` | Nothing is sent to Telegram. `up` and `fwd` run only with `--dry-run`. Without it they fail with exit code `5`, and the [JSON error](automation.md#handle-errors) has the code `policy`. Downloads and exports still work. |
+| `TDLN_ALLOWED_CHATS=<TARGET>,…` | Commands work only with the chats in the list, as a source and as a destination. `chat ls` and the fullscreen interface show only these chats. Any other chat fails with exit code `5` and the code `policy`. |
+
+A chat in `TDLN_ALLOWED_CHATS` is the value in the `Target` column of `tdln chat ls`: a negative number for a group or channel, and `user:<ID>` for a user. Saved Messages is `user:` and your own ID. Names are not accepted, because a chat can change its name. The comments of a channel post belong to the channel.
 
 Set the variable where the agent cannot change it, for example in the configuration that starts the agent. A program that has its own shell can remove a variable. The limit stops mistakes and instructions hidden in a chat. It does not stop a program that works against you.
 

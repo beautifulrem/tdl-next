@@ -52,7 +52,7 @@ fn unparsable_proxy_is_a_usage_error_from_the_flag_and_the_env() {
 
 #[cfg(unix)]
 #[test]
-fn unreadable_read_only_value_is_an_error_and_not_taken_for_unset() {
+fn unreadable_limit_is_an_error_and_not_taken_for_unset() {
     use std::os::unix::ffi::OsStrExt;
 
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -64,10 +64,12 @@ fn unreadable_read_only_value_is_an_error_and_not_taken_for_unset() {
             .output()
             .expect("run tdln account ls")
     };
-    let out = run("TDLN_READ_ONLY");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(2), "{stderr}");
-    assert!(stderr.contains("TDLN_READ_ONLY"), "{stderr}");
+    for limit in ["TDLN_READ_ONLY", "TDLN_ALLOWED_CHATS"] {
+        let out = run(limit);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{stderr}");
+        assert!(stderr.contains(limit), "{stderr}");
+    }
     // Any other variable is still taken for unset, and never read as a different value.
     let out = run("TDLN_PROXY_CA");
     assert!(out.status.success(), "{:?}", out.stderr);

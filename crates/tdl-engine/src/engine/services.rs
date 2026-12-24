@@ -21,6 +21,7 @@ use crate::services::dl::{DownloadOptions, DownloadPreviewItem, DownloadSummary,
 use crate::services::doctor::DoctorReport;
 use crate::services::forward::{ForwardOptions, ForwardSummary};
 use crate::services::up::{UploadOptions, UploadPreviewItem, UploadSummary};
+use crate::services::{chat_allowed, ensure_chat_allowed};
 
 impl EngineHandle {
     pub(crate) fn weak_inner(&self) -> std::sync::Weak<super::EngineInner> {
@@ -236,8 +237,13 @@ impl EngineHandle {
         &self,
         cancel: &CancelToken,
     ) -> Result<Vec<DialogSummary>, EngineError> {
-        self.chat_query(cancel, || self.backend().list_dialogs())
-            .await
+        let dialogs = self
+            .chat_query(cancel, || self.backend().list_dialogs())
+            .await?;
+        Ok(dialogs
+            .into_iter()
+            .filter(|d| chat_allowed(self, d.peer.kind, d.peer.id))
+            .collect())
     }
 
     /// Fetches the topics for one open forum.
@@ -246,6 +252,7 @@ impl EngineHandle {
         peer: &PeerRefData,
         cancel: &CancelToken,
     ) -> Result<Vec<ForumTopicSummary>, EngineError> {
+        ensure_chat_allowed(self, peer)?;
         self.chat_query(cancel, || self.backend().list_forum_topics(peer))
             .await
     }
@@ -257,6 +264,7 @@ impl EngineHandle {
         query: HistoryQuery,
         cancel: &CancelToken,
     ) -> Result<Vec<MessageSummary>, EngineError> {
+        ensure_chat_allowed(self, peer)?;
         self.chat_query(cancel, || self.backend().get_history(peer, query))
             .await
     }

@@ -13,7 +13,7 @@ pub use users::{ChatUsersOptions, ChatUsersSummary};
 use crate::CancelToken;
 use crate::engine::EngineHandle;
 use crate::error::EngineError;
-use crate::services::{retry_rpc, retry_rpc_raw};
+use crate::services::{chat_allowed, chat_target, retry_rpc, retry_rpc_raw};
 
 /// Forum topic descriptor returned by `list_chats`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,6 +56,9 @@ pub(crate) async fn list_chats(
     for d in dialogs {
         if cancel.is_cancelled() {
             return Err(EngineError::Canceled);
+        }
+        if !chat_allowed(engine, d.peer.kind, d.peer.id) {
+            continue;
         }
 
         let (dialog_type, username) = match d.peer.kind {
@@ -104,13 +107,7 @@ pub(crate) async fn list_chats(
 
         let record = ChatDialogRecord {
             id: d.peer.id,
-            target: match d.peer.kind {
-                PeerIdKind::User => format!("user:{}", d.peer.id),
-                PeerIdKind::Chat => format!("-{}", d.peer.id),
-                PeerIdKind::Channel => {
-                    format!("-{}", 1_000_000_000_000i128 + i128::from(d.peer.id))
-                }
-            },
+            target: chat_target(d.peer.kind, d.peer.id),
             dialog_type,
             visible_name: d.title,
             username,

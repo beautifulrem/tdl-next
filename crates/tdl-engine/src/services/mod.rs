@@ -117,6 +117,37 @@ pub(crate) fn ensure_may_send(engine: &EngineHandle) -> Result<(), EngineError> 
     Ok(())
 }
 
+/// The target that `chat ls` prints for a chat, and that `--chat` and `--to` accept.
+pub(crate) fn chat_target(kind: PeerIdKind, id: i64) -> String {
+    match kind {
+        PeerIdKind::User => format!("user:{id}"),
+        PeerIdKind::Chat => format!("-{id}"),
+        PeerIdKind::Channel => format!("-{}", 1_000_000_000_000i128 + i128::from(id)),
+    }
+}
+
+/// True unless `TDLN_ALLOWED_CHATS` is set and does not name the chat.
+pub(crate) fn chat_allowed(engine: &EngineHandle, kind: PeerIdKind, id: i64) -> bool {
+    let allowed = &engine.config().app.allowed_chats;
+    allowed
+        .as_ref()
+        .is_none_or(|chats| chats.contains(&chat_target(kind, id)))
+}
+
+/// Refuses a chat that `TDLN_ALLOWED_CHATS` does not name.
+pub(crate) fn ensure_chat_allowed(
+    engine: &EngineHandle,
+    peer: &PeerRefData,
+) -> Result<(), EngineError> {
+    if chat_allowed(engine, peer.kind, peer.id) {
+        return Ok(());
+    }
+    Err(EngineError::Policy(format!(
+        "chat {} is not in TDLN_ALLOWED_CHATS",
+        chat_target(peer.kind, peer.id)
+    )))
+}
+
 pub(crate) async fn resolve_peer_str(
     engine: &EngineHandle,
     raw: &str,
@@ -130,11 +161,13 @@ pub(crate) async fn resolve_peer_str(
         let self_user = retry_rpc(engine, None, cancel, || engine.backend().get_self_user())
             .await?
             .ok_or_else(|| EngineError::NotFound("current self user not found".to_string()))?;
-        return Ok(PeerRefData {
+        let peer = PeerRefData {
             id: self_user.id,
             kind: PeerIdKind::User,
             access_hash: self_user.access_hash,
-        });
+        };
+        ensure_chat_allowed(engine, &peer)?;
+        return Ok(peer);
     }
     let target = if let Some(raw_id) = trimmed.strip_prefix("user:") {
         let id = raw_id
@@ -167,10 +200,12 @@ async fn resolve_target(
     target: &LinkTarget,
     cancel: &CancelToken,
 ) -> Result<PeerRefData, EngineError> {
-    retry_rpc(engine, None, cancel, || {
+    let peer = retry_rpc(engine, None, cancel, || {
         engine.backend().resolve_peer(target)
     })
-    .await
+    .await?;
+    ensure_chat_allowed(engine, &peer)?;
+    Ok(peer)
 }
 
 async fn linked_discussion(
