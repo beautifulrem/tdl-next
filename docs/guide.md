@@ -106,11 +106,13 @@ Files go to `./downloads` unless you pass `-d` or set `TDLN_DOWNLOAD_DIR`. To ch
 
 ## Download from a chat's history
 
-`--chat` downloads all media of a chat. Use the [filters](filtering-and-templates.md#filter-downloads) to choose files, and `--dry-run` to see the list first:
+`--chat` downloads all media of a chat. Use the [filters](filtering-and-templates.md#filter-downloads) to choose files:
 
 ```sh
 tdln dl -c @telegram -d ./media --include mp4,mkv --skip-same
 ```
+
+To see the list first, add `--dry-run`.
 
 Add `--topic` for one topic of a forum, or for the comments on a channel post:
 

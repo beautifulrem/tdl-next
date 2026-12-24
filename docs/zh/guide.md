@@ -108,11 +108,13 @@ tdln dl -u "https://t.me/channel/100?comment=255"
 
 ## 从聊天记录下载
 
-`--chat` 下载一个聊天的全部媒体。用[过滤选项](filtering-and-templates.md#过滤下载)选择文件，用 `--dry-run` 先查看列表：
+`--chat` 下载一个聊天的全部媒体。用[过滤选项](filtering-and-templates.md#过滤下载)选择文件：
 
 ```sh
 tdln dl -c @telegram -d ./media --include mp4,mkv --skip-same
 ```
+
+想先查看列表，请加上 `--dry-run`。
 
 加上 `--topic`，只下载论坛的一个话题，或一条频道帖子下的评论：
 
