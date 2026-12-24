@@ -34,7 +34,7 @@ body:
       label: Version and environment
       description: Output of `tdln version`, OS/architecture, and Rust toolchain (if built from source).
       placeholder: |
-        Version: 0.2.4
+        Version: 0.2.5
         OS/Arch: linux/x86_64
         Rustc: 1.96.0 (if built from source)
       render: text

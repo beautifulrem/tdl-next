@@ -32,7 +32,7 @@ curl -fsSL https://raw.githubusercontent.com/beautifulrem/tdl-next/main/scripts/
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/beautifulrem/tdl-next/main/scripts/install.sh | sh -s -- \
-  --version v0.2.4 --dir "$HOME/.local/bin"
+  --version v0.2.5 --dir "$HOME/.local/bin"
 ```
 
 | 选项 | 变量 | 说明 |
@@ -55,7 +55,7 @@ irm https://raw.githubusercontent.com/beautifulrem/tdl-next/main/scripts/install
 
 ```powershell
 $script = irm https://raw.githubusercontent.com/beautifulrem/tdl-next/main/scripts/install.ps1
-& ([scriptblock]::Create($script)) -Version "v0.2.4" -InstallDir "$Env:LOCALAPPDATA\Programs\tdln"
+& ([scriptblock]::Create($script)) -Version "v0.2.5" -InstallDir "$Env:LOCALAPPDATA\Programs\tdln"
 ```
 
 | 参数 | 说明 |
