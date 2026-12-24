@@ -19,6 +19,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Security
 
+- `TDLN_READ_ONLY=1` stops `tdln` from sending anything to Telegram: `up` and `fwd` run only with `--dry-run`. It is meant for scripts and AI agents that should only read. See [Limits for scripts and AI agents](docs/security.md#limits-for-scripts-and-ai-agents).
 - `up` refuses files in the data directory of `tdln`. Before, a path there could send `vault.enc`, `vault.key`, or the database to a chat, also as part of a folder.
 
 ## [0.2.5] - 2026-12-24

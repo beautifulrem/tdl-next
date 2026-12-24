@@ -86,6 +86,7 @@ These have no global flag of their own. On/off variables accept `1`, `true`, `ye
 | `TDLN_DISABLE_KEYRING` | If on, store new accounts in `vault.enc` and not in the system keychain. Accounts already in the keychain cannot be used while this is on. |
 | `TDLN_VAULT_PASSPHRASE` | Passphrase that protects `vault.enc`. [Set it before the first sign-in](guide.md#protect-the-encrypted-file). |
 | `TDLN_BACKUP_PASSPHRASE` | Passphrase for `backup` and `recover`. `--passphrase` overrides it. |
+| `TDLN_READ_ONLY` | If on, nothing is sent to Telegram: `up` and `fwd` run only with `--dry-run`. See [Limits for scripts and AI agents](security.md#limits-for-scripts-and-ai-agents). |
 | `TDLN_NO_UPDATE_CHECK` | If on, never look for new releases. See [Release notices](#release-notices). |
 | `TDLN_UPDATE_BASE_URL` | Address of the GitHub API for `update`. If set, `update` does not search for a proxy. |
 | `TDLN_INSTALL_CHANNEL` | How `tdln` was installed: `standalone`, `npm`, `pnpm`, `bun`, `yarn`, `cargo`, `homebrew`, `scoop`, `winget`, `docker`, or `source`. It decides which update command you see. Normally detected. |

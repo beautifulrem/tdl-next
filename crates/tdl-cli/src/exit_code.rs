@@ -215,6 +215,7 @@ impl CliError {
                 "unsafe_path"
             }
             Self::Engine(EngineError::PermissionDenied(_)) => "permission_denied",
+            Self::Engine(EngineError::Policy(_)) => "policy",
             Self::Engine(EngineError::Canceled) => "canceled",
             Self::Engine(EngineError::InvalidPlan(_)) => "invalid_plan",
             Self::Engine(EngineError::PlanChanged(_)) => "plan_changed",
@@ -240,7 +241,8 @@ fn engine_error_exit(err: &EngineError, interrupted_signal: Option<i32>) -> CliE
         | EngineError::DiskFull { .. }
         | EngineError::Io(_)
         | EngineError::UnsafePath(_)
-        | EngineError::PermissionDenied(_) => CliExit::Storage,
+        | EngineError::PermissionDenied(_)
+        | EngineError::Policy(_) => CliExit::Storage,
         EngineError::Integrity(_) | EngineError::NotFound(_) | EngineError::InvalidState(_, _) => {
             CliExit::Integrity
         }
@@ -356,6 +358,7 @@ mod tests {
             (EngineError::UnsafePath(s()), Storage),
             (EngineError::NotFound(s()), Integrity),
             (EngineError::PermissionDenied(s()), Storage),
+            (EngineError::Policy(s()), Storage),
             (EngineError::AuthError(s()), Auth),
             (EngineError::InvalidPassword { hint: None }, Auth),
             (

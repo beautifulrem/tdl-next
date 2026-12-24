@@ -63,6 +63,41 @@ def test_sending_to_a_forum_topic_root_uses_the_correct_reply_fields(
             assert rec["has_reply_to"] == (root is not None)
 
 
+def test_read_only_sends_nothing_but_still_previews_and_downloads(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    """`TDLN_READ_ONLY=1` refuses a real upload or forward, and nothing else."""
+    with authenticated_cluster(runner) as (cluster, env):
+        seed_file(cluster, file_id=2701, msg_id=11)
+        source = sandbox.workdir / "note.bin"
+        source.write_bytes(b"x" * 2048)
+        locked = {**env, "TDLN_READ_ONLY": "1"}
+        up = ["up", "-p", str(source), "-c", "me"]
+        fwd = ["fwd", "--from", "https://t.me/c/2001/11", "--to", "me"]
+        for command in (up, fwd):
+            res = runner.run([*command, "--json", "--json-errors"], env=locked)
+            error = json.loads(res.stderr.splitlines()[-1])
+            assert (res.returncode, error["code"]) == (5, "policy"), res.stderr
+            assert "TDLN_READ_ONLY" in error["message"]
+            assert not res.stdout
+            preview = runner.run(
+                [*command, "--dry-run", "--json"], env=locked, check=True
+            ).json()
+            assert preview["dry_run_count"] == 1
+        assert not cluster.state.sent_media
+        assert not cluster.state.forwarded_messages
+
+        download = ["dl", "-u", "https://t.me/c/2001/11", "-d", "out"]
+        runner.run(download, env=locked, check=True)
+        assert list((sandbox.workdir / "out").iterdir())
+
+        res = runner.run(up, env={**env, "TDLN_READ_ONLY": "maybe"})
+        assert res.returncode == 2, res.stderr
+        assert not cluster.state.sent_media
+        runner.run(up, env=env, check=True)
+        assert cluster.state.sent_media
+
+
 def test_direct_caption_removal_requires_explicit_author_choice(
     runner: TdlRunner,
 ) -> None:

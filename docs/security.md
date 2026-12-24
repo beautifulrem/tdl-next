@@ -7,6 +7,7 @@ How `tdln` protects your account, your files, and its connections, and what it c
 - [What it protects against](#what-it-protects-against)
 - [Session keys](#session-keys)
 - [Files written to disk](#files-written-to-disk)
+- [Limits for scripts and AI agents](#limits-for-scripts-and-ai-agents)
 - [Local streaming server](#local-streaming-server)
 - [Network](#network)
 - [Backups](#backups)
@@ -67,6 +68,18 @@ File names on Telegram come from strangers. The default template replaces unsafe
 New folders are checked again after they are created, in case someone replaced them with a link.
 
 Downloads are written to a hidden file, `.tdln.<task-id>.part`. A new download refuses to use a file that already exists, and a resumed one continues its own. When all data is there, `tdln` syncs the file, checks the path, the file's identity, and its length, and then renames it. Half-finished data never appears under the final name. On FAT and exFAT disks, an empty file can hold the name for a moment.
+
+## Limits for scripts and AI agents
+
+An AI agent reads text that other people wrote, such as chat names, captions and messages. That text can contain instructions, and the agent may follow them. You can limit what `tdln` does, whoever starts it:
+
+| Setting | Effect |
+|---|---|
+| `TDLN_READ_ONLY=1` | Nothing is sent to Telegram. `up` and `fwd` run only with `--dry-run`. Without it they fail with exit code `5`, and the [JSON error](automation.md#handle-errors) has the code `policy`. Downloads and exports still work. |
+
+Set the variable where the agent cannot change it, for example in the configuration that starts the agent. A program that has its own shell can remove a variable. The limit stops mistakes and instructions hidden in a chat. It does not stop a program that works against you.
+
+`logout`, `backup`, `recover` and `update` are not limited.
 
 ## Local streaming server
 

@@ -27,6 +27,10 @@ pub enum EngineError {
     #[error("permission denied: {0}")]
     PermissionDenied(String),
 
+    /// The user's own limits on what `tdln` may do, such as `TDLN_READ_ONLY`.
+    #[error("not allowed by the policy: {0}")]
+    Policy(String),
+
     #[error("authentication required or failed: {0}")]
     AuthError(String),
 

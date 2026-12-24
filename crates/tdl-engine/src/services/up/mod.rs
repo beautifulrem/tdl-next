@@ -16,7 +16,7 @@ use crate::engine::EngineHandle;
 use crate::error::EngineError;
 use crate::services::file_identity::FileIdentity;
 use crate::services::plan::{TransferPlan, fingerprint};
-use crate::services::{ExtensionFilter, html, resolve_peer_str};
+use crate::services::{ExtensionFilter, ensure_may_send, html, resolve_peer_str};
 use delivery::upload_and_send_batch;
 use discover::{
     PreparedUploadItem, UploadFile, UploadKind, collect_upload_files, group_upload_batches,
@@ -128,6 +128,9 @@ pub(crate) async fn submit_upload(
     mut preview: Option<&mut Vec<UploadPreviewItem>>,
     summary: &mut UploadSummary,
 ) -> Result<(), EngineError> {
+    if preview.is_none() {
+        ensure_may_send(engine)?;
+    }
     if opts.paths.is_empty() {
         return Err(EngineError::InvalidInput(
             "missing upload paths".to_string(),
