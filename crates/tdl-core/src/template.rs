@@ -154,7 +154,8 @@ impl CompiledTemplate {
                     // path so its numeric ID prefix always survives. Custom paths still go
                     // through normal per-component validation.
                     if self.default_download && *field == TemplateField::FileName {
-                        append_default_filename(&mut out, &ctx.file_name);
+                        let name = clean_filename(&ctx.file_name);
+                        out.push_str(&shorten_filename(&name, 100, 255 - out.len()));
                     } else {
                         out.push_str(&transform.apply(field.resolve(ctx)));
                     }
@@ -280,29 +281,23 @@ fn prefix_len(s: &str, chars: usize, bytes: usize) -> usize {
         .min(s.floor_char_boundary(bytes))
 }
 
-/// Renders the default template's `filenamify .FileName` segment: the sanitized name is
-/// budgeted against the rendered prefix (≤100 scalars, ≤255 bytes total) keeping the
-/// extension when it fits both limits, so the numeric IDs are never truncated.
-fn append_default_filename(out: &mut String, input: &str) {
-    let name = clean_filename(input);
-    let limit = 255 - out.len();
-    let end = prefix_len(&name, 100, limit);
+/// Shortens a file name to both limits, cutting the stem so that the extension survives
+/// when it fits.
+fn shorten_filename(name: &str, chars: usize, bytes: usize) -> String {
+    let end = prefix_len(name, chars, bytes);
     if end < name.len()
-        && let Some(dot) = name.rfind('.')
+        && let Some((stem, ext)) = name.rfind('.').map(|dot| name.split_at(dot))
     {
-        let ext = &name[dot..];
         let extension_chars = ext.chars().count();
-        if extension_chars < 100 && ext.len() < limit {
-            let stem = &name[..dot];
-            let keep = prefix_len(stem, 100 - extension_chars, limit - ext.len());
+        // The last dot of a caption usually ends a sentence instead.
+        if extension_chars < chars && ext.len() < bytes && !ext.contains(char::is_whitespace) {
+            let keep = prefix_len(stem, chars - extension_chars, bytes - ext.len());
             if keep > 0 {
-                out.push_str(&stem[..keep]);
-                out.push_str(ext);
-                return;
+                return format!("{}{ext}", &stem[..keep]);
             }
         }
     }
-    out.push_str(name[..end].trim_end_matches(['.', ' ']));
+    name[..end].trim_end_matches(['.', ' ']).to_string()
 }
 
 /// The sanitizing portion of [`tpl_filenamify`] before length truncation: bidi-control
@@ -365,12 +360,8 @@ pub fn tpl_filenamify(input: &str, max_length: Option<i64>) -> String {
         _ => 100,
     };
 
-    let s = clean_filename(input);
-
     // Step 7: truncate to max_len Unicode scalar values and <= 255 UTF-8 bytes
-    let mut res: String = s.chars().take(max_len).collect();
-    res = truncate_utf8_floor(&res, 255).to_string();
-    res = res.trim_end_matches(['.', ' ']).to_string();
+    let mut res = shorten_filename(&clean_filename(input), max_len, 255);
 
     if is_windows_reserved_name(&res) {
         if res.chars().count() < max_len && res.len() < 255 {
@@ -503,6 +494,22 @@ mod tests {
         let out = render(DEFAULT_DL_TEMPLATE, &ctx);
         assert!(out.ends_with(".bin"), "{out}");
         assert!(out.len() <= 255, "{out}");
+    }
+
+    #[test]
+    fn filenamify_keeps_the_extension_of_a_long_name() {
+        let mut ctx = sample_ctx();
+        let shortened = |ctx: &FileTemplateContext| render("{{ filenamify .FileName }}", ctx);
+
+        ctx.file_name = format!("{}.mp4", "a".repeat(120));
+        assert_eq!(shortened(&ctx), format!("{}.mp4", "a".repeat(96)));
+
+        ctx.file_name = format!("{}.mp4", "界".repeat(90));
+        assert_eq!(shortened(&ctx), format!("{}.mp4", "界".repeat(83)));
+
+        // A sentence is cut at the end, not in the middle.
+        ctx.file_name = format!("Done. {}", "word ".repeat(30));
+        assert_eq!(shortened(&ctx), format!("Done. {}word", "word ".repeat(18)));
     }
 
     #[test]

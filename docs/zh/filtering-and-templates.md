@@ -90,7 +90,7 @@ tdln dl -f tdln-export.json \
 
 `{{-` 和 `-}}` 会去掉相邻的空格。
 
-默认模板缩短过长的名称时会保留扩展名。在自定义模板中，`filenamify` 可能会截掉扩展名。
+`filenamify` 缩短过长的名称时会保留扩展名。
 
 > [!IMPORTANT]
 > `.FileName` 和 `.FileCaption` 的内容由他人决定，务必用 `filenamify` 处理。

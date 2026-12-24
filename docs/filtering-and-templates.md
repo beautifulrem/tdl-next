@@ -88,7 +88,7 @@ tdln dl -f tdln-export.json \
 
 `{{-` and `-}}` remove the spaces next to them.
 
-The default template keeps the extension when it shortens a long name. In your own template, `filenamify` can cut the extension off.
+When `filenamify` shortens a long name, it keeps the extension.
 
 > [!IMPORTANT]
 > Always use `filenamify` with `.FileName` and `.FileCaption`. Other people choose their content.
