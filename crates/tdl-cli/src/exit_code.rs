@@ -80,17 +80,23 @@ impl CliExit {
             "message": tdl_core::text::sanitize_single_line(message),
             "retryable": engine.is_some_and(EngineError::is_retryable),
         });
-        let wait = match engine {
-            Some(EngineError::RateLimited { seconds, .. }) => Some(u64::from(*seconds)),
-            Some(err @ EngineError::HttpStatus { retry_after, .. }) if err.is_retryable() => {
-                *retry_after
-            }
-            _ => None,
-        };
-        if let Some(seconds) = wait {
+        if let Some(seconds) = engine.and_then(retry_after) {
             record["retry_after"] = seconds.into();
         }
+        if let Some(EngineError::PlanChanged(changes)) = engine {
+            record["message"] = "transfer plan changed".into();
+            record["changes"] = changes.clone();
+        }
         record
+    }
+}
+
+/// Seconds to wait before a retry, if the server asked for a delay.
+pub(crate) fn retry_after(err: &EngineError) -> Option<u64> {
+    match err {
+        EngineError::RateLimited { seconds, .. } => Some(u64::from(*seconds)),
+        EngineError::HttpStatus { retry_after, .. } if err.is_retryable() => *retry_after,
+        _ => None,
     }
 }
 
@@ -210,6 +216,8 @@ impl CliError {
             }
             Self::Engine(EngineError::PermissionDenied(_)) => "permission_denied",
             Self::Engine(EngineError::Canceled) => "canceled",
+            Self::Engine(EngineError::InvalidPlan(_)) => "invalid_plan",
+            Self::Engine(EngineError::PlanChanged(_)) => "plan_changed",
             _ => exit.category(),
         }
     }
@@ -221,7 +229,8 @@ fn engine_error_exit(err: &EngineError, interrupted_signal: Option<i32>) -> CliE
             Some(sig) => CliExit::from_signal(sig),
             None => CliExit::General,
         },
-        EngineError::InvalidInput(_) => CliExit::Usage,
+        EngineError::InvalidInput(_) | EngineError::InvalidPlan(_) => CliExit::Usage,
+        EngineError::PlanChanged(_) => CliExit::General,
         EngineError::AuthError(_) | EngineError::InvalidPassword { .. } => CliExit::Auth,
         EngineError::Protocol(_)
         | EngineError::HttpStatus { .. }
@@ -342,6 +351,8 @@ mod tests {
         vec![
             (EngineError::Canceled, General),
             (EngineError::InvalidInput(s()), Usage),
+            (EngineError::InvalidPlan(""), Usage),
+            (EngineError::PlanChanged(serde_json::Value::Null), General),
             (EngineError::UnsafePath(s()), Storage),
             (EngineError::NotFound(s()), Integrity),
             (EngineError::PermissionDenied(s()), Storage),

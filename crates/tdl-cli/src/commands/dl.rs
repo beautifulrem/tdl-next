@@ -6,11 +6,12 @@ use std::sync::atomic::AtomicI32;
 #[cfg(feature = "serve")]
 use std::time::Duration;
 
+use schemars::JsonSchema;
 use serde::Serialize;
 use tdl_core::{AppConfig, format_binary_bytes};
 #[cfg(feature = "serve")]
 use tdl_engine::{CancelToken, EngineHandle};
-use tdl_engine::{DownloadOptions, DownloadSummary};
+use tdl_engine::{DownloadOptions, DownloadSummary, DownloadedItem, EngineError, TransferPlan};
 #[cfg(feature = "serve")]
 use tdl_serve::{ServeConfig, ServeTimeouts, start_serve_session};
 
@@ -24,34 +25,47 @@ use crate::commands::{run_bootstrapped, run_with_inline_progress};
 use crate::config::BootstrapPreset;
 #[cfg(feature = "serve")]
 use crate::config::SIGNAL_SHUTDOWN_TIMEOUT;
-use crate::exit_code::{CliError, CliExit};
+use crate::exit_code::{CliError, CliExit, retry_after};
 use crate::output::{
     OutputConfig, write_diag_line, write_json, write_json_to, write_line, write_stdout_line,
 };
 use crate::style::{Ink, Outcome, Paint, count, nonzero};
 
-#[derive(Debug, Serialize)]
-struct DlItemJson {
-    task_id: String,
-    destination: String,
-    total_bytes: u64,
-    resumed_bytes: u64,
-}
-
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, JsonSchema)]
 struct DlFailedJson {
     source: String,
     error: String,
+    code: &'static str,
+    retryable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry_after: Option<u64>,
 }
 
-#[derive(Debug, Serialize)]
-struct DlSummaryJson {
-    completed: Vec<DlItemJson>,
+impl From<(String, EngineError)> for DlFailedJson {
+    fn from((source, err): (String, EngineError)) -> Self {
+        let error = err.to_string();
+        let retryable = err.is_retryable();
+        let retry_after = retry_after(&err);
+        let err = CliError::from(err);
+        Self {
+            source,
+            error,
+            code: err.machine_code(err.exit_code(None)),
+            retryable,
+            retry_after,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub(super) struct DlSummaryJson {
+    completed: Vec<DownloadedItem>,
     skipped_existing: usize,
     skipped_filtered: usize,
     skipped_deleted: usize,
     deleted_ids: Vec<String>,
     failed: Vec<DlFailedJson>,
+    incomplete: bool,
 }
 
 #[cfg(feature = "serve")]
@@ -106,31 +120,40 @@ pub(super) async fn run(
         continue_resume: args.continue_resume,
         restart: args.restart,
         overwrite: args.overwrite,
+        expected_plan: TransferPlan::load(args.expect_plan, "download").await?,
     };
 
     if args.dry_run {
         return preview(opts, app, output, sig_num, args.progress_jsonl).await;
     }
 
-    let summary =
-        run_with_inline_progress(
-            app,
-            output,
-            sig_num,
-            args.progress_jsonl,
-            |engine, _boot_app, cancel| async move {
-                Box::pin(engine.submit_download(opts, cancel)).await
-            },
-        )
-        .await?;
+    let mut summary = DownloadSummary::default();
+    let result = &mut summary;
+    let outcome = run_with_inline_progress(
+        app,
+        output,
+        sig_num,
+        args.progress_jsonl,
+        |engine, _boot_app, cancel| async move {
+            Box::pin(engine.submit_download_into(opts, cancel, result)).await
+        },
+    )
+    .await;
+    let mut stdout = io::stdout().lock();
+    let mut stderr = io::stderr().lock();
+    if let Err(err) = outcome {
+        if (output.json || output.jsonl) && !summary.completed.is_empty() {
+            // The reason the batch stopped matters more than a closed stdout.
+            let _ = render_dl_summary_to(summary, output, &mut stdout, &mut stderr);
+        }
+        return Err(err);
+    }
     // Human progress already renders the engine notice.
     if args.progress_jsonl
         && let Some(warning) = summary.takeout_warning
     {
         super::write_warning(&output, true, warning)?;
     }
-    let mut stdout = io::stdout().lock();
-    let mut stderr = io::stderr().lock();
     render_dl_summary_to(summary, output, &mut stdout, &mut stderr)
 }
 
@@ -141,9 +164,6 @@ async fn preview(
     sig_num: Arc<AtomicI32>,
     progress_jsonl: bool,
 ) -> Result<CliExit, CliError> {
-    let rewrite_ext = opts.rewrite_ext;
-    let overwrite = opts.overwrite;
-    let restart = opts.restart;
     let (items, summary) = run_bootstrapped(
         OnCancel::Drop,
         app,
@@ -156,28 +176,7 @@ async fn preview(
         super::write_warning(&output, progress_jsonl, warning)?;
     }
     if output.json || output.jsonl {
-        write_json(
-            &output,
-            &serde_json::json!({
-                "dry_run": true,
-                "dry_run_count": items.len(),
-                "dry_run_items": items,
-                "skipped_existing": summary.skipped_existing,
-                "skipped_filtered": summary.skipped_filtered,
-                "skipped_deleted": summary.skipped_deleted,
-                "deleted_ids": summary.deleted_ids,
-                "failed": summary
-                    .failed
-                    .iter()
-                    .map(|(source, error)| {
-                        serde_json::json!({"source": source, "error": error})
-                    })
-                    .collect::<Vec<_>>(),
-                "rewrite_ext": rewrite_ext,
-                "overwrite": overwrite,
-                "restart": restart,
-            }),
-        )?;
+        write_json(&output, &summary.plan)?;
     } else {
         for item in &items {
             let size = item
@@ -222,25 +221,13 @@ fn render_dl_summary_to<W1: Write, W2: Write>(
 
     if output.json || output.jsonl {
         let json_summary = DlSummaryJson {
-            completed: summary
-                .completed
-                .iter()
-                .map(|c| DlItemJson {
-                    task_id: c.task_id.to_string(),
-                    destination: c.destination.display().to_string(),
-                    total_bytes: c.total_bytes,
-                    resumed_bytes: c.resumed_bytes,
-                })
-                .collect(),
+            completed: summary.completed,
             skipped_existing: summary.skipped_existing,
             skipped_filtered: summary.skipped_filtered,
             skipped_deleted: summary.skipped_deleted,
             deleted_ids: summary.deleted_ids,
-            failed: summary
-                .failed
-                .into_iter()
-                .map(|(source, error)| DlFailedJson { source, error })
-                .collect(),
+            failed: summary.failed.into_iter().map(Into::into).collect(),
+            incomplete: summary.incomplete,
         };
         if output.jsonl {
             for item in &json_summary.completed {
@@ -288,7 +275,7 @@ fn render_dl_summary_to<W1: Write, W2: Write>(
             )?;
             for (source, error) in &summary.failed {
                 let clean_source = tdl_core::text::sanitize_single_line(source);
-                let clean_error = tdl_core::text::sanitize_single_line(error);
+                let clean_error = tdl_core::text::sanitize_single_line(&error.to_string());
                 write_diag_line(
                     stderr,
                     &format!(
@@ -413,7 +400,6 @@ mod tests {
     use std::path::PathBuf;
 
     use tdl_core::TransferId;
-    use tdl_engine::KernelDownloadResult;
 
     use super::*;
 
@@ -423,12 +409,14 @@ mod tests {
 
     fn sample_partial_summary_with(task_id: TransferId) -> DownloadSummary {
         DownloadSummary {
-            completed: vec![KernelDownloadResult {
+            completed: vec![DownloadedItem {
                 task_id,
                 destination: PathBuf::from("downloads/2001_10_ok.bin"),
                 total_bytes: 4096,
                 resumed_bytes: 0,
-                mtime: None,
+                peer_kind: "channel",
+                peer_id: 2001,
+                message_id: 10,
             }],
             takeout_warning: None,
             skipped_existing: 1,
@@ -437,8 +425,9 @@ mod tests {
             deleted_ids: Vec::new(),
             failed: vec![(
                 "2001/20".to_string(),
-                "item not found: LOCATION_INVALID".to_string(),
+                EngineError::NotFound("LOCATION_INVALID".to_string()),
             )],
+            ..Default::default()
         }
     }
 
@@ -460,19 +449,19 @@ mod tests {
             String::from_utf8(stdout).expect("utf8")
         };
         let item = format!(
-            r#"{{"task_id":"{task_id}","destination":"downloads/2001_10_ok.bin","total_bytes":4096,"resumed_bytes":0}}"#
+            r#"{{"task_id":"{task_id}","destination":"downloads/2001_10_ok.bin","total_bytes":4096,"resumed_bytes":0,"peer_kind":"channel","peer_id":2001,"message_id":10}}"#
         );
-        let failed = r#"[{"source":"2001/20","error":"item not found: LOCATION_INVALID"}]"#;
+        let failed = r#"[{"source":"2001/20","error":"not found: LOCATION_INVALID","code":"not_found","retryable":false}]"#;
         assert_eq!(
             render(false, true),
             format!(
-                "{item}\n{{\"completed\":[{item}],\"skipped_existing\":1,\"skipped_filtered\":0,\"skipped_deleted\":0,\"deleted_ids\":[],\"failed\":{failed}}}\n"
+                "{item}\n{{\"completed\":[{item}],\"skipped_existing\":1,\"skipped_filtered\":0,\"skipped_deleted\":0,\"deleted_ids\":[],\"failed\":{failed},\"incomplete\":false}}\n"
             )
         );
         assert_eq!(
             render(true, false),
             format!(
-                "{{\n  \"completed\": [\n    {{\n      \"task_id\": \"{task_id}\",\n      \"destination\": \"downloads/2001_10_ok.bin\",\n      \"total_bytes\": 4096,\n      \"resumed_bytes\": 0\n    }}\n  ],\n  \"skipped_existing\": 1,\n  \"skipped_filtered\": 0,\n  \"skipped_deleted\": 0,\n  \"deleted_ids\": [],\n  \"failed\": [\n    {{\n      \"source\": \"2001/20\",\n      \"error\": \"item not found: LOCATION_INVALID\"\n    }}\n  ]\n}}\n"
+                "{{\n  \"completed\": [\n    {{\n      \"task_id\": \"{task_id}\",\n      \"destination\": \"downloads/2001_10_ok.bin\",\n      \"total_bytes\": 4096,\n      \"resumed_bytes\": 0,\n      \"peer_kind\": \"channel\",\n      \"peer_id\": 2001,\n      \"message_id\": 10\n    }}\n  ],\n  \"skipped_existing\": 1,\n  \"skipped_filtered\": 0,\n  \"skipped_deleted\": 0,\n  \"deleted_ids\": [],\n  \"failed\": [\n    {{\n      \"source\": \"2001/20\",\n      \"error\": \"not found: LOCATION_INVALID\",\n      \"code\": \"not_found\",\n      \"retryable\": false\n    }}\n  ],\n  \"incomplete\": false\n}}\n"
             )
         );
     }
@@ -495,10 +484,7 @@ mod tests {
         assert_eq!(parsed["completed"].as_array().map(Vec::len), Some(1));
         assert_eq!(parsed["failed"].as_array().map(Vec::len), Some(1));
         assert_eq!(parsed["failed"][0]["source"], "2001/20");
-        assert_eq!(
-            parsed["failed"][0]["error"],
-            "item not found: LOCATION_INVALID"
-        );
+        assert_eq!(parsed["failed"][0]["error"], "not found: LOCATION_INVALID");
 
         // 2. --jsonl mode emits item line + summary line with failed and returns General (1)
         let mut stdout = Vec::new();
@@ -544,12 +530,14 @@ mod tests {
     #[test]
     fn clean_download_summary_returns_exit_ok_with_empty_stderr() {
         let summary = DownloadSummary {
-            completed: vec![KernelDownloadResult {
+            completed: vec![DownloadedItem {
                 task_id: TransferId::new(),
                 destination: PathBuf::from("downloads/2001_10_ok.bin"),
                 total_bytes: 1024,
                 resumed_bytes: 0,
-                mtime: None,
+                peer_kind: "channel",
+                peer_id: 2001,
+                message_id: 10,
             }],
             ..Default::default()
         };

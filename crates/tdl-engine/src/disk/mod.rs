@@ -35,6 +35,7 @@ pub(crate) fn open_regular_file(path: &Path, label: &str) -> Result<File, Engine
 ///
 /// Prefer a single no-replace rename. On filesystems without it, a hard link
 /// still claims the destination atomically before the staging name is removed.
+/// FAT and exFAT have neither, so an empty file claims the destination there.
 pub(crate) fn move_file_checked(
     src: &Path,
     dst: &Path,
@@ -47,15 +48,21 @@ pub(crate) fn move_file_checked(
         std::fs::rename(src, dst)
     } else {
         match rename_noreplace(src, dst) {
-            Err(err) if err.kind() == ErrorKind::Unsupported => std::fs::hard_link(src, dst)
-                .and_then(|()| match std::fs::remove_file(src) {
-                    Ok(()) => Ok(()),
-                    Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-                    Err(err) => Err(std::io::Error::other(format!(
-                        "published file but could not remove staging name '{}': {err}",
-                        src.display()
-                    ))),
-                }),
+            Err(err) if err.kind() == ErrorKind::Unsupported => {
+                match std::fs::hard_link(src, dst) {
+                    Ok(()) => match std::fs::remove_file(src) {
+                        Err(err) if err.kind() != ErrorKind::NotFound => {
+                            Err(std::io::Error::other(format!(
+                                "published file but could not remove staging name '{}': {err}",
+                                src.display()
+                            )))
+                        }
+                        _ => Ok(()),
+                    },
+                    Err(err) if err.kind() == ErrorKind::AlreadyExists => Err(err),
+                    Err(_) => rename_over_placeholder(src, dst),
+                }
+            }
             result => result,
         }
     };
@@ -88,6 +95,26 @@ pub(crate) fn rename_noreplace(_src: &Path, _dst: &Path) -> std::io::Result<()> 
         std::io::ErrorKind::Unsupported,
         "atomic no-replace rename is unavailable on this platform",
     ))
+}
+
+/// Claims `dst` with a new empty file, then renames `src` over it.
+pub(crate) fn rename_over_placeholder(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dst)?;
+    if let Err(err) = std::fs::rename(src, dst) {
+        if let Err(cleanup) = std::fs::remove_file(dst)
+            && cleanup.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(std::io::Error::other(format!(
+                "{err}; removing reserved placeholder '{}' also failed: {cleanup}",
+                dst.display()
+            )));
+        }
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// Reserved `--rewrite-ext` destination: the resolved target plus the active-path guard and

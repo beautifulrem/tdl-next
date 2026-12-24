@@ -76,6 +76,11 @@ impl SafePath {
     /// advisory only; writers must still resolve a SafePath at execution time.
     pub fn preview_contained(base: &Path, relative: &Path) -> Result<PathBuf, CoreError> {
         let segments = parse_and_validate_relative(relative)?;
+        walk_and_verify_contained(&Self::preview_base(base)?, &segments, false)
+    }
+
+    /// Canonicalizes `base` without creating the directories it is missing.
+    pub fn preview_base(base: &Path) -> Result<PathBuf, CoreError> {
         let absolute = std::path::absolute(base)?;
         let mut ancestor = absolute.as_path();
         while !ancestor.try_exists()? {
@@ -115,7 +120,7 @@ impl SafePath {
                 _ => return Err(CoreError::UnsafePath("unexpected root component".into())),
             }
         }
-        walk_and_verify_contained(&root, &segments, false)
+        Ok(root)
     }
 
     fn resolve_contained_segments(

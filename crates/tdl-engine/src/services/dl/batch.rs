@@ -1,9 +1,9 @@
 use super::{
-    BatchDestinations, CandidateItem, DownloadOptions, DownloadSummary, destination_exists_error,
-    record_failure, rewrite,
+    BatchDestinations, CandidateItem, DownloadOptions, DownloadSummary, DownloadedItem,
+    destination_exists_error, record_failure, rewrite,
 };
 use crate::engine::RetryKeyGuard;
-use crate::scheduler::{KernelDownloadRequest, KernelDownloadResult};
+use crate::scheduler::KernelDownloadRequest;
 use crate::takeout::TakeoutLease;
 use crate::transfer_lock::{transfer_lock_path, try_item_lock};
 use crate::{CancelToken, EngineError, EngineHandle};
@@ -74,7 +74,7 @@ struct DownloadBatchShared {
     takeout: Option<Arc<TakeoutLease>>,
 }
 
-type BatchResult = (usize, String, Result<KernelDownloadResult, EngineError>);
+type BatchResult = (usize, String, Result<DownloadedItem, EngineError>);
 
 fn next_item(
     queues: &mut [VecDeque<(usize, CandidateItem)>; 2],
@@ -142,13 +142,13 @@ pub(super) async fn run_download_batch(
                 break;
             };
             if cancel.is_cancelled() {
-                return Err(cancel_batch(&batch_cancel, &mut join_set).await);
+                return Err(cancel_batch(&batch_cancel, &mut join_set, summary).await);
             }
             if !delay.is_zero() && idx > 0 {
                 tokio::select! {
                     () = tokio::time::sleep(delay) => {}
                     () = cancel.cancelled() => {
-                        return Err(cancel_batch(&batch_cancel, &mut join_set).await);
+                        return Err(cancel_batch(&batch_cancel, &mut join_set, summary).await);
                     }
                 }
             }
@@ -172,7 +172,7 @@ pub(super) async fn run_download_batch(
         match joined {
             Ok((_, _, Ok(res))) => summary.completed.push(res),
             Ok((_, _, Err(EngineError::Canceled))) => {
-                return Err(cancel_batch(&batch_cancel, &mut join_set).await);
+                return Err(cancel_batch(&batch_cancel, &mut join_set, summary).await);
             }
             Ok((_, key, Err(err))) => record_failure(summary, first_err, key, err),
             Err(join_err) => record_failure(
@@ -191,7 +191,7 @@ async fn run_download_item(
     shared: Arc<DownloadBatchShared>,
     item: CandidateItem,
     item_cancel: CancelToken,
-) -> Result<KernelDownloadResult, EngineError> {
+) -> Result<DownloadedItem, EngineError> {
     // Another process may have started or paused this retry while the item
     // was queued. Resolve it only now and hold one key through cleanup.
     let engine = &shared.engine;
@@ -225,20 +225,36 @@ async fn run_download_item(
         .run_download_with_rewrite(req, shared.rewrite.as_ref(), item_cancel)
         .await?;
     guard.completed(task_id).await;
-    Ok(result)
+    Ok(DownloadedItem {
+        task_id: result.task_id,
+        destination: result.destination,
+        total_bytes: result.total_bytes,
+        resumed_bytes: result.resumed_bytes,
+        peer_kind: item.peer_kind,
+        peer_id: item.peer_id,
+        message_id: item.msg_id,
+    })
 }
 
-/// Cancels the items still running and waits for each to persist its paused state, instead of
-/// aborting them mid-transfer.
+/// Cancels the items still running and waits for each to finish or persist its paused state,
+/// instead of aborting them mid-transfer.
 async fn cancel_batch(
     batch_cancel: &CancelToken,
     join_set: &mut JoinSet<BatchResult>,
+    summary: &mut DownloadSummary,
 ) -> EngineError {
     batch_cancel.cancel();
     let mut result = EngineError::Canceled;
     while let Some(joined) = join_set.join_next().await {
-        if let Ok((_, _, Err(err @ EngineError::Storage(_)))) = joined {
-            result = err;
+        match joined {
+            Ok((_, _, Ok(item))) => summary.completed.push(item),
+            Ok((_, _, Err(EngineError::Canceled))) | Err(_) => {}
+            Ok((_, key, Err(err))) => {
+                if matches!(err, EngineError::Storage(_)) {
+                    result = err.clone();
+                }
+                summary.failed.push((key, err));
+            }
         }
     }
     result

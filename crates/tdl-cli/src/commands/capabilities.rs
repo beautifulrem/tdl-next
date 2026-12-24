@@ -1,6 +1,9 @@
 use clap::{ArgAction, Command, CommandFactory};
+use schemars::{JsonSchema, generate::SchemaSettings};
 use serde_json::{Value, json};
+use tdl_engine::ForwardSummary;
 
+use super::{dl::DlSummaryJson, up::UpSummaryJson};
 use crate::cli::{self, Cli};
 use crate::exit_code::{CliError, CliExit};
 use crate::output::{OutputConfig, write_json};
@@ -105,9 +108,24 @@ fn effects_by_flag(cmd: &Command) -> Value {
 fn requires(command: &str, arg: &str) -> &'static [&'static str] {
     match (command, arg) {
         ("upload", "topic") => &cli::UPLOAD_TOPIC_REQUIRES,
+        ("upload", "plan") => &cli::UPLOAD_PLAN_REQUIRES,
         #[cfg(feature = "serve")]
         ("download", "port") => &cli::PORT_REQUIRES,
         _ => &[],
+    }
+}
+
+/// JSON Schema of the `--json` result, for commands that transfer files or messages.
+fn output_schema(cmd: &Command) -> Option<Value> {
+    fn of<T: JsonSchema>() -> Option<Value> {
+        let settings = SchemaSettings::draft2020_12().for_serialize();
+        Some(settings.into_generator().into_root_schema_for::<T>().into())
+    }
+    match cmd.get_name() {
+        "download" => of::<DlSummaryJson>(),
+        "upload" => of::<UpSummaryJson>(),
+        "forward" => of::<ForwardSummary>(),
+        _ => None,
     }
 }
 
@@ -163,6 +181,7 @@ fn describe(cmd: &Command, parent: Option<&Command>) -> Value {
         },
         "side_effects": side_effects(cmd),
         "effects_by_flag": effects_by_flag(cmd),
+        "output_schema": output_schema(cmd),
         "args": args,
         "subcommands": children,
     })

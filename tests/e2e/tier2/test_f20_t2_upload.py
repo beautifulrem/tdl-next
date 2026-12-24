@@ -111,14 +111,23 @@ def test_partial_album_cleanup_cannot_resend_the_remaining_file(
                     assert second.exists() and quarantine.read_bytes() == b"keep"
                 # An unrelated replacement at the same name is a new upload.
                 second.write_bytes(b"new contents")
-                runner.run(args, env=env, check=True)
+                sent = runner.run(args, env=env, check=True)
+                assert str(quarantine) in sent.stderr
                 assert len(cluster.state.sent_media) == 2
                 assert second.exists() and quarantine.read_bytes() == b"keep"
+                quarantine.unlink()
+                assert not runner.run(args, env=env, check=True).stderr
                 return
-            retry = runner.run([*args, "--rm"], env=env)
-            assert len(cluster.state.sent_media) == 1
+            other, _ = write_media_file(sandbox.workdir / "other.bin", 1024, seed=33)
+            checked = ["up", "-p", str(other), "-c", "testchannel"]
+            saved = sandbox.workdir / "plan.json"
+            plan = runner.run([*checked, "--dry-run", "--plan"], env=env, check=True)
+            saved.write_text(plan.stdout)
+            runner.run([*checked, "--expect-plan", str(saved)], env=env, check=True)
+            assert second.exists(), "a checked run must leave older cleanup alone"
+            runner.run([*args, "--rm"], env=env, check=True)
+            assert len(cluster.state.sent_media) == 2
             assert not first.exists() and not second.exists()
-            assert retry.returncode == 0 or "no eligible files" in retry.stderr
             assert not conn.execute(
                 "SELECT 1 FROM app_metadata WHERE key GLOB 'upload_rm_recovery:*'"
             ).fetchone()
@@ -155,12 +164,73 @@ def test_unreadable_album_member_retains_its_removal_journal(
                 ).fetchone() == (1,)
             finally:
                 second.chmod(0o600)
-            runner.run(args, env=env)
+            runner.run(args, env=env, check=True)
             assert not second.exists()
             assert len(cluster.state.sent_media) == 2
             assert not conn.execute(
                 "SELECT 1 FROM app_metadata WHERE key GLOB 'upload_rm_recovery:*'"
             ).fetchone()
+
+
+def test_recovery_reports_a_deletion_when_a_new_file_took_the_name(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    first, _ = write_media_file(sandbox.workdir / "a.bin", 8192, seed=36)
+    second, _ = write_media_file(sandbox.workdir / "b.bin", 8192, seed=37)
+    other, _ = write_media_file(sandbox.workdir / "other.bin", 1024, seed=38)
+    with authenticated_cluster(runner) as (_, env):
+        with closing(sqlite3.connect(tdln_db(sandbox))) as conn:
+            conn.execute(
+                "CREATE TRIGGER stop_after_first BEFORE DELETE ON app_metadata "
+                "WHEN OLD.key GLOB 'upload_rm_recovery:*' "
+                "BEGIN SELECT RAISE(ABORT, 'interrupted cleanup'); END"
+            )
+            args = ["up", "-p", str(first), "-p", str(second), "--group", "--rm"]
+            assert runner.run(args, env=env).returncode != 0
+            conn.execute("DROP TRIGGER stop_after_first")
+            entries = conn.execute(
+                "SELECT value_json FROM app_metadata WHERE key GLOB 'upload_rm_recovery:*'"
+            )
+            journals = [json.loads(raw) for (raw,) in entries]
+        (quarantine,) = [
+            Path(row["quarantine"])
+            for row in journals
+            if Path(row["source"]).name == second.name
+        ]
+        second.rename(quarantine)
+        second.write_bytes(b"new contents")
+        result = runner.run(["up", "-p", str(other), "--json"], env=env, check=True)
+        assert [Path(path).name for path in result.json()["removed_files"]] == ["b.bin"]
+        assert not quarantine.exists() and second.read_bytes() == b"new contents"
+
+
+def test_retry_accepts_a_finished_removal_and_sends_the_rest(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    first, _ = write_media_file(sandbox.workdir / "a.bin", 8192, seed=36)
+    second, _ = write_media_file(sandbox.workdir / "b.bin", 8192, seed=37)
+    args = ["up", "-p", first.name, "-p", second.name, "--rm", "--json"]
+    with authenticated_cluster(runner) as (cluster, env):
+        with closing(sqlite3.connect(tdln_db(sandbox))) as conn:
+            conn.execute(
+                "CREATE TRIGGER stop_after_first BEFORE DELETE ON app_metadata "
+                "WHEN OLD.key GLOB 'upload_rm_recovery:*' "
+                "BEGIN SELECT RAISE(ABORT, 'interrupted cleanup'); END"
+            )
+            assert runner.run(args, env=env).returncode != 0
+            assert not first.exists() and second.exists()
+            conn.execute("DROP TRIGGER stop_after_first")
+        # The file is gone, but no run recorded that it was the one to delete it.
+        retry = runner.run(args, env=env, check=True)
+        assert "a.bin' was sent by an earlier" in retry.stderr
+        summary = retry.json()
+        assert [Path(row["source_path"]).name for row in summary["uploaded"]] == [
+            "b.bin"
+        ]
+        assert [Path(path).name for path in summary["removed_files"]] == ["b.bin"]
+        assert len(cluster.state.sent_media) == 2
+        # Nothing was recovered this time, so a missing path is an error again.
+        assert runner.run(args, env=env).returncode != 0
 
 
 @pytest.mark.parametrize("failure", ["ABORT, 'second journal failed'", "IGNORE"])

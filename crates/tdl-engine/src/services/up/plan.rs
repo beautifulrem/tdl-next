@@ -184,7 +184,7 @@ pub(super) async fn plan_batch(
     let pending = ctx.pending;
     // Hash sources once per batch so idempotent skips, post-send removals, and wire
     // payloads all bind the inspected bytes, not just metadata. Real runs also record
-    // per-part digests in the same pass; fresh previews stay hash-free.
+    // per-part digests in the same pass; fresh previews stay hash-free unless they make a plan.
     let configured = engine.config().app.part_size;
 
     let has_pending = !ctx.restart
@@ -192,7 +192,11 @@ pub(super) async fn plan_batch(
         && batch
             .iter()
             .any(|item| pending.contains_key(&item.file.canon_path));
-    let batch = if verifying || receipts.iter().any(Option::is_some) || has_pending {
+    let hash = verifying
+        || ctx.sources_id.is_some()
+        || has_pending
+        || receipts.iter().any(Option::is_some);
+    let batch = if hash {
         let cancel = cancel.clone();
         tokio::task::spawn_blocking(move || {
             let mut batch = batch;

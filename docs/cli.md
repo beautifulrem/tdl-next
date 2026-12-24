@@ -158,6 +158,7 @@ tdln dl (-u URL | -f FILE)... [OPTIONS]
 | `--restart` | | Discard saved progress and restart from byte 0 (conflicts with `--continue`). An already-completed destination remains overwrite-protected; use `--overwrite` to replace it. |
 | `--overwrite` | | Overwrite existing destination files. |
 | `--dry-run` | | Preview resolved destinations and conflicts without downloading anything (conflicts with `--takeout` and `--serve`). |
+| `--expect-plan <FILE>` | | Download only if a fresh preview matches this [saved plan](#checking-a-saved-plan) (conflicts with `--dry-run`, `--takeout` and `--serve`). |
 | `--progress-jsonl` | | Stream JSON Lines progress and errors on `stderr` (conflicts with `--dry-run` and `--serve`; defaults `stdout` to `--jsonl`). |
 | `--serve` | | Serve allowlisted media over HTTP on `127.0.0.1` instead of saving (`serve` feature; conflicts with download-only filter, grouping, and overwrite flags). |
 | `--port <PORT>` | `8080` | Loopback TCP port for `--serve` (`serve` feature). |
@@ -191,10 +192,12 @@ For `--chat` and `--to`, a positive numeric ID must identify a single peer type.
 | `-e`, `--exclude <EXT>` | Skip matching extensions (conflicts with `--include`). |
 | `--photo` | Upload images as compressed photos rather than documents. |
 | `--group` | Batch uploads into albums of up to 10 items. |
-| `--rm` | Delete local sources only after confirmed delivery. Uploads hash sources with SHA-256, verify each part before sending, and recheck the file before deletion. A `.thumb` sidecar shared by several batches is deleted only when this run confirmed sending the same bytes. Older receipts still prevent duplicate sends, but neither receipts nor recovery journals without digests authorize deletion. Uploads interrupted before upgrading or changing part size may restart from zero. |
+| `--rm` | Delete local sources only after confirmed delivery. Uploads hash sources with SHA-256, verify each part before sending, and recheck the file before deletion. A `.thumb` sidecar shared by several batches is deleted only when this run confirmed sending the same bytes. Older receipts still prevent duplicate sends, but neither receipts nor recovery journals without digests authorize deletion. If a deletion is interrupted, the next ordinary `up` finishes it and lists the files in `removed_files`. Uploads interrupted before upgrading or changing part size may restart from zero. |
 | `--restart` | Ignore cached upload resume state and re-upload from scratch. |
 | `--caption <TEXT>` | Literal caption string parsed as Telegram HTML. |
 | `--dry-run` | Preview planned upload batches without uploading, sending, or removing files. |
+| `--plan` | With `--dry-run`, hash every file and thumbnail and print a JSON plan for `--expect-plan`. |
+| `--expect-plan <FILE>` | Upload only if a fresh preview matches this [saved plan](#checking-a-saved-plan) (conflicts with `--dry-run`). |
 | `--progress-jsonl` | Stream JSON Lines progress and errors on `stderr` (conflicts with `--dry-run`; defaults `stdout` to `--jsonl`). |
 
 Audio uploads include the duration rounded to the nearest second, with a minimum of one second. If the duration is unknown, `tdln` sends the file as a document. MP4 uploads advertise streaming only when the movie metadata (`moov`) precedes the first media payload (`mdat`).
@@ -218,6 +221,7 @@ tdln fwd --from SOURCE... [OPTIONS]
 | `--mode <MODE>` | `direct` | `direct` (server forward; auto-clones if restricted) or `clone` (headerless copy). Clone files in `data_dir/staging/clone_*` cannot be resumed. After an interruption, startup cancels the recorded staging tasks and removes identifiable temporary files. Re-run `tdln fwd` to retry. |
 | `--silent` | | Deliver silently without notification sound. |
 | `--dry-run` | | Preview planned forward actions without sending. |
+| `--expect-plan <FILE>` | | Forward only if a fresh preview matches this [saved plan](#checking-a-saved-plan) (conflicts with `--dry-run`). |
 | `--single` | | Send only the messages specified by the sources, each separately. One link to an album sends just that item. To send every item separately, supply each link. |
 | `--desc` | | Forward in descending message ID order across chats. Unless `--single` is set, each album stays together and sorts by its highest included ID. |
 | `--drop-author` | | Strip original author header. |
@@ -326,7 +330,7 @@ Unsigned binary extensions are blocked for security. `list` (`ls`) inspects `~/.
 
 ### tdln capabilities
 
-`tdln capabilities --json` (alias `schema`) inspects the compiled command tree locally. `schema_version: 1` includes `features`, `output_modes`, `exit_codes`, and `cli`. Use `tdln schema up` or `tdln capabilities chat export --json` to return just one subtree in `cli`, including inherited flags on its root. Aliases resolve to canonical names. Unknown paths exit `2`. In the full tree global flags appear once where declared. Defaults are declared values, not current environment or configuration. Runtime checks still apply. `side_effects` lists possible user-visible actions, including forwarding's clone fallback. An empty list means select a subcommand. `up` includes `delete` because any real upload may finish previously authorized `--rm` cleanup. Only `--rm` requests new deletions. `effects_by_flag` replaces the list by long option name. `--dry-run` takes precedence and means `read_only`. These labels exclude incidental cache/session maintenance and are not authorization.
+`tdln capabilities --json` (alias `schema`) inspects the compiled command tree locally. `schema_version: 1` includes `features`, `output_modes`, `exit_codes`, and `cli`. Use `tdln schema up` or `tdln capabilities chat export --json` to return just one subtree in `cli`, including inherited flags on its root. For `download`, `upload` and `forward`, `output_schema` is the JSON Schema of the result that a real run prints. It does not cover dry runs or the item lines of `--jsonl`. Aliases resolve to canonical names. Unknown paths exit `2`. In the full tree global flags appear once where declared. Defaults are declared values, not current environment or configuration. Runtime checks still apply. `side_effects` lists possible user-visible actions, including forwarding's clone fallback. An empty list means select a subcommand. `up` includes `delete` because any real upload may finish previously authorized `--rm` cleanup. Only `--rm` requests new deletions. `effects_by_flag` replaces the list by long option name. `--dry-run` takes precedence and means `read_only`. These labels exclude incidental cache/session maintenance and are not authorization.
 
 `requires` and `conflicts` refer to argument IDs, not flag spellings. For example, `up --topic` requires `chat` and `dl --port` requires `serve` in builds with HTTP serving. `requires` covers unconditional Clap dependencies, not value-dependent runtime checks.
 
@@ -342,6 +346,31 @@ tdln dl -f out.json -d ./media --continue --skip-same --progress-jsonl > receipt
 - Global `--json-errors` preserves `stdout` and exit status. On failure, parse only the final `stderr` line: `{"schema_version":1,"type":"error","category":"usage","code":"usage","exit_code":2,"retryable":false,"message":"Invalid arguments; see --help for usage"}`. Use `code`, not `message` (for example `batch_failed` or `unhealthy`). Other diagnostics may precede it. `retryable` is a hint for protocol errors, rate limits and transient HTTP responses, not partial batches. `retry_after` is an optional delay in seconds (Telegram waits or a valid HTTP `Retry-After` on retryable responses). It is a hint about the failure, not permission to replay a send or deletion; check receipts first.
 - `dl`/`up`/`fwd --progress-jsonl` streams compact JSON on `stderr`, implies `--json-errors`, suppresses debug logging, and defaults `stdout` to `--jsonl` unless `--json` is explicit. Incompatible with `--dry-run` and `--serve`. Drain both pipes concurrently. Use `type:progress` keyed by `task_id` (`kind`, `state`, `bytes_done`, `total_bytes`, `chunks_done`, `total_chunks`, `bytes_per_sec`, `eta_seconds`, `active_workers`, `target_workers`, `updated_at_ms`). Total `0` may mean unknown; timestamps may be `0` while queued. Download chunk counters track this attempt; a fully reused file can complete with 0/0 chunks. A task that finished staging but failed to publish can report `bytes_done` equal to `total_bytes` alongside `state:"failed"`. For a resumed download or upload `bytes_done` includes validated resumed bytes before the first successful new chunk or part. When a mid-transfer refresh shrinks, replaces, or resets the payload the task republishes a zeroed `bytes_done` snapshot carrying the new `total_bytes`/`total_chunks` before any replacement bytes, and a pending coalesced update is flushed ahead of a state change so `failed`/`paused` never carry stale counts. Snapshots can repeat or coalesce. Handle `rate_limit`, `resync` (snapshot replay after lag), `warning`, and `error`. A skipped item or server-side forward may emit no progress. Task completion does not confirm delivery: rely on the final receipt and exit status, including `resumed_bytes` in download receipts. After `resync` replace the previous task view; old finished tasks can be evicted. Use `stdout` for complete receipts.
 
+### Checking a saved plan
+
+Save a dry run, review it, then run the same command with `--expect-plan FILE` in place of `--dry-run`:
+
+```sh
+tdln dl -f out.json -d ./media --skip-same --dry-run --json > plan.json
+tdln dl -f out.json -d ./media --skip-same --expect-plan plan.json --json --json-errors
+```
+
+`fwd` works the same way. For `up`, make the plan with `--dry-run --plan`, which also hashes the files and thumbnails, then replace both options:
+
+```sh
+tdln up -p ./videos -c me --rm --dry-run --plan > plan.json
+tdln up -p ./videos -c me --rm --expect-plan plan.json --json --json-errors
+```
+
+The run makes a fresh preview and compares every field with the plan. If anything differs, it exits `1` with code `plan_changed` before transferring or removing anything, and `changes` in the `--json-errors` record lists the differing fields. For a list, it names each item that was removed (`actual` is `null`), added (`expected` is `null`) or changed. `reordered` means that only the order or the albums differ, and `omitted` counts the differences left out of a long list. A file that is not a valid plan, or a plan with `failed` items, exits `2` with code `invalid_plan`.
+
+- The comparison happens once, before the first transfer. After that, the transfer behaves like any other. For example, `--overwrite` also replaces a file that changes while the batch is running, and a directory that another program swaps for a link is followed.
+- Keep the output unedited, at most 64 MiB, and outside the input and output directories. The dry-run JSON and `plan_changed` errors can contain your account ID and local paths, so protect logs too. `plan_id` detects accidental edits. It is not a signature.
+- After an interrupted or partial run, make and review a new plan. `--skip-same` skips files that are already in place.
+- Templates that use `.DownloadDate` can produce a different path each time.
+- An upload stops if a file no longer has the content that was compared. A checked run does not finish `--rm` cleanup left by an earlier run. An ordinary `tdln up` does.
+- For forwards, `content_id` covers text, formatting and files, but not custom emoji, polls, contacts or locations. If the server rejects a planned `direct` forward, the run fails instead of falling back to `clone`. `fwd` keeps no record of what it sent, so run it with `--json` and leave out the confirmed `items` when you repeat a partial run. Without that output, check the destination first.
+
 ## JSON output
 
 `--json` prints a single pretty-printed JSON payload; `--jsonl` prints one compact JSON object per line (`completion` and `tui` are interactive/script-text only).
@@ -351,10 +380,10 @@ tdln dl -f out.json -d ./media --continue --skip-same --progress-jsonl > receipt
 | `login` | `namespace`, `user_id`, `username`, `home_dc`, `method` |
 | `account ls` | Array (`--json`) or per-row objects (`--jsonl`): `namespace`, `app_kind`, `api_id`, `home_dc`, `user_id`, `username`, `first_name`, `last_name`, `is_bot`, `updated_at_ms` |
 | `logout` | `namespace`, `remote_logged_out`, `local_purged` |
-| `dl` | `completed` (`task_id`, `destination`, `total_bytes`, `resumed_bytes`), `skipped_existing`, `skipped_filtered`, `skipped_deleted`, `deleted_ids`, `failed` (`source`, `error`); `--jsonl` emits each completed item followed by the summary object |
+| `dl` | `completed` (`task_id`, `destination`, `total_bytes`, `resumed_bytes`, `peer_kind`, `peer_id`, `message_id`), `skipped_existing`, `skipped_filtered`, `skipped_deleted`, `deleted_ids`, `failed` (`source`, `error`, `code`, `retryable`, optional `retry_after`, as in [`--json-errors`](#tdln-capabilities)), `incomplete`; `--jsonl` emits each completed item followed by the summary object. If the batch is interrupted after an item finished, this is still printed, with `incomplete` set to `true`. `--dry-run` prints a [plan](#checking-a-saved-plan) instead, whose `failed` items have only `source` and `error`. |
 | `dl --serve` | Single startup line: `url`, `token`, `allowlist_count` |
-| `up` | `uploaded` (`source_path`, `thumb_path`, `target_peer_id`, `target_peer_kind`, `sent_message_ids`), `skipped_idempotent`, `removed_files` |
-| `fwd` | `forwarded_count`, `cloned_count`, `dry_run_count`, `skipped_deleted`, `deleted_ids`, `sent_message_ids`, optional `dry_run_items` |
+| `up` | `uploaded` (`source_path`, `thumb_path`, `target_peer_id`, `target_peer_kind`, `sent_message_ids`), `skipped_idempotent`, `skipped` (files an earlier run delivered, in the same form as `uploaded`), `removed_files`, `incomplete`. If the run stops after sending, skipping or deleting a file, this is still printed, with `incomplete` set to `true`. |
+| `fwd` | `forwarded_count`, `cloned_count`, `dry_run_count`, `skipped_deleted`, `deleted_ids`, `sent_message_ids`, `items` (`from_peer_id`, `from_peer_kind`, `message_ids`, `sent_message_ids`, `confirmed`), `incomplete`. `--dry-run` prints a [plan](#checking-a-saved-plan) instead. If the batch stops early, `incomplete` is `true` and `items` lists only the messages and albums it reached. Check the destination before resending one with `confirmed: false`. |
 | `chat ls` | Array of `id`, `target`, `type`, `visible_name`, optional `username` and `topics`. If a forum's topics are inaccessible, the dialog stays in the list with `topics_error` and the CLI prints a warning to stderr. |
 | `chat export` | `chat_id`, `output_path`, `exported_count` |
 | `chat users` | `chat_id`, `output_path`, `users_count`, `admins_count`, `kicked_count`, `banned_count`, `bots_count`, `skipped_buckets` |
@@ -386,6 +415,6 @@ tdln dl -f out.json -d ./media --continue --skip-same --progress-jsonl > receipt
 Transfer commands (`dl`, `up`, `fwd`) render an ANSI progress block of at most 8 lines on `stderr` (~100 ms refresh, UAX #29 CJK/emoji display-width truncation, automatic plain-line fallback on non-TTY or `TERM=dumb`, and guaranteed cursor restoration on exit).
 
 - The first row is the summary: a spinner, finished/total files, an overall `━╸─` bar (gradient fill on truecolor, accent otherwise, with a band of light sweeping along it while transfers run), percent, combined speed, and time left. Each active transfer follows with the TUI's state glyph, its name, a bar from 64 columns, percent, speed, and ETA; columns drop as the terminal narrows.
-- Finished, failed, and canceled files and rate-limit notices scroll up above the block as `✓` / `✗` / `⊘` / `◷` lines, so they stay in the terminal history. On a pipe they print as plain `done:`, `failed:`, and `canceled:` lines instead.
+- Finished, failed, and canceled files and rate-limit notices scroll up above the block as `✓` / `✗` / `⊘` / `◷` lines, so they stay in the terminal history. On a pipe they print as plain `done:`, `uploaded:`, `failed:`, and `canceled:` lines instead. `uploaded:` means that the file is on the server, not that its message was sent.
 - `◷ rate-limit FloodPremiumWait` means Telegram is capping the transfer speed of an account without Premium. tdln pauses that data center, halves its concurrency, and continues when the wait ends, however often it repeats; a higher `--threads` or `--limit` will not make it faster. `FloodWait` is an ordinary flood wait, retried a few times per chunk before the transfer fails.
 - When every transfer settles, the block collapses to the summary row with the total size.

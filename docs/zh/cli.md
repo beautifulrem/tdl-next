@@ -160,6 +160,7 @@ tdln dl (-u URL | -f FILE)... [OPTIONS]
 | `--restart` | | 丢弃已保存的进度，从第 0 字节重新开始（与 `--continue` 互斥）。已完成的目标文件仍受覆盖保护，如需替换请使用 `--overwrite`。 |
 | `--overwrite` | | 覆盖已存在的目标文件。 |
 | `--dry-run` | | 预览解析后的目标路径与冲突，不下载任何内容（与 `--takeout` 和 `--serve` 互斥）。 |
+| `--expect-plan <FILE>` | | 仅当重新预览的结果与[保存的计划](#校验保存的计划)一致时才下载（与 `--dry-run`、`--takeout` 和 `--serve` 互斥）。 |
 | `--progress-jsonl` | | 在 `stderr` 输出 JSON Lines 进度和错误（与 `--dry-run` 和 `--serve` 互斥；`stdout` 默认为 `--jsonl`）。 |
 | `--serve` | | 不保存文件，改为在 `127.0.0.1` 上通过 HTTP 提供白名单内的媒体（`serve` feature；与仅用于落盘下载的过滤、相册分组和覆盖参数互斥）。 |
 | `--port <PORT>` | `8080` | `--serve` 使用的本地回环 TCP 端口（`serve` feature）。 |
@@ -193,10 +194,12 @@ tdln up -p PATH... [OPTIONS]
 | `-e`, `--exclude <EXT>` | 跳过匹配的扩展名（与 `--include` 互斥）。 |
 | `--photo` | 将图片作为压缩照片而非文档上传。 |
 | `--group` | 将上传内容打包成相册，每个最多 10 项。 |
-| `--rm` | Telegram 确认送达后才删除本地源文件。上传前计算 SHA-256，发送前逐分片校验，删除前再次核对文件内容。被多个批次共享的 `.thumb` 缩略图仅当本次运行确认发送过相同字节时才删除。旧回执仍可避免重复发送，但没有摘要的回执和恢复日志均不能作为删除依据。升级或改变分片大小后，之前中断的上传可能需要从头开始。 |
+| `--rm` | Telegram 确认送达后才删除本地源文件。上传前计算 SHA-256，发送前逐分片校验，删除前再次核对文件内容。被多个批次共享的 `.thumb` 缩略图仅当本次运行确认发送过相同字节时才删除。旧回执仍可避免重复发送，但没有摘要的回执和恢复日志均不能作为删除依据。如果删除中断，下一次普通的 `up` 会完成删除，并在 `removed_files` 中列出这些文件。升级或改变分片大小后，之前中断的上传可能需要从头开始。 |
 | `--restart` | 忽略缓存的上传续传状态，从头重新上传。 |
 | `--caption <TEXT>` | 按 Telegram HTML 解析的说明文字字面量。 |
 | `--dry-run` | 预览计划的上传批次，不上传、不发送消息、不删除文件。 |
+| `--plan` | 与 `--dry-run` 一起使用，计算所有文件和缩略图的摘要，输出供 `--expect-plan` 使用的 JSON 计划。 |
+| `--expect-plan <FILE>` | 仅当重新预览的结果与[保存的计划](#校验保存的计划)一致时才上传（与 `--dry-run` 互斥）。 |
 | `--progress-jsonl` | 在 `stderr` 输出 JSON Lines 进度和错误（与 `--dry-run` 互斥；`stdout` 默认为 `--jsonl`）。 |
 
 上传音频时，`tdln` 将时长四舍五入为整秒，最短为 1 秒。无法确定时长时，文件按普通文档发送。上传 MP4 时，只有影片元数据（`moov`）位于首个媒体数据块（`mdat`）之前，才会标记为支持流式播放。
@@ -220,6 +223,7 @@ tdln fwd --from SOURCE... [OPTIONS]
 | `--mode <MODE>` | `direct` | `direct`（服务端转发；受限时自动改为克隆）或 `clone`（不带转发来源的副本）。`data_dir/staging/clone_*` 中的暂存文件不能续传。中断后，启动恢复会取消已记录的暂存任务，清理身份匹配的临时文件。如需重试，请重新运行 `tdln fwd`。 |
 | `--silent` | | 静默发送，不发出通知提示音。 |
 | `--dry-run` | | 预览计划执行的转发操作，不实际发送。 |
+| `--expect-plan <FILE>` | | 仅当重新预览的结果与[保存的计划](#校验保存的计划)一致时才转发（与 `--dry-run` 互斥）。 |
 | `--single` | | 只逐条发送来源中指定的消息。提供一条相册链接时只发送对应的一项。要逐项发送整本相册，请分别提供每一项的链接。 |
 | `--desc` | | 按消息 ID 跨聊天降序转发。未指定 `--single` 时，相册保持成组，按其中最大的消息 ID 排序。 |
 | `--drop-author` | | 去掉原作者标头。 |
@@ -328,7 +332,7 @@ tdln extension remove NAME... [--dry-run]
 
 ### tdln capabilities
 
-`tdln capabilities --json`（别名 `schema`）在本地读取当前构建的命令树。`schema_version: 1` 提供 `features`、`output_modes`、`exit_codes` 和 `cli`。使用 `tdln schema up` 或 `tdln capabilities chat export --json` 可只在 `cli` 中返回所选子树，子树根节点包含继承的参数。别名会解析为正式名称。未知路径退出 `2`。完整树的全局参数只在声明它的节点列出一次。默认值来自参数声明，不包含当前环境或配置值。运行时仍会校验参数。`side_effects` 列出可能发生的用户操作（包括转发回退到克隆时的操作），空数组表示还需选择子命令。`up` 包含 `delete`，因为实际上传可能继续完成先前已授权的 `--rm` 清理。只有显式指定 `--rm` 才会请求新的删除操作。`effects_by_flag` 按长选项名给出替代列表。`--dry-run` 优先，标记为 `read_only`。描述不含附带的缓存或会话维护，也不代表授权。
+`tdln capabilities --json`（别名 `schema`）在本地读取当前构建的命令树。`schema_version: 1` 提供 `features`、`output_modes`、`exit_codes` 和 `cli`。使用 `tdln schema up` 或 `tdln capabilities chat export --json` 可只在 `cli` 中返回所选子树，子树根节点包含继承的参数。`download`、`upload` 和 `forward` 的 `output_schema` 是实际执行时所输出结果的 JSON Schema，不涵盖预览和 `--jsonl` 的逐项输出。别名会解析为正式名称。未知路径退出 `2`。完整树的全局参数只在声明它的节点列出一次。默认值来自参数声明，不包含当前环境或配置值。运行时仍会校验参数。`side_effects` 列出可能发生的用户操作（包括转发回退到克隆时的操作），空数组表示还需选择子命令。`up` 包含 `delete`，因为实际上传可能继续完成先前已授权的 `--rm` 清理。只有显式指定 `--rm` 才会请求新的删除操作。`effects_by_flag` 按长选项名给出替代列表。`--dry-run` 优先，标记为 `read_only`。描述不含附带的缓存或会话维护，也不代表授权。
 
 `requires` 和 `conflicts` 使用参数 ID 而非选项拼写。例如 `up --topic` 依赖 `chat`，启用 HTTP 服务的构建中 `dl --port` 依赖 `serve`。`requires` 只描述 Clap 的无条件依赖，不包含依赖具体取值的运行时校验。
 
@@ -344,6 +348,31 @@ tdln dl -f out.json -d ./media --continue --skip-same --progress-jsonl > receipt
 - 全局 `--json-errors` 保持 `stdout` 和退出码不变。失败时只解析 `stderr` 最后一行：`{"schema_version":1,"type":"error","category":"usage","code":"usage","exit_code":2,"retryable":false,"message":"Invalid arguments; see --help for usage"}`。按 `code`（如 `batch_failed` 或 `unhealthy`）处理，不要依赖 `message` 文本。前面可能有其他诊断信息。`retryable` 是协议错误、限流与瞬时 HTTP 响应的重试提示，批量部分失败不提供。`retry_after` 是可选的等待秒数（Telegram 等待或可重试响应中合法的 HTTP `Retry-After`）。该提示不保证重复执行安全，重新发送或删除前先核对回执。
 - `dl`/`up`/`fwd --progress-jsonl` 向 `stderr` 输出紧凑 JSON 行，自动启用 `--json-errors`，关闭调试日志。除非显式使用 `--json`，否则 `stdout` 默认为 `--jsonl`。该选项与 `--dry-run` 和 `--serve` 互斥。并发读取两个管道。对 `type:progress` 按 `task_id` 跟踪（`kind`、`state`、`bytes_done`、`total_bytes`、`chunks_done`、`total_chunks`、`bytes_per_sec`、`eta_seconds`、`active_workers`、`target_workers`、`updated_at_ms`）。总量 `0` 可能表示未知，排队时时间戳可能为 `0`。下载的分块计数只统计本次尝试实际传输的分块；完全复用既有数据的下载可能以 0/0 分块完成。已完成暂存但发布失败的任务可能出现 `bytes_done` 等于 `total_bytes` 且 `state:"failed"` 的进度。续传下载或上传的 `bytes_done` 在首个新分块或分片成功前就包含已校验的续传字节。当传输中刷新导致文件缩小、替换或重置时，任务会先发布 `bytes_done` 归零、携带新 `total_bytes`/`total_chunks` 的快照，再接收任何新字节；合并未发出的进度也会先于状态变更刷新，因此 `failed`/`paused` 不会携带过期的字节数。快照可能重复或合并。还需处理 `rate_limit`、`resync`（落后时重放快照）、`warning` 和 `error`。跳过的项目和服务器直接转发可能没有进度。单个任务完成不代表消息送达，以最终回执和退出码为准；下载回执的 `resumed_bytes` 表示复用的字节数。`resync` 后应整体替换先前的任务视图，已完成的旧任务可能已被清除；完整回执以 `stdout` 为准。
 
+### 校验保存的计划
+
+保存预览结果并核对后，将 `--dry-run` 换成 `--expect-plan FILE`，其余参数保持不变：
+
+```sh
+tdln dl -f out.json -d ./media --skip-same --dry-run --json > plan.json
+tdln dl -f out.json -d ./media --skip-same --expect-plan plan.json --json --json-errors
+```
+
+`fwd` 的用法相同。`up` 需要用 `--dry-run --plan` 生成计划，其中包含文件和缩略图的摘要；执行时将这两个选项一起替换：
+
+```sh
+tdln up -p ./videos -c me --rm --dry-run --plan > plan.json
+tdln up -p ./videos -c me --rm --expect-plan plan.json --json --json-errors
+```
+
+执行时会重新预览，并逐项与计划比较。只要有差异，命令就会在传输和删除之前以退出码 `1` 和错误码 `plan_changed` 停止，并在 `--json-errors` 记录的 `changes` 中列出差异字段。对于列表，会逐项列出被移除（`actual` 为 `null`）、新增（`expected` 为 `null`）或有变化的条目。`reordered` 表示只有顺序或相册分组不同，`omitted` 是长列表中未列出的差异数量。文件不是有效计划，或计划含有 `failed` 条目时，退出码为 `2`，错误码为 `invalid_plan`。
+
+- 只在首次传输前比较一次。之后与普通传输相同，例如 `--overwrite` 也会替换批次运行期间改动过的文件；如果其他程序把输出目录换成链接，后续文件会写入链接指向的位置。
+- 保留原始输出，不要编辑，大小不超过 64 MiB，并放在输入和输出目录之外。预览 JSON 和 `plan_changed` 错误可能包含账号 ID 和本地路径，请同样保护日志。`plan_id` 只能发现意外改动，不是签名。
+- 中断或部分完成后，请重新生成并核对计划。`--skip-same` 可跳过已有文件。
+- 使用 `.DownloadDate` 的模板每次可能得到不同的路径。
+- 上传时，如果文件内容与比较时不同，命令会停止。带计划的上传不会处理先前遗留的 `--rm` 清理，普通的 `tdln up` 会处理。
+- 转发计划的 `content_id` 覆盖文本、格式和文件，不包括自定义表情、投票、联系人和位置。如果服务器拒绝计划中的 `direct` 转发，命令会失败，不会回退到 `clone`。`fwd` 不保存发送记录，建议加上 `--json`，重试未完成的批次时去掉 `items` 中已确认的消息。如果没有这份输出，请先检查目标聊天。
+
 ## JSON 输出
 
 `--json` 输出单个格式化的 JSON 结果；`--jsonl` 每行输出一个紧凑的 JSON 对象（`completion` 和 `tui` 只有交互界面或脚本文本输出）。
@@ -353,10 +382,10 @@ tdln dl -f out.json -d ./media --continue --skip-same --progress-jsonl > receipt
 | `login` | `namespace`, `user_id`, `username`, `home_dc`, `method` |
 | `account ls` | 数组（`--json`）或逐行对象（`--jsonl`）：`namespace`, `app_kind`, `api_id`, `home_dc`, `user_id`, `username`, `first_name`, `last_name`, `is_bot`, `updated_at_ms` |
 | `logout` | `namespace`, `remote_logged_out`, `local_purged` |
-| `dl` | `completed`（`task_id`, `destination`, `total_bytes`, `resumed_bytes`）, `skipped_existing`, `skipped_filtered`, `skipped_deleted`, `deleted_ids`, `failed`（`source`, `error`）；`--jsonl` 先逐项输出每个已完成条目，最后输出汇总对象 |
+| `dl` | `completed`（`task_id`, `destination`, `total_bytes`, `resumed_bytes`, `peer_kind`, `peer_id`, `message_id`）, `skipped_existing`, `skipped_filtered`, `skipped_deleted`, `deleted_ids`, `failed`（`source`, `error`, `code`, `retryable`，可选 `retry_after`，含义与 [`--json-errors`](#tdln-capabilities) 相同）, `incomplete`；`--jsonl` 先逐项输出每个已完成条目，最后输出汇总对象。如果在有条目完成后中断，仍会输出结果，此时 `incomplete` 为 `true`。`--dry-run` 改为输出[计划](#校验保存的计划)，其中的 `failed` 只有 `source` 和 `error` |
 | `dl --serve` | 启动时输出一行：`url`, `token`, `allowlist_count` |
-| `up` | `uploaded`（`source_path`, `thumb_path`, `target_peer_id`, `target_peer_kind`, `sent_message_ids`）, `skipped_idempotent`, `removed_files` |
-| `fwd` | `forwarded_count`, `cloned_count`, `dry_run_count`, `skipped_deleted`, `deleted_ids`, `sent_message_ids`，可选 `dry_run_items` |
+| `up` | `uploaded`（`source_path`, `thumb_path`, `target_peer_id`, `target_peer_kind`, `sent_message_ids`）, `skipped_idempotent`, `skipped`（之前已送达的文件，格式与 `uploaded` 相同）, `removed_files`, `incomplete`。如果发送、跳过或删除文件后提前停止，仍会输出结果，此时 `incomplete` 为 `true` |
+| `fwd` | `forwarded_count`, `cloned_count`, `dry_run_count`, `skipped_deleted`, `deleted_ids`, `sent_message_ids`, `items`（`from_peer_id`, `from_peer_kind`, `message_ids`, `sent_message_ids`, `confirmed`）, `incomplete`。`--dry-run` 改为输出[计划](#校验保存的计划)。如果批次提前停止，`incomplete` 为 `true`，`items` 只列出已处理到的消息和相册。重发 `confirmed: false` 的条目前，请先检查目标聊天。 |
 | `chat ls` | 数组，元素含 `id`、`target`、`type`、`visible_name`，可选 `username` 和 `topics`。论坛话题不可访问时，仍保留该会话，在 `topics_error` 中说明原因，并向标准错误输出警告。 |
 | `chat export` | `chat_id`, `output_path`, `exported_count` |
 | `chat users` | `chat_id`, `output_path`, `users_count`, `admins_count`, `kicked_count`, `banned_count`, `bots_count`, `skipped_buckets` |
@@ -388,6 +417,6 @@ tdln dl -f out.json -d ./media --continue --skip-same --progress-jsonl > receipt
 传输命令（`dl`、`up`、`fwd`）会在 `stderr` 上绘制一个最多 8 行的 ANSI 进度块（约 100 ms 刷新一次，按 UAX #29 计算 CJK 和 emoji 显示宽度并截断，在非 TTY 或 `TERM=dumb` 下自动退化为普通文本行，退出时保证恢复光标）。
 
 - 第一行是汇总：一个旋转指示符、已完成/总文件数、一条整体的 `━╸─` 进度条（真彩色终端下为渐变填充，否则为强调色，传输进行时有一道光带沿进度条扫过）、百分比、合计速度和剩余时间。其后每个进行中的传输各占一行，依次是 TUI 的状态符号、名称、一条起始宽度为 64 列的进度条、百分比、速度和预计剩余时间；终端变窄时会省略部分列。
-- 已完成、失败、已取消的文件以及限流提示会以 `✓` / `✗` / `⊘` / `◷` 行的形式滚动到进度块上方，保留在终端历史中。在管道中则改为输出普通的 `done:`、`failed:` 和 `canceled:` 行。
+- 已完成、失败、已取消的文件以及限流提示会以 `✓` / `✗` / `⊘` / `◷` 行的形式滚动到进度块上方，保留在终端历史中。在管道中则改为输出普通的 `done:`、`uploaded:`、`failed:` 和 `canceled:` 行。`uploaded:` 只表示文件已传到服务器，不代表消息已发送。
 - `◷ rate-limit FloodPremiumWait` 表示 Telegram 在限制非会员账号的传输速度。tdln 会暂停该数据中心、把它的并发减半，等待结束后继续，不论重复多少次；调高 `--threads` 或 `--limit` 不会更快。`FloodWait` 是普通的 flood wait，每个分块重试几次后传输才会失败。
 - 所有传输结束后，进度块收起为只剩汇总行，并显示总大小。

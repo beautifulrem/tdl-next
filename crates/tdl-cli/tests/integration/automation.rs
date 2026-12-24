@@ -378,11 +378,41 @@ fn scoped_capabilities_resolve_paths_and_aliases_without_siblings() {
 }
 
 #[test]
+fn invalid_plans_fail_before_login() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path().join("missing-data");
+    let path = tmp.path().join("plan.json");
+    let file = path.to_str().expect("UTF-8");
+    let args = ["dl", "-u", "unused", "--expect-plan", file, "--json-errors"];
+    for invalid in [
+        "{",
+        "{}",
+        "[]",
+        "{}\n{}",
+        r#"{"plan_version":2,"secret":"sentinel"}"#,
+    ] {
+        std::fs::write(&path, invalid).expect("plan file");
+        let out = run_isolated(&tmp, &dir, &args);
+        assert_eq!(out.status.code(), Some(2));
+        assert!(out.stdout.is_empty());
+        let error = last_error_record(&out.stderr);
+        assert_eq!(error["code"], "invalid_plan");
+        assert!(!error.to_string().contains("sentinel"));
+    }
+    for conflict in ["--dry-run", "--takeout"] {
+        let out = run_isolated(&tmp, &dir, &[&args[..], &[conflict]].concat());
+        assert_eq!(last_error_record(&out.stderr)["code"], "usage");
+    }
+    assert!(!dir.exists());
+}
+
+#[test]
 fn schema_dependencies_match_the_parser() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let dir = tmp.path().join("missing");
     let cases: &[(&str, &str, &str, &str, &[&str])] = &[
         ("up", "topic", "42", "chat", &["-p", "sample.bin"][..]),
+        ("up", "plan", "", "dry_run", &["-p", "sample.bin"][..]),
         #[cfg(feature = "serve")]
         (
             "dl",
@@ -404,7 +434,11 @@ fn schema_dependencies_match_the_parser() {
             .expect("required id");
         let arg_flag = format!("--{arg}");
         let dep_flag = format!("--{}", required["long"].as_str().expect("long"));
-        let mut argv = [&["tdln", cmd, &arg_flag, value][..], extra].concat();
+        let mut argv = vec!["tdln", cmd, &arg_flag];
+        if option["takes_value"] == true {
+            argv.push(value);
+        }
+        argv.extend_from_slice(extra);
         assert_eq!(
             Cli::try_parse_from(&argv)
                 .expect_err("missing dependency")
@@ -576,6 +610,11 @@ fn capabilities_keep_v1_command_and_argument_contract() {
             cmd["subcommands"].is_array()
                 && cmd["interaction"].is_string()
                 && cmd["effects_by_flag"].is_object(),
+            "{path}"
+        );
+        assert_eq!(
+            cmd["output_schema"].is_object(),
+            matches!(path, "download" | "upload" | "forward"),
             "{path}"
         );
         let effects = strings(cmd, "side_effects");

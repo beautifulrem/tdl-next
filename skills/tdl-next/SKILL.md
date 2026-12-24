@@ -66,7 +66,7 @@ Useful filters and naming: `-i mp4,mkv` allowlist, `-e` denylist (mutually exclu
 
 ### Safe batch automation with `--jsonl`
 
-`tdln dl --jsonl` emits one compact JSON object per completed file (`task_id`, `destination`, `total_bytes`, `resumed_bytes`) and **one final summary line** (`completed`, `skipped_*`, `failed`). Never pipe directly to `jq 'select(.destination != null)'`: that drops `.failed` and masks `tdln`'s exit code. Instead, capture the output and check `tdln`'s exit status first:
+`tdln dl --jsonl` emits one compact JSON object per completed file (`task_id`, `destination`, `total_bytes`, `resumed_bytes`, `peer_kind`, `peer_id`, `message_id`) and **one final summary line** (`completed`, `skipped_*`, `failed`). Never pipe directly to `jq 'select(.destination != null)'`: that drops `.failed` and masks `tdln`'s exit code. Instead, capture the output and check `tdln`'s exit status first:
 
 ```sh
 status=0
@@ -82,8 +82,8 @@ exit "$status"
 ```
 
 - Exit `0`: every requested item succeeded or was skipped cleanly; verify destination files and byte counts in the summary. `--skip-same` in the example keeps reruns idempotent — already-published items are skipped by name and size; `--continue` alone resumes `.part` files but does not bypass overwrite protection, so a rerun without `--skip-same` still fails on finished destinations.
-- Exit `1` (partial failure): inspect `.failed` in the final JSONL line and rerun without `--restart` to resume unfinished items.
-- Other non-zero exit (total failure): `stdout` is empty; diagnose from `stderr` and the exit code. Exit `1` without a summary line can also be a total failure — check the status, `stderr`, and whether a final summary exists before treating it as partial.
+- Exit `1` (partial failure): inspect `.failed` in the final JSONL line. Branch on each entry's `code` and `retryable`, not on `error`, and rerun without `--restart` to resume unfinished items.
+- Other non-zero exit: diagnose from `stderr` and the exit code. If a file finished before the batch was interrupted, the summary is still printed with `.incomplete` set to `true`. Otherwise `stdout` is empty. Exit `1` without a summary line can also be a total failure — check the status, `stderr`, and whether a final summary exists before treating it as partial.
 
 ### Discovery, previews and live progress
 
@@ -98,6 +98,14 @@ tdln up --dry-run -p ./videos -c me --group --include bin --json
 ```
 
 Inspect `side_effects` and `effects_by_flag` before acting; `--dry-run` takes precedence over `--rm`. Never treat discovery as authorization.
+
+To run only what the user reviewed, save the `dl --dry-run` output above as `plan.json` and show it to the user. After they approve it, repeat the command with `--expect-plan` in place of `--dry-run`:
+
+```sh
+tdln dl --expect-plan plan.json -f out.json -d ./preview --include mp4 --json --json-errors
+```
+
+`fwd` works the same way. `up` needs `--dry-run --plan`. Exit `1` with code `plan_changed` means that nothing was transferred or removed: show the user `changes` and make a new plan. After a partial run, also make a new plan. `tdln schema dl` (or `up`, `fwd`) has the JSON Schema of the result in `cli.output_schema`.
 
 Read both pipes concurrently. With `--progress-jsonl`, parse stderr by type (`progress`, `rate_limit`, `resync`, `warning`, `error`); stdout keeps final receipts. With `--json-errors` alone, only the last stderr line on failure is a JSON error. Branch on `exit_code`/`category`/`code`, not `message`. `retryable` is a hint for protocol errors, rate limits and transient HTTP responses, not partial batches; `retry_after` is an optional delay in seconds (Telegram waits or a valid HTTP `Retry-After` on retryable responses) — a hint about the failure, not permission to replay a send or deletion; check receipts first. Preview `dry_run_items` are advisory; inspect `failed` and skip counts as well. With `up --rm --dry-run`, check `would_remove_count` and `would_remove_files` even when `dry_run_count` is zero: a prior confirmed upload can still remove a matching source. The list covers this batch and assumes successful delivery; file identity, including the recorded SHA-256 digest, is rechecked when removing. The final receipt and exit status, not an individual `completed` event, determine success.
 
@@ -135,6 +143,7 @@ tdln fwd --from out.json --to '@archive' --mode clone --drop-author --json
 
 - `direct` forwards server-side and automatically falls back to `clone` when the source restricts forwarding. A nonblank `--edit` also selects `clone`. Blank or empty-tag edits can forward the original text in the selected mode.
 - Done when `dry_run_count` matches the planned scope, and after execution `forwarded_count + cloned_count` matches expectations.
+- `fwd` never skips messages it already sent. Run it with `--json`. If it fails or is interrupted, read `items` from `stdout` and leave out those with `confirmed: true` when you retry. For `confirmed: false`, check the destination first.
 
 ## 7. Stream without downloading (`dl --serve`)
 

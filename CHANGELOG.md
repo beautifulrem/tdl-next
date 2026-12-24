@@ -6,6 +6,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- Save a `dl` or `fwd` preview made with `--dry-run --json`, or an `up` preview made with `--dry-run --plan`, and pass it back with `--expect-plan FILE`. If a fresh preview differs, the command lists the changes and stops before transferring or removing anything ([#8](https://github.com/beautifulrem/tdl-next/issues/8)). See [Checking a saved plan](docs/cli.md#checking-a-saved-plan).
+- The JSON output of `fwd` lists each source message or album with the message IDs it was sent as. It is also printed when the batch fails or is interrupted, so a retry can leave out what was already sent.
+- The JSON output of `up` is also printed when the run fails or is interrupted after sending something. `skipped` lists the files an earlier run already delivered, with their message IDs.
+- The JSON output of `dl` names the chat and message of each finished file, and gives an error `code`, `retryable` and, if known, `retry_after` for each failed one. It is also printed when the batch is interrupted after a file finished.
+- `tdln schema` includes the JSON Schema of the `dl`, `up` and `fwd` results.
+
+### Changed
+
+- The JSON output of `dl --dry-run` and `fwd --dry-run` now includes your account ID and namespace, and `dl` previews list each skipped message. Check it before you share a preview.
+- When output is not a terminal, the progress line for a finished upload starts with `uploaded:` instead of `done:`, because its message has not been sent yet.
+
+### Fixed
+
+- `dl` no longer needs `--overwrite` to save a new file to a FAT or exFAT disk on macOS. Every download there failed with "Operation not supported" after the last byte.
+- Ctrl+C stops the check of a large file before `up --rm` deletes it. The file stays, and the next `up` finishes the removal.
+- Repeating an `up --rm` that was interrupted while it deleted files now succeeds, sends what is left and lists the deleted files in `removed_files`. It used to finish the removal and then fail because those files were missing.
+- If an interrupted `up --rm` cannot delete or restore a file, the next `up` says where it is. The file has a hidden name (`.tdln-rm-*.tmp`), and nothing mentioned it before.
+
 ## [0.2.4] - 2026-12-16
 
 ### Highlights

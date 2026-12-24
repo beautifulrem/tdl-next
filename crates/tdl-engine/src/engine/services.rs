@@ -58,11 +58,26 @@ impl EngineHandle {
         opts: DownloadOptions,
         cancel: CancelToken,
     ) -> Result<DownloadSummary, EngineError> {
+        let mut summary = DownloadSummary::default();
+        self.submit_download_into(opts, cancel, &mut summary)
+            .await?;
+        Ok(summary)
+    }
+
+    /// Like [`Self::submit_download`], but `summary` keeps the finished items if the batch
+    /// fails or this future is dropped.
+    pub async fn submit_download_into(
+        &self,
+        opts: DownloadOptions,
+        cancel: CancelToken,
+        summary: &mut DownloadSummary,
+    ) -> Result<(), EngineError> {
+        *summary = DownloadSummary::default();
         self.run_service(&cancel, |cancel| async move {
             let _locks = self
                 .acquire_transfer_locks(&opts.namespace, &cancel)
                 .await?;
-            crate::services::dl::submit_download(self, opts, cancel, None).await
+            crate::services::dl::submit_download(self, opts, cancel, None, summary).await
         })
         .await
     }
@@ -80,8 +95,15 @@ impl EngineHandle {
             self.validate_transfer_namespace(&opts.namespace)?;
             self.ensure_current_session().await?;
             let mut items = Vec::new();
-            let summary =
-                crate::services::dl::submit_download(self, opts, cancel, Some(&mut items)).await?;
+            let mut summary = DownloadSummary::default();
+            crate::services::dl::submit_download(
+                self,
+                opts,
+                cancel,
+                Some(&mut items),
+                &mut summary,
+            )
+            .await?;
             self.ensure_current_session().await?;
             Ok((items, summary))
         })
@@ -108,11 +130,25 @@ impl EngineHandle {
         opts: UploadOptions,
         cancel: CancelToken,
     ) -> Result<UploadSummary, EngineError> {
+        let mut summary = UploadSummary::default();
+        self.submit_upload_into(opts, cancel, &mut summary).await?;
+        Ok(summary)
+    }
+
+    /// Like [`Self::submit_upload`], but `summary` keeps what was sent if the run fails
+    /// or this future is dropped.
+    pub async fn submit_upload_into(
+        &self,
+        opts: UploadOptions,
+        cancel: CancelToken,
+        summary: &mut UploadSummary,
+    ) -> Result<(), EngineError> {
+        *summary = UploadSummary::default();
         self.run_service(&cancel, |cancel| async move {
             let _locks = self
                 .acquire_transfer_locks(&opts.namespace, &cancel)
                 .await?;
-            crate::services::up::submit_upload(self, opts, cancel, None).await
+            crate::services::up::submit_upload(self, opts, cancel, None, summary).await
         })
         .await
     }
@@ -129,8 +165,9 @@ impl EngineHandle {
             self.validate_transfer_namespace(&opts.namespace)?;
             self.ensure_current_session().await?;
             let mut items = Vec::new();
-            let summary =
-                crate::services::up::submit_upload(self, opts, cancel, Some(&mut items)).await?;
+            let mut summary = UploadSummary::default();
+            crate::services::up::submit_upload(self, opts, cancel, Some(&mut items), &mut summary)
+                .await?;
             self.ensure_current_session().await?;
             Ok((items, summary))
         })
@@ -144,18 +181,31 @@ impl EngineHandle {
         opts: ForwardOptions,
         cancel: CancelToken,
     ) -> Result<ForwardSummary, EngineError> {
+        let mut summary = ForwardSummary::default();
+        self.submit_forward_into(opts, cancel, &mut summary).await?;
+        Ok(summary)
+    }
+
+    /// Like [`Self::submit_forward`], but `summary` keeps what was sent if the batch fails
+    /// or this future is dropped.
+    pub async fn submit_forward_into(
+        &self,
+        opts: ForwardOptions,
+        cancel: CancelToken,
+        summary: &mut ForwardSummary,
+    ) -> Result<(), EngineError> {
+        *summary = ForwardSummary::default();
         self.run_service(&cancel, |cancel| async move {
             if opts.dry_run {
                 self.validate_transfer_namespace(&opts.namespace)?;
                 self.ensure_current_session().await?;
-                let summary = crate::services::forward::submit_forward(self, opts, cancel).await?;
-                self.ensure_current_session().await?;
-                return Ok(summary);
+                crate::services::forward::submit_forward(self, opts, cancel, summary).await?;
+                return self.ensure_current_session().await;
             }
             let _locks = self
                 .acquire_transfer_locks(&opts.namespace, &cancel)
                 .await?;
-            crate::services::forward::submit_forward(self, opts, cancel).await
+            crate::services::forward::submit_forward(self, opts, cancel, summary).await
         })
         .await
     }

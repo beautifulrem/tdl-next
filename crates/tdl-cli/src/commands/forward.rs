@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicI32;
 
 use tdl_core::AppConfig;
-use tdl_engine::{ForwardMode, ForwardOptions, ForwardSummary};
+use tdl_engine::{ForwardMode, ForwardOptions, ForwardSummary, TransferPlan};
 
 use crate::cancel::OnCancel;
 use crate::cli::{ForwardArgs, ForwardModeArg};
@@ -40,12 +40,15 @@ pub(super) async fn run(
         desc: args.desc,
         drop_author: args.drop_author,
         drop_captions: args.drop_captions,
+        expected_plan: TransferPlan::load(args.expect_plan, "forward").await?,
     };
 
+    let mut summary = ForwardSummary::default();
+    let result = &mut summary;
     let submit = |engine: tdl_engine::EngineHandle, _, cancel| async move {
-        Box::pin(engine.submit_forward(opts, cancel)).await
+        Box::pin(engine.submit_forward_into(opts, cancel, result)).await
     };
-    let summary = if args.dry_run {
+    let outcome = if args.dry_run {
         run_bootstrapped(
             OnCancel::Drain,
             app,
@@ -53,13 +56,23 @@ pub(super) async fn run(
             sig_num,
             submit,
         )
-        .await?
+        .await
     } else {
-        run_with_inline_progress(app, output, sig_num, args.progress_jsonl, submit).await?
+        run_with_inline_progress(app, output, sig_num, args.progress_jsonl, submit).await
     };
+    if let Err(err) = outcome {
+        if (output.json || output.jsonl) && !summary.items.is_empty() {
+            // The reason the batch stopped matters more than a closed stdout.
+            let _ = write_json(&output, &summary);
+        }
+        return Err(err);
+    }
 
     if output.json || output.jsonl {
-        write_json(&output, &summary)?;
+        match &summary.plan {
+            Some(plan) => write_json(&output, plan)?,
+            None => write_json(&output, &summary)?,
+        }
     } else {
         render_forward_text(&summary, &output)?;
     }

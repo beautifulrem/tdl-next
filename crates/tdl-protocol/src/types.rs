@@ -134,7 +134,7 @@ pub enum FileLocation {
 
 /// Stable identity of one media rendition, shared by resume checks and HTTP validators.
 /// A DC migration, refreshed file reference or new access hash leaves this unchanged.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum PayloadId<'a> {
     /// Document ID and thumbnail size (empty for the original).
     Document(i64, &'a str),
