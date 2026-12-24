@@ -9,6 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 
 - With `--json-errors`, the error for an invalid command line can have a `hint`: a similar option, a missing one, the options that conflict, or the accepted values. It never repeats what you typed.
+- `chat export -o -` and `chat users -o -` print the export on `stdout`, so a script can read it without a file to clean up. Nothing is printed if the export fails.
 
 ### Changed
 

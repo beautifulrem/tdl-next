@@ -66,11 +66,22 @@ impl OutputConfig {
 /// closed reader is [`CliError::BrokenPipe`], which ends the command quietly with exit 0.
 fn write_out<W: Write>(out: &mut W, bytes: &[u8]) -> Result<(), CliError> {
     crate::connecting::retire();
-    match out.write_all(bytes).and_then(|()| out.flush()) {
+    written(out.write_all(bytes).and_then(|()| out.flush()))
+}
+
+fn written(result: io::Result<()>) -> Result<(), CliError> {
+    match result {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == ErrorKind::BrokenPipe => Err(CliError::BrokenPipe),
         Err(e) => Err(CliError::Io(e)),
     }
+}
+
+/// Copies `from` to stdout with the rules of [`write_stdout_bytes`].
+pub(crate) fn copy_to_stdout(from: &mut impl io::Read) -> Result<(), CliError> {
+    crate::connecting::retire();
+    let mut out = io::stdout().lock();
+    written(io::copy(from, &mut out).and_then(|_| out.flush()))
 }
 
 pub(crate) fn write_stdout_bytes(bytes: &[u8]) -> Result<(), CliError> {

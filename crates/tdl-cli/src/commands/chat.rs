@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicI32;
 
@@ -15,7 +16,7 @@ use crate::cli::{
 use crate::commands::{run_bootstrapped, write_rendered_output};
 use crate::config::BootstrapPreset;
 use crate::exit_code::{CliError, CliExit};
-use crate::output::{OutputConfig, write_json, write_stdout_line};
+use crate::output::{OutputConfig, copy_to_stdout, write_json, write_stdout_line};
 use crate::style::{Ink, Outcome, Paint, count};
 
 pub(super) async fn run(
@@ -68,6 +69,34 @@ async fn run_ls(
     Ok(CliExit::Ok)
 }
 
+/// The file that stands in for `-o -`. It is in the data directory, which only the user can
+/// read, and is removed when the command ends.
+struct StdoutExport(PathBuf);
+
+impl StdoutExport {
+    /// Points `output` at the stand-in file if it is `-`.
+    fn take(output: &mut PathBuf, app: &AppConfig) -> Option<Self> {
+        (output.as_os_str() == "-").then(|| {
+            *output = app
+                .data_dir
+                .join(format!("stdout-export-{}.json", std::process::id()));
+            Self(output.clone())
+        })
+    }
+
+    /// Prints the finished export as the only content of stdout.
+    fn print(&self) -> Result<CliExit, CliError> {
+        copy_to_stdout(&mut std::fs::File::open(&self.0).map_err(CliError::Io)?)?;
+        Ok(CliExit::Ok)
+    }
+}
+
+impl Drop for StdoutExport {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 async fn run_export(
     exp_args: ChatExportArgs,
     app: AppConfig,
@@ -75,11 +104,13 @@ async fn run_export(
     sig_num: Arc<AtomicI32>,
 ) -> Result<CliExit, CliError> {
     let export_type = parse_export_type(&exp_args)?;
+    let mut export_path = exp_args.output;
+    let stdout_export = StdoutExport::take(&mut export_path, &app);
     let opts = ChatExportOptions {
         chat: exp_args.chat,
         export_type,
         thread: exp_args.topic.or(exp_args.reply),
-        output: exp_args.output,
+        output: export_path,
         with_content: exp_args.with_content,
         raw: exp_args.raw,
         all: exp_args.all,
@@ -96,6 +127,9 @@ async fn run_export(
 
     if let Some(warning) = summary.takeout_warning {
         super::write_warning(&output, false, warning)?;
+    }
+    if let Some(export) = stdout_export {
+        return export.print();
     }
     if output.json || output.jsonl {
         write_json(&output, &summary)?;
@@ -127,9 +161,11 @@ async fn run_users(
         .ok_or_else(|| CliError::Usage("missing domain id (-c/--chat is required)".into()))?
         .to_string();
 
+    let mut export_path = u_args.output;
+    let stdout_export = StdoutExport::take(&mut export_path, &app);
     let opts = ChatUsersOptions {
         chat,
-        output: u_args.output,
+        output: export_path,
         raw: u_args.raw,
     };
     let summary = run_bootstrapped(
@@ -141,6 +177,9 @@ async fn run_users(
     )
     .await?;
 
+    if let Some(export) = stdout_export {
+        return export.print();
+    }
     if output.json || output.jsonl {
         write_json(&output, &summary)?;
     } else {

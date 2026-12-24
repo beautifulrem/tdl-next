@@ -306,6 +306,48 @@ def test_f22_t1_chat_export_with_content_raw_all_and_topic(
         assert "messages.getReplies" in cluster.state.rpc_names
 
 
+def test_f22_t1_chat_export_and_users_print_to_stdout(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    """`-o -` prints the export alone on stdout and leaves no file behind."""
+    with authenticated_cluster(runner) as (cluster, env):
+        for msg_id in (11, 12):
+            seed_file(
+                cluster,
+                file_id=22100 + msg_id,
+                size=16_384,
+                seed=250 + msg_id,
+                msg_id=msg_id,
+                file_name=f"f{msg_id}.bin",
+            )
+        export = ["chat", "export", "-c", "testchannel", "-T", "id", "-i", "11,12"]
+        runner.run([*export, "-o", "export.json"], env=env, check=True)
+        runner.run(["chat", "users", "-c", "testchannel"], env=env, check=True)
+        files = {
+            "export": (sandbox.workdir / "export.json").read_text(encoding="utf-8"),
+            "users": (sandbox.workdir / "tdln-users.json").read_text(encoding="utf-8"),
+        }
+        exported = json.loads(files["export"])["messages"]
+        assert sorted(m["id"] for m in exported) == [11, 12]
+
+        users = ["chat", "users", "-c", "testchannel"]
+        for name, command in (("export", export), ("users", users)):
+            for mode in ([], ["--json"]):
+                res = runner.run([*command, "-o", "-", *mode], env=env, check=True)
+                assert res.stdout == files[name]
+
+        failed = runner.run(
+            ["chat", "export", "-c", "no_such_chat_anywhere", "-o", "-"], env=env
+        )
+        assert failed.returncode != 0
+        assert failed.stdout == ""
+
+        assert not (sandbox.workdir / "-").exists()
+        data_dir = sandbox.home / ".tdl-next"
+        assert data_dir.is_dir()
+        assert not list(data_dir.rglob("stdout-export-*"))
+
+
 def test_f22_t1_chat_users_exports_participants_json(
     runner: TdlRunner, sandbox: Sandbox
 ) -> None:
