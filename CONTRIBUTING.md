@@ -2,21 +2,23 @@
 
 **English** · [简体中文](docs/zh/contributing.md)
 
-Thanks for contributing to **tdl-next** (`tdln`). This guide covers prerequisites, workspace boundaries, and the local verification suite to run before opening a pull request.
+Thank you for helping. Bug reports, ideas, documentation, and code are all welcome.
 
 ## Before you start
 
-- Bug fixes, documentation improvements, and small refactors can go straight to a pull request.
-- For new commands, flags, or behavioral changes, [open an issue](https://github.com/beautifulrem/tdl-next/issues/new/choose) first to align on design.
-- Report security vulnerabilities privately via [SECURITY.md](SECURITY.md), never in public issues or pull requests.
+| You want to | Do this |
+|---|---|
+| Report a bug | Read [Troubleshooting](docs/troubleshooting.md), and then [open an issue](https://github.com/beautifulrem/tdl-next/issues/new/choose). |
+| Fix a bug, improve the docs, or do a small cleanup | Open a pull request. |
+| Add a command or option, or change behavior | [Open an issue](https://github.com/beautifulrem/tdl-next/issues/new/choose) first, so that we agree on the design before you write code. |
+| Report a vulnerability | Follow the [security policy](SECURITY.md). Do not post it in public. |
 
-## Prerequisites
+## Set up
 
-- **Rust 1.96+** with `rustfmt` and `clippy`
-- **Python 3.13+** and [`uv`](https://github.com/astral-sh/uv) (for `tests/e2e` and benchmark scripts)
-- The policy and script linters CI runs, listed in [docs/testing.md](docs/testing.md#prerequisites)
+You need:
 
-Build and smoke-test the CLI:
+- Rust 1.96 or newer, with `rustfmt` and `clippy`;
+- Python 3.13 or newer and [`uv`](https://github.com/astral-sh/uv), for the end-to-end tests.
 
 ```sh
 git clone https://github.com/beautifulrem/tdl-next.git
@@ -25,49 +27,64 @@ cargo build --locked --bin tdln
 ./target/debug/tdln version
 ```
 
-## Workspace layout
+You do not need a Telegram account. The tests run against `tdl-mock-dc`, a mock of Telegram's servers.
 
-```text
-crates/
-  tdl-core/       Domain types, SafePath, safe templates, CJK/ZWJ/bidi text utils, tdata reader
-  tdl-protocol/   MTProto backend (grammers), per-DC media pool, CDN client, proxies, SNTP
-  tdl-storage/    SQLite WAL state, OS keychain / vault.enc secrets, .backup.tdln archives
-  tdl-engine/     Headless transfer scheduler, disk I/O, and application services
-  tdl-serve/      Loopback HTTP/1.1 byte-range server for `tdln dl --serve`
-  tdl-tui/        Fullscreen terminal UI (ratatui + crossterm)
-  tdl-cli/        `tdln` binary: clap CLI, JSON/JSONL output, progress UI (`tui`/`serve` features)
-  tdl-testkit/    `tdl-mock-dc` MTProto/proxy/SNTP/update mock server for integration & E2E tests
-benches/rust_baseline/   Standalone benchmark workspace (`tdl-bench`, excluded from root workspace)
-tests/e2e/               Opaque-box pytest E2E suite driving `tdln` against `tdl-mock-dc`
-npm/tdl-next/            npm launcher package (`tdln` and `tdl-next` bins)
-scripts/                 Installers (`install.sh`, `install.ps1`), Docker release file, npm stager
-docs/                    User guides, CLI reference, architecture, and operations docs
+## Find your way around
+
+| Path | Content |
+|---|---|
+| `crates/tdl-cli` | The `tdln` command: options, output, and exit codes |
+| `crates/tdl-tui` | The fullscreen interface |
+| `crates/tdl-serve` | The HTTP server for `dl --serve` |
+| `crates/tdl-engine` | Transfers and the logic of every command |
+| `crates/tdl-storage` | Database, session keys, and backups |
+| `crates/tdl-core` | Shared types, safe paths, templates, and text handling |
+| `crates/tdl-protocol` | Everything that talks to Telegram |
+| `crates/tdl-testkit` | The mock server for tests |
+| `benches/rust_baseline` | Benchmarks, in a workspace of their own |
+| `tests/e2e` | End-to-end tests in Python |
+| `npm/tdl-next` | The npm package |
+| `scripts` | Installers and release tools |
+| `docs` | Documentation, with the Chinese version in `docs/zh` |
+
+[Architecture](docs/architecture.md) explains how the crates work together.
+
+## Rules for code
+
+- **No `unsafe`,** and no `todo!()` or `unimplemented!()`. The lints enforce this.
+- **Keep the core free of interfaces.** `tdl-core`, `tdl-protocol`, `tdl-storage`, and `tdl-engine` must not depend on `clap`, `ratatui`, `crossterm`, or an HTTP server.
+- **Keep `grammers` types inside `tdl-protocol`.**
+- **Give a reason when you silence a lint:** `#[expect(lint, reason = "…")]`, not `#[allow(…)]`.
+- **Check new dependencies** with `cargo deny check`. They must be compatible with AGPL-3.0-only, come from crates.io, and not need OpenSSL.
+- **Keep the platform lists in line.** The build matrix in `release.yml` decides, and [other files](docs/releasing.md#add-an-npm-platform-package) must match it.
+- **Use made-up test data only.** Never commit real API keys, phone numbers, sessions, or chat exports.
+
+## Check your change
+
+While you work, test one crate at a time:
+
+```sh
+cargo test -p tdl-engine --locked
 ```
 
-See [docs/architecture.md](docs/architecture.md) for crate boundaries and data flow.
+Before you open a pull request, run the [full local check suite](docs/testing.md#full-local-check-suite). It contains the commands of CI, except the test of the Windows installer.
 
-## Architectural rules
+If you changed transfers, storage, or drawing in the TUI, also run the benchmark self-check:
 
-- **Zero `unsafe`.** Every crate enforces `unsafe_code = "forbid"`, and Clippy denies `todo!()` and `unimplemented!()`.
-- **Headless core.** `tdl-core`, `tdl-protocol`, `tdl-storage`, and `tdl-engine` must never depend on `clap`, `ratatui`, `crossterm`, or an HTTP server crate.
-- **Encapsulated protocol.** `grammers-*` types stay `pub(crate)` inside `tdl-protocol`.
-- **Supply-chain discipline.** New dependencies must pass `cargo deny check` (`AGPL-3.0-only` compatibility, `rustls` instead of `openssl-sys`, crates.io sources only).
-- **Synthetic test fixtures only.** Never commit real Telegram API keys, phone numbers, sessions, or chat exports.
-- **Lint overrides carry a reason.** Use `#[expect(lint, reason = "...")]` rather than `#[allow(...)]` so overrides cannot silently outlive the code they were written for (enforced by `clippy::allow_attributes`).
-- **Release platforms have one source of truth.** The `release.yml` build matrix defines the published archives; unit tests keep the self-update service and the mock update server in sync with it.
+```sh
+cargo run --release --manifest-path benches/rust_baseline/Cargo.toml --target-dir target -- --sanity
+```
 
-## Local verification
+## Open a pull request
 
-Before opening a pull request, run the checks CI runs. [docs/testing.md](docs/testing.md#full-local-check-suite) lists them job by job, from formatting and Clippy to the offline E2E suite (which never contacts live Telegram), and explains how to select single crates, tiers, or tests.
+- Branch from `main`, and keep to one logical change.
+- Add a test for every bug fix.
+- If users will notice the change, update the documentation and the `[Unreleased]` section of the [changelog](CHANGELOG.md).
+- If you change a page in `docs`, change its counterpart in `docs/zh` too.
+- Write short, imperative commit subjects, such as `fix(engine): guard duplicate .part targets`.
 
-If you touch transfer, storage, or TUI rendering paths, also run `cargo run --release --manifest-path benches/rust_baseline/Cargo.toml --target-dir target -- --sanity`.
-
-## Pull request guidelines
-
-- Branch from `main` and keep each pull request focused on a single logical change. (The `Go` branch is a read-only historical archive.)
-- Include regression tests for bug fixes and update documentation + `[Unreleased]` in [CHANGELOG.md](CHANGELOG.md) for user-visible changes.
-- Use concise imperative commit subjects (`fix(engine): guard duplicate .part targets`, `docs: clarify --serve auth`).
+The `Go` branch is an archive and takes no changes.
 
 ## License
 
-By contributing, you agree that your contributions are licensed under [AGPL-3.0-only](LICENSE).
+By contributing, you agree that your work is licensed under [AGPL-3.0-only](LICENSE).
