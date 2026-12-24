@@ -5,23 +5,23 @@ class Tdln < Formula
 
   on_macos do
     on_arm do
-      url "https://github.com/beautifulrem/tdl-next/releases/download/v0.2.4/tdln_MacOS_arm64.tar.gz"
-      sha256 "c1ed117f949b01ca4b835e0a8262ba081abe9a74c9b2da3d11460faebe1aa43c"
+      url "https://github.com/beautifulrem/tdl-next/releases/download/v0.2.5/tdln_MacOS_arm64.tar.gz"
+      sha256 "665bc690527b6538b645adb8b2b5d2be096dcfec91328c2c68ef7203776e6b5c"
     end
     on_intel do
-      url "https://github.com/beautifulrem/tdl-next/releases/download/v0.2.4/tdln_MacOS_64bit.tar.gz"
-      sha256 "cf231914540b1f38b032d6edab7773ec63ffb7c5c728caec9b130a66e6eb6be5"
+      url "https://github.com/beautifulrem/tdl-next/releases/download/v0.2.5/tdln_MacOS_64bit.tar.gz"
+      sha256 "c50cb639a572623612e04e3eb423d525a3166db8e52172e497194119e760cd7f"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/beautifulrem/tdl-next/releases/download/v0.2.4/tdln_Linux_arm64.tar.gz"
-      sha256 "c8510c35966b7779e539fc1e3216182e98614d1ac6ab8eef1a477636b016e211"
+      url "https://github.com/beautifulrem/tdl-next/releases/download/v0.2.5/tdln_Linux_arm64.tar.gz"
+      sha256 "61290c836ca3c12ae929ce8bc615ecbd2c40f95ac23ccd0025173055af04f33b"
     end
     on_intel do
-      url "https://github.com/beautifulrem/tdl-next/releases/download/v0.2.4/tdln_Linux_64bit.tar.gz"
-      sha256 "990f46f8e7bfbd156c7902e70496274698c3e407a22e5316d4d74bd0e28a9d60"
+      url "https://github.com/beautifulrem/tdl-next/releases/download/v0.2.5/tdln_Linux_64bit.tar.gz"
+      sha256 "cfc1f0f6dab7d70ff901e9b2dcc20ebca142fe9abbd26cc4309b12dfc57ea0d5"
     end
   end
 
