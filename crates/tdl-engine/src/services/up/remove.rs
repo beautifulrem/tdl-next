@@ -6,7 +6,7 @@ use tdl_core::TransferId;
 use tdl_storage::{decode_path, encode_path};
 
 use crate::CancelToken;
-use crate::disk::{move_file_checked, rename_noreplace};
+use crate::disk::{move_file_checked, rename_noreplace, rename_over_placeholder};
 use crate::engine::EngineHandle;
 use crate::error::EngineError;
 use crate::services::file_identity::FileIdentity;
@@ -309,24 +309,9 @@ fn quarantine_path(source: &Path) -> PathBuf {
 fn rename_source(source: &Path, quarantine: &Path) -> std::io::Result<()> {
     match rename_noreplace(source, quarantine) {
         Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
-            // Reserve the fallback name only after the journal is durable.
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(quarantine)?;
-            if let Err(err) = std::fs::rename(source, quarantine) {
-                if let Err(cleanup) = std::fs::remove_file(quarantine)
-                    && cleanup.kind() != std::io::ErrorKind::NotFound
-                {
-                    // Keep the journal even when the source itself was already missing.
-                    return Err(std::io::Error::other(format!(
-                        "{err}; removing reserved placeholder '{}' also failed: {cleanup}",
-                        quarantine.display()
-                    )));
-                }
-                return Err(err);
-            }
-            Ok(())
+            // Reserve the fallback name only after the journal is durable. If the placeholder
+            // cannot be removed again, the error keeps the journal.
+            rename_over_placeholder(source, quarantine)
         }
         result => result,
     }
