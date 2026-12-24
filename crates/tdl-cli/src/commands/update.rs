@@ -223,9 +223,9 @@ fn managed_guidance(channel: &InstallChannel, version: &str, pinned: bool) -> Op
         InstallChannel::Node { .. } => Some(format!(
             "Prerelease {version} is not published on npm. Use the release archive for this version."
         )),
-        InstallChannel::Homebrew { .. } => Some(format!(
-            "For an exact version, use the release archive for {version}."
-        )),
+        InstallChannel::Homebrew { .. } | InstallChannel::Scoop | InstallChannel::Winget => Some(
+            format!("For an exact version, use the release archive for {version}."),
+        ),
         _ => None,
     }
 }
