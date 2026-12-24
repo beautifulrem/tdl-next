@@ -30,6 +30,7 @@
 | [`doctor`](#tdln-doctor) | | 检查配置、存储和连接。 |
 | [`completion`](#tdln-completion) | | 输出 Shell 补全脚本。 |
 | [`capabilities`](#tdln-capabilities) | `schema` | 以 JSON 描述所有命令。 |
+| [`skill`](#tdln-skill) | | 输出给 AI 代理的使用指南。 |
 | [`tui`](#tdln-tui) | | 打开全屏界面。 |
 | [`extension`](#tdln-extension) | `extensions`、`ext` | 列出或删除旧的 Go 版 `tdl` 扩展。 |
 | [`version`](#tdln-version) | | 显示版本和构建信息。 |
@@ -381,6 +382,14 @@ tdln capabilities [COMMAND]... --json
 ```
 
 以 JSON 描述已安装的命令，不会连接网络。见[查询命令信息](automation.md#查询命令信息)。
+
+## tdln skill
+
+```text
+tdln skill
+```
+
+输出[代理技能](installation.md#ai-代理技能)让 AI 代理阅读的使用指南。指南包含在程序中，所以描述的就是已安装的版本。
 
 ## tdln tui
 

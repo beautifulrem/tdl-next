@@ -41,6 +41,12 @@ fn skill_path() -> PathBuf {
     repo_root().join("skills/tdl-next/SKILL.md")
 }
 
+/// The guide that `tdln skill` prints. `SKILL.md` only sends the agent there.
+fn guide() -> String {
+    std::fs::read_to_string(repo_root().join("skills/tdl-next/references/guide.md"))
+        .expect("read guide.md")
+}
+
 fn strip_matching_quotes(s: &str) -> &str {
     if s.len() >= 2
         && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
@@ -435,7 +441,11 @@ fn agent_skill_conforms_to_open_spec_and_hygiene_rules() {
         );
     }
 
-    for target in extract_markdown_link_targets(body) {
+    let guide = guide();
+    for target in [body, &guide]
+        .into_iter()
+        .flat_map(extract_markdown_link_targets)
+    {
         assert!(
             target.starts_with("https://")
                 || target.starts_with("http://")
@@ -481,7 +491,7 @@ fn agent_skill_conforms_to_open_spec_and_hygiene_rules() {
 fn agent_skill_tdln_examples_parse_against_real_cli() {
     let raw = std::fs::read_to_string(skill_path()).expect("read SKILL.md");
     let (_, body) = parse_frontmatter(&raw);
-    let commands = extract_tdln_commands(body);
+    let commands = extract_tdln_commands(&format!("{body}\n{}", guide()));
     assert!(
         commands.len() >= 15,
         "expected at least 15 tdln examples in SKILL.md, found {}",
@@ -523,7 +533,7 @@ fn agent_skill_tdln_examples_parse_against_real_cli() {
 
 #[test]
 fn agent_skill_env_vars_and_doctor_json_fields_match_real_cli() {
-    let raw = std::fs::read_to_string(skill_path()).expect("read SKILL.md");
+    let raw = std::fs::read_to_string(skill_path()).expect("read SKILL.md") + &guide();
     let mentioned = extract_tdln_env_mentions(&raw);
     assert!(
         mentioned.len() >= 5,
@@ -577,4 +587,18 @@ fn agent_skill_env_vars_and_doctor_json_fields_match_real_cli() {
     assert!(raw.contains(".secrets.active_backend"));
     assert!(raw.contains(".secrets.keyring_probe_ok"));
     assert!(raw.contains(".network_probe"));
+}
+
+#[test]
+fn skill_command_prints_the_guide_without_a_data_directory() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data = tmp.path().join("never-created");
+    let out = tdln_with_data(tmp.path(), &data)
+        .arg("skill")
+        .output()
+        .expect("run tdln skill");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(out.stderr.is_empty(), "{out:?}");
+    assert_eq!(String::from_utf8(out.stdout).expect("utf8"), guide());
+    assert!(!data.exists());
 }

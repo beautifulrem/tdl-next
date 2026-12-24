@@ -28,6 +28,7 @@ Every command, option, environment variable, and exit code of `tdln`. To learn h
 | [`doctor`](#tdln-doctor) | | Check configuration, storage, and connection. |
 | [`completion`](#tdln-completion) | | Print a shell completion script. |
 | [`capabilities`](#tdln-capabilities) | `schema` | Describe all commands as JSON. |
+| [`skill`](#tdln-skill) | | Print the guide for AI agents. |
 | [`tui`](#tdln-tui) | | Open the fullscreen interface. |
 | [`extension`](#tdln-extension) | `extensions`, `ext` | List or remove old Go `tdl` extensions. |
 | [`version`](#tdln-version) | | Print version and build details. |
@@ -379,6 +380,14 @@ tdln capabilities [COMMAND]... --json
 ```
 
 Describes the installed commands as JSON, without connecting. See [Discover commands](automation.md#discover-commands).
+
+## tdln skill
+
+```text
+tdln skill
+```
+
+Prints the guide that the [agent skill](installation.md#ai-agent-skill) sends an AI agent to. The guide is part of the program, so it describes the installed version.
 
 ## tdln tui
 

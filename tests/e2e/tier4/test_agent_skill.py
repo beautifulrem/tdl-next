@@ -1,4 +1,4 @@
-"""Tier 4: SKILL.md example-driven agent workflow checks."""
+"""Tier 4: agent workflow checks, driven by the examples in the guide of the skill."""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 
 pytestmark = pytest.mark.tier4
 
-_SKILL = Path(__file__).resolve().parents[3] / "skills/tdl-next/SKILL.md"
+_SKILL = Path(__file__).resolve().parents[3] / "skills/tdl-next/references/guide.md"
 
 
 def example(prefix: str) -> list[str]:

@@ -571,6 +571,7 @@ const V1_COMMANDS: &[(&str, &str, &str)] = &[
     ("doctor", "", "ntp_probe= strict"),
     ("completion", "", "shell@=!"),
     ("capabilities", "schema", "path@*"),
+    ("skill", "", ""),
     #[cfg(feature = "tui")]
     ("tui", "", "view= dir:d= no_mouse no_animation color="),
     ("version", "", "no_animation"),
