@@ -50,6 +50,8 @@ fn invalid_environment_leaves_the_active_config_intact() {
         ("TDLN_ALLOWED_CHATS", "-1001234567890,@name"),
         ("TDLN_ALLOWED_CHATS", "user:"),
         ("TDLN_ALLOWED_CHATS", "1234"),
+        ("TDLN_ALLOWED_CHATS", "user:0"),
+        ("TDLN_ALLOWED_CHATS", "-9223372036854775808"),
     ] {
         let mut config = AppConfig::default();
         let original = config.clone();
