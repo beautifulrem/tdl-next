@@ -110,7 +110,10 @@ pub(super) async fn run(
     .await;
     let json = output.json || output.jsonl;
     if let Err(err) = outcome {
-        if json && !(summary.uploaded.is_empty() && summary.skipped.is_empty()) {
+        let nothing_done = summary.uploaded.is_empty()
+            && summary.skipped.is_empty()
+            && summary.removed_files.is_empty();
+        if json && !nothing_done {
             // The reason the run stopped matters more than a closed stdout.
             let _ = write_summary_json(&output, summary);
         }

@@ -194,7 +194,7 @@ tdln up -p PATH... [OPTIONS]
 | `-e`, `--exclude <EXT>` | 跳过匹配的扩展名（与 `--include` 互斥）。 |
 | `--photo` | 将图片作为压缩照片而非文档上传。 |
 | `--group` | 将上传内容打包成相册，每个最多 10 项。 |
-| `--rm` | Telegram 确认送达后才删除本地源文件。上传前计算 SHA-256，发送前逐分片校验，删除前再次核对文件内容。被多个批次共享的 `.thumb` 缩略图仅当本次运行确认发送过相同字节时才删除。旧回执仍可避免重复发送，但没有摘要的回执和恢复日志均不能作为删除依据。升级或改变分片大小后，之前中断的上传可能需要从头开始。 |
+| `--rm` | Telegram 确认送达后才删除本地源文件。上传前计算 SHA-256，发送前逐分片校验，删除前再次核对文件内容。被多个批次共享的 `.thumb` 缩略图仅当本次运行确认发送过相同字节时才删除。旧回执仍可避免重复发送，但没有摘要的回执和恢复日志均不能作为删除依据。如果删除中断，下一次普通的 `up` 会完成删除，并在 `removed_files` 中列出这些文件。升级或改变分片大小后，之前中断的上传可能需要从头开始。 |
 | `--restart` | 忽略缓存的上传续传状态，从头重新上传。 |
 | `--caption <TEXT>` | 按 Telegram HTML 解析的说明文字字面量。 |
 | `--dry-run` | 预览计划的上传批次，不上传、不发送消息、不删除文件。 |
@@ -384,7 +384,7 @@ tdln up -p ./videos -c me --rm --expect-plan plan.json --json --json-errors
 | `logout` | `namespace`, `remote_logged_out`, `local_purged` |
 | `dl` | `completed`（`task_id`, `destination`, `total_bytes`, `resumed_bytes`, `peer_kind`, `peer_id`, `message_id`）, `skipped_existing`, `skipped_filtered`, `skipped_deleted`, `deleted_ids`, `failed`（`source`, `error`, `code`, `retryable`，可选 `retry_after`，含义与 [`--json-errors`](#tdln-capabilities) 相同）, `incomplete`；`--jsonl` 先逐项输出每个已完成条目，最后输出汇总对象。如果在有条目完成后中断，仍会输出结果，此时 `incomplete` 为 `true`。`--dry-run` 改为输出[计划](#校验保存的计划)，其中的 `failed` 只有 `source` 和 `error` |
 | `dl --serve` | 启动时输出一行：`url`, `token`, `allowlist_count` |
-| `up` | `uploaded`（`source_path`, `thumb_path`, `target_peer_id`, `target_peer_kind`, `sent_message_ids`）, `skipped_idempotent`, `skipped`（之前已送达的文件，格式与 `uploaded` 相同）, `removed_files`, `incomplete`。如果发送或跳过文件后提前停止，仍会输出结果，此时 `incomplete` 为 `true` |
+| `up` | `uploaded`（`source_path`, `thumb_path`, `target_peer_id`, `target_peer_kind`, `sent_message_ids`）, `skipped_idempotent`, `skipped`（之前已送达的文件，格式与 `uploaded` 相同）, `removed_files`, `incomplete`。如果发送、跳过或删除文件后提前停止，仍会输出结果，此时 `incomplete` 为 `true` |
 | `fwd` | `forwarded_count`, `cloned_count`, `dry_run_count`, `skipped_deleted`, `deleted_ids`, `sent_message_ids`, `items`（`from_peer_id`, `from_peer_kind`, `message_ids`, `sent_message_ids`, `confirmed`）, `incomplete`。`--dry-run` 改为输出[计划](#校验保存的计划)。如果批次提前停止，`incomplete` 为 `true`，`items` 只列出已处理到的消息和相册。重发 `confirmed: false` 的条目前，请先检查目标聊天。 |
 | `chat ls` | 数组，元素含 `id`、`target`、`type`、`visible_name`，可选 `username` 和 `topics`。论坛话题不可访问时，仍保留该会话，在 `topics_error` 中说明原因，并向标准错误输出警告。 |
 | `chat export` | `chat_id`, `output_path`, `exported_count` |

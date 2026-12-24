@@ -22,6 +22,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Fixed
 
 - `dl` no longer needs `--overwrite` to save a new file to a FAT or exFAT disk on macOS. Every download there failed with "Operation not supported" after the last byte.
+- Ctrl+C stops the check of a large file before `up --rm` deletes it. The file stays, and the next `up` finishes the removal.
+- Repeating an `up --rm` that was interrupted while it deleted files now succeeds, sends what is left and lists the deleted files in `removed_files`. It used to finish the removal and then fail because those files were missing.
+- If an interrupted `up --rm` cannot delete or restore a file, the next `up` says where it is. The file has a hidden name (`.tdln-rm-*.tmp`), and nothing mentioned it before.
 
 ## [0.2.4] - 2026-12-16
 

@@ -115,6 +115,7 @@ impl FileIdentity {
         &self,
         path: &Path,
         meta: &std::fs::Metadata,
+        cancel: &CancelToken,
     ) -> Result<bool, EngineError> {
         if self.sha256.is_none() {
             return Ok(false);
@@ -134,7 +135,7 @@ impl FileIdentity {
         {
             return Ok(false);
         }
-        current.fingerprint(path, None, None)?;
+        current.fingerprint(path, Some(cancel), None)?;
         Ok(self == &current)
     }
 }

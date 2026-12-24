@@ -23,7 +23,7 @@ use discover::{
     prepare_upload_item,
 };
 use plan::{UploadIdemRecord, plan_batch};
-use remove::{Removal, pending_sources, remove_batch};
+use remove::{Removal, held_gone, pending_sources, remove_batch};
 
 /// Headless options for `EngineHandle::submit_upload`.
 #[derive(Debug, Clone, Default)]
@@ -60,7 +60,7 @@ pub struct UploadSummary {
     pub uploaded: Vec<UploadedItemResult>,
     /// Files an earlier run already delivered, with the message IDs from that run.
     pub skipped: Vec<UploadedItemResult>,
-    /// Sending started but stopped before the last batch.
+    /// The run stopped before the last batch.
     pub incomplete: bool,
     pub skipped_idempotent: usize,
     pub removed_files: Vec<PathBuf>,
@@ -149,23 +149,28 @@ pub(crate) async fn submit_upload(
     let previewing = preview.is_some();
     // Finishing an earlier cleanup removes or restores files that no plan covers.
     let recover = !previewing && !checked;
-    let pending = pending_sources(engine, previewing, recover, &cancel).await?;
+    summary.incomplete = true;
+    let removed = &mut summary.removed_files;
+    let (pending, gone) = pending_sources(engine, previewing, recover, removed, &cancel).await?;
 
     let mut paths_for_scan = opts.paths;
     let discovered = tokio::task::spawn_blocking(move || {
-        if checked {
-            // The comparison reports files that are gone.
-            paths_for_scan.retain(|path| path.try_exists().unwrap_or(true));
+        // A retry can name files whose removal has just been finished, and the
+        // comparison with a plan reports the ones that are gone.
+        let finished = |path: &PathBuf| held_gone(path, &gone);
+        let may_be_empty = checked || paths_for_scan.iter().any(finished);
+        paths_for_scan
+            .retain(|path| path.try_exists().unwrap_or(true) || !(checked || finished(path)));
+        let files = collect_upload_files(&paths_for_scan, &extensions)?;
+        if files.is_empty() && !may_be_empty {
+            return Err(EngineError::InvalidInput(
+                "no eligible files found to upload".to_string(),
+            ));
         }
-        collect_upload_files(&paths_for_scan, &extensions)
+        Ok(files)
     })
     .await
     .map_err(|e| EngineError::Io(format!("upload file discovery task panicked: {e}")))??;
-    if discovered.is_empty() && !checked {
-        return Err(EngineError::InvalidInput(
-            "no eligible files found to upload".to_string(),
-        ));
-    }
 
     let target_peer = resolve_peer_str(engine, opts.chat.as_deref().unwrap_or(""), &cancel).await?;
     let raw_caption = opts.caption.as_deref().unwrap_or("");
@@ -226,7 +231,6 @@ pub(crate) async fn submit_upload(
         .await?;
         expected.approve(&current.transfer_plan(engine, &batch_ctx, &items))?;
     }
-    summary.incomplete = true;
     process_batches(
         engine,
         &batch_ctx,
