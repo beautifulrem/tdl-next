@@ -192,7 +192,8 @@ fn node_command(manager: NodeManager, scope: NodeScope, version: &str) -> String
 ///
 /// `TDLN_INSTALL_CHANNEL` decides when it holds a known value; otherwise the path does:
 /// `node_modules` for npm and friends, a Homebrew `Cellar`, the folders where Scoop and
-/// winget keep their packages, the Cargo bin directory, or a source checkout's `target/{debug,release}`. Everything else is a standalone binary.
+/// winget keep their packages, the Cargo bin directory, or a source checkout's
+/// `target/{debug,release}`. Everything else is a standalone binary.
 pub fn detect_install_channel<F>(exe: &Path, get_env: F) -> InstallChannel
 where
     F: Fn(&str) -> Option<String>,
@@ -240,7 +241,11 @@ where
     if let Some(formula) = homebrew_formula(&raw) {
         return InstallChannel::Homebrew { formula };
     }
-    if lower.contains("/scoop/apps/") {
+    // The folder that holds `apps` can have any name.
+    if let Some((_, rest)) = lower.split_once("/apps/tdln/")
+        && rest.starts_with(|c: char| c.is_ascii_digit())
+        && rest.ends_with("/tdln.exe")
+    {
         return InstallChannel::Scoop;
     }
     if lower.contains("/winget/packages/") {
@@ -500,6 +505,11 @@ mod tests {
                 "scoop update tdln",
             ),
             (
+                r"\\?\D:\Tools\apps\tdln\0.2.4\tdln.exe",
+                InstallChannel::Scoop,
+                "scoop update tdln",
+            ),
+            (
                 r"\\?\C:\Users\u\AppData\Local\Microsoft\WinGet\Packages\beautifulrem.tdl-next_Microsoft.Winget.Source_8wekyb3d8bbwe\tdln.exe",
                 InstallChannel::Winget,
                 "winget upgrade --exact --id beautifulrem.tdl-next",
@@ -513,6 +523,10 @@ mod tests {
             // These commands cannot select an older release.
             assert_eq!(channel.managed_update_hint_for("0.2.5", true), None);
         }
+        assert_eq!(
+            detect(r"\\?\D:\apps\tdln\tdln.exe", &[]),
+            InstallChannel::Standalone
+        );
     }
 
     #[test]
