@@ -7,6 +7,8 @@ mod dl;
 mod doctor;
 mod extension;
 mod forward;
+#[cfg(feature = "mcp")]
+mod mcp;
 #[cfg(feature = "tui")]
 mod tui;
 mod up;
@@ -162,6 +164,8 @@ pub(crate) async fn dispatch(
             ))?;
             Ok(CliExit::Ok)
         }
+        #[cfg(feature = "mcp")]
+        Commands::Mcp { allow_send } => mcp::run(allow_send, sig_num).await,
         Commands::Extension(args) => extension::run(args, &local_app()?, output).await,
         Commands::External(ext_args) => {
             Err(extension::handle_external_subcommand(&ext_args, &local_app()?).await)
@@ -214,6 +218,8 @@ async fn run_configured(
         | Commands::Skill
         | Commands::Extension(_)
         | Commands::External(_) => unreachable!(),
+        #[cfg(feature = "mcp")]
+        Commands::Mcp { .. } => unreachable!(),
     }
 }
 

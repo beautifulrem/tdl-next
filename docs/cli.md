@@ -29,6 +29,7 @@ Every command, option, environment variable, and exit code of `tdln`. To learn h
 | [`completion`](#tdln-completion) | | Print a shell completion script. |
 | [`capabilities`](#tdln-capabilities) | `schema` | Describe all commands as JSON. |
 | [`skill`](#tdln-skill) | | Print the guide for AI agents. |
+| [`mcp`](#tdln-mcp) | | Offer `tdln` to AI agents as an MCP server. |
 | [`tui`](#tdln-tui) | | Open the fullscreen interface. |
 | [`extension`](#tdln-extension) | `extensions`, `ext` | List or remove old Go `tdl` extensions. |
 | [`version`](#tdln-version) | | Print version and build details. |
@@ -389,6 +390,26 @@ tdln skill
 ```
 
 Prints the guide that the [agent skill](installation.md#ai-agent-skill) sends an AI agent to. The guide is part of the program, so it describes the installed version.
+
+## tdln mcp
+
+```text
+tdln mcp [--allow-send]
+```
+
+Runs a [Model Context Protocol](https://modelcontextprotocol.io) server on standard input and output, for AI agents that cannot run commands in a shell. Each tool runs one `tdln` command and returns its JSON result.
+
+| Tool | Command | What it does |
+|---|---|---|
+| `list_chats` | `chat ls` | Lists chats with their targets. |
+| `export_messages` | `chat export` | Returns the newest messages of a chat. |
+| `download` | `download` | Downloads files to a local folder, or previews that. |
+| `upload` | `upload` | Sends local files, or previews that. Only with `--allow-send`. |
+| `forward` | `forward` | Forwards messages, or previews that. Only with `--allow-send`. |
+
+Without `--allow-send`, the server has no tool that sends to Telegram. The [limits for scripts and AI agents](security.md#limits-for-scripts-and-ai-agents) apply to every tool. A tool that fails returns the [JSON error](automation.md#handle-errors) of its command.
+
+The server takes no other option. Set `TDLN_NS`, `TDLN_PROXY` and the other [environment variables](#environment-variables) where you start it, and sign in with `tdln login` in a terminal first. [MCP server](installation.md#mcp-server) shows how to add it to an assistant.
 
 ## tdln tui
 

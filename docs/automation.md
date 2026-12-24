@@ -213,7 +213,7 @@ The top level has `schema_version`, `version`, `features`, `output_modes`, `exit
 
 `upload` always lists `delete`, because any real upload may finish a deletion that an earlier `--rm` run started. These labels do not mention routine changes to caches or the session, and they are not permission to act.
 
-For AI agents, the repository has a ready-made [agent skill](installation.md#ai-agent-skill) with these rules.
+For AI agents, the repository has a ready-made [agent skill](installation.md#ai-agent-skill) with these rules. An agent that cannot run commands can use the [MCP server](installation.md#mcp-server).
 
 ## Result fields
 

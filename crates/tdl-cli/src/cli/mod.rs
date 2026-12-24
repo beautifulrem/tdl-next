@@ -290,6 +290,14 @@ pub enum Commands {
     /// Print the guide for AI agents that matches this version
     Skill,
 
+    /// Serve the Model Context Protocol on stdin and stdout, for AI agents without a shell
+    #[cfg(feature = "mcp")]
+    Mcp {
+        /// Also offer the tools that send to Telegram: upload and forward
+        #[arg(long)]
+        allow_send: bool,
+    },
+
     /// Launch the fullscreen terminal UI
     #[cfg(feature = "tui")]
     Tui(TuiArgs),

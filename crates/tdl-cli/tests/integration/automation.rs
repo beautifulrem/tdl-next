@@ -572,6 +572,8 @@ const V1_COMMANDS: &[(&str, &str, &str)] = &[
     ("completion", "", "shell@=!"),
     ("capabilities", "schema", "path@*"),
     ("skill", "", ""),
+    #[cfg(feature = "mcp")]
+    ("mcp", "", "allow_send"),
     #[cfg(feature = "tui")]
     ("tui", "", "view= dir:d= no_mouse no_animation color="),
     ("version", "", "no_animation"),
@@ -650,6 +652,7 @@ fn capabilities_keep_v1_command_and_argument_contract() {
     assert!(doc["version"].is_string());
     assert_eq!(doc["features"]["tui"], cfg!(feature = "tui"));
     assert_eq!(doc["features"]["serve"], cfg!(feature = "serve"));
+    assert_eq!(doc["features"]["mcp"], cfg!(feature = "mcp"));
     for &(path, aliases, options) in V1_COMMANDS {
         let mut cmd = &doc["cli"];
         for name in path.split_whitespace() {

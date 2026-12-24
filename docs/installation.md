@@ -134,7 +134,7 @@ cargo build --release --locked --bin tdln
 ./target/release/tdln version
 ```
 
-For a smaller program, add `--no-default-features`. This leaves out the TUI and `dl --serve`. Add `--features tui` or `--features serve` to keep one of them.
+For a smaller program, add `--no-default-features`. This leaves out the TUI, `dl --serve` and `tdln mcp`. Add `--features tui`, `--features serve` or `--features mcp` to keep one of them.
 
 ## Docker
 
@@ -226,6 +226,26 @@ npx skills add beautifulrem/tdl-next
 If `tdl-next` is a dependency of your npm project, `npx skills sync` finds the skill in the package.
 
 The skill is short. It tells the assistant to run `tdln skill`, which prints the guide for the installed version, so the guide never describes an option that your `tdln` does not have. With `tdln` 0.2.5 or older, the assistant reads a copy of the guide in the skill.
+
+## MCP server
+
+An assistant that cannot run commands, such as a desktop chat application, can use `tdln` through the [Model Context Protocol](https://modelcontextprotocol.io). Sign in with `tdln login` first, then add the server to the assistant. For Claude Code:
+
+```sh
+claude mcp add tdln -- tdln mcp
+```
+
+For an assistant that reads a JSON configuration:
+
+```json
+{
+  "mcpServers": {
+    "tdln": { "command": "tdln", "args": ["mcp"] }
+  }
+}
+```
+
+The server can list chats, read messages and download files. It sends nothing unless you start it with `tdln mcp --allow-send`. To limit it more, set the [limits for scripts and AI agents](security.md#limits-for-scripts-and-ai-agents) in the `env` part of the configuration. [`tdln mcp`](cli.md#tdln-mcp) lists the tools.
 
 ## Updating
 

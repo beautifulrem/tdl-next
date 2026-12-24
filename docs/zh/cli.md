@@ -31,6 +31,7 @@
 | [`completion`](#tdln-completion) | | 输出 Shell 补全脚本。 |
 | [`capabilities`](#tdln-capabilities) | `schema` | 以 JSON 描述所有命令。 |
 | [`skill`](#tdln-skill) | | 输出给 AI 代理的使用指南。 |
+| [`mcp`](#tdln-mcp) | | 作为 MCP 服务器供 AI 代理使用。 |
 | [`tui`](#tdln-tui) | | 打开全屏界面。 |
 | [`extension`](#tdln-extension) | `extensions`、`ext` | 列出或删除旧的 Go 版 `tdl` 扩展。 |
 | [`version`](#tdln-version) | | 显示版本和构建信息。 |
@@ -391,6 +392,26 @@ tdln skill
 ```
 
 输出[代理技能](installation.md#ai-代理技能)让 AI 代理阅读的使用指南。指南包含在程序中，所以描述的就是已安装的版本。
+
+## tdln mcp
+
+```text
+tdln mcp [--allow-send]
+```
+
+在标准输入和标准输出上运行 [Model Context Protocol](https://modelcontextprotocol.io) 服务器，供不能在 shell 里运行命令的 AI 代理使用。每个工具运行一条 `tdln` 命令，并返回它的 JSON 结果。
+
+| 工具 | 命令 | 作用 |
+|---|---|---|
+| `list_chats` | `chat ls` | 列出聊天和它们的 target。 |
+| `export_messages` | `chat export` | 返回一个聊天最新的消息。 |
+| `download` | `download` | 把文件下载到本地文件夹，或只预览。 |
+| `upload` | `upload` | 发送本地文件，或只预览。只在加了 `--allow-send` 时提供。 |
+| `forward` | `forward` | 转发消息，或只预览。只在加了 `--allow-send` 时提供。 |
+
+不加 `--allow-send` 时，服务器没有任何向 Telegram 发送内容的工具。[对脚本和 AI 代理的限制](security.md#对脚本和-ai-代理的限制)对每个工具都有效。工具失败时返回对应命令的 [JSON 错误](automation.md#处理错误)。
+
+服务器不接受其他选项。请在启动它的地方设置 `TDLN_NS`、`TDLN_PROXY` 等[环境变量](#环境变量)，并先在终端里用 `tdln login` 登录。[MCP 服务器](installation.md#mcp-服务器)说明了怎样把它加到助手里。
 
 ## tdln tui
 

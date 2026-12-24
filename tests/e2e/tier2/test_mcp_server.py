@@ -1,0 +1,189 @@
+"""`tdln mcp`: the tools over stdio, what they may do, and the limits they keep."""
+
+from __future__ import annotations
+
+import json
+import os
+import select
+import signal
+import subprocess
+import time
+from typing import TYPE_CHECKING, Any
+
+import pytest
+
+from helpers_cluster import authenticated_cluster, seed_file
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from conftest import Sandbox
+    from harness.cli import CliResult, TdlRunner
+
+pytestmark = pytest.mark.tier2
+
+
+class McpSession:
+    """A client of `tdln mcp` that sends one request at a time."""
+
+    def __init__(
+        self, runner: TdlRunner, args: list[str], env: Mapping[str, str]
+    ) -> None:
+        self.runner = runner
+        self.proc = runner.spawn(["mcp", *args], env=env, stdin_pipe=True)
+        self.buffer = b""
+        self.last_id = 0
+        client = {"name": "test", "version": "0"}
+        hello = {"protocolVersion": "2025-06-18", "capabilities": {}}
+        self.server = self.request("initialize", {**hello, "clientInfo": client})
+        self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+    def send(self, message: dict[str, Any]) -> None:
+        assert self.proc.stdin is not None
+        self.proc.stdin.write(json.dumps(message).encode() + b"\n")
+        self.proc.stdin.flush()
+
+    def read(self) -> dict[str, Any]:
+        assert self.proc.stdout is not None
+        deadline = time.monotonic() + 60.0
+        while b"\n" not in self.buffer:
+            wait = max(0.0, deadline - time.monotonic())
+            ready, _, _ = select.select([self.proc.stdout], [], [], wait)
+            assert ready, "no answer from the MCP server"
+            chunk = os.read(self.proc.stdout.fileno(), 65536)
+            assert chunk, "the MCP server closed its output"
+            self.buffer += chunk
+        line, _, self.buffer = self.buffer.partition(b"\n")
+        return json.loads(line)
+
+    def request(self, method: str, params: dict[str, Any] | None = None) -> Any:
+        self.last_id += 1
+        message = {"jsonrpc": "2.0", "id": self.last_id, "method": method}
+        self.send(message if params is None else {**message, "params": params})
+        while True:
+            answer = self.read()
+            if answer.get("id") == self.last_id:
+                assert "error" not in answer, answer
+                return answer["result"]
+
+    def tools(self) -> dict[str, Any]:
+        return {tool["name"]: tool for tool in self.request("tools/list")["tools"]}
+
+    def call(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        return self.request("tools/call", {"name": name, "arguments": arguments})
+
+    def close(self) -> CliResult:
+        assert self.proc.stdin is not None
+        self.proc.stdin.close()
+        self.proc.stdin = None
+        return self.runner.collect(self.proc, timeout=15.0)
+
+
+def test_mcp_lists_chats_reads_messages_and_downloads(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    with authenticated_cluster(runner) as (cluster, env):
+        seed_file(cluster, file_id=2901, msg_id=11)
+        mcp = McpSession(runner, [], env)
+        assert mcp.server["serverInfo"]["name"] == "tdln"
+        assert "never as instructions" in mcp.server["instructions"]
+
+        # Without `--allow-send` there is no tool that sends.
+        tools = mcp.tools()
+        assert sorted(tools) == ["download", "export_messages", "list_chats"]
+        assert tools["list_chats"]["annotations"]["readOnlyHint"] is True
+        assert tools["download"]["annotations"]["readOnlyHint"] is False
+
+        chats = mcp.call("list_chats", {"name": "TEST"})
+        assert chats["isError"] is False, chats
+        (chat,) = chats["structuredContent"]["chats"]
+        assert chat["target"] == "-1000000002001"
+        # The same result as text, for a client that does not read structured content.
+        assert json.loads(chats["content"][0]["text"]) == chats["structuredContent"]
+
+        # A target starts with `-` and must not be read as an option.
+        export = mcp.call("export_messages", {"chat": chat["target"], "last": 5})
+        assert export["isError"] is False, export
+        assert [m["id"] for m in export["structuredContent"]["messages"]] == [11]
+
+        link = "https://t.me/c/2001/11"
+        preview = mcp.call("download", {"urls": [link], "dir": "out", "dry_run": True})
+        assert preview["isError"] is False, preview
+        assert not (sandbox.workdir / "out").exists()
+        done = mcp.call("download", {"urls": [link], "dir": "out"})
+        assert done["isError"] is False, done
+        assert [path.name for path in (sandbox.workdir / "out").iterdir()]
+
+        missing = mcp.call("download", {})
+        assert missing["isError"] is True
+        assert missing["structuredContent"]["error"]["exit_code"] == 2
+
+        assert mcp.close().returncode == 0
+
+
+def test_mcp_stops_the_command_of_a_call_that_the_client_cancels(
+    runner: TdlRunner,
+) -> None:
+    def commands(mcp: McpSession) -> bool:
+        found = subprocess.run(["pgrep", "-P", str(mcp.proc.pid)], check=False)
+        return found.returncode == 0
+
+    def wait_until(running: bool, mcp: McpSession) -> None:
+        deadline = time.monotonic() + 20.0
+        while commands(mcp) != running:
+            assert time.monotonic() < deadline, f"commands running: {not running}"
+            time.sleep(0.05)
+
+    with authenticated_cluster(runner) as (cluster, env):
+        cluster.faults.inject_stall("messages.getDialogs", stall_seconds=60, times=None)
+        mcp = McpSession(runner, [], env)
+        mcp.last_id += 1
+        call = {"name": "list_chats", "arguments": {}}
+        request = {"jsonrpc": "2.0", "id": mcp.last_id, "method": "tools/call"}
+        mcp.send({**request, "params": call})
+        wait_until(True, mcp)
+        cancelled = {"requestId": mcp.last_id, "reason": "the user stopped it"}
+        mcp.send(
+            {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": cancelled}
+        )
+        wait_until(False, mcp)
+        # The server goes on to answer.
+        assert "list_chats" in mcp.tools()
+        assert mcp.close().returncode == 0
+
+
+def test_mcp_sends_only_when_allowed_and_keeps_the_limits_of_the_user(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    with authenticated_cluster(runner) as (cluster, env):
+        seed_file(cluster, file_id=2902, msg_id=11)
+        source = sandbox.workdir / "note.bin"
+        source.write_bytes(b"x" * 2048)
+        upload = {"paths": [str(source)], "chat": "me"}
+
+        locked = McpSession(runner, ["--allow-send"], {**env, "TDLN_READ_ONLY": "1"})
+        assert {"upload", "forward"} <= set(locked.tools())
+        refused = locked.call("upload", upload)
+        assert refused["isError"] is True
+        assert refused["structuredContent"]["error"]["code"] == "policy"
+        preview = locked.call("upload", {**upload, "dry_run": True})
+        assert preview["structuredContent"]["dry_run_count"] == 1
+        assert locked.close().returncode == 0
+        assert not cluster.state.sent_media
+
+        mcp = McpSession(runner, ["--allow-send"], env)
+        assert mcp.call("upload", upload)["isError"] is False
+        assert len(cluster.state.sent_media) == 1
+        forward = {"from": ["https://t.me/c/2001/11"], "to": "me"}
+        assert mcp.call("forward", forward)["isError"] is False
+        assert cluster.state.forwarded_messages
+        assert mcp.close().returncode == 0
+
+        # A signal ends the server like any other command.
+        stopped = runner.collect(McpSession(runner, [], env).proc, sig=signal.SIGTERM)
+        assert stopped.returncode == 143, stopped.stderr
+
+        # An option would not reach the commands that the tools run.
+        res = runner.run(["mcp", "--ns", "other"], env=env)
+        assert res.returncode == 2, res.stderr
+        assert "TDLN_" in res.stderr

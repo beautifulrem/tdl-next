@@ -38,6 +38,7 @@ pub(super) fn run(output: OutputConfig, path: &[String]) -> Result<(), CliError>
             "features": {
                 "tui": cfg!(feature = "tui"),
                 "serve": cfg!(feature = "serve"),
+                "mcp": cfg!(feature = "mcp"),
             },
             "exit_codes": exits.map(|exit| json!({
                 "exit_code": exit.as_u8(),
@@ -65,7 +66,7 @@ fn side_effects(cmd: &Command) -> &'static [&'static str] {
         "version" | "completion" | "doctor" | "capabilities" | "skill" | "ls" | "list" => {
             &["read_only"]
         }
-        "download" => &["download", "write_file"],
+        "download" | "mcp" => &["download", "write_file"],
         // A real upload can finish a previously confirmed --rm journal.
         "upload" => &["upload", "send", "delete"],
         "forward" => &["send", "download", "upload"], // clone fallback
@@ -102,6 +103,7 @@ fn effects_by_flag(cmd: &Command) -> Value {
         "login" => flags["logout-desktop"] = json!(side_effects(cmd)),
         "update" => flags["notify"] = json!(["write_state"]),
         "download" if cfg!(feature = "serve") => flags["serve"] = json!(["serve"]),
+        "mcp" => flags["allow-send"] = json!(["upload", "send"]),
         _ => {}
     }
     flags
