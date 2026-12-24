@@ -23,7 +23,7 @@ use std::path::Path;
 
 use sha2::{Digest as _, Sha256};
 use tdl_core::{LinkTarget, TransferId, parse_peer_url};
-use tdl_protocol::{MessageSummary, PeerIdKind, PeerRefData};
+use tdl_protocol::{MessageSummary, OriginRef, PeerIdKind, PeerRefData};
 
 use crate::CancelToken;
 use crate::engine::EngineHandle;
@@ -146,6 +146,25 @@ pub(crate) fn ensure_chat_allowed(
         "chat {} is not in TDLN_ALLOWED_CHATS",
         chat_target(peer.kind, peer.id)
     )))
+}
+
+/// Refuses a file that comes from a chat that `TDLN_ALLOWED_CHATS` does not name, or from
+/// a chat that is not known.
+pub(crate) fn ensure_origin_allowed(
+    engine: &EngineHandle,
+    origin: &OriginRef,
+) -> Result<(), EngineError> {
+    if engine.config().app.allowed_chats.is_none() {
+        return Ok(());
+    }
+    match origin {
+        OriginRef::Message { peer, .. }
+        | OriginRef::UserProfile { user: peer }
+        | OriginRef::ChatPhoto { chat: peer } => ensure_chat_allowed(engine, peer),
+        OriginRef::Unknown => Err(EngineError::Policy(
+            "the chat of this file is not known, so TDLN_ALLOWED_CHATS refuses it".to_string(),
+        )),
+    }
 }
 
 pub(crate) async fn resolve_peer_str(

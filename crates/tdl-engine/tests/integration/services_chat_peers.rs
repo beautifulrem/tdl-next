@@ -637,7 +637,7 @@ async fn allowed_chats_limit_dialogs_history_and_topics() {
         allowed_chats: Some(vec!["-1000000007601".into()]),
         ..AppConfig::default()
     };
-    let (_tmp, engine, _backend) = setup_engine(&cluster, app).await;
+    let (tmp, engine, _backend) = setup_engine(&cluster, app).await;
     let cancel = engine.cancel_token();
 
     let dialogs = engine.list_dialogs(&cancel).await.expect("dialogs");
@@ -658,4 +658,28 @@ async fn allowed_chats_limit_dialogs_history_and_topics() {
     );
     let topics = engine.list_forum_topics(&other, &cancel).await;
     assert!(matches!(topics, Err(EngineError::Policy(_))), "{topics:?}");
+
+    // A download that was stored before the limit was set is not resumed.
+    let file = cluster.seed_file(7603, vec![7; 4096]).await;
+    for origin in [
+        tdl_protocol::OriginRef::Message {
+            peer: other,
+            message_id: 1,
+        },
+        tdl_protocol::OriginRef::Unknown,
+    ] {
+        let mut request = crate::common::download_request_for_file(
+            Some(tdl_core::TransferId::new()),
+            tmp.path().to_path_buf(),
+            "stored.bin",
+            4096,
+            file.clone(),
+            true,
+            true,
+        );
+        request.media.origin = origin;
+        let resumed = engine.resume_download(request, cancel.clone()).await;
+        assert!(matches!(resumed, Err(EngineError::Policy(_))));
+    }
+    assert!(!tmp.path().join("stored.bin").exists());
 }
