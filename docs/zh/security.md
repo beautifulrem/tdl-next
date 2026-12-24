@@ -4,63 +4,106 @@
 
 > 本文译自英文版，如有出入以[英文版](../security.md)为准。
 
-本文说明 **tdl-next**（`tdln`）如何保护凭据、磁盘路径、本地 HTTP 流媒体、网络传输、备份和二进制更新。如需报告漏洞，请按照[安全策略](security-policy.md)操作。
+`tdln` 如何保护你的账号、文件和网络连接，以及哪些情况它无法保护。要报告漏洞，请按[安全策略](security-policy.md)操作。
 
-## 凭据隔离与机密存储
+- [防范哪些威胁](#防范哪些威胁)
+- [会话密钥](#会话密钥)
+- [写入磁盘的文件](#写入磁盘的文件)
+- [本地串流服务器](#本地串流服务器)
+- [网络](#网络)
+- [备份](#备份)
+- [更新与发布](#更新与发布)
+- [扩展](#扩展)
 
-代码：`crates/tdl-storage/src/secrets/`（`mod.rs`、`store.rs`、`vault.rs`、`snapshot.rs`）、`fs_sec.rs`、`schema.sql`。
+## 防范哪些威胁
 
-`split_session_snapshot` 在把会话元数据写入 `$TDLN_DATA_DIR/tdln.sqlite`（默认为 `~/.tdl-next/tdln.sqlite`）之前，会剥离 MTProto `auth_key` 材料和各类令牌。SQLite 表结构中没有任何存放密钥或 bearer 令牌的列。
+任何人拿到你的会话密钥，不需要密码就能使用你的 Telegram 账号。大部分设计都由此而来。
 
-机密信息存放在 `SecretStore` 中，使用以下两种后端之一：
-
-| 后端 | 选用规则 |
+| 威胁 | 保护措施 |
 |---|---|
-| **系统钥匙串**（`keyring`，服务名 `tdl-next`：macOS 钥匙串、Windows 凭据管理器、Linux Secret Service） | 首次登录前，`tdln` 会读取账号索引，再创建并删除一个随机命名的测试条目，条目中不含账号数据。 |
-| **加密保险库**（`~/.tdl-next/vault.enc`） | 钥匙串不可用或写入检查失败时自动启用，包括 Linux Secret Service 缺少默认密钥集合的情况。新账号也可以设置 `TDLN_DISABLE_KEYRING=1` 主动选用保险库。 |
+| 有人复制了数据库。 | 数据库中没有会话密钥。但其中有姓名、手机号、聊天和文件路径，所以不要分享它。 |
+| Telegram 上的文件名是 `../../.ssh/config` 之类的内容。 | 文件不会保存到下载文件夹之外。 |
+| 电脑上的其他程序或网站访问串流服务器。 | 每个请求都需要随机令牌。 |
+| 代理或 CDN 服务器篡改数据。 | `tdln` 与 Telegram 之间的通信是加密的，`https://` 代理的证书会经过验证，CDN 数据块会与校验和核对。 |
+| 更新文件损坏或被替换。 | 校验和能发现损坏。要防范被篡改的发布或镜像，请核对[构建来源](#更新与发布)。 |
 
-如果数据目录中的账号全部使用保险库，即使钥匙串恢复可用，新登录的账号也会沿用保险库。
+如果某个程序以你的用户身份运行并拥有完整权限，或者有人拿到了未加密的备份，`tdln` 无法保护你。
 
-同一目录的账号可以使用不同的存储后端。账号列表显示可读取的会话，TUI 切换账号时按目标账号的绑定选择后端。备份在同一把锁下读取两种后端。若绑定的凭据缺失、无法读取或所属目录、用户不匹配，备份会停止。迁移会话时，请使用原来的凭据存储，或通过 `tdln recover` 恢复备份。只恢复了资料的账号会保持未登录状态，即使其他存储中仍有同名旧会话。
+## 会话密钥
 
-### 加密保险库（`vault.enc`）
+*代码：`crates/tdl-storage/src/secrets/`*
 
-- **加密算法**：带认证的 `ChaCha20-Poly1305`，原子写入由 `vault.lock` 协调。
-- **密钥派生**：设置了 `TDLN_VAULT_PASSPHRASE` 时用 `Argon2id`（`m = 19456 KiB`、`t = 2`、`p = 1`）派生，否则用 `HKDF-SHA256` 从权限为 `0600` 的本地 `vault.key` 文件派生。
-- **文件系统与内存卫生**：目录以 `0700` 创建，机密文件以 `0600` 创建；符号链接以及组或其他用户可访问的文件（`mode & 0o077 != 0`）会在 I/O 之前被拒绝。解密后的密钥、口令和 TUI 认证输入都保存在 `zeroize` 缓冲区中，其 `Debug` 格式化经过自定义，只输出 `[REDACTED]`。
+会话密钥和串流令牌从不写入数据库 `tdln.sqlite`，而是保存在以下两处之一：
 
-## 受约束的文件系统写入（`SafePath`）
+| 位置 | 使用条件 |
+|---|---|
+| **系统钥匙串：** macOS 钥匙串、Windows 凭据管理器或 Linux Secret Service | 首次登录前能成功写入一个测试条目。条目名称随机，不含账号数据，写入后立即删除。在钥匙串中查找服务名 `tdl-next` 可以找到相关条目。 |
+| **加密文件：** 数据目录中的 `vault.enc` | 没有钥匙串，钥匙串没有通过测试，或设置了 `TDLN_DISABLE_KEYRING=1`。 |
 
-代码：`crates/tdl-core/src/path.rs`、`crates/tdl-core/src/text.rs`、`crates/tdl-engine/src/disk/mod.rs`、`crates/tdl-engine/src/scheduler/`。
+如果数据目录中的所有账号都使用加密文件，新账号也会使用它，即使钥匙串后来恢复正常。
 
-所有输出路径（包括渲染后的 `--template` 路径和暂存用的 `.part` 文件）都要经过 `SafePath::resolve_contained(base_dir, relative_path)`：
+同一目录中的账号可以使用不同的位置，每个账号始终留在创建时的位置。如果某个账号的凭据缺失，或者属于其他目录或用户，`tdln` 会报错，不会退回到更旧的会话。要移动账号，请使用[备份](guide.md#备份账号或换到另一台电脑)。
 
-1. 规范化 `base_dir`，并确认解析后的每一段路径都严格位于 `base_dir` 之内。
-2. 拒绝 `..`、绝对路径、Windows 盘符/UNC 前缀、NUL/控制字节、Unicode 双向覆盖/隔离字符（`U+061C`、`U+200E`、`U+200F`、`U+202A`–`U+202E`、`U+2066`–`U+2069`）、Windows 保留设备名（`CON`、`PRN`、`AUX`、`NUL`、`COM1`–`COM9`、`LPT1`–`LPT9`），以及末尾的点或空格。
-3. 拒绝 `base_dir` 下任何位置的符号链接（包括悬空符号链接），并检查每个新建的父目录是否被替换成符号链接。
+### 加密文件
 
-新下载在目标目录下使用 `.tdln.<32 位十六进制任务 ID>.part`，旧任务仍可从 `<filename>.part` 续传。新暂存文件以独占方式创建。下载时检查批次内的重复路径，刷新过期的文件引用时核对媒体 ID。原子重命名前，写入器会同步文件，重新检查路径、文件身份和长度。
+- 内容用 ChaCha20-Poly1305 加密并验证完整性。
+- 设置了 `TDLN_VAULT_PASSPHRASE` 时，密钥由 Argon2id 生成（19 MiB 内存、2 次迭代、1 个通道）。
+- 没有口令时，密钥由同一目录中的随机文件 `vault.key` 通过 HKDF-SHA256 生成。如果只泄露了 `vault.enc`，这能保护你；如果整个目录被复制，就无法保护。在服务器上，请在首次登录前[设置口令](guide.md#保护加密文件)。
 
-## 本地 HTTP Range 服务（`tdln dl --serve`）
+### 文件和内存
 
-代码：`crates/tdl-serve/`（`server.rs`、`stream.rs`、`idle_io.rs`、`auth.rs`、`range.rs`、`headers.rs`、`cache.rs`）。
+在 Unix 上，目录的权限是 `0700`，密钥文件是 `0600`。如果密钥文件是符号链接，或其他用户可以访问，`tdln` 会拒绝使用。密钥、口令和登录时的输入在用完后，`tdln` 会从内存中清除自己的副本，但第三方库、命令行参数和环境变量中的副本可能还在。它们在调试输出中显示为 `[REDACTED]`。
 
-- **仅限回环地址**：CLI 只绑定 `127.0.0.1:<port>`。
-- **常量时间 Bearer 认证**：每个请求都必须携带 `Authorization: Bearer <token>`（256 位随机令牌，保存在 `SecretStore` 中）。路由之前，先以常量时间（`subtle`）比较所提供令牌与预期令牌的 SHA-256 摘要。
-- **白名单与方法限制**：只接受 `GET` 和 `HEAD`，并且只提供启动时从 `-u` / `-f` 解析出的 `(dialog_id, message_id)` 组合。
-- **请求头与 Range 加固**：校验 RFC 9110 MIME token（不合法时回退为 `application/octet-stream`）；`Content-Disposition` 文件名限制在 255 字节以内，按 RFC 5987 编码并剔除双向字符和 CRLF；输出 `X-Content-Type-Options: nosniff`；通过 singleflight watch 合并冷缓存下的块请求；多 Range 请求的总字节数上限为 `max(2 × 文件大小, 16 MiB)`。默认每次最多请求 16 个 Range，`16 MiB` 总缓存、最多 `128` 个连接，请求头 `10 s` / 分块 `30 s` / 空闲 `60 s` 超时。
+## 写入磁盘的文件
 
-## 网络、代理与 CDN 校验
+*代码：`crates/tdl-core/src/path.rs`、`crates/tdl-engine/src/disk/`*
 
-代码：`crates/tdl-protocol/src/proxy/`、`crates/tdl-protocol/src/cdn/`、`crates/tdl-protocol/src/ntp.rs`。
+Telegram 上的文件名来自陌生人。默认模板会先替换不安全的字符和名称，之后每个路径还要与下载文件夹核对，以下内容会被拒绝：
 
-- **代理**：`https://` `CONNECT` 代理通过 `tokio-rustls`（`ring` + `rustls-native-certs`，可另用 `TDLN_PROXY_CA` / `TDLN_PROXY_CA_PEM` 追加）校验证书和 SAN；根证书库为空或 `tls_verify = false` 时直接失败（fail closed）。`LoopbackSocksBridge` 每个实例都要求随机生成的 128 位凭据，并在 drop 时中止仍在运行的隧道任务。
-- **Telegram CDN**：CDN 边缘节点被视为不可信。客户端对照 `help.getCdnConfig` 校验 RSA 密钥指纹，不向 CDN 数据中心发送任何用户 RPC，解密 AES-256-CTR，并在返回明文之前用源数据中心的 SHA-256 `FileHash` 摘要逐块校验（不匹配时回退到 `upload.getFile`）。
-- **SNTP**：使用随机的 64 位发送 nonce，拒绝未同步（`LI == 3`）、Kiss-o'-Death（`stratum == 0`）或 nonce 不匹配的响应。
+- `..`、绝对路径，以及 Windows 盘符或网络路径；
+- 下载文件夹中的符号链接，包括失效的链接；
+- 控制字符，以及能改变文字方向、伪装扩展名的 Unicode 字符；
+- Windows 保留名称（例如 `CON` 或 `LPT1`）、含有 Windows 禁用字符的名称、以点或空格结尾的名称，以及过长的名称。
 
-## 备份、扩展、更新与供应链
+新建的文件夹会再检查一次，以防被人换成链接。
 
-- **备份（`crates/tdl-storage/src/backup/mod.rs`）**：`.backup.tdln` 归档和 `Argon2id` + `ChaCha20-Poly1305` 加密的 `.backup.tdln.enc` 归档都以 `0600` 权限写入；`tdln recover` 将解压后的大小限制在 64 MiB 以内，SQLite 导入失败时会回滚 `SecretStore` 的写入。
-- **禁用旧版扩展**：`tdln ext install`、`upgrade` 和外部二进制执行均被禁用，未签名的二进制因此无法经由 `/tmp` 拿到会话机密。
-- **经过校验的更新（`crates/tdl-engine/src/services/update/`）**：`tdln update` 和 `scripts/install.{sh,ps1}` 在解压前对照 `tdln_checksums.txt` 校验归档的 SHA-256 摘要。Rust 自更新器还拒绝归档中的符号链接、硬链接和路径穿越，设置 30 s 读取超时，重定向最多 10 跳，阻止 HTTPS 降级，并在使用默认更新端点时阻止重定向到环回地址或私有主机。仅通过 HTTPS 向 `api.github.com` 发送 `GITHUB_TOKEN`。
-- **供应链**：工作区 lint 禁止 `unsafe`；`cargo-deny`（`deny.toml`，`all-features = true`）要求许可证与 `AGPL-3.0` 兼容、执行 RustSec 安全公告检查、禁用 `openssl-sys`，并只允许来自 crates.io 的源；GitHub Releases 附带 SLSA 来源证明（`actions/attest-build-provenance`）和基于 OIDC 的 npm 来源证明。
+下载内容先写入隐藏文件 `.tdln.<task-id>.part`。新的下载不会使用已经存在的文件，续传则接着写自己的文件。数据全部到齐后，`tdln` 把文件同步到磁盘，检查路径、文件本身和长度，再改为最终名称。未完成的数据不会以最终名称出现。在 FAT 和 exFAT 磁盘上，可能会短暂出现一个占用该名称的空文件。
+
+## 本地串流服务器
+
+*代码：`crates/tdl-serve/`*
+
+`tdln dl --serve` 只为一台电脑上的一个用户设计：
+
+- 只监听 `127.0.0.1`。
+- 每个请求都需要请求头 `Authorization: Bearer <token>`。令牌是 256 位随机数，与会话密钥保存在一起，并以固定时间比较。
+- 只提供你指定的消息，只接受 `GET` 和 `HEAD`。
+- 来自 Telegram 的 MIME 类型和文件名在写入响应头之前会经过检查，响应中带有 `X-Content-Type-Options: nosniff`。
+- 有限制防止客户端耗尽内存或带宽：最多 128 个连接，每个请求最多 16 个范围，缓存 16 MiB，一个请求中所有范围的总量不超过文件大小的两倍（不足 16 MiB 时按 16 MiB 计算）。10 秒内没有收到完整的请求头，或 60 秒没有活动，连接就会关闭。30 秒内没有从 Telegram 取到的分块视为失败。
+
+## 网络
+
+*代码：`crates/tdl-protocol/src/`*
+
+- **代理。** 使用 `https://` 代理时，始终验证证书和主机名。可以用 `TDLN_PROXY_CA` 添加证书颁发机构，但不能关闭验证。通往代理的内部桥接只监听 `127.0.0.1`，并使用随机凭据。
+- **Telegram CDN。** Telegram 通过 CDN 服务器提供一些热门文件，`tdln` 不信任这些服务器。它会验证服务器的密钥，并用来自 Telegram 自有服务器的 SHA-256 摘要核对每个数据块。如果不一致，这一部分就直接从 Telegram 下载。CDN 服务器会收到文件的令牌、API ID 和基本的应用信息，但不会收到账号数据。
+- **时间服务器。** 只有与请求中的随机值对应、并且服务器声明时钟已同步时，才采用 SNTP 应答。
+
+## 备份
+
+*代码：`crates/tdl-storage/src/backup/`*
+
+备份包含所有账号的会话密钥。设置口令后，备份用 ChaCha20-Poly1305 加密，密钥由 Argon2id 生成。**没有口令时，备份不加密**，任何人拿到文件都能使用你的账号。在 Unix 上，文件权限是 `0600`。
+
+`tdln recover` 限制解压后的大小不超过 64 MiB。如果导入失败，会恢复原来的凭据。
+
+## 更新与发布
+
+- 安装脚本和 `tdln update` 在解压前，会用 `tdln_checksums.txt` 核对每个压缩包。校验和与压缩包来自同一个发布或镜像，所以只能发现损坏，不能发现来源被篡改。
+- `tdln update` 会拒绝含有链接或越界路径的压缩包。它不会接受从 HTTPS 到 HTTP 的重定向；使用默认服务器时，也不会接受到 `localhost` 或私有 IP 地址的重定向。`GITHUB_TOKEN` 只通过 HTTPS 发送给 `api.github.com`。
+- 发布的压缩包附带签名的构建来源证明。脚本和 `tdln update` 不会检查它，但你可以[自行核对](installation.md#发布压缩包)。npm 包同样附带来源证明，而且不使用长期保存的 npm 令牌。
+- Rust 代码禁止 `unsafe`。CI 会检查 `tdln` 每个依赖的已知漏洞、许可证和来源，并禁止使用 OpenSSL。
+
+## 扩展
+
+Go 版 `tdl` 可以运行扩展，也就是通过临时文件得到会话的未签名程序。`tdln` 禁止运行它们，`tdln extension` 只能列出和删除旧的扩展。

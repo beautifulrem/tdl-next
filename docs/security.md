@@ -2,63 +2,106 @@
 
 **English** · [简体中文](zh/security.md)
 
-How **tdl-next** (`tdln`) protects credentials, disk paths, local HTTP streaming, network transport, backups, and binary updates. To report a vulnerability, follow [SECURITY.md](../SECURITY.md).
+How `tdln` protects your account, your files, and its connections, and what it cannot protect. To report a vulnerability, follow the [security policy](../SECURITY.md).
 
-## Credential isolation & secret storage
+- [What it protects against](#what-it-protects-against)
+- [Session keys](#session-keys)
+- [Files written to disk](#files-written-to-disk)
+- [Local streaming server](#local-streaming-server)
+- [Network](#network)
+- [Backups](#backups)
+- [Updates and releases](#updates-and-releases)
+- [Extensions](#extensions)
 
-Code: `crates/tdl-storage/src/secrets/` (`mod.rs`, `store.rs`, `vault.rs`, `snapshot.rs`), `fs_sec.rs`, `schema.sql`.
+## What it protects against
 
-`split_session_snapshot` strips MTProto `auth_key` material and tokens before writing session metadata to `$TDLN_DATA_DIR/tdln.sqlite` (default `~/.tdl-next/tdln.sqlite`). The SQLite schema contains no columns for keys or bearer tokens.
+Whoever has your session key can use your Telegram account without a password. Most of the design follows from that.
 
-Secrets are stored in `SecretStore` using one of two backends:
-
-| Backend | Selection rule |
+| Threat | Protection |
 |---|---|
-| **OS keychain** (`keyring`, service `tdl-next`: macOS Keychain, Windows Credential Manager, Linux Secret Service) | Before the first login, `tdln` reads the account index, then creates and deletes a randomly named test item containing no account data. |
-| **Encrypted vault** (`~/.tdl-next/vault.enc`) | Used when the keychain is unavailable or fails the write check, including Linux systems without a default Secret Service collection. Set `TDLN_DISABLE_KEYRING=1` to select it explicitly for a new account. |
+| Someone copies the database. | It contains no session keys. It does contain names, phone numbers, chats, and file paths, so do not share it. |
+| A file on Telegram has a name such as `../../.ssh/config`. | Files cannot leave the download folder. |
+| Another program or website on your computer calls the streaming server. | Every request needs a random token. |
+| A proxy or CDN server changes data. | Telegram traffic is encrypted between `tdln` and Telegram, the certificates of `https://` proxies are verified, and CDN blocks are compared with checksums. |
+| An update is damaged or replaced. | Checksums find damage. Against a manipulated release or mirror, check the [build provenance](#updates-and-releases). |
 
-If all accounts in a data directory use the vault, new logins use it too, even when the keychain becomes available again.
+`tdln` cannot protect you from a program that runs under your own user account with full access, or from anyone who has an unencrypted backup.
 
-Accounts in one directory may use different backends. The account list includes readable sessions. Switching accounts in the TUI selects the target account’s backend. Backups read both stores under one lock and stop if a bound credential is missing, unavailable, or belongs to a different directory or user. Use the original store or restore a backup with `tdln recover` when moving a session. A profile restored without credentials stays signed out even if another store contains an older session under the same name.
+## Session keys
 
-### Encrypted vault (`vault.enc`)
+*Code: `crates/tdl-storage/src/secrets/`*
 
-- **Cipher:** Authenticated `ChaCha20-Poly1305` with atomic writes coordinated via `vault.lock`.
-- **Key derivation:** Derived via `Argon2id` (`m = 19456 KiB`, `t = 2`, `p = 1`) when `TDLN_VAULT_PASSPHRASE` is set, or `HKDF-SHA256` from a `0600` local `vault.key` file otherwise.
-- **Filesystem & memory hygiene:** Directories are created `0700` and secret files `0600`; symlinks and group/world-accessible files (`mode & 0o077 != 0`) are rejected before I/O. Decrypted keys, passphrases, and TUI auth inputs live in `zeroize` buffers with custom `[REDACTED]` `Debug` formatting.
+Session keys and streaming tokens never go into the database `tdln.sqlite`. They are kept in one of two places:
 
-## Contained filesystem writes (`SafePath`)
+| Place | Used when |
+|---|---|
+| **System keychain:** macOS Keychain, Windows Credential Manager, or Linux Secret Service | A test entry can be written before the first sign-in. The entry has a random name and no account data, and is deleted right away. Look for the service name `tdl-next` to find the entries. |
+| **Encrypted file:** `vault.enc` in the data directory | The keychain is missing or fails the test, or `TDLN_DISABLE_KEYRING=1` is set. |
 
-Code: `crates/tdl-core/src/path.rs`, `crates/tdl-core/src/text.rs`, `crates/tdl-engine/src/disk/mod.rs`, `crates/tdl-engine/src/scheduler/`.
+If every account in a data directory uses the file, new ones do too, even if the keychain works again later.
 
-Every output path — including rendered `--template` paths and staging `.part` files — passes through `SafePath::resolve_contained(base_dir, relative_path)`:
+Accounts in one directory can use different places, and each account stays where it was created. If the credentials of an account are missing, or belong to another directory or user, `tdln` reports an error and does not fall back to an older session. To move an account, use a [backup](guide.md#back-up-accounts-or-move-to-another-machine).
 
-1. Canonicalizes `base_dir` and verifies every resolved segment stays strictly inside `base_dir`.
-2. Rejects `..`, absolute paths, Windows drive/UNC prefixes, NUL/control bytes, Unicode bidirectional overrides/isolates (`U+061C`, `U+200E`, `U+200F`, `U+202A`–`U+202E`, `U+2066`–`U+2069`), reserved Windows device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`), and trailing dots or spaces.
-3. Rejects symlinks (including dangling symlinks) anywhere beneath `base_dir`, and checks each created parent directory against symlink swaps.
+### The encrypted file
 
-New downloads use `.tdln.<32-hex-digit-task-id>.part` in the destination directory. Older tasks can resume from `<filename>.part`. New staging files are created exclusively. Downloads check for duplicate paths within a batch and verify media IDs when refreshing expired file references. Before the atomic rename, the writer syncs the file and checks the path, file identity and length.
+- The content is encrypted and authenticated with ChaCha20-Poly1305.
+- With `TDLN_VAULT_PASSPHRASE`, the key comes from Argon2id (19 MiB of memory, 2 passes, 1 lane).
+- Without a passphrase, the key comes from the random file `vault.key` in the same directory, through HKDF-SHA256. This protects you if only `vault.enc` leaks, but not if someone copies the whole directory. On servers, [set a passphrase](guide.md#protect-the-encrypted-file) before the first sign-in.
 
-## Local HTTP Range server (`tdln dl --serve`)
+### In files and memory
 
-Code: `crates/tdl-serve/` (`server.rs`, `stream.rs`, `idle_io.rs`, `auth.rs`, `range.rs`, `headers.rs`, `cache.rs`).
+On Unix, directories are created with mode `0700` and secret files with `0600`. `tdln` refuses secret files that are symbolic links or that other users can access. `tdln` wipes its own copies of keys, passphrases, and sign-in input from memory after use, but copies in libraries, command-line arguments, and environment variables can remain. Debug output shows `[REDACTED]` in their place.
 
-- **Loopback only:** The CLI binds `127.0.0.1:<port>` exclusively.
-- **Constant-time Bearer auth:** Every request must present `Authorization: Bearer <token>` (256-bit random token stored in `SecretStore`). SHA-256 digests of the presented and expected tokens are compared in constant time (`subtle`) before routing.
-- **Allowlist & method gating:** Accepts only `GET` and `HEAD`, and serves only the `(dialog_id, message_id)` pairs resolved from `-u` / `-f` at startup.
-- **Header & Range hardening:** Validates RFC 9110 MIME tokens (falling back to `application/octet-stream`), caps `Content-Disposition` filenames to 255 bytes with RFC 5987 encoding and bidi/CRLF stripping, emits `X-Content-Type-Options: nosniff`, coalesces cold-cache block fetches via singleflight watches, and limits the sum of requested ranges to `max(2 × file size, 16 MiB)`. Defaults include 16 ranges per request, `16 MiB` total cache, `128` max connections, `10 s` header / `30 s` chunk / `60 s` idle timeouts.
+## Files written to disk
 
-## Network, proxy, and CDN verification
+*Code: `crates/tdl-core/src/path.rs`, `crates/tdl-engine/src/disk/`*
 
-Code: `crates/tdl-protocol/src/proxy/`, `crates/tdl-protocol/src/cdn/`, `crates/tdl-protocol/src/ntp.rs`.
+File names on Telegram come from strangers. The default template replaces unsafe characters and names first. Every resulting path is then checked against the download folder. `tdln` rejects:
 
-- **Proxies:** `https://` `CONNECT` proxies verify certificates and SANs via `tokio-rustls` (`ring` + `rustls-native-certs`, plus optional `TDLN_PROXY_CA` / `TDLN_PROXY_CA_PEM`), failing closed if the root store is empty or `tls_verify = false`. `LoopbackSocksBridge` requires random 128-bit credentials per instance and aborts active tunnel tasks on drop.
-- **Telegram CDN:** Treats CDN edges as untrusted — verifies RSA key fingerprints against `help.getCdnConfig`, sends zero user RPCs to CDN DCs, decrypts AES-256-CTR, and checks every block against origin-DC SHA-256 `FileHash` digests before returning plaintext (falling back to `upload.getFile` on mismatch).
-- **SNTP:** Uses random 64-bit transmit nonces and rejects unsynchronized (`LI == 3`), Kiss-o'-Death (`stratum == 0`), or nonce-mismatched replies.
+- `..`, absolute paths, and Windows drive or network paths;
+- symbolic links below the download folder, including broken ones;
+- control characters, and Unicode characters that change the text direction and can disguise an extension;
+- names that Windows reserves, such as `CON` or `LPT1`, names with characters that Windows forbids, names that end in a dot or space, and names that are too long.
 
-## Backups, extensions, updates, and supply chain
+New folders are checked again after they are created, in case someone replaced them with a link.
 
-- **Backups (`crates/tdl-storage/src/backup/mod.rs`):** `.backup.tdln` and `Argon2id` + `ChaCha20-Poly1305` `.backup.tdln.enc` archives are written `0600`; `tdln recover` enforces a 64 MiB decompressed cap and rolls back `SecretStore` writes if SQLite import fails.
-- **Legacy extensions blocked:** `tdln ext install`, `upgrade`, and external binary execution are blocked so unsigned binaries never receive session secrets via `/tmp`.
-- **Verified updates (`crates/tdl-engine/src/services/update/`):** `tdln update` and `scripts/install.{sh,ps1}` verify archive SHA-256 digests against `tdln_checksums.txt` before extraction. The Rust self-updater also rejects archive symlinks, hard links, and path traversal, uses a 30 s read timeout, caps redirects at 10, blocks HTTPS downgrades and (with the default update endpoint) redirects to loopback or private hosts, and sends `GITHUB_TOKEN` only over HTTPS to `api.github.com`.
-- **Supply chain:** Workspace lints forbid `unsafe`; `cargo-deny` (`deny.toml`, `all-features = true`) enforces `AGPL-3.0`-compatible licenses, RustSec advisory checks, `openssl-sys` bans, and crates.io-only sources; GitHub Releases include SLSA provenance attestations (`actions/attest-build-provenance`) and OIDC npm provenance.
+Downloads are written to a hidden file, `.tdln.<task-id>.part`. A new download refuses to use a file that already exists, and a resumed one continues its own. When all data is there, `tdln` syncs the file, checks the path, the file's identity, and its length, and then renames it. Half-finished data never appears under the final name. On FAT and exFAT disks, an empty file can hold the name for a moment.
+
+## Local streaming server
+
+*Code: `crates/tdl-serve/`*
+
+`tdln dl --serve` is built for one user on one computer:
+
+- It listens only on `127.0.0.1`.
+- Every request needs the header `Authorization: Bearer <token>`. The token has 256 random bits, is stored with the session keys, and is compared in constant time.
+- It serves only the messages that you named, and accepts only `GET` and `HEAD`.
+- MIME types and file names from Telegram are checked before they go into headers, and responses carry `X-Content-Type-Options: nosniff`.
+- Limits stop a client from using up memory or bandwidth: 128 connections, 16 ranges per request, a 16 MiB cache, and at most twice the file size (or 16 MiB, if that is more) over all ranges of a request. A connection ends after 10 seconds without complete headers or 60 seconds without activity, and a chunk that does not arrive from Telegram within 30 seconds counts as failed.
+
+## Network
+
+*Code: `crates/tdl-protocol/src/`*
+
+- **Proxies.** For `https://` proxies, the certificate and host name are always verified. You can add a certificate authority with `TDLN_PROXY_CA`, but you cannot turn the check off. The internal bridge to a proxy listens on `127.0.0.1` with random credentials.
+- **Telegram CDN.** Telegram serves some popular files from CDN servers, which `tdln` treats as untrusted. It checks their key and compares every block with a SHA-256 digest from Telegram's own servers. If a block does not match, it downloads that part from Telegram directly. CDN servers receive the token of the file, the API ID, and basic app details, but no account data.
+- **Time servers.** SNTP answers count only if they match a random value in the request and the server says that its clock is synchronized.
+
+## Backups
+
+*Code: `crates/tdl-storage/src/backup/`*
+
+A backup contains the session keys of all accounts. With a passphrase, it is encrypted with ChaCha20-Poly1305 and a key from Argon2id. **Without one, it is not encrypted**, and anyone who has the file can use your accounts. On Unix, files are created with mode `0600`.
+
+`tdln recover` limits the unpacked size to 64 MiB, and restores the old credentials if the import fails.
+
+## Updates and releases
+
+- The install scripts and `tdln update` compare every archive with `tdln_checksums.txt` before they unpack it. The checksums come from the same release or mirror as the archive, so they find damage but not a manipulated source.
+- `tdln update` rejects archives with links or with paths that lead outside. It never follows a redirect from HTTPS to HTTP and, with the default server, none to `localhost` or to a private IP address. It sends `GITHUB_TOKEN` only to `api.github.com` over HTTPS.
+- Release archives have a signed build provenance. The scripts and `tdln update` do not check it, but you can [verify it yourself](installation.md#release-archive). npm packages are published with provenance too, without stored npm tokens.
+- The Rust code forbids `unsafe`. CI checks every dependency of `tdln` for known vulnerabilities, license, and source, and bans OpenSSL.
+
+## Extensions
+
+Go `tdl` could run extensions: unsigned programs that received the session through a temporary file. `tdln` blocks them. `tdln extension` can only list and remove old ones.
