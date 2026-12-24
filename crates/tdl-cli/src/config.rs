@@ -65,11 +65,17 @@ impl BootstrapPreset {
 /// `globals` already holds each flag or, when it is absent, its `TDLN_*` variable (clap
 /// reads both); the environment supplies only the variables that have no flag. `update`
 /// says the command is `tdln update`, the only one `TDLN_UPDATE_BASE_URL` redirects.
+/// Reads a variable. A value that is not Unicode is read with U+FFFD in place of the bytes
+/// and not taken for unset: a limit such as `TDLN_READ_ONLY` is then an error, not off.
+pub(crate) fn env_value(name: &str) -> Option<String> {
+    std::env::var_os(name).map(|value| value.to_string_lossy().into_owned())
+}
+
 pub(crate) async fn build_app_config(
     globals: &GlobalArgs,
     update: bool,
 ) -> Result<AppConfig, CliError> {
-    let get_env = |k: &str| std::env::var(k).ok();
+    let get_env = env_value;
     let mut app = build_app_config_with(globals, get_env)?;
     if should_detect_system_proxy(globals, get_env, update)?
         && let Some(found) = crate::system_proxy::detect_process_async().await

@@ -141,7 +141,7 @@ pub(crate) async fn dispatch(
 ) -> Result<CliExit, CliError> {
     let output = OutputConfig::detect(cli.global.json, cli.global.jsonl, cli.global.no_color);
     // Local-only commands never talk to Telegram or GitHub, so skip system proxy detection.
-    let local_app = || build_app_config_with(&cli.global, |k| std::env::var(k).ok());
+    let local_app = || build_app_config_with(&cli.global, crate::config::env_value);
 
     match cli.command {
         Commands::Version(args) => {

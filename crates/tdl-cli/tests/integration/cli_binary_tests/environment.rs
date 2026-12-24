@@ -50,6 +50,23 @@ fn unparsable_proxy_is_a_usage_error_from_the_flag_and_the_env() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn unreadable_read_only_value_is_an_error_and_not_taken_for_unset() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let out = tdln_with_data(tmp.path(), tmp.path())
+        .args(["account", "ls"])
+        .env("TDLN_NO_SYSTEM_PROXY", "1")
+        .env("TDLN_READ_ONLY", std::ffi::OsStr::from_bytes(&[0xff]))
+        .output()
+        .expect("run tdln account ls");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("TDLN_READ_ONLY"), "{stderr}");
+}
+
 #[test]
 fn storage_path_is_ignored_with_a_warning_and_the_database_stays_in_the_data_dir() {
     let tmp = tempfile::tempdir().expect("tempdir");
