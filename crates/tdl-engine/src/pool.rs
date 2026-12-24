@@ -526,7 +526,7 @@ mod tests {
         );
         let mut events = pool.bus().subscribe();
         let cancel = CancelToken::new();
-        let mut acquire = Box::pin(pool.acquire_media_lane_proto(2, None, &cancel));
+        let mut acquire = std::pin::pin!(pool.acquire_media_lane_proto(2, None, &cancel));
         assert!(poll_once(acquire.as_mut()).is_pending());
         pool.cooldowns().record_dc_flood(2, 60, false);
         pending.0.notify_one();
