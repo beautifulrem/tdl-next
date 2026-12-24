@@ -45,7 +45,7 @@ npm（需要 Node.js 22 或更新版本）：
 npm install -g tdl-next
 ```
 
-安装脚本会核对下载文件的校验和，不需要 root 或管理员权限。Cargo、Docker、预编译压缩包、镜像加速、Shell 补全和更新方法见[安装指南](docs/zh/installation.md)。
+安装脚本会核对下载文件的校验和，不需要 root 或管理员权限。Homebrew、Scoop、Cargo、Docker、预编译压缩包、镜像加速、Shell 补全和更新方法见[安装指南](docs/zh/installation.md)。
 
 ## 快速上手
 

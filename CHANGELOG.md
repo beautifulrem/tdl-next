@@ -18,6 +18,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `dl --chat CHAT` downloads all media of a chat without exporting it first. Add `--topic ID` for one forum topic, or for the comments on a channel post.
 - `dl --chat CHAT --incremental` remembers how far each chat was downloaded. The next run takes only new messages and retries what failed, even if you have moved or renamed the files.
 - `dl --incremental --watch SECONDS` keeps running and downloads new messages as they arrive.
+- `tdln` can be installed with Homebrew and Scoop. See the [installation guide](docs/installation.md#homebrew).
 - `tdln update` shows the right command for Scoop and winget installs.
 - `dl --video-quality 720p` downloads a smaller version of the videos that Telegram converted to several qualities.
 
