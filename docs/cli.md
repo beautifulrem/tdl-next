@@ -166,6 +166,7 @@ Finish or pause transfers in that namespace first, and stop `dl --serve`.
 
 ```text
 tdln dl (-u <URL> | -f <FILE>)... [OPTIONS]
+tdln dl -c <CHAT> [--topic <ID>] [OPTIONS]
 ```
 
 Options that take a list accept commas or repetition.
@@ -174,6 +175,8 @@ Options that take a list accept commas or repetition.
 |---|---|
 | `-u`, `--url <URL>` | Message links. |
 | `-f`, `--file <FILE>` | Message lists from `tdln chat export`, or JSON chat exports from Telegram Desktop. |
+| `-c`, `--chat <CHAT>` | All media of a [chat](guide.md#name-a-chat). Conflicts with `--url`, `--file`, and `--serve`. |
+| `--topic <ID>` | With `--chat`, only one forum topic, or the comments on the channel post with this ID. |
 | `-d`, `--dir <DIR>` | Target folder. Default: `downloads` in the current directory, or `TDLN_DOWNLOAD_DIR`. |
 
 **Choose files**

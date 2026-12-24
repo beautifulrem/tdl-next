@@ -2,12 +2,15 @@ use std::collections::{BTreeMap, HashSet};
 use std::io::BufReader;
 
 use tdl_core::{ExportStreamParser, LinkTarget, MessageSourceInput, parse_message_source};
-use tdl_protocol::{MessageSummary, PeerIdKind, PeerRefData, TakeoutSessionId};
+use tdl_protocol::{HistoryQuery, MessageSummary, PeerIdKind, PeerRefData, TakeoutSessionId};
 
 use crate::CancelToken;
 use crate::engine::EngineHandle;
 use crate::error::EngineError;
-use crate::services::{linked_discussion, peer_kind_tag, resolve_target, retry_rpc};
+use crate::services::history::{HistoryPages, thread_chat};
+use crate::services::{
+    linked_discussion, peer_kind_tag, resolve_peer_str, resolve_target, retry_rpc,
+};
 
 pub(super) const MESSAGE_BATCH_SIZE: usize = 100;
 
@@ -15,6 +18,16 @@ pub(super) const MESSAGE_BATCH_SIZE: usize = 100;
 pub(crate) struct DialogSourceSpec {
     pub(crate) peer: PeerRefData,
     pub(crate) items: Vec<(i32, bool)>,
+    /// Also take every media message found here.
+    pub(crate) history: Option<ChatHistory>,
+}
+
+/// A whole chat, or one of its threads. For comments on a channel post, `peer` is the channel
+/// while the messages belong to its discussion group.
+#[derive(Debug, Clone)]
+pub(crate) struct ChatHistory {
+    peer: PeerRefData,
+    thread: Option<i32>,
 }
 
 pub(crate) struct FetchedDialogGroups {
@@ -108,6 +121,7 @@ pub(crate) async fn collect_message_sources(
         let dialog = grouped.entry(key).or_insert_with(|| DialogSourceSpec {
             peer,
             items: Vec::new(),
+            history: None,
         });
         dialog.items.extend(ids.iter().map(|&id| (id, single)));
     };
@@ -133,7 +147,7 @@ pub(crate) async fn collect_message_sources(
             }
             MessageSourceInput::Peer(p) => {
                 return Err(EngineError::InvalidInput(format!(
-                    "bare peer '@{p}' without a message ID cannot be {bare_peer_verb} directly"
+                    "bare peer '@{p}' without a message ID cannot be {bare_peer_verb}"
                 )));
             }
         };
@@ -151,6 +165,48 @@ pub(crate) async fn collect_message_sources(
         return Err(err.clone());
     }
     Ok((grouped.into_values().collect(), failed_sources))
+}
+
+pub(crate) async fn resolve_chat_source(
+    engine: &EngineHandle,
+    chat: &str,
+    thread: Option<i32>,
+    cancel: &CancelToken,
+) -> Result<DialogSourceSpec, EngineError> {
+    let peer = resolve_peer_str(engine, chat, cancel).await?;
+    Ok(DialogSourceSpec {
+        peer: thread_chat(engine, &peer, thread, cancel).await?,
+        items: Vec::new(),
+        history: Some(ChatHistory { peer, thread }),
+    })
+}
+
+/// Lists the media messages of a chat or thread, newest first.
+async fn list_chat_media(
+    engine: &EngineHandle,
+    history: &ChatHistory,
+    takeout_id: Option<TakeoutSessionId>,
+    cancel: &CancelToken,
+) -> Result<Vec<MessageSummary>, EngineError> {
+    let mut pages = HistoryPages {
+        engine,
+        peer: &history.peer,
+        thread: history.thread,
+        query: HistoryQuery {
+            limit: 100,
+            takeout_id,
+            ..HistoryQuery::default()
+        },
+        cancel,
+    };
+    let mut found = Vec::new();
+    loop {
+        let page = pages.next().await?;
+        if page.is_empty() {
+            return Ok(found);
+        }
+        found.extend(page.into_iter().filter(|m| m.media.is_some()));
+    }
 }
 
 pub(crate) async fn fetch_dialog_message_groups(
@@ -228,6 +284,14 @@ pub(crate) async fn fetch_dialog_message_groups(
         if desc {
             groups.reverse();
         }
+    }
+
+    if let Some(history) = &spec.history {
+        let mut found = list_chat_media(engine, history, takeout_id, cancel).await?;
+        if !desc {
+            found.reverse();
+        }
+        groups.push(found);
     }
 
     Ok(FetchedDialogGroups {

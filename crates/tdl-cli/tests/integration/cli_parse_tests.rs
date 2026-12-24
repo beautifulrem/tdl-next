@@ -150,6 +150,8 @@ fn go_command_and_flag_aliases_parse() {
 fn mutually_exclusive_and_missing_required_flags_fail() {
     assert!(Cli::try_parse_from(["tdln", "dl", "-u", "u", "--continue", "--restart"]).is_err());
     assert!(Cli::try_parse_from(["tdln", "dl", "-u", "u", "-i", "mp4", "-e", "jpg"]).is_err());
+    assert!(Cli::try_parse_from(["tdln", "dl", "-c", "me", "-u", "u"]).is_err());
+    assert!(Cli::try_parse_from(["tdln", "dl", "-c", "me", "-f", "out.json"]).is_err());
     assert!(Cli::try_parse_from(["tdln", "up"]).is_err());
     assert!(Cli::try_parse_from(["tdln", "up", "-p", "a.bin", "--to", "x"]).is_err());
     assert!(Cli::try_parse_from(["tdln", "up", "-p", "a.bin", "--topic", "5"]).is_err());
@@ -485,6 +487,7 @@ fn optional_tui_and_serve_feature_gates_match_compiled_cli() {
         assert!(Cli::try_parse_from(["tdln", "dl", "-u", "u"]).is_ok());
 
         for bad in [
+            vec!["tdln", "dl", "-c", "me", "--serve"],
             vec!["tdln", "dl", "-u", "u", "--serve", "--group"],
             vec!["tdln", "dl", "-u", "u", "--serve", "--mime", "video/"],
             vec!["tdln", "dl", "-u", "u", "--serve", "-i", "mp4"],

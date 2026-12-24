@@ -48,7 +48,7 @@ tdln login -T code      # phone number + login code + optional 2FA password
 
 ## 3. Download (`dl`)
 
-Input is one or more message URLs (`-u`) or exported JSON files (`-f`); output goes to `-d` (default `./downloads`, env `TDLN_DOWNLOAD_DIR`). Incomplete `.part` downloads resume automatically unless `--restart` is passed.
+Input is one or more message URLs (`-u`) or exported JSON files (`-f`), or one whole chat (`-c`); output goes to `-d` (default `./downloads`, env `TDLN_DOWNLOAD_DIR`). Incomplete `.part` downloads resume automatically unless `--restart` is passed.
 
 ```sh
 # Single message or full media album (--group expands albums)
@@ -57,6 +57,10 @@ tdln dl -u https://t.me/telegram/458 -d ./downloads --group --json
 # Private channel post or channel comment thread (quote URLs containing ? or &)
 tdln dl -u "https://t.me/c/1234567890/42" -d ./downloads --json
 tdln dl -u "https://t.me/channel/100?comment=255" -d ./downloads --json
+
+# All media of a chat; --topic limits it to a forum topic or to the comments on a channel post
+tdln dl -c '@telegram' -d ./media --mime video/ --skip-same --json
+tdln dl -c '@channel' --topic 100 -d ./comments --skip-same --json
 
 # Filtered batch download with tuning flags (1-64 for -t, -l, --pool)
 tdln dl -f out.json -d ./media --mime video/ --max-size 524288000 --continue --skip-same -t 8 -l 4 --pool 8 --delay 500ms --json

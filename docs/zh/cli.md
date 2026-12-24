@@ -168,6 +168,7 @@ tdln logout [NAMESPACE]
 
 ```text
 tdln dl (-u <URL> | -f <FILE>)... [OPTIONS]
+tdln dl -c <CHAT> [--topic <ID>] [OPTIONS]
 ```
 
 接受列表的选项可以用逗号分隔，也可以重复使用。
@@ -176,6 +177,8 @@ tdln dl (-u <URL> | -f <FILE>)... [OPTIONS]
 |---|---|
 | `-u`、`--url <URL>` | 消息链接。 |
 | `-f`、`--file <FILE>` | `tdln chat export` 生成的消息列表，或 Telegram Desktop 导出的 JSON 聊天记录。 |
+| `-c`、`--chat <CHAT>` | 一个[聊天](guide.md#指定聊天)的全部媒体。与 `--url`、`--file` 和 `--serve` 冲突。 |
+| `--topic <ID>` | 与 `--chat` 一起使用，只下载一个论坛话题，或该 ID 的频道帖子下的评论。 |
 | `-d`、`--dir <DIR>` | 目标文件夹。默认是当前目录下的 `downloads`，或 `TDLN_DOWNLOAD_DIR`。 |
 
 **选择文件**

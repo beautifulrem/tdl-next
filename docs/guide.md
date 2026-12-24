@@ -106,7 +106,19 @@ Files go to `./downloads` unless you pass `-d` or set `TDLN_DOWNLOAD_DIR`. To ch
 
 ## Download from a chat's history
 
-Export a list of messages first, then download from the list:
+`--chat` downloads all media of a chat. Use the [filters](filtering-and-templates.md#filter-downloads) to choose files, and `--dry-run` to see the list first:
+
+```sh
+tdln dl -c @telegram -d ./media --include mp4,mkv --skip-same
+```
+
+Add `--topic` for one topic of a forum, or for the comments on a channel post:
+
+```sh
+tdln dl -c @channel --topic 100      # comments on https://t.me/channel/100
+```
+
+To download only a part of the history, export a list of messages first, then download from the list:
 
 ```sh
 tdln chat export -c @telegram -T last -i 500 -o telegram.json
