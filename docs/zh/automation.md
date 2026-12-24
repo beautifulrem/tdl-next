@@ -67,8 +67,15 @@ exit "$status"
 | `retryable` | 连接问题、限速和服务器临时错误时为 `true` |
 | `retry_after` | 需要等待的秒数（服务器给出时间时才有） |
 | `message` | 给人看的文字，不要用它来判断错误类型 |
+| `hint` | 部分无效的命令行会有：该怎么改，例如相近的选项、缺少的选项或可接受的值 |
 
 这个选项不影响 `stdout` 和退出码。错误之前可能还有其他输出，所以只读最后一行。
+
+错误记录不会重复 `tdln` 无法识别的参数，因为它可能是机密。`hint` 只包含 `tdln` 自己定义的名称：
+
+```json
+{"schema_version":1,"type":"error","category":"usage","code":"usage","exit_code":2,"retryable":false,"message":"Invalid arguments; see --help for usage","hint":"unknown argument; a similar one is --mime"}
+```
 
 `dl` 结果中 `failed` 列表的每一项也有 `code`、`retryable` 和 `retry_after` 字段。
 

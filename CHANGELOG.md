@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- With `--json-errors`, the error for an invalid command line can have a `hint`: a similar option, a missing one, the options that conflict, or the accepted values. It never repeats what you typed.
+
 ## [0.2.5] - 2026-12-24
 
 ### Highlights
