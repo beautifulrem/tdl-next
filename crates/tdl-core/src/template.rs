@@ -180,7 +180,8 @@ impl CompiledTemplate {
                     // through normal per-component validation.
                     if self.default_download && *field == TemplateField::FileName {
                         let name = clean_filename(&ctx.file_name);
-                        out.push_str(&shorten_filename(&name, 100, 255 - out.len()));
+                        let short = shorten_filename(&name, name.rfind('.'), 100, 255 - out.len());
+                        out.push_str(&short);
                     } else {
                         out.push_str(&transform.apply(field.resolve(ctx)));
                     }
@@ -363,16 +364,15 @@ fn prefix_len(s: &str, chars: usize, bytes: usize) -> usize {
         .min(s.floor_char_boundary(bytes))
 }
 
-/// Shortens a file name to both limits, cutting the stem so that the extension survives
-/// when it fits.
-fn shorten_filename(name: &str, chars: usize, bytes: usize) -> String {
+/// Shortens a file name to both limits, cutting the stem so that the extension from `dot`
+/// survives when it fits.
+fn shorten_filename(name: &str, dot: Option<usize>, chars: usize, bytes: usize) -> String {
     let end = prefix_len(name, chars, bytes);
     if end < name.len()
-        && let Some((stem, ext)) = name.rfind('.').map(|dot| name.split_at(dot))
+        && let Some((stem, ext)) = dot.map(|dot| name.split_at(dot))
     {
         let extension_chars = ext.chars().count();
-        // The last dot of a caption usually ends a sentence instead.
-        if extension_chars < chars && ext.len() < bytes && !ext.contains(char::is_whitespace) {
+        if extension_chars < chars && ext.len() < bytes {
             let keep = prefix_len(stem, chars - extension_chars, bytes - ext.len());
             if keep > 0 {
                 return format!("{}{ext}", &stem[..keep]);
@@ -443,7 +443,12 @@ pub fn tpl_filenamify(input: &str, max_length: Option<i64>) -> String {
     };
 
     // Step 7: truncate to max_len Unicode scalar values and <= 255 UTF-8 bytes
-    let mut res = shorten_filename(&clean_filename(input), max_len, 255);
+    let name = clean_filename(input);
+    // The last dot of a caption usually ends a sentence instead.
+    let dot = name
+        .rfind('.')
+        .filter(|&dot| !name[dot..].contains(char::is_whitespace));
+    let mut res = shorten_filename(&name, dot, max_len, 255);
 
     if is_windows_reserved_name(&res) {
         if res.chars().count() < max_len && res.len() < 255 {
