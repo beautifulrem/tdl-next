@@ -156,7 +156,13 @@ tdln dl -c @telegram -d ./media --include mp4,mkv --incremental
 - You can move, rename, or delete finished files. They are not downloaded again.
 - Each chat, topic, and set of filters has its own position. The folder is not part of it: to fill a new folder, add `--restart` once, which starts again from the first message.
 
-To run it on a schedule, use `cron`, `systemd`, or the Windows Task Scheduler. See [Automation](automation.md) for exit codes and JSON output.
+Add `--watch` to keep the command running and look for new messages, here every five minutes:
+
+```sh
+tdln dl -c @telegram -d ./media --include mp4,mkv --incremental --watch 300
+```
+
+It prints a result, or one JSON document with `--json`, only when it downloaded something or a file failed. After a network error it tries again at the next interval. Press `Ctrl+C` to stop. To run at fixed times instead, use `cron`, `systemd`, or the Windows Task Scheduler without `--watch`.
 
 ## Resume, skip, or overwrite
 

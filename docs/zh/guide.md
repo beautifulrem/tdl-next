@@ -158,7 +158,13 @@ tdln dl -c @telegram -d ./media --include mp4,mkv --incremental
 - 下载完成的文件可以移动、改名或删除，不会重新下载。
 - 每个聊天、话题和每组过滤选项都有各自的位置，但文件夹不影响位置。要下载到新的文件夹，请加一次 `--restart`，从第一条消息重新开始。
 
-需要定时运行时，可以使用 `cron`、`systemd` 或 Windows 任务计划程序。退出码和 JSON 输出见[自动化](automation.md)。
+加上 `--watch`，命令会一直运行并检查新消息。下面的例子每五分钟检查一次：
+
+```sh
+tdln dl -c @telegram -d ./media --include mp4,mkv --incremental --watch 300
+```
+
+只有下载了文件或有文件失败时才会输出结果，使用 `--json` 时每次输出一个 JSON 文档。遇到网络错误时，会在下一次检查时重试。按 `Ctrl+C` 停止。如果要在固定时间运行，请不加 `--watch`，改用 `cron`、`systemd` 或 Windows 任务计划程序。
 
 ## 续传、跳过或覆盖
 

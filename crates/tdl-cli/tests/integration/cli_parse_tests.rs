@@ -490,6 +490,7 @@ fn optional_tui_and_serve_feature_gates_match_compiled_cli() {
             vec!["tdln", "dl", "-c", "me", "--serve"],
             vec!["tdln", "dl", "-u", "u", "--serve", "--topic", "1"],
             vec!["tdln", "dl", "-u", "u", "--serve", "--incremental"],
+            vec!["tdln", "dl", "-u", "u", "--serve", "--watch", "5"],
             vec!["tdln", "dl", "-u", "u", "--serve", "--group"],
             vec!["tdln", "dl", "-u", "u", "--serve", "--mime", "video/"],
             vec!["tdln", "dl", "-u", "u", "--serve", "-i", "mp4"],

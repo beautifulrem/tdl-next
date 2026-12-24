@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+import signal
+import time
 from typing import TYPE_CHECKING
 
 import pytest
@@ -190,6 +192,35 @@ def test_f19_t2_skip_same_post_rewrite_ext_order(
         assert "upload.getFile" not in cluster.state.rpc_names, (
             "Expected --skip-same to skip already-downloaded post-rewrite .png without upload.getFile"
         )
+
+
+def test_watch_downloads_messages_published_while_it_runs(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    out = sandbox.workdir / "watched"
+    with authenticated_cluster(runner) as (cluster, env):
+        _, first = seed_file(cluster, file_id=9001, msg_id=11, file_name="a.bin")
+        args = ["dl", "-c", "2001", "-d", str(out), "--incremental", "--watch", "1"]
+        proc = runner.spawn([*args, "--jsonl"], env=env)
+
+        def wait_for_files(count: int) -> None:
+            deadline = time.monotonic() + 15
+            while len(non_part_files(out, recursive=False)) < count:
+                assert proc.poll() is None, "watch stopped early"
+                assert time.monotonic() < deadline, "no new file"
+                time.sleep(0.05)
+
+        try:
+            wait_for_files(1)
+            _, second = seed_file(
+                cluster, file_id=9002, msg_id=12, seed=1, file_name="b.bin"
+            )
+            wait_for_files(2)
+        finally:
+            result = runner.collect(proc, sig=signal.SIGINT)
+        result.assert_exit(130)
+        assert_file_hashes(non_part_files(out, recursive=False), [first, second])
+        assert result.jsonl()[0]["message_id"] == 11
 
 
 @pytest.mark.parametrize("nested_first", [True, False])
