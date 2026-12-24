@@ -300,7 +300,7 @@ Options of `chat export`:
 
 The file contains the chat `id` and `type` (`user`, `chat`, or `channel`) and, for each message, `id`, `type`, and `file`.
 
-`chat users` [exports the member list](guide.md#export-a-member-list) to `tdln-users.json`, unless `-o` names another file. `-o -` prints the list on `stdout`. If Telegram withholds a list, the result names it in `skipped_buckets`. `--raw` adds more details.
+`chat users` [exports the member list](guide.md#export-a-member-list) to `tdln-users.json`, unless `-o` names another file. `-o -` prints the list on `stdout`. If Telegram withholds a list, the result names it in `skipped_buckets`. With `-o -`, a warning on `stderr` names it. `--raw` adds more details.
 
 Both exports replace an existing file only when the new one is complete.
 
