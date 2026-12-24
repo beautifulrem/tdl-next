@@ -344,6 +344,14 @@ pub enum ChatCommands {
 
 #[derive(Debug, Args)]
 pub struct ChatLsArgs {
+    /// List only chats whose name or username contains this text, ignoring case
+    #[arg(long = "name", value_name = "TEXT")]
+    pub name: Option<String>,
+
+    /// List at most this many chats
+    #[arg(long = "max", value_name = "N")]
+    pub max: Option<std::num::NonZeroUsize>,
+
     #[command(flatten)]
     pub format: TableOutputArgs,
 }

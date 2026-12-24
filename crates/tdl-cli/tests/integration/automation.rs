@@ -549,7 +549,7 @@ const V1_COMMANDS: &[(&str, &str, &str)] = &[
         "from* to= topic= edit= mode= silent dry_run single desc drop_author drop_captions progress_jsonl",
     ),
     ("chat", "", ""),
-    ("chat ls", "", "output:o="),
+    ("chat ls", "", "name= max= output:o="),
     (
         "chat export",
         "",

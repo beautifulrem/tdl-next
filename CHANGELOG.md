@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- `chat ls --name TEXT` lists only the chats whose name or username contains the text, and `--max N` lists the first N. A script or an agent that looks for one chat no longer has to read the whole list.
 - With `--json-errors`, the error for an invalid command line can have a `hint`: a similar option, a missing one, the options that conflict, or the accepted values. It never repeats what you typed.
 
 ### Changed
