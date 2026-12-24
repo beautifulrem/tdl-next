@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Security
+
+- `up` refuses files in the data directory of `tdln`. Before, a path there could send `vault.enc`, `vault.key`, or the database to a chat, also as part of a folder.
+
 ## [0.2.5] - 2026-12-24
 
 ### Highlights

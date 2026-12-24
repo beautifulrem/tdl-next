@@ -379,6 +379,42 @@ def test_f20_t2_conflicting_flags_rejected(runner: TdlRunner, sandbox: Sandbox) 
         assert not cluster.state.sent_media
 
 
+def test_f20_t2_data_directory_is_never_an_upload_source(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    """Neither a preview nor an upload accepts the vault, its key, or the database."""
+    data_dir = sandbox.home / ".tdl-next"
+    with authenticated_cluster(runner) as (cluster, env):
+        for name in ("vault.key", "vault.enc", "tdln.sqlite"):
+            assert (data_dir / name).is_file()
+        for source, extra in (
+            (data_dir / "vault.key", []),
+            (data_dir / "vault.enc", ["--dry-run"]),
+            (data_dir / "tdln.sqlite", []),
+        ):
+            res = runner.run(
+                [
+                    "up",
+                    "-p",
+                    str(source),
+                    "-c",
+                    "me",
+                    *extra,
+                    "--json",
+                    "--json-errors",
+                ],
+                env=env,
+            )
+            error = json.loads(res.stderr.splitlines()[-1])
+            assert (res.returncode, error["code"]) == (5, "unsafe_path"), res.stderr
+            assert not res.stdout
+        # A folder fails as a whole, whichever of its files is rejected first.
+        for folder in (data_dir, sandbox.home):
+            res = runner.run(["up", "-p", str(folder), "-c", "me", "--json"], env=env)
+            assert res.returncode != 0 and not res.stdout, res.stderr
+        assert not cluster.state.sent_media
+
+
 def test_f20_t2_invalid_thumb_missing_path_and_zero_byte_file(
     runner: TdlRunner, sandbox: Sandbox
 ) -> None:

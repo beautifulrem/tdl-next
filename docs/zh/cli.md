@@ -246,6 +246,7 @@ tdln up -p <PATH>... [OPTIONS]
 | `--expect-plan <FILE>` | 只有新的预览与这份[保存的计划](automation.md#只执行审阅过的计划)一致时才执行。与 `--dry-run` 冲突。 |
 | `--progress-jsonl` | 在 `stderr` 输出[进度事件](automation.md#跟踪实时进度)。与 `--dry-run` 冲突。 |
 
+- `tdln` [数据目录](guide.md#tdln-的数据存放位置)中的文件永远不会被上传。路径中包含这类文件时，命令以退出码 `5` 失败。
 - 文件和 `--size` 都没有变化时，未完成的上传会继续。
 - 音频会附带时长。如果无法确定时长，则以文件形式发送。
 - MP4 视频只有在索引（`moov`）位于媒体数据之前时，才能边下边播。

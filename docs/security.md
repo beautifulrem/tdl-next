@@ -21,6 +21,7 @@ Whoever has your session key can use your Telegram account without a password. M
 |---|---|
 | Someone copies the database. | It contains no session keys. It does contain names, phone numbers, chats, and file paths, so do not share it. |
 | A file on Telegram has a name such as `../../.ssh/config`. | Files cannot leave the download folder. |
+| A script or an AI agent is told to upload your session files. | `tdln up` refuses every file in its [data directory](guide.md#where-tdln-keeps-its-data). A copy of these files in another place is not protected. |
 | Another program or website on your computer calls the streaming server. | Every request needs a random token. |
 | A proxy or CDN server changes data. | Telegram traffic is encrypted between `tdln` and Telegram, the certificates of `https://` proxies are verified, and CDN blocks are compared with checksums. |
 | An update is damaged or replaced. | Checksums find damage. Against a manipulated release or mirror, check the [build provenance](#updates-and-releases). |
