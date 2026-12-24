@@ -1,0 +1,9 @@
+{
+  "name": "tdl-next",
+  "description": "Teaches Claude to move files to and from Telegram with the tdln command-line tool: download, upload, forward and export.",
+  "author": { "name": "beautifulrem" },
+  "homepage": "https://github.com/beautifulrem/tdl-next/blob/main/docs/installation.md#ai-agent-skill",
+  "repository": "https://github.com/beautifulrem/tdl-next",
+  "license": "AGPL-3.0-only",
+  "keywords": ["telegram", "download", "upload", "cli"]
+}

@@ -603,3 +603,19 @@ fn skill_command_prints_the_guide_without_a_data_directory() {
     assert_eq!(String::from_utf8(out.stdout).expect("utf8"), guide());
     assert!(!data.exists());
 }
+
+#[test]
+fn claude_code_plugin_installs_the_skill_of_this_repository() {
+    let read = |name: &str| -> serde_json::Value {
+        let path = repo_root().join(".claude-plugin").join(name);
+        serde_json::from_str(&std::fs::read_to_string(path).expect("read manifest")).expect("JSON")
+    };
+    let plugin = read("plugin.json");
+    let entry = &read("marketplace.json")["plugins"][0];
+    // Claude Code looks for `skills/` in the folder that `source` names.
+    assert_eq!(entry["source"], "./");
+    assert_eq!(entry["name"], plugin["name"]);
+    assert!(skill_path().is_file());
+    // A version would keep users on the skill of that release until the field changes.
+    assert!(plugin.get("version").is_none());
+}

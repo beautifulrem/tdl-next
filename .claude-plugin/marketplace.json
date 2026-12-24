@@ -1,0 +1,6 @@
+{
+  "name": "tdl-next",
+  "owner": { "name": "beautifulrem" },
+  "description": "The agent skill for tdln, the Telegram transfer tool.",
+  "plugins": [{ "name": "tdl-next", "source": "./" }]
+}

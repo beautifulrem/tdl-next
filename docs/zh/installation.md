@@ -227,6 +227,13 @@ npx skills add beautifulrem/tdl-next
 
 如果 `tdl-next` 是你的 npm 项目的依赖，`npx skills sync` 会找到包中的技能。
 
+在 Claude Code 里，也可以把它作为插件安装：
+
+```sh
+claude plugin marketplace add beautifulrem/tdl-next
+claude plugin install tdl-next@tdl-next
+```
+
 这份技能很短。它让助手运行 `tdln skill`，这个命令输出与已安装版本对应的使用指南，所以指南不会提到你的 `tdln` 没有的选项。如果 `tdln` 是 0.2.5 或更早的版本，助手会阅读技能中附带的一份指南。
 
 ## 更新
