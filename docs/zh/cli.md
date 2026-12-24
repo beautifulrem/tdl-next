@@ -168,7 +168,7 @@ tdln logout [NAMESPACE]
 
 ```text
 tdln dl (-u <URL> | -f <FILE>)... [OPTIONS]
-tdln dl -c <CHAT> [--topic <ID>] [OPTIONS]
+tdln dl -c <CHAT> [--topic <ID>] [--incremental] [OPTIONS]
 ```
 
 接受列表的选项可以用逗号分隔，也可以重复使用。
@@ -179,6 +179,7 @@ tdln dl -c <CHAT> [--topic <ID>] [OPTIONS]
 | `-f`、`--file <FILE>` | `tdln chat export` 生成的消息列表，或 Telegram Desktop 导出的 JSON 聊天记录。 |
 | `-c`、`--chat <CHAT>` | 一个[聊天](guide.md#指定聊天)的全部媒体。与 `--url`、`--file` 和 `--serve` 冲突。 |
 | `--topic <ID>` | 与 `--chat` 一起使用，只下载一个论坛话题，或该 ID 的频道帖子下的评论。 |
+| `--incremental` | 与 `--chat` 一起使用，[只下载新消息](guide.md#持续更新本地副本)，以及上次没有完成的文件。会自动启用 `--skip-same`。 |
 | `-d`、`--dir <DIR>` | 目标文件夹。默认是当前目录下的 `downloads`，或 `TDLN_DOWNLOAD_DIR`。 |
 
 **选择文件**
@@ -202,7 +203,7 @@ tdln dl -c <CHAT> [--topic <ID>] [OPTIONS]
 | `--skip-same` | 跳过名称和大小相同的文件。大小未知的文件不会跳过。 |
 | `--overwrite` | 替换已有的文件。 |
 | `--continue` | 继续未完成的下载。这是默认行为。与 `--restart` 冲突。 |
-| `--restart` | 丢弃已保存的进度，从头开始。它不会替换已完成的文件，需要时再加 `--overwrite`。 |
+| `--restart` | 丢弃已保存的进度，从头开始。它不会替换已完成的文件，需要时再加 `--overwrite`。与 `--incremental` 一起使用时，从第一条消息重新开始。 |
 | `--rewrite-ext` | 根据检测到的文件类型决定扩展名。重试时要再次使用这个选项。 |
 
 使用 `--rewrite-ext` 时，`--skip-same` 也会查找它可能生成的名称。例如，`file.bin` 可以匹配 `file.txt`。本次运行中跳过的文件，也不会被同一次运行中其他项目的 `--overwrite` 替换。

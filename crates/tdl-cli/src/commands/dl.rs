@@ -111,6 +111,7 @@ pub(super) async fn run(
         sources,
         chat: args.chat,
         topic: args.topic,
+        incremental: args.incremental,
         include_exts: args.ext_filter.include,
         exclude_exts: args.ext_filter.exclude,
         mime_filters: args.mime,

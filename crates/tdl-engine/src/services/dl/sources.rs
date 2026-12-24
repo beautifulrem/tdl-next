@@ -26,13 +26,17 @@ pub(crate) struct DialogSourceSpec {
 /// while the messages belong to its discussion group.
 #[derive(Debug, Clone)]
 pub(crate) struct ChatHistory {
-    peer: PeerRefData,
-    thread: Option<i32>,
+    pub(super) peer: PeerRefData,
+    pub(super) thread: Option<i32>,
+    /// Only messages after this one.
+    pub(super) min_id: i32,
 }
 
 pub(crate) struct FetchedDialogGroups {
     pub(crate) groups: Vec<Vec<MessageSummary>>,
     pub(crate) deleted_ids: Vec<String>,
+    /// The newest message found in the listed history, with or without media.
+    pub(crate) newest_id: i32,
 }
 
 async fn resolve_link_source(
@@ -167,44 +171,52 @@ pub(crate) async fn collect_message_sources(
     Ok((grouped.into_values().collect(), failed_sources))
 }
 
+/// Finds a chat or thread, and the chat that holds its messages.
 pub(crate) async fn resolve_chat_source(
     engine: &EngineHandle,
     chat: &str,
     thread: Option<i32>,
     cancel: &CancelToken,
-) -> Result<DialogSourceSpec, EngineError> {
+) -> Result<(PeerRefData, ChatHistory), EngineError> {
     let peer = resolve_peer_str(engine, chat, cancel).await?;
-    Ok(DialogSourceSpec {
-        peer: thread_chat(engine, &peer, thread, cancel).await?,
-        items: Vec::new(),
-        history: Some(ChatHistory { peer, thread }),
-    })
+    let history = ChatHistory {
+        peer,
+        thread,
+        min_id: 0,
+    };
+    Ok((
+        thread_chat(engine, &history.peer, thread, cancel).await?,
+        history,
+    ))
 }
 
-/// Lists the media messages of a chat or thread, newest first.
+/// Lists the media messages of a chat or thread, newest first, and the ID of the newest message.
 async fn list_chat_media(
     engine: &EngineHandle,
     history: &ChatHistory,
     takeout_id: Option<TakeoutSessionId>,
     cancel: &CancelToken,
-) -> Result<Vec<MessageSummary>, EngineError> {
+) -> Result<(Vec<MessageSummary>, i32), EngineError> {
     let mut pages = HistoryPages {
         engine,
         peer: &history.peer,
         thread: history.thread,
         query: HistoryQuery {
             limit: 100,
+            min_id: history.min_id,
             takeout_id,
             ..HistoryQuery::default()
         },
         cancel,
     };
     let mut found = Vec::new();
+    let mut newest_id = 0;
     loop {
         let page = pages.next().await?;
-        if page.is_empty() {
-            return Ok(found);
-        }
+        let Some(first) = page.first() else {
+            return Ok((found, newest_id));
+        };
+        newest_id = newest_id.max(first.id);
         found.extend(page.into_iter().filter(|m| m.media.is_some()));
     }
 }
@@ -286,8 +298,10 @@ pub(crate) async fn fetch_dialog_message_groups(
         }
     }
 
+    let mut newest_id = 0;
     if let Some(history) = &spec.history {
-        let mut found = list_chat_media(engine, history, takeout_id, cancel).await?;
+        let mut found;
+        (found, newest_id) = list_chat_media(engine, history, takeout_id, cancel).await?;
         if !desc {
             found.reverse();
         }
@@ -297,6 +311,7 @@ pub(crate) async fn fetch_dialog_message_groups(
     Ok(FetchedDialogGroups {
         groups,
         deleted_ids,
+        newest_id,
     })
 }
 

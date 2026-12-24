@@ -166,7 +166,7 @@ Finish or pause transfers in that namespace first, and stop `dl --serve`.
 
 ```text
 tdln dl (-u <URL> | -f <FILE>)... [OPTIONS]
-tdln dl -c <CHAT> [--topic <ID>] [OPTIONS]
+tdln dl -c <CHAT> [--topic <ID>] [--incremental] [OPTIONS]
 ```
 
 Options that take a list accept commas or repetition.
@@ -177,6 +177,7 @@ Options that take a list accept commas or repetition.
 | `-f`, `--file <FILE>` | Message lists from `tdln chat export`, or JSON chat exports from Telegram Desktop. |
 | `-c`, `--chat <CHAT>` | All media of a [chat](guide.md#name-a-chat). Conflicts with `--url`, `--file`, and `--serve`. |
 | `--topic <ID>` | With `--chat`, only one forum topic, or the comments on the channel post with this ID. |
+| `--incremental` | With `--chat`, [only new messages](guide.md#keep-a-local-copy-up-to-date) since the last run, and the ones that run did not finish. Turns on `--skip-same`. |
 | `-d`, `--dir <DIR>` | Target folder. Default: `downloads` in the current directory, or `TDLN_DOWNLOAD_DIR`. |
 
 **Choose files**
@@ -200,7 +201,7 @@ With a size limit, files of unknown size are left out.
 | `--skip-same` | Skip files with the same name and size. Files of unknown size are never skipped. |
 | `--overwrite` | Replace existing files. |
 | `--continue` | Continue unfinished downloads. This is the default. Conflicts with `--restart`. |
-| `--restart` | Discard saved progress and start from zero. It does not replace a finished file; add `--overwrite` for that. |
+| `--restart` | Discard saved progress and start from zero. It does not replace a finished file; add `--overwrite` for that. With `--incremental`, it starts again from the first message. |
 | `--rewrite-ext` | Choose the extension by the detected file type. Repeat this option when you retry. |
 
 With `--rewrite-ext`, `--skip-same` also looks for the names that the option can produce. For example, `file.bin` can match `file.txt`. A file that the run has skipped is also safe from `--overwrite` by another item of the same run.

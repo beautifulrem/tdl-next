@@ -62,6 +62,9 @@ tdln dl -u "https://t.me/channel/100?comment=255" -d ./downloads --json
 tdln dl -c '@telegram' -d ./media --mime video/ --skip-same --json
 tdln dl -c '@channel' --topic 100 -d ./comments --skip-same --json
 
+# Repeatable sync: only messages since the last run with the same chat, topic and filters, plus unfinished ones
+tdln dl -c '@telegram' -d ./media --mime video/ --incremental --json
+
 # Filtered batch download with tuning flags (1-64 for -t, -l, --pool)
 tdln dl -f out.json -d ./media --mime video/ --max-size 524288000 --continue --skip-same -t 8 -l 4 --pool 8 --delay 500ms --json
 ```
