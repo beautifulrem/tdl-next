@@ -28,6 +28,11 @@ async fn read_only_engine_refuses_a_kernel_upload() {
         .await
         .expect_err("a read-only engine uploads nothing");
     assert!(matches!(err, EngineError::Policy(_)), "{err:?}");
+    let sent = cluster.audit_log().await;
+    assert!(
+        !sent.iter().any(|e| e.rpc_name.starts_with("upload.")),
+        "{sent:?}"
+    );
 }
 
 async fn check_discarded_upload_state(saved_name: &str, has_digest: bool) {

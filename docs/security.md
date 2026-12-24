@@ -79,7 +79,7 @@ An AI agent reads text that other people wrote, such as chat names, captions and
 
 Set the variable where the agent cannot change it, for example in the configuration that starts the agent. A program that has its own shell can remove a variable. The limit stops mistakes and instructions hidden in a chat. It does not stop a program that works against you.
 
-`logout`, `backup`, `recover` and `update` are not limited.
+`logout`, `backup`, `recover` and `update` are not limited. An interrupted `up --rm` is finished by the next real `up`, so it waits until `TDLN_READ_ONLY` is off.
 
 ## Local streaming server
 

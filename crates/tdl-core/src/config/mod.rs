@@ -335,7 +335,7 @@ pub struct AppConfig {
     pub test_cdn_pubkey: Option<String>,
     #[serde(default)]
     pub update_base_url: Option<String>,
-    /// `TDLN_READ_ONLY`: nothing is sent to Telegram.
+    /// `TDLN_READ_ONLY`: the engine refuses uploads and forwards.
     #[serde(default)]
     pub read_only: bool,
 }
