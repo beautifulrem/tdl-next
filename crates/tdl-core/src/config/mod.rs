@@ -512,9 +512,7 @@ impl AppConfig {
         {
             next.read_only = parse_env_bool(&value, "TDLN_READ_ONLY")?;
         }
-        if let Some(value) = get_env("TDLN_ALLOWED_CHATS")
-            && !value.trim().is_empty()
-        {
+        if let Some(value) = get_env("TDLN_ALLOWED_CHATS") {
             next.allowed_chats = Some(parse_allowed_chats(&value)?);
         }
         next.validate()?;
@@ -541,9 +539,11 @@ pub(crate) fn home_dir() -> Option<PathBuf> {
 }
 
 /// Parses `TDLN_ALLOWED_CHATS`: targets as `chat ls` prints them, separated by commas.
-/// A user is `user:<ID>`, a group or channel is a negative number.
+/// A user is `user:<ID>`, a group or channel is a negative number. A value that names no
+/// chat is an error: a launcher that fills it in from nothing must not lift the limit.
 fn parse_allowed_chats(raw: &str) -> Result<Vec<String>, CoreError> {
-    raw.split(',')
+    let chats: Vec<String> = raw
+        .split(',')
         .map(str::trim)
         .filter(|entry| !entry.is_empty())
         .map(|entry| {
@@ -560,7 +560,14 @@ fn parse_allowed_chats(raw: &str) -> Result<Vec<String>, CoreError> {
             }
             Ok(entry.to_owned())
         })
-        .collect()
+        .collect::<Result<_, _>>()?;
+    if chats.is_empty() {
+        return Err(CoreError::InvalidConfig(
+            "TDLN_ALLOWED_CHATS names no chat: list at least one, or do not set the variable"
+                .into(),
+        ));
+    }
+    Ok(chats)
 }
 
 /// Parses a boolean `TDLN_*` value: `1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off`,

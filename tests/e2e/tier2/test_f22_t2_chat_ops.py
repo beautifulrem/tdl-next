@@ -81,8 +81,11 @@ def test_allowed_chats_limit_what_is_listed_read_and_sent_to(
         runner.run(forward, env=both, check=True)
         assert cluster.state.forwarded_messages or cluster.state.sent_media
 
-        res = runner.run(["chat", "ls"], env={**env, "TDLN_ALLOWED_CHATS": "@name"})
-        assert res.returncode == 2, res.stderr
+        for unusable in ("@name", ""):
+            res = runner.run(
+                ["chat", "ls"], env={**env, "TDLN_ALLOWED_CHATS": unusable}
+            )
+            assert res.returncode == 2, res.stderr
 
 
 @pytest.mark.parametrize("replace", [False, True])

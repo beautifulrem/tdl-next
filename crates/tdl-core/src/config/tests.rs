@@ -52,6 +52,8 @@ fn invalid_environment_leaves_the_active_config_intact() {
         ("TDLN_ALLOWED_CHATS", "1234"),
         ("TDLN_ALLOWED_CHATS", "user:0"),
         ("TDLN_ALLOWED_CHATS", "-9223372036854775808"),
+        ("TDLN_ALLOWED_CHATS", " "),
+        ("TDLN_ALLOWED_CHATS", ","),
     ] {
         let mut config = AppConfig::default();
         let original = config.clone();
@@ -100,7 +102,6 @@ fn allowed_chats_are_the_listed_targets_or_no_limit() {
         config.allowed_chats
     };
     assert_eq!(parse(None), None);
-    assert_eq!(parse(Some(" ")), None);
     assert_eq!(
         parse(Some("-1001234567890, user:42 ,-77,")),
         Some(vec![
