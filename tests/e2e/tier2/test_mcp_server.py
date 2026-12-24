@@ -27,16 +27,23 @@ class McpSession:
     """A client of `tdln mcp` that sends one request at a time."""
 
     def __init__(
-        self, runner: TdlRunner, args: list[str], env: Mapping[str, str]
+        self,
+        runner: TdlRunner,
+        args: list[str],
+        env: Mapping[str, str],
+        *,
+        hello: bool = True,
     ) -> None:
         self.runner = runner
         self.proc = runner.spawn(["mcp", *args], env=env, stdin_pipe=True)
         self.buffer = b""
         self.last_id = 0
         client = {"name": "test", "version": "0"}
-        hello = {"protocolVersion": "2025-06-18", "capabilities": {}}
-        self.server = self.request("initialize", {**hello, "clientInfo": client})
-        self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        version = {"protocolVersion": "2025-06-18", "capabilities": {}}
+        self.server = self.request("initialize", {**version, "clientInfo": client})
+        # Without this, the server goes on waiting for the client.
+        if hello:
+            self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
 
     def send(self, message: dict[str, Any]) -> None:
         assert self.proc.stdin is not None
@@ -125,8 +132,19 @@ def test_mcp_stops_the_command_of_a_call_that_the_client_cancels(
     runner: TdlRunner,
 ) -> None:
     def commands(mcp: McpSession) -> bool:
-        found = subprocess.run(["pgrep", "-P", str(mcp.proc.pid)], check=False)
-        return found.returncode == 0
+        # A command that was stopped can stay in the table until the server collects it.
+        table = subprocess.run(
+            ["ps", "-A", "-o", "ppid=", "-o", "stat="],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        rows = [line.split() for line in table.stdout.splitlines()]
+        return any(
+            row[0] == str(mcp.proc.pid) and not row[1].startswith("Z")
+            for row in rows
+            if len(row) == 2
+        )
 
     def wait_until(running: bool, mcp: McpSession) -> None:
         deadline = time.monotonic() + 20.0
@@ -179,9 +197,13 @@ def test_mcp_sends_only_when_allowed_and_keeps_the_limits_of_the_user(
         assert cluster.state.forwarded_messages
         assert mcp.close().returncode == 0
 
-        # A signal ends the server like any other command.
-        stopped = runner.collect(McpSession(runner, [], env).proc, sig=signal.SIGTERM)
-        assert stopped.returncode == 143, stopped.stderr
+        # A signal ends the server like any other command, also while the server still
+        # waits for the client. The input stays open, so only the signal can end it.
+        for hello in (True, False):
+            waiting = McpSession(runner, [], env, hello=hello).proc
+            waiting.send_signal(signal.SIGTERM)
+            assert waiting.wait(timeout=15.0) == 143
+            runner.collect(waiting)
 
         # An option would not reach the commands that the tools run.
         res = runner.run(["mcp", "--ns", "other"], env=env)

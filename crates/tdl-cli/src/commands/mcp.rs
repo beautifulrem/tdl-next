@@ -1,6 +1,7 @@
 //! `tdln mcp`: an MCP server on stdin and stdout. Each tool runs this binary once with JSON
 //! output, so a tool does what the command does, with the same limits and the same errors.
 
+use std::io::Read as _;
 use std::num::NonZeroU32;
 use std::process::{Output, Stdio};
 use std::sync::Arc;
@@ -13,6 +14,7 @@ use rmcp::{ErrorData, ServerHandler, ServiceExt, schemars, tool, tool_handler, t
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tdl_engine::CancelToken;
+use tokio::io::AsyncWriteExt as _;
 
 use crate::cancel::{cancel_error, spawn_cancel_watcher};
 use crate::exit_code::{CliError, CliExit};
@@ -308,6 +310,28 @@ impl Server {
 )]
 impl ServerHandler for Server {}
 
+/// The input of the process, read on a thread of its own. Tokio reads it on a thread that
+/// the runtime waits for when it ends, so after a signal the server would stay until the
+/// client sent one more line.
+fn stdin() -> tokio::io::DuplexStream {
+    let (mut to_server, input) = tokio::io::duplex(64 * 1024);
+    let runtime = tokio::runtime::Handle::current();
+    std::thread::spawn(move || {
+        let mut buffer = [0; 8192];
+        let mut stdin = std::io::stdin().lock();
+        // The end of the input, or an error, drops `to_server`, which ends the server.
+        while let Ok(read @ 1..) = stdin.read(&mut buffer) {
+            if runtime
+                .block_on(to_server.write_all(&buffer[..read]))
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    input
+}
+
 /// Serves MCP on stdin and stdout until the client closes the stream or a signal arrives.
 pub(crate) async fn run(allow_send: bool, sig_num: Arc<AtomicI32>) -> Result<CliExit, CliError> {
     // An option given here would not reach the commands that the tools run.
@@ -323,12 +347,16 @@ pub(crate) async fn run(allow_send: bool, sig_num: Arc<AtomicI32>) -> Result<Cli
     let cancel = CancelToken::new();
     let (sig_num, _guard) = spawn_cancel_watcher(cancel.clone(), sig_num);
     let failed = |err: &dyn std::fmt::Display| CliError::General(format!("MCP server: {err}"));
-    let service = Server::new(allow_send)
-        .serve(rmcp::transport::stdio())
-        .await
-        .map_err(|err| failed(&err))?;
+    let serve = async {
+        // This waits for the client to say hello, which can take for ever.
+        let service = Server::new(allow_send)
+            .serve((stdin(), tokio::io::stdout()))
+            .await
+            .map_err(|err| failed(&err))?;
+        service.waiting().await.map_err(|err| failed(&err))
+    };
     tokio::select! {
-        quit = service.waiting() => quit.map(|_| CliExit::Ok).map_err(|err| failed(&err)),
+        quit = serve => quit.map(|_| CliExit::Ok),
         () = cancel.cancelled() => Err(cancel_error(&sig_num)),
     }
 }
