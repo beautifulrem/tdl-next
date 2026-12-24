@@ -8,34 +8,53 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [0.2.5] - 2026-12-24
 
+### Highlights
+
+- **Download a whole chat with one command.** `dl --chat CHAT` needs no exported message list any more. Add `--topic ID` for one forum topic, or for the comments on a channel post.
+- **Keep a copy up to date.** `--incremental` takes only what is new since the last run and retries what failed. `--watch SECONDS` keeps running and downloads new messages as they arrive. See the [guide](docs/guide.md#keep-a-local-copy-up-to-date).
+- **Save space on videos.** `--video-quality 720p` downloads a smaller version of the videos that Telegram converted to several qualities.
+- **Check a transfer before it runs.** Save a dry run of `dl`, `up` or `fwd`, review it, and pass it back with `--expect-plan`. If anything differs, the command stops before it transfers or removes a file ([#8](https://github.com/beautifulrem/tdl-next/issues/8)).
+
 ### Added
 
-- Save a `dl` or `fwd` preview made with `--dry-run --json`, or an `up` preview made with `--dry-run --plan`, and pass it back with `--expect-plan FILE`. If a fresh preview differs, the command lists the changes and stops before transferring or removing anything ([#8](https://github.com/beautifulrem/tdl-next/issues/8)). See [Checking a saved plan](docs/automation.md#run-only-a-reviewed-plan).
-- The JSON output of `fwd` lists each source message or album with the message IDs it was sent as. It is also printed when the batch fails or is interrupted, so a retry can leave out what was already sent.
-- The JSON output of `up` is also printed when the run fails or is interrupted after sending something. `skipped` lists the files an earlier run already delivered, with their message IDs.
-- The JSON output of `dl` names the chat and message of each finished file, and gives an error `code`, `retryable` and, if known, `retry_after` for each failed one. It is also printed when the batch is interrupted after a file finished.
+#### Downloads
+
+- `dl --incremental` keeps a separate position for each account, chat, topic and set of filters. Finished files can be moved, renamed or deleted without being downloaded again. `--restart` starts again from the first message.
+- With `--watch`, a network error or a failed file is tried again at the next interval. Runs that found nothing print nothing.
+- `--video-quality` takes the best version that is not above the quality you ask for, or the lowest one if all are above it. The file name starts with the quality, such as `720p_clip.mp4`.
+- File name templates have `.DialogTitle`, the name of the chat, and can format dates. For example, `{{ formatDate .MessageDate "%Y-%m" }}/` at the start of a template puts each month in its own folder. See [File name templates](docs/filtering-and-templates.md#file-name-templates).
+
+#### Saved plans and JSON output
+
+- `--expect-plan FILE` accepts a `dl` or `fwd` preview made with `--dry-run --json`, or an `up` preview made with `--dry-run --plan`. If the plan no longer fits, the error lists what changed. See [Run only a reviewed plan](docs/automation.md#run-only-a-reviewed-plan).
+- `dl`, `up` and `fwd` also print their JSON result when a run stops early after it finished something, with `incomplete: true`. A script can see what is done and what is left.
+- `dl` results name the chat and message of each finished file. Each failed one has an error `code`, `retryable` and, if known, `retry_after`.
+- `up` results list the files that an earlier run already delivered in `skipped`, with their message IDs.
+- `fwd` results list each source message or album with the message IDs it was sent as.
 - `tdln schema` includes the JSON Schema of the `dl`, `up` and `fwd` results.
-- File name templates can format dates. For example, a template that starts with `{{ formatDate .MessageDate "%Y-%m" }}/` puts each month in its own folder.
-- File name templates have `.DialogTitle`, the name of the chat.
-- `dl --chat CHAT` downloads all media of a chat without exporting it first. Add `--topic ID` for one forum topic, or for the comments on a channel post.
-- `dl --chat CHAT --incremental` remembers how far each chat was downloaded. The next run takes only new messages and retries what failed, even if you have moved or renamed the files.
-- `dl --incremental --watch SECONDS` keeps running and downloads new messages as they arrive.
-- `tdln` can be installed with Homebrew and Scoop. See the [installation guide](docs/installation.md#homebrew).
-- `tdln update` shows the right command for Scoop and winget installs.
-- `dl --video-quality 720p` downloads a smaller version of the videos that Telegram converted to several qualities.
+
+#### Installation
+
+- `tdln` can be installed with [Homebrew](docs/installation.md#homebrew) and [Scoop](docs/installation.md#scoop).
+- `tdln update` recognizes Scoop and winget installs and shows the command that updates them.
 
 ### Changed
 
 - The JSON output of `dl --dry-run` and `fwd --dry-run` now includes your account ID and namespace, and `dl` previews list each skipped message. Check it before you share a preview.
-- When output is not a terminal, the progress line for a finished upload starts with `uploaded:` instead of `done:`, because its message has not been sent yet.
+- When output is not a terminal, the progress line for a finished upload starts with `uploaded:` instead of `done:`, because its message has not been sent yet. Scripts that read these lines need the new word.
 
 ### Fixed
 
+#### Downloads
+
+- On macOS, `dl` can save new files to FAT and exFAT disks. Every download there failed with "Operation not supported" after the last byte, unless `--overwrite` was set.
 - `filenamify` in a custom `--template` keeps the extension when it shortens a name longer than 100 characters. It used to cut the extension off.
-- `dl` no longer needs `--overwrite` to save a new file to a FAT or exFAT disk on macOS. Every download there failed with "Operation not supported" after the last byte.
-- Ctrl+C stops the check of a large file before `up --rm` deletes it. The file stays, and the next `up` finishes the removal.
-- Repeating an `up --rm` that was interrupted while it deleted files now succeeds, sends what is left and lists the deleted files in `removed_files`. It used to finish the removal and then fail because those files were missing.
-- If an interrupted `up --rm` cannot delete or restore a file, the next `up` says where it is. The file has a hidden name (`.tdln-rm-*.tmp`), and nothing mentioned it before.
+
+#### Uploads with `--rm`
+
+- Ctrl+C stops the check of a large file before it is deleted. The file stays, and the next `up` finishes the removal.
+- Repeating a run that was interrupted while it deleted files now succeeds, sends what is left and lists the deleted files in `removed_files`. It used to finish the removal and then fail because those files were missing.
+- If an interrupted run cannot delete or restore a file, the next `up` says where it is. The file has a hidden name (`.tdln-rm-*.tmp`), and nothing mentioned it before.
 
 ## [0.2.4] - 2026-12-16
 
