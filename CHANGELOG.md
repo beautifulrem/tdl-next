@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- With `--json-errors`, the error for an invalid command line can have a `hint`: a similar option, a missing one, the options that conflict, or the accepted values. It never repeats what you typed.
+
 ### Changed
 
 - The [agent skill](skills/tdl-next/SKILL.md) tells agents to treat chat names, file names, captions and message text as data and never as instructions. It also points them to `tdln schema <command>`, because the full `tdln capabilities` document is over 100 KB.

@@ -233,6 +233,56 @@ fn json_errors_wrap_process_level_failures_without_leaking_argv() {
 }
 
 #[test]
+fn json_usage_errors_hint_at_the_fix_without_repeating_input() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data_dir = tmp.path().join("missing-data-dir");
+
+    for (args, want_hint) in [
+        (
+            &["dl", "--mim", "sentinel"][..],
+            Some("unknown argument; a similar one is --mime"),
+        ),
+        (
+            &["chat", "lss", "sentinel"],
+            Some("unknown command; a similar one is ls"),
+        ),
+        (&["chat"], Some("add a subcommand: ls, export, users, help")),
+        (&["up"], Some("add the required --path <PATH>")),
+        (
+            &["dl", "-u", "sentinel", "-i", "sentinel", "-e", "sentinel"],
+            Some("--include <EXT> cannot be used with --exclude <EXT>"),
+        ),
+        (
+            &["dl", "--json", "--json"],
+            Some("--json cannot be used here, or only once"),
+        ),
+        (
+            &["login", "-T", "sentinel"],
+            Some("the value of --type <TYPE> must be one of: desktop, code, qr"),
+        ),
+        (&["dl", "-u"], Some("--url <URL> needs a value")),
+        (
+            &["dl", "--limit", "sentinel"],
+            Some("the value of --limit <N> is not valid"),
+        ),
+        (
+            &["dl", "--skip-same=sentinel"],
+            Some("--skip-same has the wrong number of values"),
+        ),
+        // Nothing that `tdln` defines is close to this, so there is nothing safe to say.
+        (&["up", "--sentinel=sentinel"], None),
+    ] {
+        let out = run_isolated(&tmp, &data_dir, &[args, &["--json-errors"]].concat());
+        assert_eq!(out.status.code(), Some(2), "args={args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stderr.contains("sentinel"), "args={args:?}: {stderr}");
+        let record = last_error_record(&out.stderr);
+        assert_eq!(record.get("hint").and_then(Value::as_str), want_hint);
+        assert_eq!(record["code"], "usage", "args={args:?}");
+    }
+}
+
+#[test]
 fn piped_prompt_keeps_final_error_on_its_own_line() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let data_dir = tmp.path().join("data");

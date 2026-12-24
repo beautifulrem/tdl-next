@@ -65,7 +65,7 @@ impl CliExit {
 
     /// The structured `--json-errors` record. `retryable`/`retry_after` come from the typed
     /// engine error only, never from the message text or the exit code.
-    fn error_record(
+    pub(crate) fn error_record(
         self,
         code: &str,
         message: &str,
