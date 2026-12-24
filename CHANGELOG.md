@@ -13,7 +13,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Download a whole chat with one command.** `dl --chat CHAT` needs no exported message list any more. Add `--topic ID` for one forum topic, or for the comments on a channel post.
 - **Keep a copy up to date.** `--incremental` takes only what is new since the last run and retries what failed. `--watch SECONDS` keeps running and downloads new messages as they arrive. See the [guide](docs/guide.md#keep-a-local-copy-up-to-date).
 - **Save space on videos.** `--video-quality 720p` downloads a smaller version of the videos that Telegram converted to several qualities.
-- **Check a transfer before it runs.** Save a dry run of `dl`, `up` or `fwd`, review it, and pass it back with `--expect-plan`. If anything differs, the command stops before it transfers or removes a file ([#8](https://github.com/beautifulrem/tdl-next/issues/8)).
+- **Check a transfer before it runs.** Save a dry run of `dl`, `up` or `fwd`, review it, and pass it back with `--expect-plan`. If a fresh preview differs, the command stops before it transfers or removes a file ([#8](https://github.com/beautifulrem/tdl-next/issues/8)).
 
 ### Added
 
