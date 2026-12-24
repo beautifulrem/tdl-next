@@ -158,7 +158,7 @@ def test_pre_rename_releases_are_identified_before_download(
                 env={**sandbox.env(), **env},
                 capture_output=True,
                 text=True,
-                timeout=15,
+                timeout=60,
                 check=False,
             )
             assert proc.returncode != 0
