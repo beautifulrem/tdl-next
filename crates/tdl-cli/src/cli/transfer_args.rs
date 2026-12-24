@@ -410,7 +410,7 @@ pub struct ChatExportArgs {
     )]
     pub input: Vec<i64>,
 
-    /// Output JSON file path
+    /// Output JSON file path, or `-` for stdout
     #[arg(
         short = 'o',
         long = "output",
@@ -448,7 +448,7 @@ pub struct ChatUsersArgs {
     )]
     pub chat: Option<String>,
 
-    /// Output JSON file path
+    /// Output JSON file path, or `-` for stdout
     #[arg(
         short = 'o',
         long = "output",
