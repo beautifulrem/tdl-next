@@ -213,6 +213,54 @@ fn help_styles() -> clap::builder::Styles {
         )
 }
 
+/// What to change after a parse error. It is built from the names that `tdln` defines and
+/// never from the rejected input, which can hold a secret.
+fn usage_hint(err: &clap::Error) -> Option<String> {
+    use clap::error::{ContextKind, ContextValue};
+    let names = |kind| match err.get(kind) {
+        Some(ContextValue::String(name)) => Some(name.clone()),
+        Some(ContextValue::Strings(names)) if !names.is_empty() => Some(names.join(", ")),
+        _ => None,
+    };
+    // For the kinds below, clap fills `InvalidArg` and `PriorArg` from argument definitions.
+    let arg = || names(ContextKind::InvalidArg);
+    match err.kind() {
+        ClapErrorKind::UnknownArgument => names(ContextKind::SuggestedArg)
+            .map(|similar| format!("unknown argument; a similar one is {similar}")),
+        ClapErrorKind::InvalidSubcommand => names(ContextKind::SuggestedSubcommand)
+            .map(|similar| format!("unknown command; a similar one is {similar}")),
+        ClapErrorKind::MissingSubcommand => {
+            names(ContextKind::ValidSubcommand).map(|valid| format!("add a subcommand: {valid}"))
+        }
+        ClapErrorKind::MissingRequiredArgument => {
+            arg().map(|missing| format!("add the required {missing}"))
+        }
+        ClapErrorKind::ArgumentConflict => {
+            let arg = arg()?;
+            Some(match names(ContextKind::PriorArg) {
+                Some(other) if other != arg => format!("{arg} cannot be used with {other}"),
+                _ => format!("{arg} cannot be used here, or only once"),
+            })
+        }
+        ClapErrorKind::InvalidValue => {
+            let arg = arg()?;
+            Some(match names(ContextKind::ValidValue) {
+                Some(valid) => format!("the value of {arg} must be one of: {valid}"),
+                None => format!("{arg} needs a value"),
+            })
+        }
+        ClapErrorKind::ValueValidation => {
+            arg().map(|arg| format!("the value of {arg} is not valid"))
+        }
+        ClapErrorKind::TooManyValues
+        | ClapErrorKind::TooFewValues
+        | ClapErrorKind::WrongNumberOfValues => {
+            arg().map(|arg| format!("{arg} has the wrong number of values"))
+        }
+        _ => None,
+    }
+}
+
 fn handle_clap_error(err: &clap::Error, out_cfg: &OutputConfig, json_errors: bool) -> CliExit {
     let render = |color: bool| {
         let styled = err.render();
@@ -245,7 +293,15 @@ fn handle_clap_error(err: &clap::Error, out_cfg: &OutputConfig, json_errors: boo
         // A clap render echoes the offending argv back; under --json-errors emit a fixed
         // message instead so a secret passed as a flag value can never leak.
         _ if json_errors => {
-            CliExit::Usage.report_json("usage", "Invalid arguments; see --help for usage", None);
+            let mut record = CliExit::Usage.error_record(
+                "usage",
+                "Invalid arguments; see --help for usage",
+                None,
+            );
+            if let Some(hint) = usage_hint(err) {
+                record["hint"] = hint.into();
+            }
+            let _ = crate::output::write_stderr_line(&record.to_string());
             CliExit::Usage
         }
         _ => {

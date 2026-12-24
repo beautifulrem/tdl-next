@@ -66,8 +66,15 @@ Add `--json-errors` to get a structured error. When a command fails, the last li
 | `retryable` | `true` for connection problems, rate limits, and temporary server errors |
 | `retry_after` | Seconds to wait, if the server gave a time |
 | `message` | Text for people. Do not match on it. |
+| `hint` | For some invalid command lines: what to change, such as a similar option, a missing one, or the accepted values. |
 
 `stdout` and the exit code are the same with or without this option. Other lines can come before the error, so read only the last one.
+
+If the command line cannot be parsed, the message is always the same, because the error could repeat a secret that was typed. The `hint` contains only names that `tdln` defines:
+
+```json
+{"schema_version":1,"type":"error","category":"usage","code":"usage","exit_code":2,"retryable":false,"message":"Invalid arguments; see --help for usage","hint":"unknown argument; a similar one is --mime"}
+```
 
 Each entry in the `failed` list of a `dl` result has the same `code`, `retryable`, and `retry_after` fields.
 
