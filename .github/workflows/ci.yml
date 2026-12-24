@@ -22,6 +22,11 @@ on:
 permissions:
   contents: read
 
+env:
+  # Backtraces keep file and line numbers; the full debug info only slows code
+  # generation and linking.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -251,4 +256,4 @@ jobs:
         env:
           TDLN_BIN: ${{ github.workspace }}/target/debug/tdln
           TDLN_MOCK_DC_BIN: ${{ github.workspace }}/target/debug/tdl-mock-dc
-        run: ./tests/e2e/run_e2e.sh -m "not live_telegram and not selftest" -v
+        run: ./tests/e2e/run_e2e.sh -m "not live_telegram and not selftest" -n auto --dist=worksteal -v

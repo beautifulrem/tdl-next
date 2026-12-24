@@ -59,7 +59,7 @@ cargo check --workspace --all-targets --locked --target aarch64-unknown-linux-gn
 cargo build --locked --bin tdln --bin tdl-mock-dc
 export TDLN_BIN="$PWD/target/debug/tdln" TDLN_MOCK_DC_BIN="$PWD/target/debug/tdl-mock-dc"
 ./tests/e2e/run_e2e.sh -m selftest -v
-./tests/e2e/run_e2e.sh -m "not live_telegram and not selftest" -v
+./tests/e2e/run_e2e.sh -m "not live_telegram and not selftest" -n auto --dist=worksteal -v
 ```
 
 Target a single crate with `cargo test -p <crate> --locked` (for example `cargo test -p tdl-engine --locked`).
@@ -133,4 +133,4 @@ Full live environment variable reference: [`tests/e2e/live/README.md`](../tests/
 | `lint-and-policy` | `ubuntu-24.04` | `cargo fmt --check`, `cargo clippy --locked -D warnings` (workspace, CLI feature subsets, `benches/rust_baseline`), `cargo doc` with `-D warnings`, `cargo-deny`, `bash -n`/`sh -n`, `shellcheck`, PowerShell AST parse, benchmark report tests, `stage-npm.py --self-test`, `actionlint`. |
 | `rust-test` | `ubuntu-24.04`, `macos-latest`, `windows-latest` | `cargo test --workspace --locked`, plus benchmark workspace tests and `tdl-cli` feature-subset tests on Linux. |
 | `cross-check` | `macos-latest`, `ubuntu-24.04` | `cargo check --workspace --all-targets --locked` for cross targets `x86_64-apple-darwin` and `aarch64-unknown-linux-gnu`. |
-| `e2e-offline` | `ubuntu-24.04` | Parallel build of `tdln` + `tdl-mock-dc`, followed by locked `uv` pytest runs of `selftest` and offline Tiers 1–4. |
+| `e2e-offline` | `ubuntu-24.04` | Parallel build of `tdln` + `tdl-mock-dc`, followed by locked `uv` pytest runs of `selftest` and, with one `pytest-xdist` worker per CPU, offline Tiers 1–4. |

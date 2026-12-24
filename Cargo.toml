@@ -140,6 +140,9 @@ codegen-units = 1
 # Optimize CPU-bound crypto, KDF, bignum, and compression crates in dev builds
 # so debug-binary E2E flows (e.g. 100k-iteration PBKDF2 tdata decryption and
 # multi-DC DH/AES-IGE transfers) meet strict latency budgets without --release.
+# Generic code such as PBKDF2 is compiled into tdl-core, so it is listed too. Keep
+# the other workspace crates out: every CI run rebuilds them, and optimizing
+# tdl-protocol and tdl-testkit took most of the test build.
 [profile.dev.package.aes]
 opt-level = 2
 
@@ -210,12 +213,6 @@ opt-level = 2
 opt-level = 2
 
 [profile.dev.package.tdl-core]
-opt-level = 2
-
-[profile.dev.package.tdl-protocol]
-opt-level = 2
-
-[profile.dev.package.tdl-testkit]
 opt-level = 2
 
 [profile.dev.package.zstd]
