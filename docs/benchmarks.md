@@ -58,6 +58,8 @@ Filter subsets when iterating on a specific subsystem:
 
 The historical 500-key run inserted one additional key and then repeated the same value and timestamp. SQLite could skip those writes. Current F4a–c runs alternate two different 512-byte values on a key that is already in the initial set of 50, 250 or 500 keys. The historical times do not measure the cost of this workload.
 
+The README chart shows four of these rows. It is drawn with [x-cmd draw](https://github.com/x-cmd/draw), and each `docs/assets/img/benchmark*.svg` keeps its data and settings in `<metadata>`. Redraw all four files when these numbers change.
+
 ### Extended transfer, proxy, fault-recovery & TUI workloads
 
 | Workload | Median | P95 | Throughput | CPU / GiB | Peak RSS |

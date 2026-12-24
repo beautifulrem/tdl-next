@@ -119,6 +119,15 @@ It follows your terminal's light or dark theme, uses the blue-to-orange brand gr
 
 Representative loopback results on an Apple M4. The suite verifies the full 1 GiB download with SHA-256 and samples the first and last 4 KiB of the 4 GiB file. See [benchmark methods and results](docs/benchmarks.md).
 
+<p align="center">
+  <a href="docs/benchmarks.md">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/assets/img/benchmark-dark.svg">
+      <img src="docs/assets/img/benchmark-light.svg" alt="Speedup of tdln over Go tdl: 200 state writes 62×, 50 small files 16×, warm CLI startup 2.9–4.3×, 100 MiB download 2.8×">
+    </picture>
+  </a>
+</p>
+
 | Workload | `tdln` (Rust) | Go `tdl` | Peak RSS (`tdln`) |
 |---|---:|---:|---:|
 | 50 × 64 KiB small-file batch | 309.5 ms | 5,057.7 ms | 13.9 MiB |

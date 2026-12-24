@@ -60,6 +60,8 @@ cargo build --release --locked --manifest-path benches/rust_baseline/Cargo.toml 
 
 历史测试预填 500 个键后额外插入一个键，此后重复提交相同的值和时间戳，SQLite 可以跳过这些写入。当前 F4a–c 从预填的 50、250 或 500 个键中选取一个，交替写入两个内容不同、长度均为 512 字节的值。历史耗时无法代表这项操作的成本。
 
+README 中的图表取自上表中的四行，用 [x-cmd draw](https://github.com/x-cmd/draw) 绘制。每个 `docs/assets/img/benchmark*.svg` 都在 `<metadata>` 中保存了数据和设置。更新这些数字时，需要重新生成全部四个文件。
+
 ### 扩展的传输、代理、故障恢复与 TUI 工作负载
 
 | 工作负载 | 中位数 | P95 | 吞吐 | CPU / GiB | 峰值内存（RSS） |

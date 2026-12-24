@@ -119,6 +119,15 @@ tdln tui
 
 以下是 Apple M4 上的本地回环测试结果。基准套件对 1 GiB 下载文件校验完整的 SHA-256，对 4 GiB 文件抽查首尾各 4 KiB。详见[测试方法与结果](docs/zh/benchmarks.md)。
 
+<p align="center">
+  <a href="docs/zh/benchmarks.md">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/assets/img/benchmark-zh-dark.svg">
+      <img src="docs/assets/img/benchmark-zh-light.svg" alt="tdln 相对 Go tdl 的加速比：200 次状态写入 62×，50 个小文件 16×，CLI 热启动 2.9–4.3×，100 MiB 下载 2.8×">
+    </picture>
+  </a>
+</p>
+
 | 场景 | `tdln`（Rust） | Go `tdl` | 峰值内存（`tdln`） |
 |---|---:|---:|---:|
 | 50 × 64 KiB 小文件批量下载 | 309.5 ms | 5,057.7 ms | 13.9 MiB |
