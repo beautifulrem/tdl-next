@@ -156,6 +156,12 @@ pub(crate) async fn dispatch(
             capabilities::run(output, &path)?;
             Ok(CliExit::Ok)
         }
+        Commands::Skill => {
+            crate::output::write_stdout_bytes(include_bytes!(
+                "../../../../skills/tdl-next/references/guide.md"
+            ))?;
+            Ok(CliExit::Ok)
+        }
         Commands::Extension(args) => extension::run(args, &local_app()?, output).await,
         Commands::External(ext_args) => {
             Err(extension::handle_external_subcommand(&ext_args, &local_app()?).await)
@@ -205,6 +211,7 @@ async fn run_configured(
         Commands::Version(_)
         | Commands::Completion(_)
         | Commands::Capabilities { .. }
+        | Commands::Skill
         | Commands::Extension(_)
         | Commands::External(_) => unreachable!(),
     }

@@ -287,6 +287,9 @@ pub enum Commands {
         path: Vec<String>,
     },
 
+    /// Print the guide for AI agents that matches this version
+    Skill,
+
     /// Launch the fullscreen terminal UI
     #[cfg(feature = "tui")]
     Tui(TuiArgs),

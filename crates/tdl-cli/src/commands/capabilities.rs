@@ -62,7 +62,9 @@ fn visible(cmd: &Command) -> bool {
 fn side_effects(cmd: &Command) -> &'static [&'static str] {
     match cmd.get_name() {
         "tdln" | "account" | "chat" | "extension" => &[],
-        "version" | "completion" | "doctor" | "capabilities" | "ls" | "list" => &["read_only"],
+        "version" | "completion" | "doctor" | "capabilities" | "skill" | "ls" | "list" => {
+            &["read_only"]
+        }
         "download" => &["download", "write_file"],
         // A real upload can finish a previously confirmed --rm journal.
         "upload" => &["upload", "send", "delete"],

@@ -456,12 +456,13 @@ fi
         assert "tdl" not in root_pkg["bin"]
         assert root_pkg["bin"]["tdln"] == "bin/tdln.js"
         assert "skills/" in root_pkg["files"]
-        staged_skill = out_dir / "tdl-next" / "skills" / "tdl-next" / "SKILL.md"
-        assert staged_skill.is_file(), "expected staged SKILL.md inside npm package"
-        assert (
-            staged_skill.read_bytes()
-            == (REPO_ROOT / "skills" / "tdl-next" / "SKILL.md").read_bytes()
-        )
+        for name in ("SKILL.md", "references/guide.md"):
+            staged_skill = out_dir / "tdl-next" / "skills" / "tdl-next" / name
+            assert staged_skill.is_file(), f"expected staged {name} inside npm package"
+            assert (
+                staged_skill.read_bytes()
+                == (REPO_ROOT / "skills" / "tdl-next" / name).read_bytes()
+            )
         assert len(root_pkg["optionalDependencies"]) == 5
 
         sentinel = out_dir / "keep.txt"
