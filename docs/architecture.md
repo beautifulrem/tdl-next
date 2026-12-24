@@ -2,25 +2,18 @@
 
 **English** · [简体中文](zh/architecture.md)
 
-How **tdl-next** (`tdln`) is structured across its Cargo workspace, what each crate owns, and the invariants keeping the transfer engine headless and testable.
+How the code of `tdln` is organized, and what happens during a transfer. Read this before you make a larger change.
 
-## Workspace overview
+- [Crates](#crates)
+- [Rules between crates](#rules-between-crates)
+- [Download and resume](#download-and-resume)
+- [Upload and delivery](#upload-and-delivery)
+- [Concurrency and rate limits](#concurrency-and-rate-limits)
+- [Connections to Telegram](#connections-to-telegram)
+- [Storage](#storage)
+- [Events and interfaces](#events-and-interfaces)
 
-The repository contains an eight-crate Cargo workspace under `crates/`, plus an excluded standalone benchmark workspace under `benches/rust_baseline` (`exclude = ["benches/rust_baseline"]`). Every crate targets Rust Edition 2024 (`rust-version = "1.96"`), is licensed `AGPL-3.0-only`, forbids `unsafe` code (`unsafe_code = "forbid"`), and builds release binaries with `lto = "thin"`, `strip = "symbols"`, and `codegen-units = 1`.
-
-| Crate | Responsibility |
-|---|---|
-| `tdl-cli` | `tdln` binary: `clap` CLI, `--json` / `--jsonl` output, exit codes, bounded `stderr` progress, and optional `tui` / `serve` features (`default = ["tui", "serve"]`). |
-| `tdl-tui` | Six-view fullscreen terminal UI (`ratatui`, `crossterm`), sharing `tdl-core::text` width utilities. |
-| `tdl-serve` | Loopback HTTP/1.1 byte-range server (`hyper`) backing `tdln dl --serve`. |
-| `tdl-engine` | Headless core: adaptive chunk scheduler, `.part` disk I/O, event bus, and command services (`dl`, `up`, `fwd`, `chat`, `auth`, `backup`, `update`, `doctor`). |
-| `tdl-storage` | Single-writer SQLite WAL persistence (`tdln.sqlite`), crash reconciliation, `SecretStore` (OS keychain or `vault.enc`), and `.backup.tdln` archives. |
-| `tdl-core` | Pure domain types: state machine, `SafePath`, safe `TemplateRenderer`, CJK/ZWJ/bidi display widths, Telegram link/export parsers, and `tdata` reader. |
-| `tdl-protocol` | MTProto 2.0 layer over `grammers` 0.12: sessions, per-DC media connection pools, CDN client, file-reference refresh, Takeout, proxies, and SNTP. |
-| `tdl-testkit` | `tdl-mock-dc` binary and in-process MTProto, proxy, SNTP, and update mock servers controlled via HTTP/JSON (`/v1/*`). |
-| `tdl-bench` (`benches/rust_baseline`) | Standalone benchmark harness covering throughput, memory footprint, fault recovery, and TUI frame budgets ([Benchmarks](benchmarks.md)). |
-
-## Dependency graph & boundaries
+## Crates
 
 ```text
                   tdl-cli  (binary: tdln; optional features: tui, serve)
@@ -33,38 +26,101 @@ The repository contains an eight-crate Cargo workspace under `crates/`, plus an 
                      |
                   tdl-core
                      |
-                tdl-protocol ---> grammers-* (pub(crate))
+                tdl-protocol ---> grammers
 ```
 
-The chain is a layering: each crate may depend on any crate below it, not just the next one down. `tdl-core` re-exports `tdl-protocol`'s wire-level value types, so it links the protocol stack, while `grammers-*` types stay private to `tdl-protocol`.
+A crate may use every crate below it, not only the next one.
 
-- **Headless core:** `tdl-protocol`, `tdl-core`, `tdl-storage`, and `tdl-engine` never depend on `clap`, `ratatui`, `crossterm`, or an HTTP server crate. Building `tdl-cli` with `--no-default-features` drops `tdl-tui`, `tdl-serve`, and `ratatui` completely.
-- **No `grammers-*` leakage:** Upstream `grammers-*` types stay `pub(crate)` inside `tdl-protocol`; downstream crates program against `MtprotoBackend`, `MediaPool`, `TdlSession`, `SessionSnapshot`, `ProxyConfig`, and domain DTOs.
-- **Pure-Rust TLS & SQLite:** `openssl` / `openssl-sys` are banned in `deny.toml` (`rustls` + `ring` + `rustls-native-certs` handle TLS; `grammers-session` disables `default-features` to omit `libsql`).
+| Crate | Responsibility |
+|---|---|
+| `tdl-cli` | The `tdln` command: options, text and JSON output, progress lines, and exit codes. |
+| `tdl-tui` | The fullscreen interface, built on `ratatui` and `crossterm`. |
+| `tdl-serve` | The local HTTP server for `dl --serve`, built on `hyper`. |
+| `tdl-engine` | The scheduler, disk access, events, and one service for each command. |
+| `tdl-storage` | The SQLite database, session keys, recovery after a crash, and backups. |
+| `tdl-core` | Shared types, transfer states, safe paths, file name templates, text width, links, exported lists, and the Telegram Desktop reader. |
+| `tdl-protocol` | MTProto on top of `grammers`: sessions, media connections, CDN, proxies, Takeout, and SNTP. |
+| `tdl-testkit` | `tdl-mock-dc`, a mock of Telegram's servers, proxies, time server, and update server. |
 
-## Protocol layer (`tdl-protocol`)
+`benches/rust_baseline` holds the [benchmarks](benchmarks.md). It is a separate workspace, so that normal builds do not compile its dependencies.
 
-`MtprotoBackend` combines `ConnectionBackend`, `ChatBackend`, `MessageSender`, `AuthBackend` and `TakeoutBackend`. Consumers that only need a subset can use the corresponding trait directly.
+## Rules between crates
 
-Design rationale and framing measurements live in [ADR 0001](adr/0001-protocol-backend.md).
+- **The core has no interface.** `tdl-protocol`, `tdl-core`, `tdl-storage`, and `tdl-engine` do not depend on `clap`, `ratatui`, `crossterm`, or an HTTP server. With `--no-default-features`, `tdl-cli` builds without the TUI and the streaming server.
+- **`grammers` stays inside `tdl-protocol`.** Only the mock server also uses parts of it. Other crates use its own types and traits, such as `MtprotoBackend`, `MediaPool`, and `SessionSnapshot`. [ADR 0001](adr/0001-protocol-backend.md) explains the choice of `grammers`.
+- **Code asks only for what it needs.** `MtprotoBackend` combines `ConnectionBackend`, `ChatBackend`, `MessageSender`, `AuthBackend`, and `TakeoutBackend`. A service that needs one of them uses that trait.
+- **No `unsafe`, no OpenSSL.** TLS uses `rustls`. The lints and `deny.toml` enforce both.
 
-- **Isolated media pool (`lanes.rs`, `grammers_backend/media_pool.rs`):** Control RPCs run on the main `SenderPool`, while file chunks lease dedicated TCP connections (`LaneLease`) from `MediaLanePool` (`1..=64` lanes per DC via `--pool`, default `8`). Each lane uses its own MTProto `session_id` over CRC32-checked `transport::Full` framing and pins `media_only` endpoints when available, running a `PQInnerDataDc` (`dc = -|dc_id|`) handshake and `exportAuthorization` / `importAuthorization` on foreign DCs. The control backend and the media pool share one per-DC lock map (`DcLocks`), so a DC's auth key is created once even when a lane and a control RPC reach a new DC at the same time.
-- **512 KiB chunk discipline (`chunk.rs`):** `upload.getFile` enforces `4096`-byte alignment, single `1 MiB` boundary containment, and `MAX_DOWNLOAD_CHUNK_SIZE = 524_288` (512 KiB). Uploads switch from `upload.saveFilePart` to `upload.saveBigFilePart` above 10 MiB.
-- **CDN, proxies, and resilience (`cdn/`, `proxy/`, `fileref.rs`, `takeout.rs`, `ntp.rs`):** `cdn/` verifies RSA fingerprints from `help.getCdnConfig`, decrypts AES-256-CTR in place, caches and verifies SHA-256 `FileHash` blocks via authorized primary-DC lanes, and falls back to `upload.getFile` on mismatch. `proxy/` bridges `socks5://`, `socks5h://`, `http://`, and `https://` (`rustls`-verified) through an authenticated `127.0.0.1:0` SOCKS5 listener.
+## Download and resume
 
-## Domain & storage (`tdl-core`, `tdl-storage`)
+*Code: `crates/tdl-engine/src/scheduler/`, `crates/tdl-engine/src/disk/`*
 
-- **`tdl-core`:** Defines transfer lifecycle states, `TemplateRenderer` (`template.rs`), UAX #29 display-width truncation (`text.rs`), Telegram link parsing (`links.rs`), message-id collection from Desktop export files (`export.rs`), bounded `tdata/` readers, and symlink-safe path containment (`path.rs`).
-- **`tdl-storage`:** Routes writes through a single background WAL writer actor (`writer/`, `journal_mode = WAL`, `synchronous = NORMAL`, `busy_timeout = 5000`) with cached prepared statements (`queries.rs`) and concurrent readers (`WalReadPool`). `reconcile.rs` validates unfinished `.part` files and 4 KiB header CRC32s against stored `ChunkBitmap`s on startup. `secrets/` isolates auth keys in the OS keychain or `vault.enc`, and `backup/mod.rs` manages `.backup.tdln` / `.backup.tdln.enc` snapshots.
+1. **Plan.** The service finds the messages, applies filters and the template, and gives each file a path. Two files with the same path are a conflict, and the second one fails before anything is transferred.
+2. **Lock.** Each destination file has its own lock, so that two processes never write the same file. A transfer also holds shared locks: while one is active, `recover` refuses to run, and so does `logout` for the same account.
+3. **Fetch.** The scheduler requests chunks of up to 512 KiB in parallel. Each chunk is written at its place in the hidden file `.tdln.<task-id>.part`.
+4. **Record.** The database stores which chunks have arrived, together with a CRC32 for each, in one transaction.
+5. **Finish.** When all chunks are there, the engine syncs the file, checks its path, identity, and length, and renames it to its final name.
 
-## Transfer engine & front ends (`tdl-engine`, `tdl-serve`, `tdl-tui`, `tdl-cli`)
+When a download continues, the engine reads the recorded chunks from disk and compares their CRC32. It requests only the missing and damaged ones. If a process stopped between the rename and the last database write, the next start checks the renamed file before it marks the task as finished.
 
-- **Adaptive scheduling (`scheduler/`, `adaptive.rs`, `rate_limit.rs`):** Enforces `--limit`, `--threads`, `--pool`, and Telegram `appConfig` caps simultaneously. An AIMD controller adjusts per-DC concurrency using EWMA RTT tracking, `CooldownRegistry` tracks per-DC/peer `FLOOD_WAIT` windows (a chunk gives up after a few `FLOOD_WAIT`s, while `FLOOD_PREMIUM_WAIT`, the non-Premium speed limit, is always waited out), and `plan_gap_chunks` fetches only missing byte ranges on resume.
-- **Bounded disk I/O (`disk/`, `transfer_lock.rs`):** Coordinates single-instance transfer locks (`tdln.transfer.lock`), writes chunks positionally (`pwrite` on Unix, `seek` + `write_all` on Windows) into a task-specific `.tdln.<32-hex-digit-task-id>.part` (resuming older downloads also supports `<filename>.part`), prevents duplicate target path collisions across batch runs, `fsync`s, checks `SafePath`, file identity and length, and atomically renames into place. Known-size downloads store a CRC32 for each received chunk in the same SQLite transaction as the bitmap. Before reuse, the engine rereads those ranges and requests damaged chunks again. Startup recovery also checks a renamed file before marking the task complete. Legacy ranges without chunk checksums retain the length and header checks. Only the finished file is synced, so a power loss can still cost progress.
-- **Upload resumption** — The kernel stores a SHA-256 digest of the ordered part hashes alongside the remote file ID and part size. It reuses completed parts only when this digest, size, layout and source metadata match. Legacy uploads without a digest start again. `tdln up` supplies the hashes from its existing source scan.
-- **Event bus & UIs (`events.rs`):** Broadcasts coalesced `EngineEvent` updates to `tdl-cli` inline progress and `tdl-tui` (`state/`, `worker/`), while `tdl-serve` (`server.rs`, `stream.rs`, `cache.rs`) streams allowlisted media with per-block singleflight coalescing.
-- **TUI state** — `TuiApp` checks session and namespace ownership before dispatching worker updates. `state/views.rs` groups sign-in, account, chat, transfer list and network state. Switching accounts resets account-specific data and preserves the request sequence so late sign-in replies can be rejected.
+Two limits follow from this design:
 
-## See also
+- Only the finished file is synced to disk, so a power failure can cost some progress. The checksums find what was lost.
+- Downloads from versions without checksums continue too, but only their length and header are checked.
 
-- [ADR 0001: protocol backend](adr/0001-protocol-backend.md) · [Security design](security.md) · [Benchmarks](benchmarks.md) · [Testing](testing.md)
+## Upload and delivery
+
+*Code: `crates/tdl-engine/src/services/up/`*
+
+An upload has two parts: sending the file parts, and sending the message.
+
+**Parts.** The database stores the ID of the remote file, the part size, and a SHA-256 digest over the hashes of all parts in order. A later run reuses the parts only if all of these and the source file still match.
+
+**Message.** Before it sends a message, the service saves a receipt, and confirms it after Telegram answers. The receipt covers the account, destination, topic, files, caption, and album. This is how a repeated command knows what was delivered. If the answer is lost, the receipt stays open, and `tdln` refuses to send the message again on its own, because it might arrive twice.
+
+`--rm` deletes a file only after a confirmed receipt, and only if its content still has the digest of what was sent.
+
+## Concurrency and rate limits
+
+*Code: `adaptive.rs` and `rate_limit.rs` in `crates/tdl-engine/src/`*
+
+The options `--limit`, `--threads`, and `--pool` set upper bounds, together with the limits that Telegram publishes in `appConfig`. Within them, a controller for each data center adjusts the number of parallel requests: it raises the number slowly while response times are stable, and cuts it when they grow or Telegram pushes back.
+
+Telegram has three kinds of pauses:
+
+| Error | Meaning | Reaction |
+|---|---|---|
+| `FLOOD_WAIT` | Too many requests | Wait. The chunk fails after a few of them. |
+| `FLOOD_PREMIUM_WAIT` | Speed limit for accounts without Premium | Always wait and continue. |
+| `SLOWMODE_WAIT` | Slow mode in the destination chat | Wait. The message fails after a few of them. |
+
+A pause applies to all transfers that use the same data center or chat. Others continue.
+
+## Connections to Telegram
+
+*Code: `crates/tdl-protocol/src/`*
+
+- **Separate connections for media.** Normal requests use the main connection. File chunks use a pool of up to 64 connections per data center, 8 by default, so that a large transfer does not block other requests.
+- **One key per data center.** Each connection has its own MTProto session but shares the key of the data center. Media-only servers have a key of their own. A lock makes sure that the key is created only once, even if several connections reach a new data center together.
+- **Chunk size.** A download request must be aligned to 4 KiB, stay inside a 1 MiB block, and ask for at most 512 KiB. Uploads above 10 MiB use Telegram's method for big files.
+- **CDN.** Blocks from CDN servers are decrypted and compared with digests from Telegram's own servers. If a block does not match, that chunk is downloaded from Telegram's own servers.
+- **Expired references.** Telegram's references to files expire. The client gets a new one from the original message and checks that it is still the same file.
+- **Proxies.** All proxy types go through a small SOCKS5 bridge on `127.0.0.1` that is protected with random credentials.
+
+## Storage
+
+*Code: `crates/tdl-storage/src/`*
+
+- **One writer.** All writes go through one background task that groups them into transactions. Reads run in parallel on their own connections. SQLite runs in WAL mode.
+- **Recovery.** When a command connects and no other transfer is running, unfinished files are compared with the database.
+- **Secrets are separate.** Session keys never reach the database. See [Security design](security.md#session-keys).
+
+## Events and interfaces
+
+*Code: `crates/tdl-engine/src/events.rs`*
+
+The engine publishes events and does not know who listens. The progress lines of the CLI, `--progress-jsonl`, and the TUI all use the same stream. Updates that arrive close together are merged. A listener that falls behind is told so, and gets the full state again.
+
+The TUI does its work in a background worker. Each answer carries the account and session that it belongs to, so a late answer for the previous account is dropped after a switch.
+
+The streaming server fetches blocks on demand. If several players ask for the same block at once, it is fetched only once.
