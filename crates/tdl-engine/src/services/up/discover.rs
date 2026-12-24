@@ -110,6 +110,22 @@ pub(super) fn collect_upload_files(
     Ok(out)
 }
 
+/// Refuses sources inside the data directory, which holds the session keys and the database.
+pub(super) fn reject_data_dir_sources(
+    files: &[DiscoveredFile],
+    data_dir: &Path,
+) -> Result<(), EngineError> {
+    let data_dir = std::fs::canonicalize(data_dir)
+        .map_err(|e| EngineError::from_io_with_path(data_dir.display().to_string(), e))?;
+    match files.iter().find(|f| f.canon_path.starts_with(&data_dir)) {
+        Some(file) => Err(EngineError::UnsafePath(format!(
+            "upload source '{}' is inside the tdln data directory",
+            file.path.display()
+        ))),
+        None => Ok(()),
+    }
+}
+
 fn should_skip_discovered_path(path: &Path, extensions: &ExtensionFilter) -> bool {
     let name = path
         .file_name()
@@ -353,6 +369,26 @@ mod tests {
             .expect("file");
         std::fs::remove_file(&path).expect("source removed while resolving target");
         assert!(prepare_upload_item(file, false).is_err());
+    }
+
+    #[test]
+    fn sources_inside_the_data_directory_are_refused() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(data_dir.join("nested")).expect("data dir");
+        std::fs::write(data_dir.join("nested/vault.key"), b"key").expect("write");
+        std::fs::write(tmp.path().join("clip.bin"), b"clip").expect("write");
+        let discover =
+            |path: PathBuf| collect_upload_files(&[path], &ExtensionFilter::All).expect("collect");
+
+        let outside = discover(tmp.path().join("clip.bin"));
+        reject_data_dir_sources(&outside, &data_dir).expect("a file outside is accepted");
+        // Naming the file through a parent folder or a `..` detour changes nothing.
+        for inside in [tmp.path().to_path_buf(), data_dir.join("nested/../nested")] {
+            let err = reject_data_dir_sources(&discover(inside), &data_dir)
+                .expect_err("a file inside is refused");
+            assert!(matches!(err, EngineError::UnsafePath(_)), "{err:?}");
+        }
     }
 
     #[test]
