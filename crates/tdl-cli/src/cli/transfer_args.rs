@@ -133,6 +133,8 @@ pub struct DownloadArgs {
         long = "serve",
         conflicts_with_all = [
             "chat",
+            "topic",
+            "incremental",
             "include",
             "exclude",
             "mime",
