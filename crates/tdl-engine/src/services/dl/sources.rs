@@ -9,7 +9,8 @@ use crate::engine::EngineHandle;
 use crate::error::EngineError;
 use crate::services::history::{HistoryPages, thread_chat};
 use crate::services::{
-    linked_discussion, peer_kind_tag, resolve_peer_str, resolve_target, retry_rpc,
+    ensure_chat_allowed, linked_discussion, peer_kind_tag, resolve_peer_str, resolve_target,
+    retry_rpc,
 };
 
 pub(super) const MESSAGE_BATCH_SIZE: usize = 100;
@@ -46,7 +47,13 @@ async fn resolve_link_source(
 ) -> Result<(PeerRefData, i32), EngineError> {
     let peer = resolve_target(engine, &link.target, cancel).await?;
     match link.comment_id {
-        Some(id) => Ok((linked_discussion(engine, &peer, cancel).await?, id)),
+        Some(id) => {
+            // The link names a message of the discussion group by its ID, whichever post
+            // it is under, so the group needs its own place in `TDLN_ALLOWED_CHATS`.
+            let group = linked_discussion(engine, &peer, cancel).await?;
+            ensure_chat_allowed(engine, &group)?;
+            Ok((group, id))
+        }
         None => Ok((peer, link.message_id)),
     }
 }

@@ -39,6 +39,7 @@ def test_allowed_chats_limit_what_is_listed_read_and_sent_to(
             megagroup=True,
             broadcast=False,
         )
+        cluster.state.channels[2001].linked_chat_id = 2002
         env = bootstrap_authenticated_cluster(runner, cluster)
         seed_file(cluster, file_id=2801, msg_id=11)
         seed_file(cluster, file_id=2802, msg_id=12, chat_id=2002)
@@ -56,6 +57,8 @@ def test_allowed_chats_limit_what_is_listed_read_and_sent_to(
             ["dl", "-u", "https://t.me/c/2002/12", "-d", "out"],
             ["dl", "-u", "https://t.me/othergroup/12", "-d", "out", "--dry-run"],
             ["dl", "--chat", "othergroup", "-d", "out"],
+            # A comment link reads a message of the discussion group, whatever its post.
+            ["dl", "-u", "https://t.me/c/2001/11?comment=12", "-d", "out"],
             ["up", "-p", str(source), "-c", "me"],
             ["up", "-p", str(source), "-c", "othergroup", "--dry-run"],
             ["fwd", "--from", "https://t.me/c/2001/11", "--to", "othergroup"],
