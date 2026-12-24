@@ -593,7 +593,7 @@ fn agent_skill_env_vars_and_doctor_json_fields_match_real_cli() {
 fn skill_command_prints_the_guide_without_a_data_directory() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let data = tmp.path().join("never-created");
-    let out = tdln_with_data(&data, tmp.path())
+    let out = tdln_with_data(tmp.path(), &data)
         .arg("skill")
         .output()
         .expect("run tdln skill");
