@@ -17,7 +17,7 @@ use tdl_core::{
     CompiledTemplate, FileTemplateContext, MediaDescriptor, Namespace, SafePath, TemplateRenderer,
     TransferId,
 };
-use tdl_protocol::{PeerIdKind, PeerRefData};
+use tdl_protocol::{DialogSummary, PeerIdKind, PeerRefData};
 
 use crate::CancelToken;
 use crate::engine::{EngineHandle, dest_collision_key};
@@ -435,10 +435,12 @@ fn skipped_item(decision: &str, peer: &PeerRefData, message_id: i32) -> Value {
     })
 }
 
-/// Title of a chat for file names, or its ID when Telegram returns none.
+/// Title of a chat for file names, or its ID when Telegram returns none. `dialogs` keeps the
+/// account's chat list for the next call.
 async fn dialog_title(
     engine: &EngineHandle,
     peer: &PeerRefData,
+    dialogs: &mut Vec<DialogSummary>,
     cancel: &CancelToken,
 ) -> Result<String, EngineError> {
     let dialog = if peer.kind == PeerIdKind::Channel {
@@ -447,10 +449,13 @@ async fn dialog_title(
         })
         .await?
     } else {
-        retry_rpc(engine, None, cancel, || engine.backend().list_dialogs())
-            .await?
-            .into_iter()
+        if dialogs.is_empty() {
+            *dialogs = retry_rpc(engine, None, cancel, || engine.backend().list_dialogs()).await?;
+        }
+        dialogs
+            .iter()
             .find(|d| (d.peer.kind, d.peer.id) == (peer.kind, peer.id))
+            .cloned()
     };
     Ok(dialog
         .map(|d| d.title)
@@ -532,6 +537,7 @@ async fn collect_download_candidates(
     let mut seen_messages: HashSet<(PeerIdKind, i64, i32)> = HashSet::new();
     let mut candidates = DownloadCandidates::default();
     let mut dir_index = RewriteIndex::default();
+    let mut dialogs = Vec::new();
     let now_secs = tdl_core::now_unix_ms() / 1000;
 
     for spec in dialog_specs {
@@ -549,8 +555,9 @@ async fn collect_download_candidates(
             cancel,
         )
         .await?;
-        let title = if plan_ctx.compiled_template.uses_dialog_title() {
-            dialog_title(engine, &spec.peer, cancel).await?
+        let uses_title = plan_ctx.compiled_template.uses_dialog_title();
+        let title = if uses_title && !fetched.groups.is_empty() {
+            dialog_title(engine, &spec.peer, &mut dialogs, cancel).await?
         } else {
             String::new()
         };
