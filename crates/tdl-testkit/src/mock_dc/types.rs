@@ -164,6 +164,10 @@ pub struct MockMessageExtras {
     pub has_media: bool,
     pub is_photo: bool,
     pub mime_type: Option<String>,
+    /// Makes the file a 16:9 video of this height.
+    pub video_height: Option<i32>,
+    /// File ID and height of each converted version of the video.
+    pub alt_videos: Vec<(i64, i32)>,
     pub views: Option<i32>,
     pub forwards: Option<i32>,
 }
@@ -181,6 +185,8 @@ impl Default for MockMessageExtras {
             has_media: true,
             is_photo: false,
             mime_type: None,
+            video_height: None,
+            alt_videos: Vec::new(),
             views: None,
             forwards: None,
         }

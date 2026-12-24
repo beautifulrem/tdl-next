@@ -103,7 +103,10 @@ pub(crate) async fn refresh_origin_media(
     let found = match origin {
         OriginRef::Message { peer, message_id } => {
             let msgs = fetch_messages(handle, home_dc, peer, &[*message_id], timeout, None).await?;
-            return Ok(msgs.into_iter().filter_map(|m| m.media).collect());
+            return Ok(msgs
+                .into_iter()
+                .flat_map(|m| m.media.into_iter().chain(m.alt_videos))
+                .collect());
         }
         OriginRef::UserProfile { user } => {
             if user.kind != PeerIdKind::User {
@@ -505,6 +508,7 @@ fn extract_messages_from_tl_filtered(
                     .as_deref()
                     .map(from_tl_entities)
                     .unwrap_or_default();
+                let alt_videos = extract_alt_videos(m.media.as_ref(), &origin);
                 let media = m.media.as_ref().and_then(|med| extract_media(med, origin));
                 Some(MessageSummary {
                     id: m.id,
@@ -516,6 +520,7 @@ fn extract_messages_from_tl_filtered(
                     date: m.date,
                     text: m.message,
                     media,
+                    alt_videos,
                     views: m.views,
                     forwards: m.forwards,
                     mentioned: m.mentioned,
@@ -537,61 +542,87 @@ fn extract_messages_from_tl_filtered(
     extracted
 }
 
+fn document_summary(doc: &tl::types::Document, origin: OriginRef) -> MediaSummary {
+    let mut file_name = None;
+    let mut video_meta = None;
+    let mut audio_meta = None;
+    for attr in &doc.attributes {
+        match attr {
+            tl::enums::DocumentAttribute::Filename(f) => {
+                file_name = Some(f.file_name.clone());
+            }
+            tl::enums::DocumentAttribute::Video(v) => {
+                let duration_ms = if v.duration.is_finite() && v.duration >= 0.0 {
+                    (v.duration * 1000.0).round() as u64
+                } else {
+                    0
+                };
+                video_meta = Some(VideoMeta {
+                    duration_ms,
+                    width: v.w,
+                    height: v.h,
+                    supports_streaming: v.supports_streaming,
+                    round_message: v.round_message,
+                });
+            }
+            tl::enums::DocumentAttribute::Audio(a) => {
+                audio_meta = Some(AudioMeta {
+                    duration_secs: a.duration,
+                    title: a.title.clone(),
+                    performer: a.performer.clone(),
+                    voice: a.voice,
+                });
+            }
+            _ => {}
+        }
+    }
+    MediaSummary {
+        file_name,
+        mime_type: Some(doc.mime_type.clone()),
+        size: u64::try_from(doc.size).ok(),
+        location: FileLocation::Document {
+            dc_id: doc.dc_id,
+            id: doc.id,
+            access_hash: doc.access_hash,
+            file_reference: doc.file_reference.clone(),
+            thumb_size: None,
+        },
+        origin,
+        video_meta,
+        audio_meta,
+    }
+}
+
+/// The versions of a video that Telegram converted to other qualities. The same list can hold
+/// streaming playlists and preview images, which are not videos.
+fn extract_alt_videos(
+    media: Option<&tl::enums::MessageMedia>,
+    origin: &OriginRef,
+) -> Vec<MediaSummary> {
+    let Some(tl::enums::MessageMedia::Document(tl::types::MessageMediaDocument {
+        alt_documents: Some(documents),
+        ..
+    })) = media
+    else {
+        return Vec::new();
+    };
+    documents
+        .iter()
+        .filter_map(|document| match document {
+            tl::enums::Document::Document(doc) if doc.mime_type.starts_with("video/") => {
+                Some(document_summary(doc, origin.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 fn extract_media(media: &tl::enums::MessageMedia, origin: OriginRef) -> Option<MediaSummary> {
     match media {
-        tl::enums::MessageMedia::Document(doc_wrap) => {
-            let Some(tl::enums::Document::Document(doc)) = &doc_wrap.document else {
-                return None;
-            };
-            let mut file_name = None;
-            let mut video_meta = None;
-            let mut audio_meta = None;
-            for attr in &doc.attributes {
-                match attr {
-                    tl::enums::DocumentAttribute::Filename(f) => {
-                        file_name = Some(f.file_name.clone());
-                    }
-                    tl::enums::DocumentAttribute::Video(v) => {
-                        let duration_ms = if v.duration.is_finite() && v.duration >= 0.0 {
-                            (v.duration * 1000.0).round() as u64
-                        } else {
-                            0
-                        };
-                        video_meta = Some(VideoMeta {
-                            duration_ms,
-                            width: v.w,
-                            height: v.h,
-                            supports_streaming: v.supports_streaming,
-                            round_message: v.round_message,
-                        });
-                    }
-                    tl::enums::DocumentAttribute::Audio(a) => {
-                        audio_meta = Some(AudioMeta {
-                            duration_secs: a.duration,
-                            title: a.title.clone(),
-                            performer: a.performer.clone(),
-                            voice: a.voice,
-                        });
-                    }
-                    _ => {}
-                }
-            }
-            Some(MediaSummary {
-                file_name,
-                mime_type: Some(doc.mime_type.clone()),
-                size: u64::try_from(doc.size).ok(),
-                location: FileLocation::Document {
-                    dc_id: doc.dc_id,
-                    id: doc.id,
-                    access_hash: doc.access_hash,
-                    file_reference: doc.file_reference.clone(),
-                    thumb_size: None,
-                },
-                origin,
-                video_meta,
-                audio_meta,
-            })
-        }
+        tl::enums::MessageMedia::Document(doc_wrap) => match &doc_wrap.document {
+            Some(tl::enums::Document::Document(doc)) => Some(document_summary(doc, origin)),
+            _ => None,
+        },
         tl::enums::MessageMedia::Photo(photo_wrap) => {
             let Some(tl::enums::Photo::Photo(photo)) = &photo_wrap.photo else {
                 return None;

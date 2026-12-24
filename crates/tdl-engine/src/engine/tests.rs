@@ -327,7 +327,7 @@ async fn failed_takeout_cleanup_warns_without_failing_download_or_export() {
 
     assert_eq!(download.completed.len(), 1);
     assert!(download.failed.is_empty());
-    assert!(download.takeout_warning.is_some());
+    assert_eq!(download.warnings.len(), 1);
     let export = engine
         .export_chat(
             crate::ChatExportOptions {

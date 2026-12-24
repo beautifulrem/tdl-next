@@ -69,7 +69,7 @@ tdln dl -c '@telegram' -d ./media --mime video/ --incremental --json
 tdln dl -f out.json -d ./media --mime video/ --max-size 524288000 --continue --skip-same -t 8 -l 4 --pool 8 --delay 500ms --json
 ```
 
-Useful filters and naming: `-i mp4,mkv` allowlist, `-e` denylist (mutually exclusive with `-i`), `--mime`, `--min-size`, `--max-size` (unknown sizes are excluded when either size bound is set; `--skip-same` requires a known matching size and name, not a content hash), `--desc`, `--skip-same`, `--overwrite`, `--restart`, `--template '{{ .DialogID }}_{{ .MessageID }}_{{ filenamify .FileName }}'` (cannot escape `-d`).
+Useful filters and naming: `-i mp4,mkv` allowlist, `-e` denylist (mutually exclusive with `-i`), `--mime`, `--min-size`, `--max-size` (unknown sizes are excluded when either size bound is set; `--skip-same` requires a known matching size and name, not a content hash), `--video-quality 720p` (smaller converted version where Telegram has one), `--desc`, `--skip-same`, `--overwrite`, `--restart`, `--template '{{ .DialogID }}_{{ .MessageID }}_{{ filenamify .FileName }}'` (cannot escape `-d`).
 
 ### Safe batch automation with `--jsonl`
 

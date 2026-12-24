@@ -338,6 +338,7 @@ mod tests {
                 video_meta: None,
                 audio_meta: None,
             }),
+            alt_videos: Vec::new(),
             views: None,
             forwards: None,
             mentioned: false,

@@ -94,6 +94,10 @@ pub struct DownloadArgs {
     #[arg(long = "max-size", value_name = "BYTES", allow_negative_numbers = true, value_parser = super::parse_count::<u64>)]
     pub max_size: Option<u64>,
 
+    /// Prefer this quality of videos that Telegram converted (e.g. 720p)
+    #[arg(long = "video-quality", value_name = "QUALITY", value_parser = super::parse_video_quality)]
+    pub video_quality: Option<u32>,
+
     /// Rewrite file extension based on detected content MIME type
     #[arg(long = "rewrite-ext")]
     pub rewrite_ext: bool,
@@ -152,6 +156,7 @@ pub struct DownloadArgs {
             "mime",
             "min_size",
             "max_size",
+            "video_quality",
             "rewrite_ext",
             "skip_same",
             "desc",

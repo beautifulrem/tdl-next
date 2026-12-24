@@ -133,6 +133,7 @@ fn message_parts(req: SeedMessageRequest) -> Result<SeededMessage, String> {
         mime_type: req.mime_type,
         views: req.views,
         forwards: req.forwards,
+        ..Default::default()
     };
     Ok(SeededMessage { kind, spec, extras })
 }

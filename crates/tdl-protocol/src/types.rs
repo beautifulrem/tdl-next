@@ -483,6 +483,8 @@ pub struct MessageSummary {
     pub date: i32,
     pub text: String,
     pub media: Option<MediaSummary>,
+    /// Other qualities of the video in `media`.
+    pub alt_videos: Vec<MediaSummary>,
     pub views: Option<i32>,
     pub forwards: Option<i32>,
     pub mentioned: bool,
@@ -574,11 +576,13 @@ pub struct ForwardRequest {
     pub reply_to_topic_id: Option<i32>,
 }
 
-/// `appConfig` queue concurrency hints from Telegram.
+/// `appConfig` settings from Telegram.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppConfigHints {
     pub small_queue_max_active_operations_count: usize,
     pub large_queue_max_active_operations_count: usize,
+    /// Telegram asks clients not to use `MessageSummary::alt_videos`.
+    pub video_ignore_alt_documents: bool,
 }
 
 impl Default for AppConfigHints {
@@ -586,6 +590,7 @@ impl Default for AppConfigHints {
         Self {
             small_queue_max_active_operations_count: 5,
             large_queue_max_active_operations_count: 2,
+            video_ignore_alt_documents: false,
         }
     }
 }

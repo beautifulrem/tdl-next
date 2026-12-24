@@ -128,6 +128,7 @@ fn seed_rich_app(theme: TuiTheme) -> TuiApp {
         app_hints: AppConfigHints {
             small_queue_max_active_operations_count: 5,
             large_queue_max_active_operations_count: 2,
+            ..Default::default()
         },
     };
     app.network.ntp_offset_ms = Some(-12);
@@ -295,6 +296,7 @@ fn seed_chats(app: &mut TuiApp) {
                     video_meta: None,
                     audio_meta: None,
                 }),
+                alt_videos: Vec::new(),
                 views: None,
                 forwards: None,
                 mentioned: false,

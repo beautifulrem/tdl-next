@@ -30,6 +30,15 @@ pub struct Cli {
     pub command: Commands,
 }
 
+/// Parses a video quality such as `720p` or `720`.
+fn parse_video_quality(s: &str) -> Result<u32, String> {
+    s.strip_suffix(['p', 'P'])
+        .unwrap_or(s)
+        .parse::<std::num::NonZeroU32>()
+        .map(std::num::NonZeroU32::get)
+        .map_err(|_| format!("expected a quality such as 720p, got '{s}'"))
+}
+
 /// Parses unsigned integer flags with a clear error message for negatives/garbage.
 fn parse_count<T>(s: &str) -> Result<T, String>
 where

@@ -38,6 +38,7 @@ pub(super) async fn try_dispatch_auth(
             RpcDispatchOutcome::Reply(encode_rpc_result(req_msg_id, &cfg.to_bytes()))
         }
         tl::functions::help::GetAppConfig::CONSTRUCTOR_ID => {
+            let ignore_alt_videos = shared.faults.snapshot().await.ignore_alt_videos;
             let app_cfg = tl::enums::help::AppConfig::Config(tl::types::help::AppConfig {
                 hash: 1,
                 config: tl::enums::Jsonvalue::JsonObject(tl::types::JsonObject {
@@ -52,6 +53,12 @@ pub(super) async fn try_dispatch_auth(
                             key: "large_queue_max_active_operations_count".to_string(),
                             value: tl::enums::Jsonvalue::JsonNumber(tl::types::JsonNumber {
                                 value: 2.0,
+                            }),
+                        }),
+                        tl::enums::JsonobjectValue::JsonObjectValue(tl::types::JsonObjectValue {
+                            key: "video_ignore_alt_documents".to_string(),
+                            value: tl::enums::Jsonvalue::JsonBool(tl::types::JsonBool {
+                                value: ignore_alt_videos,
                             }),
                         }),
                     ],

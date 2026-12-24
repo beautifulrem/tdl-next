@@ -108,6 +108,7 @@ pub struct FaultRule {
     pub stall_next_get_file: Option<Duration>,
     pub stall_next_cdn_get_file: Option<Duration>,
     pub non_static_dc_options: bool,
+    pub ignore_alt_videos: bool,
     pub chat_forwards_restricted: bool,
     pub drop_author_forbidden: bool,
     pub chat_write_forbidden: bool,

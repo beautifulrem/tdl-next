@@ -118,6 +118,7 @@ pub(super) async fn run(
         mime_filters: args.mime,
         min_size: args.min_size,
         max_size: args.max_size,
+        video_quality: args.video_quality,
         rewrite_ext: args.rewrite_ext,
         skip_same: args.skip_same,
         desc: args.desc,
@@ -224,8 +225,10 @@ async fn transfer(
         return Ok(CliExit::Ok);
     }
     // Human progress already renders the engine notice.
-    if progress_jsonl && let Some(warning) = summary.takeout_warning {
-        super::write_warning(&output, true, warning)?;
+    if progress_jsonl {
+        for warning in &summary.warnings {
+            super::write_warning(&output, true, warning)?;
+        }
     }
     render_dl_summary_to(summary, output, &mut stdout, &mut stderr)
 }
@@ -245,7 +248,7 @@ async fn preview(
         |engine, _, cancel| async move { Box::pin(engine.preview_download(opts, cancel)).await },
     )
     .await?;
-    if let Some(warning) = summary.takeout_warning {
+    for warning in &summary.warnings {
         super::write_warning(&output, progress_jsonl, warning)?;
     }
     if output.json || output.jsonl {
@@ -491,7 +494,7 @@ mod tests {
                 peer_id: 2001,
                 message_id: 10,
             }],
-            takeout_warning: None,
+            warnings: Vec::new(),
             skipped_existing: 1,
             skipped_filtered: 0,
             skipped_deleted: 0,

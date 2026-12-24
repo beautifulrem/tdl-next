@@ -190,6 +190,7 @@ Options that take a list accept commas or repetition.
 | `--mime <MIME>` | Only these MIME types or prefixes, such as `video/`. |
 | `--min-size <BYTES>` | Only files of at least this size. |
 | `--max-size <BYTES>` | Only files of at most this size. |
+| `--video-quality <QUALITY>` | Prefer [this video quality](guide.md#choose-a-video-quality), such as `720p`. |
 | `--group` | Include the whole album of each message. |
 | `--desc` | Start with the highest message IDs. |
 

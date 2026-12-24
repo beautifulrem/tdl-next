@@ -146,6 +146,7 @@ fn dialogs_and_chat_media_key_by_peer_kind_and_id() {
             date: 1_700_000_000,
             text: "channel msg".to_string(),
             media: None,
+            alt_videos: Vec::new(),
             views: None,
             forwards: None,
             mentioned: false,

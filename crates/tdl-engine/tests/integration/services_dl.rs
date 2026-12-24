@@ -8,7 +8,8 @@ use tdl_engine::{
     ForwardOptions, UploadOptions,
 };
 use tdl_testkit::{
-    MockChannelSpec, MockChatSpec, MockMessageExtras, MockMessageSpec, MockTelegramCluster,
+    MockChannelSpec, MockChatSpec, MockFileSeedOptions, MockMessageExtras, MockMessageSpec,
+    MockTelegramCluster,
 };
 
 async fn download_channel() -> MockTelegramCluster {
@@ -544,6 +545,81 @@ async fn incremental_download_takes_new_messages_and_retries_unfinished_ones() {
         ..opts.clone()
     };
     assert_eq!(run(&restarted).await, (vec![3], 0));
+
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
+async fn video_quality_picks_a_converted_version_and_refreshes_its_reference() {
+    let cluster = download_channel().await;
+    for (file_id, size) in [(7010, 4000), (7011, 2000), (7012, 1000), (7013, 900)] {
+        let options = MockFileSeedOptions {
+            file_ref: Some(vec![1]),
+            refreshed_ref: Some(vec![2]),
+            ref_expired: true,
+            ..Default::default()
+        };
+        cluster
+            .seed_file_with_options(file_id, vec![1; size], options)
+            .await;
+    }
+    cluster
+        .seed_message_rich(
+            MockMessageSpec::new(2001, 1, "video").with_file(7010, "clip.mkv"),
+            MockMessageExtras {
+                mime_type: Some("video/x-matroska".into()),
+                video_height: Some(1080),
+                alt_videos: vec![(7011, 720), (7012, 480), (7013, 480)],
+                ..Default::default()
+            },
+        )
+        .await;
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let opts = DownloadOptions {
+        dir: tmp.path().join("downloads"),
+        sources: vec!["https://t.me/dlchan/1".into()],
+        ..Default::default()
+    };
+    for (video_quality, name, size) in [
+        (None, "clip.mkv", 4000),
+        (Some(2160), "clip.mkv", 4000),
+        (Some(1080), "clip.mkv", 4000),
+        (Some(720), "720p_clip.mp4", 2000),
+        // Nothing at 700, so the next lower quality, and the smaller of two files.
+        (Some(700), "480p_clip.mp4", 900),
+        (Some(144), "480p_clip.mp4", 900),
+    ] {
+        let opts = DownloadOptions {
+            video_quality,
+            ..opts.clone()
+        };
+        let (items, _) = engine
+            .preview_download(opts, engine.cancel_token())
+            .await
+            .expect("preview");
+        assert!(items[0].destination.ends_with(format!("2001_1_{name}")));
+        assert_eq!(items[0].total_bytes, Some(size));
+    }
+
+    let opts = DownloadOptions {
+        video_quality: Some(720),
+        ..opts
+    };
+    let summary = engine
+        .submit_download(opts.clone(), engine.cancel_token())
+        .await
+        .expect("download after the reference expired");
+    let destination = &summary.completed[0].destination;
+    assert_eq!(std::fs::read(destination).expect("read").len(), 2000);
+
+    cluster.faults.update(|f| f.ignore_alt_videos = true).await;
+    let (items, summary) = engine
+        .preview_download(opts, engine.cancel_token())
+        .await
+        .expect("preview of the original");
+    assert_eq!(items[0].total_bytes, Some(4000));
+    assert_eq!(summary.warnings.len(), 1);
 
     engine.shutdown().await.expect("shutdown");
     backend.shutdown().await;
