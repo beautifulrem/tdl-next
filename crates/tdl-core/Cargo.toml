@@ -16,6 +16,7 @@ tdl-protocol.workspace = true
 
 cap-fs-ext = { workspace = true }
 cap-std = { workspace = true }
+jiff.workspace = true
 md5.workspace = true
 pbkdf2.workspace = true
 serde.workspace = true

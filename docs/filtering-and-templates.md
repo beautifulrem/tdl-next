@@ -66,6 +66,13 @@ tdln dl -f tdln-export.json \
   --template '{{ .DialogID }}/{{ .MessageID }}_{{ filenamify .FileName }}'
 ```
 
+One folder per month:
+
+```sh
+tdln dl -f tdln-export.json \
+  --template '{{ formatDate .MessageDate "%Y-%m" }}/{{ .DialogID }}_{{ .MessageID }}_{{ filenamify .FileName }}'
+```
+
 ### Fields
 
 | Field | Value |
@@ -85,6 +92,7 @@ tdln dl -f tdln-export.json \
 | `filenamify` | A safe file name: no reserved characters, control characters, or reserved Windows names, and at most 100 characters. |
 | `lower` | Lowercase. |
 | `upper` | Uppercase. |
+| `formatDate` | A date in your time zone. Write the format after the field, in quotes, with [`strftime` codes](https://docs.rs/jiff/latest/jiff/fmt/strtime/index.html#conversion-specifications) such as `%Y-%m-%d`. The default is `%Y%m%d%H%M%S`. Only for `.MessageDate` and `.DownloadDate`. |
 
 `{{-` and `-}}` remove the spaces next to them.
 

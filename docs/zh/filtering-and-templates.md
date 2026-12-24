@@ -68,6 +68,13 @@ tdln dl -f tdln-export.json \
   --template '{{ .DialogID }}/{{ .MessageID }}_{{ filenamify .FileName }}'
 ```
 
+每个月一个文件夹：
+
+```sh
+tdln dl -f tdln-export.json \
+  --template '{{ formatDate .MessageDate "%Y-%m" }}/{{ .DialogID }}_{{ .MessageID }}_{{ filenamify .FileName }}'
+```
+
 ### 字段
 
 | 字段 | 值 |
@@ -87,6 +94,7 @@ tdln dl -f tdln-export.json \
 | `filenamify` | 安全的文件名：去掉保留字符、控制字符和 Windows 保留名称，最长 100 个字符。 |
 | `lower` | 转为小写。 |
 | `upper` | 转为大写。 |
+| `formatDate` | 本地时区的日期。格式写在字段后面，加引号，使用 `%Y-%m-%d` 这样的 [`strftime` 代码](https://docs.rs/jiff/latest/jiff/fmt/strtime/index.html#conversion-specifications)。默认格式是 `%Y%m%d%H%M%S`。只能用于 `.MessageDate` 和 `.DownloadDate`。 |
 
 `{{-` 和 `-}}` 会去掉相邻的空格。
 

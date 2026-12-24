@@ -1,5 +1,7 @@
 use std::borrow::Cow;
 
+use jiff::{Timestamp, fmt::strtime, tz::TimeZone};
+
 use crate::error::CoreError;
 use crate::path::{is_windows_reserved_name, truncate_utf8_floor};
 
@@ -133,6 +135,10 @@ enum TemplateSegment {
         field: TemplateField,
         transform: TemplateTransform,
     },
+    Date {
+        field: TemplateField,
+        format: String,
+    },
 }
 
 /// Compiled safe download filename template.
@@ -160,6 +166,16 @@ impl CompiledTemplate {
                         out.push_str(&transform.apply(field.resolve(ctx)));
                     }
                 }
+                TemplateSegment::Date { field, format } => {
+                    let secs = match field {
+                        TemplateField::DownloadDate => ctx.download_date,
+                        _ => ctx.message_date,
+                    };
+                    // The format was checked when the template was compiled.
+                    out.push_str(
+                        &format_date(secs, format, TimeZone::system()).unwrap_or_default(),
+                    );
+                }
             }
         }
         out
@@ -170,8 +186,8 @@ impl CompiledTemplate {
 ///
 /// Supports `{{ .DialogID }}`, `{{ .MessageID }}`, `{{ .MessageDate }}`,
 /// `{{ .FileName }}`, `{{ .FileCaption }}`, `{{ .FileSize }}`, `{{ .DownloadDate }}`,
-/// single-argument helpers `filenamify`, `lower`, `upper`, and `{{- ... -}}`
-/// whitespace-trimming markers.
+/// single-argument helpers `filenamify`, `lower`, `upper`, the date helper
+/// `formatDate .MessageDate "%Y-%m-%d"`, and `{{- ... -}}` whitespace-trimming markers.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TemplateRenderer;
 
@@ -250,10 +266,15 @@ fn parse_action(body: &str) -> Result<TemplateSegment, CoreError> {
             "empty template action".to_string(),
         ));
     }
+    if let Some(args) = body.strip_prefix("formatDate")
+        && args.starts_with(char::is_whitespace)
+    {
+        return parse_date(args.trim());
+    }
     let mut tokens = body.split_whitespace();
     match (tokens.next(), tokens.next(), tokens.next()) {
         (Some(tok), None, None) => {
-            if matches!(tok, "filenamify" | "lower" | "upper") {
+            if matches!(tok, "filenamify" | "lower" | "upper" | "formatDate") {
                 return Err(CoreError::TemplateError(format!(
                     "template helper '{tok}' requires 1 field argument"
                 )));
@@ -271,6 +292,48 @@ fn parse_action(body: &str) -> Result<TemplateSegment, CoreError> {
             "unsupported template action '{body}'"
         ))),
     }
+}
+
+/// Parses the arguments of `formatDate`: a date field and an optional quoted format.
+fn parse_date(args: &str) -> Result<TemplateSegment, CoreError> {
+    let (field, format) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
+    let field = TemplateField::parse(field)?;
+    if !matches!(
+        field,
+        TemplateField::MessageDate | TemplateField::DownloadDate
+    ) {
+        return Err(CoreError::TemplateError(
+            "formatDate needs .MessageDate or .DownloadDate".to_string(),
+        ));
+    }
+    let format = match format.trim() {
+        "" => "%Y%m%d%H%M%S",
+        quoted => ['"', '\'']
+            .into_iter()
+            .find_map(|quote| quoted.strip_prefix(quote)?.strip_suffix(quote))
+            .ok_or_else(|| {
+                CoreError::TemplateError(format!("formatDate needs a quoted format, not {quoted}"))
+            })?,
+    };
+    // A Go layout such as "2006-01-02" would otherwise give every file the same date.
+    if !format.contains('%') {
+        return Err(CoreError::TemplateError(format!(
+            "formatDate format '{format}' has no codes such as %Y-%m-%d"
+        )));
+    }
+    format_date(0, format, TimeZone::UTC)
+        .map_err(|e| CoreError::TemplateError(format!("formatDate format '{format}': {e}")))?;
+    Ok(TemplateSegment::Date {
+        field,
+        format: format.to_string(),
+    })
+}
+
+fn format_date(secs: i64, format: &str, zone: TimeZone) -> Result<String, jiff::Error> {
+    strtime::format(
+        format,
+        &Timestamp::from_second(secs)?.to_zoned_datetime(zone),
+    )
 }
 
 /// Prefix length fitting `s` into both `chars` Unicode scalars and `bytes` UTF-8 bytes.
@@ -497,6 +560,31 @@ mod tests {
     }
 
     #[test]
+    fn dates_use_the_requested_format_and_time_zone() {
+        let secs = 1_700_000_000;
+        let zone = TimeZone::fixed(jiff::tz::offset(2));
+        assert_eq!(
+            format_date(secs, "%Y/%m-%d %H%M", zone).expect("format"),
+            "2023/11-15 0013"
+        );
+
+        let ctx = sample_ctx();
+        let local = |secs, format| format_date(secs, format, TimeZone::system()).expect("format");
+        assert_eq!(
+            render(r#"{{ formatDate .MessageDate "%Y %m" }}"#, &ctx),
+            local(ctx.message_date, "%Y %m")
+        );
+        assert_eq!(
+            render("{{formatDate .DownloadDate '%F'}}", &ctx),
+            local(ctx.download_date, "%F")
+        );
+        assert_eq!(
+            render("{{ formatDate .DownloadDate }}", &ctx),
+            local(ctx.download_date, "%Y%m%d%H%M%S")
+        );
+    }
+
+    #[test]
     fn filenamify_keeps_the_extension_of_a_long_name() {
         let mut ctx = sample_ctx();
         let shortened = |ctx: &FileTemplateContext| render("{{ filenamify .FileName }}", ctx);
@@ -527,6 +615,12 @@ mod tests {
             "{{ lower }}",
             "{{ upper }}",
             "{{ snakecase .FileName }}",
+            "{{ formatDate }}",
+            "{{ formatDate .FileName }}",
+            "{{ formatDate .MessageDate %Y }}",
+            "{{ formatDate .MessageDate \"%Y }}",
+            "{{ formatDate .MessageDate \"2006-01-02\" }}",
+            "{{ formatDate .MessageDate \"%!\" }}",
             "{{ if .FileName }}x{{ end }}",
             "{{ range .FileName }}{{ end }}",
             "{{ printf \"%s\" .FileName }}",
