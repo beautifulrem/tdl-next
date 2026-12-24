@@ -292,7 +292,11 @@ fn recover_entry(
                 quarantine.display()
             )));
         }
-        if meta.is_file() && identity.matches(quarantine, &meta, cancel)? {
+        if meta.is_file()
+            && identity
+                .matches(quarantine, &meta, cancel)
+                .map_err(|err| restore_after_error(source, quarantine, err))?
+        {
             remove_quarantined(quarantine)?;
             return Ok(true);
         }
@@ -475,6 +479,13 @@ mod tests {
         cancel.cancel();
         assert!(matches!(
             execute_removal(&source, &quarantine, &file.identity, &cancel),
+            Err(EngineError::Canceled)
+        ));
+        assert_eq!(std::fs::read(&source).expect("source"), b"original");
+
+        std::fs::rename(&source, &quarantine).expect("simulate interrupted removal");
+        assert!(matches!(
+            recover_entry(&source, &quarantine, &file.identity, &cancel),
             Err(EngineError::Canceled)
         ));
         assert_eq!(std::fs::read(&source).expect("source"), b"original");
