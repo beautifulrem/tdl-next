@@ -146,6 +146,11 @@ pub(crate) async fn submit_download(
             "provide message links and export files, or one chat".to_string(),
         ));
     }
+    if opts.topic.is_some() && opts.chat.is_none() {
+        return Err(EngineError::InvalidInput(
+            "a topic needs a chat".to_string(),
+        ));
+    }
     let preflight = preview.is_some() || opts.expected_plan.is_some();
     if preflight && opts.takeout {
         return Err(EngineError::InvalidInput(
