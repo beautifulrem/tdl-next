@@ -9,6 +9,7 @@ pub(crate) mod dl;
 pub(crate) mod doctor;
 mod file_identity;
 pub(crate) mod forward;
+pub(crate) mod history;
 pub(crate) mod html;
 pub(crate) mod mime;
 pub(crate) mod plan;
