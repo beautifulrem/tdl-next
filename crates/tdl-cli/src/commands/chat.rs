@@ -177,7 +177,17 @@ async fn run_users(
     )
     .await?;
 
+    let skipped = (!summary.skipped_buckets.is_empty()).then(|| {
+        format!(
+            "skipped buckets: {} (not visible or permission denied)",
+            summary.skipped_buckets.join(", ")
+        )
+    });
     if let Some(export) = stdout_export {
+        // The export has no field for this, so an empty list would look complete.
+        if let Some(skipped) = &skipped {
+            super::write_warning(&output, false, skipped)?;
+        }
         return export.print();
     }
     if output.json || output.jsonl {
@@ -191,11 +201,8 @@ async fn run_users(
             summary.admins_count,
             summary.bots_count
         );
-        if !summary.skipped_buckets.is_empty() {
-            line.push_str(&format!(
-                "; skipped buckets: {} (not visible or permission denied)",
-                summary.skipped_buckets.join(", ")
-            ));
+        if let Some(skipped) = skipped {
+            line.push_str(&format!("; {skipped}"));
         }
         write_stdout_line(&line)?;
     }

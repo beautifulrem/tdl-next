@@ -335,6 +335,8 @@ def test_f22_t1_chat_export_and_users_print_to_stdout(
             for mode in ([], ["--json"]):
                 res = runner.run([*command, "-o", "-", *mode], env=env, check=True)
                 assert res.stdout == files[name]
+                # The export does not say which member lists Telegram withheld.
+                assert ("skipped buckets: admins" in res.stderr) == (name == "users")
 
         failed = runner.run(
             ["chat", "export", "-c", "no_such_chat_anywhere", "-o", "-"], env=env
