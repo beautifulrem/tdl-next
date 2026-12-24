@@ -6,7 +6,9 @@ use tdl_core::TransferId;
 use tdl_storage::{decode_path, encode_path};
 
 use crate::CancelToken;
-use crate::disk::{move_file_checked, rename_noreplace, rename_over_placeholder};
+use crate::disk::{
+    dest_collision_key, move_file_checked, rename_noreplace, rename_over_placeholder,
+};
 use crate::engine::EngineHandle;
 use crate::error::EngineError;
 use crate::services::file_identity::FileIdentity;
@@ -114,7 +116,12 @@ pub(super) fn held_gone(path: &Path, gone: &[PathBuf]) -> bool {
         let name = path.file_name().ok_or(err)?;
         std::fs::canonicalize(parent_dir(path)).map(|parent| parent.join(name))
     });
-    resolved.is_ok_and(|path| gone.iter().any(|file| file.starts_with(&path)))
+    // The name of a missing file cannot be resolved to the case it had on disk.
+    let key = |path: &Path| dest_collision_key(path).into_path();
+    resolved.is_ok_and(|path| {
+        let path = key(&path);
+        gone.iter().any(|file| key(file).starts_with(&path))
+    })
 }
 
 pub(super) struct Removal<'a> {
@@ -397,6 +404,20 @@ mod tests {
             .fingerprint(&file.canon_path, None, None)
             .expect("fingerprint");
         file
+    }
+
+    #[test]
+    fn a_gone_file_matches_as_the_platform_compares_names() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(dir.path()).expect("canonicalize");
+        let gone = [root.join("sub").join("a.bin")];
+        std::fs::create_dir(root.join("sub")).expect("create dir");
+        assert!(held_gone(&root.join("sub"), &gone));
+        assert!(!held_gone(&root.join("sub").join("b.bin"), &gone));
+        assert_eq!(
+            held_gone(&root.join("sub").join("A.BIN"), &gone),
+            cfg!(any(target_os = "macos", windows))
+        );
     }
 
     #[test]
