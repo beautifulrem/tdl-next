@@ -69,7 +69,7 @@ Add `--json-errors` to get a structured error. When a command fails, the last li
 
 `stdout` and the exit code are the same with or without this option. Other lines can come before the error, so read only the last one.
 
-An error record never repeats an argument that `tdln` could not read, because it might be a secret. The `hint` contains only names that `tdln` defines:
+If the command line cannot be parsed, the message is always the same, because the error could repeat a secret that was typed. The `hint` contains only names that `tdln` defines:
 
 ```json
 {"schema_version":1,"type":"error","category":"usage","code":"usage","exit_code":2,"retryable":false,"message":"Invalid arguments; see --help for usage","hint":"unknown argument; a similar one is --mime"}

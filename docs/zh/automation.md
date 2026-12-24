@@ -71,7 +71,7 @@ exit "$status"
 
 这个选项不影响 `stdout` 和退出码。错误之前可能还有其他输出，所以只读最后一行。
 
-错误记录不会重复 `tdln` 无法识别的参数，因为它可能是机密。`hint` 只包含 `tdln` 自己定义的名称：
+如果命令行无法解析，`message` 总是同一句话，因为错误信息可能重复输入的机密。`hint` 只包含 `tdln` 自己定义的名称：
 
 ```json
 {"schema_version":1,"type":"error","category":"usage","code":"usage","exit_code":2,"retryable":false,"message":"Invalid arguments; see --help for usage","hint":"unknown argument; a similar one is --mime"}
