@@ -504,3 +504,38 @@ async fn transfer_ids_cannot_be_reused_across_namespaces_or_kinds() {
 
     engine.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn allowed_dirs_limit_where_a_kernel_download_lands() {
+    let cluster = MockTelegramCluster::start().await;
+    let loc = cluster.seed_file(5107, vec![7; 4096]).await;
+    let tmp = tempdir().expect("tempdir");
+    let app = AppConfig {
+        allowed_dirs: Some(vec![tmp.path().join("in")]),
+        ..AppConfig::default()
+    };
+    let (engine, _backend) = open_engine_in_dir(&cluster, &tmp.path().join("state"), app).await;
+    let request = |dir: &str| {
+        let dir = tmp.path().join(dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+        download_request_for_file(None, dir, "file.bin", 4096, loc.clone(), true, true)
+    };
+    // The data directory holds the staging files of a clone forward.
+    for (dir, allowed) in [("out", false), ("in/sub", true), ("state/staging", true)] {
+        let result = engine
+            .run_download(request(dir), engine.cancel_token())
+            .await;
+        let refused = matches!(&result, Err(EngineError::Policy(_)));
+        assert_eq!((refused, result.is_ok()), (!allowed, allowed), "{dir}");
+    }
+    let resumed = tdl_engine::KernelDownloadRequest {
+        task_id: Some(TransferId::new()),
+        ..request("out")
+    };
+    let err = engine
+        .resume_download(resumed, engine.cancel_token())
+        .await
+        .expect_err("a download outside the folders is not resumed");
+    assert!(matches!(err, EngineError::Policy(_)), "{err:?}");
+    assert!(!tmp.path().join("out/file.bin").exists());
+}

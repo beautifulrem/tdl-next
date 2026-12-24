@@ -60,7 +60,7 @@ impl BootstrapPreset {
 }
 
 /// The variables that limit what `tdln` may do.
-const LIMITS: [&str; 2] = ["TDLN_READ_ONLY", "TDLN_ALLOWED_CHATS"];
+const LIMITS: [&str; 3] = ["TDLN_READ_ONLY", "TDLN_ALLOWED_CHATS", "TDLN_ALLOWED_DIRS"];
 
 /// Reads a variable. A value that is not Unicode counts as unset, but not for a limit:
 /// that is read with U+FFFD in place of the bytes, so it is an error and not turned off.

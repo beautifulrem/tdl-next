@@ -77,12 +77,15 @@ An AI agent reads text that other people wrote, such as chat names, captions and
 |---|---|
 | `TDLN_READ_ONLY=1` | Nothing is sent to Telegram. `up` and `fwd` run only with `--dry-run`. Without it they fail with exit code `5`, and the [JSON error](automation.md#handle-errors) has the code `policy`. Downloads and exports still work. |
 | `TDLN_ALLOWED_CHATS=<TARGET>,…` | Commands work only with the chats in the list, as a source and as a destination. `chat ls` and the fullscreen interface show only these chats. Any other chat fails with exit code `5` and the code `policy`. |
+| `TDLN_ALLOWED_DIRS=<DIR>:…` | `up` sends only files from the folders in the list. `dl`, `chat export`, `chat users`, `backup` and the fullscreen interface write files only into them. Any other path fails with exit code `5` and the code `policy`. |
 
 A chat in `TDLN_ALLOWED_CHATS` is the value in the `Target` column of `tdln chat ls`: a negative number for a group or channel, and `user:<ID>` for a user. Saved Messages is `user:` and your own ID. Names are not accepted, because a chat can change its name. A value that names no chat is an error and does not turn the limit off. With `--topic`, the comments of a channel post belong to the channel. A link to a single comment needs the discussion group of the channel in the list too. So does an export of comments that `dl -f` or `forward --from` reads, and so does the fullscreen interface to resume a download of comments. Run the `dl --topic` command again to continue one without the group.
 
+The folders in `TDLN_ALLOWED_DIRS` are absolute paths, separated as in `PATH`: with `:` on Linux and macOS, and with `;` on Windows. A value that names no folder is an error. Their subfolders are included, and a symbolic link counts as the place that it points to. Files that `tdln` only reads are not limited: an export for `dl -f`, a saved preview for `--expect-plan`, and a backup for `recover`. The data directory of `tdln` is always allowed for writing, because a `fwd --mode clone` keeps files there for a short time. `up` never sends a file from it.
+
 Set the variable where the agent cannot change it, for example in the configuration that starts the agent. A program that has its own shell can remove a variable. The limit stops mistakes and instructions hidden in a chat. It does not stop a program that works against you.
 
-`logout`, `backup`, `recover` and `update` are not limited. An interrupted `up --rm` is finished by the next real `up`, so it waits until `TDLN_READ_ONLY` is off.
+`logout`, `recover` and `update` are not limited, and `backup` is limited only in where it writes. An interrupted `up --rm` is finished by the next real `up`, so it waits until `TDLN_READ_ONLY` is off.
 
 ## Local streaming server
 

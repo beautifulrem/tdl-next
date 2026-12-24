@@ -3,9 +3,15 @@ use std::path::Path;
 
 use tempfile::{Builder, TempPath};
 
+use crate::engine::EngineHandle;
+use crate::services::ensure_file_allowed;
 use crate::{CancelToken, EngineError};
 
-pub(super) async fn validate_output(output: &Path) -> Result<(), EngineError> {
+pub(super) async fn validate_output(
+    engine: &EngineHandle,
+    output: &Path,
+) -> Result<(), EngineError> {
+    ensure_file_allowed(engine, output).await?;
     let output = output.to_path_buf();
     tokio::task::spawn_blocking(move || tdl_storage::validate_file_target_path(&output))
         .await

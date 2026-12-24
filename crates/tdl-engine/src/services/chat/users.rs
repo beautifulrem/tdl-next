@@ -142,7 +142,7 @@ pub(crate) async fn export_users(
     if opts.chat.trim().is_empty() {
         return Err(EngineError::InvalidInput("missing chat target".to_string()));
     }
-    validate_output(&opts.output).await?;
+    validate_output(engine, &opts.output).await?;
     let peer = resolve_peer_str(engine, &opts.chat, cancel).await?;
     if peer.kind == PeerIdKind::User {
         return Err(EngineError::InvalidInput(

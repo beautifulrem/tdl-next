@@ -64,7 +64,7 @@ fn unreadable_limit_is_an_error_and_not_taken_for_unset() {
             .output()
             .expect("run tdln account ls")
     };
-    for limit in ["TDLN_READ_ONLY", "TDLN_ALLOWED_CHATS"] {
+    for limit in ["TDLN_READ_ONLY", "TDLN_ALLOWED_CHATS", "TDLN_ALLOWED_DIRS"] {
         let out = run(limit);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(2), "{stderr}");

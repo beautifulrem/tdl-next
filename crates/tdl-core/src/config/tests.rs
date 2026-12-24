@@ -54,6 +54,8 @@ fn invalid_environment_leaves_the_active_config_intact() {
         ("TDLN_ALLOWED_CHATS", "-9223372036854775808"),
         ("TDLN_ALLOWED_CHATS", " "),
         ("TDLN_ALLOWED_CHATS", ","),
+        ("TDLN_ALLOWED_DIRS", "downloads"),
+        ("TDLN_ALLOWED_DIRS", ""),
     ] {
         let mut config = AppConfig::default();
         let original = config.clone();
@@ -559,4 +561,26 @@ fn redact_url_credentials_strips_userinfo_across_malformed_slash_forms() {
         assert!(!out.contains("p@ss"), "secret leaked for {input:?}: {out}");
         assert!(!out.contains("p\\ss"), "secret leaked for {input:?}: {out}");
     }
+}
+
+#[test]
+fn allowed_dirs_are_the_listed_folders_or_no_limit() {
+    let parse = |value: Option<&std::ffi::OsStr>| {
+        let mut config = AppConfig::default();
+        config
+            .apply_env_with(|name| {
+                value
+                    .filter(|_| name == "TDLN_ALLOWED_DIRS")
+                    .map(|v| v.to_string_lossy().into_owned())
+            })
+            .expect("env");
+        config.allowed_dirs
+    };
+    assert_eq!(parse(None), None);
+    let dirs = [
+        std::env::temp_dir().join("in"),
+        std::env::temp_dir().join("out"),
+    ];
+    let joined = std::env::join_paths(&dirs).expect("join");
+    assert_eq!(parse(Some(&joined)), Some(dirs.to_vec()));
 }
