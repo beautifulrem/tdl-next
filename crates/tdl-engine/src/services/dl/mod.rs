@@ -119,7 +119,8 @@ pub struct DownloadedItem {
 /// Summary returned by `EngineHandle::submit_download`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DownloadSummary {
-    pub takeout_warning: Option<&'static str>,
+    /// Problems that did not stop the run. They are sent to the event bus as well.
+    pub warnings: Vec<&'static str>,
     pub completed: Vec<DownloadedItem>,
     /// Downloads started but stopped before every item was tried.
     pub incomplete: bool,
@@ -202,7 +203,7 @@ pub(crate) async fn submit_download(
     }
 
     let video_quality = match opts.video_quality {
-        Some(quality) if quality::can_choose(engine, &cancel).await? => Some(quality),
+        Some(quality) if quality::can_choose(engine, summary, &cancel).await? => Some(quality),
         _ => None,
     };
     let mut position = None;
@@ -271,7 +272,8 @@ pub(crate) async fn submit_download(
         && let Ok(lease) = Arc::try_unwrap(arc_lease)
     {
         let success = res.is_ok() && summary.failed.is_empty();
-        summary.takeout_warning = lease.finish_with_notice(success, engine.bus()).await;
+        let warning = lease.finish_with_notice(success, engine.bus()).await;
+        summary.warnings.extend(warning);
     }
 
     res

@@ -2,6 +2,7 @@
 
 use tdl_protocol::{MediaSummary, MessageSummary};
 
+use super::DownloadSummary;
 use crate::services::mime::ext_for_mime;
 use crate::services::{media_display_name, retry_rpc};
 use crate::{CancelToken, EngineError, EngineHandle};
@@ -9,14 +10,15 @@ use crate::{CancelToken, EngineError, EngineHandle};
 /// Telegram can ask clients to ignore the converted versions.
 pub(super) async fn can_choose(
     engine: &EngineHandle,
+    summary: &mut DownloadSummary,
     cancel: &CancelToken,
 ) -> Result<bool, EngineError> {
     let config = retry_rpc(engine, None, cancel, || engine.backend().app_config_hints()).await?;
     if config.video_ignore_alt_documents {
-        engine.bus().warn(
-            "Telegram has turned off other video qualities; downloading the original videos"
-                .to_string(),
-        );
+        let warning =
+            "Telegram has turned off other video qualities; downloading the original videos";
+        engine.bus().warn(warning.to_owned());
+        summary.warnings.push(warning);
     }
     Ok(!config.video_ignore_alt_documents)
 }

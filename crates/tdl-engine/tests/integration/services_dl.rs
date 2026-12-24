@@ -607,11 +607,19 @@ async fn video_quality_picks_a_converted_version_and_refreshes_its_reference() {
         ..opts
     };
     let summary = engine
-        .submit_download(opts, engine.cancel_token())
+        .submit_download(opts.clone(), engine.cancel_token())
         .await
         .expect("download after the reference expired");
     let destination = &summary.completed[0].destination;
     assert_eq!(std::fs::read(destination).expect("read").len(), 2000);
+
+    cluster.faults.update(|f| f.ignore_alt_videos = true).await;
+    let (items, summary) = engine
+        .preview_download(opts, engine.cancel_token())
+        .await
+        .expect("preview of the original");
+    assert_eq!(items[0].total_bytes, Some(4000));
+    assert_eq!(summary.warnings.len(), 1);
 
     engine.shutdown().await.expect("shutdown");
     backend.shutdown().await;
