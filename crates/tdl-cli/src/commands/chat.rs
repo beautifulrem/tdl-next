@@ -92,7 +92,11 @@ impl StdoutExport {
 
     /// Prints the finished export as the only content of stdout.
     fn print(&self) -> Result<CliExit, CliError> {
-        copy_to_stdout(&mut std::fs::File::open(&self.0).map_err(CliError::Io)?)?;
+        let mut file = std::fs::File::open(&self.0).map_err(CliError::Io)?;
+        // Removed before the copy: a reader that stops reading can block it for good, and
+        // a process that is killed then leaves nothing behind.
+        let _ = std::fs::remove_file(&self.0);
+        copy_to_stdout(&mut file)?;
         Ok(CliExit::Ok)
     }
 }

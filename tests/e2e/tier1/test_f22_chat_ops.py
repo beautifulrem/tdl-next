@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import select
 from typing import TYPE_CHECKING
 
 import pytest
@@ -393,6 +394,33 @@ def test_f22_t1_chat_export_and_users_print_to_stdout(
         data_dir = sandbox.home / ".tdl-next"
         assert data_dir.is_dir()
         assert not list(data_dir.rglob("stdout-export-*"))
+
+
+def test_f22_t1_stdout_export_leaves_no_file_when_the_reader_stops(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    """The stand-in file of `-o -` is gone before a copy that a full pipe can block."""
+    with authenticated_cluster(runner) as (cluster, env):
+        for msg_id in range(100, 500):
+            seed_file(
+                cluster,
+                file_id=30000 + msg_id,
+                size=1024,
+                seed=msg_id,
+                msg_id=msg_id,
+                file_name=f"{msg_id}-{'long-name-' * 8}.bin",
+            )
+        proc = runner.spawn(
+            ["chat", "export", "-c", "testchannel", "--raw", "-o", "-"], env=env
+        )
+        assert proc.stdout is not None
+        # The export is larger than a pipe holds, and nothing reads it.
+        assert select.select([proc.stdout], [], [], 30)[0]
+        data_dir = sandbox.home / ".tdl-next"
+        assert not list(data_dir.rglob("stdout-export-*"))
+        assert proc.poll() is None
+        proc.kill()
+        proc.wait(timeout=10)
 
 
 def test_f22_t1_chat_users_exports_participants_json(
