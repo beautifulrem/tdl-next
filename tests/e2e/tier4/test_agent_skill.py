@@ -67,8 +67,8 @@ def test_agent_skill_export_filter_and_resume(
         export = example("chat export ")
         export[export.index("@telegram")] = "@testchannel"
         assert runner.run(export, env=env, check=True).json()["exported_count"] >= 3
-        cap = runner.run(example("capabilities "), env=env, check=True).json()
-        assert cap["schema_version"] == 1
+        cap = runner.run(example("schema dl "), env=env, check=True).json()
+        assert cap["schema_version"] == 1 and cap["cli"]["name"] == "download"
         plan = runner.run(example("dl --dry-run "), env=env, check=True).json()
         assert plan["dry_run_count"] == 2 and not (sandbox.workdir / "preview").exists()
         filtered = example("dl -f out.json -d ./media --mime ")
