@@ -174,7 +174,7 @@ tdln dl -c @telegram --mime video/ --video-quality 720p
 
 `tdln` takes the best version that is not above this quality. If all are above it, it takes the lowest one. If two files have the same quality, it takes the smaller one. A video without converted versions is downloaded as it was sent.
 
-The file name of a converted version ends with its quality, such as `clip_720p.mp4`. The filters check the version that is downloaded, so `--max-size` compares the smaller size.
+The file name of a converted version starts with its quality, such as `720p_clip.mp4`. The filters check the version that is downloaded, so `--max-size` compares the smaller size.
 
 ## Resume, skip, or overwrite
 

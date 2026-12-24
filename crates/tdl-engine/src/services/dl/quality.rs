@@ -44,7 +44,8 @@ pub(super) fn choose(msg: &mut MessageSummary, quality: u32) {
     let stem = name.rsplit_once('.').map_or(&*name, |(stem, _)| stem);
     let ext = ext_for_mime(best.mime_type.as_deref().unwrap_or_default());
     let mut best = best.clone();
-    best.file_name = Some(format!("{stem}_{}p{ext}", short_edge(&best)));
+    // At the start, because `filenamify` cuts off the end of a long name.
+    best.file_name = Some(format!("{}p_{stem}{ext}", short_edge(&best)));
     msg.media = Some(best);
 }
 

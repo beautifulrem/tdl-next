@@ -585,10 +585,10 @@ async fn video_quality_picks_a_converted_version_and_refreshes_its_reference() {
         (None, "clip.mkv", 4000),
         (Some(2160), "clip.mkv", 4000),
         (Some(1080), "clip.mkv", 4000),
-        (Some(720), "clip_720p.mp4", 2000),
+        (Some(720), "720p_clip.mp4", 2000),
         // Nothing at 700, so the next lower quality, and the smaller of two files.
-        (Some(700), "clip_480p.mp4", 900),
-        (Some(144), "clip_480p.mp4", 900),
+        (Some(700), "480p_clip.mp4", 900),
+        (Some(144), "480p_clip.mp4", 900),
     ] {
         let opts = DownloadOptions {
             video_quality,
