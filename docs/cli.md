@@ -2,100 +2,127 @@
 
 **English** · [简体中文](zh/cli.md)
 
-Complete specification for **`tdln`**: options, `TDLN_*` environment variables, subcommands, JSON output shapes, and exit codes. Run `tdln <command> --help` for built-in terminal help.
+Every command, option, environment variable, and exit code of `tdln`. To learn how to do something, read the [user guide](guide.md). For JSON output, read [Automation](automation.md). `tdln <command> --help` prints the options of the version you have installed.
 
-- [Conventions](#conventions)
-- [Global options](#global-options)
-- [Additional environment variables](#additional-environment-variables)
 - [Commands](#commands)
-- [JSON output](#json-output)
+- [Global options](#global-options)
+- [Environment variables](#environment-variables)
 - [Exit codes](#exit-codes)
-- [Inline progress](#inline-progress)
-
-## Conventions
-
-`tdln` follows [clig.dev](https://clig.dev/):
-
-- **`stdout`** carries command payloads only: tables, `--json` / `--jsonl` documents, shell completions, `version`, and `--help`.
-- **`stderr`** carries interactive prompts, QR codes, bounded progress bars, `--debug` traces, and `error: ...` diagnostics.
-- **Precedence:** command-line flags override `TDLN_*` environment variables, which override built-in defaults.
-- **Version:** `tdln --version` / `-V` prints `tdln <version>`; `tdln version` prints full build metadata (and supports `--json` / `--jsonl`). `update -v` / `--version <TAG>` keeps its own subcommand flag.
-- **Look:** on a color terminal the CLI shares the TUI's palette: named ANSI colors, dim secondary text, no backgrounds, and the blue-to-orange brand gradient in 24-bit color when `COLORTERM` is `truecolor` or `24bit`. Results print as one receipt line, a status glyph, a bold headline, and dim details such as `✓ Downloaded 4 files · 6.50 MB · 1 already downloaded`. Pipes, `NO_COLOR`, `--no-color`, and `TERM=dumb` get the same wording without glyphs or escape codes, and `--json` / `--jsonl` output never changes.
-
-## Global options
-
-Global flags may appear before or after the subcommand name.
-
-| Flag | Environment variable | Default | Description |
-|---|---|---|---|
-| `-n`, `--ns <NS>` | `TDLN_NS` | `default` | Account namespace (`1..=64` ASCII chars `[A-Za-z0-9._-]`, starting alphanumeric, no `..`). |
-| `--storage <SPEC>` | `TDLN_STORAGE` | `sqlite` | Storage backend: `sqlite`, the only one. `type=sqlite,path=<PATH>` is still accepted, but `path` is ignored with a warning: the database is always `tdln.sqlite` in the data directory (`TDLN_DATA_DIR`). |
-| `--proxy <URL>` | `TDLN_PROXY` | auto | Set a proxy (`socks5://`, `socks5h://`, `http://`, `https://`) or choose `direct`. By default, `tdln` checks `ALL_PROXY`, `HTTPS_PROXY`, `HTTP_PROXY` and then the OS proxy for a listening port. `TDLN_NO_SYSTEM_PROXY=1` or any nonempty entry in `NO_PROXY` / `no_proxy` disables all automatic detection. Explicit proxy settings still apply. |
-| `--ntp <HOST>` | `TDLN_NTP` | none | Measure and cache the clock offset from an SNTP server (`host[:port]`). Transfers, previews and chat commands require a successful probe when configured. Use `--debug` to see the offset in milliseconds. The measurement leaves the system and Telegram protocol clocks unchanged. |
-| `--reconnect-timeout <DURATION>` | `TDLN_RECONNECT_TIMEOUT` | `5m` | Reconnect timeout (`30s`, `5m`, `1h30m`; `0` disables). |
-| `-t`, `--threads <N>` | `TDLN_THREADS` | `4` | Concurrent chunk workers per transfer (`1..=64`). |
-| `-l`, `--limit <N>` | `TDLN_LIMIT` | `2` | Concurrent transfer tasks (`1..=64`). |
-| `--pool <N>` | `TDLN_POOL` | `8` | Media TCP connections per data center (`1..=64`). |
-| `--delay <DURATION>` | `TDLN_DELAY` | `0` | Delay between download starts in a batch (`500ms`, `2s`, etc.). |
-| `-s`, `--size <BYTES>` | `TDLN_SIZE` | `524288` | Transfer chunk size (`4096` multiple dividing `1048576`, max `524288`). |
-| `--template <TEMPLATE>` | `TDLN_TEMPLATE` | see below | Download filename template ([Filtering and templates](filtering-and-templates.md#filename-templates)). |
-| `--debug` / `--verbose` | `TDLN_DEBUG` | off | Emit diagnostic logs and verbose progress stats on `stderr`. |
-| `--disable-progress-ps` | `TDLN_DISABLE_PROGRESS_PS` | off | Hide the process RSS/CPU line in inline progress. |
-| `--json` | | off | Emit pretty-printed JSON on `stdout` (conflicts with `--jsonl`). |
-| `--jsonl` | | off | Emit compact JSON Lines on `stdout` (conflicts with `--json`). |
-| `--json-errors` | | off | On failure, append one structured JSON error record as the last `stderr` line while `stdout` and the exit code stay unchanged. |
-| `--no-color` | `NO_COLOR` | off | Disable ANSI color (also disabled when `NO_COLOR` is non-empty or `TERM=dumb`). |
-
-An empty `--template` falls back to the default. Default `--template`:
-
-```text
-{{ .DialogID }}_{{ .MessageID }}_{{ filenamify .FileName }}
-```
-
-The default template clamps the file-name portion to 100 characters while keeping the rendered path within 255 bytes total after prepending the numeric IDs (extension preserved on a best-effort basis — an overlong extension may itself be too long to keep); custom templates are validated per component instead.
-
-Boolean `TDLN_*` variables accept `1`/`true`/`yes`/`on` and `0`/`false`/`no`/`off`.
-
-## Additional environment variables
-
-| Variable | Description |
-|---|---|
-| `TDLN_DATA_DIR` | State directory (default `~/.tdl-next`, or `%USERPROFILE%\.tdl-next` on Windows). |
-| `TDLN_API_ID`, `TDLN_API_HASH` | Custom Telegram API credentials (must be set together). |
-| `TDLN_PROXY_CA` / `TDLN_PROXY_CA_PEM` | Custom PEM CA bundle trusted for `https://` `CONNECT` proxies. |
-| `TDLN_NO_SYSTEM_PROXY` | Boolean; when true, skip system proxy detection and connect directly unless `--proxy` / `TDLN_PROXY` names a proxy. |
-| `TDLN_DOWNLOAD_DIR` | Default download directory for `tdln dl` and `tdln tui` (`downloads` under the current directory when unset); `-d` / `--dir` overrides it. |
-| `TDLN_DISABLE_KEYRING` | Set to `1` to use `vault.enc` for new logins or recovery. Existing keychain accounts require keychain access. This setting does not migrate them. |
-| `TDLN_VAULT_PASSPHRASE` | Derive the `vault.enc` encryption key from this passphrase via Argon2id. |
-| `TDLN_BACKUP_PASSPHRASE` | Passphrase for `tdln backup` and `tdln recover` without exposing it in command-line arguments (overridden by `--passphrase`). |
-| `TDLN_UPDATE_BASE_URL` | Override GitHub API base URL for `tdln update`; that command then skips system proxy detection. |
-| `TDLN_NO_UPDATE_CHECK` | Boolean; when true, never check for or mention new releases ([Release notices](#release-notices)). A set `CI` has the same effect. |
-| `TDLN_INSTALL_CHANNEL` | How this copy was installed: `standalone`, `npm`, `pnpm`, `bun`, `yarn`, `cargo`, `homebrew`, `docker`, or `source`. Release notices and `tdln update` use it to name the right update command. For a bundled binary the Node launcher respects an explicit `npm`, `pnpm`, `bun` or `yarn` choice and otherwise infers the manager from the path. Container images set `docker`. |
-| `TDLN_BINARY_PATH` | Override native binary path resolved by the `tdl-next` npm launcher. |
-| `GITHUB_TOKEN` | Authenticated GitHub API token for `tdln update` (sent only over HTTPS to `api.github.com`). |
+- [Terminal output](#terminal-output)
+- Command details: [login](#tdln-login) · [account](#tdln-account) · [logout](#tdln-logout) · [download](#tdln-download) · [upload](#tdln-upload) · [forward](#tdln-forward) · [chat](#tdln-chat) · [backup, recover](#tdln-backup-and-tdln-recover) · [update](#tdln-update) · [doctor](#tdln-doctor) · [completion](#tdln-completion) · [capabilities](#tdln-capabilities) · [tui](#tdln-tui) · [extension](#tdln-extension) · [version](#tdln-version)
 
 ## Commands
 
-| Command | Aliases | Summary |
+| Command | Alias | What it does |
 |---|---|---|
-| [`login`](#tdln-login) | | Authenticate a Telegram account (`desktop`, `code`, `qr`). |
-| [`account ls`](#tdln-account) | `account list` | List authenticated account namespaces. |
-| [`logout`, `account logout`](#tdln-logout) | | Log out of a namespace and purge local session secrets. |
-| [`download`](#tdln-download) | `dl` | Download media from links or exported JSON, or stream via `--serve`. |
-| [`upload`](#tdln-upload) | `up` | Upload local files or directories to Telegram. |
-| [`forward`](#tdln-forward) | `fwd` | Forward or clone messages between chats. |
-| [`chat ls`, `chat export`, `chat users`](#tdln-chat) | | Inspect chats, export message history, or export participants. |
-| [`backup`, `recover`](#tdln-backup-and-tdln-recover) | | Export or restore `.backup.tdln` / `.backup.tdln.enc` archives. |
-| [`update`](#tdln-update) | `upgrade` | Verify and apply binary updates from GitHub Releases. |
-| [`doctor`](#tdln-doctor) | | Run secret-free configuration, storage, and DC diagnostics. |
-| [`capabilities`](#tdln-capabilities) | `schema` | Describe the compiled command tree as versioned JSON without connecting. |
-| [`completion`](#tdln-completion) | | Generate shell completion scripts. |
-| [`tui`](#tdln-tui) | | Launch the fullscreen terminal UI (`tui` feature, enabled by default). |
-| [`extension`](#tdln-extension) | `extensions`, `ext` | Inspect or remove legacy extension directories (execution blocked). |
-| `version` | | Print version and target metadata; on a color terminal, after the TDL-NEXT banner with a short laser reveal (`--no-animation` skips the reveal). |
-| `help` | | Print global or subcommand help. |
+| [`login`](#tdln-login) | | Sign in to a Telegram account. |
+| [`account`](#tdln-account) | | List accounts, or sign out of one. |
+| [`logout`](#tdln-logout) | | Sign out and delete local credentials. |
+| [`download`](#tdln-download) | `dl` | Download media from links or exported lists, or stream it. |
+| [`upload`](#tdln-upload) | `up` | Upload files and folders. |
+| [`forward`](#tdln-forward) | `fwd` | Forward or copy messages between chats. |
+| [`chat`](#tdln-chat) | | List chats, export messages, or export members. |
+| [`backup`](#tdln-backup-and-tdln-recover) | | Save all accounts to a file. |
+| [`recover`](#tdln-backup-and-tdln-recover) | | Restore accounts from a backup. |
+| [`update`](#tdln-update) | `upgrade` | Install a new version of `tdln`. |
+| [`doctor`](#tdln-doctor) | | Check configuration, storage, and connection. |
+| [`completion`](#tdln-completion) | | Print a shell completion script. |
+| [`capabilities`](#tdln-capabilities) | `schema` | Describe all commands as JSON. |
+| [`tui`](#tdln-tui) | | Open the fullscreen interface. |
+| [`extension`](#tdln-extension) | `extensions`, `ext` | List or remove old Go `tdl` extensions. |
+| [`version`](#tdln-version) | | Print version and build details. |
+| `help` | | Print help for `tdln` or a command. |
 
-### tdln login
+## Global options
+
+These work before or after the command name. A flag wins over its environment variable, and the variable wins over the default.
+
+**Account and connection**
+
+| Option | Variable | Default | Description |
+|---|---|---|---|
+| `-n`, `--ns <NS>` | `TDLN_NS` | `default` | Account namespace: 1–64 letters, digits, `.`, `_`, or `-`, starting with a letter or digit, without `..`. |
+| `--proxy <URL>` | `TDLN_PROXY` | automatic | `socks5://`, `socks5h://`, `http://`, or `https://` URL, or `direct`. See [Connect through a proxy](guide.md#connect-through-a-proxy). |
+| `--reconnect-timeout <DURATION>` | `TDLN_RECONNECT_TIMEOUT` | `5m` | How long to try to reconnect, such as `30s` or `1h30m`. `0` turns the limit off. |
+| `--ntp <HOST>` | `TDLN_NTP` | off | Measure the clock offset with this SNTP server (`host[:port]`). Nothing is adjusted. If the server does not answer, transfer, preview, and chat commands stop. The offset appears with `--debug`. |
+| `--storage <SPEC>` | `TDLN_STORAGE` | `sqlite` | Storage type. Only `sqlite` exists. A `path=` in the value is ignored with a warning; use `TDLN_DATA_DIR`. |
+
+**Transfers**
+
+| Option | Variable | Default | Description |
+|---|---|---|---|
+| `-l`, `--limit <N>` | `TDLN_LIMIT` | `2` | Files downloaded at the same time, 1–64. Uploads go one file at a time. |
+| `-t`, `--threads <N>` | `TDLN_THREADS` | `4` | Chunks per file requested at the same time, 1–64. |
+| `--pool <N>` | `TDLN_POOL` | `8` | Media connections per data center, 1–64. |
+| `--delay <DURATION>` | `TDLN_DELAY` | `0` | Pause between download starts, such as `500ms`. |
+| `-s`, `--size <BYTES>` | `TDLN_SIZE` | `524288` | Chunk size: a multiple of 4096 that divides 1048576, at most 524288. |
+| `--template <TEMPLATE>` | `TDLN_TEMPLATE` | [see here](filtering-and-templates.md#file-name-templates) | Template for downloaded file names. |
+
+**Output**
+
+| Option | Variable | Default | Description |
+|---|---|---|---|
+| `--json` | | off | Print the result as formatted JSON. Conflicts with `--jsonl`. |
+| `--jsonl` | | off | Print the result as JSON Lines. Conflicts with `--json`. |
+| `--json-errors` | | off | On failure, end `stderr` with a [JSON error](automation.md#handle-errors). |
+| `--no-color` | `NO_COLOR` | off | Print without color. `TERM=dumb` does the same. |
+| `--disable-progress-ps` | `TDLN_DISABLE_PROGRESS_PS` | off | Hide the memory and CPU line below the progress bars. |
+| `--debug`, `--verbose` | `TDLN_DEBUG` | off | Print diagnostic logs on `stderr`. |
+
+`-h`, `--help` prints help, and `-V`, `--version` prints the version number.
+
+## Environment variables
+
+These have no global flag of their own. On/off variables accept `1`, `true`, `yes`, `on` and `0`, `false`, `no`, `off`.
+
+| Variable | Description |
+|---|---|
+| `TDLN_DATA_DIR` | [Data directory](guide.md#where-tdln-keeps-its-data). Default: `~/.tdl-next`, on Windows `%USERPROFILE%\.tdl-next`. |
+| `TDLN_DOWNLOAD_DIR` | Download folder of `dl` and `tui`. Default: `downloads` in the current directory. `-d` overrides it. |
+| `TDLN_API_ID`, `TDLN_API_HASH` | Your own Telegram API credentials. Set both. |
+| `TDLN_NO_SYSTEM_PROXY` | If on, do not search for a proxy. `--proxy` and `TDLN_PROXY` still apply. |
+| `TDLN_PROXY_CA`, `TDLN_PROXY_CA_PEM` | Extra certificate authority for `https://` proxies, as a PEM file or as PEM text. |
+| `TDLN_DISABLE_KEYRING` | If on, store new accounts in `vault.enc` and not in the system keychain. Accounts already in the keychain cannot be used while this is on. |
+| `TDLN_VAULT_PASSPHRASE` | Passphrase that protects `vault.enc`. [Set it before the first sign-in](guide.md#protect-the-encrypted-file). |
+| `TDLN_BACKUP_PASSPHRASE` | Passphrase for `backup` and `recover`. `--passphrase` overrides it. |
+| `TDLN_NO_UPDATE_CHECK` | If on, never look for new releases. See [Release notices](#release-notices). |
+| `TDLN_UPDATE_BASE_URL` | Address of the GitHub API for `update`. If set, `update` does not search for a proxy. |
+| `TDLN_INSTALL_CHANNEL` | How `tdln` was installed: `standalone`, `npm`, `pnpm`, `bun`, `yarn`, `cargo`, `homebrew`, `docker`, or `source`. It decides which update command you see. Normally detected. |
+| `TDLN_BINARY_PATH` | Binary that the npm launcher runs. |
+| `GITHUB_TOKEN` | GitHub token for `update`. Sent only to `api.github.com` over HTTPS. |
+
+## Exit codes
+
+| Code | Category | Typical causes |
+|---:|---|---|
+| `0` | Success | The command finished, or the program reading its output closed the pipe. |
+| `1` | General | Some items of a batch failed, `doctor --strict` found a problem, a saved plan no longer matches, or a blocked `extension` command. |
+| `2` | Usage | Invalid option, variable, template, or HTML; missing input in a prompt; `tui` without a terminal; a download that already exists; a request that Telegram rejected as invalid. |
+| `3` | Sign-in | Not signed in, wrong code or password, missing credentials, or a session that Telegram ended. |
+| `4` | Network | Timeout, proxy or TLS error, rate limit, SNTP failure, or a `--serve` port in use. |
+| `5` | Storage | Disk full, file or database error, unsafe path, or missing permission, also in a chat. |
+| `6` | Integrity | Checksum mismatch, chat not found, or a transfer in the wrong state. |
+| `129`, `130`, `143` | Signal | Stopped by `SIGHUP`, `Ctrl+C` (`SIGINT`), or `SIGTERM`. Progress is saved first. |
+
+Deleted messages and filtered files do not count as failures. If no file could be downloaded, the code describes the first error and not `1`.
+
+## Terminal output
+
+Results go to `stdout`. Prompts, progress, and messages go to `stderr`.
+
+`dl`, `up`, and `fwd` draw up to eight lines of live progress: a summary, and one line per active file with its bar, speed, and time left. Finished files move up into the terminal history.
+
+| Symbol | Without a terminal | Meaning |
+|---|---|---|
+| `✓` | `done:` | Finished. |
+| `✓` | `uploaded:` | The file is on the server. Its message may not be sent yet. |
+| `✗` | `failed:` | Failed. |
+| `⊘` | `canceled:` | Canceled. |
+| `◷ rate-limit` | | Telegram asked for a pause. See [Downloads are slow or keep pausing](troubleshooting.md#downloads-are-slow-or-keep-pausing). |
+
+Colors follow your terminal theme. If `COLORTERM` is `truecolor` or `24bit`, the bars use a color gradient. Without a terminal, output is plain text.
+
+## tdln login
 
 ```text
 tdln login [-T desktop|code|qr] [OPTIONS]
@@ -103,318 +130,278 @@ tdln login [-T desktop|code|qr] [OPTIONS]
 
 | Option | Description |
 |---|---|
-| `-T`, `--type <TYPE>` | Choose `desktop` (default), `code`, or `qr`. Replace the deprecated `--code` alias with `-T code` in scripts. |
-| `-d`, `--desktop <PATH>` | Telegram Desktop root directory, `tdata` directory, or executable path. |
-| `-p`, `--passcode <PASSCODE>` | Telegram Desktop local passcode. |
-| `--account-index <INDEX>` | Non-interactive 0-based `tdata` account index. |
-| `--user-id <USER_ID>` | Non-interactive `tdata` user ID selector. |
-| `--logout-desktop` | Delete the selected Telegram Desktop account's local session files after import without prompting. Without this flag, answering yes to the Desktop logout prompt has the same effect. If the selected slot now belongs to another user, import stops. Cleanup rechecks the selected Desktop session before deleting files. |
+| `-T`, `--type <TYPE>` | `desktop` (default), `code`, or `qr`. |
+| `-d`, `--desktop <PATH>` | Telegram Desktop folder, its `tdata` folder, or its executable. |
+| `-p`, `--passcode <PASSCODE>` | Local passcode of Telegram Desktop. |
+| `--account-index <INDEX>` | Desktop account to import, counted from 0. |
+| `--user-id <USER_ID>` | Desktop account to import, by user ID. |
+| `--logout-desktop` | Delete the local files of the imported Desktop session without asking. |
 
-All login methods (`desktop`/`tdata` import, `code`, `qr`) refuse to run when the active namespace is already signed in. This includes restored sessions with a home data center key and no saved user ID. Use `-n <other-namespace>` or `tdln logout` first. Completing an older prompt cannot replace an account saved or restored while the prompt was open.
+All options except `-T` need `-T desktop`. The old `--code` flag is deprecated; use `-T code`.
 
-### tdln account
+The command stops if the namespace is already signed in. `--logout-desktop` checks the Desktop session again before it deletes files, and stops if the slot now holds another account.
+
+## tdln account
 
 ```text
 tdln account ls [-o table|json|jsonl]
-```
-
-Lists namespaces with a stored authorization key for their home data center. `-o` / `--output` defaults to `table`. Global `--json` / `--jsonl` override it.
-
-If a credential store is unavailable, `account ls` lists the accounts it can read and warns on `stderr` about the others. Backups still require access to every bound account.
-
-An application configuration restored without a home data center key stays available for backup and does not count toward `sessions_imported`. If there is no saved user ID, you can sign in normally. A saved user profile without that key is omitted from `account ls` and marked `profile` in the TUI. Its namespace stays reserved. Restore the full session, use another namespace, or explicitly clear the profile with `tdln logout <namespace>` before signing in again.
-
-### tdln logout
-
-```text
-tdln logout [NAMESPACE]
 tdln account logout [NAMESPACE]
 ```
 
-Logs out of `NAMESPACE` (defaulting to `-n` / `TDLN_NS`) and deletes its session snapshot and secret-store credentials. Logout revokes the session on Telegram (`auth.logOut`) and falls back to local purge with a warning if the remote revocation fails. Finish or pause transfers in that namespace and stop any `dl --serve` session first. If another process replaces the session, reopen the account before starting another transfer or logging out.
+`account ls` (or `list`) shows the namespaces that are signed in. `-o`, `--output` defaults to `table`; `--json` and `--jsonl` override it. If a credential store cannot be read, the command lists the accounts it can read and prints a warning.
 
-### tdln download
+A backup can contain a namespace without its sign-in. Such a namespace is not listed here, and the TUI marks it `profile`. To sign in under its name, clear it first with `tdln logout <NAMESPACE>`.
 
-```text
-tdln dl (-u URL | -f FILE)... [OPTIONS]
-```
-
-| Option | Default | Description |
-|---|---|---|
-| `-u`, `--url <URL>` | | Telegram message URL(s), comma-separated or repeated. |
-| `-f`, `--file <FILE>` | | Exported chat JSON file(s), comma-separated or repeated. Exports with a root `"type"` resolve by chat kind — supported Telegram Desktop chat types map to `user`/`chat`/`channel` — so a same-numbered peer of another kind never matches; older untyped exports keep the previous lookup. |
-| `-d`, `--dir <DIR>` | `downloads` | Destination directory, relative to the current directory unless absolute (env `TDLN_DOWNLOAD_DIR`). |
-| `-i`, `--include <EXT>` | | Include only these extensions (conflicts with `--exclude`). |
-| `-e`, `--exclude <EXT>` | | Exclude these extensions (conflicts with `--include`). |
-| `--mime <MIME>` | | Match MIME type prefixes (for example `image/`, `video/mp4`). |
-| `--min-size <BYTES>` | | Minimum media size in bytes (inclusive). |
-| `--max-size <BYTES>` | | Maximum media size in bytes (inclusive). |
-| `--rewrite-ext` | | Derive the extension from the detected MIME type. A name conflict preserves the existing file and staged bytes for a known-size retry. Repeat `--rewrite-ext` on CLI retries. The TUI remembers this flag but never overwrites existing files. |
-| `--skip-same` | | Skip files with matching names and byte sizes. With `--rewrite-ext`, also consider possible rewritten names: `file.bin` may become `file.txt` but not `file.log`. This check does not compare file contents. A path this batch already skipped is reserved: `--overwrite` cannot replace it through another item's planned or rewritten destination. |
-| `--desc` | | Schedule downloads in descending message ID order across chats. Concurrent downloads may finish in a different order. |
-| `--takeout` | | Wrap download calls in a Telegram Takeout session. |
-| `--group` | | Expand grouped media albums automatically. |
-| `--continue` | | Resume incomplete `.part` downloads — automatic by default (conflicts with `--restart`). |
-| `--restart` | | Discard saved progress and restart from byte 0 (conflicts with `--continue`). An already-completed destination remains overwrite-protected; use `--overwrite` to replace it. |
-| `--overwrite` | | Overwrite existing destination files. |
-| `--dry-run` | | Preview resolved destinations and conflicts without downloading anything (conflicts with `--takeout` and `--serve`). |
-| `--expect-plan <FILE>` | | Download only if a fresh preview matches this [saved plan](#checking-a-saved-plan) (conflicts with `--dry-run`, `--takeout` and `--serve`). |
-| `--progress-jsonl` | | Stream JSON Lines progress and errors on `stderr` (conflicts with `--dry-run` and `--serve`; defaults `stdout` to `--jsonl`). |
-| `--serve` | | Serve allowlisted media over HTTP on `127.0.0.1` instead of saving (`serve` feature; conflicts with download-only filter, grouping, and overwrite flags). |
-| `--port <PORT>` | `8080` | Loopback TCP port for `--serve` (`serve` feature). |
-
-If the remote size is unknown, `--min-size` and `--max-size` exclude the file, and `--skip-same` alone never skips it by name.
-
-For a known-size file, `resumed_bytes` counts previously completed bytes accepted for reuse, not bytes received this run. `--restart` reports zero. Standard downloads split interior gaps to avoid fetching whole completed 4 KiB blocks again; unaligned edges may overlap. When a file reference refresh supplies a size for a stream, the final length must match before publication. If SQLite cannot save a refreshed file reference, a DC migration, or a rate-limit state change, the download fails before publication (exit `5` for a single file). If a `.part` staging file cannot be read (permissions or an I/O error), the resume fails and keeps the recorded progress instead of discarding it — fix the file and retry. With `--jsonl`, read completed items and the final summary from stdout and diagnostics from stderr; check the exit code even when no summary is printed.
-
-Before resuming a known-size download, `tdln` reads back chunks with recorded CRC32 checksums. Damaged chunks are downloaded again and excluded from `resumed_bytes`. This adds local reads for large partial files. Older partial files without chunk checksums retain their length and header checks.
-
-If a refresh changes the size or content of a known-size file, `tdln` saves the replacement metadata and clears the old progress and checksums in one transaction. It resizes the staging file only after the transaction commits. If the transaction fails, the previous progress and staging file remain available for retry. The first chunk of a replacement file downloads before the remaining chunks run in parallel.
-
-When canceling a paused download, `tdln` checks the staging path saved in the cancellation transaction. If another process moved the task, the previous path is left alone.
-
-Legacy `<filename>.part` files can share a name with an unrelated download. To reuse or remove one, `tdln` requires a complete header with a matching recorded checksum and checks for other owners. If ownership cannot be verified, it leaves the old file in place. A new attempt starts from zero under a task-specific name.
-
-### tdln upload
+## tdln logout
 
 ```text
-tdln up -p PATH... [OPTIONS]
+tdln logout [NAMESPACE]
 ```
 
-For `--chat` and `--to`, a positive numeric ID must identify a single peer type. When user, basic group and channel IDs overlap, use a username or an explicit type. For raw ID `7201`, use `user:7201` for the user, `-7201` for the basic group or `-1000000007201` for the channel or supergroup.
+Ends the session on Telegram and deletes its local data. Without `NAMESPACE`, it uses `-n` or `TDLN_NS`. If Telegram cannot be reached, only the local data is deleted, and a warning says so.
+
+Finish or pause transfers in that namespace first, and stop `dl --serve`.
+
+## tdln download
+
+```text
+tdln dl (-u <URL> | -f <FILE>)... [OPTIONS]
+```
+
+Options that take a list accept commas or repetition.
 
 | Option | Description |
 |---|---|
-| `-p`, `--path <PATH>` | Local file or directory path(s), comma-separated or repeated. Recursive traversal skips internal staging artifacts (`.tdln.<id>.part`, `.tdln-rm-<id>.tmp`); naming them explicitly still uploads them. |
-| `-c`, `--chat <CHAT>` | Target peer (`me`/`self`, `@username`, numeric ID, or URL; defaults to Saved Messages). |
-| `--topic <ID>` | Destination forum topic / thread ID (`>= 0`; requires `--chat`). |
-| `-i`, `--include <EXT>` | Upload only matching extensions (conflicts with `--exclude`). |
-| `-e`, `--exclude <EXT>` | Skip matching extensions (conflicts with `--include`). |
-| `--photo` | Upload images as compressed photos rather than documents. |
-| `--group` | Batch uploads into albums of up to 10 items. |
-| `--rm` | Delete local sources only after confirmed delivery. Uploads hash sources with SHA-256, verify each part before sending, and recheck the file before deletion. A `.thumb` sidecar shared by several batches is deleted only when this run confirmed sending the same bytes. Older receipts still prevent duplicate sends, but neither receipts nor recovery journals without digests authorize deletion. If a deletion is interrupted, the next ordinary `up` finishes it and lists the files in `removed_files`. Uploads interrupted before upgrading or changing part size may restart from zero. |
-| `--restart` | Ignore cached upload resume state and re-upload from scratch. |
-| `--caption <TEXT>` | Literal caption string parsed as Telegram HTML. |
-| `--dry-run` | Preview planned upload batches without uploading, sending, or removing files. |
-| `--plan` | With `--dry-run`, hash every file and thumbnail and print a JSON plan for `--expect-plan`. |
-| `--expect-plan <FILE>` | Upload only if a fresh preview matches this [saved plan](#checking-a-saved-plan) (conflicts with `--dry-run`). |
-| `--progress-jsonl` | Stream JSON Lines progress and errors on `stderr` (conflicts with `--dry-run`; defaults `stdout` to `--jsonl`). |
+| `-u`, `--url <URL>` | Message links. |
+| `-f`, `--file <FILE>` | Message lists from `tdln chat export`, or JSON chat exports from Telegram Desktop. |
+| `-d`, `--dir <DIR>` | Target folder. Default: `downloads` in the current directory, or `TDLN_DOWNLOAD_DIR`. |
 
-Audio uploads include the duration rounded to the nearest second, with a minimum of one second. If the duration is unknown, `tdln` sends the file as a document. MP4 uploads advertise streaming only when the movie metadata (`moov`) precedes the first media payload (`mdat`).
+**Choose files**
 
-Uploads and forwards require a distinct positive message ID for each item in the batch. An upload writes a pending receipt before sending. A confirmed rejection restores the previous receipt, if any. If a newer receipt has already been written, it stays in place.
+| Option | Description |
+|---|---|
+| `-i`, `--include <EXT>` | Only these extensions. Conflicts with `--exclude`. |
+| `-e`, `--exclude <EXT>` | Not these extensions. Conflicts with `--include`. |
+| `--mime <MIME>` | Only these MIME types or prefixes, such as `video/`. |
+| `--min-size <BYTES>` | Only files of at least this size. |
+| `--max-size <BYTES>` | Only files of at most this size. |
+| `--group` | Include the whole album of each message. |
+| `--desc` | Start with the highest message IDs. |
 
-If confirmation is incomplete or saving, reading or restoring a receipt fails, check the destination chat before retrying. An unresolved pending receipt blocks automatic resending and keeps local files in place. Use `--restart` only if you intend to resend the whole batch.
+With a size limit, files of unknown size are left out.
 
-### tdln forward
+**Existing files**
+
+| Option | Description |
+|---|---|
+| `--skip-same` | Skip files with the same name and size. Files of unknown size are never skipped. |
+| `--overwrite` | Replace existing files. |
+| `--continue` | Continue unfinished downloads. This is the default. Conflicts with `--restart`. |
+| `--restart` | Discard saved progress and start from zero. It does not replace a finished file; add `--overwrite` for that. |
+| `--rewrite-ext` | Choose the extension by the detected file type. Repeat this option when you retry. |
+
+With `--rewrite-ext`, `--skip-same` also looks for the names that the option can produce. For example, `file.bin` can match `file.txt`. A file that the run has skipped is also safe from `--overwrite` by another item of the same run.
+
+**Previews, progress, and streaming**
+
+| Option | Description |
+|---|---|
+| `--dry-run` | Show what would be downloaded. Conflicts with `--takeout` and `--serve`. |
+| `--expect-plan <FILE>` | Run only if a new preview matches this [saved plan](automation.md#run-only-a-reviewed-plan). Conflicts with `--dry-run`, `--takeout`, and `--serve`. |
+| `--progress-jsonl` | Print [progress events](automation.md#follow-progress-live) on `stderr`. Conflicts with `--dry-run` and `--serve`. |
+| `--takeout` | Use a Telegram Takeout session. |
+| `--serve` | [Stream the files](guide.md#stream-to-a-media-player) at `127.0.0.1` and do not save them. Works only with `-u`, `-f`, `--port`, and `--takeout`. |
+| `--port <PORT>` | Port for `--serve`. Default: `8080`. |
+
+Finished chunks are checked against their recorded checksums before they are reused, and damaged ones are downloaded again. If the file changes on Telegram, the download starts over with the new file. If `tdln` cannot read the unfinished file, it stops and keeps the progress. [Architecture](architecture.md#download-and-resume) describes the process.
+
+## tdln upload
 
 ```text
-tdln fwd --from SOURCE... [OPTIONS]
+tdln up -p <PATH>... [OPTIONS]
 ```
 
-| Option | Default | Description |
-|---|---|---|
-| `--from <SOURCE>` | | Source message URL(s) or exported JSON file(s), comma-separated or repeated. Non-link values are literal file paths — name whitespace is preserved; prefix a path that resembles a link with `./` so it reads as a file. |
-| `--to <PEER>` | Saved Messages | Destination peer (`me`/`self`, `@username`, numeric ID, or URL). |
-| `--topic <ID>` | | Destination forum topic / reply thread ID (`>= 0`). |
-| `--edit <TEXT>` | | Replace the caption or message with Telegram HTML and use `clone`. If the parsed text is blank (including empty tags), the original text and selected mode stay in effect. |
-| `--mode <MODE>` | `direct` | `direct` (server forward; auto-clones if restricted) or `clone` (headerless copy). Clone files in `data_dir/staging/clone_*` cannot be resumed. After an interruption, startup cancels the recorded staging tasks and removes identifiable temporary files. Re-run `tdln fwd` to retry. |
-| `--silent` | | Deliver silently without notification sound. |
-| `--dry-run` | | Preview planned forward actions without sending. |
-| `--expect-plan <FILE>` | | Forward only if a fresh preview matches this [saved plan](#checking-a-saved-plan) (conflicts with `--dry-run`). |
-| `--single` | | Send only the messages specified by the sources, each separately. One link to an album sends just that item. To send every item separately, supply each link. |
-| `--desc` | | Forward in descending message ID order across chats. Unless `--single` is set, each album stays together and sorts by its highest included ID. |
-| `--drop-author` | | Strip original author header. |
-| `--drop-captions` | | Strip original media captions. Direct forwarding also requires `--drop-author`. Use `--mode clone` to send a copy. When the combination is invalid, the whole batch stops before sending. |
-| `--progress-jsonl` | | Stream JSON Lines progress and errors on `stderr` (conflicts with `--dry-run`; defaults `stdout` to `--jsonl`). |
+| Option | Description |
+|---|---|
+| `-p`, `--path <PATH>` | Files or folders. Folders are searched recursively, without the hidden working files of `tdln`. |
+| `-c`, `--chat <CHAT>` | [Destination chat](guide.md#name-a-chat). Default: Saved Messages. |
+| `--topic <ID>` | Forum topic. Needs `--chat`. `1` is the General topic. |
+| `-i`, `--include <EXT>` | Only these extensions. Conflicts with `--exclude`. |
+| `-e`, `--exclude <EXT>` | Not these extensions. Conflicts with `--include`. |
+| `--photo` | Send images as compressed photos, not as documents. Does not apply to WebP. The limit is 10 MiB per image. |
+| `--group` | Send albums of up to 10 items. |
+| `--caption <TEXT>` | Caption in [Telegram HTML](filtering-and-templates.md#captions-and-telegram-html). |
+| `--rm` | [Delete local files](guide.md#delete-local-files-after-the-upload) after confirmed delivery. |
+| `--restart` | Forget earlier uploads and progress, and send everything again. |
+| `--dry-run` | Show what would be sent and deleted. |
+| `--plan` | With `--dry-run`: print a plan for `--expect-plan` that includes a digest of every file. |
+| `--expect-plan <FILE>` | Run only if a new preview matches this [saved plan](automation.md#run-only-a-reviewed-plan). Conflicts with `--dry-run`. |
+| `--progress-jsonl` | Print [progress events](automation.md#follow-progress-live) on `stderr`. Conflicts with `--dry-run`. |
 
-A link ending in `?single` selects only that message. A regular link to the same album still selects the whole album unless you use `--single`. Overlapping selections are sent once, even with `--desc`.
+- An unfinished upload continues if the files and `--size` have not changed.
+- Audio is sent with its duration. If the duration cannot be determined, the file is sent as a document.
+- An MP4 video can be streamed only if its index (`moov`) comes before the media data.
+- If a `.thumb` file is shared by several albums, `--rm` deletes it only if this run confirmed that it sent the same content.
 
-### tdln chat
+## tdln forward
+
+```text
+tdln fwd --from <SOURCE>... [OPTIONS]
+```
+
+| Option | Description |
+|---|---|
+| `--from <SOURCE>` | Message links or message lists. If the name of a file looks like a link, put `./` in front. |
+| `--to <PEER>` | [Destination chat](guide.md#name-a-chat). Default: Saved Messages. |
+| `--topic <ID>` | Forum topic, or the thread to reply in. |
+| `--mode <MODE>` | `direct` (default) or `clone`. See [Forward messages](guide.md#forward-messages). |
+| `--edit <TEXT>` | Replace the text with [Telegram HTML](filtering-and-templates.md#captions-and-telegram-html), and use `clone`. A blank value changes nothing. |
+| `--single` | Send only the given messages, one by one, without the rest of their albums. |
+| `--desc` | Start with the highest message IDs. Albums stay together unless you use `--single`. |
+| `--silent` | Send without a notification sound. |
+| `--drop-author` | Leave out the original author. |
+| `--drop-captions` | Leave out captions. With `direct`, this also needs `--drop-author`. |
+| `--dry-run` | Show what would be forwarded. |
+| `--expect-plan <FILE>` | Run only if a new preview matches this [saved plan](automation.md#run-only-a-reviewed-plan). Conflicts with `--dry-run`. |
+| `--progress-jsonl` | Print [progress events](automation.md#follow-progress-live) on `stderr`. Conflicts with `--dry-run`. |
+
+A message that several sources select is sent once.
+
+## tdln chat
 
 ```text
 tdln chat ls [-o table|json|jsonl]
-tdln chat export [-c CHAT] [OPTIONS]
-tdln chat users -c CHAT [OPTIONS]
+tdln chat export [-c <CHAT>] [OPTIONS]
+tdln chat users -c <CHAT> [-o <FILE>] [--raw]
 ```
 
-- **`chat ls`**: Lists accessible dialogs and forum topics (`-o table|json|jsonl`). Copy `Target` into `--chat` or `--to` to select the right dialog even when raw IDs overlap. The same value is `target` in JSON and JSONL.
-- **`chat export`**: Exports message history atomically for `tdln dl -f` and `tdln fwd --from`:
-  - `-c, --chat <CHAT>` (default Saved Messages), `-T, --type <time|id|last>` (default `time`), `-i, --input <INT>` (`start,end` for `time`/`id`, in either order; `count` for `last`), `--topic <ID>` (alias `--reply <ID>`), `-o, --output <FILE>` (default `tdln-export.json`), `--with-content`, `--raw`, `--all`, `--takeout`.
-  - Each exported message record always contains `id`, `type`, and `file`; `--with-content` adds `date` (unix timestamp) and `text`; `--raw` adds selected message metadata (IDs, timestamps, text, counters and flags), not the full Telegram object, media descriptors or formatting entities. The root object carries `"id"` plus a `"type"` of `user`, `chat`, or `channel` (the linked discussion group's kind for `--topic`), which `tdln dl -f`/`fwd --from` honor on re-import.
-- **`chat users`**: Exports participant buckets (`users`, `admins`, `kicked`, `banned`, `bots`) to `-o, --output <FILE>` (default `tdln-users.json`), with optional `--raw`. For basic groups, the export lists members, administrators (including the creator) and bots. Telegram does not provide kicked or banned lists for these groups. If Telegram withholds a basic group’s member list, the command reports `users`, `admins` and `bots` in `skipped_buckets`. A visible group with no bots has `bots_count` zero and its bot list is complete.
+`chat ls` lists chats and forum topics. If the topics of a forum cannot be read, the chat is still listed and a warning is printed.
 
-`chat export` and `chat users` write a temporary file beside the destination. If the final check detects cancellation after flushing the data, any existing output stays in place.
+Options of `chat export`:
 
-### tdln backup and tdln recover
+| Option | Description |
+|---|---|
+| `-c`, `--chat <CHAT>` | [Chat](guide.md#name-a-chat) to export. Default: Saved Messages. |
+| `-T`, `--type <TYPE>` | Range type: `time` (default), `id`, or `last`. |
+| `-i`, `--input <INT>` | `start,end` for `time` (Unix seconds) and `id`, in either order; a count for `last`. Without it, `time` and `id` export everything. |
+| `--topic <ID>` | Only this forum topic or thread. Alias: `--reply`. |
+| `-o`, `--output <FILE>` | Default: `tdln-export.json`. |
+| `--all` | Include messages without media. |
+| `--with-content` | Add the date and text of each message. |
+| `--raw` | Add more message details, such as counters and flags. It is not the complete Telegram object. |
+| `--takeout` | Use a Telegram Takeout session. |
+
+The file contains the chat `id` and `type` (`user`, `chat`, or `channel`) and, for each message, `id`, `type`, and `file`.
+
+`chat users` [exports the member list](guide.md#export-a-member-list) to `tdln-users.json`, unless `-o` names another file. If Telegram withholds a list, the result names it in `skipped_buckets`. `--raw` adds more details.
+
+Both exports replace an existing file only when the new one is complete.
+
+## tdln backup and tdln recover
 
 ```text
-tdln backup [-d FILE|DIR] [--passphrase PASSPHRASE | --encrypt]
-tdln recover -f FILE [--passphrase PASSPHRASE]
+tdln backup [-d <FILE|DIR>] [--encrypt | --passphrase <PASSPHRASE>]
+tdln recover -f <FILE> [--passphrase <PASSPHRASE>]
 ```
 
-`backup` writes all namespaces into a zstd-compressed JSON snapshot (`YYYY-MM-DD-HH_MM_SS.backup.tdln` by default or when `-d` names an existing directory, or `.backup.tdln.enc` encrypted with `Argon2id` + `ChaCha20-Poly1305` when `--passphrase`, `TDLN_BACKUP_PASSPHRASE`, or interactive `--encrypt` is used). `recover` restores a `.backup.tdln` or `.backup.tdln.enc` archive atomically (prompting interactively on a TTY when the archive is encrypted and neither `--passphrase` nor `TDLN_BACKUP_PASSPHRASE` is set). Prefer `--encrypt` / interactive prompting or `TDLN_BACKUP_PASSPHRASE` over passing `--passphrase` on the command line.
+| Option | Description |
+|---|---|
+| `backup -d`, `--dst <FILE\|DIR>` | Target file or folder. By default, the name is the date and time, such as `2026-01-31-08_30_00.backup.tdln`, and never replaces a file. A name that you choose can replace one. |
+| `backup --encrypt` | Ask for a passphrase and encrypt the backup. |
+| `recover -f`, `--file <FILE>` | Backup to restore. If it is encrypted, `recover` asks for the passphrase. |
+| `--passphrase <PASSPHRASE>` | Passphrase as an argument. Other programs can see it, so prefer `--encrypt` or `TDLN_BACKUP_PASSPHRASE`. |
 
-If an automatic name already exists, `backup` appends a sequence number before the archive suffix, such as `-1.backup.tdln.enc`. An explicitly named file may be replaced. JSON output reports the actual `output_path`.
+A backup contains every namespace, compressed. By default, the names of encrypted files end in `.backup.tdln.enc`. If any account's credentials cannot be read, the backup stops.
 
-Finish or pause transfers before running `recover`. Restoring a different account into a namespace clears that namespace's old transfer records, history and resume metadata. Files on disk stay in place. Restoring the same account keeps its tasks and history.
+`recover` changes all accounts or none. If undoing a failed restore also fails, keep the backup and check `tdln account ls` before you try again. See [Back up accounts](guide.md#back-up-accounts-or-move-to-another-machine).
 
-If recovery fails after changing stored credentials, `tdln` attempts to restore them in reverse order. If that rollback also fails, keep the backup and check the affected accounts with `tdln account ls` before retrying.
-
-### tdln update
+## tdln update
 
 ```text
-tdln update [--dry-run] [-y] [-v TAG] [-f]
+tdln update [--dry-run] [-y] [-v <TAG>] [-f]
 tdln update --notify on|off
 ```
 
-Checks or installs verified releases from `beautifulrem/tdl-next` (`--dry-run`, `-y`/`--yes`, `-v`/`--version <TAG>`, `-f`/`--force`). A copy installed by npm, pnpm, Bun, Yarn, Cargo, Homebrew, or Docker uses its own update procedure. `tdln update` prints the command unless you use `--force` to replace the binary. An explicit `-v` selects the matching Docker tag. For a pinned Homebrew version or an npm prerelease, use the release archive. `--notify off` turns [release notices](#release-notices) off for the data directory and `--notify on` turns them back on (`--json` prints `{"notify": true|false}`). The earliest supported `tdln` tag is `v0.1.1`. See the [installation guide](installation.md#install-script) for legacy `tdl` releases.
-
-The updater rejects draft releases and verifies that the returned tag matches the version you selected before downloading any assets. A leading `v` is optional. Prereleases are not published to npm. Container users can pull the exact `v`-prefixed prerelease tag.
-
-The updater requires a single matching checksum for the selected archive. Canceling during extraction leaves the installed executable in place. Once replacement starts, the updater finishes the swap or attempts to restore the old executable.
-
-#### Release notices
-
-After a command that leaves a result to read (`login`, `account`, `logout`, `dl`, `up`, `fwd`, `chat`, `backup`, `recover`, `doctor`), tdln mentions a newer stable release when one is out. It asks GitHub at most once a day (an hour after a failed check) from a separate background process, so no command waits on the network, and the next command shows the answer. Only the latest stable release counts, never drafts or pre-releases. What the notice offers depends on how tdln was installed:
-
-| Installed with | Notice |
+| Option | Description |
 |---|---|
-| Release archive or install script | Asks `Update now? [y/N]`. `y` installs that release with the same checks as `tdln update`, `n` stops asking about that release, and anything else asks again the next day. |
-| npm, pnpm, Bun, Yarn | Prints the tool's command, for example `npm install -g tdl-next@X.Y.Z`. |
-| Cargo | Prints `cargo install --locked --git https://github.com/beautifulrem/tdl-next.git --tag vX.Y.Z tdl-cli`. |
-| Homebrew | Prints `brew upgrade <formula>`. |
-| Source build (`target/release`) | Prints `git pull && cargo build --release --locked --bin tdln`. |
-| Container image | Nothing; pull a newer image instead. |
+| `--dry-run` | Look for a new release, but do not install it. |
+| `-y`, `--yes` | Install without asking. |
+| `-v`, `--version <TAG>` | Install this release, such as `v0.2.4`. The `v` is optional. The oldest supported release is `v0.1.1`. |
+| `-f`, `--force` | Install even if the version is the same, or if a package manager installed `tdln`. |
+| `--notify <on\|off>` | Turn [release notices](#release-notices) on or off. |
 
-The same release is mentioned at most once a day. Nothing is shown or checked when:
+The update is checked against the release checksums and then replaces the running binary. If the swap fails, `tdln` tries to restore the old one. If a package manager installed `tdln`, the command prints that manager's update command and changes nothing. See [Updating](installation.md#updating).
 
-- stdin, stdout, or stderr is not a terminal, or the output is JSON (`--json`, `--jsonl`, `ls -o json|jsonl`);
-- the command is `update`, `version`, `completion`, `extension`, `tui` (which has [its own banner](tui.md#new-releases)), or `dl --serve`;
-- `TDLN_NO_UPDATE_CHECK` is true, `CI` is set to anything but `0`/`false`/`no`/`off`, or `tdln update --notify off` was run.
+### Release notices
 
-A notice never changes a command's output or exit code. The check uses the command's proxy and CA settings and `TDLN_UPDATE_BASE_URL`, sends nothing from your accounts, and keeps its state in `update-check.json` in the data directory.
+After some commands, `tdln` mentions a new stable release. It asks GitHub at most once a day, in a separate process, so commands do not wait. If you installed `tdln` from a release archive or with the script, it offers to update right away: `y` installs, `n` hides this release for good, and any other answer asks again the next day. Otherwise it prints the command of your package manager. Container images never show a notice.
 
-### tdln doctor
+There is no notice:
+
+- without a terminal, or with JSON output;
+- after `update`, `version`, `completion`, `capabilities`, `extension`, `dl --serve`, and every `--dry-run`; the `tui` has [its own banner](tui.md#new-releases);
+- if `CI` is set, except to `0`, `false`, `no`, or `off`.
+
+To turn the check off, run `tdln update --notify off` or set `TDLN_NO_UPDATE_CHECK=1`. A notice never changes the result or the exit code of a command, and the check sends no account data.
+
+## tdln doctor
 
 ```text
-tdln doctor [--ntp-probe HOST] [--strict]
+tdln doctor [--strict] [--ntp-probe <HOST>]
 ```
 
-Runs secret-free health checks across configuration, SQLite WAL, secret store, media pool, proxy, DC reachability, and optional `--ntp-probe <HOST>`. Exits `0` by default even when degraded; pass `--strict` to exit `1` when `healthy` is `false` (while still writing the full text or JSON report to `stdout`).
+Checks the configuration, database, credential store, and network, and prints no secrets. With a proxy, it checks only that the proxy answers. It does not check that you are signed in.
 
-### tdln completion
+| Option | Description |
+|---|---|
+| `--strict` | Exit with `1` if there is a problem. Without it, the exit code is `0`. |
+| `--ntp-probe <HOST>` | Also measure the clock offset with this server. |
+
+## tdln completion
 
 ```text
 tdln completion bash|zsh|fish|powershell|elvish
 ```
 
-Writes completion scripts for `tdln` to `stdout`. See [Shell completions](installation.md#shell-completions).
+Prints a completion script. See [Shell completions](installation.md#shell-completions).
 
-### tdln tui
+## tdln capabilities
 
 ```text
-tdln tui [--view VIEW] [-d DIR] [--no-mouse] [--no-animation] [--color MODE]
+tdln capabilities [COMMAND]... --json
 ```
 
-Opens the fullscreen terminal UI (`--view transfers|queue|history|chats|network|accounts`, `-d`/`--dir` for where its downloads land, `--no-mouse`, `--no-animation`, `--color auto|color|mono`). Requires an interactive TTY and the `tui` Cargo feature. See [Fullscreen TUI](tui.md).
+Describes the installed commands as JSON, without connecting. See [Discover commands](automation.md#discover-commands).
 
-### tdln extension
+## tdln tui
+
+```text
+tdln tui [OPTIONS]
+```
+
+| Option | Description |
+|---|---|
+| `--view <VIEW>` | First view: `transfers` (default), `queue`, `history`, `chats`, `network`, or `accounts`. |
+| `-d`, `--dir <DIR>` | Download folder. Default: `downloads` in the current directory, or `TDLN_DOWNLOAD_DIR`. |
+| `--no-mouse` | Leave the mouse to the terminal, so that you can select text. |
+| `--no-animation` | No startup banner and no motion. |
+| `--color <MODE>` | `auto` (default), `color`, or `mono`. `auto` uses `mono` if `NO_COLOR` is set. |
+
+See [Fullscreen TUI](tui.md).
+
+## tdln extension
 
 ```text
 tdln extension list
-tdln extension remove NAME... [--dry-run]
+tdln extension remove <NAME>... [--dry-run]
 ```
 
-Unsigned binary extensions are blocked for security. `list` (`ls`) inspects `~/.tdl-next/extensions` without executing binaries, and `remove` deletes entries (`--dry-run` previews). `install` and `upgrade` exit with code `1`; unknown external subcommands exit with code `2`. See [Migrating from Go `tdl`](migration.md).
+Go `tdl` extensions do not run in `tdln`, because they are unsigned programs that would receive your session. These commands list and delete what is left in `~/.tdl-next/extensions`. `install` and `upgrade` always fail with exit code `1`. See [Migrating from Go `tdl`](migration.md).
 
-### tdln capabilities
+## tdln version
 
-`tdln capabilities --json` (alias `schema`) inspects the compiled command tree locally. `schema_version: 1` includes `features`, `output_modes`, `exit_codes`, and `cli`. Use `tdln schema up` or `tdln capabilities chat export --json` to return just one subtree in `cli`, including inherited flags on its root. For `download`, `upload` and `forward`, `output_schema` is the JSON Schema of the result that a real run prints. It does not cover dry runs or the item lines of `--jsonl`. Aliases resolve to canonical names. Unknown paths exit `2`. In the full tree global flags appear once where declared. Defaults are declared values, not current environment or configuration. Runtime checks still apply. `side_effects` lists possible user-visible actions, including forwarding's clone fallback. An empty list means select a subcommand. `up` includes `delete` because any real upload may finish previously authorized `--rm` cleanup. Only `--rm` requests new deletions. `effects_by_flag` replaces the list by long option name. `--dry-run` takes precedence and means `read_only`. These labels exclude incidental cache/session maintenance and are not authorization.
-
-`requires` and `conflicts` refer to argument IDs, not flag spellings. For example, `up --topic` requires `chat` and `dl --port` requires `serve` in builds with HTTP serving. `requires` covers unconditional Clap dependencies, not value-dependent runtime checks.
-
-```sh
-tdln dl -f out.json -d ./media --continue --skip-same --dry-run --json --json-errors
-tdln up -p ./videos -c me --group --dry-run --json
-# After reviewing the plan, this starts the real download:
-tdln dl -f out.json -d ./media --continue --skip-same --progress-jsonl > receipts.jsonl 2> events.jsonl
+```text
+tdln version [--no-animation]
 ```
 
-- `dl`/`up --dry-run` requires login and may query Telegram metadata and open local storage. It neither transfers media nor creates download destinations, changes transfer tasks, sends messages, or removes sources (even with `--rm`). It returns one plan with `dry_run_count`, `dry_run_items`, and skip counts in either JSON mode. Download items show peer/message, size (`null` if unknown), and destination before content-based `--rewrite-ext`. Check `failed` for collisions. No `--takeout` or `--serve`. Upload items show source, target, `kind`, and 1-based `batch`; `skipped_idempotent` counts prior sends. Check `would_remove_count` and `would_remove_files` even when `dry_run_count` is zero. With `--rm` a prior confirmed upload can still remove a matching source. The list covers this batch and assumes successful delivery; file identity, including the recorded SHA-256 digest, is rechecked when removing. The plan takes no locks or reservations; permissions, resume state, and targets are rechecked during actual execution.
-- Upload plans and receipts pair `target_peer_id` with `target_peer_kind` (`user`, `chat` or `channel`). Forwarding plans include `from_peer_kind` and `to_peer_kind` alongside the numeric IDs.
-- Global `--json-errors` preserves `stdout` and exit status. On failure, parse only the final `stderr` line: `{"schema_version":1,"type":"error","category":"usage","code":"usage","exit_code":2,"retryable":false,"message":"Invalid arguments; see --help for usage"}`. Use `code`, not `message` (for example `batch_failed` or `unhealthy`). Other diagnostics may precede it. `retryable` is a hint for protocol errors, rate limits and transient HTTP responses, not partial batches. `retry_after` is an optional delay in seconds (Telegram waits or a valid HTTP `Retry-After` on retryable responses). It is a hint about the failure, not permission to replay a send or deletion; check receipts first.
-- `dl`/`up`/`fwd --progress-jsonl` streams compact JSON on `stderr`, implies `--json-errors`, suppresses debug logging, and defaults `stdout` to `--jsonl` unless `--json` is explicit. Incompatible with `--dry-run` and `--serve`. Drain both pipes concurrently. Use `type:progress` keyed by `task_id` (`kind`, `state`, `bytes_done`, `total_bytes`, `chunks_done`, `total_chunks`, `bytes_per_sec`, `eta_seconds`, `active_workers`, `target_workers`, `updated_at_ms`). Total `0` may mean unknown; timestamps may be `0` while queued. Download chunk counters track this attempt; a fully reused file can complete with 0/0 chunks. A task that finished staging but failed to publish can report `bytes_done` equal to `total_bytes` alongside `state:"failed"`. For a resumed download or upload `bytes_done` includes validated resumed bytes before the first successful new chunk or part. When a mid-transfer refresh shrinks, replaces, or resets the payload the task republishes a zeroed `bytes_done` snapshot carrying the new `total_bytes`/`total_chunks` before any replacement bytes, and a pending coalesced update is flushed ahead of a state change so `failed`/`paused` never carry stale counts. Snapshots can repeat or coalesce. Handle `rate_limit`, `resync` (snapshot replay after lag), `warning`, and `error`. A skipped item or server-side forward may emit no progress. Task completion does not confirm delivery: rely on the final receipt and exit status, including `resumed_bytes` in download receipts. After `resync` replace the previous task view; old finished tasks can be evicted. Use `stdout` for complete receipts.
-
-### Checking a saved plan
-
-Save a dry run, review it, then run the same command with `--expect-plan FILE` in place of `--dry-run`:
-
-```sh
-tdln dl -f out.json -d ./media --skip-same --dry-run --json > plan.json
-tdln dl -f out.json -d ./media --skip-same --expect-plan plan.json --json --json-errors
-```
-
-`fwd` works the same way. For `up`, make the plan with `--dry-run --plan`, which also hashes the files and thumbnails, then replace both options:
-
-```sh
-tdln up -p ./videos -c me --rm --dry-run --plan > plan.json
-tdln up -p ./videos -c me --rm --expect-plan plan.json --json --json-errors
-```
-
-The run makes a fresh preview and compares every field with the plan. If anything differs, it exits `1` with code `plan_changed` before transferring or removing anything, and `changes` in the `--json-errors` record lists the differing fields. For a list, it names each item that was removed (`actual` is `null`), added (`expected` is `null`) or changed. `reordered` means that only the order or the albums differ, and `omitted` counts the differences left out of a long list. A file that is not a valid plan, or a plan with `failed` items, exits `2` with code `invalid_plan`.
-
-- The comparison happens once, before the first transfer. After that, the transfer behaves like any other. For example, `--overwrite` also replaces a file that changes while the batch is running, and a directory that another program swaps for a link is followed.
-- Keep the output unedited, at most 64 MiB, and outside the input and output directories. The dry-run JSON and `plan_changed` errors can contain your account ID and local paths, so protect logs too. `plan_id` detects accidental edits. It is not a signature.
-- After an interrupted or partial run, make and review a new plan. `--skip-same` skips files that are already in place.
-- Templates that use `.DownloadDate` can produce a different path each time.
-- An upload stops if a file no longer has the content that was compared. A checked run does not finish `--rm` cleanup left by an earlier run. An ordinary `tdln up` does.
-- For forwards, `content_id` covers text, formatting and files, but not custom emoji, polls, contacts or locations. If the server rejects a planned `direct` forward, the run fails instead of falling back to `clone`. `fwd` keeps no record of what it sent, so run it with `--json` and leave out the confirmed `items` when you repeat a partial run. Without that output, check the destination first.
-
-## JSON output
-
-`--json` prints a single pretty-printed JSON payload; `--jsonl` prints one compact JSON object per line (`completion` and `tui` are interactive/script-text only).
-
-| Command | Output fields |
-|---|---|
-| `login` | `namespace`, `user_id`, `username`, `home_dc`, `method` |
-| `account ls` | Array (`--json`) or per-row objects (`--jsonl`): `namespace`, `app_kind`, `api_id`, `home_dc`, `user_id`, `username`, `first_name`, `last_name`, `is_bot`, `updated_at_ms` |
-| `logout` | `namespace`, `remote_logged_out`, `local_purged` |
-| `dl` | `completed` (`task_id`, `destination`, `total_bytes`, `resumed_bytes`, `peer_kind`, `peer_id`, `message_id`), `skipped_existing`, `skipped_filtered`, `skipped_deleted`, `deleted_ids`, `failed` (`source`, `error`, `code`, `retryable`, optional `retry_after`, as in [`--json-errors`](#tdln-capabilities)), `incomplete`; `--jsonl` emits each completed item followed by the summary object. If the batch is interrupted after an item finished, this is still printed, with `incomplete` set to `true`. `--dry-run` prints a [plan](#checking-a-saved-plan) instead, whose `failed` items have only `source` and `error`. |
-| `dl --serve` | Single startup line: `url`, `token`, `allowlist_count` |
-| `up` | `uploaded` (`source_path`, `thumb_path`, `target_peer_id`, `target_peer_kind`, `sent_message_ids`), `skipped_idempotent`, `skipped` (files an earlier run delivered, in the same form as `uploaded`), `removed_files`, `incomplete`. If the run stops after sending, skipping or deleting a file, this is still printed, with `incomplete` set to `true`. |
-| `fwd` | `forwarded_count`, `cloned_count`, `dry_run_count`, `skipped_deleted`, `deleted_ids`, `sent_message_ids`, `items` (`from_peer_id`, `from_peer_kind`, `message_ids`, `sent_message_ids`, `confirmed`), `incomplete`. `--dry-run` prints a [plan](#checking-a-saved-plan) instead. If the batch stops early, `incomplete` is `true` and `items` lists only the messages and albums it reached. Check the destination before resending one with `confirmed: false`. |
-| `chat ls` | Array of `id`, `target`, `type`, `visible_name`, optional `username` and `topics`. If a forum's topics are inaccessible, the dialog stays in the list with `topics_error` and the CLI prints a warning to stderr. |
-| `chat export` | `chat_id`, `output_path`, `exported_count` |
-| `chat users` | `chat_id`, `output_path`, `users_count`, `admins_count`, `kicked_count`, `banned_count`, `bots_count`, `skipped_buckets` |
-| `backup` / `recover` | `output_path`, `encrypted`, `namespaces_exported`, `bytes_written` / `namespaces_imported`, `sessions_imported`, `peers_imported` |
-| `update` | A check, up-to-date result, managed install or declined update returns `current_version`, `latest_version`, `asset_name`, `asset_url`, `checksum_url`, `signature_url`, `update_available` and `forced`. An installation receipt contains `check`, `updated`, `binary_path`, `sha256_hex` and `signature_verified`. If a standalone installation is already current, `--yes` returns both sets of fields with `updated: false`. `--notify` returns `notify`. |
-| `doctor` | `version`, `healthy`, `config`, `storage`, `secrets`, `pool`, `ntp`, `connectivity`, `network_probe` |
-| `extension list` | `deprecated`, `execution_blocked`, `extensions_dir`, `legacy_entries`, `guidance` |
-| `version` | `name` (`"tdln"`), `version`, `os`, `arch`, `repository` |
-
-## Exit codes
-
-| Code | Category | Typical causes |
-|---:|---|---|
-| `0` | Success | Clean completion, `--help`, `version`, or closed downstream stdout pipe (`EPIPE`). |
-| `1` | General failure | Partial failure in batch `dl`; unhealthy `doctor --strict`; blocked `extension install` / `extension upgrade`. |
-| `2` | Usage / config | Invalid flags or `TDLN_*` values, invalid template/HTML syntax, prompt EOF, `tdln tui` on non-TTY, unknown subcommand, input rejected by the server (unclassified HTTP 400 RPC errors). |
-| `3` | Authentication | Unauthenticated namespace, missing secret-store entry, invalid login code or 2FA password, `AUTH_KEY_DUPLICATED`. |
-| `4` | Network | Connection/RPC timeout, proxy or TLS error, SNTP failure, `--serve` bind failure. |
-| `5` | Storage / permission | SQLite or filesystem I/O error, disk full, `SafePath` rejection, `PermissionDenied`, restricted chat forwards. |
-| `6` | Integrity | SHA-256/CRC mismatch, missing message or peer (`NotFound`), invalid transfer state. |
-| `129` | `SIGHUP` | Terminated via `SIGHUP`. |
-| `130` | `SIGINT` | Interrupted via `Ctrl+C` (flushes state within bounded shutdown budget). |
-| `143` | `SIGTERM` | Terminated via `SIGTERM`. |
-
-## Inline progress
-
-![tdln version, tdln chat ls, and tdln dl with inline progress](assets/demo/cli.gif)
-
-Transfer commands (`dl`, `up`, `fwd`) render an ANSI progress block of at most 8 lines on `stderr` (~100 ms refresh, UAX #29 CJK/emoji display-width truncation, automatic plain-line fallback on non-TTY or `TERM=dumb`, and guaranteed cursor restoration on exit).
-
-- The first row is the summary: a spinner, finished/total files, an overall `━╸─` bar (gradient fill on truecolor, accent otherwise, with a band of light sweeping along it while transfers run), percent, combined speed, and time left. Each active transfer follows with the TUI's state glyph, its name, a bar from 64 columns, percent, speed, and ETA; columns drop as the terminal narrows.
-- Finished, failed, and canceled files and rate-limit notices scroll up above the block as `✓` / `✗` / `⊘` / `◷` lines, so they stay in the terminal history. On a pipe they print as plain `done:`, `uploaded:`, `failed:`, and `canceled:` lines instead. `uploaded:` means that the file is on the server, not that its message was sent.
-- `◷ rate-limit FloodPremiumWait` means Telegram is capping the transfer speed of an account without Premium. tdln pauses that data center, halves its concurrency, and continues when the wait ends, however often it repeats; a higher `--threads` or `--limit` will not make it faster. `FloodWait` is an ordinary flood wait, retried a few times per chunk before the transfer fails.
-- When every transfer settles, the block collapses to the summary row with the total size.
+Prints the version, system, and repository. On a color terminal, a banner comes first, and `--no-animation` shows it without motion.

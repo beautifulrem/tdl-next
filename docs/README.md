@@ -2,33 +2,39 @@
 
 **English** · [简体中文](zh/README.md)
 
-Documentation for **tdl-next**, the Rust Telegram transfer toolkit (CLI binary **`tdln`**). All of it is also available in [Simplified Chinese](zh/README.md).
+New to `tdln`? [Install it](installation.md), and then follow the [Quickstart](quickstart.md).
 
-## Getting started
+## Use `tdln`
 
-- [Installation](installation.md) — Install `tdln` via shell scripts, npm, Cargo, Docker, or release archives, verify provenance, and set up shell completions.
-- [Quickstart](quickstart.md) — Authenticate accounts and run downloads, chat exports, uploads, forwards, and local HTTP streaming.
-- [Migrating from Go `tdl`](migration.md) — Side-by-side coexistence with `iyear/tdl`, onboarding accounts, flag mappings, and intentional security differences.
+| Page | Content |
+|---|---|
+| [Installation](installation.md) | Install, update, and remove `tdln`. Shell completions. |
+| [Quickstart](quickstart.md) | Sign in and download your first files, step by step. |
+| [User guide](guide.md) | Download, export, upload, forward, and stream. Accounts, proxies, and backups. |
+| [Filtering and templates](filtering-and-templates.md) | Pick files, name them, and format captions. |
+| [Fullscreen TUI](tui.md) | Views and keys of `tdln tui`. |
+| [Automation](automation.md) | Scripts, scheduled jobs, and AI agents: JSON output, errors, and checked plans. |
+| [Troubleshooting](troubleshooting.md) | Solutions for common problems, and frequent questions. |
+| [CLI reference](cli.md) | Every command, option, environment variable, and exit code. |
+| [Migrating from Go `tdl`](migration.md) | What changed, and how to update your commands. |
 
-## Reference
+## How it works
 
-- [CLI reference](cli.md) — Complete subcommand, flag, `TDLN_*` environment variable, JSON/JSONL output, and exit-code specification.
-- [Fullscreen TUI](tui.md) — Interactive six-view terminal UI (`tdln tui`), keybindings, account management, and color modes, with a recorded session.
-- [Filtering and templates](filtering-and-templates.md) — Media filter flags, forum `--topic` routing, Telegram HTML captions, and safe `--template` placeholders.
+| Page | Content |
+|---|---|
+| [Security design](security.md) | How `tdln` protects accounts, files, and connections. |
+| [Architecture](architecture.md) | Crates, their boundaries, and the path of a transfer. |
+| [Benchmarks](benchmarks.md) | Measurements, and how to repeat them. |
+| [ADR 0001: protocol backend](adr/0001-protocol-backend.md) | Why `tdln` builds on `grammers`. |
 
-## Internals & engineering
+## Work on `tdln`
 
-- [Architecture](architecture.md) — Cargo workspace crates, dependency boundaries, multi-lane MTProto pool, SQLite WAL, and scheduler design.
-- [ADR 0001: protocol backend](adr/0001-protocol-backend.md) — Why `tdl-protocol` wraps `grammers` 0.12 and standardizes on a 512 KiB download chunk ceiling.
-- [Security design](security.md) — Credential isolation (`vault.enc` / OS keychain), `SafePath` containment, CDN verification, and `--serve` controls.
-- [Benchmarks](benchmarks.md) — Reproducible benchmark harness (`tdl-bench`) and throughput/memory measurements.
-- [Testing](testing.md) — Unit, integration, offline `tdl-mock-dc` E2E, and opt-in live Telegram test suites.
-- [Releasing](releasing.md) — Tagging, Linux glibc 2.28 builds, GHCR multi-arch images, SLSA attestations, and OIDC npm publishing.
+| Page | Content |
+|---|---|
+| [Contributing](../CONTRIBUTING.md) | How to propose and prepare a change. |
+| [Testing](testing.md) | Test suites, and the checks that CI runs. |
+| [Releasing](releasing.md) | How releases are made. |
+| [Security policy](../SECURITY.md) | How to report a vulnerability. |
+| [Changelog](../CHANGELOG.md) | What changed in each version. |
 
-## For AI agents
-
-- [Agent skill](../skills/tdl-next/SKILL.md) — An [Agent Skills](https://agentskills.io) `SKILL.md` (English only) for Claude Code, Codex, Cursor, Pi, and compatible coding agents with JSON-first `tdln` workflows, safety guardrails, and troubleshooting. Install directly via `npx skills add beautifulrem/tdl-next` (or `npx skills sync` after a project-local `npm install tdl-next`).
-
-## Project policies
-
-- [Contributing](../CONTRIBUTING.md) · [Security policy](../SECURITY.md) · [Changelog](../CHANGELOG.md) · [English README](../README.md) · [简体中文 README](../README_zh.md)
+For AI agents, there is an [Agent Skill](../skills/tdl-next/SKILL.md). [Install it](installation.md#ai-agent-skill) with `npx skills add beautifulrem/tdl-next`.

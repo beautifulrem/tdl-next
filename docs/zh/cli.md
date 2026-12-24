@@ -4,100 +4,127 @@
 
 > 本文译自英文版，如有出入以[英文版](../cli.md)为准。
 
-**`tdln`** 的完整规格：选项、`TDLN_*` 环境变量、子命令、JSON 输出结构和退出码。终端内置帮助可运行 `tdln <command> --help` 查看。
+`tdln` 的所有命令、选项、环境变量和退出码。想了解如何完成某件事，请看[用户指南](guide.md)；JSON 输出见[自动化](automation.md)。`tdln <command> --help` 会显示你安装的版本支持的选项。
 
-- [约定](#约定)
-- [全局选项](#全局选项)
-- [其他环境变量](#其他环境变量)
 - [命令](#命令)
-- [JSON 输出](#json-输出)
+- [全局选项](#全局选项)
+- [环境变量](#环境变量)
 - [退出码](#退出码)
-- [行内进度](#行内进度)
-
-## 约定
-
-`tdln` 遵循 [clig.dev](https://clig.dev/)：
-
-- **`stdout`** 只输出命令的结果内容：表格、`--json` / `--jsonl` 文档、shell 补全脚本、`version` 和 `--help`。
-- **`stderr`** 输出交互提示、二维码、有界进度条、`--debug` 跟踪信息和 `error: ...` 诊断。
-- **优先级：** 命令行参数优先于 `TDLN_*` 环境变量，环境变量优先于内置默认值。
-- **版本查看：** `tdln --version` / `-V` 输出简洁的 `tdln <version>`；`tdln version` 输出完整构建信息（并支持 `--json` / `--jsonl`）。`update -v` / `--version <TAG>` 仍保留其子命令参数。
-- **外观：** 在彩色终端中，CLI 与 TUI 共用同一套配色：具名 ANSI 颜色、次要文字变暗、不使用背景色；当 `COLORTERM` 为 `truecolor` 或 `24bit` 时，以 24 位色显示蓝到橙的品牌渐变。结果以一行回执输出，由状态符号、加粗标题和变暗的详情组成，例如 `✓ Downloaded 4 files · 6.50 MB · 1 already downloaded`。在管道、`NO_COLOR`、`--no-color` 和 `TERM=dumb` 下措辞相同，但不带符号和转义序列；`--json` / `--jsonl` 输出始终不变。
-
-## 全局选项
-
-全局参数可以写在子命令名之前或之后。
-
-| 参数 | 环境变量 | 默认值 | 说明 |
-|---|---|---|---|
-| `-n`, `--ns <NS>` | `TDLN_NS` | `default` | 账号命名空间（`1..=64` 个 ASCII 字符 `[A-Za-z0-9._-]`，以字母或数字开头，不含 `..`）。 |
-| `--storage <SPEC>` | `TDLN_STORAGE` | `sqlite` | 存储后端：`sqlite`（唯一选项）。仍接受 `type=sqlite,path=<PATH>`，但会忽略 `path` 并给出警告：数据库始终是数据目录（`TDLN_DATA_DIR`）下的 `tdln.sqlite`。 |
-| `--proxy <URL>` | `TDLN_PROXY` | 自动检测 | 指定代理（`socks5://`、`socks5h://`、`http://`、`https://`）或用 `direct` 直连。默认依次检查 `ALL_PROXY`、`HTTPS_PROXY`、`HTTP_PROXY` 和系统代理，只使用端口正在监听的代理。`TDLN_NO_SYSTEM_PROXY=1` 或 `NO_PROXY` / `no_proxy` 中的任一非空条目都会完全关闭自动检测。显式指定的代理仍生效。 |
-| `--ntp <HOST>` | `TDLN_NTP` | 无 | 通过 SNTP 服务器（`host[:port]`）测量并缓存时钟偏差。配置后，传输、预览和聊天命令需要探测成功才能继续。用 `--debug` 查看毫秒偏差。测量不会调整系统时钟或 Telegram 协议时钟。 |
-| `--reconnect-timeout <DURATION>` | `TDLN_RECONNECT_TIMEOUT` | `5m` | 重连超时（`30s`、`5m`、`1h30m`；`0` 表示禁用）。 |
-| `-t`, `--threads <N>` | `TDLN_THREADS` | `4` | 每个传输任务的并发分块 worker 数（`1..=64`）。 |
-| `-l`, `--limit <N>` | `TDLN_LIMIT` | `2` | 并发传输任务数（`1..=64`）。 |
-| `--pool <N>` | `TDLN_POOL` | `8` | 每个数据中心的媒体 TCP 连接数（`1..=64`）。 |
-| `--delay <DURATION>` | `TDLN_DELAY` | `0` | 同一批次中相邻下载任务的启动间隔（`500ms`、`2s` 等）。 |
-| `-s`, `--size <BYTES>` | `TDLN_SIZE` | `524288` | 传输分块大小（须为 `4096` 的倍数且能整除 `1048576`，最大 `524288`）。 |
-| `--template <TEMPLATE>` | `TDLN_TEMPLATE` | 见下文 | 下载文件名模板（[过滤与模板](filtering-and-templates.md#文件名模板)）。 |
-| `--debug` / `--verbose` | `TDLN_DEBUG` | 关闭 | 在 `stderr` 输出诊断日志和详细进度统计。 |
-| `--disable-progress-ps` | `TDLN_DISABLE_PROGRESS_PS` | 关闭 | 隐藏行内进度中的进程 RSS/CPU 行。 |
-| `--json` | | 关闭 | 在 `stdout` 输出格式化的 JSON（与 `--jsonl` 互斥）。 |
-| `--jsonl` | | 关闭 | 在 `stdout` 输出紧凑的 JSON Lines（与 `--json` 互斥）。 |
-| `--json-errors` | | 关闭 | 失败时在 `stderr` 末尾追加一条结构化 JSON 错误记录，`stdout` 和退出码保持不变。 |
-| `--no-color` | `NO_COLOR` | 关闭 | 禁用 ANSI 颜色（`NO_COLOR` 非空或 `TERM=dumb` 时也会禁用）。 |
-
-`--template` 为空时回退到默认值。`--template` 的默认值：
-
-```text
-{{ .DialogID }}_{{ .MessageID }}_{{ filenamify .FileName }}
-```
-
-默认模板会把文件名部分截断到 100 个字符，同时保证拼上数字 ID 后整条路径不超过 255 字节（扩展名尽力保留——扩展名本身过长时可能无法保留）；自定义模板仍按各路径段单独校验。
-
-布尔型 `TDLN_*` 变量接受 `1`/`true`/`yes`/`on` 和 `0`/`false`/`no`/`off`。
-
-## 其他环境变量
-
-| 变量 | 说明 |
-|---|---|
-| `TDLN_DATA_DIR` | 状态目录（默认 `~/.tdl-next`，Windows 上为 `%USERPROFILE%\.tdl-next`）。 |
-| `TDLN_API_ID`, `TDLN_API_HASH` | 自定义 Telegram API 凭据（必须同时设置）。 |
-| `TDLN_PROXY_CA` / `TDLN_PROXY_CA_PEM` | `https://` `CONNECT` 代理所信任的自定义 PEM CA 证书包。 |
-| `TDLN_NO_SYSTEM_PROXY` | 布尔值；为真时不识别系统代理，除非 `--proxy` / `TDLN_PROXY` 指定了代理，否则直连。 |
-| `TDLN_DOWNLOAD_DIR` | `tdln dl` 和 `tdln tui` 的默认下载目录（未设置时为当前目录下的 `downloads`）；`-d` / `--dir` 优先于它。 |
-| `TDLN_DISABLE_KEYRING` | 设为 `1` 后，新登录或恢复的账号使用加密保险库 `vault.enc`。已有的钥匙串账号仍需访问钥匙串，该设置不会迁移凭据。 |
-| `TDLN_VAULT_PASSPHRASE` | 通过 Argon2id 从该口令派生 `vault.enc` 的加密密钥。 |
-| `TDLN_BACKUP_PASSPHRASE` | 为 `tdln backup` 和 `tdln recover` 提供加密/解密口令，避免口令暴露在命令行参数中（`--passphrase` 优先）。 |
-| `TDLN_UPDATE_BASE_URL` | 覆盖 `tdln update` 使用的 GitHub API 基础 URL；此时该命令不识别系统代理。 |
-| `TDLN_NO_UPDATE_CHECK` | 布尔值；为真时不检查、也不提示新版本（见[新版本提示](#新版本提示)）。设置了 `CI` 时效果相同。 |
-| `TDLN_INSTALL_CHANNEL` | 这份 tdln 的安装方式：`standalone`、`npm`、`pnpm`、`bun`、`yarn`、`cargo`、`homebrew`、`docker` 或 `source`。新版本提示和 `tdln update` 据此给出对应的更新命令。运行包内二进制时，Node 启动器会保留显式指定的 `npm`、`pnpm`、`bun` 或 `yarn`，否则根据路径判断包管理器。容器镜像会设置 `docker`。 |
-| `TDLN_BINARY_PATH` | 覆盖 `tdl-next` npm 启动器解析到的原生二进制路径。 |
-| `GITHUB_TOKEN` | `tdln update` 访问 GitHub API 时使用的认证令牌（只通过 HTTPS 发送到 `api.github.com`）。 |
+- [终端输出](#终端输出)
+- 各命令的说明：[login](#tdln-login) · [account](#tdln-account) · [logout](#tdln-logout) · [download](#tdln-download) · [upload](#tdln-upload) · [forward](#tdln-forward) · [chat](#tdln-chat) · [backup、recover](#tdln-backup-和-tdln-recover) · [update](#tdln-update) · [doctor](#tdln-doctor) · [completion](#tdln-completion) · [capabilities](#tdln-capabilities) · [tui](#tdln-tui) · [extension](#tdln-extension) · [version](#tdln-version)
 
 ## 命令
 
-| 命令 | 别名 | 概要 |
+| 命令 | 别名 | 作用 |
 |---|---|---|
-| [`login`](#tdln-login) | | 登录 Telegram 账号（`desktop`、`code`、`qr`）。 |
-| [`account ls`](#tdln-account) | `account list` | 列出已登录的账号命名空间。 |
-| [`logout`, `account logout`](#tdln-logout) | | 退出某个命名空间并清除本地会话密钥。 |
-| [`download`](#tdln-download) | `dl` | 从链接或导出的 JSON 下载媒体，或通过 `--serve` 流式播放。 |
-| [`upload`](#tdln-upload) | `up` | 将本地文件或目录上传到 Telegram。 |
-| [`forward`](#tdln-forward) | `fwd` | 在聊天之间转发或克隆消息。 |
-| [`chat ls`, `chat export`, `chat users`](#tdln-chat) | | 查看聊天、导出消息记录或导出成员。 |
-| [`backup`, `recover`](#tdln-backup-and-tdln-recover) | | 导出或恢复 `.backup.tdln` / `.backup.tdln.enc` 归档。 |
-| [`update`](#tdln-update) | `upgrade` | 校验并应用来自 GitHub Releases 的二进制更新。 |
-| [`doctor`](#tdln-doctor) | | 对配置、存储和数据中心（DC）做不涉及密钥的诊断。 |
-| [`capabilities`](#tdln-capabilities) | `schema` | 不连接网络，以带版本的 JSON 描述当前构建的命令树。 |
-| [`completion`](#tdln-completion) | | 生成 shell 补全脚本。 |
-| [`tui`](#tdln-tui) | | 启动全屏终端界面（`tui` feature，默认启用）。 |
-| [`extension`](#tdln-extension) | `extensions`, `ext` | 查看或删除旧版扩展目录（禁止执行）。 |
-| `version` | | 输出版本和目标平台信息；在彩色终端中会先显示 TDL-NEXT 横幅和一段简短的激光揭示动画（`--no-animation` 跳过动画）。 |
-| `help` | | 输出全局或子命令帮助。 |
+| [`login`](#tdln-login) | | 登录 Telegram 账号。 |
+| [`account`](#tdln-account) | | 列出账号，或退出某个账号。 |
+| [`logout`](#tdln-logout) | | 退出登录并删除本地凭据。 |
+| [`download`](#tdln-download) | `dl` | 从链接或导出的列表下载媒体，或直接串流。 |
+| [`upload`](#tdln-upload) | `up` | 上传文件和文件夹。 |
+| [`forward`](#tdln-forward) | `fwd` | 在聊天之间转发或复制消息。 |
+| [`chat`](#tdln-chat) | | 列出聊天，导出消息或成员。 |
+| [`backup`](#tdln-backup-和-tdln-recover) | | 把所有账号保存到一个文件。 |
+| [`recover`](#tdln-backup-和-tdln-recover) | | 从备份恢复账号。 |
+| [`update`](#tdln-update) | `upgrade` | 安装新版本的 `tdln`。 |
+| [`doctor`](#tdln-doctor) | | 检查配置、存储和连接。 |
+| [`completion`](#tdln-completion) | | 输出 Shell 补全脚本。 |
+| [`capabilities`](#tdln-capabilities) | `schema` | 以 JSON 描述所有命令。 |
+| [`tui`](#tdln-tui) | | 打开全屏界面。 |
+| [`extension`](#tdln-extension) | `extensions`、`ext` | 列出或删除旧的 Go 版 `tdl` 扩展。 |
+| [`version`](#tdln-version) | | 显示版本和构建信息。 |
+| `help` | | 显示 `tdln` 或某个命令的帮助。 |
 
-### tdln login
+## 全局选项
+
+可以写在命令名之前或之后。选项优先于环境变量，环境变量优先于默认值。
+
+**账号与连接**
+
+| 选项 | 变量 | 默认值 | 说明 |
+|---|---|---|---|
+| `-n`、`--ns <NS>` | `TDLN_NS` | `default` | 账号的命名空间：1–64 个字母、数字、`.`、`_` 或 `-`，以字母或数字开头，不能包含 `..`。 |
+| `--proxy <URL>` | `TDLN_PROXY` | 自动 | `socks5://`、`socks5h://`、`http://` 或 `https://` 地址，或 `direct`。见[通过代理连接](guide.md#通过代理连接)。 |
+| `--reconnect-timeout <DURATION>` | `TDLN_RECONNECT_TIMEOUT` | `5m` | 尝试重新连接的最长时间，例如 `30s` 或 `1h30m`。`0` 表示不限。 |
+| `--ntp <HOST>` | `TDLN_NTP` | 关闭 | 用这个 SNTP 服务器（`host[:port]`）测量时钟偏差，不会做任何调整。如果服务器没有响应，传输、预览和聊天命令会停止。加上 `--debug` 才会显示偏差。 |
+| `--storage <SPEC>` | `TDLN_STORAGE` | `sqlite` | 存储类型，只有 `sqlite`。其中的 `path=` 会被忽略并显示警告，请使用 `TDLN_DATA_DIR`。 |
+
+**传输**
+
+| 选项 | 变量 | 默认值 | 说明 |
+|---|---|---|---|
+| `-l`、`--limit <N>` | `TDLN_LIMIT` | `2` | 同时下载的文件数，1–64。上传逐个文件进行。 |
+| `-t`、`--threads <N>` | `TDLN_THREADS` | `4` | 每个文件同时请求的分块数，1–64。 |
+| `--pool <N>` | `TDLN_POOL` | `8` | 每个数据中心的媒体连接数，1–64。 |
+| `--delay <DURATION>` | `TDLN_DELAY` | `0` | 每次开始下载之间的停顿，例如 `500ms`。 |
+| `-s`、`--size <BYTES>` | `TDLN_SIZE` | `524288` | 分块大小：4096 的倍数，能整除 1048576，最大 524288。 |
+| `--template <TEMPLATE>` | `TDLN_TEMPLATE` | [见此处](filtering-and-templates.md#文件名模板) | 下载文件的名称模板。 |
+
+**输出**
+
+| 选项 | 变量 | 默认值 | 说明 |
+|---|---|---|---|
+| `--json` | | 关闭 | 以排版好的 JSON 输出结果。与 `--jsonl` 冲突。 |
+| `--jsonl` | | 关闭 | 以 JSON Lines 输出结果。与 `--json` 冲突。 |
+| `--json-errors` | | 关闭 | 失败时，在 `stderr` 末尾输出 [JSON 错误](automation.md#处理错误)。 |
+| `--no-color` | `NO_COLOR` | 关闭 | 不使用颜色。`TERM=dumb` 的效果相同。 |
+| `--disable-progress-ps` | `TDLN_DISABLE_PROGRESS_PS` | 关闭 | 隐藏进度条下方的内存和 CPU 信息。 |
+| `--debug`、`--verbose` | `TDLN_DEBUG` | 关闭 | 在 `stderr` 输出诊断日志。 |
+
+`-h`、`--help` 显示帮助，`-V`、`--version` 显示版本号。
+
+## 环境变量
+
+下面的变量没有对应的全局选项。开关类变量接受 `1`、`true`、`yes`、`on` 和 `0`、`false`、`no`、`off`。
+
+| 变量 | 说明 |
+|---|---|
+| `TDLN_DATA_DIR` | [数据目录](guide.md#tdln-的数据存放位置)。默认是 `~/.tdl-next`，Windows 上是 `%USERPROFILE%\.tdl-next`。 |
+| `TDLN_DOWNLOAD_DIR` | `dl` 和 `tui` 的下载文件夹。默认是当前目录下的 `downloads`。`-d` 优先。 |
+| `TDLN_API_ID`、`TDLN_API_HASH` | 你自己的 Telegram API 凭据，必须同时设置。 |
+| `TDLN_NO_SYSTEM_PROXY` | 开启后不自动查找代理。`--proxy` 和 `TDLN_PROXY` 仍然有效。 |
+| `TDLN_PROXY_CA`、`TDLN_PROXY_CA_PEM` | `https://` 代理额外信任的证书颁发机构，分别是 PEM 文件和 PEM 文本。 |
+| `TDLN_DISABLE_KEYRING` | 开启后，新账号保存在 `vault.enc`，不使用系统钥匙串。开启期间无法使用钥匙串中的已有账号。 |
+| `TDLN_VAULT_PASSPHRASE` | 保护 `vault.enc` 的口令。[请在首次登录前设置](guide.md#保护加密文件)。 |
+| `TDLN_BACKUP_PASSPHRASE` | `backup` 和 `recover` 的口令。`--passphrase` 优先。 |
+| `TDLN_NO_UPDATE_CHECK` | 开启后不检查新版本。见[新版本提醒](#新版本提醒)。 |
+| `TDLN_UPDATE_BASE_URL` | `update` 使用的 GitHub API 地址。设置后，`update` 不会自动查找代理。 |
+| `TDLN_INSTALL_CHANNEL` | `tdln` 的安装方式：`standalone`、`npm`、`pnpm`、`bun`、`yarn`、`cargo`、`homebrew`、`docker` 或 `source`。它决定显示哪条更新命令，通常会自动识别。 |
+| `TDLN_BINARY_PATH` | npm 启动器运行的程序。 |
+| `GITHUB_TOKEN` | `update` 使用的 GitHub 令牌，只通过 HTTPS 发送给 `api.github.com`。 |
+
+## 退出码
+
+| 代码 | 类别 | 常见原因 |
+|---:|---|---|
+| `0` | 成功 | 命令已完成，或读取输出的程序关闭了管道。 |
+| `1` | 一般错误 | 批次中有项目失败，`doctor --strict` 发现问题，保存的计划已不匹配，或使用了被禁用的 `extension` 命令。 |
+| `2` | 用法 | 选项、变量、模板或 HTML 无效；提问时没有输入；`tui` 没有终端；要下载的文件已存在；Telegram 认为请求无效。 |
+| `3` | 登录 | 未登录，验证码或密码错误，缺少凭据，或会话已被 Telegram 结束。 |
+| `4` | 网络 | 超时、代理或 TLS 错误、限速、SNTP 失败，或 `--serve` 的端口被占用。 |
+| `5` | 存储 | 磁盘已满、文件或数据库错误、路径不安全，或缺少权限（包括在聊天中的权限）。 |
+| `6` | 完整性 | 校验和不一致，找不到聊天，或传输状态不正确。 |
+| `129`、`130`、`143` | 信号 | 被 `SIGHUP`、`Ctrl+C`（`SIGINT`）或 `SIGTERM` 停止。停止前会保存进度。 |
+
+已删除的消息和被过滤的文件不算失败。如果没有一个文件下载成功，退出码会反映第一个错误，而不是 `1`。
+
+## 终端输出
+
+结果输出到 `stdout`，提示、进度和其他信息输出到 `stderr`。
+
+`dl`、`up` 和 `fwd` 最多用八行显示实时进度：一行汇总，每个正在传输的文件一行，包含进度条、速度和剩余时间。已完成的文件会上移到终端的历史记录中。
+
+| 符号 | 没有终端时 | 含义 |
+|---|---|---|
+| `✓` | `done:` | 已完成。 |
+| `✓` | `uploaded:` | 文件已在服务器上，但消息可能还没有发送。 |
+| `✗` | `failed:` | 失败。 |
+| `⊘` | `canceled:` | 已取消。 |
+| `◷ rate-limit` | | Telegram 要求暂停。见[下载慢或经常暂停](troubleshooting.md#下载慢或经常暂停)。 |
+
+颜色跟随终端主题。如果 `COLORTERM` 是 `truecolor` 或 `24bit`，进度条会使用渐变色。没有终端时输出纯文本。
+
+## tdln login
 
 ```text
 tdln login [-T desktop|code|qr] [OPTIONS]
@@ -105,318 +132,278 @@ tdln login [-T desktop|code|qr] [OPTIONS]
 
 | 选项 | 说明 |
 |---|---|
-| `-T`, `--type <TYPE>` | 可选 `desktop`（默认）、`code` 或 `qr`。旧别名 `--code` 已弃用，现有脚本请改用 `-T code`。 |
-| `-d`, `--desktop <PATH>` | Telegram Desktop 根目录、`tdata` 目录或可执行文件路径。 |
-| `-p`, `--passcode <PASSCODE>` | Telegram Desktop 本地密码。 |
-| `--account-index <INDEX>` | 非交互模式下的 `tdata` 账号索引（从 0 开始）。 |
-| `--user-id <USER_ID>` | 非交互模式下按用户 ID 选择 `tdata` 账号。 |
-| `--logout-desktop` | 导入后直接删除所选 Telegram Desktop 账号的本地会话文件。省略此参数时，在退出 Desktop 的提示中确认也会删除这些文件。 如果所选位置已换成另一个用户，导入会停止。删除文件前还会再次核对所选 Desktop 会话。 |
+| `-T`、`--type <TYPE>` | `desktop`（默认）、`code` 或 `qr`。 |
+| `-d`、`--desktop <PATH>` | Telegram Desktop 的文件夹、其中的 `tdata` 文件夹，或它的可执行文件。 |
+| `-p`、`--passcode <PASSCODE>` | Telegram Desktop 的本地密码。 |
+| `--account-index <INDEX>` | 要导入的 Desktop 账号，从 0 开始计数。 |
+| `--user-id <USER_ID>` | 按用户 ID 指定要导入的 Desktop 账号。 |
+| `--logout-desktop` | 不询问，直接删除所导入 Desktop 会话的本地文件。 |
 
-当前命名空间已登录时，所有登录方式（`desktop`/`tdata` 导入、`code`、`qr`）都会拒绝执行。恢复的会话只要有主数据中心授权密钥，即使没有保存用户 ID，也受此保护。请改用 `-n <other-namespace>`，或先运行 `tdln logout`。等待登录确认期间，若另一个进程保存或恢复了账号，稍后完成的登录不会覆盖它。
+除 `-T` 外，其他选项都需要 `-T desktop`。旧的 `--code` 选项已弃用，请使用 `-T code`。
 
-### tdln account
+如果命名空间已经登录，命令会停止。`--logout-desktop` 删除文件前会再次检查 Desktop 会话，如果该位置已换成其他账号就会停止。
+
+## tdln account
 
 ```text
 tdln account ls [-o table|json|jsonl]
-```
-
-列出已保存主数据中心授权密钥的命名空间。`-o` / `--output` 默认为 `table`，全局 `--json` / `--jsonl` 会覆盖它。
-
-部分凭据存储不可用时，`account ls` 仍会列出可读取的账号，并在标准错误中提示哪些账号暂时无法读取。备份仍需读取所有已绑定账号的凭据。
-
-恢复的应用配置缺少主数据中心授权密钥时，仍可再次备份，但不计入 `sessions_imported`。如果没有保存用户 ID，可以正常登录。已保存用户资料但缺少该密钥的命名空间不会出现在 `account ls` 中，TUI 会标为 `profile`。原命名空间仍受保护。可以恢复完整会话、使用其他命名空间，或先用 `tdln logout <namespace>` 清理原资料后再登录。
-
-### tdln logout
-
-```text
-tdln logout [NAMESPACE]
 tdln account logout [NAMESPACE]
 ```
 
-退出 `NAMESPACE`（默认取 `-n` / `TDLN_NS`），并删除其会话快照和密钥存储中的凭据。退出时会在 Telegram 端吊销会话（`auth.logOut`）；若远端吊销失败，则给出警告并仅清除本地数据。请先完成或暂停该命名空间中的传输，并停止对应的 `dl --serve` 服务。如果另一个进程替换了会话，请重新打开账号后再传输或退出。
+`account ls`（或 `list`）显示已登录的命名空间。`-o`、`--output` 默认是 `table`，`--json` 和 `--jsonl` 优先。如果某个凭据存储无法读取，命令会列出能读取的账号，并显示警告。
 
-### tdln download
+备份中的命名空间可能不包含登录信息。这样的命名空间不会在这里列出，全屏界面会标记为 `profile`。要用它的名称登录，请先执行 `tdln logout <NAMESPACE>` 清除。
 
-```text
-tdln dl (-u URL | -f FILE)... [OPTIONS]
-```
-
-| 选项 | 默认值 | 说明 |
-|---|---|---|
-| `-u`, `--url <URL>` | | Telegram 消息 URL，可用逗号分隔或重复指定。 |
-| `-f`, `--file <FILE>` | | 导出的聊天 JSON 文件，可用逗号分隔或重复指定。带根级 `"type"` 的导出按聊天类型解析——支持的 Telegram Desktop 聊天类型映射为 `user`/`chat`/`channel`——因此同号的其他类型对等方永远不会被误匹配；较旧的无类型导出沿用之前的查找方式。 |
-| `-d`, `--dir <DIR>` | `downloads` | 目标目录，非绝对路径时相对于当前目录（环境变量 `TDLN_DOWNLOAD_DIR`）。 |
-| `-i`, `--include <EXT>` | | 只包含这些扩展名（与 `--exclude` 互斥）。 |
-| `-e`, `--exclude <EXT>` | | 排除这些扩展名（与 `--include` 互斥）。 |
-| `--mime <MIME>` | | 匹配 MIME 类型前缀（例如 `image/`、`video/mp4`）。 |
-| `--min-size <BYTES>` | | 媒体最小字节数（含）。 |
-| `--max-size <BYTES>` | | 媒体最大字节数（含）。 |
-| `--rewrite-ext` | | 按检测到的 MIME 类型改写扩展名。重名时保留已有文件和暂存数据，已知大小的下载可在重试时复用。CLI 重试时请再次指定 `--rewrite-ext`；TUI 恢复时会记住此选项，但不会覆盖已有文件。 |
-| `--skip-same` | | 跳过文件名和字节数都匹配的已有文件。与 `--rewrite-ext` 同用时也检查可能的改写名称，例如 `file.bin` 可能改写为 `file.txt`，但不会改写为 `file.log`。此检查不比较文件内容。本批次已跳过的路径会被保留：`--overwrite` 不能通过其他条目的计划路径或改写目标覆盖它。 |
-| `--desc` | | 将所有聊天的下载任务按消息 ID 降序调度。并发下载的完成顺序可能不同。 |
-| `--takeout` | | 在 Telegram Takeout 会话中执行下载调用。 |
-| `--group` | | 自动展开分组的媒体相册。 |
-| `--continue` | | 续传未完成的 `.part` 下载——默认自动进行（与 `--restart` 互斥）。 |
-| `--restart` | | 丢弃已保存的进度，从第 0 字节重新开始（与 `--continue` 互斥）。已完成的目标文件仍受覆盖保护，如需替换请使用 `--overwrite`。 |
-| `--overwrite` | | 覆盖已存在的目标文件。 |
-| `--dry-run` | | 预览解析后的目标路径与冲突，不下载任何内容（与 `--takeout` 和 `--serve` 互斥）。 |
-| `--expect-plan <FILE>` | | 仅当重新预览的结果与[保存的计划](#校验保存的计划)一致时才下载（与 `--dry-run`、`--takeout` 和 `--serve` 互斥）。 |
-| `--progress-jsonl` | | 在 `stderr` 输出 JSON Lines 进度和错误（与 `--dry-run` 和 `--serve` 互斥；`stdout` 默认为 `--jsonl`）。 |
-| `--serve` | | 不保存文件，改为在 `127.0.0.1` 上通过 HTTP 提供白名单内的媒体（`serve` feature；与仅用于落盘下载的过滤、相册分组和覆盖参数互斥）。 |
-| `--port <PORT>` | `8080` | `--serve` 使用的本地回环 TCP 端口（`serve` feature）。 |
-
-如果远端大小未知，指定 `--min-size` 或 `--max-size` 会过滤掉该文件，单独使用 `--skip-same` 不会仅凭同名跳过它。
-
-对于已知大小的文件，`resumed_bytes` 表示本次确认可复用的已完成字节数，不是本次接收的字节数。`--restart` 时该值为零。标准下载会拆分文件内部的缺口，避免重复请求已完成的整块 4 KiB 数据；未对齐的边缘仍可能重叠。当文件引用刷新为流式下载提供了大小时，发布前最终长度必须与之相符。如果 SQLite 无法保存刷新后的文件引用、迁移后的数据中心信息或限流状态变更，下载会在发布文件前失败（单个文件的退出码为 `5`）。当 `.part` 暂存文件无法读取（权限或 I/O 错误）时，续传会失败并保留已记录的进度，而不会丢弃进度——修复该文件后重试即可。使用 `--jsonl` 时，从 stdout 读取已完成条目和最终汇总，从 stderr 读取诊断信息；即使没有输出汇总，也要检查退出码。
-
-续传已知大小的文件前，`tdln` 会重新读取有 CRC32 记录的分块。损坏的分块会重新下载，不计入 `resumed_bytes`。大文件续传因此会增加本地读取量。旧版没有分块校验记录的临时文件仍按长度和文件头校验。
-
-下载已知大小的文件时，如果刷新发现大小或内容改变，`tdln` 会在同一事务中保存新文件信息，并清除旧进度、文件头和分块校验值。事务提交后才会调整暂存文件的长度。如果事务失败，重试时仍可复用原有进度和暂存文件。新文件的首块下载完成后，其余分块才会并行下载。
-
-取消已暂停的下载时，`tdln` 会按取消事务中记录的暂存路径检查和清理文件。如果其他进程已经移动了任务，旧路径上的文件会保留。
-
-旧版 `<文件名>.part` 可能与其他下载的成品重名。复用或清理这类文件前，`tdln` 会核对完整文件头的校验记录，并检查是否有其他任务占用。无法确认归属时，旧文件保留在原处，新的下载会使用任务专属文件名并从零开始。
-
-### tdln upload
+## tdln logout
 
 ```text
-tdln up -p PATH... [OPTIONS]
+tdln logout [NAMESPACE]
 ```
 
-`--chat` 和 `--to` 只接受能唯一确定目标类型的正数 ID。用户、普通群和频道的 ID 重合时，请使用用户名或明确指定类型。例如原始 ID 为 `7201` 时，`user:7201` 指用户，`-7201` 指普通群，`-1000000007201` 指频道或超级群。
+在 Telegram 上结束会话，并删除本地数据。不指定 `NAMESPACE` 时，使用 `-n` 或 `TDLN_NS`。如果连不上 Telegram，只删除本地数据，并显示警告。
+
+请先完成或暂停该命名空间中的传输，并停止 `dl --serve`。
+
+## tdln download
+
+```text
+tdln dl (-u <URL> | -f <FILE>)... [OPTIONS]
+```
+
+接受列表的选项可以用逗号分隔，也可以重复使用。
 
 | 选项 | 说明 |
 |---|---|
-| `-p`, `--path <PATH>` | 本地文件或目录路径，可用逗号分隔或重复指定。递归遍历会跳过内部暂存产物（`.tdln.<id>.part`、`.tdln-rm-<id>.tmp`）；显式指定这些文件名仍会上传。 |
-| `-c`, `--chat <CHAT>` | 目标对象（`me`/`self`、`@username`、数字 ID 或 URL；默认为 Saved Messages）。 |
-| `--topic <ID>` | 目标论坛话题 / 帖子 ID（`>= 0`；需要同时指定 `--chat`）。 |
-| `-i`, `--include <EXT>` | 只上传匹配的扩展名（与 `--exclude` 互斥）。 |
-| `-e`, `--exclude <EXT>` | 跳过匹配的扩展名（与 `--include` 互斥）。 |
-| `--photo` | 将图片作为压缩照片而非文档上传。 |
-| `--group` | 将上传内容打包成相册，每个最多 10 项。 |
-| `--rm` | Telegram 确认送达后才删除本地源文件。上传前计算 SHA-256，发送前逐分片校验，删除前再次核对文件内容。被多个批次共享的 `.thumb` 缩略图仅当本次运行确认发送过相同字节时才删除。旧回执仍可避免重复发送，但没有摘要的回执和恢复日志均不能作为删除依据。如果删除中断，下一次普通的 `up` 会完成删除，并在 `removed_files` 中列出这些文件。升级或改变分片大小后，之前中断的上传可能需要从头开始。 |
-| `--restart` | 忽略缓存的上传续传状态，从头重新上传。 |
-| `--caption <TEXT>` | 按 Telegram HTML 解析的说明文字字面量。 |
-| `--dry-run` | 预览计划的上传批次，不上传、不发送消息、不删除文件。 |
-| `--plan` | 与 `--dry-run` 一起使用，计算所有文件和缩略图的摘要，输出供 `--expect-plan` 使用的 JSON 计划。 |
-| `--expect-plan <FILE>` | 仅当重新预览的结果与[保存的计划](#校验保存的计划)一致时才上传（与 `--dry-run` 互斥）。 |
-| `--progress-jsonl` | 在 `stderr` 输出 JSON Lines 进度和错误（与 `--dry-run` 互斥；`stdout` 默认为 `--jsonl`）。 |
+| `-u`、`--url <URL>` | 消息链接。 |
+| `-f`、`--file <FILE>` | `tdln chat export` 生成的消息列表，或 Telegram Desktop 导出的 JSON 聊天记录。 |
+| `-d`、`--dir <DIR>` | 目标文件夹。默认是当前目录下的 `downloads`，或 `TDLN_DOWNLOAD_DIR`。 |
 
-上传音频时，`tdln` 将时长四舍五入为整秒，最短为 1 秒。无法确定时长时，文件按普通文档发送。上传 MP4 时，只有影片元数据（`moov`）位于首个媒体数据块（`mdat`）之前，才会标记为支持流式播放。
+**选择文件**
 
-上传和转发需要为批次中的每一项收到互不重复的正数消息 ID。上传前会写入待确认记录。如果服务端明确拒绝请求，程序会恢复此前的回执。若已有更新的回执，则保留新记录。
+| 选项 | 说明 |
+|---|---|
+| `-i`、`--include <EXT>` | 只要这些扩展名。与 `--exclude` 冲突。 |
+| `-e`、`--exclude <EXT>` | 不要这些扩展名。与 `--include` 冲突。 |
+| `--mime <MIME>` | 只要这些 MIME 类型或前缀，例如 `video/`。 |
+| `--min-size <BYTES>` | 只要不小于该大小的文件。 |
+| `--max-size <BYTES>` | 只要不大于该大小的文件。 |
+| `--group` | 包含每条消息所在的整个相册。 |
+| `--desc` | 从最大的消息 ID 开始。 |
 
-确认不完整，或回执写入、读取、恢复失败时，请先检查目标聊天再重试。待确认记录未解决时，程序会阻止自动重发该批次并保留本地文件。仅在确定需要重发整批文件时使用 `--restart`。
+设置了大小限制时，大小未知的文件会被排除。
 
-### tdln forward
+**已有的文件**
+
+| 选项 | 说明 |
+|---|---|
+| `--skip-same` | 跳过名称和大小相同的文件。大小未知的文件不会跳过。 |
+| `--overwrite` | 替换已有的文件。 |
+| `--continue` | 继续未完成的下载。这是默认行为。与 `--restart` 冲突。 |
+| `--restart` | 丢弃已保存的进度，从头开始。它不会替换已完成的文件，需要时再加 `--overwrite`。 |
+| `--rewrite-ext` | 根据检测到的文件类型决定扩展名。重试时要再次使用这个选项。 |
+
+使用 `--rewrite-ext` 时，`--skip-same` 也会查找它可能生成的名称。例如，`file.bin` 可以匹配 `file.txt`。本次运行中跳过的文件，也不会被同一次运行中其他项目的 `--overwrite` 替换。
+
+**预览、进度与串流**
+
+| 选项 | 说明 |
+|---|---|
+| `--dry-run` | 显示会下载什么。与 `--takeout` 和 `--serve` 冲突。 |
+| `--expect-plan <FILE>` | 只有新的预览与这份[保存的计划](automation.md#只执行审阅过的计划)一致时才执行。与 `--dry-run`、`--takeout` 和 `--serve` 冲突。 |
+| `--progress-jsonl` | 在 `stderr` 输出[进度事件](automation.md#跟踪实时进度)。与 `--dry-run` 和 `--serve` 冲突。 |
+| `--takeout` | 使用 Telegram Takeout 会话。 |
+| `--serve` | 在 `127.0.0.1` [串流文件](guide.md#串流到播放器)，不保存。只能与 `-u`、`-f`、`--port` 和 `--takeout` 一起使用。 |
+| `--port <PORT>` | `--serve` 的端口，默认 `8080`。 |
+
+已完成的分块在复用前会核对校验和，损坏的会重新下载。如果文件在 Telegram 上有变化，会从头下载新文件。如果 `tdln` 无法读取未完成的文件，会停止并保留进度。具体过程见[架构](architecture.md#下载与续传)。
+
+## tdln upload
 
 ```text
-tdln fwd --from SOURCE... [OPTIONS]
+tdln up -p <PATH>... [OPTIONS]
 ```
 
-| 选项 | 默认值 | 说明 |
-|---|---|---|
-| `--from <SOURCE>` | | 源消息 URL 或导出的 JSON 文件，可用逗号分隔或重复指定。非链接的值按字面量文件路径处理——文件名中的空白会被保留；若路径形似链接请加 `./` 前缀以便按文件读取。 |
-| `--to <PEER>` | Saved Messages | 目标对象（`me`/`self`、`@username`、数字 ID 或 URL）。 |
-| `--topic <ID>` | | 目标论坛话题 / 回复帖子 ID（`>= 0`）。 |
-| `--edit <TEXT>` | | 用 Telegram HTML 替换说明文字或消息正文并切换为 `clone`。如果解析后的文本为空或只有空白（包括空标签），保留原文和所选模式。 |
-| `--mode <MODE>` | `direct` | `direct`（服务端转发；受限时自动改为克隆）或 `clone`（不带转发来源的副本）。`data_dir/staging/clone_*` 中的暂存文件不能续传。中断后，启动恢复会取消已记录的暂存任务，清理身份匹配的临时文件。如需重试，请重新运行 `tdln fwd`。 |
-| `--silent` | | 静默发送，不发出通知提示音。 |
-| `--dry-run` | | 预览计划执行的转发操作，不实际发送。 |
-| `--expect-plan <FILE>` | | 仅当重新预览的结果与[保存的计划](#校验保存的计划)一致时才转发（与 `--dry-run` 互斥）。 |
-| `--single` | | 只逐条发送来源中指定的消息。提供一条相册链接时只发送对应的一项。要逐项发送整本相册，请分别提供每一项的链接。 |
-| `--desc` | | 按消息 ID 跨聊天降序转发。未指定 `--single` 时，相册保持成组，按其中最大的消息 ID 排序。 |
-| `--drop-author` | | 去掉原作者标头。 |
-| `--drop-captions` | | 去掉原媒体说明文字。直接转发时需同时指定 `--drop-author`，也可以使用 `--mode clone` 发送副本。参数组合无效时，整批消息均不会发出。 |
-| `--progress-jsonl` | | 在 `stderr` 输出 JSON Lines 进度和错误（与 `--dry-run` 互斥；`stdout` 默认为 `--jsonl`）。 |
+| 选项 | 说明 |
+|---|---|
+| `-p`、`--path <PATH>` | 文件或文件夹。文件夹会包含所有子文件夹，但不包括 `tdln` 的隐藏工作文件。 |
+| `-c`、`--chat <CHAT>` | [目标聊天](guide.md#指定聊天)。默认是收藏夹。 |
+| `--topic <ID>` | 论坛话题，需要 `--chat`。`1` 是 General 话题。 |
+| `-i`、`--include <EXT>` | 只要这些扩展名。与 `--exclude` 冲突。 |
+| `-e`、`--exclude <EXT>` | 不要这些扩展名。与 `--include` 冲突。 |
+| `--photo` | 以压缩照片发送图片，而不是文件。不适用于 WebP，每张图片最大 10 MiB。 |
+| `--group` | 以相册发送，每个最多 10 项。 |
+| `--caption <TEXT>` | [Telegram HTML](filtering-and-templates.md#说明文字与-telegram-html) 格式的说明文字。 |
+| `--rm` | 确认送达后[删除本地文件](guide.md#上传后删除本地文件)。 |
+| `--restart` | 忽略以前的上传和进度，全部重新发送。 |
+| `--dry-run` | 显示会发送和删除什么。 |
+| `--plan` | 与 `--dry-run` 一起使用：输出供 `--expect-plan` 使用的计划，其中包含每个文件的摘要。 |
+| `--expect-plan <FILE>` | 只有新的预览与这份[保存的计划](automation.md#只执行审阅过的计划)一致时才执行。与 `--dry-run` 冲突。 |
+| `--progress-jsonl` | 在 `stderr` 输出[进度事件](automation.md#跟踪实时进度)。与 `--dry-run` 冲突。 |
 
-以 `?single` 结尾的链接只选中那一条消息。若同时提供同一相册的普通链接，仍会转发整组，除非指定了 `--single`。重叠的消息只发送一次，`--desc` 不改变分组。
+- 文件和 `--size` 都没有变化时，未完成的上传会继续。
+- 音频会附带时长。如果无法确定时长，则以文件形式发送。
+- MP4 视频只有在索引（`moov`）位于媒体数据之前时，才能边下边播。
+- 如果多个相册共用一个 `.thumb` 文件，只有本次运行确认发送过相同内容时，`--rm` 才会删除它。
 
-### tdln chat
+## tdln forward
+
+```text
+tdln fwd --from <SOURCE>... [OPTIONS]
+```
+
+| 选项 | 说明 |
+|---|---|
+| `--from <SOURCE>` | 消息链接或消息列表。如果文件名看起来像链接，在前面加上 `./`。 |
+| `--to <PEER>` | [目标聊天](guide.md#指定聊天)。默认是收藏夹。 |
+| `--topic <ID>` | 论坛话题，或要回复的消息串。 |
+| `--mode <MODE>` | `direct`（默认）或 `clone`。见[转发消息](guide.md#转发消息)。 |
+| `--edit <TEXT>` | 用 [Telegram HTML](filtering-and-templates.md#说明文字与-telegram-html) 替换文字，并使用 `clone`。空白内容不做任何改变。 |
+| `--single` | 只逐条发送指定的消息，不包括相册中的其他项目。 |
+| `--desc` | 从最大的消息 ID 开始。除非使用 `--single`，否则相册保持完整。 |
+| `--silent` | 发送时没有提示音。 |
+| `--drop-author` | 不显示原作者。 |
+| `--drop-captions` | 去掉说明文字。`direct` 模式下还需要 `--drop-author`。 |
+| `--dry-run` | 显示会转发什么。 |
+| `--expect-plan <FILE>` | 只有新的预览与这份[保存的计划](automation.md#只执行审阅过的计划)一致时才执行。与 `--dry-run` 冲突。 |
+| `--progress-jsonl` | 在 `stderr` 输出[进度事件](automation.md#跟踪实时进度)。与 `--dry-run` 冲突。 |
+
+如果多个来源选中了同一条消息，只发送一次。
+
+## tdln chat
 
 ```text
 tdln chat ls [-o table|json|jsonl]
-tdln chat export [-c CHAT] [OPTIONS]
-tdln chat users -c CHAT [OPTIONS]
+tdln chat export [-c <CHAT>] [OPTIONS]
+tdln chat users -c <CHAT> [-o <FILE>] [--raw]
 ```
 
-- **`chat ls`**：列出可访问的对话和论坛话题（`-o table|json|jsonl`）。 将 `Target` 列的值用于 `--chat` 或 `--to`，即可区分原始 ID 相同的对话。JSON 和 JSONL 中对应的字段为 `target`。
-- **`chat export`**：以原子方式导出消息记录，供 `tdln dl -f` 和 `tdln fwd --from` 使用：
-  - `-c, --chat <CHAT>`（默认 Saved Messages）、`-T, --type <time|id|last>`（默认 `time`）、`-i, --input <INT>`（`time`/`id` 为 `start,end`，顺序不限；`last` 为 `count`）、`--topic <ID>`（别名 `--reply <ID>`）、`-o, --output <FILE>`（默认 `tdln-export.json`）、`--with-content`、`--raw`、`--all`、`--takeout`。
-  - 每条导出的消息记录总是包含 `id`、`type` 和 `file`；`--with-content` 会加上 `date`（Unix 时间戳）和 `text`；`--raw` 会加上部分消息元数据（ID、时间戳、文本、计数器和标志），而非完整的 Telegram 对象、媒体描述符或格式实体。根对象带有 `"id"` 以及 `"type"`（`user`、`chat` 或 `channel`；`--topic` 时为链接讨论组的类型），`tdln dl -f`/`fwd --from` 重新导入时会按类型解析。
-- **`chat users`**：将成员分组（`users`、`admins`、`kicked`、`banned`、`bots`）导出到 `-o, --output <FILE>`（默认 `tdln-users.json`），可选 `--raw`。普通群会导出成员、管理员（含群主）和机器人。普通群没有可导出的被踢及被封禁成员列表。 如果 Telegram 拒绝提供普通群成员列表，命令会在 `skipped_buckets` 中列出 `users`、`admins` 和 `bots`。成员列表可见但群内没有机器人时，`bots_count` 为零，`bots` 不会列为跳过。
+`chat ls` 列出聊天和论坛话题。如果某个论坛的话题无法读取，仍会列出该聊天，并显示警告。
 
-`chat export` 和 `chat users` 先在目标文件旁写入临时文件。数据刷盘后，程序会在替换前再次检查取消请求，若已取消则保留原文件。
+`chat export` 的选项：
 
-### tdln backup and tdln recover
+| 选项 | 说明 |
+|---|---|
+| `-c`、`--chat <CHAT>` | 要导出的[聊天](guide.md#指定聊天)。默认是收藏夹。 |
+| `-T`、`--type <TYPE>` | 范围类型：`time`（默认）、`id` 或 `last`。 |
+| `-i`、`--input <INT>` | `time`（Unix 秒）和 `id` 使用 `开始,结束`，顺序不限；`last` 使用数量。不指定时，`time` 和 `id` 导出全部内容。 |
+| `--topic <ID>` | 只导出这个论坛话题或消息串。别名：`--reply`。 |
+| `-o`、`--output <FILE>` | 默认是 `tdln-export.json`。 |
+| `--all` | 包含没有媒体的消息。 |
+| `--with-content` | 加入每条消息的日期和文字。 |
+| `--raw` | 加入更多消息信息，例如计数和标记。它不是完整的 Telegram 对象。 |
+| `--takeout` | 使用 Telegram Takeout 会话。 |
+
+文件包含聊天的 `id` 和 `type`（`user`、`chat` 或 `channel`），以及每条消息的 `id`、`type` 和 `file`。
+
+`chat users` 把[成员列表](guide.md#导出成员列表)导出到 `tdln-users.json`，也可以用 `-o` 指定其他文件。如果 Telegram 不提供某个列表，结果中的 `skipped_buckets` 会列出它的名称。`--raw` 加入更多信息。
+
+两种导出都只在新文件完整写好后才替换已有的文件。
+
+## tdln backup 和 tdln recover
 
 ```text
-tdln backup [-d FILE|DIR] [--passphrase PASSPHRASE | --encrypt]
-tdln recover -f FILE [--passphrase PASSPHRASE]
+tdln backup [-d <FILE|DIR>] [--encrypt | --passphrase <PASSPHRASE>]
+tdln recover -f <FILE> [--passphrase <PASSPHRASE>]
 ```
 
-`backup` 将所有命名空间写入一个 zstd 压缩的 JSON 快照：默认或 `-d` 指向已存在的目录时，文件名为 `YYYY-MM-DD-HH_MM_SS.backup.tdln`；使用 `--passphrase`、`TDLN_BACKUP_PASSPHRASE` 或交互式 `--encrypt` 时，则生成以 `Argon2id` + `ChaCha20-Poly1305` 加密的 `.backup.tdln.enc`。`recover` 以原子方式恢复 `.backup.tdln` 或 `.backup.tdln.enc` 归档（归档已加密且未设置 `--passphrase` / `TDLN_BACKUP_PASSPHRASE` 时，在 TTY 下会交互提示输入口令）。建议优先使用交互式 `--encrypt` 或 `TDLN_BACKUP_PASSPHRASE`，避免在命令行直接传入 `--passphrase`。
+| 选项 | 说明 |
+|---|---|
+| `backup -d`、`--dst <FILE\|DIR>` | 目标文件或文件夹。默认以日期和时间命名，例如 `2026-01-31-08_30_00.backup.tdln`，不会替换已有的文件。自己指定的名称则可能替换已有的文件。 |
+| `backup --encrypt` | 询问口令并加密备份。 |
+| `recover -f`、`--file <FILE>` | 要恢复的备份。如果已加密，`recover` 会询问口令。 |
+| `--passphrase <PASSPHRASE>` | 以参数传入口令。其他程序能看到它，建议改用 `--encrypt` 或 `TDLN_BACKUP_PASSPHRASE`。 |
 
-自动生成的文件名重名时，`backup` 会在归档后缀前追加序号，例如 `-1.backup.tdln.enc`。显式指定文件名时可能覆盖原文件。JSON 输出的 `output_path` 给出实际写入的路径。
+备份包含所有命名空间，并经过压缩。默认情况下，加密的文件以 `.backup.tdln.enc` 结尾。如果有账号的凭据无法读取，备份会停止。
 
-运行 `recover` 前请先完成或暂停传输。把另一个账号恢复到同一命名空间时，会清除该空间原有的传输任务、历史和续传记录，磁盘文件保留。恢复同一账号会保留任务和历史。
+`recover` 要么恢复全部账号，要么什么都不改。如果恢复失败后连撤销也失败，请保留备份，先检查 `tdln account ls` 再重试。见[备份账号](guide.md#备份账号或换到另一台电脑)。
 
-如果恢复过程中已经改写了凭据，随后发生错误，`tdln` 会按相反顺序尝试还原。若回滚也失败，请保留备份，用 `tdln account ls` 核对受影响的账号后再重试。
-
-### tdln update
+## tdln update
 
 ```text
-tdln update [--dry-run] [-y] [-v TAG] [-f]
+tdln update [--dry-run] [-y] [-v <TAG>] [-f]
 tdln update --notify on|off
 ```
 
-检查或安装来自 `beautifulrem/tdl-next` 的已验证版本（`--dry-run`、`-y`/`--yes`、`-v`/`--version <TAG>`、`-f`/`--force`）。通过 npm、pnpm、Bun、Yarn、Cargo、Homebrew 或 Docker 安装时，`tdln update` 默认给出相应的更新方法。加 `--force` 会直接替换二进制。指定 `-v` 时，Docker 提示会使用对应的镜像标签。Homebrew 用户需要指定版本或 npm 用户需要预发布版时，请使用对应的发布归档。`--notify off` 为当前数据目录关闭[新版本提示](#新版本提示)，`--notify on` 重新打开（配合 `--json` 输出 `{"notify": true|false}`）。 支持的最早 `tdln` 版本为 `v0.1.1`。旧版 `tdl` 的使用方式见[安装指南](installation.md#安装脚本)。
-
-更新程序会拒绝草稿版本，并在下载任何文件前核对返回的标签是否与选定版本一致。版本号开头的 `v` 可以省略。预发布版不发布到 npm。容器安装可拉取带 `v` 前缀的对应预发布标签。
-
-所选归档在校验文件中必须恰好有一条匹配记录。解压期间取消会保留已安装的程序。开始替换后，更新程序会完成替换，失败时则尝试还原旧程序。
-
-#### 新版本提示
-
-在会留下结果供阅读的命令（`login`、`account`、`logout`、`dl`、`up`、`fwd`、`chat`、`backup`、`recover`、`doctor`）结束后，如果有更新的稳定版，tdln 会提示一次。它最多每天向 GitHub 查询一次（查询失败后隔一小时再试），查询在独立的后台进程中进行，任何命令都不会因此等待网络，结果在下一次命令时显示。只看最新的稳定版，从不考虑草稿和预发布版本。提示内容取决于安装方式：
-
-| 安装方式 | 提示 |
+| 选项 | 说明 |
 |---|---|
-| 发布归档或安装脚本 | 询问 `Update now? [y/N]`。`y` 按 `tdln update` 的同样校验安装该版本，`n` 不再提示该版本，其他回答则第二天再问。 |
-| npm、pnpm、Bun、Yarn | 打印该工具的命令，例如 `npm install -g tdl-next@X.Y.Z`。 |
-| Cargo | 打印 `cargo install --locked --git https://github.com/beautifulrem/tdl-next.git --tag vX.Y.Z tdl-cli`。 |
-| Homebrew | 打印 `brew upgrade <formula>`。 |
-| 源码构建（`target/release`） | 打印 `git pull && cargo build --release --locked --bin tdln`。 |
-| 容器镜像 | 不提示；请拉取新镜像。 |
+| `--dry-run` | 查找新版本，但不安装。 |
+| `-y`、`--yes` | 不询问，直接安装。 |
+| `-v`、`--version <TAG>` | 安装指定版本，例如 `v0.2.4`，可以省略 `v`。最早支持 `v0.1.1`。 |
+| `-f`、`--force` | 即使版本相同，或 `tdln` 由包管理器安装，也执行安装。 |
+| `--notify <on\|off>` | 开启或关闭[新版本提醒](#新版本提醒)。 |
 
-同一版本每天最多提示一次。以下情况既不提示也不查询：
+更新会先核对发布校验和，再替换正在运行的程序。如果替换失败，`tdln` 会尝试恢复旧版本。如果 `tdln` 由包管理器安装，命令只显示对应的更新命令，不做任何改动。见[更新](installation.md#更新)。
 
-- stdin、stdout 或 stderr 不是终端，或输出为 JSON（`--json`、`--jsonl`、`ls -o json|jsonl`）；
-- 命令是 `update`、`version`、`completion`、`extension`、`tui`（它有[自己的横幅](tui.md#新版本)）或 `dl --serve`；
-- `TDLN_NO_UPDATE_CHECK` 为真，`CI` 设为 `0`/`false`/`no`/`off` 以外的值，或执行过 `tdln update --notify off`。
+### 新版本提醒
 
-提示从不改变命令的输出和退出码。查询使用命令本身的代理与 CA 设置以及 `TDLN_UPDATE_BASE_URL`，不发送任何账号数据，状态保存在数据目录中的 `update-check.json`。
+执行某些命令后，`tdln` 会提醒有新的稳定版。它每天最多向 GitHub 查询一次，并在单独的进程中进行，命令不会因此等待。如果用发布压缩包或脚本安装，它会询问是否立即更新：`y` 安装，`n` 不再提醒这个版本，其他回答则第二天再问。其他情况下，它显示包管理器的更新命令。容器镜像不会显示提醒。
 
-### tdln doctor
+以下情况没有提醒：
+
+- 没有终端，或使用 JSON 输出；
+- 执行 `update`、`version`、`completion`、`capabilities`、`extension`、`dl --serve` 和任何 `--dry-run` 之后；`tui` 有[自己的提示](tui.md#新版本)；
+- 设置了 `CI`，且值不是 `0`、`false`、`no` 或 `off`。
+
+要关闭检查，执行 `tdln update --notify off`，或设置 `TDLN_NO_UPDATE_CHECK=1`。提醒不会影响命令的结果和退出码，检查时也不会发送账号数据。
+
+## tdln doctor
 
 ```text
-tdln doctor [--ntp-probe HOST] [--strict]
+tdln doctor [--strict] [--ntp-probe <HOST>]
 ```
 
-运行不涉及密钥的健康检查，覆盖配置、SQLite WAL、密钥存储、媒体连接池、代理、数据中心连通性，以及可选的 `--ntp-probe <HOST>`。默认即使处于降级状态也返回退出码 `0`；传入 `--strict` 时会在 `healthy` 为 `false` 时返回退出码 `1`（同时仍向 `stdout` 输出完整的文本或 JSON 报告）。
+检查配置、数据库、凭据存储和网络，不会显示密钥。使用代理时，只检查代理是否响应。它不检查是否已登录。
 
-### tdln completion
+| 选项 | 说明 |
+|---|---|
+| `--strict` | 有问题时以 `1` 退出。不加时退出码是 `0`。 |
+| `--ntp-probe <HOST>` | 同时用这个服务器测量时钟偏差。 |
+
+## tdln completion
 
 ```text
 tdln completion bash|zsh|fish|powershell|elvish
 ```
 
-将 `tdln` 的补全脚本写到 `stdout`。参见 [Shell 补全](installation.md#shell-补全)。
+输出补全脚本。见 [Shell 补全](installation.md#shell-补全)。
 
-### tdln tui
+## tdln capabilities
 
 ```text
-tdln tui [--view VIEW] [-d DIR] [--no-mouse] [--no-animation] [--color MODE]
+tdln capabilities [COMMAND]... --json
 ```
 
-打开全屏终端界面（`--view transfers|queue|history|chats|network|accounts`、指定下载位置的 `-d`/`--dir`、`--no-mouse`、`--no-animation`、`--color auto|color|mono`）。需要交互式 TTY 和 `tui` Cargo feature。参见[全屏 TUI](tui.md)。
+以 JSON 描述已安装的命令，不会连接网络。见[查询命令信息](automation.md#查询命令信息)。
 
-### tdln extension
+## tdln tui
+
+```text
+tdln tui [OPTIONS]
+```
+
+| 选项 | 说明 |
+|---|---|
+| `--view <VIEW>` | 首先显示的视图：`transfers`（默认）、`queue`、`history`、`chats`、`network` 或 `accounts`。 |
+| `-d`、`--dir <DIR>` | 下载文件夹。默认是当前目录下的 `downloads`，或 `TDLN_DOWNLOAD_DIR`。 |
+| `--no-mouse` | 把鼠标留给终端，以便选择文字。 |
+| `--no-animation` | 没有启动横幅和动画。 |
+| `--color <MODE>` | `auto`（默认）、`color` 或 `mono`。设置了 `NO_COLOR` 时，`auto` 使用 `mono`。 |
+
+见[全屏界面](tui.md)。
+
+## tdln extension
 
 ```text
 tdln extension list
-tdln extension remove NAME... [--dry-run]
+tdln extension remove <NAME>... [--dry-run]
 ```
 
-出于安全考虑，未签名的二进制扩展一律禁止执行。`list`（`ls`）只检查 `~/.tdl-next/extensions`，不会执行其中的二进制；`remove` 删除条目（`--dry-run` 可预览）。`install` 和 `upgrade` 以退出码 `1` 退出；未知的外部子命令以退出码 `2` 退出。参见[从 Go 版 `tdl` 迁移](migration.md)。
+Go 版 `tdl` 的扩展不能在 `tdln` 中运行，因为它们是未签名的程序，而且会得到你的会话。这两个命令用来列出和删除 `~/.tdl-next/extensions` 中的残留内容。`install` 和 `upgrade` 总是以退出码 `1` 失败。见[从 Go 版 `tdl` 迁移](migration.md)。
 
-### tdln capabilities
+## tdln version
 
-`tdln capabilities --json`（别名 `schema`）在本地读取当前构建的命令树。`schema_version: 1` 提供 `features`、`output_modes`、`exit_codes` 和 `cli`。使用 `tdln schema up` 或 `tdln capabilities chat export --json` 可只在 `cli` 中返回所选子树，子树根节点包含继承的参数。`download`、`upload` 和 `forward` 的 `output_schema` 是实际执行时所输出结果的 JSON Schema，不涵盖预览和 `--jsonl` 的逐项输出。别名会解析为正式名称。未知路径退出 `2`。完整树的全局参数只在声明它的节点列出一次。默认值来自参数声明，不包含当前环境或配置值。运行时仍会校验参数。`side_effects` 列出可能发生的用户操作（包括转发回退到克隆时的操作），空数组表示还需选择子命令。`up` 包含 `delete`，因为实际上传可能继续完成先前已授权的 `--rm` 清理。只有显式指定 `--rm` 才会请求新的删除操作。`effects_by_flag` 按长选项名给出替代列表。`--dry-run` 优先，标记为 `read_only`。描述不含附带的缓存或会话维护，也不代表授权。
-
-`requires` 和 `conflicts` 使用参数 ID 而非选项拼写。例如 `up --topic` 依赖 `chat`，启用 HTTP 服务的构建中 `dl --port` 依赖 `serve`。`requires` 只描述 Clap 的无条件依赖，不包含依赖具体取值的运行时校验。
-
-```sh
-tdln dl -f out.json -d ./media --continue --skip-same --dry-run --json --json-errors
-tdln up -p ./videos -c me --group --dry-run --json
-# 检查计划无误后，下面的命令会开始真实下载：
-tdln dl -f out.json -d ./media --continue --skip-same --progress-jsonl > receipts.jsonl 2> events.jsonl
+```text
+tdln version [--no-animation]
 ```
 
-- `dl`/`up --dry-run` 需要登录，可能查询 Telegram 元数据并打开本地存储。它不传输媒体、不创建下载目标、不改变传输任务、不发送消息，即使指定 `--rm` 也不删除源文件。两种 JSON 模式都只返回一个计划，包含 `dry_run_count`、`dry_run_items` 和跳过计数。下载条目包含会话和消息 ID、大小（未知时为 `null`）及按内容执行 `--rewrite-ext` 前的路径；检查 `failed` 中的冲突。下载预览不支持 `--takeout` 或 `--serve`。上传条目包含来源、目标、类型和从 1 开始的批次号；`skipped_idempotent` 统计之前已发送的项目。即使 `dry_run_count` 为零也要检查 `would_remove_count` 和 `would_remove_files`：指定 `--rm` 时，先前已确认的上传仍可删除匹配的源文件。列表覆盖本批次并假设成功送达，删除时会重新校验文件身份（含已记录的 SHA-256 摘要）。预览不锁定或预留资源，实际执行时仍需检查权限、续传状态和目标。
-- 上传计划和回执用 `target_peer_id` 与 `target_peer_kind`（`user`、`chat` 或 `channel`）共同标识目标。转发计划在数字 ID 之外还提供 `from_peer_kind` 和 `to_peer_kind`。
-- 全局 `--json-errors` 保持 `stdout` 和退出码不变。失败时只解析 `stderr` 最后一行：`{"schema_version":1,"type":"error","category":"usage","code":"usage","exit_code":2,"retryable":false,"message":"Invalid arguments; see --help for usage"}`。按 `code`（如 `batch_failed` 或 `unhealthy`）处理，不要依赖 `message` 文本。前面可能有其他诊断信息。`retryable` 是协议错误、限流与瞬时 HTTP 响应的重试提示，批量部分失败不提供。`retry_after` 是可选的等待秒数（Telegram 等待或可重试响应中合法的 HTTP `Retry-After`）。该提示不保证重复执行安全，重新发送或删除前先核对回执。
-- `dl`/`up`/`fwd --progress-jsonl` 向 `stderr` 输出紧凑 JSON 行，自动启用 `--json-errors`，关闭调试日志。除非显式使用 `--json`，否则 `stdout` 默认为 `--jsonl`。该选项与 `--dry-run` 和 `--serve` 互斥。并发读取两个管道。对 `type:progress` 按 `task_id` 跟踪（`kind`、`state`、`bytes_done`、`total_bytes`、`chunks_done`、`total_chunks`、`bytes_per_sec`、`eta_seconds`、`active_workers`、`target_workers`、`updated_at_ms`）。总量 `0` 可能表示未知，排队时时间戳可能为 `0`。下载的分块计数只统计本次尝试实际传输的分块；完全复用既有数据的下载可能以 0/0 分块完成。已完成暂存但发布失败的任务可能出现 `bytes_done` 等于 `total_bytes` 且 `state:"failed"` 的进度。续传下载或上传的 `bytes_done` 在首个新分块或分片成功前就包含已校验的续传字节。当传输中刷新导致文件缩小、替换或重置时，任务会先发布 `bytes_done` 归零、携带新 `total_bytes`/`total_chunks` 的快照，再接收任何新字节；合并未发出的进度也会先于状态变更刷新，因此 `failed`/`paused` 不会携带过期的字节数。快照可能重复或合并。还需处理 `rate_limit`、`resync`（落后时重放快照）、`warning` 和 `error`。跳过的项目和服务器直接转发可能没有进度。单个任务完成不代表消息送达，以最终回执和退出码为准；下载回执的 `resumed_bytes` 表示复用的字节数。`resync` 后应整体替换先前的任务视图，已完成的旧任务可能已被清除；完整回执以 `stdout` 为准。
-
-### 校验保存的计划
-
-保存预览结果并核对后，将 `--dry-run` 换成 `--expect-plan FILE`，其余参数保持不变：
-
-```sh
-tdln dl -f out.json -d ./media --skip-same --dry-run --json > plan.json
-tdln dl -f out.json -d ./media --skip-same --expect-plan plan.json --json --json-errors
-```
-
-`fwd` 的用法相同。`up` 需要用 `--dry-run --plan` 生成计划，其中包含文件和缩略图的摘要；执行时将这两个选项一起替换：
-
-```sh
-tdln up -p ./videos -c me --rm --dry-run --plan > plan.json
-tdln up -p ./videos -c me --rm --expect-plan plan.json --json --json-errors
-```
-
-执行时会重新预览，并逐项与计划比较。只要有差异，命令就会在传输和删除之前以退出码 `1` 和错误码 `plan_changed` 停止，并在 `--json-errors` 记录的 `changes` 中列出差异字段。对于列表，会逐项列出被移除（`actual` 为 `null`）、新增（`expected` 为 `null`）或有变化的条目。`reordered` 表示只有顺序或相册分组不同，`omitted` 是长列表中未列出的差异数量。文件不是有效计划，或计划含有 `failed` 条目时，退出码为 `2`，错误码为 `invalid_plan`。
-
-- 只在首次传输前比较一次。之后与普通传输相同，例如 `--overwrite` 也会替换批次运行期间改动过的文件；如果其他程序把输出目录换成链接，后续文件会写入链接指向的位置。
-- 保留原始输出，不要编辑，大小不超过 64 MiB，并放在输入和输出目录之外。预览 JSON 和 `plan_changed` 错误可能包含账号 ID 和本地路径，请同样保护日志。`plan_id` 只能发现意外改动，不是签名。
-- 中断或部分完成后，请重新生成并核对计划。`--skip-same` 可跳过已有文件。
-- 使用 `.DownloadDate` 的模板每次可能得到不同的路径。
-- 上传时，如果文件内容与比较时不同，命令会停止。带计划的上传不会处理先前遗留的 `--rm` 清理，普通的 `tdln up` 会处理。
-- 转发计划的 `content_id` 覆盖文本、格式和文件，不包括自定义表情、投票、联系人和位置。如果服务器拒绝计划中的 `direct` 转发，命令会失败，不会回退到 `clone`。`fwd` 不保存发送记录，建议加上 `--json`，重试未完成的批次时去掉 `items` 中已确认的消息。如果没有这份输出，请先检查目标聊天。
-
-## JSON 输出
-
-`--json` 输出单个格式化的 JSON 结果；`--jsonl` 每行输出一个紧凑的 JSON 对象（`completion` 和 `tui` 只有交互界面或脚本文本输出）。
-
-| 命令 | 输出字段 |
-|---|---|
-| `login` | `namespace`, `user_id`, `username`, `home_dc`, `method` |
-| `account ls` | 数组（`--json`）或逐行对象（`--jsonl`）：`namespace`, `app_kind`, `api_id`, `home_dc`, `user_id`, `username`, `first_name`, `last_name`, `is_bot`, `updated_at_ms` |
-| `logout` | `namespace`, `remote_logged_out`, `local_purged` |
-| `dl` | `completed`（`task_id`, `destination`, `total_bytes`, `resumed_bytes`, `peer_kind`, `peer_id`, `message_id`）, `skipped_existing`, `skipped_filtered`, `skipped_deleted`, `deleted_ids`, `failed`（`source`, `error`, `code`, `retryable`，可选 `retry_after`，含义与 [`--json-errors`](#tdln-capabilities) 相同）, `incomplete`；`--jsonl` 先逐项输出每个已完成条目，最后输出汇总对象。如果在有条目完成后中断，仍会输出结果，此时 `incomplete` 为 `true`。`--dry-run` 改为输出[计划](#校验保存的计划)，其中的 `failed` 只有 `source` 和 `error` |
-| `dl --serve` | 启动时输出一行：`url`, `token`, `allowlist_count` |
-| `up` | `uploaded`（`source_path`, `thumb_path`, `target_peer_id`, `target_peer_kind`, `sent_message_ids`）, `skipped_idempotent`, `skipped`（之前已送达的文件，格式与 `uploaded` 相同）, `removed_files`, `incomplete`。如果发送、跳过或删除文件后提前停止，仍会输出结果，此时 `incomplete` 为 `true` |
-| `fwd` | `forwarded_count`, `cloned_count`, `dry_run_count`, `skipped_deleted`, `deleted_ids`, `sent_message_ids`, `items`（`from_peer_id`, `from_peer_kind`, `message_ids`, `sent_message_ids`, `confirmed`）, `incomplete`。`--dry-run` 改为输出[计划](#校验保存的计划)。如果批次提前停止，`incomplete` 为 `true`，`items` 只列出已处理到的消息和相册。重发 `confirmed: false` 的条目前，请先检查目标聊天。 |
-| `chat ls` | 数组，元素含 `id`、`target`、`type`、`visible_name`，可选 `username` 和 `topics`。论坛话题不可访问时，仍保留该会话，在 `topics_error` 中说明原因，并向标准错误输出警告。 |
-| `chat export` | `chat_id`, `output_path`, `exported_count` |
-| `chat users` | `chat_id`, `output_path`, `users_count`, `admins_count`, `kicked_count`, `banned_count`, `bots_count`, `skipped_buckets` |
-| `backup` / `recover` | `output_path`, `encrypted`, `namespaces_exported`, `bytes_written` / `namespaces_imported`, `sessions_imported`, `peers_imported` |
-| `update` | 仅检查、已是最新、由包管理器托管或取消更新时输出 `current_version`、`latest_version`、`asset_name`、`asset_url`、`checksum_url`、`signature_url`、`update_available` 和 `forced`。安装回执包含 `check`、`updated`、`binary_path`、`sha256_hex` 和 `signature_verified`。独立安装的程序已是最新版本时，`--yes` 同时输出两组字段，`updated` 为 `false`。`--notify` 输出 `notify`。 |
-| `doctor` | `version`, `healthy`, `config`, `storage`, `secrets`, `pool`, `ntp`, `connectivity`, `network_probe` |
-| `extension list` | `deprecated`, `execution_blocked`, `extensions_dir`, `legacy_entries`, `guidance` |
-| `version` | `name`（`"tdln"`）, `version`, `os`, `arch`, `repository` |
-
-## 退出码
-
-| 退出码 | 类别 | 常见原因 |
-|---:|---|---|
-| `0` | 成功 | 正常完成、`--help`、`version`，或下游 stdout 管道已关闭（`EPIPE`）。 |
-| `1` | 一般失败 | 批量 `dl` 部分失败；`doctor --strict` 检测到不健康状态；`extension install` / `extension upgrade` 被禁止。 |
-| `2` | 用法 / 配置 | 参数或 `TDLN_*` 值无效、模板或 HTML 语法错误、提示输入遇到 EOF、在非 TTY 上运行 `tdln tui`、未知子命令、服务器拒绝输入（未归类的 HTTP 400 RPC 错误）。 |
-| `3` | 认证 | 命名空间未登录、密钥存储条目缺失、登录验证码或两步验证密码错误、`AUTH_KEY_DUPLICATED`。 |
-| `4` | 网络 | 连接或 RPC 超时、代理或 TLS 错误、SNTP 失败、`--serve` 绑定端口失败。 |
-| `5` | 存储 / 权限 | SQLite 或文件系统 I/O 错误、磁盘已满、`SafePath` 拒绝、`PermissionDenied`、聊天限制转发。 |
-| `6` | 完整性 | SHA-256/CRC 不匹配、消息或对象不存在（`NotFound`）、传输状态无效。 |
-| `129` | `SIGHUP` | 被 `SIGHUP` 终止。 |
-| `130` | `SIGINT` | 被 `Ctrl+C` 中断（在限定的关闭时间内刷写状态）。 |
-| `143` | `SIGTERM` | 被 `SIGTERM` 终止。 |
-
-## 行内进度
-
-![tdln version、tdln chat ls 以及带行内进度的 tdln dl](../assets/demo/cli.gif)
-
-传输命令（`dl`、`up`、`fwd`）会在 `stderr` 上绘制一个最多 8 行的 ANSI 进度块（约 100 ms 刷新一次，按 UAX #29 计算 CJK 和 emoji 显示宽度并截断，在非 TTY 或 `TERM=dumb` 下自动退化为普通文本行，退出时保证恢复光标）。
-
-- 第一行是汇总：一个旋转指示符、已完成/总文件数、一条整体的 `━╸─` 进度条（真彩色终端下为渐变填充，否则为强调色，传输进行时有一道光带沿进度条扫过）、百分比、合计速度和剩余时间。其后每个进行中的传输各占一行，依次是 TUI 的状态符号、名称、一条起始宽度为 64 列的进度条、百分比、速度和预计剩余时间；终端变窄时会省略部分列。
-- 已完成、失败、已取消的文件以及限流提示会以 `✓` / `✗` / `⊘` / `◷` 行的形式滚动到进度块上方，保留在终端历史中。在管道中则改为输出普通的 `done:`、`uploaded:`、`failed:` 和 `canceled:` 行。`uploaded:` 只表示文件已传到服务器，不代表消息已发送。
-- `◷ rate-limit FloodPremiumWait` 表示 Telegram 在限制非会员账号的传输速度。tdln 会暂停该数据中心、把它的并发减半，等待结束后继续，不论重复多少次；调高 `--threads` 或 `--limit` 不会更快。`FloodWait` 是普通的 flood wait，每个分块重试几次后传输才会失败。
-- 所有传输结束后，进度块收起为只剩汇总行，并显示总大小。
+显示版本、系统和代码库地址。在彩色终端中会先显示横幅，`--no-animation` 去掉动画效果。

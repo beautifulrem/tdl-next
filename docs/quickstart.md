@@ -2,146 +2,98 @@
 
 **English** · [简体中文](zh/quickstart.md)
 
-Common workflows with **`tdln`**. If `tdln` is not installed yet, start with [Installation](installation.md).
+This tutorial takes about five minutes. You sign in, download one message, and then download every video from the recent history of a chat. You need a Telegram account, your phone, and [`tdln` installed](installation.md).
 
-![tdln version, tdln chat ls, and tdln dl with inline progress](assets/demo/cli.gif)
-
-- [Authenticate an account](#authenticate-an-account)
-- [Download media](#download-media)
-- [Export chat history & batch download](#export-chat-history--batch-download)
-- [Upload files & albums](#upload-files--albums)
-- [Forward or clone messages](#forward-or-clone-messages)
-- [Stream media over HTTP](#stream-media-over-http)
-- [Automate with JSON](#automate-with-json)
-
-## Authenticate an account
-
-`tdln login` supports three login flows via `-T` / `--type`:
+## 1. Check the installation
 
 ```sh
-# Import a local Telegram Desktop session (default).
-# Answer N to keep the selected session's files. --logout-desktop deletes them without prompting.
-tdln login -T desktop
-tdln login -T desktop --account-index 0
+tdln version
+```
 
-# Scan a QR code from Telegram mobile (Settings -> Devices -> Link Desktop Device)
+If the shell cannot find `tdln`, open a new terminal window so that it reads the updated `PATH`.
+
+## 2. Sign in
+
+```sh
 tdln login -T qr
-
-# Sign in with phone number, login code, and optional 2FA password
-tdln login -T code
 ```
 
-Isolate multiple accounts with `-n` / `--ns` (or `TDLN_NS`).
+`tdln` draws a QR code. On your phone, open Telegram, go to **Settings → Devices → Link Desktop Device**, and scan it. If your account has a two-step verification password, `tdln` asks for it next.
 
-By default, `tdln` looks for a listening proxy in `ALL_PROXY`, `HTTPS_PROXY`, `HTTP_PROXY` and then the Windows, macOS or GNOME settings. Any nonempty entry in `NO_PROXY` or `no_proxy`, even just `localhost`, disables automatic detection for all destinations. Use `--proxy` or `TDLN_PROXY` to select a proxy explicitly, or `--proxy direct` to connect directly.
+No phone at hand? Use `tdln login -T code` to get a login code in Telegram, or `tdln login -T desktop` to [import an account from Telegram Desktop](guide.md#sign-in).
+
+Confirm that you are signed in:
 
 ```sh
-tdln -n work login -T qr
 tdln account ls
-TDLN_PROXY="socks5://127.0.0.1:1080" tdln doctor
 ```
 
-## Download media
+```text
+NAMESPACE        APP        USER_ID        USERNAME         HOME_DC
+--------------------------------------------------------------------
+default          builtin    1001           alex_demo        1
+```
 
-`tdln dl` accepts message URLs (`-u`) or exported JSON files (`-f`, comma-separated or repeated) and writes into `./downloads` by default (`-d`):
+If `tdln` keeps saying that it is connecting to Telegram, your network may need a proxy. See [Cannot connect to Telegram](troubleshooting.md#cannot-connect-to-telegram).
+
+## 3. Download one message
+
+Messages in channels and groups have links. In a Telegram app, right-click or long-press a message and choose the option that copies its link. This one is a short video from Telegram's own channel:
 
 ```sh
-# Single message or full media album (--group)
-tdln dl -u https://t.me/telegram/458 -d ./downloads --group
-
-# Private channel post or discussion comment link
-tdln dl -u "https://t.me/c/1234567890/42"
-tdln dl -u "https://t.me/channel/100?comment=255"
-
-# Resume interrupted .part files and skip completed files with matching name & size
-tdln dl -f tdln-export.json -d ./downloads --continue --skip-same
-
-# Restart from byte 0 and overwrite existing files
-tdln dl -u https://t.me/telegram/459 -d ./downloads --restart --overwrite
-
-# Tune concurrency (8 workers/file, 4 concurrent files, 8 media lanes/DC) or use Takeout
-tdln -t 8 -l 4 --pool 8 dl -f tdln-export.json -d ./archive --takeout
+tdln dl -u https://t.me/telegram/459
 ```
 
-## Export chat history & batch download
+A progress bar shows the speed and the time left. The command ends with a one-line summary, and the file is in the `downloads` folder of your current directory. Its name starts with the chat ID and the message ID, so two files with the same name do not collide.
+
+Run the same command again. It refuses to touch the finished file:
+
+```text
+error: … already exists; pass --skip-same to skip matching files or --overwrite to replace it
+```
+
+Add `--skip-same` whenever you expect to run a command more than once.
+
+## 4. Find a chat
 
 ```sh
-# 1. Inspect accessible chats, numeric IDs, and forum topics
-tdln chat ls -o table
-
-# 2. Export the latest 500 media messages (or export by Unix time / message ID range)
-tdln chat export -c @telegram -T last -i 500 --with-content -o tdln-export.json
-tdln chat export -c @telegram -T time -i 1700000000,1735689600 -o 2024.json
-tdln chat export -c @telegram -T id -i 100,460 -o range.json
-
-# 3. Download filtered video formats using a custom filename template
-tdln dl -f tdln-export.json -d ./media \
-  --include mp4,mkv \
-  --template '{{ .DialogID }}_{{ .MessageDate }}_{{ filenamify .FileName }}'
+tdln chat ls
 ```
 
-Pass `--all` to `tdln chat export` to include text-only messages without media. See [Filtering and templates](filtering-and-templates.md) for all filter flags and placeholders.
+```text
+ID           Type     VisibleName          Username             Target               Topics
+2001         channel  Wallpapers 4K        walls                -1000000002001       -
+2002         channel  Lecture Recordings   lectures             -1000000002002       -
+2004         group    Team Files           team_files           -1000000002004       -
+```
 
-## Upload files & albums
+Use the `Target` column wherever a command asks for a chat. A public `@username` works too.
 
-`tdln up` uploads files or directories to Saved Messages by default (`-c me` / `-c self` or omitted `-c`):
+## 5. Download from a chat's history
+
+First export a list of recent messages that contain media. This saves only the list, not the files:
 
 ```sh
-# Upload a directory as documents to Saved Messages
-tdln up -p ./videos -c me
-
-# Upload compressed photos grouped into albums (up to 10 items per album)
-tdln up -p ./trip-photos -c @my_album_channel --photo --group
-
-# Upload into a forum topic with an HTML caption and remove local files after confirmation
-tdln up -p ./backups -c -1001234567890 --topic 12 --rm \
-  --caption '<b>Nightly Backup</b>'
+tdln chat export -c @telegram -T last -i 200 -o telegram.json
 ```
 
-## Forward or clone messages
-
-`tdln fwd` forwards or clones messages from links or exported JSON files (`--from`):
+Next, preview what a download would do:
 
 ```sh
-# Server-side forward to Saved Messages (falls back to clone when source restricts forwards)
-tdln fwd --from https://t.me/telegram/458 --to me
-
-# Clone without "Forwarded from" header into a forum topic with custom HTML text
-tdln fwd --from tdln-export.json --to @archive_channel --topic 12 --mode clone \
-  --edit '<b>Archived</b>'
-
-# Preview planned operations as JSON without sending anything
-tdln fwd --from tdln-export.json --to me --dry-run --json
+tdln dl -f telegram.json --mime video/ --dry-run
 ```
 
-## Stream media over HTTP
-
-`tdln dl --serve` starts a loopback (`127.0.0.1`) HTTP/1.1 byte-range server protected by a Bearer token:
+If the list looks right, start the real download:
 
 ```sh
-tdln dl -u https://t.me/telegram/459 --serve --port 8080
+tdln dl -f telegram.json --mime video/ --skip-same
 ```
 
-Pass the printed `Authorization: Bearer <TOKEN>` header to your media player at `/<dialog_id>/<message_id>`:
+Press `Ctrl+C` partway through, then run the command again. Finished files are skipped, and unfinished ones continue where they stopped.
 
-```sh
-mpv --http-header-fields="Authorization: Bearer <TOKEN>" \
-  "http://127.0.0.1:8080/<dialog_id>/459"
-```
+## Next steps
 
-For resumable downloads, save the `ETag` from `HEAD` or `GET`. Send it with `If-Match` and `Range` to get `412` if the media changed, or with `If-Range` to receive the full replacement instead. `HEAD` always ignores ranges. Since replacing an attachment can leave the message date unchanged, `tdln dl --serve` omits `Last-Modified` and ignores date-only conditions.
-
-## Automate with JSON
-
-`--json` and `--jsonl` emit structured payloads on `stdout` while keeping progress and diagnostics on `stderr`:
-
-```sh
-# Stream per-file completion records to jq
-tdln dl -f tdln-export.json -d ./out --jsonl | jq -c 'select(.destination != null)'
-
-# Export TDLN_BACKUP_PASSPHRASE in the cron job's environment.
-: "${TDLN_BACKUP_PASSPHRASE:?Missing backup passphrase}"
-tdln backup --encrypt -d ./backups/nightly.backup.tdln.enc --json
-```
-
-See [CLI reference](cli.md) for JSON schemas and deterministic exit codes, or [Fullscreen TUI](tui.md) for interactive use.
+- Browse chats and pick files on screen: run `tdln tui`, or read about the [fullscreen TUI](tui.md).
+- Upload, forward, stream, or use several accounts: [user guide](guide.md).
+- Choose which files to download and how to name them: [filters and file names](filtering-and-templates.md).
+- Run `tdln` from a script: [automation](automation.md).

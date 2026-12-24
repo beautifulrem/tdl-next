@@ -2,35 +2,41 @@
 
 [English](../README.md) · **简体中文**
 
-**tdl-next** 是用 Rust 编写的 Telegram 传输工具集，命令行程序名为 **`tdln`**。下面的文档均已译为中文。
-
 > 中文文档译自英文版，如有出入以英文版为准。
 
-## 入门
+第一次使用 `tdln`？先[安装](installation.md)，再跟着[快速上手](quickstart.md)做一遍。
 
-- [安装](installation.md)：通过安装脚本、npm、Cargo、Docker 或预编译压缩包安装 `tdln`，校验来源证明并配置 Shell 补全。
-- [快速上手](quickstart.md)：登录账号，完成下载、聊天导出、上传、转发和本地 HTTP 串流。
-- [从 Go 版 `tdl` 迁移](migration.md)：与 `iyear/tdl` 并存、导入账号、参数对照，以及有意为之的安全差异。
+## 使用 `tdln`
 
-## 参考
+| 页面 | 内容 |
+|---|---|
+| [安装](installation.md) | 安装、更新和卸载 `tdln`，以及 Shell 补全。 |
+| [快速上手](quickstart.md) | 一步步登录并下载第一批文件。 |
+| [用户指南](guide.md) | 下载、导出、上传、转发和串流，以及账号、代理和备份。 |
+| [过滤与模板](filtering-and-templates.md) | 挑选文件、设置文件名、编写说明文字。 |
+| [全屏界面](tui.md) | `tdln tui` 的视图和按键。 |
+| [自动化](automation.md) | 脚本、定时任务和 AI 代理：JSON 输出、错误处理和计划核对。 |
+| [故障排查](troubleshooting.md) | 常见故障的解决办法，以及常见问题。 |
+| [CLI 参考](cli.md) | 所有命令、选项、环境变量和退出码。 |
+| [从 Go 版 `tdl` 迁移](migration.md) | 有哪些变化，命令要怎么改。 |
 
-- [CLI 参考](cli.md)：全部子命令、参数、`TDLN_*` 环境变量、JSON/JSONL 输出与退出码。
-- [全屏 TUI](tui.md)：六个视图的交互界面（`tdln tui`）、快捷键、账号管理与配色模式，附真实录屏。
-- [过滤与模板](filtering-and-templates.md)：媒体过滤参数、论坛 `--topic` 投递、Telegram HTML 说明文字与安全的 `--template` 占位符。
-- [安全设计](security.md)：凭据隔离（`vault.enc` / 系统钥匙串）、`SafePath` 路径约束、CDN 校验与 `--serve` 访问控制。
+## 工作原理
 
-## 内部实现与工程
+| 页面 | 内容 |
+|---|---|
+| [安全设计](security.md) | `tdln` 如何保护账号、文件和连接。 |
+| [架构](architecture.md) | 各个 crate、它们的边界，以及一次传输的过程。 |
+| [基准测试](benchmarks.md) | 测试结果和复现方法。 |
+| [ADR 0001：协议后端](adr/0001-protocol-backend.md) | 为什么基于 `grammers` 构建。 |
 
-- [架构](architecture.md)：Cargo 工作区各 crate、依赖边界、多通道 MTProto 连接池、SQLite WAL 与调度器设计。
-- [ADR 0001：协议后端](adr/0001-protocol-backend.md)：为什么 `tdl-protocol` 封装 `grammers` 0.12，并统一使用 512 KiB 的下载分块上限。
-- [基准测试](benchmarks.md)：可复现的基准测试工具（`tdl-bench`）与吞吐、内存数据。
-- [测试](testing.md)：单元测试、集成测试、离线 `tdl-mock-dc` 端到端测试与可选的真实 Telegram 测试。
-- [发布流程](releasing.md)：打标签、Linux glibc 2.28 构建、GHCR 多架构镜像、SLSA 证明与基于 OIDC 的 npm 发布。
+## 参与开发
 
-## 供 AI 代理使用
+| 页面 | 内容 |
+|---|---|
+| [参与贡献](contributing.md) | 如何提出和准备改动。 |
+| [测试](testing.md) | 各类测试，以及 CI 执行的检查。 |
+| [发布流程](releasing.md) | 版本是怎样发布的。 |
+| [安全策略](security-policy.md) | 如何报告安全漏洞。 |
+| [更新日志（英文）](../../CHANGELOG.md) | 每个版本的变化。 |
 
-- [代理技能](../../skills/tdl-next/SKILL.md)：符合 [Agent Skills](https://agentskills.io) 开放规范的 `SKILL.md`（仅英文），面向 Claude Code、Codex、Cursor、Pi 等编码代理，提供以 JSON 优先的 `tdln` 工作流、安全护栏与排障表。可通过 `npx skills add beautifulrem/tdl-next` 直接安装（在项目本地 `npm install tdl-next` 后也可用 `npx skills sync` 同步）。
-
-## 项目规范
-
-- [参与贡献](contributing.md) · [安全策略](security-policy.md) · [更新日志（英文）](../../CHANGELOG.md) · [English README](../../README.md) · [简体中文 README](../../README_zh.md)
+AI 代理可以使用现成的[代理技能](../../skills/tdl-next/SKILL.md)（英文），用 `npx skills add beautifulrem/tdl-next` [安装](installation.md#ai-代理技能)。

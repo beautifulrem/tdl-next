@@ -2,112 +2,125 @@
 
 **English** · [简体中文](zh/filtering-and-templates.md)
 
-`tdln` uses explicit CLI flags for media filtering and forum topic routing, literal Telegram HTML for captions, and a non-Turing-complete placeholder formatter (`TemplateRenderer`) for output filenames.
+How to pick the files you want, name them, and format captions.
 
-- [Download and upload filters](#download-and-upload-filters)
-- [Forum topics and HTML captions](#forum-topics-and-html-captions)
-- [Filename templates](#filename-templates)
+- [Filter downloads](#filter-downloads)
+- [Filter uploads](#filter-uploads)
+- [Filter an exported list with jq](#filter-an-exported-list-with-jq)
+- [File name templates](#file-name-templates)
+- [Captions and Telegram HTML](#captions-and-telegram-html)
 
-## Download and upload filters
+## Filter downloads
 
-### Download filters (`tdln dl`)
-
-| Option | Description |
+| Option | Keeps |
 |---|---|
-| `-i`, `--include <EXT>` | Download only these comma-separated extensions (conflicts with `--exclude`). |
-| `-e`, `--exclude <EXT>` | Skip these comma-separated extensions (conflicts with `--include`). |
-| `--mime <MIME>` | Download only media matching these comma-separated MIME prefixes (for example `image/`, `video/mp4`). |
-| `--min-size <BYTES>` | Inclusive minimum media size in bytes. |
-| `--max-size <BYTES>` | Inclusive maximum media size in bytes. |
+| `-i`, `--include <EXT>` | Files with one of these extensions. |
+| `-e`, `--exclude <EXT>` | Files without any of these extensions. Cannot be combined with `--include`. |
+| `--mime <MIME>` | Files whose MIME type starts with one of these values, such as `video/` or `image/png`. |
+| `--min-size <BYTES>` | Files of at least this size. |
+| `--max-size <BYTES>` | Files of at most this size. |
+
+A file must pass every filter you give. Separate several values with commas. Sizes are in bytes: 1 MiB is `1048576`, and 1 GiB is `1073741824`.
 
 ```sh
-# Keep MP4/MKV videos between 10 MiB and 2 GiB
-tdln dl -f tdln-export.json -d ./downloads \
-  --include mp4,mkv \
-  --mime video/ \
-  --min-size 10485760 \
-  --max-size 2147483648
+# MP4 and MKV videos between 10 MiB and 2 GiB
+tdln dl -f tdln-export.json --include mp4,mkv --min-size 10485760 --max-size 2147483648
 
-# Exclude temporary suffixes and tiny attachments
-tdln dl -f tdln-export.json -d ./downloads --exclude tmp,part --min-size 1024
+# Everything except images
+tdln dl -f tdln-export.json --exclude jpg,jpeg,png,webp
 ```
 
-### Upload filters (`tdln up`)
+Add `--dry-run` to see which files remain without downloading them.
 
-When walking directories, `tdln up` supports mutually exclusive `-i` / `--include` and `-e` / `--exclude` extension filters:
+## Filter uploads
+
+`tdln up` filters by extension. This is useful for folders with mixed content:
 
 ```sh
-tdln up -p ./mixed_dir -c me --include jpg,jpeg,png --photo --group
+tdln up -p ./holiday --include jpg,jpeg,png --photo --group
 ```
 
-> [!TIP]
-> For custom metadata queries across exported messages, filter `tdln-export.json` with `jq` before passing the filtered file to `tdln dl -f`.
+## Filter an exported list with jq
 
-## Forum topics and HTML captions
-
-For uploads and forwards, `--topic 1` selects General and sends an ordinary group post. Uploads to General share a delivery receipt with uploads that omit `--topic`. Larger IDs select the corresponding forum topic. See the [Telegram forum rules](https://core.telegram.org/api/forum).
-
-`tdln up` and `tdln fwd` accept literal peer identifiers (`me`/`self`, `@username`, numeric ID, or link), optional forum `--topic <ID>`, and Telegram HTML strings:
-
-- **`tdln up`**: `-c` / `--chat <PEER>` (default Saved Messages), `--topic <ID>` (requires `--chat`), `--caption <HTML>`
-- **`tdln fwd`** accepts `--to <PEER>` (default Saved Messages), `--topic <ID>` and `--edit <HTML>`. A nonblank edit selects `clone` mode. If the parsed text is empty or whitespace, including an empty tag such as `<b></b>`, the original text and selected mode stay in effect.
-
-When cloning an album, each item keeps its own caption and formatting, including when `--desc` reverses the order. Use `--drop-captions` to remove all original captions or a nonblank `--edit` to replace them with one caption on the first item of each batch.
+For other conditions, edit the list before you download it. `tdln chat export` writes plain JSON, and `dl -f` accepts the edited file.
 
 ```sh
-tdln up -p ./releases -c -1001234567890 --topic 42 \
-  --caption '<b>Release Artifact</b> — <code>v0.1.0</code>'
-
-tdln fwd --from tdln-export.json --to @archive_channel --topic 7 --mode clone \
-  --edit '<b>Archived</b> — <i>mirrored by tdln</i>'
+# Only messages whose text mentions "invoice"
+tdln chat export -c @example --with-content -o all.json
+jq '.messages |= map(select((.text // "") | test("invoice"; "i")))' all.json > invoices.json
+tdln dl -f invoices.json
 ```
 
-Supported Telegram HTML tags: `<b>`/`<strong>`, `<i>`/`<em>`, `<u>`/`<ins>`, `<s>`/`<strike>`/`<del>`, `<code>`, `<pre>` (`<code class="language-...">`), `<a href="...">` (including `tg://user?id=<id>`), `<blockquote>` / `<blockquote expandable>`, `<tg-spoiler>` / `<span class="tg-spoiler">`, `<br>`, and standard HTML entities (`&amp;`, `&lt;`, `&gt;`, `&quot;`).
+## File name templates
 
-## Filename templates
-
-`tdln dl` formats each relative destination path with `--template` (or `TDLN_TEMPLATE`). Default:
+`--template` (or `TDLN_TEMPLATE`) sets the name of each downloaded file, relative to the download folder. A `/` creates a subfolder. The default is:
 
 ```text
 {{ .DialogID }}_{{ .MessageID }}_{{ filenamify .FileName }}
 ```
 
-If two paths in a batch require the same name to be both a file and a directory, such as `report` and `report/clip.bin`, the first item in plan order keeps its path. Both `--dry-run` and execution report the later conflict, even with `--overwrite`.
-
-### Placeholders
-
-| Placeholder | Value |
-|---|---|
-| `.DialogID` | Numeric dialog or channel ID. |
-| `.MessageID` | Message ID within the dialog. |
-| `.MessageDate` | Message timestamp in Unix seconds. |
-| `.FileName` | Original media filename (or deterministic fallback when unnamed). |
-| `.FileCaption` | Message caption or text body. |
-| `.FileSize` | Binary-formatted size (`B`, `KB`, `MB`, `GB`, `TB`). |
-| `.DownloadDate` | Unix timestamp when the transfer was queued. |
-
-### Single-level helpers & whitespace trimming
-
-| Syntax | Example | Behavior |
-|---|---|---|
-| `filenamify` | `{{ filenamify .FileName }}` | Strips Unicode bidi controls, replaces reserved OS/path/control chars, guards Windows device names (`CON`, `NUL`, etc.), and caps segment length (`<= 255` UTF-8 bytes). |
-| `lower` | `{{ lower .FileName }}` | Lowercases the resolved field value. |
-| `upper` | `{{ upper .FileName }}` | Uppercases the resolved field value. |
-| `{{- ... -}}` | `{{- .DialogID -}}` | Trims adjacent whitespace on the marked side(s). |
-
-> [!IMPORTANT]
-> Each action accepts either a bare field (`{{ .Field }}`) or **one** helper plus one field (`{{ helper .Field }}`). Parenthesized sub-expressions, chained helpers, and pipes (`|`) are rejected with exit code `2`. Always use `filenamify` on untrusted `.FileName` and `.FileCaption` values.
+One folder per chat:
 
 ```sh
-# Group downloads into per-dialog subdirectories with sanitized names
-tdln dl -f tdln-export.json -d ./downloads \
+tdln dl -f tdln-export.json \
   --template '{{ .DialogID }}/{{ .MessageID }}_{{ filenamify .FileName }}'
-
-# Include message Unix timestamp and binary file size
-tdln dl -f tdln-export.json -d ./downloads \
-  --template '{{ .DialogID }}_{{ .MessageDate }}_{{ .FileSize }}_{{ filenamify .FileName }}'
 ```
 
-### Path containment
+### Fields
 
-Every rendered template path is verified by `SafePath::resolve_contained` so untrusted Telegram filenames cannot escape `-d <DIR>` via `..`, absolute paths, Windows drive/UNC prefixes, symlinks, or Unicode bidi spoofing (rejected paths exit with code [`5`](cli.md#exit-codes)).
+| Field | Value |
+|---|---|
+| `.DialogID` | ID of the chat. |
+| `.MessageID` | ID of the message. |
+| `.MessageDate` | Date of the message, in Unix seconds. |
+| `.FileName` | Original file name, or a generated one if the file has none. |
+| `.FileCaption` | Caption or text of the message. |
+| `.FileSize` | Readable size, such as `12.50 MB`. |
+| `.DownloadDate` | Time the download was queued, in Unix seconds. |
+
+### Functions
+
+| Function | Result |
+|---|---|
+| `filenamify` | A safe file name: no reserved characters, control characters, or reserved Windows names, and at most 100 characters. |
+| `lower` | Lowercase. |
+| `upper` | Uppercase. |
+
+`{{-` and `-}}` remove the spaces next to them.
+
+The default template keeps the extension when it shortens a long name. In your own template, `filenamify` can cut the extension off.
+
+> [!IMPORTANT]
+> Always use `filenamify` with `.FileName` and `.FileCaption`. Other people choose their content.
+
+Each pair of braces holds one field, with at most one function in front: `{{ .MessageID }}` or `{{ lower .FileName }}`. Pipes, nested functions, and conditions do not work and exit with code `2`.
+
+### Names that are rejected
+
+A file name can never leave the download folder. Names with `..`, absolute paths, and paths through symbolic links are refused with exit code `5`.
+
+If two files of one run need the same name, or one needs a folder where the other needs a file, the first one keeps the name and the other fails. `--dry-run` shows such conflicts. Keep `.DialogID` and `.MessageID` in your template to avoid them.
+
+## Captions and Telegram HTML
+
+`tdln up --caption` and `tdln fwd --edit` take text in Telegram HTML:
+
+```sh
+tdln up -p ./build.zip -c @example --caption '<b>Build 42</b> — <code>v1.2.0</code>'
+```
+
+| Format | Tags |
+|---|---|
+| Bold | `<b>`, `<strong>` |
+| Italic | `<i>`, `<em>` |
+| Underline | `<u>`, `<ins>` |
+| Strikethrough | `<s>`, `<strike>`, `<del>` |
+| Spoiler | `<tg-spoiler>`, `<span class="tg-spoiler">` |
+| Code | `<code>`, `<pre>`, `<pre><code class="language-rust">` |
+| Link | `<a href="https://example.com">`, `<a href="tg://user?id=123">` |
+| Quote | `<blockquote>`, `<blockquote expandable>` |
+| Line break | `<br>` |
+
+Write `&amp;`, `&lt;`, and `&gt;` for the characters `&`, `<`, and `>`. Invalid HTML exits with code `2`.
+
+When you forward an album in `clone` mode, each item keeps its own caption. `--edit` replaces all of them with one caption on the first item, and `--drop-captions` removes them.
