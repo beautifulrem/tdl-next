@@ -624,3 +624,62 @@ async fn unjoined_broadcast_threads_use_discussion_chat_but_group_backlinks_do_n
     engine.shutdown().await.expect("shutdown");
     backend.shutdown().await;
 }
+
+#[tokio::test]
+async fn allowed_chats_limit_dialogs_history_and_topics() {
+    let cluster = MockTelegramCluster::start().await;
+    for (id, hash, name) in [(7601, 760_111, "allowed7601"), (7602, 760_222, "other7602")] {
+        cluster
+            .seed_channel(MockChannelSpec::megagroup(id, hash, name, Some(name)))
+            .await;
+    }
+    let app = AppConfig {
+        allowed_chats: Some(vec!["-1000000007601".into()]),
+        ..AppConfig::default()
+    };
+    let (tmp, engine, _backend) = setup_engine(&cluster, app).await;
+    let cancel = engine.cancel_token();
+
+    let dialogs = engine.list_dialogs(&cancel).await.expect("dialogs");
+    let ids: Vec<_> = dialogs.iter().map(|d| d.peer.id).collect();
+    assert_eq!(ids, [7601]);
+
+    let other = tdl_protocol::PeerRefData {
+        id: 7602,
+        kind: PeerIdKind::Channel,
+        access_hash: Some(760_222),
+    };
+    let history = engine
+        .get_history(&other, tdl_protocol::HistoryQuery::default(), &cancel)
+        .await;
+    assert!(
+        matches!(history, Err(EngineError::Policy(_))),
+        "{history:?}"
+    );
+    let topics = engine.list_forum_topics(&other, &cancel).await;
+    assert!(matches!(topics, Err(EngineError::Policy(_))), "{topics:?}");
+
+    // A download that was stored before the limit was set is not resumed.
+    let file = cluster.seed_file(7603, vec![7; 4096]).await;
+    for origin in [
+        tdl_protocol::OriginRef::Message {
+            peer: other,
+            message_id: 1,
+        },
+        tdl_protocol::OriginRef::Unknown,
+    ] {
+        let mut request = crate::common::download_request_for_file(
+            Some(tdl_core::TransferId::new()),
+            tmp.path().to_path_buf(),
+            "stored.bin",
+            4096,
+            file.clone(),
+            true,
+            true,
+        );
+        request.media.origin = origin;
+        let resumed = engine.resume_download(request, cancel.clone()).await;
+        assert!(matches!(resumed, Err(EngineError::Policy(_))));
+    }
+    assert!(!tmp.path().join("stored.bin").exists());
+}

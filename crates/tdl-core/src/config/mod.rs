@@ -338,6 +338,9 @@ pub struct AppConfig {
     /// `TDLN_READ_ONLY`: the engine refuses uploads and forwards.
     #[serde(default)]
     pub read_only: bool,
+    /// `TDLN_ALLOWED_CHATS`: the only chats to read from or send to, as targets of `chat ls`.
+    #[serde(default)]
+    pub allowed_chats: Option<Vec<String>>,
 }
 
 impl Default for AppConfig {
@@ -364,6 +367,7 @@ impl Default for AppConfig {
             test_cdn_pubkey: None,
             update_base_url: None,
             read_only: false,
+            allowed_chats: None,
         }
     }
 }
@@ -401,6 +405,7 @@ impl fmt::Debug for AppConfig {
                 &self.update_base_url.as_deref().map(redact_url_credentials),
             )
             .field("read_only", &self.read_only)
+            .field("allowed_chats", &self.allowed_chats)
             .finish()
     }
 }
@@ -507,6 +512,9 @@ impl AppConfig {
         {
             next.read_only = parse_env_bool(&value, "TDLN_READ_ONLY")?;
         }
+        if let Some(value) = get_env("TDLN_ALLOWED_CHATS") {
+            next.allowed_chats = Some(parse_allowed_chats(&value)?);
+        }
         next.validate()?;
         *self = next;
         Ok(())
@@ -528,6 +536,38 @@ fn home_dir_from(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<Pat
 
 pub(crate) fn home_dir() -> Option<PathBuf> {
     home_dir_from(|k| std::env::var_os(k))
+}
+
+/// Parses `TDLN_ALLOWED_CHATS`: targets as `chat ls` prints them, separated by commas.
+/// A user is `user:<ID>`, a group or channel is a negative number. A value that names no
+/// chat is an error: a launcher that fills it in from nothing must not lift the limit.
+fn parse_allowed_chats(raw: &str) -> Result<Vec<String>, CoreError> {
+    let chats: Vec<String> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            let id = entry
+                .strip_prefix("user:")
+                .or_else(|| entry.strip_prefix('-'))
+                .unwrap_or("");
+            // An ID that Telegram cannot have would be an entry that matches no chat.
+            let digits = !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit());
+            if !digits || !id.parse::<i64>().is_ok_and(|id| id > 0) {
+                return Err(CoreError::InvalidConfig(format!(
+                    "invalid chat '{entry}' in TDLN_ALLOWED_CHATS: use the Target column of `tdln chat ls`"
+                )));
+            }
+            Ok(entry.to_owned())
+        })
+        .collect::<Result<_, _>>()?;
+    if chats.is_empty() {
+        return Err(CoreError::InvalidConfig(
+            "TDLN_ALLOWED_CHATS names no chat: list at least one, or do not set the variable"
+                .into(),
+        ));
+    }
+    Ok(chats)
 }
 
 /// Parses a boolean `TDLN_*` value: `1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off`,

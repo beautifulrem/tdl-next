@@ -26,6 +26,68 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.tier2
 
 
+def test_allowed_chats_limit_what_is_listed_read_and_sent_to(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    """`TDLN_ALLOWED_CHATS` hides the other chats and refuses them as source or target."""
+    with MultiDcMockCluster() as cluster:
+        cluster.state.channels[2002] = MockChannel(
+            id=2002,
+            access_hash=333344445555,
+            title="Other Group",
+            username="othergroup",
+            megagroup=True,
+            broadcast=False,
+        )
+        cluster.state.channels[2001].linked_chat_id = 2002
+        env = bootstrap_authenticated_cluster(runner, cluster)
+        seed_file(cluster, file_id=2801, msg_id=11)
+        seed_file(cluster, file_id=2802, msg_id=12, chat_id=2002)
+        source = sandbox.workdir / "note.bin"
+        source.write_bytes(b"x" * 2048)
+        me = f"user:{cluster.state.self_user.id}"
+        only = {**env, "TDLN_ALLOWED_CHATS": "-1000000002001"}
+
+        listed = runner.run(["chat", "ls", "--json"], env=only, check=True).json()
+        assert [chat["id"] for chat in listed] == [2001]
+
+        for command in (
+            ["chat", "export", "-c", "othergroup", "-o", "other.json"],
+            ["chat", "users", "-c", "-1000000002002", "-o", "users.json"],
+            ["dl", "-u", "https://t.me/c/2002/12", "-d", "out"],
+            ["dl", "-u", "https://t.me/othergroup/12", "-d", "out", "--dry-run"],
+            ["dl", "--chat", "othergroup", "-d", "out"],
+            # A comment link reads a message of the discussion group, whatever its post.
+            ["dl", "-u", "https://t.me/c/2001/11?comment=12", "-d", "out"],
+            ["up", "-p", str(source), "-c", "me"],
+            ["up", "-p", str(source), "-c", "othergroup", "--dry-run"],
+            ["fwd", "--from", "https://t.me/c/2001/11", "--to", "othergroup"],
+            ["fwd", "--from", "https://t.me/c/2002/12", "--to", "testchannel"],
+        ):
+            res = runner.run([*command, "--json-errors"], env=only)
+            error = json.loads(res.stderr.splitlines()[-1])
+            assert (res.returncode, error["code"]) == (5, "policy"), (command, error)
+            assert "TDLN_ALLOWED_CHATS" in error["message"]
+        assert not cluster.state.sent_media
+        assert not cluster.state.forwarded_messages
+        assert not (sandbox.workdir / "other.json").exists()
+
+        export = ["chat", "export", "-c", "testchannel", "-o", "allowed.json"]
+        runner.run(export, env=only, check=True)
+        download = ["dl", "-u", "https://t.me/c/2001/11", "-d", "out"]
+        runner.run(download, env=only, check=True)
+        both = {**env, "TDLN_ALLOWED_CHATS": f"-1000000002001, {me}"}
+        forward = ["fwd", "--from", "https://t.me/c/2001/11", "--to", "me"]
+        runner.run(forward, env=both, check=True)
+        assert cluster.state.forwarded_messages or cluster.state.sent_media
+
+        for unusable in ("@name", ""):
+            res = runner.run(
+                ["chat", "ls"], env={**env, "TDLN_ALLOWED_CHATS": unusable}
+            )
+            assert res.returncode == 2, res.stderr
+
+
 @pytest.mark.parametrize("replace", [False, True])
 def test_channel_fixture_resets_members_and_topics(
     runner: TdlRunner, sandbox: Sandbox, replace: bool
