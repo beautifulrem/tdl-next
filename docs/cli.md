@@ -87,7 +87,7 @@ These have no global flag of their own. On/off variables accept `1`, `true`, `ye
 | `TDLN_BACKUP_PASSPHRASE` | Passphrase for `backup` and `recover`. `--passphrase` overrides it. |
 | `TDLN_NO_UPDATE_CHECK` | If on, never look for new releases. See [Release notices](#release-notices). |
 | `TDLN_UPDATE_BASE_URL` | Address of the GitHub API for `update`. If set, `update` does not search for a proxy. |
-| `TDLN_INSTALL_CHANNEL` | How `tdln` was installed: `standalone`, `npm`, `pnpm`, `bun`, `yarn`, `cargo`, `homebrew`, `docker`, or `source`. It decides which update command you see. Normally detected. |
+| `TDLN_INSTALL_CHANNEL` | How `tdln` was installed: `standalone`, `npm`, `pnpm`, `bun`, `yarn`, `cargo`, `homebrew`, `scoop`, `winget`, `docker`, or `source`. It decides which update command you see. Normally detected. |
 | `TDLN_BINARY_PATH` | Binary that the npm launcher runs. |
 | `GITHUB_TOKEN` | GitHub token for `update`. Sent only to `api.github.com` over HTTPS. |
 

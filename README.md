@@ -45,7 +45,7 @@ With npm (Node.js 22 or later):
 npm install -g tdl-next
 ```
 
-The scripts check each download against the release checksums and need no root or administrator rights. The [installation guide](docs/installation.md) covers Cargo, Docker, prebuilt archives, mirrors, shell completions, and updates.
+The scripts check each download against the release checksums and need no root or administrator rights. The [installation guide](docs/installation.md) covers Homebrew, Scoop, Cargo, Docker, prebuilt archives, mirrors, shell completions, and updates.
 
 ## Quick start
 

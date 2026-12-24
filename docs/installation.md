@@ -7,6 +7,8 @@
 | Method | Good for |
 |---|---|
 | [Install script](#install-script) | Most people. No Node.js or Rust needed. |
+| [Homebrew](#homebrew) | macOS and Linux with Homebrew. |
+| [Scoop](#scoop) | Windows with Scoop. |
 | [npm, pnpm, or Bun](#npm-pnpm-or-bun) | Machines that already have Node.js. |
 | [Cargo](#cargo) | Building from source. |
 | [Docker](#docker) | Servers and NAS devices. |
@@ -68,6 +70,24 @@ The mirror options apply only to the downloads. The script still asks the GitHub
 ### Old releases
 
 The script and `tdln update` can install `v0.1.1` and newer. The older [v0.1.0](https://github.com/beautifulrem/tdl-next/releases/tag/v0.1.0) and its release candidates [rc.1](https://github.com/beautifulrem/tdl-next/releases/tag/v0.1.0-rc.1) and [rc.2](https://github.com/beautifulrem/tdl-next/releases/tag/v0.1.0-rc.2) install a program called `tdl` that uses `~/.tdl`, like the Go version. If you need one, unpack its archive into a separate folder and set `TDL_DATA_DIR` to a folder of its own.
+
+## Homebrew
+
+```sh
+brew tap beautifulrem/tdl-next https://github.com/beautifulrem/tdl-next
+brew install beautifulrem/tdl-next/tdln
+```
+
+This installs the ready-made binary and the completions for Bash, Zsh, and Fish.
+
+## Scoop
+
+```powershell
+scoop bucket add tdl-next https://github.com/beautifulrem/tdl-next
+scoop install tdl-next/tdln
+```
+
+If Windows then reports that `VCRUNTIME140.dll` is missing, install the Visual C++ runtime: `scoop bucket add extras`, and then `scoop install extras/vcredist2022`.
 
 ## npm, pnpm, or Bun
 
@@ -218,12 +238,16 @@ Otherwise, update with the tool that installed it. `tdln update` prints the righ
 
 | Installed with | Update with |
 |---|---|
+| Homebrew | `brew upgrade tdln` |
+| Scoop | `scoop update tdln` |
 | npm | `npm install -g tdl-next@X.Y.Z` |
 | pnpm | `pnpm add -g tdl-next@X.Y.Z` |
 | Bun | `bun add -g tdl-next@X.Y.Z` |
 | Yarn | `yarn global add tdl-next@X.Y.Z` |
 | Cargo | `cargo install --locked --git https://github.com/beautifulrem/tdl-next.git --tag vX.Y.Z tdl-cli` |
 | Docker | `docker pull ghcr.io/beautifulrem/tdl-next:latest` |
+
+If Homebrew or Scoop does not find a new release yet, run `brew update` or `scoop update` first.
 
 `tdln` also mentions new releases by itself, at most once a day. See [Release notices](cli.md#release-notices) for the rules and how to turn them off.
 

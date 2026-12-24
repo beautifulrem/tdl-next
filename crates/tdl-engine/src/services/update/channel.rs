@@ -21,6 +21,9 @@ const NPM_PACKAGE: &str = "tdl-next";
 /// The GHCR image that ships `tdln`.
 const CONTAINER_IMAGE: &str = "ghcr.io/beautifulrem/tdl-next";
 
+/// The winget package that ships `tdln`.
+const WINGET_PACKAGE: &str = "beautifulrem.tdl-next";
+
 /// A JavaScript package manager that installed the `tdl-next` npm package.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -69,6 +72,10 @@ pub enum InstallChannel {
     Cargo,
     /// A Homebrew formula.
     Homebrew { formula: String },
+    /// A Scoop bucket.
+    Scoop,
+    /// The winget package.
+    Winget,
     /// A container image.
     Container,
     /// A binary built in a source checkout (`target/release`).
@@ -102,6 +109,8 @@ impl InstallChannel {
             }
             Self::Cargo => "cargo install".to_string(),
             Self::Homebrew { .. } => "Homebrew".to_string(),
+            Self::Scoop => "Scoop".to_string(),
+            Self::Winget => "winget".to_string(),
             Self::Container => "container image".to_string(),
             Self::Source => "source build".to_string(),
         }
@@ -120,6 +129,10 @@ impl InstallChannel {
                 "cargo install --locked --git https://github.com/{UPDATE_REPO_OWNER}/{UPDATE_REPO_NAME}.git --tag v{version} tdl-cli"
             )),
             Self::Homebrew { formula } => UpdateRoute::Command(format!("brew upgrade {formula}")),
+            Self::Scoop => UpdateRoute::Command("scoop update tdln".to_string()),
+            Self::Winget => {
+                UpdateRoute::Command(format!("winget upgrade --exact --id {WINGET_PACKAGE}"))
+            }
             Self::Container => UpdateRoute::Silent,
             Self::Source => UpdateRoute::Command(
                 "git pull && cargo build --release --locked --bin tdln".to_string(),
@@ -139,7 +152,7 @@ impl InstallChannel {
     pub fn managed_update_hint_for(&self, version: &str, pinned: bool) -> Option<String> {
         match self {
             Self::Standalone | Self::Source => None,
-            Self::Homebrew { .. } if pinned => None,
+            Self::Homebrew { .. } | Self::Scoop | Self::Winget if pinned => None,
             Self::Container if pinned || is_prerelease(version) => Some(format!(
                 "docker pull {CONTAINER_IMAGE}:v{}",
                 super::strip_v_prefix(version)
@@ -178,8 +191,9 @@ fn node_command(manager: NodeManager, scope: NodeScope, version: &str) -> String
 /// Works out how the binary at `exe` (already canonicalized) was installed.
 ///
 /// `TDLN_INSTALL_CHANNEL` decides when it holds a known value; otherwise the path does:
-/// `node_modules` for npm and friends, a Homebrew `Cellar`, the Cargo bin directory, or a
-/// source checkout's `target/{debug,release}`. Everything else is a standalone binary.
+/// `node_modules` for npm and friends, a Homebrew `Cellar`, the folders where Scoop and
+/// winget keep their packages, the Cargo bin directory, or a source checkout's
+/// `target/{debug,release}`. Everything else is a standalone binary.
 pub fn detect_install_channel<F>(exe: &Path, get_env: F) -> InstallChannel
 where
     F: Fn(&str) -> Option<String>,
@@ -209,6 +223,8 @@ where
             "cargo" => return InstallChannel::Cargo,
             "docker" | "container" | "oci" => return InstallChannel::Container,
             "source" => return InstallChannel::Source,
+            "scoop" => return InstallChannel::Scoop,
+            "winget" => return InstallChannel::Winget,
             "homebrew" | "brew" => {
                 return InstallChannel::Homebrew {
                     formula: homebrew_formula(&raw).unwrap_or_else(|| "tdln".to_string()),
@@ -224,6 +240,16 @@ where
     }
     if let Some(formula) = homebrew_formula(&raw) {
         return InstallChannel::Homebrew { formula };
+    }
+    // Both can keep their packages in a folder with any name.
+    if let Some((_, rest)) = lower.split_once("/apps/tdln/")
+        && rest.starts_with(|c: char| c.is_ascii_digit())
+        && rest.ends_with("/tdln.exe")
+    {
+        return InstallChannel::Scoop;
+    }
+    if lower.contains(&format!("/{WINGET_PACKAGE}_")) {
+        return InstallChannel::Winget;
     }
     if in_cargo_bin(&raw, &get_env) {
         return InstallChannel::Cargo;
@@ -467,6 +493,44 @@ mod tests {
                 &[(INSTALL_CHANNEL_ENV, "flatpak")]
             ),
             InstallChannel::Cargo
+        );
+    }
+
+    #[test]
+    fn windows_package_managers_have_their_own_update_command() {
+        for (path, channel, command) in [
+            (
+                r"\\?\C:\Users\u\scoop\apps\tdln\0.2.4\tdln.exe",
+                InstallChannel::Scoop,
+                "scoop update tdln",
+            ),
+            (
+                r"\\?\D:\Tools\apps\tdln\0.2.4\tdln.exe",
+                InstallChannel::Scoop,
+                "scoop update tdln",
+            ),
+            (
+                r"\\?\C:\Users\u\AppData\Local\Microsoft\WinGet\Packages\beautifulrem.tdl-next_Microsoft.Winget.Source_8wekyb3d8bbwe\tdln.exe",
+                InstallChannel::Winget,
+                "winget upgrade --exact --id beautifulrem.tdl-next",
+            ),
+            (
+                r"\\?\D:\Packages\beautifulrem.tdl-next_Microsoft.Winget.Source_8wekyb3d8bbwe\tdln.exe",
+                InstallChannel::Winget,
+                "winget upgrade --exact --id beautifulrem.tdl-next",
+            ),
+        ] {
+            assert_eq!(detect(path, &[]), channel);
+            assert_eq!(
+                channel.managed_update_hint_for("0.2.5", false).as_deref(),
+                Some(command)
+            );
+            // These commands cannot select an older release.
+            assert_eq!(channel.managed_update_hint_for("0.2.5", true), None);
+        }
+        assert_eq!(
+            detect(r"\\?\D:\apps\tdln\tdln.exe", &[]),
+            InstallChannel::Standalone
         );
     }
 

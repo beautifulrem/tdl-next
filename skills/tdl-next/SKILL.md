@@ -183,7 +183,7 @@ Credentials live in the OS keychain or local vault, so migrating machines requir
 
 ## 9. Updates and TUI (`update` / `tui`)
 
-- Check releases non-interactively with `tdln update --dry-run --json`. Standalone installs require `--yes` to apply updates non-interactively (omitting `--yes` on closed stdin exits `2`); package-manager installs (npm, Cargo, Homebrew, Docker) should be upgraded via that manager.
+- Check releases non-interactively with `tdln update --dry-run --json`. Standalone installs require `--yes` to apply updates non-interactively (omitting `--yes` on closed stdin exits `2`); package-manager installs (npm, Cargo, Homebrew, Scoop, winget, Docker) should be upgraded via that manager.
 - `tdln tui` requires a real interactive TTY (exits `2` under a pipe); instruct the user to run it directly (`1`-`6` switch views, `?` shows keys).
 
 ## Gotchas & troubleshooting

@@ -7,6 +7,7 @@ For maintainers: how to publish a version of `tdln`, and what the workflows [`re
 - [Channels](#channels)
 - [Publish a release](#publish-a-release)
 - [Check the release](#check-the-release)
+- [Submit to winget](#submit-to-winget)
 - [If something goes wrong](#if-something-goes-wrong)
 - [What release.yml does](#what-releaseyml-does)
 - [What npm-publish.yml does](#what-npm-publishyml-does)
@@ -22,6 +23,7 @@ Versions follow [Semantic Versioning](https://semver.org/).
 | GitHub Release | Yes. The newest is `latest`. | Pre-release | One pre-release called `nightly`, replaced each time |
 | Docker tags | `vX.Y.Z`. The newest is also `latest`. | `vX.Y.Z-rc.N` | `edge` |
 | npm | `latest`, or `backfill` for an older version | No | No |
+| Homebrew, Scoop | The newest | No | No |
 | Install scripts | Default | With `--version` | With `--version nightly` |
 | `tdln update` | Default | With `--version` | No |
 
@@ -72,6 +74,18 @@ docker run --rm "ghcr.io/beautifulrem/tdl-next:$TAG" version
 npm view tdl-next dist-tags
 ```
 
+## Submit to winget
+
+`release.yml` updates the manifests in [`packaging/winget`](../packaging/winget), but it does not send them to Microsoft. After a release, on Windows with [`wingetcreate`](https://github.com/microsoft/winget-create):
+
+```powershell
+git pull
+winget validate packaging\winget
+wingetcreate submit packaging\winget
+```
+
+This opens a pull request in [`microsoft/winget-pkgs`](https://github.com/microsoft/winget-pkgs). Users can install the package with `winget` once it is merged.
+
 ## If something goes wrong
 
 **npm publishing failed.** Run it again. Packages that are already published are skipped:
@@ -81,6 +95,8 @@ gh workflow run npm-publish.yml --ref main -f tag=v0.2.4
 ```
 
 Add `-f dry_run=true` to check everything without publishing.
+
+**Homebrew or Scoop still has the old version.** The job that updates the manifests pushes to `main`, and fails if `main` changed at the same moment. Run the failed job again.
 
 **The nightly did not change.** This is intended if the tested commit is older than the current nightly, or if the workflow files on `main` have changed since. The next commit on `main` that runs CI creates a new one. Commits that change only documentation do not.
 
@@ -94,6 +110,7 @@ Add `-f dry_run=true` to check everything without publishing.
 4. **Publish** the GitHub Release.
 5. **Build the container** for x86-64 and arm64 from `scripts/Dockerfile.release`, start it once as a test, and push it.
 6. **Start `npm-publish.yml`,** for stable releases only. It has to be a workflow of its own, because npm's trusted publishing checks the name of the top-level workflow.
+7. **Update the manifests** for Homebrew (`Formula`), Scoop (`bucket`), and winget (`packaging/winget`) on `main` with `scripts/update-packages.py`. They always point at the newest stable release.
 
 Tag releases wait for each other, and so do nightly builds. A new run never cancels a publication that is in progress.
 

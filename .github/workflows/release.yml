@@ -458,3 +458,34 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.publish-github-and-ghcr.outputs.version_tag }}
         run: gh workflow run npm-publish.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG" -f tag="$TAG"
+
+  update-packages:
+    name: Update Homebrew, Scoop & winget Manifests
+    needs: [publish-github-and-ghcr]
+    if: needs.publish-github-and-ghcr.outputs.mode == 'stable'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v7
+        with:
+          ref: main
+
+      - name: Point the manifests at the latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Not the tag of this run, which can be older after a retry or a backfill.
+          TAG="$(gh release view --json tagName --jq .tagName)"
+          gh release download "$TAG" --pattern tdln_checksums.txt --dir "$RUNNER_TEMP"
+          python3 scripts/update-packages.py "$TAG" "$RUNNER_TEMP/tdln_checksums.txt"
+          if git diff --quiet; then
+            echo "::notice::The manifests already point at $TAG"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "chore(release): point package manifests at $TAG"
+          git push origin HEAD:main

@@ -89,7 +89,7 @@
 | `TDLN_BACKUP_PASSPHRASE` | `backup` 和 `recover` 的口令。`--passphrase` 优先。 |
 | `TDLN_NO_UPDATE_CHECK` | 开启后不检查新版本。见[新版本提醒](#新版本提醒)。 |
 | `TDLN_UPDATE_BASE_URL` | `update` 使用的 GitHub API 地址。设置后，`update` 不会自动查找代理。 |
-| `TDLN_INSTALL_CHANNEL` | `tdln` 的安装方式：`standalone`、`npm`、`pnpm`、`bun`、`yarn`、`cargo`、`homebrew`、`docker` 或 `source`。它决定显示哪条更新命令，通常会自动识别。 |
+| `TDLN_INSTALL_CHANNEL` | `tdln` 的安装方式：`standalone`、`npm`、`pnpm`、`bun`、`yarn`、`cargo`、`homebrew`、`scoop`、`winget`、`docker` 或 `source`。它决定显示哪条更新命令，通常会自动识别。 |
 | `TDLN_BINARY_PATH` | npm 启动器运行的程序。 |
 | `GITHUB_TOKEN` | `update` 使用的 GitHub 令牌，只通过 HTTPS 发送给 `api.github.com`。 |
 

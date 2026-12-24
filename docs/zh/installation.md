@@ -9,6 +9,8 @@
 | 方式 | 适合 |
 |---|---|
 | [安装脚本](#安装脚本) | 大多数人。不需要 Node.js 或 Rust。 |
+| [Homebrew](#homebrew) | 已经有 Homebrew 的 macOS 和 Linux。 |
+| [Scoop](#scoop) | 已经有 Scoop 的 Windows。 |
 | [npm、pnpm 或 Bun](#npmpnpm-或-bun) | 已经有 Node.js 的电脑。 |
 | [Cargo](#cargo) | 从源码编译。 |
 | [Docker](#docker) | 服务器和 NAS。 |
@@ -70,6 +72,24 @@ $script = irm https://raw.githubusercontent.com/beautifulrem/tdl-next/main/scrip
 ### 旧版本
 
 脚本和 `tdln update` 可以安装 `v0.1.1` 及以后的版本。更早的 [v0.1.0](https://github.com/beautifulrem/tdl-next/releases/tag/v0.1.0) 及其候选版 [rc.1](https://github.com/beautifulrem/tdl-next/releases/tag/v0.1.0-rc.1)、[rc.2](https://github.com/beautifulrem/tdl-next/releases/tag/v0.1.0-rc.2) 安装的程序叫 `tdl`，和 Go 版一样使用 `~/.tdl`。如果确实需要，请把压缩包解压到单独的文件夹，并把 `TDL_DATA_DIR` 设为专用的目录。
+
+## Homebrew
+
+```sh
+brew tap beautifulrem/tdl-next https://github.com/beautifulrem/tdl-next
+brew install beautifulrem/tdl-next/tdln
+```
+
+这会安装现成的程序，以及 Bash、Zsh 和 Fish 的补全。
+
+## Scoop
+
+```powershell
+scoop bucket add tdl-next https://github.com/beautifulrem/tdl-next
+scoop install tdl-next/tdln
+```
+
+如果之后 Windows 提示缺少 `VCRUNTIME140.dll`，请安装 Visual C++ 运行库：先执行 `scoop bucket add extras`，再执行 `scoop install extras/vcredist2022`。
 
 ## npm、pnpm 或 Bun
 
@@ -220,12 +240,16 @@ tdln update             # 安装新版本
 
 | 安装方式 | 更新命令 |
 |---|---|
+| Homebrew | `brew upgrade tdln` |
+| Scoop | `scoop update tdln` |
 | npm | `npm install -g tdl-next@X.Y.Z` |
 | pnpm | `pnpm add -g tdl-next@X.Y.Z` |
 | Bun | `bun add -g tdl-next@X.Y.Z` |
 | Yarn | `yarn global add tdl-next@X.Y.Z` |
 | Cargo | `cargo install --locked --git https://github.com/beautifulrem/tdl-next.git --tag vX.Y.Z tdl-cli` |
 | Docker | `docker pull ghcr.io/beautifulrem/tdl-next:latest` |
+
+如果 Homebrew 或 Scoop 还找不到新版本，请先运行 `brew update` 或 `scoop update`。
 
 有新版本时，`tdln` 也会主动提醒，每天最多一次。具体规则和关闭方法见[新版本提醒](cli.md#新版本提醒)。
 
