@@ -10,6 +10,7 @@ How to do the common jobs with `tdln`. Each section stands on its own, so jump t
 - [Name a chat](#name-a-chat)
 - [Download from links](#download-from-links)
 - [Download from a chat's history](#download-from-a-chats-history)
+- [Keep a local copy up to date](#keep-a-local-copy-up-to-date)
 - [Resume, skip, or overwrite](#resume-skip-or-overwrite)
 - [Tune the speed](#tune-the-speed)
 - [Upload files](#upload-files)
@@ -140,6 +141,22 @@ Without `-T` and `-i`, the export covers the whole history. It contains only mes
 `tdln dl -f` also reads the `result.json` that Telegram Desktop writes when you export a chat history as JSON.
 
 For large exports, `--takeout` runs the requests in a [Takeout session](https://core.telegram.org/api/takeout), which Telegram provides for exporting your data.
+
+## Keep a local copy up to date
+
+With `--incremental`, `tdln` remembers the last message it saw in a chat. Run the same command again to get only what is new:
+
+```sh
+tdln dl -c @telegram -d ./media --include mp4,mkv --incremental
+```
+
+- The first run takes the whole history. Files that are already in the folder are skipped.
+- Files that failed or were interrupted are tried again in the next run.
+- If a run has not finished when the next one starts, the next one waits for it.
+- You can move, rename, or delete finished files. They are not downloaded again.
+- Each chat, topic, and set of filters has its own position. The folder is not part of it: to fill a new folder, add `--restart` once, which starts again from the first message.
+
+To run it on a schedule, use `cron`, `systemd`, or the Windows Task Scheduler. See [Automation](automation.md) for exit codes and JSON output.
 
 ## Resume, skip, or overwrite
 

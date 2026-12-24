@@ -59,6 +59,8 @@ async fn purge_removes_only_the_selected_namespaces_transfer_metadata() {
     for (k, v) in [
         ("upload_idem:work:abc123", "{\"completed\":true}"),
         ("upload_idem:work_2:def456", "{\"completed\":true}"),
+        ("dl_position:work:1:channel:2:0:f", "{}"),
+        ("dl_position:work_2:1:channel:2:0:f", "{}"),
         (&format!("upload_state:{}", task_a.id), "{}"),
         (&format!("dl_retry:{}", task_a.id), "x"),
         (&format!("task_started:{}", task_a.id), "100"),
@@ -81,6 +83,8 @@ async fn purge_removes_only_the_selected_namespaces_transfer_metadata() {
         .expect("purge work");
     for (key, expected) in [
         ("upload_idem:work:abc123", None),
+        ("dl_position:work:1:channel:2:0:f", None),
+        ("dl_position:work_2:1:channel:2:0:f", Some("{}")),
         (&format!("upload_state:{}", task_a.id), None),
         (&format!("dl_retry:{}", task_a.id), None),
         (&format!("task_started:{}", task_a.id), None),

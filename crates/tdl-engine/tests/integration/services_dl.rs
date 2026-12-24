@@ -482,6 +482,74 @@ async fn chat_download_takes_a_whole_chat_or_only_one_thread() {
 }
 
 #[tokio::test]
+async fn incremental_download_takes_new_messages_and_retries_unfinished_ones() {
+    let cluster = download_channel().await;
+    let post = async |id: i32, file_id: i64| {
+        cluster
+            .seed_message(
+                MockMessageSpec::new(2001, id, "post").with_file(file_id, format!("{id}.bin")),
+            )
+            .await;
+    };
+    cluster.seed_file(7001, vec![1; 64]).await;
+    post(1, 7001).await;
+    // The bytes of this file are not there yet.
+    post(2, 7002).await;
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let opts = DownloadOptions {
+        dir: tmp.path().join("downloads"),
+        chat: Some("@dlchan".into()),
+        incremental: true,
+        ..Default::default()
+    };
+    let run = async |opts: &DownloadOptions| {
+        let summary = engine
+            .submit_download(opts.clone(), engine.cancel_token())
+            .await
+            .expect("incremental download");
+        let mut ids: Vec<_> = summary.completed.iter().map(|c| c.message_id).collect();
+        ids.sort_unstable();
+        (ids, summary.failed.len())
+    };
+
+    assert_eq!(run(&opts).await, (vec![1], 1));
+    std::fs::remove_file(opts.dir.join("2001_1_1.bin")).expect("move the file away");
+
+    // A preview does not move the position.
+    cluster.seed_file(7002, vec![2; 64]).await;
+    post(3, 7001).await;
+    for _ in 0..2 {
+        let (items, _) = engine
+            .preview_download(opts.clone(), engine.cancel_token())
+            .await
+            .expect("preview");
+        let ids: Vec<_> = items.iter().map(|item| item.message_id).collect();
+        assert_eq!(ids, [2, 3]);
+    }
+    // A run that starts too early waits for the other one.
+    let (first, second) = tokio::join!(run(&opts), run(&opts));
+    let mut results = [first, second];
+    results.sort_unstable();
+    assert_eq!(results, [(vec![], 0), (vec![2, 3], 0)]);
+
+    // Other filters and --restart look at the whole chat again.
+    let filtered = DownloadOptions {
+        include_exts: vec!["bin".into()],
+        ..opts.clone()
+    };
+    assert_eq!(run(&filtered).await, (vec![1], 0));
+    std::fs::remove_file(opts.dir.join("2001_3_3.bin")).expect("move the file away");
+    let restarted = DownloadOptions {
+        restart: true,
+        ..opts.clone()
+    };
+    assert_eq!(run(&restarted).await, (vec![3], 0));
+
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
 async fn exported_messages_feed_media_download_and_text_forwarding() {
     let cluster = linked_chats().await;
     seed_post(&cluster).await;

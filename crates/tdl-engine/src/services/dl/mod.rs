@@ -1,4 +1,5 @@
 mod batch;
+mod position;
 mod preview;
 pub(crate) mod rewrite;
 mod serve;
@@ -9,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use batch::run_download_batch;
+use position::ChatPosition;
 use preview::DestinationState;
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -44,6 +46,9 @@ pub struct DownloadOptions {
     pub chat: Option<String>,
     /// Only a forum topic of `chat`, or the comments on a channel post.
     pub topic: Option<i32>,
+    /// Continue after the messages an earlier run of `chat` has seen, and retry the ones it
+    /// did not finish. Implies `skip_same`.
+    pub incremental: bool,
     pub include_exts: Vec<String>,
     pub exclude_exts: Vec<String>,
     pub mime_filters: Vec<String>,
@@ -70,6 +75,7 @@ impl Default for DownloadOptions {
             sources: Vec::new(),
             chat: None,
             topic: None,
+            incremental: false,
             include_exts: Vec::new(),
             exclude_exts: Vec::new(),
             mime_filters: Vec::new(),
@@ -151,6 +157,12 @@ pub(crate) async fn submit_download(
             "a topic needs a chat".to_string(),
         ));
     }
+    if opts.incremental && opts.chat.is_none() {
+        return Err(EngineError::InvalidInput(
+            "an incremental download needs a chat".to_string(),
+        ));
+    }
+    opts.skip_same |= opts.incremental;
     let preflight = preview.is_some() || opts.expected_plan.is_some();
     if preflight && opts.takeout {
         return Err(EngineError::InvalidInput(
@@ -184,11 +196,27 @@ pub(crate) async fn submit_download(
             .map_err(|e| EngineError::Io(format!("output directory task panicked: {e}")))??;
     }
 
+    let mut position = None;
     let (dialog_specs, failed) = match &opts.chat {
-        Some(chat) => (
-            vec![resolve_chat_source(engine, chat, opts.topic, &cancel).await?],
-            Vec::new(),
-        ),
+        Some(chat) => {
+            let (peer, mut history) =
+                resolve_chat_source(engine, chat, opts.topic, &cancel).await?;
+            let mut items = Vec::new();
+            if opts.incremental {
+                let saved =
+                    ChatPosition::load(engine, &opts, &history, preview.is_some(), &cancel).await?;
+                history.min_id = saved.last_id;
+                items.extend(saved.pending.iter().map(|&id| (id, true)));
+                position = Some(saved);
+            }
+            let history = Some(history);
+            let spec = DialogSourceSpec {
+                peer,
+                items,
+                history,
+            };
+            (vec![spec], Vec::new())
+        }
         None => {
             let verb = "downloaded directly; use --chat for the whole chat";
             collect_message_sources(engine, &opts.sources, true, true, verb, &cancel).await?
@@ -221,7 +249,7 @@ pub(crate) async fn submit_download(
     let res = execute_download_plan(
         engine,
         &plan_ctx,
-        dialog_specs,
+        (dialog_specs, position),
         takeout_lease.clone(),
         &cancel,
         preview,
@@ -281,7 +309,7 @@ fn record_failure(
 async fn execute_download_plan(
     engine: &EngineHandle,
     plan_ctx: &DownloadPlanCtx<'_>,
-    dialog_specs: Vec<DialogSourceSpec>,
+    (dialog_specs, position): (Vec<DialogSourceSpec>, Option<ChatPosition>),
     takeout_lease: Option<Arc<TakeoutLease>>,
     cancel: &CancelToken,
     preview: Option<&mut Vec<DownloadPreviewItem>>,
@@ -306,6 +334,8 @@ async fn execute_download_plan(
         .rewrite_ext
         .then(|| Arc::new(std::sync::Mutex::new(candidates.skipped.clone())));
     let skipped_items = std::mem::take(&mut candidates.skipped_items);
+    let newest_id = candidates.newest_id;
+    let planned_ids = candidates.items.iter().map(|item| item.msg_id).collect();
     let (preflight, overwrite, token) =
         (plan_ctx.preflight, plan_ctx.opts.overwrite, cancel.clone());
     let (planned, mut first_err, mut summary) = tokio::task::spawn_blocking(move || {
@@ -334,7 +364,7 @@ async fn execute_download_plan(
 
     summary.incomplete = true;
     *result = summary;
-    run_download_batch(
+    let outcome = run_download_batch(
         engine,
         plan_ctx.opts,
         (planned, rewrite),
@@ -343,7 +373,17 @@ async fn execute_download_plan(
         &mut first_err,
         cancel,
     )
-    .await?;
+    .await;
+    let saved = match position {
+        Some(position) => {
+            position
+                .advance(engine, newest_id, planned_ids, &result.completed)
+                .await
+        }
+        None => Ok(()),
+    };
+    outcome?;
+    saved?;
     result.incomplete = false;
 
     if result.completed.is_empty()
@@ -361,6 +401,8 @@ async fn execute_download_plan(
 struct DownloadCandidates {
     items: Vec<CandidateItem>,
     skipped: BTreeSet<PathBuf>,
+    /// The newest message of a listed chat.
+    newest_id: i32,
     /// Skip decisions reported by a preflight.
     skipped_items: Vec<Value>,
 }
@@ -576,6 +618,7 @@ async fn collect_download_candidates(
             cancel,
         )
         .await?;
+        candidates.newest_id = fetched.newest_id;
         let uses_title = plan_ctx.compiled_template.uses_dialog_title();
         let title = if uses_title && !fetched.groups.is_empty() {
             dialog_title(engine, &spec.peer, &mut dialogs, cancel).await?

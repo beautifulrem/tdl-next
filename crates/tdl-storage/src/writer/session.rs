@@ -86,11 +86,14 @@ pub(crate) fn backfill_profile_tx(
     Ok(())
 }
 
-fn delete_namespace_upload_idem_in_tx(tx: &Connection, ns: &Namespace) -> Result<(), StorageError> {
-    let lower = format!("upload_idem:{}:", ns.as_str());
-    let upper = format!("upload_idem:{};", ns.as_str());
+/// Forgets which files were uploaded and how far each chat was downloaded.
+fn delete_namespace_records_in_tx(tx: &Connection, ns: &Namespace) -> Result<(), StorageError> {
     let mut stmt = tx.prepare_cached("DELETE FROM app_metadata WHERE key >= ?1 AND key < ?2;")?;
-    stmt.execute(params![lower, upper])?;
+    for kind in ["upload_idem", "dl_position"] {
+        let lower = format!("{kind}:{}:", ns.as_str());
+        let upper = format!("{kind}:{};", ns.as_str());
+        stmt.execute(params![lower, upper])?;
+    }
     Ok(())
 }
 
@@ -142,7 +145,7 @@ fn delete_namespace_transfers_in_tx(
     for &id in &task_ids {
         crate::chunk_checks::clear(tx, id)?;
     }
-    delete_namespace_upload_idem_in_tx(tx, ns)?;
+    delete_namespace_records_in_tx(tx, ns)?;
     tx.execute(
         "DELETE FROM transfer_history WHERE namespace = ?1;",
         [ns.as_str()],
