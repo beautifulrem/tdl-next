@@ -450,6 +450,7 @@ impl EngineHandle {
         checks: Option<crate::scheduler::UploadChecks>,
         cancel: CancelToken,
     ) -> Result<UploadedFileHandle, EngineError> {
+        crate::services::ensure_may_send(self)?;
         self.validate_transfer_namespace(&req.namespace)?;
         let task_id = req.task_id.unwrap_or_default();
         req.task_id = Some(task_id);

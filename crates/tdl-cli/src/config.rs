@@ -59,6 +59,21 @@ impl BootstrapPreset {
     }
 }
 
+/// The variables that limit what `tdln` may do.
+const LIMITS: [&str; 1] = ["TDLN_READ_ONLY"];
+
+/// Reads a variable. A value that is not Unicode counts as unset, but not for a limit:
+/// that is read with U+FFFD in place of the bytes, so it is an error and not turned off.
+pub(crate) fn env_value(name: &str) -> Option<String> {
+    match std::env::var(name) {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotUnicode(raw)) if LIMITS.contains(&name) => {
+            Some(raw.to_string_lossy().into_owned())
+        }
+        Err(_) => None,
+    }
+}
+
 /// Builds a validated [`AppConfig`] with precedence: `CLI > TDLN_* env > defaults`, then
 /// adopts the system proxy when none was asked for.
 ///
@@ -69,7 +84,7 @@ pub(crate) async fn build_app_config(
     globals: &GlobalArgs,
     update: bool,
 ) -> Result<AppConfig, CliError> {
-    let get_env = |k: &str| std::env::var(k).ok();
+    let get_env = env_value;
     let mut app = build_app_config_with(globals, get_env)?;
     if should_detect_system_proxy(globals, get_env, update)?
         && let Some(found) = crate::system_proxy::detect_process_async().await

@@ -46,6 +46,7 @@ fn invalid_environment_leaves_the_active_config_intact() {
     for (key, value) in [
         ("TDLN_MTPROTO_ENDPOINT", "invalid"),
         ("TDLN_UPDATE_BASE_URL", "invalid"),
+        ("TDLN_READ_ONLY", "maybe"),
     ] {
         let mut config = AppConfig::default();
         let original = config.clone();
@@ -56,6 +57,27 @@ fn invalid_environment_leaves_the_active_config_intact() {
         });
         assert!(result.is_err(), "{key}");
         assert_eq!(config, original, "{key}");
+    }
+}
+
+#[test]
+fn read_only_is_off_unless_the_variable_turns_it_on() {
+    for (value, expected) in [
+        (None, false),
+        (Some(""), false),
+        (Some("0"), false),
+        (Some("1"), true),
+        (Some(" On "), true),
+    ] {
+        let mut config = AppConfig::default();
+        config
+            .apply_env_with(|name| {
+                value
+                    .filter(|_| name == "TDLN_READ_ONLY")
+                    .map(str::to_owned)
+            })
+            .expect("env");
+        assert_eq!(config.read_only, expected, "{value:?}");
     }
 }
 

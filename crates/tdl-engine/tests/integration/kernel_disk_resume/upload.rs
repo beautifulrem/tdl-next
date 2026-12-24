@@ -10,6 +10,31 @@ async fn resuming_a_legacy_upload_without_a_source_digest_sends_every_part() {
     check_discarded_upload_state("replacement.bin", false).await;
 }
 
+#[tokio::test]
+async fn read_only_engine_refuses_a_kernel_upload() {
+    let cluster = MockTelegramCluster::start().await;
+    let app = AppConfig {
+        read_only: true,
+        ..AppConfig::default()
+    };
+    let (tmp, engine, _backend) = setup_engine(&cluster, app).await;
+    let source = tmp.path().join("source.bin");
+    std::fs::write(&source, [7; 4096]).expect("write source");
+    let err = engine
+        .run_upload(
+            upload_request(None, source, "source.bin"),
+            engine.cancel_token(),
+        )
+        .await
+        .expect_err("a read-only engine uploads nothing");
+    assert!(matches!(err, EngineError::Policy(_)), "{err:?}");
+    let sent = cluster.audit_log().await;
+    assert!(
+        !sent.iter().any(|e| e.rpc_name.starts_with("upload.")),
+        "{sent:?}"
+    );
+}
+
 async fn check_discarded_upload_state(saved_name: &str, has_digest: bool) {
     use tdl_core::{TransferKind, TransferTask};
 

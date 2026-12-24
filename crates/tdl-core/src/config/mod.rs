@@ -335,6 +335,9 @@ pub struct AppConfig {
     pub test_cdn_pubkey: Option<String>,
     #[serde(default)]
     pub update_base_url: Option<String>,
+    /// `TDLN_READ_ONLY`: the engine refuses uploads and forwards.
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 impl Default for AppConfig {
@@ -360,6 +363,7 @@ impl Default for AppConfig {
             test_dc_pubkey: None,
             test_cdn_pubkey: None,
             update_base_url: None,
+            read_only: false,
         }
     }
 }
@@ -396,6 +400,7 @@ impl fmt::Debug for AppConfig {
                 "update_base_url",
                 &self.update_base_url.as_deref().map(redact_url_credentials),
             )
+            .field("read_only", &self.read_only)
             .finish()
     }
 }
@@ -496,6 +501,11 @@ impl AppConfig {
                 let trimmed = value.trim();
                 *field = (!trimmed.is_empty()).then(|| trimmed.to_owned());
             }
+        }
+        if let Some(value) = get_env("TDLN_READ_ONLY")
+            && !value.trim().is_empty()
+        {
+            next.read_only = parse_env_bool(&value, "TDLN_READ_ONLY")?;
         }
         next.validate()?;
         *self = next;

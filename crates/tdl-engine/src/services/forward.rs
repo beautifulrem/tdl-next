@@ -17,7 +17,9 @@ use crate::engine::EngineHandle;
 use crate::error::EngineError;
 use crate::services::dl::sources::{collect_message_sources, fetch_dialog_message_groups};
 use crate::services::plan::{TransferPlan, fingerprint};
-use crate::services::{MAX_GROUP_SIZE, html, resolve_peer_str, retry_rpc, retry_rpc_raw};
+use crate::services::{
+    MAX_GROUP_SIZE, ensure_may_send, html, resolve_peer_str, retry_rpc, retry_rpc_raw,
+};
 
 /// Forwarding strategy (`direct` vs `clone`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
@@ -283,6 +285,9 @@ pub(crate) async fn submit_forward(
     cancel: CancelToken,
     summary: &mut ForwardSummary,
 ) -> Result<(), EngineError> {
+    if !opts.dry_run {
+        ensure_may_send(engine)?;
+    }
     if opts.from.is_empty() {
         return Err(EngineError::InvalidInput(
             "no --from sources provided".to_string(),

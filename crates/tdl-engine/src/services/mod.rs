@@ -107,6 +107,16 @@ pub(crate) fn deleted_messages_notice(skipped: usize, ids: &[String]) -> String 
     format!("{skipped} message(s) were skipped because they were deleted: [{preview}]")
 }
 
+/// Refuses to send anything to Telegram while `TDLN_READ_ONLY` is set.
+pub(crate) fn ensure_may_send(engine: &EngineHandle) -> Result<(), EngineError> {
+    if engine.config().app.read_only {
+        return Err(EngineError::Policy(
+            "TDLN_READ_ONLY is set, so nothing is sent to Telegram".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) async fn resolve_peer_str(
     engine: &EngineHandle,
     raw: &str,
