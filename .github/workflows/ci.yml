@@ -22,6 +22,11 @@ on:
 permissions:
   contents: read
 
+env:
+  # Backtraces keep file and line numbers; the full debug info only slows code
+  # generation and linking.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
