@@ -1,10 +1,11 @@
 use serde::Serialize;
 use std::io::Write as _;
 use std::path::PathBuf;
-use tdl_protocol::{HistoryQuery, MessageSummary, PeerIdKind};
+use tdl_protocol::{HistoryQuery, MessageSummary};
 
 use super::atomic_json::{JsonPart, validate_output};
-use crate::services::{linked_discussion, media_display_name, resolve_peer_str, retry_rpc};
+use crate::services::history::{HistoryPages, thread_chat};
+use crate::services::{media_display_name, resolve_peer_str};
 use crate::takeout::TakeoutLease;
 use crate::{CancelToken, EngineError, EngineHandle};
 
@@ -94,18 +95,8 @@ pub(crate) async fn export_chat(
     opts.thread = opts.thread.filter(|&t| t > 0);
     validate_output(&opts.output).await?;
     let peer = resolve_peer_str(engine, opts.chat.as_deref().unwrap_or(""), cancel).await?;
-    let mut json_chat = (peer.id, peer.kind.as_str());
-    if opts.thread.is_some() && peer.kind == PeerIdKind::Channel {
-        let is_broadcast = retry_rpc(engine, None, cancel, || {
-            engine.backend().get_channel_summary(&peer)
-        })
-        .await?
-        .is_some_and(|s| s.is_broadcast);
-        if is_broadcast {
-            let linked = linked_discussion(engine, &peer, cancel).await?;
-            json_chat = (linked.id, linked.kind.as_str());
-        }
-    }
+    let home = thread_chat(engine, &peer, opts.thread, cancel).await?;
+    let json_chat = (home.id, home.kind.as_str());
 
     let takeout_lease = engine
         .acquire_optional_takeout(opts.takeout, cancel)
@@ -150,41 +141,31 @@ async fn stream_export_chat_to_file(
     part = write_export_chunk(part, header.into_bytes(), &out_str).await?;
 
     let (offset_id, offset_date) = initial_history_offsets(&opts.export_type);
-    let mut query = HistoryQuery {
-        offset_id,
-        offset_date,
-        add_offset: 0,
-        limit: 100,
-        min_id: 0,
-        takeout_id,
+    let mut pages = HistoryPages {
+        engine,
+        peer,
+        thread: opts.thread,
+        query: HistoryQuery {
+            offset_id,
+            offset_date,
+            limit: 100,
+            takeout_id,
+            ..HistoryQuery::default()
+        },
+        cancel,
     };
     let mut exported_count = 0usize;
 
     loop {
-        let batch = retry_rpc(engine, None, cancel, || match opts.thread {
-            Some(tid) => engine.backend().get_replies(peer, tid, query),
-            None => engine.backend().get_history(peer, query),
-        })
-        .await?;
-
-        // A short page can still have a successor.
-        let Some(next_id) = batch.last().map(|m| m.id) else {
+        let batch = pages.next().await?;
+        if batch.is_empty() {
             break;
-        };
+        }
         let (page_buf, stop_pagination) = serialize_export_page(batch, &opts, &mut exported_count)?;
         part = write_export_chunk(part, page_buf, &out_str).await?;
         if stop_pagination {
             break;
         }
-
-        if next_id <= 0 || (query.offset_id != 0 && next_id >= query.offset_id) {
-            return Err(EngineError::Protocol(
-                "message pagination did not advance".to_string(),
-            ));
-        }
-        // Clear offset_date after page 1 so same-timestamp messages are never skipped.
-        query.offset_date = 0;
-        query.offset_id = next_id;
     }
 
     let output_path = opts.output;

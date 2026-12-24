@@ -421,6 +421,67 @@ async fn comment_download_resolves_the_linked_discussion() {
 }
 
 #[tokio::test]
+async fn chat_download_takes_a_whole_chat_or_only_one_thread() {
+    let cluster = linked_chats().await;
+    seed_post(&cluster).await;
+    cluster
+        .seed_message_rich(
+            MockMessageSpec::new(6001, 12, "text only"),
+            MockMessageExtras {
+                has_media: false,
+                ..Default::default()
+            },
+        )
+        .await;
+    // Comments on post 11 and an unrelated message share the discussion group.
+    for (id, thread) in [(21, Some(11)), (22, Some(11)), (23, None)] {
+        cluster
+            .seed_message_rich(
+                MockMessageSpec::new(6002, id, "comment").with_file(9100, "comment.bin"),
+                MockMessageExtras {
+                    reply_to_top_id: thread,
+                    ..Default::default()
+                },
+            )
+            .await;
+    }
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    for (chat, topic, desc, expected) in [
+        ("@main6001", None, false, vec![(6001, 11)]),
+        ("6001", Some(11), false, vec![(6002, 21), (6002, 22)]),
+        (
+            "disc6002",
+            None,
+            true,
+            vec![(6002, 23), (6002, 22), (6002, 21)],
+        ),
+        ("disc6002", Some(11), true, vec![(6002, 22), (6002, 21)]),
+    ] {
+        let (items, summary) = engine
+            .preview_download(
+                DownloadOptions {
+                    dir: tmp.path().join("downloads"),
+                    chat: Some(chat.to_string()),
+                    topic,
+                    desc,
+                    ..Default::default()
+                },
+                engine.cancel_token(),
+            )
+            .await
+            .expect("chat preview");
+        let got: Vec<_> = items
+            .iter()
+            .map(|item| (item.peer_id, item.message_id))
+            .collect();
+        assert_eq!(got, expected, "{chat} {topic:?}");
+        assert_eq!(summary.skipped_filtered, 0);
+    }
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
 async fn exported_messages_feed_media_download_and_text_forwarding() {
     let cluster = linked_chats().await;
     seed_post(&cluster).await;

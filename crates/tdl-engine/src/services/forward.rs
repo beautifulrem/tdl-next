@@ -305,8 +305,15 @@ pub(crate) async fn submit_forward(
         _ => None,
     };
 
-    let (source_specs, _) =
-        collect_message_sources(engine, &opts.from, false, false, "forwarded", &cancel).await?;
+    let (source_specs, _) = collect_message_sources(
+        engine,
+        &opts.from,
+        false,
+        false,
+        "forwarded directly",
+        &cancel,
+    )
+    .await?;
     if source_specs.is_empty() {
         return Err(EngineError::InvalidInput(
             "no messages resolved from --from sources".to_string(),

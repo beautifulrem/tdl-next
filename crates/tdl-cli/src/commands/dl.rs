@@ -93,8 +93,10 @@ pub(super) async fn run(
                 .map_err(|_| CliError::Usage("export file path must be valid UTF-8".into()))?,
         );
     }
-    if sources.is_empty() {
-        return Err(CliError::Usage("no urls or files provided".to_string()));
+    if sources.is_empty() && args.chat.is_none() {
+        return Err(CliError::Usage(
+            "choose what to download with --url, --file or --chat".to_string(),
+        ));
     }
 
     #[cfg(feature = "serve")]
@@ -107,6 +109,8 @@ pub(super) async fn run(
         dir: args.dir,
         template: app.dl_template.clone(),
         sources,
+        chat: args.chat,
+        topic: args.topic,
         include_exts: args.ext_filter.include,
         exclude_exts: args.ext_filter.exclude,
         mime_filters: args.mime,

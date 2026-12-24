@@ -15,6 +15,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `tdln schema` includes the JSON Schema of the `dl`, `up` and `fwd` results.
 - File name templates can format dates. For example, a template that starts with `{{ formatDate .MessageDate "%Y-%m" }}/` puts each month in its own folder.
 - File name templates have `.DialogTitle`, the name of the chat.
+- `dl --chat CHAT` downloads all media of a chat without exporting it first. Add `--topic ID` for one forum topic, or for the comments on a channel post.
 
 ### Changed
 

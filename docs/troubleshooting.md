@@ -88,7 +88,7 @@ Your filters excluded everything. Files with an unknown size are also excluded w
 The message is gone. If you copied the link by hand, check the message ID.
 
 **`bare peer … cannot be downloaded directly`**
-You named a chat, not a message. To download from a whole chat, [export its history first](guide.md#download-from-a-chats-history).
+You named a chat, not a message. To download a whole chat, use [`--chat`](guide.md#download-from-a-chats-history) instead of `--url`.
 
 **An album gives only one file**
 Add `--group`.

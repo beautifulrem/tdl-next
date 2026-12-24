@@ -9,7 +9,7 @@ use super::args::{ExtFilterArgs, TableOutputArgs};
 // Clap validates these relations but does not expose them through its reflection API.
 #[cfg(feature = "serve")]
 pub(crate) const PORT_REQUIRES: [&str; 1] = ["serve"];
-pub(crate) const UPLOAD_TOPIC_REQUIRES: [&str; 1] = ["chat"];
+pub(crate) const TOPIC_REQUIRES: [&str; 1] = ["chat"];
 pub(crate) const UPLOAD_PLAN_REQUIRES: [&str; 1] = ["dry_run"];
 
 #[derive(Debug, Args)]
@@ -33,6 +33,25 @@ pub struct DownloadArgs {
         value_hint = ValueHint::FilePath
     )]
     pub files: Vec<PathBuf>,
+
+    /// Download all media of this chat: username, ID, user:ID, or URL
+    #[arg(
+        short = 'c',
+        long = "chat",
+        allow_negative_numbers = true,
+        value_name = "CHAT",
+        conflicts_with_all = ["urls", "files"]
+    )]
+    pub chat: Option<String>,
+
+    /// Only this forum topic, or the comments on this channel post (requires --chat)
+    #[arg(
+        long = "topic",
+        requires_all = TOPIC_REQUIRES,
+        value_name = "ID",
+        value_parser = clap::value_parser!(i32).range(1..)
+    )]
+    pub topic: Option<i32>,
 
     /// Output directory for downloaded files
     #[arg(
@@ -109,6 +128,7 @@ pub struct DownloadArgs {
     #[arg(
         long = "serve",
         conflicts_with_all = [
+            "chat",
             "include",
             "exclude",
             "mime",
@@ -166,7 +186,7 @@ pub struct UploadArgs {
     /// Forum topic / reply thread ID (requires --chat)
     #[arg(
         long = "topic",
-        requires_all = UPLOAD_TOPIC_REQUIRES,
+        requires_all = TOPIC_REQUIRES,
         value_name = "ID",
         value_parser = clap::value_parser!(i32).range(0..)
     )]

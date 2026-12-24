@@ -29,7 +29,9 @@ use crate::takeout::TakeoutLease;
 use rewrite::{RewriteIndex, compute_dl_task_id, existing_post_rewrite};
 pub use serve::ServeSession;
 pub(crate) use serve::prepare_serve_session;
-use sources::{DialogSourceSpec, collect_message_sources, fetch_dialog_message_groups};
+use sources::{
+    DialogSourceSpec, collect_message_sources, fetch_dialog_message_groups, resolve_chat_source,
+};
 
 /// Headless options for `EngineHandle::submit_download`.
 #[derive(Debug, Clone)]
@@ -38,6 +40,10 @@ pub struct DownloadOptions {
     pub dir: PathBuf,
     pub template: String,
     pub sources: Vec<String>,
+    /// Download all media of this chat instead of `sources`.
+    pub chat: Option<String>,
+    /// Only a forum topic of `chat`, or the comments on a channel post.
+    pub topic: Option<i32>,
     pub include_exts: Vec<String>,
     pub exclude_exts: Vec<String>,
     pub mime_filters: Vec<String>,
@@ -62,6 +68,8 @@ impl Default for DownloadOptions {
             dir: PathBuf::from("downloads"),
             template: String::new(),
             sources: Vec::new(),
+            chat: None,
+            topic: None,
             include_exts: Vec::new(),
             exclude_exts: Vec::new(),
             mime_filters: Vec::new(),
@@ -133,9 +141,14 @@ pub(crate) async fn submit_download(
     preview: Option<&mut Vec<DownloadPreviewItem>>,
     summary: &mut DownloadSummary,
 ) -> Result<(), EngineError> {
-    if opts.sources.is_empty() {
+    if opts.sources.is_empty() == opts.chat.is_none() {
         return Err(EngineError::InvalidInput(
-            "no urls or files provided".to_string(),
+            "provide message links and export files, or one chat".to_string(),
+        ));
+    }
+    if opts.topic.is_some() && opts.chat.is_none() {
+        return Err(EngineError::InvalidInput(
+            "a topic needs a chat".to_string(),
         ));
     }
     let preflight = preview.is_some() || opts.expected_plan.is_some();
@@ -171,8 +184,16 @@ pub(crate) async fn submit_download(
             .map_err(|e| EngineError::Io(format!("output directory task panicked: {e}")))??;
     }
 
-    let (dialog_specs, failed) =
-        collect_message_sources(engine, &opts.sources, true, true, "downloaded", &cancel).await?;
+    let (dialog_specs, failed) = match &opts.chat {
+        Some(chat) => (
+            vec![resolve_chat_source(engine, chat, opts.topic, &cancel).await?],
+            Vec::new(),
+        ),
+        None => {
+            let verb = "downloaded directly; use --chat for the whole chat";
+            collect_message_sources(engine, &opts.sources, true, true, verb, &cancel).await?
+        }
+    };
     if dialog_specs.is_empty() {
         return Err(EngineError::InvalidInput(
             "you must specify at least one message".to_string(),

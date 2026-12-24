@@ -64,7 +64,7 @@ pub(crate) async fn prepare_serve_session(
         .acquire_transfer_locks(&engine.config().app.namespace, cancel)
         .await?;
     let (dialog_specs, _) =
-        collect_message_sources(engine, sources, false, true, "downloaded", cancel).await?;
+        collect_message_sources(engine, sources, false, true, "served directly", cancel).await?;
     if dialog_specs.is_empty() {
         return Err(EngineError::InvalidInput(
             "you must specify at least one message for serve".to_string(),
@@ -267,6 +267,7 @@ mod tests {
 
         let specs = vec![
             DialogSourceSpec {
+                history: None,
                 peer: PeerRefData {
                     kind: PeerIdKind::User,
                     id: 777,
@@ -275,6 +276,7 @@ mod tests {
                 items: vec![(10, false)],
             },
             DialogSourceSpec {
+                history: None,
                 peer: PeerRefData {
                     kind: PeerIdKind::Channel,
                     id: 777,

@@ -107,7 +107,7 @@ fn effects_by_flag(cmd: &Command) -> Value {
 
 fn requires(command: &str, arg: &str) -> &'static [&'static str] {
     match (command, arg) {
-        ("upload", "topic") => &cli::UPLOAD_TOPIC_REQUIRES,
+        ("download" | "upload", "topic") => &cli::TOPIC_REQUIRES,
         ("upload", "plan") => &cli::UPLOAD_PLAN_REQUIRES,
         #[cfg(feature = "serve")]
         ("download", "port") => &cli::PORT_REQUIRES,
