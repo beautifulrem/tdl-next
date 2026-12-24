@@ -4,53 +4,52 @@
 
 > 本文译自英文版，如有出入以[英文版](../installation.md)为准。
 
-**tdl-next** 以单个自包含二进制 **`tdln`** 发布，SQLite 和 `rustls` 已编译在内，不需要外部数据库或 OpenSSL 运行时。二进制名、数据目录（`~/.tdl-next`）和环境变量（`TDLN_*`）都与旧版 Go `tdl` 不同，因此两者可以互不干扰地并存安装。
+`tdln` 是一个独立的程序，不依赖其他软件。它支持 macOS、Windows，以及使用 glibc 2.28 或更新版本的 Linux，也不会影响已经安装的 Go 版 `tdl`。
 
-- [安装脚本（macOS、Linux、Windows）](#安装脚本)
-- [npm, pnpm, bun](#npm-pnpm-bun)
-- [Cargo](#cargo)
-- [Docker](#docker)
-- [预编译压缩包与校验](#预编译压缩包与校验)
-- [Shell 补全](#shell-补全)
-- [更新](#更新)
+| 方式 | 适合 |
+|---|---|
+| [安装脚本](#安装脚本) | 大多数人。不需要 Node.js 或 Rust。 |
+| [npm、pnpm 或 Bun](#npmpnpm-或-bun) | 已经有 Node.js 的电脑。 |
+| [Cargo](#cargo) | 从源码编译。 |
+| [Docker](#docker) | 服务器和 NAS。 |
+| [发布压缩包](#发布压缩包) | 手动安装，或核对构建来源。 |
+
+安装后可以配置 [Shell 补全](#shell-补全)，或继续阅读[快速上手](quickstart.md)。
 
 ## 安装脚本
 
-两个安装脚本都会在解压前用 `tdln_checksums.txt` 核对压缩包的 SHA-256 摘要，且无需 root 或管理员权限。
+脚本下载最新的稳定版并核对 SHA-256 校验和，不需要 root 或管理员权限。
 
-`tdln` 从 `v0.1.1` 开始发布。当前安装脚本和 `tdln update` 不支持 [v0.1.0](https://github.com/beautifulrem/tdl-next/releases/tag/v0.1.0)、[rc.1](https://github.com/beautifulrem/tdl-next/releases/tag/v0.1.0-rc.1) 和 [rc.2](https://github.com/beautifulrem/tdl-next/releases/tag/v0.1.0-rc.2)。这三个版本提供的程序名为 `tdl`，默认使用 `~/.tdl`。如需单独使用，请下载对应的 `tdl_*` 压缩包，根据 `tdl_checksums.txt` 校验后解压到独立目录。运行前将 `TDL_DATA_DIR` 设为专用的数据目录。
-
-两个安装脚本只给压缩包和校验文件的下载地址加镜像前缀。查询版本时会单独访问 GitHub API。如果无法访问该 API，可用 `--version` 或 `-Version` 指定版本以跳过查询，或将 `TDLN_API_BASE_URL` 设为兼容的 API 地址。
-
-### macOS 与 Linux
+### macOS 和 Linux
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/beautifulrem/tdl-next/main/scripts/install.sh | sh
 ```
 
-在 `sh -s --` 后传入参数，可以固定版本或指定安装目录：
+要指定版本或目录，在 `sh -s --` 后面加选项：
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/beautifulrem/tdl-next/main/scripts/install.sh | sh -s -- \
-  --version v0.2.4 \
-  --dir "$HOME/.local/bin"
+  --version v0.2.4 --dir "$HOME/.local/bin"
 ```
 
-| 选项 / 变量 | 说明 |
-|---|---|
-| `--version <TAG>` | 安装指定的发布标签（默认为最新稳定版）。 |
-| `--dir <PATH>` / `TDLN_INSTALL_DIR` | 目标目录（`/usr/local/bin` 可写时用它，否则用 `$XDG_BIN_HOME` 或 `$HOME/.local/bin`）。 |
-| `--proxy [URL]` / `TDLN_GITHUB_PROXY` | 给压缩包和校验文件的下载地址加镜像前缀。单独传入 `--proxy` 时使用 `https://mirror.ghproxy.com/`。 |
-| `TDLN_DOWNLOAD_BASE_URL` | 覆盖 GitHub 下载基础 URL（默认 `https://github.com`）。 |
-| `TDLN_API_BASE_URL` | 覆盖 GitHub API 基础 URL（默认 `https://api.github.com`）。 |
+| 选项 | 变量 | 说明 |
+|---|---|---|
+| `--version <TAG>` | | 要安装的版本，`nightly` 表示 `main` 分支的最新构建。 |
+| `--dir <PATH>` | `TDLN_INSTALL_DIR` | 目标目录。默认是 `/usr/local/bin`，没有写入权限时使用 `$XDG_BIN_HOME` 或 `~/.local/bin`。 |
+| `--proxy [URL]` | `TDLN_GITHUB_PROXY` | 通过 GitHub 镜像下载。不写 URL 时使用 `https://mirror.ghproxy.com/`。 |
+| | `TDLN_DOWNLOAD_BASE_URL` | 下载服务器，默认 `https://github.com`。 |
+| | `TDLN_API_BASE_URL` | GitHub API 服务器，默认 `https://api.github.com`。 |
 
-### Windows（PowerShell 5.1+）
+### Windows
+
+在 PowerShell 5.1 或更新版本中执行：
 
 ```powershell
 irm https://raw.githubusercontent.com/beautifulrem/tdl-next/main/scripts/install.ps1 | iex
 ```
 
-需要传参时：
+脚本会把 `tdln` 加入 `PATH`，所以之后要打开一个新的终端。传入参数的方法：
 
 ```powershell
 $script = irm https://raw.githubusercontent.com/beautifulrem/tdl-next/main/scripts/install.ps1
@@ -59,50 +58,56 @@ $script = irm https://raw.githubusercontent.com/beautifulrem/tdl-next/main/scrip
 
 | 参数 | 说明 |
 |---|---|
-| `-Version <TAG>` | 安装指定的发布标签。 |
-| `-InstallDir <PATH>` | 安装目录（默认 `%LOCALAPPDATA%\Programs\tdln`，以管理员身份运行时为 `%ProgramFiles%\tdln`）。 |
-| `-Proxy $true` | 使用 `TDLN_GITHUB_PROXY`，未设置时回退到 `https://mirror.ghproxy.com/`。 |
-| `-ProxyUrl <URL>` | 给压缩包和校验文件的下载地址加上 `<URL>` 前缀，优先于 `TDLN_GITHUB_PROXY`。 |
+| `-Version <TAG>` | 要安装的版本，`nightly` 表示 `main` 分支的最新构建。 |
+| `-InstallDir <PATH>` | 目标目录。默认是 `%LOCALAPPDATA%\Programs\tdln`，在管理员终端中是 `%ProgramFiles%\tdln`。 |
+| `-Proxy $true` | 通过 `TDLN_GITHUB_PROXY` 中的镜像或 `https://mirror.ghproxy.com/` 下载。 |
+| `-ProxyUrl <URL>` | 通过指定的镜像下载。 |
 
-脚本会把安装目录加入用户 `PATH`（安装到 `%ProgramFiles%\tdln` 时加入系统 `PATH`），安装完成后请新开一个终端会话。
+### 访问 GitHub 有困难时
 
-## npm, pnpm, bun
+镜像选项只用于下载文件，脚本仍然会向 GitHub API 查询最新版本。如果这一步也失败，用 `--version` 或 `-Version` 指定版本，脚本就不再查询。
 
-使用 Node.js 运行 npm 启动器时需要 22 或更高版本。独立安装的 `tdln` 二进制文件无需 Node.js。
+### 旧版本
 
-`tdl-next` 通过 `optionalDependencies` 只解析出一个与平台匹配的预编译原生二进制，并提供 `tdln` 和 `tdl-next` 两个命令（不会覆盖 `tdl`）：
+脚本和 `tdln update` 可以安装 `v0.1.1` 及以后的版本。更早的 [v0.1.0](https://github.com/beautifulrem/tdl-next/releases/tag/v0.1.0) 及其候选版 [rc.1](https://github.com/beautifulrem/tdl-next/releases/tag/v0.1.0-rc.1)、[rc.2](https://github.com/beautifulrem/tdl-next/releases/tag/v0.1.0-rc.2) 安装的程序叫 `tdl`，和 Go 版一样使用 `~/.tdl`。如果确实需要，请把压缩包解压到单独的文件夹，并把 `TDL_DATA_DIR` 设为专用的目录。
 
-| 平台 | 包 |
-|---|---|
-| macOS（Apple Silicon） | `tdl-next-darwin-arm64` |
-| macOS（Intel） | `tdl-next-darwin-x64` |
-| Linux x86-64（glibc >= 2.28） | `tdl-next-linux-x64-gnu` |
-| Linux arm64（glibc >= 2.28） | `tdl-next-linux-arm64-gnu` |
-| Windows x86-64 | `tdl-next-windows-x64` |
+## npm、pnpm 或 Bun
+
+需要 Node.js 22 或更新版本。
 
 ```sh
-# 全局安装（仅稳定版；预发布版见 GitHub Releases / GHCR :edge）
 npm install -g tdl-next
-
-# 或者不全局安装，临时运行
-npx tdl-next version
-pnpm dlx tdl-next doctor
-bunx tdl-next tui
 ```
 
-如果想让 npm 启动器调用你本地自定义的 `tdln` 二进制，设置 `TDLN_BINARY_PATH` 即可。
+不安装，直接试用：
 
-想试用 `main` 分支自动构建的最新预发布版，可以给 `install.sh` 传 `--version nightly`（或给 `install.ps1` 传 `-Version "nightly"`）。
+```sh
+npx tdl-next version
+pnpm dlx tdl-next version
+bunx tdl-next version
+```
+
+安装后有 `tdln` 和 `tdl-next` 两个命令，作用相同。包里是适合你系统的现成程序，不需要编译：
+
+| 系统 | 包 |
+|---|---|
+| macOS（Apple 芯片） | `tdl-next-darwin-arm64` |
+| macOS（Intel） | `tdl-next-darwin-x64` |
+| Linux x86-64 | `tdl-next-linux-x64-gnu` |
+| Linux arm64 | `tdl-next-linux-arm64-gnu` |
+| Windows x86-64 | `tdl-next-windows-x64` |
+
+npm 上只有稳定版。
 
 ## Cargo
 
-需要 Rust 1.96 或更新版本：
+需要 Rust 1.96 或更新版本。
 
 ```sh
 cargo install --git https://github.com/beautifulrem/tdl-next.git tdl-cli --locked
 ```
 
-这会安装 `~/.cargo/bin/tdln`。从本地检出的源码构建：
+或者在本地编译：
 
 ```sh
 git clone https://github.com/beautifulrem/tdl-next.git
@@ -111,97 +116,121 @@ cargo build --release --locked --bin tdln
 ./target/release/tdln version
 ```
 
-`tdl-cli` 默认启用 `default = ["tui", "serve"]`。传入 `--no-default-features`（可再加 `--features tui` 或 `--features serve`）可以去掉 `tdl-tui`、`tdl-serve` 和 `ratatui`，适合最小化的无界面部署。
+加上 `--no-default-features` 可以减小程序体积，去掉全屏界面和 `dl --serve`。用 `--features tui` 或 `--features serve` 可以保留其中一个。
 
 ## Docker
 
-多架构镜像（`linux/amd64`、`linux/arm64`）发布在 `ghcr.io/beautifulrem/tdl-next`（标签有 `:latest`、`:vX.Y.Z`，以及对应 `main` 自动预发布的 `:edge`）。容器以非 root 用户 UID `10001`（`tdln`）运行，并设置了 `TDLN_DATA_DIR=/data` 和 `TDLN_DISABLE_KEYRING=1`。传入 `TDLN_VAULT_PASSPHRASE` 后，`/data/vault.enc` 会用 Argon2id 派生的密钥加密保护。
+`ghcr.io/beautifulrem/tdl-next` 提供 `linux/amd64` 和 `linux/arm64` 镜像：
 
-使用标准 Linux 绑定挂载时，请预先创建目录并用宿主用户的 UID 和 GID 运行容器。使用独立于宿主安装的数据目录。若使用口令，请在宿主环境导出 `TDLN_VAULT_PASSPHRASE`，每次运行都使用同一口令。
+| 标签 | 内容 |
+|---|---|
+| `latest` | 最新的稳定版。 |
+| `vX.Y.Z` | 指定的版本。 |
+| `edge` | `main` 分支的最新构建。 |
+
+账号保存在 `/data`。把一个文件夹挂载到那里，再挂载一个文件夹存放下载内容：
 
 ```sh
 mkdir -p "$HOME/.tdl-next-docker" "$PWD/downloads"
-docker run --rm -it --user "$(id -u):$(id -g)" \
-  -e HOME=/data -e TDLN_VAULT_PASSPHRASE \
+
+# 登录
+docker run --rm -it --user "$(id -u):$(id -g)" -e HOME=/data \
   -v "$HOME/.tdl-next-docker:/data" \
   ghcr.io/beautifulrem/tdl-next:latest login -T qr
 
-docker run --rm -it --user "$(id -u):$(id -g)" \
-  -e HOME=/data -e TDLN_VAULT_PASSPHRASE \
+# 下载
+docker run --rm -it --user "$(id -u):$(id -g)" -e HOME=/data \
   -v "$HOME/.tdl-next-docker:/data" \
   -v "$PWD/downloads:/downloads" \
   ghcr.io/beautifulrem/tdl-next:latest dl -u https://t.me/telegram/458 -d /downloads
 ```
 
-## 预编译压缩包与校验
+`--user` 让文件属于你自己。不加时，容器以用户 `10001` 运行。
 
-每个 [GitHub Release](https://github.com/beautifulrem/tdl-next/releases) 都包含：
+容器里没有系统钥匙串，所以凭据保存在加密文件 `/data/vault.enc` 中。要用口令保护它，请在登录前先在终端中设置 `TDLN_VAULT_PASSPHRASE`，并在每条 `docker run` 命令中加上 `-e TDLN_VAULT_PASSPHRASE`，包括第一条。[之后不能再添加](guide.md#保护加密文件)。不要让容器外运行的 `tdln` 使用同一个文件夹。
 
-| 文件 | 目标平台 |
+## 发布压缩包
+
+每个[版本](https://github.com/beautifulrem/tdl-next/releases)都有这些文件：
+
+| 文件 | 系统 |
 |---|---|
-| `tdln_MacOS_arm64.tar.gz` | `aarch64-apple-darwin` |
-| `tdln_MacOS_64bit.tar.gz` | `x86_64-apple-darwin` |
-| `tdln_Linux_64bit.tar.gz` | `x86_64-unknown-linux-gnu`（glibc >= 2.28） |
-| `tdln_Linux_arm64.tar.gz` | `aarch64-unknown-linux-gnu`（glibc >= 2.28） |
-| `tdln_Windows_64bit.zip` | `x86_64-pc-windows-msvc` |
-| `tdln_checksums.txt` | 所有发布压缩包的 SHA-256 摘要 |
+| `tdln_MacOS_arm64.tar.gz` | macOS（Apple 芯片） |
+| `tdln_MacOS_64bit.tar.gz` | macOS（Intel） |
+| `tdln_Linux_64bit.tar.gz` | Linux x86-64 |
+| `tdln_Linux_arm64.tar.gz` | Linux arm64 |
+| `tdln_Windows_64bit.zip` | Windows x86-64 |
+| `tdln_checksums.txt` | SHA-256 校验和 |
 
-解压前先核对 SHA-256 摘要和 GitHub SLSA 构建来源证明：
+核对压缩包，解压，再把 `tdln` 移动到 `PATH` 中的某个目录：
 
 ```sh
-# Linux / macOS 校验和检查
+# 校验和：先是 Linux，后是 macOS
 sha256sum -c tdln_checksums.txt --ignore-missing
 shasum -a 256 -c tdln_checksums.txt --ignore-missing
 
-# 用 GitHub CLI 验证来源证明
+# 用 GitHub CLI 核对构建来源
 gh attestation verify tdln_MacOS_arm64.tar.gz --repo beautifulrem/tdl-next
 ```
 
 ## Shell 补全
 
-`tdln completion <SHELL>` 生成只作用于 `tdln` 的补全脚本（`_tdln`），不会与 `_tdl` 冲突：
-
 ```sh
+# Bash
+mkdir -p ~/.local/share/bash-completion/completions
 tdln completion bash > ~/.local/share/bash-completion/completions/tdln
+
+# Zsh
 tdln completion zsh > "${fpath[1]}/_tdln"
+
+# Fish
 tdln completion fish > ~/.config/fish/completions/tdln.fish
+
+# Elvish
 tdln completion elvish > ~/.config/elvish/lib/tdln.elv
 ```
 
 ```powershell
+# PowerShell
 tdln completion powershell >> $PROFILE
 ```
 
-## AI 编码代理技能
+然后打开一个新的终端。
 
-为 Claude Code、Codex、Cursor、Pi 等兼容 [Agent Skills](https://agentskills.io) 规范的编码代理安装技能（`skills/tdl-next/SKILL.md`）：
+## AI 代理技能
+
+代码库中有一份 [Agent Skill](https://agentskills.io)，教 Claude Code、Codex、Cursor、Pi 等助手使用 `tdln`：
 
 ```sh
 npx skills add beautifulrem/tdl-next
 ```
 
-若在项目本地作为 npm 依赖安装了 `tdl-next`（`npm install tdl-next`），也可通过 `npx skills sync` 同步内置技能（全局安装请使用 `npx skills add beautifulrem/tdl-next`）。
+如果 `tdl-next` 是你的 npm 项目的依赖，`npx skills sync` 会找到包中的技能。
 
 ## 更新
 
-对于独立下载或通过脚本安装的二进制，`tdln update`（别名 `upgrade`）会核对 `tdln_checksums.txt`，再原子地原地替换二进制：
+如果用安装脚本或发布压缩包安装，`tdln` 可以自己更新：
 
 ```sh
-tdln update --dry-run                 # 只检查可用版本，不改动磁盘
-tdln update                           # 确认后更新到最新稳定版
-tdln update --yes                     # 非交互方式直接更新
-tdln update --version v0.2.4 --force  # 固定或重新安装指定标签
+tdln update --dry-run   # 只查看有没有新版本
+tdln update             # 安装新版本
 ```
 
-其他安装方式通过安装它的工具更新。对这些工具管理的二进制，`tdln update` 只打印对应命令而不替换（加 `--force` 仍会替换）：
+其他情况下，用当初的安装工具更新。`tdln update` 会显示对应的命令：
 
 | 安装方式 | 更新命令 |
 |---|---|
 | npm | `npm install -g tdl-next@X.Y.Z` |
-| pnpm / Bun / Yarn | `pnpm add -g tdl-next@X.Y.Z` / `bun add -g tdl-next@X.Y.Z` / `yarn global add tdl-next@X.Y.Z` |
+| pnpm | `pnpm add -g tdl-next@X.Y.Z` |
+| Bun | `bun add -g tdl-next@X.Y.Z` |
+| Yarn | `yarn global add tdl-next@X.Y.Z` |
 | Cargo | `cargo install --locked --git https://github.com/beautifulrem/tdl-next.git --tag vX.Y.Z tdl-cli` |
 | Docker | `docker pull ghcr.io/beautifulrem/tdl-next:latest` |
 
-将 `X.Y.Z` 替换为 `tdln update` 提示的版本号。显式指定 `--version` 时，Docker 使用对应的 `:vX.Y.Z` 镜像标签。Homebrew 用户需要指定版本或 npm 用户需要预发布版时，请使用对应的发布归档。
+有新版本时，`tdln` 也会主动提醒，每天最多一次。具体规则和关闭方法见[新版本提醒](cli.md#新版本提醒)。
 
-在终端中，tdln 还会在命令结束后和 TUI 里提示更新的稳定版，每天最多一次，并给出上表中对应的命令（发布归档安装的会直接询问是否立即更新）。详见[新版本提示](cli.md#新版本提示)；`tdln update --notify off` 或 `TDLN_NO_UPDATE_CHECK=1` 可关闭提示。
+## 卸载
+
+1. 先退出登录：执行 `tdln account ls`，再对每个账号执行 `tdln logout <NAMESPACE>`。这会结束 Telegram 会话，并清除系统钥匙串中的内容。如果账号是从 Telegram Desktop 导入的，Desktop 也会退出登录。
+2. 用当初的安装工具卸载，或直接删除 `tdln` 文件。
+3. 删除[数据目录](guide.md#tdln-的数据存放位置)。

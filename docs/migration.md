@@ -2,70 +2,78 @@
 
 **English** · [简体中文](zh/migration.md)
 
-**tdl-next** (`tdln`) is designed for zero-collision coexistence with [`iyear/tdl`](https://github.com/iyear/tdl) (archived at commit `77cb441be6` on the [`Go`](https://github.com/beautifulrem/tdl-next/tree/Go) branch). You can install and run both tools on the same machine without touching each other's binaries, sessions, environment variables, or shell completions.
+`tdln` is a rewrite of [`iyear/tdl`](https://github.com/iyear/tdl) in Rust. This page shows what changed. The Go code is archived on the [`Go`](https://github.com/beautifulrem/tdl-next/tree/Go) branch.
 
-## Side-by-side isolation & account onboarding
+You can keep both programs installed. They share no files, settings, or commands:
 
-| Resource | Legacy Go `tdl` | `tdl-next` (`tdln`) |
+| | Go `tdl` | `tdln` |
 |---|---|---|
-| Binary / npm bin / completions | `tdl`, `_tdl` | `tdln` (npm: `tdln` & `tdl-next`), `_tdln` |
-| State directory & secrets | `~/.tdl` (plaintext `bbolt` / JSON KV) | `~/.tdl-next` (`tdln.sqlite` WAL + OS keychain or `0600` `vault.enc`) |
-| Environment prefix | `TDL_*` | `TDLN_*` (`TDLN_NS`, `TDLN_DATA_DIR`, `TDLN_PROXY`, etc.) |
-| Exports & backups | `tdl-export.json`, `.backup.tdl` | `tdln-export.json`, `tdln-users.json`, `.backup.tdln` / `.backup.tdln.enc` |
+| Command | `tdl` | `tdln` |
+| Data directory | `~/.tdl` | `~/.tdl-next` |
+| Environment variables | `TDL_*` | `TDLN_*` |
+| Export file | `tdl-export.json` | `tdln-export.json` |
+| Backup file | `.backup.tdl` | `.backup.tdln`, `.backup.tdln.enc` |
 
-`tdln` does not include legacy `bbolt`/`file_kv` importers or `tdl migrate`. Onboard accounts directly and use native encrypted snapshots for portability:
+## Move your accounts
+
+`tdln` cannot read the accounts or backups of Go `tdl`, and there is no `migrate` command. Sign in again:
 
 ```sh
-tdln login -T desktop   # or: tdln login -T qr / tdln login -T code
-tdln backup --encrypt -d accounts.backup.tdln.enc
-tdln recover -f accounts.backup.tdln.enc
+tdln login              # import from Telegram Desktop
+tdln login -T qr        # or scan a QR code
+tdln login -T code      # or use a phone number
 ```
 
-Enter the same passphrase at both prompts. For unattended migration, export `TDLN_BACKUP_PASSPHRASE` in the environment of both commands.
+If you used several namespaces, repeat this with `-n <NAMESPACE>`.
 
-On headless Linux servers or containers without a D-Bus keyring, set `TDLN_DISABLE_KEYRING=1` and `TDLN_VAULT_PASSPHRASE` to protect `~/.tdl-next/vault.enc` with Argon2id.
+Unfinished downloads of Go `tdl` cannot be continued. Finished files are fine: with the same folder and template, `--skip-same` skips them.
 
-## CLI & scripting differences
+## Update your commands
 
-| Area | Legacy Go `tdl` | `tdln` |
-|---|---|---|
-| Storage flag | `--storage` JSON / `bbolt` / `file` | `--storage sqlite` (`TDLN_STORAGE`); the database lives in the data directory, chosen with `TDLN_DATA_DIR` (a `path=` in the spec is ignored with a warning) |
-| Chunk & pool bounds | `-s` up to `1048576`; `--pool 0` unlimited | `-s` max `524288` (512 KiB, [ADR 0001](adr/0001-protocol-backend.md)); `--pool` `1..=64` |
-| Download filters | `dl -i/--include` or `-e/--exclude` (filename extensions); `-f` reads exports | Same flags, plus `--mime`, `--min-size`, `--max-size` |
-| Chat filters | `chat ls` and `chat export` accept `-f/--filter <EXPR>` | No expression evaluator. Use export ranges and download filters, or filter the exported JSON externally. |
-| Upload & forward routing | `up --to <EXPR>`, `fwd --to/--edit <EXPR>` | `up -c/--chat <PEER> [--topic <ID>] [--caption <HTML>]`; `fwd --to <PEER> [--topic <ID>] [--edit <HTML>]` |
-| Filename `--template` | Go `text/template` + `tplfunc` pipes | Safe placeholders (`.DialogID`, `.MessageID`, `.MessageDate`, `.FileName`, `.FileCaption`, `.FileSize`, `.DownloadDate`) + single helper (`filenamify`/`lower`/`upper`) |
-| `dl --serve` HTTP server | Unauthenticated, served arbitrary IDs | Loopback `127.0.0.1`, requires `Authorization: Bearer <token>`, serves allowlisted `/<dialog_id>/<message_id>` only |
-| Extensions | Unsigned binaries with `/tmp` session args | Execution/`install`/`upgrade` blocked; `tdln ext ls` and `tdln ext remove` kept for cleanup (use `--json`/`--jsonl` or `tdln tui` instead) |
-| Saved Messages & `--skip-same` | Looked up `me` as username; checked pre-rewrite ext | `-c me`/`self` and `--to me` resolve directly to Saved Messages; `--skip-same` checks post-`--rewrite-ext` filename |
+Most commands and options have the same names. These are different:
 
-### Downloading selected media
+| Go `tdl` | `tdln` |
+|---|---|
+| `dl` replaces existing files | `dl` keeps them and reports an error. Add `--skip-same` or `--overwrite`. |
+| `up --to <EXPR>` | `up --chat <CHAT>`, with `--topic <ID>` for forum topics. |
+| `up --caption <EXPR>` | `up --caption <TEXT>`, in [Telegram HTML](filtering-and-templates.md#captions-and-telegram-html). There is no default caption. Go `tdl` added the file name and MIME type. |
+| `forward --to <EXPR>`, `--edit <EXPR>` | `fwd --to <CHAT>`, `--edit <TEXT>`: plain values, not expressions. |
+| `chat ls -f <EXPR>`, `chat export -f <EXPR>` | No expressions. Use the [download filters](filtering-and-templates.md#filter-downloads), or [edit the list with `jq`](filtering-and-templates.md#filter-an-exported-list-with-jq). |
+| `--template` with Go functions and pipes | The same [fields](filtering-and-templates.md#fields), with one function each: `filenamify`, `lower`, or `upper`. |
+| `--storage type=…,path=…` | SQLite only. Choose the folder with `TDLN_DATA_DIR`. |
+| `-s` up to `1048576` | At most `524288`. |
+| `--pool 0` for no limit | `1` to `64`. |
+| `migrate` | No replacement. |
 
-For example, export recent messages from Saved Messages, then download only MP4 files of at least 1 MiB:
+### Example: replace a filter expression
+
+To get the MP4 files of at least 1 MiB from the last 100 messages in Saved Messages:
 
 ```sh
 tdln chat export -c me -T last -i 100 -o recent.json
-tdln dl -f recent.json --include mp4 --min-size 1048576 -d ./media --continue --skip-same --jsonl
+tdln dl -f recent.json --include mp4 --min-size 1048576 --skip-same
 ```
 
-Here `-i` is a count for `chat export -T last`, not an extension. The filters apply at download time and do not reproduce arbitrary Go expressions over chats or messages. After an interruption, rerun just the second command with the same export and destination. `--continue` resumes partial files. `--skip-same` skips existing files by name and size, not by content hash; omit it if you need to review name collisions.
+If the download stops, run only the second command again.
 
-### Updating `dl --serve` clients
+## Update players and scripts that use `dl --serve`
 
-`tdln dl --serve` binds `127.0.0.1` only, prints a 256-bit `Authorization: Bearer <TOKEN>` on startup (persisted per namespace in `SecretStore`), and serves only the messages passed via `-u` or `-f`:
+The server now listens only on `127.0.0.1`, serves only the messages you name, and requires a token. Add the header that `tdln` prints at the start to every request:
 
 ```sh
-# Start the server (--json emits {"url", "token", "allowlist_count"} on stdout)
-tdln dl -u https://t.me/telegram/459 --serve --port 8080 --json
-
-# Pass the Bearer header from curl, mpv, or ffmpeg
 curl -H "Authorization: Bearer <TOKEN>" http://127.0.0.1:8080/
-mpv --http-header-fields="Authorization: Bearer <TOKEN>" "http://127.0.0.1:8080/<DIALOG_ID>/459"
 ```
 
-## Notable Go `tdl` bugs fixed
+See [Stream to a media player](guide.md#stream-to-a-media-player).
 
-- **No 200 ms small-file sleep or `Takeout` deadlock:** Dedicated per-DC `media_only` connection lanes run without holding locks across RPCs (~16× faster on 50 × 64 KiB batches).
-- **Strict TLS & link parsing:** HTTPS proxies always verify certificates (`InsecureSkipVerify` removed), Linux Snap `tdata` paths expand `<home>/snap/telegram-desktop/*/`, topics omit invalid `thread=0` headers when unset, and `t.me/c/<id>/<msg>?comment=<cid>` links parse private channel IDs accurately.
+## Extensions
 
-See [CLI reference](cli.md), [Filtering and templates](filtering-and-templates.md), and [Security design](security.md) for details.
+`tdln` does not run extensions. In Go `tdl`, an extension was an unsigned program that received your session. For your own tools, use the [JSON output](automation.md) of `tdln`.
+
+## What works better
+
+- Small files are much faster, because there is no fixed pause after each one. See the [benchmarks](benchmarks.md).
+- `me` and `self` work as names for Saved Messages.
+- `--skip-same` also finds files whose extension `--rewrite-ext` changed.
+- HTTPS proxies must have a valid certificate.
+- Telegram Desktop from Snap is found on Linux.

@@ -4,70 +4,78 @@
 
 > 本文译自英文版，如有出入以[英文版](../migration.md)为准。
 
-**tdl-next**（`tdln`）在设计上与 [`iyear/tdl`](https://github.com/iyear/tdl) 零冲突共存（后者已存档于 [`Go`](https://github.com/beautifulrem/tdl-next/tree/Go) 分支的 `77cb441be6` 提交）。两个工具可以装在同一台机器上运行，二进制、会话、环境变量和 Shell 补全互不影响。
+`tdln` 是用 Rust 重写的 [`iyear/tdl`](https://github.com/iyear/tdl)。本文说明有哪些变化。Go 代码存档在 [`Go`](https://github.com/beautifulrem/tdl-next/tree/Go) 分支。
 
-## 并存隔离与账号接入
+两个程序可以同时安装，它们的文件、设置和命令完全分开：
 
-| 资源 | 旧版 Go `tdl` | `tdl-next`（`tdln`） |
+| | Go 版 `tdl` | `tdln` |
 |---|---|---|
-| 二进制 / npm 命令 / 补全 | `tdl`、`_tdl` | `tdln`（npm：`tdln` 和 `tdl-next`）、`_tdln` |
-| 状态目录与密钥 | `~/.tdl`（明文 `bbolt` / JSON KV） | `~/.tdl-next`（`tdln.sqlite` WAL + 系统钥匙串或权限为 `0600` 的 `vault.enc`） |
-| 环境变量前缀 | `TDL_*` | `TDLN_*`（`TDLN_NS`、`TDLN_DATA_DIR`、`TDLN_PROXY` 等） |
-| 导出与备份 | `tdl-export.json`、`.backup.tdl` | `tdln-export.json`、`tdln-users.json`、`.backup.tdln` / `.backup.tdln.enc` |
+| 命令 | `tdl` | `tdln` |
+| 数据目录 | `~/.tdl` | `~/.tdl-next` |
+| 环境变量 | `TDL_*` | `TDLN_*` |
+| 导出文件 | `tdl-export.json` | `tdln-export.json` |
+| 备份文件 | `.backup.tdl` | `.backup.tdln`、`.backup.tdln.enc` |
 
-`tdln` 不提供旧版 `bbolt`/`file_kv` 导入器，也没有 `tdl migrate`。请直接接入账号，并用原生的加密快照在机器间迁移：
+## 迁移账号
+
+`tdln` 不能读取 Go 版 `tdl` 的账号和备份，也没有 `migrate` 命令。请重新登录：
 
 ```sh
-tdln login -T desktop   # 或：tdln login -T qr / tdln login -T code
-tdln backup --encrypt -d accounts.backup.tdln.enc
-tdln recover -f accounts.backup.tdln.enc
+tdln login              # 从 Telegram Desktop 导入
+tdln login -T qr        # 或扫描二维码
+tdln login -T code      # 或使用手机号
 ```
 
-备份和恢复时按提示输入同一口令。无人值守迁移时，请在这两个命令的运行环境中导出 `TDLN_BACKUP_PASSPHRASE`。
+如果以前使用多个命名空间，请加上 `-n <NAMESPACE>` 分别登录。
 
-在没有 D-Bus 密钥环的无界面 Linux 服务器或容器中，设置 `TDLN_DISABLE_KEYRING=1` 和 `TDLN_VAULT_PASSPHRASE`，即可用 Argon2id 保护 `~/.tdl-next/vault.enc`。
+Go 版 `tdl` 未完成的下载无法继续。已完成的文件不受影响：文件夹和模板相同时，`--skip-same` 会跳过它们。
 
-## CLI 与脚本差异
+## 修改命令
 
-| 方面 | 旧版 Go `tdl` | `tdln` |
-|---|---|---|
-| 存储参数 | `--storage` JSON / `bbolt` / `file` | `--storage sqlite`（`TDLN_STORAGE`）；数据库位于数据目录，用 `TDLN_DATA_DIR` 指定（规格中的 `path=` 会被忽略并给出警告） |
-| 分块与连接池上限 | `-s` 最大 `1048576`；`--pool 0` 表示不限 | `-s` 最大 `524288`（512 KiB，[ADR 0001](adr/0001-protocol-backend.md)）；`--pool` 取值 `1..=64` |
-| 下载过滤 | `dl -i/--include` 或 `-e/--exclude` 按文件扩展名筛选；`-f` 读取导出文件 | 保留这些参数，另支持 `--mime`、`--min-size`、`--max-size` |
-| 聊天过滤 | `chat ls` 和 `chat export` 接受 `-f/--filter <EXPR>` | 不执行表达式。可限定导出范围、按媒体条件下载，或在外部筛选导出的 JSON。 |
-| 上传与转发目标 | `up --to <EXPR>`，`fwd --to/--edit <EXPR>` | `up -c/--chat <PEER> [--topic <ID>] [--caption <HTML>]`；`fwd --to <PEER> [--topic <ID>] [--edit <HTML>]` |
-| 文件名 `--template` | Go `text/template` + `tplfunc` 管道 | 安全占位符（`.DialogID`、`.MessageID`、`.MessageDate`、`.FileName`、`.FileCaption`、`.FileSize`、`.DownloadDate`）+ 单个辅助函数（`filenamify`/`lower`/`upper`） |
-| `dl --serve` HTTP 服务 | 无认证，可访问任意 ID | 仅监听回环地址 `127.0.0.1`，要求 `Authorization: Bearer <token>`，只提供白名单内的 `/<dialog_id>/<message_id>` |
-| 扩展 | 未签名的二进制，通过 `/tmp` 传递会话参数 | 禁止执行/`install`/`upgrade`；保留 `tdln ext ls` 和 `tdln ext remove` 用于清理（请改用 `--json`/`--jsonl` 或 `tdln tui`） |
-| 收藏夹（Saved Messages）与 `--skip-same` | 把 `me` 当用户名查找；检查改写前的扩展名 | `-c me`/`self` 和 `--to me` 直接解析为收藏夹；`--skip-same` 检查 `--rewrite-ext` 改写后的文件名 |
+大多数命令和选项的名称相同，不同之处如下：
 
-### 按条件下载媒体
+| Go 版 `tdl` | `tdln` |
+|---|---|
+| `dl` 会替换已有的文件 | `dl` 保留已有的文件并报错。请加上 `--skip-same` 或 `--overwrite`。 |
+| `up --to <EXPR>` | `up --chat <CHAT>`，论坛话题用 `--topic <ID>`。 |
+| `up --caption <EXPR>` | `up --caption <TEXT>`，使用 [Telegram HTML](filtering-and-templates.md#说明文字与-telegram-html)。没有默认的说明文字，而 Go 版 `tdl` 会加上文件名和 MIME 类型。 |
+| `forward --to <EXPR>`、`--edit <EXPR>` | `fwd --to <CHAT>`、`--edit <TEXT>`：普通的值，不是表达式。 |
+| `chat ls -f <EXPR>`、`chat export -f <EXPR>` | 没有表达式。使用[下载过滤](filtering-and-templates.md#过滤下载)，或[用 `jq` 编辑列表](filtering-and-templates.md#用-jq-过滤导出的列表)。 |
+| `--template` 使用 Go 函数和管道 | [字段](filtering-and-templates.md#字段)相同，每个字段最多用一个函数：`filenamify`、`lower` 或 `upper`。 |
+| `--storage type=…,path=…` | 只支持 SQLite。用 `TDLN_DATA_DIR` 选择文件夹。 |
+| `-s` 最大 `1048576` | 最大 `524288`。 |
+| `--pool 0` 表示不限 | `1` 到 `64`。 |
+| `migrate` | 没有对应的命令。 |
 
-例如，从收藏夹导出最近的消息，再只下载不小于 1 MiB 的 MP4 文件：
+### 示例：替换过滤表达式
+
+从收藏夹最近 100 条消息中，下载不小于 1 MiB 的 MP4 文件：
 
 ```sh
 tdln chat export -c me -T last -i 100 -o recent.json
-tdln dl -f recent.json --include mp4 --min-size 1048576 -d ./media --continue --skip-same --jsonl
+tdln dl -f recent.json --include mp4 --min-size 1048576 --skip-same
 ```
 
-在 `chat export -T last` 中，`-i` 指定消息数量，不是扩展名。下载阶段的媒体过滤不能替代旧版针对聊天或消息的任意表达式。中断后保留原导出文件和目标目录，只需重跑第二条命令。`--continue` 续传未完成的文件。`--skip-same` 按文件名和大小跳过已有文件，不校验内容哈希；需要逐个检查同名冲突时，请去掉该选项。
+如果下载中断，只需重新执行第二条命令。
 
-### 更新 `dl --serve` 客户端
+## 更新使用 `dl --serve` 的播放器和脚本
 
-`tdln dl --serve` 只绑定 `127.0.0.1`，启动时打印一个 256 位的 `Authorization: Bearer <TOKEN>`（按命名空间持久化在 `SecretStore` 中），并且只提供通过 `-u` 或 `-f` 传入的消息：
+现在服务器只监听 `127.0.0.1`，只提供你指定的消息，而且需要令牌。每次请求都要带上 `tdln` 启动时显示的请求头：
 
 ```sh
-# 启动服务（--json 会在 stdout 输出 {"url", "token", "allowlist_count"}）
-tdln dl -u https://t.me/telegram/459 --serve --port 8080 --json
-
-# 在 curl、mpv 或 ffmpeg 中带上 Bearer 请求头
 curl -H "Authorization: Bearer <TOKEN>" http://127.0.0.1:8080/
-mpv --http-header-fields="Authorization: Bearer <TOKEN>" "http://127.0.0.1:8080/<DIALOG_ID>/459"
 ```
 
-## 已修复的 Go `tdl` 主要缺陷
+见[串流到播放器](guide.md#串流到播放器)。
 
-- **去掉了小文件 200 ms 休眠和 `Takeout` 死锁**：每个数据中心（DC）有专用的 `media_only` 连接通道，RPC 期间不持有锁（50 × 64 KiB 批量下载快约 16 倍）。
-- **严格的 TLS 与链接解析**：HTTPS 代理始终校验证书（移除了 `InsecureSkipVerify`）；Linux Snap 的 `tdata` 路径会展开 `<home>/snap/telegram-desktop/*/`；未指定话题时不再发送无效的 `thread=0` 标头；`t.me/c/<id>/<msg>?comment=<cid>` 链接能准确解析私有频道 ID。
+## 扩展
 
-详见 [CLI 参考](cli.md)、[过滤与模板](filtering-and-templates.md)和[安全设计](security.md)。
+`tdln` 不运行扩展。在 Go 版 `tdl` 中，扩展是未签名的程序，会得到你的会话。如果要编写自己的工具，请使用 `tdln` 的 [JSON 输出](automation.md)。
+
+## 有哪些改进
+
+- 下载小文件快得多，因为每个文件之后不再有固定的停顿。见[基准测试](benchmarks.md)。
+- 可以用 `me` 和 `self` 表示收藏夹。
+- `--skip-same` 也能识别被 `--rewrite-ext` 改过扩展名的文件。
+- HTTPS 代理必须有有效的证书。
+- 在 Linux 上能找到用 Snap 安装的 Telegram Desktop。
