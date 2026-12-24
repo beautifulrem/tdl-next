@@ -46,10 +46,11 @@ async fn run_ls(
     )
     .await?;
     if let Some(name) = &ls_args.name {
-        let name = name.to_lowercase();
+        // Letter by letter: `str::to_lowercase` gives a final Σ another form than one in a word.
+        let fold = |text: &str| -> String { text.chars().flat_map(char::to_lowercase).collect() };
+        let name = fold(name);
         chats.retain(|chat| {
-            chat.visible_name.to_lowercase().contains(&name)
-                || chat.username.to_lowercase().contains(&name)
+            fold(&chat.visible_name).contains(&name) || fold(&chat.username).contains(&name)
         });
     }
     if let Some(max) = ls_args.max {

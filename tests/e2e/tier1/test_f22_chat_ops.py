@@ -73,6 +73,13 @@ def test_f22_t1_chat_ls_name_and_max_narrow_the_list(
             megagroup=True,
             broadcast=False,
         )
+        cluster.state.channels[2003] = MockChannel(
+            id=2003,
+            access_hash=444455556666,
+            title="ΟΔΟΣ",
+            megagroup=True,
+            broadcast=False,
+        )
         env = bootstrap_authenticated_cluster(runner, cluster)
 
         def ids(*args: str) -> list[int]:
@@ -84,6 +91,7 @@ def test_f22_t1_chat_ls_name_and_max_narrow_the_list(
         assert ids("--name", "mock GROUP") == [2002]
         assert ids("--name", "QuietRoom") == [2002]
         assert ids("--name", "no chat has this name") == []
+        assert ids("--name", "Σ") == ids("--name", "οδοσ") == [2003]
         assert ids("--max", "1") == everything[:1]
         assert ids("--name", "o", "--max", "1") == ids("--name", "o")[:1]
 
