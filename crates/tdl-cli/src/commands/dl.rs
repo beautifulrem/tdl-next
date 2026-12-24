@@ -3,21 +3,22 @@ use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicI32;
-#[cfg(feature = "serve")]
 use std::time::Duration;
 
 use schemars::JsonSchema;
 use serde::Serialize;
 use tdl_core::{AppConfig, format_binary_bytes};
 #[cfg(feature = "serve")]
-use tdl_engine::{CancelToken, EngineHandle};
-use tdl_engine::{DownloadOptions, DownloadSummary, DownloadedItem, EngineError, TransferPlan};
+use tdl_engine::EngineHandle;
+use tdl_engine::{
+    CancelToken, DownloadOptions, DownloadSummary, DownloadedItem, EngineError, TransferPlan,
+};
 #[cfg(feature = "serve")]
 use tdl_serve::{ServeConfig, ServeTimeouts, start_serve_session};
 
-use crate::cancel::OnCancel;
 #[cfg(feature = "serve")]
-use crate::cancel::{cancel_error, interrupted_signal};
+use crate::cancel::interrupted_signal;
+use crate::cancel::{OnCancel, cancel_error, spawn_cancel_watcher};
 use crate::cli::DownloadArgs;
 #[cfg(feature = "serve")]
 use crate::commands::run_session;
@@ -132,31 +133,98 @@ pub(super) async fn run(
         return preview(opts, app, output, sig_num, args.progress_jsonl).await;
     }
 
+    match args.watch.map(Duration::from_secs) {
+        Some(interval) => watch(opts, app, output, sig_num, args.progress_jsonl, interval).await,
+        None => transfer(opts, app, output, sig_num, args.progress_jsonl, None).await,
+    }
+}
+
+/// Repeats an incremental download until a signal arrives or a run fails in a way that
+/// trying again cannot fix. A file that fails is retried by the next run.
+async fn watch(
+    opts: DownloadOptions,
+    app: AppConfig,
+    output: OutputConfig,
+    sig_num: Arc<AtomicI32>,
+    progress_jsonl: bool,
+    interval: Duration,
+) -> Result<CliExit, CliError> {
+    let cancel = CancelToken::new();
+    let (sig_num, _guard) = spawn_cancel_watcher(cancel.clone(), sig_num);
+    loop {
+        let run = transfer(
+            opts.clone(),
+            app.clone(),
+            output,
+            Arc::clone(&sig_num),
+            progress_jsonl,
+            Some(cancel.clone()),
+        );
+        match run.await {
+            Err(CliError::Engine(err)) if err.is_retryable() => {
+                super::write_warning(&output, progress_jsonl, &err.to_string())?;
+            }
+            result => {
+                result?;
+            }
+        }
+        tokio::select! {
+            () = cancel.cancelled() => return Err(cancel_error(&sig_num)),
+            () = tokio::time::sleep(interval) => {}
+        }
+    }
+}
+
+/// `watch_cancel` is the token of a `--watch` that repeats this download.
+async fn transfer(
+    opts: DownloadOptions,
+    app: AppConfig,
+    output: OutputConfig,
+    sig_num: Arc<AtomicI32>,
+    progress_jsonl: bool,
+    watch_cancel: Option<CancelToken>,
+) -> Result<CliExit, CliError> {
+    let watching = watch_cancel.is_some();
     let mut summary = DownloadSummary::default();
     let result = &mut summary;
     let outcome = run_with_inline_progress(
         app,
         output,
         sig_num,
-        args.progress_jsonl,
+        progress_jsonl,
         |engine, _boot_app, cancel| async move {
+            // This run misses a signal that arrived before it started to listen.
+            if let Some(watch_cancel) = watch_cancel {
+                let cancel = cancel.clone();
+                tokio::spawn(async move {
+                    tokio::select! {
+                        () = watch_cancel.cancelled() => cancel.cancel(),
+                        () = cancel.cancelled() => {}
+                    }
+                });
+            }
             Box::pin(engine.submit_download_into(opts, cancel, result)).await
         },
     )
     .await;
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
-    if let Err(err) = outcome {
+    // When every file of a finished run failed, the first error is returned as well.
+    let only_files_failed = !summary.incomplete && !summary.failed.is_empty();
+    if let Err(err) = outcome
+        && !(watching && only_files_failed)
+    {
         if (output.json || output.jsonl) && !summary.completed.is_empty() {
             // The reason the batch stopped matters more than a closed stdout.
             let _ = render_dl_summary_to(summary, output, &mut stdout, &mut stderr);
         }
         return Err(err);
     }
+    if watching && summary.completed.is_empty() && summary.failed.is_empty() {
+        return Ok(CliExit::Ok);
+    }
     // Human progress already renders the engine notice.
-    if args.progress_jsonl
-        && let Some(warning) = summary.takeout_warning
-    {
+    if progress_jsonl && let Some(warning) = summary.takeout_warning {
         super::write_warning(&output, true, warning)?;
     }
     render_dl_summary_to(summary, output, &mut stdout, &mut stderr)

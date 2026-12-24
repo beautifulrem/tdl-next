@@ -180,6 +180,7 @@ tdln dl -c <CHAT> [--topic <ID>] [--incremental] [OPTIONS]
 | `-c`、`--chat <CHAT>` | 一个[聊天](guide.md#指定聊天)的全部媒体。与 `--url`、`--file` 和 `--serve` 冲突。 |
 | `--topic <ID>` | 与 `--chat` 一起使用，只下载一个论坛话题，或该 ID 的频道帖子下的评论。 |
 | `--incremental` | 与 `--chat` 一起使用，[只下载新消息](guide.md#持续更新本地副本)，以及上次没有完成的文件。会自动启用 `--skip-same`。 |
+| `--watch <SECONDS>` | 与 `--incremental` 一起使用，持续运行，每隔这么多秒检查一次新消息。与 `--dry-run`、`--expect-plan` 和 `--restart` 冲突。 |
 | `-d`、`--dir <DIR>` | 目标文件夹。默认是当前目录下的 `downloads`，或 `TDLN_DOWNLOAD_DIR`。 |
 
 **选择文件**

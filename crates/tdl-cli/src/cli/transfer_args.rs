@@ -10,6 +10,7 @@ use super::args::{ExtFilterArgs, TableOutputArgs};
 #[cfg(feature = "serve")]
 pub(crate) const PORT_REQUIRES: [&str; 1] = ["serve"];
 pub(crate) const CHAT_REQUIRES: [&str; 1] = ["chat"];
+pub(crate) const WATCH_REQUIRES: [&str; 1] = ["incremental"];
 pub(crate) const UPLOAD_PLAN_REQUIRES: [&str; 1] = ["dry_run"];
 
 #[derive(Debug, Args)]
@@ -56,6 +57,16 @@ pub struct DownloadArgs {
     /// Only messages added since the last run with the same options, and unfinished ones (requires --chat)
     #[arg(long = "incremental", requires_all = CHAT_REQUIRES)]
     pub incremental: bool,
+
+    /// Keep running and look for new messages this often (requires --incremental)
+    #[arg(
+        long = "watch",
+        requires_all = WATCH_REQUIRES,
+        conflicts_with_all = ["dry_run", "expect_plan", "restart"],
+        value_name = "SECONDS",
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    pub watch: Option<u64>,
 
     /// Output directory for downloaded files
     #[arg(
@@ -135,6 +146,7 @@ pub struct DownloadArgs {
             "chat",
             "topic",
             "incremental",
+            "watch",
             "include",
             "exclude",
             "mime",

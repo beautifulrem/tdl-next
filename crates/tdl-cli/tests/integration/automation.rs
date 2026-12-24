@@ -414,6 +414,7 @@ fn schema_dependencies_match_the_parser() {
         ("up", "topic", "42", "chat", &["-p", "sample.bin"][..]),
         ("dl", "topic", "42", "chat", &[][..]),
         ("dl", "incremental", "", "chat", &[][..]),
+        ("dl", "watch", "60", "incremental", &["-c", "me"][..]),
         ("up", "plan", "", "dry_run", &["-p", "sample.bin"][..]),
         #[cfg(feature = "serve")]
         (

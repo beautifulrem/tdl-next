@@ -178,6 +178,7 @@ Options that take a list accept commas or repetition.
 | `-c`, `--chat <CHAT>` | All media of a [chat](guide.md#name-a-chat). Conflicts with `--url`, `--file`, and `--serve`. |
 | `--topic <ID>` | With `--chat`, only one forum topic, or the comments on the channel post with this ID. |
 | `--incremental` | With `--chat`, [only new messages](guide.md#keep-a-local-copy-up-to-date) since the last run, and the ones that run did not finish. Turns on `--skip-same`. |
+| `--watch <SECONDS>` | With `--incremental`, keep running and look for new messages this often. Conflicts with `--dry-run`, `--expect-plan`, and `--restart`. |
 | `-d`, `--dir <DIR>` | Target folder. Default: `downloads` in the current directory, or `TDLN_DOWNLOAD_DIR`. |
 
 **Choose files**
