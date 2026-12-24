@@ -64,31 +64,31 @@ pub(super) async fn pending_sources(
             let cancel = cancel.clone();
             tokio::task::spawn_blocking(move || {
                 let deleted = recover_entry(&source, &quarantine, &journal.identity, &cancel)?;
-                Ok(entry_metadata(&source)?
-                    .is_none()
-                    .then_some((source, deleted)))
+                let missing = entry_metadata(&source)?.is_none();
+                Ok(Some((source, deleted, missing)))
             })
             .await
             .map_err(|e| EngineError::Io(format!("upload removal recovery task panicked: {e}")))?
         }
         .await;
         match recovered {
-            Ok(missing) if recover => {
-                if let Some((source, deleted)) = missing {
-                    if deleted {
-                        removed.push(source.clone());
-                    } else {
-                        engine.bus().warn(format!(
-                            "'{}' was sent by an earlier `up --rm` and is no longer there",
-                            source.display()
-                        ));
-                    }
+            Ok(Some((source, deleted, missing))) => {
+                if deleted {
+                    // A new file can already be at this path.
+                    removed.push(source.clone());
+                } else if missing {
+                    engine.bus().warn(format!(
+                        "'{}' was sent by an earlier `up --rm` and is no longer there",
+                        source.display()
+                    ));
+                }
+                if missing {
                     gone.push(source);
                 }
                 engine.storage().delete_app_metadata(&key).await?;
                 continue;
             }
-            Ok(_) => {}
+            Ok(None) => {}
             Err(EngineError::Canceled) => return Err(EngineError::Canceled),
             Err(err) => {
                 tracing::warn!(key, %err, "preserving unresolved upload removal journal");
