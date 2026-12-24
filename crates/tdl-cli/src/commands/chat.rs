@@ -90,13 +90,17 @@ impl StdoutExport {
         })
     }
 
+    /// Opens the finished export and removes its name. A reader that stops reading can
+    /// block the copy for good, and a process that is killed then leaves nothing behind.
+    fn open(&self) -> Result<std::fs::File, CliError> {
+        let file = std::fs::File::open(&self.0).map_err(CliError::Io)?;
+        std::fs::remove_file(&self.0).map_err(CliError::Io)?;
+        Ok(file)
+    }
+
     /// Prints the finished export as the only content of stdout.
     fn print(&self) -> Result<CliExit, CliError> {
-        let mut file = std::fs::File::open(&self.0).map_err(CliError::Io)?;
-        // Removed before the copy: a reader that stops reading can block it for good, and
-        // a process that is killed then leaves nothing behind.
-        let _ = std::fs::remove_file(&self.0);
-        copy_to_stdout(&mut file)?;
+        copy_to_stdout(&mut self.open()?)?;
         Ok(CliExit::Ok)
     }
 }
@@ -276,6 +280,18 @@ pub fn parse_export_type(args: &ChatExportArgs) -> Result<ChatExportType, CliErr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stand_in_file_is_readable_after_its_name_is_removed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let export = StdoutExport(dir.path().join("stdout-export-1.json"));
+        std::fs::write(&export.0, "{}").expect("write");
+        let mut file = export.open().expect("open");
+        assert!(!export.0.exists());
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut file, &mut text).expect("read");
+        assert_eq!(text, "{}");
+    }
 
     #[test]
     fn name_matches_names_and_real_usernames() {
