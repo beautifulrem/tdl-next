@@ -242,6 +242,7 @@ pub fn make_synthetic_messages(n: usize) -> Vec<MessageSummary> {
                 video_meta: None,
                 audio_meta: None,
             }),
+            alt_videos: Vec::new(),
             views: Some(100 + i as i32),
             forwards: Some((i % 17) as i32),
             mentioned: false,

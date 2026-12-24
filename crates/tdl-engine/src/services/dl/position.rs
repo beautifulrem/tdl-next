@@ -32,13 +32,15 @@ impl ChatPosition {
         preview: bool,
         cancel: &CancelToken,
     ) -> Result<Self, EngineError> {
-        // A run with other filters left out other files, so it has its own position.
+        // A run with other filters or another quality saved other files, so it has its own
+        // position.
         let filters = fingerprint((
             &opts.include_exts,
             &opts.exclude_exts,
             &opts.mime_filters,
             opts.min_size,
             opts.max_size,
+            opts.video_quality,
         ));
         let key = format!(
             "dl_position:{}:{}:{}:{}:{}:{filters}",

@@ -294,6 +294,57 @@ fn extract_messages_resolves_cross_peer_channel_replies_and_media_origin() {
 }
 
 #[test]
+fn alt_videos_leave_out_streaming_playlists() {
+    let document = |id, mime_type: &str, attributes| {
+        tl::enums::Document::Document(tl::types::Document {
+            id,
+            access_hash: 4242,
+            file_reference: vec![1, 2, 3],
+            date: 1_700_000_000,
+            mime_type: mime_type.to_string(),
+            size: 1024,
+            thumbs: None,
+            video_thumbs: None,
+            dc_id: 2,
+            attributes,
+        })
+    };
+    let video = tl::enums::DocumentAttribute::Video(tl::types::DocumentAttributeVideo {
+        round_message: false,
+        supports_streaming: true,
+        nosound: false,
+        duration: 1.0,
+        w: 1280,
+        h: 720,
+        preload_prefix_size: None,
+        video_start_ts: None,
+        video_codec: Some("h264".to_string()),
+    });
+    let media = tl::enums::MessageMedia::Document(tl::types::MessageMediaDocument {
+        nopremium: false,
+        spoiler: false,
+        video: true,
+        round: false,
+        voice: false,
+        document: Some(document(1, "video/mp4", Vec::new())),
+        alt_documents: Some(vec![
+            document(2, "application/x-mpegurl", Vec::new()),
+            document(3, "video/mp4", vec![video]),
+        ]),
+        video_cover: None,
+        video_timestamp: None,
+        ttl_seconds: None,
+    });
+
+    let videos = extract_alt_videos(Some(&media), &OriginRef::Unknown);
+    assert_eq!(videos.len(), 1);
+    assert_eq!(
+        videos[0].video_meta.as_ref().map(|meta| meta.height),
+        Some(720)
+    );
+}
+
+#[test]
 fn select_largest_photo_size_prefers_max_area_and_falls_back_to_cached() {
     let unsorted = vec![
         tl::enums::PhotoSize::Size(tl::types::PhotoSize {

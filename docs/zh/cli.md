@@ -192,6 +192,7 @@ tdln dl -c <CHAT> [--topic <ID>] [--incremental] [OPTIONS]
 | `--mime <MIME>` | 只要这些 MIME 类型或前缀，例如 `video/`。 |
 | `--min-size <BYTES>` | 只要不小于该大小的文件。 |
 | `--max-size <BYTES>` | 只要不大于该大小的文件。 |
+| `--video-quality <QUALITY>` | 优先下载[这个画质的视频](guide.md#选择视频画质)，例如 `720p`。 |
 | `--group` | 包含每条消息所在的整个相册。 |
 | `--desc` | 从最大的消息 ID 开始。 |
 

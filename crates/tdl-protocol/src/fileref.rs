@@ -103,7 +103,10 @@ pub(crate) async fn refresh_origin_media(
     let found = match origin {
         OriginRef::Message { peer, message_id } => {
             let msgs = fetch_messages(handle, home_dc, peer, &[*message_id], timeout, None).await?;
-            return Ok(msgs.into_iter().filter_map(|m| m.media).collect());
+            return Ok(msgs
+                .into_iter()
+                .flat_map(|m| m.media.into_iter().chain(m.alt_videos))
+                .collect());
         }
         OriginRef::UserProfile { user } => {
             if user.kind != PeerIdKind::User {
@@ -505,6 +508,7 @@ fn extract_messages_from_tl_filtered(
                     .as_deref()
                     .map(from_tl_entities)
                     .unwrap_or_default();
+                let alt_videos = extract_alt_videos(m.media.as_ref(), &origin);
                 let media = m.media.as_ref().and_then(|med| extract_media(med, origin));
                 Some(MessageSummary {
                     id: m.id,
@@ -516,6 +520,7 @@ fn extract_messages_from_tl_filtered(
                     date: m.date,
                     text: m.message,
                     media,
+                    alt_videos,
                     views: m.views,
                     forwards: m.forwards,
                     mentioned: m.mentioned,
@@ -586,6 +591,30 @@ fn document_summary(doc: &tl::types::Document, origin: OriginRef) -> MediaSummar
         video_meta,
         audio_meta,
     }
+}
+
+/// The versions of a video that Telegram converted to other qualities. The same list can hold
+/// streaming playlists and preview images, which are not videos.
+fn extract_alt_videos(
+    media: Option<&tl::enums::MessageMedia>,
+    origin: &OriginRef,
+) -> Vec<MediaSummary> {
+    let Some(tl::enums::MessageMedia::Document(tl::types::MessageMediaDocument {
+        alt_documents: Some(documents),
+        ..
+    })) = media
+    else {
+        return Vec::new();
+    };
+    documents
+        .iter()
+        .filter_map(|document| match document {
+            tl::enums::Document::Document(doc) if doc.mime_type.starts_with("video/") => {
+                Some(document_summary(doc, origin.clone()))
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 fn extract_media(media: &tl::enums::MessageMedia, origin: OriginRef) -> Option<MediaSummary> {

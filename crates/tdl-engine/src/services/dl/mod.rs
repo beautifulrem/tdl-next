@@ -1,6 +1,7 @@
 mod batch;
 mod position;
 mod preview;
+mod quality;
 pub(crate) mod rewrite;
 mod serve;
 pub(super) mod sources;
@@ -54,6 +55,9 @@ pub struct DownloadOptions {
     pub mime_filters: Vec<String>,
     pub min_size: Option<u64>,
     pub max_size: Option<u64>,
+    /// Prefer this version of videos that Telegram converted to several qualities, such as
+    /// 720 for 720p. `None` downloads the original.
+    pub video_quality: Option<u32>,
     pub rewrite_ext: bool,
     pub skip_same: bool,
     pub desc: bool,
@@ -81,6 +85,7 @@ impl Default for DownloadOptions {
             mime_filters: Vec::new(),
             min_size: None,
             max_size: None,
+            video_quality: None,
             rewrite_ext: false,
             skip_same: false,
             desc: false,
@@ -196,6 +201,10 @@ pub(crate) async fn submit_download(
             .map_err(|e| EngineError::Io(format!("output directory task panicked: {e}")))??;
     }
 
+    let video_quality = match opts.video_quality {
+        Some(quality) if quality::can_choose(engine, &cancel).await? => Some(quality),
+        _ => None,
+    };
     let mut position = None;
     let (dialog_specs, failed) = match &opts.chat {
         Some(chat) => {
@@ -235,6 +244,7 @@ pub(crate) async fn submit_download(
     let plan_ctx = DownloadPlanCtx {
         opts: &opts,
         preflight,
+        video_quality,
         extensions,
         mime_filters: opts
             .mime_filters
@@ -271,6 +281,7 @@ struct DownloadPlanCtx<'a> {
     opts: &'a DownloadOptions,
     /// Resolve destinations read-only and report every item, for dry runs and checked runs.
     preflight: bool,
+    video_quality: Option<u32>,
     extensions: ExtensionFilter,
     mime_filters: Vec<String>,
     compiled_template: &'a CompiledTemplate,
@@ -551,7 +562,10 @@ fn filter_messages(
     };
 
     let mut pending = Vec::new();
-    for m in fetched.groups.into_iter().flatten() {
+    for mut m in fetched.groups.into_iter().flatten() {
+        if let Some(quality) = plan_ctx.video_quality {
+            quality::choose(&mut m, quality);
+        }
         let Some(media) = m.media.as_ref() else {
             filtered(m.id);
             continue;
@@ -802,6 +816,7 @@ fn size_filters_require_a_known_size_and_include_the_boundary() {
         let ctx = DownloadPlanCtx {
             opts: &opts,
             preflight: false,
+            video_quality: None,
             extensions: ExtensionFilter::All,
             mime_filters: Vec::new(),
             compiled_template: &template,

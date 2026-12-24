@@ -164,6 +164,18 @@ tdln dl -c @telegram -d ./media --include mp4,mkv --incremental --watch 300
 
 It prints a result, or one JSON document with `--json`, only when it downloaded something or a file failed. After a network error it tries again at the next interval. Press `Ctrl+C` to stop. To run at fixed times instead, use `cron`, `systemd`, or the Windows Task Scheduler without `--watch`.
 
+## Choose a video quality
+
+Telegram converts many videos in channels to lower qualities. To save space, ask for one of them:
+
+```sh
+tdln dl -c @telegram --mime video/ --video-quality 720p
+```
+
+`tdln` takes the best version that is not above this quality. If all are above it, it takes the lowest one. If two files have the same quality, it takes the smaller one. A video without converted versions is downloaded as it was sent.
+
+The file name of a converted version ends with its quality, such as `clip_720p.mp4`. The filters check the version that is downloaded, so `--max-size` compares the smaller size.
+
 ## Resume, skip, or overwrite
 
 If a download stops, run the same command again. `tdln` saves progress for each chunk, checks what is already on disk, and fetches only the rest. If Telegram does not report the size of a file, that file starts from the beginning.

@@ -118,6 +118,7 @@ pub(super) async fn run(
         mime_filters: args.mime,
         min_size: args.min_size,
         max_size: args.max_size,
+        video_quality: args.video_quality,
         rewrite_ext: args.rewrite_ext,
         skip_same: args.skip_same,
         desc: args.desc,

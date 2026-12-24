@@ -162,6 +162,7 @@ impl InMemBackend {
                 video_meta: None,
                 audio_meta: None,
             }),
+            alt_videos: Vec::new(),
             views: Some(100),
             forwards: Some(0),
             mentioned: false,

@@ -264,6 +264,20 @@ fn build_mock_reply_header(ex: &MockMessageExtras) -> Option<tl::enums::MessageR
     ))
 }
 
+fn video_attribute(height: i32) -> tl::enums::DocumentAttribute {
+    tl::enums::DocumentAttribute::Video(tl::types::DocumentAttributeVideo {
+        round_message: false,
+        supports_streaming: true,
+        nosound: false,
+        duration: 1.0,
+        w: height * 16 / 9,
+        h: height,
+        preload_prefix_size: None,
+        video_start_ts: None,
+        video_codec: None,
+    })
+}
+
 fn build_mock_message_media(
     spec: &MockMessageSpec,
     ex: &MockMessageExtras,
@@ -275,18 +289,21 @@ fn build_mock_message_media(
     if !ex.has_media {
         return None;
     }
-    let meta = per_file_meta.get(&spec.file_id);
-    let effective_file_ref = meta
-        .and_then(|m| m.file_ref.clone())
-        .unwrap_or_else(|| fresh_ref.to_vec());
-    let effective_dc_id = meta.and_then(|m| m.dc_id).unwrap_or(spec.dc_id);
+    let effective_ref_and_dc = |id: i64| {
+        let meta = per_file_meta.get(&id);
+        let file_ref = meta
+            .and_then(|m| m.file_ref.clone())
+            .unwrap_or_else(|| fresh_ref.to_vec());
+        (file_ref, meta.and_then(|m| m.dc_id).unwrap_or(spec.dc_id))
+    };
     if ex.is_photo {
+        let (file_reference, dc_id) = effective_ref_and_dc(spec.file_id);
         let file_size = files.get(&spec.file_id).map_or(1024, |v| v.len() as i32);
         let photo = tl::enums::Photo::Photo(tl::types::Photo {
             has_stickers: false,
             id: spec.file_id,
             access_hash: file_access_hash(spec.file_id),
-            file_reference: effective_file_ref,
+            file_reference,
             date,
             sizes: vec![tl::enums::PhotoSize::Size(tl::types::PhotoSize {
                 r#type: "w".to_string(),
@@ -295,7 +312,7 @@ fn build_mock_message_media(
                 size: file_size,
             })],
             video_sizes: None,
-            dc_id: effective_dc_id,
+            dc_id,
         });
         return Some(tl::enums::MessageMedia::Photo(
             tl::types::MessageMediaPhoto {
@@ -307,27 +324,37 @@ fn build_mock_message_media(
             },
         ));
     }
-    let file_size = files.get(&spec.file_id).map_or(524_288, |v| v.len() as i64);
+    let document = |id: i64, mime_type: String, attributes| {
+        let (file_reference, dc_id) = effective_ref_and_dc(id);
+        tl::enums::Document::Document(tl::types::Document {
+            id,
+            access_hash: file_access_hash(id),
+            file_reference,
+            date,
+            mime_type,
+            size: files.get(&id).map_or(524_288, |v| v.len() as i64),
+            thumbs: None,
+            video_thumbs: None,
+            dc_id,
+            attributes,
+        })
+    };
+    let mut attributes = vec![tl::enums::DocumentAttribute::Filename(
+        tl::types::DocumentAttributeFilename {
+            file_name: spec.file_name.clone(),
+        },
+    )];
+    attributes.extend(ex.video_height.map(video_attribute));
     let mime_type = ex
         .mime_type
         .clone()
         .unwrap_or_else(|| "application/octet-stream".to_string());
-    let doc = tl::enums::Document::Document(tl::types::Document {
-        id: spec.file_id,
-        access_hash: file_access_hash(spec.file_id),
-        file_reference: effective_file_ref,
-        date,
-        mime_type,
-        size: file_size,
-        thumbs: None,
-        video_thumbs: None,
-        dc_id: effective_dc_id,
-        attributes: vec![tl::enums::DocumentAttribute::Filename(
-            tl::types::DocumentAttributeFilename {
-                file_name: spec.file_name.clone(),
-            },
-        )],
-    });
+    let doc = document(spec.file_id, mime_type, attributes);
+    let alt_documents: Vec<_> = ex
+        .alt_videos
+        .iter()
+        .map(|&(id, height)| document(id, "video/mp4".to_string(), vec![video_attribute(height)]))
+        .collect();
     Some(tl::enums::MessageMedia::Document(
         tl::types::MessageMediaDocument {
             nopremium: false,
@@ -336,7 +363,7 @@ fn build_mock_message_media(
             round: false,
             voice: false,
             document: Some(doc),
-            alt_documents: None,
+            alt_documents: (!alt_documents.is_empty()).then_some(alt_documents),
             video_cover: None,
             video_timestamp: None,
             ttl_seconds: None,

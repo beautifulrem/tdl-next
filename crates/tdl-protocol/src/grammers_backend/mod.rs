@@ -589,8 +589,13 @@ fn parse_app_config_hints(res: tl::enums::help::AppConfig) -> AppConfigHints {
         && let tl::enums::Jsonvalue::JsonObject(obj) = cfg.config
     {
         for tl::enums::JsonobjectValue::JsonObjectValue(kv) in obj.value {
-            let tl::enums::Jsonvalue::JsonNumber(n) = kv.value else {
-                continue;
+            let n = match kv.value {
+                tl::enums::Jsonvalue::JsonNumber(n) => n,
+                tl::enums::Jsonvalue::JsonBool(b) if kv.key == "video_ignore_alt_documents" => {
+                    hints.video_ignore_alt_documents = b.value;
+                    continue;
+                }
+                _ => continue,
             };
             let Some(count) = parse_positive_hint(n.value) else {
                 continue;
@@ -613,18 +618,16 @@ fn parse_app_config_hints(res: tl::enums::help::AppConfig) -> AppConfigHints {
 mod tests {
     use super::*;
 
-    fn app_config_with(entries: &[(&str, f64)]) -> tl::enums::help::AppConfig {
+    fn app_config_with(entries: &[(&str, tl::enums::Jsonvalue)]) -> tl::enums::help::AppConfig {
         tl::enums::help::AppConfig::Config(tl::types::help::AppConfig {
             hash: 0,
             config: tl::enums::Jsonvalue::JsonObject(tl::types::JsonObject {
                 value: entries
                     .iter()
-                    .map(|&(key, value)| {
+                    .map(|(key, value)| {
                         tl::enums::JsonobjectValue::JsonObjectValue(tl::types::JsonObjectValue {
-                            key: key.to_string(),
-                            value: tl::enums::Jsonvalue::JsonNumber(tl::types::JsonNumber {
-                                value,
-                            }),
+                            key: (*key).to_string(),
+                            value: value.clone(),
                         })
                     })
                     .collect(),
@@ -632,19 +635,26 @@ mod tests {
         })
     }
 
+    fn number(value: f64) -> tl::enums::Jsonvalue {
+        tl::enums::Jsonvalue::JsonNumber(tl::types::JsonNumber { value })
+    }
+
     #[test]
     fn parse_app_config_hints_ignores_non_finite_and_clamps_excessive_values() {
         let defaults = AppConfigHints::default();
 
         let non_finite = parse_app_config_hints(app_config_with(&[
-            ("small_queue_max_active_operations_count", f64::INFINITY),
-            ("large_queue_max_active_operations_count", f64::NAN),
+            (
+                "small_queue_max_active_operations_count",
+                number(f64::INFINITY),
+            ),
+            ("large_queue_max_active_operations_count", number(f64::NAN)),
         ]));
         assert_eq!(non_finite, defaults);
 
         let clamped = parse_app_config_hints(app_config_with(&[
-            ("small_queue_max_active_operations_count", 1e12),
-            ("large_queue_max_active_operations_count", 7.9),
+            ("small_queue_max_active_operations_count", number(1e12)),
+            ("large_queue_max_active_operations_count", number(7.9)),
         ]));
         assert_eq!(
             clamped.small_queue_max_active_operations_count,
@@ -653,9 +663,14 @@ mod tests {
         assert_eq!(clamped.large_queue_max_active_operations_count, 7);
 
         let below_one = parse_app_config_hints(app_config_with(&[
-            ("small_queue_max_active_operations_count", 0.0),
-            ("large_queue_max_active_operations_count", -5.0),
+            ("small_queue_max_active_operations_count", number(0.0)),
+            ("large_queue_max_active_operations_count", number(-5.0)),
         ]));
         assert_eq!(below_one, defaults);
+
+        let flag = tl::enums::Jsonvalue::JsonBool(tl::types::JsonBool { value: true });
+        let ignored =
+            parse_app_config_hints(app_config_with(&[("video_ignore_alt_documents", flag)]));
+        assert!(ignored.video_ignore_alt_documents);
     }
 }
