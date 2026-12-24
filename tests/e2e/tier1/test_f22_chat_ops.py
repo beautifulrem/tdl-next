@@ -92,6 +92,7 @@ def test_f22_t1_chat_ls_name_and_max_narrow_the_list(
         assert ids("--name", "QuietRoom") == [2002]
         assert ids("--name", "no chat has this name") == []
         assert ids("--name", "Σ") == ids("--name", "οδοσ") == [2003]
+
         assert ids("--max", "1") == everything[:1]
         assert ids("--name", "o", "--max", "1") == ids("--name", "o")[:1]
 
