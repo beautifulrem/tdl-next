@@ -4,8 +4,8 @@ use std::sync::atomic::AtomicI32;
 
 use tdl_core::AppConfig;
 use tdl_engine::{
-    ChatExportOptions, ChatExportType, ChatUsersOptions, format_chats_json, format_chats_jsonl,
-    format_chats_table,
+    ChatDialogRecord, ChatExportOptions, ChatExportType, ChatUsersOptions, format_chats_json,
+    format_chats_jsonl, format_chats_table,
 };
 
 use crate::cancel::OnCancel;
@@ -38,7 +38,7 @@ async fn run_ls(
     output: OutputConfig,
     sig_num: Arc<AtomicI32>,
 ) -> Result<CliExit, CliError> {
-    let chats = run_bootstrapped(
+    let mut chats = run_bootstrapped(
         OnCancel::Drain,
         app,
         BootstrapPreset::Preview,
@@ -46,6 +46,12 @@ async fn run_ls(
         |engine, _, cancel| async move { engine.list_chats(&cancel).await },
     )
     .await?;
+    if let Some(name) = &ls_args.name {
+        chats.retain(|chat| name_matches(chat, name));
+    }
+    if let Some(max) = ls_args.max {
+        chats.truncate(max.get());
+    }
 
     for warning in chats.iter().filter_map(|chat| chat.topics_error.as_deref()) {
         super::write_warning(&output, false, warning)?;
@@ -95,6 +101,16 @@ impl Drop for StdoutExport {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
     }
+}
+
+/// True if the name or the username of `chat` contains `text`, ignoring case.
+fn name_matches(chat: &ChatDialogRecord, text: &str) -> bool {
+    // Letter by letter: `str::to_lowercase` gives a final Σ another form than one in a word.
+    let fold = |text: &str| -> String { text.chars().flat_map(char::to_lowercase).collect() };
+    let text = fold(text);
+    // A basic group has "-" in place of a username.
+    fold(&chat.visible_name).contains(&text)
+        || (chat.username != "-" && fold(&chat.username).contains(&text))
 }
 
 async fn run_export(
@@ -250,5 +266,29 @@ pub fn parse_export_type(args: &ChatExportArgs) -> Result<ChatExportType, CliErr
                 other.len()
             ))),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn name_matches_names_and_real_usernames() {
+        let chat = |visible_name: &str, username: &str| ChatDialogRecord {
+            id: 1,
+            target: String::new(),
+            dialog_type: "group".into(),
+            visible_name: visible_name.into(),
+            username: username.into(),
+            topics: Vec::new(),
+            topics_error: None,
+        };
+        assert!(name_matches(&chat("Family", "-"), "fam"));
+        assert!(!name_matches(&chat("Family", "-"), "-"));
+        assert!(name_matches(&chat("Family-Friends", "-"), "-"));
+        assert!(name_matches(&chat("News", "Daily_News"), "daily_"));
+        assert!(name_matches(&chat("ΟΔΟΣ", ""), "Σ"));
+        assert!(!name_matches(&chat("News", ""), "family"));
     }
 }

@@ -38,7 +38,7 @@ Most commands and options have the same names. These are different:
 | `up --to <EXPR>` | `up --chat <CHAT>`, with `--topic <ID>` for forum topics. |
 | `up --caption <EXPR>` | `up --caption <TEXT>`, in [Telegram HTML](filtering-and-templates.md#captions-and-telegram-html). There is no default caption. Go `tdl` added the file name and MIME type. |
 | `forward --to <EXPR>`, `--edit <EXPR>` | `fwd --to <CHAT>`, `--edit <TEXT>`: plain values, not expressions. |
-| `chat ls -f <EXPR>`, `chat export -f <EXPR>` | No expressions. Use the [download filters](filtering-and-templates.md#filter-downloads), or [edit the list with `jq`](filtering-and-templates.md#filter-an-exported-list-with-jq). |
+| `chat ls -f <EXPR>`, `chat export -f <EXPR>` | No expressions. `chat ls --name <TEXT>` finds a chat by name. For the rest, use the [download filters](filtering-and-templates.md#filter-downloads), or [edit the list with `jq`](filtering-and-templates.md#filter-an-exported-list-with-jq). |
 | `--template` with Go functions and pipes | The same [fields](filtering-and-templates.md#fields), with one function each: `filenamify`, `lower`, `upper`, or `formatDate`. Dates use `%Y-%m-%d` instead of `2006-01-02`. |
 | `--storage type=…,path=…` | SQLite only. Choose the folder with `TDLN_DATA_DIR`. |
 | `-s` up to `1048576` | At most `524288`. |
