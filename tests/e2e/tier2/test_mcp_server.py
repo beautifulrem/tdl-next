@@ -233,6 +233,32 @@ def test_mcp_lets_a_stopped_upload_take_back_its_receipt(
         assert mcp.close().returncode == 0
 
 
+def test_mcp_sends_an_unconfirmed_upload_again_only_with_restart(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    with authenticated_cluster(runner) as (cluster, env):
+        source = sandbox.workdir / "note.bin"
+        source.write_bytes(b"x" * 2048)
+        upload = {"paths": [str(source)], "chat": "me", "caption": "a note"}
+        # The file is on its way when the client cancels, so nobody knows if it arrived.
+        cluster.faults.inject_stall("messages.sendMedia", stall_seconds=30, times=1)
+        mcp = McpSession(runner, ["--allow-send"], env)
+        mcp.start("upload", upload)
+        assert wait_for_cluster_rpc(cluster, "messages.sendMedia")
+        mcp.cancel()
+        mcp.wait_for_command(running=False)
+        cluster.faults.clear()
+
+        refused = mcp.call("upload", upload)["structuredContent"]["error"]
+        assert "incomplete delivery confirmation" in refused["message"]
+        assert not cluster.state.sent_media
+        assert mcp.call("upload", {**upload, "restart": True})["isError"] is False
+        # The same call goes on from here and sends nothing twice.
+        assert mcp.call("upload", upload)["isError"] is False
+        assert len(cluster.state.sent_media) == 1
+        assert mcp.close().returncode == 0
+
+
 def test_mcp_sends_only_when_allowed_and_keeps_the_limits_of_the_user(
     runner: TdlRunner, sandbox: Sandbox
 ) -> None:

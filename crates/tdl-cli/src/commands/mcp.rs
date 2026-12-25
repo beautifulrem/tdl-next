@@ -75,6 +75,11 @@ struct Upload {
     topic: Option<i64>,
     /// A caption for the files, as Telegram HTML.
     caption: Option<String>,
+    /// Send the files even if they were sent before. If a call says that it has no
+    /// confirmation of an earlier one, look at the chat, and use this only for files that
+    /// are missing there.
+    #[serde(default)]
+    restart: bool,
     /// Only report what would be sent.
     #[serde(default)]
     dry_run: bool,
@@ -314,6 +319,7 @@ impl Server {
             chat,
             topic,
             caption,
+            restart,
             dry_run,
         }): Parameters<Upload>,
         cancel: CancelToken,
@@ -323,6 +329,7 @@ impl Server {
         option(&mut args, "chat", chat);
         option(&mut args, "topic", topic);
         option(&mut args, "caption", caption);
+        flag(&mut args, "restart", restart);
         flag(&mut args, "dry-run", dry_run);
         self.run("upload", args, cancel).await
     }

@@ -415,7 +415,7 @@ tdln mcp [--allow-send]
 
 `download` 接受一个聊天或若干消息链接，`forward` 接受消息链接，两者都不接受导出文件。列表中的值都不能包含逗号，例如 `upload` 的路径；要读取的聊天不能为空白。遇到这样的值，服务器会返回参数无效的错误，不运行命令。命令运行失败时，工具在 `error` 中返回它的 [JSON 错误](automation.md#处理错误)，在 `output` 中返回它已经输出的 JSON，没有时为 `null`。如果命令崩溃，`error` 是一段包含退出状态的文字。
 
-助手取消一次调用时，对应的命令会停止，与按下 `Ctrl-C` 相同；在 Windows 上则立即结束。被取消的 `upload` 或 `forward` 可能已经发送了一部分文件或消息。如果之后的 `upload` 提示送达确认不完整（incomplete delivery confirmation），请先查看聊天。如果缺少某个文件，请在终端里用 `tdln upload -p <FILE> -c <CHAT> --restart` 只重新发送这个文件，聊天、话题和说明文字都与之前相同。这个工具没有这个选项。
+助手取消一次调用时，对应的命令会停止，与按下 `Ctrl-C` 相同；在 Windows 上则立即结束。被取消的 `upload` 或 `forward` 可能已经发送了一部分文件或消息。如果之后的 `upload` 提示送达确认不完整（incomplete delivery confirmation），助手可以用 `export_messages` 查看聊天，再用 `restart` 重新发送缺少的文件。
 
 服务器不接受其他选项。请在启动它的地方设置 `TDLN_NS`、`TDLN_PROXY` 等[环境变量](#环境变量)，并先在终端里用 `tdln login` 登录。[MCP 服务器](installation.md#mcp-服务器)说明了怎样把它加到助手里。
 
