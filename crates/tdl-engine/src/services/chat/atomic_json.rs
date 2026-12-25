@@ -82,17 +82,19 @@ impl JsonPart {
         output: &Path,
         cancel: &CancelToken,
     ) -> Result<Option<File>, EngineError> {
+        if let Some(path) = &self.path {
+            self.file
+                .sync_all()
+                .map_err(|e| EngineError::from_io_with_path(path.display().to_string(), e))?;
+        }
+        if cancel.is_cancelled() {
+            return Err(EngineError::Canceled);
+        }
         let Some(path) = self.path else {
             self.file.rewind()?;
             return Ok(Some(self.file));
         };
-        self.file
-            .sync_all()
-            .map_err(|e| EngineError::from_io_with_path(path.display().to_string(), e))?;
         drop(self.file);
-        if cancel.is_cancelled() {
-            return Err(EngineError::Canceled);
-        }
         path.persist(output)
             .map_err(|e| EngineError::from_io_with_path(output.display().to_string(), e.error))?;
         Ok(None)
@@ -117,6 +119,20 @@ mod tests {
             std::fs::read(&output).expect("existing output"),
             b"previous output"
         );
+    }
+
+    #[test]
+    fn cancelled_export_without_a_name_is_not_returned() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let output = Path::new("-");
+        let cancel = CancelToken::new();
+        let part = || JsonPart::create(output, dir.path()).expect("stage export");
+        assert!(matches!(part().publish(output, &cancel), Ok(Some(_))));
+        cancel.cancel();
+        assert!(matches!(
+            part().publish(output, &cancel),
+            Err(EngineError::Canceled)
+        ));
     }
 
     #[test]
