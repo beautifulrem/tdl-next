@@ -43,6 +43,7 @@ cargo build --locked --bin tdln
 | `crates/tdl-core` | 共用类型、安全路径、模板和文字处理 |
 | `crates/tdl-protocol` | 所有与 Telegram 通信的部分 |
 | `crates/tdl-testkit` | 测试用的模拟服务器 |
+| `crates/workspace-hack` | 没有代码，只有一份[依赖功能清单](architecture.md#共用的依赖功能) |
 | `benches/rust_baseline` | 基准测试，有自己的工作区 |
 | `tests/e2e` | 用 Python 编写的端到端测试 |
 | `npm/tdl-next` | npm 包 |
@@ -58,6 +59,7 @@ cargo build --locked --bin tdln
 - **`grammers` 的类型只在 `tdl-protocol` 内部使用。**
 - **关闭 lint 时要说明原因：** 使用 `#[expect(lint, reason = "…")]`，不用 `#[allow(…)]`。
 - **检查新依赖：** 运行 `cargo deny check`。依赖必须与 AGPL-3.0-only 兼容，来自 crates.io，并且不需要 OpenSSL。
+- **运行 `cargo hakari generate`：** 添加、删除或更新依赖，或改变依赖的功能之后运行，以[减小测试编译的体积](architecture.md#共用的依赖功能)。
 - **保持平台列表一致。** 以 `release.yml` 的构建矩阵为准，[其他文件](releasing.md#新增-npm-平台包)必须与它一致。
 - **只使用虚构的测试数据。** 不要提交真实的 API 密钥、手机号、会话或聊天记录。
 

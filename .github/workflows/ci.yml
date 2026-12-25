@@ -243,10 +243,10 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
         with:
-          # Restore what the Linux test job saves; that job builds a superset of these
-          # dependencies, so it is the one that should own the key.
-          shared-key: "workspace"
-          save-if: false
+          # The tests use other features of the dependencies than the programs, so their
+          # cache would not fit.
+          shared-key: "e2e"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Setup uv and Python 3.13
         uses: astral-sh/setup-uv@v10.4.0

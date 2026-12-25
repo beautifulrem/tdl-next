@@ -41,3 +41,6 @@ zip.workspace = true
 [[bin]]
 name = "tdl-mock-dc"
 path = "src/bin/tdl_mock_dc.rs"
+
+[dev-dependencies]
+workspace-hack.workspace = true

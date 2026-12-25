@@ -53,3 +53,4 @@ async-trait.workspace = true
 proptest.workspace = true
 rusqlite.workspace = true
 tdl-testkit.workspace = true
+workspace-hack.workspace = true

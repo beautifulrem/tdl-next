@@ -3642,6 +3642,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "workspace-hack",
  "zeroize",
 ]
 
@@ -3668,6 +3669,7 @@ dependencies = [
  "unicode-width",
  "url",
  "uuid",
+ "workspace-hack",
  "zeroize",
 ]
 
@@ -3705,6 +3707,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "unicode-normalization",
+ "workspace-hack",
  "zeroize",
  "zip",
 ]
@@ -3737,6 +3740,7 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "url",
+ "workspace-hack",
  "zeroize",
 ]
 
@@ -3763,6 +3767,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -3786,6 +3791,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "workspace-hack",
  "zeroize",
  "zstd",
 ]
@@ -3815,6 +3821,7 @@ dependencies = [
  "tdl-protocol",
  "tokio",
  "tokio-rustls",
+ "workspace-hack",
  "zip",
 ]
 
@@ -3833,6 +3840,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "workspace-hack",
  "zeroize",
 ]
 
@@ -4589,6 +4597,60 @@ checksum = "18e241e21bf0690cf99541caedf959c02c24f36f0bafec8f142ed4e6505ba774"
 dependencies = [
  "bitflags",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "workspace-hack"
+version = "0.2.5"
+dependencies = [
+ "bitflags",
+ "cc",
+ "cipher",
+ "crossterm",
+ "data-encoding",
+ "either",
+ "errno",
+ "futures-channel",
+ "futures-core",
+ "futures-io",
+ "futures-util",
+ "getrandom 0.4.3",
+ "hashbrown",
+ "hyper",
+ "hyper-util",
+ "indexmap",
+ "inout",
+ "ipnet",
+ "libc",
+ "linux-raw-sys",
+ "log",
+ "memchr",
+ "mio",
+ "nix",
+ "once_cell",
+ "percent-encoding",
+ "portable-atomic",
+ "proc-macro2",
+ "quote",
+ "regex-automata",
+ "regex-syntax",
+ "rustix",
+ "security-framework-sys",
+ "serde",
+ "serde_core",
+ "serde_json",
+ "slab",
+ "smallvec",
+ "syn 2.0.119",
+ "syn 3.0.10",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-core",
+ "uuid",
+ "winapi",
+ "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]
