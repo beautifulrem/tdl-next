@@ -6,7 +6,6 @@ use std::num::NonZeroU32;
 use std::process::{Output, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::AtomicI32;
-use std::time::Duration;
 
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
@@ -104,9 +103,6 @@ struct Server {
     calls: Arc<RwLock<()>>,
     tool_router: ToolRouter<Self>,
 }
-
-/// How long a command that has to stop may take. It gives itself half of this.
-const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Adds `--name=value` for a value that is present. The `=` keeps a value that starts
 /// with `-`, such as the ID of a group, from being read as an option.
@@ -211,7 +207,9 @@ impl Server {
         #[cfg(unix)]
         if let Some(pid) = pid.and_then(rustix::process::Pid::from_raw) {
             let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
-            let _ = tokio::time::timeout(STOP_TIMEOUT, output).await;
+            // A command gives itself this time once for its work and once to disconnect.
+            let limit = 4 * crate::config::SIGNAL_SHUTDOWN_TIMEOUT;
+            let _ = tokio::time::timeout(limit, output).await;
         }
         Err(ErrorData::internal_error("the call was cancelled", None))
     }
