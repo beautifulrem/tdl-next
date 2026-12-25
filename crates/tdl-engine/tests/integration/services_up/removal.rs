@@ -62,6 +62,7 @@ async fn up_leaves_an_interrupted_removal_outside_the_allowed_dirs_alone() {
     let files = tempfile::tempdir().expect("tempdir");
     let dir = files.path().canonicalize().expect("canonical base");
     let (inside, outside) = (dir.join("in"), dir.join("out"));
+    #[cfg_attr(not(unix), expect(unused_mut))]
     let mut folders = vec![(inside.clone(), true), (outside.clone(), false)];
     for (folder, _) in &folders {
         std::fs::create_dir(folder).expect("create dir");
