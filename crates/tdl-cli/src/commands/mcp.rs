@@ -16,8 +16,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tdl_core::{MessageSourceInput, parse_message_source};
 use tdl_engine::CancelToken;
-use tokio::io::AsyncWriteExt as _;
-use tokio::sync::RwLock;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
+use tokio::sync::{RwLock, oneshot};
 
 use crate::cancel::{STOP_WITH_STDIN_ENV, cancel_error, spawn_cancel_watcher};
 use crate::config::SIGNAL_SHUTDOWN_TIMEOUT;
@@ -373,7 +373,7 @@ impl ServerHandler for Server {}
 /// The input of the process, read on a thread of its own. Tokio reads it on a thread that
 /// the runtime waits for when it ends, so after a signal the server would stay until the
 /// client sent one more line.
-fn stdin() -> tokio::io::DuplexStream {
+fn stdin() -> DuplexStream {
     let (mut to_server, input) = tokio::io::duplex(64 * 1024);
     let runtime = tokio::runtime::Handle::current();
     std::thread::spawn(move || {
@@ -390,6 +390,25 @@ fn stdin() -> tokio::io::DuplexStream {
         }
     });
     input
+}
+
+/// The output of the process, written on a thread of its own for the same reason: a client
+/// that does not read would keep the server for good. The receiver resolves when all of the
+/// output is written.
+fn stdout() -> (DuplexStream, oneshot::Receiver<()>) {
+    let (output, mut from_server) = tokio::io::duplex(64 * 1024);
+    let (writing, written) = oneshot::channel();
+    let runtime = tokio::runtime::Handle::current();
+    std::thread::spawn(move || {
+        let _writing = writing;
+        let mut buffer = [0; 8192];
+        while let Ok(read @ 1..) = runtime.block_on(from_server.read(&mut buffer)) {
+            if crate::output::write_stdout_bytes(&buffer[..read]).is_err() {
+                break;
+            }
+        }
+    });
+    (output, written)
 }
 
 /// Serves MCP on stdin and stdout until the client closes the stream or a signal arrives.
@@ -409,15 +428,17 @@ pub(crate) async fn run(allow_send: bool, sig_num: Arc<AtomicI32>) -> Result<Cli
     let failed = |err: &dyn std::fmt::Display| CliError::General(format!("MCP server: {err}"));
     let server = Server::new(allow_send);
     let calls = Arc::clone(&server.calls);
+    let (output, written) = stdout();
     // A signal also ends the wait for the client to say hello, and it cancels every call.
     let quit = match server
-        .serve_with_ct((stdin(), tokio::io::stdout()), cancel.child_token())
+        .serve_with_ct((stdin(), output), cancel.child_token())
         .await
     {
         Ok(service) => service.waiting().await.map_err(|err| failed(&err)),
         Err(err) => Err(failed(&err)),
     };
     let _ = calls.write().await;
+    let _ = tokio::time::timeout(STOP_TIMEOUT, written).await;
     if cancel.is_cancelled() {
         return Err(cancel_error(&sig_num));
     }

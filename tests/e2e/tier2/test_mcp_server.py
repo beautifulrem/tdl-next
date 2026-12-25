@@ -247,6 +247,26 @@ def test_mcp_lets_a_stopped_upload_take_back_its_receipt(
         assert mcp.close().returncode == 0
 
 
+@pytest.mark.parametrize("end", ["signal", "close"])
+def test_mcp_ends_also_when_nobody_reads_its_answers(
+    runner: TdlRunner, end: str
+) -> None:
+    with authenticated_cluster(runner) as (_, env):
+        mcp = McpSession(runner, ["--allow-send"], env)
+        # Together, the answers are larger than the pipe.
+        for number in range(100, 200):
+            mcp.send({"jsonrpc": "2.0", "id": number, "method": "tools/list"})
+        time.sleep(1.0)
+        assert mcp.proc.stdin is not None
+        if end == "signal":
+            mcp.proc.send_signal(signal.SIGTERM)
+            assert mcp.proc.wait(timeout=15.0) == 143
+        else:
+            mcp.proc.stdin.close()
+            mcp.proc.stdin = None
+            assert mcp.proc.wait(timeout=15.0) == 0
+
+
 def test_mcp_sends_an_unconfirmed_upload_again_only_with_restart(
     runner: TdlRunner, sandbox: Sandbox
 ) -> None:
