@@ -48,6 +48,11 @@ cargo clippy -p tdl-cli --no-default-features --features tui --all-targets --loc
 cargo clippy -p tdl-cli --no-default-features --features serve --all-targets --locked -- -D warnings
 cargo clippy -p tdl-cli --no-default-features --features mcp --all-targets --locked -- -D warnings
 cargo clippy --manifest-path benches/rust_baseline/Cargo.toml --locked --target-dir target --all-targets -- -D warnings
+cargo check -p tdl-cli --locked
+cargo check -p tdl-cli --no-default-features --locked
+cargo check -p tdl-cli --no-default-features --features tui --locked
+cargo check -p tdl-cli --no-default-features --features serve --locked
+cargo check -p tdl-cli --no-default-features --features mcp --locked
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 
 # Licenses, sources, and known vulnerabilities of dependencies
