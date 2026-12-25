@@ -46,6 +46,16 @@
 
 `benches/rust_baseline` 是[基准测试](benchmarks.md)。它是单独的工作区，这样平时编译时不会编译它的依赖。
 
+### 共用的依赖功能
+
+同一个依赖，启用的功能每有一种不同的组合，Cargo 就要再编译一份。`cargo test -p tdl-core` 和 `cargo test -p tdl-engine` 需要的组合不同，原本会各自编译一份 `tokio`、基于它的库，以及我们自己的 crate。
+
+`crates/workspace-hack` 避免了这种重复。它没有代码，只列出整个工作区用到的依赖功能。每个 crate 都把它列为开发依赖（dev-dependency），所以测试编译都使用同一种组合。
+
+- **清单由 [`cargo hakari generate`](https://docs.rs/cargo-hakari) 生成。** 清单过期不会造成错误，只是有些依赖又会编译多份。
+- **程序不会带上这些功能，** 因为 `cargo build` 和 `cargo install` 不使用开发依赖。例外是 `cargo build --workspace`，它会选中 `workspace-hack` 本身。如果程序需要某个功能，却没有任何 crate 声明它，测试发现不了，所以 CI 还会检查不含测试的 `tdl-cli`。
+- **新的 crate** 要在 `[dev-dependencies]` 中加上 `workspace-hack.workspace = true`。
+
 ## Crate 之间的规则
 
 - **核心部分不依赖界面。** `tdl-protocol`、`tdl-core`、`tdl-storage` 和 `tdl-engine` 不依赖 `clap`、`ratatui`、`crossterm` 或 HTTP 服务器。使用 `--no-default-features` 时，`tdl-cli` 不包含全屏界面和串流服务器。

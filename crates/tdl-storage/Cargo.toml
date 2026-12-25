@@ -37,3 +37,4 @@ same-file.workspace = true
 [dev-dependencies]
 proptest.workspace = true
 tokio = { version = "1", default-features = false, features = ["macros", "rt-multi-thread"] }
+workspace-hack.workspace = true

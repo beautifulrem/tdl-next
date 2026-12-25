@@ -10,6 +10,10 @@ members = [
     "crates/tdl-cli",
     "crates/tdl-testkit",
 ]
+# `crates/workspace-hack` is a member too, because the others depend on it. It is not listed
+# above, so that Dependabot does not edit its generated part, nor here, so that `cargo build`
+# gives programs only the features they need.
+default-members = ["crates/tdl-*"]
 exclude = ["benches/rust_baseline"]
 
 [workspace.package]
@@ -44,6 +48,7 @@ tdl-engine = { path = "crates/tdl-engine" }
 tdl-serve = { path = "crates/tdl-serve" }
 tdl-tui = { path = "crates/tdl-tui" }
 tdl-testkit = { path = "crates/tdl-testkit" }
+workspace-hack = { path = "crates/workspace-hack" }
 bytes = "1"
 hashlink = "0.12"
 lofty = { version = "0.26", default-features = false }

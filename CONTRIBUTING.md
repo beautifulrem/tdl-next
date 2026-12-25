@@ -41,6 +41,7 @@ You do not need a Telegram account. The tests run against `tdl-mock-dc`, a mock 
 | `crates/tdl-core` | Shared types, safe paths, templates, and text handling |
 | `crates/tdl-protocol` | Everything that talks to Telegram |
 | `crates/tdl-testkit` | The mock server for tests |
+| `crates/workspace-hack` | No code, only a [list of dependency features](docs/architecture.md#shared-dependency-features) |
 | `benches/rust_baseline` | Benchmarks, in a workspace of their own |
 | `tests/e2e` | End-to-end tests in Python |
 | `npm/tdl-next` | The npm package |
@@ -56,6 +57,7 @@ You do not need a Telegram account. The tests run against `tdl-mock-dc`, a mock 
 - **Keep `grammers` types inside `tdl-protocol`.**
 - **Give a reason when you silence a lint:** `#[expect(lint, reason = "…")]`, not `#[allow(…)]`.
 - **Check new dependencies** with `cargo deny check`. They must be compatible with AGPL-3.0-only, come from crates.io, and not need OpenSSL.
+- **Run `cargo hakari generate`** after you add, remove, or update a dependency or change its features. It keeps [test builds small](docs/architecture.md#shared-dependency-features).
 - **Keep the platform lists in line.** The build matrix in `release.yml` decides, and [other files](docs/releasing.md#add-an-npm-platform-package) must match it.
 - **Use made-up test data only.** Never commit real API keys, phone numbers, sessions, or chat exports.
 

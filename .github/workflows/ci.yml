@@ -66,6 +66,16 @@ jobs:
           cargo clippy -p tdl-cli --no-default-features --features mcp --all-targets --locked -- -D warnings
           cargo clippy --manifest-path benches/rust_baseline/Cargo.toml --locked --target-dir target --all-targets -- -D warnings
 
+      - name: Check the features of the program
+        # With `--all-targets`, Cargo adds the dependency features of the tests. Only without
+        # it can a feature be missing that the program needs but no crate asks for.
+        run: |
+          cargo check -p tdl-cli --locked
+          cargo check -p tdl-cli --no-default-features --locked
+          cargo check -p tdl-cli --no-default-features --features tui --locked
+          cargo check -p tdl-cli --no-default-features --features serve --locked
+          cargo check -p tdl-cli --no-default-features --features mcp --locked
+
       - name: Check rustdoc
         env:
           RUSTDOCFLAGS: -D warnings
@@ -233,10 +243,10 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
         with:
-          # Restore what the Linux test job saves; that job builds a superset of these
-          # dependencies, so it is the one that should own the key.
-          shared-key: "workspace"
-          save-if: false
+          # The tests use other features of the dependencies than the programs, so their
+          # cache would not fit.
+          shared-key: "e2e"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Setup uv and Python 3.13
         uses: astral-sh/setup-uv@v10.4.0
