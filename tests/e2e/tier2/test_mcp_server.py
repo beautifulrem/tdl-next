@@ -63,21 +63,30 @@ class McpSession:
         line, _, self.buffer = self.buffer.partition(b"\n")
         return json.loads(line)
 
-    def request(self, method: str, params: dict[str, Any] | None = None) -> Any:
+    def answer(self, method: str, params: dict[str, Any] | None = None) -> Any:
         self.last_id += 1
         message = {"jsonrpc": "2.0", "id": self.last_id, "method": method}
         self.send(message if params is None else {**message, "params": params})
         while True:
             answer = self.read()
             if answer.get("id") == self.last_id:
-                assert "error" not in answer, answer
-                return answer["result"]
+                return answer
+
+    def request(self, method: str, params: dict[str, Any] | None = None) -> Any:
+        answer = self.answer(method, params)
+        assert "error" not in answer, answer
+        return answer["result"]
 
     def tools(self) -> dict[str, Any]:
         return {tool["name"]: tool for tool in self.request("tools/list")["tools"]}
 
     def call(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         return self.request("tools/call", {"name": name, "arguments": arguments})
+
+    def refusal(self, name: str, arguments: dict[str, Any]) -> str:
+        """The reason why the server does not run the call at all."""
+        call = {"name": name, "arguments": arguments}
+        return self.answer("tools/call", call)["error"]["message"]
 
     def close(self) -> CliResult:
         assert self.proc.stdin is not None
@@ -114,6 +123,9 @@ def test_mcp_lists_chats_reads_messages_and_downloads(
         assert [m["id"] for m in export["structuredContent"]["messages"]] == [11]
 
         link = "https://t.me/c/2001/11"
+        # The option of the command also opens a file, and splits a value at a comma.
+        assert "not a link" in mcp.refusal("download", {"urls": ["export.json"]})
+        assert "comma" in mcp.refusal("download", {"urls": [f"{link}?a,export.json"]})
         preview = mcp.call("download", {"urls": [link], "dir": "out", "dry_run": True})
         assert preview["isError"] is False, preview
         assert not (sandbox.workdir / "out").exists()
@@ -190,6 +202,9 @@ def test_mcp_sends_only_when_allowed_and_keeps_the_limits_of_the_user(
         assert not cluster.state.sent_media
 
         mcp = McpSession(runner, ["--allow-send"], env)
+        assert "comma" in mcp.refusal("upload", {"paths": [f"{source},other.bin"]})
+        assert "not a link" in mcp.refusal("forward", {"from": ["export.json"]})
+        assert not cluster.state.sent_media
         assert mcp.call("upload", upload)["isError"] is False
         assert len(cluster.state.sent_media) == 1
         forward = {"from": ["https://t.me/c/2001/11"], "to": "me"}

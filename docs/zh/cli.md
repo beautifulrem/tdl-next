@@ -411,6 +411,8 @@ tdln mcp [--allow-send]
 
 不加 `--allow-send` 时，服务器没有任何向 Telegram 发送内容的工具。[对脚本和 AI 代理的限制](security.md#对脚本和-ai-代理的限制)对每个工具都有效。工具失败时返回对应命令的 [JSON 错误](automation.md#处理错误)。
 
+`download` 和 `forward` 只接受消息链接，不接受导出文件。`upload` 的路径不能包含逗号。
+
 服务器不接受其他选项。请在启动它的地方设置 `TDLN_NS`、`TDLN_PROXY` 等[环境变量](#环境变量)，并先在终端里用 `tdln login` 登录。[MCP 服务器](installation.md#mcp-服务器)说明了怎样把它加到助手里。
 
 ## tdln tui

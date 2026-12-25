@@ -13,6 +13,7 @@ use rmcp::model::CallToolResult;
 use rmcp::{ErrorData, ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tdl_core::{MessageSourceInput, parse_message_source};
 use tdl_engine::CancelToken;
 use tokio::io::AsyncWriteExt as _;
 
@@ -64,7 +65,7 @@ struct Download {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 struct Upload {
-    /// Local files or folders to send.
+    /// Local files or folders to send. A path must not contain a comma.
     paths: Vec<String>,
     /// The chat to send to. The default is Saved Messages.
     chat: Option<String>,
@@ -105,9 +106,26 @@ fn option(args: &mut Vec<String>, name: &str, value: Option<impl std::fmt::Displ
     args.extend(value.map(|value| format!("--{name}={value}")));
 }
 
-/// Adds `--name=value` once for each value.
-fn options(args: &mut Vec<String>, name: &str, values: &[String]) {
+/// Adds `--name=value` once for each value. The command line splits a value at a comma, so
+/// one value could name two files, and is refused here.
+fn options(args: &mut Vec<String>, name: &str, values: &[String]) -> Result<(), ErrorData> {
+    if let Some(value) = values.iter().find(|value| value.contains(',')) {
+        let message = format!("'{value}' contains a comma, so `tdln` would read it as two values");
+        return Err(ErrorData::invalid_params(message, None));
+    }
     args.extend(values.iter().map(|value| format!("--{name}={value}")));
+    Ok(())
+}
+
+/// Adds links to messages. The same options also open exported files, which these tools do
+/// not offer.
+fn links(args: &mut Vec<String>, name: &str, values: &[String]) -> Result<(), ErrorData> {
+    let is_link = |value| matches!(parse_message_source(value), Ok(MessageSourceInput::Link(_)));
+    if let Some(value) = values.iter().find(|value| !is_link(value)) {
+        let message = format!("'{value}' is not a link to a message");
+        return Err(ErrorData::invalid_params(message, None));
+    }
+    options(args, name, values)
 }
 
 fn flag(args: &mut Vec<String>, name: &str, on: bool) {
@@ -237,12 +255,12 @@ impl Server {
         cancel: CancelToken,
     ) -> Result<CallToolResult, ErrorData> {
         let mut args = vec!["download".to_owned()];
-        options(&mut args, "url", &urls);
+        links(&mut args, "url", &urls)?;
         option(&mut args, "chat", chat);
         option(&mut args, "topic", topic);
         option(&mut args, "dir", dir);
-        options(&mut args, "include", &include);
-        options(&mut args, "exclude", &exclude);
+        options(&mut args, "include", &include)?;
+        options(&mut args, "exclude", &exclude)?;
         flag(&mut args, "dry-run", dry_run);
         self.run("download", args, cancel).await
     }
@@ -268,7 +286,7 @@ impl Server {
         cancel: CancelToken,
     ) -> Result<CallToolResult, ErrorData> {
         let mut args = vec!["upload".to_owned()];
-        options(&mut args, "path", &paths);
+        options(&mut args, "path", &paths)?;
         option(&mut args, "chat", chat);
         option(&mut args, "topic", topic);
         option(&mut args, "caption", caption);
@@ -294,7 +312,7 @@ impl Server {
         cancel: CancelToken,
     ) -> Result<CallToolResult, ErrorData> {
         let mut args = vec!["forward".to_owned()];
-        options(&mut args, "from", &from);
+        links(&mut args, "from", &from)?;
         option(&mut args, "to", to);
         option(&mut args, "topic", topic);
         option(&mut args, "mode", clone.then_some("clone"));

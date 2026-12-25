@@ -409,6 +409,8 @@ Runs a [Model Context Protocol](https://modelcontextprotocol.io) server on stand
 
 Without `--allow-send`, the server has no tool that sends to Telegram. The [limits for scripts and AI agents](security.md#limits-for-scripts-and-ai-agents) apply to every tool. A tool that fails returns the [JSON error](automation.md#handle-errors) of its command.
 
+`download` and `forward` take links to messages, not exported files, and a path for `upload` must not contain a comma.
+
 The server takes no other option. Set `TDLN_NS`, `TDLN_PROXY` and the other [environment variables](#environment-variables) where you start it, and sign in with `tdln login` in a terminal first. [MCP server](installation.md#mcp-server) shows how to add it to an assistant.
 
 ## tdln tui
