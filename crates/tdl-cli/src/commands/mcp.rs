@@ -110,6 +110,16 @@ fn option(args: &mut Vec<String>, name: &str, value: Option<impl std::fmt::Displ
     args.extend(value.map(|value| format!("--{name}={value}")));
 }
 
+/// Adds the chat to read from. The command takes a blank one for Saved Messages, which a
+/// client that fills in every field does not mean.
+fn source_chat(args: &mut Vec<String>, chat: Option<String>) -> Result<(), ErrorData> {
+    if chat.as_ref().is_some_and(|chat| chat.trim().is_empty()) {
+        return Err(ErrorData::invalid_params("`chat` is blank", None));
+    }
+    option(args, "chat", chat);
+    Ok(())
+}
+
 /// Adds `--name=value` once for each value. The command line splits a value at a comma, so
 /// one value could name two files, and is refused here.
 fn options(args: &mut Vec<String>, name: &str, values: &[String]) -> Result<(), ErrorData> {
@@ -247,7 +257,7 @@ impl Server {
         let mut args: Vec<String> = ["chat", "export", "--output=-", "--with-content"]
             .map(str::to_owned)
             .into();
-        option(&mut args, "chat", Some(chat));
+        source_chat(&mut args, Some(chat))?;
         args.push("--type=last".to_owned());
         option(&mut args, "input", Some(last.map_or(20, NonZeroU32::get)));
         option(&mut args, "topic", topic);
@@ -278,7 +288,7 @@ impl Server {
     ) -> Result<CallToolResult, ErrorData> {
         let mut args = vec!["download".to_owned()];
         links(&mut args, "url", &urls)?;
-        option(&mut args, "chat", chat);
+        source_chat(&mut args, chat)?;
         option(&mut args, "topic", topic);
         option(&mut args, "dir", dir);
         options(&mut args, "include", &include)?;

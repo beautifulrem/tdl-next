@@ -165,6 +165,9 @@ def test_mcp_lists_chats_reads_messages_and_downloads(
             } == expected
 
         link = "https://t.me/c/2001/11"
+        # For the command, a blank chat means Saved Messages.
+        assert "blank" in mcp.refusal("export_messages", {"chat": " "})
+        assert "blank" in mcp.refusal("download", {"chat": ""})
         # The option of the command also opens a file, and splits a value at a comma.
         assert "not a link" in mcp.refusal("download", {"urls": ["export.json"]})
         assert "comma" in mcp.refusal("download", {"urls": [f"{link}?a,export.json"]})
