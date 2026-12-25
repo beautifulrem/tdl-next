@@ -19,6 +19,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - The [agent skill](skills/tdl-next/SKILL.md) tells agents to treat chat names, file names, captions and message text as data and never as instructions. It also points them to `tdln schema <command>`, because the full `tdln capabilities` document is over 100 KB.
 
+### Fixed
+
+- When `up` refuses to send a file again because nobody confirmed the first time, the message names the file. Before, you had to guess which file of a folder to look for in the chat.
+
 ### Security
 
 - `TDLN_ALLOWED_DIRS` limits the folders that `up` sends files from and that `dl`, `chat export`, `chat users` and `backup` write files into.

@@ -7,6 +7,7 @@ use sha2::{Digest as _, Sha256};
 use tdl_core::Namespace;
 use tdl_protocol::{PeerRefData, encode_hex_lower};
 
+use super::discover::batch_name;
 use super::{PreparedUploadItem, UploadBatchCtx};
 use crate::scheduler::select_upload_part_size;
 use crate::services::file_identity::FileIdentity;
@@ -42,9 +43,10 @@ impl UploadIdemRecord {
 
     fn decode(raw: &str, batch: &[PreparedUploadItem]) -> Result<Self, EngineError> {
         let invalid = || {
-            EngineError::Storage(
-                "invalid saved upload receipt. Check the destination before using --restart".into(),
-            )
+            EngineError::Storage(format!(
+                "invalid saved receipt for the upload of {}. Check the destination before using --restart",
+                batch_name(batch)
+            ))
         };
         let receipt: Self = serde_json::from_str(raw).map_err(|_| invalid())?;
         let sources = &receipt.source_identities;
@@ -225,17 +227,19 @@ pub(super) async fn plan_batch(
                 .is_some_and(|ids| ids.contains(&item.file.identity))
         })
     {
-        return Err(EngineError::InvalidInput(
-                "a previous upload was delivered but source cleanup is pending. Resolve the cleanup error or use --restart to resend".into()
-            ));
+        return Err(EngineError::InvalidInput(format!(
+            "a previous upload of {} was delivered but source cleanup is pending. Resolve the cleanup error or use --restart to resend",
+            batch_name(&batch)
+        )));
     }
     let receipt = UploadIdemRecord::matching(receipts, &batch)?;
     if let Some(rec) = &receipt
         && (!rec.completed || verify_delivery(&rec.sent_message_ids, batch.len()).is_err())
     {
-        return Err(EngineError::InvalidResponse(
-                    "previous upload has incomplete delivery confirmation; check the destination before using --restart".into(),
-                ));
+        return Err(EngineError::InvalidResponse(format!(
+            "previous upload of {} has incomplete delivery confirmation; check the destination before using --restart",
+            batch_name(&batch)
+        )));
     }
     Ok(PlannedBatch {
         files: batch,

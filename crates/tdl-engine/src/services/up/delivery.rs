@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tdl_core::TransferKind;
 use tdl_protocol::{ProtocolError, SendMediaRequest, UploadedFileDescriptor, encode_hex_lower};
 
-use super::discover::{PreparedUploadItem, UploadFile, UploadKind};
+use super::discover::{PreparedUploadItem, UploadFile, UploadKind, batch_name};
 use super::{UploadBatchCtx, UploadIdemRecord, UploadedItemResult, delivered_items};
 use crate::services::{deterministic_transfer_id, retry_rpc, verify_delivery};
 use crate::{CancelToken, EngineError, EngineHandle, KernelUploadRequest};
@@ -209,7 +209,8 @@ pub(super) async fn upload_and_send_batch(
                 settle_receipt(engine, idem_key, &pending, previous.as_deref()).await
             {
                 return Err(EngineError::Storage(format!(
-                    "{err}. Could not roll back upload receipt ({rollback}). Check the destination before using --restart"
+                    "{err}. Could not roll back the receipt for the upload of {} ({rollback}). Check the destination before using --restart",
+                    batch_name(batch)
                 )));
             }
             return Err(err);
@@ -217,7 +218,8 @@ pub(super) async fn upload_and_send_batch(
         Err(EngineError::Canceled) => return Err(EngineError::Canceled),
         Err(err) => {
             return Err(EngineError::InvalidResponse(format!(
-                "delivery uncertain ({err}). Check the destination before using --restart"
+                "delivery of {} uncertain ({err}). Check the destination before using --restart",
+                batch_name(batch)
             )));
         }
     };
@@ -232,7 +234,8 @@ pub(super) async fn upload_and_send_batch(
     settle_receipt(engine, idem_key, &pending, Some(&rec_json))
         .await
         .map_err(|err| EngineError::Storage(format!(
-            "could not save the delivery receipt ({err}). Check the destination before using --restart"
+            "could not save the delivery receipt of {} ({err}). Check the destination before using --restart",
+            batch_name(batch)
         )))?;
 
     delivery
