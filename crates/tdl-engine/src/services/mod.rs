@@ -179,15 +179,14 @@ pub(crate) fn real_dirs(dirs: &[PathBuf]) -> Vec<PathBuf> {
 /// Checks a folder to write into against `TDLN_ALLOWED_DIRS` and returns the folder to use.
 /// With the limit, that is the resolved folder that was checked: the path as given could
 /// lead elsewhere once a symbolic link changes, and creating it could leave a folder before
-/// a `..`. The data directory always passes: `tdln` keeps its own files there, and nothing
-/// is uploaded from it.
+/// a `..`. The folder in which a clone forward keeps its files always passes.
 pub(crate) async fn allowed_dir(engine: &EngineHandle, dir: &Path) -> Result<PathBuf, EngineError> {
     let app = &engine.config().app;
     let dir = dir.to_path_buf();
     let Some(mut allowed) = app.allowed_dirs.clone() else {
         return Ok(dir);
     };
-    allowed.push(app.data_dir.clone());
+    allowed.push(forward::staging_root(app));
     tokio::task::spawn_blocking(move || {
         let real = SafePath::preview_base(&dir)?;
         if real_dirs(&allowed)

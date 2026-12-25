@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 mod staging;
-pub(crate) use staging::recover_interrupted_clones;
+pub(crate) use staging::{recover_interrupted_clones, staging_root};
 
 use schemars::JsonSchema;
 use serde::Serialize;

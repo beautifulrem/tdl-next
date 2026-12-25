@@ -520,8 +520,13 @@ async fn allowed_dirs_limit_where_a_kernel_download_lands() {
         std::fs::create_dir_all(&dir).expect("create dir");
         download_request_for_file(None, dir, "file.bin", 4096, loc.clone(), true, true)
     };
-    // The data directory holds the staging files of a clone forward.
-    for (dir, allowed) in [("out", false), ("in/sub", true), ("state/staging", true)] {
+    // A clone forward keeps its files in one folder of the data directory.
+    for (dir, allowed) in [
+        ("out", false),
+        ("in/sub", true),
+        ("state/staging", true),
+        ("state/other", false),
+    ] {
         let result = engine
             .run_download(request(dir), engine.cancel_token())
             .await;
