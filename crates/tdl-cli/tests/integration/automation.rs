@@ -381,6 +381,11 @@ fn scoped_capabilities_resolve_paths_and_aliases_without_siblings() {
         schema(&["ext", "remove"])["cli"]["side_effects"],
         serde_json::json!(["delete"])
     );
+    #[cfg(feature = "mcp")]
+    assert_eq!(
+        schema(&["mcp"])["cli"]["effects_by_flag"]["allow-send"],
+        serde_json::json!(["download", "write_file", "upload", "send", "delete"])
+    );
     assert_eq!(
         schema(&["account", "list"])["cli"]["side_effects"],
         serde_json::json!(["read_only"])

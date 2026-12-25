@@ -103,7 +103,9 @@ fn effects_by_flag(cmd: &Command) -> Value {
         "login" => flags["logout-desktop"] = json!(side_effects(cmd)),
         "update" => flags["notify"] = json!(["write_state"]),
         "download" if cfg!(feature = "serve") => flags["serve"] = json!(["serve"]),
-        "mcp" => flags["allow-send"] = json!(["upload", "send"]),
+        "mcp" => {
+            flags["allow-send"] = json!(["download", "write_file", "upload", "send", "delete"]);
+        }
         _ => {}
     }
     flags

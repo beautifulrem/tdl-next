@@ -409,7 +409,7 @@ tdln mcp [--allow-send]
 | `upload` | `upload` | 发送本地文件，或只预览。只在加了 `--allow-send` 时提供。 |
 | `forward` | `forward` | 转发消息，或只预览。只在加了 `--allow-send` 时提供。 |
 
-不加 `--allow-send` 时，服务器没有任何向 Telegram 发送内容的工具。[对脚本和 AI 代理的限制](security.md#对脚本和-ai-代理的限制)对每个工具都有效。工具失败时返回对应命令的 [JSON 错误](automation.md#处理错误)。
+不加 `--allow-send` 时，服务器没有任何向 Telegram 发送内容的工具。[对脚本和 AI 代理的限制](security.md#对脚本和-ai-代理的限制)对每个工具都有效。工具失败时返回对应命令的 [JSON 错误](automation.md#处理错误)。助手取消一次调用时，对应的命令会停止。被取消的 `upload` 或 `forward` 可能已经发送了一部分文件或消息。
 
 `download` 和 `forward` 只接受消息链接，不接受导出文件。`upload` 的路径不能包含逗号。
 

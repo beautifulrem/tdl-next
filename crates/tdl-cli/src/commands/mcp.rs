@@ -268,12 +268,11 @@ impl Server {
 
 #[tool_router(router = send_tools)]
 impl Server {
-    /// Sends local files to a chat. Use `dry_run` first to see what would be sent.
-    #[tool(annotations(
-        title = "Upload files",
-        read_only_hint = false,
-        destructive_hint = false
-    ))]
+    /// Sends local files to a chat. Use `dry_run` first to see what would be sent. A call
+    /// that was cancelled can have sent some of the files: look at the chat before you
+    /// repeat it.
+    // Not marked as harmless: it also finishes the `--rm` of an earlier upload.
+    #[tool(annotations(title = "Upload files", read_only_hint = false))]
     async fn upload(
         &self,
         Parameters(Upload {
@@ -294,7 +293,9 @@ impl Server {
         self.run("upload", args, cancel).await
     }
 
-    /// Forwards messages to another chat. Use `dry_run` first to see what would be sent.
+    /// Forwards messages to another chat. Use `dry_run` first to see what would be sent. A
+    /// call that was cancelled can have sent some of the messages: look at the chat before
+    /// you repeat it.
     #[tool(annotations(
         title = "Forward messages",
         read_only_hint = false,
