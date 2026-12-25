@@ -559,9 +559,11 @@ fn parse_allowed_chats(raw: &str) -> Result<Vec<String>, CoreError> {
                 .strip_prefix("user:")
                 .or_else(|| entry.strip_prefix('-'))
                 .unwrap_or("");
-            // An ID that Telegram cannot have would be an entry that matches no chat.
-            let digits = !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit());
-            if !digits || !id.parse::<i64>().is_ok_and(|id| id > 0) {
+            // An ID that `chat ls` cannot print would be an entry that matches no chat.
+            if !id
+                .parse::<i64>()
+                .is_ok_and(|number| number > 0 && number.to_string() == id)
+            {
                 return Err(CoreError::InvalidConfig(format!(
                     "invalid chat '{entry}' in TDLN_ALLOWED_CHATS: use the Target column of `tdln chat ls`"
                 )));

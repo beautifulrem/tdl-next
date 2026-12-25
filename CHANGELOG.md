@@ -22,6 +22,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Fixed
 
 - `Ctrl-C`, `SIGTERM` and `SIGHUP` now also end a command that waits for someone to read its output. Before, a command that wrote into a full pipe ignored them, and only `kill -9` ended it.
+- `dl --dry-run` refuses a folder that is a symbolic link to nothing, as the download itself does. Before, it showed a plan that could not work.
 
 ### Security
 
