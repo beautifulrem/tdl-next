@@ -252,7 +252,7 @@ For an assistant that reads a JSON configuration:
 }
 ```
 
-The server can list chats, read messages and download files. It sends nothing unless you start it with `tdln mcp --allow-send`. To limit it more, set the [limits for scripts and AI agents](security.md#limits-for-scripts-and-ai-agents) in the `env` part of the configuration. [`tdln mcp`](cli.md#tdln-mcp) lists the tools.
+The server can list chats, read messages and download files. It sends nothing unless you start it with `tdln mcp --allow-send`. Downloads go to `TDLN_DOWNLOAD_DIR`, or else to `downloads` in the folder where the assistant starts the server. To limit it more, set the [limits for scripts and AI agents](security.md#limits-for-scripts-and-ai-agents) in the `env` part of the configuration. [`tdln mcp`](cli.md#tdln-mcp) lists the tools.
 
 ## Updating
 

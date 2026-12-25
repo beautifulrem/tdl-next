@@ -254,7 +254,7 @@ claude mcp add tdln -- tdln mcp
 }
 ```
 
-服务器可以列出聊天、读取消息和下载文件。只有用 `tdln mcp --allow-send` 启动时，它才会发送内容。想进一步限制它，可以在配置的 `env` 部分设置[对脚本和 AI 代理的限制](security.md#对脚本和-ai-代理的限制)。[`tdln mcp`](cli.md#tdln-mcp) 列出了全部工具。
+服务器可以列出聊天、读取消息和下载文件。只有用 `tdln mcp --allow-send` 启动时，它才会发送内容。下载的文件放在 `TDLN_DOWNLOAD_DIR` 中；没有设置时，放在助手启动服务器的文件夹下的 `downloads` 里。想进一步限制它，可以在配置的 `env` 部分设置[对脚本和 AI 代理的限制](security.md#对脚本和-ai-代理的限制)。[`tdln mcp`](cli.md#tdln-mcp) 列出了全部工具。
 
 ## 更新
 

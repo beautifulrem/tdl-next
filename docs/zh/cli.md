@@ -405,17 +405,17 @@ tdln mcp [--allow-send]
 
 | 工具 | 命令 | 作用 |
 |---|---|---|
-| `list_chats` | `chat ls` | 列出聊天和它们的 target。 |
-| `export_messages` | `chat export --all` | 返回一个聊天最新的消息，或只返回带文件的消息。 |
+| `list_chats` | `chat ls` | 列出聊天和它们的 target，默认 100 个。 |
+| `export_messages` | `chat export` | 返回一个聊天最新的消息，默认 20 条，也可以只返回带文件的消息。 |
 | `download` | `download` | 把文件下载到本地文件夹，或只预览。 |
-| `upload` | `upload` | 发送本地文件，或只预览。只在加了 `--allow-send` 时提供。 |
+| `upload` | `upload` | 发送本地文件，或只预览。与其他 `upload` 一样，它也会完成之前被中断的 `upload --rm`。只在加了 `--allow-send` 时提供。 |
 | `forward` | `forward` | 转发消息，或只预览。只在加了 `--allow-send` 时提供。 |
 
 不加 `--allow-send` 时，服务器没有任何向 Telegram 发送内容的工具。[对脚本和 AI 代理的限制](security.md#对脚本和-ai-代理的限制)对每个工具都有效。
 
-`download` 接受一个聊天或若干消息链接，`forward` 接受消息链接，两者都不接受导出文件。`upload` 的路径不能包含逗号。遇到这样的值，服务器会返回参数无效的错误，不运行命令。命令运行失败时，返回它的 [JSON 错误](automation.md#处理错误)。
+`download` 接受一个聊天或若干消息链接，`forward` 接受消息链接，两者都不接受导出文件。列表中的值都不能包含逗号，例如 `upload` 的路径。遇到这样的值，服务器会返回参数无效的错误，不运行命令。命令运行失败时，工具在 `error` 中返回它的 [JSON 错误](automation.md#处理错误)，在 `output` 中返回它已经输出的内容。
 
-助手取消一次调用时，对应的命令会停止，与按下 `Ctrl-C` 相同；在 Windows 上则立即结束。被取消的 `upload` 或 `forward` 可能已经发送了一部分文件或消息。如果之后的 `upload` 提示送达确认不完整（incomplete delivery confirmation），请先查看聊天。如果文件没有送达，再在终端里运行 `tdln upload --restart`，因为这个工具没有这个选项。
+助手取消一次调用时，对应的命令会停止，与按下 `Ctrl-C` 相同；在 Windows 上则立即结束。被取消的 `upload` 或 `forward` 可能已经发送了一部分文件或消息。如果之后的 `upload` 提示送达确认不完整（incomplete delivery confirmation），请先查看聊天。如果缺少某个文件，请在终端里用 `tdln upload -p <FILE> -c <CHAT> --restart` 只重新发送这个文件，聊天和话题与之前相同。这个工具没有这个选项。
 
 服务器不接受其他选项。请在启动它的地方设置 `TDLN_NS`、`TDLN_PROXY` 等[环境变量](#环境变量)，并先在终端里用 `tdln login` 登录。[MCP 服务器](installation.md#mcp-服务器)说明了怎样把它加到助手里。
 

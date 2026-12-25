@@ -403,17 +403,17 @@ Runs a [Model Context Protocol](https://modelcontextprotocol.io) server on stand
 
 | Tool | Command | What it does |
 |---|---|---|
-| `list_chats` | `chat ls` | Lists chats with their targets. |
-| `export_messages` | `chat export --all` | Returns the newest messages of a chat, or only those with a file. |
+| `list_chats` | `chat ls` | Lists chats with their targets, 100 by default. |
+| `export_messages` | `chat export` | Returns the newest messages of a chat, 20 by default, or only those with a file. |
 | `download` | `download` | Downloads files to a local folder, or previews that. |
-| `upload` | `upload` | Sends local files, or previews that. Only with `--allow-send`. |
+| `upload` | `upload` | Sends local files, or previews that. Like every `upload`, it also finishes an interrupted `upload --rm`. Only with `--allow-send`. |
 | `forward` | `forward` | Forwards messages, or previews that. Only with `--allow-send`. |
 
 Without `--allow-send`, the server has no tool that sends to Telegram. The [limits for scripts and AI agents](security.md#limits-for-scripts-and-ai-agents) apply to every tool.
 
-`download` takes a chat or links to messages, and `forward` takes links to messages. Neither takes an exported file. A path for `upload` must not contain a comma. The server refuses such a value as an invalid parameter and does not run a command. A command that fails returns its [JSON error](automation.md#handle-errors).
+`download` takes a chat or links to messages, and `forward` takes links to messages. Neither takes an exported file. No value in a list may contain a comma, for example a path for `upload`. The server refuses such a value as an invalid parameter and does not run a command. If a command fails, the tool returns its [JSON error](automation.md#handle-errors) as `error`, and what it had printed as `output`.
 
-If the assistant cancels a call, the command stops as it does after `Ctrl-C`. On Windows, it ends at once. A cancelled `upload` or `forward` can already have sent some of the files or messages. If a later `upload` reports an incomplete delivery confirmation, look at the chat. If the file is not there, run `tdln upload --restart` in a terminal, because the tool has no such option.
+If the assistant cancels a call, the command stops as it does after `Ctrl-C`. On Windows, it ends at once. A cancelled `upload` or `forward` can already have sent some of the files or messages. If a later `upload` reports an incomplete delivery confirmation, look at the chat. If a file is missing, send only that file again, to the same chat and topic, with `tdln upload -p <FILE> -c <CHAT> --restart` in a terminal. The tool has no such option.
 
 The server takes no other option. Set `TDLN_NS`, `TDLN_PROXY` and the other [environment variables](#environment-variables) where you start it, and sign in with `tdln login` in a terminal first. [MCP server](installation.md#mcp-server) shows how to add it to an assistant.
 
