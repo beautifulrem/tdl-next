@@ -9,6 +9,20 @@ use crate::config::SIGNAL_SHUTDOWN_TIMEOUT;
 use crate::exit_code::CliError;
 use tdl_engine::{CancelToken, EngineError};
 
+/// Set for a command that `tdln mcp` runs. The end of its stdin then stops it like
+/// `SIGTERM`, which Windows cannot send to another process. A command also stops this way
+/// when the server is gone.
+pub(crate) const STOP_WITH_STDIN_ENV: &str = "TDLN_STOP_WITH_STDIN";
+
+/// Waits for the end of stdin if [`STOP_WITH_STDIN_ENV`] is set, and else for ever.
+async fn stdin_end() {
+    if std::env::var_os(STOP_WITH_STDIN_ENV).is_none() {
+        return std::future::pending().await;
+    }
+    let read = || std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+    let _ = tokio::task::spawn_blocking(read).await;
+}
+
 /// Waits for `SIGHUP`, `SIGINT` or `SIGTERM` and returns its number. The signals are
 /// registered before this returns.
 fn next_signal() -> impl Future<Output = i32> {
@@ -69,9 +83,12 @@ fn received_signal() -> watch::Receiver<i32> {
             runtime.block_on(async {
                 let signal = next_signal();
                 let _ = listening.send(());
-                let number = signal.await;
+                let number = tokio::select! {
+                    number = signal => number,
+                    () = stdin_end() => 15,
+                };
                 sender.send_replace(number);
-                end_with_stuck_output(number).await;
+                end_with_stuck_output(number).await
             });
         });
         // An error means that nobody listens, so a signal ends the process by itself.
@@ -83,15 +100,10 @@ fn received_signal() -> watch::Receiver<i32> {
 
 /// Ends the process after a signal if it waits for somebody to read its output. That can
 /// take for ever, and the signal no longer ends the process by itself.
-async fn end_with_stuck_output(signal: i32) {
-    loop {
-        let write = crate::output::running_write();
-        // The command has this time to stop by itself.
-        tokio::time::sleep(2 * SIGNAL_SHUTDOWN_TIMEOUT).await;
-        if write.is_some() && write == crate::output::running_write() {
-            std::process::exit(128 + signal);
-        }
-    }
+async fn end_with_stuck_output(signal: i32) -> ! {
+    // The command has this time to stop by itself.
+    while !crate::output::is_stuck_for(2 * SIGNAL_SHUTDOWN_TIMEOUT).await {}
+    std::process::exit(128 + signal);
 }
 
 /// Lets a signal cooperatively cancel `cancel` and records its number into `sig_num`.

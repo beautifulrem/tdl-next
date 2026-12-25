@@ -1,5 +1,6 @@
 use std::io::{self, ErrorKind, IsTerminal, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use serde::Serialize;
 
@@ -76,10 +77,15 @@ pub(crate) fn blocking_write<T>(write: impl FnOnce() -> T) -> T {
     result
 }
 
-/// A value that stays the same for as long as one write runs, or `None` if none does.
-pub(crate) fn running_write() -> Option<usize> {
-    let ended = ENDED_WRITES.load(Ordering::SeqCst);
-    (RUNNING_WRITES.load(Ordering::SeqCst) > 0).then_some(ended)
+/// Waits for `time` and tells whether one write ran all along, because nobody reads.
+pub(crate) async fn is_stuck_for(time: Duration) -> bool {
+    let running = || {
+        let ended = ENDED_WRITES.load(Ordering::SeqCst);
+        (RUNNING_WRITES.load(Ordering::SeqCst) > 0).then_some(ended)
+    };
+    let write = running();
+    tokio::time::sleep(time).await;
+    write.is_some() && write == running()
 }
 
 /// Writes `bytes` to the command's output stream, first erasing the connect indicator. A

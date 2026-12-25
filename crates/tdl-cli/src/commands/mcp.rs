@@ -6,6 +6,7 @@ use std::num::NonZeroU32;
 use std::process::{Output, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::AtomicI32;
+use std::time::Duration;
 
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
@@ -15,10 +16,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tdl_core::{MessageSourceInput, parse_message_source};
 use tdl_engine::CancelToken;
-use tokio::io::AsyncWriteExt as _;
-use tokio::sync::RwLock;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
+use tokio::sync::{RwLock, oneshot};
 
-use crate::cancel::{cancel_error, spawn_cancel_watcher};
+use crate::cancel::{STOP_WITH_STDIN_ENV, cancel_error, spawn_cancel_watcher};
+use crate::config::SIGNAL_SHUTDOWN_TIMEOUT;
 use crate::exit_code::{CliError, CliExit};
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -107,6 +109,10 @@ struct Server {
     calls: Arc<RwLock<()>>,
     tool_router: ToolRouter<Self>,
 }
+
+/// How long a command may take to stop. It gives itself half of this: once
+/// [`SIGNAL_SHUTDOWN_TIMEOUT`] for its work, and once to disconnect.
+const STOP_TIMEOUT: Duration = SIGNAL_SHUTDOWN_TIMEOUT.saturating_mul(4);
 
 /// Adds `--name=value` for a value that is present. The `=` keeps a value that starts
 /// with `-`, such as the ID of a group, from being read as an option.
@@ -200,7 +206,8 @@ impl Server {
         command
             .args(args)
             .args(["--json", "--json-errors"])
-            .stdin(Stdio::null())
+            .env(STOP_WITH_STDIN_ENV, "1")
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
@@ -208,9 +215,8 @@ impl Server {
             command.env("TDLN_READ_ONLY", "1");
         }
         let _call = self.calls.read().await;
-        let child = command.spawn().map_err(failed)?;
-        #[cfg(unix)]
-        let pid = child.id().map(u32::cast_signed);
+        let mut child = command.spawn().map_err(failed)?;
+        let stdin = child.stdin.take();
         let mut output = std::pin::pin!(child.wait_with_output());
         tokio::select! {
             output = &mut output => return Ok(tool_result(key, &output.map_err(failed)?)),
@@ -218,13 +224,8 @@ impl Server {
         }
         // As after Ctrl-C, the command can still put its records in order, such as the
         // receipt of an upload. Leaving here kills a command that has not ended.
-        #[cfg(unix)]
-        if let Some(pid) = pid.and_then(rustix::process::Pid::from_raw) {
-            let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
-            // A command gives itself this time once for its work and once to disconnect.
-            let limit = 4 * crate::config::SIGNAL_SHUTDOWN_TIMEOUT;
-            let _ = tokio::time::timeout(limit, output).await;
-        }
+        drop(stdin);
+        let _ = tokio::time::timeout(STOP_TIMEOUT, output).await;
         Err(ErrorData::internal_error("the call was cancelled", None))
     }
 }
@@ -372,7 +373,7 @@ impl ServerHandler for Server {}
 /// The input of the process, read on a thread of its own. Tokio reads it on a thread that
 /// the runtime waits for when it ends, so after a signal the server would stay until the
 /// client sent one more line.
-fn stdin() -> tokio::io::DuplexStream {
+fn stdin() -> DuplexStream {
     let (mut to_server, input) = tokio::io::duplex(64 * 1024);
     let runtime = tokio::runtime::Handle::current();
     std::thread::spawn(move || {
@@ -389,6 +390,25 @@ fn stdin() -> tokio::io::DuplexStream {
         }
     });
     input
+}
+
+/// The output of the process, written on a thread of its own for the same reason: a client
+/// that does not read would keep the server for good. The receiver resolves when all of the
+/// output is written.
+fn stdout() -> (DuplexStream, oneshot::Receiver<()>) {
+    let (output, mut from_server) = tokio::io::duplex(64 * 1024);
+    let (writing, written) = oneshot::channel();
+    let runtime = tokio::runtime::Handle::current();
+    std::thread::spawn(move || {
+        let _writing = writing;
+        let mut buffer = [0; 8192];
+        while let Ok(read @ 1..) = runtime.block_on(from_server.read(&mut buffer)) {
+            if crate::output::write_stdout_bytes(&buffer[..read]).is_err() {
+                break;
+            }
+        }
+    });
+    (output, written)
 }
 
 /// Serves MCP on stdin and stdout until the client closes the stream or a signal arrives.
@@ -408,15 +428,23 @@ pub(crate) async fn run(allow_send: bool, sig_num: Arc<AtomicI32>) -> Result<Cli
     let failed = |err: &dyn std::fmt::Display| CliError::General(format!("MCP server: {err}"));
     let server = Server::new(allow_send);
     let calls = Arc::clone(&server.calls);
+    let (output, written) = stdout();
     // A signal also ends the wait for the client to say hello, and it cancels every call.
     let quit = match server
-        .serve_with_ct((stdin(), tokio::io::stdout()), cancel.child_token())
+        .serve_with_ct((stdin(), output), cancel.child_token())
         .await
     {
         Ok(service) => service.waiting().await.map_err(|err| failed(&err)),
         Err(err) => Err(failed(&err)),
     };
     let _ = calls.write().await;
+    // A client that takes at least one 8 KB block in this time gets all answers. One that
+    // does not read cannot keep the server.
+    let unread = async { while !crate::output::is_stuck_for(STOP_TIMEOUT).await {} };
+    tokio::select! {
+        _ = written => {}
+        () = unread => {}
+    }
     if cancel.is_cancelled() {
         return Err(cancel_error(&sig_num));
     }
