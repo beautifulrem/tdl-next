@@ -62,13 +62,13 @@ impl BootstrapPreset {
 /// The variables that limit what `tdln` may do.
 const LIMITS: [&str; 3] = ["TDLN_READ_ONLY", "TDLN_ALLOWED_CHATS", "TDLN_ALLOWED_DIRS"];
 
-/// Reads a variable. A value that is not Unicode counts as unset, but not for a limit:
-/// that is read with U+FFFD in place of the bytes, so it is an error and not turned off.
+/// Reads a variable. A value that is not Unicode counts as unset, but not for a limit: that
+/// is read as a text that no limit accepts, so it is an error and does not turn it off.
 pub(crate) fn env_value(name: &str) -> Option<String> {
     match std::env::var(name) {
         Ok(value) => Some(value),
-        Err(std::env::VarError::NotUnicode(raw)) if LIMITS.contains(&name) => {
-            Some(raw.to_string_lossy().into_owned())
+        Err(std::env::VarError::NotUnicode(_)) if LIMITS.contains(&name) => {
+            Some("(not Unicode)".to_owned())
         }
         Err(_) => None,
     }

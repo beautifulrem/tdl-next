@@ -60,7 +60,7 @@ fn unreadable_limit_is_an_error_and_not_taken_for_unset() {
         tdln_with_data(tmp.path(), tmp.path())
             .args(["account", "ls"])
             .env("TDLN_NO_SYSTEM_PROXY", "1")
-            .env(name, std::ffi::OsStr::from_bytes(&[0xff]))
+            .env(name, std::ffi::OsStr::from_bytes(b"/tmp/\xff"))
             .output()
             .expect("run tdln account ls")
     };
