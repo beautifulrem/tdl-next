@@ -1,4 +1,5 @@
 use std::fs::File;
+use std::io::Seek as _;
 use std::path::{Path, PathBuf};
 
 use tempfile::{Builder, TempPath};
@@ -7,11 +8,19 @@ use crate::engine::EngineHandle;
 use crate::services::allowed_file;
 use crate::{CancelToken, EngineError};
 
+/// True for `-`, which asks for the export itself instead of a file with a name.
+fn has_no_name(output: &Path) -> bool {
+    output.as_os_str() == "-"
+}
+
 /// Checks a file to write and returns the path to use for it.
 pub(super) async fn validate_output(
     engine: &EngineHandle,
     output: PathBuf,
 ) -> Result<PathBuf, EngineError> {
+    if has_no_name(&output) {
+        return Ok(output);
+    }
     let output = tokio::task::spawn_blocking(move || {
         tdl_storage::validate_file_target_path(&output).map(|()| output)
     })
@@ -25,11 +34,23 @@ pub(super) async fn validate_output(
 #[derive(Debug)]
 pub(super) struct JsonPart {
     pub(super) file: File,
-    path: TempPath,
+    path: Option<TempPath>,
 }
 
 impl JsonPart {
-    pub(super) fn open(output: &Path) -> Result<Self, EngineError> {
+    /// Opens the file for an export to `output`. The one for `-` is in `data_dir`, and the
+    /// system removes it when it is closed, so nothing is left if the process is killed.
+    pub(super) fn create(output: &Path, data_dir: &Path) -> Result<Self, EngineError> {
+        if !has_no_name(output) {
+            return Self::open(output);
+        }
+        tdl_storage::ensure_secure_dir(data_dir)?;
+        let file = tempfile::tempfile_in(data_dir)
+            .map_err(|e| EngineError::from_io_with_path(data_dir.display().to_string(), e))?;
+        Ok(Self { file, path: None })
+    }
+
+    fn open(output: &Path) -> Result<Self, EngineError> {
         tdl_storage::validate_file_target_path(output)?;
         let dir = output
             .parent()
@@ -47,22 +68,34 @@ impl JsonPart {
             .tempfile_in(dir)
             .map(|temp| {
                 let (file, path) = temp.into_parts();
-                Self { file, path }
+                Self {
+                    file,
+                    path: Some(path),
+                }
             })
             .map_err(|e| EngineError::from_io_with_path(output.display().to_string(), e))
     }
 
-    pub(super) fn publish(self, output: &Path, cancel: &CancelToken) -> Result<(), EngineError> {
+    /// Finishes the export. One without a name is returned, ready to be read.
+    pub(super) fn publish(
+        mut self,
+        output: &Path,
+        cancel: &CancelToken,
+    ) -> Result<Option<File>, EngineError> {
+        let Some(path) = self.path else {
+            self.file.rewind()?;
+            return Ok(Some(self.file));
+        };
         self.file
             .sync_all()
-            .map_err(|e| EngineError::from_io_with_path(self.path.display().to_string(), e))?;
+            .map_err(|e| EngineError::from_io_with_path(path.display().to_string(), e))?;
         drop(self.file);
         if cancel.is_cancelled() {
             return Err(EngineError::Canceled);
         }
-        self.path
-            .persist(output)
-            .map_err(|e| EngineError::from_io_with_path(output.display().to_string(), e.error))
+        path.persist(output)
+            .map_err(|e| EngineError::from_io_with_path(output.display().to_string(), e.error))?;
+        Ok(None)
     }
 }
 
@@ -76,7 +109,7 @@ mod tests {
         let output = dir.path().join("export.json");
         std::fs::write(&output, b"previous output").expect("old output");
         let part = JsonPart::open(&output).expect("stage export");
-        let stage = part.path.to_path_buf();
+        let stage = part.path.as_ref().expect("stage has a name").to_path_buf();
         assert!(stage.is_file());
         drop(part);
         assert!(!stage.exists());
@@ -91,7 +124,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let output = dir.path().join("export.json");
         let part = JsonPart::open(&output).expect("stage export");
-        let stage = part.path.to_path_buf();
+        let stage = part.path.as_ref().expect("stage has a name").to_path_buf();
         // Create a conflicting directory after staging to exercise persist-failure cleanup.
         std::fs::create_dir(&output).expect("directory at output path");
         part.publish(&output, &CancelToken::new())
