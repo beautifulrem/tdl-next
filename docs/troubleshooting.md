@@ -103,7 +103,7 @@ The [file name template](filtering-and-templates.md#file-name-templates) produce
 
 `tdln` saves a note before it sends a message, and confirms it when Telegram answers. If the connection breaks in between, nobody can tell whether the message arrived. Then `tdln` refuses to send the files again and keeps them on disk.
 
-The message names the file, or the first file of an album. Look for it in the destination chat. If it is missing, add `--restart` and name only this file or album with `-p`, because this sends every named file again. If it did arrive, name the other files with `-p`, and leave out this file or the whole album.
+The message names the file, or the first file of an album. Look in the destination chat which files arrived, and name only the missing ones with `-p`. If the file from the message is one of them, add `--restart`, which sends every named file again.
 
 If the message says `source cleanup is pending`, the files did arrive, but `--rm` could not delete the local copies. Fix the cause, such as missing permissions, and run the command again. With `--restart`, you would send the files twice.
 

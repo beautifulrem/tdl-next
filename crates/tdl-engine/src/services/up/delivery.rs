@@ -238,7 +238,12 @@ pub(super) async fn upload_and_send_batch(
             batch_name(batch)
         )))?;
 
-    delivery
+    delivery.map_err(|_| {
+        EngineError::InvalidResponse(format!(
+            "incomplete delivery confirmation for {}; check the destination before using --restart",
+            batch_name(batch)
+        ))
+    })
 }
 
 async fn settle_receipt(
