@@ -114,18 +114,24 @@ def full_pipe() -> tuple[int, int]:
 
 
 @pytest.mark.parametrize(
-    ("stream", "sig"), [("stdout", signal.SIGINT), ("stderr", signal.SIGTERM)]
+    ("args", "stream", "sig", "rpc"),
+    [
+        (["chat", "ls"], "stdout", signal.SIGINT, "messages.getDialogs"),
+        (
+            ["dl", "-u", "https://t.me/testchannel/11", "--progress-jsonl"],
+            "stderr",
+            signal.SIGTERM,
+            "channels.getMessages",
+        ),
+        # With `RUST_LOG` below, this one writes a log line when it connects.
+        (["chat", "ls", "--debug"], "stderr", signal.SIGHUP, None),
+    ],
 )
 def test_f26_t2_signal_ends_a_command_whose_output_nobody_reads(
-    runner, sandbox, stream, sig
+    runner, sandbox, args, stream, sig, rpc
 ) -> None:
     with authenticated_cluster(runner) as (cluster, env):
-        if stream == "stdout":
-            args, rpc = ["chat", "ls"], "messages.getDialogs"
-        else:
-            seeded = seed_download_files(cluster, [(11, "a.bin", 2 * 1024 * 1024, 72)])
-            args = ["dl", "-u", seeded[0].url, "--progress-jsonl"]
-            rpc = "channels.getMessages"
+        seed_download_files(cluster, [(11, "a.bin", 2 * 1024 * 1024, 72)])
         read_end, write_end = full_pipe()
         streams = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
         proc = subprocess.Popen(
@@ -133,10 +139,10 @@ def test_f26_t2_signal_ends_a_command_whose_output_nobody_reads(
             stdin=subprocess.DEVNULL,
             **{**streams, stream: write_end},
             cwd=sandbox.workdir,
-            env=sandbox.env(env),
+            env={**sandbox.env(env), "RUST_LOG": "grammers_mtsender=info"},
         )
         try:
-            assert wait_for_cluster_rpc(cluster, rpc)
+            assert rpc is None or wait_for_cluster_rpc(cluster, rpc)
             time.sleep(1.0)
             assert proc.poll() is None, "the command did not wait for a reader"
             proc.send_signal(sig)
