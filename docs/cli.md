@@ -409,7 +409,8 @@ Runs a [Model Context Protocol](https://modelcontextprotocol.io) server on stand
 | `upload` | `upload` | Sends local files, or previews that. Only with `--allow-send`. |
 | `forward` | `forward` | Forwards messages, or previews that. Only with `--allow-send`. |
 
-Without `--allow-send`, the server has no tool that sends to Telegram. The [limits for scripts and AI agents](security.md#limits-for-scripts-and-ai-agents) apply to every tool. A tool that fails returns the [JSON error](automation.md#handle-errors) of its command. If the assistant cancels a call, the command stops. A cancelled `upload` or `forward` can already have sent some of the files or messages.
+Without `--allow-send`, the server has no tool that sends to Telegram. The [limits for scripts and AI agents](security.md#limits-for-scripts-and-ai-agents) apply to every tool. A tool that fails returns the [JSON error](automation.md#handle-errors) of its command.
+If the assistant cancels a call, the command stops as it does after `Ctrl-C`. On Windows, it ends at once. A cancelled `upload` or `forward` can already have sent some of the files or messages. If a later `upload` reports an incomplete delivery confirmation, look at the chat. If the file is not there, run `tdln upload --restart` in a terminal, because the tool has no such option.
 
 `download` and `forward` take links to messages, not exported files, and a path for `upload` must not contain a comma.
 

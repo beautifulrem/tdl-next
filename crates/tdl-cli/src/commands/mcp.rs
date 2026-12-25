@@ -6,6 +6,7 @@ use std::num::NonZeroU32;
 use std::process::{Output, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::AtomicI32;
+use std::time::Duration;
 
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
@@ -16,6 +17,7 @@ use serde_json::{Value, json};
 use tdl_core::{MessageSourceInput, parse_message_source};
 use tdl_engine::CancelToken;
 use tokio::io::AsyncWriteExt as _;
+use tokio::sync::RwLock;
 
 use crate::cancel::{cancel_error, spawn_cancel_watcher};
 use crate::exit_code::{CliError, CliExit};
@@ -97,8 +99,13 @@ struct Forward {
 #[derive(Clone)]
 struct Server {
     allow_send: bool,
+    /// Each call holds this for reading, so the server can wait for the last ones.
+    calls: Arc<RwLock<()>>,
     tool_router: ToolRouter<Self>,
 }
+
+/// How long a command that has to stop may take. It gives itself half of this.
+const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Adds `--name=value` for a value that is present. The `=` keeps a value that starts
 /// with `-`, such as the ID of a group, from being read as an option.
@@ -163,6 +170,7 @@ impl Server {
         }
         Self {
             allow_send,
+            calls: Arc::default(),
             tool_router,
         }
     }
@@ -181,15 +189,29 @@ impl Server {
             .args(args)
             .args(["--json", "--json-errors"])
             .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
         if !self.allow_send {
             command.env("TDLN_READ_ONLY", "1");
         }
+        let _call = self.calls.read().await;
+        let child = command.spawn().map_err(failed)?;
+        #[cfg(unix)]
+        let pid = child.id().map(u32::cast_signed);
+        let mut output = std::pin::pin!(child.wait_with_output());
         tokio::select! {
-            output = command.output() => Ok(tool_result(key, &output.map_err(failed)?)),
-            // Leaving here drops the command, which stops it.
-            () = cancel.cancelled() => Err(ErrorData::internal_error("the call was cancelled", None)),
+            output = &mut output => return Ok(tool_result(key, &output.map_err(failed)?)),
+            () = cancel.cancelled() => {}
         }
+        // As after Ctrl-C, the command can still put its records in order, such as the
+        // receipt of an upload. Leaving here kills a command that has not ended.
+        #[cfg(unix)]
+        if let Some(pid) = pid.and_then(rustix::process::Pid::from_raw) {
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+            let _ = tokio::time::timeout(STOP_TIMEOUT, output).await;
+        }
+        Err(ErrorData::internal_error("the call was cancelled", None))
     }
 }
 
@@ -366,18 +388,21 @@ pub(crate) async fn run(allow_send: bool, sig_num: Arc<AtomicI32>) -> Result<Cli
     let cancel = CancelToken::new();
     let (sig_num, _guard) = spawn_cancel_watcher(cancel.clone(), sig_num);
     let failed = |err: &dyn std::fmt::Display| CliError::General(format!("MCP server: {err}"));
-    let serve = async {
-        // This waits for the client to say hello, which can take for ever.
-        let service = Server::new(allow_send)
-            .serve((stdin(), tokio::io::stdout()))
-            .await
-            .map_err(|err| failed(&err))?;
-        service.waiting().await.map_err(|err| failed(&err))
+    let server = Server::new(allow_send);
+    let calls = Arc::clone(&server.calls);
+    // A signal also ends the wait for the client to say hello, and it cancels every call.
+    let quit = match server
+        .serve_with_ct((stdin(), tokio::io::stdout()), cancel.child_token())
+        .await
+    {
+        Ok(service) => service.waiting().await.map_err(|err| failed(&err)),
+        Err(err) => Err(failed(&err)),
     };
-    tokio::select! {
-        quit = serve => quit.map(|_| CliExit::Ok),
-        () = cancel.cancelled() => Err(cancel_error(&sig_num)),
+    let _ = calls.write().await;
+    if cancel.is_cancelled() {
+        return Err(cancel_error(&sig_num));
     }
+    quit.map(|_| CliExit::Ok)
 }
 
 #[cfg(all(test, unix))]

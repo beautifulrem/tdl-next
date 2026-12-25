@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from helpers_cluster import authenticated_cluster, seed_file
+from helpers_pty import wait_for_cluster_rpc
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -85,6 +86,40 @@ class McpSession:
     def call(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         return self.request("tools/call", {"name": name, "arguments": arguments})
 
+    def start(self, name: str, arguments: dict[str, Any]) -> None:
+        """Sends a call without waiting for its result."""
+        self.last_id += 1
+        call = {"name": name, "arguments": arguments}
+        request = {"jsonrpc": "2.0", "id": self.last_id, "method": "tools/call"}
+        self.send({**request, "params": call})
+
+    def cancel(self) -> None:
+        """Cancels the call that was started last."""
+        params = {"requestId": self.last_id, "reason": "the user stopped it"}
+        message = {"jsonrpc": "2.0", "method": "notifications/cancelled"}
+        self.send({**message, "params": params})
+
+    def wait_for_command(self, *, running: bool) -> None:
+        deadline = time.monotonic() + 20.0
+        while self.has_command() != running:
+            assert time.monotonic() < deadline, f"command running: {not running}"
+            time.sleep(0.05)
+
+    def has_command(self) -> bool:
+        # A command that was stopped can stay in the table until the server collects it.
+        table = subprocess.run(
+            ["ps", "-A", "-o", "ppid=", "-o", "stat="],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        rows = [line.split() for line in table.stdout.splitlines()]
+        return any(
+            row[0] == str(self.proc.pid) and not row[1].startswith("Z")
+            for row in rows
+            if len(row) == 2
+        )
+
     def refusal(self, name: str, arguments: dict[str, Any]) -> str:
         """The reason why the server does not run the call at all."""
         call = {"name": name, "arguments": arguments}
@@ -150,42 +185,47 @@ def test_mcp_lists_chats_reads_messages_and_downloads(
 def test_mcp_stops_the_command_of_a_call_that_the_client_cancels(
     runner: TdlRunner,
 ) -> None:
-    def commands(mcp: McpSession) -> bool:
-        # A command that was stopped can stay in the table until the server collects it.
-        table = subprocess.run(
-            ["ps", "-A", "-o", "ppid=", "-o", "stat="],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        rows = [line.split() for line in table.stdout.splitlines()]
-        return any(
-            row[0] == str(mcp.proc.pid) and not row[1].startswith("Z")
-            for row in rows
-            if len(row) == 2
-        )
-
-    def wait_until(running: bool, mcp: McpSession) -> None:
-        deadline = time.monotonic() + 20.0
-        while commands(mcp) != running:
-            assert time.monotonic() < deadline, f"commands running: {not running}"
-            time.sleep(0.05)
-
     with authenticated_cluster(runner) as (cluster, env):
         cluster.faults.inject_stall("messages.getDialogs", stall_seconds=60, times=None)
         mcp = McpSession(runner, [], env)
-        mcp.last_id += 1
-        call = {"name": "list_chats", "arguments": {}}
-        request = {"jsonrpc": "2.0", "id": mcp.last_id, "method": "tools/call"}
-        mcp.send({**request, "params": call})
-        wait_until(True, mcp)
-        cancelled = {"requestId": mcp.last_id, "reason": "the user stopped it"}
-        mcp.send(
-            {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": cancelled}
-        )
-        wait_until(False, mcp)
+        mcp.start("list_chats", {})
+        mcp.wait_for_command(running=True)
+        mcp.cancel()
+        mcp.wait_for_command(running=False)
         # The server goes on to answer.
         assert "list_chats" in mcp.tools()
+        assert mcp.close().returncode == 0
+
+
+@pytest.mark.parametrize("end", ["cancel", "signal", "close"])
+def test_mcp_lets_a_stopped_upload_take_back_its_receipt(
+    runner: TdlRunner, sandbox: Sandbox, end: str
+) -> None:
+    """Telegram refused to send for now, so the same call can send the file later."""
+    with authenticated_cluster(runner) as (cluster, env):
+        source = sandbox.workdir / "note.bin"
+        source.write_bytes(b"x" * 2048)
+        upload = {"paths": [str(source)], "chat": "me"}
+        cluster.faults.inject_flood_wait("messages.sendMedia", seconds=60)
+        mcp = McpSession(runner, ["--allow-send"], env)
+        mcp.start("upload", upload)
+        assert wait_for_cluster_rpc(cluster, "messages.sendMedia")
+        time.sleep(0.5)  # The command has to receive the refusal.
+        if end == "cancel":
+            mcp.cancel()
+            mcp.wait_for_command(running=False)
+        elif end == "signal":
+            mcp.proc.send_signal(signal.SIGTERM)
+            assert mcp.proc.wait(timeout=15.0) == 143
+            runner.collect(mcp.proc)
+        else:
+            assert mcp.close().returncode == 0
+
+        if end != "cancel":
+            mcp = McpSession(runner, ["--allow-send"], env)
+        again = mcp.call("upload", upload)
+        assert again["isError"] is False, again
+        assert len(cluster.state.sent_media) == 1
         assert mcp.close().returncode == 0
 
 
