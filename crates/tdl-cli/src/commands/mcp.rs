@@ -152,12 +152,13 @@ fn tool_result(key: &str, output: &Output) -> CallToolResult {
             }
         };
     }
-    // `--json-errors` writes the error as the last line of stderr.
+    // `--json-errors` writes the error as the last line of stderr. A command that crashed or
+    // was killed has none, so the status has to say what happened.
     let stderr = String::from_utf8_lossy(&output.stderr);
     let last = stderr.lines().rev().find(|line| !line.trim().is_empty());
     let error = last
         .and_then(|line| serde_json::from_str::<Value>(line).ok())
-        .unwrap_or_else(|| json!(stderr.trim()));
+        .unwrap_or_else(|| json!(format!("{}\n{stderr}", output.status).trim()));
     // A command that failed for some items still prints what it did.
     CallToolResult::structured_error(json!({ "error": error, "output": printed }))
 }
@@ -442,7 +443,12 @@ mod tests {
         let plain = tool_result("chats", &output(5, "", "no JSON here\n"));
         assert_eq!(
             plain.structured_content,
-            Some(json!({ "error": "no JSON here", "output": null }))
+            Some(json!({ "error": "exit status: 5\nno JSON here", "output": null }))
         );
+
+        let mut killed = output(0, "", "");
+        killed.status = std::process::ExitStatus::from_raw(9);
+        let result = tool_result("chats", &killed).structured_content;
+        assert!(result.is_some_and(|it| it["error"].to_string().contains("signal: 9")));
     }
 }
