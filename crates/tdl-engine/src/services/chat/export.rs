@@ -1,4 +1,5 @@
 use serde::Serialize;
+use std::fs::File;
 use std::io::Write as _;
 use std::path::PathBuf;
 use tdl_protocol::{HistoryQuery, MessageSummary};
@@ -31,6 +32,7 @@ pub struct ChatExportOptions {
     pub chat: Option<String>,
     pub export_type: ChatExportType,
     pub thread: Option<i32>,
+    /// The file to write. `-` returns the export in the summary instead.
     pub output: PathBuf,
     pub with_content: bool,
     pub raw: bool,
@@ -57,10 +59,13 @@ impl Default for ChatExportOptions {
 }
 
 /// Summary returned by `EngineHandle::export_chat`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Serialize)]
 pub struct ChatExportSummary {
     #[serde(skip)]
     pub takeout_warning: Option<&'static str>,
+    /// The export itself, if the output was `-`.
+    #[serde(skip)]
+    pub file: Option<File>,
     pub chat_id: i64,
     #[serde(serialize_with = "crate::services::serialize_path_display")]
     pub output_path: PathBuf,
@@ -93,7 +98,7 @@ pub(crate) async fn export_chat(
     }
     opts.export_type = normalize_export_type(opts.export_type)?;
     opts.thread = opts.thread.filter(|&t| t > 0);
-    validate_output(&opts.output).await?;
+    opts.output = validate_output(engine, opts.output).await?;
     let peer = resolve_peer_str(engine, opts.chat.as_deref().unwrap_or(""), cancel).await?;
     let home = thread_chat(engine, &peer, opts.thread, cancel).await?;
     let json_chat = (home.id, home.kind.as_str());
@@ -131,7 +136,8 @@ async fn stream_export_chat_to_file(
     cancel: &CancelToken,
 ) -> Result<ChatExportSummary, EngineError> {
     let out_path = opts.output.clone();
-    let mut part = tokio::task::spawn_blocking(move || JsonPart::open(&out_path))
+    let data_dir = engine.config().app.data_dir.clone();
+    let mut part = tokio::task::spawn_blocking(move || JsonPart::create(&out_path, &data_dir))
         .await
         .map_err(|e| EngineError::Io(format!("open chat export file task panicked: {e}")))??;
     let out_str = opts.output.display().to_string();
@@ -174,9 +180,10 @@ async fn stream_export_chat_to_file(
         part.file
             .write_all(b"]}")
             .map_err(|e| EngineError::from_io_with_path(&out_str, e))?;
-        part.publish(&output_path, &cancel)?;
+        let file = part.publish(&output_path, &cancel)?;
         Ok(ChatExportSummary {
             takeout_warning: None,
+            file,
             chat_id: json_chat_id,
             output_path,
             exported_count,

@@ -341,6 +341,9 @@ pub struct AppConfig {
     /// `TDLN_ALLOWED_CHATS`: the only chats to read from or send to, as targets of `chat ls`.
     #[serde(default)]
     pub allowed_chats: Option<Vec<String>>,
+    /// `TDLN_ALLOWED_DIRS`: the only folders to upload from or write files into.
+    #[serde(default)]
+    pub allowed_dirs: Option<Vec<PathBuf>>,
 }
 
 impl Default for AppConfig {
@@ -368,6 +371,7 @@ impl Default for AppConfig {
             update_base_url: None,
             read_only: false,
             allowed_chats: None,
+            allowed_dirs: None,
         }
     }
 }
@@ -406,6 +410,7 @@ impl fmt::Debug for AppConfig {
             )
             .field("read_only", &self.read_only)
             .field("allowed_chats", &self.allowed_chats)
+            .field("allowed_dirs", &self.allowed_dirs)
             .finish()
     }
 }
@@ -515,6 +520,9 @@ impl AppConfig {
         if let Some(value) = get_env("TDLN_ALLOWED_CHATS") {
             next.allowed_chats = Some(parse_allowed_chats(&value)?);
         }
+        if let Some(value) = get_env("TDLN_ALLOWED_DIRS") {
+            next.allowed_dirs = Some(parse_allowed_dirs(&value)?);
+        }
         next.validate()?;
         *self = next;
         Ok(())
@@ -568,6 +576,30 @@ fn parse_allowed_chats(raw: &str) -> Result<Vec<String>, CoreError> {
         ));
     }
     Ok(chats)
+}
+
+/// Parses `TDLN_ALLOWED_DIRS`: absolute folders, separated like the entries of `PATH`.
+/// As with the chats, a value that names no folder is an error.
+fn parse_allowed_dirs(raw: &str) -> Result<Vec<PathBuf>, CoreError> {
+    let dirs: Vec<PathBuf> = std::env::split_paths(raw)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| {
+            if !dir.is_absolute() {
+                return Err(CoreError::InvalidConfig(format!(
+                    "invalid folder '{}' in TDLN_ALLOWED_DIRS: use absolute paths",
+                    dir.display()
+                )));
+            }
+            Ok(dir)
+        })
+        .collect::<Result<_, _>>()?;
+    if dirs.is_empty() {
+        return Err(CoreError::InvalidConfig(
+            "TDLN_ALLOWED_DIRS names no folder: list at least one, or do not set the variable"
+                .into(),
+        ));
+    }
+    Ok(dirs)
 }
 
 /// Parses a boolean `TDLN_*` value: `1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off`,

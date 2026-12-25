@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from typing import TYPE_CHECKING
 
@@ -380,3 +381,67 @@ def test_f13_t2_template_filenamify_edge_cases(
             assert len(files) == 1
             assert files[0].name not in {"", ".", ".."}
             assert sha256_file(files[0]) == expected_sha
+
+
+def test_allowed_dirs_limit_where_files_are_read_and_written(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    """`TDLN_ALLOWED_DIRS` refuses an upload from, or a file in, any other folder."""
+    with authenticated_cluster(runner) as (cluster, env):
+        seed_file(cluster, file_id=13301, msg_id=11)
+        inside = sandbox.workdir / "agent"
+        inside.mkdir()
+        (inside / "note.bin").write_bytes(b"x" * 2048)
+        (inside / "link").symlink_to(sandbox.workdir, target_is_directory=True)
+        secret = sandbox.workdir / "secret.bin"
+        secret.write_bytes(b"s" * 2048)
+        later = sandbox.workdir / "later"
+        only = {**env, "TDLN_ALLOWED_DIRS": os.pathsep.join(map(str, (inside, later)))}
+        link = "https://t.me/c/2001/11"
+
+        before = sorted(path.name for path in sandbox.workdir.iterdir())
+        for command in (
+            ["up", "-p", str(secret), "-c", "me"],
+            ["up", "-p", str(secret), "-c", "me", "--dry-run"],
+            ["up", "-p", str(inside / "link" / "secret.bin"), "-c", "me"],
+            ["dl", "-u", link, "-d", "out"],
+            ["dl", "-u", link, "-d", "out", "--dry-run"],
+            ["dl", "-u", link, "-d", str(inside / "link" / "out")],
+            ["dl", "-u", link, "-d", str(inside / ".." / "out")],
+            ["chat", "export", "-c", "testchannel", "-o", "export.json"],
+            ["chat", "users", "-c", "testchannel", "-o", "users.json"],
+            ["backup", "-d", "copy.backup.tdln"],
+        ):
+            res = runner.run([*command, "--json-errors"], env=only)
+            error = json.loads(res.stderr.splitlines()[-1])
+            assert (res.returncode, error["code"]) == (5, "policy"), (command, error)
+            assert "TDLN_ALLOWED_DIRS" in error["message"]
+        assert not cluster.state.sent_media
+        assert sorted(path.name for path in sandbox.workdir.iterdir()) == before
+
+        runner.run(["dl", "-u", link, "-d", str(later / "new")], env=only, check=True)
+        assert list((later / "new").iterdir())
+        export = ["chat", "export", "-c", "testchannel", "-o"]
+        runner.run([*export, str(inside / "export.json")], env=only, check=True)
+        # A path that ends in an allowed folder creates nothing on the way there.
+        detour = sandbox.workdir / "detour" / ".." / "later"
+        runner.run(["dl", "-u", link, "-d", str(detour / "a")], env=only, check=True)
+        runner.run([*export, str(detour / "b" / "c.json")], env=only, check=True)
+        assert (later / "a").is_dir()
+        assert (later / "b" / "c.json").is_file()
+        assert not (sandbox.workdir / "detour").exists()
+        printed = runner.run([*export, "-"], env=only, check=True)
+        assert printed.json() == json.loads((inside / "export.json").read_text())
+        runner.run(["backup", "-d", str(inside)], env=only, check=True)
+        # A clone forward stages its files in the data directory.
+        clone = ["fwd", "--from", link, "--to", "me", "--mode", "clone"]
+        runner.run(clone, env=only, check=True)
+        sent = len(cluster.state.sent_media)
+        assert sent
+        runner.run(
+            ["up", "-p", str(inside / "note.bin"), "-c", "me"], env=only, check=True
+        )
+        assert len(cluster.state.sent_media) > sent
+
+        res = runner.run(["chat", "ls"], env={**env, "TDLN_ALLOWED_DIRS": "downloads"})
+        assert res.returncode == 2, res.stderr

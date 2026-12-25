@@ -90,6 +90,7 @@
 | `TDLN_BACKUP_PASSPHRASE` | `backup` 和 `recover` 的口令。`--passphrase` 优先。 |
 | `TDLN_READ_ONLY` | 开启后不向 Telegram 发送任何内容：`up` 和 `fwd` 只能带 `--dry-run` 运行。见[对脚本和 AI 代理的限制](security.md#对脚本和-ai-代理的限制)。 |
 | `TDLN_ALLOWED_CHATS` | 命令只能读取或发送到这些聊天，用 `chat ls` 的 Target 值表示，以逗号分隔。见[对脚本和 AI 代理的限制](security.md#对脚本和-ai-代理的限制)。 |
+| `TDLN_ALLOWED_DIRS` | `up` 只能从这些文件夹发送文件，命令也只能把文件写到这些文件夹里：写绝对路径，分隔方式与 `PATH` 相同。见[对脚本和 AI 代理的限制](security.md#对脚本和-ai-代理的限制)。 |
 | `TDLN_NO_UPDATE_CHECK` | 开启后不检查新版本。见[新版本提醒](#新版本提醒)。 |
 | `TDLN_UPDATE_BASE_URL` | `update` 使用的 GitHub API 地址。设置后，`update` 不会自动查找代理。 |
 | `TDLN_INSTALL_CHANNEL` | `tdln` 的安装方式：`standalone`、`npm`、`pnpm`、`bun`、`yarn`、`cargo`、`homebrew`、`scoop`、`winget`、`docker` 或 `source`。它决定显示哪条更新命令，通常会自动识别。 |
@@ -249,7 +250,7 @@ tdln up -p <PATH>... [OPTIONS]
 | `--expect-plan <FILE>` | 只有新的预览与这份[保存的计划](automation.md#只执行审阅过的计划)一致时才执行。与 `--dry-run` 冲突。 |
 | `--progress-jsonl` | 在 `stderr` 输出[进度事件](automation.md#跟踪实时进度)。与 `--dry-run` 冲突。 |
 
-- `tdln` [数据目录](guide.md#tdln-的数据存放位置)中的文件永远不会被上传。如果路径和过滤条件选中了这类文件，命令不发送任何文件并失败。退出码是 `5`，除非对文件的其他检查先失败。
+- `tdln` [数据目录](guide.md#tdln-的数据存放位置)中的文件永远不会被上传。如果路径和过滤条件选中了这类文件，命令会失败，不发送任何文件。退出码是 `5`；如果有文件先没有通过其他检查，则是那项检查的退出码。
 - 文件和 `--size` 都没有变化时，未完成的上传会继续。
 - 音频会附带时长。如果无法确定时长，则以文件形式发送。
 - MP4 视频只有在索引（`moov`）位于媒体数据之前时，才能边下边播。

@@ -1,4 +1,3 @@
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicI32;
 
@@ -75,42 +74,6 @@ async fn run_ls(
     Ok(CliExit::Ok)
 }
 
-/// The file that stands in for `-o -`. It is in the data directory, which only the user can
-/// read, and is removed when the command ends.
-struct StdoutExport(PathBuf);
-
-impl StdoutExport {
-    /// Points `output` at the stand-in file if it is `-`.
-    fn take(output: &mut PathBuf, app: &AppConfig) -> Option<Self> {
-        (output.as_os_str() == "-").then(|| {
-            *output = app
-                .data_dir
-                .join(format!("stdout-export-{}.json", std::process::id()));
-            Self(output.clone())
-        })
-    }
-
-    /// Opens the finished export and removes its name. A reader that stops reading can
-    /// block the copy for good, and a process that is killed then leaves nothing behind.
-    fn open(&self) -> Result<std::fs::File, CliError> {
-        let file = std::fs::File::open(&self.0).map_err(CliError::Io)?;
-        std::fs::remove_file(&self.0).map_err(CliError::Io)?;
-        Ok(file)
-    }
-
-    /// Prints the finished export as the only content of stdout.
-    fn print(&self) -> Result<CliExit, CliError> {
-        copy_to_stdout(&mut self.open()?)?;
-        Ok(CliExit::Ok)
-    }
-}
-
-impl Drop for StdoutExport {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
 /// True if the name or the username of `chat` contains `text`, ignoring case.
 fn name_matches(chat: &ChatDialogRecord, text: &str) -> bool {
     // Letter by letter: `str::to_lowercase` gives a final Σ another form than one in a word.
@@ -128,13 +91,11 @@ async fn run_export(
     sig_num: Arc<AtomicI32>,
 ) -> Result<CliExit, CliError> {
     let export_type = parse_export_type(&exp_args)?;
-    let mut export_path = exp_args.output;
-    let stdout_export = StdoutExport::take(&mut export_path, &app);
     let opts = ChatExportOptions {
         chat: exp_args.chat,
         export_type,
         thread: exp_args.topic.or(exp_args.reply),
-        output: export_path,
+        output: exp_args.output,
         with_content: exp_args.with_content,
         raw: exp_args.raw,
         all: exp_args.all,
@@ -152,8 +113,9 @@ async fn run_export(
     if let Some(warning) = summary.takeout_warning {
         super::write_warning(&output, false, warning)?;
     }
-    if let Some(export) = stdout_export {
-        return export.print();
+    if let Some(mut export) = summary.file.as_ref() {
+        copy_to_stdout(&mut export)?;
+        return Ok(CliExit::Ok);
     }
     if output.json || output.jsonl {
         write_json(&output, &summary)?;
@@ -185,11 +147,9 @@ async fn run_users(
         .ok_or_else(|| CliError::Usage("missing domain id (-c/--chat is required)".into()))?
         .to_string();
 
-    let mut export_path = u_args.output;
-    let stdout_export = StdoutExport::take(&mut export_path, &app);
     let opts = ChatUsersOptions {
         chat,
-        output: export_path,
+        output: u_args.output,
         raw: u_args.raw,
     };
     let summary = run_bootstrapped(
@@ -207,12 +167,13 @@ async fn run_users(
             summary.skipped_buckets.join(", ")
         )
     });
-    if let Some(export) = stdout_export {
+    if let Some(mut export) = summary.file.as_ref() {
         // The export has no field for this, so an empty list would look complete.
         if let Some(skipped) = &skipped {
             super::write_warning(&output, false, skipped)?;
         }
-        return export.print();
+        copy_to_stdout(&mut export)?;
+        return Ok(CliExit::Ok);
     }
     if output.json || output.jsonl {
         write_json(&output, &summary)?;
@@ -280,18 +241,6 @@ pub fn parse_export_type(args: &ChatExportArgs) -> Result<ChatExportType, CliErr
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn stand_in_file_is_readable_after_its_name_is_removed() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let export = StdoutExport(dir.path().join("stdout-export-1.json"));
-        std::fs::write(&export.0, "{}").expect("write");
-        let mut file = export.open().expect("open");
-        assert!(!export.0.exists());
-        let mut text = String::new();
-        std::io::Read::read_to_string(&mut file, &mut text).expect("read");
-        assert_eq!(text, "{}");
-    }
 
     #[test]
     fn name_matches_names_and_real_usernames() {

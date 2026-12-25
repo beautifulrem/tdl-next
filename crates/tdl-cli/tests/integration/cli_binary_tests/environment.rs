@@ -60,11 +60,11 @@ fn unreadable_limit_is_an_error_and_not_taken_for_unset() {
         tdln_with_data(tmp.path(), tmp.path())
             .args(["account", "ls"])
             .env("TDLN_NO_SYSTEM_PROXY", "1")
-            .env(name, std::ffi::OsStr::from_bytes(&[0xff]))
+            .env(name, std::ffi::OsStr::from_bytes(b"/tmp/\xff"))
             .output()
             .expect("run tdln account ls")
     };
-    for limit in ["TDLN_READ_ONLY", "TDLN_ALLOWED_CHATS"] {
+    for limit in ["TDLN_READ_ONLY", "TDLN_ALLOWED_CHATS", "TDLN_ALLOWED_DIRS"] {
         let out = run(limit);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(2), "{stderr}");
