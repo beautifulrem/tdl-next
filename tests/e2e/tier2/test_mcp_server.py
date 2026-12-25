@@ -164,7 +164,8 @@ def test_mcp_lists_chats_reads_messages_and_downloads(
                 m["id"] for m in export["structuredContent"]["messages"]
             } == expected
 
-        link = "https://t.me/c/2001/11"
+        # The tool describes this link, which leads from a message to its file.
+        link = f"https://t.me/c/{export['structuredContent']['id']}/11"
         # For the command, a blank chat means Saved Messages.
         assert "blank" in mcp.refusal("export_messages", {"chat": " "})
         assert "blank" in mcp.refusal("download", {"chat": ""})
