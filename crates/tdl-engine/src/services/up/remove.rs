@@ -38,6 +38,8 @@ pub(super) async fn pending_sources(
     } else {
         Some(acquire_lock(engine, cancel).await?)
     };
+    let allowed_dirs = &engine.config().app.allowed_dirs;
+    let roots = allowed_dirs.as_deref().map(crate::services::real_dirs);
     let mut pending = HashMap::<PathBuf, Vec<FileIdentity>>::new();
     let mut gone = Vec::new();
     let entries = engine
@@ -58,7 +60,9 @@ pub(super) async fn pending_sources(
             if journal.identity.sha256.is_some() {
                 candidate = Some((source.clone(), journal.identity));
             }
-            if !recover {
+            // A file outside the allowed folders waits for a run that may change it.
+            let outside = |roots: &Vec<PathBuf>| !roots.iter().any(|r| source.starts_with(r));
+            if !recover || roots.as_ref().is_some_and(outside) {
                 return Ok(None);
             }
             let quarantine = decode_path(&journal.quarantine)?;

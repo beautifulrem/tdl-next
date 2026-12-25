@@ -85,7 +85,7 @@ The folders in `TDLN_ALLOWED_DIRS` are absolute paths, separated as in `PATH`: w
 
 Set the variable where the agent cannot change it, for example in the configuration that starts the agent. A program that has its own shell can remove a variable. The limit stops mistakes and instructions hidden in a chat. It does not stop a program that works against you.
 
-`logout`, `recover` and `update` are not limited, and `backup` is limited only in where it writes. An interrupted `up --rm` is finished by the next real `up`, so it waits until `TDLN_READ_ONLY` is off.
+`logout`, `recover` and `update` are not limited, and `backup` is limited only in where it writes. An interrupted `up --rm` is finished by the next real `up`, so it waits until `TDLN_READ_ONLY` is off and `TDLN_ALLOWED_DIRS` includes the folder of the file.
 
 ## Local streaming server
 
