@@ -51,7 +51,7 @@ Cargo compiles a dependency again for every different set of features. `cargo te
 `crates/workspace-hack` prevents this. It has no code, only a list of the dependency features that the workspace uses. Every crate has it as a dev-dependency, so all test builds use the same set.
 
 - **[`cargo hakari generate`](https://docs.rs/cargo-hakari) writes the list.** An outdated list breaks nothing, but some dependencies are compiled more than once again.
-- **Programs do not get these features,** because `cargo build` and `cargo install` ignore dev-dependencies. The tests cannot show that a program needs a feature that no crate asks for, so CI also checks `tdl-cli` without its tests.
+- **Programs do not get these features,** because `cargo build` and `cargo install` ignore dev-dependencies. The exception is `cargo build --workspace`, which selects `workspace-hack` itself. The tests cannot show that a program needs a feature that no crate asks for, so CI also checks `tdl-cli` without its tests.
 - **A new crate** needs `workspace-hack.workspace = true` in its `[dev-dependencies]`.
 
 ## Rules between crates

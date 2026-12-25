@@ -53,7 +53,7 @@
 `crates/workspace-hack` 避免了这种重复。它没有代码，只列出整个工作区用到的依赖功能。每个 crate 都把它列为开发依赖（dev-dependency），所以测试编译都使用同一种组合。
 
 - **清单由 [`cargo hakari generate`](https://docs.rs/cargo-hakari) 生成。** 清单过期不会造成错误，只是有些依赖又会编译多份。
-- **程序不会带上这些功能，** 因为 `cargo build` 和 `cargo install` 不使用开发依赖。如果程序需要某个功能，却没有任何 crate 声明它，测试发现不了，所以 CI 还会检查不含测试的 `tdl-cli`。
+- **程序不会带上这些功能，** 因为 `cargo build` 和 `cargo install` 不使用开发依赖。例外是 `cargo build --workspace`，它会选中 `workspace-hack` 本身。如果程序需要某个功能，却没有任何 crate 声明它，测试发现不了，所以 CI 还会检查不含测试的 `tdl-cli`。
 - **新的 crate** 要在 `[dev-dependencies]` 中加上 `workspace-hack.workspace = true`。
 
 ## Crate 之间的规则
