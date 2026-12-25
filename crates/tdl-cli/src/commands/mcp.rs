@@ -438,8 +438,8 @@ pub(crate) async fn run(allow_send: bool, sig_num: Arc<AtomicI32>) -> Result<Cli
         Err(err) => Err(failed(&err)),
     };
     let _ = calls.write().await;
-    // A client gets all answers, however slowly it reads them. One that does not read
-    // cannot keep the server.
+    // A client that takes at least one 8 KB block in this time gets all answers. One that
+    // does not read cannot keep the server.
     let unread = async { while !crate::output::is_stuck_for(STOP_TIMEOUT).await {} };
     tokio::select! {
         _ = written => {}
