@@ -1,5 +1,6 @@
+use std::fs::File;
 use std::io::{BufWriter, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use tdl_protocol::{ParticipantFilter, PeerIdKind, ProtocolError, UserSummary};
@@ -14,13 +15,17 @@ use crate::services::{resolve_peer_str, retry_rpc_raw};
 #[derive(Debug, Clone)]
 pub struct ChatUsersOptions {
     pub chat: String,
+    /// The file to write. `-` returns the export in the summary instead.
     pub output: PathBuf,
     pub raw: bool,
 }
 
 /// Summary returned by `EngineHandle::export_users`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Serialize)]
 pub struct ChatUsersSummary {
+    /// The export itself, if the output was `-`.
+    #[serde(skip)]
+    pub file: Option<File>,
     pub chat_id: i64,
     #[serde(serialize_with = "crate::services::serialize_path_display")]
     pub output_path: PathBuf,
@@ -158,7 +163,8 @@ pub(crate) async fn export_users(
         banned_count,
         bots_count,
     ] = buckets.each_ref().map(Vec::len);
-    let summary = ChatUsersSummary {
+    let mut summary = ChatUsersSummary {
+        file: None,
         chat_id: peer.id,
         output_path: opts.output.clone(),
         users_count,
@@ -170,8 +176,10 @@ pub(crate) async fn export_users(
     };
 
     let cancel = cancel.clone();
-    tokio::task::spawn_blocking(move || {
-        write_users_json(&opts.output, peer.id, opts.raw, &buckets, &cancel)
+    let data_dir = engine.config().app.data_dir.clone();
+    summary.file = tokio::task::spawn_blocking(move || {
+        let part = JsonPart::create(&opts.output, &data_dir)?;
+        write_users_json(part, &opts.output, peer.id, opts.raw, &buckets, &cancel)
     })
     .await
     .map_err(|e| EngineError::Io(format!("export users write task panicked: {e}")))??;
@@ -205,12 +213,13 @@ struct ExportedUsersPayload<'a> {
 }
 
 fn write_users_json(
-    target_out: &std::path::Path,
+    mut part: JsonPart,
+    target_out: &Path,
     peer_id: i64,
     raw: bool,
     buckets: &[Vec<UserSummary>; 5],
     cancel: &CancelToken,
-) -> Result<(), EngineError> {
+) -> Result<Option<File>, EngineError> {
     let [users, admins, kicked, banned, bots] =
         buckets.each_ref().map(|users| UserBucket { users, raw });
     let payload = ExportedUsersPayload {
@@ -221,7 +230,6 @@ fn write_users_json(
         banned,
         bots,
     };
-    let mut part = JsonPart::open(target_out)?;
     let mut writer = BufWriter::new(&mut part.file);
     let out_str = target_out.display().to_string();
     serde_json::to_writer_pretty(&mut writer, &payload)

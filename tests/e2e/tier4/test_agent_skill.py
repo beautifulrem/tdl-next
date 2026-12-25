@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import select
 import shlex
 import shutil
@@ -36,7 +37,7 @@ def example(prefix: str) -> list[str]:
         if line.startswith("tdln " + prefix)
     ]
     assert len(lines) == 1, lines
-    return shlex.split(lines[0].split(" > ", 1)[0])[1:]
+    return shlex.split(re.split(" [>|] ", lines[0])[0])[1:]
 
 
 def test_agent_skill_export_filter_and_resume(
@@ -64,9 +65,17 @@ def test_agent_skill_export_filter_and_resume(
             file_name="other.txt",
             mime_type="text/plain",
         )
-        export = example("chat export ")
-        export[export.index("@telegram")] = "@testchannel"
+        chats = example("chat ls ")
+        chats[chats.index("news")] = "testchannel"
+        (chat,) = runner.run(chats, env=env, check=True).json()
+        assert {"target", "type", "visible_name", "username"} <= chat.keys()
+        export = example("chat export -c '@telegram' -T last -i 500 ")
+        export[export.index("@telegram")] = chat["target"]
         assert runner.run(export, env=env, check=True).json()["exported_count"] >= 3
+        read = example("chat export -c '@telegram' -T last -i 20 ")
+        read[read.index("@telegram")] = chat["target"]
+        messages = runner.run(read, env=env, check=True).json()["messages"]
+        assert {"id", "date", "text"} <= messages[0].keys()
         cap = runner.run(example("schema dl "), env=env, check=True).json()
         assert cap["schema_version"] == 1 and cap["cli"]["name"] == "download"
         plan = runner.run(example("dl --dry-run "), env=env, check=True).json()

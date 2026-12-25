@@ -520,13 +520,29 @@ async fn allowed_dirs_limit_where_a_kernel_download_lands() {
         std::fs::create_dir_all(&dir).expect("create dir");
         download_request_for_file(None, dir, "file.bin", 4096, loc.clone(), true, true)
     };
-    // The data directory holds the staging files of a clone forward.
-    for (dir, allowed) in [("out", false), ("in/sub", true), ("state/staging", true)] {
+    // A clone forward keeps its files in one folder of the data directory.
+    for (dir, allowed) in [
+        ("out", false),
+        ("in/sub", true),
+        ("state/staging", true),
+        ("state/other", false),
+    ] {
         let result = engine
             .run_download(request(dir), engine.cancel_token())
             .await;
         let refused = matches!(&result, Err(EngineError::Policy(_)));
         assert_eq!((refused, result.is_ok()), (!allowed, allowed), "{dir}");
+    }
+    #[cfg(unix)]
+    {
+        let staging = tmp.path().join("state/staging");
+        std::fs::remove_dir_all(&staging).expect("remove staging");
+        std::os::unix::fs::symlink(tmp.path().join("out"), &staging).expect("link staging");
+        let err = engine
+            .run_download(request("state/staging"), engine.cancel_token())
+            .await
+            .expect_err("a link does not open its target");
+        assert!(matches!(err, EngineError::Policy(_)), "{err:?}");
     }
     let resumed = tdl_engine::KernelDownloadRequest {
         task_id: Some(TransferId::new()),

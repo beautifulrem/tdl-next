@@ -114,10 +114,14 @@ Read both pipes concurrently. With `--progress-jsonl`, parse stderr by type (`pr
 ## 4. Export a chat, then batch-download (`chat`)
 
 ```sh
-tdln chat ls --json | jq '.[] | {id, type, visible_name, username}'
+tdln chat ls --name news --max 20 --json | jq '.[] | {target, type, visible_name, username}'
 tdln chat export -c '@telegram' -T last -i 500 -o out.json --json
+set -o pipefail
+tdln chat export -c '@telegram' -T last -i 20 --all --with-content -o - | jq '.messages[] | {id, date, text}'
 ```
 
+- To find a chat, give `chat ls` a part of its name or username with `--name` (case is ignored) and a limit with `--max`. An account can have thousands of chats, so do not list them all. Pass its `target` to `-c` and `--to`: the `id` alone does not say whether it is a user, a group or a channel.
+- To read messages, export to `-o -`: the export is printed on `stdout` and no file is left behind. If the export fails, nothing is printed. Without `pipefail`, the pipe would still exit with `0`, because `jq` does.
 - `-T` selects range mode: `time` (default; Unix timestamps `-i start,end`, or omit `-i` for all), `id` (`-i start,end`), or `last` (`-i count`). Add `--all` for text-only messages, `--with-content` for text/date, `--raw` for raw JSON, or `--takeout` for Telegram Takeout.
 - Always quote `'@channel'` (mandatory on PowerShell, where bare `@channel` triggers splatting).
 - Done when `out.json` exists and the JSON output reports `exported_count > 0`.
