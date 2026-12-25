@@ -1,13 +1,21 @@
 from __future__ import annotations
 
+import contextlib
+import os
 import signal
+import subprocess
+import time
 from pathlib import Path
 
 import pytest
 
 from harness.mock_dc_client import MultiDcMockCluster
 from harness.pty_driver import PtySession
-from helpers_cluster import bootstrap_authenticated_cluster, free_tcp_port
+from helpers_cluster import (
+    authenticated_cluster,
+    bootstrap_authenticated_cluster,
+    free_tcp_port,
+)
 from helpers_pty import (
     has_ansi_csi,
     has_sgr_color,
@@ -91,6 +99,53 @@ def test_f26_t2_sigint_exit_code_and_clean_teardown(runner, sandbox) -> None:
         assert res.duration_s < 5.0
         assert "panicked at" not in res.stderr
         assert not (out_dir / seeded.file_name).exists()
+
+
+def full_pipe() -> tuple[int, int]:
+    """A pipe that holds all it can, so the next write to it blocks."""
+    read_end, write_end = os.pipe()
+    os.set_blocking(write_end, False)
+    for size in (4096, 1):
+        with contextlib.suppress(BlockingIOError):
+            while True:
+                os.write(write_end, b"x" * size)
+    os.set_blocking(write_end, True)
+    return read_end, write_end
+
+
+@pytest.mark.parametrize(
+    ("stream", "sig"), [("stdout", signal.SIGINT), ("stderr", signal.SIGTERM)]
+)
+def test_f26_t2_signal_ends_a_command_whose_output_nobody_reads(
+    runner, sandbox, stream, sig
+) -> None:
+    with authenticated_cluster(runner) as (cluster, env):
+        if stream == "stdout":
+            args, rpc = ["chat", "ls"], "messages.getDialogs"
+        else:
+            seeded = seed_download_files(cluster, [(11, "a.bin", 2 * 1024 * 1024, 72)])
+            args = ["dl", "-u", seeded[0].url, "--progress-jsonl"]
+            rpc = "channels.getMessages"
+        read_end, write_end = full_pipe()
+        streams = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+        proc = subprocess.Popen(
+            [str(runner.bin_path), *args],
+            stdin=subprocess.DEVNULL,
+            **{**streams, stream: write_end},
+            cwd=sandbox.workdir,
+            env=sandbox.env(env),
+        )
+        try:
+            assert wait_for_cluster_rpc(cluster, rpc)
+            time.sleep(1.0)
+            assert proc.poll() is None, "the command did not wait for a reader"
+            proc.send_signal(sig)
+            assert proc.wait(timeout=10.0) == 128 + sig
+        finally:
+            proc.kill()
+            proc.wait()
+            os.close(read_end)
+            os.close(write_end)
 
 
 def test_f26_t2_invalid_completion_shell_and_broken_pipe(

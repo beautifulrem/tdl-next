@@ -1,4 +1,5 @@
 use std::io::{self, ErrorKind, IsTerminal, Write};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde::Serialize;
 
@@ -62,11 +63,31 @@ impl OutputConfig {
     }
 }
 
+static RUNNING_WRITES: AtomicUsize = AtomicUsize::new(0);
+static ENDED_WRITES: AtomicUsize = AtomicUsize::new(0);
+
+/// Runs a write that blocks for as long as nobody reads the output.
+pub(crate) fn blocking_write<T>(write: impl FnOnce() -> T) -> T {
+    RUNNING_WRITES.fetch_add(1, Ordering::SeqCst);
+    let result = write();
+    ENDED_WRITES.fetch_add(1, Ordering::SeqCst);
+    RUNNING_WRITES.fetch_sub(1, Ordering::SeqCst);
+    result
+}
+
+/// A value that stays the same for as long as a write is stuck, or `None` if none runs.
+pub(crate) fn running_write() -> Option<usize> {
+    let ended = ENDED_WRITES.load(Ordering::SeqCst);
+    (RUNNING_WRITES.load(Ordering::SeqCst) > 0).then_some(ended)
+}
+
 /// Writes `bytes` to the command's output stream, first erasing the connect indicator. A
 /// closed reader is [`CliError::BrokenPipe`], which ends the command quietly with exit 0.
 fn write_out<W: Write>(out: &mut W, bytes: &[u8]) -> Result<(), CliError> {
     crate::connecting::retire();
-    written(out.write_all(bytes).and_then(|()| out.flush()))
+    written(blocking_write(|| {
+        out.write_all(bytes).and_then(|()| out.flush())
+    }))
 }
 
 fn written(result: io::Result<()>) -> Result<(), CliError> {
@@ -81,7 +102,9 @@ fn written(result: io::Result<()>) -> Result<(), CliError> {
 pub(crate) fn copy_to_stdout(from: &mut impl io::Read) -> Result<(), CliError> {
     crate::connecting::retire();
     let mut out = io::stdout().lock();
-    written(io::copy(from, &mut out).and_then(|_| out.flush()))
+    written(blocking_write(|| {
+        io::copy(from, &mut out).and_then(|_| out.flush())
+    }))
 }
 
 pub(crate) fn write_stdout_bytes(bytes: &[u8]) -> Result<(), CliError> {

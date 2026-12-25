@@ -171,7 +171,6 @@ fn report_failure(
         if json_errors {
             code.report_json(err.machine_code(code), &err.to_string(), err.engine_error());
         } else {
-            let mut stderr = io::stderr().lock();
             let detected = system_proxy::active();
             let hint = if err.is_connection_failure() {
                 connecting::connection_hint(proxy_endpoint, detected.as_ref())
@@ -180,13 +179,11 @@ fn report_failure(
             };
             let paint = style::Paint::stderr(out_cfg);
             let msg = tdl_core::text::sanitize_single_line(&err.to_string());
-            let _ = writeln!(
-                stderr,
+            let _ = output::write_stderr_line(&format!(
                 "{} {msg}{}",
                 paint.ink("error:", style::Ink::Err),
                 paint.ink(&hint, style::Ink::Dim)
-            );
-            let _ = stderr.flush();
+            ));
         }
     }
     code
