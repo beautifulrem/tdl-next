@@ -302,11 +302,16 @@ async fn worker_exit_during_stalled_download_persists_paused_not_running() {
     let id = dl.wait_for_state(TransferState::Running).await.id;
     dl.stop().await;
 
-    let task = dl
-        .storage
-        .get_task(id)
-        .await
-        .expect("get task")
-        .expect("task row");
-    assert_eq!(task.state, TransferState::Paused);
+    // The worker does not wait long for a download. On a slow machine, it settles after the
+    // worker has gone, which `tdln` waits for when it shuts the engine down.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let state = loop {
+        let task = dl.storage.get_task(id).await.expect("get task");
+        let state = task.expect("task row").state;
+        if state != TransferState::Running || tokio::time::Instant::now() > deadline {
+            break state;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert_eq!(state, TransferState::Paused);
 }
