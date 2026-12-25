@@ -456,6 +456,23 @@ fn resolve_contained_or_create_base_rejects_invalid_rel_before_creating_dir() {
     assert!(matches!(err, CoreError::UnsafePath(_)));
 }
 
+/// A folder cannot be created where a link to nothing is, so a preview must not promise it.
+#[cfg(unix)]
+#[test]
+fn preview_refuses_a_link_to_nothing_like_the_real_resolution() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let link = tmp.path().join("link");
+    std::os::unix::fs::symlink(tmp.path().join("gone"), &link).expect("symlink");
+    for base in [link.clone(), link.join("sub")] {
+        let file = Path::new("clip.bin");
+        assert!(SafePath::resolve_contained_or_create_base(&base, file).is_err());
+        assert!(
+            SafePath::preview_contained(&base, file).is_err(),
+            "{base:?}"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn preview_contained_matches_real_resolution_for_missing_bases() {

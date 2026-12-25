@@ -114,6 +114,11 @@ impl SafePath {
                     if root.try_exists()? {
                         root = std::fs::canonicalize(&root)?;
                         check_dir(&root)?;
+                    } else if root.is_symlink() {
+                        return Err(CoreError::UnsafePath(format!(
+                            "'{}' is a symbolic link to nothing",
+                            root.display()
+                        )));
                     }
                 }
                 std::path::Component::CurDir => {}
