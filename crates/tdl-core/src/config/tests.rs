@@ -51,6 +51,7 @@ fn invalid_environment_leaves_the_active_config_intact() {
         ("TDLN_ALLOWED_CHATS", "user:"),
         ("TDLN_ALLOWED_CHATS", "1234"),
         ("TDLN_ALLOWED_CHATS", "user:0"),
+        ("TDLN_ALLOWED_CHATS", "user:042"),
         ("TDLN_ALLOWED_CHATS", "-9223372036854775808"),
         ("TDLN_ALLOWED_CHATS", " "),
         ("TDLN_ALLOWED_CHATS", ","),

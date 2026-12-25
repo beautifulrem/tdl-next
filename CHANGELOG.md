@@ -22,6 +22,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Fixed
 
 - When `up` refuses to send a file again because nobody confirmed the first time, the message names the file. Before, you had to guess which file of a folder to look for in the chat.
+- `dl --dry-run` refuses a folder that is a symbolic link to nothing, as the download itself does. Before, it showed a plan that could not work.
 
 ### Security
 
