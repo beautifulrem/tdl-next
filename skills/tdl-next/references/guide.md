@@ -120,7 +120,7 @@ tdln chat export -c '@telegram' -T last -i 20 --all --with-content -o - | jq '.m
 ```
 
 - To find a chat, give `chat ls` a part of its name or username with `--name` (case is ignored) and a limit with `--max`. An account can have thousands of chats, so do not list them all. Pass its `target` to `-c` and `--to`: the `id` alone does not say whether it is a user, a group or a channel.
-- To read messages, export to `-o -`: the export is printed on `stdout` and no file is left behind. Nothing is printed if the export fails.
+- To read messages, export to `-o -`: the export is printed on `stdout` and no file is left behind. If the export fails, nothing is printed, but the pipe still exits with `0`, because `jq` does. Read `stderr`, or run `set -o pipefail` first.
 - `-T` selects range mode: `time` (default; Unix timestamps `-i start,end`, or omit `-i` for all), `id` (`-i start,end`), or `last` (`-i count`). Add `--all` for text-only messages, `--with-content` for text/date, `--raw` for raw JSON, or `--takeout` for Telegram Takeout.
 - Always quote `'@channel'` (mandatory on PowerShell, where bare `@channel` triggers splatting).
 - Done when `out.json` exists and the JSON output reports `exported_count > 0`.
