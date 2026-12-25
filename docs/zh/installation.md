@@ -136,7 +136,7 @@ cargo build --release --locked --bin tdln
 ./target/release/tdln version
 ```
 
-加上 `--no-default-features` 可以减小程序体积，去掉全屏界面和 `dl --serve`。用 `--features tui` 或 `--features serve` 可以保留其中一个。
+加上 `--no-default-features` 可以减小程序体积，去掉全屏界面、`dl --serve` 和 `tdln mcp`。用 `--features tui`、`--features serve` 或 `--features mcp` 可以保留其中一个。
 
 ## Docker
 
@@ -235,6 +235,26 @@ claude plugin install tdl-next@tdl-next
 ```
 
 这份技能很短。它让助手运行 `tdln skill`，这个命令输出与已安装版本对应的使用指南，所以指南不会提到你的 `tdln` 没有的选项。如果 `tdln` 是 0.2.5 或更早的版本，助手会阅读技能中附带的一份指南。
+
+## MCP 服务器
+
+不能运行命令的助手，例如桌面聊天应用，可以通过 [Model Context Protocol](https://modelcontextprotocol.io) 使用 `tdln`。先用 `tdln login` 登录，再把服务器加到助手里。Claude Code 的做法：
+
+```sh
+claude mcp add tdln -- tdln mcp
+```
+
+读取 JSON 配置的助手：
+
+```json
+{
+  "mcpServers": {
+    "tdln": { "command": "tdln", "args": ["mcp"] }
+  }
+}
+```
+
+服务器可以列出聊天、读取消息和下载文件。只有用 `tdln mcp --allow-send` 启动时，它才会发送内容。下载的文件放在 `TDLN_DOWNLOAD_DIR` 中；没有设置时，放在助手启动服务器的文件夹下的 `downloads` 里。想进一步限制它，可以在配置的 `env` 部分设置[对脚本和 AI 代理的限制](security.md#对脚本和-ai-代理的限制)。[`tdln mcp`](cli.md#tdln-mcp) 列出了全部工具。
 
 ## 更新
 

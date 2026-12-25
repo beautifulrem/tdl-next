@@ -29,6 +29,7 @@ Every command, option, environment variable, and exit code of `tdln`. To learn h
 | [`completion`](#tdln-completion) | | Print a shell completion script. |
 | [`capabilities`](#tdln-capabilities) | `schema` | Describe all commands as JSON. |
 | [`skill`](#tdln-skill) | | Print the guide for AI agents. |
+| [`mcp`](#tdln-mcp) | | Offer `tdln` to AI agents as an MCP server. |
 | [`tui`](#tdln-tui) | | Open the fullscreen interface. |
 | [`extension`](#tdln-extension) | `extensions`, `ext` | List or remove old Go `tdl` extensions. |
 | [`version`](#tdln-version) | | Print version and build details. |
@@ -391,6 +392,30 @@ tdln skill
 ```
 
 Prints the guide that the [agent skill](installation.md#ai-agent-skill) sends an AI agent to. The guide is part of the program, so it describes the installed version.
+
+## tdln mcp
+
+```text
+tdln mcp [--allow-send]
+```
+
+Runs a [Model Context Protocol](https://modelcontextprotocol.io) server on standard input and output, for AI agents that cannot run commands in a shell. Each tool runs one `tdln` command and returns its JSON result.
+
+| Tool | Command | What it does |
+|---|---|---|
+| `list_chats` | `chat ls` | Lists chats with their targets, 100 by default. |
+| `export_messages` | `chat export` | Returns the newest messages of a chat, 20 by default, or only those with a file. |
+| `download` | `download` | Downloads files to a local folder, or previews that. |
+| `upload` | `upload` | Sends local files, or previews that. Like every `upload`, it also finishes an interrupted `upload --rm`. Only with `--allow-send`. |
+| `forward` | `forward` | Forwards messages, or previews that. Only with `--allow-send`. |
+
+Without `--allow-send`, the server has no tool that sends to Telegram. The [limits for scripts and AI agents](security.md#limits-for-scripts-and-ai-agents) apply to every tool.
+
+`download` takes a chat or links to messages, and `forward` takes links to messages. Neither takes an exported file. No value in a list may contain a comma, for example a path for `upload`, and the chat to read from must not be blank. The server refuses such a value as an invalid parameter and does not run a command. If a command fails, the tool returns its [JSON error](automation.md#handle-errors) as `error`, and the JSON that it had printed, or `null`, as `output`. If the command crashed, `error` is a text with its exit status.
+
+If the assistant cancels a call, the command stops as it does after `Ctrl-C`. On Windows, it ends at once. A cancelled `upload` or `forward` can already have sent some of the files or messages, so the assistant has to look at the chat with `export_messages` before it repeats the call. If a later `upload` reports an incomplete delivery confirmation, it can send a missing file again with `restart` and the same `chat`, `topic` and `caption`.
+
+The server takes no other option. Set `TDLN_NS`, `TDLN_PROXY` and the other [environment variables](#environment-variables) where you start it, and sign in with `tdln login` in a terminal first. [MCP server](installation.md#mcp-server) shows how to add it to an assistant.
 
 ## tdln tui
 

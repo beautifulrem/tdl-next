@@ -79,6 +79,8 @@ pub(crate) fn command_allows_notice(cmd: &Commands) -> bool {
         | Commands::External(_) => false,
         #[cfg(feature = "tui")]
         Commands::Tui(_) => false,
+        #[cfg(feature = "mcp")]
+        Commands::Mcp { .. } => false,
     }
 }
 

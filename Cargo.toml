@@ -75,6 +75,8 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rustls-native-certs = "0.8"
 tokio-util = { version = "0.7.20", default-features = false }
 async-trait = "0.1"
+# MCP server over stdio. The default features add chrono, which the server does not use.
+rmcp = { version = "3.17", default-features = false, features = ["macros", "server", "transport-io"] }
 
 # Crypto, framing & math
 aes = "0.9"

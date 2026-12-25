@@ -215,7 +215,7 @@ tdln schema chat export --json
 
 `upload` 始终包含 `delete`，因为任何一次实际上传都可能继续完成以前 `--rm` 未做完的删除。这些标签不包括缓存或会话的日常更新，也不代表允许执行操作。
 
-代码库中有现成的[代理技能](installation.md#ai-代理技能)，AI 代理可以直接使用，其中包含了这些规则。
+代码库中有现成的[代理技能](installation.md#ai-代理技能)，AI 代理可以直接使用，其中包含了这些规则。不能运行命令的代理可以使用 [MCP 服务器](installation.md#mcp-服务器)。
 
 ## 结果字段
 

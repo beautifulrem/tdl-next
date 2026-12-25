@@ -46,6 +46,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo clippy -p tdl-cli --no-default-features --all-targets --locked -- -D warnings
 cargo clippy -p tdl-cli --no-default-features --features tui --all-targets --locked -- -D warnings
 cargo clippy -p tdl-cli --no-default-features --features serve --all-targets --locked -- -D warnings
+cargo clippy -p tdl-cli --no-default-features --features mcp --all-targets --locked -- -D warnings
 cargo clippy --manifest-path benches/rust_baseline/Cargo.toml --locked --target-dir target --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 
@@ -75,6 +76,7 @@ cargo test --manifest-path benches/rust_baseline/Cargo.toml --locked --target-di
 cargo test -p tdl-cli --no-default-features --locked
 cargo test -p tdl-cli --no-default-features --features tui --locked
 cargo test -p tdl-cli --no-default-features --features serve --locked
+cargo test -p tdl-cli --no-default-features --features mcp --locked
 ```
 
 **`cross-check`**

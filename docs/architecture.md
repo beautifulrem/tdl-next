@@ -16,7 +16,7 @@ How the code of `tdln` is organized, and what happens during a transfer. Read th
 ## Crates
 
 ```text
-                  tdl-cli  (binary: tdln; optional features: tui, serve)
+                  tdl-cli  (binary: tdln; optional features: tui, serve, mcp)
                 /    |     \
           tdl-tui    |    tdl-serve
                 \    |     /
