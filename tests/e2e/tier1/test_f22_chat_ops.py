@@ -19,10 +19,23 @@ from helpers_cluster import (
 from helpers_pty import wait_for_cluster_rpc
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from conftest import Sandbox
     from harness.cli import TdlRunner
 
 pytestmark = pytest.mark.tier1
+
+
+def export_files(sandbox: Sandbox) -> list[Path]:
+    """What an export left in the data directory. A temporary file has a hidden name."""
+    data_dir = sandbox.home / ".tdl-next"
+    assert data_dir.is_dir()
+    return [
+        path
+        for path in data_dir.rglob("*")
+        if "export" in path.name or path.name.startswith(".")
+    ]
 
 
 def test_f22_t1_chat_ls_table_json_and_jsonl(
@@ -391,9 +404,7 @@ def test_f22_t1_chat_export_and_users_print_to_stdout(
         assert failed.stdout == ""
 
         assert not (sandbox.workdir / "-").exists()
-        data_dir = sandbox.home / ".tdl-next"
-        assert data_dir.is_dir()
-        assert not list(data_dir.rglob(".*"))
+        assert not export_files(sandbox)
 
 
 def test_f22_t1_stdout_export_that_is_killed_leaves_no_file(
@@ -406,9 +417,7 @@ def test_f22_t1_stdout_export_that_is_killed_leaves_no_file(
         assert wait_for_cluster_rpc(cluster, "messages.getHistory")
         proc.kill()
         proc.wait(timeout=10)
-        data_dir = sandbox.home / ".tdl-next"
-        assert data_dir.is_dir()
-        assert not list(data_dir.rglob(".*"))
+        assert not export_files(sandbox)
 
 
 def test_f22_t1_chat_users_exports_participants_json(
