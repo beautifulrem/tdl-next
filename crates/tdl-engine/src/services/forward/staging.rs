@@ -13,6 +13,11 @@ use crate::{CancelToken, EngineError, EngineHandle};
 
 const PREFIX: &str = "clone_staging:";
 
+/// The folder for the files that a clone forward downloads and sends again.
+pub(crate) fn staging_root(data_dir: &Path) -> PathBuf {
+    data_dir.join("staging")
+}
+
 #[derive(Serialize, Deserialize)]
 struct CloneStage {
     download: TransferId,
@@ -84,7 +89,7 @@ impl CloneStage {
                 }
             }
         }
-        let root = engine.config().app.data_dir.join("staging");
+        let root = staging_root(&engine.config().app.data_dir);
         let identity = self.file;
         tokio::task::spawn_blocking(move || cleanup_recorded_file(&root, &path, identity))
             .await
@@ -248,7 +253,7 @@ pub(super) async fn clone_media_via_staging(
 ) -> Result<(), EngineError> {
     // Protected or re-upload fallback: stage inside `config.app.data_dir/staging` with RAII Drop cleanup.
     let data_dir = engine.config().app.data_dir.clone();
-    let staging_root = data_dir.join("staging");
+    let staging_root = staging_root(&data_dir);
     let staging = tokio::task::spawn_blocking(move || -> Result<tempfile::TempDir, EngineError> {
         tdl_storage::ensure_secure_dir(&data_dir)?;
         tdl_storage::ensure_secure_dir(&staging_root)?;

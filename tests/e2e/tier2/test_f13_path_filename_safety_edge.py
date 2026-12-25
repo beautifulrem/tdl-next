@@ -396,6 +396,7 @@ def test_allowed_dirs_limit_where_files_are_read_and_written(
         secret = sandbox.workdir / "secret.bin"
         secret.write_bytes(b"s" * 2048)
         later = sandbox.workdir / "later"
+        data_dir = sandbox.home / ".tdl-next"
         only = {**env, "TDLN_ALLOWED_DIRS": os.pathsep.join(map(str, (inside, later)))}
         link = "https://t.me/c/2001/11"
 
@@ -408,6 +409,7 @@ def test_allowed_dirs_limit_where_files_are_read_and_written(
             ["dl", "-u", link, "-d", "out", "--dry-run"],
             ["dl", "-u", link, "-d", str(inside / "link" / "out")],
             ["dl", "-u", link, "-d", str(inside / ".." / "out")],
+            ["dl", "-u", link, "-d", str(data_dir)],
             ["chat", "export", "-c", "testchannel", "-o", "export.json"],
             ["chat", "users", "-c", "testchannel", "-o", "users.json"],
             ["backup", "-d", "copy.backup.tdln"],
@@ -433,7 +435,7 @@ def test_allowed_dirs_limit_where_files_are_read_and_written(
         printed = runner.run([*export, "-"], env=only, check=True)
         assert printed.json() == json.loads((inside / "export.json").read_text())
         runner.run(["backup", "-d", str(inside)], env=only, check=True)
-        # A clone forward stages its files in the data directory.
+        # A clone forward stages its files in a folder of the data directory.
         clone = ["fwd", "--from", link, "--to", "me", "--mode", "clone"]
         runner.run(clone, env=only, check=True)
         sent = len(cluster.state.sent_media)
