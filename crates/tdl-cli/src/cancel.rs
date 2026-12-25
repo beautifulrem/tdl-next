@@ -1,17 +1,16 @@
 //! Signal registration, command cancellation and bounded shutdown.
 use std::future::Future;
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::{Arc, Once};
+use std::sync::{Arc, OnceLock, mpsc};
+
+use tokio::sync::watch;
 
 use crate::config::SIGNAL_SHUTDOWN_TIMEOUT;
 use crate::exit_code::CliError;
 use tdl_engine::{CancelToken, EngineError};
 
-/// Waits for the first signal that ends a command (`SIGHUP`, `SIGINT` or `SIGTERM`) and
-/// returns its number.
-///
-/// Signal handlers are registered synchronously before returning so signals arriving
-/// immediately after (e.g. right after an interactive prompt prints) are never lost.
+/// Waits for `SIGHUP`, `SIGINT` or `SIGTERM` and returns its number. The signals are
+/// registered before this returns.
 fn next_signal() -> impl Future<Output = i32> {
     #[cfg(unix)]
     {
@@ -36,27 +35,77 @@ fn next_signal() -> impl Future<Output = i32> {
         }
     }
 
-    #[cfg(not(unix))]
-    async {
-        let _ = tokio::signal::ctrl_c().await;
-        2
+    #[cfg(windows)]
+    {
+        let ctrl_c = tokio::signal::windows::ctrl_c().ok();
+        async move {
+            match ctrl_c {
+                Some(mut ctrl_c) => {
+                    ctrl_c.recv().await;
+                }
+                None => std::future::pending().await,
+            }
+            2
+        }
     }
 }
 
-/// Lets a signal cooperatively cancel `cancel` and records its number into `sig_num`. The
-/// signal counts from the moment this returns.
+/// The number of the signal that the process got, or 0 before one arrives. None is lost
+/// after this returns, not even one that arrives right after a prompt prints.
+///
+/// One thread listens for the whole life of the process. It has a runtime of its own,
+/// because a write that nobody reads can hold up the runtime of the command.
+fn received_signal() -> watch::Receiver<i32> {
+    static RECEIVED: OnceLock<watch::Sender<i32>> = OnceLock::new();
+    let listen = || {
+        let (received, _) = watch::channel(0);
+        let (listening, started) = mpsc::channel();
+        let sender = received.clone();
+        std::thread::spawn(move || {
+            let mut runtime = tokio::runtime::Builder::new_current_thread();
+            let Ok(runtime) = runtime.enable_all().build() else {
+                return;
+            };
+            runtime.block_on(async {
+                let signal = next_signal();
+                let _ = listening.send(());
+                let number = signal.await;
+                sender.send_replace(number);
+                end_with_stuck_output(number).await;
+            });
+        });
+        // An error means that nobody listens, so a signal ends the process by itself.
+        let _ = started.recv();
+        received
+    };
+    RECEIVED.get_or_init(listen).subscribe()
+}
+
+/// Ends the process after a signal if it waits for somebody to read its output. That can
+/// take for ever, and the signal no longer ends the process by itself.
+async fn end_with_stuck_output(signal: i32) {
+    loop {
+        let write = crate::output::running_write();
+        // The command has this time to stop by itself.
+        tokio::time::sleep(2 * SIGNAL_SHUTDOWN_TIMEOUT).await;
+        if write.is_some() && write == crate::output::running_write() {
+            std::process::exit(128 + signal);
+        }
+    }
+}
+
+/// Lets a signal cooperatively cancel `cancel` and records its number into `sig_num`.
 pub(crate) fn spawn_cancel_watcher(
     cancel: CancelToken,
     sig_num: Arc<AtomicI32>,
 ) -> (Arc<AtomicI32>, impl Drop) {
     let guard = cancel.clone().drop_guard();
     let sig_out = Arc::clone(&sig_num);
-    let signal = next_signal();
-    end_with_stuck_output();
+    let mut received = received_signal();
     tokio::spawn(async move {
         tokio::select! {
-            code = signal => {
-                let _ = sig_out.compare_exchange(0, code, Ordering::AcqRel, Ordering::Acquire);
+            Ok(signal) = received.wait_for(|signal| *signal != 0) => {
+                let _ = sig_out.compare_exchange(0, *signal, Ordering::AcqRel, Ordering::Acquire);
                 cancel.cancel();
             }
             () = cancel.cancelled() => {}
@@ -64,33 +113,6 @@ pub(crate) fn spawn_cancel_watcher(
     });
 
     (sig_num, guard)
-}
-
-/// Lets a signal end the process while it waits for somebody to read its output. That can
-/// take for ever, and the signals no longer end the process on their own once Tokio listens
-/// to them.
-fn end_with_stuck_output() {
-    static STARTED: Once = Once::new();
-    STARTED.call_once(|| {
-        // Such a write can hold up the runtime of the command, so this needs its own.
-        std::thread::spawn(|| {
-            let mut runtime = tokio::runtime::Builder::new_current_thread();
-            let Ok(runtime) = runtime.enable_all().build() else {
-                return;
-            };
-            runtime.block_on(async {
-                let code = next_signal().await;
-                loop {
-                    let write = crate::output::running_write();
-                    // The command has this time to stop by itself.
-                    tokio::time::sleep(2 * SIGNAL_SHUTDOWN_TIMEOUT).await;
-                    if write.is_some() && write == crate::output::running_write() {
-                        std::process::exit(128 + code);
-                    }
-                }
-            });
-        });
-    });
 }
 
 pub(crate) fn interrupted_signal(sig_num: &AtomicI32) -> Option<i32> {

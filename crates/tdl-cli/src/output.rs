@@ -66,7 +66,8 @@ impl OutputConfig {
 static RUNNING_WRITES: AtomicUsize = AtomicUsize::new(0);
 static ENDED_WRITES: AtomicUsize = AtomicUsize::new(0);
 
-/// Runs a write that blocks for as long as nobody reads the output.
+/// Runs a write that takes as long as somebody needs to read the output, or for ever if
+/// nobody does. After a signal, it has about a second left.
 pub(crate) fn blocking_write<T>(write: impl FnOnce() -> T) -> T {
     RUNNING_WRITES.fetch_add(1, Ordering::SeqCst);
     let result = write();
@@ -75,7 +76,7 @@ pub(crate) fn blocking_write<T>(write: impl FnOnce() -> T) -> T {
     result
 }
 
-/// A value that stays the same for as long as a write is stuck, or `None` if none runs.
+/// A value that stays the same for as long as one write runs, or `None` if none does.
 pub(crate) fn running_write() -> Option<usize> {
     let ended = ENDED_WRITES.load(Ordering::SeqCst);
     (RUNNING_WRITES.load(Ordering::SeqCst) > 0).then_some(ended)
