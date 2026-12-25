@@ -38,12 +38,14 @@ class McpSession:
         self.proc = runner.spawn(["mcp", *args], env=env, stdin_pipe=True)
         self.buffer = b""
         self.last_id = 0
+        if not hello:
+            # The answer shows that the server runs. It goes on waiting for the hello.
+            self.request("ping")
+            return
         client = {"name": "test", "version": "0"}
         version = {"protocolVersion": "2025-06-18", "capabilities": {}}
         self.server = self.request("initialize", {**version, "clientInfo": client})
-        # Without this, the server goes on waiting for the client.
-        if hello:
-            self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
 
     def send(self, message: dict[str, Any]) -> None:
         assert self.proc.stdin is not None
