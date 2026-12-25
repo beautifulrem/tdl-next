@@ -93,7 +93,7 @@ pub(crate) async fn export_chat(
     }
     opts.export_type = normalize_export_type(opts.export_type)?;
     opts.thread = opts.thread.filter(|&t| t > 0);
-    validate_output(engine, &opts.output).await?;
+    opts.output = validate_output(engine, opts.output).await?;
     let peer = resolve_peer_str(engine, opts.chat.as_deref().unwrap_or(""), cancel).await?;
     let home = thread_chat(engine, &peer, opts.thread, cancel).await?;
     let json_chat = (home.id, home.kind.as_str());

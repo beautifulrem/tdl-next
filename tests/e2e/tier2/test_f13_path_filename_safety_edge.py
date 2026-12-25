@@ -423,6 +423,13 @@ def test_allowed_dirs_limit_where_files_are_read_and_written(
         assert list((later / "new").iterdir())
         export = ["chat", "export", "-c", "testchannel", "-o"]
         runner.run([*export, str(inside / "export.json")], env=only, check=True)
+        # A path that ends in an allowed folder creates nothing on the way there.
+        detour = sandbox.workdir / "detour" / ".." / "later"
+        runner.run(["dl", "-u", link, "-d", str(detour / "a")], env=only, check=True)
+        runner.run([*export, str(detour / "b" / "c.json")], env=only, check=True)
+        assert (later / "a").is_dir()
+        assert (later / "b" / "c.json").is_file()
+        assert not (sandbox.workdir / "detour").exists()
         printed = runner.run([*export, "-"], env=only, check=True)
         assert printed.json() == json.loads((inside / "export.json").read_text())
         runner.run(["backup", "-d", str(inside)], env=only, check=True)

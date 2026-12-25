@@ -176,25 +176,25 @@ pub(crate) fn real_dirs(dirs: &[PathBuf]) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Refuses a folder to write into that is outside `TDLN_ALLOWED_DIRS`. The data directory
-/// always passes: `tdln` keeps its own files there, and nothing is uploaded from it.
-pub(crate) async fn ensure_dir_allowed(
-    engine: &EngineHandle,
-    dir: &Path,
-) -> Result<(), EngineError> {
+/// Checks a folder to write into against `TDLN_ALLOWED_DIRS` and returns the folder to use.
+/// With the limit, that is the resolved folder that was checked: the path as given could
+/// lead elsewhere once a symbolic link changes, and creating it could leave a folder before
+/// a `..`. The data directory always passes: `tdln` keeps its own files there, and nothing
+/// is uploaded from it.
+pub(crate) async fn allowed_dir(engine: &EngineHandle, dir: &Path) -> Result<PathBuf, EngineError> {
     let app = &engine.config().app;
+    let dir = dir.to_path_buf();
     let Some(mut allowed) = app.allowed_dirs.clone() else {
-        return Ok(());
+        return Ok(dir);
     };
     allowed.push(app.data_dir.clone());
-    let dir = dir.to_path_buf();
     tokio::task::spawn_blocking(move || {
         let real = SafePath::preview_base(&dir)?;
         if real_dirs(&allowed)
             .iter()
             .any(|root| real.starts_with(root))
         {
-            return Ok(());
+            return Ok(real);
         }
         Err(EngineError::Policy(format!(
             "'{}' is not inside TDLN_ALLOWED_DIRS",
@@ -205,13 +205,17 @@ pub(crate) async fn ensure_dir_allowed(
     .map_err(|e| EngineError::Io(format!("allowed folder task panicked: {e}")))?
 }
 
-/// Refuses a file to write that is outside `TDLN_ALLOWED_DIRS`.
-pub(crate) async fn ensure_file_allowed(
+/// Like [`allowed_dir`], for a file to write.
+pub(crate) async fn allowed_file(
     engine: &EngineHandle,
     file: &Path,
-) -> Result<(), EngineError> {
+) -> Result<PathBuf, EngineError> {
+    if engine.config().app.allowed_dirs.is_none() {
+        return Ok(file.to_path_buf());
+    }
     let dir = file.parent().filter(|dir| !dir.as_os_str().is_empty());
-    ensure_dir_allowed(engine, dir.unwrap_or(Path::new("."))).await
+    let dir = allowed_dir(engine, dir.unwrap_or(Path::new("."))).await?;
+    Ok(dir.join(file.file_name().unwrap_or_default()))
 }
 
 pub(crate) async fn resolve_peer_str(
