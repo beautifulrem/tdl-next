@@ -75,9 +75,8 @@ struct Upload {
     topic: Option<i64>,
     /// A caption for the files, as Telegram HTML.
     caption: Option<String>,
-    /// Send the files even if they were sent before. If a call says that it has no
-    /// confirmation of an earlier one, look at the chat, and use this only for files that
-    /// are missing there.
+    /// Send the files even if they were sent before. If a call refuses to repeat an earlier
+    /// one, look at the chat, and use this only for files that are missing there.
     #[serde(default)]
     restart: bool,
     /// Only report what would be sent.

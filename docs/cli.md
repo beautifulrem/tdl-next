@@ -413,7 +413,7 @@ Without `--allow-send`, the server has no tool that sends to Telegram. The [limi
 
 `download` takes a chat or links to messages, and `forward` takes links to messages. Neither takes an exported file. No value in a list may contain a comma, for example a path for `upload`, and the chat to read from must not be blank. The server refuses such a value as an invalid parameter and does not run a command. If a command fails, the tool returns its [JSON error](automation.md#handle-errors) as `error`, and the JSON that it had printed, or `null`, as `output`. If the command crashed, `error` is a text with its exit status.
 
-If the assistant cancels a call, the command stops as it does after `Ctrl-C`. On Windows, it ends at once. A cancelled `upload` or `forward` can already have sent some of the files or messages. If a later `upload` reports an incomplete delivery confirmation, the assistant can look at the chat with `export_messages`, and send a missing file again with `restart`.
+If the assistant cancels a call, the command stops as it does after `Ctrl-C`. On Windows, it ends at once. A cancelled `upload` or `forward` can already have sent some of the files or messages, so the assistant has to look at the chat with `export_messages` before it repeats the call. If a later `upload` reports an incomplete delivery confirmation, it can send a missing file again with `restart` and the same `chat`, `topic` and `caption`.
 
 The server takes no other option. Set `TDLN_NS`, `TDLN_PROXY` and the other [environment variables](#environment-variables) where you start it, and sign in with `tdln login` in a terminal first. [MCP server](installation.md#mcp-server) shows how to add it to an assistant.
 
