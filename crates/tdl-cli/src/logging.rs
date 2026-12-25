@@ -2,6 +2,21 @@ use std::io;
 
 use tracing_subscriber::EnvFilter;
 
+use crate::output::blocking_write;
+
+/// `stderr` for log lines. A signal can end a write that nobody reads.
+struct LogWriter;
+
+impl io::Write for LogWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        blocking_write(|| io::stderr().write(bytes))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        blocking_write(|| io::stderr().flush())
+    }
+}
+
 /// Initializes `tracing` logging strictly on `stderr` without exposing secrets.
 ///
 /// In normal mode (`debug == false`), `tracing` output is suppressed on terminal streams
@@ -19,7 +34,7 @@ pub(crate) fn init_logging(debug: bool, color: bool) {
     });
 
     let _ = tracing_subscriber::fmt()
-        .with_writer(io::stderr)
+        .with_writer(|| LogWriter)
         .with_env_filter(filter)
         .with_ansi(color)
         .with_target(true)

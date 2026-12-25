@@ -136,7 +136,7 @@ pub(super) async fn run(
 
     match args.watch.map(Duration::from_secs) {
         Some(interval) => watch(opts, app, output, sig_num, args.progress_jsonl, interval).await,
-        None => transfer(opts, app, output, sig_num, args.progress_jsonl, None).await,
+        None => transfer(opts, app, output, sig_num, args.progress_jsonl, false).await,
     }
 }
 
@@ -159,7 +159,7 @@ async fn watch(
             output,
             Arc::clone(&sig_num),
             progress_jsonl,
-            Some(cancel.clone()),
+            true,
         );
         match run.await {
             Err(CliError::Engine(err)) if err.is_retryable() => {
@@ -176,16 +176,15 @@ async fn watch(
     }
 }
 
-/// `watch_cancel` is the token of a `--watch` that repeats this download.
+/// `watching` is true for a `--watch` that repeats this download.
 async fn transfer(
     opts: DownloadOptions,
     app: AppConfig,
     output: OutputConfig,
     sig_num: Arc<AtomicI32>,
     progress_jsonl: bool,
-    watch_cancel: Option<CancelToken>,
+    watching: bool,
 ) -> Result<CliExit, CliError> {
-    let watching = watch_cancel.is_some();
     let mut summary = DownloadSummary::default();
     let result = &mut summary;
     let outcome = run_with_inline_progress(
@@ -194,16 +193,6 @@ async fn transfer(
         sig_num,
         progress_jsonl,
         |engine, _boot_app, cancel| async move {
-            // This run misses a signal that arrived before it started to listen.
-            if let Some(watch_cancel) = watch_cancel {
-                let cancel = cancel.clone();
-                tokio::spawn(async move {
-                    tokio::select! {
-                        () = watch_cancel.cancelled() => cancel.cancel(),
-                        () = cancel.cancelled() => {}
-                    }
-                });
-            }
             Box::pin(engine.submit_download_into(opts, cancel, result)).await
         },
     )
