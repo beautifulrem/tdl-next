@@ -221,15 +221,15 @@ pub(super) async fn plan_batch(
         batch
     };
     if has_pending
-        && batch.iter().any(|item| {
+        && let Some(item) = batch.iter().find(|item| {
             pending
                 .get(&item.file.canon_path)
                 .is_some_and(|ids| ids.contains(&item.file.identity))
         })
     {
         return Err(EngineError::InvalidInput(format!(
-            "a previous upload of {} was delivered but source cleanup is pending. Resolve the cleanup error or use --restart to resend",
-            batch_name(&batch)
+            "a previous upload of '{}' was delivered but source cleanup is pending. Resolve the cleanup error or use --restart to resend",
+            item.file.path.display()
         )));
     }
     let receipt = UploadIdemRecord::matching(receipts, &batch)?;
