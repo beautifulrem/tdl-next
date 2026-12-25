@@ -61,6 +61,19 @@ pub(super) struct PreparedUploadItem {
     pub(super) kind: UploadKind,
 }
 
+/// Names the files of one message for an error, an album by its first file.
+pub(super) fn batch_name(batch: &[PreparedUploadItem]) -> String {
+    let [first, rest @ ..] = batch else {
+        return String::new();
+    };
+    let name = format!("'{}'", first.file.path.display());
+    if rest.is_empty() {
+        name
+    } else {
+        format!("{name} and {} more", rest.len())
+    }
+}
+
 pub(super) fn collect_upload_files(
     paths: &[PathBuf],
     extensions: &ExtensionFilter,

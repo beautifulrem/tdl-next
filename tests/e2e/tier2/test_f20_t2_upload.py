@@ -104,9 +104,9 @@ def test_partial_album_cleanup_cannot_resend_the_remaining_file(
                 quarantine.write_bytes(b"keep")
                 for extra in (["--dry-run"], [], []):
                     retry = runner.run([*args, "--rm", *extra], env=env)
-                    assert (
-                        retry.returncode != 0 and "cleanup is pending" in retry.stderr
-                    )
+                    assert retry.returncode != 0
+                    assert "b.bin' was delivered" in retry.stderr
+                    assert "cleanup is pending" in retry.stderr
                     assert len(cluster.state.sent_media) == 1
                     assert second.exists() and quarantine.read_bytes() == b"keep"
                 # An unrelated replacement at the same name is a new upload.

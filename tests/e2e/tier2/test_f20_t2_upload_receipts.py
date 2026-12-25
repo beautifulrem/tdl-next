@@ -190,6 +190,7 @@ def test_interrupted_send_requires_a_deliberate_restart(
         cluster.faults.clear()
         retry = runner.run(args, env=env)
         assert retry.returncode != 0 and "--restart" in retry.stderr
+        assert "pending.bin'" in retry.stderr
         assert source.is_file() and not cluster.state.sent_media
         runner.run([*args, "--restart"], env=env, check=True)
         assert not source.exists()
@@ -221,6 +222,8 @@ def test_album_retry_distinguishes_preparation_from_uncertain_delivery(
             assert not first.exists() and not second.exists()
         else:
             assert retry.returncode != 0 and "--restart" in retry.stderr
+            for refused in (failed, retry):
+                assert "first.bin' and 1 more" in refused.stderr
             assert not cluster.state.sent_media
             assert first.is_file() and second.is_file()
 
