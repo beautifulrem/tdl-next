@@ -24,6 +24,27 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.tier2
 
 
+def processes() -> dict[int, int]:
+    """The parent of every process. One that ended can stay in the table for a while."""
+    columns = ["-o", "pid=", "-o", "ppid=", "-o", "stat="]
+    table = subprocess.run(
+        ["ps", "-A", *columns], capture_output=True, text=True, check=True
+    )
+    rows = [line.split() for line in table.stdout.splitlines()]
+    return {
+        int(row[0]): int(row[1])
+        for row in rows
+        if len(row) == 3 and not row[2].startswith("Z")
+    }
+
+
+def wait_for_end(pid: int) -> None:
+    deadline = time.monotonic() + 20.0
+    while pid in processes():
+        assert time.monotonic() < deadline, f"process {pid} still runs"
+        time.sleep(0.05)
+
+
 class McpSession:
     """A client of `tdln mcp` that sends one request at a time."""
 
@@ -99,26 +120,15 @@ class McpSession:
         message = {"jsonrpc": "2.0", "method": "notifications/cancelled"}
         self.send({**message, "params": params})
 
-    def wait_for_command(self, *, running: bool) -> None:
+    def command(self) -> int:
+        """Waits until the server runs a command, and returns its process ID."""
         deadline = time.monotonic() + 20.0
-        while self.has_command() != running:
-            assert time.monotonic() < deadline, f"command running: {not running}"
+        while True:
+            for pid, parent in processes().items():
+                if parent == self.proc.pid:
+                    return pid
+            assert time.monotonic() < deadline, "the server runs no command"
             time.sleep(0.05)
-
-    def has_command(self) -> bool:
-        # A command that was stopped can stay in the table until the server collects it.
-        table = subprocess.run(
-            ["ps", "-A", "-o", "ppid=", "-o", "stat="],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        rows = [line.split() for line in table.stdout.splitlines()]
-        return any(
-            row[0] == str(self.proc.pid) and not row[1].startswith("Z")
-            for row in rows
-            if len(row) == 2
-        )
 
     def refusal(self, name: str, arguments: dict[str, Any]) -> str:
         """The reason why the server does not run the call at all."""
@@ -193,15 +203,15 @@ def test_mcp_stops_the_command_of_a_call_that_the_client_cancels(
         cluster.faults.inject_stall("messages.getDialogs", stall_seconds=60, times=None)
         mcp = McpSession(runner, [], env)
         mcp.start("list_chats", {})
-        mcp.wait_for_command(running=True)
+        command = mcp.command()
         mcp.cancel()
-        mcp.wait_for_command(running=False)
+        wait_for_end(command)
         # The server goes on to answer.
         assert "list_chats" in mcp.tools()
         assert mcp.close().returncode == 0
 
 
-@pytest.mark.parametrize("end", ["cancel", "signal", "close"])
+@pytest.mark.parametrize("end", ["cancel", "signal", "close", "kill"])
 def test_mcp_lets_a_stopped_upload_take_back_its_receipt(
     runner: TdlRunner, sandbox: Sandbox, end: str
 ) -> None:
@@ -215,15 +225,19 @@ def test_mcp_lets_a_stopped_upload_take_back_its_receipt(
         mcp.start("upload", upload)
         assert wait_for_cluster_rpc(cluster, "messages.sendMedia")
         time.sleep(0.5)  # The command has to receive the refusal.
+        command = mcp.command()
         if end == "cancel":
             mcp.cancel()
-            mcp.wait_for_command(running=False)
         elif end == "signal":
             mcp.proc.send_signal(signal.SIGTERM)
             assert mcp.proc.wait(timeout=15.0) == 143
             runner.collect(mcp.proc)
+        elif end == "kill":
+            mcp.proc.kill()
+            runner.collect(mcp.proc)
         else:
             assert mcp.close().returncode == 0
+        wait_for_end(command)
 
         if end != "cancel":
             mcp = McpSession(runner, ["--allow-send"], env)
@@ -245,8 +259,9 @@ def test_mcp_sends_an_unconfirmed_upload_again_only_with_restart(
         mcp = McpSession(runner, ["--allow-send"], env)
         mcp.start("upload", upload)
         assert wait_for_cluster_rpc(cluster, "messages.sendMedia")
+        command = mcp.command()
         mcp.cancel()
-        mcp.wait_for_command(running=False)
+        wait_for_end(command)
         cluster.faults.clear()
 
         refused = mcp.call("upload", upload)["structuredContent"]["error"]

@@ -13,7 +13,7 @@ workspace = true
 
 [features]
 default = ["tui", "serve", "mcp"]
-mcp = ["dep:rmcp", "dep:rustix", "tokio/process"]
+mcp = ["dep:rmcp", "tokio/process"]
 tui = ["dep:tdl-tui"]
 serve = ["dep:tdl-serve"]
 
@@ -44,9 +44,6 @@ thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 zeroize.workspace = true
-
-[target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, features = ["process"], optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { workspace = true, features = ["param"] }

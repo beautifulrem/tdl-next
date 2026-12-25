@@ -2,7 +2,7 @@ use clap::{CommandFactory, Parser};
 
 use tdl_cli::cli::Cli;
 
-use crate::common::{tdln_cmd, tdln_with_data};
+use crate::common::{login_mock_cluster, tdln_cmd, tdln_with_data};
 
 #[test]
 fn binary_honors_boolish_envs_jsonl_single_line_and_api_id_validation() {
@@ -281,6 +281,48 @@ fn json_and_jsonl_output_keep_their_exact_bytes() {
         run(&["ext", "ls", "--json"]),
         serde_json::to_string_pretty(&value).expect("pretty") + "\n"
     );
+}
+
+/// `tdln mcp` stops a command through the end of its stdin, because Windows cannot send a
+/// signal to another process.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_command_of_the_mcp_server_stops_with_its_stdin() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let cluster = tdl_testkit::MockTelegramCluster::start().await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    login_mock_cluster(&cluster, tmp.path(), tmp.path());
+    // This server takes the connection and never answers.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let endpoint = silent.local_addr().expect("address").to_string();
+    let mut command = tdln_with_data(tmp.path(), tmp.path())
+        .args(["chat", "ls"])
+        .env("TDLN_STOP_WITH_STDIN", "1")
+        .env("TDLN_MTPROTO_ENDPOINT", endpoint)
+        .env("TDLN_TEST_DC_PUBKEY", cluster.dc_public_key_pem())
+        .env("TDLN_TEST_CDN_PUBKEY", cluster.cdn_public_key_pem())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn tdln chat ls");
+    let _connection = silent.accept().expect("connection");
+    assert!(command.try_wait().expect("state").is_none());
+
+    drop(command.stdin.take());
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = command.try_wait().expect("state") {
+            break status;
+        }
+        if start.elapsed() > Duration::from_secs(10) {
+            command.kill().expect("kill");
+            panic!("the command still runs");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status.code(), Some(143));
 }
 
 /// `login -T code` on an account with a 2FA password prints the password hint on stderr,
