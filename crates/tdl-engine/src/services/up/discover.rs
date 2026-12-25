@@ -126,6 +126,22 @@ pub(super) fn reject_data_dir_sources(
     }
 }
 
+/// Refuses sources outside the folders of `TDLN_ALLOWED_DIRS`.
+pub(super) fn reject_sources_outside(
+    files: &[DiscoveredFile],
+    allowed: &[PathBuf],
+) -> Result<(), EngineError> {
+    let roots = crate::services::real_dirs(allowed);
+    let inside = |file: &&DiscoveredFile| roots.iter().any(|r| file.canon_path.starts_with(r));
+    match files.iter().find(|file| !inside(file)) {
+        Some(file) => Err(EngineError::Policy(format!(
+            "upload source '{}' is not inside TDLN_ALLOWED_DIRS",
+            file.path.display()
+        ))),
+        None => Ok(()),
+    }
+}
+
 fn should_skip_discovered_path(path: &Path, extensions: &ExtensionFilter) -> bool {
     let name = path
         .file_name()

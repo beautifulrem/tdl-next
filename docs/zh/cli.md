@@ -90,6 +90,8 @@
 | `TDLN_VAULT_PASSPHRASE` | 保护 `vault.enc` 的口令。[请在首次登录前设置](guide.md#保护加密文件)。 |
 | `TDLN_BACKUP_PASSPHRASE` | `backup` 和 `recover` 的口令。`--passphrase` 优先。 |
 | `TDLN_READ_ONLY` | 开启后不向 Telegram 发送任何内容：`up` 和 `fwd` 只能带 `--dry-run` 运行。见[对脚本和 AI 代理的限制](security.md#对脚本和-ai-代理的限制)。 |
+| `TDLN_ALLOWED_CHATS` | 命令只能读取或发送到这些聊天，用 `chat ls` 的 Target 值表示，以逗号分隔。见[对脚本和 AI 代理的限制](security.md#对脚本和-ai-代理的限制)。 |
+| `TDLN_ALLOWED_DIRS` | `up` 只能从这些文件夹发送文件，命令也只能把文件写到这些文件夹里：写绝对路径，分隔方式与 `PATH` 相同。见[对脚本和 AI 代理的限制](security.md#对脚本和-ai-代理的限制)。 |
 | `TDLN_NO_UPDATE_CHECK` | 开启后不检查新版本。见[新版本提醒](#新版本提醒)。 |
 | `TDLN_UPDATE_BASE_URL` | `update` 使用的 GitHub API 地址。设置后，`update` 不会自动查找代理。 |
 | `TDLN_INSTALL_CHANNEL` | `tdln` 的安装方式：`standalone`、`npm`、`pnpm`、`bun`、`yarn`、`cargo`、`homebrew`、`scoop`、`winget`、`docker` 或 `source`。它决定显示哪条更新命令，通常会自动识别。 |

@@ -47,6 +47,15 @@ fn invalid_environment_leaves_the_active_config_intact() {
         ("TDLN_MTPROTO_ENDPOINT", "invalid"),
         ("TDLN_UPDATE_BASE_URL", "invalid"),
         ("TDLN_READ_ONLY", "maybe"),
+        ("TDLN_ALLOWED_CHATS", "-1001234567890,@name"),
+        ("TDLN_ALLOWED_CHATS", "user:"),
+        ("TDLN_ALLOWED_CHATS", "1234"),
+        ("TDLN_ALLOWED_CHATS", "user:0"),
+        ("TDLN_ALLOWED_CHATS", "-9223372036854775808"),
+        ("TDLN_ALLOWED_CHATS", " "),
+        ("TDLN_ALLOWED_CHATS", ","),
+        ("TDLN_ALLOWED_DIRS", "downloads"),
+        ("TDLN_ALLOWED_DIRS", ""),
     ] {
         let mut config = AppConfig::default();
         let original = config.clone();
@@ -79,6 +88,30 @@ fn read_only_is_off_unless_the_variable_turns_it_on() {
             .expect("env");
         assert_eq!(config.read_only, expected, "{value:?}");
     }
+}
+
+#[test]
+fn allowed_chats_are_the_listed_targets_or_no_limit() {
+    let parse = |value: Option<&str>| {
+        let mut config = AppConfig::default();
+        config
+            .apply_env_with(|name| {
+                value
+                    .filter(|_| name == "TDLN_ALLOWED_CHATS")
+                    .map(str::to_owned)
+            })
+            .expect("env");
+        config.allowed_chats
+    };
+    assert_eq!(parse(None), None);
+    assert_eq!(
+        parse(Some("-1001234567890, user:42 ,-77,")),
+        Some(vec![
+            "-1001234567890".into(),
+            "user:42".into(),
+            "-77".into()
+        ])
+    );
 }
 
 #[test]
@@ -528,4 +561,26 @@ fn redact_url_credentials_strips_userinfo_across_malformed_slash_forms() {
         assert!(!out.contains("p@ss"), "secret leaked for {input:?}: {out}");
         assert!(!out.contains("p\\ss"), "secret leaked for {input:?}: {out}");
     }
+}
+
+#[test]
+fn allowed_dirs_are_the_listed_folders_or_no_limit() {
+    let parse = |value: Option<&std::ffi::OsStr>| {
+        let mut config = AppConfig::default();
+        config
+            .apply_env_with(|name| {
+                value
+                    .filter(|_| name == "TDLN_ALLOWED_DIRS")
+                    .map(|v| v.to_string_lossy().into_owned())
+            })
+            .expect("env");
+        config.allowed_dirs
+    };
+    assert_eq!(parse(None), None);
+    let dirs = [
+        std::env::temp_dir().join("in"),
+        std::env::temp_dir().join("out"),
+    ];
+    let joined = std::env::join_paths(&dirs).expect("join");
+    assert_eq!(parse(Some(&joined)), Some(dirs.to_vec()));
 }

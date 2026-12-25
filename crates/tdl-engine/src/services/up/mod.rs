@@ -20,7 +20,7 @@ use crate::services::{ExtensionFilter, ensure_may_send, html, resolve_peer_str};
 use delivery::upload_and_send_batch;
 use discover::{
     PreparedUploadItem, UploadFile, UploadKind, collect_upload_files, group_upload_batches,
-    prepare_upload_item, reject_data_dir_sources,
+    prepare_upload_item, reject_data_dir_sources, reject_sources_outside,
 };
 use plan::{UploadIdemRecord, plan_batch};
 use remove::{Removal, held_gone, pending_sources, remove_batch};
@@ -158,6 +158,7 @@ pub(crate) async fn submit_upload(
 
     let mut paths_for_scan = opts.paths;
     let data_dir = engine.config().app.data_dir.clone();
+    let allowed_dirs = engine.config().app.allowed_dirs.clone();
     let discovered = tokio::task::spawn_blocking(move || {
         // A retry can name files whose removal has just been finished, and the
         // comparison with a plan reports the ones that are gone.
@@ -167,6 +168,9 @@ pub(crate) async fn submit_upload(
             .retain(|path| path.try_exists().unwrap_or(true) || !(checked || finished(path)));
         let files = collect_upload_files(&paths_for_scan, &extensions)?;
         reject_data_dir_sources(&files, &data_dir)?;
+        if let Some(allowed) = &allowed_dirs {
+            reject_sources_outside(&files, allowed)?;
+        }
         if files.is_empty() && !may_be_empty {
             return Err(EngineError::InvalidInput(
                 "no eligible files found to upload".to_string(),

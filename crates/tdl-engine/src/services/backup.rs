@@ -72,6 +72,7 @@ pub(crate) async fn backup(
         tokio::task::spawn_blocking(move || resolve_and_validate_backup_dst(&raw_dst, encrypted))
             .await
             .map_err(|e| EngineError::Io(format!("resolve backup path task panicked: {e}")))??;
+    let resolved_dst = super::allowed_file(engine, &resolved_dst).await?;
 
     let bundle = BackupManager::export_bundle(engine.storage(), engine.secrets()).await?;
     let namespaces_exported = bundle.namespaces.len();

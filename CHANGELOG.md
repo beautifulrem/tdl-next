@@ -9,11 +9,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 
 - `tdln mcp` runs a [Model Context Protocol](https://modelcontextprotocol.io) server for AI agents that cannot run commands. Its tools list chats, read messages and download files, and it sends to Telegram only when started with `--allow-send`. See [MCP server](docs/installation.md#mcp-server).
+- Claude Code can install the [agent skill](skills/tdl-next/SKILL.md) as a plugin: `claude plugin marketplace add beautifulrem/tdl-next`, then `claude plugin install tdl-next@tdl-next`.
 - `chat ls --name TEXT` lists only the chats whose name or username contains the text, and `--max N` lists the first N. A script or an agent that looks for one chat no longer has to read the whole list.
 - With `--json-errors`, the error for an invalid command line can have a `hint`: a similar option, a missing one, the options that conflict, or the accepted values. It never repeats what you typed.
 - `tdln skill` prints the guide for AI agents. The [agent skill](skills/tdl-next/SKILL.md) is now a short file that sends the agent to this command, so the guide always matches the installed version and not the newest one.
 - `chat export -o -` and `chat users -o -` print the export on `stdout`, so a script can read it without a file to clean up. Nothing is printed if the export fails.
-- Claude Code can install the [agent skill](skills/tdl-next/SKILL.md) as a plugin: `claude plugin marketplace add beautifulrem/tdl-next`, then `claude plugin install tdl-next@tdl-next`.
 
 ### Changed
 
@@ -21,6 +21,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Security
 
+- `TDLN_ALLOWED_DIRS` limits the folders that `up` sends files from and that `dl`, `chat export`, `chat users` and `backup` write files into.
+- `TDLN_ALLOWED_CHATS` limits every command to the chats in a list, as a source and as a destination. `chat ls` shows only these chats.
 - `TDLN_READ_ONLY=1` stops `tdln` from sending anything to Telegram: `up` and `fwd` run only with `--dry-run`. It is meant for scripts and AI agents that should only read. See [Limits for scripts and AI agents](docs/security.md#limits-for-scripts-and-ai-agents).
 - `up` refuses files in the data directory of `tdln`. Before, a path there could send `vault.enc`, `vault.key`, or the database to a chat, also as part of a folder.
 
