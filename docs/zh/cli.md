@@ -404,7 +404,7 @@ tdln mcp [--allow-send]
 | 工具 | 命令 | 作用 |
 |---|---|---|
 | `list_chats` | `chat ls` | 列出聊天和它们的 target。 |
-| `export_messages` | `chat export` | 返回一个聊天最新的消息。 |
+| `export_messages` | `chat export --all` | 返回一个聊天最新的消息，或只返回带文件的消息。 |
 | `download` | `download` | 把文件下载到本地文件夹，或只预览。 |
 | `upload` | `upload` | 发送本地文件，或只预览。只在加了 `--allow-send` 时提供。 |
 | `forward` | `forward` | 转发消息，或只预览。只在加了 `--allow-send` 时提供。 |

@@ -402,7 +402,7 @@ Runs a [Model Context Protocol](https://modelcontextprotocol.io) server on stand
 | Tool | Command | What it does |
 |---|---|---|
 | `list_chats` | `chat ls` | Lists chats with their targets. |
-| `export_messages` | `chat export` | Returns the newest messages of a chat. |
+| `export_messages` | `chat export --all` | Returns the newest messages of a chat, or only those with a file. |
 | `download` | `download` | Downloads files to a local folder, or previews that. |
 | `upload` | `upload` | Sends local files, or previews that. Only with `--allow-send`. |
 | `forward` | `forward` | Forwards messages, or previews that. Only with `--allow-send`. |

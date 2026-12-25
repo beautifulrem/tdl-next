@@ -36,9 +36,9 @@ struct ExportMessages {
     last: Option<NonZeroU32>,
     /// Only this forum topic, or the comments on this channel post.
     topic: Option<i64>,
-    /// Also return the messages that have no file.
+    /// Only the messages that have a file.
     #[serde(default)]
-    all: bool,
+    files_only: bool,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -218,7 +218,7 @@ impl Server {
             chat,
             last,
             topic,
-            all,
+            files_only,
         }): Parameters<ExportMessages>,
         cancel: CancelToken,
     ) -> Result<CallToolResult, ErrorData> {
@@ -229,7 +229,7 @@ impl Server {
         args.push("--type=last".to_owned());
         option(&mut args, "input", Some(last.map_or(20, NonZeroU32::get)));
         option(&mut args, "topic", topic);
-        flag(&mut args, "all", all);
+        flag(&mut args, "all", !files_only);
         self.run("export", args, cancel).await
     }
 

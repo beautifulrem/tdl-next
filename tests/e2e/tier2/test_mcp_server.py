@@ -118,9 +118,14 @@ def test_mcp_lists_chats_reads_messages_and_downloads(
         assert json.loads(chats["content"][0]["text"]) == chats["structuredContent"]
 
         # A target starts with `-` and must not be read as an option.
-        export = mcp.call("export_messages", {"chat": chat["target"], "last": 5})
-        assert export["isError"] is False, export
-        assert [m["id"] for m in export["structuredContent"]["messages"]] == [11]
+        read = {"chat": chat["target"], "last": 5}
+        # Message 10 has only text.
+        for only, expected in ({}, {11, 10}), ({"files_only": True}, {11}):
+            export = mcp.call("export_messages", {**read, **only})
+            assert export["isError"] is False, export
+            assert {
+                m["id"] for m in export["structuredContent"]["messages"]
+            } == expected
 
         link = "https://t.me/c/2001/11"
         # The option of the command also opens a file, and splits a value at a comma.
