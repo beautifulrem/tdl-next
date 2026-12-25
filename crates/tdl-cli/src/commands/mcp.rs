@@ -52,7 +52,8 @@ struct Download {
     chat: Option<String>,
     /// With `chat`: only this forum topic, or the comments on this channel post.
     topic: Option<i64>,
-    /// The folder for the files. The default is `downloads` in the folder of the server.
+    /// The folder for the files. The default is `TDLN_DOWNLOAD_DIR`, or else `downloads` in
+    /// the folder where the server runs.
     dir: Option<String>,
     /// Only files with these extensions.
     #[serde(default)]
@@ -293,8 +294,8 @@ impl Server {
 impl Server {
     /// Sends local files to a chat. Use `dry_run` first to see what would be sent. A call
     /// that was cancelled can have sent some of the files: look at the chat before you
-    /// repeat it.
-    // Not marked as harmless: it also finishes the `--rm` of an earlier upload.
+    /// repeat it. This also finishes an interrupted `tdln upload --rm` of the user, which
+    /// deletes the files that it had sent.
     #[tool(annotations(title = "Upload files", read_only_hint = false))]
     async fn upload(
         &self,

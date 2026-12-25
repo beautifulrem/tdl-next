@@ -411,10 +411,11 @@ tdln mcp [--allow-send]
 | `upload` | `upload` | 发送本地文件，或只预览。只在加了 `--allow-send` 时提供。 |
 | `forward` | `forward` | 转发消息，或只预览。只在加了 `--allow-send` 时提供。 |
 
-不加 `--allow-send` 时，服务器没有任何向 Telegram 发送内容的工具。[对脚本和 AI 代理的限制](security.md#对脚本和-ai-代理的限制)对每个工具都有效。工具失败时返回对应命令的 [JSON 错误](automation.md#处理错误)。
-助手取消一次调用时，对应的命令会停止，与按下 `Ctrl-C` 相同；在 Windows 上则立即结束。被取消的 `upload` 或 `forward` 可能已经发送了一部分文件或消息。如果之后的 `upload` 提示送达确认不完整（incomplete delivery confirmation），请先查看聊天。如果文件没有送达，再在终端里运行 `tdln upload --restart`，因为这个工具没有这个选项。
+不加 `--allow-send` 时，服务器没有任何向 Telegram 发送内容的工具。[对脚本和 AI 代理的限制](security.md#对脚本和-ai-代理的限制)对每个工具都有效。
 
-`download` 和 `forward` 只接受消息链接，不接受导出文件。`upload` 的路径不能包含逗号。
+`download` 接受一个聊天或若干消息链接，`forward` 接受消息链接，两者都不接受导出文件。`upload` 的路径不能包含逗号。遇到这样的值，服务器会返回参数无效的错误，不运行命令。命令运行失败时，返回它的 [JSON 错误](automation.md#处理错误)。
+
+助手取消一次调用时，对应的命令会停止，与按下 `Ctrl-C` 相同；在 Windows 上则立即结束。被取消的 `upload` 或 `forward` 可能已经发送了一部分文件或消息。如果之后的 `upload` 提示送达确认不完整（incomplete delivery confirmation），请先查看聊天。如果文件没有送达，再在终端里运行 `tdln upload --restart`，因为这个工具没有这个选项。
 
 服务器不接受其他选项。请在启动它的地方设置 `TDLN_NS`、`TDLN_PROXY` 等[环境变量](#环境变量)，并先在终端里用 `tdln login` 登录。[MCP 服务器](installation.md#mcp-服务器)说明了怎样把它加到助手里。
 
