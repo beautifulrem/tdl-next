@@ -26,7 +26,7 @@ use crate::CancelToken;
 use crate::engine::{EngineHandle, dest_collision_key};
 use crate::error::EngineError;
 use crate::services::plan::TransferPlan;
-use crate::services::{ExtensionFilter, media_display_name, retry_rpc};
+use crate::services::{ExtensionFilter, allowed_dir, media_display_name, retry_rpc};
 use crate::takeout::TakeoutLease;
 
 use rewrite::{RewriteIndex, compute_dl_task_id, existing_post_rewrite};
@@ -188,6 +188,8 @@ pub(crate) async fn submit_download(
             "min_size ({min}) cannot exceed max_size ({max})"
         )));
     }
+
+    opts.dir = allowed_dir(engine, &opts.dir).await?;
 
     let template_str = if opts.template.trim().is_empty() {
         &engine.config().app.dl_template

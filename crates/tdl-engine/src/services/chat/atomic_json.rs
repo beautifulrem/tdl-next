@@ -1,16 +1,23 @@
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use tempfile::{Builder, TempPath};
 
+use crate::engine::EngineHandle;
+use crate::services::allowed_file;
 use crate::{CancelToken, EngineError};
 
-pub(super) async fn validate_output(output: &Path) -> Result<(), EngineError> {
-    let output = output.to_path_buf();
-    tokio::task::spawn_blocking(move || tdl_storage::validate_file_target_path(&output))
-        .await
-        .map_err(|e| EngineError::Io(format!("validate export output task panicked: {e}")))??;
-    Ok(())
+/// Checks a file to write and returns the path to use for it.
+pub(super) async fn validate_output(
+    engine: &EngineHandle,
+    output: PathBuf,
+) -> Result<PathBuf, EngineError> {
+    let output = tokio::task::spawn_blocking(move || {
+        tdl_storage::validate_file_target_path(&output).map(|()| output)
+    })
+    .await
+    .map_err(|e| EngineError::Io(format!("validate export output task panicked: {e}")))??;
+    allowed_file(engine, &output).await
 }
 
 // Field order closes the file before TempPath unlinks it on Windows. Keep

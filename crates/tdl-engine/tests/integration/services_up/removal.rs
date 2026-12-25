@@ -56,6 +56,70 @@ async fn later_upload_does_not_erase_an_unresolved_removal_journal() {
 }
 
 #[tokio::test]
+async fn up_leaves_an_interrupted_removal_outside_the_allowed_dirs_alone() {
+    let cluster = MockTelegramCluster::start().await;
+    cluster.seed_default_e2e().await;
+    let files = tempfile::tempdir().expect("tempdir");
+    let dir = files.path().canonicalize().expect("canonical base");
+    let (inside, outside) = (dir.join("in"), dir.join("out"));
+    let mut folders = vec![(inside.clone(), true), (outside.clone(), false)];
+    for (folder, _) in &folders {
+        std::fs::create_dir(folder).expect("create dir");
+    }
+    #[cfg(unix)]
+    {
+        // Recorded as a folder inside the list, which now leads outside.
+        let (alias, target) = (inside.join("alias"), dir.join("target"));
+        std::fs::create_dir(&target).expect("create dir");
+        std::os::unix::fs::symlink(&target, &alias).expect("symlink");
+        folders.push((alias, false));
+    }
+    let app = AppConfig {
+        allowed_dirs: Some(vec![inside.clone()]),
+        ..AppConfig::default()
+    };
+    let (_tmp, engine, backend) = setup_engine(&cluster, app).await;
+    for (folder, _) in &folders {
+        // The file changed after it was sent, so finishing the removal puts it back.
+        let quarantine = folder.join(".tdln-rm-0123456789abcdef0123456789abcdef.tmp");
+        std::fs::write(&quarantine, b"changed").expect("quarantine");
+        let journal = serde_json::json!({
+            "source": tdl_storage::encode_path(&folder.join("sent.bin")),
+            "quarantine": tdl_storage::encode_path(&quarantine),
+            "identity": {"os": null, "size": 4, "mtime_secs": 1, "mtime_subsec_nanos": 0}
+        });
+        let key = format!("upload_rm_recovery:{}", folder.display());
+        engine
+            .storage()
+            .save_app_metadata(&key, &journal.to_string(), 1)
+            .await
+            .expect("seed journal");
+    }
+    let note = inside.join("note.bin");
+    std::fs::write(&note, b"payload").expect("write source");
+
+    let options = UploadOptions {
+        paths: vec![note],
+        ..Default::default()
+    };
+    engine
+        .submit_upload(options, engine.cancel_token())
+        .await
+        .expect("upload from an allowed folder");
+    for (folder, finished) in folders {
+        let key = format!("upload_rm_recovery:{}", folder.display());
+        let journal = engine.storage().get_app_metadata(&key).await;
+        let state = (
+            folder.join("sent.bin").exists(),
+            journal.expect("journal").is_none(),
+        );
+        assert_eq!(state, (finished, finished), "{}", folder.display());
+    }
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
 async fn up_continues_when_a_removal_journal_needs_manual_recovery() {
     let cluster = MockTelegramCluster::start().await;
     cluster.seed_default_e2e().await;

@@ -19,10 +19,10 @@ pub(crate) mod update;
 
 pub(crate) use rpc_retry::{retry_rpc, retry_rpc_raw};
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use sha2::{Digest as _, Sha256};
-use tdl_core::{LinkTarget, TransferId, parse_peer_url};
+use tdl_core::{LinkTarget, SafePath, TransferId, parse_peer_url};
 use tdl_protocol::{MessageSummary, OriginRef, PeerIdKind, PeerRefData};
 
 use crate::CancelToken;
@@ -165,6 +165,57 @@ pub(crate) fn ensure_origin_allowed(
             "the chat of this file is not known, so TDLN_ALLOWED_CHATS refuses it".to_string(),
         )),
     }
+}
+
+/// The canonical form of the folders of `TDLN_ALLOWED_DIRS`. A folder that does not exist
+/// yet counts from the place where it would be created, and one that cannot be resolved
+/// allows nothing.
+pub(crate) fn real_dirs(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    dirs.iter()
+        .filter_map(|dir| SafePath::preview_base(dir).ok())
+        .collect()
+}
+
+/// Checks a folder to write into against `TDLN_ALLOWED_DIRS` and returns the folder to use.
+/// With the limit, that is the resolved folder that was checked: the path as given could
+/// lead elsewhere once a symbolic link changes, and creating it could leave a folder before
+/// a `..`. The data directory always passes: `tdln` keeps its own files there, and nothing
+/// is uploaded from it.
+pub(crate) async fn allowed_dir(engine: &EngineHandle, dir: &Path) -> Result<PathBuf, EngineError> {
+    let app = &engine.config().app;
+    let dir = dir.to_path_buf();
+    let Some(mut allowed) = app.allowed_dirs.clone() else {
+        return Ok(dir);
+    };
+    allowed.push(app.data_dir.clone());
+    tokio::task::spawn_blocking(move || {
+        let real = SafePath::preview_base(&dir)?;
+        if real_dirs(&allowed)
+            .iter()
+            .any(|root| real.starts_with(root))
+        {
+            return Ok(real);
+        }
+        Err(EngineError::Policy(format!(
+            "'{}' is not inside TDLN_ALLOWED_DIRS",
+            dir.display()
+        )))
+    })
+    .await
+    .map_err(|e| EngineError::Io(format!("allowed folder task panicked: {e}")))?
+}
+
+/// Like [`allowed_dir`], for a file to write.
+pub(crate) async fn allowed_file(
+    engine: &EngineHandle,
+    file: &Path,
+) -> Result<PathBuf, EngineError> {
+    if engine.config().app.allowed_dirs.is_none() {
+        return Ok(file.to_path_buf());
+    }
+    let dir = file.parent().filter(|dir| !dir.as_os_str().is_empty());
+    let dir = allowed_dir(engine, dir.unwrap_or(Path::new("."))).await?;
+    Ok(dir.join(file.file_name().unwrap_or_default()))
 }
 
 pub(crate) async fn resolve_peer_str(

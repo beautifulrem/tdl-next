@@ -63,6 +63,8 @@ pub(super) async fn pending_sources(
             }
             let quarantine = decode_path(&journal.quarantine)?;
             moved_to = Some(quarantine.clone());
+            // Both names are in one folder, which can lead elsewhere since it was recorded.
+            crate::services::allowed_dir(engine, parent_dir(&source)).await?;
             let cancel = cancel.clone();
             tokio::task::spawn_blocking(move || {
                 let deleted = recover_entry(&source, &quarantine, &journal.identity, &cancel)?;

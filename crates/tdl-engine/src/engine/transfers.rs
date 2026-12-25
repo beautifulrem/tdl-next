@@ -310,9 +310,10 @@ impl EngineHandle {
     /// Executes a kernel download with cooperative cancellation and persistent `.part` / bitmap tracking.
     pub async fn run_download(
         &self,
-        req: KernelDownloadRequest,
+        mut req: KernelDownloadRequest,
         cancel: CancelToken,
     ) -> Result<KernelDownloadResult, EngineError> {
+        req.base_dir = crate::services::allowed_dir(self, &req.base_dir).await?;
         self.run_download_with_rewrite(req, None, cancel).await
     }
 
@@ -325,6 +326,7 @@ impl EngineHandle {
         self.validate_transfer_namespace(&req.namespace)?;
         // A stored download does not resolve its chat again, so the limit is checked here.
         crate::services::ensure_origin_allowed(self, &req.media.origin)?;
+        req.base_dir = crate::services::allowed_dir(self, &req.base_dir).await?;
         // Clone forwards stage into data_dir/staging/clone_* temp dirs (also true for tasks
         // written by older versions); such rows must never be resurrected as downloads.
         let staging_root = self.config().app.data_dir.join("staging");
