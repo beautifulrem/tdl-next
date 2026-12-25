@@ -264,8 +264,10 @@ impl Drop for InlineProgressTask {
 fn write_plain_stderr(msg: &str) -> io::Result<()> {
     crate::connecting::retire();
     let mut err = io::stderr().lock();
-    writeln!(err, "{msg}")?;
-    err.flush()
+    crate::output::blocking_write(|| {
+        writeln!(err, "{msg}")?;
+        err.flush()
+    })
 }
 
 #[cfg(test)]
