@@ -88,7 +88,7 @@ fn received_signal() -> watch::Receiver<i32> {
                     () = stdin_end() => 15,
                 };
                 sender.send_replace(number);
-                end_with_stuck_output(number).await;
+                end_with_stuck_output(number).await
             });
         });
         // An error means that nobody listens, so a signal ends the process by itself.
@@ -100,15 +100,10 @@ fn received_signal() -> watch::Receiver<i32> {
 
 /// Ends the process after a signal if it waits for somebody to read its output. That can
 /// take for ever, and the signal no longer ends the process by itself.
-async fn end_with_stuck_output(signal: i32) {
-    loop {
-        let write = crate::output::running_write();
-        // The command has this time to stop by itself.
-        tokio::time::sleep(2 * SIGNAL_SHUTDOWN_TIMEOUT).await;
-        if write.is_some() && write == crate::output::running_write() {
-            std::process::exit(128 + signal);
-        }
-    }
+async fn end_with_stuck_output(signal: i32) -> ! {
+    // The command has this time to stop by itself.
+    while !crate::output::is_stuck_for(2 * SIGNAL_SHUTDOWN_TIMEOUT).await {}
+    std::process::exit(128 + signal);
 }
 
 /// Lets a signal cooperatively cancel `cancel` and records its number into `sig_num`.

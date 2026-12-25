@@ -438,7 +438,13 @@ pub(crate) async fn run(allow_send: bool, sig_num: Arc<AtomicI32>) -> Result<Cli
         Err(err) => Err(failed(&err)),
     };
     let _ = calls.write().await;
-    let _ = tokio::time::timeout(STOP_TIMEOUT, written).await;
+    // A client gets all answers, however slowly it reads them. One that does not read
+    // cannot keep the server.
+    let unread = async { while !crate::output::is_stuck_for(STOP_TIMEOUT).await {} };
+    tokio::select! {
+        _ = written => {}
+        () = unread => {}
+    }
     if cancel.is_cancelled() {
         return Err(cancel_error(&sig_num));
     }

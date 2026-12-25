@@ -267,6 +267,27 @@ def test_mcp_ends_also_when_nobody_reads_its_answers(
             assert mcp.proc.wait(timeout=15.0) == 0
 
 
+def test_mcp_finishes_its_answers_for_a_client_that_reads_slowly(
+    runner: TdlRunner,
+) -> None:
+    with authenticated_cluster(runner) as (_, env):
+        mcp = McpSession(runner, ["--allow-send"], env)
+        numbers = range(100, 130)
+        for number in numbers:
+            mcp.send({"jsonrpc": "2.0", "id": number, "method": "tools/list"})
+        assert mcp.proc.stdin is not None and mcp.proc.stdout is not None
+        mcp.proc.stdin.close()
+        mcp.proc.stdin = None
+        answers = b""
+        while part := os.read(mcp.proc.stdout.fileno(), 8192):
+            answers += part
+            # Slow for longer than the server waits for a client that does not read.
+            time.sleep(0.3 if len(answers) < 100_000 else 0.0)
+        ids = [json.loads(line)["id"] for line in answers.splitlines()]
+        assert sorted(ids) == list(numbers)
+        assert mcp.proc.wait(timeout=15.0) == 0
+
+
 def test_mcp_sends_an_unconfirmed_upload_again_only_with_restart(
     runner: TdlRunner, sandbox: Sandbox
 ) -> None:
