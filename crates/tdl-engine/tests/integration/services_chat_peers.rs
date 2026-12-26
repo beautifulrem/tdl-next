@@ -331,7 +331,7 @@ async fn ambiguous_positive_ids_never_pick_a_recipient_by_probe_order() {
     for cached in [false, true] {
         if cached {
             let rows = engine
-                .list_chats(&engine.cancel_token())
+                .list_chats(None, None, &engine.cancel_token())
                 .await
                 .expect("dialogs");
             assert_eq!(rows.iter().filter(|row| row.id == 7201).count(), 2);
@@ -378,7 +378,7 @@ async fn chat_list_identifies_same_numbered_basic_groups_and_supergroups() {
     let source = tmp.path().join("sample.bin");
     std::fs::write(&source, b"source").expect("upload input");
     let dialogs = engine
-        .list_chats(&engine.cancel_token())
+        .list_chats(None, None, &engine.cancel_token())
         .await
         .expect("dialogs");
     let table = format_chats_table(&dialogs);

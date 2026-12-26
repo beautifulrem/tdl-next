@@ -122,7 +122,7 @@ async fn g06_dl_and_chat_metadata_rpcs_retry_on_flood_and_preserve_permission_sk
 
     // 2. list_chats: hits FloodWait on list_dialogs and list_forum_topics
     let chats = engine
-        .list_chats(&cancel)
+        .list_chats(None, None, &cancel)
         .await
         .expect("list_chats should retry flood waits");
     assert_eq!(chats.len(), 1);

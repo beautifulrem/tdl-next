@@ -86,6 +86,7 @@ def test_f22_t1_chat_ls_name_and_max_narrow_the_list(
             username="quietroom",
             megagroup=True,
             broadcast=False,
+            forum=True,
         )
         cluster.state.channels[2003] = MockChannel(
             id=2003,
@@ -93,12 +94,17 @@ def test_f22_t1_chat_ls_name_and_max_narrow_the_list(
             title="ΟΔΟΣ",
             megagroup=True,
             broadcast=False,
+            forum=True,
         )
         env = bootstrap_authenticated_cluster(runner, cluster)
 
         def ids(*args: str) -> list[int]:
+            before = cluster.state.rpc_names.count("messages.getForumTopics")
             res = runner.run(["chat", "ls", *args, "-o", "json"], env=env, check=True)
-            return [chat["id"] for chat in res.json()]
+            result = [chat["id"] for chat in res.json()]
+            calls = cluster.state.rpc_names.count("messages.getForumTopics") - before
+            assert calls == len({2002, 2003}.intersection(result))
+            return result
 
         everything = ids()
         assert {2001, 2002}.issubset(everything)
@@ -106,6 +112,7 @@ def test_f22_t1_chat_ls_name_and_max_narrow_the_list(
         assert ids("--name", "QuietRoom") == [2002]
         assert ids("--name", "no chat has this name") == []
         assert ids("--name", "Σ") == ids("--name", "οδοσ") == [2003]
+        assert ids("--name", "οδος") == [2003]
 
         assert ids("--max", "1") == everything[:1]
         assert ids("--name", "o", "--max", "1") == ids("--name", "o")[:1]

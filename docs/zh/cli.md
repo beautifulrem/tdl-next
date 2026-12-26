@@ -289,7 +289,7 @@ tdln chat export [-c <CHAT>] [OPTIONS]
 tdln chat users -c <CHAT> [-o <FILE>] [--raw]
 ```
 
-`chat ls` 列出聊天和论坛话题。`--name <TEXT>` 只列出名称或用户名包含这段文字的聊天，不区分大小写。`--max <N>` 只列出其中的前 N 个。如果某个论坛的话题无法读取，仍会列出该聊天，并显示警告。
+`chat ls` 列出聊天和论坛话题。`--name <TEXT>` 只列出名称或用户名包含这段文字的聊天，不区分大小写。`--max <N>` 只列出其中的前 N 个。命令只请求结果中各论坛的话题。如果 Telegram 拒绝访问某个论坛的话题，仍会列出该聊天，并显示警告。
 
 `chat export` 的选项：
 

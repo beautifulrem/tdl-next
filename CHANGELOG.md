@@ -21,6 +21,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- `chat ls --name` and `--max` skip topic requests for forums outside the result. An error fetching those topics could delay or stop the command.
 - When `up` refuses to send a file again because nobody confirmed the first time, the message names the file. Before, you had to guess which file of a folder to look for in the chat.
 - `dl --dry-run` refuses a folder that is a symbolic link to nothing, as the download itself does. Before, it showed a plan that could not work.
 - `Ctrl-C`, `SIGTERM` and `SIGHUP` now also end a command that waits for someone to read its output. Before, a command that wrote into a full pipe ignored them, and only `kill -9` ended it.
