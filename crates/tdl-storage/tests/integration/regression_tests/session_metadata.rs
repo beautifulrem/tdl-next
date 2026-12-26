@@ -1,6 +1,28 @@
 use super::*;
 
 #[tokio::test]
+async fn metadata_prefix_is_literal_and_stops_at_the_first_unrelated_key() {
+    let dir = tempdir().expect("tempdir");
+    let db = StorageHandle::open_in_dir(dir.path())
+        .await
+        .expect("storage");
+    let keys = ["a", "群%X", "群%_", "群%_\0a", "群%_\0b", "群%a"];
+    for key in keys {
+        db.save_app_metadata(key, "1", 1).await.expect("save");
+    }
+    for (prefix, expected) in [
+        ("", &keys[..]),
+        ("群%_", &keys[2..5]),
+        ("群%_\0", &keys[3..5]),
+        ("群%_x", &keys[..0]),
+    ] {
+        let rows = db.list_app_metadata_prefix(prefix).await.expect("list");
+        assert!(rows.iter().map(|(key, _)| key).eq(expected), "{rows:?}");
+    }
+    db.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
 async fn stale_delivery_cannot_recreate_or_replace_a_newer_receipt() {
     let dir = tempdir().expect("tempdir");
     let db = StorageHandle::open_in_dir(dir.path())
