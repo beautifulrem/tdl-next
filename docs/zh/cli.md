@@ -297,7 +297,7 @@ tdln chat users -c <CHAT> [-o <FILE>] [--raw]
 |---|---|
 | `-c`、`--chat <CHAT>` | 要导出的[聊天](guide.md#指定聊天)。默认是收藏夹。 |
 | `-T`、`--type <TYPE>` | 范围类型：`time`（默认）、`id` 或 `last`。 |
-| `-i`、`--input <INT>` | `time`（Unix 秒）和 `id` 使用 `开始,结束`，顺序不限；`last` 使用数量。不指定时，`time` 和 `id` 导出全部内容。 |
+| `-i`、`--input <INT>` | `time`（Unix 秒）和 `id` 使用 `开始,结束`，包含两端，顺序不限。按 ID 导出时，读到较小的 ID 即停止。`last` 使用数量。不指定时，`time` 和 `id` 导出全部内容。 |
 | `--topic <ID>` | 只导出这个论坛话题或消息串。别名：`--reply`。 |
 | `-o`、`--output <FILE>` | 默认是 `tdln-export.json`。`-` 表示把导出内容输出到 `stdout`，并且不输出其他内容。 |
 | `--all` | 包含没有媒体的消息。 |
