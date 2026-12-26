@@ -193,15 +193,7 @@ pub(crate) async fn submit_upload(
     let photo = opts.photo;
     let prepare_cancel = cancel.clone();
     let prepared = tokio::task::spawn_blocking(move || {
-        discovered
-            .into_iter()
-            .map(|file| {
-                if prepare_cancel.is_cancelled() {
-                    return Err(EngineError::Canceled);
-                }
-                prepare_upload_item(file, photo)
-            })
-            .collect::<Result<Vec<_>, _>>()
+        prepare_upload_files(discovered, photo, &prepare_cancel)
     })
     .await
     .map_err(|e| EngineError::Io(format!("upload item preparation task panicked: {e}")))??;
@@ -260,6 +252,23 @@ pub(crate) async fn submit_upload(
         summary.plan = Some(summary.transfer_plan(engine, &batch_ctx, items));
     }
     Ok(())
+}
+
+fn prepare_upload_files(
+    files: Vec<discover::DiscoveredFile>,
+    photo: bool,
+    cancel: &CancelToken,
+) -> Result<Vec<PreparedUploadItem>, EngineError> {
+    let mut prepared = Vec::with_capacity(files.len());
+    let mut files = files.into_iter();
+    // Recovery can leave no files. Check cancellation even before the first item.
+    while !cancel.is_cancelled() {
+        let Some(file) = files.next() else {
+            return Ok(prepared);
+        };
+        prepared.push(prepare_upload_item(file, photo)?);
+    }
+    Err(EngineError::Canceled)
 }
 
 /// A preview leaves its file digests in `batches`, so the run that follows must read the
@@ -484,6 +493,17 @@ impl ThumbRefs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancellation_after_recovery_is_observed_even_with_no_files_left() {
+        let cancel = CancelToken::new();
+        assert!(prepare_upload_files(Vec::new(), false, &cancel).is_ok());
+        cancel.cancel();
+        assert!(matches!(
+            prepare_upload_files(Vec::new(), false, &cancel),
+            Err(EngineError::Canceled)
+        ));
+    }
 
     /// Receipts written before content fingerprints existed keep suppressing duplicate sends
     /// but must never authorize `--rm` on bytes that were never hashed.
