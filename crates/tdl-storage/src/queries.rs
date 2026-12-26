@@ -357,6 +357,21 @@ pub(crate) fn load_task_row(
     query_opt_row(&mut stmt, params![task_id.to_string()], parse_task_row)
 }
 
+pub(crate) fn recovery_task_matches(
+    conn: &Connection,
+    task: &TransferTask,
+    crc: Option<u32>,
+) -> Result<bool, StorageError> {
+    // The checksum isn't part of TransferTask. IS also matches an absent checksum.
+    let mut stmt = conn.prepare_cached(concat!(
+        task_select!(),
+        " WHERE t.id = ?1 AND b.part_header_crc32 IS ?2
+          AND (b.total_size IS NULL OR b.total_size = t.total_size);"
+    ))?;
+    let current = query_opt_row(&mut stmt, params![task.id.to_string(), crc], parse_task_row)?;
+    Ok(current.as_ref() == Some(task))
+}
+
 fn corrupt_field(field: &str, err: impl std::fmt::Display) -> StorageError {
     StorageError::DatabaseCorrupted(format!("corrupt {field}: {err}"))
 }

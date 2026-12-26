@@ -387,6 +387,7 @@ pub(crate) fn reconcile_task_tx(
     conn: &mut Connection,
     cfg: &WriterConfig,
     task: TransferTask,
+    crc: Option<u32>,
     inspection: crate::reconcile::FsInspection,
     now_ms: i64,
 ) -> Result<bool, StorageError> {
@@ -395,7 +396,7 @@ pub(crate) fn reconcile_task_tx(
 
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let id = task.id;
-    if load_task_row(&tx, id)?.as_ref() != Some(&task) {
+    if !crate::queries::recovery_task_matches(&tx, &task, crc)? {
         return Ok(false);
     }
     let reset = matches!(

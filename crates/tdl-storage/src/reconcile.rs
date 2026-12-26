@@ -57,7 +57,7 @@ pub(crate) async fn reconcile_storage(
             let _guards = storage.inner.lock_task(id).await;
             let applied = storage
                 .run_write(move |conn, cfg| {
-                    crate::writer::reconcile_task_tx(conn, cfg, task, inspection, now_ms)
+                    crate::writer::reconcile_task_tx(conn, cfg, task, crc, inspection, now_ms)
                 })
                 .await?;
             if !applied {
@@ -279,7 +279,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn stale_inspection_cannot_finalize_a_different_destination() {
+    async fn stale_inspection_cannot_finalize_after_destination_or_checksum_changes() {
         let dir = tempfile::tempdir().expect("tempdir");
         let storage = StorageHandle::open_in_dir(dir.path()).await.expect("open");
         let mut task = TransferTask::new(
@@ -315,7 +315,7 @@ mod tests {
             .expect("replan");
         let applied = storage
             .run_write(move |conn, cfg| {
-                crate::writer::reconcile_task_tx(conn, cfg, snapshot, result, 120)
+                crate::writer::reconcile_task_tx(conn, cfg, snapshot, None, result, 120)
             })
             .await
             .expect("repair");
@@ -326,7 +326,26 @@ mod tests {
             .expect("read")
             .expect("current");
         assert_eq!(current.state, task.state);
-        assert_eq!(current.destination, Some(new));
+        assert_eq!(current.destination.as_ref(), Some(&new));
+
+        // Marking the same bytes again can change only the header checksum.
+        std::fs::write(new, b"new").expect("new destination");
+        let result = inspect_download(&storage, &current, None)
+            .await
+            .expect("inspect");
+        assert!(matches!(result, FsInspection::FinalizedComplete));
+        let crc = compute_part_header_crc32(b"old");
+        storage
+            .mark_chunk_done(task.id, 3, 0, 3, Some(crc), 110)
+            .await
+            .expect("update checksum");
+        let applied = storage
+            .run_write(move |conn, cfg| {
+                crate::writer::reconcile_task_tx(conn, cfg, current, None, result, 120)
+            })
+            .await
+            .expect("repair");
+        assert!(!applied, "the inspected checksum is obsolete");
         storage.shutdown().await.expect("shutdown");
     }
 
