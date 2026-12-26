@@ -6,7 +6,7 @@ pub(crate) mod rewrite;
 mod serve;
 pub(super) mod sources;
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -213,7 +213,7 @@ pub(crate) async fn submit_download(
         Some(chat) => {
             let (peer, mut history) =
                 resolve_chat_source(engine, chat, opts.topic, &cancel).await?;
-            let mut items = Vec::new();
+            let mut items = BTreeMap::new();
             if opts.incremental {
                 let saved =
                     ChatPosition::load(engine, &opts, &history, preview.is_some(), &cancel).await?;
@@ -615,7 +615,6 @@ async fn collect_download_candidates(
 ) -> Result<DownloadCandidates, EngineError> {
     let opts = plan_ctx.opts;
     let preflight = plan_ctx.preflight;
-    let mut seen_messages: HashSet<(PeerIdKind, i64, i32)> = HashSet::new();
     let mut candidates = DownloadCandidates::default();
     let mut dir_index = RewriteIndex::default();
     let mut dialogs = Vec::new();
@@ -626,16 +625,9 @@ async fn collect_download_candidates(
             return Err(EngineError::Canceled);
         }
 
-        let fetched = fetch_dialog_message_groups(
-            engine,
-            &spec,
-            opts.desc,
-            opts.group,
-            takeout_id,
-            &mut seen_messages,
-            cancel,
-        )
-        .await?;
+        let fetched =
+            fetch_dialog_message_groups(engine, &spec, opts.desc, opts.group, takeout_id, cancel)
+                .await?;
         candidates.newest_id = fetched.newest_id;
         let uses_title = plan_ctx.compiled_template.uses_dialog_title();
         let title = if uses_title && !fetched.groups.is_empty() {

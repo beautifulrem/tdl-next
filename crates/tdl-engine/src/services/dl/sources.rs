@@ -18,7 +18,8 @@ pub(super) const MESSAGE_BATCH_SIZE: usize = 100;
 #[derive(Debug, Clone)]
 pub(crate) struct DialogSourceSpec {
     pub(crate) peer: PeerRefData,
-    pub(crate) items: Vec<(i32, bool)>,
+    /// One entry per message. Only an exclusively single selection skips album expansion.
+    pub(crate) items: BTreeMap<i32, bool>,
     /// Also take every media message found here.
     pub(crate) history: Option<ChatHistory>,
 }
@@ -131,10 +132,16 @@ pub(crate) async fn collect_message_sources(
         let key = (peer.id, peer_kind_tag(peer.kind));
         let dialog = grouped.entry(key).or_insert_with(|| DialogSourceSpec {
             peer,
-            items: Vec::new(),
+            items: BTreeMap::new(),
             history: None,
         });
-        dialog.items.extend(ids.iter().map(|&id| (id, single)));
+        for &id in ids {
+            dialog
+                .items
+                .entry(id)
+                .and_modify(|s| *s &= single)
+                .or_insert(single);
+        }
     };
     let mut failed_sources = Vec::new();
     let partial = allow_partial && sources.len() > 1;
@@ -234,17 +241,10 @@ pub(crate) async fn fetch_dialog_message_groups(
     desc: bool,
     expand_groups: bool,
     takeout_id: Option<TakeoutSessionId>,
-    seen_messages: &mut HashSet<(PeerIdKind, i64, i32)>,
     cancel: &CancelToken,
 ) -> Result<FetchedDialogGroups, EngineError> {
-    let mut single_by_id: BTreeMap<i32, bool> = BTreeMap::new();
-    for &(id, single) in &spec.items {
-        single_by_id
-            .entry(id)
-            .and_modify(|s| *s &= single)
-            .or_insert(single);
-    }
-    let mut req_ids: Vec<i32> = single_by_id.keys().copied().collect();
+    let mut seen_messages = HashSet::new();
+    let mut req_ids: Vec<i32> = spec.items.keys().copied().collect();
     if desc {
         req_ids.reverse();
     }
@@ -261,7 +261,7 @@ pub(crate) async fn fetch_dialog_message_groups(
         let mut by_id: BTreeMap<_, _> = fetched.into_iter().map(|m| (m.id, m)).collect();
 
         for &req_id in chunk {
-            if seen_messages.contains(&(spec.peer.kind, spec.peer.id, req_id)) {
+            if seen_messages.contains(&req_id) {
                 continue;
             }
             let Some(msg) = by_id.remove(&req_id) else {
@@ -271,7 +271,7 @@ pub(crate) async fn fetch_dialog_message_groups(
 
             let mut group_msgs = if expand_groups && let Some(gid) = msg.grouped_id {
                 // A normal link on a later page can still select this album.
-                if single_by_id.get(&req_id) == Some(&true) {
+                if spec.items.get(&req_id) == Some(&true) {
                     single_links.push(msg);
                     continue;
                 }
@@ -286,7 +286,9 @@ pub(crate) async fn fetch_dialog_message_groups(
                 vec![msg]
             };
 
-            group_msgs.retain(|m| seen_messages.insert((spec.peer.kind, spec.peer.id, m.id)));
+            if expand_groups {
+                group_msgs.retain(|m| seen_messages.insert(m.id));
+            }
             if !group_msgs.is_empty() {
                 groups.push(group_msgs);
             }
@@ -295,7 +297,7 @@ pub(crate) async fn fetch_dialog_message_groups(
 
     if !single_links.is_empty() {
         for msg in single_links {
-            if seen_messages.insert((spec.peer.kind, spec.peer.id, msg.id)) {
+            if seen_messages.insert(msg.id) {
                 groups.push(vec![msg]);
             }
         }

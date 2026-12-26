@@ -97,19 +97,19 @@ async fn collect_serve_entries(
     cancel: &CancelToken,
 ) -> Result<Vec<ServeMediaEntry>, EngineError> {
     let mut entries = Vec::new();
-    let mut seen: HashSet<(PeerIdKind, i64, i32)> = HashSet::new();
     let mut route_kinds: HashMap<(i64, i32), PeerIdKind> = HashMap::new();
     let mut skipped_unknown_size = 0usize;
 
     for spec in dialog_specs {
-        let ids: Vec<i32> = spec.items.iter().map(|(id, _)| *id).collect();
+        let mut seen = HashSet::new();
+        let ids: Vec<i32> = spec.items.keys().copied().collect();
         for chunk in ids.chunks(MESSAGE_BATCH_SIZE) {
             let msgs = retry_rpc(engine, None, cancel, || {
                 engine.backend().get_messages(&spec.peer, chunk)
             })
             .await?;
             for msg in msgs {
-                if msg.media.is_none() || !seen.insert((spec.peer.kind, spec.peer.id, msg.id)) {
+                if msg.media.is_none() || !seen.insert(msg.id) {
                     continue;
                 }
                 let Some(total_size) = msg.media.as_ref().and_then(|m| m.size) else {
@@ -274,7 +274,7 @@ mod tests {
                     id: 777,
                     access_hash: Some(1),
                 },
-                items: vec![(10, false)],
+                items: [(10, false)].into(),
             },
             DialogSourceSpec {
                 history: None,
@@ -283,7 +283,7 @@ mod tests {
                     id: 777,
                     access_hash: Some(2),
                 },
-                items: vec![(10, false)],
+                items: [(10, false)].into(),
             },
         ];
 

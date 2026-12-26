@@ -264,14 +264,20 @@ async fn unsafe_templates_and_missing_files_fail_without_publication() {
 async fn serving_a_single_message_only_allows_its_own_bytes() {
     let cluster = channel_with_png().await;
     let (_tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    cluster.clear_audit_log().await;
+    let sources = vec!["https://t.me/c/2001/50".to_string(); 101];
     let session = engine
-        .prepare_serve_session(
-            &["https://t.me/c/2001/50".to_string()],
-            false,
-            &engine.cancel_token(),
-        )
+        .prepare_serve_session(&sources, false, &engine.cancel_token())
         .await
         .expect("prepare serve");
+    let log = cluster.audit_log().await;
+    assert_eq!(
+        log.iter()
+            .filter(|r| r.rpc_name == "channels.getMessages")
+            .count(),
+        1,
+        "repeated IDs should not spill into another batch"
+    );
     let entries = session.allowlist.list();
     assert_eq!(entries.len(), 1);
     assert!(session.takeout_lease.is_none());
