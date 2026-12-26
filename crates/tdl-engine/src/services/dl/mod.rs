@@ -350,7 +350,10 @@ async fn execute_download_plan(
         .then(|| Arc::new(std::sync::Mutex::new(candidates.skipped.clone())));
     let skipped_items = std::mem::take(&mut candidates.skipped_items);
     let newest_id = candidates.newest_id;
-    let planned_ids = candidates.items.iter().map(|item| item.msg_id).collect();
+    let progress = position.map(|position| {
+        let ids = candidates.items.iter().map(|item| item.msg_id).collect();
+        (position, ids)
+    });
     let (preflight, overwrite, token) =
         (plan_ctx.preflight, plan_ctx.opts.overwrite, cancel.clone());
     let (planned, mut first_err, mut summary) = tokio::task::spawn_blocking(move || {
@@ -389,13 +392,15 @@ async fn execute_download_plan(
         cancel,
     )
     .await;
-    let saved = match position {
-        Some(position) => {
+    let saved = match progress {
+        Some((position, planned_ids))
+            if newest_id != 0 || !position.pending.is_empty() || plan_ctx.opts.restart =>
+        {
             position
                 .advance(engine, newest_id, planned_ids, &result.completed)
                 .await
         }
-        None => Ok(()),
+        _ => Ok(()),
     };
     outcome?;
     saved?;
