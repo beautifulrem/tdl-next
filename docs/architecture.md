@@ -82,6 +82,8 @@ Two limits follow from this design:
 
 *Code: `crates/tdl-engine/src/services/up/`*
 
+Before sending anything, the engine scans the input folders and sorts the combined file list once. It checks for cancellation between directory entries and while preparing each file.
+
 An upload has two parts: sending the file parts, and sending the message.
 
 **Parts.** The database stores the ID of the remote file, the part size, and a SHA-256 digest over the hashes of all parts in order. A later run reuses the parts only if all of these and the source file still match.
