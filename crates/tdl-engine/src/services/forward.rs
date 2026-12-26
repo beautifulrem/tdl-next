@@ -1,5 +1,3 @@
-use std::collections::{HashMap, HashSet};
-
 mod staging;
 pub(crate) use staging::{recover_interrupted_clones, staging_root};
 
@@ -423,8 +421,6 @@ async fn collect_forward_units(
     summary: &mut ForwardSummary,
     cancel: &CancelToken,
 ) -> Result<Vec<ForwardUnit>, EngineError> {
-    let mut channel_noforwards: HashMap<i64, bool> = HashMap::new();
-    let mut seen_msgs: HashSet<(PeerIdKind, i64, i32)> = HashSet::new();
     let mut units = Vec::new();
 
     for spec in source_specs {
@@ -433,31 +429,18 @@ async fn collect_forward_units(
         }
 
         let from_noforwards = if spec.peer.kind == PeerIdKind::Channel {
-            if let Some(&nf) = channel_noforwards.get(&spec.peer.id) {
-                nf
-            } else {
-                let fetched = retry_rpc(engine, None, cancel, || {
-                    engine.backend().get_channel_summary(&spec.peer)
-                })
-                .await?;
-                let nf = fetched.is_some_and(|d| d.noforwards);
-                channel_noforwards.insert(spec.peer.id, nf);
-                nf
-            }
+            retry_rpc(engine, None, cancel, || {
+                engine.backend().get_channel_summary(&spec.peer)
+            })
+            .await?
+            .is_some_and(|d| d.noforwards)
         } else {
             false
         };
 
-        let fetched = fetch_dialog_message_groups(
-            engine,
-            &spec,
-            opts.desc,
-            !opts.single,
-            None,
-            &mut seen_msgs,
-            cancel,
-        )
-        .await?;
+        let fetched =
+            fetch_dialog_message_groups(engine, &spec, opts.desc, !opts.single, None, cancel)
+                .await?;
         summary.skipped_deleted += fetched.deleted_ids.len();
         summary.deleted_ids.extend(fetched.deleted_ids);
 
