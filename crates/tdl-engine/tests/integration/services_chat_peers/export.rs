@@ -93,7 +93,9 @@ fn chat_table_keeps_multiline_cjk_names_in_a_single_row() {
 async fn export_short_id_batch_and_latest_replies_from_the_linked_forum() {
     let cluster = linked_forum().await;
     // The post and its replies have independent message IDs in different peers.
+    // ID 13 is missing and ID 15 is a service message.
     for (peer_id, i) in (1..=12i32)
+        .chain(14..=16)
         .map(|i| (5001, i))
         .chain((10..=12).map(|i| (5002, i)))
     {
@@ -105,6 +107,7 @@ async fn export_short_id_batch_and_latest_replies_from_the_linked_forum() {
                     .with_file(7000 + i64::from(i), format!("file_{i}.bin")),
                 MockMessageExtras {
                     date: Some(1_700_000_000 + i * 10),
+                    service: i == 15,
                     has_media,
                     reply_to_top_id: reply_top,
                     ..Default::default()
@@ -155,17 +158,19 @@ async fn export_short_id_batch_and_latest_replies_from_the_linked_forum() {
         assert!(messages[0]["raw"].is_object());
         assert!(messages[0]["text"].is_string());
     }
-    cluster.clear_audit_log().await;
-    let first = export(ids(1, 10)).await.expect("through the first message");
-    assert_eq!(first.exported_count, 10);
-    let log = cluster.audit_log().await;
-    assert_eq!(
-        log.iter()
-            .filter(|r| r.rpc_name == "messages.getHistory")
-            .count(),
-        1,
-        "no request before the inclusive lower bound"
-    );
+    for (start, end, count) in [(1, 10, 10), (13, 14, 1), (15, 16, 1)] {
+        cluster.clear_audit_log().await;
+        let summary = export(ids(start, end)).await.expect("bounded export");
+        assert_eq!(summary.exported_count, count);
+        let log = cluster.audit_log().await;
+        assert_eq!(
+            log.iter()
+                .filter(|r| r.rpc_name == "messages.getHistory")
+                .count(),
+            1,
+            "no request after reaching or crossing ID {start}"
+        );
+    }
     let previous = std::fs::read(&output).expect("good export");
     for bad in [ids(-1, 3), ids(3, -1), ChatExportType::Last { count: 0 }] {
         assert!(

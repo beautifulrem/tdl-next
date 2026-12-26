@@ -146,7 +146,7 @@ async fn stream_export_chat_to_file(
     let header = format!("{{\"id\":{json_chat_id},\"type\":\"{json_chat_kind}\",\"messages\":[");
     part = write_export_chunk(part, header.into_bytes(), &out_str).await?;
 
-    let (offset_id, offset_date, min_id) = initial_history_offsets(&opts.export_type);
+    let (offset_id, offset_date) = initial_history_offsets(&opts.export_type);
     let mut pages = HistoryPages {
         engine,
         peer,
@@ -154,7 +154,6 @@ async fn stream_export_chat_to_file(
         query: HistoryQuery {
             offset_id,
             offset_date,
-            min_id,
             limit: 100,
             takeout_id,
             ..HistoryQuery::default()
@@ -164,21 +163,17 @@ async fn stream_export_chat_to_file(
     let mut exported_count = 0usize;
 
     loop {
-        // Both ID bounds are exclusive. Equal timestamps can span several pages.
-        if pages.query.offset_id > 0 {
-            let remaining = pages.query.offset_id - min_id - 1;
-            if remaining <= 0 {
-                break;
-            }
-            pages.query.limit = pages.query.limit.min(remaining);
-        }
         let batch = pages.next().await?;
         if batch.is_empty() {
             break;
         }
         let (page_buf, stop_pagination) = serialize_export_page(batch, &opts, &mut exported_count)?;
         part = write_export_chunk(part, page_buf, &out_str).await?;
-        if stop_pagination {
+        // Keep older messages visible so a missing or filtered boundary still ends the scan.
+        if stop_pagination
+            || matches!(opts.export_type, ChatExportType::Id { min_id: Some(id), .. }
+                if pages.query.offset_id <= id)
+        {
             break;
         }
     }
@@ -202,13 +197,13 @@ async fn stream_export_chat_to_file(
     .map_err(|e| EngineError::Io(format!("finalize chat export task panicked: {e}")))?
 }
 
-fn initial_history_offsets(export_type: &ChatExportType) -> (i32, i32, i32) {
+fn initial_history_offsets(export_type: &ChatExportType) -> (i32, i32) {
     // Telegram's offsets are exclusive. At i32::MAX start from the latest item.
     let after = |end: Option<i32>| end.and_then(|v| v.checked_add(1)).unwrap_or(0);
     match *export_type {
-        ChatExportType::Time { end, .. } => (0, after(end), 0),
-        ChatExportType::Id { min_id, max_id } => (after(max_id), 0, min_id.unwrap_or(1).max(1) - 1),
-        ChatExportType::Last { .. } => (0, 0, 0),
+        ChatExportType::Time { end, .. } => (0, after(end)),
+        ChatExportType::Id { max_id, .. } => (after(max_id), 0),
+        ChatExportType::Last { .. } => (0, 0),
     }
 }
 
