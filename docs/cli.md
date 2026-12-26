@@ -295,7 +295,7 @@ Options of `chat export`:
 |---|---|
 | `-c`, `--chat <CHAT>` | [Chat](guide.md#name-a-chat) to export. Default: Saved Messages. |
 | `-T`, `--type <TYPE>` | Range type: `time` (default), `id`, or `last`. |
-| `-i`, `--input <INT>` | `start,end` for `time` (Unix seconds) and `id`, in either order; a count for `last`. Without it, `time` and `id` export everything. |
+| `-i`, `--input <INT>` | `start,end` for `time` (Unix seconds) and `id`, inclusive and in either order. An ID export stops when it reaches the lower ID. For `last`, give a count. Without this option, `time` and `id` export everything. |
 | `--topic <ID>` | Only this forum topic or thread. Alias: `--reply`. |
 | `-o`, `--output <FILE>` | Default: `tdln-export.json`. `-` prints the export on `stdout` and nothing else. |
 | `--all` | Include messages without media. |

@@ -155,6 +155,17 @@ async fn export_short_id_batch_and_latest_replies_from_the_linked_forum() {
         assert!(messages[0]["raw"].is_object());
         assert!(messages[0]["text"].is_string());
     }
+    cluster.clear_audit_log().await;
+    let first = export(ids(1, 10)).await.expect("through the first message");
+    assert_eq!(first.exported_count, 10);
+    let log = cluster.audit_log().await;
+    assert_eq!(
+        log.iter()
+            .filter(|r| r.rpc_name == "messages.getHistory")
+            .count(),
+        1,
+        "no request before the inclusive lower bound"
+    );
     let previous = std::fs::read(&output).expect("good export");
     for bad in [ids(-1, 3), ids(3, -1), ChatExportType::Last { count: 0 }] {
         assert!(
