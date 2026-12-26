@@ -400,10 +400,19 @@ async fn corrupt_persisted_sqlite_fields_return_database_corrupted() {
     storage.upsert_task(&task).await.expect("upsert");
     storage.flush().await.expect("flush");
 
-    // Corrupt `chunk_bitmaps.compact_ranges` directly in SQLite (non-multiple-of-16 payload).
     let raw = rusqlite::Connection::open(storage.db_path()).expect("raw open");
     raw.execute(
-        "UPDATE chunk_bitmaps SET compact_ranges = X'DEADBEEF' WHERE task_id = ?1;",
+        "UPDATE chunk_bitmaps SET total_size = 1 WHERE task_id = ?1;",
+        [task.id.to_string()],
+    )
+    .expect("mismatched bitmap size");
+    assert!(matches!(
+        storage.reconcile_on_startup(110).await,
+        Err(StorageError::DatabaseCorrupted(_))
+    ));
+    // Restore the size and corrupt the ranges with a non-multiple-of-16 payload.
+    raw.execute(
+        "UPDATE chunk_bitmaps SET total_size = 8192, compact_ranges = X'DEADBEEF' WHERE task_id = ?1;",
         rusqlite::params![task.id.to_string()],
     )
     .expect("corrupt compact_ranges");

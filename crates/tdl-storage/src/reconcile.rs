@@ -22,16 +22,28 @@ pub(crate) async fn reconcile_storage(
     storage: &StorageHandle,
     now_ms: i64,
 ) -> Result<ReconcileReport, StorageError> {
-    // Batched marks carry the `.part` header CRC, which is only read back from SQLite.
     storage.flush().await?;
 
-    let tasks = storage.list_unfinished_tasks(None).await?;
+    let tasks = storage
+        .read_consistent(
+            || crate::queries::query_recovery_tasks,
+            |mut tasks, overlay| {
+                for (task, crc) in &mut tasks {
+                    if let Some(entry) = overlay.get(&task.id) {
+                        task.bitmap = entry.bitmap.clone();
+                        *crc = entry.part_header_crc32;
+                    }
+                }
+                tasks
+            },
+        )
+        .await?;
     let mut report = ReconcileReport::default();
 
-    for task in tasks {
+    for (task, crc) in tasks {
         let id = task.id;
         let inspection = if task.kind == TransferKind::Download {
-            inspect_download(storage, &task).await?
+            inspect_download(storage, &task, crc).await?
         } else {
             FsInspection::NoBitmap
         };
@@ -45,7 +57,7 @@ pub(crate) async fn reconcile_storage(
             let _guards = storage.inner.lock_task(id).await;
             let applied = storage
                 .run_write(move |conn, cfg| {
-                    crate::writer::reconcile_task_tx(conn, cfg, task, inspection, now_ms)
+                    crate::writer::reconcile_task_tx(conn, cfg, task, crc, inspection, now_ms)
                 })
                 .await?;
             if !applied {
@@ -73,11 +85,8 @@ pub(crate) async fn reconcile_storage(
 async fn inspect_download(
     storage: &StorageHandle,
     task: &TransferTask,
+    part_header_crc32: Option<u32>,
 ) -> Result<FsInspection, StorageError> {
-    let part_header_crc32 = storage
-        .get_bitmap_with_crc(task.id)
-        .await?
-        .and_then(|(_, crc)| crc);
     let confirmed_empty = task.media.as_ref().and_then(|media| media.size) == Some(0);
     let staging = task.staging_path.clone();
     let dest = task.destination.clone();
@@ -270,7 +279,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn stale_inspection_cannot_finalize_a_different_destination() {
+    async fn stale_inspection_cannot_finalize_after_destination_or_checksum_changes() {
         let dir = tempfile::tempdir().expect("tempdir");
         let storage = StorageHandle::open_in_dir(dir.path()).await.expect("open");
         let mut task = TransferTask::new(
@@ -293,7 +302,7 @@ mod tests {
             .await
             .expect("read")
             .expect("snapshot");
-        let result = inspect_download(&storage, &snapshot)
+        let result = inspect_download(&storage, &snapshot, None)
             .await
             .expect("inspect");
         assert!(matches!(result, FsInspection::FinalizedComplete));
@@ -306,7 +315,7 @@ mod tests {
             .expect("replan");
         let applied = storage
             .run_write(move |conn, cfg| {
-                crate::writer::reconcile_task_tx(conn, cfg, snapshot, result, 120)
+                crate::writer::reconcile_task_tx(conn, cfg, snapshot, None, result, 120)
             })
             .await
             .expect("repair");
@@ -317,7 +326,26 @@ mod tests {
             .expect("read")
             .expect("current");
         assert_eq!(current.state, task.state);
-        assert_eq!(current.destination, Some(new));
+        assert_eq!(current.destination.as_ref(), Some(&new));
+
+        // Marking the same bytes again can change only the header checksum.
+        std::fs::write(new, b"new").expect("new destination");
+        let result = inspect_download(&storage, &current, None)
+            .await
+            .expect("inspect");
+        assert!(matches!(result, FsInspection::FinalizedComplete));
+        let crc = compute_part_header_crc32(b"old");
+        storage
+            .mark_chunk_done(task.id, 3, 0, 3, Some(crc), 110)
+            .await
+            .expect("update checksum");
+        let applied = storage
+            .run_write(move |conn, cfg| {
+                crate::writer::reconcile_task_tx(conn, cfg, current, None, result, 120)
+            })
+            .await
+            .expect("repair");
+        assert!(!applied, "the inspected checksum is obsolete");
         storage.shutdown().await.expect("shutdown");
     }
 

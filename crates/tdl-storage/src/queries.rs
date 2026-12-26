@@ -59,8 +59,12 @@ pub(crate) fn query_all_namespaces(
 /// Canonical task-row SELECT prefix: all task columns plus the chunk-bitmap ranges,
 /// shared by every task query so the column list can never drift between them.
 macro_rules! task_select {
-    () => {
-        "SELECT t.id, t.namespace, t.kind, t.state, t.total_size, t.media_json, t.destination, t.staging_path, t.created_at_ms, t.updated_at_ms, t.rate_limit_until_ms, t.attempt, t.last_error, b.compact_ranges FROM tasks t LEFT JOIN chunk_bitmaps b ON b.task_id = t.id"
+    ($($extra:literal)?) => {
+        concat!(
+            "SELECT t.id, t.namespace, t.kind, t.state, t.total_size, t.media_json, t.destination, t.staging_path, t.created_at_ms, t.updated_at_ms, t.rate_limit_until_ms, t.attempt, t.last_error, b.compact_ranges",
+            $($extra,)?
+            " FROM tasks t LEFT JOIN chunk_bitmaps b ON b.task_id = t.id"
+        )
     };
 }
 
@@ -91,6 +95,30 @@ pub(crate) enum TaskFilter {
     Unfinished,
 }
 
+const SQL_UNFINISHED: &str = concat!(
+    task_select!(", b.total_size, b.part_header_crc32"),
+    " WHERE t.state NOT IN ('completed', 'canceled') ORDER BY t.created_at_ms ASC, t.id ASC;"
+);
+
+/// Read the bitmap and its header checksum from the same SQLite snapshot.
+pub(crate) fn query_recovery_tasks(
+    conn: &Connection,
+) -> Result<Vec<(TransferTask, Option<u32>)>, StorageError> {
+    let mut stmt = conn.prepare_cached(SQL_UNFINISHED)?;
+    collect_rows(&mut stmt, [], |row| {
+        let task = parse_task_row(row)?;
+        if let Some(size) = row.get::<_, Option<i64>>(14)?
+            && i64_to_u64(size, "chunk_bitmaps.total_size")? != task.bitmap.total_size()
+        {
+            return Err(StorageError::DatabaseCorrupted(format!(
+                "bitmap size differs from task {}",
+                task.id
+            )));
+        }
+        Ok((task, header_crc(row, 15)?))
+    })
+}
+
 pub(crate) fn query_list_tasks(
     conn: &Connection,
     ns_q: Option<&str>,
@@ -110,10 +138,6 @@ pub(crate) fn query_list_tasks(
         " WHERE t.namespace = ?1 AND t.state = ?2 ORDER BY t.created_at_ms ASC, t.id ASC;"
     );
 
-    const SQL_UNFINISHED: &str = concat!(
-        task_select!(),
-        " WHERE t.state NOT IN ('completed', 'canceled') ORDER BY t.created_at_ms ASC, t.id ASC;"
-    );
     const SQL_NS_UNFINISHED: &str = concat!(
         task_select!(),
         " WHERE t.namespace = ?1 AND t.state NOT IN ('completed', 'canceled') ORDER BY t.created_at_ms ASC, t.id ASC;"
@@ -319,16 +343,18 @@ pub(crate) fn load_bitmap_row(
         let compact: Vec<u8> = r.get(1)?;
         let bm = ChunkBitmap::from_compact_bytes(total_size, &compact)
             .map_err(|e| corrupt_field("chunk_bitmaps.compact_ranges", e))?;
-        let crc = r
-            .get::<_, Option<i64>>(2)?
-            .map(|v| {
-                u32::try_from(v).map_err(|_| {
-                    StorageError::DatabaseCorrupted(format!("invalid part_header_crc32 {v}"))
-                })
-            })
-            .transpose()?;
-        Ok((bm, crc))
+        Ok((bm, header_crc(r, 2)?))
     })
+}
+
+fn header_crc(row: &Row<'_>, column: usize) -> Result<Option<u32>, StorageError> {
+    row.get::<_, Option<i64>>(column)?
+        .map(|v| {
+            u32::try_from(v).map_err(|_| {
+                StorageError::DatabaseCorrupted(format!("invalid part_header_crc32 {v}"))
+            })
+        })
+        .transpose()
 }
 
 pub(crate) fn load_task_row(
@@ -337,6 +363,21 @@ pub(crate) fn load_task_row(
 ) -> Result<Option<TransferTask>, StorageError> {
     let mut stmt = conn.prepare_cached(concat!(task_select!(), " WHERE t.id = ?1;"))?;
     query_opt_row(&mut stmt, params![task_id.to_string()], parse_task_row)
+}
+
+pub(crate) fn recovery_task_matches(
+    conn: &Connection,
+    task: &TransferTask,
+    crc: Option<u32>,
+) -> Result<bool, StorageError> {
+    // The checksum isn't part of TransferTask. IS also matches an absent checksum.
+    let mut stmt = conn.prepare_cached(concat!(
+        task_select!(),
+        " WHERE t.id = ?1 AND b.part_header_crc32 IS ?2
+          AND (b.total_size IS NULL OR b.total_size = t.total_size);"
+    ))?;
+    let current = query_opt_row(&mut stmt, params![task.id.to_string(), crc], parse_task_row)?;
+    Ok(current.as_ref() == Some(task))
 }
 
 fn corrupt_field(field: &str, err: impl std::fmt::Display) -> StorageError {
