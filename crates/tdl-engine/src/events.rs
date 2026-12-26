@@ -429,9 +429,9 @@ impl EngineEventBus {
         } else {
             prev_sent
         };
+        snapshot.normalize_for_state();
         let event = should_send.then(|| EngineEvent::TransferProgress(snapshot.clone()));
         let was_idle = previous_idle.is_some();
-        snapshot.normalize_for_state();
         cache.entries.insert(
             task_id,
             CachedTask {
