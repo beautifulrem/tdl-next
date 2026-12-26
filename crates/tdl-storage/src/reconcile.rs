@@ -22,16 +22,28 @@ pub(crate) async fn reconcile_storage(
     storage: &StorageHandle,
     now_ms: i64,
 ) -> Result<ReconcileReport, StorageError> {
-    // Batched marks carry the `.part` header CRC, which is only read back from SQLite.
     storage.flush().await?;
 
-    let tasks = storage.list_unfinished_tasks(None).await?;
+    let tasks = storage
+        .read_consistent(
+            || crate::queries::query_recovery_tasks,
+            |mut tasks, overlay| {
+                for (task, crc) in &mut tasks {
+                    if let Some(entry) = overlay.get(&task.id) {
+                        task.bitmap = entry.bitmap.clone();
+                        *crc = entry.part_header_crc32;
+                    }
+                }
+                tasks
+            },
+        )
+        .await?;
     let mut report = ReconcileReport::default();
 
-    for task in tasks {
+    for (task, crc) in tasks {
         let id = task.id;
         let inspection = if task.kind == TransferKind::Download {
-            inspect_download(storage, &task).await?
+            inspect_download(storage, &task, crc).await?
         } else {
             FsInspection::NoBitmap
         };
@@ -73,11 +85,8 @@ pub(crate) async fn reconcile_storage(
 async fn inspect_download(
     storage: &StorageHandle,
     task: &TransferTask,
+    part_header_crc32: Option<u32>,
 ) -> Result<FsInspection, StorageError> {
-    let part_header_crc32 = storage
-        .get_bitmap_with_crc(task.id)
-        .await?
-        .and_then(|(_, crc)| crc);
     let confirmed_empty = task.media.as_ref().and_then(|media| media.size) == Some(0);
     let staging = task.staging_path.clone();
     let dest = task.destination.clone();
@@ -293,7 +302,7 @@ mod tests {
             .await
             .expect("read")
             .expect("snapshot");
-        let result = inspect_download(&storage, &snapshot)
+        let result = inspect_download(&storage, &snapshot, None)
             .await
             .expect("inspect");
         assert!(matches!(result, FsInspection::FinalizedComplete));
