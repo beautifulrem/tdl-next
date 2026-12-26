@@ -156,17 +156,14 @@ pub(crate) async fn submit_upload(
     let removed = &mut summary.removed_files;
     let (pending, gone) = pending_sources(engine, previewing, recover, removed, &cancel).await?;
 
-    let mut paths_for_scan = opts.paths;
+    let paths = opts.paths;
     let data_dir = engine.config().app.data_dir.clone();
     let allowed_dirs = engine.config().app.allowed_dirs.clone();
+    let scan_cancel = cancel.clone();
     let discovered = tokio::task::spawn_blocking(move || {
-        // A retry can name files whose removal has just been finished, and the
-        // comparison with a plan reports the ones that are gone.
-        let finished = |path: &PathBuf| held_gone(path, &gone);
-        let may_be_empty = checked || paths_for_scan.iter().any(finished);
-        paths_for_scan
-            .retain(|path| path.try_exists().unwrap_or(true) || !(checked || finished(path)));
-        let files = collect_upload_files(&paths_for_scan, &extensions)?;
+        let (paths_for_scan, may_be_empty) =
+            upload_paths_for_scan(paths, checked, &gone, &scan_cancel)?;
+        let files = collect_upload_files(&paths_for_scan, &extensions, &scan_cancel)?;
         reject_data_dir_sources(&files, &data_dir)?;
         if let Some(allowed) = &allowed_dirs {
             reject_sources_outside(&files, allowed)?;
@@ -189,15 +186,10 @@ pub(crate) async fn submit_upload(
         (String::new(), Vec::new())
     };
 
-    if cancel.is_cancelled() {
-        return Err(EngineError::Canceled);
-    }
     let photo = opts.photo;
+    let prepare_cancel = cancel.clone();
     let prepared = tokio::task::spawn_blocking(move || {
-        discovered
-            .into_iter()
-            .map(|file| prepare_upload_item(file, photo))
-            .collect::<Result<Vec<_>, _>>()
+        prepare_upload_files(discovered, photo, &prepare_cancel)
     })
     .await
     .map_err(|e| EngineError::Io(format!("upload item preparation task panicked: {e}")))??;
@@ -256,6 +248,49 @@ pub(crate) async fn submit_upload(
         summary.plan = Some(summary.transfer_plan(engine, &batch_ctx, items));
     }
     Ok(())
+}
+
+// A retry can name files whose removal just finished. When checking a plan,
+// the comparison itself reports any missing files.
+fn upload_paths_for_scan(
+    paths: Vec<PathBuf>,
+    checked: bool,
+    gone: &[PathBuf],
+    cancel: &CancelToken,
+) -> Result<(Vec<PathBuf>, bool), EngineError> {
+    if !checked && gone.is_empty() {
+        return Ok((paths, false));
+    }
+    let mut remaining = Vec::with_capacity(paths.len());
+    let mut may_be_empty = checked;
+    for path in paths {
+        if cancel.is_cancelled() {
+            return Err(EngineError::Canceled);
+        }
+        let optional = checked || held_gone(&path, gone);
+        may_be_empty |= optional;
+        if !optional || path.try_exists().unwrap_or(true) {
+            remaining.push(path);
+        }
+    }
+    Ok((remaining, may_be_empty))
+}
+
+fn prepare_upload_files(
+    files: Vec<discover::DiscoveredFile>,
+    photo: bool,
+    cancel: &CancelToken,
+) -> Result<Vec<PreparedUploadItem>, EngineError> {
+    let mut prepared = Vec::with_capacity(files.len());
+    let mut files = files.into_iter();
+    // Recovery can leave no files. Check cancellation even before the first item.
+    while !cancel.is_cancelled() {
+        let Some(file) = files.next() else {
+            return Ok(prepared);
+        };
+        prepared.push(prepare_upload_item(file, photo)?);
+    }
+    Err(EngineError::Canceled)
 }
 
 /// A preview leaves its file digests in `batches`, so the run that follows must read the
@@ -481,6 +516,26 @@ impl ThumbRefs {
 mod tests {
     use super::*;
 
+    #[test]
+    fn cancellation_after_recovery_is_observed_even_with_no_files_left() {
+        let cancel = CancelToken::new();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = vec![tmp.path().join("removed")];
+        let (remaining, may_be_empty) =
+            upload_paths_for_scan(paths.clone(), true, &[], &cancel).expect("check plan");
+        assert!(remaining.is_empty() && may_be_empty);
+        assert!(prepare_upload_files(Vec::new(), false, &cancel).is_ok());
+        cancel.cancel();
+        assert!(matches!(
+            upload_paths_for_scan(paths, true, &[], &cancel),
+            Err(EngineError::Canceled)
+        ));
+        assert!(matches!(
+            prepare_upload_files(Vec::new(), false, &cancel),
+            Err(EngineError::Canceled)
+        ));
+    }
+
     /// Receipts written before content fingerprints existed keep suppressing duplicate sends
     /// but must never authorize `--rm` on bytes that were never hashed.
     #[test]
@@ -489,7 +544,7 @@ mod tests {
         let file_path = tmp.path().join("clip.bin");
         std::fs::write(&file_path, b"payload").expect("write");
         let mut item = prepare_upload_item(
-            collect_upload_files(&[file_path], &ExtensionFilter::All)
+            collect_upload_files(&[file_path], &ExtensionFilter::All, &CancelToken::new())
                 .expect("collect")
                 .pop()
                 .expect("file"),
@@ -529,12 +584,15 @@ mod tests {
         let thumb_path = tmp.path().join("d.thumb");
         let original_thumb = [0xff, 0xd8, 0xff, 0xe0, 0, 16, 0xff, 0xd9];
         std::fs::write(&thumb_path, original_thumb).expect("write thumb");
-        let mut batches: Vec<Vec<_>> =
-            collect_upload_files(&[tmp.path().into()], &ExtensionFilter::All)
-                .expect("discover")
-                .into_iter()
-                .map(|f| vec![prepare_upload_item(f, false).expect("prepare")])
-                .collect();
+        let mut batches: Vec<Vec<_>> = collect_upload_files(
+            &[tmp.path().into()],
+            &ExtensionFilter::All,
+            &CancelToken::new(),
+        )
+        .expect("discover")
+        .into_iter()
+        .map(|f| vec![prepare_upload_item(f, false).expect("prepare")])
+        .collect();
         assert_eq!(batches.len(), 2);
         let mut refs = ThumbRefs::from_batches(&batches);
 

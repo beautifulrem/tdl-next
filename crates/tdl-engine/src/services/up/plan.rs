@@ -294,7 +294,7 @@ mod tests {
 
         let dotted_file = sub.join("..").join("clip.bin");
         let prepare = |file| {
-            let file = collect_upload_files(&[file], &ExtensionFilter::All)
+            let file = collect_upload_files(&[file], &ExtensionFilter::All, &CancelToken::new())
                 .expect("collect")
                 .pop()
                 .expect("file");

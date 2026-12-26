@@ -402,10 +402,14 @@ mod tests {
     use crate::services::ExtensionFilter;
 
     fn discover(path: &Path) -> DiscoveredFile {
-        let mut file = collect_upload_files(&[path.to_path_buf()], &ExtensionFilter::All)
-            .expect("discover")
-            .pop()
-            .expect("file");
+        let mut file = collect_upload_files(
+            &[path.to_path_buf()],
+            &ExtensionFilter::All,
+            &CancelToken::new(),
+        )
+        .expect("discover")
+        .pop()
+        .expect("file");
         file.identity
             .fingerprint(&file.canon_path, None, None)
             .expect("fingerprint");
@@ -433,8 +437,12 @@ mod tests {
         std::fs::write(&quarantine, b"pending removal").expect("write");
         let ordinary = dir.path().join("regular.tmp");
         std::fs::write(&ordinary, b"ordinary").expect("write");
-        let files = collect_upload_files(&[dir.path().to_owned()], &ExtensionFilter::All)
-            .expect("discover");
+        let files = collect_upload_files(
+            &[dir.path().to_owned()],
+            &ExtensionFilter::All,
+            &CancelToken::new(),
+        )
+        .expect("discover");
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].path, ordinary);
         assert_eq!(discover(&quarantine).path, quarantine);

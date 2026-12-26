@@ -26,6 +26,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `dl --dry-run` refuses a folder that is a symbolic link to nothing, as the download itself does. Before, it showed a plan that could not work.
 - `chat export -T id` stops at the first ID in the range. A failed request for older messages could previously prevent a complete export from being saved.
 - `Ctrl-C`, `SIGTERM` and `SIGHUP` now also end a command that waits for someone to read its output. Before, a command that wrote into a full pipe ignored them, and only `kill -9` ended it.
+- Stopping `up` during a folder scan now skips the remaining files, including their media inspection.
 
 ### Security
 
