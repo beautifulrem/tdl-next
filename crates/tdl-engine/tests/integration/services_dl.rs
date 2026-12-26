@@ -533,6 +533,56 @@ async fn incremental_download_takes_new_messages_and_retries_unfinished_ones() {
     results.sort_unstable();
     assert_eq!(results, [(vec![], 0), (vec![2, 3], 0)]);
 
+    // An idle watch poll needs neither a title for file names nor a new position.
+    let db = rusqlite::Connection::open(engine.storage().db_path()).expect("open");
+    let position_time = || {
+        db.query_row(
+            "SELECT updated_at_ms FROM app_metadata WHERE key GLOB 'dl_position:*'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .expect("position")
+    };
+    db.execute(
+        "UPDATE app_metadata SET updated_at_ms = 1 WHERE key GLOB 'dl_position:*'",
+        [],
+    )
+    .expect("set position time");
+    cluster.clear_audit_log().await;
+    let with_title = DownloadOptions {
+        template: "{{ .DialogTitle }}/{{ .FileName }}".into(),
+        ..opts.clone()
+    };
+    assert_eq!(run(&with_title).await, (vec![], 0));
+    let calls = cluster.audit_log().await;
+    assert!(
+        !calls
+            .iter()
+            .any(|rpc| rpc.rpc_name == "channels.getChannels")
+    );
+    assert_eq!(position_time(), 1);
+
+    cluster.clear_audit_log().await;
+    cluster
+        .seed_message_rich(
+            MockMessageSpec::new(2001, 4, "text only"),
+            MockMessageExtras {
+                has_media: false,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(run(&with_title).await, (vec![], 0));
+    assert_ne!(position_time(), 1);
+    let calls = cluster.audit_log().await;
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|rpc| rpc.rpc_name == "messages.getHistory")
+            .count(),
+        1
+    );
+
     // Other filters and --restart look at the whole chat again.
     let filtered = DownloadOptions {
         include_exts: vec!["bin".into()],

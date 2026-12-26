@@ -225,6 +225,10 @@ async fn list_chat_media(
         };
         newest_id = newest_id.max(first.id);
         found.extend(page.into_iter().filter(|m| m.media.is_some()));
+        // Both bounds are exclusive. No older ID can fit between them now.
+        if pages.query.offset_id <= history.min_id.saturating_add(1) {
+            return Ok((found, newest_id));
+        }
     }
 }
 
@@ -312,7 +316,9 @@ pub(crate) async fn fetch_dialog_message_groups(
         if !desc {
             found.reverse();
         }
-        groups.push(found);
+        if !found.is_empty() {
+            groups.push(found);
+        }
     }
 
     Ok(FetchedDialogGroups {
