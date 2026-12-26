@@ -156,17 +156,13 @@ pub(crate) async fn submit_upload(
     let removed = &mut summary.removed_files;
     let (pending, gone) = pending_sources(engine, previewing, recover, removed, &cancel).await?;
 
-    let mut paths_for_scan = opts.paths;
+    let paths = opts.paths;
     let data_dir = engine.config().app.data_dir.clone();
     let allowed_dirs = engine.config().app.allowed_dirs.clone();
     let scan_cancel = cancel.clone();
     let discovered = tokio::task::spawn_blocking(move || {
-        // A retry can name files whose removal has just been finished, and the
-        // comparison with a plan reports the ones that are gone.
-        let finished = |path: &PathBuf| held_gone(path, &gone);
-        let may_be_empty = checked || paths_for_scan.iter().any(finished);
-        paths_for_scan
-            .retain(|path| path.try_exists().unwrap_or(true) || !(checked || finished(path)));
+        let (paths_for_scan, may_be_empty) =
+            upload_paths_for_scan(paths, checked, &gone, &scan_cancel)?;
         let files = collect_upload_files(&paths_for_scan, &extensions, &scan_cancel)?;
         reject_data_dir_sources(&files, &data_dir)?;
         if let Some(allowed) = &allowed_dirs {
@@ -252,6 +248,32 @@ pub(crate) async fn submit_upload(
         summary.plan = Some(summary.transfer_plan(engine, &batch_ctx, items));
     }
     Ok(())
+}
+
+// A retry can name files whose removal just finished. When checking a plan,
+// the comparison itself reports any missing files.
+fn upload_paths_for_scan(
+    paths: Vec<PathBuf>,
+    checked: bool,
+    gone: &[PathBuf],
+    cancel: &CancelToken,
+) -> Result<(Vec<PathBuf>, bool), EngineError> {
+    if !checked && gone.is_empty() {
+        return Ok((paths, false));
+    }
+    let mut remaining = Vec::with_capacity(paths.len());
+    let mut may_be_empty = checked;
+    for path in paths {
+        if cancel.is_cancelled() {
+            return Err(EngineError::Canceled);
+        }
+        let optional = checked || held_gone(&path, gone);
+        may_be_empty |= optional;
+        if !optional || path.try_exists().unwrap_or(true) {
+            remaining.push(path);
+        }
+    }
+    Ok((remaining, may_be_empty))
 }
 
 fn prepare_upload_files(
@@ -497,8 +519,17 @@ mod tests {
     #[test]
     fn cancellation_after_recovery_is_observed_even_with_no_files_left() {
         let cancel = CancelToken::new();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = vec![tmp.path().join("removed")];
+        let (remaining, may_be_empty) =
+            upload_paths_for_scan(paths.clone(), true, &[], &cancel).expect("check plan");
+        assert!(remaining.is_empty() && may_be_empty);
         assert!(prepare_upload_files(Vec::new(), false, &cancel).is_ok());
         cancel.cancel();
+        assert!(matches!(
+            upload_paths_for_scan(paths, true, &[], &cancel),
+            Err(EngineError::Canceled)
+        ));
         assert!(matches!(
             prepare_upload_files(Vec::new(), false, &cancel),
             Err(EngineError::Canceled)
