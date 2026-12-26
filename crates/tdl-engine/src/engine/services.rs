@@ -269,14 +269,16 @@ impl EngineHandle {
             .await
     }
 
-    /// Lists non-blocked, accessible dialogs and forum topics.
+    /// Lists accessible dialogs and fetches topics only for the selected forums.
     pub async fn list_chats(
         &self,
+        name: Option<&str>,
+        max: Option<usize>,
         cancel: &CancelToken,
     ) -> Result<Vec<ChatDialogRecord>, EngineError> {
         self.run_service(cancel, |cancel| async move {
             self.ensure_current_session().await?;
-            let chats = crate::services::chat::list_chats(self, &cancel).await?;
+            let chats = crate::services::chat::list_chats(self, name, max, &cancel).await?;
             self.ensure_current_session().await?;
             Ok(chats)
         })

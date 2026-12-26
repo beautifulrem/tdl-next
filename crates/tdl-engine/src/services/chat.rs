@@ -42,8 +42,34 @@ pub struct ChatDialogRecord {
     pub topics_error: Option<String>,
 }
 
+fn fold_name(text: &str) -> String {
+    // Both forms of lowercase sigma must also match a search inside a word.
+    text.chars()
+        .flat_map(char::to_lowercase)
+        .map(|ch| if ch == 'ς' { 'σ' } else { ch })
+        .collect()
+}
+
+fn name_matches(title: &str, username: &str, folded: &str) -> bool {
+    // A basic group has "-" in place of a username.
+    fold_name(title).contains(folded) || (username != "-" && fold_name(username).contains(folded))
+}
+
+#[test]
+fn name_matches_names_and_real_usernames() {
+    assert!(name_matches("Family", "-", "fam"));
+    assert!(!name_matches("Family", "-", "-"));
+    assert!(name_matches("Family-Friends", "-", "-"));
+    assert!(name_matches("News", "Daily_News", "daily_"));
+    assert!(name_matches("ΟΔΟΣ", "", &fold_name("Σ")));
+    assert!(name_matches("ΟΣ", "", &fold_name("ος")));
+    assert!(!name_matches("News", "", "family"));
+}
+
 pub(crate) async fn list_chats(
     engine: &EngineHandle,
+    name: Option<&str>,
+    max: Option<usize>,
     cancel: &CancelToken,
 ) -> Result<Vec<ChatDialogRecord>, EngineError> {
     if cancel.is_cancelled() {
@@ -51,9 +77,13 @@ pub(crate) async fn list_chats(
     }
 
     let dialogs = retry_rpc(engine, None, cancel, || engine.backend().list_dialogs()).await?;
+    let name = name.map(fold_name);
     let mut out = Vec::new();
 
     for d in dialogs {
+        if max == Some(out.len()) {
+            break;
+        }
         if cancel.is_cancelled() {
             return Err(EngineError::Canceled);
         }
@@ -75,6 +105,12 @@ pub(crate) async fn list_chats(
                 (kind.to_string(), d.username.unwrap_or_default())
             }
         };
+
+        if let Some(text) = &name
+            && !name_matches(&d.title, &username, text)
+        {
+            continue;
+        }
 
         let mut topics_error = None;
         let topics = if d.is_forum {

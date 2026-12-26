@@ -53,7 +53,7 @@ async fn stale_logged_in_engine_cannot_send_or_log_out_a_replacement() {
     assert!(source.exists() && cluster.sent_records().await.is_empty());
     let output = tmp.path().join("existing.json");
     fs::write(&output, b"preserve").expect("existing export");
-    let chats = engine.list_chats(&engine.cancel_token()).await;
+    let chats = engine.list_chats(None, None, &engine.cancel_token()).await;
     let messages = engine
         .export_chat(
             tdl_engine::ChatExportOptions {

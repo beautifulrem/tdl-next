@@ -49,7 +49,7 @@ async fn chat_list_includes_forum_topics_but_skips_blocked_and_forbidden_chats()
     cluster.seed_forbidden_channel(5004, "Forbidden").await;
     let (_tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
     let all_chats = engine
-        .list_chats(&engine.cancel_token())
+        .list_chats(None, None, &engine.cancel_token())
         .await
         .expect("list chats");
     assert!(!all_chats.iter().any(|c| c.id == 5003 || c.id == 5004));
