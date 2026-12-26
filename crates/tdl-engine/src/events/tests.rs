@@ -46,10 +46,12 @@ fn snapshots_match_waiting_and_completed_states_even_with_delayed_progress() {
     // The final progress sample was taken before publication and the state commit.
     progress.state = Completed;
     progress.updated_at_ms = 415;
+    let mut rx = bus.subscribe();
     bus.emit_progress(progress, true);
     let done = &bus.task_snapshots()[0];
     assert_eq!((done.total_bytes, done.updated_at_ms), (400, 420));
     assert_eq!((done.bytes_per_sec, done.target_workers), (0, 0));
+    assert!(matches!(rx.try_recv(), Ok(EngineEvent::TransferProgress(s)) if s == *done));
 
     bus.emit_progress(sample_progress(task_id, 420), true);
     assert_eq!(bus.task_snapshots()[0], *done);
