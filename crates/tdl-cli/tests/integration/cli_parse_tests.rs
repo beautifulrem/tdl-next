@@ -153,16 +153,19 @@ fn mutually_exclusive_and_missing_required_flags_fail() {
     assert!(Cli::try_parse_from(["tdln", "dl", "-c", "me", "-u", "u"]).is_err());
     assert!(Cli::try_parse_from(["tdln", "dl", "-c", "me", "-f", "out.json"]).is_err());
     for bad in [
-        vec!["tdln", "dl", "-u", "u", "--topic", "100"],
-        vec!["tdln", "dl", "-f", "out.json", "--topic", "100"],
-        vec!["tdln", "dl", "-u", "u", "--incremental"],
-        vec!["tdln", "dl", "-f", "out.json", "--incremental"],
-        vec!["tdln", "dl", "-u", "u", "--watch", "60"],
-        vec!["tdln", "dl", "-f", "out.json", "--watch", "60"],
+        &["tdln", "dl", "-u", "u", "--topic", "100"][..],
+        &["tdln", "dl", "-f", "out.json", "--topic", "100"],
+        &["tdln", "dl", "-u", "u", "--incremental"],
+        &["tdln", "dl", "-f", "out.json", "--incremental"],
+        &["tdln", "dl", "-u", "u", "--watch", "60"],
+        &["tdln", "dl", "-f", "out.json", "--watch", "60"],
     ] {
-        assert!(
-            Cli::try_parse_from(bad.clone()).is_err(),
-            "expected chat-only flag conflict for {bad:?}"
+        assert_eq!(
+            Cli::try_parse_from(bad)
+                .expect_err("source conflict")
+                .kind(),
+            clap::error::ErrorKind::ArgumentConflict,
+            "{bad:?}"
         );
     }
     assert!(Cli::try_parse_from(["tdln", "dl", "-c", "me", "--topic", "100"]).is_ok());
