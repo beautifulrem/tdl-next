@@ -13,6 +13,7 @@ from helpers_pty import (
     assert_tui_frame,
     assert_tui_tab_cycle,
     make_clean_pty_env,
+    open_cjk_channel_media,
     open_tui,
     seed_download_files,
     seed_m4_channels,
@@ -50,15 +51,7 @@ def test_t4_s09_fullscreen_tui_pty_6_views_cjk_media_live_resize_and_clean_exit(
             assert pty_sess.screen.cursor_visible is False
             assert_tui_tab_cycle(pty_sess)
 
-            # Select the seeded chat by username. A slow media response can
-            # otherwise arrive after a blind "j" has moved to a different chat.
-            pty_sess.send_key("4")
-            assert_tui_frame(pty_sess, ready="日本語テスト")
-            pty_sess.send("/cjkchannel")
-            pty_sess.send_key("Enter")
-            assert_tui_frame(pty_sess, ready="╭ Chats 1")
-            pty_sess.send_key("Enter")
-            assert_tui_frame(pty_sess, ready="中文媒體_テスト.bin")
+            open_cjk_channel_media(pty_sess, "中文媒體_テスト.bin")
 
             # Live terminal resize narrow -> wide while navigating.
             for cols, rows, key in ((48, 20, "j"), (120, 34, "Tab")):
