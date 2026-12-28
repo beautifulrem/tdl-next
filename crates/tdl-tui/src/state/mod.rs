@@ -135,6 +135,11 @@ impl TuiApp {
     /// `persisted_tasks`, other accounts' `live_snapshots`, network diagnostics, modals) so
     /// private metadata never leaks across accounts.
     fn clear_active_account_data(&mut self, loading_dialogs: bool) {
+        self.clear_auth_modal();
+        self.clear_account_views(loading_dialogs);
+    }
+
+    fn clear_account_views(&mut self, loading_dialogs: bool) {
         let ns = &self.active_namespace;
         self.transfers
             .live_snapshots
@@ -148,7 +153,6 @@ impl TuiApp {
             dialogs_loading: loading_dialogs,
             ..ChatState::default()
         };
-        self.clear_auth_modal();
         self.network = NetworkState::new();
         self.accounts.error = None;
     }
@@ -157,13 +161,17 @@ impl TuiApp {
     /// (`dialogs` with their messages, `history`, `persisted_tasks`, modals) so private data
     /// from the previous namespace never leaks across accounts.
     pub fn switch_namespace(&mut self, ns: Namespace) -> UiCommand {
+        self.begin_switch(&ns);
+        UiCommand::SwitchNamespace(ns)
+    }
+
+    pub(crate) fn begin_switch(&mut self, ns: &Namespace) {
         let previous = std::mem::replace(&mut self.active_namespace, ns.clone());
         // A switch made while another is pending keeps the namespace the worker still runs.
         self.accounts.switching_from.get_or_insert(previous);
         self.clear_active_account_data(true);
         self.set_status(false, &format!("Switched active namespace to '{ns}'"));
         self.clamp_active_selection();
-        UiCommand::SwitchNamespace(ns)
     }
 
     pub(crate) fn command_not_sent(&mut self, command: UiCommand, worker_closed: bool) {
@@ -174,7 +182,7 @@ impl TuiApp {
         };
         match command {
             UiCommand::SkipUpdate { version } => return self.finish_skip(&version, Err(error)),
-            UiCommand::SwitchNamespace(_) => {
+            UiCommand::SwitchNamespace(_) | UiCommand::OpenForSignIn(_) => {
                 self.namespace_switch_not_sent();
                 if !worker_closed {
                     return;
@@ -381,20 +389,18 @@ impl TuiApp {
     }
 
     fn profile_cleared(&mut self, req_id: u64) {
-        // Esc can dismiss the first intent while its command is still in flight.
-        // A completion for that attempt cannot release a subsequent confirmation.
-        let pending = self.auth.pending_sign_in.take();
+        // A previous request may finish while an unrelated dialog is open.
         self.transfers.live_snapshots.clear();
-        self.clear_active_account_data(false);
-        match pending {
-            Some(p)
-                if p.wait_for == PendingSignInWait::ProfileCleared(req_id)
-                    && p.namespace == self.active_namespace =>
-            {
-                self.open_deferred_sign_in(p.intent)
-            }
-            Some(other) => self.auth.pending_sign_in = Some(other),
-            None => self.set_status(false, "Local profile cleared"),
+        self.clear_account_views(false);
+        if let Some(p) = &mut self.auth.pending_sign_in
+            && p.wait_for == PendingSignInWait::ProfileCleared(req_id)
+            && p.namespace == self.active_namespace
+        {
+            // Another process could have signed in between cleanup and reopen.
+            // Use the worker's next account inventory before starting any login.
+            p.wait_for = PendingSignInWait::AccountsLoaded;
+        } else if self.auth.pending_sign_in.is_none() && self.auth.modal.is_none() {
+            self.set_status(false, "Local profile cleared");
         }
     }
 

@@ -219,6 +219,7 @@ struct FrameState {
     pending_updates: Vec<WorkerUpdate>,
     dirty: bool,
     worker_closed: bool,
+    updates_drained: bool,
     last_draw: Instant,
     last_fx: Instant,
     last_qr_poll: Option<Instant>,
@@ -232,6 +233,7 @@ impl FrameState {
             pending_updates: Vec::new(),
             dirty: true,
             worker_closed: false,
+            updates_drained: false,
             last_draw: now,
             last_fx: now,
             last_qr_poll: None,
@@ -345,8 +347,9 @@ where
                 }
             }
             count = worker.update_rx.recv_many(&mut frame.pending_updates, batch_space),
-                if !frame.worker_closed => {
+                if !frame.updates_drained => {
                 if count == 0 {
+                    frame.updates_drained = true;
                     frame.worker_closed = true;
                 } else {
                     frame.dirty = true;

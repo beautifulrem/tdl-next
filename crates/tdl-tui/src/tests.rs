@@ -700,3 +700,46 @@ async fn disconnected_worker_cannot_start_sign_in_from_buffered_completions() {
         }
     }
 }
+
+#[tokio::test]
+async fn queued_worker_updates_are_drained_after_the_command_receiver_closes() {
+    let mut terminal = Terminal::new(TestBackend::new(90, 24)).expect("terminal");
+    let mut app = mono_app();
+    let (mut worker, cmd_rx, tx) = worker_channels(1);
+    drop(cmd_rx);
+    let (_ev_tx, ev_rx) = mpsc::channel(1);
+    let cancel = CancelToken::new();
+    let namespace = app.active_namespace.clone();
+    let driver = async {
+        // More than one draw batch on a one-slot channel. If command closure
+        // disables update receipt the producer cannot finish.
+        for _ in 0..130 {
+            tx.send(WorkerUpdate::StatusBanner {
+                namespace: namespace.clone(),
+                is_error: true,
+                message: "final worker update".into(),
+            })
+            .await
+            .expect("listen for updates");
+        }
+        cancel.cancel();
+    };
+    let ui = run_event_loop_with_terminal(
+        &mut terminal,
+        &mut app,
+        &mut worker,
+        &cancel,
+        ev_rx,
+        EventSignals::none(),
+    );
+    let (exit, ()) =
+        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(ui, driver) })
+            .await
+            .expect("drain worker");
+    assert!(matches!(exit, Ok(TuiExit::Clean)));
+    assert!(
+        app.status
+            .as_ref()
+            .is_some_and(|s| s.message == "final worker update")
+    );
+}

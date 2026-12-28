@@ -191,13 +191,13 @@ impl TuiApp {
             );
             return None;
         }
-        let cmd = self.switch_namespace(ns.clone());
+        self.begin_switch(&ns);
         self.auth.pending_sign_in = Some(PendingSignIn {
-            namespace: ns,
+            namespace: ns.clone(),
             intent,
             wait_for: PendingSignInWait::SessionOpened,
         });
-        Some(cmd)
+        Some(UiCommand::OpenForSignIn(ns))
     }
 
     fn confirm_logout(&mut self, code: KeyCode) -> Option<UiCommand> {

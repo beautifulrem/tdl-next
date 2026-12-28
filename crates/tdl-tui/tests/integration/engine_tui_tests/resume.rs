@@ -377,7 +377,7 @@ async fn worker_resume_keeps_rewrite_policy() {
 }
 
 #[tokio::test]
-async fn refused_profile_cleanup_does_not_cancel_a_running_download() {
+async fn adding_an_account_or_clearing_a_profile_preserves_a_running_download() {
     let cluster = MockTelegramCluster::start().await;
     let payload = vec![0x31; 64 * 1024];
     let loc = cluster.seed_file(9201, payload.clone()).await;
@@ -408,12 +408,27 @@ async fn refused_profile_cleanup_does_not_cancel_a_running_download() {
         .send(UiCommand::ResumeTask(task.id))
         .await
         .expect("resume");
+    let target = Namespace::new("another").expect("namespace");
+    worker
+        .cmd_tx
+        .send(UiCommand::OpenForSignIn(target.clone()))
+        .await
+        .expect("add account");
     tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if let WorkerUpdate::EngineEvent(ev) = worker.update_rx.recv().await.expect("update")
-                && matches!(*ev, EngineEvent::TaskStateChanged { task_id, to: TransferState::Running, .. } if task_id == task.id)
-            {
-                break;
+        let mut running = false;
+        let mut refused = false;
+        while !running || !refused {
+            match worker.update_rx.recv().await.expect("update") {
+                WorkerUpdate::EngineEvent(ev)
+                    if matches!(*ev, EngineEvent::TaskStateChanged { task_id, to: TransferState::Running, .. } if task_id == task.id) => running = true,
+                WorkerUpdate::NamespaceSwitchFailed { active_namespace, requested, message } => {
+                    assert_eq!(active_namespace, namespace);
+                    assert_eq!(requested, target);
+                    assert!(message.contains("pause"));
+                    refused = true;
+                }
+                WorkerUpdate::SessionOpened { .. } => panic!("account switch interrupted download"),
+                _ => {}
             }
         }
         worker.cmd_tx.send(UiCommand::ClearProfile { namespace, revision, req_id: 12 }).await.expect("cleanup");

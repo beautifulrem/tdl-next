@@ -319,6 +319,8 @@ pub enum UiCommand {
     RefreshNetworkMetrics,
     RefreshNetworkDiagnostics,
     SwitchNamespace(Namespace),
+    /// Open a namespace for sign-in only when the current transfers can be left alone.
+    OpenForSignIn(Namespace),
     LoginCodeStart {
         req_id: u64,
         phone: String,

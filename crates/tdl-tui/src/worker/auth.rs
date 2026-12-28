@@ -234,7 +234,10 @@ impl Worker {
             return ControlFlow::Continue(());
         }
         self.quiesce().await;
-        if self.reopen_after_removal(&namespace).await? {
+        if self
+            .reopen_after_removal(&namespace, "Local profile cleared")
+            .await?
+        {
             self.ctx
                 .send(WorkerUpdate::ProfileCleared { namespace, req_id })
                 .await;
@@ -285,7 +288,16 @@ impl Worker {
         };
         match logout_res {
             Ok(summary) => {
-                if !target_is_active || self.reopen_after_removal(&summary.namespace).await? {
+                let outcome = if summary.remote_logged_out {
+                    "Telegram logout confirmed. Local data removed"
+                } else {
+                    "Telegram logout unconfirmed. Local data removed"
+                };
+                if !target_is_active
+                    || self
+                        .reopen_after_removal(&summary.namespace, outcome)
+                        .await?
+                {
                     self.ctx.send(WorkerUpdate::LoggedOut(summary)).await;
                     self.refresh_after_removal(target_is_active);
                 }
@@ -311,12 +323,16 @@ impl Worker {
         ControlFlow::Continue(())
     }
 
-    async fn reopen_after_removal(&mut self, ns: &Namespace) -> ControlFlow<(), bool> {
+    async fn reopen_after_removal(
+        &mut self,
+        ns: &Namespace,
+        outcome: &str,
+    ) -> ControlFlow<(), bool> {
         if let Err(err) = self.reconnect_namespace(ns, false).await? {
             self.ctx
                 .send(WorkerUpdate::SessionReopenRequired {
                     namespace: ns.clone(),
-                    message: format!("Local data removed, but session reset failed: {err}"),
+                    message: format!("{outcome}. Session reset failed: {err}"),
                 })
                 .await;
             return ControlFlow::Continue(false);

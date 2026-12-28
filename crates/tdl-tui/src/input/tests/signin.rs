@@ -567,8 +567,8 @@ fn signed_in_chained_namespace_creation_opens_deferred_sign_in_modal() {
         let target_ns = Namespace::new(target_name).expect("valid namespace");
         let cmd = app.handle_key(key(KeyCode::Enter));
         assert!(
-            matches!(cmd, Some(UiCommand::SwitchNamespace(ref ns)) if ns == &target_ns),
-            "shortcut '{shortcut}' expected SwitchNamespace({target_ns}), got {cmd:?}"
+            matches!(cmd, Some(UiCommand::OpenForSignIn(ref ns)) if ns == &target_ns),
+            "shortcut '{shortcut}' expected OpenForSignIn({target_ns}), got {cmd:?}"
         );
         assert!(app.auth.modal.is_none());
         assert!(app.auth.pending_sign_in.is_some());
@@ -719,6 +719,14 @@ async fn credential_less_profile_recovery_chains_local_cleanup_into_sign_in() {
         assert!(app.auth.pending_sign_in.is_some());
 
         app.apply_worker_update(WorkerUpdate::ProfileCleared { namespace, req_id });
+        assert!(app.auth.modal.is_none());
+        assert!(app.take_pending_auth_command().is_none());
+        app.apply_worker_update(WorkerUpdate::AccountsLoaded {
+            accounts: vec![],
+            namespaces: vec![],
+            revisions: Default::default(),
+            error: None,
+        });
         assert!(app.auth.pending_sign_in.is_none());
         match shortcut {
             'c' => assert!(matches!(app.auth.modal, Some(AuthModal::PhoneInput { .. }))),
@@ -749,7 +757,7 @@ async fn pending_sign_in_intent_clears_on_esc_manual_navigation_and_worker_error
         app.handle_key(key(KeyCode::Char('c')));
         app.handle_paste("work");
         let cmd = app.handle_key(key(KeyCode::Enter));
-        assert!(matches!(cmd, Some(UiCommand::SwitchNamespace(_))));
+        assert!(matches!(cmd, Some(UiCommand::OpenForSignIn(_))));
         assert!(app.auth.pending_sign_in.is_some());
         app
     };
@@ -956,4 +964,57 @@ async fn restored_account_list_cannot_replace_an_actual_backend_reopen() {
     );
     app.apply_worker_update(WorkerUpdate::SessionOpened { namespace });
     assert!(!app.accounts.session_changed);
+}
+
+#[tokio::test]
+async fn account_restored_during_reopen_prevents_deferred_qr_login() {
+    let mut app = with_profile_revision().await;
+    let key = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE);
+    app.handle_key(key('Q'));
+    let Some(UiCommand::ClearProfile {
+        req_id, namespace, ..
+    }) = app.handle_key(key('y'))
+    else {
+        panic!("expected cleanup");
+    };
+    app.apply_worker_update(WorkerUpdate::ProfileCleared {
+        namespace: namespace.clone(),
+        req_id,
+    });
+    assert!(app.auth.modal.is_none());
+    assert!(app.take_pending_auth_command().is_none());
+    let mut restored = tdl_storage::NamespaceRecord::new(namespace, "builtin", None, 2, 1);
+    restored.user_id = Some(42);
+    app.apply_worker_update(WorkerUpdate::AccountsLoaded {
+        accounts: vec![restored.into()],
+        namespaces: vec![],
+        revisions: Default::default(),
+        error: None,
+    });
+    assert!(app.auth.pending_sign_in.is_none());
+    assert!(app.auth.modal.is_none());
+    assert!(app.take_pending_auth_command().is_none());
+    assert!(
+        app.status
+            .as_ref()
+            .is_some_and(|s| s.message.contains("already signed in"))
+    );
+}
+
+#[tokio::test]
+async fn stale_cleanup_leaves_an_unrelated_confirmation_open() {
+    let mut app = with_profile_revision().await;
+    let other = Namespace::new("other").expect("namespace");
+    app.auth.modal = Some(AuthModal::ConfirmLogout {
+        namespace: other.clone(),
+        revision: None,
+        next_sign_in: None,
+    });
+    app.apply_worker_update(WorkerUpdate::ProfileCleared {
+        namespace: app.active_namespace.clone(),
+        req_id: 7,
+    });
+    assert!(
+        matches!(app.auth.modal, Some(AuthModal::ConfirmLogout {namespace, ..}) if namespace == other)
+    );
 }
