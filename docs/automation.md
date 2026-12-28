@@ -66,7 +66,8 @@ Add `--json-errors` to get a structured error. When a command fails, the last li
 | `retryable` | `true` for connection problems, rate limits, and temporary server errors |
 | `retry_after` | Seconds to wait, if the server gave a time |
 | `message` | Text for people. Do not match on it. |
-| `hint` | For some invalid command lines: what to change, such as a similar option, a missing one, or the accepted values. |
+| `hint` | Optional guidance on fixing the command or recovering from the error. |
+| `detail` | Optional technical context when you pass `--verbose` or `--debug`. |
 
 `stdout` and the exit code are the same with or without this option. Other lines can come before the error, so read only the last one.
 

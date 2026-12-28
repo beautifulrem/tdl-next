@@ -254,12 +254,7 @@ impl MediaLanePool {
                 write_lock(&self.media_auth_exported).insert(dc_id);
                 Ok((pinned_addr, true))
             }
-            Err(
-                err @ (ProtocolError::DcFloodWait { .. }
-                | ProtocolError::FloodWait { .. }
-                | ProtocolError::AuthKeyDuplicated
-                | ProtocolError::AuthKeyUnregistered),
-            ) => {
+            Err(err) if stop_media_bootstrap(&err) => {
                 if let Some(lane) = spawned_media_lane {
                     self.evict_lane(dc_id, &lane);
                 }
@@ -295,5 +290,32 @@ impl MediaLanePool {
         }
         drop(disabled);
         self.resolve_lane_addr(dc_id)
+    }
+}
+
+// Home-DC export errors already returned from try_import_live_media_auth.
+// A rejected import on a media-only connection does not invalidate the
+// home login. Keep the existing fallback to primary lanes in that case.
+fn stop_media_bootstrap(err: &ProtocolError) -> bool {
+    matches!(
+        err,
+        ProtocolError::DcFloodWait { .. }
+            | ProtocolError::FloodWait { .. }
+            | ProtocolError::AuthKeyDuplicated
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn media_import_rejection_allows_primary_fallback_but_throttling_does_not() {
+        assert!(!stop_media_bootstrap(&ProtocolError::AuthKeyUnregistered));
+        assert!(stop_media_bootstrap(&ProtocolError::AuthKeyDuplicated));
+        assert!(stop_media_bootstrap(&ProtocolError::FloodWait {
+            seconds: 1,
+            premium: false
+        }));
     }
 }

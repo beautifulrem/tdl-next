@@ -64,8 +64,9 @@ impl CliExit {
         message: &str,
         engine: Option<&EngineError>,
         hint: Option<&str>,
+        detail: Option<&str>,
     ) {
-        let record = self.error_record(code, message, engine, hint);
+        let record = self.error_record(code, message, engine, hint, detail);
         let _ = crate::output::write_stderr_line(&record.to_string());
     }
 
@@ -77,6 +78,7 @@ impl CliExit {
         message: &str,
         engine: Option<&EngineError>,
         hint: Option<&str>,
+        detail: Option<&str>,
     ) -> serde_json::Value {
         let mut record = serde_json::json!({
             "type": "error",
@@ -94,17 +96,13 @@ impl CliExit {
             record["message"] = "transfer plan changed".into();
             record["changes"] = changes.clone();
         }
-        let resolved_hint = hint
-            .map(tdl_core::text::sanitize_single_line)
-            .filter(|h| !h.is_empty())
-            .or_else(|| {
-                engine
-                    .and_then(|e| e.diagnostic().hint)
-                    .map(|h| tdl_core::text::sanitize_single_line(&h))
-                    .filter(|h| !h.is_empty())
-            });
-        if let Some(hint) = resolved_hint {
-            record["hint"] = hint.into();
+        for (key, text) in [("hint", hint), ("detail", detail)] {
+            if let Some(value) = text
+                .map(tdl_core::text::sanitize_single_line)
+                .filter(|v| !v.is_empty())
+            {
+                record[key] = value.into();
+            }
         }
         record
     }
@@ -531,6 +529,7 @@ mod tests {
                 &err.to_string(),
                 err.engine_error(),
                 None,
+                None,
             );
             assert_eq!(record["retryable"], expected);
             assert_eq!(
@@ -579,6 +578,7 @@ mod tests {
             &diag.summary,
             cli_err.engine_error(),
             diag.hint.as_deref(),
+            None,
         );
         assert_eq!(record["schema_version"], 1);
         assert_eq!(record["code"], "auth");
@@ -591,6 +591,31 @@ mod tests {
                 .is_some_and(|h| h.contains("tdln login")),
             "expected login hint in JSON error record: {record}"
         );
+    }
+
+    #[test]
+    fn verbose_json_details_are_optional_and_single_line() {
+        let err = EngineError::HttpStatus {
+            status: 503,
+            retry_after: Some(4),
+            detail: "bad\nreply".into(),
+        };
+        let diag = err.diagnostic();
+        for verbose in [false, true] {
+            let record = CliExit::Network.error_record(
+                "network",
+                &diag.summary,
+                Some(&err),
+                diag.hint.as_deref(),
+                diag.verbose_detail(verbose),
+            );
+            assert_eq!(
+                record.get("detail").and_then(|v| v.as_str()),
+                verbose.then_some("HTTP 503: bad reply")
+            );
+            assert_eq!(record["retry_after"], 4);
+            assert_eq!(record["retryable"], true);
+        }
     }
 
     #[test]
@@ -619,6 +644,7 @@ mod tests {
                 &diag.summary,
                 cli_err.engine_error(),
                 diag.hint.as_deref(),
+                None,
             );
             assert_eq!(record["type"], "error");
             assert_eq!(record["schema_version"], 1);

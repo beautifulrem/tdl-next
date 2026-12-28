@@ -16,6 +16,13 @@ pub struct ErrorDiagnostic {
 }
 
 impl ErrorDiagnostic {
+    /// Extra context for verbose text and JSON reports.
+    pub fn verbose_detail(&self, verbose: bool) -> Option<&str> {
+        self.detail
+            .as_deref()
+            .filter(|d| verbose && !d.is_empty() && *d != self.summary)
+    }
+
     /// Formats a concise single-line message suitable for TUI status banners.
     ///
     /// Places the plain-language summary first so single-line truncation in narrow
@@ -51,9 +58,8 @@ impl EngineError {
                         hint: Some("Check your command arguments and try again.".to_string()),
                         detail: Some(raw),
                     }
-                } else if looks_like_raw_rpc(msg) {
+                } else if let Some(reason) = extract_rpc_reason(msg) {
                     let clean = sanitize_single_line(msg);
-                    let reason = extract_rpc_reason(&clean).unwrap_or(&clean);
                     ErrorDiagnostic {
                         summary: format!("Telegram rejected the request ({reason})"),
                         hint: Some(
@@ -169,23 +175,12 @@ impl EngineError {
                     }
                 }
             }
-            Self::InvalidPassword { hint: pw_hint } => {
-                let recovery = match pw_hint
-                    .as_deref()
-                    .map(sanitize_single_line)
-                    .filter(|h| !h.is_empty())
-                {
-                    Some(h) => {
-                        format!("Check your two-factor password (hint: {h}) and try again.")
-                    }
-                    None => "Check your two-factor password and try again.".to_string(),
-                };
-                ErrorDiagnostic {
-                    summary: "Invalid 2FA password".to_string(),
-                    hint: Some(recovery),
-                    detail: None,
-                }
-            }
+            // Only the interactive password prompt should show the account's own hint.
+            Self::InvalidPassword { .. } => ErrorDiagnostic {
+                summary: "Invalid 2FA password".to_string(),
+                hint: Some("Check your two-factor password and try again.".to_string()),
+                detail: None,
+            },
             Self::RateLimited { seconds, .. } => {
                 let summary = if *seconds == 0 {
                     "Telegram temporarily rate-limited this request".to_string()
@@ -319,16 +314,20 @@ fn format_with_prefix(prefix: &str, msg: &str) -> String {
     }
 }
 
-fn looks_like_raw_rpc(msg: &str) -> bool {
-    msg.contains("rpc error ")
-}
-
+// Match the grammers RpcError display format. Local paths and namespace
+// names may also contain RPC words, so never search arbitrary substrings.
 fn extract_rpc_reason(msg: &str) -> Option<&str> {
-    let idx = msg.find("rpc error ")?;
-    let after = &msg[idx + "rpc error ".len()..];
-    let (_, reason) = after.split_once(": ")?;
-    let trimmed = reason.trim();
-    (!trimmed.is_empty()).then_some(trimmed)
+    let (code, description) = msg.trim().strip_prefix("rpc error ")?.split_once(": ")?;
+    code.parse::<i32>().ok()?;
+    let (reason, suffix) = description.split_once(' ').unwrap_or((description, ""));
+    if !suffix.is_empty() && !suffix.starts_with("caused by ") && !suffix.starts_with("(value: ") {
+        return None;
+    }
+    (!reason.is_empty()
+        && reason
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'))
+    .then_some(reason)
 }
 
 /// Translates known raw MTProto RPC tokens if any slipped into an `EngineError` string,
@@ -384,10 +383,9 @@ fn translate_embedded_rpc(msg: &str) -> Option<(&'static str, String)> {
         ("CHAT_ID_INVALID", "Chat was not found"),
         ("USER_ID_INVALID", "User was not found"),
     ];
-    let is_rpc = looks_like_raw_rpc(msg);
-    let trimmed = msg.trim();
+    let reason = extract_rpc_reason(msg).unwrap_or_else(|| msg.trim());
     for &(token, plain) in MAP {
-        if (is_rpc && msg.contains(token)) || trimmed == token {
+        if reason == token {
             return Some((plain, sanitize_single_line(msg)));
         }
     }
@@ -577,6 +575,34 @@ mod tests {
             "summary={}",
             auth_diag.summary
         );
+    }
+
+    #[test]
+    fn rpc_translation_requires_the_complete_reason() {
+        for text in [
+            "rpc error 400 CHANNEL_PRIVATE.bin: permission denied",
+            "rpc error 400: CHANNEL_PRIVATE.bin",
+            "rpc error 400: OTHER_CHANNEL_PRIVATE",
+            "input/rpc error 400: CHANNEL_PRIVATE",
+            "rpc error 400: OTHER caused by CHANNEL_PRIVATE",
+        ] {
+            let diag = EngineError::PermissionDenied(text.into()).diagnostic();
+            assert!(diag.summary.contains(text), "{}", diag.summary);
+        }
+        let rpc = "rpc error 403: CHANNEL_PRIVATE caused by channels.getChannels";
+        let diag = EngineError::PermissionDenied(rpc.into()).diagnostic();
+        assert!(diag.summary.contains("private"));
+        assert_eq!(diag.detail.as_deref(), Some(rpc));
+    }
+
+    #[test]
+    fn diagnostics_do_not_copy_account_password_hints() {
+        let diag = EngineError::InvalidPassword {
+            hint: Some("personal hint".into()),
+        }
+        .diagnostic();
+        assert!(!diag.compact().contains("personal hint"));
+        assert!(diag.detail.is_none());
     }
 
     #[test]
