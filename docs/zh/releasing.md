@@ -100,7 +100,7 @@ gh workflow run npm-publish.yml --ref main -f tag=v0.2.4
 
 **Homebrew 或 Scoop 仍是旧版本。** 更新清单的任务会推送到 `main`，如果 `main` 恰好同时有改动，它就会失败。重新运行失败的任务即可。
 
-**nightly 没有更新。** 如果测试过的提交比当前的 nightly 更旧，或者 `main` 上的工作流文件之后又有改动，这是正常现象。`main` 上下一个触发 CI 的提交会生成新的 nightly，只改动文档的提交不会触发。
+**nightly 没有更新。** 如果测试过的提交比当前的 nightly 更旧，或者 `main` 上的工作流文件之后又有改动，这是正常现象。`main` 上下一个通过 CI 的提交会生成新的 nightly。
 
 **Debian 更新后容器检查失败。** [`Dockerfile`](../../Dockerfile) 和 [`scripts/Dockerfile.release`](../../scripts/Dockerfile.release) 固定了同一系列的 `ca-certificates`。如果 Debian 换了系列，请同时更新两个文件。
 
