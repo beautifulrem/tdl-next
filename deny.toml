@@ -20,7 +20,9 @@ feature-depth = 1
 yanked = "deny"
 unmaintained = "workspace"
 unsound = "all"
-ignore = []
+ignore = [
+    { id = "RUSTSEC-2026-0724", reason = "transitive via keyring 4.2 -> zbus-secret-service-keyring-store 1.0.1 -> zbus 5.19; patched only in zbus >= 6.9.0 and no stable keyring release supports zbus 6 yet" },
+]
 
 [licenses]
 # High confidence threshold for inferred LICENSE file matching;
