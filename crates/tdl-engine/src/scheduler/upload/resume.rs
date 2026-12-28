@@ -91,7 +91,7 @@ impl TransferKernel {
                 task.bitmap = ChunkBitmap::new(total_size);
                 task.destination = Some(req.source_path.clone());
                 task.updated_at_ms = now_ms;
-                // Persisted atomically with `tasks` + `chunk_bitmaps` in `claim_task_running`
+                // Persisted atomically with `tasks` + `chunk_bitmaps` in `claim_task_running_with_receipt`
                 // so a crash or concurrent process cannot pair stale `upload_state` with a new bitmap.
                 (state, Some((meta_key, Some(json))))
             }

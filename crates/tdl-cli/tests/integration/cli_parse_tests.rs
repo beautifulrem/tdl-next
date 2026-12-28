@@ -152,6 +152,26 @@ fn mutually_exclusive_and_missing_required_flags_fail() {
     assert!(Cli::try_parse_from(["tdln", "dl", "-u", "u", "-i", "mp4", "-e", "jpg"]).is_err());
     assert!(Cli::try_parse_from(["tdln", "dl", "-c", "me", "-u", "u"]).is_err());
     assert!(Cli::try_parse_from(["tdln", "dl", "-c", "me", "-f", "out.json"]).is_err());
+    for bad in [
+        &["tdln", "dl", "-u", "u", "--topic", "100"][..],
+        &["tdln", "dl", "-f", "out.json", "--topic", "100"],
+        &["tdln", "dl", "-u", "u", "--incremental"],
+        &["tdln", "dl", "-f", "out.json", "--incremental"],
+        &["tdln", "dl", "-u", "u", "--watch", "60"],
+        &["tdln", "dl", "-f", "out.json", "--watch", "60"],
+    ] {
+        assert_eq!(
+            Cli::try_parse_from(bad)
+                .expect_err("source conflict")
+                .kind(),
+            clap::error::ErrorKind::ArgumentConflict,
+            "{bad:?}"
+        );
+    }
+    assert!(Cli::try_parse_from(["tdln", "dl", "-c", "me", "--topic", "100"]).is_ok());
+    assert!(
+        Cli::try_parse_from(["tdln", "dl", "-c", "me", "--incremental", "--watch", "60"]).is_ok()
+    );
     assert!(Cli::try_parse_from(["tdln", "up"]).is_err());
     assert!(Cli::try_parse_from(["tdln", "up", "-p", "a.bin", "--to", "x"]).is_err());
     assert!(Cli::try_parse_from(["tdln", "up", "-p", "a.bin", "--topic", "5"]).is_err());

@@ -32,7 +32,7 @@ cargo fmt --all
 - Python 3.13 或更新版本和 [`uv`](https://github.com/astral-sh/uv)，用于端到端测试
 - `PATH` 中有 `python3`，用于需要终端的 Rust 测试（macOS 和 Linux）
 
-只有完整检查还需要 [`cargo-deny`](https://github.com/EmbarkStudios/cargo-deny)、`shellcheck`、`yq`、PowerShell（`pwsh`）和 [`actionlint`](https://github.com/rhysd/actionlint)。
+只有完整检查还需要 [`cargo-deny`](https://github.com/EmbarkStudios/cargo-deny)、[`cargo-hakari`](https://github.com/guppy-rs/guppy)、[`ruff`](https://github.com/astral-sh/ruff)、`shellcheck`、`yq`、PowerShell（`pwsh`）和 [`actionlint`](https://github.com/rhysd/actionlint)。可选的本地钩子使用 [`pre-commit`](https://pre-commit.com/)。
 
 ## 完整的本地检查
 
@@ -57,8 +57,13 @@ cargo check -p tdl-cli --no-default-features --features serve --locked
 cargo check -p tdl-cli --no-default-features --features mcp --locked
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 
-# 依赖的许可证、来源和已知漏洞
+# 依赖的许可证、来源、已知漏洞和 workspace-hack 一致性
 cargo deny check
+cargo hakari generate --diff
+
+# Python 端到端测试 lint 和格式检查（不要在仓库根目录传 --config tests/e2e/pyproject.toml）
+ruff check tests/e2e
+ruff format --check tests/e2e
 
 # 脚本和工作流
 for script in scripts/install.sh scripts/npm-bootstrap.sh tests/e2e/run_e2e.sh benches/rust_baseline/run_benchmarks.sh; do
@@ -72,7 +77,19 @@ python3 -m unittest discover -s benches/rust_baseline
 for workflow in .github/workflows/{release,npm-publish}.yml; do
   yq -e '.concurrency.queue == "max" and .concurrency.cancel-in-progress == false' "$workflow" || exit 1
 done
+python3 scripts/check-action-pins.py
 actionlint -color .github/workflows/ci.yml .github/workflows/release.yml .github/workflows/npm-publish.yml
+```
+
+> **注意：** 不要运行 `cargo hakari manage-deps`（`crates/workspace-hack` 有意保留为 dev-dependency）；只运行 `cargo hakari generate` 或 `cargo hakari generate --diff`。
+
+**Pre-commit 钩子**
+
+仓库提供了 [`.pre-commit-config.yaml`](../../.pre-commit-config.yaml)，在提交前针对改动文件运行 `cargo fmt --all -- --check`、`ruff check tests/e2e`、`ruff format --check tests/e2e`、`shellcheck` 和 `cargo hakari generate --diff`：
+
+```sh
+pre-commit install
+pre-commit run --all-files
 ```
 
 **`rust-test`**（后四条在 CI 中只在 Linux 上运行）
@@ -179,11 +196,11 @@ TDLN_LIVE_TESTS=1 TDLN_API_ID=<ID> TDLN_API_HASH=<HASH> \
 
 ## 持续集成
 
-`ci.yml` 在 Pull Request 和推送到 `main` 时运行。只改动 `docs/`、根目录的 Markdown 文件、`LICENSE` 或 `NOTICE` 时会跳过。
+`ci.yml` 在所有 Pull Request 和推送到 `main` 时运行。
 
 | 任务 | 运行环境 | 检查内容 |
 |---|---|---|
-| `lint-and-policy` | Linux | 格式、Clippy、rustdoc、依赖、脚本和工作流 |
+| `lint-and-policy` | Linux | 格式、Clippy、rustdoc、依赖、`cargo-hakari`、Ruff（Python 端到端测试）、脚本和工作流 |
 | `rust-test` | Linux、macOS、Windows | 所有 Rust 测试。功能子集和基准测试只在 Linux 上运行。 |
 | `cross-check` | macOS、Linux | 能否为 Intel macOS 和 arm64 Linux 编译。 |
 | `e2e-offline` | Linux | 自检，然后并行运行第 1 到第 4 级 |

@@ -251,15 +251,16 @@ async fn contacts_hash_does_not_inject_zero_id_peer_and_roundtrips_via_export() 
             &secrets,
             &ns,
             &AppProfile::desktop(),
-            (None, None),
+            (Some(42_000), None),
             &base_snap,
             1000,
         )
         .await
         .expect("save session");
     storage
-        .upsert_peers(
+        .upsert_peers_for_account(
             &ns,
+            42_000,
             vec![
                 CachedPeerRecord {
                     kind: PeerIdKind::User,
@@ -407,8 +408,9 @@ async fn user_switch_and_secretless_recover_purge_stale_peers_secrets_and_update
         .await
         .expect("save user 1001");
     storage
-        .upsert_peers(
+        .upsert_peers_for_account(
             &ns,
+            1001,
             vec![CachedPeerRecord {
                 kind: PeerIdKind::User,
                 id: 1001,

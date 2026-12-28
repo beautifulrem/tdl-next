@@ -41,7 +41,14 @@ async fn backup_and_recover_roundtrip_and_safety() {
     assert!(matches!(step1, QrStepOutcome::Token { .. }));
     let step2 = engine.login_qr_step(&[]).await.expect("qr step");
     assert!(matches!(step2, QrStepOutcome::Success(_)));
-    assert!(!engine.list_accounts().await.expect("list").is_empty());
+    assert!(
+        !engine
+            .list_accounts_with_warnings()
+            .await
+            .expect("list")
+            .0
+            .is_empty()
+    );
 
     // Encrypted backup + recover (wrong passphrase rejected, right passphrase restores)
     let enc_bak = tmp.path().join("archive.backup.tdln.enc");
@@ -120,25 +127,38 @@ async fn backup_and_recover_roundtrip_and_safety() {
     lock.unlock().expect("release transfer lock");
     assert_eq!(
         engine
-            .list_accounts()
+            .list_accounts_with_warnings()
             .await
             .expect("account untouched")
+            .0
             .len(),
         1
     );
 
     // Purge then recover with right passphrase
-    for acc in engine.list_accounts().await.expect("list") {
+    for acc in engine.list_accounts_with_warnings().await.expect("list").0 {
         engine.logout(Some(&acc.namespace)).await.expect("purge");
     }
-    assert!(engine.list_accounts().await.expect("list empty").is_empty());
+    assert!(
+        engine
+            .list_accounts_with_warnings()
+            .await
+            .expect("list empty")
+            .0
+            .is_empty()
+    );
     let rec_rep = recover("bak-pass-123")
         .await
         .expect("recover encrypted backup");
     assert_eq!(rec_rep.namespaces_imported, vec![Namespace::default()]);
     assert_eq!(rec_rep.sessions_imported, 1);
     assert_eq!(
-        engine.list_accounts().await.expect("list restored").len(),
+        engine
+            .list_accounts_with_warnings()
+            .await
+            .expect("list restored")
+            .0
+            .len(),
         1
     );
 

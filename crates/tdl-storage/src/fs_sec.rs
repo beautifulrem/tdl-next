@@ -223,12 +223,26 @@ fn check_strict_file_meta(path: &Path, meta: &std::fs::Metadata) -> Result<(), S
 
 /// Verifies that an existing file is a non-symlink regular file with no group/other permissions on
 /// Unix, returning its `lstat` metadata for post-open identity checks.
-pub(crate) fn verify_strict_existing_file_meta(
-    path: &Path,
-) -> Result<std::fs::Metadata, StorageError> {
+fn verify_strict_existing_file_meta(path: &Path) -> Result<std::fs::Metadata, StorageError> {
     let meta = symlink_metadata_stable(path)?;
     check_strict_file_meta(path, &meta)?;
     Ok(meta)
+}
+
+/// Opens an existing non-symlink regular file with no group/other permissions on Unix, verifying
+/// descriptor identity and re-checking permissions on the opened descriptor.
+pub(crate) fn open_strict_existing_file(path: &Path) -> Result<File, StorageError> {
+    let lstat_meta = verify_strict_existing_file_meta(path)?;
+    open_strict_file_verified(path, &lstat_meta)
+}
+
+fn open_strict_file_verified(
+    path: &Path,
+    lstat_meta: &std::fs::Metadata,
+) -> Result<File, StorageError> {
+    let (file, fd_meta) = open_regular_file_verified(path, lstat_meta)?;
+    check_strict_file_meta(path, &fd_meta)?;
+    Ok(file)
 }
 
 /// Verifies that an existing file is a non-symlink regular file and has no group/other permissions on Unix.

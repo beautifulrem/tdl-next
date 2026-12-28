@@ -40,13 +40,7 @@ impl StorageHandle {
     /// Atomically validates ownership/active/terminal rules, transitions `spec.task` to
     /// [`TransferState::Running`], and persists `tasks`, `chunk_bitmaps`, and any optional
     /// `app_metadata` update inside a single `BEGIN IMMEDIATE` transaction.
-    pub async fn claim_task_running(
-        &self,
-        spec: TaskClaimSpec,
-    ) -> Result<TaskClaimOutcome, StorageError> {
-        self.claim_task_running_with_receipt(spec, None).await
-    }
-
+    ///
     /// The writer sends a receipt only after this claim commits. It can reach
     /// the task's cleanup guard even when the caller drops the response future.
     pub async fn claim_task_running_with_receipt(
