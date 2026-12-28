@@ -576,6 +576,14 @@ fn signed_in_chained_namespace_creation_opens_deferred_sign_in_modal() {
         app.apply_worker_update(WorkerUpdate::SessionOpened {
             namespace: target_ns.clone(),
         });
+        assert!(app.auth.modal.is_none());
+        assert!(app.take_pending_auth_command().is_none());
+        app.apply_worker_update(WorkerUpdate::AccountsLoaded {
+            accounts: vec![],
+            namespaces: vec![],
+            revisions: Default::default(),
+            error: None,
+        });
         assert!(app.auth.pending_sign_in.is_none());
 
         match shortcut {
@@ -661,14 +669,32 @@ fn new_namespace_modal_rejects_invalid_and_authenticated_names_inline() {
     assert!(app.auth.pending_sign_in.is_none());
 }
 
-#[test]
-fn credential_less_profile_recovery_chains_logout_into_sign_in() {
+async fn with_profile_revision() -> TuiApp {
+    let mut app = mono_app();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let storage = tdl_storage::StorageHandle::open_in_dir(dir.path())
+        .await
+        .expect("storage");
+    let ns = app.active_namespace.clone();
+    let mut record = tdl_storage::NamespaceRecord::new(ns.clone(), "builtin", None, 2, 1);
+    record.user_id = Some(42);
+    storage
+        .upsert_namespace_profile(record)
+        .await
+        .expect("profile");
+    let rev = storage.session_revision(&ns).await.expect("revision");
+    storage.shutdown().await.expect("shutdown");
+    app.accounts.revisions.insert(ns, rev);
+    app.accounts.entries[0].user_id = Some(42);
+    app
+}
+
+#[tokio::test]
+async fn credential_less_profile_recovery_chains_logout_into_sign_in() {
     let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
 
     for shortcut in ['c', 'Q', 'i'] {
-        let mut app = mono_app();
-        app.accounts.entries[0].user_id = Some(42);
-        app.accounts.entries[0].authenticated = false;
+        let mut app = with_profile_revision().await;
 
         let _ = app.handle_key(key(KeyCode::Char(shortcut)));
         assert!(matches!(
@@ -680,7 +706,9 @@ fn credential_less_profile_recovery_chains_logout_into_sign_in() {
         ));
 
         let cmd = app.handle_key(key(KeyCode::Char('y')));
-        assert!(matches!(cmd, Some(UiCommand::Logout(Some(ns))) if ns == app.active_namespace));
+        assert!(
+            matches!(cmd, Some(UiCommand::LogoutSession { namespace, revision }) if namespace == app.active_namespace && app.accounts.revisions.get(&namespace) == Some(&revision))
+        );
         assert!(app.auth.modal.is_none());
         assert!(app.auth.pending_sign_in.is_some());
 
@@ -708,8 +736,8 @@ fn credential_less_profile_recovery_chains_logout_into_sign_in() {
     }
 }
 
-#[test]
-fn pending_sign_in_intent_clears_on_esc_manual_navigation_and_worker_errors() {
+#[tokio::test]
+async fn pending_sign_in_intent_clears_on_esc_manual_navigation_and_worker_errors() {
     let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
     let work = Namespace::new("work").expect("work");
 
@@ -767,8 +795,7 @@ fn pending_sign_in_intent_clears_on_esc_manual_navigation_and_worker_errors() {
     assert!(app.auth.pending_sign_in.is_none());
 
     // 6. LogoutFailed cancels pending sign-in and sets error banner.
-    let mut app = mono_app();
-    app.accounts.entries[0].user_id = Some(42);
+    let mut app = with_profile_revision().await;
     app.handle_key(key(KeyCode::Char('c')));
     app.handle_key(key(KeyCode::Char('y')));
     assert!(app.auth.pending_sign_in.is_some());
@@ -778,5 +805,96 @@ fn pending_sign_in_intent_clears_on_esc_manual_navigation_and_worker_errors() {
     });
     assert!(app.auth.pending_sign_in.is_none());
     assert!(app.auth.modal.is_none());
+    assert!(app.status.as_ref().is_some_and(|s| s.is_error));
+}
+
+#[test]
+fn fresh_account_data_prevents_login_over_an_existing_session() {
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    let mut app = mono_app();
+    app.accounts.entries[0].authenticated = true;
+    app.handle_key(key(KeyCode::Char('Q')));
+    app.handle_paste("work");
+    app.handle_key(key(KeyCode::Enter));
+    let namespace = app.active_namespace.clone();
+    app.apply_worker_update(WorkerUpdate::SessionOpened {
+        namespace: namespace.clone(),
+    });
+    assert!(app.auth.modal.is_none());
+    let mut record = tdl_storage::NamespaceRecord::new(namespace, "builtin", None, 2, 1);
+    record.user_id = Some(42);
+    app.apply_worker_update(WorkerUpdate::AccountsLoaded {
+        accounts: vec![record.into()],
+        namespaces: vec![],
+        revisions: Default::default(),
+        error: None,
+    });
+    assert!(app.auth.modal.is_none());
+    assert!(app.take_pending_auth_command().is_none());
+    assert!(app.auth.pending_sign_in.is_none());
+    assert!(app.active_account_authenticated());
+}
+
+#[tokio::test]
+async fn recovery_requires_a_verified_profile_at_confirmation() {
+    let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+    for case in ["unavailable", "changed", "authenticated"] {
+        let mut app = with_profile_revision().await;
+        app.handle_key(key('c'));
+        match case {
+            "unavailable" => app.accounts.error = Some("store unavailable".into()),
+            "changed" => app.accounts.revisions.clear(),
+            _ => app.accounts.entries[0].authenticated = true,
+        }
+        assert!(matches!(
+            app.handle_key(key('y')),
+            Some(UiCommand::RefreshAll)
+        ));
+        assert!(app.auth.pending_sign_in.is_none());
+        assert!(app.status.as_ref().is_some_and(|s| s.is_error));
+    }
+    let mut app = with_profile_revision().await;
+    app.accounts.error = Some("unavailable".into());
+    app.handle_key(key('Q'));
+    assert!(app.auth.modal.is_none());
+    assert!(app.status.as_ref().is_some_and(|s| s.is_error));
+}
+
+#[tokio::test]
+async fn failed_backend_reset_cancels_deferred_login() {
+    let mut app = with_profile_revision().await;
+    for c in ['Q', 'y'] {
+        app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    assert!(app.auth.pending_sign_in.is_some());
+    app.apply_worker_update(WorkerUpdate::LogoutResetFailed {
+        namespace: app.active_namespace.clone(),
+        message: "could not reopen account".into(),
+    });
+    assert!(app.accounts.session_changed);
+    assert!(app.auth.pending_sign_in.is_none());
+    assert!(app.take_pending_auth_command().is_none());
+    assert!(app.status.as_ref().is_some_and(|s| s.is_error));
+}
+
+#[test]
+fn unverified_account_refresh_does_not_start_deferred_qr_login() {
+    let mut app = mono_app();
+    app.accounts.entries[0].authenticated = true;
+    app.handle_key(KeyEvent::new(KeyCode::Char('Q'), KeyModifiers::NONE));
+    app.handle_paste("work");
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    app.apply_worker_update(WorkerUpdate::SessionOpened {
+        namespace: app.active_namespace.clone(),
+    });
+    app.apply_worker_update(WorkerUpdate::AccountsLoaded {
+        accounts: vec![],
+        namespaces: vec![],
+        revisions: Default::default(),
+        error: Some("store unavailable".into()),
+    });
+    assert!(app.auth.modal.is_none());
+    assert!(app.auth.pending_sign_in.is_none());
+    assert!(app.take_pending_auth_command().is_none());
     assert!(app.status.as_ref().is_some_and(|s| s.is_error));
 }

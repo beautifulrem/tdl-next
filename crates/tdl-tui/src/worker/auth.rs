@@ -248,12 +248,17 @@ impl Worker {
                 } else {
                     None
                 };
-                self.ctx.send(WorkerUpdate::LoggedOut(summary)).await;
                 if let Some(err) = reconnect_err {
+                    // Do not start a deferred login on the old backend.
                     self.ctx
-                        .banner(true, format!("Logged out, but session reset failed: {err}"))
+                        .send(WorkerUpdate::LogoutResetFailed {
+                            namespace: self.ctx.ns.clone(),
+                            message: format!("Logged out, but session reset failed: {err}"),
+                        })
                         .await;
+                    return ControlFlow::Continue(());
                 }
+                self.ctx.send(WorkerUpdate::LoggedOut(summary)).await;
                 self.spawn(move |c| async move {
                     refresh_accounts(&c).await;
                     if target_is_active {

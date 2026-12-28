@@ -29,7 +29,7 @@ impl TuiApp {
     /// saved profile, confirms clearing that profile first.
     pub(super) fn open_sign_in(&mut self, intent: SignInIntent) -> Option<UiCommand> {
         let refresh = self.set_view(TuiView::Accounts);
-        if self.block_while_switching() {
+        if self.block_while_switching() || self.auth.pending_sign_in.is_some() {
             return refresh;
         }
         if self.active_account_authenticated() {
@@ -44,6 +44,13 @@ impl TuiApp {
             return refresh;
         }
         if self.active_account_has_profile_without_credentials() {
+            if self.accounts.error.is_some() {
+                self.set_status(
+                    true,
+                    "Could not verify accounts. Refresh before clearing a profile.",
+                );
+                return refresh;
+            }
             self.status = None;
             self.auth.pending = None;
             self.auth.qr_poll_token = 0;
@@ -206,6 +213,21 @@ impl TuiApp {
             self.auth.pending_sign_in = None;
             return None;
         }
+        // Recovery removes local data. Require the exact, still-unavailable
+        // profile the user saw, and never turn a store error into a logout.
+        if next_sign_in.is_some()
+            && (namespace != self.active_namespace
+                || revision.is_none()
+                || self.accounts.revisions.get(&namespace) != revision.as_ref()
+                || self.accounts.error.is_some()
+                || !self.active_account_has_profile_without_credentials())
+        {
+            self.set_status(
+                true,
+                "Could not verify this profile. Refresh and confirm again.",
+            );
+            return Some(UiCommand::RefreshAll);
+        }
         let cmd = match revision {
             Some(revision) => Some(UiCommand::LogoutSession {
                 namespace: namespace.clone(),
@@ -239,7 +261,7 @@ impl TuiApp {
             KeyCode::Char('Q') => self.open_sign_in(SignInIntent::QrLogin),
             KeyCode::Char('i') => self.open_sign_in(SignInIntent::TdataImport),
             KeyCode::Char('L') if self.active_view == TuiView::Accounts => {
-                if self.block_while_switching() {
+                if self.block_while_switching() || self.auth.pending_sign_in.is_some() {
                     return None;
                 }
                 let ns = self

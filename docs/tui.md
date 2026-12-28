@@ -95,7 +95,7 @@ If a transfer is running in another `tdln` process, control it there.
 
 ## Manage accounts
 
-Press `6` to see your accounts. `c`, `Q`, and `i` also work in every other view, but only while the open account is signed out. To add another account, start `tdln -n <NAME> tui`.
+Press `6` to see your accounts. You can use `c`, `Q`, or `i` from any view. If you are signed in, enter a new namespace to add another account. If the active profile has no saved credentials, the TUI asks before deleting its local data and starting sign-in. Press `Esc` to cancel or `y` to confirm deletion.
 
 | Key | Action |
 |---|---|

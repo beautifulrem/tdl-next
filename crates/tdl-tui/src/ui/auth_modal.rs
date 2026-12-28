@@ -187,7 +187,7 @@ fn build_modal_body(
                     vec![
                         text(&format!("Clear stale {namespace}?"), theme.title),
                         text("No credentials saved.", theme.base),
-                        text("Clear it to sign in.", theme.muted),
+                        text("Deletes local data.", theme.muted),
                     ],
                     &[("y", "clear & sign in"), ("n Esc", "cancel")],
                 )
@@ -425,6 +425,7 @@ mod tests {
         let text = draw_30(&mut app);
         assert!(text.contains("Clear profile"), "{text}");
         assert!(text.contains("No credentials saved."), "{text}");
+        assert!(text.contains("Deletes local data."), "{text}");
         assert!(text.contains("y clear & sign in"), "{text}");
     }
 }

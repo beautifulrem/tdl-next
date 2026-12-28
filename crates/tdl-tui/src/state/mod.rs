@@ -427,12 +427,31 @@ impl TuiApp {
             self.accounts.session_changed = false;
             self.set_status(false, "Account reopened");
         }
+        // The switch is confirmed before the worker refreshes the account list.
+        // The old list may predate a login in another process.
+        if let Some(pending) = &mut self.auth.pending_sign_in
+            && pending.wait_for == PendingSignInWait::SessionOpened
+            && pending.namespace == self.active_namespace
+        {
+            pending.wait_for = PendingSignInWait::AccountsLoaded;
+        }
+    }
+
+    fn resume_sign_in_after_refresh(&mut self) {
         let Some(pending) = self.auth.pending_sign_in.take_if(|p| {
-            p.wait_for == PendingSignInWait::SessionOpened && p.namespace == self.active_namespace
+            p.wait_for == PendingSignInWait::AccountsLoaded && p.namespace == self.active_namespace
         }) else {
             return;
         };
         if self.active_account_authenticated() {
+            self.set_status(false, "This account is already signed in");
+            return;
+        }
+        if self.accounts.error.is_some() {
+            self.set_status(
+                true,
+                "Could not verify accounts. Refresh before signing in.",
+            );
             return;
         }
         if self.active_account_has_profile_without_credentials() {
@@ -465,6 +484,10 @@ impl TuiApp {
     fn apply_current_update(&mut self, upd: WorkerUpdate) {
         match upd {
             WorkerUpdate::SessionChanged { .. } => self.invalidate_session(),
+            WorkerUpdate::LogoutResetFailed { message, .. } => {
+                self.invalidate_session();
+                self.set_status(true, &message);
+            }
             WorkerUpdate::SessionOpened { .. } => self.session_opened(),
             WorkerUpdate::EngineEvent(ev) => return self.apply_engine_event(*ev),
             WorkerUpdate::AuthFailed {
@@ -529,6 +552,7 @@ impl TuiApp {
                 self.accounts.revisions = revisions;
                 self.accounts
                     .merge(&self.active_namespace, accounts, namespaces, error);
+                self.resume_sign_in_after_refresh();
             }
             // Gated on `requested`: a failure for a switch the UI already moved past must not
             // drag it back.

@@ -144,6 +144,17 @@ impl Ctx {
             // Discard unverified results but finish the pending request so the
             // user can retry once storage becomes available again.
             match &mut upd {
+                WorkerUpdate::AccountsLoaded {
+                    accounts,
+                    namespaces,
+                    revisions,
+                    error,
+                } => {
+                    accounts.clear();
+                    namespaces.clear();
+                    revisions.clear();
+                    *error = Some(format!("Could not verify the active session: {err}"));
+                }
                 WorkerUpdate::DialogsLoaded { dialogs, error, .. } => {
                     dialogs.clear();
                     *error = Some(format!("Could not verify the active session: {err}"));

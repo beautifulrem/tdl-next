@@ -106,6 +106,7 @@ impl SignInIntent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PendingSignInWait {
     SessionOpened,
+    AccountsLoaded,
     LogoutCompleted,
 }
 
@@ -389,6 +390,11 @@ pub enum WorkerUpdate {
     SessionChanged {
         namespace: Namespace,
     },
+    /// Logout succeeded, but the signed-out backend could not be opened.
+    LogoutResetFailed {
+        namespace: Namespace,
+        message: String,
+    },
     /// A requested switch or reopen has installed its new backend.
     SessionOpened {
         namespace: Namespace,
@@ -526,6 +532,7 @@ impl WorkerUpdate {
             | Self::AuthPasswordRequired { namespace, .. }
             | Self::AuthQrStep { namespace, .. }
             | Self::TdataInspected { namespace, .. }
+            | Self::LogoutResetFailed { namespace, .. }
             | Self::LogoutFailed { namespace, .. }
             | Self::StatusBanner { namespace, .. } => Some(namespace),
             Self::NamespaceSwitchFailed { requested, .. } => Some(requested),

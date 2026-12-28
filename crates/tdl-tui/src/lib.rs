@@ -239,14 +239,23 @@ impl FrameState {
         }
     }
 
-    async fn tick(&mut self, app: &mut TuiApp, worker: &mut WorkerHandle) -> bool {
-        self.dirty |= app.on_tick();
-        if !self.worker_closed
-            && let Some(cmd) = app.take_pending_auth_command()
-        {
+    async fn apply_updates(&mut self, app: &mut TuiApp, worker: &WorkerHandle) {
+        for update in self.pending_updates.drain(..) {
+            app.apply_worker_update(update);
+        }
+        // Dispatch even on disconnect so command_not_sent clears pending QR requests.
+        if let Some(cmd) = app.take_pending_auth_command() {
             dispatch_user_command(worker, app, &mut self.worker_closed, cmd).await;
             self.dirty = true;
         }
+        if self.worker_closed && app.auth.pending_sign_in.take().is_some() {
+            app.set_status(true, "Worker disconnected. Restart the TUI to retry.");
+            self.dirty = true;
+        }
+    }
+
+    async fn tick(&mut self, app: &mut TuiApp, worker: &mut WorkerHandle) -> bool {
+        self.dirty |= app.on_tick();
         if !self.worker_closed
             && let Some(cmd) = app.next_media_page()
         {
@@ -361,15 +370,7 @@ where
         // No input can run between applying these updates and drawing them.
         // A tick samples the latest transfer and authentication state.
         if draw_now || tick {
-            for update in frame.pending_updates.drain(..) {
-                app.apply_worker_update(update);
-            }
-            if !frame.worker_closed
-                && let Some(cmd) = app.take_pending_auth_command()
-            {
-                dispatch_user_command(worker, app, &mut frame.worker_closed, cmd).await;
-                draw_now = true;
-            }
+            frame.apply_updates(app, worker).await;
         }
         if tick {
             draw_now = frame.tick(app, worker).await;

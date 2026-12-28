@@ -630,3 +630,21 @@ fn filtered_empty_states_across_all_five_panes_and_esc_recovery() {
 }
 
 mod shutdown;
+
+#[tokio::test]
+async fn deferred_qr_sign_in_does_not_wait_for_a_disconnected_worker() {
+    let mut app = mono_app();
+    let (worker, mut rx, _updates) = worker_channels(1);
+    app.open_deferred_sign_in(SignInIntent::QrLogin);
+    assert!(app.auth_pending());
+    let mut frame = FrameState::new();
+    frame.worker_closed = true;
+    frame.apply_updates(&mut app, &worker).await;
+    assert!(!app.auth_pending());
+    assert!(rx.try_recv().is_err());
+    assert!(
+        app.status
+            .as_ref()
+            .is_some_and(|s| s.is_error && s.message.contains("disconnected"))
+    );
+}
