@@ -37,15 +37,15 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
 
       - name: Rust cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           # Clippy and rustdoc leave check metadata, not the rlibs the test and E2E jobs
           # link against; a separate key keeps this job from claiming theirs first.
@@ -82,7 +82,7 @@ jobs:
         run: cargo doc --workspace --no-deps --locked
 
       - name: Check licenses and advisories (cargo-deny)
-        uses: EmbarkStudios/cargo-deny-action@v2
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
 
       - name: Install actionlint
         shell: bash
@@ -127,6 +127,64 @@ jobs:
           for workflow in .github/workflows/{release,npm-publish}.yml; do
             yq -e '.concurrency.queue == "max" and .concurrency.cancel-in-progress == false' "$workflow"
           done
+          python3 - <<'PY'
+          import json, pathlib, re, subprocess, sys
+          try:
+              import yaml
+          except ModuleNotFoundError:
+              yaml = None
+
+          sha_re = re.compile(r"^[0-9a-f]{40}$")
+          workflows_dir = pathlib.Path(".github/workflows")
+          workflow_files = sorted(
+              p for p in workflows_dir.iterdir()
+              if p.is_file() and p.suffix in {".yml", ".yaml"}
+          )
+          if not workflow_files:
+              sys.exit("No workflow files found in .github/workflows/")
+
+          errors = []
+          for path in workflow_files:
+              if yaml is not None:
+                  data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+              else:
+                  raw = subprocess.check_output(["yq", "-o=json", ".", str(path)], text=True)
+                  data = json.loads(raw) or {}
+              jobs = data.get("jobs") or {}
+              if not isinstance(jobs, dict):
+                  continue
+              for job_id, job in jobs.items():
+                  if not isinstance(job, dict):
+                      continue
+                  refs = []
+                  if "uses" in job:
+                      refs.append((f"jobs.{job_id}.uses", job["uses"]))
+                  for idx, step in enumerate(job.get("steps") or []):
+                      if isinstance(step, dict) and "uses" in step:
+                          label = step.get("name") or f"step[{idx}]"
+                          refs.append((f"jobs.{job_id}.steps[{idx}] ({label})", step["uses"]))
+                  for loc, ref in refs:
+                      if not isinstance(ref, str):
+                          errors.append(f"{path}: {loc}: non-string uses value: {ref!r}")
+                          continue
+                      ref = ref.strip()
+                      if ref.startswith("./") or ref.startswith("docker://"):
+                          continue
+                      if "@" not in ref:
+                          errors.append(f"{path}: {loc}: remote action missing @<40-hex-sha>: {ref}")
+                          continue
+                      action, target = ref.rsplit("@", 1)
+                      if not action or not sha_re.fullmatch(target):
+                          errors.append(
+                              f"{path}: {loc}: remote action must pin to a 40-char lowercase hex commit SHA: {ref}"
+                          )
+
+          if errors:
+              print("Unpinned GitHub Actions references detected:", file=sys.stderr)
+              for err in errors:
+                  print(f"  - {err}", file=sys.stderr)
+              sys.exit(1)
+          PY
           actionlint -color .github/workflows/ci.yml .github/workflows/release.yml .github/workflows/npm-publish.yml
 
   rust-test:
@@ -141,13 +199,13 @@ jobs:
           - windows-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Rust cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: "workspace"
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -205,15 +263,15 @@ jobs:
             cross_gcc: true
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: ${{ matrix.target }}
 
       - name: Rust cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: "cross-${{ matrix.target }}"
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -235,13 +293,13 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Rust cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           # The tests use other features of the dependencies than the programs, so their
           # cache would not fit.
@@ -249,7 +307,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Setup uv and Python 3.13
-        uses: astral-sh/setup-uv@v10.4.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.13"
           enable-cache: true
