@@ -401,3 +401,29 @@ fn event_bus_rejects_late_progress_and_state_changes_after_completed() {
         assert_eq!(bus.task_snapshots()[0], completed);
     }
 }
+
+#[test]
+fn committed_transition_after_clock_rollback_flushes_pending_progress() {
+    for to in [TransferState::Paused, TransferState::Canceled] {
+        let bus = EngineEventBus::new(16, Duration::from_secs(60));
+        let id = TransferId::new();
+        bus.emit_progress(sample_progress(id, 400), false);
+        bus.emit_progress(sample_progress(id, 500), false);
+        let mut rx = bus.subscribe();
+        bus.emit_committed_transition(id, TransferState::Running, to, None, 300);
+
+        let latest = &bus.task_snapshots()[0];
+        assert_eq!(
+            (latest.state, latest.updated_at_ms, latest.bytes_done),
+            (to, 500, 500)
+        );
+        assert!(
+            matches!(rx.try_recv(), Ok(EngineEvent::TransferProgress(s)) if s.bytes_done == 500)
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(EngineEvent::TaskStateChanged { to: state, at_ms: 500, .. }) if state == to
+        ));
+        assert!(rx.try_recv().is_err());
+    }
+}

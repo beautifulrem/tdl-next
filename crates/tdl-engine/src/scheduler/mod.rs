@@ -313,7 +313,9 @@ impl TransferKernel {
                 now_ms,
             )
             .await?;
-        self.emit_state_changed(task_id, from, to, reason, now_ms);
+        self.pool
+            .bus()
+            .emit_committed_transition(task_id, from, to, reason, now_ms);
         Ok(task)
     }
 
@@ -342,26 +344,11 @@ impl TransferKernel {
             )
             .await?;
         if matches!(outcome, TaskStateUpdateOutcome::Updated(_)) {
-            self.emit_state_changed(task_id, expected_from, to, reason, now_ms);
+            self.pool
+                .bus()
+                .emit_committed_transition(task_id, expected_from, to, reason, now_ms);
         }
         Ok(outcome)
-    }
-
-    fn emit_state_changed(
-        &self,
-        task_id: TransferId,
-        from: TransferState,
-        to: TransferState,
-        reason: Option<String>,
-        at_ms: i64,
-    ) {
-        self.pool.bus().emit(EngineEvent::TaskStateChanged {
-            task_id,
-            from: Some(from),
-            to,
-            reason,
-            at_ms,
-        });
     }
 
     /// Atomically claims `spec.task` into `TransferState::Running` inside a single SQLite

@@ -373,9 +373,34 @@ impl EngineEventBus {
         });
     }
 
+    /// Publish a transition after the SQLite write has succeeded.
+    pub(crate) fn emit_committed_transition(
+        &self,
+        task_id: TransferId,
+        from: TransferState,
+        to: TransferState,
+        reason: Option<String>,
+        at_ms: i64,
+    ) {
+        self.publish(
+            EngineEvent::TaskStateChanged {
+                task_id,
+                from: Some(from),
+                to,
+                reason,
+                at_ms,
+            },
+            true,
+        );
+    }
+
     /// Emits a non-progress event immediately (updating cached task state if applicable).
     pub fn emit(&self, event: EngineEvent) {
-        match &event {
+        self.publish(event, false);
+    }
+
+    fn publish(&self, mut event: EngineEvent, committed: bool) {
+        match &mut event {
             EngineEvent::TaskAdded {
                 task_id,
                 namespace,
@@ -408,6 +433,12 @@ impl EngineEventBus {
                 let mut cache = self.lock_tasks();
                 let mut pending = None;
                 if let Some(cached) = cache.entries.get_mut(task_id) {
+                    // Wall time can move backwards between sampling and commit.
+                    // Keep the event timestamp monotonic so a subscriber that
+                    // already saw the sample will still apply the durable state.
+                    if committed {
+                        *at_ms = (*at_ms).max(cached.snapshot.updated_at_ms);
+                    }
                     if is_stale_transfer_update(
                         cached.snapshot.updated_at_ms,
                         cached.snapshot.state,
