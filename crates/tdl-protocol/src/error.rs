@@ -142,7 +142,7 @@ impl ProtocolError {
             "PHONE_CODE_INVALID" | "PHONE_CODE_EXPIRED" | "PHONE_CODE_EMPTY" => Self::InvalidCode,
             "PASSWORD_HASH_INVALID" => Self::InvalidPassword { hint: None },
             "FILE_TOKEN_INVALID" | "REQUEST_TOKEN_INVALID" | "CDN_METHOD_INVALID" => {
-                Self::ProtocolViolation(format!("CDN token/method error: {}", err.name))
+                Self::ProtocolViolation(err.to_string())
             }
             "CHAT_FORWARDS_RESTRICTED" => Self::ForwardsRestricted,
             "DROP_AUTHOR_FORBIDDEN" => Self::DropAuthorForbidden,
@@ -473,6 +473,22 @@ mod tests {
             assert!(
                 !rendered.contains(name),
                 "raw RPC token {name} leaked into user-facing message: {rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn cdn_token_rpc_errors_preserve_rpc_format_in_protocol_violation() {
+        for name in [
+            "FILE_TOKEN_INVALID",
+            "REQUEST_TOKEN_INVALID",
+            "CDN_METHOD_INVALID",
+        ] {
+            let err = ProtocolError::from_rpc_error(&rpc(400, name));
+            assert_eq!(
+                err,
+                ProtocolError::ProtocolViolation(format!("rpc error 400: {name}")),
+                "{name} must preserve rpc error format"
             );
         }
     }

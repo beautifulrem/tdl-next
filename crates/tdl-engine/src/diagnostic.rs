@@ -619,6 +619,27 @@ mod tests {
     }
 
     #[test]
+    fn cdn_token_rpc_violations_report_telegram_rejection_without_proxy_hint() {
+        for reason in [
+            "FILE_TOKEN_INVALID",
+            "REQUEST_TOKEN_INVALID",
+            "CDN_METHOD_INVALID",
+        ] {
+            let raw = format!("rpc error 400: {reason}");
+            let err = EngineError::from(ProtocolError::ProtocolViolation(raw.clone()));
+            assert!(!err.is_connection_failure(), "{reason}");
+            let diag = err.diagnostic();
+            assert_eq!(
+                diag.summary,
+                format!("Telegram rejected the request ({reason})")
+            );
+            assert!(diag.verbose_detail(false).is_none());
+            assert!(diag.verbose_detail(true).is_some_and(|s| s.contains(&raw)));
+            assert!(!diag.compact().contains("proxy"), "{reason}");
+        }
+    }
+
+    #[test]
     fn invalid_plan_guidance_includes_the_upload_plan_flag() {
         let diag = EngineError::InvalidPlan("missing version").diagnostic();
         let hint = diag.hint.expect("recovery advice");
