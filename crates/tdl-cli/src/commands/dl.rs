@@ -8,11 +8,11 @@ use std::time::Duration;
 use schemars::JsonSchema;
 use serde::Serialize;
 use tdl_core::{AppConfig, format_binary_bytes};
-#[cfg(feature = "serve")]
-use tdl_engine::EngineHandle;
 use tdl_engine::{
     CancelToken, DownloadOptions, DownloadSummary, DownloadedItem, EngineError, TransferPlan,
 };
+#[cfg(feature = "serve")]
+use tdl_engine::{EngineHandle, ServeMediaEntry};
 #[cfg(feature = "serve")]
 use tdl_serve::{ServeConfig, ServeTimeouts, start_serve_session};
 
@@ -70,11 +70,108 @@ pub(super) struct DlSummaryJson {
 }
 
 #[cfg(feature = "serve")]
+const SERVE_HUMAN_ITEM_LIMIT: usize = 20;
+
+#[cfg(feature = "serve")]
+#[derive(Debug, Serialize)]
+struct ServeReadyItemJson {
+    dialog_id: i64,
+    message_id: i32,
+    url: String,
+    file_name: String,
+    mime_type: String,
+    total_size: u64,
+}
+
+#[cfg(feature = "serve")]
 #[derive(Debug, Serialize)]
 struct ServeReadyJson {
     url: String,
     token: String,
     allowlist_count: usize,
+    items: Vec<ServeReadyItemJson>,
+}
+
+#[cfg(feature = "serve")]
+fn serve_stream_url(base_url: &str, dialog_id: i64, message_id: i32) -> String {
+    let base = base_url.trim_end_matches('/');
+    format!("{base}/{dialog_id}/{message_id}")
+}
+
+#[cfg(feature = "serve")]
+fn build_serve_ready_json(
+    base_url: &str,
+    token: &str,
+    entries: &[&ServeMediaEntry],
+) -> ServeReadyJson {
+    let items = entries
+        .iter()
+        .map(|entry| ServeReadyItemJson {
+            dialog_id: entry.dialog_id,
+            message_id: entry.message_id,
+            url: serve_stream_url(base_url, entry.dialog_id, entry.message_id),
+            file_name: entry.file_name.clone(),
+            mime_type: entry.mime_type.clone(),
+            total_size: entry.total_size,
+        })
+        .collect();
+    ServeReadyJson {
+        url: base_url.to_string(),
+        token: token.to_string(),
+        allowlist_count: entries.len(),
+        items,
+    }
+}
+
+#[cfg(feature = "serve")]
+fn render_serve_ready_to<W: Write>(
+    base_url: &str,
+    token: &str,
+    entries: &[ServeMediaEntry],
+    output: OutputConfig,
+    stdout: &mut W,
+) -> Result<(), CliError> {
+    let mut sorted: Vec<&ServeMediaEntry> = entries.iter().collect();
+    sorted.sort_by_key(|e| (e.dialog_id, e.message_id));
+
+    if output.json || output.jsonl {
+        // One compact line in both modes, so scripts can read it before serving ends.
+        let ready = build_serve_ready_json(base_url, token, &sorted);
+        let line = serde_json::to_string(&ready)
+            .map_err(|e| CliError::General(format!("failed to serialize serve JSON: {e}")))?;
+        write_line(stdout, &line)?;
+    } else {
+        let base = base_url.trim_end_matches('/');
+        write_line(stdout, &format!("Serving on {base_url}"))?;
+        write_line(stdout, &format!("Authorization: Bearer {token}"))?;
+        for entry in sorted.iter().take(SERVE_HUMAN_ITEM_LIMIT) {
+            let stream_url = serve_stream_url(base_url, entry.dialog_id, entry.message_id);
+            let clean_name = tdl_core::text::sanitize_single_line(&entry.file_name);
+            let size = format_binary_bytes(entry.total_size);
+            if clean_name.is_empty() {
+                write_line(stdout, &format!("  {stream_url}  ({size})"))?;
+            } else {
+                write_line(stdout, &format!("  {stream_url}  {clean_name} ({size})"))?;
+            }
+        }
+        if sorted.len() > SERVE_HUMAN_ITEM_LIMIT {
+            let remaining = sorted.len() - SERVE_HUMAN_ITEM_LIMIT;
+            write_line(
+                stdout,
+                &format!("  ...and {remaining} more (see {base}/ for the full list)"),
+            )?;
+        }
+        if let Some(first) = sorted.first() {
+            let first_url = serve_stream_url(base_url, first.dialog_id, first.message_id);
+            write_line(
+                stdout,
+                &format!(
+                    "Example: mpv --http-header-fields=\"Authorization: Bearer {token}\" \"{first_url}\""
+                ),
+            )?;
+        }
+    }
+    Ok(())
 }
 
 pub(super) async fn run(
@@ -430,20 +527,14 @@ async fn serve_until_cancelled(
         }
         let base_url = handle.base_url();
         let token = handle.token().as_str().to_string();
-        if output.json || output.jsonl {
-            // One compact line in both modes, so scripts can read it before serving ends.
-            let ready = ServeReadyJson {
-                url: base_url,
-                token,
-                allowlist_count: handle.allowlist().list().len(),
-            };
-            let line = serde_json::to_string(&ready)
-                .map_err(|e| CliError::General(format!("failed to serialize serve JSON: {e}")))?;
-            write_stdout_line(&line)?;
-        } else {
-            write_stdout_line(&format!("Serving on {base_url}"))?;
-            write_stdout_line(&format!("Authorization: Bearer {token}"))?;
-        }
+        let entries = handle.allowlist().list();
+        render_serve_ready_to(
+            &base_url,
+            &token,
+            &entries,
+            output,
+            &mut io::stdout().lock(),
+        )?;
         cancel.cancelled().await;
         Ok(CliExit::Ok)
     }
@@ -619,5 +710,240 @@ mod tests {
         assert!(stderr.is_empty());
         let out_str = String::from_utf8(stdout).expect("utf8");
         assert_eq!(out_str.trim(), "Downloaded 1 file · 1.00 KB");
+    }
+
+    #[cfg(feature = "serve")]
+    fn sample_serve_entry(
+        dialog_id: i64,
+        message_id: i32,
+        file_name: &str,
+        mime_type: &str,
+        total_size: u64,
+    ) -> ServeMediaEntry {
+        ServeMediaEntry {
+            dialog_id,
+            message_id,
+            file_name: file_name.to_string(),
+            mime_type: mime_type.to_string(),
+            total_size,
+            mtime: Some(1_700_000_000),
+            media: tdl_core::MediaDescriptor {
+                file_name: Some(file_name.to_string()),
+                mime_type: Some(mime_type.to_string()),
+                size: Some(total_size),
+                location: tdl_protocol::FileLocation::Photo {
+                    dc_id: 1,
+                    id: message_id as i64,
+                    access_hash: 1,
+                    file_reference: vec![1],
+                    thumb_size: "x".to_string(),
+                },
+                origin: tdl_core::OriginRef::Unknown,
+            },
+        }
+    }
+
+    #[cfg(feature = "serve")]
+    #[test]
+    fn serve_human_output_prints_resolved_urls_sizes_and_mpv_hint() {
+        let entries = vec![
+            sample_serve_entry(2001, 20, "second.mp4", "video/mp4", 2 * 1024 * 1024),
+            sample_serve_entry(2001, 10, "first.mp4", "video/mp4", 1024),
+        ];
+        let mut stdout = Vec::new();
+        render_serve_ready_to(
+            "http://127.0.0.1:8080",
+            "secret-tok",
+            &entries,
+            OutputConfig::detect_with(false, false, true, false, false, |_| None),
+            &mut stdout,
+        )
+        .expect("render serve human");
+        let out = String::from_utf8(stdout).expect("utf8");
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(
+            lines,
+            vec![
+                "Serving on http://127.0.0.1:8080",
+                "Authorization: Bearer secret-tok",
+                "  http://127.0.0.1:8080/2001/10  first.mp4 (1.00 KB)",
+                "  http://127.0.0.1:8080/2001/20  second.mp4 (2.00 MB)",
+                "Example: mpv --http-header-fields=\"Authorization: Bearer secret-tok\" \"http://127.0.0.1:8080/2001/10\"",
+            ]
+        );
+        // Never embed the bearer token in any URL.
+        assert!(!out.contains("http://127.0.0.1:8080/2001/10?"));
+        assert!(!out.contains("secret-tok@"));
+        assert!(!out.contains("token=secret-tok"));
+    }
+
+    #[cfg(feature = "serve")]
+    #[test]
+    fn serve_human_output_omits_mpv_hint_when_empty() {
+        let mut stdout = Vec::new();
+        render_serve_ready_to(
+            "http://127.0.0.1:8080",
+            "secret-tok",
+            &[],
+            OutputConfig::detect_with(false, false, true, false, false, |_| None),
+            &mut stdout,
+        )
+        .expect("render empty serve human");
+        let out = String::from_utf8(stdout).expect("utf8");
+        assert_eq!(
+            out,
+            "Serving on http://127.0.0.1:8080\nAuthorization: Bearer secret-tok\n"
+        );
+    }
+
+    #[cfg(feature = "serve")]
+    #[test]
+    fn serve_human_output_sanitizes_untrusted_filenames() {
+        let entries = vec![sample_serve_entry(
+            2001,
+            42,
+            "evil\n\r\t\x1b[31m\u{202E}name.mp4\x07",
+            "video/mp4",
+            512,
+        )];
+        let mut stdout = Vec::new();
+        render_serve_ready_to(
+            "http://127.0.0.1:8080",
+            "tok",
+            &entries,
+            OutputConfig::detect_with(false, false, true, false, false, |_| None),
+            &mut stdout,
+        )
+        .expect("render sanitized serve human");
+        let out = String::from_utf8(stdout).expect("utf8");
+        assert!(!out.contains('\x1b'));
+        assert!(!out.contains('\x07'));
+        assert!(!out.contains('\r'));
+        assert!(!out.contains('\u{202E}'));
+        assert_eq!(out.lines().count(), 4);
+        assert!(
+            out.lines()
+                .nth(2)
+                .expect("item line")
+                .contains("http://127.0.0.1:8080/2001/42  evil   [31mname.mp4 (512 B)")
+        );
+    }
+
+    #[cfg(feature = "serve")]
+    #[test]
+    fn serve_human_output_caps_at_20_items_with_overflow_summary() {
+        let entries: Vec<ServeMediaEntry> = (1..=25)
+            .map(|i| sample_serve_entry(2001, i, &format!("clip_{i:02}.mp4"), "video/mp4", 1024))
+            .collect();
+
+        // Exactly 20 items: no overflow line.
+        let mut stdout_20 = Vec::new();
+        render_serve_ready_to(
+            "http://127.0.0.1:8080",
+            "tok",
+            &entries[..20],
+            OutputConfig::detect_with(false, false, true, false, false, |_| None),
+            &mut stdout_20,
+        )
+        .expect("render 20 items");
+        let out_20 = String::from_utf8(stdout_20).expect("utf8");
+        assert!(!out_20.contains("...and"));
+        assert_eq!(out_20.lines().count(), 2 + 20 + 1);
+
+        // 25 items: 20 item lines + overflow line referencing {base_url}/ + mpv hint.
+        let mut stdout_25 = Vec::new();
+        render_serve_ready_to(
+            "http://127.0.0.1:8080",
+            "tok",
+            &entries,
+            OutputConfig::detect_with(false, false, true, false, false, |_| None),
+            &mut stdout_25,
+        )
+        .expect("render 25 items");
+        let out_25 = String::from_utf8(stdout_25).expect("utf8");
+        let lines: Vec<&str> = out_25.lines().collect();
+        assert_eq!(lines.len(), 2 + 20 + 1 + 1);
+        assert!(lines[2].contains("/2001/1  clip_01.mp4"));
+        assert!(lines[21].contains("/2001/20  clip_20.mp4"));
+        assert!(!out_25.contains("/2001/21"));
+        assert_eq!(
+            lines[22],
+            "  ...and 5 more (see http://127.0.0.1:8080/ for the full list)"
+        );
+        assert_eq!(
+            lines[23],
+            "Example: mpv --http-header-fields=\"Authorization: Bearer tok\" \"http://127.0.0.1:8080/2001/1\""
+        );
+    }
+
+    #[cfg(feature = "serve")]
+    #[test]
+    fn serve_json_and_jsonl_emit_one_compact_line_with_sorted_items() {
+        let entries = vec![
+            sample_serve_entry(3002, 5, "b.mkv", "video/x-matroska", 2048),
+            sample_serve_entry(2001, 20, "a2.mp4", "video/mp4", 4096),
+            sample_serve_entry(2001, 10, "a1.mp4", "video/mp4", 1024),
+        ];
+
+        for (json, jsonl) in [(true, false), (false, true)] {
+            let mut stdout = Vec::new();
+            render_serve_ready_to(
+                "http://127.0.0.1:8080",
+                "tok-123",
+                &entries,
+                OutputConfig::detect_with(json, jsonl, true, false, false, |_| None),
+                &mut stdout,
+            )
+            .expect("render serve json");
+            let out = String::from_utf8(stdout).expect("utf8");
+            assert!(out.ends_with('\n'));
+            let lines: Vec<&str> = out.lines().collect();
+            assert_eq!(
+                lines.len(),
+                1,
+                "serve ready output must be one compact JSON line"
+            );
+
+            let parsed: serde_json::Value = serde_json::from_str(lines[0]).expect("valid json");
+            assert_eq!(parsed["url"], "http://127.0.0.1:8080");
+            assert_eq!(parsed["token"], "tok-123");
+            assert_eq!(parsed["allowlist_count"], 3);
+
+            let items = parsed["items"].as_array().expect("items array");
+            assert_eq!(items.len(), 3);
+            assert_eq!(
+                items[0],
+                serde_json::json!({
+                    "dialog_id": 2001,
+                    "message_id": 10,
+                    "url": "http://127.0.0.1:8080/2001/10",
+                    "file_name": "a1.mp4",
+                    "mime_type": "video/mp4",
+                    "total_size": 1024,
+                })
+            );
+            assert_eq!(
+                items[1],
+                serde_json::json!({
+                    "dialog_id": 2001,
+                    "message_id": 20,
+                    "url": "http://127.0.0.1:8080/2001/20",
+                    "file_name": "a2.mp4",
+                    "mime_type": "video/mp4",
+                    "total_size": 4096,
+                })
+            );
+            assert_eq!(
+                items[2],
+                serde_json::json!({
+                    "dialog_id": 3002,
+                    "message_id": 5,
+                    "url": "http://127.0.0.1:8080/3002/5",
+                    "file_name": "b.mkv",
+                    "mime_type": "video/x-matroska",
+                    "total_size": 2048,
+                })
+            );
+        }
     }
 }
