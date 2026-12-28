@@ -473,7 +473,8 @@ async fn cancel_clears_upload_metadata_and_restart_preserves_creation_time() {
             precondition: TaskClaimPrecondition::Any,
             part_header_crc32: None,
             metadata_update: None,
-            now_ms: 300,
+            // The wall clock moved back after the terminal transition at 280.
+            now_ms: 200,
         })
         .await
         .expect("restart claim");
@@ -492,6 +493,7 @@ async fn cancel_clears_upload_metadata_and_restart_preserves_creation_time() {
         restarted.created_at_ms, seed.created_at_ms,
         "restart claim must preserve original created_at_ms"
     );
+    assert_eq!(restarted.updated_at_ms, 281);
     assert_eq!(*restarted, fetched_after_restart);
 
     handle_b.shutdown().await.expect("shutdown B");

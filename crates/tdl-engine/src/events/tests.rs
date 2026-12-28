@@ -436,7 +436,13 @@ fn committed_restart_after_clock_rollback_keeps_the_event_timeline() {
     task.state = Running;
     let id = task.id;
     bus.emit_progress(sample_progress(id, 500), true);
-    bus.emit_committed_transition(id, Running, Completed, None, 300);
+    let commit_ms = bus.transition_time(id, 300);
+    assert_eq!(commit_ms, 500);
+    bus.emit_committed_transition(id, Running, Completed, None, commit_ms);
+    let mut final_sample = sample_progress(id, 1000);
+    final_sample.state = Completed;
+    bus.emit_progress(final_sample, true);
+    assert_eq!(bus.task_snapshots()[0].updated_at_ms, commit_ms);
     let mut rx = bus.subscribe();
     bus.begin_attempt(&task, Queued, 1000, None);
     assert!(matches!(rx.try_recv(), Ok(EngineEvent::TaskAdded { .. })));
@@ -453,4 +459,26 @@ fn committed_restart_after_clock_rollback_keeps_the_event_timeline() {
         matches!(rx.try_recv(), Ok(EngineEvent::TransferProgress(s)) if s.updated_at_ms >= started && s.bytes_done == 410)
     );
     assert!(bus.task_snapshots()[0].updated_at_ms >= started);
+}
+
+#[test]
+fn committed_payload_reset_survives_clock_rollback_without_promoting_late_samples() {
+    let bus = EngineEventBus::new(16, Duration::ZERO);
+    let id = TransferId::new();
+    bus.emit_progress(sample_progress(id, 500), true);
+    let mut rx = bus.subscribe();
+    bus.emit_progress(sample_progress(id, 100), false);
+    assert!(rx.try_recv().is_err());
+    let mut reset = sample_progress(id, 0);
+    reset.updated_at_ms = 300;
+    reset.total_bytes = 900;
+    bus.emit_payload_reset(reset);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(EngineEvent::TransferProgress(s)) if s.updated_at_ms == 500 && s.bytes_done == 0 && s.total_bytes == 900
+    ));
+    let mut next = sample_progress(id, 50);
+    next.total_bytes = 900;
+    bus.emit_progress(next, false);
+    assert_eq!(bus.task_snapshots()[0].bytes_done, 50);
 }

@@ -382,6 +382,15 @@ impl EngineEventBus {
         });
     }
 
+    /// Store the same timeline subscribers have already observed. A later
+    /// restart may happen after this task has fallen out of the bounded cache.
+    pub(crate) fn transition_time(&self, task_id: TransferId, now_ms: i64) -> i64 {
+        self.lock_tasks()
+            .entries
+            .get(&task_id)
+            .map_or(now_ms, |cached| now_ms.max(cached.snapshot.updated_at_ms))
+    }
+
     /// Publish a transition after the SQLite write has succeeded.
     pub(crate) fn emit_committed_transition(
         &self,
@@ -487,7 +496,16 @@ impl EngineEventBus {
 
     /// Records a progress snapshot in the state cache and broadcasts it if the coalescing
     /// interval has elapsed (or `force` is true, e.g., on completion).
-    pub(crate) fn emit_progress(&self, mut snapshot: TaskProgressSnapshot, force: bool) {
+    pub(crate) fn emit_progress(&self, snapshot: TaskProgressSnapshot, force: bool) {
+        self.publish_progress(snapshot, force, false);
+    }
+
+    /// Only a committed payload replacement may lower byte counts on a regressed clock.
+    pub(crate) fn emit_payload_reset(&self, snapshot: TaskProgressSnapshot) {
+        self.publish_progress(snapshot, true, true);
+    }
+
+    fn publish_progress(&self, mut snapshot: TaskProgressSnapshot, force: bool, reset: bool) {
         let task_id = snapshot.task_id;
         let finished = is_finished_task_state(snapshot.state);
         let idle = is_idle_task_state(snapshot.state);
@@ -499,9 +517,7 @@ impl EngineEventBus {
             && prior.state.is_active()
             && snapshot.updated_at_ms < prior.updated_at_ms
         {
-            // Progress from the current attempt can still be sampled on the
-            // earlier clock. Never promote a regressing sample to a newer time.
-            if snapshot.state != prior.state || snapshot.bytes_done < prior.bytes_done {
+            if snapshot.state != prior.state || (!reset && snapshot.bytes_done < prior.bytes_done) {
                 return;
             }
             snapshot.updated_at_ms = prior.updated_at_ms;
@@ -510,9 +526,10 @@ impl EngineEventBus {
             .map(|c| &c.snapshot)
             .filter(|s| is_idle_task_state(s.state));
         if let Some(prior) = previous_idle {
-            // The final sample may predate publication. Keep the commit time in that case.
+            // The final sample can be taken on either side of the commit.
+            // Its counters belong to the transition, even after a clock change.
             if prior.state == snapshot.state {
-                snapshot.updated_at_ms = snapshot.updated_at_ms.max(prior.updated_at_ms);
+                snapshot.updated_at_ms = prior.updated_at_ms;
             } else if is_stale_transfer_update(
                 prior.updated_at_ms,
                 prior.state,

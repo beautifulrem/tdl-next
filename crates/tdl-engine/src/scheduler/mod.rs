@@ -301,7 +301,10 @@ impl TransferKernel {
         rate_limit_until_ms: Option<i64>,
     ) -> Result<TransferTask, EngineError> {
         let last_error = last_error_for_transition(to, &reason);
-        let now_ms = tdl_core::now_unix_ms();
+        let now_ms = self
+            .pool
+            .bus()
+            .transition_time(task_id, tdl_core::now_unix_ms());
         let task = self
             .storage
             .update_task_state_via(
@@ -315,7 +318,7 @@ impl TransferKernel {
             .await?;
         self.pool
             .bus()
-            .emit_committed_transition(task_id, from, to, reason, now_ms);
+            .emit_committed_transition(task_id, from, to, reason, task.updated_at_ms);
         Ok(task)
     }
 
@@ -329,8 +332,23 @@ impl TransferKernel {
         to: TransferState,
         reason: Option<String>,
     ) -> Result<TaskStateUpdateOutcome, EngineError> {
+        self.persist_transition_with_claim_if(task_id, expected_from, to, reason, None)
+            .await
+    }
+
+    /// A dropped claim reply can leave a committed but unannounced attempt.
+    /// Publish that attempt and its stop only when the stop itself committed.
+    pub(crate) async fn persist_transition_with_claim_if(
+        &self,
+        task_id: TransferId,
+        expected_from: TransferState,
+        to: TransferState,
+        reason: Option<String>,
+        unannounced: Option<(TransferTask, TransferState)>,
+    ) -> Result<TaskStateUpdateOutcome, EngineError> {
         let last_error = last_error_for_transition(to, &reason);
-        let now_ms = tdl_core::now_unix_ms();
+        let bus = self.pool.bus();
+        let now_ms = bus.transition_time(task_id, tdl_core::now_unix_ms());
         let outcome = self
             .storage
             .update_task_state_if(
@@ -343,10 +361,22 @@ impl TransferKernel {
                 now_ms,
             )
             .await?;
-        if matches!(outcome, TaskStateUpdateOutcome::Updated(_)) {
-            self.pool
-                .bus()
-                .emit_committed_transition(task_id, expected_from, to, reason, now_ms);
+        if let TaskStateUpdateOutcome::Updated(updated) = &outcome {
+            if let Some((task, previous)) = unannounced {
+                bus.begin_attempt(
+                    &task,
+                    previous,
+                    task.bitmap.total_size(),
+                    task.destination.clone(),
+                );
+            }
+            bus.emit_committed_transition(
+                task_id,
+                expected_from,
+                to,
+                reason,
+                updated.updated_at_ms,
+            );
         }
         Ok(outcome)
     }

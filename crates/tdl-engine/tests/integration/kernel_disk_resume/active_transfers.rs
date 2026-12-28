@@ -202,15 +202,20 @@ async fn active_transfer_blocks_only_its_own_namespace_logout() {
 
 #[tokio::test]
 async fn dropping_before_the_claim_reply_retires_the_committed_task() {
-    interrupted_claim(false).await;
+    interrupted_claim(false, false).await;
 }
 
 #[tokio::test]
 async fn interrupted_restart_receipt_replaces_the_cached_terminal_attempt() {
-    interrupted_claim(true).await;
+    interrupted_claim(true, false).await;
 }
 
-async fn interrupted_claim(restart: bool) {
+#[tokio::test]
+async fn failed_stop_of_an_unacknowledged_claim_never_publishes_a_phantom_runner() {
+    interrupted_claim(true, true).await;
+}
+
+async fn interrupted_claim(restart: bool, fail_stop: bool) {
     let cluster = MockTelegramCluster::start().await;
     let loc = cluster.seed_file(5202, vec![42; 4096]).await;
     let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
@@ -262,11 +267,53 @@ async fn interrupted_claim(restart: bool) {
     })
     .await
     .expect("claim commit");
+    if fail_stop {
+        barrier
+            .execute_batch(
+                "CREATE TRIGGER reject_stop BEFORE UPDATE OF state ON tasks
+               BEGIN SELECT RAISE(ABORT, 'stop unavailable'); END;",
+            )
+            .expect("reject stop writes");
+    }
     drop(barrier);
     while let Ok(ev) = events.try_recv() {
         assert!(!matches!(ev, EngineEvent::TaskAdded { task_id, .. } if task_id == id));
     }
     drop(running);
+    if fail_stop {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match events.recv().await.expect("cleanup event") {
+                    EngineEvent::Error {
+                        task_id: Some(t),
+                        message,
+                        ..
+                    } if t == id => {
+                        assert!(message.contains("stop unavailable"), "{message}");
+                        break;
+                    }
+                    EngineEvent::TaskAdded { task_id, .. }
+                    | EngineEvent::TaskStateChanged {
+                        task_id,
+                        to: TransferState::Running,
+                        ..
+                    } => {
+                        assert_ne!(task_id, id, "no worker owns an unacknowledged claim");
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("cleanup failure");
+        assert_eq!(
+            engine.snapshot().await.tasks[0].state,
+            TransferState::Completed
+        );
+        engine.shutdown().await.expect("shutdown");
+        backend.shutdown().await;
+        return;
+    }
     engine
         .cancel_task(id)
         .await

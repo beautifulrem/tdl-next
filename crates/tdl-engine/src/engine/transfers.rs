@@ -581,6 +581,7 @@ impl EngineHandle {
         pause_on_cancel: bool,
         held_keys: &[DestCollisionKey],
     ) -> Result<ClaimPhase, EngineError> {
+        let mut unannounced = None;
         let from = match phase {
             ClaimPhase::Settled(TransferState::Canceled) => {
                 if let Some(task) = self.inner.storage.get_task(task_id).await? {
@@ -600,17 +601,11 @@ impl EngineHandle {
                 if !task.state.is_active() {
                     return Ok(phase);
                 }
+                let from = task.state;
                 if let ClaimPhase::Unannounced(previous) = phase {
-                    // The claim committed but the caller never consumed the
-                    // reply. Publish it before the stop, while we still own the row.
-                    self.bus().begin_attempt(
-                        &task,
-                        previous,
-                        task.bitmap.total_size(),
-                        task.destination.clone(),
-                    );
+                    unannounced = Some((task, previous));
                 }
-                task.state
+                from
             }
             _ => return Ok(phase),
         };
@@ -618,7 +613,13 @@ impl EngineHandle {
         let outcome = self
             .inner
             .kernel
-            .persist_transition_if(task_id, from, target, Some(reason.into()))
+            .persist_transition_with_claim_if(
+                task_id,
+                from,
+                target,
+                Some(reason.into()),
+                unannounced,
+            )
             .await?;
         let TaskStateUpdateOutcome::Updated(updated) = outcome else {
             return Ok(phase);
