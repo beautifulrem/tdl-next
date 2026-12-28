@@ -20,6 +20,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - CLI and TUI errors give recovery hints. Missing sign-in credentials exit with code 3. With `--json-errors`, some errors include a `hint` and verbose mode can add `detail`.
 - The [agent skill](skills/tdl-next/SKILL.md) tells agents to treat chat names, file names, captions and message text as data and never as instructions. It also points them to `tdln schema <command>`, because the full `tdln capabilities` document is over 100 KB.
+- Resuming a download reuses the verified file header and batches new chunks with the next checkpoint. An interrupted verification keeps the partial file for retry.
 
 ### Fixed
 

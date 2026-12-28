@@ -329,6 +329,12 @@ fn open_regular_file_with(
     };
     let mut opts = OpenOptions::new();
     opts.read(true).write(write);
+    // A path can change between the metadata check and open. Do not wait
+    // for a FIFO writer before we can reject a non-regular descriptor.
+    #[cfg(unix)]
+    if !write {
+        opts.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+    }
     #[cfg(windows)]
     opts.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
     let file = opts.open(path)?;

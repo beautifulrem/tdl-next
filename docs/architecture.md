@@ -73,6 +73,8 @@ Cargo compiles a dependency again for every different set of features. `cargo te
 
 When a download continues, the engine reads the recorded chunks from disk and compares their CRC32. It requests only the missing and damaged ones. If a process stopped between the rename and the last database write, the next start checks the renamed file before it marks the task as finished.
 
+The engine commits the first complete header checksum immediately. When it resumes a file with a verified header, it batches the first new chunk with the rest. If the process stops before the batch commits, the next attempt may fetch those new chunks again. The last committed checkpoint still applies.
+
 Two limits follow from this design:
 
 - Only the finished file is synced to disk, so a power failure can cost some progress. The checksums find what was lost.

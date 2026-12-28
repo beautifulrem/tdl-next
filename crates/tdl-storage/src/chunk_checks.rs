@@ -150,11 +150,9 @@ impl StorageHandle {
         bitmap: ChunkBitmap,
         expected_crc: Option<u32>,
     ) -> Result<Option<(ChunkBitmap, std::fs::Metadata)>, ResumePartError> {
-        let checks = self
-            .inner
-            .read_pool
-            .query(move |conn| load(conn, id))
-            .await?;
+        let checks = self.inner.read_pool.query(move |conn| load(conn, id)).await;
+        // An absent or definitively mismatched part cannot reuse any old checks.
+        // Defer a load error until we know whether those records are relevant.
         // Do not tie up a SQLite reader while inspecting and scanning the staging file.
         tokio::task::spawn_blocking(move || {
             let meta = match symlink_metadata_stable(&path) {
@@ -183,12 +181,26 @@ impl StorageHandle {
                 None
             };
 
-            if !needs_header_check && checks.is_empty() {
+            if !needs_header_check && checks.as_ref().is_ok_and(Vec::is_empty) {
                 return Ok(Some((bitmap, meta)));
             }
 
             let (mut file, fd_meta) = open_checked_part(&path, &meta, last.end, total_size)?;
 
+            let checks = match checks {
+                Ok(checks) => checks,
+                Err(err) => {
+                    // A complete, mismatched header also rules out reuse. Never
+                    // accept a valid header as a substitute for the missing checks.
+                    if expected_header_crc.is_some()
+                        && scan_download_chunks(&mut file, bitmap, Vec::new(), expected_header_crc)?
+                            .is_none()
+                    {
+                        return Ok(None);
+                    }
+                    return Err(err.into());
+                }
+            };
             scan_download_chunks(&mut file, bitmap, checks, expected_header_crc)
                 .map(|checked| checked.map(|bitmap| (bitmap, fd_meta)))
                 .map_err(ResumePartError::Io)
@@ -306,6 +318,49 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
+    #[tokio::test]
+    async fn obsolete_chunk_records_only_block_reuse_of_a_viable_part() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = StorageHandle::open_in_dir(dir.path()).await.expect("open");
+        let id = TransferId::new();
+        let key = format!("download_crc:{id}:0000000000000000");
+        store
+            .save_app_metadata(&key, "{}", 1)
+            .await
+            .expect("seed incomplete record");
+        let path = dir.path().join("idle.part");
+        let mut bitmap = ChunkBitmap::new(16384);
+        bitmap.mark_range_done(0, 8192);
+        let crc = compute_part_header_crc32(&[0x5a; 4096]);
+        let verify =
+            || store.validate_and_verify_download_part(id, path.clone(), bitmap.clone(), Some(crc));
+
+        assert!(verify().await.expect("missing partial").is_none());
+        for (len, byte) in [(4096, 0x5a), (16385, 0x5a), (8192, 0x33)] {
+            std::fs::write(&path, vec![byte; len]).expect("mismatched partial");
+            assert!(verify().await.expect("confirmed mismatch").is_none());
+        }
+
+        std::fs::write(&path, [0x5a; 8192]).expect("viable partial");
+        assert!(matches!(
+            verify().await,
+            Err(ResumePartError::Storage(StorageError::DatabaseCorrupted(_)))
+        ));
+        let mut sparse = ChunkBitmap::new(16384);
+        sparse.mark_range_done(4096, 4096);
+        assert!(matches!(
+            store
+                .validate_and_verify_download_part(id, path.clone(), sparse, None)
+                .await,
+            Err(ResumePartError::Storage(StorageError::DatabaseCorrupted(_)))
+        ));
+        assert_eq!(
+            std::fs::read(path).expect("preserved partial"),
+            [0x5a; 8192]
+        );
+        store.shutdown().await.expect("shutdown");
+    }
+
     #[test]
     fn short_read_of_first_chunk_does_not_authorize_replacement() {
         let data = vec![0x5a; 8192];
@@ -336,6 +391,18 @@ mod tests {
             Some(!expected),
         );
         assert!(result.expect("complete read").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checked_part_opens_in_nonblocking_mode_before_descriptor_validation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("download.part");
+        std::fs::write(&path, [0x5a; 4096]).expect("seed");
+        let meta = symlink_metadata_stable(&path).expect("initial lookup");
+        let (file, _) = open_checked_part(&path, &meta, 4096, 8192).expect("open regular file");
+        let flags = rustix::fs::fcntl_getfl(&file).expect("open flags");
+        assert!(flags.contains(rustix::fs::OFlags::NONBLOCK));
     }
 
     #[test]
