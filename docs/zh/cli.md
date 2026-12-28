@@ -442,7 +442,7 @@ tdln extension list
 tdln extension remove <NAME>... [--dry-run]
 ```
 
-Go 版 `tdl` 的扩展不能在 `tdln` 中运行，因为它们是未签名的程序，而且会得到你的会话。这两个命令用来列出和删除 `~/.tdl-next/extensions` 中的残留内容。`install` 和 `upgrade` 总是以退出码 `1` 失败。见[从 Go 版 `tdl` 迁移](migration.md)。
+Go 版 `tdl` 的扩展不能在 `tdln` 中运行，因为它们是未签名的程序，而且会得到你的会话。这两个命令用来列出和删除 `~/.tdl-next/extensions` 中的残留内容。即使加上 `--dry-run`，`install` 和 `upgrade` 也会返回退出码 `1`。`remove` 预览成功时返回 `0`，文件保持不变。见[从 Go 版 `tdl` 迁移](migration.md)。
 
 ## tdln version
 

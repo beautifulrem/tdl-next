@@ -440,7 +440,7 @@ tdln extension list
 tdln extension remove <NAME>... [--dry-run]
 ```
 
-Go `tdl` extensions do not run in `tdln`, because they are unsigned programs that would receive your session. These commands list and delete what is left in `~/.tdl-next/extensions`. `install` and `upgrade` always fail with exit code `1`. See [Migrating from Go `tdl`](migration.md).
+Go `tdl` extensions do not run in `tdln`, because they are unsigned programs that would receive your session. These commands list and delete what is left in `~/.tdl-next/extensions`. `install` and `upgrade` return exit code `1` even with `--dry-run`. A successful preview of `remove` returns `0` and leaves the files in place. See [Migrating from Go `tdl`](migration.md).
 
 ## tdln version
 

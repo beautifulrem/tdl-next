@@ -152,22 +152,35 @@ fn extension_subcommands_honor_json_and_jsonl_output_contracts() {
     std::fs::create_dir_all(tmp.path().join("extensions/tdl-foo"))
         .expect("create legacy extension");
 
-    for (args, expected_code, expected_action) in [
+    for (args, expected_code, expected_action, expect_blocked) in [
         (
             vec!["ext", "install", "--dry-run", "owner/repo", "--json"],
-            0,
+            1,
             "install",
+            true,
         ),
-        (vec!["ext", "install", "owner/repo", "--json"], 1, "install"),
-        (vec!["ext", "upgrade", "--dry-run", "--jsonl"], 0, "upgrade"),
+        (
+            vec!["ext", "install", "owner/repo", "--json"],
+            1,
+            "install",
+            true,
+        ),
+        (
+            vec!["ext", "upgrade", "--dry-run", "--jsonl"],
+            1,
+            "upgrade",
+            true,
+        ),
         (
             vec!["ext", "remove", "--dry-run", "foo", "--jsonl"],
             0,
             "remove",
+            false,
         ),
     ] {
         let out = tdln_with_data(tmp.path(), tmp.path())
             .args(&args)
+            .arg("--json-errors")
             .output()
             .expect("run ext json");
         assert_eq!(
@@ -180,6 +193,50 @@ fn extension_subcommands_honor_json_and_jsonl_output_contracts() {
             serde_json::from_slice(&out.stdout).expect("valid JSON stdout for ext command");
         assert_eq!(parsed["action"], expected_action);
         assert_eq!(parsed["deprecated"], true);
+        assert_eq!(parsed["dry_run"], args.contains(&"--dry-run"));
+        if expect_blocked {
+            assert_eq!(parsed["blocked"], true);
+            assert_eq!(parsed["execution_blocked"], true);
+            let error: serde_json::Value =
+                serde_json::from_slice(&out.stderr).expect("one structured error");
+            assert_eq!(error["code"], "blocked");
+            assert_eq!(error["exit_code"], 1);
+        } else {
+            assert!(out.stderr.is_empty());
+            assert_eq!(parsed["removed"], false);
+        }
+    }
+
+    for (args, expected_snippet) in [
+        (
+            vec!["ext", "install", "--dry-run", "owner/repo"],
+            "[dry-run] Extension install is blocked/deprecated",
+        ),
+        (
+            vec!["ext", "upgrade", "--dry-run"],
+            "[dry-run] Extension upgrade is blocked/deprecated",
+        ),
+    ] {
+        let out = tdln_with_data(tmp.path(), tmp.path())
+            .args(&args)
+            .output()
+            .expect("run ext plain-text dry-run");
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "expected exit 1 for {args:?}: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains(expected_snippet),
+            "expected preview notice in stdout for {args:?}, got: {stdout:?}"
+        );
+        assert!(
+            out.stderr.is_empty(),
+            "expected empty stderr for plain-text dry-run {args:?}, got: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }
 
