@@ -188,13 +188,18 @@ async fn profiles_do_not_reuse_credentials_from_another_store_or_owner() {
         .expect("session");
     assert_eq!(valid.user_id, Some(202));
     assert_eq!(
-        db.list_session_profiles(&second).await.expect("list")[0].user_id,
+        db.list_session_profiles_with_warnings(&second)
+            .await
+            .expect("list")
+            .0[0]
+            .user_id,
         Some(202)
     );
     assert!(
-        db.list_session_profiles(&first)
+        db.list_session_profiles_with_warnings(&first)
             .await
             .expect("other store")
+            .0
             .is_empty()
     );
     let revision = db.session_revision(&ns).await.expect("revision");
@@ -205,7 +210,11 @@ async fn profiles_do_not_reuse_credentials_from_another_store_or_owner() {
         assert!(BackupManager::export_bundle(&db, &first).await.is_err());
     }
     second.store_account(&creds(101)).expect("stale account");
-    assert!(db.list_session_profiles(&second).await.is_err());
+    assert!(
+        db.list_session_profiles_with_warnings(&second)
+            .await
+            .is_err()
+    );
     assert!(db.load_session_rehydrated(&second, &ns).await.is_err());
     assert!(BackupManager::export_bundle(&db, &second).await.is_err());
     record.secret_ref = None;
@@ -225,9 +234,10 @@ async fn profiles_do_not_reuse_credentials_from_another_store_or_owner() {
     assert_eq!(entry.user_id, Some(202));
     assert!(entry.dc_auth_keys_b64.is_empty());
     assert!(
-        db.list_session_profiles(&second)
+        db.list_session_profiles_with_warnings(&second)
             .await
             .expect("profiles")
+            .0
             .is_empty()
     );
     db.shutdown().await.expect("shutdown");

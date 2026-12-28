@@ -250,23 +250,24 @@ async fn switching_owners_and_restoring_without_an_owner_clear_uploads() {
     let src_dir = tempdir().expect("src_dir");
     let (src_storage, src_secrets) = open_stores(src_dir.path()).await;
     src_storage
-        .upsert_peers(
-            &account.task.namespace,
-            vec![CachedPeerRecord {
-                kind: PeerIdKind::User,
-                id: 55,
-                access_hash: Some(1),
-                bot: None,
-                is_self: None,
-                username: None,
-                title: None,
-                phone: None,
-                contacts_hash: None,
-            }],
+        .upsert_namespace_profile(tdl_storage::NamespaceRecord::new(
+            account.task.namespace.clone(),
+            "builtin",
+            None,
+            2,
             1002,
-        )
+        ))
         .await
         .expect("seed secretless ns");
+    rusqlite::Connection::open(src_storage.db_path())
+        .expect("open src db")
+        .execute(
+            "INSERT INTO peer_cache (
+                 namespace, peer_kind, peer_id, access_hash, updated_at_ms
+             ) VALUES (?1, 'user', 55, 1, 1002);",
+            rusqlite::params![account.task.namespace.as_str()],
+        )
+        .expect("seed secretless peer");
     let bundle = BackupManager::export_bundle(&src_storage, &src_secrets)
         .await
         .expect("export secretless");
@@ -334,7 +335,7 @@ async fn anonymous_refresh_keeps_the_owner_only_with_continuous_keys() {
     let ns = &account.task.namespace;
     account
         .db
-        .upsert_peers(ns, vec![cached_peer(4004)], 1018)
+        .upsert_peers_for_account(ns, 4004, vec![cached_peer(4004)], 1018)
         .await
         .expect("seed peer");
     account.save(None, &snapshot(0x77)).await;
