@@ -417,18 +417,6 @@ impl StorageHandle {
         .await
     }
 
-    /// Lists profiles with a readable home DC key in their bound store.
-    pub async fn list_session_profiles(
-        &self,
-        secrets: &SecretStore,
-    ) -> Result<Vec<NamespaceRecord>, StorageError> {
-        let (profiles, warnings) = self.list_session_profiles_with_warnings(secrets).await?;
-        for warning in warnings {
-            tracing::warn!("{warning}");
-        }
-        Ok(profiles)
-    }
-
     /// Lists readable profiles and reports unavailable stores without exposing credentials.
     pub async fn list_session_profiles_with_warnings(
         &self,

@@ -267,7 +267,7 @@ pub(crate) fn peer_kind_from_str(s: &str) -> Result<PeerIdKind, StorageError> {
     }
 }
 
-/// Optimistic concurrency precondition checked inside [`crate::StorageHandle::claim_task_running`].
+/// Optimistic concurrency precondition checked inside [`crate::StorageHandle::claim_task_running_with_receipt`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TaskClaimPrecondition {
     /// Do not require a specific prior row snapshot (used on restart).
@@ -312,7 +312,7 @@ pub struct TaskClaimSpec {
     pub now_ms: i64,
 }
 
-/// Outcome of an atomic [`crate::StorageHandle::claim_task_running`] attempt.
+/// Outcome of an atomic [`crate::StorageHandle::claim_task_running_with_receipt`] attempt.
 #[derive(Debug, Clone)]
 pub enum TaskClaimOutcome {
     /// Task was atomically inserted/updated and transitioned into [`TransferState::Running`].
