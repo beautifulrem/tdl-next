@@ -427,3 +427,30 @@ fn committed_transition_after_clock_rollback_flushes_pending_progress() {
         assert!(rx.try_recv().is_err());
     }
 }
+
+#[test]
+fn committed_restart_after_clock_rollback_keeps_the_event_timeline() {
+    use TransferState::{Completed, Queued, Running};
+    let bus = EngineEventBus::new(16, Duration::ZERO);
+    let mut task = TransferTask::new(Namespace::default(), TransferKind::Download, 1000, 400);
+    task.state = Running;
+    let id = task.id;
+    bus.emit_progress(sample_progress(id, 500), true);
+    bus.emit_committed_transition(id, Running, Completed, None, 300);
+    let mut rx = bus.subscribe();
+    bus.begin_attempt(&task, Queued, 1000, None);
+    assert!(matches!(rx.try_recv(), Ok(EngineEvent::TaskAdded { .. })));
+    let started = bus.task_snapshots()[0].updated_at_ms;
+    assert!(started > 500, "a resync must distinguish this attempt");
+    assert!(
+        matches!(rx.try_recv(), Ok(EngineEvent::TaskStateChanged { to: Running, at_ms, .. }) if at_ms == started)
+    );
+    assert!(
+        matches!(rx.try_recv(), Ok(EngineEvent::TransferProgress(s)) if s.updated_at_ms == started && s.bytes_done == 0)
+    );
+    bus.emit_progress(sample_progress(id, 410), true);
+    assert!(
+        matches!(rx.try_recv(), Ok(EngineEvent::TransferProgress(s)) if s.updated_at_ms >= started && s.bytes_done == 410)
+    );
+    assert!(bus.task_snapshots()[0].updated_at_ms >= started);
+}

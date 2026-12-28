@@ -204,21 +204,24 @@ impl Drop for ActiveTaskGuard<'_> {
             let paths = self.paths_guard.take();
             let transfer_lock = self.transfer_lock.take();
             runtime.spawn(async move {
-                if let Some(receipt) = pending
-                    && receipt.await.is_err()
-                {
-                    // We did not claim this row. An active row can belong to another process.
-                    drop(paths);
-                    drop(transfer_lock);
-                    drop(guard);
-                    return;
-                }
+                let phase = if let Some(claim) = pending {
+                    if claim.receipt.await.is_err() {
+                        // We did not claim this row. An active row can belong to another process.
+                        drop(paths);
+                        drop(transfer_lock);
+                        drop(guard);
+                        return;
+                    }
+                    ClaimPhase::Unannounced(claim.previous_state)
+                } else {
+                    ClaimPhase::Active
+                };
                 let forced = ctrl.requested_control.load(Ordering::Acquire) == CTRL_CANCEL;
                 let keys = paths.as_ref().map_or(&[][..], |g| g.keys.as_slice());
                 if let Err(err) = engine
                     .finalize_canceled_task(
                         task_id,
-                        ClaimPhase::Active,
+                        phase,
                         forced,
                         true,
                         ctrl.effective_pause_on_cancel(pause_on_drop),
@@ -590,12 +593,22 @@ impl EngineHandle {
             {
                 state
             }
-            ClaimPhase::Active if forced || is_canceled_err => {
+            ClaimPhase::Active | ClaimPhase::Unannounced(_) if forced || is_canceled_err => {
                 let Some(task) = self.inner.storage.get_task(task_id).await? else {
                     return Ok(phase);
                 };
                 if !task.state.is_active() {
                     return Ok(phase);
+                }
+                if let ClaimPhase::Unannounced(previous) = phase {
+                    // The claim committed but the caller never consumed the
+                    // reply. Publish it before the stop, while we still own the row.
+                    self.bus().begin_attempt(
+                        &task,
+                        previous,
+                        task.bitmap.total_size(),
+                        task.destination.clone(),
+                    );
                 }
                 task.state
             }

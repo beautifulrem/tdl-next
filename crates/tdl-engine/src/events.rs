@@ -331,6 +331,15 @@ impl EngineEventBus {
         snapshot.state = TransferState::Running;
         snapshot.bytes_done = task.bitmap.completed_bytes();
         let mut cache = self.lock_tasks();
+        if let Some(prior) = cache.entries.get(&task.id) {
+            // A full resync must be able to distinguish the successor even
+            // when wall time regressed or both attempts share a millisecond.
+            let floor = prior
+                .snapshot
+                .updated_at_ms
+                .saturating_add(i64::from(prior.snapshot.state.is_terminal()));
+            snapshot.updated_at_ms = snapshot.updated_at_ms.max(floor);
+        }
         let previous = cache.entries.insert(
             task.id,
             CachedTask {
@@ -354,7 +363,7 @@ impl EngineEventBus {
             from: Some(previous_state),
             to: TransferState::Running,
             reason: None,
-            at_ms: task.updated_at_ms,
+            at_ms: snapshot.updated_at_ms,
         });
         // A fresh subscriber has only seen TaskAdded's zero counters. Publish
         // verified bytes before opening the writer, even if the previous
@@ -486,6 +495,17 @@ impl EngineEventBus {
         let mut cache = self.lock_tasks();
         let previous = cache.entries.get(&task_id);
         let prev_sent = previous.and_then(|c| c.last_sent);
+        if let Some(prior) = previous.map(|c| &c.snapshot)
+            && prior.state.is_active()
+            && snapshot.updated_at_ms < prior.updated_at_ms
+        {
+            // Progress from the current attempt can still be sampled on the
+            // earlier clock. Never promote a regressing sample to a newer time.
+            if snapshot.state != prior.state || snapshot.bytes_done < prior.bytes_done {
+                return;
+            }
+            snapshot.updated_at_ms = prior.updated_at_ms;
+        }
         let previous_idle = previous
             .map(|c| &c.snapshot)
             .filter(|s| is_idle_task_state(s.state));

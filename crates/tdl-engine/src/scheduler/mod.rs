@@ -365,7 +365,13 @@ impl TransferKernel {
         let id = spec.task.id;
         let kind = spec.task.kind;
         let namespace = spec.task.namespace.clone();
-        let receipt = claim_tracker.begin_claim();
+        // The precondition pins the prior state of a successful resume. New
+        // and restarted transfers both claim from Queued.
+        let previous_state = match spec.precondition {
+            TaskClaimPrecondition::Matches { state, .. } => state,
+            TaskClaimPrecondition::Any | TaskClaimPrecondition::Absent => TransferState::Queued,
+        };
+        let receipt = claim_tracker.begin_claim(previous_state);
         let outcome = self
             .storage
             .claim_task_running_with_receipt(spec, Some(receipt))

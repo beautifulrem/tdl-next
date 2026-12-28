@@ -652,3 +652,40 @@ fn a_restart_observed_live_or_during_resync_accepts_the_next_progress() {
         assert_eq!(app.transfers.live_snapshots[&id].bytes_done, 1024);
     }
 }
+
+#[test]
+fn a_missed_restart_already_paused_can_resume_after_resync() {
+    for live in [false, true] {
+        let mut app = mono_app();
+        let mut task = TransferTask::new(Namespace::default(), TransferKind::Download, 4096, 100);
+        let id = task.id;
+        task.state = TransferState::Completed;
+        app.transfers
+            .apply_tasks_loaded_at(vec![task], Instant::now());
+        if live {
+            let mut old = paused_progress(id, 100);
+            old.state = TransferState::Completed;
+            app.transfers.live_snapshots.insert(id, old);
+        }
+        app.apply_worker_update(snapshot(paused_progress(id, 200)));
+        assert_eq!(
+            app.transfers.persisted_tasks[&id].state,
+            TransferState::Paused
+        );
+        app.apply_engine_event(EngineEvent::TaskStateChanged {
+            task_id: id,
+            from: Some(TransferState::Paused),
+            to: TransferState::Running,
+            reason: None,
+            at_ms: 201,
+        });
+        assert_eq!(
+            app.transfers.persisted_tasks[&id].state,
+            TransferState::Running
+        );
+        assert_eq!(
+            app.transfers.live_snapshots[&id].state,
+            TransferState::Running
+        );
+    }
+}

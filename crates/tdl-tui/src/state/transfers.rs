@@ -71,7 +71,14 @@ impl TuiApp {
             ) {
                 continue;
             }
+            let restarted = !t.state.is_terminal()
+                && self
+                    .transfers
+                    .persisted_tasks
+                    .get(&t.task_id)
+                    .is_some_and(|row| row.state.is_terminal());
             if !t.state.is_active()
+                && !restarted
                 && !self.transfers.live_snapshots.contains_key(&t.task_id)
                 && self
                     .transfers
@@ -83,10 +90,7 @@ impl TuiApp {
             }
             // The next incremental update is checked against both views.
             // A full resync may have observed a restart missed by the store poll.
-            if let Some(row) = self.transfers.persisted_tasks.get_mut(&t.task_id)
-                && row.state.is_terminal()
-                && t.state.is_active()
-            {
+            if restarted && let Some(row) = self.transfers.persisted_tasks.get_mut(&t.task_id) {
                 row.state = t.state;
                 row.updated_at_ms = t.updated_at_ms;
             }
