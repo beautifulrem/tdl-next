@@ -1,7 +1,7 @@
 use std::ffi::OsString;
 use std::fmt;
 
-use clap::{Args, Parser, Subcommand, ValueHint};
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueHint};
 
 mod admin_args;
 mod args;
@@ -28,6 +28,27 @@ pub struct Cli {
 
     #[command(subcommand)]
     pub command: Commands,
+}
+
+impl Cli {
+    /// Builds the `clap::Command` with propagated globals hidden on `mcp`, since `tdln mcp`
+    /// reads `TDLN_*` environment variables and rejects global CLI flags at runtime.
+    pub fn build_command() -> clap::Command {
+        let cmd = Self::command();
+        #[cfg(feature = "mcp")]
+        let cmd = {
+            let hidden_globals: Vec<_> = cmd
+                .get_arguments()
+                .filter(|arg| arg.is_global_set())
+                .cloned()
+                .map(|arg| arg.hide(true))
+                .collect();
+            cmd.mut_subcommand("mcp", |sub| {
+                hidden_globals.into_iter().fold(sub, clap::Command::arg)
+            })
+        };
+        cmd
+    }
 }
 
 /// Parses a video quality such as `720p` or `720`.
@@ -292,6 +313,9 @@ pub enum Commands {
 
     /// Serve the Model Context Protocol on stdin and stdout, for AI agents without a shell
     #[cfg(feature = "mcp")]
+    #[command(
+        after_help = "Global options are not accepted by `tdln mcp`; configure settings via `TDLN_*` environment variables instead."
+    )]
     Mcp {
         /// Also offer the tools that send to Telegram: upload and forward
         #[arg(long)]

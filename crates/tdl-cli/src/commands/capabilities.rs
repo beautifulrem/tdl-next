@@ -1,4 +1,4 @@
-use clap::{ArgAction, Command, CommandFactory};
+use clap::{ArgAction, Command};
 use schemars::{JsonSchema, generate::SchemaSettings};
 use serde_json::{Value, json};
 use tdl_engine::ForwardSummary;
@@ -21,7 +21,7 @@ pub(super) fn run(output: OutputConfig, path: &[String]) -> Result<(), CliError>
         CliExit::SigInt,
         CliExit::SigTerm,
     ];
-    let mut cli = Cli::command();
+    let mut cli = Cli::build_command();
     cli.build();
     let mut selected = &cli;
     for name in path {
@@ -143,11 +143,13 @@ fn describe(cmd: &Command, parent: Option<&Command>) -> Value {
     let args: Vec<_> = cmd
         .get_arguments()
         .filter(|a| {
-            let inherited = a.is_global_set()
-                && parent.is_some_and(|p| {
-                    p.get_arguments().any(|i| i.is_global_set() && i.get_id() == a.get_id())
-                });
-            !a.is_hide_set() && !inherited
+            let excluded_global = a.is_global_set()
+                && (cmd.get_name() == "mcp"
+                    || parent.is_some_and(|p| {
+                        p.get_arguments()
+                            .any(|i| i.is_global_set() && i.get_id() == a.get_id())
+                    }));
+            !a.is_hide_set() && !excluded_global
         })
         .map(|a| {
             let choices = a.get_possible_values();

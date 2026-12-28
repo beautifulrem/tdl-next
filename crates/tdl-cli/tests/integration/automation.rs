@@ -382,10 +382,24 @@ fn scoped_capabilities_resolve_paths_and_aliases_without_siblings() {
         serde_json::json!(["delete"])
     );
     #[cfg(feature = "mcp")]
-    assert_eq!(
-        schema(&["mcp"])["cli"]["effects_by_flag"]["allow-send"],
-        serde_json::json!(["download", "write_file", "upload", "send", "delete"])
-    );
+    {
+        let mcp = schema(&["mcp"]);
+        assert_eq!(
+            mcp["cli"]["effects_by_flag"]["allow-send"],
+            serde_json::json!(["download", "write_file", "upload", "send", "delete"])
+        );
+        let mcp_args = mcp["cli"]["args"].as_array().expect("mcp args");
+        assert!(
+            mcp_args.iter().all(|a| a["global"] == false),
+            "mcp capabilities should not include global arguments: {mcp_args:?}"
+        );
+        let non_help: Vec<_> = mcp_args
+            .iter()
+            .filter(|a| a["id"] != "help")
+            .map(|a| a["id"].as_str().expect("id"))
+            .collect();
+        assert_eq!(non_help, vec!["allow_send"]);
+    }
     assert_eq!(
         schema(&["account", "list"])["cli"]["side_effects"],
         serde_json::json!(["read_only"])

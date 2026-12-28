@@ -1,4 +1,3 @@
-use clap::CommandFactory;
 use clap_complete::Shell;
 
 use crate::cli::{Cli, CompletionArgs, CompletionShell};
@@ -6,7 +5,7 @@ use crate::exit_code::CliError;
 use crate::output::write_stdout_bytes;
 
 pub fn generate_completion_bytes(shell: CompletionShell) -> Vec<u8> {
-    let mut cmd = Cli::command();
+    let mut cmd = Cli::build_command();
     let clap_shell = match shell {
         CompletionShell::Bash => Shell::Bash,
         CompletionShell::Zsh => Shell::Zsh,
