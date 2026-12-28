@@ -382,10 +382,24 @@ fn scoped_capabilities_resolve_paths_and_aliases_without_siblings() {
         serde_json::json!(["delete"])
     );
     #[cfg(feature = "mcp")]
-    assert_eq!(
-        schema(&["mcp"])["cli"]["effects_by_flag"]["allow-send"],
-        serde_json::json!(["download", "write_file", "upload", "send", "delete"])
-    );
+    {
+        let mcp = schema(&["mcp"]);
+        assert_eq!(
+            mcp["cli"]["effects_by_flag"]["allow-send"],
+            serde_json::json!(["download", "write_file", "upload", "send", "delete"])
+        );
+        let mcp_args = mcp["cli"]["args"].as_array().expect("mcp args");
+        assert!(
+            mcp_args.iter().all(|a| a["global"] == false),
+            "mcp capabilities should not include global arguments: {mcp_args:?}"
+        );
+        let non_help: Vec<_> = mcp_args
+            .iter()
+            .filter(|a| a["id"] != "help")
+            .map(|a| a["id"].as_str().expect("id"))
+            .collect();
+        assert_eq!(non_help, vec!["allow_send"]);
+    }
     assert_eq!(
         schema(&["account", "list"])["cli"]["side_effects"],
         serde_json::json!(["read_only"])
@@ -428,6 +442,38 @@ fn scoped_capabilities_resolve_paths_and_aliases_without_siblings() {
         assert_eq!(out.status.code(), Some(2));
         assert!(out.stdout.is_empty());
         assert_eq!(last_error_record(&out.stderr)["code"], "usage");
+    }
+    assert!(!dir.exists());
+}
+
+#[test]
+fn chat_only_download_flags_reject_direct_sources_before_login() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path().join("missing");
+    let schema = run_isolated(&tmp, &dir, &["schema", "dl"]);
+    let doc: Value = serde_json::from_slice(&schema.stdout).expect("download schema");
+    let args = doc["cli"]["args"].as_array().expect("args");
+
+    for flags in [
+        &["--topic", "100"][..],
+        &["--incremental"],
+        &["--watch", "60"],
+        &["--incremental", "--watch", "60"],
+    ] {
+        let name = flags[0].trim_start_matches("--");
+        let arg = args.iter().find(|a| a["long"] == name).expect("option");
+        let conflicts = arg["conflicts"].as_array().expect("conflicts");
+        for (id, source) in [("urls", "--url"), ("files", "--file")] {
+            assert!(conflicts.iter().any(|c| c == id), "{name}: {conflicts:?}");
+            let argv = [&["dl", "--json-errors"][..], flags, &[source, "sentinel"]].concat();
+            let out = run_isolated(&tmp, &dir, &argv);
+            assert_eq!(out.status.code(), Some(2), "{argv:?}");
+            assert!(out.stdout.is_empty());
+            let error = last_error_record(&out.stderr);
+            assert_eq!(error["code"], "usage");
+            assert_eq!(error["exit_code"], 2);
+            assert!(!error.to_string().contains("sentinel"));
+        }
     }
     assert!(!dir.exists());
 }

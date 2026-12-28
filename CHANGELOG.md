@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- `dl --serve` prints up to 20 stream URLs and an example for `mpv`. With `--json` or `--jsonl`, the startup line lists every stream in `items`.
 - `tdln mcp` runs a [Model Context Protocol](https://modelcontextprotocol.io) server for AI agents that cannot run commands. Its tools list chats, read messages and download files, and it sends to Telegram only when started with `--allow-send`. See [MCP server](docs/installation.md#mcp-server).
 - In `tdln tui`, a filtered list explains how to clear a search with no matches. Use `c`, `Q` or `i` to add another account or sign in again after confirming removal of a profile without credentials.
 - Claude Code can install the [agent skill](skills/tdl-next/SKILL.md) as a plugin: `claude plugin marketplace add beautifulrem/tdl-next`, then `claude plugin install tdl-next@tdl-next`.
@@ -22,9 +23,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- `dl` rejects `--topic`, `--incremental`, and `--watch` with `--url` or `--file` before sign-in. These combinations now return usage error 2.
 - `chat ls --name` and `--max` skip topic requests for forums outside the result. An error fetching those topics could delay or stop the command.
 - When `up` refuses to send a file again because nobody confirmed the first time, the message names the file. Before, you had to guess which file of a folder to look for in the chat.
 - `dl --dry-run` refuses a folder that is a symbolic link to nothing, as the download itself does. Before, it showed a plan that could not work.
+- Help, capabilities and shell completions for `tdln mcp` no longer suggest unsupported global options. Use `TDLN_*` environment variables for its settings.
 - `chat export -T id` stops at the first ID in the range. A failed request for older messages could previously prevent a complete export from being saved.
 - `Ctrl-C`, `SIGTERM` and `SIGHUP` now also end a command that waits for someone to read its output. Before, a command that wrote into a full pipe ignored them, and only `kill -9` ended it.
 - Stopping `up` during a folder scan now skips the remaining files, including their media inspection.

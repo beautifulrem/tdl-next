@@ -45,24 +45,31 @@ pub struct DownloadArgs {
     )]
     pub chat: Option<String>,
 
+    // Clap can waive a required argument if it conflicts with another input.
+    // Reject direct sources on each chat-only flag, including --watch.
     /// Only this forum topic, or the comments on this channel post (requires --chat)
     #[arg(
         long = "topic",
         requires_all = CHAT_REQUIRES,
+        conflicts_with_all = ["urls", "files"],
         value_name = "ID",
         value_parser = clap::value_parser!(i32).range(1..)
     )]
     pub topic: Option<i32>,
 
     /// Only messages added since the last run with the same options, and unfinished ones (requires --chat)
-    #[arg(long = "incremental", requires_all = CHAT_REQUIRES)]
+    #[arg(
+        long = "incremental",
+        requires_all = CHAT_REQUIRES,
+        conflicts_with_all = ["urls", "files"]
+    )]
     pub incremental: bool,
 
     /// Keep running and look for new messages this often (requires --incremental)
     #[arg(
         long = "watch",
         requires_all = WATCH_REQUIRES,
-        conflicts_with_all = ["dry_run", "expect_plan", "restart"],
+        conflicts_with_all = ["urls", "files", "dry_run", "expect_plan", "restart"],
         value_name = "SECONDS",
         value_parser = clap::value_parser!(u64).range(1..)
     )]

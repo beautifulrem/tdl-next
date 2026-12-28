@@ -305,6 +305,12 @@ async fn immediate_metadata_writes_enforce_sidecar_permissions() {
     {
         let storage = StorageHandle::open_in_dir(tmp.path()).await.expect("open");
         storage.upsert_task(&task).await.expect("upsert task");
+        let mut profile = tdl_storage::NamespaceRecord::new(ns.clone(), "builtin", None, 2, 100);
+        profile.user_id = Some(42);
+        storage
+            .upsert_namespace_profile(profile)
+            .await
+            .expect("upsert profile");
         storage.shutdown().await.expect("shutdown");
     }
 
@@ -348,9 +354,10 @@ async fn immediate_metadata_writes_enforce_sidecar_permissions() {
             .expect("update_task_state");
     })
     .await;
-    check_write(tmp.path(), "upsert_peers", |s| async move {
-        s.upsert_peers(
+    check_write(tmp.path(), "upsert_peers_for_account", |s| async move {
+        s.upsert_peers_for_account(
             &Namespace::default(),
+            42,
             vec![CachedPeerRecord {
                 kind: PeerIdKind::User,
                 id: 42,
@@ -365,7 +372,7 @@ async fn immediate_metadata_writes_enforce_sidecar_permissions() {
             300,
         )
         .await
-        .expect("upsert_peers");
+        .expect("upsert_peers_for_account");
     })
     .await;
     check_write(tmp.path(), "save_dc_endpoints", |s| async move {

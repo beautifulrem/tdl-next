@@ -263,17 +263,6 @@ pub fn try_validate_part_for_resume(
     }
 }
 
-/// Checks that the staging file matches its recorded ranges and completed header checksum.
-/// Treats any transient I/O failure as non-matching; use [`try_validate_part_for_resume`]
-/// when the caller decides whether the `.part` may be replaced.
-pub fn validate_part_for_resume(
-    part: &Path,
-    bitmap: &ChunkBitmap,
-    expected_crc: Option<u32>,
-) -> bool {
-    try_validate_part_for_resume(part, bitmap, expected_crc).unwrap_or(false)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -379,14 +368,14 @@ mod tests {
             .expect("chmod part 000");
         let can_enforce_file = std::fs::File::open(&part).is_err();
         let file_insp = inspect_download_paths(Some(&part), None, &bitmap, Some(crc), false);
-        let resume_ok = validate_part_for_resume(&part, &bitmap, Some(crc));
+        let resume_res = try_validate_part_for_resume(&part, &bitmap, Some(crc));
         std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o600))
             .expect("chmod part 600");
         if can_enforce_file {
             assert!(matches!(file_insp, FsInspection::KeepBitmap));
             assert!(
-                !resume_ok,
-                "validate_part_for_resume must still fail closed on unreadable part"
+                resume_res.is_err(),
+                "try_validate_part_for_resume must return an error on unreadable part"
             );
         }
 

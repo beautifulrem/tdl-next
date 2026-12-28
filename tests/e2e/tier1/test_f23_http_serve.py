@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import json
+import select
+import sys
 from typing import TYPE_CHECKING
 
 import pytest
@@ -66,6 +69,23 @@ def test_f23_t1_serve_binds_localhost_and_authenticates_root(
             assert status == 200
             text = body.decode("utf-8", errors="replace")
             assert "2001/11" in text or "serve_root.bin" in text
+
+
+@pytest.mark.parametrize("mode", ["--json", "--jsonl"])
+def test_serve_streams_from_the_printed_url(runner: TdlRunner, mode: str) -> None:
+    with authenticated_cluster(runner) as (cluster, env):
+        media, _ = seed_file(cluster, file_id=23008, file_name="printed.bin")
+        with ServeHandle(
+            runner, ["-u", "https://t.me/c/2001/11", mode], env=env
+        ) as srv:
+            ready = json.loads(srv.stdout_text)
+            assert ready["allowlist_count"] == len(ready["items"]) == 1
+            item = ready["items"][0]
+            assert item["file_name"] == "printed.bin"
+            assert item["total_size"] == len(media.data)
+            assert item["url"] == f"{srv.base_url}/2001/11"
+            status, _, body = http_request(item["url"], headers=srv.auth_headers())
+            assert status == 200 and body == media.data
 
 
 def test_f23_t1_serve_full_file_download_and_accept_ranges(
@@ -151,6 +171,37 @@ def test_f23_t1_serve_with_takeout_clean_sigterm_and_audit_takeout_id(
         assert any(
             e.takeout_id is not None for e in cluster.state.rpc_calls("upload.getFile")
         )
+        assert "account.finishTakeoutSession" in cluster.state.rpc_names
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="needs Linux pipe sizing")
+def test_serve_finishes_takeout_when_ready_output_is_blocked(runner: TdlRunner) -> None:
+    """A full output pipe must not hold up server shutdown on SIGTERM."""
+    import fcntl
+
+    with authenticated_cluster(runner) as (cluster, env):
+        args = ["dl", "--serve", "--port", "0", "--takeout", "--json"]
+        for msg_id in range(11, 35):
+            seed_file(
+                cluster,
+                file_id=23200 + msg_id,
+                msg_id=msg_id,
+                size=1024,
+                file_name="x" * 200 + ".bin",
+            )
+            args.extend(["-u", f"https://t.me/c/2001/{msg_id}"])
+        cluster.clear_audit()
+        proc = runner.spawn(args, env=env)
+        assert proc.stdout is not None
+        capacity = fcntl.fcntl(proc.stdout, fcntl.F_SETPIPE_SZ, 4096)
+        if capacity > 4096:
+            pytest.skip("requires a 4 KiB pipe")
+        assert select.select([proc.stdout], [], [], 15)[0]
+        # Wait for exit before draining stdout, or we would unblock the write.
+        proc.terminate()
+        assert proc.wait(timeout=10) == 143
+        result = runner.collect(proc)
+        assert 0 < len(result.stdout) <= capacity
         assert "account.finishTakeoutSession" in cluster.state.rpc_names
 
 

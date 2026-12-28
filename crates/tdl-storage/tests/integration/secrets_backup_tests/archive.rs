@@ -77,8 +77,9 @@ async fn seed_accounts(storage: &StorageHandle, secrets: &SecretStore) {
         .expect("seed updates_state");
 
     storage
-        .upsert_peers(
+        .upsert_peers_for_account(
             &default_ns,
+            1001,
             vec![CachedPeerRecord {
                 kind: PeerIdKind::Channel,
                 id: 2001,

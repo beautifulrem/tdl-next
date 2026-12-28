@@ -381,15 +381,6 @@ impl EngineHandle {
         crate::services::auth::import_tdata(self, opts, Some(inspection)).await
     }
 
-    /// Lists authenticated account namespaces (joined with `SecretStore`).
-    pub async fn list_accounts(&self) -> Result<Vec<AccountSummary>, EngineError> {
-        let (accounts, warnings) = self.list_accounts_with_warnings().await?;
-        for warning in warnings {
-            tracing::warn!("{warning}");
-        }
-        Ok(accounts)
-    }
-
     /// Includes diagnostics for profiles omitted because a store could not be opened.
     pub async fn list_accounts_with_warnings(
         &self,

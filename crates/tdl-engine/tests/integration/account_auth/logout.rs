@@ -224,7 +224,10 @@ async fn account_list_namespaces_and_logout_isolation_and_unreachable_graceful()
     .await;
 
     // Empty initially
-    let empty_list = engine.list_accounts().await.expect("list empty");
+    let (empty_list, _) = engine
+        .list_accounts_with_warnings()
+        .await
+        .expect("list empty");
     assert!(empty_list.is_empty());
     assert_eq!(format_accounts_json(&empty_list).expect("json"), "[]");
 
@@ -290,7 +293,7 @@ async fn account_list_namespaces_and_logout_isolation_and_unreachable_graceful()
         .await
         .expect("seed ghost");
 
-    let list = engine.list_accounts().await.expect("list");
+    let (list, _) = engine.list_accounts_with_warnings().await.expect("list");
     assert_eq!(list.len(), 2, "secretless ghost must be excluded");
     assert_eq!(list[0].namespace, default_ns);
     assert_eq!(list[1].namespace, work_ns);
@@ -328,7 +331,15 @@ async fn account_list_namespaces_and_logout_isolation_and_unreachable_graceful()
             .expect("self ok")
             .is_some()
     );
-    assert_eq!(engine.list_accounts().await.expect("list").len(), 1);
+    assert_eq!(
+        engine
+            .list_accounts_with_warnings()
+            .await
+            .expect("list")
+            .0
+            .len(),
+        1
+    );
 
     // Logout missing namespace -> NotFound
     let missing_err = engine
@@ -341,7 +352,14 @@ async fn account_list_namespaces_and_logout_isolation_and_unreachable_graceful()
     let out_def = engine.logout(None).await.expect("logout default");
     assert!(out_def.remote_logged_out);
     assert!(out_def.local_purged);
-    assert!(engine.list_accounts().await.expect("list").is_empty());
+    assert!(
+        engine
+            .list_accounts_with_warnings()
+            .await
+            .expect("list")
+            .0
+            .is_empty()
+    );
     let self_after = engine.backend().get_self_user().await;
     assert!(
         self_after.is_err(),
@@ -371,7 +389,14 @@ async fn account_list_namespaces_and_logout_isolation_and_unreachable_graceful()
         .expect("logout must succeed locally when remote unreachable");
     assert!(!out_offline.remote_logged_out);
     assert!(out_offline.local_purged);
-    assert!(engine.list_accounts().await.expect("list").is_empty());
+    assert!(
+        engine
+            .list_accounts_with_warnings()
+            .await
+            .expect("list")
+            .0
+            .is_empty()
+    );
 
     let mut saw_warn = false;
     while let Ok(ev) = rx.try_recv() {
