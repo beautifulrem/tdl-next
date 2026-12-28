@@ -274,15 +274,13 @@ A link to one item of an album forwards the whole album. To send only that item,
    ```text
    Serving on http://127.0.0.1:8080
    Authorization: Bearer <TOKEN>
+     http://127.0.0.1:8080/<dialog_id>/459  video.mp4 (42.50 MB)
+   Example: mpv --http-header-fields="Authorization: Bearer <TOKEN>" "http://127.0.0.1:8080/<dialog_id>/459"
    ```
 
-2. Ask the server for the path of each file. The path is `/<dialog_id>/<message_id>`:
+   Up to 20 stream URLs are printed directly; if more are served, fetch `http://127.0.0.1:8080/` with the `Authorization: Bearer <TOKEN>` header for the full list.
 
-   ```sh
-   curl -H "Authorization: Bearer <TOKEN>" http://127.0.0.1:8080/
-   ```
-
-3. Open it in a player that can send the header, such as `mpv`. VLC cannot:
+2. Run the printed `mpv` command, or open any printed stream URL in a player that can send the `Authorization` header (VLC cannot):
 
    ```sh
    mpv --http-header-fields="Authorization: Bearer <TOKEN>" \
