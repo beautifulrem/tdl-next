@@ -20,7 +20,9 @@ feature-depth = 1
 yanked = "deny"
 unmaintained = "workspace"
 unsound = "all"
-ignore = []
+ignore = [
+    { id = "RUSTSEC-2026-0724", reason = "zbus 5.19.0 is a transitive Linux-only dependency of keyring 4.2.0 (via zbus-secret-service-keyring-store 1.0.1 and secret-service 5.2.0); no stable keyring 4.x release supports zbus >= 6.9.0 yet, and tdl-next only uses zbus as a short-lived local session-bus client rather than a system D-Bus service" },
+]
 
 [licenses]
 # High confidence threshold for inferred LICENSE file matching;
