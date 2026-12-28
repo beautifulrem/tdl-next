@@ -21,7 +21,8 @@ yanked = "deny"
 unmaintained = "workspace"
 unsound = "all"
 ignore = [
-    { id = "RUSTSEC-2026-0724", reason = "transitive via keyring 4.2 -> zbus-secret-service-keyring-store 1.0.1 -> zbus 5.19; patched only in zbus >= 6.9.0 and no stable keyring release supports zbus 6 yet" },
+    # Remove this exception and the matching bans after RustSec/advisory-db#3841.
+    { id = "RUSTSEC-2026-0724", reason = "zbus 5.19.1 backports the fix (z-galaxy/zbus#2267). The bans below enforce both patched ranges until RustSec records the backport." },
 ]
 
 [licenses]
@@ -67,6 +68,9 @@ wildcards = "deny"
 allow-wildcard-paths = true
 highlight = "all"
 deny = [
+    { crate = "zbus:<5.19.1", reason = "RUSTSEC-2026-0724" },
+    { crate = "zbus:>=2.0.0-beta, <2.0.0", reason = "RUSTSEC-2026-0724 (prereleases)" },
+    { crate = "zbus:>=6.0.0, <6.9.0", reason = "RUSTSEC-2026-0724" },
     { crate = "openssl", use-instead = "rustls" },
     { crate = "openssl-sys", use-instead = "rustls" },
 ]
