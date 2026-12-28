@@ -46,6 +46,8 @@ const CLAIM_SETTLED_COMPLETED: u8 = 5;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ClaimPhase {
     Unclaimed,
+    /// The writer acknowledged a claim after its caller stopped polling.
+    Unannounced,
     Active,
     Settled(TransferState),
 }

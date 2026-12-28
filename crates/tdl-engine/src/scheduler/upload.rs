@@ -188,6 +188,7 @@ impl TransferKernel {
             TransferState::Completed,
             None,
             None,
+            None,
         )
         .await?;
         claim_tracker.mark_settled(TransferState::Completed);
@@ -249,7 +250,7 @@ impl TransferKernel {
             self.flush_interrupted_progress(shared.task_id).await;
             // A worker can commit a part and then be stopped while waiting
             // for a rate-limit transition to release the progress lock.
-            self.emit_upload_progress(shared, home_dc, true).await;
+            self.publish_upload_checkpoint(shared, home_dc).await;
         }
         first_err
     }
@@ -304,7 +305,7 @@ impl TransferKernel {
 
         let home_dc = self.pool.backend().home_dc();
         if upload_shared.resumed_bytes > 0 {
-            self.emit_upload_progress(&upload_shared, home_dc, true)
+            self.publish_upload_checkpoint(&upload_shared, home_dc)
                 .await;
         }
         let first_err = self
@@ -424,6 +425,7 @@ impl TransferKernel {
         offset: u64,
         len: usize,
         elapsed: Duration,
+        cancel: &CancelToken,
     ) -> Result<(), EngineError> {
         self.pool.adaptive().on_chunk_success(dc_id, elapsed);
         self.storage
@@ -438,15 +440,18 @@ impl TransferKernel {
             .await?;
         shared.bytes_done.fetch_add(len as u64, Ordering::Relaxed);
         shared.chunks_done.fetch_add(1, Ordering::Relaxed);
-        self.emit_upload_progress(shared, dc_id, false).await;
-        Ok(())
-    }
-
-    async fn emit_upload_progress(&self, shared: &UploadSharedState, dc_id: i32, force: bool) {
         let state = shared.task_state.lock().await;
         self.pool
             .bus()
-            .emit_progress(self.upload_progress(shared, dc_id, *state), force);
+            .emit_worker_progress(self.upload_progress(shared, dc_id, *state), cancel);
+        Ok(())
+    }
+
+    async fn publish_upload_checkpoint(&self, shared: &UploadSharedState, dc_id: i32) {
+        let state = shared.task_state.lock().await;
+        self.pool
+            .bus()
+            .emit_progress(self.upload_progress(shared, dc_id, *state), true);
     }
 
     fn upload_progress(
@@ -531,7 +536,7 @@ impl TransferKernel {
             {
                 Ok(elapsed) => {
                     return self
-                        .record_upload_part_done(&shared, dc_id, offset, len, elapsed)
+                        .record_upload_part_done(&shared, dc_id, offset, len, elapsed, &cancel)
                         .await;
                 }
                 Err(ProtocolError::TransientDisconnect(msg)) => {

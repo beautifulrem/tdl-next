@@ -121,6 +121,7 @@ fn staging_mode(
 ///    (`task_state` is always released before awaiting DC cooldowns)
 struct DownloadSharedState {
     task_id: TransferId,
+    attempt_cancel: CancelToken,
     namespace: Namespace,
     part_size: i32,
     align: ChunkAlign,
@@ -199,6 +200,7 @@ impl DownloadSharedState {
             && task.bitmap.contains_range(0, header_end);
         Self {
             task_id: task.id,
+            attempt_cancel: cancel.clone(),
             namespace: req.namespace.clone(),
             part_size: kernel.config.app.part_size,
             align: kernel.config.align,

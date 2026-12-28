@@ -65,7 +65,7 @@ fn resumed_claim_announces_verified_bytes_before_the_first_worker_update() {
     task.bitmap.mark_range_done(0, 4096);
     for previous in [TransferState::Paused, TransferState::Failed] {
         let mut rx = bus.subscribe();
-        bus.begin_attempt(&task, previous, 8192, None);
+        bus.publish_attempt(&task, Some(previous), 8192, None, None);
         bus.emit(EngineEvent::TaskStateChanged {
             task_id: task.id,
             from: Some(TransferState::Running),
@@ -228,13 +228,13 @@ fn caps_paused_snapshots_and_keeps_a_resumed_one() {
 
     let resumed_id = TransferId::new();
     bus.emit_progress(sample_progress(resumed_id, 10), false);
-    pause(resumed_id, 1);
+    pause(resumed_id, 11);
     bus.emit(EngineEvent::TaskStateChanged {
         task_id: resumed_id,
         from: Some(TransferState::Paused),
         to: TransferState::Queued,
         reason: None,
-        at_ms: 2,
+        at_ms: 12,
     });
 
     let mut first_paused = None;
@@ -264,7 +264,7 @@ fn duplicate_task_added_preserves_idle_eviction_tracking() {
         from: Some(TransferState::Running),
         to: TransferState::Paused,
         reason: Some("paused".into()),
-        at_ms: 1,
+        at_ms: 11,
     });
 
     // A duplicate TaskAdded on an already-idle entry must not drop it from `idle_order`.
@@ -309,4 +309,225 @@ fn task_added_serializes_non_utf8_unix_destination() {
     };
     let json = serde_json::to_string(&ev).expect("non-UTF-8 destination must serialize");
     assert!(json.contains("file.bin"), "json={json}");
+}
+
+#[test]
+fn terminal_events_are_final_within_an_attempt_but_a_restart_is_visible() {
+    use TransferState::{Canceled, Completed, Failed, Paused, Queued, Running};
+    use TransferUpdateKind::{Claim, Progress, Snapshot, StateChange};
+
+    for terminal in [Completed, Canceled] {
+        for kind in [Progress, StateChange] {
+            for time in [99, 100, 101] {
+                for incoming in [Running, Failed, Paused, Queued, Completed, Canceled] {
+                    assert_eq!(
+                        is_stale_transfer_update(100, terminal, time, incoming, kind),
+                        time < 100 || terminal != incoming,
+                        "{terminal:?} -> {incoming:?} at {time} ({kind:?})"
+                    );
+                }
+            }
+        }
+        assert!(is_stale_transfer_update(100, terminal, 99, Running, Claim));
+        assert!(!is_stale_transfer_update(
+            100, terminal, 100, Running, Claim
+        ));
+        assert!(is_stale_transfer_update(
+            100, terminal, 100, Running, Snapshot
+        ));
+        assert!(!is_stale_transfer_update(
+            100, terminal, 101, Running, Snapshot
+        ));
+    }
+    for old in [Paused, Failed] {
+        assert!(is_stale_transfer_update(100, old, 100, Running, Progress));
+        assert!(!is_stale_transfer_update(100, old, 101, Running, Progress));
+        assert!(!is_stale_transfer_update(
+            100,
+            old,
+            100,
+            Running,
+            StateChange
+        ));
+        assert!(!is_stale_transfer_update(100, old, 101, Queued, Snapshot));
+    }
+}
+
+#[test]
+fn event_bus_rejects_late_progress_and_state_changes_after_completed() {
+    let bus = EngineEventBus::new(16, Duration::ZERO);
+    let task_id = TransferId::new();
+    bus.emit_progress(sample_progress(task_id, 500), true);
+    bus.emit(EngineEvent::TaskStateChanged {
+        task_id,
+        from: Some(TransferState::Running),
+        to: TransferState::Completed,
+        reason: None,
+        at_ms: 600,
+    });
+
+    let completed = bus.task_snapshots()[0].clone();
+    assert_eq!(completed.state, TransferState::Completed);
+    assert_eq!(completed.bytes_done, 1000);
+    assert_eq!(completed.total_bytes, 1000);
+    assert_eq!(completed.updated_at_ms, 600);
+
+    let mut rx = bus.subscribe();
+
+    // A +1 ms late Running progress update must be dropped without mutating cache or broadcasting.
+    let mut late_progress = sample_progress(task_id, 500);
+    late_progress.updated_at_ms = 601;
+    bus.emit_progress(late_progress, true);
+    assert!(rx.try_recv().is_err());
+    assert_eq!(bus.task_snapshots()[0], completed);
+
+    // Late non-Completed state changes (+1 ms and equal ms) must also be dropped.
+    for (to, at_ms) in [
+        (TransferState::Running, 601),
+        (TransferState::Failed, 601),
+        (TransferState::Canceled, 600),
+    ] {
+        bus.emit(EngineEvent::TaskStateChanged {
+            task_id,
+            from: Some(TransferState::Running),
+            to,
+            reason: Some("late".into()),
+            at_ms,
+        });
+        assert!(
+            rx.try_recv().is_err(),
+            "late {to:?} state change after Completed must not broadcast"
+        );
+        assert_eq!(bus.task_snapshots()[0], completed);
+    }
+}
+
+#[test]
+fn committed_transition_after_clock_rollback_flushes_pending_progress() {
+    for to in [TransferState::Paused, TransferState::Canceled] {
+        let bus = EngineEventBus::new(16, Duration::from_secs(60));
+        let id = TransferId::new();
+        bus.emit_progress(sample_progress(id, 400), false);
+        bus.emit_progress(sample_progress(id, 500), false);
+        let mut rx = bus.subscribe();
+        bus.emit_committed_transition(id, TransferState::Running, to, None, 300, None);
+
+        let latest = &bus.task_snapshots()[0];
+        assert_eq!(
+            (latest.state, latest.updated_at_ms, latest.bytes_done),
+            (to, 500, 500)
+        );
+        assert!(
+            matches!(rx.try_recv(), Ok(EngineEvent::TransferProgress(s)) if s.bytes_done == 500)
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(EngineEvent::TaskStateChanged { to: state, at_ms: 500, .. }) if state == to
+        ));
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[test]
+fn committed_restart_after_clock_rollback_keeps_the_event_timeline() {
+    use TransferState::{Completed, Queued, Running};
+    let bus = EngineEventBus::new(16, Duration::ZERO);
+    let mut task = TransferTask::new(Namespace::default(), TransferKind::Download, 1000, 400);
+    task.state = Running;
+    let id = task.id;
+    bus.emit_progress(sample_progress(id, 500), true);
+    let commit_ms = bus.transition_time(id, 300);
+    assert_eq!(commit_ms, 500);
+    bus.emit_committed_transition(id, Running, Completed, None, commit_ms, None);
+    let mut final_sample = sample_progress(id, 1000);
+    final_sample.state = Completed;
+    bus.emit_progress(final_sample, true);
+    assert_eq!(bus.task_snapshots()[0].updated_at_ms, commit_ms);
+    let mut rx = bus.subscribe();
+    bus.publish_attempt(&task, Some(Queued), 1000, None, None);
+    assert!(matches!(rx.try_recv(), Ok(EngineEvent::TaskAdded { .. })));
+    let started = bus.task_snapshots()[0].updated_at_ms;
+    assert!(started > 500, "a resync must distinguish this attempt");
+    assert!(
+        matches!(rx.try_recv(), Ok(EngineEvent::TaskStateChanged { to: Running, at_ms, .. }) if at_ms == started)
+    );
+    assert!(
+        matches!(rx.try_recv(), Ok(EngineEvent::TransferProgress(s)) if s.updated_at_ms == started && s.bytes_done == 0)
+    );
+    bus.emit_progress(sample_progress(id, 410), true);
+    assert!(
+        matches!(rx.try_recv(), Ok(EngineEvent::TransferProgress(s)) if s.updated_at_ms >= started && s.bytes_done == 410)
+    );
+    assert!(bus.task_snapshots()[0].updated_at_ms >= started);
+}
+
+#[test]
+fn committed_payload_reset_survives_clock_rollback_without_promoting_late_samples() {
+    let bus = EngineEventBus::new(16, Duration::ZERO);
+    let id = TransferId::new();
+    bus.emit_progress(sample_progress(id, 500), true);
+    let mut rx = bus.subscribe();
+    bus.emit_progress(sample_progress(id, 100), false);
+    assert!(rx.try_recv().is_err());
+    let mut reset = sample_progress(id, 0);
+    reset.updated_at_ms = 300;
+    reset.total_bytes = 900;
+    bus.emit_payload_reset(reset);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(EngineEvent::TransferProgress(s)) if s.updated_at_ms == 500 && s.bytes_done == 0 && s.total_bytes == 900
+    ));
+    let mut next = sample_progress(id, 50);
+    next.total_bytes = 900;
+    bus.emit_progress(next, false);
+    assert_eq!(bus.task_snapshots()[0].bytes_done, 50);
+}
+
+#[test]
+fn a_canceled_workers_committed_wait_cannot_pause_a_successor() {
+    use TransferState::{Queued, Running, WaitingRateLimit};
+    let bus = EngineEventBus::new(16, Duration::ZERO);
+    let mut task = TransferTask::new(Namespace::default(), TransferKind::Upload, 1000, 600);
+    task.state = Running;
+    let old = crate::CancelToken::new();
+    // The old worker already received its write receipt, but did not publish it yet.
+    old.cancel();
+    bus.publish_attempt(&task, Some(Queued), 1000, None, None);
+    let mut rx = bus.subscribe();
+    bus.emit_committed_transition(task.id, Running, WaitingRateLimit, None, 500, Some(&old));
+    assert!(rx.try_recv().is_err());
+    assert_eq!(bus.task_snapshots()[0].state, Running);
+
+    // An active worker is still authoritative even after a wall-clock rollback.
+    let active = crate::CancelToken::new();
+    bus.emit_committed_transition(task.id, Running, WaitingRateLimit, None, 500, Some(&active));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(EngineEvent::TaskStateChanged {
+            to: WaitingRateLimit,
+            at_ms: 600,
+            ..
+        })
+    ));
+    assert_eq!(bus.task_snapshots()[0].state, WaitingRateLimit);
+}
+
+#[test]
+fn a_canceled_workers_late_sample_cannot_advance_a_successor() {
+    let bus = EngineEventBus::new(16, Duration::ZERO);
+    let mut task = TransferTask::new(Namespace::default(), TransferKind::Upload, 1000, 600);
+    task.state = TransferState::Running;
+    let old = crate::CancelToken::new();
+    let mut late = sample_progress(task.id, 500);
+    late.kind = TransferKind::Upload;
+    old.cancel();
+    bus.publish_attempt(&task, Some(TransferState::Queued), 1000, None, None);
+    let mut rx = bus.subscribe();
+    bus.emit_worker_progress(late.clone(), &old);
+    assert!(rx.try_recv().is_err());
+    assert_eq!(bus.task_snapshots()[0].bytes_done, 0);
+    bus.emit_worker_progress(late, &crate::CancelToken::new());
+    assert!(
+        matches!(rx.try_recv(), Ok(EngineEvent::TransferProgress(s)) if s.bytes_done == 500 && s.updated_at_ms == 600)
+    );
 }

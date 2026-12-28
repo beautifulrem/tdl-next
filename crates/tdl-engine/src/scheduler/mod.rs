@@ -292,6 +292,8 @@ impl TransferKernel {
     /// Stores a transition in one transaction, then announces the change with `reason`.
     /// Paused, canceled and failed tasks keep `reason` as their last error.
     /// Only `WaitingRateLimit` has a deadline. Terminal uploads drop their resume state.
+    /// Shared workers pass their cancellation token for the event publication.
+    /// The owner must still publish its final state after cancellation.
     pub(crate) async fn persist_transition(
         &self,
         task_id: TransferId,
@@ -299,9 +301,13 @@ impl TransferKernel {
         to: TransferState,
         reason: Option<String>,
         rate_limit_until_ms: Option<i64>,
+        worker: Option<&crate::CancelToken>,
     ) -> Result<TransferTask, EngineError> {
         let last_error = last_error_for_transition(to, &reason);
-        let now_ms = tdl_core::now_unix_ms();
+        let now_ms = self
+            .pool
+            .bus()
+            .transition_time(task_id, tdl_core::now_unix_ms());
         let task = self
             .storage
             .update_task_state_via(
@@ -313,7 +319,14 @@ impl TransferKernel {
                 now_ms,
             )
             .await?;
-        self.emit_state_changed(task_id, from, to, reason, now_ms);
+        self.pool.bus().emit_committed_transition(
+            task_id,
+            from,
+            to,
+            reason,
+            task.updated_at_ms,
+            worker,
+        );
         Ok(task)
     }
 
@@ -327,41 +340,65 @@ impl TransferKernel {
         to: TransferState,
         reason: Option<String>,
     ) -> Result<TaskStateUpdateOutcome, EngineError> {
-        let last_error = last_error_for_transition(to, &reason);
-        let now_ms = tdl_core::now_unix_ms();
-        let outcome = self
-            .storage
-            .update_task_state_if(
+        self.persist_transition_with_claim_if(task_id, expected_from, to, reason, false)
+            .await
+    }
+
+    /// Retain ownership while retiring an interrupted claim. Subscribers
+    /// must only see its settled state if no runner consumed the claim.
+    pub(crate) async fn persist_transition_with_claim_if(
+        &self,
+        task_id: TransferId,
+        expected_from: TransferState,
+        to: TransferState,
+        reason: Option<String>,
+        unannounced: bool,
+    ) -> Result<TaskStateUpdateOutcome, EngineError> {
+        let bus = self.pool.bus();
+        let write = || {
+            self.storage.update_task_state_if(
                 task_id,
                 expected_from,
                 intermediate_states(expected_from, to),
                 to,
-                last_error,
+                last_error_for_transition(to, &reason),
                 None,
-                now_ms,
+                bus.transition_time(task_id, tdl_core::now_unix_ms()),
             )
-            .await?;
-        if matches!(outcome, TaskStateUpdateOutcome::Updated(_)) {
-            self.emit_state_changed(task_id, expected_from, to, reason, now_ms);
+        };
+        let outcome = match write().await {
+            Err(err) if unannounced => {
+                // No worker can retry this stop. Keep the task and path guards
+                // through one bounded retry of the same conditional transition.
+                bus.warn(format!(
+                    "Could not stop interrupted claim {task_id}: {err}. Retrying once."
+                ));
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                write().await?
+            }
+            result => result?,
+        };
+        if let TaskStateUpdateOutcome::Updated(updated) = &outcome {
+            if unannounced {
+                bus.publish_attempt(
+                    updated,
+                    None,
+                    updated.bitmap.total_size(),
+                    updated.destination.clone(),
+                    reason,
+                );
+            } else {
+                bus.emit_committed_transition(
+                    task_id,
+                    expected_from,
+                    to,
+                    reason,
+                    updated.updated_at_ms,
+                    None,
+                );
+            }
         }
         Ok(outcome)
-    }
-
-    fn emit_state_changed(
-        &self,
-        task_id: TransferId,
-        from: TransferState,
-        to: TransferState,
-        reason: Option<String>,
-        at_ms: i64,
-    ) {
-        self.pool.bus().emit(EngineEvent::TaskStateChanged {
-            task_id,
-            from: Some(from),
-            to,
-            reason,
-            at_ms,
-        });
     }
 
     /// Atomically claims `spec.task` into `TransferState::Running` inside a single SQLite
@@ -389,11 +426,12 @@ impl TransferKernel {
             TaskClaimOutcome::Claimed { prev_state, task } => {
                 let task = *task;
                 claim_tracker.mark_active();
-                self.pool.bus().begin_attempt(
+                self.pool.bus().publish_attempt(
                     &task,
-                    prev_state,
+                    Some(prev_state),
                     total_bytes.unwrap_or(0),
                     destination,
+                    None,
                 );
                 Ok(Some(task))
             }
@@ -475,7 +513,7 @@ impl TransferKernel {
         let prev = task.state;
         if !prev.is_terminal() && prev != target {
             match self
-                .persist_transition(task.id, prev, target, Some(reason.to_string()), None)
+                .persist_transition(task.id, prev, target, Some(reason.to_string()), None, None)
                 .await
             {
                 Ok(updated) => *task = updated,
@@ -507,6 +545,7 @@ impl TransferKernel {
                 prev,
                 TransferState::Failed,
                 Some(reason.to_string()),
+                None,
                 None,
             )
             .await?;

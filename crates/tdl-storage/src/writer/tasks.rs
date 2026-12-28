@@ -250,10 +250,18 @@ pub(crate) fn claim_task_running_tx(
     if prev_state == TransferState::Failed {
         claimed.transition_to(TransferState::Queued, spec.now_ms)?;
     }
-    claimed.transition_to(TransferState::Running, spec.now_ms)?;
+    // A terminal predecessor can outlive the engine's bounded snapshot cache.
+    // Persist a strictly newer restart so full reads order the two attempts.
+    let started_ms = existing.as_ref().map_or(spec.now_ms, |prior| {
+        let floor = prior
+            .updated_at_ms
+            .saturating_add(i64::from(prior.state.is_terminal()));
+        spec.now_ms.max(floor)
+    });
+    claimed.transition_to(TransferState::Running, started_ms)?;
     claimed.last_error = None;
     upsert_task_and_bitmap_in_tx(&tx, &claimed, spec.part_header_crc32)?;
-    record_run_start(&tx, claimed.id, spec.now_ms)?;
+    record_run_start(&tx, claimed.id, started_ms)?;
 
     if let Some((key, val_opt)) = spec.metadata_update {
         match val_opt {
@@ -287,6 +295,7 @@ pub(crate) fn transition_task(
 ) -> Result<TransferTask, StorageError> {
     let previous = task.state;
     let previous_update_ms = task.updated_at_ms;
+    let now_ms = now_ms.max(previous_update_ms);
     for &hop in via.iter().chain([&next]) {
         task.transition_to(hop, now_ms)?;
     }

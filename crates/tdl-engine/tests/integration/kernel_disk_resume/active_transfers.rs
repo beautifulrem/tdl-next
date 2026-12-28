@@ -202,11 +202,36 @@ async fn active_transfer_blocks_only_its_own_namespace_logout() {
 
 #[tokio::test]
 async fn dropping_before_the_claim_reply_retires_the_committed_task() {
+    interrupted_claim(false, StopWrite::Normal).await;
+}
+
+#[tokio::test]
+async fn interrupted_restart_receipt_replaces_the_cached_terminal_attempt() {
+    interrupted_claim(true, StopWrite::Normal).await;
+}
+
+#[tokio::test]
+async fn failed_stop_of_an_unacknowledged_claim_never_publishes_a_phantom_runner() {
+    interrupted_claim(true, StopWrite::Blocked).await;
+}
+
+#[tokio::test]
+async fn interrupted_claim_retries_a_transient_stop_before_unlocking() {
+    interrupted_claim(true, StopWrite::Transient).await;
+}
+
+enum StopWrite {
+    Normal,
+    Transient,
+    Blocked,
+}
+
+async fn interrupted_claim(restart: bool, stop: StopWrite) {
     let cluster = MockTelegramCluster::start().await;
     let loc = cluster.seed_file(5202, vec![42; 4096]).await;
     let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
     let id = TransferId::new();
-    let req = download_request_for_file(
+    let mut req = download_request_for_file(
         Some(id),
         tmp.path().to_owned(),
         "claim.bin",
@@ -215,6 +240,17 @@ async fn dropping_before_the_claim_reply_retires_the_committed_task() {
         true,
         true,
     );
+    if restart {
+        engine
+            .run_download(req.clone(), engine.cancel_token())
+            .await
+            .expect("complete predecessor");
+        assert_eq!(
+            engine.snapshot().await.tasks[0].state,
+            TransferState::Completed
+        );
+        req.restart = true;
+    }
     let mut events = engine.subscribe();
     let mut running = Box::pin(engine.run_download(req, engine.cancel_token()));
     let mut barrier = rusqlite::Connection::open(engine.storage().db_path()).expect("open barrier");
@@ -232,6 +268,9 @@ async fn dropping_before_the_claim_reply_retires_the_committed_task() {
             .await;
             engine.storage().flush().await.expect("drain writer");
             if let Some(task) = engine.get_task(id).await.expect("read claim") {
+                if restart && task.state == TransferState::Completed {
+                    continue;
+                }
                 assert_eq!(task.state, TransferState::Running);
                 break;
             }
@@ -239,11 +278,74 @@ async fn dropping_before_the_claim_reply_retires_the_committed_task() {
     })
     .await
     .expect("claim commit");
+    if !matches!(stop, StopWrite::Normal) {
+        barrier
+            .execute_batch(
+                "CREATE TRIGGER reject_stop BEFORE UPDATE OF state ON tasks
+               BEGIN SELECT RAISE(ABORT, 'stop unavailable'); END;",
+            )
+            .expect("reject stop writes");
+    }
     drop(barrier);
     while let Ok(ev) = events.try_recv() {
         assert!(!matches!(ev, EngineEvent::TaskAdded { task_id, .. } if task_id == id));
     }
     drop(running);
+    if matches!(stop, StopWrite::Transient) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match events.recv().await.expect("retry event") {
+                    EngineEvent::LogNotice { message, .. } if message.contains("Retrying once") => {
+                        break;
+                    }
+                    EngineEvent::Error { message, .. } => {
+                        panic!("gave up after first failure: {message}")
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("retry notice");
+        rusqlite::Connection::open(engine.storage().db_path())
+            .expect("unblock storage")
+            .execute_batch("DROP TRIGGER reject_stop;")
+            .expect("allow stop");
+    }
+    if matches!(stop, StopWrite::Blocked) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match events.recv().await.expect("cleanup event") {
+                    EngineEvent::Error {
+                        task_id: Some(t),
+                        message,
+                        ..
+                    } if t == id => {
+                        assert!(message.contains("stop unavailable"), "{message}");
+                        break;
+                    }
+                    EngineEvent::TaskAdded { task_id, .. }
+                    | EngineEvent::TaskStateChanged {
+                        task_id,
+                        to: TransferState::Running,
+                        ..
+                    } => {
+                        assert_ne!(task_id, id, "no worker owns an unacknowledged claim");
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("cleanup failure");
+        assert_eq!(
+            engine.snapshot().await.tasks[0].state,
+            TransferState::Completed
+        );
+        engine.shutdown().await.expect("shutdown");
+        backend.shutdown().await;
+        return;
+    }
     engine
         .cancel_task(id)
         .await
@@ -254,6 +356,29 @@ async fn dropping_before_the_claim_reply_retires_the_committed_task() {
         .expect("read task")
         .expect("claimed task");
     assert_eq!(task.state, TransferState::Canceled);
+    if restart {
+        let snapshot = engine.snapshot().await;
+        let latest = snapshot
+            .tasks
+            .iter()
+            .find(|s| s.task_id == id)
+            .expect("cached task");
+        assert_eq!(latest.state, TransferState::Canceled);
+        assert_eq!(latest.bytes_done, 0);
+        let mut transitions = Vec::new();
+        while let Ok(ev) = events.try_recv() {
+            if let EngineEvent::TaskStateChanged { task_id, to, .. } = ev
+                && task_id == id
+            {
+                transitions.push(to);
+            }
+        }
+        assert!(
+            !transitions.contains(&TransferState::Running),
+            "a dropped claim never ran"
+        );
+        assert_eq!(transitions.last(), Some(&TransferState::Canceled));
+    }
     engine.shutdown().await.expect("shutdown");
     backend.shutdown().await;
 }

@@ -527,3 +527,171 @@ fn stale_storage_poll_keeps_settled_queue_details_and_rate_baseline() {
     assert_eq!(app.task_progress(row), (500, 1000));
     assert_eq!(row.last_error.as_deref(), Some("write failed"));
 }
+
+#[test]
+fn late_running_progress_after_completed_preserves_completed_and_full_progress() {
+    let mut app = mono_app();
+    let id = TransferId::new();
+    let ns = Namespace::default();
+    app.apply_engine_event(EngineEvent::TaskAdded {
+        task_id: id,
+        namespace: ns.clone(),
+        kind: TransferKind::Download,
+        total_bytes: 1000,
+        destination: None,
+    });
+    app.apply_engine_event(EngineEvent::TransferProgress(TaskProgressSnapshot {
+        task_id: id,
+        namespace: ns.clone(),
+        kind: TransferKind::Download,
+        state: TransferState::Running,
+        bytes_done: 500,
+        total_bytes: 1000,
+        chunks_done: 5,
+        total_chunks: 10,
+        bytes_per_sec: 500,
+        eta_seconds: Some(1),
+        active_workers: 2,
+        target_workers: 4,
+        updated_at_ms: 100,
+    }));
+    app.apply_engine_event(EngineEvent::TaskStateChanged {
+        task_id: id,
+        from: Some(TransferState::Running),
+        to: TransferState::Completed,
+        reason: None,
+        at_ms: 200,
+    });
+
+    // +1 ms late Running progress at 50% must not revert Completed or 100% progress.
+    app.apply_engine_event(EngineEvent::TransferProgress(TaskProgressSnapshot {
+        task_id: id,
+        namespace: ns,
+        kind: TransferKind::Download,
+        state: TransferState::Running,
+        bytes_done: 500,
+        total_bytes: 1000,
+        chunks_done: 5,
+        total_chunks: 10,
+        bytes_per_sec: 500,
+        eta_seconds: Some(1),
+        active_workers: 2,
+        target_workers: 4,
+        updated_at_ms: 201,
+    }));
+
+    let snap = &app.transfers.live_snapshots[&id];
+    assert_eq!(snap.state, TransferState::Completed);
+    assert_eq!(snap.bytes_done, 1000);
+    assert_eq!(snap.total_bytes, 1000);
+    assert_eq!(snap.bytes_per_sec, 0);
+    assert_eq!(snap.active_workers, 0);
+}
+
+#[test]
+fn a_newer_sqlite_row_can_restart_the_same_id_after_a_terminal_state() {
+    for terminal in [TransferState::Completed, TransferState::Canceled] {
+        let mut app = mono_app();
+        let mut task = TransferTask::new(Namespace::default(), TransferKind::Download, 1024, 100);
+        let id = task.id;
+        task.state = terminal;
+        let now = Instant::now();
+        app.transfers.apply_tasks_loaded_at(vec![task.clone()], now);
+        // Another process claims the deterministic transfer ID with --restart.
+        task.state = TransferState::Running;
+        task.updated_at_ms = 200;
+        app.transfers
+            .apply_tasks_loaded_at(vec![task], now + std::time::Duration::from_secs(1));
+        assert_eq!(
+            app.transfers.persisted_tasks[&id].state,
+            TransferState::Running
+        );
+        assert_eq!(
+            app.transfers.live_snapshots[&id].state,
+            TransferState::Running
+        );
+    }
+}
+
+#[test]
+fn a_restart_observed_live_or_during_resync_accepts_the_next_progress() {
+    for previous in [
+        None,
+        Some(TransferState::Queued),
+        Some(TransferState::Paused),
+        Some(TransferState::Failed),
+    ] {
+        let resync = previous.is_none();
+        let mut app = mono_app();
+        let mut task = TransferTask::new(Namespace::default(), TransferKind::Download, 4096, 100);
+        let id = task.id;
+        task.state = TransferState::Completed;
+        app.transfers
+            .apply_tasks_loaded_at(vec![task], Instant::now());
+        let mut progress = paused_progress(id, 200);
+        progress.state = TransferState::Running;
+        if resync {
+            app.apply_worker_update(snapshot(progress.clone()));
+        } else {
+            app.apply_engine_event(EngineEvent::TaskAdded {
+                task_id: id,
+                namespace: Namespace::default(),
+                kind: TransferKind::Download,
+                total_bytes: 4096,
+                destination: None,
+            });
+            app.apply_engine_event(EngineEvent::TaskStateChanged {
+                task_id: id,
+                from: previous,
+                to: TransferState::Running,
+                reason: None,
+                at_ms: 200,
+            });
+        }
+        progress.updated_at_ms = 201;
+        progress.bytes_done = 1024;
+        app.apply_engine_event(EngineEvent::TransferProgress(progress));
+        assert_eq!(
+            app.transfers.persisted_tasks[&id].state,
+            TransferState::Running
+        );
+        assert_eq!(app.transfers.live_snapshots[&id].bytes_done, 1024);
+    }
+}
+
+#[test]
+fn a_missed_restart_already_paused_can_resume_after_resync() {
+    for live in [false, true] {
+        let mut app = mono_app();
+        let mut task = TransferTask::new(Namespace::default(), TransferKind::Download, 4096, 100);
+        let id = task.id;
+        task.state = TransferState::Completed;
+        app.transfers
+            .apply_tasks_loaded_at(vec![task], Instant::now());
+        if live {
+            let mut old = paused_progress(id, 100);
+            old.state = TransferState::Completed;
+            app.transfers.live_snapshots.insert(id, old);
+        }
+        app.apply_worker_update(snapshot(paused_progress(id, 200)));
+        assert_eq!(
+            app.transfers.persisted_tasks[&id].state,
+            TransferState::Paused
+        );
+        app.apply_engine_event(EngineEvent::TaskStateChanged {
+            task_id: id,
+            from: Some(TransferState::Paused),
+            to: TransferState::Running,
+            reason: None,
+            at_ms: 201,
+        });
+        assert_eq!(
+            app.transfers.persisted_tasks[&id].state,
+            TransferState::Running
+        );
+        assert_eq!(
+            app.transfers.live_snapshots[&id].state,
+            TransferState::Running
+        );
+    }
+}

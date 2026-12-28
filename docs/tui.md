@@ -91,7 +91,7 @@ In Transfers or Queue, select a transfer:
 - `r` in Queue resumes a download. To resume an upload or a forward, run the original `tdln up` or `tdln fwd` command again.
 - `x` cancels it. If you cancel a download, its unfinished file is deleted.
 
-If a transfer is running in another `tdln` process, control it there.
+If a transfer is running in another `tdln` process, control it there. When you start it again with `--restart`, the TUI shows the new run even if it has the same transfer ID.
 
 ## Manage accounts
 

@@ -163,7 +163,11 @@ impl TransferKernel {
         }
         // Publish the reset under the same locks so subscribers observe the
         // replacement epoch's zeroed counters before any new commits.
-        self.emit_progress_snapshot(shared, 0, true).await;
+        let dc_id = shared.endpoint.effective_dc().await;
+        let state = shared.task_state.lock().await;
+        self.pool
+            .bus()
+            .emit_payload_reset(self.download_progress(shared, 0, dc_id, *state));
         Ok(())
     }
 
@@ -226,10 +230,14 @@ impl TransferKernel {
     ) {
         let dc_id = shared.endpoint.effective_dc().await;
         let state = shared.task_state.lock().await;
-        self.pool.bus().emit_progress(
-            self.download_progress(shared, bytes_done, dc_id, *state),
-            force,
-        );
+        let snapshot = self.download_progress(shared, bytes_done, dc_id, *state);
+        if force {
+            self.pool.bus().emit_progress(snapshot, true);
+        } else {
+            self.pool
+                .bus()
+                .emit_worker_progress(snapshot, &shared.attempt_cancel);
+        }
     }
 
     pub(super) fn download_progress(

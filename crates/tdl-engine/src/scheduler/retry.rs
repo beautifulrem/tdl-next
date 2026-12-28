@@ -69,7 +69,14 @@ impl FloodHandler<'_> {
                 }
                 if *state == from {
                     kernel
-                        .persist_transition(*task_id, from, to, reason, retry_after_ms)
+                        .persist_transition(
+                            *task_id,
+                            from,
+                            to,
+                            reason,
+                            retry_after_ms,
+                            Some(cancel),
+                        )
                         .await?;
                     *state = to;
                 }
@@ -80,7 +87,7 @@ impl FloodHandler<'_> {
                 }
                 if task.state == from {
                     let updated = kernel
-                        .persist_transition(task.id, from, to, reason, retry_after_ms)
+                        .persist_transition(task.id, from, to, reason, retry_after_ms, None)
                         .await?;
                     sync_task_state_fields(task, &updated);
                 }

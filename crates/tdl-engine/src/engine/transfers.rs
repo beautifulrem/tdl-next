@@ -204,21 +204,24 @@ impl Drop for ActiveTaskGuard<'_> {
             let paths = self.paths_guard.take();
             let transfer_lock = self.transfer_lock.take();
             runtime.spawn(async move {
-                if let Some(receipt) = pending
-                    && receipt.await.is_err()
-                {
-                    // We did not claim this row. An active row can belong to another process.
-                    drop(paths);
-                    drop(transfer_lock);
-                    drop(guard);
-                    return;
-                }
+                let phase = if let Some(claim) = pending {
+                    if claim.await.is_err() {
+                        // We did not claim this row. An active row can belong to another process.
+                        drop(paths);
+                        drop(transfer_lock);
+                        drop(guard);
+                        return;
+                    }
+                    ClaimPhase::Unannounced
+                } else {
+                    ClaimPhase::Active
+                };
                 let forced = ctrl.requested_control.load(Ordering::Acquire) == CTRL_CANCEL;
                 let keys = paths.as_ref().map_or(&[][..], |g| g.keys.as_slice());
                 if let Err(err) = engine
                     .finalize_canceled_task(
                         task_id,
-                        ClaimPhase::Active,
+                        phase,
                         forced,
                         true,
                         ctrl.effective_pause_on_cancel(pause_on_drop),
@@ -590,7 +593,7 @@ impl EngineHandle {
             {
                 state
             }
-            ClaimPhase::Active if forced || is_canceled_err => {
+            ClaimPhase::Active | ClaimPhase::Unannounced if forced || is_canceled_err => {
                 let Some(task) = self.inner.storage.get_task(task_id).await? else {
                     return Ok(phase);
                 };
@@ -605,7 +608,13 @@ impl EngineHandle {
         let outcome = self
             .inner
             .kernel
-            .persist_transition_if(task_id, from, target, Some(reason.into()))
+            .persist_transition_with_claim_if(
+                task_id,
+                from,
+                target,
+                Some(reason.into()),
+                phase == ClaimPhase::Unannounced,
+            )
             .await?;
         let TaskStateUpdateOutcome::Updated(updated) = outcome else {
             return Ok(phase);
