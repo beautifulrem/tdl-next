@@ -109,48 +109,16 @@ impl EngineError {
                 ),
                 detail: Some(sanitize_single_line(msg)),
             },
-            Self::NotFound(msg) => {
-                if let Some((plain, raw)) = translate_embedded_rpc(msg) {
-                    ErrorDiagnostic {
-                        summary: plain.to_string(),
-                        hint: Some(
-                            "Check that the chat, message, or file exists and is accessible to your account."
-                                .to_string(),
-                        ),
-                        detail: Some(raw),
-                    }
-                } else {
-                    ErrorDiagnostic {
-                        summary: format_with_prefix("Not found", msg),
-                        hint: Some(
-                            "Check that the chat, message, or file exists and is accessible to your account."
-                                .to_string(),
-                        ),
-                        detail: None,
-                    }
-                }
-            }
-            Self::PermissionDenied(msg) => {
-                if let Some((plain, raw)) = translate_embedded_rpc(msg) {
-                    ErrorDiagnostic {
-                        summary: plain.to_string(),
-                        hint: Some(
-                            "Verify that your account has access to this chat or local path."
-                                .to_string(),
-                        ),
-                        detail: Some(raw),
-                    }
-                } else {
-                    ErrorDiagnostic {
-                        summary: format_with_prefix("Permission denied", msg),
-                        hint: Some(
-                            "Verify that your account has access to this chat or local path."
-                                .to_string(),
-                        ),
-                        detail: None,
-                    }
-                }
-            }
+            Self::NotFound(msg) => access_diagnostic(
+                "Not found",
+                msg,
+                "Check that the chat, message, or file exists and is accessible to your account.",
+            ),
+            Self::PermissionDenied(msg) => access_diagnostic(
+                "Permission denied",
+                msg,
+                "Verify that your account has access to this chat or local path.",
+            ),
             Self::Policy(msg) => ErrorDiagnostic {
                 summary: format_with_prefix("Blocked by policy", msg),
                 hint: Some(
@@ -180,7 +148,11 @@ impl EngineError {
                 };
                 ErrorDiagnostic {
                     summary,
-                    hint: Some("Run `tdln login` to sign in.".into()),
+                    hint: Some(if msg.starts_with("not logged in for namespace '") || msg.ends_with("is not signed in") {
+                        "Run `tdln login` with an unused namespace. If a saved profile reserves this name, back up its data before clearing it to reuse the name.".into()
+                    } else {
+                        "Run `tdln login` to sign in.".into()
+                    }),
                     detail,
                 }
             }
@@ -330,6 +302,24 @@ fn format_with_prefix(prefix: &str, msg: &str) -> String {
         prefix.to_string()
     } else {
         format!("{prefix}: {clean}")
+    }
+}
+
+fn access_diagnostic(prefix: &str, msg: &str, hint: &str) -> ErrorDiagnostic {
+    let (summary, detail) = if let Some((plain, raw)) = translate_embedded_rpc(msg) {
+        (plain.to_string(), Some(raw))
+    } else if let Some(reason) = extract_rpc_reason(msg) {
+        (
+            format!("{prefix} ({reason})"),
+            Some(sanitize_single_line(msg)),
+        )
+    } else {
+        (format_with_prefix(prefix, msg), None)
+    };
+    ErrorDiagnostic {
+        summary,
+        hint: Some(hint.into()),
+        detail,
     }
 }
 
@@ -691,13 +681,48 @@ mod tests {
     }
 
     #[test]
+    fn unknown_access_rpc_keeps_only_the_exact_reason_in_normal_output() {
+        for (code, reason, method) in [
+            (401, "CUSTOM_REQUIRED", "messages.getHistory"),
+            (403, "OTHER_CHANNEL_PRIVATE", "channels.getChannels"),
+            (404, "OTHER", "CHANNEL_PRIVATE"),
+        ] {
+            let raw = format!("rpc error {code}: {reason} caused by {method}");
+            let err = if code == 404 {
+                EngineError::NotFound(raw.clone())
+            } else {
+                EngineError::PermissionDenied(raw.clone())
+            };
+            let diag = err.diagnostic();
+            assert!(diag.summary.ends_with(&format!("({reason})")));
+            assert!(!diag.compact().contains("rpc error"));
+            assert!(!diag.compact().contains("caused by"));
+            assert_eq!(diag.verbose_detail(false), None);
+            assert_eq!(diag.verbose_detail(true), Some(raw.as_str()));
+        }
+    }
+
+    #[test]
+    fn missing_credentials_explain_the_profile_only_case() {
+        for err in [
+            EngineError::from(StorageError::SecretNotFound("work".to_string())),
+            EngineError::AuthError("not logged in for namespace 'work'".to_string()),
+        ] {
+            let diag = err.diagnostic();
+            let hint = diag.hint.expect("sign-in help");
+            assert!(hint.contains("unused namespace"));
+            assert!(hint.contains("back up"));
+            assert!(hint.contains("saved profile"));
+            assert!(!diag.summary.contains("run `tdln login` first"));
+        }
+    }
+
+    #[test]
     fn rpc_translation_requires_the_complete_reason() {
         for text in [
             "rpc error 400 CHANNEL_PRIVATE.bin: permission denied",
             "rpc error 400: CHANNEL_PRIVATE.bin",
-            "rpc error 400: OTHER_CHANNEL_PRIVATE",
             "input/rpc error 400: CHANNEL_PRIVATE",
-            "rpc error 400: OTHER caused by CHANNEL_PRIVATE",
         ] {
             let diag = EngineError::PermissionDenied(text.into()).diagnostic();
             assert!(diag.summary.contains(text), "{}", diag.summary);

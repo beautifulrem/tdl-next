@@ -159,7 +159,7 @@ tdln account logout [NAMESPACE]
 
 `account ls`（或 `list`）显示已登录的命名空间。`-o`、`--output` 默认是 `table`，`--json` 和 `--jsonl` 优先。如果某个凭据存储无法读取，命令会列出能读取的账号，并显示警告。
 
-备份中的命名空间可能不包含登录信息。这样的命名空间不会在这里列出，全屏界面会标记为 `profile`。要用它的名称登录，请先执行 `tdln logout <NAMESPACE>` 清除。
+备份中的命名空间可能不包含登录信息。这样的命名空间不会在这里列出，全屏界面会标记为 `profile`。要保留原资料，请换一个名称登录。要复用原名称，请先备份所需数据，再执行 `tdln logout <NAMESPACE>` 清除资料和任务。
 
 ## tdln logout
 
