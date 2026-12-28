@@ -180,6 +180,7 @@ fn extension_subcommands_honor_json_and_jsonl_output_contracts() {
     ] {
         let out = tdln_with_data(tmp.path(), tmp.path())
             .args(&args)
+            .arg("--json-errors")
             .output()
             .expect("run ext json");
         assert_eq!(
@@ -192,9 +193,17 @@ fn extension_subcommands_honor_json_and_jsonl_output_contracts() {
             serde_json::from_slice(&out.stdout).expect("valid JSON stdout for ext command");
         assert_eq!(parsed["action"], expected_action);
         assert_eq!(parsed["deprecated"], true);
+        assert_eq!(parsed["dry_run"], args.contains(&"--dry-run"));
         if expect_blocked {
             assert_eq!(parsed["blocked"], true);
             assert_eq!(parsed["execution_blocked"], true);
+            let error: serde_json::Value =
+                serde_json::from_slice(&out.stderr).expect("one structured error");
+            assert_eq!(error["code"], "blocked");
+            assert_eq!(error["exit_code"], 1);
+        } else {
+            assert!(out.stderr.is_empty());
+            assert_eq!(parsed["removed"], false);
         }
     }
 

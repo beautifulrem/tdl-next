@@ -81,16 +81,12 @@ def test_f25_t1_extension_dry_run_flags_accepted_without_side_effects(
     sandbox: Sandbox,
 ) -> None:
     ext_root = sandbox.home / ".tdl-next" / "extensions"
-    res_install = runner.run(["ext", "install", "--dry-run", "owner/tdl-whoami"])
-    assert res_install.returncode == 1, (
-        f"Expected blocked exit code 1 for `ext install --dry-run`, got {res_install.returncode}"
-    )
-    combined_install = res_install.stdout + res_install.stderr
-    assert "panicked at" not in combined_install.lower()
-    assert "[dry-run]" in res_install.stdout.lower(), (
-        f"Expected [dry-run] preview in stdout, got:\n{combined_install}"
-    )
-    assert not (ext_root / "tdl-whoami").exists()
+    for args in (["install", "owner/tdl-whoami"], ["upgrade"]):
+        result = runner.run(["ext", "--dry-run", *args])
+        result.assert_exit(1)
+        assert "[dry-run]" in result.stdout.lower()
+        assert result.stderr == ""
+        assert not (ext_root / "tdl-whoami").exists()
 
     installed = ext_root / "tdl-whoami"
     installed.mkdir(parents=True)
