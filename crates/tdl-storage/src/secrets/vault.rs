@@ -15,39 +15,16 @@ use super::{
 use crate::error::StorageError;
 use crate::fs_sec::{
     atomic_write_secure, atomic_write_secure_noclobber, ensure_secure_dir,
-    open_regular_file_verified, path_exists_non_symlink, reject_symlink_entry,
-    verify_strict_existing_file_meta,
+    open_strict_existing_file, path_exists_non_symlink, reject_symlink_entry,
 };
 
 const MAX_VAULT_FILE_BYTES: usize = 16 * 1024 * 1024;
-
-fn ensure_private_file_permissions(
-    path: &Path,
-    meta: &std::fs::Metadata,
-) -> Result<(), StorageError> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let mode = meta.permissions().mode() & 0o777;
-        if (mode & 0o077) != 0 {
-            return Err(StorageError::InsecurePermissions {
-                path: path.display().to_string(),
-                detail: format!("mode {mode:04o} exposes group/world access (expected 0600)"),
-            });
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = (path, meta);
-    Ok(())
-}
 
 fn read_existing_vault_kdf(path: &Path) -> Result<Option<u8>, StorageError> {
     if !path_exists_non_symlink(path)? {
         return Ok(None);
     }
-    let lstat_meta = verify_strict_existing_file_meta(path)?;
-    let (file, fd_meta) = open_regular_file_verified(path, &lstat_meta)?;
-    ensure_private_file_permissions(path, &fd_meta)?;
+    let file = open_strict_existing_file(path)?;
     let mut header = Vec::with_capacity(9);
     file.take(9).read_to_end(&mut header)?;
     if header.len() < 9 || &header[0..8] != VAULT_MAGIC {
@@ -61,9 +38,7 @@ fn read_strict_bounded_file(
     max_bytes: usize,
     label: &str,
 ) -> Result<Zeroizing<Vec<u8>>, StorageError> {
-    let lstat_meta = verify_strict_existing_file_meta(path)?;
-    let (file, fd_meta) = open_regular_file_verified(path, &lstat_meta)?;
-    ensure_private_file_permissions(path, &fd_meta)?;
+    let file = open_strict_existing_file(path)?;
     let mut raw = Zeroizing::new(Vec::new());
     file.take((max_bytes as u64).saturating_add(1))
         .read_to_end(&mut raw)?;
