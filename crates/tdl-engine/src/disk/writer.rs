@@ -90,6 +90,7 @@ impl HeaderTracker {
         Ok(())
     }
 
+    #[cfg(unix)]
     fn seed_verified_crc(&mut self, crc: u32) {
         if self.header_len > 0 {
             self.bitmap.mark_range_done(0, self.header_len as u64);
@@ -165,6 +166,63 @@ pub struct BoundedDiskWriter {
     join: std::thread::JoinHandle<()>,
 }
 
+/// Checksum of a complete header and, for private staging files, the
+/// descriptor metadata observed by the chunk verifier before its scan.
+#[derive(Debug, Clone)]
+pub(crate) struct VerifiedHeader {
+    pub crc: u32,
+    pub source: Option<Box<std::fs::Metadata>>,
+}
+
+impl VerifiedHeader {
+    fn seed(
+        self,
+        header: &mut HeaderTracker,
+        file: &mut File,
+        opened: &std::fs::Metadata,
+        path: &str,
+    ) -> Result<(), EngineError> {
+        let changed = || {
+            EngineError::Integrity(format!(
+                "resume staging file '{path}' changed after verification"
+            ))
+        };
+        if let Some(before) = self.source {
+            if before.len() != opened.len() || before.modified().ok() != opened.modified().ok() {
+                return Err(changed());
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                if before.dev() != opened.dev()
+                    || before.ino() != opened.ino()
+                    || before.ctime() != opened.ctime()
+                    || before.ctime_nsec() != opened.ctime_nsec()
+                {
+                    return Err(changed());
+                }
+                // Avoid relying on a whole-second change time on coarse filesystems.
+                if opened.ctime_nsec() != 0 {
+                    header.seed_verified_crc(self.crc);
+                    return Ok(());
+                }
+            }
+        }
+
+        // Legacy files and platforms without a reliable identity/change stamp
+        // need a bounded check on the writer's descriptor before any mutation.
+        let full = ByteRange {
+            start: 0,
+            end: header.header_len as u64,
+        };
+        header.seed_ranges_from_existing(file, path, &[full])?;
+        if header.computed_crc != Some(self.crc) {
+            return Err(changed());
+        }
+        Ok(())
+    }
+}
+
 /// Controls whether [`BoundedDiskWriter`] opens an existing `.part` file for resume or creates
 /// a fresh staging file.
 #[derive(Debug, Clone)]
@@ -174,9 +232,8 @@ pub(crate) enum StagingOpenMode {
         /// Completed byte ranges intersecting `[0..total_size.min(4096))`.
         header_ranges: Vec<ByteRange>,
         min_len: u64,
-        /// Pre-verified CRC-32 of `[0..total_size.min(4096))` when the full header is already
-        /// validated on disk, avoiding a redundant 4 KiB read on open.
-        verified_header_crc: Option<u32>,
+        /// Reuse the full header checksum only if the reopened file still matches.
+        verified_header: Option<VerifiedHeader>,
     },
 }
 
@@ -200,7 +257,7 @@ impl BoundedDiskWriter {
                     Vec::new()
                 },
                 min_len: header_end,
-                verified_header_crc: None,
+                verified_header: None,
             }
         } else {
             StagingOpenMode::Fresh
@@ -542,7 +599,7 @@ fn open_staging_file(
         StagingOpenMode::Resume {
             header_ranges,
             min_len,
-            verified_header_crc,
+            verified_header,
         } => match std::fs::symlink_metadata(part_p) {
             Ok(meta) => {
                 ensure_regular_staging_file(&meta, part_p)?;
@@ -566,14 +623,14 @@ fn open_staging_file(
                         "resume staging file '{part_str}' exceeds expected size ({fd_len} > {total_size} bytes)"
                     )));
                 }
+                if let Some(verified) = verified_header {
+                    verified.seed(&mut header, &mut f, &fd_meta, &part_str)?;
+                } else {
+                    header.seed_ranges_from_existing(&mut f, &part_str, &header_ranges)?;
+                }
                 if total_size > 0 && fd_len < total_size {
                     f.set_len(total_size)
                         .map_err(|e| EngineError::from_io_with_path(&part_str, e))?;
-                }
-                if let Some(crc) = verified_header_crc {
-                    header.seed_verified_crc(crc);
-                } else {
-                    header.seed_ranges_from_existing(&mut f, &part_str, &header_ranges)?;
                 }
                 f
             }

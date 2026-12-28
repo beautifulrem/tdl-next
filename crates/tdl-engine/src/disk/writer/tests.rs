@@ -213,7 +213,7 @@ async fn resume_without_completed_header_does_not_seed_preallocated_zero_crc() {
         StagingOpenMode::Resume {
             header_ranges: Vec::new(),
             min_len: 8192,
-            verified_header_crc: None,
+            verified_header: None,
         },
         &cfg,
     )
@@ -262,7 +262,7 @@ async fn partial_header_resume_computes_crc_when_remaining_header_bytes_arrive()
                 end: 2048,
             }],
             min_len: 2048,
-            verified_header_crc: None,
+            verified_header: None,
         },
         &cfg,
     )
@@ -314,7 +314,7 @@ async fn resume_open_fails_closed_when_part_is_missing_truncated_or_oversized() 
                 end: 4096,
             }],
             min_len: 4096,
-            verified_header_crc: None,
+            verified_header: None,
         },
         &cfg,
     )
@@ -334,7 +334,7 @@ async fn resume_open_fails_closed_when_part_is_missing_truncated_or_oversized() 
                 end: 4096,
             }],
             min_len: 4096,
-            verified_header_crc: None,
+            verified_header: None,
         },
         &cfg,
     )
@@ -359,7 +359,7 @@ async fn resume_open_fails_closed_when_part_is_missing_truncated_or_oversized() 
                 end: 4096,
             }],
             min_len: 4096,
-            verified_header_crc: None,
+            verified_header: None,
         },
         &cfg,
     )
@@ -460,13 +460,16 @@ async fn verified_header_resume_does_not_reemit_crc_for_non_header_writes() {
     part[..4096].copy_from_slice(&head);
     std::fs::write(paths.part_path.as_path(), &part).expect("seed part");
 
+    let source = Some(Box::new(
+        std::fs::metadata(paths.part_path.as_path()).expect("metadata"),
+    ));
     let writer = BoundedDiskWriter::open_with_mode(
         paths,
         8192,
         StagingOpenMode::Resume {
             header_ranges: Vec::new(),
             min_len: 4096,
-            verified_header_crc: Some(crc),
+            verified_header: Some(VerifiedHeader { crc, source }),
         },
         &DiskIoConfig::default(),
     )
@@ -510,13 +513,19 @@ async fn verified_header_partial_rewrite_keeps_unmodified_bytes_in_checksum() {
     .expect("resolve");
     let mut head = vec![0x55; 4096];
     std::fs::write(paths.part_path.as_path(), &head).expect("seed part");
+    let source = Some(Box::new(
+        std::fs::metadata(paths.part_path.as_path()).expect("metadata"),
+    ));
     let writer = BoundedDiskWriter::open_with_mode(
         paths,
         4096,
         StagingOpenMode::Resume {
             header_ranges: Vec::new(),
             min_len: 4096,
-            verified_header_crc: Some(compute_part_header_crc32(&head)),
+            verified_header: Some(VerifiedHeader {
+                crc: compute_part_header_crc32(&head),
+                source,
+            }),
         },
         &DiskIoConfig::default(),
     )
@@ -532,4 +541,40 @@ async fn verified_header_partial_rewrite_keeps_unmodified_bytes_in_checksum() {
         assert_eq!(crc, Some(compute_part_header_crc32(&head)));
     }
     writer.close().await;
+}
+
+#[tokio::test]
+async fn changed_header_between_verification_and_writer_open_preserves_the_part() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = resolve_download_paths(
+        dir.path(),
+        Path::new("changed.bin"),
+        TransferId::new(),
+        false,
+    )
+    .expect("resolve");
+    let part = paths.part_path.as_path();
+    let original = [0x33; 4096];
+    std::fs::write(part, original).expect("original");
+    let crc = compute_part_header_crc32(&original);
+    let prior = std::fs::metadata(part).expect("metadata");
+    let changed = [0x77; 4096];
+    std::fs::rename(part, dir.path().join("old-part")).expect("move original");
+    std::fs::write(part, changed).expect("changed while claiming");
+    for source in [None, Some(Box::new(prior))] {
+        let error = BoundedDiskWriter::open_with_mode(
+            paths.clone(),
+            8192,
+            StagingOpenMode::Resume {
+                header_ranges: Vec::new(),
+                min_len: 4096,
+                verified_header: Some(VerifiedHeader { crc, source }),
+            },
+            &DiskIoConfig::default(),
+        )
+        .await
+        .expect_err("reject obsolete verified header");
+        assert!(matches!(error, EngineError::Integrity(_)));
+        assert_eq!(std::fs::read(part).expect("preserved part"), changed);
+    }
 }

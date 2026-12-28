@@ -13,7 +13,7 @@ use crate::error::EngineError;
 use crate::transfer_lock::{ItemLock, acquire_item_lock, try_item_lock};
 
 pub use writer::BoundedDiskWriter;
-pub(crate) use writer::StagingOpenMode;
+pub(crate) use writer::{StagingOpenMode, VerifiedHeader};
 
 pub(crate) use tdl_storage::strip_trailing_for_lstat;
 

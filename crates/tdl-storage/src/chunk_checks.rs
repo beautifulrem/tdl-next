@@ -139,8 +139,9 @@ impl StorageHandle {
     /// download chunk CRC-32 on a single open file handle.
     ///
     /// Returns `Ok(None)` when the `.part` file definitively does not match (missing, length
-    /// mismatch, or header CRC-32 mismatch), `Ok(Some(verified_bitmap))` when valid (with any
-    /// corrupted chunks cleared from the bitmap), or `Err(ResumePartError)` on unsafe paths,
+    /// mismatch, or header CRC-32 mismatch). Success includes the verified bitmap and the file
+    /// metadata observed before scanning so a writer can check its reopened descriptor.
+    /// Corrupted ranges are cleared. Returns `Err(ResumePartError)` on unsafe paths,
     /// transient/permission I/O failures, or storage errors.
     pub async fn validate_and_verify_download_part(
         &self,
@@ -148,7 +149,7 @@ impl StorageHandle {
         path: PathBuf,
         bitmap: ChunkBitmap,
         expected_crc: Option<u32>,
-    ) -> Result<Option<ChunkBitmap>, ResumePartError> {
+    ) -> Result<Option<(ChunkBitmap, std::fs::Metadata)>, ResumePartError> {
         let checks = self
             .inner
             .read_pool
@@ -183,7 +184,7 @@ impl StorageHandle {
             };
 
             if !needs_header_check && checks.is_empty() {
-                return Ok(Some(bitmap));
+                return Ok(Some((bitmap, meta)));
             }
 
             let (mut file, fd_meta) = match open_regular_file_verified_io(&path, &meta) {
@@ -199,6 +200,7 @@ impl StorageHandle {
             }
 
             scan_download_chunks(&mut file, bitmap, checks, expected_header_crc)
+                .map(|checked| checked.map(|bitmap| (bitmap, fd_meta)))
                 .map_err(ResumePartError::Io)
         })
         .await

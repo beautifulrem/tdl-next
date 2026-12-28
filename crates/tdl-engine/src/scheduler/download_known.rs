@@ -21,7 +21,7 @@ use super::download_common::{
 use super::resume::plan_gap_in_file;
 use super::{ActiveWorkerGuard, KernelDownloadRequest, StagedDownload, TransferKernel};
 use crate::CancelToken;
-use crate::disk::{BoundedDiskWriter, StagingOpenMode, StagingPaths};
+use crate::disk::{BoundedDiskWriter, StagingOpenMode, StagingPaths, VerifiedHeader};
 use crate::error::EngineError;
 use crate::scheduler::retry::FloodHandler;
 
@@ -82,16 +82,16 @@ fn staging_mode(
     task: &TransferTask,
     total_size: u64,
     resumed_bytes: u64,
-    verified_header_crc: Option<u32>,
+    verified_header: Option<VerifiedHeader>,
     restart: bool,
 ) -> StagingOpenMode {
     let has_resume = resumed_bytes > 0 && !restart;
     if has_resume {
         let min_len = task.bitmap.ranges().last().map_or(0, |r| r.end);
         let header_end = total_size.min(4096);
-        let verified_header_crc = verified_header_crc
-            .filter(|_| header_end > 0 && task.bitmap.contains_range(0, header_end));
-        let header_ranges = if verified_header_crc.is_none() && header_end > 0 {
+        let verified_header =
+            verified_header.filter(|_| header_end > 0 && task.bitmap.contains_range(0, header_end));
+        let header_ranges = if verified_header.is_none() && header_end > 0 {
             task.bitmap
                 .ranges()
                 .iter()
@@ -107,7 +107,7 @@ fn staging_mode(
         StagingOpenMode::Resume {
             header_ranges,
             min_len,
-            verified_header_crc,
+            verified_header,
         }
     } else {
         StagingOpenMode::Fresh
@@ -236,15 +236,16 @@ impl TransferKernel {
         task: &mut TransferTask,
         paths: &StagingPaths,
         total_size: u64,
-        verified_header_crc: Option<u32>,
+        verified_header: Option<VerifiedHeader>,
         cancel: &CancelToken,
     ) -> Result<KnownDownloadOutcome, EngineError> {
         let resumed_bytes = task.bitmap.completed_bytes();
+        let verified_header_crc = verified_header.as_ref().map(|h| h.crc);
         let open_mode = staging_mode(
             task,
             total_size,
             resumed_bytes,
-            verified_header_crc,
+            verified_header,
             req.restart,
         );
         let writer = Arc::new(
