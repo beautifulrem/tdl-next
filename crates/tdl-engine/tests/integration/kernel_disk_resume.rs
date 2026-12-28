@@ -802,6 +802,14 @@ async fn exact_4_5mib_resume_skips_first_chunk_flush_and_duplicate_rpcs() {
     backend.shutdown().await;
 
     let (bytes_after, recs_after) = cluster.get_file_metrics().await;
+    assert_eq!(
+        bytes_after,
+        recs_after.iter().map(|r| r.served_len as u64).sum::<u64>()
+    );
+    let (drained, records) = cluster.finish_get_file_phase().await;
+    assert_eq!(drained, bytes_after);
+    assert_eq!(records, recs_after);
+    assert_eq!(cluster.get_file_metrics().await, (0, Vec::new()));
     let phase_recs = &recs_after[recs_before.len()..];
     let mut seen = std::collections::HashSet::new();
     let duplicate_rpcs = phase_recs.iter().filter(|r| !seen.insert(r.offset)).count();

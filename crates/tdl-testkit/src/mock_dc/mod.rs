@@ -615,26 +615,38 @@ impl MockTelegramCluster {
         .await;
     }
 
-    /// Aggregates total `upload.getFile` payload bytes served and `(offset, limit, served_len)`
-    /// records across all mock DCs in the cluster.
+    /// Returns the total bytes and individual responses from the same snapshot.
+    /// Records are grouped by DC. Use `finish_get_file_phase` to isolate separate clients.
     pub async fn get_file_metrics(&self) -> (u64, Vec<GetFileRecord>) {
-        let mut total_bytes = 0u64;
         let mut records = Vec::new();
         for h in self.all_handles() {
-            let snap = h.metrics().await;
-            total_bytes = total_bytes.saturating_add(snap.get_file_bytes_served);
-            records.extend(snap.get_file_records);
+            records.extend_from_slice(&h.metrics.get_file_records.lock().await);
         }
-        (total_bytes, records)
+        (GetFileRecord::total_bytes(&records), records)
+    }
+
+    /// Disconnects every mock client, waits for their RPC handlers to stop and
+    /// drains the served-file records without clearing the seeded file data.
+    /// Call only after shutting down all clients at a benchmark phase boundary.
+    pub async fn finish_get_file_phase(&self) -> (u64, Vec<GetFileRecord>) {
+        self.disconnect_clients().await;
+        let mut records = Vec::new();
+        for h in self.all_handles() {
+            let mut dc_records = h.metrics.get_file_records.lock().await;
+            records.append(&mut dc_records);
+        }
+        (GetFileRecord::total_bytes(&records), records)
+    }
+
+    async fn disconnect_clients(&self) {
+        for h in self.all_handles() {
+            h.reset_connections().await;
+        }
     }
 
     /// Resets all cluster state, faults, metrics, audit logs, and auth config in-place without rebinding TCP ports.
     pub async fn reset(&self, e2e_defaults: bool, seed_default: bool) {
-        // Cancel all active connections and sleeping/stalled RPC tasks before clearing state
-        // so pre-reset handlers cannot wake up later and contaminate subsequent tests.
-        for h in self.all_handles() {
-            h.reset_connections().await;
-        }
+        self.disconnect_clients().await;
         self.shared.reset_shared(e2e_defaults).await;
         self.clear_audit_log().await;
         for h in self.all_handles() {
@@ -649,7 +661,6 @@ impl MockTelegramCluster {
             );
             h.metrics.distinct_session_ids.lock().await.clear();
             h.metrics.get_file_offsets.lock().await.clear();
-            h.metrics.get_file_bytes_served.store(0, Ordering::Release);
             h.metrics.get_file_records.lock().await.clear();
             h.metrics.get_cdn_file_hashes_offsets.lock().await.clear();
         }

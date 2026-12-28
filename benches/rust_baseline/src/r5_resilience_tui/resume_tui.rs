@@ -88,7 +88,6 @@ pub(super) async fn run_fault_crash_resume(
             )
         };
 
-        let (bytes_before_p1, recs_before_p1) = cluster.get_file_metrics().await;
         cluster
             .faults
             .update(|f| f.chunk_delay = Some(Duration::from_millis(20)))
@@ -100,10 +99,8 @@ pub(super) async fn run_fault_crash_resume(
             backend.shutdown().await;
             result?;
         }
-        let (bytes_after_p1, recs_after_p1) = cluster.get_file_metrics().await;
-        let p1_recs = &recs_after_p1[recs_before_p1.len()..];
+        let (p1_bytes, p1_recs) = cluster.finish_get_file_phase().await;
         let p1_rpcs = p1_recs.len() as u64;
-        let p1_bytes = bytes_after_p1.saturating_sub(bytes_before_p1);
 
         cluster.faults.update(|f| f.chunk_delay = None).await;
         let t0 = Instant::now();
@@ -129,10 +126,8 @@ pub(super) async fn run_fault_crash_resume(
             engine.shutdown().await?;
             backend.shutdown().await;
         }
-        let (bytes_after_p2, recs_after_p2) = cluster.get_file_metrics().await;
-        let p2_recs = &recs_after_p2[recs_after_p1.len()..];
+        let (p2_bytes, p2_recs) = cluster.finish_get_file_phase().await;
         let p2_rpcs = p2_recs.len() as u64;
-        let p2_bytes = bytes_after_p2.saturating_sub(bytes_after_p1);
 
         let mut seen_offsets = HashSet::new();
         let mut dup_rpcs = 0u64;

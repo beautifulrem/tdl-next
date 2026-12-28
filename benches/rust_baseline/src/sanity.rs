@@ -269,7 +269,6 @@ async fn check_resume_integrity(root: &Path) -> Check {
         storage.flush().await?;
         storage.shutdown().await?;
 
-        let (bytes_before, recs_before) = cluster.get_file_metrics().await;
         let (engine, backend) = open_mtproto_engine_in(
             &cluster,
             &state_dir,
@@ -293,15 +292,14 @@ async fn check_resume_integrity(root: &Path) -> Check {
         engine.shutdown().await?;
         backend.shutdown().await;
 
-        let (bytes_after, recs_after) = cluster.get_file_metrics().await;
-        let phase_recs = &recs_after[recs_before.len()..];
+        let (served, phase_recs) = cluster.finish_get_file_phase().await;
         let mut seen = HashSet::new();
         let dup_rpcs = phase_recs
             .iter()
             .filter(|rec| !seen.insert(rec.offset))
             .count();
         assert_eq!(res.resumed_bytes, RESUME_BYTES as u64);
-        assert_eq!(bytes_after - bytes_before, SIZE - RESUME_BYTES as u64);
+        assert_eq!(served, SIZE - RESUME_BYTES as u64);
         assert_eq!(dup_rpcs, 0, "exact resume must have zero duplicate RPCs");
         assert_eq!(row.state, TransferState::Completed);
         assert!(
@@ -326,6 +324,7 @@ async fn check_resume_integrity(root: &Path) -> Check {
                 .as_path()
                 .to_path_buf();
 
+        let mut checkpoint = 0;
         for stop_at in [9 * CHUNK as u64, 18 * CHUNK as u64, 27 * CHUNK as u64] {
             cluster
                 .faults
@@ -343,7 +342,11 @@ async fn check_resume_integrity(root: &Path) -> Check {
                 Some(Duration::ZERO),
             )
             .await?;
-            engine.reconcile_on_startup().await?;
+            let report = engine.reconcile_on_startup().await?;
+            if checkpoint > 0 {
+                assert!(report.preserved_for_resume.contains(&task_id));
+            }
+            let previous = checkpoint;
             let cancel = engine.cancel_token();
             let mut rx = engine.subscribe();
             let res = {
@@ -365,8 +368,22 @@ async fn check_resume_integrity(root: &Path) -> Check {
                 }
             };
             assert!(matches!(res, Err(tdl_engine::EngineError::Canceled)));
+            let row = engine
+                .get_task(task_id)
+                .await?
+                .ok_or("missing resume checkpoint")?;
+            checkpoint = row.bitmap.completed_bytes();
+            assert!((stop_at..SIZE).contains(&checkpoint));
+            assert!(row.bitmap.contains_range(0, checkpoint));
             engine.shutdown().await?;
             backend.shutdown().await;
+            // A restarted fresh download could also reach every interruption threshold.
+            // Require the first actual request to start at the previous persisted prefix.
+            let (_, requests) = cluster.finish_get_file_phase().await;
+            assert_eq!(
+                requests.iter().map(|r| r.offset).min(),
+                Some(previous as i64)
+            );
         }
 
         cluster.faults.update(|f| f.chunk_delay = None).await;
@@ -385,12 +402,15 @@ async fn check_resume_integrity(root: &Path) -> Check {
         let report = engine.reconcile_on_startup().await?;
         assert!(report.preserved_for_resume.contains(&task_id));
         let res = engine.run_download(req, engine.cancel_token()).await?;
+        assert_eq!(res.resumed_bytes, checkpoint);
         let row = engine
             .get_task(task_id)
             .await?
             .ok_or("missing repeated recovery task")?;
         engine.shutdown().await?;
         backend.shutdown().await;
+        let (served, _) = cluster.finish_get_file_phase().await;
+        assert_eq!(served, SIZE - checkpoint);
 
         assert_eq!(row.state, TransferState::Completed);
         assert!(

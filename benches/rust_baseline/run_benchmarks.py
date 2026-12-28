@@ -140,7 +140,13 @@ def run_timed_subprocess(
                 stdout=out_f,
                 stderr=err_f,
             )
-            _, status, rusage = os.wait4(proc.pid, 0)
+            try:
+                _, status, rusage = os.wait4(proc.pid, 0)
+            except BaseException:
+                # Match subprocess.run when only the parent receives an interrupt.
+                proc.kill()
+                proc.wait()
+                raise
             wall_s = time.perf_counter() - t0
             returncode = os.waitstatus_to_exitcode(status)
             proc.returncode = returncode

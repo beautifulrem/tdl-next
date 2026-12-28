@@ -204,6 +204,19 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(result["extra"]["resumed_bytes"], 5 << 20)
         self.assertAlmostEqual(result["cpu_per_gib_s"]["median"], 1024 / 11)
 
+    def test_wait4_interrupt_terminates_and_reaps_child(self):
+        if not hasattr(runner.os, "wait4") or runner.resource is None:
+            self.skipTest("os.wait4 is unavailable on this platform")
+        with (
+            patch.object(Path, "is_file", return_value=False),
+            patch.object(runner.subprocess, "Popen") as popen,
+            patch.object(runner.os, "wait4", side_effect=KeyboardInterrupt),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            runner.run_timed_subprocess(["example"], {}, Path("."))
+        popen.return_value.kill.assert_called_once_with()
+        popen.return_value.wait.assert_called_once_with()
+
     def test_wait4_fallback_collects_peak_rss_without_usr_bin_time(self):
         if not hasattr(runner.os, "wait4") or runner.resource is None:
             self.skipTest("os.wait4 is unavailable on this platform")

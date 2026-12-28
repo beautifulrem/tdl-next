@@ -205,14 +205,10 @@ async fn handle_get_peer_photo(
         return RpcDispatchOutcome::Reply(encode_rpc_error(req_msg_id, 404, "LOCATION_INVALID"));
     };
     let bytes = slice_bytes(data, offset, limit);
-    let served_len = bytes.len();
-    metrics
-        .get_file_bytes_served
-        .fetch_add(served_len as u64, Ordering::Relaxed);
     metrics.get_file_records.lock().await.push(GetFileRecord {
         offset,
         limit,
-        served_len,
+        served_len: bytes.len(),
     });
     let res = tl::enums::upload::File::File(tl::types::upload::File {
         r#type: tl::enums::storage::FileType::FileJpeg,
@@ -407,14 +403,10 @@ async fn handle_get_file(
         return RpcDispatchOutcome::Reply(encode_rpc_error(req_msg_id, 404, "LOCATION_INVALID"));
     };
     let slice = slice_bytes(data, req.offset, req.limit);
-    let served_len = slice.len();
-    metrics
-        .get_file_bytes_served
-        .fetch_add(served_len as u64, Ordering::Relaxed);
     metrics.get_file_records.lock().await.push(GetFileRecord {
         offset: req.offset,
         limit: req.limit,
-        served_len,
+        served_len: slice.len(),
     });
 
     let res = tl::enums::upload::File::File(tl::types::upload::File {
