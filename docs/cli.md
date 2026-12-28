@@ -37,7 +37,7 @@ Every command, option, environment variable, and exit code of `tdln`. To learn h
 
 ## Global options
 
-These work before or after the command name. A flag wins over its environment variable, and the variable wins over the default.
+Global options work before or after the command name. A flag wins over its environment variable, and the variable wins over the default. [`tdln mcp`](#tdln-mcp) only accepts `--allow-send` and help flags. Use `TDLN_*` environment variables for its settings.
 
 **Account and connection**
 

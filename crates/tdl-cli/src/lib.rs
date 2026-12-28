@@ -34,8 +34,8 @@ use std::io::{self, ErrorKind, Write};
 use std::sync::Arc;
 use std::sync::atomic::AtomicI32;
 
+use clap::ColorChoice;
 use clap::error::ErrorKind as ClapErrorKind;
-use clap::{ColorChoice, CommandFactory};
 
 use crate::cli::Cli;
 
@@ -149,7 +149,7 @@ fn styled_command(out_cfg: &OutputConfig) -> clap::Command {
             style::Ink::Dim
         )
     );
-    Cli::command()
+    Cli::build_command()
         .color(color_choice)
         .styles(help_styles())
         .before_help(wordmark)
