@@ -195,9 +195,8 @@ impl StorageHandle {
                 }
                 Err(e) => return Err(ResumePartError::Io(e)),
             };
-            if fd_meta.len() > total_size || fd_meta.len() < last.end {
-                return Ok(None);
-            }
+            check_opened_part_len(fd_meta.len(), last.end, total_size)
+                .map_err(ResumePartError::Io)?;
 
             scan_download_chunks(&mut file, bitmap, checks, expected_header_crc)
                 .map(|checked| checked.map(|bitmap| (bitmap, fd_meta)))
@@ -210,6 +209,25 @@ impl StorageHandle {
             )))
         })?
     }
+}
+
+/// After `symlink_metadata_stable` already confirmed `last_end <= meta.len() <= total_size`,
+/// an out-of-bounds length on the verified open descriptor means the same file changed
+/// concurrently during verification. Surface an I/O error so the caller preserves the partial
+/// download rather than treating an interrupted verification as a definitive mismatch.
+fn check_opened_part_len(fd_len: u64, last_end: u64, total_size: u64) -> std::io::Result<()> {
+    if fd_len < last_end {
+        return Err(std::io::Error::new(
+            ErrorKind::UnexpectedEof,
+            "staging file truncated during resume verification",
+        ));
+    }
+    if fd_len > total_size {
+        return Err(std::io::Error::other(
+            "staging file grew past expected size during resume verification",
+        ));
+    }
+    Ok(())
 }
 
 /// Read each recorded range once. Only a complete header with a different CRC
@@ -308,5 +326,23 @@ mod tests {
             Some(!expected),
         );
         assert!(result.expect("complete read").is_none());
+    }
+
+    #[test]
+    fn opened_descriptor_length_change_preserves_partial_as_io_error() {
+        assert!(check_opened_part_len(8192, 8192, 16384).is_ok());
+        assert!(check_opened_part_len(16384, 8192, 16384).is_ok());
+        assert_eq!(
+            check_opened_part_len(4096, 8192, 16384)
+                .expect_err("truncated between lstat and open")
+                .kind(),
+            ErrorKind::UnexpectedEof
+        );
+        assert_eq!(
+            check_opened_part_len(16385, 8192, 16384)
+                .expect_err("grew between lstat and open")
+                .kind(),
+            ErrorKind::Other
+        );
     }
 }
