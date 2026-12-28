@@ -292,6 +292,8 @@ impl TransferKernel {
     /// Stores a transition in one transaction, then announces the change with `reason`.
     /// Paused, canceled and failed tasks keep `reason` as their last error.
     /// Only `WaitingRateLimit` has a deadline. Terminal uploads drop their resume state.
+    /// Shared workers pass their cancellation token for the event publication.
+    /// The owner must still publish its final state after cancellation.
     pub(crate) async fn persist_transition(
         &self,
         task_id: TransferId,
@@ -299,6 +301,7 @@ impl TransferKernel {
         to: TransferState,
         reason: Option<String>,
         rate_limit_until_ms: Option<i64>,
+        worker: Option<&crate::CancelToken>,
     ) -> Result<TransferTask, EngineError> {
         let last_error = last_error_for_transition(to, &reason);
         let now_ms = self
@@ -316,9 +319,14 @@ impl TransferKernel {
                 now_ms,
             )
             .await?;
-        self.pool
-            .bus()
-            .emit_committed_transition(task_id, from, to, reason, task.updated_at_ms);
+        self.pool.bus().emit_committed_transition(
+            task_id,
+            from,
+            to,
+            reason,
+            task.updated_at_ms,
+            worker,
+        );
         Ok(task)
     }
 
@@ -386,6 +394,7 @@ impl TransferKernel {
                     to,
                     reason,
                     updated.updated_at_ms,
+                    None,
                 );
             }
         }
@@ -504,7 +513,7 @@ impl TransferKernel {
         let prev = task.state;
         if !prev.is_terminal() && prev != target {
             match self
-                .persist_transition(task.id, prev, target, Some(reason.to_string()), None)
+                .persist_transition(task.id, prev, target, Some(reason.to_string()), None, None)
                 .await
             {
                 Ok(updated) => *task = updated,
@@ -536,6 +545,7 @@ impl TransferKernel {
                 prev,
                 TransferState::Failed,
                 Some(reason.to_string()),
+                None,
                 None,
             )
             .await?;

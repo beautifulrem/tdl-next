@@ -405,6 +405,7 @@ impl EngineEventBus {
         to: TransferState,
         reason: Option<String>,
         at_ms: i64,
+        worker: Option<&crate::CancelToken>,
     ) {
         self.publish(
             EngineEvent::TaskStateChanged {
@@ -415,15 +416,21 @@ impl EngineEventBus {
                 at_ms,
             },
             true,
+            worker,
         );
     }
 
     /// Emits a non-progress event immediately (updating cached task state if applicable).
     pub fn emit(&self, event: EngineEvent) {
-        self.publish(event, false);
+        self.publish(event, false, None);
     }
 
-    fn publish(&self, mut event: EngineEvent, committed: bool) {
+    fn publish(
+        &self,
+        mut event: EngineEvent,
+        committed: bool,
+        worker: Option<&crate::CancelToken>,
+    ) {
         match &mut event {
             EngineEvent::TaskAdded {
                 task_id,
@@ -455,6 +462,12 @@ impl EngineEventBus {
                 task_id, to, at_ms, ..
             } => {
                 let mut cache = self.lock_tasks();
+                // A shared worker can outlive the attempt that committed its
+                // rate-limit change. Check under the same lock as publish_attempt
+                // before advancing the timestamp to the current attempt's clock.
+                if worker.is_some_and(crate::CancelToken::is_cancelled) {
+                    return;
+                }
                 let mut pending = None;
                 if let Some(cached) = cache.entries.get_mut(task_id) {
                     // Wall time can move backwards between sampling and commit.

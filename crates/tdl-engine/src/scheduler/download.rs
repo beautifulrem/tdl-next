@@ -112,6 +112,7 @@ impl TransferKernel {
                         TransferState::Completed,
                         None,
                         None,
+                        None,
                     )
                     .await
                 {

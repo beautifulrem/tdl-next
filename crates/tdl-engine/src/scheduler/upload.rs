@@ -188,6 +188,7 @@ impl TransferKernel {
             TransferState::Completed,
             None,
             None,
+            None,
         )
         .await?;
         claim_tracker.mark_settled(TransferState::Completed);

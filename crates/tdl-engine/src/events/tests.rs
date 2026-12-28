@@ -410,7 +410,7 @@ fn committed_transition_after_clock_rollback_flushes_pending_progress() {
         bus.emit_progress(sample_progress(id, 400), false);
         bus.emit_progress(sample_progress(id, 500), false);
         let mut rx = bus.subscribe();
-        bus.emit_committed_transition(id, TransferState::Running, to, None, 300);
+        bus.emit_committed_transition(id, TransferState::Running, to, None, 300, None);
 
         let latest = &bus.task_snapshots()[0];
         assert_eq!(
@@ -438,7 +438,7 @@ fn committed_restart_after_clock_rollback_keeps_the_event_timeline() {
     bus.emit_progress(sample_progress(id, 500), true);
     let commit_ms = bus.transition_time(id, 300);
     assert_eq!(commit_ms, 500);
-    bus.emit_committed_transition(id, Running, Completed, None, commit_ms);
+    bus.emit_committed_transition(id, Running, Completed, None, commit_ms, None);
     let mut final_sample = sample_progress(id, 1000);
     final_sample.state = Completed;
     bus.emit_progress(final_sample, true);
@@ -481,6 +481,35 @@ fn committed_payload_reset_survives_clock_rollback_without_promoting_late_sample
     next.total_bytes = 900;
     bus.emit_progress(next, false);
     assert_eq!(bus.task_snapshots()[0].bytes_done, 50);
+}
+
+#[test]
+fn a_canceled_workers_committed_wait_cannot_pause_a_successor() {
+    use TransferState::{Queued, Running, WaitingRateLimit};
+    let bus = EngineEventBus::new(16, Duration::ZERO);
+    let mut task = TransferTask::new(Namespace::default(), TransferKind::Upload, 1000, 600);
+    task.state = Running;
+    let old = crate::CancelToken::new();
+    // The old worker already received its write receipt, but did not publish it yet.
+    old.cancel();
+    bus.publish_attempt(&task, Some(Queued), 1000, None, None);
+    let mut rx = bus.subscribe();
+    bus.emit_committed_transition(task.id, Running, WaitingRateLimit, None, 500, Some(&old));
+    assert!(rx.try_recv().is_err());
+    assert_eq!(bus.task_snapshots()[0].state, Running);
+
+    // An active worker is still authoritative even after a wall-clock rollback.
+    let active = crate::CancelToken::new();
+    bus.emit_committed_transition(task.id, Running, WaitingRateLimit, None, 500, Some(&active));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(EngineEvent::TaskStateChanged {
+            to: WaitingRateLimit,
+            at_ms: 600,
+            ..
+        })
+    ));
+    assert_eq!(bus.task_snapshots()[0].state, WaitingRateLimit);
 }
 
 #[test]
