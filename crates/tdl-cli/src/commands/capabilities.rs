@@ -143,13 +143,11 @@ fn describe(cmd: &Command, parent: Option<&Command>) -> Value {
     let args: Vec<_> = cmd
         .get_arguments()
         .filter(|a| {
-            let excluded_global = a.is_global_set()
-                && (cmd.get_name() == "mcp"
-                    || parent.is_some_and(|p| {
-                        p.get_arguments()
-                            .any(|i| i.is_global_set() && i.get_id() == a.get_id())
-                    }));
-            !a.is_hide_set() && !excluded_global
+            let inherited = a.is_global_set()
+                && parent.is_some_and(|p| {
+                    p.get_arguments().any(|i| i.is_global_set() && i.get_id() == a.get_id())
+                });
+            !a.is_hide_set() && !inherited
         })
         .map(|a| {
             let choices = a.get_possible_values();

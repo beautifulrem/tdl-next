@@ -313,6 +313,19 @@ fn shell_completions_contain_expected_markers() {
     let bash = String::from_utf8(generate_completion_bytes(CompletionShell::Bash)).expect("utf8");
     assert!(bash.contains("complete") && bash.contains("_tdln"));
 
+    #[cfg(feature = "mcp")]
+    {
+        let mcp = bash
+            .lines()
+            .find(|line| line.contains("--allow-send"))
+            .expect("MCP options");
+        assert!(!mcp.contains("--ns") && !mcp.contains("--debug"), "{mcp}");
+        assert!(
+            bash.lines()
+                .any(|line| line.contains("--url") && line.contains("--ns"))
+        );
+    }
+
     let zsh = String::from_utf8(generate_completion_bytes(CompletionShell::Zsh)).expect("utf8");
     assert!(zsh.contains("#compdef") || zsh.contains("compdef"));
 

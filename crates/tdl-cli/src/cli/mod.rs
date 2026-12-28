@@ -33,7 +33,7 @@ pub struct Cli {
 impl Cli {
     /// Builds the `clap::Command` with propagated globals hidden on `mcp`, since `tdln mcp`
     /// reads `TDLN_*` environment variables and rejects global CLI flags at runtime.
-    pub fn build_command() -> clap::Command {
+    pub(crate) fn build_command() -> clap::Command {
         let cmd = Self::command();
         #[cfg(feature = "mcp")]
         let cmd = {
@@ -43,9 +43,7 @@ impl Cli {
                 .cloned()
                 .map(|arg| arg.hide(true))
                 .collect();
-            cmd.mut_subcommand("mcp", |sub| {
-                hidden_globals.into_iter().fold(sub, clap::Command::arg)
-            })
+            cmd.mut_subcommand("mcp", |sub| sub.args(hidden_globals))
         };
         cmd
     }
@@ -314,7 +312,7 @@ pub enum Commands {
     /// Serve the Model Context Protocol on stdin and stdout, for AI agents without a shell
     #[cfg(feature = "mcp")]
     #[command(
-        after_help = "Global options are not accepted by `tdln mcp`; configure settings via `TDLN_*` environment variables instead."
+        after_help = "Configure `tdln mcp` with `TDLN_*` environment variables. Global command-line options are unsupported."
     )]
     Mcp {
         /// Also offer the tools that send to Telegram: upload and forward
