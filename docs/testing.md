@@ -75,6 +75,7 @@ python3 -m unittest discover -s benches/rust_baseline
 for workflow in .github/workflows/{release,npm-publish}.yml; do
   yq -e '.concurrency.queue == "max" and .concurrency.cancel-in-progress == false' "$workflow" || exit 1
 done
+python3 scripts/check-action-pins.py
 actionlint -color .github/workflows/ci.yml .github/workflows/release.yml .github/workflows/npm-publish.yml
 ```
 
