@@ -138,7 +138,7 @@ impl StorageHandle {
     /// Validates a `.part` staging file's size and header CRC-32 and verifies every recorded
     /// download chunk CRC-32 on a single open file handle.
     ///
-    /// Returns `Ok(None)` when the `.part` file definitively does not match (missing, length
+    /// Returns `Ok(None)` when the `.part` file definitively does not match (absent at initial lookup, length
     /// mismatch, or header CRC-32 mismatch). Success includes the verified bitmap and the file
     /// metadata observed before scanning so a writer can check its reopened descriptor.
     /// Corrupted ranges are cleared. Returns `Err(ResumePartError)` on unsafe paths,
@@ -187,16 +187,7 @@ impl StorageHandle {
                 return Ok(Some((bitmap, meta)));
             }
 
-            let (mut file, fd_meta) = match open_regular_file_verified_io(&path, &meta) {
-                Ok(opened) => opened,
-                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-                Err(e) if e.kind() == ErrorKind::InvalidInput => {
-                    return Err(ResumePartError::UnsafePath(path.display().to_string()));
-                }
-                Err(e) => return Err(ResumePartError::Io(e)),
-            };
-            check_opened_part_len(fd_meta.len(), last.end, total_size)
-                .map_err(ResumePartError::Io)?;
+            let (mut file, fd_meta) = open_checked_part(&path, &meta, last.end, total_size)?;
 
             scan_download_chunks(&mut file, bitmap, checks, expected_header_crc)
                 .map(|checked| checked.map(|bitmap| (bitmap, fd_meta)))
@@ -209,6 +200,25 @@ impl StorageHandle {
             )))
         })?
     }
+}
+
+/// Once lookup found an in-bounds file, a disappearing path is a concurrent
+/// change. Do not authorize a fresh claim that discards the stored checks.
+fn open_checked_part(
+    path: &std::path::Path,
+    meta: &std::fs::Metadata,
+    last_end: u64,
+    total_size: u64,
+) -> Result<(std::fs::File, std::fs::Metadata), ResumePartError> {
+    let (file, opened) = open_regular_file_verified_io(path, meta).map_err(|err| {
+        if err.kind() == ErrorKind::InvalidInput {
+            ResumePartError::UnsafePath(path.display().to_string())
+        } else {
+            ResumePartError::Io(err)
+        }
+    })?;
+    check_opened_part_len(opened.len(), last_end, total_size)?;
+    Ok((file, opened))
 }
 
 /// After `symlink_metadata_stable` already confirmed `last_end <= meta.len() <= total_size`,
@@ -326,6 +336,23 @@ mod tests {
             Some(!expected),
         );
         assert!(result.expect("complete read").is_none());
+    }
+
+    #[test]
+    fn disappearance_after_lookup_is_not_a_confirmed_mismatch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("download.part");
+        let moved = dir.path().join("moved");
+        std::fs::write(&path, [0x5a; 8192]).expect("seed");
+        let meta = symlink_metadata_stable(&path).expect("initial lookup");
+        std::fs::rename(&path, &moved).expect("move after lookup");
+        assert!(matches!(
+            open_checked_part(&path, &meta, 8192, 16384),
+            Err(ResumePartError::Io(err)) if err.kind() == ErrorKind::NotFound
+        ));
+        std::fs::rename(&moved, &path).expect("restore");
+        let (_, reopened) = open_checked_part(&path, &meta, 8192, 16384).expect("retry");
+        assert_eq!(reopened.len(), 8192);
     }
 
     #[test]
