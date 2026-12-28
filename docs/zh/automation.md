@@ -68,7 +68,8 @@ exit "$status"
 | `retryable` | 连接问题、限速和服务器临时错误时为 `true` |
 | `retry_after` | 需要等待的秒数（服务器给出时间时才有） |
 | `message` | 给人看的文字，不要用它来判断错误类型 |
-| `hint` | 部分无效的命令行会有：该怎么改，例如相近的选项、缺少的选项或可接受的值 |
+| `hint` | 可选，说明如何修改命令或处理错误。 |
+| `detail` | 可选，仅在指定 `--verbose` 或 `--debug` 时提供技术细节。 |
 
 这个选项不影响 `stdout` 和退出码。错误之前可能还有其他输出，所以只读最后一行。
 
@@ -225,7 +226,7 @@ tdln schema chat export --json
 | `account ls` | 每个账号一项：`namespace`、`app_kind`、`api_id`、`home_dc`、`user_id`、`username`、`first_name`、`last_name`、`is_bot`、`updated_at_ms` |
 | `logout` | `namespace`、`remote_logged_out`、`local_purged` |
 | `dl` | `completed`（`task_id`、`destination`、`total_bytes`、`resumed_bytes`、`peer_kind`、`peer_id`、`message_id`）、`skipped_existing`、`skipped_filtered`、`skipped_deleted`、`deleted_ids`、`failed`（`source`、`error`、`code`、`retryable`、`retry_after`）、`incomplete` |
-| `dl --serve` | 启动时输出一行：`url`、`token`、`allowlist_count` |
+| `dl --serve` | 启动时输出一行：`url`、`token`、`allowlist_count`、`items`（`dialog_id`、`message_id`、`url`、`file_name`、`mime_type`、`total_size`） |
 | `up` | `uploaded`（`source_path`、`thumb_path`、`target_peer_id`、`target_peer_kind`、`sent_message_ids`）、`skipped_idempotent`（数量）、`skipped`（以前已经送达的文件，格式与 `uploaded` 相同）、`removed_files`、`incomplete` |
 | `fwd` | `forwarded_count`、`cloned_count`、`dry_run_count`、`skipped_deleted`、`deleted_ids`、`sent_message_ids`、`items`（`from_peer_id`、`from_peer_kind`、`message_ids`、`sent_message_ids`、`confirmed`）、`incomplete` |
 | `chat ls` | 每个聊天一项：`id`、`target`、`type`、`visible_name`，以及可能出现的 `username`、`topics`、`topics_error` |

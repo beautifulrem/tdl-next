@@ -39,7 +39,7 @@
 
 ## 全局选项
 
-可以写在命令名之前或之后。选项优先于环境变量，环境变量优先于默认值。
+全局选项可以写在命令名之前或之后。选项优先于环境变量，环境变量优先于默认值。[`tdln mcp`](#tdln-mcp) 只接受 `--allow-send` 和帮助选项，其余设置请使用 `TDLN_*` 环境变量。
 
 **账号与连接**
 
@@ -148,6 +148,8 @@ tdln login [-T desktop|code|qr] [OPTIONS]
 
 如果命名空间已经登录，命令会停止。`--logout-desktop` 删除文件前会再次检查 Desktop 会话，如果该位置已换成其他账号就会停止。
 
+如果 Telegram 拒绝了已保存的会话，可以换一个命名空间登录。要继续使用原来的名称，请先备份需要的数据。`tdln logout <NAMESPACE>` 会删除本地账号资料和任务。请查看退出结果，确认 Telegram 是否也结束了远端会话。
+
 ## tdln account
 
 ```text
@@ -157,7 +159,7 @@ tdln account logout [NAMESPACE]
 
 `account ls`（或 `list`）显示已登录的命名空间。`-o`、`--output` 默认是 `table`，`--json` 和 `--jsonl` 优先。如果某个凭据存储无法读取，命令会列出能读取的账号，并显示警告。
 
-备份中的命名空间可能不包含登录信息。这样的命名空间不会在这里列出，全屏界面会标记为 `profile`。要用它的名称登录，请先执行 `tdln logout <NAMESPACE>` 清除。
+备份中的命名空间可能不包含登录信息。这样的命名空间不会在这里列出，全屏界面会标记为 `profile`。要保留原资料，请换一个名称登录。要复用原名称，请先备份所需数据，再执行 `tdln logout <NAMESPACE>` 清除资料和任务。
 
 ## tdln logout
 
@@ -442,7 +444,7 @@ tdln extension list
 tdln extension remove <NAME>... [--dry-run]
 ```
 
-Go 版 `tdl` 的扩展不能在 `tdln` 中运行，因为它们是未签名的程序，而且会得到你的会话。这两个命令用来列出和删除 `~/.tdl-next/extensions` 中的残留内容。`install` 和 `upgrade` 总是以退出码 `1` 失败。见[从 Go 版 `tdl` 迁移](migration.md)。
+Go 版 `tdl` 的扩展不能在 `tdln` 中运行，因为它们是未签名的程序，而且会得到你的会话。这两个命令用来列出和删除 `~/.tdl-next/extensions` 中的残留内容。即使加上 `--dry-run`，`install` 和 `upgrade` 也会返回退出码 `1`。`remove` 预览成功时返回 `0`，文件保持不变。见[从 Go 版 `tdl` 迁移](migration.md)。
 
 ## tdln version
 

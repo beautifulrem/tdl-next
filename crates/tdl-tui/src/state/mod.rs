@@ -376,13 +376,7 @@ impl TuiApp {
             self.transfers.live_snapshots.clear();
             self.clear_active_account_data(false);
         }
-        self.set_status(
-            false,
-            &format!(
-                "Logged out ns '{}' (remote={}, local_purged={})",
-                summary.namespace, summary.remote_logged_out, summary.local_purged
-            ),
-        );
+        self.set_status(false, &summary.plain_summary());
     }
 
     fn finish_skip(&mut self, version: &str, result: Result<(), &str>) {

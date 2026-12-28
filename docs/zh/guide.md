@@ -276,15 +276,13 @@ tdln fwd --from telegram.json --to @my_group --topic 7 --edit '<b>Archived</b>'
    ```text
    Serving on http://127.0.0.1:8080
    Authorization: Bearer <TOKEN>
+     http://127.0.0.1:8080/<dialog_id>/459  video.mp4 (42.50 MB)
+   Example: mpv --http-header-fields="Authorization: Bearer <TOKEN>" "http://127.0.0.1:8080/<dialog_id>/459"
    ```
 
-2. 查询每个文件的路径，格式是 `/<dialog_id>/<message_id>`：
+   终端会直接打印最多 20 条串流地址；如果文件更多，可以带上 `Authorization: Bearer <TOKEN>` 请求头访问 `http://127.0.0.1:8080/` 查看完整列表。
 
-   ```sh
-   curl -H "Authorization: Bearer <TOKEN>" http://127.0.0.1:8080/
-   ```
-
-3. 用支持自定义请求头的播放器打开，例如 `mpv`（VLC 不支持）：
+2. 直接运行打印出的 `mpv` 命令，或用其他支持自定义 `Authorization` 请求头的播放器打开任意一条串流地址（VLC 不支持）：
 
    ```sh
    mpv --http-header-fields="Authorization: Bearer <TOKEN>" \

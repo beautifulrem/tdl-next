@@ -344,13 +344,15 @@ def test_f24_t2_only_n_skips_a_release_and_notify_off_silences_notices(
 
 
 @pytest.mark.parametrize(
-    ("status", "header", "retryable", "wait"),
+    ("status", "header", "retryable", "wait", "flags"),
     [
-        (401, None, False, None),
-        (429, "37", True, 37),
-        (429, "bad", True, None),
-        (503, "3", True, 3),
-        (403, "10", True, 10),
+        (401, None, False, None, []),
+        (429, "37", True, 37, []),
+        (429, "bad", True, None, []),
+        (503, "3", True, 3, []),
+        (403, "10", True, 10, []),
+        (503, "3", True, 3, ["--verbose"]),
+        (503, "3", True, 3, ["--debug"]),
     ],
 )
 def test_http_retry_hints(
@@ -358,6 +360,7 @@ def test_http_retry_hints(
     header: str | None,
     retryable: bool,
     wait: int | None,
+    flags: list[str],
     runner: TdlRunner,
 ) -> None:
     seen: list[int] = []
@@ -379,7 +382,7 @@ def test_http_retry_hints(
         thread.start()
         try:
             res = runner.run(
-                ["update", "--dry-run", "--json", "--json-errors"],
+                ["update", "--dry-run", "--json", "--json-errors", *flags],
                 env={
                     "TDLN_UPDATE_BASE_URL": f"http://127.0.0.1:{server.server_port}",
                     "TDLN_NO_SYSTEM_PROXY": "1",
@@ -390,6 +393,10 @@ def test_http_retry_hints(
             assert res.returncode == 4
             rec = json.loads(res.stderr.splitlines()[-1])
             assert rec["category"] == "network"
+            if flags:
+                assert f"HTTP {status}" in rec["detail"]
+            else:
+                assert "detail" not in rec
             assert rec["retryable"] is retryable
             if wait is None:
                 assert "retry_after" not in rec

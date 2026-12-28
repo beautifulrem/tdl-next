@@ -28,6 +28,16 @@ use queries::{
 const CMD_CHANNEL_CAP: usize = 128;
 const UPDATE_CHANNEL_CAP: usize = 256;
 
+/// Formats an [`tdl_engine::EngineError`] through the shared plain-language diagnostic view.
+pub(super) fn format_engine_error(err: &tdl_engine::EngineError) -> String {
+    err.diagnostic().compact()
+}
+
+/// Formats a [`tdl_storage::StorageError`] through the shared engine diagnostic view.
+pub(super) fn format_storage_error(err: tdl_storage::StorageError) -> String {
+    tdl_engine::EngineError::from(err).diagnostic().compact()
+}
+
 /// Handle to the non-blocking background TUI worker.
 #[derive(Debug)]
 pub struct WorkerHandle {
@@ -146,7 +156,10 @@ impl Ctx {
             match &mut upd {
                 WorkerUpdate::DialogsLoaded { dialogs, error, .. } => {
                     dialogs.clear();
-                    *error = Some(format!("Could not verify the active session: {err}"));
+                    *error = Some(format!(
+                        "Could not verify the active session: {}",
+                        format_engine_error(&err)
+                    ));
                 }
                 WorkerUpdate::ChatMediaLoaded {
                     topics,
@@ -156,7 +169,10 @@ impl Ctx {
                 } => {
                     topics.clear();
                     messages.clear();
-                    *error = Some(format!("Could not verify the active session: {err}"));
+                    *error = Some(format!(
+                        "Could not verify the active session: {}",
+                        format_engine_error(&err)
+                    ));
                 }
                 _ => {
                     self.report_session_error(err).await;
@@ -180,7 +196,10 @@ impl Ctx {
             err => WorkerUpdate::StatusBanner {
                 namespace,
                 is_error: true,
-                message: format!("Could not verify the active session: {err}"),
+                message: format!(
+                    "Could not verify the active session: {}",
+                    format_engine_error(&err)
+                ),
             },
         };
         let _ = self.tx.send(update).await;
@@ -430,7 +449,10 @@ impl Worker {
             drop(op_guard);
             let (is_error, message) = match res {
                 Ok(()) => (false, format!("{ok_verb} '{name}'")),
-                Err(err) => (true, format!("{err_verb} '{name}' failed: {err}")),
+                Err(err) => (
+                    true,
+                    format!("{err_verb} '{name}' failed: {}", format_engine_error(&err)),
+                ),
             };
             c.banner(is_error, message).await;
             refresh_tasks_and_history(&c).await;
@@ -443,8 +465,14 @@ impl Worker {
             let ntp = self.ntp.clone();
             self.spawn(move |c| async move {
                 if let Err(err) = c.engine.reconcile_on_startup().await {
-                    c.banner(true, format!("Startup reconciliation warning: {err}"))
-                        .await;
+                    c.banner(
+                        true,
+                        format!(
+                            "Startup reconciliation warning: {}",
+                            format_engine_error(&err)
+                        ),
+                    )
+                    .await;
                 }
                 c.send_snapshot().await;
                 refresh_tasks_and_history(&c).await;
@@ -542,8 +570,14 @@ async fn quiesce_worker_tasks(
     if let Err(err) = ctx.storage.flush().await
         && !ctx.tx.is_closed()
     {
-        ctx.banner(true, format!("Could not save pending changes: {err}"))
-            .await;
+        ctx.banner(
+            true,
+            format!(
+                "Could not save pending changes: {}",
+                format_storage_error(err)
+            ),
+        )
+        .await;
     }
 }
 

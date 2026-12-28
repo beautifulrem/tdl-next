@@ -37,7 +37,7 @@ pub enum EngineError {
     #[error("invalid 2FA password")]
     InvalidPassword { hint: Option<String> },
 
-    #[error("rate limited for {seconds}s (premium={premium})")]
+    #[error("rate limited for {seconds}s")]
     RateLimited { seconds: u32, premium: bool },
 
     #[error("network/protocol error: {0}")]
@@ -182,6 +182,7 @@ impl From<ProtocolError> for EngineError {
             }
             ProtocolError::NotFound(msg) => Self::NotFound(msg),
             ProtocolError::AuthKeyDuplicated
+            | ProtocolError::AuthKeyUnregistered
             | ProtocolError::SignUpRequired
             | ProtocolError::PasswordRequired
             | ProtocolError::InvalidCode => Self::AuthError(err.to_string()),
@@ -206,7 +207,9 @@ impl From<StorageError> for EngineError {
     fn from(err: StorageError) -> Self {
         match err {
             StorageError::UnsafePath(msg) => Self::UnsafePath(msg),
-            StorageError::SecretNotFound(ns) => Self::NotFound(format!("secret for '{ns}'")),
+            StorageError::SecretNotFound(ns) => {
+                Self::AuthError(format!("namespace '{ns}' is not signed in"))
+            }
             StorageError::Domain(c) => Self::from(c),
             StorageError::Io(msg) => Self::Io(msg),
             other => Self::Storage(other.to_string()),

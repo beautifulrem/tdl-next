@@ -130,6 +130,7 @@ fn delivery_rejected(err: &ProtocolError) -> bool {
         err,
         ProtocolError::PermissionDenied(_)
             | ProtocolError::AuthKeyDuplicated
+            | ProtocolError::AuthKeyUnregistered
             | ProtocolError::PasswordRequired
             | ProtocolError::SignUpRequired
             | ProtocolError::InvalidCode

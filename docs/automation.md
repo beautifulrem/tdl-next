@@ -66,7 +66,8 @@ Add `--json-errors` to get a structured error. When a command fails, the last li
 | `retryable` | `true` for connection problems, rate limits, and temporary server errors |
 | `retry_after` | Seconds to wait, if the server gave a time |
 | `message` | Text for people. Do not match on it. |
-| `hint` | For some invalid command lines: what to change, such as a similar option, a missing one, or the accepted values. |
+| `hint` | Optional guidance on fixing the command or recovering from the error. |
+| `detail` | Optional technical context when you pass `--verbose` or `--debug`. |
 
 `stdout` and the exit code are the same with or without this option. Other lines can come before the error, so read only the last one.
 
@@ -223,7 +224,7 @@ For AI agents, the repository has a ready-made [agent skill](installation.md#ai-
 | `account ls` | One entry per account: `namespace`, `app_kind`, `api_id`, `home_dc`, `user_id`, `username`, `first_name`, `last_name`, `is_bot`, `updated_at_ms` |
 | `logout` | `namespace`, `remote_logged_out`, `local_purged` |
 | `dl` | `completed` (`task_id`, `destination`, `total_bytes`, `resumed_bytes`, `peer_kind`, `peer_id`, `message_id`), `skipped_existing`, `skipped_filtered`, `skipped_deleted`, `deleted_ids`, `failed` (`source`, `error`, `code`, `retryable`, `retry_after`), `incomplete` |
-| `dl --serve` | One line at startup: `url`, `token`, `allowlist_count` |
+| `dl --serve` | One line at startup: `url`, `token`, `allowlist_count`, `items` (`dialog_id`, `message_id`, `url`, `file_name`, `mime_type`, `total_size`) |
 | `up` | `uploaded` (`source_path`, `thumb_path`, `target_peer_id`, `target_peer_kind`, `sent_message_ids`), `skipped_idempotent` (a count), `skipped` (files that an earlier run delivered, in the form of `uploaded`), `removed_files`, `incomplete` |
 | `fwd` | `forwarded_count`, `cloned_count`, `dry_run_count`, `skipped_deleted`, `deleted_ids`, `sent_message_ids`, `items` (`from_peer_id`, `from_peer_kind`, `message_ids`, `sent_message_ids`, `confirmed`), `incomplete` |
 | `chat ls` | One entry per chat: `id`, `target`, `type`, `visible_name`, and if present `username`, `topics`, `topics_error` |

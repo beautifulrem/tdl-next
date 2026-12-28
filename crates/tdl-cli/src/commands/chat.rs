@@ -136,7 +136,7 @@ async fn run_users(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| CliError::Usage("missing domain id (-c/--chat is required)".into()))?
+        .ok_or_else(|| CliError::Usage("missing chat (-c/--chat is required)".into()))?
         .to_string();
 
     let opts = ChatUsersOptions {
