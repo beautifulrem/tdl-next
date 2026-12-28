@@ -1,0 +1,39 @@
+repos:
+  - repo: local
+    hooks:
+      - id: cargo-fmt
+        name: cargo fmt
+        entry: cargo fmt --all -- --check
+        language: system
+        files: \.rs$
+        pass_filenames: false
+
+      - id: ruff-check
+        name: ruff check (tests/e2e)
+        # Do not pass --config tests/e2e/pyproject.toml from the repo root;
+        # ruff automatically loads tests/e2e/pyproject.toml and resolves src = ["."].
+        entry: ruff check tests/e2e
+        language: system
+        files: ^tests/e2e/.*\.py$
+        pass_filenames: false
+
+      - id: ruff-format
+        name: ruff format --check (tests/e2e)
+        entry: ruff format --check tests/e2e
+        language: system
+        files: ^tests/e2e/.*\.py$
+        pass_filenames: false
+
+      - id: shellcheck
+        name: shellcheck
+        entry: shellcheck
+        language: system
+        files: \.sh$
+
+      - id: cargo-hakari
+        name: cargo hakari generate --diff
+        # Never run `cargo hakari manage-deps`: crates/workspace-hack is intentionally a dev-dependency.
+        entry: cargo hakari generate --diff
+        language: system
+        files: (^|/)Cargo\.(toml|lock)$|^\.config/hakari\.toml$
+        pass_filenames: false

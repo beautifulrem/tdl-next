@@ -30,7 +30,7 @@ If you changed what a command does, also run the first tier of the [end-to-end t
 - Python 3.13 or newer and [`uv`](https://github.com/astral-sh/uv), for the end-to-end tests
 - `python3` in your `PATH`, for the Rust tests that use a terminal (macOS and Linux)
 
-Only the full suite also needs [`cargo-deny`](https://github.com/EmbarkStudios/cargo-deny), `shellcheck`, `yq`, PowerShell (`pwsh`), and [`actionlint`](https://github.com/rhysd/actionlint).
+Only the full suite also needs [`cargo-deny`](https://github.com/EmbarkStudios/cargo-deny), [`cargo-hakari`](https://github.com/guppy-rs/guppy), [`ruff`](https://github.com/astral-sh/ruff), `shellcheck`, `yq`, PowerShell (`pwsh`), and [`actionlint`](https://github.com/rhysd/actionlint). Optional local hooks use [`pre-commit`](https://pre-commit.com/).
 
 ## Full local check suite
 
@@ -55,8 +55,13 @@ cargo check -p tdl-cli --no-default-features --features serve --locked
 cargo check -p tdl-cli --no-default-features --features mcp --locked
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 
-# Licenses, sources, and known vulnerabilities of dependencies
+# Licenses, sources, known vulnerabilities, and workspace-hack consistency
 cargo deny check
+cargo hakari generate --diff
+
+# Python E2E lint and formatting (do not pass --config tests/e2e/pyproject.toml from repo root)
+ruff check tests/e2e
+ruff format --check tests/e2e
 
 # Scripts and workflows
 for script in scripts/install.sh scripts/npm-bootstrap.sh tests/e2e/run_e2e.sh benches/rust_baseline/run_benchmarks.sh; do
@@ -71,6 +76,17 @@ for workflow in .github/workflows/{release,npm-publish}.yml; do
   yq -e '.concurrency.queue == "max" and .concurrency.cancel-in-progress == false' "$workflow" || exit 1
 done
 actionlint -color .github/workflows/ci.yml .github/workflows/release.yml .github/workflows/npm-publish.yml
+```
+
+> **Note:** Do not run `cargo hakari manage-deps` (`crates/workspace-hack` is intentionally kept as a dev-dependency); only run `cargo hakari generate` or `cargo hakari generate --diff`.
+
+**Pre-commit hooks**
+
+The repository ships [`.pre-commit-config.yaml`](../.pre-commit-config.yaml) to run `cargo fmt --all -- --check`, `ruff check tests/e2e`, `ruff format --check tests/e2e`, `shellcheck`, and `cargo hakari generate --diff` on relevant changed files:
+
+```sh
+pre-commit install
+pre-commit run --all-files
 ```
 
 **`rust-test`** (the last four run only on Linux in CI)
@@ -177,11 +193,11 @@ TDLN_LIVE_TESTS=1 TDLN_API_ID=<ID> TDLN_API_HASH=<HASH> \
 
 ## Continuous integration
 
-`ci.yml` runs for pull requests and for pushes to `main`. It skips changes that touch only `docs/`, Markdown files in the top folder, `LICENSE`, or `NOTICE`.
+`ci.yml` runs for all pull requests and pushes to `main`.
 
 | Job | Runs on | Checks |
 |---|---|---|
-| `lint-and-policy` | Linux | Format, Clippy, rustdoc, dependencies, scripts, and workflows |
+| `lint-and-policy` | Linux | Format, Clippy, rustdoc, dependencies, `cargo-hakari`, Ruff (Python E2E), scripts, and workflows |
 | `rust-test` | Linux, macOS, Windows | All Rust tests. Feature subsets and benchmarks only on Linux. |
 | `cross-check` | macOS, Linux | The code compiles for macOS on Intel and Linux on arm64. |
 | `e2e-offline` | Linux | Self-tests, then tiers 1 to 4 in parallel |
