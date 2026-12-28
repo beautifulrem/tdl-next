@@ -65,6 +65,32 @@ pub struct LogoutSummary {
     pub local_purged: bool,
 }
 
+impl LogoutSummary {
+    /// Plain-language headline for CLI and TUI logout receipts.
+    pub fn headline(&self) -> String {
+        format!("Logged out of namespace '{}'", self.namespace)
+    }
+
+    /// Plain-language detail clauses describing remote revocation and local cleanup.
+    pub fn detail_clauses(&self) -> Vec<&'static str> {
+        let mut clauses = Vec::with_capacity(2);
+        clauses.push(if self.remote_logged_out {
+            "Telegram session ended"
+        } else {
+            "local only"
+        });
+        if self.local_purged {
+            clauses.push("local data removed");
+        }
+        clauses
+    }
+
+    /// Concise single-line plain-language summary for status banners.
+    pub fn plain_summary(&self) -> String {
+        format!("{} ({})", self.headline(), self.detail_clauses().join(", "))
+    }
+}
+
 /// Lists authenticated namespaces (joining SQLite `namespaces` and `SecretStore`,
 /// excluding secretless placeholders).
 pub async fn list_local_accounts(

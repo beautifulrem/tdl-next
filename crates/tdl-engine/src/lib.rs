@@ -8,6 +8,7 @@
 
 mod adaptive;
 mod config;
+mod diagnostic;
 mod disk;
 mod engine;
 mod error;
@@ -23,6 +24,7 @@ mod transfer_lock;
 
 pub use adaptive::AdaptiveConcurrencyController;
 pub use config::{AdaptiveConfig, DiskIoConfig, EngineConfig};
+pub use diagnostic::ErrorDiagnostic;
 pub use disk::{BoundedDiskWriter, resolve_download_paths};
 pub use engine::{EngineHandle, OpenNamespaceOptions};
 pub use error::EngineError;

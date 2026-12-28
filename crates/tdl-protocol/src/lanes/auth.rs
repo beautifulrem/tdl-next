@@ -257,7 +257,8 @@ impl MediaLanePool {
             Err(
                 err @ (ProtocolError::DcFloodWait { .. }
                 | ProtocolError::FloodWait { .. }
-                | ProtocolError::AuthKeyDuplicated),
+                | ProtocolError::AuthKeyDuplicated
+                | ProtocolError::AuthKeyUnregistered),
             ) => {
                 if let Some(lane) = spawned_media_lane {
                     self.evict_lane(dc_id, &lane);

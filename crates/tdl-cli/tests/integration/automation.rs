@@ -712,3 +712,65 @@ fn capabilities_keep_v1_command_and_argument_contract() {
         }
     }
 }
+
+#[test]
+fn unauthenticated_command_exits_with_auth_code_and_login_hint() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data_dir = tmp.path().join("empty-data");
+
+    let human = run_isolated(&tmp, &data_dir, &["chat", "ls"]);
+    assert_eq!(
+        human.status.code(),
+        Some(3),
+        "expected auth exit code 3, stderr={}",
+        String::from_utf8_lossy(&human.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&human.stderr);
+    assert!(
+        stderr.to_lowercase().contains("not logged in")
+            || stderr.to_lowercase().contains("not signed in"),
+        "expected plain-language auth summary, got: {stderr}"
+    );
+    assert!(
+        stderr.contains("tdln login"),
+        "expected login recovery hint, got: {stderr}"
+    );
+    assert!(
+        !stderr.contains("secret for '"),
+        "internal storage jargon leaked: {stderr}"
+    );
+
+    let json_out = run_isolated(&tmp, &data_dir, &["chat", "ls", "--json-errors"]);
+    assert_eq!(json_out.status.code(), Some(3));
+    let record = last_error_record(&json_out.stderr);
+    assert_eq!(record["type"], "error");
+    assert_eq!(record["schema_version"], 1);
+    assert_eq!(record["code"], "auth");
+    assert_eq!(record["category"], "auth");
+    assert_eq!(record["exit_code"], 3);
+    assert_eq!(record["retryable"], false);
+    assert!(
+        record["hint"]
+            .as_str()
+            .is_some_and(|h| h.contains("tdln login")),
+        "expected login hint in JSON error record: {record}"
+    );
+}
+
+#[test]
+fn chat_users_missing_chat_uses_plain_language_without_domain_id() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data_dir = tmp.path().join("empty-data");
+
+    let out = run_isolated(&tmp, &data_dir, &["chat", "users"]);
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("-c/--chat"),
+        "expected -c/--chat guidance: {stderr}"
+    );
+    assert!(
+        !stderr.to_lowercase().contains("domain id"),
+        "internal 'domain id' jargon leaked: {stderr}"
+    );
+}

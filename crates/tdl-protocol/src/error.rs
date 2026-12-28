@@ -43,6 +43,9 @@ pub enum ProtocolError {
     #[error("auth key duplicated; re-authentication required")]
     AuthKeyDuplicated,
 
+    #[error("session is no longer authorized; sign in again")]
+    AuthKeyUnregistered,
+
     #[error("takeout initialization delayed for {seconds}s")]
     TakeoutInitDelay { seconds: u32 },
 
@@ -91,6 +94,13 @@ pub enum ProtocolError {
 
 impl ProtocolError {
     pub(crate) fn from_rpc_error(err: &RpcError) -> Self {
+        tracing::debug!(
+            rpc_code = err.code,
+            rpc_name = %err.name,
+            rpc_value = ?err.value,
+            raw = %err,
+            "Telegram MTProto RPC error"
+        );
         match err.name.as_str() {
             "FLOOD_WAIT" => Self::FloodWait {
                 seconds: err.value.unwrap_or(1),
@@ -122,6 +132,10 @@ impl ProtocolError {
                 Self::FileReferenceExpired
             }
             "AUTH_KEY_DUPLICATED" => Self::AuthKeyDuplicated,
+            "AUTH_KEY_UNREGISTERED"
+            | "AUTH_KEY_INVALID"
+            | "SESSION_REVOKED"
+            | "SESSION_EXPIRED" => Self::AuthKeyUnregistered,
             "SESSION_PASSWORD_NEEDED" => Self::PasswordRequired,
             "PHONE_CODE_INVALID" | "PHONE_CODE_EXPIRED" | "PHONE_CODE_EMPTY" => Self::InvalidCode,
             "PASSWORD_HASH_INVALID" => Self::InvalidPassword { hint: None },
@@ -132,37 +146,61 @@ impl ProtocolError {
             "DROP_AUTHOR_FORBIDDEN" => Self::DropAuthorForbidden,
             // sendMedia reports these refusals with 406. Keep unrecognized
             // responses ambiguous so an upload cannot be resent blindly.
-            "TOPIC_CLOSED" | "ALLOW_PAYMENT_REQUIRED" if err.code == 406 => {
-                Self::PermissionDenied(err.to_string())
+            "TOPIC_CLOSED" if err.code == 406 => {
+                Self::PermissionDenied("this forum topic is closed".to_string())
             }
-            "TOPIC_DELETED" if err.code == 406 => Self::NotFound(err.to_string()),
-            "CHANNEL_INVALID"
-            | "CHANNEL_PRIVATE"
-            | "USER_NOT_PARTICIPANT"
-            | "CHAT_ADMIN_REQUIRED"
-            | "CHAT_WRITE_FORBIDDEN"
-            | "AUTH_KEY_UNREGISTERED" => {
-                if err.code == 401
-                    || err.code == 403
-                    || matches!(
-                        err.name.as_str(),
-                        "CHAT_ADMIN_REQUIRED" | "CHAT_WRITE_FORBIDDEN"
-                    )
-                {
-                    Self::PermissionDenied(err.to_string())
+            "ALLOW_PAYMENT_REQUIRED" if err.code == 406 => {
+                Self::PermissionDenied("sending to this chat requires paid messaging".to_string())
+            }
+            "TOPIC_DELETED" if err.code == 406 => {
+                Self::NotFound("this forum topic was deleted".to_string())
+            }
+            "CHANNEL_PRIVATE" => Self::PermissionDenied(
+                "this channel or group is private or you no longer have access".to_string(),
+            ),
+            "USER_NOT_PARTICIPANT" => {
+                Self::PermissionDenied("you are not a member of this chat".to_string())
+            }
+            "CHAT_ADMIN_REQUIRED" => Self::PermissionDenied(
+                "administrator permissions are required in this chat".to_string(),
+            ),
+            "CHAT_WRITE_FORBIDDEN" => Self::PermissionDenied(
+                "you do not have permission to send messages in this chat".to_string(),
+            ),
+            "CHAT_SEND_MEDIA_FORBIDDEN"
+            | "CHAT_SEND_DOCS_FORBIDDEN"
+            | "CHAT_SEND_VIDEOS_FORBIDDEN"
+            | "CHAT_SEND_PHOTOS_FORBIDDEN" => Self::PermissionDenied(
+                "sending this media type is not allowed in this chat".to_string(),
+            ),
+            "USER_BANNED_IN_CHANNEL" => Self::PermissionDenied(
+                "your account is restricted from posting in this channel".to_string(),
+            ),
+            "CHANNEL_INVALID" => {
+                let msg = "channel or group was not found or is no longer accessible".to_string();
+                if err.code == 401 || err.code == 403 {
+                    Self::PermissionDenied(msg)
                 } else {
-                    Self::NotFound(err.to_string())
+                    Self::NotFound(msg)
                 }
             }
-            "USERNAME_NOT_OCCUPIED"
-            | "USERNAME_INVALID"
-            | "CHANNEL_FORUM_MISSING"
-            | "MESSAGE_ID_INVALID"
-            | "MSG_ID_INVALID"
-            | "PEER_ID_INVALID"
-            | "LOCATION_INVALID"
-            | "CHAT_ID_INVALID"
-            | "USER_ID_INVALID" => Self::NotFound(err.to_string()),
+            "USERNAME_NOT_OCCUPIED" => Self::NotFound(
+                "no Telegram user, group, or channel matches that username".to_string(),
+            ),
+            "USERNAME_INVALID" => Self::NotFound("that Telegram username is not valid".to_string()),
+            "CHANNEL_FORUM_MISSING" => {
+                Self::NotFound("this chat does not have forum topics enabled".to_string())
+            }
+            "MESSAGE_ID_INVALID" | "MSG_ID_INVALID" => {
+                Self::NotFound("that message was not found or was deleted".to_string())
+            }
+            "PEER_ID_INVALID" => Self::NotFound("chat or user was not found".to_string()),
+            "LOCATION_INVALID" => {
+                Self::NotFound("file location is no longer available".to_string())
+            }
+            "CHAT_ID_INVALID" => Self::NotFound("chat was not found".to_string()),
+            "USER_ID_INVALID" => Self::NotFound("user was not found".to_string()),
+            "MEDIA_EMPTY" => Self::NotFound("message has no downloadable media".to_string()),
             _ => match err.code {
                 400 => Self::InvalidInput(err.to_string()),
                 401 | 403 => Self::PermissionDenied(err.to_string()),
@@ -384,5 +422,56 @@ mod tests {
             matches!(non_transport, ProtocolError::ProtocolViolation(_)),
             "non-transport DeserializeError must stay ProtocolViolation, got {non_transport:?}"
         );
+    }
+
+    #[test]
+    fn auth_key_unregistered_maps_to_auth_error() {
+        for (code, name) in [
+            (401, "AUTH_KEY_UNREGISTERED"),
+            (400, "AUTH_KEY_UNREGISTERED"),
+            (401, "SESSION_REVOKED"),
+            (401, "SESSION_EXPIRED"),
+        ] {
+            let err = ProtocolError::from_rpc_error(&rpc(code, name));
+            assert_eq!(err, ProtocolError::AuthKeyUnregistered, "{code} {name}");
+            assert!(!err.to_string().contains(name));
+        }
+    }
+
+    #[test]
+    fn common_rpc_errors_translate_to_plain_language() {
+        let cases = [
+            (400, "CHANNEL_PRIVATE", true),
+            (403, "CHANNEL_PRIVATE", true),
+            (400, "USER_NOT_PARTICIPANT", true),
+            (403, "CHAT_WRITE_FORBIDDEN", true),
+            (403, "CHAT_ADMIN_REQUIRED", true),
+            (406, "TOPIC_CLOSED", true),
+            (406, "ALLOW_PAYMENT_REQUIRED", true),
+            (400, "USERNAME_NOT_OCCUPIED", false),
+            (400, "USERNAME_INVALID", false),
+            (406, "TOPIC_DELETED", false),
+            (400, "MESSAGE_ID_INVALID", false),
+            (404, "LOCATION_INVALID", false),
+        ];
+        for (code, name, is_permission) in cases {
+            let err = ProtocolError::from_rpc_error(&rpc(code, name));
+            if is_permission {
+                assert!(
+                    matches!(err, ProtocolError::PermissionDenied(_)),
+                    "{name} expected PermissionDenied, got {err:?}"
+                );
+            } else {
+                assert!(
+                    matches!(err, ProtocolError::NotFound(_)),
+                    "{name} expected NotFound, got {err:?}"
+                );
+            }
+            let rendered = err.to_string();
+            assert!(
+                !rendered.contains(name),
+                "raw RPC token {name} leaked into user-facing message: {rendered}"
+            );
+        }
     }
 }

@@ -11,7 +11,7 @@ use tdl_protocol::GrammersBackend;
 use super::queries::{
     load_dialogs, refresh_accounts, refresh_network_metrics, refresh_tasks_and_history,
 };
-use super::{Worker, quiesce_worker_tasks};
+use super::{Worker, format_engine_error, format_storage_error, quiesce_worker_tasks};
 use crate::state::WorkerUpdate;
 
 /// Bounded wait for in-flight tasks to wind down after cancellation before
@@ -32,7 +32,7 @@ impl Worker {
             .map(|(engine, backend)| (Arc::new(engine), backend))
             .map_err(|err| match err {
                 EngineError::Canceled => "worker canceled".to_string(),
-                other => other.to_string(),
+                other => format_engine_error(&other),
             })
     }
 
@@ -47,7 +47,8 @@ impl Worker {
             self.ctx.engine.persist_resolved_peers().await;
             if let Err(err) = self.ctx.storage.flush().await {
                 return ControlFlow::Continue(Err(format!(
-                    "could not save pending changes: {err}"
+                    "could not save pending changes: {}",
+                    format_storage_error(err)
                 )));
             }
         }

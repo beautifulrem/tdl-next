@@ -385,21 +385,15 @@ pub(super) async fn run_logout(
     if output.json || output.jsonl {
         write_json(&output, &summary)?;
     } else {
+        let details: Vec<String> = summary
+            .detail_clauses()
+            .into_iter()
+            .map(String::from)
+            .collect();
         write_stdout_line(&Paint::stdout(&output).receipt(
             Outcome::Ok,
-            &format!("Logged out of namespace '{}'", summary.namespace),
-            &[
-                if summary.remote_logged_out {
-                    "Telegram session ended".into()
-                } else {
-                    "local only".into()
-                },
-                if summary.local_purged {
-                    "local data removed".into()
-                } else {
-                    String::new()
-                },
-            ],
+            &summary.headline(),
+            &details,
         ))?;
     }
     Ok(CliExit::Ok)
