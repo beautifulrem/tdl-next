@@ -12,7 +12,7 @@ use tdl_engine::{
     CancelToken, DownloadOptions, DownloadSummary, DownloadedItem, EngineError, TransferPlan,
 };
 #[cfg(feature = "serve")]
-use tdl_engine::{EngineHandle, ServeMediaEntry};
+use tdl_engine::{EngineHandle, ServeAllowlist, ServeMediaEntry};
 #[cfg(feature = "serve")]
 use tdl_serve::{ServeConfig, ServeTimeouts, start_serve_session};
 
@@ -102,7 +102,7 @@ fn serve_stream_url(base_url: &str, dialog_id: i64, message_id: i32) -> String {
 fn build_serve_ready_json(
     base_url: &str,
     token: &str,
-    entries: &[&ServeMediaEntry],
+    entries: &[ServeMediaEntry],
 ) -> ServeReadyJson {
     let items = entries
         .iter()
@@ -127,12 +127,12 @@ fn build_serve_ready_json(
 fn render_serve_ready_to<W: Write>(
     base_url: &str,
     token: &str,
-    entries: &[ServeMediaEntry],
+    allowlist: &ServeAllowlist,
     output: OutputConfig,
     stdout: &mut W,
 ) -> Result<(), CliError> {
-    let mut sorted: Vec<&ServeMediaEntry> = entries.iter().collect();
-    sorted.sort_by_key(|e| (e.dialog_id, e.message_id));
+    // The allowlist already sorts by (dialog_id, message_id). Drop this snapshot before waiting.
+    let sorted = allowlist.list();
 
     if output.json || output.jsonl {
         // One compact line in both modes, so scripts can read it before serving ends.
@@ -525,13 +525,10 @@ async fn serve_until_cancelled(
         if cancel.is_cancelled() {
             return Err(cancel_error(local_sig));
         }
-        let base_url = handle.base_url();
-        let token = handle.token().as_str().to_string();
-        let entries = handle.allowlist().list();
         render_serve_ready_to(
-            &base_url,
-            &token,
-            &entries,
+            &handle.base_url(),
+            handle.token().as_str(),
+            handle.allowlist(),
             output,
             &mut io::stdout().lock(),
         )?;
@@ -754,7 +751,7 @@ mod tests {
         render_serve_ready_to(
             "http://127.0.0.1:8080",
             "secret-tok",
-            &entries,
+            &ServeAllowlist::new(entries),
             OutputConfig::detect_with(false, false, true, false, false, |_| None),
             &mut stdout,
         )
@@ -784,7 +781,7 @@ mod tests {
         render_serve_ready_to(
             "http://127.0.0.1:8080",
             "secret-tok",
-            &[],
+            &ServeAllowlist::default(),
             OutputConfig::detect_with(false, false, true, false, false, |_| None),
             &mut stdout,
         )
@@ -810,7 +807,7 @@ mod tests {
         render_serve_ready_to(
             "http://127.0.0.1:8080",
             "tok",
-            &entries,
+            &ServeAllowlist::new(entries),
             OutputConfig::detect_with(false, false, true, false, false, |_| None),
             &mut stdout,
         )
@@ -841,7 +838,7 @@ mod tests {
         render_serve_ready_to(
             "http://127.0.0.1:8080",
             "tok",
-            &entries[..20],
+            &ServeAllowlist::new(entries[..20].iter().cloned()),
             OutputConfig::detect_with(false, false, true, false, false, |_| None),
             &mut stdout_20,
         )
@@ -855,7 +852,7 @@ mod tests {
         render_serve_ready_to(
             "http://127.0.0.1:8080",
             "tok",
-            &entries,
+            &ServeAllowlist::new(entries),
             OutputConfig::detect_with(false, false, true, false, false, |_| None),
             &mut stdout_25,
         )
@@ -885,12 +882,13 @@ mod tests {
             sample_serve_entry(2001, 10, "a1.mp4", "video/mp4", 1024),
         ];
 
+        let allowlist = ServeAllowlist::new(entries);
         for (json, jsonl) in [(true, false), (false, true)] {
             let mut stdout = Vec::new();
             render_serve_ready_to(
                 "http://127.0.0.1:8080",
                 "tok-123",
-                &entries,
+                &allowlist,
                 OutputConfig::detect_with(json, jsonl, true, false, false, |_| None),
                 &mut stdout,
             )

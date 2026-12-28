@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING
 
 import pytest
@@ -66,6 +67,23 @@ def test_f23_t1_serve_binds_localhost_and_authenticates_root(
             assert status == 200
             text = body.decode("utf-8", errors="replace")
             assert "2001/11" in text or "serve_root.bin" in text
+
+
+@pytest.mark.parametrize("mode", ["--json", "--jsonl"])
+def test_serve_streams_from_the_printed_url(runner: TdlRunner, mode: str) -> None:
+    with authenticated_cluster(runner) as (cluster, env):
+        media, _ = seed_file(cluster, file_id=23008, file_name="printed.bin")
+        with ServeHandle(
+            runner, ["-u", "https://t.me/c/2001/11", mode], env=env
+        ) as srv:
+            ready = json.loads(srv.stdout_text)
+            assert ready["allowlist_count"] == len(ready["items"]) == 1
+            item = ready["items"][0]
+            assert item["file_name"] == "printed.bin"
+            assert item["total_size"] == len(media.data)
+            assert item["url"] == f"{srv.base_url}/2001/11"
+            status, _, body = http_request(item["url"], headers=srv.auth_headers())
+            assert status == 200 and body == media.data
 
 
 def test_f23_t1_serve_full_file_download_and_accept_ranges(
