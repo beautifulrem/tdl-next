@@ -166,6 +166,46 @@ fn json_errors_wrap_process_level_failures_without_leaking_argv() {
             "usage",
         ),
         (vec!["dl", "--jsonl", "--json-errors"], 2, "usage"),
+        (
+            vec![
+                "dl",
+                "-u",
+                "https://t.me/telegram/459",
+                "--incremental",
+                "--json-errors",
+            ],
+            2,
+            "usage",
+        ),
+        (
+            vec![
+                "dl",
+                "-u",
+                "https://t.me/telegram/459",
+                "--topic",
+                "100",
+                "--json-errors",
+            ],
+            2,
+            "usage",
+        ),
+        (
+            vec!["dl", "-f", "export.json", "--incremental", "--json-errors"],
+            2,
+            "usage",
+        ),
+        (
+            vec![
+                "dl",
+                "-u",
+                "https://t.me/telegram/459",
+                "--watch",
+                "60",
+                "--json-errors",
+            ],
+            2,
+            "usage",
+        ),
         (vec!["nonexistent_cmd", "--json-errors"], 2, "usage"),
         (vec!["--json-errors", "nonexistent_cmd"], 2, "usage"),
         (
