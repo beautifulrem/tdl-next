@@ -186,8 +186,9 @@ fn report_failure(
                 detail,
             );
         } else {
-            let detected = system_proxy::active();
-            let conn_hint = if err.is_connection_failure() {
+            let connection_failure = err.is_connection_failure();
+            let conn_hint = if connection_failure {
+                let detected = system_proxy::active();
                 connecting::connection_hint(proxy_endpoint, detected.as_ref())
             } else {
                 String::new()
@@ -202,7 +203,7 @@ fn report_failure(
                 paint.ink("error:", style::Ink::Err),
                 paint.ink(&conn_hint, style::Ink::Dim)
             ));
-            if !err.is_connection_failure()
+            if !connection_failure
                 && let Some(hint) = diag
                     .as_ref()
                     .and_then(|d| d.hint.as_deref())

@@ -190,7 +190,8 @@ impl CliError {
     /// Returns `true` when Telegram (or the update host) could not be reached, which is
     /// when naming the connection route helps; rate limits and local bind errors do not qualify.
     pub fn is_connection_failure(&self) -> bool {
-        matches!(self.engine_error(), Some(EngineError::Protocol(_)))
+        self.engine_error()
+            .is_some_and(EngineError::is_connection_failure)
     }
 
     /// The typed engine error inside this CLI error, unwrapping the serve wrapper too.

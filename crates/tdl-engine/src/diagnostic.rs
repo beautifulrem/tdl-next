@@ -42,6 +42,11 @@ impl ErrorDiagnostic {
 }
 
 impl EngineError {
+    /// An RPC response proves Telegram was reachable. Proxy advice is misleading in that case.
+    pub fn is_connection_failure(&self) -> bool {
+        matches!(self, Self::Protocol(msg) if protocol_rpc(msg).is_none())
+    }
+
     /// Produces a user-facing [`ErrorDiagnostic`] with a plain-language summary,
     /// optional recovery hint, and optional technical detail for debug output.
     pub fn diagnostic(&self) -> ErrorDiagnostic {
@@ -81,7 +86,7 @@ impl EngineError {
             Self::InvalidPlan(reason) => ErrorDiagnostic {
                 summary: format!("Invalid transfer plan: {reason}"),
                 hint: Some(
-                    "Generate a fresh plan with --dry-run --json before retrying.".to_string(),
+                    "Generate a fresh plan with --dry-run --plan for uploads or --dry-run --json for downloads and forwards.".to_string(),
                 ),
                 detail: None,
             },
@@ -203,6 +208,16 @@ impl EngineError {
             }
             Self::Protocol(msg) => {
                 let clean = sanitize_single_line(msg);
+                if let Some((raw, reason)) = protocol_rpc(msg) {
+                    let summary = translate_embedded_rpc(raw)
+                        .map(|(plain, _)| plain.to_string())
+                        .unwrap_or_else(|| format!("Telegram rejected the request ({reason})"));
+                    return ErrorDiagnostic {
+                        summary,
+                        hint: Some("Use --debug for the full Telegram error.".into()),
+                        detail: Some(clean),
+                    };
+                }
                 ErrorDiagnostic {
                     summary: if clean.is_empty() {
                         "Could not communicate with Telegram".to_string()
@@ -312,6 +327,12 @@ fn format_with_prefix(prefix: &str, msg: &str) -> String {
     } else {
         format!("{prefix}: {clean}")
     }
+}
+
+// ProtocolError::ProtocolViolation wraps RPC errors without a typed mapping.
+fn protocol_rpc(msg: &str) -> Option<(&str, &str)> {
+    let raw = msg.strip_prefix("protocol violation: ").unwrap_or(msg);
+    Some((raw, extract_rpc_reason(raw)?))
 }
 
 // Match the grammers RpcError display format. Local paths and namespace
@@ -575,6 +596,34 @@ mod tests {
             "summary={}",
             auth_diag.summary
         );
+    }
+
+    #[test]
+    fn wrapped_rpc_responses_do_not_suggest_changing_the_proxy() {
+        for (reason, expected) in [
+            ("INTERNAL", "Telegram rejected the request (INTERNAL)"),
+            ("TOPIC_CLOSED", "This forum topic is closed"),
+        ] {
+            let raw = format!("rpc error 500: {reason} caused by messages.sendMessage");
+            let err = EngineError::from(ProtocolError::ProtocolViolation(raw.clone()));
+            assert!(!err.is_connection_failure());
+            let diag = err.diagnostic();
+            assert_eq!(diag.summary, expected);
+            assert!(diag.verbose_detail(false).is_none());
+            assert!(diag.verbose_detail(true).is_some_and(|s| s.contains(&raw)));
+            assert!(!diag.compact().contains("proxy"));
+        }
+        let network = EngineError::Protocol("connection reset".into());
+        assert!(network.is_connection_failure());
+        assert!(network.diagnostic().compact().contains("proxy"));
+    }
+
+    #[test]
+    fn invalid_plan_guidance_includes_the_upload_plan_flag() {
+        let diag = EngineError::InvalidPlan("missing version").diagnostic();
+        let hint = diag.hint.expect("recovery advice");
+        assert!(hint.contains("--dry-run --plan"));
+        assert!(hint.contains("--dry-run --json"));
     }
 
     #[test]
