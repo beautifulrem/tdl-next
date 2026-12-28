@@ -213,6 +213,7 @@ async fn resume_without_completed_header_does_not_seed_preallocated_zero_crc() {
         StagingOpenMode::Resume {
             header_ranges: Vec::new(),
             min_len: 8192,
+            verified_header_crc: None,
         },
         &cfg,
     )
@@ -261,6 +262,7 @@ async fn partial_header_resume_computes_crc_when_remaining_header_bytes_arrive()
                 end: 2048,
             }],
             min_len: 2048,
+            verified_header_crc: None,
         },
         &cfg,
     )
@@ -312,6 +314,7 @@ async fn resume_open_fails_closed_when_part_is_missing_truncated_or_oversized() 
                 end: 4096,
             }],
             min_len: 4096,
+            verified_header_crc: None,
         },
         &cfg,
     )
@@ -331,6 +334,7 @@ async fn resume_open_fails_closed_when_part_is_missing_truncated_or_oversized() 
                 end: 4096,
             }],
             min_len: 4096,
+            verified_header_crc: None,
         },
         &cfg,
     )
@@ -355,6 +359,7 @@ async fn resume_open_fails_closed_when_part_is_missing_truncated_or_oversized() 
                 end: 4096,
             }],
             min_len: 4096,
+            verified_header_crc: None,
         },
         &cfg,
     )
@@ -437,4 +442,44 @@ async fn preallocation_failure_removes_newly_created_staging_file() {
         !paths.part_path.as_path().exists(),
         "failed preallocation must not leave an orphaned .part file behind"
     );
+}
+
+#[tokio::test]
+async fn verified_header_resume_does_not_reemit_crc_for_non_header_writes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = resolve_download_paths(
+        dir.path(),
+        Path::new("verified_resume.bin"),
+        TransferId::new(),
+        false,
+    )
+    .expect("resolve");
+    let head = vec![0x55u8; 4096];
+    let crc = compute_part_header_crc32(&head);
+    let mut part = vec![0u8; 8192];
+    part[..4096].copy_from_slice(&head);
+    std::fs::write(paths.part_path.as_path(), &part).expect("seed part");
+
+    let writer = BoundedDiskWriter::open_with_mode(
+        paths,
+        8192,
+        StagingOpenMode::Resume {
+            header_ranges: Vec::new(),
+            min_len: 4096,
+            verified_header_crc: Some(crc),
+        },
+        &DiskIoConfig::default(),
+    )
+    .await
+    .expect("open resumed");
+
+    let non_header_crc = writer
+        .write_chunk(4096, Bytes::from(vec![0x77u8; 4096]))
+        .await
+        .expect("write non-header chunk");
+    assert_eq!(
+        non_header_crc, None,
+        "resumed non-header write must not re-emit an already-persisted header CRC"
+    );
+    writer.close().await;
 }

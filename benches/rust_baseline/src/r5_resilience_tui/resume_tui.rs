@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -57,6 +58,13 @@ pub(super) async fn run_fault_crash_resume(
 
     let mut total_ns = 0u128;
     let mut total_resumed = 0u128;
+    let mut total_phase1_rpcs = 0u128;
+    let mut total_phase2_rpcs = 0u128;
+    let mut total_duplicate_rpcs = 0u128;
+    let mut total_actual_bytes_served = 0u128;
+    let mut total_all_bytes_served = 0u128;
+    let mut total_retransmitted_bytes = 0u128;
+    let mut total_storage_bitmap_flushes = 0u128;
     for i in 0..iters {
         let tmp = tempdir()?;
         let (state_dir, out_dir) = transfer_dirs(tmp.path())?;
@@ -80,6 +88,7 @@ pub(super) async fn run_fault_crash_resume(
             )
         };
 
+        let (bytes_before_p1, recs_before_p1) = cluster.get_file_metrics().await;
         cluster
             .faults
             .update(|f| f.chunk_delay = Some(Duration::from_millis(20)))
@@ -91,12 +100,18 @@ pub(super) async fn run_fault_crash_resume(
             backend.shutdown().await;
             result?;
         }
+        let (bytes_after_p1, recs_after_p1) = cluster.get_file_metrics().await;
+        let p1_recs = &recs_after_p1[recs_before_p1.len()..];
+        let p1_rpcs = p1_recs.len() as u64;
+        let p1_bytes = bytes_after_p1.saturating_sub(bytes_before_p1);
 
         cluster.faults.update(|f| f.chunk_delay = None).await;
         let t0 = Instant::now();
+        let phase2_flushes;
         {
             let (engine, backend) = open(None).await?;
             engine.reconcile_on_startup().await?;
+            let flushes_before = engine.storage().metrics().total_bitmap_flushes;
 
             let res = engine.run_download(request, engine.cancel_token()).await?;
             total_ns += t0.elapsed().as_nanos();
@@ -106,15 +121,52 @@ pub(super) async fn run_fault_crash_resume(
                 "expected a partial resume"
             );
             assert_eq!(sha256_file_stream(&res.destination)?, expected_hash);
+            phase2_flushes = engine
+                .storage()
+                .metrics()
+                .total_bitmap_flushes
+                .saturating_sub(flushes_before);
             engine.shutdown().await?;
             backend.shutdown().await;
         }
+        let (bytes_after_p2, recs_after_p2) = cluster.get_file_metrics().await;
+        let p2_recs = &recs_after_p2[recs_after_p1.len()..];
+        let p2_rpcs = p2_recs.len() as u64;
+        let p2_bytes = bytes_after_p2.saturating_sub(bytes_after_p1);
+
+        let mut seen_offsets = HashSet::new();
+        let mut dup_rpcs = 0u64;
+        let mut retrans_bytes = 0u64;
+        for rec in p1_recs.iter().chain(p2_recs.iter()) {
+            if !seen_offsets.insert(rec.offset) {
+                dup_rpcs += 1;
+                retrans_bytes = retrans_bytes.saturating_add(rec.served_len as u64);
+            }
+        }
+
+        total_phase1_rpcs += u128::from(p1_rpcs);
+        total_phase2_rpcs += u128::from(p2_rpcs);
+        total_duplicate_rpcs += u128::from(dup_rpcs);
+        total_actual_bytes_served += u128::from(p2_bytes);
+        total_all_bytes_served += u128::from(p1_bytes.saturating_add(p2_bytes));
+        total_retransmitted_bytes += u128::from(retrans_bytes);
+        total_storage_bitmap_flushes += u128::from(phase2_flushes);
     }
 
-    let resumed_bytes = (total_resumed / iters as u128) as u64;
+    let n = iters as u128;
+    let resumed_bytes = (total_resumed / n) as u64;
     Ok(BenchOutput {
         bytes_per_op: SIZE - resumed_bytes,
-        extra: serde_json::json!({ "resumed_bytes": resumed_bytes }),
+        extra: serde_json::json!({
+            "resumed_bytes": resumed_bytes,
+            "phase1_rpcs": (total_phase1_rpcs / n) as u64,
+            "phase2_rpcs": (total_phase2_rpcs / n) as u64,
+            "duplicate_rpcs": (total_duplicate_rpcs / n) as u64,
+            "actual_bytes_served": (total_actual_bytes_served / n) as u64,
+            "total_bytes_served": (total_all_bytes_served / n) as u64,
+            "retransmitted_bytes": (total_retransmitted_bytes / n) as u64,
+            "storage_bitmap_flushes": (total_storage_bitmap_flushes / n) as u64,
+        }),
         ..BenchOutput::measured(scenario, iters, total_ns)
     })
 }

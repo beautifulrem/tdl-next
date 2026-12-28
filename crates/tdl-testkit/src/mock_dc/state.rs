@@ -43,6 +43,14 @@ pub struct MockRequestRecord {
     pub takeout_id: Option<i64>,
 }
 
+/// Observed `upload.getFile` request and actual payload bytes served.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GetFileRecord {
+    pub offset: i64,
+    pub limit: i32,
+    pub served_len: usize,
+}
+
 /// Point-in-time TCP & session metrics observed on a single mock DC endpoint.
 #[derive(Debug, Clone, Default)]
 pub struct TcpMetricsSnapshot {
@@ -53,6 +61,8 @@ pub struct TcpMetricsSnapshot {
     pub distinct_session_ids: HashSet<i64>,
     pub request_log: Vec<MockRequestRecord>,
     pub get_file_offsets: Vec<i64>,
+    pub get_file_bytes_served: u64,
+    pub get_file_records: Vec<GetFileRecord>,
     pub get_cdn_file_hashes_offsets: Vec<i64>,
 }
 
@@ -67,6 +77,8 @@ pub(super) struct DcMetricsInner {
     pub(super) distinct_session_ids: Mutex<HashSet<i64>>,
     pub(super) request_log: Mutex<Vec<MockRequestRecord>>,
     pub(super) get_file_offsets: Mutex<Vec<i64>>,
+    pub(super) get_file_bytes_served: AtomicU64,
+    pub(super) get_file_records: Mutex<Vec<GetFileRecord>>,
     pub(super) get_cdn_file_hashes_offsets: Mutex<Vec<i64>>,
 }
 
@@ -82,6 +94,8 @@ impl DcMetricsInner {
             distinct_session_ids: Mutex::new(HashSet::new()),
             request_log: Mutex::new(Vec::new()),
             get_file_offsets: Mutex::new(Vec::new()),
+            get_file_bytes_served: AtomicU64::new(0),
+            get_file_records: Mutex::new(Vec::new()),
             get_cdn_file_hashes_offsets: Mutex::new(Vec::new()),
         }
     }
@@ -106,6 +120,8 @@ impl DcMetricsInner {
             distinct_session_ids: self.distinct_session_ids.lock().await.clone(),
             request_log: self.request_log.lock().await.clone(),
             get_file_offsets: self.get_file_offsets.lock().await.clone(),
+            get_file_bytes_served: self.get_file_bytes_served.load(Ordering::Acquire),
+            get_file_records: self.get_file_records.lock().await.clone(),
             get_cdn_file_hashes_offsets: self.get_cdn_file_hashes_offsets.lock().await.clone(),
         }
     }

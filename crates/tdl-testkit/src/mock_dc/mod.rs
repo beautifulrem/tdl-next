@@ -32,7 +32,7 @@ use tdl_protocol::{BackendConfig, FileLocation, PeerIdKind, TdlSession};
 
 pub use faults::{FaultRule, FaultScript, GenericFaultAction, GenericFaultRule};
 pub(crate) use state::SeededMessage;
-pub use state::{MockAuditEntry, MockRequestRecord, TcpMetricsSnapshot};
+pub use state::{GetFileRecord, MockAuditEntry, MockRequestRecord, TcpMetricsSnapshot};
 pub use transport::MockDcHandle;
 pub use types::{
     MockAuthConfig, MockChannelSpec, MockChannelStateDto, MockChatSpec, MockClusterStateSnapshot,
@@ -615,6 +615,19 @@ impl MockTelegramCluster {
         .await;
     }
 
+    /// Aggregates total `upload.getFile` payload bytes served and `(offset, limit, served_len)`
+    /// records across all mock DCs in the cluster.
+    pub async fn get_file_metrics(&self) -> (u64, Vec<GetFileRecord>) {
+        let mut total_bytes = 0u64;
+        let mut records = Vec::new();
+        for h in self.all_handles() {
+            let snap = h.metrics().await;
+            total_bytes = total_bytes.saturating_add(snap.get_file_bytes_served);
+            records.extend(snap.get_file_records);
+        }
+        (total_bytes, records)
+    }
+
     /// Resets all cluster state, faults, metrics, audit logs, and auth config in-place without rebinding TCP ports.
     pub async fn reset(&self, e2e_defaults: bool, seed_default: bool) {
         // Cancel all active connections and sleeping/stalled RPC tasks before clearing state
@@ -636,6 +649,8 @@ impl MockTelegramCluster {
             );
             h.metrics.distinct_session_ids.lock().await.clear();
             h.metrics.get_file_offsets.lock().await.clear();
+            h.metrics.get_file_bytes_served.store(0, Ordering::Release);
+            h.metrics.get_file_records.lock().await.clear();
             h.metrics.get_cdn_file_hashes_offsets.lock().await.clear();
         }
         if seed_default {

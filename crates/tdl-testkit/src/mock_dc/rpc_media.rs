@@ -8,7 +8,7 @@ use tdl_protocol::FileHashEntry;
 use crate::crypto_server::{encode_rpc_error, encode_rpc_result, sha256_bytes};
 
 use super::faults::format_flood_wait_message;
-use super::state::{DcMetricsInner, MockClusterShared};
+use super::state::{DcMetricsInner, GetFileRecord, MockClusterShared};
 use super::transport::RpcDispatchOutcome;
 
 type Aes256Ctr = ctr::Ctr128BE<aes::Aes256>;
@@ -25,7 +25,7 @@ pub(super) async fn try_dispatch_media(
         tl::functions::upload::GetFile::CONSTRUCTOR_ID => {
             let req = decode_tl!(tl::functions::upload::GetFile, cur, req_msg_id);
             metrics.get_file_offsets.lock().await.push(req.offset);
-            handle_get_file(dc_id, req_msg_id, req, shared).await
+            handle_get_file(dc_id, req_msg_id, req, shared, metrics).await
         }
         tl::functions::upload::GetCdnFile::CONSTRUCTOR_ID => {
             let req = decode_tl!(tl::functions::upload::GetCdnFile, cur, req_msg_id);
@@ -183,6 +183,7 @@ async fn handle_get_peer_photo(
     offset: i64,
     limit: i32,
     shared: &MockClusterShared,
+    metrics: &DcMetricsInner,
 ) -> RpcDispatchOutcome {
     let expired = {
         let mut faults = shared.faults.inner.lock().await;
@@ -203,10 +204,20 @@ async fn handle_get_peer_photo(
     let Some(data) = photos.get(&photo_id) else {
         return RpcDispatchOutcome::Reply(encode_rpc_error(req_msg_id, 404, "LOCATION_INVALID"));
     };
+    let bytes = slice_bytes(data, offset, limit);
+    let served_len = bytes.len();
+    metrics
+        .get_file_bytes_served
+        .fetch_add(served_len as u64, Ordering::Relaxed);
+    metrics.get_file_records.lock().await.push(GetFileRecord {
+        offset,
+        limit,
+        served_len,
+    });
     let res = tl::enums::upload::File::File(tl::types::upload::File {
         r#type: tl::enums::storage::FileType::FileJpeg,
         mtime: 1_700_000_000,
-        bytes: slice_bytes(data, offset, limit),
+        bytes,
     });
     RpcDispatchOutcome::Reply(encode_rpc_result(req_msg_id, &res.to_bytes()))
 }
@@ -276,6 +287,7 @@ async fn handle_get_file(
     req_msg_id: i64,
     req: tl::functions::upload::GetFile,
     shared: &MockClusterShared,
+    metrics: &DcMetricsInner,
 ) -> RpcDispatchOutcome {
     {
         let mut faults = shared.faults.inner.lock().await;
@@ -293,7 +305,15 @@ async fn handle_get_file(
     }
 
     if let tl::enums::InputFileLocation::InputPeerPhotoFileLocation(pp) = &req.location {
-        return handle_get_peer_photo(req_msg_id, pp.photo_id, req.offset, req.limit, shared).await;
+        return handle_get_peer_photo(
+            req_msg_id,
+            pp.photo_id,
+            req.offset,
+            req.limit,
+            shared,
+            metrics,
+        )
+        .await;
     }
 
     let (file_id, file_ref) = match &req.location {
@@ -387,6 +407,15 @@ async fn handle_get_file(
         return RpcDispatchOutcome::Reply(encode_rpc_error(req_msg_id, 404, "LOCATION_INVALID"));
     };
     let slice = slice_bytes(data, req.offset, req.limit);
+    let served_len = slice.len();
+    metrics
+        .get_file_bytes_served
+        .fetch_add(served_len as u64, Ordering::Relaxed);
+    metrics.get_file_records.lock().await.push(GetFileRecord {
+        offset: req.offset,
+        limit: req.limit,
+        served_len,
+    });
 
     let res = tl::enums::upload::File::File(tl::types::upload::File {
         r#type: tl::enums::storage::FileType::FilePartial,

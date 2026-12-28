@@ -81,9 +81,16 @@ impl HeaderTracker {
         Ok(())
     }
 
+    fn seed_verified_crc(&mut self, crc: u32) {
+        if self.header_len > 0 {
+            self.bitmap.mark_range_done(0, self.header_len as u64);
+        }
+        self.computed_crc = Some(crc);
+    }
+
     fn observe_write(&mut self, offset: u64, data: &[u8]) -> Option<u32> {
         if self.header_len == 0 || offset >= self.header_len as u64 || data.is_empty() {
-            return self.computed_crc;
+            return None;
         }
         let start = offset as usize;
         let copy_len = data.len().min(self.header_len - start);
@@ -91,9 +98,12 @@ impl HeaderTracker {
         self.bitmap.mark_range_done(offset, copy_len as u64);
         if self.bitmap.is_complete() {
             let crc = compute_part_header_crc32(&self.buf);
-            self.computed_crc = Some(crc);
+            let prev = self.computed_crc.replace(crc);
+            if prev != Some(crc) {
+                return Some(crc);
+            }
         }
-        self.computed_crc
+        None
     }
 
     fn reconfigure_from_file(
@@ -141,6 +151,9 @@ pub(crate) enum StagingOpenMode {
         /// Completed byte ranges intersecting `[0..total_size.min(4096))`.
         header_ranges: Vec<ByteRange>,
         min_len: u64,
+        /// Pre-verified CRC-32 of `[0..total_size.min(4096))` when the full header is already
+        /// validated on disk, avoiding a redundant 4 KiB read on open.
+        verified_header_crc: Option<u32>,
     },
 }
 
@@ -164,6 +177,7 @@ impl BoundedDiskWriter {
                     Vec::new()
                 },
                 min_len: header_end,
+                verified_header_crc: None,
             }
         } else {
             StagingOpenMode::Fresh
@@ -481,6 +495,7 @@ fn open_staging_file(
         StagingOpenMode::Resume {
             header_ranges,
             min_len,
+            verified_header_crc,
         } => match std::fs::symlink_metadata(part_p) {
             Ok(meta) => {
                 ensure_regular_staging_file(&meta, part_p)?;
@@ -508,7 +523,11 @@ fn open_staging_file(
                     f.set_len(total_size)
                         .map_err(|e| EngineError::from_io_with_path(&part_str, e))?;
                 }
-                header.seed_ranges_from_existing(&mut f, &part_str, &header_ranges)?;
+                if let Some(crc) = verified_header_crc {
+                    header.seed_verified_crc(crc);
+                } else {
+                    header.seed_ranges_from_existing(&mut f, &part_str, &header_ranges)?;
+                }
                 f
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {

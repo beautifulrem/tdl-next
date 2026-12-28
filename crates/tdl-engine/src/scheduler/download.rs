@@ -58,7 +58,7 @@ impl TransferKernel {
         verify_download_paths(&paths, req.overwrite).await?;
 
         let known_total = req.media.size;
-        let (_slot, mut task, ()) = self
+        let (_slot, mut task, verified_header_crc) = self
             .acquire_slot_and_claim(
                 ClaimRequest {
                     initial_id: task_id,
@@ -86,14 +86,22 @@ impl TransferKernel {
                             rewrite_engine.is_some().then(|| "true".to_string()),
                         ));
                     }
-                    Ok((spec, ()))
+                    let header_crc = spec.part_header_crc32;
+                    Ok((spec, header_crc))
                 },
             )
             .await?;
         let task_id = task.id;
 
         let outcome = self
-            .stage_and_publish(&req, &mut task, &paths, rewrite_engine, cancel)
+            .stage_and_publish(
+                &req,
+                &mut task,
+                &paths,
+                verified_header_crc,
+                rewrite_engine,
+                cancel,
+            )
             .await;
 
         match outcome {
@@ -144,12 +152,13 @@ impl TransferKernel {
         req: &KernelDownloadRequest,
         task: &mut TransferTask,
         paths: &StagingPaths,
+        verified_header_crc: Option<u32>,
         rewrite_engine: Option<(&EngineHandle, &BatchDestinations)>,
         cancel: &crate::CancelToken,
     ) -> Result<FinalizedDownload, EngineError> {
         let staged = match req.media.size {
             Some(total) => match self
-                .run_known_size_download(req, task, paths, total, cancel)
+                .run_known_size_download(req, task, paths, total, verified_header_crc, cancel)
                 .await?
             {
                 KnownDownloadOutcome::Staged(staged) => staged,
@@ -355,37 +364,37 @@ impl TransferKernel {
             .as_ref()
             .is_some_and(|media| media.location.payload_id() == req.media.location.payload_id());
         let same_staging = existing.staging_path.as_deref() == Some(part);
-        let resume_valid = if known_size == 0
+        let verified_bitmap = if known_size == 0
             || !same_payload
             || !same_staging
             || stored_bm.total_size() != known_size
         {
-            false
+            None
         } else if legacy {
-            true
+            Some(
+                self.storage
+                    .verify_download_chunks(id, part.to_owned(), stored_bm)
+                    .await?,
+            )
         } else {
-            let part_path = part.to_owned();
-            let bm_check = stored_bm.clone();
-            tokio::task::spawn_blocking(move || {
-                tdl_storage::try_validate_part_for_resume(&part_path, &bm_check, stored_crc)
-                    .map_err(|e| {
-                        if e.kind() == std::io::ErrorKind::InvalidInput {
-                            EngineError::UnsafePath(part_path.display().to_string())
-                        } else {
-                            EngineError::from_io_with_path(part_path.display().to_string(), e)
-                        }
-                    })
-            })
-            .await
-            .map_err(|e| EngineError::Io(format!("validate part task panicked: {e}")))??
+            self.storage
+                .validate_and_verify_download_part(id, part.to_owned(), stored_bm, stored_crc)
+                .await
+                .map_err(|err| match err {
+                    tdl_storage::ResumePartError::Storage(e) => EngineError::from(e),
+                    tdl_storage::ResumePartError::UnsafePath(msg) => EngineError::UnsafePath(msg),
+                    tdl_storage::ResumePartError::Io(e) => {
+                        EngineError::from_io_with_path(part.display().to_string(), e)
+                    }
+                })?
         };
 
-        if resume_valid {
-            existing.bitmap = self
-                .storage
-                .verify_download_chunks(id, part.to_owned(), stored_bm)
-                .await?;
-            Ok(stored_crc)
+        if let Some(verified) = verified_bitmap {
+            let header_end = known_size.min(4096);
+            let verified_crc =
+                stored_crc.filter(|_| header_end > 0 && verified.contains_range(0, header_end));
+            existing.bitmap = verified;
+            Ok(verified_crc)
         } else {
             existing.bitmap = ChunkBitmap::new(known_size);
             Ok(None)

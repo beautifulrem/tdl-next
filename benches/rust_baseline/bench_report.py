@@ -91,11 +91,21 @@ def measure_sample(
 
 def _scenario_totals(extras: list[dict[str, Any]]) -> dict[str, Any]:
     last_extra = extras[-1].copy()
-    resumed_samples = [e["resumed_bytes"] for e in extras if "resumed_bytes" in e]
+    for key in (
+        "resumed_bytes",
+        "phase1_rpcs",
+        "phase2_rpcs",
+        "duplicate_rpcs",
+        "actual_bytes_served",
+        "total_bytes_served",
+        "retransmitted_bytes",
+        "storage_bitmap_flushes",
+    ):
+        samples = [e[key] for e in extras if key in e]
+        if samples:
+            last_extra[key] = statistics.median(samples)
     frames_by_run = [e for e in extras if "frames" in e]
     frame_samples_ms = [ns / 1e6 for e in frames_by_run for ns in e["frame_ns_samples"]]
-    if resumed_samples:
-        last_extra["resumed_bytes"] = statistics.median(resumed_samples)
     if frame_samples_ms:
         last_extra.pop("frame_ns_samples", None)
         frames = stats_summary(frame_samples_ms)
