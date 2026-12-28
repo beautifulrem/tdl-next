@@ -21,7 +21,8 @@ yanked = "deny"
 unmaintained = "workspace"
 unsound = "all"
 ignore = [
-    { id = "RUSTSEC-2026-0724", reason = "zbus 5.x is pinned transitively by keyring 4.2 -> zbus-secret-service-keyring-store 1.x / secret-service 5.x (fix requires zbus >= 6.9.0); tdl-next is a short-lived CLI client using only the user session bus, not a D-Bus service" },
+    # Remove this exception and the two matching bans after RustSec/advisory-db#3841.
+    { id = "RUSTSEC-2026-0724", reason = "zbus 5.19.1 backports the fix (z-galaxy/zbus#2267). The bans below enforce both patched ranges until RustSec records the backport." },
 ]
 
 [licenses]
@@ -67,6 +68,8 @@ wildcards = "deny"
 allow-wildcard-paths = true
 highlight = "all"
 deny = [
+    { crate = "zbus:<5.19.1", reason = "RUSTSEC-2026-0724" },
+    { crate = "zbus:>=6.0.0, <6.9.0", reason = "RUSTSEC-2026-0724" },
     { crate = "openssl", use-instead = "rustls" },
     { crate = "openssl-sys", use-instead = "rustls" },
 ]
