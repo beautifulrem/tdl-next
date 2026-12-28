@@ -121,7 +121,7 @@ async fn install(
     };
     let result = tdl_engine::apply_update(notifier.app(), opts, cancel)
         .await
-        .map_err(|err| err.to_string())?;
+        .map_err(|err| super::format_engine_error(&err))?;
     if result.updated {
         Ok(())
     } else {

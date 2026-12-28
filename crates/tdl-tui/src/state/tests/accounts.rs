@@ -431,3 +431,25 @@ fn logout_failed_and_tdata_imported_clear_quiesced_loading_flags() {
     });
     assert!(app.chats.dialogs[0].loading_before.is_none());
 }
+
+#[test]
+fn logged_out_status_banner_uses_plain_language_summary() {
+    let ns = Namespace::new("work").expect("ns");
+    let mut app = mono_app();
+    app.active_namespace = ns.clone();
+
+    app.apply_worker_update(WorkerUpdate::LoggedOut(tdl_engine::LogoutSummary {
+        namespace: ns,
+        remote_logged_out: true,
+        local_purged: true,
+    }));
+
+    let banner = app.status.as_ref().expect("status banner");
+    assert!(!banner.is_error);
+    assert_eq!(
+        banner.message,
+        "Logged out of namespace 'work' (Telegram session ended, local data removed)"
+    );
+    assert!(!banner.message.contains("remote="));
+    assert!(!banner.message.contains("local_purged="));
+}

@@ -1,7 +1,7 @@
 use std::process::ExitCode;
 
 use tdl_core::CoreError;
-use tdl_engine::EngineError;
+use tdl_engine::{EngineError, ErrorDiagnostic};
 #[cfg(feature = "serve")]
 use tdl_serve::ServeError;
 use tdl_storage::StorageError;
@@ -58,8 +58,15 @@ impl CliExit {
 
     /// Emits the structured `--json-errors` record on stderr; the write is best-effort so a
     /// closed reader never changes the exit status.
-    pub(crate) fn report_json(self, code: &str, message: &str, engine: Option<&EngineError>) {
-        let record = self.error_record(code, message, engine);
+    pub(crate) fn report_json(
+        self,
+        code: &str,
+        message: &str,
+        engine: Option<&EngineError>,
+        hint: Option<&str>,
+        detail: Option<&str>,
+    ) {
+        let record = self.error_record(code, message, engine, hint, detail);
         let _ = crate::output::write_stderr_line(&record.to_string());
     }
 
@@ -70,6 +77,8 @@ impl CliExit {
         code: &str,
         message: &str,
         engine: Option<&EngineError>,
+        hint: Option<&str>,
+        detail: Option<&str>,
     ) -> serde_json::Value {
         let mut record = serde_json::json!({
             "type": "error",
@@ -86,6 +95,14 @@ impl CliExit {
         if let Some(EngineError::PlanChanged(changes)) = engine {
             record["message"] = "transfer plan changed".into();
             record["changes"] = changes.clone();
+        }
+        for (key, text) in [("hint", hint), ("detail", detail)] {
+            if let Some(value) = text
+                .map(tdl_core::text::sanitize_single_line)
+                .filter(|v| !v.is_empty())
+            {
+                record[key] = value.into();
+            }
         }
         record
     }
@@ -173,7 +190,8 @@ impl CliError {
     /// Returns `true` when Telegram (or the update host) could not be reached, which is
     /// when naming the connection route helps; rate limits and local bind errors do not qualify.
     pub fn is_connection_failure(&self) -> bool {
-        matches!(self.engine_error(), Some(EngineError::Protocol(_)))
+        self.engine_error()
+            .is_some_and(EngineError::is_connection_failure)
     }
 
     /// The typed engine error inside this CLI error, unwrapping the serve wrapper too.
@@ -182,6 +200,40 @@ impl CliError {
             Self::Engine(err) => Some(err),
             #[cfg(feature = "serve")]
             Self::Serve(ServeError::Engine(err)) => Some(err),
+            _ => None,
+        }
+    }
+
+    /// Returns a shared plain-language diagnostic view for user-facing CLI rendering.
+    pub(crate) fn diagnostic(&self) -> Option<ErrorDiagnostic> {
+        if let Some(engine) = self.engine_error() {
+            return Some(engine.diagnostic());
+        }
+        match self {
+            Self::Storage(StorageError::SecretNotFound(ns)) => {
+                Some(EngineError::from(StorageError::SecretNotFound(ns.clone())).diagnostic())
+            }
+            Self::Storage(StorageError::UnsafePath(msg)) => {
+                Some(EngineError::UnsafePath(msg.clone()).diagnostic())
+            }
+            Self::Storage(StorageError::Io(msg)) => Some(EngineError::Io(msg.clone()).diagnostic()),
+            Self::Storage(StorageError::Domain(core)) => Some(core_error_diagnostic(core)),
+            Self::Storage(other) => Some(EngineError::Storage(other.to_string()).diagnostic()),
+            Self::Core(core) => Some(core_error_diagnostic(core)),
+            Self::Usage(msg) => Some(ErrorDiagnostic {
+                summary: msg.clone(),
+                hint: Some("Run with --help to see valid command usage.".to_string()),
+                detail: None,
+            }),
+            #[cfg(feature = "tui")]
+            Self::Tui(TuiError::NotATty) => Some(ErrorDiagnostic {
+                summary: "Fullscreen TUI requires an interactive terminal".to_string(),
+                hint: Some(
+                    "Run `tdln tui` in an interactive terminal, or use CLI subcommands instead."
+                        .to_string(),
+                ),
+                detail: None,
+            }),
             _ => None,
         }
     }
@@ -268,10 +320,18 @@ fn core_error_exit(err: &CoreError) -> CliExit {
 fn storage_error_exit(err: &StorageError) -> CliExit {
     match err {
         StorageError::Domain(c) => core_error_exit(c),
-        // A missing secret means the namespace is not logged in; the engine has no
-        // notion of that and reports it as NotFound.
         StorageError::SecretNotFound(_) => CliExit::Auth,
         _ => CliExit::Storage,
+    }
+}
+
+fn core_error_diagnostic(err: &CoreError) -> ErrorDiagnostic {
+    match err {
+        CoreError::UnsafePath(msg) | CoreError::InvalidFilename(msg) => {
+            EngineError::UnsafePath(msg.clone()).diagnostic()
+        }
+        CoreError::Io(msg) => EngineError::Io(msg.clone()).diagnostic(),
+        other => EngineError::InvalidInput(other.to_string()).diagnostic(),
     }
 }
 
@@ -465,8 +525,13 @@ mod tests {
     fn retry_hints_follow_typed_errors_not_exit_or_message() {
         let check = |err: CliError, expected: bool, wait: Option<u32>| {
             let exit = err.exit_code(None);
-            let record =
-                exit.error_record(err.machine_code(exit), &err.to_string(), err.engine_error());
+            let record = exit.error_record(
+                err.machine_code(exit),
+                &err.to_string(),
+                err.engine_error(),
+                None,
+                None,
+            );
             assert_eq!(record["retryable"], expected);
             assert_eq!(
                 record.get("retry_after").cloned(),
@@ -496,6 +561,109 @@ mod tests {
                 CliError::Serve(tdl_serve::ServeError::Engine(error)),
                 true,
                 Some(seconds),
+            );
+        }
+    }
+
+    #[test]
+    fn secret_not_found_through_engine_exits_with_auth_code_and_hint() {
+        let engine_err = EngineError::from(StorageError::SecretNotFound("default".into()));
+        let cli_err = CliError::Engine(engine_err);
+        let exit = cli_err.exit_code(None);
+        assert_eq!(exit, CliExit::Auth);
+        assert_eq!(exit.as_u8(), 3);
+
+        let diag = cli_err.diagnostic().expect("diagnostic");
+        let record = exit.error_record(
+            cli_err.machine_code(exit),
+            &diag.summary,
+            cli_err.engine_error(),
+            diag.hint.as_deref(),
+            None,
+        );
+        assert_eq!(record["schema_version"], 1);
+        assert_eq!(record["code"], "auth");
+        assert_eq!(record["category"], "auth");
+        assert_eq!(record["exit_code"], 3);
+        assert_eq!(record["retryable"], false);
+        assert!(
+            record["hint"]
+                .as_str()
+                .is_some_and(|h| h.contains("tdln login")),
+            "expected login hint in JSON error record: {record}"
+        );
+    }
+
+    #[test]
+    fn verbose_json_details_are_optional_and_single_line() {
+        let err = EngineError::HttpStatus {
+            status: 503,
+            retry_after: Some(4),
+            detail: "bad\nreply".into(),
+        };
+        let diag = err.diagnostic();
+        for verbose in [false, true] {
+            let record = CliExit::Network.error_record(
+                "network",
+                &diag.summary,
+                Some(&err),
+                diag.hint.as_deref(),
+                diag.verbose_detail(verbose),
+            );
+            assert_eq!(
+                record.get("detail").and_then(|v| v.as_str()),
+                verbose.then_some("HTTP 503: bad reply")
+            );
+            assert_eq!(record["retry_after"], 4);
+            assert_eq!(record["retryable"], true);
+        }
+    }
+
+    #[test]
+    fn json_error_records_keep_schema_v1_keys_and_emit_hints() {
+        let cases = [
+            EngineError::AuthError("namespace 'default' is not signed in".into()),
+            EngineError::PermissionDenied("you do not have permission".into()),
+            EngineError::RateLimited {
+                seconds: 10,
+                premium: true,
+            },
+            EngineError::DiskFull {
+                path: "/tmp".into(),
+                detail: "no space left".into(),
+            },
+            EngineError::Policy("read-only".into()),
+            EngineError::NotFound("message not found".into()),
+            EngineError::Protocol("connection reset".into()),
+        ];
+        for err in cases {
+            let cli_err = CliError::Engine(err);
+            let exit = cli_err.exit_code(None);
+            let diag = cli_err.diagnostic().expect("diagnostic");
+            let record = exit.error_record(
+                cli_err.machine_code(exit),
+                &diag.summary,
+                cli_err.engine_error(),
+                diag.hint.as_deref(),
+                None,
+            );
+            assert_eq!(record["type"], "error");
+            assert_eq!(record["schema_version"], 1);
+            assert!(record["code"].is_string());
+            assert!(record["category"].is_string());
+            assert!(record["exit_code"].is_u64());
+            assert!(record["message"].is_string());
+            assert!(record["retryable"].is_boolean());
+            assert!(
+                record["hint"].as_str().is_some_and(|h| !h.is_empty()),
+                "missing hint for {record}"
+            );
+            assert!(
+                !record["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("premium="),
+                "internal flag leaked in {record}"
             );
         }
     }

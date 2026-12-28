@@ -12,8 +12,8 @@ use tdl_engine::{CancelToken, KernelDownloadRequest};
 use tdl_protocol::MessageSummary;
 use tokio::sync::oneshot;
 
-use super::Ctx;
 use super::queries::refresh_tasks_and_history;
+use super::{Ctx, format_engine_error};
 use crate::state::{message_media_name, task_name};
 
 struct TaskOpSlot {
@@ -204,7 +204,7 @@ async fn resume_request(
         .engine
         .get_task(id)
         .await
-        .map_err(|err| format!("Failed to load task {id}: {err}"))?
+        .map_err(|err| format!("Failed to load task {id}: {}", format_engine_error(&err)))?
         .ok_or_else(|| format!("Task {id} not found"))?;
     if task.kind != TransferKind::Download {
         let cmd = if task.kind == TransferKind::Upload {
@@ -298,8 +298,11 @@ pub(super) async fn resume_task(
             tdl_engine::EngineError::InvalidState(tid, TransferState::Canceled) if tid == id
         )
     {
-        c.banner(true, format!("Download '{name}' failed: {err}"))
-            .await;
+        c.banner(
+            true,
+            format!("Download '{name}' failed: {}", format_engine_error(&err)),
+        )
+        .await;
     }
     refresh_tasks_and_history(&c).await;
 }
@@ -360,8 +363,14 @@ pub(super) async fn start_media_download(
         // Pause/cancel report their own banner; don't overwrite it with the cancellation error.
         Err(err) if err.is_canceled() => {}
         Err(err) => {
-            c.banner(true, format!("Download '{rel_name}' failed: {err}"))
-                .await;
+            c.banner(
+                true,
+                format!(
+                    "Download '{rel_name}' failed: {}",
+                    format_engine_error(&err)
+                ),
+            )
+            .await;
         }
     }
     refresh_tasks_and_history(&c).await;

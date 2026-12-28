@@ -278,7 +278,7 @@ impl EngineHandle {
             None => {
                 if opts.require_auth {
                     return Err(EngineError::AuthError(format!(
-                        "not logged in for namespace '{}'; run `tdln login` first",
+                        "not logged in for namespace '{}'",
                         config.app.namespace
                     )));
                 }
