@@ -105,6 +105,14 @@ def parse_gnu_time(stderr_text: str, wall_s: float) -> dict[str, float | None] |
     }
 
 
+def _wait4_peak_rss_mib(ru_maxrss: int) -> float | None:
+    if ru_maxrss <= 0:
+        return None
+    if sys.platform == "darwin":
+        return ru_maxrss / (1024.0 * 1024.0)
+    return ru_maxrss / 1024.0
+
+
 def run_timed_subprocess(
     cmd: list[str], env: dict[str, str], cwd: Path
 ) -> dict[str, Any]:
@@ -118,6 +126,53 @@ def run_timed_subprocess(
         elif sys.platform.startswith("linux"):
             mode = "gnu"
             wrapped = ["/usr/bin/time", "-v", *cmd]
+
+    if mode == "none" and resource is not None and hasattr(os, "wait4"):
+        with (
+            tempfile.TemporaryFile(mode="w+b") as out_f,
+            tempfile.TemporaryFile(mode="w+b") as err_f,
+        ):
+            t0 = time.perf_counter()
+            proc = subprocess.Popen(
+                wrapped,
+                cwd=str(cwd),
+                env=env,
+                stdout=out_f,
+                stderr=err_f,
+            )
+            try:
+                _, status, rusage = os.wait4(proc.pid, 0)
+            except BaseException:
+                # Match subprocess.run when only the parent receives an interrupt.
+                proc.kill()
+                proc.wait()
+                raise
+            wall_s = time.perf_counter() - t0
+            returncode = os.waitstatus_to_exitcode(status)
+            proc.returncode = returncode
+            out_f.seek(0)
+            err_f.seek(0)
+            stdout = out_f.read().decode("utf-8", errors="replace")
+            stderr = err_f.read().decode("utf-8", errors="replace")
+
+        if returncode != 0:
+            raise RuntimeError(
+                f"Command failed (exit={returncode}): {' '.join(cmd)}\n"
+                f"STDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+            )
+        user_s = max(0.0, float(rusage.ru_utime))
+        sys_s = max(0.0, float(rusage.ru_stime))
+        parsed = {
+            "real_s": wall_s,
+            "cpu_user_s": user_s,
+            "cpu_sys_s": sys_s,
+            "cpu_total_s": user_s + sys_s,
+            "peak_rss_mib": _wait4_peak_rss_mib(int(rusage.ru_maxrss)),
+            "footprint_mib": None,
+            "instructions": None,
+            "cycles": None,
+        }
+        return {**parsed, "wall_ms": wall_s * 1000.0, "stdout": stdout}
 
     ru_before = (
         resource.getrusage(resource.RUSAGE_CHILDREN) if resource is not None else None

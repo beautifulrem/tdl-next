@@ -3,7 +3,7 @@ use super::{
     ClaimRequest, FinalizedDownload, KernelDownloadRequest, KernelDownloadResult, StagedDownload,
     TransferKernel, claim_precondition,
 };
-use crate::disk::StagingPaths;
+use crate::disk::{StagingPaths, VerifiedHeader};
 use crate::engine::{ClaimTracker, EngineHandle, TaskControl};
 use crate::error::EngineError;
 use crate::events::EngineEvent;
@@ -58,7 +58,7 @@ impl TransferKernel {
         verify_download_paths(&paths, req.overwrite).await?;
 
         let known_total = req.media.size;
-        let (_slot, mut task, ()) = self
+        let (_slot, mut task, verified_header) = self
             .acquire_slot_and_claim(
                 ClaimRequest {
                     initial_id: task_id,
@@ -72,7 +72,7 @@ impl TransferKernel {
                 &ctrl,
                 &claim_tracker,
                 || async {
-                    let mut spec = self
+                    let (mut spec, verified) = self
                         .prepare_download_claim(&req, task_id, &paths, tdl_core::now_unix_ms())
                         .await?;
                     // Persist the --rewrite-ext decision with the claim so a later resume
@@ -86,14 +86,21 @@ impl TransferKernel {
                             rewrite_engine.is_some().then(|| "true".to_string()),
                         ));
                     }
-                    Ok((spec, ()))
+                    Ok((spec, verified))
                 },
             )
             .await?;
         let task_id = task.id;
 
         let outcome = self
-            .stage_and_publish(&req, &mut task, &paths, rewrite_engine, cancel)
+            .stage_and_publish(
+                &req,
+                &mut task,
+                &paths,
+                verified_header,
+                rewrite_engine,
+                cancel,
+            )
             .await;
 
         match outcome {
@@ -144,12 +151,13 @@ impl TransferKernel {
         req: &KernelDownloadRequest,
         task: &mut TransferTask,
         paths: &StagingPaths,
+        verified_header: Option<VerifiedHeader>,
         rewrite_engine: Option<(&EngineHandle, &BatchDestinations)>,
         cancel: &crate::CancelToken,
     ) -> Result<FinalizedDownload, EngineError> {
         let staged = match req.media.size {
             Some(total) => match self
-                .run_known_size_download(req, task, paths, total, cancel)
+                .run_known_size_download(req, task, paths, total, verified_header, cancel)
                 .await?
             {
                 KnownDownloadOutcome::Staged(staged) => staged,
@@ -282,7 +290,7 @@ impl TransferKernel {
         id: TransferId,
         paths: &StagingPaths,
         now_ms: i64,
-    ) -> Result<TaskClaimSpec, EngineError> {
+    ) -> Result<(TaskClaimSpec, Option<VerifiedHeader>), EngineError> {
         let known_size = req.media.size.unwrap_or(0);
         let existing = self.storage.get_task(id).await?;
         let precondition = claim_precondition(
@@ -305,34 +313,34 @@ impl TransferKernel {
                 part.display()
             )));
         }
-        let (mut task, part_header_crc32) =
-            if let Some(mut task) = existing.filter(|_| !req.restart) {
-                let crc = self
-                    .resume_download_progress(&mut task, req, part, legacy)
-                    .await?;
-                (task, crc)
-            } else {
-                let mut task = TransferTask::new(
-                    req.namespace.clone(),
-                    TransferKind::Download,
-                    known_size,
-                    now_ms,
-                );
-                task.id = id;
-                (task, None)
-            };
+        let (mut task, verified) = if let Some(mut task) = existing.filter(|_| !req.restart) {
+            let header = self
+                .resume_download_progress(&mut task, req, part, legacy)
+                .await?;
+            (task, header)
+        } else {
+            let mut task = TransferTask::new(
+                req.namespace.clone(),
+                TransferKind::Download,
+                known_size,
+                now_ms,
+            );
+            task.id = id;
+            (task, None)
+        };
         task.media = Some(req.media.clone());
         task.destination = Some(paths.final_path.as_path().to_path_buf());
         task.staging_path = Some(part.to_owned());
         task.updated_at_ms = now_ms;
-        Ok(TaskClaimSpec {
+        let spec = TaskClaimSpec {
             task,
             restart: req.restart,
             precondition,
-            part_header_crc32,
+            part_header_crc32: verified.as_ref().map(|h| h.crc),
             metadata_update: None,
             now_ms,
-        })
+        };
+        Ok((spec, verified))
     }
 
     async fn resume_download_progress(
@@ -341,7 +349,7 @@ impl TransferKernel {
         req: &KernelDownloadRequest,
         part: &Path,
         legacy: bool,
-    ) -> Result<Option<u32>, EngineError> {
+    ) -> Result<Option<VerifiedHeader>, EngineError> {
         let id = existing.id;
         let known_size = req.media.size.unwrap_or(0);
         let (stored_bm, stored_crc) = self
@@ -355,37 +363,41 @@ impl TransferKernel {
             .as_ref()
             .is_some_and(|media| media.location.payload_id() == req.media.location.payload_id());
         let same_staging = existing.staging_path.as_deref() == Some(part);
-        let resume_valid = if known_size == 0
+        let verified_bitmap = if known_size == 0
             || !same_payload
             || !same_staging
             || stored_bm.total_size() != known_size
         {
-            false
+            None
         } else if legacy {
-            true
-        } else {
-            let part_path = part.to_owned();
-            let bm_check = stored_bm.clone();
-            tokio::task::spawn_blocking(move || {
-                tdl_storage::try_validate_part_for_resume(&part_path, &bm_check, stored_crc)
-                    .map_err(|e| {
-                        if e.kind() == std::io::ErrorKind::InvalidInput {
-                            EngineError::UnsafePath(part_path.display().to_string())
-                        } else {
-                            EngineError::from_io_with_path(part_path.display().to_string(), e)
-                        }
-                    })
-            })
-            .await
-            .map_err(|e| EngineError::Io(format!("validate part task panicked: {e}")))??
-        };
-
-        if resume_valid {
-            existing.bitmap = self
+            let bitmap = self
                 .storage
                 .verify_download_chunks(id, part.to_owned(), stored_bm)
                 .await?;
-            Ok(stored_crc)
+            Some((bitmap, None))
+        } else {
+            self.storage
+                .validate_and_verify_download_part(id, part.to_owned(), stored_bm, stored_crc)
+                .await
+                .map_err(|err| match err {
+                    tdl_storage::ResumePartError::Storage(e) => EngineError::from(e),
+                    tdl_storage::ResumePartError::UnsafePath(msg) => EngineError::UnsafePath(msg),
+                    tdl_storage::ResumePartError::Io(e) => {
+                        EngineError::from_io_with_path(part.display().to_string(), e)
+                    }
+                })?
+                .map(|(bitmap, meta)| (bitmap, Some(meta)))
+        };
+
+        if let Some((verified, source)) = verified_bitmap {
+            let header_end = known_size.min(4096);
+            let verified_crc =
+                stored_crc.filter(|_| header_end > 0 && verified.contains_range(0, header_end));
+            existing.bitmap = verified;
+            Ok(verified_crc.map(|crc| VerifiedHeader {
+                crc,
+                source: source.map(Box::new),
+            }))
         } else {
             existing.bitmap = ChunkBitmap::new(known_size);
             Ok(None)

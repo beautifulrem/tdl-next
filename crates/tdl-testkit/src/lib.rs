@@ -15,11 +15,11 @@ pub use in_mem_backend::{
     InMemBackend, InMemFaultConfig, InMemHooks, deterministic_byte, fill_deterministic,
 };
 pub use mock_dc::{
-    FaultRule, FaultScript, GenericFaultAction, GenericFaultRule, MockAuditEntry, MockAuthConfig,
-    MockChannelSpec, MockChannelStateDto, MockChatSpec, MockClusterStateSnapshot, MockDcHandle,
-    MockFileSeedOptions, MockForumTopicSpec, MockMessageExtras, MockMessageSpec, MockRequestRecord,
-    MockSelfUserDto, MockSentEntity, MockSentRecord, MockTelegramCluster, MockUserSpec,
-    TcpMetricsSnapshot,
+    FaultRule, FaultScript, GenericFaultAction, GenericFaultRule, GetFileRecord, MockAuditEntry,
+    MockAuthConfig, MockChannelSpec, MockChannelStateDto, MockChatSpec, MockClusterStateSnapshot,
+    MockDcHandle, MockFileSeedOptions, MockForumTopicSpec, MockMessageExtras, MockMessageSpec,
+    MockRequestRecord, MockSelfUserDto, MockSentEntity, MockSentRecord, MockTelegramCluster,
+    MockUserSpec, TcpMetricsSnapshot,
 };
 pub use mock_ntp::MockNtpServer;
 pub use mock_proxy::{MockHttpProxy, MockHttpsProxy, MockSocks5Proxy};

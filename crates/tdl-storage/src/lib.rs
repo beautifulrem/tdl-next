@@ -22,6 +22,7 @@ pub use backup::{
     BACKUP_BUNDLE_VERSION, BackupManager, BackupOptions, MAX_BACKUP_UNCOMPRESSED_BYTES,
     NamespaceBackupBundle, NamespaceBackupEntry, RecoverReport, has_encrypted_backup_magic,
 };
+pub use chunk_checks::ResumePartError;
 pub use error::StorageError;
 pub use fs_sec::{
     ensure_secure_dir, open_regular_file_nofollow, open_regular_file_rw_nofollow, open_secure_rw,

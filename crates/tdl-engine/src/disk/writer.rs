@@ -14,10 +14,17 @@ use crate::CancelToken;
 use crate::config::DiskIoConfig;
 use crate::error::EngineError;
 
+#[derive(Clone, Copy)]
+enum HeaderReport {
+    Current,
+    Changed,
+}
+
 enum DiskCmd {
     Write {
         offset: u64,
         data: Bytes,
+        report: HeaderReport,
         _permit: OwnedSemaphorePermit,
         reply: oneshot::Sender<Result<Option<u32>, EngineError>>,
     },
@@ -40,6 +47,7 @@ struct HeaderTracker {
     buf: Vec<u8>,
     bitmap: ChunkBitmap,
     computed_crc: Option<u32>,
+    crc_only: bool,
 }
 
 impl HeaderTracker {
@@ -50,6 +58,7 @@ impl HeaderTracker {
             buf: vec![0u8; header_len],
             bitmap: ChunkBitmap::new(header_len as u64),
             computed_crc: None,
+            crc_only: false,
         }
     }
 
@@ -81,19 +90,44 @@ impl HeaderTracker {
         Ok(())
     }
 
-    fn observe_write(&mut self, offset: u64, data: &[u8]) -> Option<u32> {
-        if self.header_len == 0 || offset >= self.header_len as u64 || data.is_empty() {
-            return self.computed_crc;
+    #[cfg(unix)]
+    fn seed_verified_crc(&mut self, crc: u32) {
+        if self.header_len > 0 {
+            self.bitmap.mark_range_done(0, self.header_len as u64);
         }
-        let start = offset as usize;
-        let copy_len = data.len().min(self.header_len - start);
-        self.buf[start..start + copy_len].copy_from_slice(&data[..copy_len]);
-        self.bitmap.mark_range_done(offset, copy_len as u64);
-        if self.bitmap.is_complete() {
-            let crc = compute_part_header_crc32(&self.buf);
-            self.computed_crc = Some(crc);
+        self.computed_crc = Some(crc);
+        self.crc_only = true;
+    }
+
+    fn observe_write(
+        &mut self,
+        file: &mut File,
+        offset: u64,
+        data: &[u8],
+        report: HeaderReport,
+    ) -> std::io::Result<Option<u32>> {
+        let previous = self.computed_crc;
+        if offset < self.header_len as u64 && !data.is_empty() {
+            let start = offset as usize;
+            let copy_len = data.len().min(self.header_len - start);
+            // A verified resume initially knows only the checksum. A partial
+            // rewrite needs the untouched bytes. Normal appends and complete
+            // replacements still need no header read.
+            if self.crc_only && copy_len < self.header_len {
+                file.rewind()?;
+                file.read_exact(&mut self.buf)?;
+            }
+            self.crc_only = false;
+            self.buf[start..start + copy_len].copy_from_slice(&data[..copy_len]);
+            self.bitmap.mark_range_done(offset, copy_len as u64);
+            if self.bitmap.is_complete() {
+                self.computed_crc = Some(compute_part_header_crc32(&self.buf));
+            }
         }
-        self.computed_crc
+        Ok(match report {
+            HeaderReport::Changed if previous == self.computed_crc => None,
+            _ => self.computed_crc,
+        })
     }
 
     fn reconfigure_from_file(
@@ -132,6 +166,63 @@ pub struct BoundedDiskWriter {
     join: std::thread::JoinHandle<()>,
 }
 
+/// Checksum of a complete header and, for private staging files, the
+/// descriptor metadata observed by the chunk verifier before its scan.
+#[derive(Debug, Clone)]
+pub(crate) struct VerifiedHeader {
+    pub crc: u32,
+    pub source: Option<Box<std::fs::Metadata>>,
+}
+
+impl VerifiedHeader {
+    fn seed(
+        self,
+        header: &mut HeaderTracker,
+        file: &mut File,
+        opened: &std::fs::Metadata,
+        path: &str,
+    ) -> Result<(), EngineError> {
+        let changed = || {
+            EngineError::Integrity(format!(
+                "resume staging file '{path}' changed after verification"
+            ))
+        };
+        if let Some(before) = self.source {
+            if before.len() != opened.len() || before.modified().ok() != opened.modified().ok() {
+                return Err(changed());
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                if before.dev() != opened.dev()
+                    || before.ino() != opened.ino()
+                    || before.ctime() != opened.ctime()
+                    || before.ctime_nsec() != opened.ctime_nsec()
+                {
+                    return Err(changed());
+                }
+                // Avoid relying on a whole-second change time on coarse filesystems.
+                if opened.ctime_nsec() != 0 {
+                    header.seed_verified_crc(self.crc);
+                    return Ok(());
+                }
+            }
+        }
+
+        // Legacy files and platforms without a reliable identity/change stamp
+        // need a bounded check on the writer's descriptor before any mutation.
+        let full = ByteRange {
+            start: 0,
+            end: header.header_len as u64,
+        };
+        header.seed_ranges_from_existing(file, path, &[full])?;
+        if header.computed_crc != Some(self.crc) {
+            return Err(changed());
+        }
+        Ok(())
+    }
+}
+
 /// Controls whether [`BoundedDiskWriter`] opens an existing `.part` file for resume or creates
 /// a fresh staging file.
 #[derive(Debug, Clone)]
@@ -141,6 +232,8 @@ pub(crate) enum StagingOpenMode {
         /// Completed byte ranges intersecting `[0..total_size.min(4096))`.
         header_ranges: Vec<ByteRange>,
         min_len: u64,
+        /// Reuse the full header checksum only if the reopened file still matches.
+        verified_header: Option<VerifiedHeader>,
     },
 }
 
@@ -164,6 +257,7 @@ impl BoundedDiskWriter {
                     Vec::new()
                 },
                 min_len: header_end,
+                verified_header: None,
             }
         } else {
             StagingOpenMode::Fresh
@@ -238,6 +332,26 @@ impl BoundedDiskWriter {
     ///
     /// Returns `Some(crc32)` once `[0, 4096.min(total_size))` has been fully written.
     pub async fn write_chunk(&self, offset: u64, data: Bytes) -> Result<Option<u32>, EngineError> {
+        self.write_chunk_inner(offset, data, HeaderReport::Current)
+            .await
+    }
+
+    /// Notify the scheduler only when the header CRC first becomes available or changes.
+    pub(crate) async fn write_download_chunk(
+        &self,
+        offset: u64,
+        data: Bytes,
+    ) -> Result<Option<u32>, EngineError> {
+        self.write_chunk_inner(offset, data, HeaderReport::Changed)
+            .await
+    }
+
+    async fn write_chunk_inner(
+        &self,
+        offset: u64,
+        data: Bytes,
+        report: HeaderReport,
+    ) -> Result<Option<u32>, EngineError> {
         let permit_cost =
             u32::try_from(data.len().clamp(1, self.max_buffered_bytes)).unwrap_or(u32::MAX);
         let permit = Arc::clone(&self.bytes_sem)
@@ -248,6 +362,7 @@ impl BoundedDiskWriter {
         self.request(|reply| DiskCmd::Write {
             offset,
             data,
+            report,
             _permit: permit,
             reply,
         })
@@ -348,6 +463,7 @@ fn disk_writer_actor(
             DiskCmd::Write {
                 offset,
                 data,
+                report,
                 _permit: _,
                 reply,
             } => {
@@ -367,7 +483,9 @@ fn disk_writer_actor(
                             .map_err(|e| EngineError::from_io_with_path(&part_display, e))?;
                     }
                     expected_len = expected_len.max(offset.saturating_add(data.len() as u64));
-                    Ok(header.observe_write(offset, &data))
+                    header
+                        .observe_write(&mut file, offset, &data, report)
+                        .map_err(|e| EngineError::from_io_with_path(&part_display, e))
                 })();
                 let _ = reply.send(res);
             }
@@ -481,6 +599,7 @@ fn open_staging_file(
         StagingOpenMode::Resume {
             header_ranges,
             min_len,
+            verified_header,
         } => match std::fs::symlink_metadata(part_p) {
             Ok(meta) => {
                 ensure_regular_staging_file(&meta, part_p)?;
@@ -504,11 +623,15 @@ fn open_staging_file(
                         "resume staging file '{part_str}' exceeds expected size ({fd_len} > {total_size} bytes)"
                     )));
                 }
+                if let Some(verified) = verified_header {
+                    verified.seed(&mut header, &mut f, &fd_meta, &part_str)?;
+                } else {
+                    header.seed_ranges_from_existing(&mut f, &part_str, &header_ranges)?;
+                }
                 if total_size > 0 && fd_len < total_size {
                     f.set_len(total_size)
                         .map_err(|e| EngineError::from_io_with_path(&part_str, e))?;
                 }
-                header.seed_ranges_from_existing(&mut f, &part_str, &header_ranges)?;
                 f
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {

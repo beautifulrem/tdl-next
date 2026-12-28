@@ -625,6 +625,333 @@ async fn paused_download_does_not_reuse_progress_for_replaced_attachment() {
     backend.shutdown().await;
 }
 
+async fn seed_staged_ranges(
+    state_dir: &std::path::Path,
+    out_dir: &std::path::Path,
+    filename: &str,
+    task_id: TransferId,
+    loc: &FileLocation,
+    payload: &[u8],
+    ranges: &[(u64, u64)],
+) -> PathBuf {
+    let total_size = payload.len() as u64;
+    let req = download_request_for_file(
+        Some(task_id),
+        out_dir.to_path_buf(),
+        filename,
+        total_size,
+        loc.clone(),
+        true,
+        true,
+    );
+    let paths =
+        tdl_engine::resolve_download_paths(&req.base_dir, &req.relative_path, task_id, false)
+            .expect("resolve download paths");
+    let part_path = paths.part_path.as_path().to_path_buf();
+    let final_path = paths.final_path.as_path().to_path_buf();
+    let mut staged = vec![0u8; payload.len()];
+    for &(start, end) in ranges {
+        staged[start as usize..end as usize]
+            .copy_from_slice(&payload[start as usize..end as usize]);
+    }
+    std::fs::write(&part_path, &staged).expect("write staged .part");
+
+    let header_end = total_size.min(4096);
+    let header_covered = ranges
+        .iter()
+        .any(|&(start, end)| start == 0 && end >= header_end);
+    let header_crc = header_covered
+        .then(|| tdl_storage::compute_part_header_crc32(&payload[..header_end as usize]));
+
+    let storage = StorageHandle::open(StorageOptions::in_data_dir(state_dir))
+        .await
+        .expect("open storage");
+    let mut task = TransferTask::new(
+        Namespace::default(),
+        TransferKind::Download,
+        total_size,
+        100,
+    );
+    task.id = task_id;
+    task.state = TransferState::Paused;
+    task.media = Some(req.media);
+    task.destination = Some(final_path);
+    task.staging_path = Some(part_path.clone());
+    storage
+        .upsert_task_with_crc(&task, header_crc)
+        .await
+        .expect("upsert paused task");
+    for (idx, &(start, end)) in ranges.iter().enumerate() {
+        let mut cursor = start;
+        while cursor < end {
+            let chunk_end = (cursor + 524_288).min(end);
+            let slice = &payload[cursor as usize..chunk_end as usize];
+            let crc = (cursor == 0 && chunk_end >= header_end)
+                .then_some(header_crc)
+                .flatten();
+            storage
+                .mark_download_chunk_done(task_id, total_size, cursor, slice, crc, 101 + idx as i64)
+                .await
+                .expect("mark staged chunk");
+            cursor = chunk_end;
+        }
+    }
+    storage.flush().await.expect("flush staged");
+    storage.shutdown().await.expect("shutdown staged");
+    part_path
+}
+
+#[tokio::test]
+async fn exact_4_5mib_resume_skips_first_chunk_flush_and_duplicate_rpcs() {
+    const SIZE: usize = 16 << 20;
+    const RESUME_BYTES: u64 = 9 * 524_288; // 4.5 MiB
+
+    let cluster = MockTelegramCluster::start().await;
+    let payload = MockTelegramCluster::deterministic_bytes(SIZE, 0x3e);
+    let loc = cluster.seed_file(5201, payload.clone()).await;
+
+    let tmp = tempdir().expect("tempdir");
+    let state_dir = tmp.path().join("state");
+    let out_dir = tmp.path().join("out");
+    std::fs::create_dir_all(&out_dir).expect("mkdir");
+
+    let task_id = TransferId::new();
+    let part_path = seed_staged_ranges(
+        &state_dir,
+        &out_dir,
+        "exact_16mib.bin",
+        task_id,
+        &loc,
+        &payload,
+        &[(0, RESUME_BYTES)],
+    )
+    .await;
+
+    // Open with a long bitmap_flush_interval so only explicit flushes trigger during the 23-chunk
+    // resume; without the redundant first-chunk header flush, only the final completion flush runs.
+    let mut storage_opts = StorageOptions::in_data_dir(&state_dir);
+    storage_opts.bitmap_flush_interval = Duration::from_secs(60);
+    storage_opts.bitmap_flush_batch_size = 64;
+    let storage = StorageHandle::open(storage_opts)
+        .await
+        .expect("open storage");
+    let secrets = tdl_storage::SecretStore::open(
+        &state_dir,
+        tdl_storage::SecretBackendMode::EncryptedFileOnly,
+    )
+    .expect("open secrets");
+    let backend = Arc::new(
+        tdl_protocol::GrammersBackend::connect(
+            cluster.build_client_session(),
+            tdl_protocol::BackendConfig {
+                max_lanes_per_dc: 4,
+                ..tdl_protocol::BackendConfig::default()
+            },
+        )
+        .await
+        .expect("connect backend"),
+    );
+    let mut app = AppConfig {
+        threads: 4,
+        pool_size: 4,
+        ..AppConfig::default()
+    };
+    app.data_dir = state_dir.clone();
+    let cfg = EngineConfig::from_app_config(app).expect("engine config");
+    let engine = EngineHandle::open(
+        cfg,
+        storage,
+        secrets,
+        Arc::clone(&backend) as Arc<dyn tdl_protocol::MtprotoBackend>,
+        Arc::clone(&backend) as Arc<dyn tdl_protocol::MediaPool>,
+    )
+    .await
+    .expect("open engine");
+
+    let report = engine.reconcile_on_startup().await.expect("reconcile");
+    assert!(report.preserved_for_resume.contains(&task_id));
+
+    let (bytes_before, recs_before) = cluster.get_file_metrics().await;
+    let flushes_before = engine.storage().metrics().total_bitmap_flushes;
+
+    let mut req = download_request_for_file(
+        Some(task_id),
+        out_dir.clone(),
+        "exact_16mib.bin",
+        SIZE as u64,
+        loc,
+        true,
+        true,
+    );
+    req.restart = false;
+    let res = engine
+        .run_download(req, engine.cancel_token())
+        .await
+        .expect("resumed download");
+    let flushes_during_resume = engine
+        .storage()
+        .metrics()
+        .total_bitmap_flushes
+        .saturating_sub(flushes_before);
+    let row = engine
+        .get_task(task_id)
+        .await
+        .expect("get task")
+        .expect("task row");
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+
+    let (bytes_after, recs_after) = cluster.get_file_metrics().await;
+    assert_eq!(
+        bytes_after,
+        recs_after.iter().map(|r| r.served_len as u64).sum::<u64>()
+    );
+    let (drained, records) = cluster.finish_get_file_phase().await;
+    assert_eq!(drained, bytes_after);
+    assert_eq!(records, recs_after);
+    assert_eq!(cluster.get_file_metrics().await, (0, Vec::new()));
+    let phase_recs = &recs_after[recs_before.len()..];
+    let mut seen = std::collections::HashSet::new();
+    let duplicate_rpcs = phase_recs.iter().filter(|r| !seen.insert(r.offset)).count();
+
+    assert_eq!(res.resumed_bytes, RESUME_BYTES);
+    assert_eq!(bytes_after - bytes_before, SIZE as u64 - RESUME_BYTES);
+    assert_eq!(phase_recs.len(), 23, "remaining 11.5 MiB is 23 x 512 KiB");
+    assert_eq!(
+        duplicate_rpcs, 0,
+        "exact resume must have zero duplicate RPCs"
+    );
+    assert_eq!(
+        flushes_during_resume, 1,
+        "resumed download must not trigger an immediate first-chunk header flush"
+    );
+    assert_eq!(row.state, TransferState::Completed);
+    assert!(
+        !part_path.exists(),
+        ".part file must be removed on completion"
+    );
+    let on_disk = std::fs::read(&res.destination).expect("read final");
+    assert_eq!(on_disk, payload, "resumed file must match byte-for-byte");
+    assert_eq!(Sha256::digest(&on_disk), Sha256::digest(&payload));
+}
+
+#[tokio::test]
+async fn resume_boundary_chunk_shapes_and_corrupted_chunk_recovery() {
+    const SIZE: usize = 4 << 20;
+    let cluster = MockTelegramCluster::start().await;
+    let payload = MockTelegramCluster::deterministic_bytes(SIZE, 0x6b);
+    let loc = cluster.seed_file(5202, payload.clone()).await;
+
+    struct BoundaryCase<'a> {
+        name: &'a str,
+        ranges: &'a [(u64, u64)],
+        corrupt_mid_chunk: bool,
+    }
+    let cases = [
+        BoundaryCase {
+            name: "exact_aligned",
+            ranges: &[(0, 1 << 20)],
+            corrupt_mid_chunk: false,
+        },
+        BoundaryCase {
+            name: "plus_4kib",
+            ranges: &[(0, (1 << 20) + 4096)],
+            corrupt_mid_chunk: false,
+        },
+        BoundaryCase {
+            name: "unaligned_1234",
+            ranges: &[(0, (1 << 20) + 1234)],
+            corrupt_mid_chunk: false,
+        },
+        BoundaryCase {
+            name: "middle_hole",
+            ranges: &[(0, 524_288), (1 << 20, 2 << 20)],
+            corrupt_mid_chunk: false,
+        },
+        BoundaryCase {
+            name: "corrupted_chunk",
+            ranges: &[(0, 2 << 20)],
+            corrupt_mid_chunk: true,
+        },
+    ];
+
+    for BoundaryCase {
+        name,
+        ranges,
+        corrupt_mid_chunk,
+    } in cases
+    {
+        let tmp = tempdir().expect("tempdir");
+        let state_dir = tmp.path().join("state");
+        let out_dir = tmp.path().join("out");
+        std::fs::create_dir_all(&out_dir).expect("mkdir");
+
+        let task_id = TransferId::new();
+        let part_path = seed_staged_ranges(
+            &state_dir,
+            &out_dir,
+            &format!("{name}.bin"),
+            task_id,
+            &loc,
+            &payload,
+            ranges,
+        )
+        .await;
+
+        if corrupt_mid_chunk {
+            // Flip a byte inside chunk 2 (offset 1 MiB) while leaving the 4 KiB header intact.
+            let mut bytes = std::fs::read(&part_path).expect("read part");
+            bytes[1 << 20] ^= 0xFF;
+            std::fs::write(&part_path, &bytes).expect("write corrupted part");
+        }
+
+        let (engine, backend) =
+            open_engine_in_dir(&cluster, &state_dir, AppConfig::default()).await;
+        let report = engine.reconcile_on_startup().await.expect("reconcile");
+        assert!(
+            report.preserved_for_resume.contains(&task_id),
+            "{name}: expected preserved_for_resume, got {report:?}"
+        );
+
+        let (bytes_before, _) = cluster.get_file_metrics().await;
+        let mut req = download_request_for_file(
+            Some(task_id),
+            out_dir.clone(),
+            &format!("{name}.bin"),
+            SIZE as u64,
+            loc.clone(),
+            true,
+            true,
+        );
+        req.restart = false;
+        let res = engine
+            .run_download(req, engine.cancel_token())
+            .await
+            .expect("resume boundary case");
+        let row = engine
+            .get_task(task_id)
+            .await
+            .expect("get task")
+            .expect("task row");
+        engine.shutdown().await.expect("shutdown");
+        backend.shutdown().await;
+
+        let (bytes_after, _) = cluster.get_file_metrics().await;
+        if corrupt_mid_chunk {
+            assert_eq!(
+                res.resumed_bytes,
+                (2 << 20) - 524_288,
+                "corrupted chunk must be evicted from resumed bitmap and re-downloaded"
+            );
+            assert_eq!(bytes_after - bytes_before, (2 << 20) + 524_288);
+        }
+        assert_eq!(row.state, TransferState::Completed, "{name}");
+        assert!(!part_path.exists(), "{name}: .part must be removed");
+        let on_disk = std::fs::read(&res.destination).expect("read final");
+        assert_eq!(on_disk, payload, "{name}: byte-for-byte mismatch");
+    }
+}
+
 mod active_transfers;
 mod cancellation;
 mod events;

@@ -1,14 +1,17 @@
+use std::collections::HashSet;
 use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use sha2::{Digest as _, Sha256};
-use tdl_core::{AppConfig, ExportStreamParser, FileTemplateContext, TemplateRenderer};
-use tdl_core::{Namespace, TransferKind, TransferTask};
+use tdl_core::{
+    AppConfig, ExportStreamParser, FileTemplateContext, Namespace, TemplateRenderer, TransferId,
+    TransferKind, TransferState, TransferTask,
+};
 use tdl_engine::{EngineHandle, KernelDownloadRequest};
 use tdl_protocol::ProxyConfig;
-use tdl_storage::StorageHandle;
+use tdl_storage::{StorageHandle, compute_part_header_crc32};
 use tdl_testkit::MockTelegramCluster;
 use tempfile::tempdir;
 
@@ -29,9 +32,10 @@ pub async fn run_sanity() -> Check {
     check_wal(root).await?;
     check_export_and_template(root)?;
     check_mtproto(root).await?;
+    check_resume_integrity(root).await?;
 
     println!(
-        "SANITY OK: all SHA-256, HTTP 206 mid-range, SQLite WAL, export, template, and MTProto checks passed"
+        "SANITY OK: all SHA-256, HTTP 206 mid-range, SQLite WAL, export, template, MTProto, and resume checks passed"
     );
     Ok(())
 }
@@ -206,4 +210,215 @@ async fn check_mtproto(root: &Path) -> Check {
     let result = check_download(engine, req, expected_hash).await;
     backend.shutdown().await;
     result
+}
+
+async fn check_resume_integrity(root: &Path) -> Check {
+    const SIZE: u64 = 16 << 20;
+    const CHUNK: usize = 512 << 10;
+    const RESUME_BYTES: usize = 9 * CHUNK; // 4.5 MiB
+
+    let cluster = MockTelegramCluster::start().await;
+    let payload = MockTelegramCluster::deterministic_bytes(SIZE as usize, 0x5c);
+    let expected_hash: [u8; 32] = Sha256::digest(&payload).into();
+    let loc = cluster.seed_file(88_002, payload.clone()).await;
+
+    // 1. Exact 4.5 MiB resume: zero duplicate RPCs, exact 11.5 MiB served, byte-identical output.
+    {
+        let dir = root.join("resume_exact_4_5mib");
+        let (state_dir, out_dir) = transfer_dirs(&dir)?;
+        let task_id = TransferId::new();
+        let mut req =
+            bench_download_request(out_dir.clone(), "exact_resume.bin", SIZE, loc.clone());
+        req.task_id = Some(task_id);
+        req.media.mime_type = None;
+        req.restart = false;
+        let paths =
+            tdl_engine::resolve_download_paths(&req.base_dir, &req.relative_path, task_id, false)?;
+        let part_path = paths.part_path.as_path().to_path_buf();
+        let final_path = paths.final_path.as_path().to_path_buf();
+
+        let mut staged = vec![0u8; SIZE as usize];
+        staged[..RESUME_BYTES].copy_from_slice(&payload[..RESUME_BYTES]);
+        std::fs::write(&part_path, &staged)?;
+        let header_crc = compute_part_header_crc32(&payload[..4096]);
+
+        let storage = StorageHandle::open_in_dir(&state_dir).await?;
+        let mut task = TransferTask::new(Namespace::default(), TransferKind::Download, SIZE, 100);
+        task.id = task_id;
+        task.state = TransferState::Paused;
+        task.media = Some(req.media.clone());
+        task.destination = Some(final_path);
+        task.staging_path = Some(part_path.clone());
+        storage
+            .upsert_task_with_crc(&task, Some(header_crc))
+            .await?;
+        for idx in 0..9 {
+            let offset = (idx * CHUNK) as u64;
+            let slice = &payload[idx * CHUNK..(idx + 1) * CHUNK];
+            storage
+                .mark_download_chunk_done(
+                    task_id,
+                    SIZE,
+                    offset,
+                    slice,
+                    (idx == 0).then_some(header_crc),
+                    101 + idx as i64,
+                )
+                .await?;
+        }
+        storage.flush().await?;
+        storage.shutdown().await?;
+
+        let (engine, backend) = open_mtproto_engine_in(
+            &cluster,
+            &state_dir,
+            AppConfig {
+                threads: 4,
+                pool_size: 4,
+                ..AppConfig::default()
+            },
+            ProxyConfig::Direct,
+            None,
+        )
+        .await?;
+        let report = engine.reconcile_on_startup().await?;
+        assert!(report.preserved_for_resume.contains(&task_id));
+
+        let res = engine.run_download(req, engine.cancel_token()).await?;
+        let row = engine
+            .get_task(task_id)
+            .await?
+            .ok_or("missing completed resume task")?;
+        engine.shutdown().await?;
+        backend.shutdown().await;
+
+        let (served, phase_recs) = cluster.finish_get_file_phase().await;
+        let mut seen = HashSet::new();
+        let dup_rpcs = phase_recs
+            .iter()
+            .filter(|rec| !seen.insert(rec.offset))
+            .count();
+        assert_eq!(res.resumed_bytes, RESUME_BYTES as u64);
+        assert_eq!(served, SIZE - RESUME_BYTES as u64);
+        assert_eq!(dup_rpcs, 0, "exact resume must have zero duplicate RPCs");
+        assert_eq!(row.state, TransferState::Completed);
+        assert!(
+            !part_path.exists(),
+            ".part must be removed after completion"
+        );
+        assert_eq!(sha256_file_stream(&res.destination)?, expected_hash);
+    }
+
+    // 2. Repeated recovery across 3 checkpoints (4.5 -> 9.0 -> 13.5 -> 16.0 MiB).
+    {
+        let dir = root.join("resume_repeated_3x");
+        let (state_dir, out_dir) = transfer_dirs(&dir)?;
+        let task_id = TransferId::new();
+        let mut req = bench_download_request(out_dir.clone(), "repeated.bin", SIZE, loc.clone());
+        req.task_id = Some(task_id);
+        req.media.mime_type = None;
+        req.restart = false;
+        let repeated_part =
+            tdl_engine::resolve_download_paths(&req.base_dir, &req.relative_path, task_id, false)?
+                .part_path
+                .as_path()
+                .to_path_buf();
+
+        let mut checkpoint = 0;
+        for stop_at in [9 * CHUNK as u64, 18 * CHUNK as u64, 27 * CHUNK as u64] {
+            cluster
+                .faults
+                .update(|f| f.chunk_delay = Some(Duration::from_millis(10)))
+                .await;
+            let (engine, backend) = open_mtproto_engine_in(
+                &cluster,
+                &state_dir,
+                AppConfig {
+                    threads: 1,
+                    pool_size: 2,
+                    ..AppConfig::default()
+                },
+                ProxyConfig::Direct,
+                Some(Duration::ZERO),
+            )
+            .await?;
+            let report = engine.reconcile_on_startup().await?;
+            if checkpoint > 0 {
+                assert!(report.preserved_for_resume.contains(&task_id));
+            }
+            let previous = checkpoint;
+            let cancel = engine.cancel_token();
+            let mut rx = engine.subscribe();
+            let res = {
+                let mut dl = std::pin::pin!(engine.run_download(req.clone(), cancel.clone()));
+                loop {
+                    tokio::select! {
+                        r = &mut dl => break r,
+                        ev = rx.recv() => match ev {
+                            Ok(tdl_engine::EngineEvent::TransferProgress(snap))
+                                if snap.bytes_done >= stop_at =>
+                            {
+                                cancel.cancel();
+                                break dl.await;
+                            }
+                            Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break dl.await,
+                        }
+                    }
+                }
+            };
+            assert!(matches!(res, Err(tdl_engine::EngineError::Canceled)));
+            let row = engine
+                .get_task(task_id)
+                .await?
+                .ok_or("missing resume checkpoint")?;
+            checkpoint = row.bitmap.completed_bytes();
+            assert!((stop_at..SIZE).contains(&checkpoint));
+            assert!(row.bitmap.contains_range(0, checkpoint));
+            engine.shutdown().await?;
+            backend.shutdown().await;
+            // A restarted fresh download could also reach every interruption threshold.
+            // Require the first actual request to start at the previous persisted prefix.
+            let (_, requests) = cluster.finish_get_file_phase().await;
+            assert_eq!(
+                requests.iter().map(|r| r.offset).min(),
+                Some(previous as i64)
+            );
+        }
+
+        cluster.faults.update(|f| f.chunk_delay = None).await;
+        let (engine, backend) = open_mtproto_engine_in(
+            &cluster,
+            &state_dir,
+            AppConfig {
+                threads: 4,
+                pool_size: 4,
+                ..AppConfig::default()
+            },
+            ProxyConfig::Direct,
+            None,
+        )
+        .await?;
+        let report = engine.reconcile_on_startup().await?;
+        assert!(report.preserved_for_resume.contains(&task_id));
+        let res = engine.run_download(req, engine.cancel_token()).await?;
+        assert_eq!(res.resumed_bytes, checkpoint);
+        let row = engine
+            .get_task(task_id)
+            .await?
+            .ok_or("missing repeated recovery task")?;
+        engine.shutdown().await?;
+        backend.shutdown().await;
+        let (served, _) = cluster.finish_get_file_phase().await;
+        assert_eq!(served, SIZE - checkpoint);
+
+        assert_eq!(row.state, TransferState::Completed);
+        assert!(
+            !repeated_part.exists(),
+            ".part must be removed after repeated recovery"
+        );
+        assert_eq!(sha256_file_stream(&res.destination)?, expected_hash);
+    }
+
+    Ok(())
 }

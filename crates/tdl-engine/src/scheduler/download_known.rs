@@ -21,7 +21,7 @@ use super::download_common::{
 use super::resume::plan_gap_in_file;
 use super::{ActiveWorkerGuard, KernelDownloadRequest, StagedDownload, TransferKernel};
 use crate::CancelToken;
-use crate::disk::{BoundedDiskWriter, StagingOpenMode, StagingPaths};
+use crate::disk::{BoundedDiskWriter, StagingOpenMode, StagingPaths, VerifiedHeader};
 use crate::error::EngineError;
 use crate::scheduler::retry::FloodHandler;
 
@@ -82,13 +82,16 @@ fn staging_mode(
     task: &TransferTask,
     total_size: u64,
     resumed_bytes: u64,
+    verified_header: Option<VerifiedHeader>,
     restart: bool,
 ) -> StagingOpenMode {
     let has_resume = resumed_bytes > 0 && !restart;
     if has_resume {
         let min_len = task.bitmap.ranges().last().map_or(0, |r| r.end);
         let header_end = total_size.min(4096);
-        let header_ranges = if header_end > 0 {
+        let verified_header =
+            verified_header.filter(|_| header_end > 0 && task.bitmap.contains_range(0, header_end));
+        let header_ranges = if verified_header.is_none() && header_end > 0 {
             task.bitmap
                 .ranges()
                 .iter()
@@ -104,6 +107,7 @@ fn staging_mode(
         StagingOpenMode::Resume {
             header_ranges,
             min_len,
+            verified_header,
         }
     } else {
         StagingOpenMode::Fresh
@@ -183,11 +187,16 @@ impl DownloadSharedState {
         req: &KernelDownloadRequest,
         task: &TransferTask,
         total_size: u64,
-        resumed_bytes: u64,
+        verified_header_crc: Option<u32>,
         initial_chunks: Vec<ChunkSpec>,
         cancel: &CancelToken,
     ) -> Self {
         let total_chunks = initial_chunks.len() as u64;
+        let resumed_bytes = task.bitmap.completed_bytes();
+        let header_end = total_size.min(4096);
+        let header_already_persisted = verified_header_crc.is_some()
+            && header_end > 0
+            && task.bitmap.contains_range(0, header_end);
         Self {
             task_id: task.id,
             namespace: req.namespace.clone(),
@@ -213,7 +222,7 @@ impl DownloadSharedState {
             },
             mtime: AtomicI32::new(0),
             task_state: Mutex::new(task.state),
-            header_flushed: AtomicBool::new(false),
+            header_flushed: AtomicBool::new(header_already_persisted),
             switch_to_stream: Mutex::new(None),
             takeout_id: req.takeout.as_ref().map(|t| t.id()),
         }
@@ -227,10 +236,18 @@ impl TransferKernel {
         task: &mut TransferTask,
         paths: &StagingPaths,
         total_size: u64,
+        verified_header: Option<VerifiedHeader>,
         cancel: &CancelToken,
     ) -> Result<KnownDownloadOutcome, EngineError> {
         let resumed_bytes = task.bitmap.completed_bytes();
-        let open_mode = staging_mode(task, total_size, resumed_bytes, req.restart);
+        let verified_header_crc = verified_header.as_ref().map(|h| h.crc);
+        let open_mode = staging_mode(
+            task,
+            total_size,
+            resumed_bytes,
+            verified_header,
+            req.restart,
+        );
         let writer = Arc::new(
             BoundedDiskWriter::open_with_mode(
                 paths.clone(),
@@ -242,7 +259,14 @@ impl TransferKernel {
         );
 
         let res = self
-            .run_known_size_download_inner(req, task, &writer, total_size, resumed_bytes, cancel)
+            .run_known_size_download_inner(
+                req,
+                task,
+                &writer,
+                total_size,
+                verified_header_crc,
+                cancel,
+            )
             .await;
         match res {
             Ok(KnownInnerOutcome::Completed {
@@ -302,7 +326,7 @@ impl TransferKernel {
         task: &mut TransferTask,
         writer: &Arc<BoundedDiskWriter>,
         total_size: u64,
-        resumed_bytes: u64,
+        verified_header_crc: Option<u32>,
         cancel: &CancelToken,
     ) -> Result<KnownInnerOutcome, EngineError> {
         if total_size == 0 {
@@ -314,6 +338,7 @@ impl TransferKernel {
             });
         }
 
+        let resumed_bytes = task.bitmap.completed_bytes();
         let initial_chunks = task
             .bitmap
             .missing_aligned_chunks(self.config.app.part_size, self.config.align)?;
@@ -322,7 +347,7 @@ impl TransferKernel {
             req,
             task,
             total_size,
-            resumed_bytes,
+            verified_header_crc,
             initial_chunks,
             cancel,
         ));
@@ -533,7 +558,9 @@ impl TransferKernel {
 
             let written_len = payload.len() as u64;
             let payload = Bytes::from(payload);
-            let crc_opt = writer.write_chunk(spec.offset, payload.clone()).await?;
+            let crc_opt = writer
+                .write_download_chunk(spec.offset, payload.clone())
+                .await?;
             // Keep the bitmap and counter in step with the storage queue.
             // Cancellation can stop a worker at any subsequent await,
             // including the first header flush and short-read replanning.
