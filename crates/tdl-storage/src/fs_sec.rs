@@ -233,7 +233,14 @@ fn verify_strict_existing_file_meta(path: &Path) -> Result<std::fs::Metadata, St
 /// descriptor identity and re-checking permissions on the opened descriptor.
 pub(crate) fn open_strict_existing_file(path: &Path) -> Result<File, StorageError> {
     let lstat_meta = verify_strict_existing_file_meta(path)?;
-    let (file, fd_meta) = open_regular_file_verified(path, &lstat_meta)?;
+    open_strict_file_verified(path, &lstat_meta)
+}
+
+fn open_strict_file_verified(
+    path: &Path,
+    lstat_meta: &std::fs::Metadata,
+) -> Result<File, StorageError> {
+    let (file, fd_meta) = open_regular_file_verified(path, lstat_meta)?;
     check_strict_file_meta(path, &fd_meta)?;
     Ok(file)
 }

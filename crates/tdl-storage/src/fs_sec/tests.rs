@@ -202,7 +202,22 @@ fn verify_strict_db_files_rejects_permissive_or_symlink_sidecars() {
     ));
 }
 
-#[cfg(unix)]
+#[test]
+fn strict_open_rechecks_permissions_after_the_path_check() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let path = tmp.path().join("account.bin");
+    std::fs::write(&path, b"fixture").expect("write");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("private");
+    let checked = verify_strict_existing_file_meta(&path).expect("initial check");
+
+    // Same inode, different mode. Only the descriptor check can reject the change.
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("relax mode");
+    assert!(matches!(
+        open_strict_file_verified(&path, &checked),
+        Err(StorageError::InsecurePermissions { .. })
+    ));
+}
+
 #[test]
 fn open_strict_existing_file_accepts_0600_and_rejects_symlinks_and_permissive_modes() {
     use std::io::Read as _;
