@@ -434,7 +434,8 @@ async fn adding_an_account_or_clearing_a_profile_preserves_a_running_download() 
         worker.cmd_tx.send(UiCommand::ClearProfile { namespace, revision, req_id: 12 }).await.expect("cleanup");
         loop {
             match worker.update_rx.recv().await.expect("worker") {
-                WorkerUpdate::SessionReopenRequired { message, .. } => {
+                WorkerUpdate::SessionReopenRequired { .. } => panic!("transfer lock refusal invalidated the session"),
+                WorkerUpdate::LogoutFailed { message, .. } => {
                     assert!(message.contains("active transfer"), "{message}");
                     break;
                 }

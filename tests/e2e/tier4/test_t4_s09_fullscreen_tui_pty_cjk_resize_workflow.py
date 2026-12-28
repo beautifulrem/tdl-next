@@ -50,36 +50,15 @@ def test_t4_s09_fullscreen_tui_pty_6_views_cjk_media_live_resize_and_clean_exit(
             assert pty_sess.screen.cursor_visible is False
             assert_tui_tab_cycle(pty_sess)
 
-            # Navigate to Chats view and verify CJK channel & media titles render cleanly.
-            found_chats = False
-            for _ in range(6):
-                txt = pty_sess.screen.text()
-                if (
-                    "日本語テスト" in txt
-                    or "cjkchannel" in txt
-                    or "Test Channel" in txt
-                ):
-                    found_chats = True
-                    break
-                pty_sess.send_key("Tab")
-                pty_sess.drain(idle_ms=180.0, max_s=1.0)
-            assert found_chats, (
-                f"Chats view missing seeded CJK channels:\n{pty_sess.screen.text()}"
-            )
-
-            for _ in range(5):
-                if "中文媒體_テスト.bin" in pty_sess.screen.text():
-                    break
-                pty_sess.send_key("Enter")
-                pty_sess.drain(idle_ms=180.0, max_s=0.9)
-                if "中文媒體_テスト.bin" in pty_sess.screen.text():
-                    break
-                pty_sess.send_key("j")
-                pty_sess.drain(idle_ms=150.0, max_s=0.7)
-            assert "中文媒體_テスト.bin" in pty_sess.screen.text(), (
-                f"Expected CJK media item in Chats/Media view:\n{pty_sess.screen.text()}"
-            )
-            assert_tui_frame(pty_sess)
+            # Select the seeded chat by username. A slow media response can
+            # otherwise arrive after a blind "j" has moved to a different chat.
+            pty_sess.send_key("4")
+            assert_tui_frame(pty_sess, ready="日本語テスト")
+            pty_sess.send("/cjkchannel")
+            pty_sess.send_key("Enter")
+            assert_tui_frame(pty_sess, ready="╭ Chats 1")
+            pty_sess.send_key("Enter")
+            assert_tui_frame(pty_sess, ready="中文媒體_テスト.bin")
 
             # Live terminal resize narrow -> wide while navigating.
             for cols, rows, key in ((48, 20, "j"), (120, 34, "Tab")):

@@ -149,18 +149,30 @@ pub(crate) enum Removal<'a> {
 pub(crate) async fn logout(
     engine: &EngineHandle,
     namespace: Option<&Namespace>,
-    removal: Removal<'_>,
+    expected: Option<&tdl_storage::SessionRevision>,
 ) -> Result<LogoutSummary, EngineError> {
-    let target_ns = namespace
-        .cloned()
-        .unwrap_or_else(|| engine.config().app.namespace.clone());
+    let target = namespace.unwrap_or(&engine.config().app.namespace);
+    try_remove(engine, target, Removal::Logout(expected))
+        .await?
+        .ok_or_else(|| {
+            EngineError::InvalidInput(format!(
+                "namespace '{target}' has an active transfer or logout; try again once it finishes"
+            ))
+        })
+}
 
-    let lock = account_lock_path(engine.storage(), engine.config(), &target_ns);
+/// Lock contention happens before any mutation. Keep it distinct from failures
+/// that could leave the installed backend out of sync with the account.
+pub(crate) async fn try_remove(
+    engine: &EngineHandle,
+    namespace: &Namespace,
+    removal: Removal<'_>,
+) -> Result<Option<LogoutSummary>, EngineError> {
+    let lock = account_lock_path(engine.storage(), engine.config(), namespace);
     let ExclusiveTransferLock::Acquired(guard) = try_exclusive_transfer_lock(lock).await? else {
-        return Err(EngineError::InvalidInput(format!(
-            "namespace '{target_ns}' has an active transfer or logout; try again once it finishes"
-        )));
+        return Ok(None);
     };
+    let target_ns = namespace.clone();
     let revision = engine.checked_revision(&target_ns).await?;
     let expected = match removal {
         Removal::Logout(expected) => expected,
@@ -183,11 +195,11 @@ pub(crate) async fn logout(
         })
         .await
         .map_err(|err| EngineError::Io(format!("profile cleanup task failed: {err}")))??;
-        return Ok(LogoutSummary {
+        return Ok(Some(LogoutSummary {
             namespace: target_ns,
             remote_logged_out: false,
             local_purged: true,
-        });
+        }));
     }
     let in_sqlite = engine.storage().get_namespace(&target_ns).await?.is_some();
     let secrets = engine.secrets().clone();
@@ -247,11 +259,11 @@ pub(crate) async fn logout(
     .await
     .map_err(|err| EngineError::Io(format!("logout cleanup task failed: {err}")))??;
 
-    Ok(LogoutSummary {
+    Ok(Some(LogoutSummary {
         namespace: target_ns,
         remote_logged_out,
         local_purged: true,
-    })
+    }))
 }
 
 #[cfg(test)]

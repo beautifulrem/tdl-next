@@ -1018,3 +1018,25 @@ async fn stale_cleanup_leaves_an_unrelated_confirmation_open() {
         matches!(app.auth.modal, Some(AuthModal::ConfirmLogout {namespace, ..}) if namespace == other)
     );
 }
+
+#[test]
+fn a_failed_inventory_cannot_start_sign_in_for_a_synthetic_account() {
+    for shortcut in ['c', 'Q', 'i'] {
+        let mut app = mono_app();
+        app.apply_worker_update(WorkerUpdate::AccountsLoaded {
+            accounts: vec![],
+            namespaces: vec![],
+            revisions: Default::default(),
+            error: Some("account store unavailable".into()),
+        });
+        let action = app.handle_key(KeyEvent::new(KeyCode::Char(shortcut), KeyModifiers::NONE));
+        assert!(!matches!(action, Some(UiCommand::LoginQrStart { .. })));
+        assert!(app.auth.modal.is_none(), "shortcut {shortcut}");
+        assert!(app.auth.pending_sign_in.is_none());
+        assert!(
+            app.status
+                .as_ref()
+                .is_some_and(|s| s.is_error && s.message.contains("Refresh"))
+        );
+    }
+}

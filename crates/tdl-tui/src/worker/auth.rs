@@ -215,23 +215,37 @@ impl Worker {
                 .await;
             return ControlFlow::Continue(());
         }
-        // The engine takes the exclusive transfer lock and checks the revision
-        // and the secret store. A refused cleanup must not cancel live jobs.
-        let result = tokio::select! {
-            biased;
-            () = self.cancel.cancelled() => return ControlFlow::Break(()),
-            result = self.ctx.engine.clear_empty_profile_if_current(&revision) => result,
+        // A queued download may not own a transfer lock yet. Check both
+        // the queue and the engine's atomic lock outcome before quiescing.
+        let result = if self.has_pending_downloads().await {
+            Ok(None)
+        } else {
+            tokio::select! {
+                biased;
+                () = self.cancel.cancelled() => return ControlFlow::Break(()),
+                result = self.ctx.engine.try_clear_empty_profile_if_current(&revision) => result,
+            }
         };
-        if let Err(err) = result {
-            // Credentials can become available again without a revision change.
-            // A list refresh alone would still leave the old backend installed.
-            self.ctx
-                .send(WorkerUpdate::SessionReopenRequired {
+        match result {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                self.ctx.send(WorkerUpdate::LogoutFailed {
                     namespace,
-                    message: format!("Profile cleanup failed: {err}"),
-                })
-                .await;
-            return ControlFlow::Continue(());
+                    message: "Account busy. Finish or pause any active transfer and retry after any logout completes.".into(),
+                }).await;
+                return ControlFlow::Continue(());
+            }
+            Err(err) => {
+                // Restored credentials can invalidate the installed backend
+                // even when the SQLite revision has not changed.
+                self.ctx
+                    .send(WorkerUpdate::SessionReopenRequired {
+                        namespace,
+                        message: format!("Profile cleanup failed: {err}"),
+                    })
+                    .await;
+                return ControlFlow::Continue(());
+            }
         }
         self.quiesce().await;
         if self
@@ -293,12 +307,11 @@ impl Worker {
                 } else {
                     "Telegram logout unconfirmed. Local data removed"
                 };
-                if !target_is_active
-                    || self
-                        .reopen_after_removal(&summary.namespace, outcome)
-                        .await?
-                {
-                    self.ctx.send(WorkerUpdate::LoggedOut(summary)).await;
+                // The logout already succeeded. Deliver its typed result
+                // independently of whether a replacement backend can open.
+                let namespace = summary.namespace.clone();
+                self.ctx.send(WorkerUpdate::LoggedOut(summary)).await;
+                if !target_is_active || self.reopen_after_removal(&namespace, outcome).await? {
                     self.refresh_after_removal(target_is_active);
                 }
             }

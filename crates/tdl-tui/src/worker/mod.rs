@@ -317,6 +317,18 @@ impl Worker {
         ControlFlow::Continue(())
     }
 
+    async fn has_pending_downloads(&self) -> bool {
+        self.downloads.iter().any(|job| !job.is_finished())
+            || self
+                .ctx
+                .engine
+                .snapshot()
+                .await
+                .tasks
+                .iter()
+                .any(|t| t.state.is_active())
+    }
+
     async fn on_command(&mut self, cmd: UiCommand) -> ControlFlow<()> {
         match cmd {
             UiCommand::Quit => return ControlFlow::Break(()),
@@ -326,16 +338,7 @@ impl Worker {
             UiCommand::OpenForSignIn(ns) => {
                 // A shortcut must not tear down queued or running work merely
                 // to find out whether the destination is available for login.
-                if self.downloads.iter().any(|job| !job.is_finished())
-                    || self
-                        .ctx
-                        .engine
-                        .snapshot()
-                        .await
-                        .tasks
-                        .iter()
-                        .any(|t| t.state.is_active())
-                {
+                if self.has_pending_downloads().await {
                     self.ctx
                         .send(WorkerUpdate::NamespaceSwitchFailed {
                             requested: ns,

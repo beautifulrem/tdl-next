@@ -707,22 +707,27 @@ async fn queued_worker_updates_are_drained_after_the_command_receiver_closes() {
     let mut app = mono_app();
     let (mut worker, cmd_rx, tx) = worker_channels(1);
     drop(cmd_rx);
-    let (_ev_tx, ev_rx) = mpsc::channel(1);
+    let (ev_tx, ev_rx) = mpsc::channel(1);
     let cancel = CancelToken::new();
     let namespace = app.active_namespace.clone();
     let driver = async {
         // More than one draw batch on a one-slot channel. If command closure
         // disables update receipt the producer cannot finish.
-        for _ in 0..130 {
+        for i in 0..130 {
             tx.send(WorkerUpdate::StatusBanner {
                 namespace: namespace.clone(),
                 is_error: true,
-                message: "final worker update".into(),
+                message: format!("worker update {i}"),
             })
             .await
             .expect("listen for updates");
         }
-        cancel.cancel();
+        // The channel holds one item. Regaining capacity means the UI has
+        // received the last update. A resize applies any pending batch, then
+        // closing the ordered event stream exits on the following iteration.
+        drop(tx.reserve().await.expect("final update received"));
+        ev_tx.send(Ok(Event::Resize(90, 24))).await.expect("redraw");
+        drop(ev_tx);
     };
     let ui = run_event_loop_with_terminal(
         &mut terminal,
@@ -740,6 +745,6 @@ async fn queued_worker_updates_are_drained_after_the_command_receiver_closes() {
     assert!(
         app.status
             .as_ref()
-            .is_some_and(|s| s.message == "final worker update")
+            .is_some_and(|s| s.message == "worker update 129")
     );
 }

@@ -32,6 +32,13 @@ impl TuiApp {
         if self.block_while_switching() || self.auth.pending_sign_in.is_some() {
             return refresh;
         }
+        if self.accounts.error.is_some() {
+            self.set_status(
+                true,
+                "Could not verify accounts. Refresh before signing in.",
+            );
+            return refresh;
+        }
         if self.active_account_authenticated() {
             self.status = None;
             self.auth.pending = None;
@@ -44,13 +51,6 @@ impl TuiApp {
             return refresh;
         }
         if self.active_account_has_profile_without_credentials() {
-            if self.accounts.error.is_some() {
-                self.set_status(
-                    true,
-                    "Could not verify accounts. Refresh before clearing a profile.",
-                );
-                return refresh;
-            }
             self.status = None;
             self.auth.pending = None;
             self.auth.qr_poll_token = 0;

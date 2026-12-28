@@ -309,6 +309,26 @@ async fn profile_recovery_is_local_and_rechecks_credentials_at_purge() {
             .expect("profile");
         let revision = store.session_revision(&ns).await.expect("revision");
 
+        {
+            use crate::transfer_lock::{
+                ExclusiveTransferLock, account_lock_path, try_exclusive_transfer_lock,
+            };
+            let lock = account_lock_path(store, engine.config(), &ns);
+            let ExclusiveTransferLock::Acquired(Some(_guard)) = try_exclusive_transfer_lock(lock)
+                .await
+                .expect("account lock")
+            else {
+                panic!("expected a disk-backed account lock");
+            };
+            assert!(
+                engine
+                    .try_clear_empty_profile_if_current(&revision)
+                    .await
+                    .expect("lock contention")
+                    .is_none()
+            );
+            assert!(store.get_namespace(&ns).await.expect("profile").is_some());
+        }
         let token = engine
             .secrets()
             .load_or_create_serve_token(&ns)
@@ -328,7 +348,7 @@ async fn profile_recovery_is_local_and_rechecks_credentials_at_purge() {
                 })
                 .expect("restore credentials");
         }
-        let outcome = engine.clear_empty_profile_if_current(&revision).await;
+        let outcome = engine.try_clear_empty_profile_if_current(&revision).await;
         if restored {
             outcome.expect_err("preserve restored account");
             assert!(store.get_namespace(&ns).await.expect("profile").is_some());
@@ -341,7 +361,7 @@ async fn profile_recovery_is_local_and_rechecks_credentials_at_purge() {
                 Some(42)
             );
         } else {
-            let summary = outcome.expect("clear local profile");
+            let summary = outcome.expect("clear local profile").expect("unlocked");
             assert!(!summary.remote_logged_out);
             assert!(summary.local_purged);
             assert!(store.get_namespace(&ns).await.expect("profile").is_none());
