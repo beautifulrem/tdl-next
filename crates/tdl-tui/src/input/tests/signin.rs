@@ -690,7 +690,7 @@ async fn with_profile_revision() -> TuiApp {
 }
 
 #[tokio::test]
-async fn credential_less_profile_recovery_chains_logout_into_sign_in() {
+async fn credential_less_profile_recovery_chains_local_cleanup_into_sign_in() {
     let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
 
     for shortcut in ['c', 'Q', 'i'] {
@@ -705,18 +705,20 @@ async fn credential_less_profile_recovery_chains_logout_into_sign_in() {
             })
         ));
 
-        let cmd = app.handle_key(key(KeyCode::Char('y')));
-        assert!(
-            matches!(cmd, Some(UiCommand::ClearProfile { namespace, revision }) if namespace == app.active_namespace && app.accounts.revisions.get(&namespace) == Some(&revision))
-        );
+        let Some(UiCommand::ClearProfile {
+            req_id,
+            namespace,
+            revision,
+        }) = app.handle_key(key(KeyCode::Char('y')))
+        else {
+            panic!("expected a local profile cleanup");
+        };
+        assert_eq!(namespace, app.active_namespace);
+        assert_eq!(app.accounts.revisions.get(&namespace), Some(&revision));
         assert!(app.auth.modal.is_none());
         assert!(app.auth.pending_sign_in.is_some());
 
-        app.apply_worker_update(WorkerUpdate::LoggedOut(tdl_engine::LogoutSummary {
-            namespace: app.active_namespace.clone(),
-            remote_logged_out: false,
-            local_purged: true,
-        }));
+        app.apply_worker_update(WorkerUpdate::ProfileCleared { namespace, req_id });
         assert!(app.auth.pending_sign_in.is_none());
         match shortcut {
             'c' => assert!(matches!(app.auth.modal, Some(AuthModal::PhoneInput { .. }))),
@@ -867,7 +869,7 @@ async fn failed_backend_reset_cancels_deferred_login() {
         app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
     }
     assert!(app.auth.pending_sign_in.is_some());
-    app.apply_worker_update(WorkerUpdate::LogoutResetFailed {
+    app.apply_worker_update(WorkerUpdate::SessionReopenRequired {
         namespace: app.active_namespace.clone(),
         message: "could not reopen account".into(),
     });
@@ -897,4 +899,61 @@ fn unverified_account_refresh_does_not_start_deferred_qr_login() {
     assert!(app.auth.pending_sign_in.is_none());
     assert!(app.take_pending_auth_command().is_none());
     assert!(app.status.as_ref().is_some_and(|s| s.is_error));
+}
+
+#[tokio::test]
+async fn old_cleanup_cannot_start_a_new_sign_in_for_the_same_namespace() {
+    let mut app = with_profile_revision().await;
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    let confirm = |app: &mut TuiApp, shortcut| {
+        app.handle_key(key(KeyCode::Char(shortcut)));
+        let Some(UiCommand::ClearProfile { req_id, .. }) = app.handle_key(key(KeyCode::Char('y')))
+        else {
+            panic!("expected local cleanup");
+        };
+        req_id
+    };
+    let first = confirm(&mut app, 'c');
+    app.handle_key(key(KeyCode::Esc));
+    let second = confirm(&mut app, 'Q');
+    assert_ne!(first, second);
+    let namespace = app.active_namespace.clone();
+    app.apply_worker_update(WorkerUpdate::ProfileCleared {
+        namespace: namespace.clone(),
+        req_id: first,
+    });
+    assert!(app.auth.pending_sign_in.is_some());
+    assert!(app.auth.modal.is_none());
+    assert!(app.take_pending_auth_command().is_none());
+    app.apply_worker_update(WorkerUpdate::SessionReopenRequired {
+        namespace,
+        message: "profile changed".into(),
+    });
+    assert!(app.auth.pending_sign_in.is_none());
+    assert!(app.take_pending_auth_command().is_none());
+}
+
+#[tokio::test]
+async fn restored_account_list_cannot_replace_an_actual_backend_reopen() {
+    let mut app = with_profile_revision().await;
+    let namespace = app.active_namespace.clone();
+    let mut restored = tdl_storage::NamespaceRecord::new(namespace.clone(), "builtin", None, 2, 1);
+    restored.user_id = Some(42);
+    app.apply_worker_update(WorkerUpdate::SessionReopenRequired {
+        namespace: namespace.clone(),
+        message: "Profile cleanup failed".into(),
+    });
+    app.apply_worker_update(WorkerUpdate::AccountsLoaded {
+        accounts: vec![restored.into()],
+        namespaces: vec![],
+        revisions: Default::default(),
+        error: None,
+    });
+    assert!(app.accounts.entries.is_empty());
+    assert!(app.accounts.session_changed);
+    assert!(
+        matches!(app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)), Some(UiCommand::SwitchNamespace(ns)) if ns == namespace)
+    );
+    app.apply_worker_update(WorkerUpdate::SessionOpened { namespace });
+    assert!(!app.accounts.session_changed);
 }

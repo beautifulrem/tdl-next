@@ -11,9 +11,13 @@ impl TuiApp {
         self.auth.pending.is_some()
     }
 
-    pub(crate) fn begin_auth_req(&mut self) -> u64 {
+    pub(crate) fn next_auth_id(&mut self) -> u64 {
         self.auth.sequence = self.auth.sequence.wrapping_add(1).max(1);
-        let id = self.auth.sequence;
+        self.auth.sequence
+    }
+
+    pub(crate) fn begin_auth_req(&mut self) -> u64 {
+        let id = self.next_auth_id();
         self.auth.pending = Some(id);
         id
     }

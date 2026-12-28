@@ -189,7 +189,7 @@ fn build_modal_body(
                         text("No credentials saved.", theme.base),
                         text("Deletes local data.", theme.muted),
                     ],
-                    &[("y", "clear & sign in"), ("n Esc", "cancel")],
+                    &[("y", "clear"), ("Esc", "cancel")],
                 )
             } else {
                 (
@@ -426,6 +426,7 @@ mod tests {
         assert!(text.contains("Clear profile"), "{text}");
         assert!(text.contains("No credentials saved."), "{text}");
         assert!(text.contains("Deletes local data."), "{text}");
-        assert!(text.contains("y clear & sign in"), "{text}");
+        assert!(text.contains("y clear"), "{text}");
+        assert!(text.contains("Esc cancel"), "{text}");
     }
 }

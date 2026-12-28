@@ -380,17 +380,28 @@ impl TuiApp {
         self.toast = None;
     }
 
+    fn profile_cleared(&mut self, req_id: u64) {
+        // Esc can dismiss the first intent while its command is still in flight.
+        // A completion for that attempt cannot release a subsequent confirmation.
+        let pending = self.auth.pending_sign_in.take();
+        self.transfers.live_snapshots.clear();
+        self.clear_active_account_data(false);
+        match pending {
+            Some(p)
+                if p.wait_for == PendingSignInWait::ProfileCleared(req_id)
+                    && p.namespace == self.active_namespace =>
+            {
+                self.open_deferred_sign_in(p.intent)
+            }
+            Some(other) => self.auth.pending_sign_in = Some(other),
+            None => self.set_status(false, "Local profile cleared"),
+        }
+    }
+
     fn logged_out(&mut self, summary: &tdl_engine::LogoutSummary) {
         if summary.namespace == self.active_namespace {
-            let pending = self.auth.pending_sign_in.take_if(|p| {
-                p.wait_for == PendingSignInWait::LogoutCompleted && p.namespace == summary.namespace
-            });
             self.transfers.live_snapshots.clear();
             self.clear_active_account_data(false);
-            if let Some(pending) = pending {
-                self.open_deferred_sign_in(pending.intent);
-                return;
-            }
         }
         self.set_status(
             false,
@@ -484,7 +495,7 @@ impl TuiApp {
     fn apply_current_update(&mut self, upd: WorkerUpdate) {
         match upd {
             WorkerUpdate::SessionChanged { .. } => self.invalidate_session(),
-            WorkerUpdate::LogoutResetFailed { message, .. } => {
+            WorkerUpdate::SessionReopenRequired { message, .. } => {
                 self.invalidate_session();
                 self.set_status(true, &message);
             }
@@ -562,6 +573,7 @@ impl TuiApp {
                 ..
             } => self.switch_failed(active_namespace, &message),
             WorkerUpdate::LoggedOut(summary) => self.logged_out(&summary),
+            WorkerUpdate::ProfileCleared { req_id, .. } => self.profile_cleared(req_id),
             WorkerUpdate::LogoutFailed { message, .. } => self.logout_failed(&message),
             WorkerUpdate::StatusBanner {
                 is_error, message, ..

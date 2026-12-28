@@ -107,7 +107,7 @@ impl SignInIntent {
 pub(crate) enum PendingSignInWait {
     SessionOpened,
     AccountsLoaded,
-    LogoutCompleted,
+    ProfileCleared(u64),
 }
 
 /// Deferred sign-in intent waiting for a namespace switch or logout to finish.
@@ -359,6 +359,7 @@ pub enum UiCommand {
     },
     /// Local cleanup only. Never revoke a Telegram session during recovery.
     ClearProfile {
+        req_id: u64,
         namespace: Namespace,
         revision: SessionRevision,
     },
@@ -395,8 +396,13 @@ pub enum WorkerUpdate {
     SessionChanged {
         namespace: Namespace,
     },
-    /// Logout succeeded, but the signed-out backend could not be opened.
-    LogoutResetFailed {
+    /// Local cleanup and creation of a fresh, signed-out backend both succeeded.
+    ProfileCleared {
+        namespace: Namespace,
+        req_id: u64,
+    },
+    /// The current backend cannot be used until the namespace is reopened.
+    SessionReopenRequired {
         namespace: Namespace,
         message: String,
     },
@@ -537,7 +543,8 @@ impl WorkerUpdate {
             | Self::AuthPasswordRequired { namespace, .. }
             | Self::AuthQrStep { namespace, .. }
             | Self::TdataInspected { namespace, .. }
-            | Self::LogoutResetFailed { namespace, .. }
+            | Self::ProfileCleared { namespace, .. }
+            | Self::SessionReopenRequired { namespace, .. }
             | Self::LogoutFailed { namespace, .. }
             | Self::StatusBanner { namespace, .. } => Some(namespace),
             Self::NamespaceSwitchFailed { requested, .. } => Some(requested),

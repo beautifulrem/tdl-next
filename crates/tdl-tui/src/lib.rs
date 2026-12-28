@@ -240,6 +240,10 @@ impl FrameState {
     }
 
     async fn apply_updates(&mut self, app: &mut TuiApp, worker: &WorkerHandle) {
+        // A completion already in the queue must not start a new sign-in
+        // after the worker that would handle it has disconnected.
+        self.worker_closed |= worker.cmd_tx.is_closed();
+        let canceled = self.worker_closed && app.auth.pending_sign_in.take().is_some();
         for update in self.pending_updates.drain(..) {
             app.apply_worker_update(update);
         }
@@ -248,7 +252,7 @@ impl FrameState {
             dispatch_user_command(worker, app, &mut self.worker_closed, cmd).await;
             self.dirty = true;
         }
-        if self.worker_closed && app.auth.pending_sign_in.take().is_some() {
+        if canceled {
             app.set_status(true, "Worker disconnected. Restart the TUI to retry.");
             self.dirty = true;
         }

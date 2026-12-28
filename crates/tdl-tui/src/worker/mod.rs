@@ -386,10 +386,11 @@ impl Worker {
                     .await;
             }
             UiCommand::ClearProfile {
+                req_id,
                 namespace,
                 revision,
             } => {
-                return self.clear_profile(namespace, revision).await;
+                return self.clear_profile(req_id, namespace, revision).await;
             }
             UiCommand::Logout(ns) => return self.logout(ns, None).await,
             UiCommand::LogoutSession {

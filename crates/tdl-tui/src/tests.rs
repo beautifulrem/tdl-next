@@ -648,3 +648,55 @@ async fn deferred_qr_sign_in_does_not_wait_for_a_disconnected_worker() {
             .is_some_and(|s| s.is_error && s.message.contains("disconnected"))
     );
 }
+
+#[tokio::test]
+async fn disconnected_worker_cannot_start_sign_in_from_buffered_completions() {
+    use crate::state::{PendingSignIn, PendingSignInWait};
+    for intent in [
+        SignInIntent::PhoneInput,
+        SignInIntent::QrLogin,
+        SignInIntent::TdataImport,
+    ] {
+        for cleanup in [true, false] {
+            let mut app = mono_app();
+            let namespace = app.active_namespace.clone();
+            let (worker, mut rx, _updates) = worker_channels(1);
+            let mut frame = FrameState::new();
+            let wait_for = if cleanup {
+                frame.worker_closed = true;
+                frame.pending_updates.push(WorkerUpdate::ProfileCleared {
+                    namespace: namespace.clone(),
+                    req_id: 42,
+                });
+                PendingSignInWait::ProfileCleared(42)
+            } else {
+                rx.close();
+                frame.pending_updates.push(WorkerUpdate::SessionOpened {
+                    namespace: namespace.clone(),
+                });
+                frame.pending_updates.push(WorkerUpdate::AccountsLoaded {
+                    accounts: vec![],
+                    namespaces: vec![],
+                    revisions: Default::default(),
+                    error: None,
+                });
+                PendingSignInWait::SessionOpened
+            };
+            app.auth.pending_sign_in = Some(PendingSignIn {
+                namespace,
+                intent,
+                wait_for,
+            });
+            frame.apply_updates(&mut app, &worker).await;
+            assert!(app.auth.modal.is_none());
+            assert!(app.auth.pending_sign_in.is_none());
+            assert!(!app.auth_pending());
+            assert!(rx.try_recv().is_err());
+            assert!(
+                app.status
+                    .as_ref()
+                    .is_some_and(|s| s.is_error && s.message.contains("disconnected"))
+            );
+        }
+    }
+}

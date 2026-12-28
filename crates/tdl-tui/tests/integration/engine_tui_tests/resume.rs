@@ -375,3 +375,69 @@ async fn worker_resume_keeps_rewrite_policy() {
     (*engine).clone().shutdown().await.expect("shutdown");
     backend.shutdown().await;
 }
+
+#[tokio::test]
+async fn refused_profile_cleanup_does_not_cancel_a_running_download() {
+    let cluster = MockTelegramCluster::start().await;
+    let payload = vec![0x31; 64 * 1024];
+    let loc = cluster.seed_file(9201, payload.clone()).await;
+    cluster
+        .faults
+        .update(|f| f.chunk_delay = Some(Duration::from_secs(1)))
+        .await;
+    let (tmp, engine, backend, storage) = setup_test_engine_with_backend(Some(&cluster)).await;
+    let namespace = Namespace::default();
+    let (task, dest, _) = paused_download(tmp.path(), "continue.bin", loc, payload.len() as u64);
+    storage.upsert_task(&task).await.expect("seed");
+    let revision = storage
+        .session_revision(&namespace)
+        .await
+        .expect("revision");
+    let cancel = CancelToken::new();
+    let mut worker = spawn_worker(
+        engine,
+        storage.clone(),
+        TuiConfig {
+            download_dir: tmp.path().to_path_buf(),
+            ..TuiConfig::default()
+        },
+        cancel.clone(),
+    );
+    worker
+        .cmd_tx
+        .send(UiCommand::ResumeTask(task.id))
+        .await
+        .expect("resume");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let WorkerUpdate::EngineEvent(ev) = worker.update_rx.recv().await.expect("update")
+                && matches!(*ev, EngineEvent::TaskStateChanged { task_id, to: TransferState::Running, .. } if task_id == task.id)
+            {
+                break;
+            }
+        }
+        worker.cmd_tx.send(UiCommand::ClearProfile { namespace, revision, req_id: 12 }).await.expect("cleanup");
+        loop {
+            match worker.update_rx.recv().await.expect("worker") {
+                WorkerUpdate::SessionReopenRequired { message, .. } => {
+                    assert!(message.contains("active transfer"), "{message}");
+                    break;
+                }
+                WorkerUpdate::ProfileCleared { .. } | WorkerUpdate::LoggedOut(_) => panic!("purged an active account"),
+                _ => {}
+            }
+        }
+    }).await.expect("reject cleanup during transfer");
+    assert_settled(
+        &mut worker,
+        &storage,
+        task.id,
+        TransferState::Completed,
+        None,
+    )
+    .await;
+    assert_eq!(std::fs::read(dest).expect("download"), payload);
+    cancel.cancel();
+    worker.join_handle.await.expect("worker exit");
+    backend.shutdown().await;
+}

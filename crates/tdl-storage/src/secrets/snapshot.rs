@@ -549,7 +549,11 @@ impl StorageHandle {
                 // A keyring can become available again without a SQLite revision change.
                 if require_empty {
                     match sec.read.load_account(&namespace) {
-                        Err(StorageError::SecretNotFound(_)) => {}
+                        // A stored serve token belongs to a separate service.
+                        // With no account to remove, only the stale SQLite rows need cleanup.
+                        Err(StorageError::SecretNotFound(_)) => {
+                            return rt.block_on(storage_inner.delete_namespace_unlocked(&namespace));
+                        }
                         Err(err) => return Err(err),
                         Ok(_) => return Err(tdl_core::CoreError::InvalidConfig(format!(
                             "credentials exist for namespace '{namespace}'. Refresh the account list before continuing"

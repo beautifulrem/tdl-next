@@ -309,6 +309,10 @@ async fn profile_recovery_is_local_and_rechecks_credentials_at_purge() {
             .expect("profile");
         let revision = store.session_revision(&ns).await.expect("revision");
 
+        let token = engine
+            .secrets()
+            .load_or_create_serve_token(&ns)
+            .expect("serve token");
         if restored {
             // The store becomes readable after confirmation, with no SQLite change.
             engine
@@ -342,6 +346,13 @@ async fn profile_recovery_is_local_and_rechecks_credentials_at_purge() {
             assert!(summary.local_purged);
             assert!(store.get_namespace(&ns).await.expect("profile").is_none());
         }
+        assert_eq!(
+            engine
+                .secrets()
+                .load_serve_token(&ns)
+                .expect("preserve serve token"),
+            token
+        );
         engine.shutdown().await.expect("shutdown");
     }
 }

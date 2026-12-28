@@ -228,12 +228,14 @@ impl TuiApp {
                 );
                 return Some(UiCommand::RefreshAll);
             };
+            let req_id = self.next_auth_id();
             self.auth.pending_sign_in = Some(PendingSignIn {
                 namespace: namespace.clone(),
                 intent,
-                wait_for: PendingSignInWait::LogoutCompleted,
+                wait_for: PendingSignInWait::ProfileCleared(req_id),
             });
             return Some(UiCommand::ClearProfile {
+                req_id,
                 namespace,
                 revision,
             });

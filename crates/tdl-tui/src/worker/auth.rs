@@ -202,6 +202,7 @@ impl Worker {
 
     pub(super) async fn clear_profile(
         &mut self,
+        req_id: u64,
         namespace: Namespace,
         revision: tdl_storage::SessionRevision,
     ) -> ControlFlow<()> {
@@ -214,13 +215,32 @@ impl Worker {
                 .await;
             return ControlFlow::Continue(());
         }
-        self.quiesce().await;
+        // The engine takes the exclusive transfer lock and checks the revision
+        // and the secret store. A refused cleanup must not cancel live jobs.
         let result = tokio::select! {
             biased;
             () = self.cancel.cancelled() => return ControlFlow::Break(()),
             result = self.ctx.engine.clear_empty_profile_if_current(&revision) => result,
         };
-        self.finish_logout(true, result).await
+        if let Err(err) = result {
+            // Credentials can become available again without a revision change.
+            // A list refresh alone would still leave the old backend installed.
+            self.ctx
+                .send(WorkerUpdate::SessionReopenRequired {
+                    namespace,
+                    message: format!("Profile cleanup failed: {err}"),
+                })
+                .await;
+            return ControlFlow::Continue(());
+        }
+        self.quiesce().await;
+        if self.reopen_after_removal(&namespace).await? {
+            self.ctx
+                .send(WorkerUpdate::ProfileCleared { namespace, req_id })
+                .await;
+            self.refresh_after_removal(true);
+        }
+        ControlFlow::Continue(())
     }
 
     pub(super) async fn logout(
@@ -263,39 +283,12 @@ impl Worker {
         let Some(logout_res) = logout_res else {
             return ControlFlow::Break(());
         };
-        self.finish_logout(target_is_active, logout_res).await
-    }
-
-    async fn finish_logout(
-        &mut self,
-        target_is_active: bool,
-        logout_res: Result<tdl_engine::LogoutSummary, tdl_engine::EngineError>,
-    ) -> ControlFlow<()> {
         match logout_res {
             Ok(summary) => {
-                let reconnect_err = if target_is_active {
-                    let cur_ns = self.ctx.ns.clone();
-                    self.reconnect_namespace(&cur_ns, false).await?.err()
-                } else {
-                    None
-                };
-                if let Some(err) = reconnect_err {
-                    // Do not start a deferred login on the old backend.
-                    self.ctx
-                        .send(WorkerUpdate::LogoutResetFailed {
-                            namespace: self.ctx.ns.clone(),
-                            message: format!("Logged out, but session reset failed: {err}"),
-                        })
-                        .await;
-                    return ControlFlow::Continue(());
+                if !target_is_active || self.reopen_after_removal(&summary.namespace).await? {
+                    self.ctx.send(WorkerUpdate::LoggedOut(summary)).await;
+                    self.refresh_after_removal(target_is_active);
                 }
-                self.ctx.send(WorkerUpdate::LoggedOut(summary)).await;
-                self.spawn(move |c| async move {
-                    refresh_accounts(&c).await;
-                    if target_is_active {
-                        refresh_tasks_and_history(&c).await;
-                    }
-                });
             }
             Err(err) => {
                 if target_is_active {
@@ -316,6 +309,28 @@ impl Worker {
             }
         }
         ControlFlow::Continue(())
+    }
+
+    async fn reopen_after_removal(&mut self, ns: &Namespace) -> ControlFlow<(), bool> {
+        if let Err(err) = self.reconnect_namespace(ns, false).await? {
+            self.ctx
+                .send(WorkerUpdate::SessionReopenRequired {
+                    namespace: ns.clone(),
+                    message: format!("Local data removed, but session reset failed: {err}"),
+                })
+                .await;
+            return ControlFlow::Continue(false);
+        }
+        ControlFlow::Continue(true)
+    }
+
+    fn refresh_after_removal(&mut self, target_is_active: bool) {
+        self.spawn(move |c| async move {
+            refresh_accounts(&c).await;
+            if target_is_active {
+                refresh_tasks_and_history(&c).await;
+            }
+        });
     }
 }
 
