@@ -174,7 +174,7 @@ tdln dl (-u <URL> | -f <FILE>)... [OPTIONS]
 tdln dl -c <CHAT> [--topic <ID>] [--incremental] [OPTIONS]
 ```
 
-Options that take a list accept commas or repetition.
+Options that take a list accept commas or repetition. `--topic`, `--incremental`, and `--watch` require a chat source. Combining any of them with `--url` or `--file` returns exit code `2` before sign-in.
 
 | Option | Description |
 |---|---|

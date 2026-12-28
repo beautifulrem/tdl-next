@@ -433,6 +433,38 @@ fn scoped_capabilities_resolve_paths_and_aliases_without_siblings() {
 }
 
 #[test]
+fn chat_only_download_flags_reject_direct_sources_before_login() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path().join("missing");
+    let schema = run_isolated(&tmp, &dir, &["schema", "dl"]);
+    let doc: Value = serde_json::from_slice(&schema.stdout).expect("download schema");
+    let args = doc["cli"]["args"].as_array().expect("args");
+
+    for flags in [
+        &["--topic", "100"][..],
+        &["--incremental"],
+        &["--watch", "60"],
+        &["--incremental", "--watch", "60"],
+    ] {
+        let name = flags[0].trim_start_matches("--");
+        let arg = args.iter().find(|a| a["long"] == name).expect("option");
+        let conflicts = arg["conflicts"].as_array().expect("conflicts");
+        for (id, source) in [("urls", "--url"), ("files", "--file")] {
+            assert!(conflicts.iter().any(|c| c == id), "{name}: {conflicts:?}");
+            let argv = [&["dl", "--json-errors"][..], flags, &[source, "sentinel"]].concat();
+            let out = run_isolated(&tmp, &dir, &argv);
+            assert_eq!(out.status.code(), Some(2), "{argv:?}");
+            assert!(out.stdout.is_empty());
+            let error = last_error_record(&out.stderr);
+            assert_eq!(error["code"], "usage");
+            assert_eq!(error["exit_code"], 2);
+            assert!(!error.to_string().contains("sentinel"));
+        }
+    }
+    assert!(!dir.exists());
+}
+
+#[test]
 fn invalid_plans_fail_before_login() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let dir = tmp.path().join("missing-data");
