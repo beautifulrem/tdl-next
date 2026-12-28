@@ -349,3 +349,76 @@ fn resync_drops_evicted_tasks_and_preserves_newer_state() {
     assert!(!state.labels.contains_key(&old.task_id));
     assert_eq!(state.tasks[&active.task_id].bytes_done, 6);
 }
+
+#[test]
+fn late_running_progress_after_completed_preserves_completed_and_full_progress() {
+    let mut state = InlineProgressState::default();
+    let tid = TransferId::new();
+    state.apply_event(
+        EngineEvent::TaskAdded {
+            task_id: tid,
+            namespace: tdl_core::Namespace::default(),
+            kind: tdl_core::TransferKind::Download,
+            total_bytes: 1000,
+            destination: Some(std::path::PathBuf::from("done.bin")),
+        },
+        false,
+    );
+    state.apply_event(
+        EngineEvent::TransferProgress(TaskProgressSnapshot {
+            task_id: tid,
+            namespace: tdl_core::Namespace::default(),
+            kind: tdl_core::TransferKind::Download,
+            state: TransferState::Running,
+            bytes_done: 500,
+            total_bytes: 1000,
+            chunks_done: 5,
+            total_chunks: 10,
+            bytes_per_sec: 500,
+            eta_seconds: Some(1),
+            active_workers: 2,
+            target_workers: 4,
+            updated_at_ms: 100,
+        }),
+        false,
+    );
+    let log = state
+        .apply_event(
+            EngineEvent::TaskStateChanged {
+                task_id: tid,
+                from: Some(TransferState::Running),
+                to: TransferState::Completed,
+                reason: None,
+                at_ms: 200,
+            },
+            false,
+        )
+        .expect("completed event must emit done log");
+    assert_eq!(log.kind, LogKind::Done);
+
+    // +1 ms late Running progress at 50% must not revert Completed or 100% progress.
+    state.apply_event(
+        EngineEvent::TransferProgress(TaskProgressSnapshot {
+            task_id: tid,
+            namespace: tdl_core::Namespace::default(),
+            kind: tdl_core::TransferKind::Download,
+            state: TransferState::Running,
+            bytes_done: 500,
+            total_bytes: 1000,
+            chunks_done: 5,
+            total_chunks: 10,
+            bytes_per_sec: 500,
+            eta_seconds: Some(1),
+            active_workers: 2,
+            target_workers: 4,
+            updated_at_ms: 201,
+        }),
+        false,
+    );
+    let task = &state.tasks[&tid];
+    assert_eq!(task.state, TransferState::Completed);
+    assert_eq!(task.bytes_done, 1000);
+    assert_eq!(task.total_bytes, 1000);
+    assert_eq!(task.bytes_per_sec, 0);
+    assert_eq!(task.active_workers, 0);
+}

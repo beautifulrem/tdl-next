@@ -21,8 +21,10 @@ const fn is_idle_task_state(state: TransferState) -> bool {
 }
 
 /// Rejects out-of-order transfer updates when reconciling progress and snapshots.
-/// At equal timestamps, a full snapshot or state change can resume a paused or
-/// failed task, but a delayed progress event cannot. Terminal states win either way.
+/// Terminal states (`Completed`, `Canceled`) are immutable across all timestamps:
+/// any incoming update with a different state is rejected, while same-state terminal
+/// updates follow timestamp ordering. At equal timestamps, a full snapshot or state
+/// change can resume a paused or failed task, but a delayed progress event cannot.
 pub fn is_stale_transfer_update(
     existing_ms: i64,
     existing_state: TransferState,
@@ -30,11 +32,13 @@ pub fn is_stale_transfer_update(
     incoming_state: TransferState,
     progress_only: bool,
 ) -> bool {
+    if existing_state.is_terminal() && incoming_state != existing_state {
+        return true;
+    }
     if existing_ms != incoming_ms {
         return existing_ms > incoming_ms;
     }
-    (existing_state.is_terminal() && !incoming_state.is_terminal())
-        || (progress_only && is_idle_task_state(existing_state) && incoming_state.is_active())
+    progress_only && is_idle_task_state(existing_state) && incoming_state.is_active()
 }
 
 /// The latest snapshot of a task and when its progress was last broadcast.
@@ -300,7 +304,6 @@ impl EngineEventBus {
         if previous.is_some() {
             cache.clear_idle(task.id);
         }
-        drop(cache);
         let _ = self.tx.send(EngineEvent::TaskAdded {
             task_id: task.id,
             namespace: task.namespace.clone(),
@@ -321,6 +324,7 @@ impl EngineEventBus {
         if snapshot.bytes_done > 0 || previous.is_some() {
             let _ = self.tx.send(EngineEvent::TransferProgress(snapshot));
         }
+        drop(cache);
     }
 
     pub(crate) fn warn(&self, message: String) {
@@ -333,7 +337,6 @@ impl EngineEventBus {
 
     /// Emits a non-progress event immediately (updating cached task state if applicable).
     pub fn emit(&self, event: EngineEvent) {
-        let mut pending = None;
         match &event {
             EngineEvent::TaskAdded {
                 task_id,
@@ -358,12 +361,24 @@ impl EngineEventBus {
                         pending: false,
                     });
                 }
+                let _ = self.tx.send(event);
+                drop(cache);
             }
             EngineEvent::TaskStateChanged {
                 task_id, to, at_ms, ..
             } => {
                 let mut cache = self.lock_tasks();
+                let mut pending = None;
                 if let Some(cached) = cache.entries.get_mut(task_id) {
+                    if is_stale_transfer_update(
+                        cached.snapshot.updated_at_ms,
+                        cached.snapshot.state,
+                        *at_ms,
+                        *to,
+                        false,
+                    ) {
+                        return;
+                    }
                     let was_idle = is_idle_task_state(cached.snapshot.state);
                     // Flush the latest coalesced progress before the state change so a
                     // failure or pause never hides committed byte/chunk counts.
@@ -382,13 +397,16 @@ impl EngineEventBus {
                         cache.clear_idle(*task_id);
                     }
                 }
+                if let Some(snapshot) = pending {
+                    let _ = self.tx.send(EngineEvent::TransferProgress(snapshot));
+                }
+                let _ = self.tx.send(event);
+                drop(cache);
             }
-            _ => {}
+            _ => {
+                let _ = self.tx.send(event);
+            }
         }
-        if let Some(snapshot) = pending {
-            let _ = self.tx.send(EngineEvent::TransferProgress(snapshot));
-        }
-        let _ = self.tx.send(event);
     }
 
     /// Records a progress snapshot in the state cache and broadcasts it if the coalescing
@@ -445,11 +463,11 @@ impl EngineEventBus {
         } else if was_idle {
             cache.clear_idle(task_id);
         }
-        drop(cache);
 
         if let Some(event) = event {
             let _ = self.tx.send(event);
         }
+        drop(cache);
     }
 
     /// Returns all currently tracked [`TaskProgressSnapshot`]s sorted by `(updated_at_ms, task_id)`.

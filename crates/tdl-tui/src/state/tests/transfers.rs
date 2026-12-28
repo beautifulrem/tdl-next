@@ -527,3 +527,63 @@ fn stale_storage_poll_keeps_settled_queue_details_and_rate_baseline() {
     assert_eq!(app.task_progress(row), (500, 1000));
     assert_eq!(row.last_error.as_deref(), Some("write failed"));
 }
+
+#[test]
+fn late_running_progress_after_completed_preserves_completed_and_full_progress() {
+    let mut app = mono_app();
+    let id = TransferId::new();
+    let ns = Namespace::default();
+    app.apply_engine_event(EngineEvent::TaskAdded {
+        task_id: id,
+        namespace: ns.clone(),
+        kind: TransferKind::Download,
+        total_bytes: 1000,
+        destination: None,
+    });
+    app.apply_engine_event(EngineEvent::TransferProgress(TaskProgressSnapshot {
+        task_id: id,
+        namespace: ns.clone(),
+        kind: TransferKind::Download,
+        state: TransferState::Running,
+        bytes_done: 500,
+        total_bytes: 1000,
+        chunks_done: 5,
+        total_chunks: 10,
+        bytes_per_sec: 500,
+        eta_seconds: Some(1),
+        active_workers: 2,
+        target_workers: 4,
+        updated_at_ms: 100,
+    }));
+    app.apply_engine_event(EngineEvent::TaskStateChanged {
+        task_id: id,
+        from: Some(TransferState::Running),
+        to: TransferState::Completed,
+        reason: None,
+        at_ms: 200,
+    });
+
+    // +1 ms late Running progress at 50% must not revert Completed or 100% progress.
+    app.apply_engine_event(EngineEvent::TransferProgress(TaskProgressSnapshot {
+        task_id: id,
+        namespace: ns,
+        kind: TransferKind::Download,
+        state: TransferState::Running,
+        bytes_done: 500,
+        total_bytes: 1000,
+        chunks_done: 5,
+        total_chunks: 10,
+        bytes_per_sec: 500,
+        eta_seconds: Some(1),
+        active_workers: 2,
+        target_workers: 4,
+        updated_at_ms: 201,
+    }));
+
+    let snap = &app.transfers.live_snapshots[&id];
+    assert_eq!(snap.state, TransferState::Completed);
+    assert_eq!(snap.bytes_done, 1000);
+    assert_eq!(snap.total_bytes, 1000);
+    assert_eq!(snap.bytes_per_sec, 0);
+    assert_eq!(snap.active_workers, 0);
+}

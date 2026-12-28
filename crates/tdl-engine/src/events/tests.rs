@@ -228,13 +228,13 @@ fn caps_paused_snapshots_and_keeps_a_resumed_one() {
 
     let resumed_id = TransferId::new();
     bus.emit_progress(sample_progress(resumed_id, 10), false);
-    pause(resumed_id, 1);
+    pause(resumed_id, 11);
     bus.emit(EngineEvent::TaskStateChanged {
         task_id: resumed_id,
         from: Some(TransferState::Paused),
         to: TransferState::Queued,
         reason: None,
-        at_ms: 2,
+        at_ms: 12,
     });
 
     let mut first_paused = None;
@@ -264,7 +264,7 @@ fn duplicate_task_added_preserves_idle_eviction_tracking() {
         from: Some(TransferState::Running),
         to: TransferState::Paused,
         reason: Some("paused".into()),
-        at_ms: 1,
+        at_ms: 11,
     });
 
     // A duplicate TaskAdded on an already-idle entry must not drop it from `idle_order`.
@@ -309,4 +309,136 @@ fn task_added_serializes_non_utf8_unix_destination() {
     };
     let json = serde_json::to_string(&ev).expect("non-UTF-8 destination must serialize");
     assert!(json.contains("file.bin"), "json={json}");
+}
+
+#[test]
+fn is_stale_transfer_update_enforces_terminal_state_immutability() {
+    use TransferState::{Canceled, Completed, Failed, Paused, Queued, Running};
+
+    // Terminal states reject any other state regardless of timestamp or progress_only.
+    for progress_only in [false, true] {
+        assert!(is_stale_transfer_update(
+            100,
+            Completed,
+            101,
+            Running,
+            progress_only
+        ));
+        assert!(is_stale_transfer_update(
+            100,
+            Canceled,
+            101,
+            Running,
+            progress_only
+        ));
+        assert!(is_stale_transfer_update(
+            100,
+            Completed,
+            101,
+            Failed,
+            progress_only
+        ));
+        assert!(is_stale_transfer_update(
+            100,
+            Completed,
+            100,
+            Canceled,
+            progress_only
+        ));
+        assert!(is_stale_transfer_update(
+            100,
+            Canceled,
+            100,
+            Completed,
+            progress_only
+        ));
+        assert!(is_stale_transfer_update(
+            100,
+            Completed,
+            101,
+            Canceled,
+            progress_only
+        ));
+
+        // Same-state terminal updates still follow timestamp ordering.
+        assert!(!is_stale_transfer_update(
+            100,
+            Completed,
+            100,
+            Completed,
+            progress_only
+        ));
+        assert!(!is_stale_transfer_update(
+            100,
+            Completed,
+            101,
+            Completed,
+            progress_only
+        ));
+        assert!(is_stale_transfer_update(
+            100,
+            Completed,
+            99,
+            Completed,
+            progress_only
+        ));
+    }
+
+    // Paused and Failed tasks can still resume to Running/Queued.
+    for state in [Paused, Failed] {
+        assert!(!is_stale_transfer_update(100, state, 101, Running, false));
+        assert!(!is_stale_transfer_update(100, state, 101, Running, true));
+        assert!(!is_stale_transfer_update(100, state, 100, Running, false));
+        assert!(is_stale_transfer_update(100, state, 100, Running, true));
+        assert!(!is_stale_transfer_update(100, state, 101, Queued, false));
+    }
+}
+
+#[test]
+fn event_bus_rejects_late_progress_and_state_changes_after_completed() {
+    let bus = EngineEventBus::new(16, Duration::ZERO);
+    let task_id = TransferId::new();
+    bus.emit_progress(sample_progress(task_id, 500), true);
+    bus.emit(EngineEvent::TaskStateChanged {
+        task_id,
+        from: Some(TransferState::Running),
+        to: TransferState::Completed,
+        reason: None,
+        at_ms: 600,
+    });
+
+    let completed = bus.task_snapshots()[0].clone();
+    assert_eq!(completed.state, TransferState::Completed);
+    assert_eq!(completed.bytes_done, 1000);
+    assert_eq!(completed.total_bytes, 1000);
+    assert_eq!(completed.updated_at_ms, 600);
+
+    let mut rx = bus.subscribe();
+
+    // A +1 ms late Running progress update must be dropped without mutating cache or broadcasting.
+    let mut late_progress = sample_progress(task_id, 500);
+    late_progress.updated_at_ms = 601;
+    bus.emit_progress(late_progress, true);
+    assert!(rx.try_recv().is_err());
+    assert_eq!(bus.task_snapshots()[0], completed);
+
+    // Late non-Completed state changes (+1 ms and equal ms) must also be dropped.
+    for (to, at_ms) in [
+        (TransferState::Running, 601),
+        (TransferState::Failed, 601),
+        (TransferState::Canceled, 600),
+    ] {
+        bus.emit(EngineEvent::TaskStateChanged {
+            task_id,
+            from: Some(TransferState::Running),
+            to,
+            reason: Some("late".into()),
+            at_ms,
+        });
+        assert!(
+            rx.try_recv().is_err(),
+            "late {to:?} state change after Completed must not broadcast"
+        );
+        assert_eq!(bus.task_snapshots()[0], completed);
+    }
 }
