@@ -94,13 +94,15 @@ pub enum ProtocolError {
 
 impl ProtocolError {
     pub(crate) fn from_rpc_error(err: &RpcError) -> Self {
-        tracing::debug!(
-            rpc_code = err.code,
-            rpc_name = %err.name,
-            rpc_value = ?err.value,
-            raw = %err,
-            "Telegram MTProto RPC error"
-        );
+        if err.name != "SESSION_PASSWORD_NEEDED" {
+            tracing::debug!(
+                rpc_code = err.code,
+                rpc_name = %err.name,
+                rpc_value = ?err.value,
+                raw = %err,
+                "Telegram MTProto RPC error"
+            );
+        }
         match err.name.as_str() {
             "FLOOD_WAIT" => Self::FloodWait {
                 seconds: err.value.unwrap_or(1),

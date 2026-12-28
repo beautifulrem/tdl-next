@@ -52,13 +52,15 @@ impl EngineError {
                         detail: Some(raw),
                     }
                 } else if looks_like_raw_rpc(msg) {
+                    let clean = sanitize_single_line(msg);
+                    let reason = extract_rpc_reason(&clean).unwrap_or(&clean);
                     ErrorDiagnostic {
-                        summary: "Telegram rejected the request parameters".to_string(),
+                        summary: format!("Telegram rejected the request ({reason})"),
                         hint: Some(
                             "Check the command arguments and try again (use --debug for RPC details)."
                                 .to_string(),
                         ),
-                        detail: Some(sanitize_single_line(msg)),
+                        detail: Some(clean),
                     }
                 } else {
                     ErrorDiagnostic {
@@ -158,7 +160,7 @@ impl EngineError {
                     let summary = if clean.is_empty() {
                         "Authentication required".to_string()
                     } else {
-                        capitalize_first(&clean)
+                        clean
                     };
                     ErrorDiagnostic {
                         summary,
@@ -179,7 +181,7 @@ impl EngineError {
                     None => "Check your two-factor password and try again.".to_string(),
                 };
                 ErrorDiagnostic {
-                    summary: "Incorrect two-factor authentication password".to_string(),
+                    summary: "Invalid 2FA password".to_string(),
                     hint: Some(recovery),
                     detail: None,
                 }
@@ -244,13 +246,22 @@ impl EngineError {
                     detail: Some(format!("HTTP {status}: {}", sanitize_single_line(detail))),
                 }
             }
-            Self::InvalidResponse(msg) => ErrorDiagnostic {
-                summary: "Received an unexpected response from the server".to_string(),
-                hint: Some(
-                    "Try again later; if the problem persists, re-run with --debug.".to_string(),
-                ),
-                detail: Some(sanitize_single_line(msg)),
-            },
+            Self::InvalidResponse(msg) => {
+                let clean = sanitize_single_line(msg);
+                let hint = if clean.contains("--restart")
+                    || clean.contains("check the destination")
+                    || clean.contains("delivery")
+                {
+                    "Check the destination before retrying or using --restart to avoid duplicate sends."
+                } else {
+                    "Try again later; if the problem persists, re-run with --debug."
+                };
+                ErrorDiagnostic {
+                    summary: format_with_prefix("Unexpected server response", &clean),
+                    hint: Some(hint.to_string()),
+                    detail: (!clean.is_empty()).then_some(clean),
+                }
+            }
             Self::Storage(msg) => {
                 let clean = sanitize_single_line(msg);
                 ErrorDiagnostic {
@@ -308,21 +319,16 @@ fn format_with_prefix(prefix: &str, msg: &str) -> String {
     }
 }
 
-fn capitalize_first(s: &str) -> String {
-    let mut chars = s.chars();
-    match chars.next() {
-        None => String::new(),
-        Some(first) => {
-            let mut out = String::with_capacity(s.len());
-            out.extend(first.to_uppercase());
-            out.push_str(chars.as_str());
-            out
-        }
-    }
-}
-
 fn looks_like_raw_rpc(msg: &str) -> bool {
     msg.contains("rpc error ")
+}
+
+fn extract_rpc_reason(msg: &str) -> Option<&str> {
+    let idx = msg.find("rpc error ")?;
+    let after = &msg[idx + "rpc error ".len()..];
+    let (_, reason) = after.split_once(": ")?;
+    let trimmed = reason.trim();
+    (!trimmed.is_empty()).then_some(trimmed)
 }
 
 /// Translates known raw MTProto RPC tokens if any slipped into an `EngineError` string,
@@ -378,8 +384,10 @@ fn translate_embedded_rpc(msg: &str) -> Option<(&'static str, String)> {
         ("CHAT_ID_INVALID", "Chat was not found"),
         ("USER_ID_INVALID", "User was not found"),
     ];
+    let is_rpc = looks_like_raw_rpc(msg);
+    let trimmed = msg.trim();
     for &(token, plain) in MAP {
-        if msg.contains(token) {
+        if (is_rpc && msg.contains(token)) || trimmed == token {
             return Some((plain, sanitize_single_line(msg)));
         }
     }
@@ -527,6 +535,47 @@ mod tests {
         assert_eq!(
             local_only.plain_summary(),
             "Logged out of namespace 'default' (local only)"
+        );
+    }
+
+    #[test]
+    fn invalid_response_preserves_delivery_restart_guidance() {
+        let err = EngineError::InvalidResponse(
+            "previous upload of 'a.bin' has incomplete delivery confirmation; check the destination before using --restart"
+                .to_string(),
+        );
+        let diag = err.diagnostic();
+        assert!(diag.summary.contains("incomplete delivery confirmation"));
+        assert!(diag.summary.contains("--restart"));
+        assert!(
+            diag.hint.as_deref().is_some_and(
+                |h| h.contains("Check the destination") && !h.contains("Try again later")
+            ),
+            "hint={:?}",
+            diag.hint
+        );
+    }
+
+    #[test]
+    fn unknown_raw_rpc_preserves_reason_and_namespace_is_not_misclassified() {
+        let rpc = EngineError::InvalidInput("rpc error 400: TAKEOUT_INVALID".to_string());
+        let diag = rpc.diagnostic();
+        assert!(
+            diag.summary.contains("TAKEOUT_INVALID"),
+            "summary={}",
+            diag.summary
+        );
+
+        let auth = EngineError::AuthError(
+            "not logged in for namespace 'CHANNEL_PRIVATE'; run `tdln login` first".to_string(),
+        );
+        let auth_diag = auth.diagnostic();
+        assert!(
+            auth_diag
+                .summary
+                .contains("not logged in for namespace 'CHANNEL_PRIVATE'"),
+            "summary={}",
+            auth_diag.summary
         );
     }
 
