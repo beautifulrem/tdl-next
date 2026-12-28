@@ -41,20 +41,28 @@ fn switching_views_drops_the_list_filter() {
 }
 
 #[test]
-fn authenticated_accounts_keys_do_not_start_login_flows() {
+fn authenticated_accounts_keys_open_new_namespace_modal() {
     let mut app = mono_app();
     app.set_view(TuiView::Accounts);
     app.accounts.entries[0].authenticated = true;
 
-    for code in [KeyCode::Char('c'), KeyCode::Char('Q'), KeyCode::Char('i')] {
+    for (code, expected_intent) in [
+        (KeyCode::Char('c'), crate::state::SignInIntent::PhoneInput),
+        (KeyCode::Char('Q'), crate::state::SignInIntent::QrLogin),
+        (KeyCode::Char('i'), crate::state::SignInIntent::TdataImport),
+    ] {
         app.auth.modal = None;
         app.status = None;
         let cmd = app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
         assert!(matches!(cmd, None | Some(UiCommand::RefreshAll)));
-        assert!(app.auth.modal.is_none());
-        let status = app.status.as_ref().expect("guidance banner");
-        assert!(status.is_error);
-        assert!(status.message.contains("already signed in"));
+        assert!(matches!(
+            app.auth.modal,
+            Some(AuthModal::NewNamespace {
+                ref name,
+                intent,
+            }) if name.is_empty() && intent == expected_intent
+        ));
+        assert!(app.status.is_none());
     }
 }
 
@@ -103,15 +111,27 @@ fn logout_does_not_target_a_hidden_account() {
 }
 
 #[test]
-fn metadata_only_account_explains_why_login_is_blocked() {
+fn metadata_only_account_opens_confirm_logout_with_pending_sign_in() {
     let mut app = mono_app();
     app.set_view(TuiView::Accounts);
     app.accounts.entries[0].user_id = Some(42);
-    for c in ['c', 'Q', 'i'] {
+    for (c, expected_intent) in [
+        ('c', crate::state::SignInIntent::PhoneInput),
+        ('Q', crate::state::SignInIntent::QrLogin),
+        ('i', crate::state::SignInIntent::TdataImport),
+    ] {
+        app.auth.modal = None;
+        app.status = None;
         app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
-        assert!(app.auth.modal.is_none());
-        let banner = &app.status.as_ref().expect("guidance").message;
-        assert!(banner.contains("credentials") && banner.contains("logout"));
+        assert!(matches!(
+            app.auth.modal,
+            Some(AuthModal::ConfirmLogout {
+                ref namespace,
+                next_sign_in: Some(intent),
+                ..
+            }) if *namespace == app.active_namespace && intent == expected_intent
+        ));
+        assert!(app.status.is_none());
     }
 }
 
@@ -136,6 +156,7 @@ fn logout_requires_y_confirmation() {
     app.auth.modal = Some(AuthModal::ConfirmLogout {
         namespace: ns.clone(),
         revision: None,
+        next_sign_in: None,
     });
     let confirmed = app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
     assert!(matches!(confirmed, Some(UiCommand::Logout(Some(target))) if target == ns));

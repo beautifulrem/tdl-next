@@ -8,7 +8,7 @@ use tdl_storage::RecoverReport;
 use super::EngineHandle;
 use crate::CancelToken;
 use crate::error::EngineError;
-use crate::services::account::{AccountSummary, LogoutSummary};
+use crate::services::account::{AccountSummary, LogoutSummary, Removal};
 use crate::services::auth::{
     AuthSessionInfo, LoginStepOutcome, QrStepOutcome, TdataImportOptions, TdataImportOutcome,
     TdataInspection, TwoFactorChallenge,
@@ -413,6 +413,23 @@ impl EngineHandle {
     ) -> Result<LogoutSummary, EngineError> {
         self.ensure_running()?;
         crate::services::account::logout(self, namespace, Some(expected)).await
+    }
+
+    /// Clear only the confirmed local profile of the active namespace. Recovery
+    /// stops if credentials are present or their absence cannot be verified.
+    /// Returns `Ok(None)` when a transfer or logout holds the account lock.
+    /// The existing session remains usable in that case.
+    pub async fn try_clear_empty_profile_if_current(
+        &self,
+        expected: &tdl_storage::SessionRevision,
+    ) -> Result<Option<LogoutSummary>, EngineError> {
+        self.ensure_running()?;
+        crate::services::account::try_remove(
+            self,
+            &self.config().app.namespace,
+            Removal::EmptyProfile(expected),
+        )
+        .await
     }
 
     /// Exports all namespaces into a native `.backup.tdln` or encrypted `.backup.tdln.enc` archive.

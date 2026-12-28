@@ -154,6 +154,19 @@ def assert_tui_frame(
     return lines
 
 
+def open_cjk_channel_media(tui: PtySession, filename: str) -> None:
+    """Open the seeded CJK channel and wait for the lazy media response."""
+    tui.send_key("4")
+    assert_tui_frame(tui, ready="日本語テスト")
+    # A slow response can arrive after a blind "j" has selected another chat.
+    tui.send("/cjkchannel")
+    tui.send_key("Enter")
+    assert_tui_frame(tui, ready="╭ Chats 1")
+    assert filename not in tui.screen.text()
+    tui.send_key("Enter")
+    assert_tui_frame(tui, ready=filename)
+
+
 def assert_tui_tab_cycle(tui: PtySession) -> None:
     # The tab strip alone contains all six names, even if Tab did nothing.
     markers = {

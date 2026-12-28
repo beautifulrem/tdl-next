@@ -96,6 +96,7 @@ pub fn spawn_worker_with_backend(
         base_app_profile,
         ntp: configured_ntp,
         tasks: JoinSet::new(),
+        downloads: Vec::new(),
         refresh: Arc::new(RefreshGate::default()),
         qr_step: Arc::default(),
         update_notifier: config.update_notifier,
@@ -154,6 +155,17 @@ impl Ctx {
             // Discard unverified results but finish the pending request so the
             // user can retry once storage becomes available again.
             match &mut upd {
+                WorkerUpdate::AccountsLoaded {
+                    accounts,
+                    namespaces,
+                    revisions,
+                    error,
+                } => {
+                    accounts.clear();
+                    namespaces.clear();
+                    revisions.clear();
+                    *error = Some(format!("Could not verify the active session: {err}"));
+                }
                 WorkerUpdate::DialogsLoaded { dialogs, error, .. } => {
                     dialogs.clear();
                     *error = Some(format!(
@@ -245,6 +257,8 @@ struct Worker {
     base_app_profile: AppProfile,
     ntp: Option<String>,
     tasks: JoinSet<()>,
+    // Includes jobs still waiting for the engine to claim a transfer.
+    downloads: Vec<tokio::task::AbortHandle>,
     refresh: Arc<RefreshGate>,
     qr_step: Arc<tokio::sync::Mutex<()>>,
     update_notifier: Option<UpdateNotifier>,
@@ -261,6 +275,15 @@ impl Worker {
         Fut: Future<Output = ()> + Send + 'static,
     {
         self.tasks.spawn(f(self.ctx.clone()));
+    }
+
+    fn spawn_download<F, Fut>(&mut self, f: F)
+    where
+        F: FnOnce(Ctx) -> Fut,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        self.downloads.retain(|job| !job.is_finished());
+        self.downloads.push(self.tasks.spawn(f(self.ctx.clone())));
     }
 
     /// Coalesced snapshot + tasks/history refresh shared by the RefreshTasks command, the
@@ -313,17 +336,46 @@ impl Worker {
         ControlFlow::Continue(())
     }
 
+    async fn has_pending_downloads(&self) -> bool {
+        self.downloads.iter().any(|job| !job.is_finished())
+            || self
+                .ctx
+                .engine
+                .snapshot()
+                .await
+                .tasks
+                .iter()
+                .any(|t| t.state.is_active())
+    }
+
     async fn on_command(&mut self, cmd: UiCommand) -> ControlFlow<()> {
         match cmd {
             UiCommand::Quit => return ControlFlow::Break(()),
             UiCommand::RefreshTasks => self.request_refresh(),
             UiCommand::RefreshAll => self.refresh_all(),
             UiCommand::SwitchNamespace(ns) => return self.switch_namespace(ns).await,
+            UiCommand::OpenForSignIn(ns) => {
+                // A shortcut must not tear down queued or running work merely
+                // to find out whether the destination is available for login.
+                if self.has_pending_downloads().await {
+                    self.ctx
+                        .send(WorkerUpdate::NamespaceSwitchFailed {
+                            requested: ns,
+                            active_namespace: self.ctx.ns.clone(),
+                            message: "Finish or pause current transfers before adding an account."
+                                .into(),
+                        })
+                        .await;
+                    self.refresh_all();
+                } else {
+                    return self.switch_namespace(ns).await;
+                }
+            }
             UiCommand::PauseTask(id) => self.spawn_task_control(id, TaskControlAction::Pause),
             UiCommand::ResumeTask(id) => {
                 let ticket = self.ctx.task_ops.enqueue(id);
                 let dl_cancel = self.ctx.ns_cancel.child_token();
-                self.spawn(move |c| commands::resume_task(c, ticket, dl_cancel, id));
+                self.spawn_download(move |c| commands::resume_task(c, ticket, dl_cancel, id));
             }
             UiCommand::CancelTask(id) => self.spawn_task_control(id, TaskControlAction::Cancel),
             UiCommand::LoadDialogs => {
@@ -346,7 +398,7 @@ impl Worker {
             } => {
                 let dl_dir = self.download_dir.clone();
                 let dl_cancel = self.ctx.ns_cancel.child_token();
-                self.spawn(move |c| {
+                self.spawn_download(move |c| {
                     commands::start_media_download(c, dl_dir, dl_cancel, peer_title, message)
                 });
             }
@@ -392,6 +444,13 @@ impl Worker {
                 return self
                     .import_tdata(req_id, path, passcode, account_index, inspection)
                     .await;
+            }
+            UiCommand::ClearProfile {
+                req_id,
+                namespace,
+                revision,
+            } => {
+                return self.clear_profile(req_id, namespace, revision).await;
             }
             UiCommand::Logout(ns) => return self.logout(ns, None).await,
             UiCommand::LogoutSession {

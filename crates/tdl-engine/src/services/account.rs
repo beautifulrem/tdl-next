@@ -163,6 +163,11 @@ pub(crate) async fn backfill_profile(engine: &EngineHandle) -> Result<(), Engine
     Ok(())
 }
 
+pub(crate) enum Removal<'a> {
+    Logout(Option<&'a tdl_storage::SessionRevision>),
+    EmptyProfile(&'a tdl_storage::SessionRevision),
+}
+
 /// Logs out `namespace` (defaulting to `engine.config().app.namespace`):
 /// calls `backend.log_out()` under a bounded `<= 5s` timeout when `target_ns` matches the
 /// active engine namespace, emits `EngineEvent::LogNotice` on remote failure/timeout rather than
@@ -172,21 +177,55 @@ pub(crate) async fn logout(
     namespace: Option<&Namespace>,
     expected: Option<&tdl_storage::SessionRevision>,
 ) -> Result<LogoutSummary, EngineError> {
-    let target_ns = namespace
-        .cloned()
-        .unwrap_or_else(|| engine.config().app.namespace.clone());
+    let target = namespace.unwrap_or(&engine.config().app.namespace);
+    try_remove(engine, target, Removal::Logout(expected))
+        .await?
+        .ok_or_else(|| {
+            EngineError::InvalidInput(format!(
+                "namespace '{target}' has an active transfer or logout; try again once it finishes"
+            ))
+        })
+}
 
-    let lock = account_lock_path(engine.storage(), engine.config(), &target_ns);
+/// Lock contention happens before any mutation. Keep it distinct from failures
+/// that could leave the installed backend out of sync with the account.
+pub(crate) async fn try_remove(
+    engine: &EngineHandle,
+    namespace: &Namespace,
+    removal: Removal<'_>,
+) -> Result<Option<LogoutSummary>, EngineError> {
+    let lock = account_lock_path(engine.storage(), engine.config(), namespace);
     let ExclusiveTransferLock::Acquired(guard) = try_exclusive_transfer_lock(lock).await? else {
-        return Err(EngineError::InvalidInput(format!(
-            "namespace '{target_ns}' has an active transfer or logout; try again once it finishes"
-        )));
+        return Ok(None);
     };
+    let target_ns = namespace.clone();
     let revision = engine.checked_revision(&target_ns).await?;
+    let expected = match removal {
+        Removal::Logout(expected) => expected,
+        Removal::EmptyProfile(expected) => Some(expected),
+    };
     if expected.is_some_and(|observed| observed != &revision) {
         return Err(EngineError::InvalidInput(format!(
             "session for namespace '{target_ns}' changed. Refresh the account list and confirm again"
         )));
+    }
+    if matches!(removal, Removal::EmptyProfile(_)) {
+        // Recovery confirmed only local cleanup. Never send auth.logOut here.
+        let engine = engine.clone();
+        tokio::spawn(async move {
+            let _guard = guard;
+            engine
+                .storage()
+                .purge_empty_profile(engine.secrets(), revision)
+                .await
+        })
+        .await
+        .map_err(|err| EngineError::Io(format!("profile cleanup task failed: {err}")))??;
+        return Ok(Some(LogoutSummary {
+            namespace: target_ns,
+            remote_logged_out: false,
+            local_purged: true,
+        }));
     }
     let in_sqlite = engine.storage().get_namespace(&target_ns).await?.is_some();
     let secrets = engine.secrets().clone();
@@ -246,11 +285,11 @@ pub(crate) async fn logout(
     .await
     .map_err(|err| EngineError::Io(format!("logout cleanup task failed: {err}")))??;
 
-    Ok(LogoutSummary {
+    Ok(Some(LogoutSummary {
         namespace: target_ns,
         remote_logged_out,
         local_purged: true,
-    })
+    }))
 }
 
 #[cfg(test)]

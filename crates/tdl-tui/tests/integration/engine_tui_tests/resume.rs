@@ -375,3 +375,85 @@ async fn worker_resume_keeps_rewrite_policy() {
     (*engine).clone().shutdown().await.expect("shutdown");
     backend.shutdown().await;
 }
+
+#[tokio::test]
+async fn adding_an_account_or_clearing_a_profile_preserves_a_running_download() {
+    let cluster = MockTelegramCluster::start().await;
+    let payload = vec![0x31; 64 * 1024];
+    let loc = cluster.seed_file(9201, payload.clone()).await;
+    cluster
+        .faults
+        .update(|f| f.chunk_delay = Some(Duration::from_secs(1)))
+        .await;
+    let (tmp, engine, backend, storage) = setup_test_engine_with_backend(Some(&cluster)).await;
+    let namespace = Namespace::default();
+    let (task, dest, _) = paused_download(tmp.path(), "continue.bin", loc, payload.len() as u64);
+    storage.upsert_task(&task).await.expect("seed");
+    let revision = storage
+        .session_revision(&namespace)
+        .await
+        .expect("revision");
+    let cancel = CancelToken::new();
+    let mut worker = spawn_worker(
+        engine,
+        storage.clone(),
+        TuiConfig {
+            download_dir: tmp.path().to_path_buf(),
+            ..TuiConfig::default()
+        },
+        cancel.clone(),
+    );
+    worker
+        .cmd_tx
+        .send(UiCommand::ResumeTask(task.id))
+        .await
+        .expect("resume");
+    let target = Namespace::new("another").expect("namespace");
+    worker
+        .cmd_tx
+        .send(UiCommand::OpenForSignIn(target.clone()))
+        .await
+        .expect("add account");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut running = false;
+        let mut refused = false;
+        while !running || !refused {
+            match worker.update_rx.recv().await.expect("update") {
+                WorkerUpdate::EngineEvent(ev)
+                    if matches!(*ev, EngineEvent::TaskStateChanged { task_id, to: TransferState::Running, .. } if task_id == task.id) => running = true,
+                WorkerUpdate::NamespaceSwitchFailed { active_namespace, requested, message } => {
+                    assert_eq!(active_namespace, namespace);
+                    assert_eq!(requested, target);
+                    assert!(message.contains("pause"));
+                    refused = true;
+                }
+                WorkerUpdate::SessionOpened { .. } => panic!("account switch interrupted download"),
+                _ => {}
+            }
+        }
+        worker.cmd_tx.send(UiCommand::ClearProfile { namespace, revision, req_id: 12 }).await.expect("cleanup");
+        loop {
+            match worker.update_rx.recv().await.expect("worker") {
+                WorkerUpdate::SessionReopenRequired { .. } => panic!("transfer lock refusal invalidated the session"),
+                WorkerUpdate::LogoutFailed { message, .. } => {
+                    assert!(message.contains("active transfer"), "{message}");
+                    break;
+                }
+                WorkerUpdate::ProfileCleared { .. } | WorkerUpdate::LoggedOut(_) => panic!("purged an active account"),
+                _ => {}
+            }
+        }
+    }).await.expect("reject cleanup during transfer");
+    assert_settled(
+        &mut worker,
+        &storage,
+        task.id,
+        TransferState::Completed,
+        None,
+    )
+    .await;
+    assert_eq!(std::fs::read(dest).expect("download"), payload);
+    cancel.cancel();
+    worker.join_handle.await.expect("worker exit");
+    backend.shutdown().await;
+}

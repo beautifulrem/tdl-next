@@ -71,9 +71,60 @@ impl<T: Zeroize> Zeroize for Redacted<T> {
     }
 }
 
+/// Which sign-in flow should open once a prerequisite namespace switch or logout finishes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignInIntent {
+    PhoneInput,
+    QrLogin,
+    TdataImport,
+}
+
+impl SignInIntent {
+    /// Builds the initial interactive modal for this sign-in flow.
+    pub(crate) fn into_modal(self) -> AuthModal {
+        match self {
+            Self::PhoneInput => AuthModal::PhoneInput {
+                phone: String::new(),
+            },
+            Self::QrLogin => AuthModal::QrLogin {
+                login_url: Redacted::new(String::new()),
+                expires_unix: 0,
+                status: "Starting QR login…".to_string(),
+            },
+            Self::TdataImport => AuthModal::TdataImport {
+                path: String::new(),
+                passcode: Redacted::new(String::with_capacity(64)),
+                editing_passcode: false,
+                inspection: None,
+                selected_account: 0,
+            },
+        }
+    }
+}
+
+/// Which worker completion event unlocks a deferred sign-in modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PendingSignInWait {
+    SessionOpened,
+    AccountsLoaded,
+    ProfileCleared(u64),
+}
+
+/// Deferred sign-in intent waiting for a namespace switch or logout to finish.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingSignIn {
+    pub(crate) namespace: Namespace,
+    pub(crate) intent: SignInIntent,
+    pub(crate) wait_for: PendingSignInWait,
+}
+
 /// Interactive authentication modal state for the `Accounts` view.
 #[derive(Debug, Clone)]
 pub enum AuthModal {
+    NewNamespace {
+        name: String,
+        intent: SignInIntent,
+    },
     PhoneInput {
         phone: String,
     },
@@ -93,6 +144,7 @@ pub enum AuthModal {
     ConfirmLogout {
         namespace: Namespace,
         revision: Option<SessionRevision>,
+        next_sign_in: Option<SignInIntent>,
     },
     TdataImport {
         path: String,
@@ -108,6 +160,7 @@ impl AuthModal {
     /// in their [`Redacted`] wrapper; callers only borrow the text.
     pub(crate) fn field_mut(&mut self) -> Option<&mut String> {
         match self {
+            Self::NewNamespace { name, .. } => Some(name),
             Self::PhoneInput { phone } => Some(phone),
             Self::CodeInput { code, .. } => Some(code),
             Self::PasswordInput { password, .. } => Some(password),
@@ -266,6 +319,8 @@ pub enum UiCommand {
     RefreshNetworkMetrics,
     RefreshNetworkDiagnostics,
     SwitchNamespace(Namespace),
+    /// Open a namespace for sign-in only when the current transfers can be left alone.
+    OpenForSignIn(Namespace),
     LoginCodeStart {
         req_id: u64,
         phone: String,
@@ -304,6 +359,12 @@ pub enum UiCommand {
         namespace: Namespace,
         revision: SessionRevision,
     },
+    /// Local cleanup only. Never revoke a Telegram session during recovery.
+    ClearProfile {
+        req_id: u64,
+        namespace: Namespace,
+        revision: SessionRevision,
+    },
     /// Replaces this binary with release `version`.
     InstallUpdate {
         version: String,
@@ -336,6 +397,16 @@ pub enum WorkerUpdate {
     /// A different process replaced or removed the active session.
     SessionChanged {
         namespace: Namespace,
+    },
+    /// Local cleanup and creation of a fresh, signed-out backend both succeeded.
+    ProfileCleared {
+        namespace: Namespace,
+        req_id: u64,
+    },
+    /// The current backend cannot be used until the namespace is reopened.
+    SessionReopenRequired {
+        namespace: Namespace,
+        message: String,
     },
     /// A requested switch or reopen has installed its new backend.
     SessionOpened {
@@ -474,6 +545,8 @@ impl WorkerUpdate {
             | Self::AuthPasswordRequired { namespace, .. }
             | Self::AuthQrStep { namespace, .. }
             | Self::TdataInspected { namespace, .. }
+            | Self::ProfileCleared { namespace, .. }
+            | Self::SessionReopenRequired { namespace, .. }
             | Self::LogoutFailed { namespace, .. }
             | Self::StatusBanner { namespace, .. } => Some(namespace),
             Self::NamespaceSwitchFailed { requested, .. } => Some(requested),

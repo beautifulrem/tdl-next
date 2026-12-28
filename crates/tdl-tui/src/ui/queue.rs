@@ -16,6 +16,17 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<R
     };
     let theme = &app.theme;
     if tasks.is_empty() {
+        if !app.filter_query.trim().is_empty() {
+            kit::filtered_empty_state(
+                frame,
+                inner,
+                &app.fx,
+                theme,
+                "No matching queue tasks.",
+                ("Esc", "clear filter"),
+            );
+            return (Some(inner), 0);
+        }
         let hint = kit::key_hints(
             theme,
             &[("4", "pick media to download")],

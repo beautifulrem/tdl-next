@@ -1,5 +1,6 @@
 use super::{
-    AccountEntry, AuthModal, ChatEntry, ChatsPaneFocus, RateLimitRecord, Redacted, media, selection,
+    AccountEntry, AuthModal, ChatEntry, ChatsPaneFocus, PendingSignIn, RateLimitRecord, Redacted,
+    UiCommand, media, selection,
 };
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::time::Instant;
@@ -16,6 +17,11 @@ pub struct AuthState {
     /// Token identifying the currently open QR login session for periodic background polls.
     pub(crate) qr_poll_token: u64,
     pub modal: Option<AuthModal>,
+    /// Deferred sign-in modal waiting for a namespace switch or logout to finish.
+    pub(crate) pending_sign_in: Option<PendingSignIn>,
+    /// Follow-up auth command queued by a worker update (such as starting QR login after a
+    /// chained namespace switch or logout).
+    pub(crate) queued_command: Option<UiCommand>,
     /// Cached Unicode QR code rows for the current `AuthModal::QrLogin` URL so rendering
     /// does not re-encode the matrix every tick.
     pub(super) qr_cache: Option<(Redacted<String>, Vec<String>)>,

@@ -17,9 +17,11 @@ use crate::theme::TuiTheme;
 
 pub use types::{
     AccountEntry, AuthModal, ChatEntry, ChatsPaneFocus, RateLimitRecord, Redacted, RenderHitboxes,
-    StatusBanner, UiCommand, UpdateOffer, UpdatePhase, UpdateState, WorkerUpdate,
+    SignInIntent, StatusBanner, UiCommand, UpdateOffer, UpdatePhase, UpdateState, WorkerUpdate,
 };
-pub(crate) use types::{message_media_name, task_label, task_name};
+pub(crate) use types::{
+    PendingSignIn, PendingSignInWait, message_media_name, task_label, task_name,
+};
 
 /// Throughput samples kept for the Network chart, one per tick: enough to fill a wide
 /// terminal at two samples per cell.
@@ -108,6 +110,7 @@ impl TuiApp {
     /// Switches to `view`, dropping the previous view's list filter, and clamps selection indices.
     pub fn set_view(&mut self, view: TuiView) -> Option<UiCommand> {
         if view != self.active_view {
+            self.auth.pending_sign_in = None;
             self.chats.media_goal = None;
             self.chats.media_index = None;
             self.filter_active = false;
@@ -132,6 +135,11 @@ impl TuiApp {
     /// `persisted_tasks`, other accounts' `live_snapshots`, network diagnostics, modals) so
     /// private metadata never leaks across accounts.
     fn clear_active_account_data(&mut self, loading_dialogs: bool) {
+        self.clear_auth_modal();
+        self.clear_account_views(loading_dialogs);
+    }
+
+    fn clear_account_views(&mut self, loading_dialogs: bool) {
         let ns = &self.active_namespace;
         self.transfers
             .live_snapshots
@@ -145,7 +153,6 @@ impl TuiApp {
             dialogs_loading: loading_dialogs,
             ..ChatState::default()
         };
-        self.clear_auth_modal();
         self.network = NetworkState::new();
         self.accounts.error = None;
     }
@@ -154,13 +161,17 @@ impl TuiApp {
     /// (`dialogs` with their messages, `history`, `persisted_tasks`, modals) so private data
     /// from the previous namespace never leaks across accounts.
     pub fn switch_namespace(&mut self, ns: Namespace) -> UiCommand {
+        self.begin_switch(&ns);
+        UiCommand::SwitchNamespace(ns)
+    }
+
+    pub(crate) fn begin_switch(&mut self, ns: &Namespace) {
         let previous = std::mem::replace(&mut self.active_namespace, ns.clone());
         // A switch made while another is pending keeps the namespace the worker still runs.
         self.accounts.switching_from.get_or_insert(previous);
         self.clear_active_account_data(true);
         self.set_status(false, &format!("Switched active namespace to '{ns}'"));
         self.clamp_active_selection();
-        UiCommand::SwitchNamespace(ns)
     }
 
     pub(crate) fn command_not_sent(&mut self, command: UiCommand, worker_closed: bool) {
@@ -171,11 +182,16 @@ impl TuiApp {
         };
         match command {
             UiCommand::SkipUpdate { version } => return self.finish_skip(&version, Err(error)),
-            UiCommand::SwitchNamespace(_) => {
+            UiCommand::SwitchNamespace(_) | UiCommand::OpenForSignIn(_) => {
                 self.namespace_switch_not_sent();
                 if !worker_closed {
                     return;
                 }
+            }
+            UiCommand::Logout(_)
+            | UiCommand::LogoutSession { .. }
+            | UiCommand::ClearProfile { .. } => {
+                self.auth.pending_sign_in = None;
             }
             UiCommand::LoadDialogs => self.chats.dialogs_loading = false,
             UiCommand::LoadChatMedia { peer, .. } => {
@@ -204,6 +220,7 @@ impl TuiApp {
     /// Undoes [`Self::switch_namespace`] when its command never reached the worker, which
     /// therefore still runs the namespace the switch left.
     fn namespace_switch_not_sent(&mut self) {
+        self.auth.pending_sign_in = None;
         let Some(previous) = self.accounts.switching_from.take() else {
             return;
         };
@@ -371,6 +388,22 @@ impl TuiApp {
         self.toast = None;
     }
 
+    fn profile_cleared(&mut self, req_id: u64) {
+        // A previous request may finish while an unrelated dialog is open.
+        self.transfers.live_snapshots.clear();
+        self.clear_account_views(false);
+        if let Some(p) = &mut self.auth.pending_sign_in
+            && p.wait_for == PendingSignInWait::ProfileCleared(req_id)
+            && p.namespace == self.active_namespace
+        {
+            // Another process could have signed in between cleanup and reopen.
+            // Use the worker's next account inventory before starting any login.
+            p.wait_for = PendingSignInWait::AccountsLoaded;
+        } else if self.auth.pending_sign_in.is_none() && self.auth.modal.is_none() {
+            self.set_status(false, "Local profile cleared");
+        }
+    }
+
     fn logged_out(&mut self, summary: &tdl_engine::LogoutSummary) {
         if summary.namespace == self.active_namespace {
             self.transfers.live_snapshots.clear();
@@ -405,6 +438,44 @@ impl TuiApp {
             self.accounts.session_changed = false;
             self.set_status(false, "Account reopened");
         }
+        // The switch is confirmed before the worker refreshes the account list.
+        // The old list may predate a login in another process.
+        if let Some(pending) = &mut self.auth.pending_sign_in
+            && pending.wait_for == PendingSignInWait::SessionOpened
+            && pending.namespace == self.active_namespace
+        {
+            pending.wait_for = PendingSignInWait::AccountsLoaded;
+        }
+    }
+
+    fn resume_sign_in_after_refresh(&mut self) {
+        let Some(pending) = self.auth.pending_sign_in.take_if(|p| {
+            p.wait_for == PendingSignInWait::AccountsLoaded && p.namespace == self.active_namespace
+        }) else {
+            return;
+        };
+        if self.active_account_authenticated() {
+            self.set_status(false, "This account is already signed in");
+            return;
+        }
+        if self.accounts.error.is_some() {
+            self.set_status(
+                true,
+                "Could not verify accounts. Refresh before signing in.",
+            );
+            return;
+        }
+        if self.active_account_has_profile_without_credentials() {
+            let revision = self.accounts.revisions.get(&self.active_namespace).cloned();
+            self.status = None;
+            self.auth.modal = Some(AuthModal::ConfirmLogout {
+                namespace: self.active_namespace.clone(),
+                revision,
+                next_sign_in: Some(pending.intent),
+            });
+            return;
+        }
+        self.open_deferred_sign_in(pending.intent);
     }
     fn switch_failed(&mut self, active_namespace: Namespace, message: &str) {
         self.active_namespace = active_namespace;
@@ -413,6 +484,7 @@ impl TuiApp {
         self.set_status(true, message);
     }
     fn logout_failed(&mut self, message: &str) {
+        self.auth.pending_sign_in = None;
         self.chats.dialogs_loading = false;
         for d in &mut self.chats.dialogs {
             d.loading_before = None;
@@ -423,6 +495,10 @@ impl TuiApp {
     fn apply_current_update(&mut self, upd: WorkerUpdate) {
         match upd {
             WorkerUpdate::SessionChanged { .. } => self.invalidate_session(),
+            WorkerUpdate::SessionReopenRequired { message, .. } => {
+                self.invalidate_session();
+                self.set_status(true, &message);
+            }
             WorkerUpdate::SessionOpened { .. } => self.session_opened(),
             WorkerUpdate::EngineEvent(ev) => return self.apply_engine_event(*ev),
             WorkerUpdate::AuthFailed {
@@ -487,6 +563,7 @@ impl TuiApp {
                 self.accounts.revisions = revisions;
                 self.accounts
                     .merge(&self.active_namespace, accounts, namespaces, error);
+                self.resume_sign_in_after_refresh();
             }
             // Gated on `requested`: a failure for a switch the UI already moved past must not
             // drag it back.
@@ -496,6 +573,7 @@ impl TuiApp {
                 ..
             } => self.switch_failed(active_namespace, &message),
             WorkerUpdate::LoggedOut(summary) => self.logged_out(&summary),
+            WorkerUpdate::ProfileCleared { req_id, .. } => self.profile_cleared(req_id),
             WorkerUpdate::LogoutFailed { message, .. } => self.logout_failed(&message),
             WorkerUpdate::StatusBanner {
                 is_error, message, ..

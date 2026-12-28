@@ -12,6 +12,7 @@ from helpers_pty import (
     assert_tui_clean_exit,
     assert_tui_tab_cycle,
     make_clean_pty_env,
+    open_cjk_channel_media,
     open_tui,
     seed_download_files,
     seed_m4_channels,
@@ -179,35 +180,8 @@ def test_f28_t1_chats_media_browser_lazy_load(runner, tdl_bin: Path, sandbox) ->
 
         env = make_clean_pty_env(sandbox, cluster.dc_map_env())
         with open_tui(tdl_bin, sandbox, env, cols=110, rows=32) as pty_sess:
-            # Cycle tabs until Chats / Media Browser shows seeded channels
-            found_chats = False
-            for _ in range(6):
-                txt = pty_sess.screen.text()
-                if (
-                    "Test Channel" in txt
-                    or "Forum Topic Channel" in txt
-                    or "cjkchannel" in txt
-                ):
-                    found_chats = True
-                    break
-                pty_sess.send_key("Tab")
-                pty_sess.drain(idle_ms=200.0, max_s=1.2)
-            assert found_chats, (
-                f"Chats view did not render seeded channels:\n{pty_sess.screen.text()}"
-            )
+            open_cjk_channel_media(pty_sess, "cjk_media_1.bin")
 
-            # Navigate to channel 2002 and open its media list lazily
-            for _ in range(5):
-                if "cjk_media_1.bin" in pty_sess.screen.text():
-                    break
-                pty_sess.send_key("Enter")
-                pty_sess.drain(idle_ms=200.0, max_s=1.0)
-                if "cjk_media_1.bin" in pty_sess.screen.text():
-                    break
-                pty_sess.send_key("j")
-                pty_sess.drain(idle_ms=150.0, max_s=0.8)
-
-            assert "cjk_media_1.bin" in pty_sess.screen.text()
             assert pty_sess.screen.alt_screen_active is True
 
             assert_tui_clean_exit(pty_sess)

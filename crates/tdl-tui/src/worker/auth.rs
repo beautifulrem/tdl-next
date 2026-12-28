@@ -208,6 +208,66 @@ impl Worker {
         ControlFlow::Continue(())
     }
 
+    pub(super) async fn clear_profile(
+        &mut self,
+        req_id: u64,
+        namespace: Namespace,
+        revision: tdl_storage::SessionRevision,
+    ) -> ControlFlow<()> {
+        if namespace != self.ctx.ns {
+            self.ctx
+                .send(WorkerUpdate::LogoutFailed {
+                    namespace,
+                    message: "Active namespace changed. Refresh and confirm again.".into(),
+                })
+                .await;
+            return ControlFlow::Continue(());
+        }
+        // A queued download may not own a transfer lock yet. Check both
+        // the queue and the engine's atomic lock outcome before quiescing.
+        let result = if self.has_pending_downloads().await {
+            Ok(None)
+        } else {
+            tokio::select! {
+                biased;
+                () = self.cancel.cancelled() => return ControlFlow::Break(()),
+                result = self.ctx.engine.try_clear_empty_profile_if_current(&revision) => result,
+            }
+        };
+        match result {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                self.ctx.send(WorkerUpdate::LogoutFailed {
+                    namespace,
+                    message: "Account busy. Finish or pause any active transfer and retry after any logout completes.".into(),
+                }).await;
+                return ControlFlow::Continue(());
+            }
+            Err(err) => {
+                // Restored credentials can invalidate the installed backend
+                // even when the SQLite revision has not changed.
+                self.ctx
+                    .send(WorkerUpdate::SessionReopenRequired {
+                        namespace,
+                        message: format!("Profile cleanup failed: {err}"),
+                    })
+                    .await;
+                return ControlFlow::Continue(());
+            }
+        }
+        self.quiesce().await;
+        if self
+            .reopen_after_removal(&namespace, "Local profile cleared")
+            .await?
+        {
+            self.ctx
+                .send(WorkerUpdate::ProfileCleared { namespace, req_id })
+                .await;
+            self.refresh_after_removal(true);
+        }
+        ControlFlow::Continue(())
+    }
+
     pub(super) async fn logout(
         &mut self,
         ns: Option<Namespace>,
@@ -250,24 +310,18 @@ impl Worker {
         };
         match logout_res {
             Ok(summary) => {
-                let reconnect_err = if target_is_active {
-                    let cur_ns = self.ctx.ns.clone();
-                    self.reconnect_namespace(&cur_ns, false).await?.err()
+                let outcome = if summary.remote_logged_out {
+                    "Telegram logout confirmed. Local data removed"
                 } else {
-                    None
+                    "Telegram logout unconfirmed. Local data removed"
                 };
+                // The logout already succeeded. Deliver its typed result
+                // independently of whether a replacement backend can open.
+                let namespace = summary.namespace.clone();
                 self.ctx.send(WorkerUpdate::LoggedOut(summary)).await;
-                if let Some(err) = reconnect_err {
-                    self.ctx
-                        .banner(true, format!("Logged out, but session reset failed: {err}"))
-                        .await;
+                if !target_is_active || self.reopen_after_removal(&namespace, outcome).await? {
+                    self.refresh_after_removal(target_is_active);
                 }
-                self.spawn(move |c| async move {
-                    refresh_accounts(&c).await;
-                    if target_is_active {
-                        refresh_tasks_and_history(&c).await;
-                    }
-                });
             }
             Err(err) => {
                 let msg = format!("Logout failed: {}", format_engine_error(&err));
@@ -289,6 +343,32 @@ impl Worker {
             }
         }
         ControlFlow::Continue(())
+    }
+
+    async fn reopen_after_removal(
+        &mut self,
+        ns: &Namespace,
+        outcome: &str,
+    ) -> ControlFlow<(), bool> {
+        if let Err(err) = self.reconnect_namespace(ns, false).await? {
+            self.ctx
+                .send(WorkerUpdate::SessionReopenRequired {
+                    namespace: ns.clone(),
+                    message: format!("{outcome}. Session reset failed: {err}"),
+                })
+                .await;
+            return ControlFlow::Continue(false);
+        }
+        ControlFlow::Continue(true)
+    }
+
+    fn refresh_after_removal(&mut self, target_is_active: bool) {
+        self.spawn(move |c| async move {
+            refresh_accounts(&c).await;
+            if target_is_active {
+                refresh_tasks_and_history(&c).await;
+            }
+        });
     }
 }
 

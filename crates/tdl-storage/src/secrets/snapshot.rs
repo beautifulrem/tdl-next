@@ -477,7 +477,18 @@ impl StorageHandle {
         secrets: &SecretStore,
         revision: SessionRevision,
     ) -> Result<(), StorageError> {
-        self.purge_namespace(secrets, revision.namespace.clone(), Some(revision))
+        self.purge_namespace(secrets, revision.namespace.clone(), Some(revision), false)
+            .await
+    }
+
+    /// Clears a stale profile only if its revision still matches and the secret
+    /// store confirms that no account is present under the same exclusive lock.
+    pub async fn purge_empty_profile(
+        &self,
+        secrets: &SecretStore,
+        revision: SessionRevision,
+    ) -> Result<(), StorageError> {
+        self.purge_namespace(secrets, revision.namespace.clone(), Some(revision), true)
             .await
     }
 
@@ -488,7 +499,8 @@ impl StorageHandle {
         secrets: &SecretStore,
         namespace: &Namespace,
     ) -> Result<(), StorageError> {
-        self.purge_namespace(secrets, namespace.clone(), None).await
+        self.purge_namespace(secrets, namespace.clone(), None, false)
+            .await
     }
 
     async fn purge_namespace(
@@ -496,6 +508,7 @@ impl StorageHandle {
         secrets: &SecretStore,
         namespace: Namespace,
         expected: Option<SessionRevision>,
+        require_empty: bool,
     ) -> Result<(), StorageError> {
         let storage = self.clone();
         let secrets = secrets.clone();
@@ -519,6 +532,20 @@ impl StorageHandle {
                         return Err(tdl_core::CoreError::InvalidConfig(format!(
                             "session for namespace '{namespace}' changed during logout; local state was preserved"
                         )).into());
+                    }
+                }
+                // A keyring can become available again without a SQLite revision change.
+                if require_empty {
+                    match sec.read.load_account(&namespace) {
+                        // A stored serve token belongs to a separate service.
+                        // With no account to remove, only the stale SQLite rows need cleanup.
+                        Err(StorageError::SecretNotFound(_)) => {
+                            return rt.block_on(storage_inner.delete_namespace_unlocked(&namespace));
+                        }
+                        Err(err) => return Err(err),
+                        Ok(_) => return Err(tdl_core::CoreError::InvalidConfig(format!(
+                            "credentials exist for namespace '{namespace}'. Refresh the account list before continuing"
+                        )).into()),
                     }
                 }
                 let prev = sec.purge_namespace_returning_previous(&namespace)?;

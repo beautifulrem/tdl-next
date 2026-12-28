@@ -94,6 +94,14 @@ fn draw_chats(
                 Line::styled(truncate_to_width(&sanitize_single_line(err), w), theme.err)
                     .centered(),
             )
+        } else if !app.filter_query.trim().is_empty() {
+            let clear = if focused {
+                ("Esc", "clear filter")
+            } else {
+                ("h", "focus chats")
+            };
+            kit::filtered_empty_state(frame, inner, &app.fx, theme, "No matching chats.", clear);
+            return (Some(inner), 0);
         } else {
             (
                 "No chats found.".to_string(),

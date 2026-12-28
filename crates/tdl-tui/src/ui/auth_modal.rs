@@ -5,7 +5,7 @@ use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
 use super::kit;
-use crate::state::{AuthModal, TuiApp};
+use crate::state::{AuthModal, SignInIntent, TuiApp};
 use crate::text::{
     display_width, sanitize_single_line, tail_to_width, truncate_to_width, wrap_to_width,
 };
@@ -56,6 +56,7 @@ pub(super) fn render_auth_modal(frame: &mut Frame<'_>, app: &mut TuiApp, area: R
     let w = usize::from(modal_w.saturating_sub(4)).max(1);
     let modal_ns = match modal_state {
         AuthModal::ConfirmLogout { namespace, .. } => namespace.as_str(),
+        AuthModal::NewNamespace { .. } => "new",
         _ => app.active_namespace.as_str(),
     };
     let ns = sanitize_single_line(modal_ns);
@@ -106,6 +107,24 @@ fn build_modal_body(
     let text = |s: &str, style| Line::styled(truncate_to_width(s, w), style);
 
     match modal_state {
+        AuthModal::NewNamespace { name, intent } => {
+            let next_step = match intent {
+                SignInIntent::PhoneInput => "Then sign in by phone.",
+                SignInIntent::QrLogin => "Then sign in by QR code.",
+                SignInIntent::TdataImport => "Then import Desktop data.",
+            };
+            (
+                "New account",
+                vec![
+                    text("Namespace for new account.", theme.base),
+                    text(next_step, theme.muted),
+                    Line::default(),
+                    input_line(app, "", name, true, w),
+                    text("Letters, digits, . _ -", theme.muted),
+                ],
+                &[("Enter", "next"), ("Esc", "cancel")],
+            )
+        }
         AuthModal::PhoneInput { phone } => (
             "Sign in",
             vec![
@@ -157,14 +176,32 @@ fn build_modal_body(
             expires_unix,
             status,
         } => build_qr_modal_body(app, login_url, *expires_unix, status, qr_rows, qr_fits, w),
-        AuthModal::ConfirmLogout { namespace, .. } => (
-            "Log out",
-            vec![
-                text(&format!("Log out of {namespace}?"), theme.title),
-                text("This ends the session on Telegram's servers.", theme.base),
-            ],
-            &[("y", "log out"), ("n Esc", "keep")],
-        ),
+        AuthModal::ConfirmLogout {
+            namespace,
+            next_sign_in,
+            ..
+        } => {
+            if next_sign_in.is_some() {
+                (
+                    "Clear profile",
+                    vec![
+                        text(&format!("Clear stale {namespace}?"), theme.title),
+                        text("No credentials saved.", theme.base),
+                        text("Deletes local data.", theme.muted),
+                    ],
+                    &[("y", "clear"), ("Esc", "cancel")],
+                )
+            } else {
+                (
+                    "Log out",
+                    vec![
+                        text(&format!("Log out of {namespace}?"), theme.title),
+                        text("This ends the session on Telegram's servers.", theme.base),
+                    ],
+                    &[("y", "log out"), ("n Esc", "keep")],
+                )
+            }
+        }
         AuthModal::TdataImport {
             path,
             passcode,
@@ -327,6 +364,7 @@ mod tests {
         app.auth.modal = Some(AuthModal::ConfirmLogout {
             namespace: Namespace::new("work").expect("work"),
             revision: None,
+            next_sign_in: None,
         });
 
         let mut term = Terminal::new(TestBackend::new(80, 20)).expect("terminal");
@@ -349,5 +387,46 @@ mod tests {
             !all_text.contains("default"),
             "ConfirmLogout modal must not display active namespace 'default' when logging out 'work':\n{all_text}"
         );
+    }
+
+    #[test]
+    fn new_namespace_and_recovery_modals_stay_readable_at_30_columns() {
+        let draw_30 = |app: &mut crate::state::TuiApp| {
+            let mut term = Terminal::new(TestBackend::new(30, 14)).expect("terminal");
+            term.draw(|f| render_auth_modal(f, app, f.area()))
+                .expect("draw");
+            let buf = term.backend().buffer();
+            (0..buf.area.height)
+                .map(|y| {
+                    (0..buf.area.width)
+                        .map(|x| buf[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let mut app = mono_app();
+        app.auth.modal = Some(AuthModal::NewNamespace {
+            name: "work".to_string(),
+            intent: crate::state::SignInIntent::PhoneInput,
+        });
+        let text = draw_30(&mut app);
+        assert!(text.contains("New account"), "{text}");
+        assert!(text.contains("work"), "{text}");
+        assert!(text.contains("Enter next"), "{text}");
+        assert!(text.contains("Esc cancel"), "{text}");
+
+        app.auth.modal = Some(AuthModal::ConfirmLogout {
+            namespace: Namespace::new("default").expect("default"),
+            revision: None,
+            next_sign_in: Some(crate::state::SignInIntent::QrLogin),
+        });
+        let text = draw_30(&mut app);
+        assert!(text.contains("Clear profile"), "{text}");
+        assert!(text.contains("No credentials saved."), "{text}");
+        assert!(text.contains("Deletes local data."), "{text}");
+        assert!(text.contains("y clear"), "{text}");
+        assert!(text.contains("Esc cancel"), "{text}");
     }
 }

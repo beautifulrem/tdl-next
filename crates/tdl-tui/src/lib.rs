@@ -31,8 +31,8 @@ pub use config::{TuiColorMode, TuiConfig, TuiView};
 pub use error::{TuiError, TuiExit};
 pub use state::{
     AccountState, AuthModal, AuthState, ChatEntry, ChatState, ChatsPaneFocus, NetworkState,
-    RateLimitRecord, Redacted, StatusBanner, TransferListState, TuiApp, UiCommand, UpdateOffer,
-    UpdatePhase, UpdateState, WorkerUpdate,
+    RateLimitRecord, Redacted, SignInIntent, StatusBanner, TransferListState, TuiApp, UiCommand,
+    UpdateOffer, UpdatePhase, UpdateState, WorkerUpdate,
 };
 pub use terminal::{TerminalGuard, ensure_tty};
 pub use theme::TuiTheme;
@@ -219,6 +219,7 @@ struct FrameState {
     pending_updates: Vec<WorkerUpdate>,
     dirty: bool,
     worker_closed: bool,
+    updates_drained: bool,
     last_draw: Instant,
     last_fx: Instant,
     last_qr_poll: Option<Instant>,
@@ -232,10 +233,30 @@ impl FrameState {
             pending_updates: Vec::new(),
             dirty: true,
             worker_closed: false,
+            updates_drained: false,
             last_draw: now,
             last_fx: now,
             last_qr_poll: None,
             last_qr_redraw: None,
+        }
+    }
+
+    async fn apply_updates(&mut self, app: &mut TuiApp, worker: &WorkerHandle) {
+        // A completion already in the queue must not start a new sign-in
+        // after the worker that would handle it has disconnected.
+        self.worker_closed |= worker.cmd_tx.is_closed();
+        let canceled = self.worker_closed && app.auth.pending_sign_in.take().is_some();
+        for update in self.pending_updates.drain(..) {
+            app.apply_worker_update(update);
+        }
+        // Dispatch even on disconnect so command_not_sent clears pending QR requests.
+        if let Some(cmd) = app.take_pending_auth_command() {
+            dispatch_user_command(worker, app, &mut self.worker_closed, cmd).await;
+            self.dirty = true;
+        }
+        if canceled {
+            app.set_status(true, "Worker disconnected. Restart the TUI to retry.");
+            self.dirty = true;
         }
     }
 
@@ -326,8 +347,9 @@ where
                 }
             }
             count = worker.update_rx.recv_many(&mut frame.pending_updates, batch_space),
-                if !frame.worker_closed => {
+                if !frame.updates_drained => {
                 if count == 0 {
+                    frame.updates_drained = true;
                     frame.worker_closed = true;
                 } else {
                     frame.dirty = true;
@@ -355,9 +377,7 @@ where
         // No input can run between applying these updates and drawing them.
         // A tick samples the latest transfer and authentication state.
         if draw_now || tick {
-            for update in frame.pending_updates.drain(..) {
-                app.apply_worker_update(update);
-            }
+            frame.apply_updates(app, worker).await;
         }
         if tick {
             draw_now = frame.tick(app, worker).await;

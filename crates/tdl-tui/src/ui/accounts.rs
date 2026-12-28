@@ -31,17 +31,28 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<R
         let w = usize::from(inner.width);
 
         if accounts.is_empty() {
-            let hint = kit::key_hints(
-                theme,
-                &[
-                    ("c", "sign in"),
-                    ("Q", "QR sign-in"),
-                    ("i", "import Telegram Desktop"),
-                ],
-                w,
-            )
-            .centered();
-            kit::empty_state(frame, inner, &app.fx, theme, "No accounts yet.", hint);
+            if !app.filter_query.trim().is_empty() {
+                kit::filtered_empty_state(
+                    frame,
+                    inner,
+                    &app.fx,
+                    theme,
+                    "No matching accounts.",
+                    ("Esc", "clear filter"),
+                );
+            } else {
+                let hint = kit::key_hints(
+                    theme,
+                    &[
+                        ("c", "sign in"),
+                        ("Q", "QR sign-in"),
+                        ("i", "import Telegram Desktop"),
+                    ],
+                    w,
+                )
+                .centered();
+                kit::empty_state(frame, inner, &app.fx, theme, "No accounts yet.", hint);
+            }
             (Some(inner), 0)
         } else {
             let wide = w >= 60;

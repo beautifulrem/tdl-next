@@ -521,4 +521,230 @@ async fn a_dropped_sign_in_command_can_be_retried_without_closing_the_dialog() {
     );
 }
 
+fn render_text(app: &mut TuiApp, width: u16, height: u16) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
+    terminal.draw(|f| render(f, app)).expect("draw");
+    let buf = terminal.backend().buffer();
+    (0..buf.area.height)
+        .map(|y| {
+            (0..buf.area.width)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn filtered_empty_states_across_all_five_panes_and_esc_recovery() {
+    let cases = [
+        (
+            TuiView::Transfers,
+            "No matching transfers.",
+            "Nothing is downloading.",
+        ),
+        (
+            TuiView::Queue,
+            "No matching queue tasks.",
+            "No unfinished tasks.",
+        ),
+        (
+            TuiView::History,
+            "No matching history.",
+            "No finished transfers yet.",
+        ),
+        (
+            TuiView::Accounts,
+            "No matching accounts.",
+            "No accounts yet.",
+        ),
+        (TuiView::Chats, "No matching chats.", "No chats found."),
+    ];
+
+    for (view, filtered_headline, empty_headline) in cases {
+        let mut app = mono_app();
+        app.set_view(view);
+        if view == TuiView::Accounts {
+            app.accounts.entries.clear();
+        }
+        if view == TuiView::Chats {
+            app.chats.dialogs_loading = false;
+            app.chats.focus = ChatsPaneFocus::ChatsList;
+        }
+
+        // Unfiltered truly-empty state preserves original wording.
+        let empty_screen = render_text(&mut app, 90, 24);
+        assert!(
+            empty_screen.contains(empty_headline),
+            "{view:?} unfiltered should show {empty_headline:?}:\n{empty_screen}"
+        );
+        assert!(
+            !empty_screen.contains(filtered_headline),
+            "{view:?} unfiltered must not show {filtered_headline:?}:\n{empty_screen}"
+        );
+
+        // Active filter hiding all rows shows filter-specific headline and Esc hint.
+        app.filter_query = "no-such-match".to_string();
+        let filtered_screen = render_text(&mut app, 90, 24);
+        assert!(
+            filtered_screen.contains(filtered_headline),
+            "{view:?} filtered should show {filtered_headline:?}:\n{filtered_screen}"
+        );
+        assert!(
+            filtered_screen.contains("Esc clear filter"),
+            "{view:?} filtered should show Esc clear filter hint:\n{filtered_screen}"
+        );
+        assert!(
+            !filtered_screen.contains(empty_headline),
+            "{view:?} filtered must not show {empty_headline:?}:\n{filtered_screen}"
+        );
+
+        // Pressing Esc clears the filter.
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(
+            app.filter_query.is_empty(),
+            "{view:?} Esc must clear filter"
+        );
+        let restored_screen = render_text(&mut app, 90, 24);
+        assert!(
+            restored_screen.contains(empty_headline),
+            "{view:?} after Esc should restore unfiltered state:\n{restored_screen}"
+        );
+    }
+
+    // Chats list pane unfocused while filtered shows `h focus chats` instead of `Esc clear filter`.
+    let mut app = mono_app();
+    app.set_view(TuiView::Chats);
+    app.chats.dialogs_loading = false;
+    app.chats.focus = ChatsPaneFocus::MediaList;
+    app.filter_query = "absent-chat".to_string();
+    let unfocused = render_text(&mut app, 90, 24);
+    assert!(
+        unfocused.contains("No matching chats."),
+        "unfocused filtered chats should show headline:\n{unfocused}"
+    );
+    assert!(
+        unfocused.contains("h focus chats"),
+        "unfocused filtered chats should show h focus chats hint:\n{unfocused}"
+    );
+}
+
 mod shutdown;
+
+#[tokio::test]
+async fn deferred_qr_sign_in_does_not_wait_for_a_disconnected_worker() {
+    let mut app = mono_app();
+    let (worker, mut rx, _updates) = worker_channels(1);
+    app.open_deferred_sign_in(SignInIntent::QrLogin);
+    assert!(app.auth_pending());
+    let mut frame = FrameState::new();
+    frame.worker_closed = true;
+    frame.apply_updates(&mut app, &worker).await;
+    assert!(!app.auth_pending());
+    assert!(rx.try_recv().is_err());
+    assert!(
+        app.status
+            .as_ref()
+            .is_some_and(|s| s.is_error && s.message.contains("disconnected"))
+    );
+}
+
+#[tokio::test]
+async fn disconnected_worker_cannot_start_sign_in_from_buffered_completions() {
+    use crate::state::{PendingSignIn, PendingSignInWait};
+    for intent in [
+        SignInIntent::PhoneInput,
+        SignInIntent::QrLogin,
+        SignInIntent::TdataImport,
+    ] {
+        for cleanup in [true, false] {
+            let mut app = mono_app();
+            let namespace = app.active_namespace.clone();
+            let (worker, mut rx, _updates) = worker_channels(1);
+            let mut frame = FrameState::new();
+            let wait_for = if cleanup {
+                frame.worker_closed = true;
+                frame.pending_updates.push(WorkerUpdate::ProfileCleared {
+                    namespace: namespace.clone(),
+                    req_id: 42,
+                });
+                PendingSignInWait::ProfileCleared(42)
+            } else {
+                rx.close();
+                frame.pending_updates.push(WorkerUpdate::SessionOpened {
+                    namespace: namespace.clone(),
+                });
+                frame.pending_updates.push(WorkerUpdate::AccountsLoaded {
+                    accounts: vec![],
+                    namespaces: vec![],
+                    revisions: Default::default(),
+                    error: None,
+                });
+                PendingSignInWait::SessionOpened
+            };
+            app.auth.pending_sign_in = Some(PendingSignIn {
+                namespace,
+                intent,
+                wait_for,
+            });
+            frame.apply_updates(&mut app, &worker).await;
+            assert!(app.auth.modal.is_none());
+            assert!(app.auth.pending_sign_in.is_none());
+            assert!(!app.auth_pending());
+            assert!(rx.try_recv().is_err());
+            assert!(
+                app.status
+                    .as_ref()
+                    .is_some_and(|s| s.is_error && s.message.contains("disconnected"))
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn queued_worker_updates_are_drained_after_the_command_receiver_closes() {
+    let mut terminal = Terminal::new(TestBackend::new(90, 24)).expect("terminal");
+    let mut app = mono_app();
+    let (mut worker, cmd_rx, tx) = worker_channels(1);
+    drop(cmd_rx);
+    let (ev_tx, ev_rx) = mpsc::channel(1);
+    let cancel = CancelToken::new();
+    let namespace = app.active_namespace.clone();
+    let driver = async {
+        // More than one draw batch on a one-slot channel. If command closure
+        // disables update receipt the producer cannot finish.
+        for i in 0..130 {
+            tx.send(WorkerUpdate::StatusBanner {
+                namespace: namespace.clone(),
+                is_error: true,
+                message: format!("worker update {i}"),
+            })
+            .await
+            .expect("listen for updates");
+        }
+        // The channel holds one item. Regaining capacity means the UI has
+        // received the last update. A resize applies any pending batch, then
+        // closing the ordered event stream exits on the following iteration.
+        drop(tx.reserve().await.expect("final update received"));
+        ev_tx.send(Ok(Event::Resize(90, 24))).await.expect("redraw");
+        drop(ev_tx);
+    };
+    let ui = run_event_loop_with_terminal(
+        &mut terminal,
+        &mut app,
+        &mut worker,
+        &cancel,
+        ev_rx,
+        EventSignals::none(),
+    );
+    let (exit, ()) =
+        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(ui, driver) })
+            .await
+            .expect("drain worker");
+    assert!(matches!(exit, Ok(TuiExit::Clean)));
+    assert!(
+        app.status
+            .as_ref()
+            .is_some_and(|s| s.message == "worker update 129")
+    );
+}

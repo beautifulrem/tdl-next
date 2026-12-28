@@ -95,7 +95,7 @@ If a transfer is running in another `tdln` process, control it there. When you s
 
 ## Manage accounts
 
-Press `6` to see your accounts. `c`, `Q`, and `i` also work in every other view, but only while the open account is signed out. To add another account, start `tdln -n <NAME> tui`.
+Press `6` to see your accounts. You can use `c`, `Q`, or `i` from any view. If you are signed in, enter a new namespace to add another account. If the active profile has no saved credentials, the TUI asks before deleting its local data and starting sign-in. Press `Esc` to cancel or `y` to confirm deletion. This clears the local profile and its tasks, leaving the saved serve token intact. Finish or pause transfers before adding an account or clearing a profile. A busy account keeps its current session and transfer controls. If the TUI cannot verify the profile, refresh the list and confirm again. If the session changes or the TUI asks you to reopen the account, press `Enter`. Sign-in starts only after the refreshed list confirms that the account is still available.
 
 | Key | Action |
 |---|---|

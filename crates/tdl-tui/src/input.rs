@@ -8,8 +8,8 @@ use zeroize::Zeroizing;
 
 use crate::config::TuiView;
 #[cfg(test)]
-use crate::state::{AuthModal, Redacted};
-use crate::state::{ChatsPaneFocus, TuiApp, UiCommand, UpdatePhase};
+use crate::state::Redacted;
+use crate::state::{AuthModal, ChatsPaneFocus, TuiApp, UiCommand, UpdatePhase};
 use crate::text::sanitize_single_line;
 
 impl TuiApp {
@@ -18,6 +18,12 @@ impl TuiApp {
             .entries
             .iter()
             .any(|a| a.namespace == self.active_namespace && a.authenticated)
+    }
+
+    pub(crate) fn active_account_has_profile_without_credentials(&self) -> bool {
+        self.accounts.entries.iter().any(|a| {
+            a.namespace == self.active_namespace && !a.authenticated && a.user_id.is_some()
+        })
     }
 
     /// Processes a synchronous terminal [`KeyEvent`], updating UI state and optionally
@@ -131,6 +137,7 @@ impl TuiApp {
             }
             KeyCode::Esc => {
                 self.stop_media_scan();
+                self.auth.pending_sign_in = None;
                 if !self.active_filter().is_empty() {
                     self.active_filter_mut().clear();
                     self.clamp_active_selection();
@@ -273,11 +280,15 @@ impl TuiApp {
             return false;
         }
         if let Some(modal) = self.auth.modal.as_mut() {
+            let is_new_namespace = matches!(modal, AuthModal::NewNamespace { .. });
             let Some(field) = modal.field_mut() else {
                 return false;
             };
             field.push_str(&clean);
             modal.invalidate_tdata_inspection();
+            if is_new_namespace {
+                self.clear_error_status();
+            }
             return true;
         }
         if self.show_help || self.show_update {

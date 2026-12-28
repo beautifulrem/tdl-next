@@ -283,3 +283,96 @@ async fn bound_session_cannot_use_another_namespaces_upload_receipt() {
     );
     engine.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn profile_recovery_is_local_and_rechecks_credentials_at_purge() {
+    struct LocalOnly;
+
+    #[tdl_protocol::async_trait]
+    impl tdl_testkit::InMemHooks for LocalOnly {
+        async fn on_log_out(&self) -> Option<Result<(), tdl_protocol::ProtocolError>> {
+            panic!("clearing a local profile must never revoke a Telegram session");
+        }
+    }
+
+    for restored in [false, true] {
+        let tmp = tempdir().expect("tempdir");
+        let backend = InMemBackend::with_hooks(1, Arc::new(LocalOnly));
+        let engine = open_in_mem_engine_with(tmp.path(), AppConfig::default(), backend).await;
+        let ns = Namespace::default();
+        let store = engine.storage();
+        let mut profile = tdl_storage::NamespaceRecord::new(ns.clone(), "builtin", None, 2, 1);
+        profile.user_id = Some(42);
+        store
+            .upsert_namespace_profile(profile)
+            .await
+            .expect("profile");
+        let revision = store.session_revision(&ns).await.expect("revision");
+
+        {
+            use crate::transfer_lock::{
+                ExclusiveTransferLock, account_lock_path, try_exclusive_transfer_lock,
+            };
+            let lock = account_lock_path(store, engine.config(), &ns);
+            let ExclusiveTransferLock::Acquired(Some(_guard)) = try_exclusive_transfer_lock(lock)
+                .await
+                .expect("account lock")
+            else {
+                panic!("expected a disk-backed account lock");
+            };
+            assert!(
+                engine
+                    .try_clear_empty_profile_if_current(&revision)
+                    .await
+                    .expect("lock contention")
+                    .is_none()
+            );
+            assert!(store.get_namespace(&ns).await.expect("profile").is_some());
+        }
+        let token = engine
+            .secrets()
+            .load_or_create_serve_token(&ns)
+            .expect("serve token");
+        if restored {
+            // The store becomes readable after confirmation, with no SQLite change.
+            engine
+                .secrets()
+                .store_account(&tdl_storage::AccountCredentials {
+                    namespace: ns.clone(),
+                    user_id: Some(42),
+                    app_id: 1,
+                    app_hash: zeroize::Zeroizing::new("hash".into()),
+                    app_kind: "builtin".into(),
+                    dc_auth_keys: [(2, zeroize::Zeroizing::new([7u8; 256]))].into(),
+                    proxy_password: None,
+                })
+                .expect("restore credentials");
+        }
+        let outcome = engine.try_clear_empty_profile_if_current(&revision).await;
+        if restored {
+            outcome.expect_err("preserve restored account");
+            assert!(store.get_namespace(&ns).await.expect("profile").is_some());
+            assert_eq!(
+                engine
+                    .secrets()
+                    .load_account(&ns)
+                    .expect("credentials")
+                    .user_id,
+                Some(42)
+            );
+        } else {
+            let summary = outcome.expect("clear local profile").expect("unlocked");
+            assert!(!summary.remote_logged_out);
+            assert!(summary.local_purged);
+            assert!(store.get_namespace(&ns).await.expect("profile").is_none());
+        }
+        assert_eq!(
+            engine
+                .secrets()
+                .load_serve_token(&ns)
+                .expect("preserve serve token"),
+            token
+        );
+        engine.shutdown().await.expect("shutdown");
+    }
+}

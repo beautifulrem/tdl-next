@@ -473,3 +473,66 @@ async fn switch_namespace_clears_stale_dialogs_and_rebinds_worker_engine() {
     cancel.cancel();
     worker.join_handle.await.expect("worker exit");
 }
+
+#[tokio::test]
+async fn completed_logout_is_reported_even_when_the_replacement_backend_cannot_open() {
+    let cluster = MockTelegramCluster::start().await;
+    let (_tmp, engine, backend, storage) = setup_test_engine_with_backend(Some(&cluster)).await;
+    let ns = Namespace::default();
+    save_account(
+        &storage,
+        engine.secrets(),
+        &ns,
+        &cluster,
+        9001,
+        1_700_000_000,
+    )
+    .await;
+    // The running engine is valid. This invalid profile is used only on reopen.
+    let config = TuiConfig {
+        app_profile: Some(tdl_core::AppProfile::Custom {
+            api_id: 0,
+            api_hash: String::new(),
+        }),
+        ..TuiConfig::default()
+    };
+    let cancel = CancelToken::new();
+    let mut worker = spawn_worker_with_backend(
+        engine,
+        Some(backend),
+        None,
+        storage.clone(),
+        config,
+        cancel.clone(),
+    );
+    worker
+        .cmd_tx
+        .send(UiCommand::Logout(None))
+        .await
+        .expect("logout");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut completed = false;
+        loop {
+            match worker.update_rx.recv().await.expect("worker") {
+                WorkerUpdate::LoggedOut(summary) => {
+                    assert!(!completed, "duplicate logout summary");
+                    assert_eq!(summary.namespace, ns);
+                    assert!(summary.remote_logged_out && summary.local_purged);
+                    completed = true;
+                }
+                WorkerUpdate::SessionReopenRequired { namespace, message } => {
+                    assert_eq!(namespace, ns);
+                    assert!(completed, "expected a typed logout result before {message}");
+                    break;
+                }
+                WorkerUpdate::LogoutFailed { message, .. } => panic!("{message}"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("reopen error");
+    assert!(storage.get_namespace(&ns).await.expect("profile").is_none());
+    cancel.cancel();
+    worker.join_handle.await.expect("worker exit");
+}

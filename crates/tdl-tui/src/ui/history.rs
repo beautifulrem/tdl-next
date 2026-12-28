@@ -40,6 +40,17 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) -> (Option<R
     };
     let theme = &app.theme;
     if entries.is_empty() {
+        if !app.filter_query.trim().is_empty() {
+            kit::filtered_empty_state(
+                frame,
+                inner,
+                &app.fx,
+                theme,
+                "No matching history.",
+                ("Esc", "clear filter"),
+            );
+            return (Some(inner), 0);
+        }
         let hint = Line::styled(
             "Completed, failed and canceled transfers land here.",
             theme.muted,
