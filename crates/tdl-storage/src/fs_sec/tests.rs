@@ -201,3 +201,41 @@ fn verify_strict_db_files_rejects_permissive_or_symlink_sidecars() {
         Err(StorageError::UnsafePath(_))
     ));
 }
+
+#[cfg(unix)]
+#[test]
+fn open_strict_existing_file_accepts_0600_and_rejects_symlinks_and_permissive_modes() {
+    use std::io::Read as _;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let secret = tmp.path().join("secret.bin");
+    std::fs::write(&secret, b"top-secret").expect("write secret");
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).expect("chmod 600");
+
+    let mut file = open_strict_existing_file(&secret).expect("open 0600 file");
+    let mut content = Vec::new();
+    file.read_to_end(&mut content).expect("read secret");
+    assert_eq!(content, b"top-secret");
+
+    let link = tmp.path().join("secret.link");
+    symlink(&secret, &link).expect("create symlink");
+    assert!(matches!(
+        open_strict_existing_file(&link),
+        Err(StorageError::UnsafePath(_))
+    ));
+
+    let permissive = tmp.path().join("permissive.bin");
+    std::fs::write(&permissive, b"exposed").expect("write permissive");
+    std::fs::set_permissions(&permissive, std::fs::Permissions::from_mode(0o644))
+        .expect("chmod 644");
+    match open_strict_existing_file(&permissive) {
+        Err(StorageError::InsecurePermissions { path, detail }) => {
+            assert_eq!(path, permissive.display().to_string());
+            assert_eq!(
+                detail,
+                "mode 0644 exposes group/world access (expected 0600)"
+            );
+        }
+        other => panic!("expected InsecurePermissions, got {other:?}"),
+    }
+}
