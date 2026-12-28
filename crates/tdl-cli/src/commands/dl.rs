@@ -73,23 +73,23 @@ pub(super) struct DlSummaryJson {
 const SERVE_HUMAN_ITEM_LIMIT: usize = 20;
 
 #[cfg(feature = "serve")]
-#[derive(Debug, Serialize)]
-struct ServeReadyItemJson {
+#[derive(Serialize)]
+struct ServeReadyItemJson<'a> {
     dialog_id: i64,
     message_id: i32,
     url: String,
-    file_name: String,
-    mime_type: String,
+    file_name: &'a str,
+    mime_type: &'a str,
     total_size: u64,
 }
 
 #[cfg(feature = "serve")]
-#[derive(Debug, Serialize)]
-struct ServeReadyJson {
-    url: String,
-    token: String,
+#[derive(Serialize)]
+struct ServeReadyJson<'a> {
+    url: &'a str,
+    token: &'a str,
     allowlist_count: usize,
-    items: Vec<ServeReadyItemJson>,
+    items: Vec<ServeReadyItemJson<'a>>,
 }
 
 #[cfg(feature = "serve")]
@@ -99,25 +99,25 @@ fn serve_stream_url(base_url: &str, dialog_id: i64, message_id: i32) -> String {
 }
 
 #[cfg(feature = "serve")]
-fn build_serve_ready_json(
-    base_url: &str,
-    token: &str,
-    entries: &[ServeMediaEntry],
-) -> ServeReadyJson {
+fn build_serve_ready_json<'a>(
+    base_url: &'a str,
+    token: &'a str,
+    entries: &'a [ServeMediaEntry],
+) -> ServeReadyJson<'a> {
     let items = entries
         .iter()
         .map(|entry| ServeReadyItemJson {
             dialog_id: entry.dialog_id,
             message_id: entry.message_id,
             url: serve_stream_url(base_url, entry.dialog_id, entry.message_id),
-            file_name: entry.file_name.clone(),
-            mime_type: entry.mime_type.clone(),
+            file_name: &entry.file_name,
+            mime_type: &entry.mime_type,
             total_size: entry.total_size,
         })
         .collect();
     ServeReadyJson {
-        url: base_url.to_string(),
-        token: token.to_string(),
+        url: base_url,
+        token,
         allowlist_count: entries.len(),
         items,
     }
@@ -137,9 +137,12 @@ fn render_serve_ready_to<W: Write>(
     if output.json || output.jsonl {
         // One compact line in both modes, so scripts can read it before serving ends.
         let ready = build_serve_ready_json(base_url, token, &sorted);
-        let line = serde_json::to_string(&ready)
-            .map_err(|e| CliError::General(format!("failed to serialize serve JSON: {e}")))?;
-        write_line(stdout, &line)?;
+        let compact = OutputConfig {
+            json: false,
+            jsonl: true,
+            ..output
+        };
+        write_json_to(stdout, &compact, &ready)?;
     } else {
         let base = base_url.trim_end_matches('/');
         write_line(stdout, &format!("Serving on {base_url}"))?;
@@ -525,13 +528,27 @@ async fn serve_until_cancelled(
         if cancel.is_cancelled() {
             return Err(cancel_error(local_sig));
         }
-        render_serve_ready_to(
-            &handle.base_url(),
-            handle.token().as_str(),
-            handle.allowlist(),
-            output,
-            &mut io::stdout().lock(),
-        )?;
+        // A large ready line can fill an unread pipe. Keep polling cancellation
+        // so shutdown can finish the takeout lease before the signal watchdog exits.
+        let base_url = handle.base_url();
+        let token = handle.token().clone();
+        let allowlist = handle.allowlist().clone();
+        let ready = tokio::task::spawn_blocking(move || {
+            render_serve_ready_to(
+                &base_url,
+                token.as_str(),
+                &allowlist,
+                output,
+                &mut io::stdout().lock(),
+            )
+        });
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(cancel_error(local_sig)),
+            result = ready => result.map_err(|err| {
+                CliError::General(format!("serve output task failed: {err}"))
+            })??,
+        }
         cancel.cancelled().await;
         Ok(CliExit::Ok)
     }
