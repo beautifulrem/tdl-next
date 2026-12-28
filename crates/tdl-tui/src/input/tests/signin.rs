@@ -707,7 +707,7 @@ async fn credential_less_profile_recovery_chains_logout_into_sign_in() {
 
         let cmd = app.handle_key(key(KeyCode::Char('y')));
         assert!(
-            matches!(cmd, Some(UiCommand::LogoutSession { namespace, revision }) if namespace == app.active_namespace && app.accounts.revisions.get(&namespace) == Some(&revision))
+            matches!(cmd, Some(UiCommand::ClearProfile { namespace, revision }) if namespace == app.active_namespace && app.accounts.revisions.get(&namespace) == Some(&revision))
         );
         assert!(app.auth.modal.is_none());
         assert!(app.auth.pending_sign_in.is_some());

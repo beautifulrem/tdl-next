@@ -215,42 +215,37 @@ impl TuiApp {
         }
         // Recovery removes local data. Require the exact, still-unavailable
         // profile the user saw, and never turn a store error into a logout.
-        if next_sign_in.is_some()
-            && (namespace != self.active_namespace
-                || revision.is_none()
-                || self.accounts.revisions.get(&namespace) != revision.as_ref()
-                || self.accounts.error.is_some()
-                || !self.active_account_has_profile_without_credentials())
-        {
-            self.set_status(
-                true,
-                "Could not verify this profile. Refresh and confirm again.",
-            );
-            return Some(UiCommand::RefreshAll);
-        }
-        let cmd = match revision {
-            Some(revision) => Some(UiCommand::LogoutSession {
-                namespace: namespace.clone(),
-                revision,
-            }),
-            None if namespace == self.active_namespace => {
-                Some(UiCommand::Logout(Some(namespace.clone())))
-            }
-            None => Some(UiCommand::RefreshAll),
-        };
-        if let Some(intent) = next_sign_in
-            && matches!(
-                cmd,
-                Some(UiCommand::Logout(_) | UiCommand::LogoutSession { .. })
-            )
-        {
+        if let Some(intent) = next_sign_in {
+            let Some(revision) = revision.filter(|r| {
+                namespace == self.active_namespace
+                    && self.accounts.revisions.get(&namespace) == Some(r)
+                    && self.accounts.error.is_none()
+                    && self.active_account_has_profile_without_credentials()
+            }) else {
+                self.set_status(
+                    true,
+                    "Could not verify this profile. Refresh and confirm again.",
+                );
+                return Some(UiCommand::RefreshAll);
+            };
             self.auth.pending_sign_in = Some(PendingSignIn {
-                namespace,
+                namespace: namespace.clone(),
                 intent,
                 wait_for: PendingSignInWait::LogoutCompleted,
             });
+            return Some(UiCommand::ClearProfile {
+                namespace,
+                revision,
+            });
         }
-        cmd
+        match revision {
+            Some(revision) => Some(UiCommand::LogoutSession {
+                namespace,
+                revision,
+            }),
+            None if namespace == self.active_namespace => Some(UiCommand::Logout(Some(namespace))),
+            None => Some(UiCommand::RefreshAll),
+        }
     }
 
     pub(super) fn account_shortcut(&mut self, code: KeyCode) -> Option<UiCommand> {

@@ -385,6 +385,12 @@ impl Worker {
                     .import_tdata(req_id, path, passcode, account_index, inspection)
                     .await;
             }
+            UiCommand::ClearProfile {
+                namespace,
+                revision,
+            } => {
+                return self.clear_profile(namespace, revision).await;
+            }
             UiCommand::Logout(ns) => return self.logout(ns, None).await,
             UiCommand::LogoutSession {
                 namespace,

@@ -95,7 +95,7 @@ If a transfer is running in another `tdln` process, control it there.
 
 ## Manage accounts
 
-Press `6` to see your accounts. You can use `c`, `Q`, or `i` from any view. If you are signed in, enter a new namespace to add another account. If the active profile has no saved credentials, the TUI asks before deleting its local data and starting sign-in. Press `Esc` to cancel or `y` to confirm deletion.
+Press `6` to see your accounts. You can use `c`, `Q`, or `i` from any view. If you are signed in, enter a new namespace to add another account. If the active profile has no saved credentials, the TUI asks before deleting its local data and starting sign-in. Press `Esc` to cancel or `y` to confirm deletion. This only clears local data. Recovery stops if credentials reappear or the store cannot verify that they are missing.
 
 | Key | Action |
 |---|---|

@@ -180,7 +180,9 @@ impl TuiApp {
                     return;
                 }
             }
-            UiCommand::Logout(_) | UiCommand::LogoutSession { .. } => {
+            UiCommand::Logout(_)
+            | UiCommand::LogoutSession { .. }
+            | UiCommand::ClearProfile { .. } => {
                 self.auth.pending_sign_in = None;
             }
             UiCommand::LoadDialogs => self.chats.dialogs_loading = false,
@@ -379,18 +381,16 @@ impl TuiApp {
     }
 
     fn logged_out(&mut self, summary: &tdl_engine::LogoutSummary) {
-        let pending = self.auth.pending_sign_in.take_if(|p| {
-            p.wait_for == PendingSignInWait::LogoutCompleted
-                && p.namespace == summary.namespace
-                && summary.namespace == self.active_namespace
-        });
         if summary.namespace == self.active_namespace {
+            let pending = self.auth.pending_sign_in.take_if(|p| {
+                p.wait_for == PendingSignInWait::LogoutCompleted && p.namespace == summary.namespace
+            });
             self.transfers.live_snapshots.clear();
             self.clear_active_account_data(false);
-        }
-        if let Some(pending) = pending {
-            self.open_deferred_sign_in(pending.intent);
-            return;
+            if let Some(pending) = pending {
+                self.open_deferred_sign_in(pending.intent);
+                return;
+            }
         }
         self.set_status(
             false,

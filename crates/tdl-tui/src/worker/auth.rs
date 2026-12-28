@@ -200,6 +200,29 @@ impl Worker {
         ControlFlow::Continue(())
     }
 
+    pub(super) async fn clear_profile(
+        &mut self,
+        namespace: Namespace,
+        revision: tdl_storage::SessionRevision,
+    ) -> ControlFlow<()> {
+        if namespace != self.ctx.ns {
+            self.ctx
+                .send(WorkerUpdate::LogoutFailed {
+                    namespace,
+                    message: "Active namespace changed. Refresh and confirm again.".into(),
+                })
+                .await;
+            return ControlFlow::Continue(());
+        }
+        self.quiesce().await;
+        let result = tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => return ControlFlow::Break(()),
+            result = self.ctx.engine.clear_empty_profile_if_current(&revision) => result,
+        };
+        self.finish_logout(true, result).await
+    }
+
     pub(super) async fn logout(
         &mut self,
         ns: Option<Namespace>,
@@ -240,6 +263,14 @@ impl Worker {
         let Some(logout_res) = logout_res else {
             return ControlFlow::Break(());
         };
+        self.finish_logout(target_is_active, logout_res).await
+    }
+
+    async fn finish_logout(
+        &mut self,
+        target_is_active: bool,
+        logout_res: Result<tdl_engine::LogoutSummary, tdl_engine::EngineError>,
+    ) -> ControlFlow<()> {
         match logout_res {
             Ok(summary) => {
                 let reconnect_err = if target_is_active {

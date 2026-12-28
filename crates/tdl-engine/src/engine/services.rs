@@ -8,7 +8,7 @@ use tdl_storage::RecoverReport;
 use super::EngineHandle;
 use crate::CancelToken;
 use crate::error::EngineError;
-use crate::services::account::{AccountSummary, LogoutSummary};
+use crate::services::account::{AccountSummary, LogoutSummary, Removal};
 use crate::services::auth::{
     AuthSessionInfo, LoginStepOutcome, QrStepOutcome, TdataImportOptions, TdataImportOutcome,
     TdataInspection, TwoFactorChallenge,
@@ -410,7 +410,7 @@ impl EngineHandle {
         namespace: Option<&Namespace>,
     ) -> Result<LogoutSummary, EngineError> {
         self.ensure_running()?;
-        crate::services::account::logout(self, namespace, None).await
+        crate::services::account::logout(self, namespace, Removal::Logout(None)).await
     }
 
     /// Log out only the session the user confirmed, checking its revision
@@ -421,7 +421,17 @@ impl EngineHandle {
         expected: &tdl_storage::SessionRevision,
     ) -> Result<LogoutSummary, EngineError> {
         self.ensure_running()?;
-        crate::services::account::logout(self, namespace, Some(expected)).await
+        crate::services::account::logout(self, namespace, Removal::Logout(Some(expected))).await
+    }
+
+    /// Clear only the confirmed local profile of the active namespace. Recovery
+    /// stops if credentials are present or their absence cannot be verified.
+    pub async fn clear_empty_profile_if_current(
+        &self,
+        expected: &tdl_storage::SessionRevision,
+    ) -> Result<LogoutSummary, EngineError> {
+        self.ensure_running()?;
+        crate::services::account::logout(self, None, Removal::EmptyProfile(expected)).await
     }
 
     /// Exports all namespaces into a native `.backup.tdln` or encrypted `.backup.tdln.enc` archive.

@@ -137,6 +137,11 @@ pub(crate) async fn backfill_profile(engine: &EngineHandle) -> Result<(), Engine
     Ok(())
 }
 
+pub(crate) enum Removal<'a> {
+    Logout(Option<&'a tdl_storage::SessionRevision>),
+    EmptyProfile(&'a tdl_storage::SessionRevision),
+}
+
 /// Logs out `namespace` (defaulting to `engine.config().app.namespace`):
 /// calls `backend.log_out()` under a bounded `<= 5s` timeout when `target_ns` matches the
 /// active engine namespace, emits `EngineEvent::LogNotice` on remote failure/timeout rather than
@@ -144,7 +149,7 @@ pub(crate) async fn backfill_profile(engine: &EngineHandle) -> Result<(), Engine
 pub(crate) async fn logout(
     engine: &EngineHandle,
     namespace: Option<&Namespace>,
-    expected: Option<&tdl_storage::SessionRevision>,
+    removal: Removal<'_>,
 ) -> Result<LogoutSummary, EngineError> {
     let target_ns = namespace
         .cloned()
@@ -157,10 +162,32 @@ pub(crate) async fn logout(
         )));
     };
     let revision = engine.checked_revision(&target_ns).await?;
+    let expected = match removal {
+        Removal::Logout(expected) => expected,
+        Removal::EmptyProfile(expected) => Some(expected),
+    };
     if expected.is_some_and(|observed| observed != &revision) {
         return Err(EngineError::InvalidInput(format!(
             "session for namespace '{target_ns}' changed. Refresh the account list and confirm again"
         )));
+    }
+    if matches!(removal, Removal::EmptyProfile(_)) {
+        // Recovery confirmed only local cleanup. Never send auth.logOut here.
+        let engine = engine.clone();
+        tokio::spawn(async move {
+            let _guard = guard;
+            engine
+                .storage()
+                .purge_empty_profile(engine.secrets(), revision)
+                .await
+        })
+        .await
+        .map_err(|err| EngineError::Io(format!("profile cleanup task failed: {err}")))??;
+        return Ok(LogoutSummary {
+            namespace: target_ns,
+            remote_logged_out: false,
+            local_purged: true,
+        });
     }
     let in_sqlite = engine.storage().get_namespace(&target_ns).await?.is_some();
     let secrets = engine.secrets().clone();

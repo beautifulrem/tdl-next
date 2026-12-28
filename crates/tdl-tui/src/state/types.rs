@@ -357,6 +357,11 @@ pub enum UiCommand {
         namespace: Namespace,
         revision: SessionRevision,
     },
+    /// Local cleanup only. Never revoke a Telegram session during recovery.
+    ClearProfile {
+        namespace: Namespace,
+        revision: SessionRevision,
+    },
     /// Replaces this binary with release `version`.
     InstallUpdate {
         version: String,
