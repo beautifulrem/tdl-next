@@ -426,7 +426,13 @@ fn late_running_progress_after_completed_preserves_completed_and_full_progress()
 #[test]
 fn a_committed_restart_or_a_fresh_resync_can_reuse_a_terminal_id() {
     for terminal in [TransferState::Completed, TransferState::Canceled] {
-        for resync in [false, true] {
+        for previous in [
+            None,
+            Some(TransferState::Queued),
+            Some(TransferState::Paused),
+            Some(TransferState::Failed),
+        ] {
+            let resync = previous.is_none();
             let mut state = InlineProgressState::default();
             let id = TransferId::new();
             let mut snap = TaskProgressSnapshot::queued(
@@ -457,7 +463,7 @@ fn a_committed_restart_or_a_fresh_resync_can_reuse_a_terminal_id() {
                 state.apply_event(
                     EngineEvent::TaskStateChanged {
                         task_id: id,
-                        from: Some(TransferState::Queued),
+                        from: previous,
                         to: TransferState::Running,
                         reason: None,
                         at_ms: 200,

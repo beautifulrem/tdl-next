@@ -205,14 +205,14 @@ impl Drop for ActiveTaskGuard<'_> {
             let transfer_lock = self.transfer_lock.take();
             runtime.spawn(async move {
                 let phase = if let Some(claim) = pending {
-                    if claim.receipt.await.is_err() {
+                    if claim.await.is_err() {
                         // We did not claim this row. An active row can belong to another process.
                         drop(paths);
                         drop(transfer_lock);
                         drop(guard);
                         return;
                     }
-                    ClaimPhase::Unannounced(claim.previous_state)
+                    ClaimPhase::Unannounced
                 } else {
                     ClaimPhase::Active
                 };
@@ -581,7 +581,6 @@ impl EngineHandle {
         pause_on_cancel: bool,
         held_keys: &[DestCollisionKey],
     ) -> Result<ClaimPhase, EngineError> {
-        let mut unannounced = None;
         let from = match phase {
             ClaimPhase::Settled(TransferState::Canceled) => {
                 if let Some(task) = self.inner.storage.get_task(task_id).await? {
@@ -594,18 +593,14 @@ impl EngineHandle {
             {
                 state
             }
-            ClaimPhase::Active | ClaimPhase::Unannounced(_) if forced || is_canceled_err => {
+            ClaimPhase::Active | ClaimPhase::Unannounced if forced || is_canceled_err => {
                 let Some(task) = self.inner.storage.get_task(task_id).await? else {
                     return Ok(phase);
                 };
                 if !task.state.is_active() {
                     return Ok(phase);
                 }
-                let from = task.state;
-                if let ClaimPhase::Unannounced(previous) = phase {
-                    unannounced = Some((task, previous));
-                }
-                from
+                task.state
             }
             _ => return Ok(phase),
         };
@@ -618,7 +613,7 @@ impl EngineHandle {
                 from,
                 target,
                 Some(reason.into()),
-                unannounced,
+                phase == ClaimPhase::Unannounced,
             )
             .await?;
         let TaskStateUpdateOutcome::Updated(updated) = outcome else {

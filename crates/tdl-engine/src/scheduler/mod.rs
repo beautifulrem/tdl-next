@@ -332,51 +332,62 @@ impl TransferKernel {
         to: TransferState,
         reason: Option<String>,
     ) -> Result<TaskStateUpdateOutcome, EngineError> {
-        self.persist_transition_with_claim_if(task_id, expected_from, to, reason, None)
+        self.persist_transition_with_claim_if(task_id, expected_from, to, reason, false)
             .await
     }
 
-    /// A dropped claim reply can leave a committed but unannounced attempt.
-    /// Publish that attempt and its stop only when the stop itself committed.
+    /// Retain ownership while retiring an interrupted claim. Subscribers
+    /// must only see its settled state if no runner consumed the claim.
     pub(crate) async fn persist_transition_with_claim_if(
         &self,
         task_id: TransferId,
         expected_from: TransferState,
         to: TransferState,
         reason: Option<String>,
-        unannounced: Option<(TransferTask, TransferState)>,
+        unannounced: bool,
     ) -> Result<TaskStateUpdateOutcome, EngineError> {
-        let last_error = last_error_for_transition(to, &reason);
         let bus = self.pool.bus();
-        let now_ms = bus.transition_time(task_id, tdl_core::now_unix_ms());
-        let outcome = self
-            .storage
-            .update_task_state_if(
+        let write = || {
+            self.storage.update_task_state_if(
                 task_id,
                 expected_from,
                 intermediate_states(expected_from, to),
                 to,
-                last_error,
+                last_error_for_transition(to, &reason),
                 None,
-                now_ms,
+                bus.transition_time(task_id, tdl_core::now_unix_ms()),
             )
-            .await?;
+        };
+        let outcome = match write().await {
+            Err(err) if unannounced => {
+                // No worker can retry this stop. Keep the task and path guards
+                // through one bounded retry of the same conditional transition.
+                bus.warn(format!(
+                    "Could not stop interrupted claim {task_id}: {err}. Retrying once."
+                ));
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                write().await?
+            }
+            result => result?,
+        };
         if let TaskStateUpdateOutcome::Updated(updated) = &outcome {
-            if let Some((task, previous)) = unannounced {
-                bus.begin_attempt(
-                    &task,
-                    previous,
-                    task.bitmap.total_size(),
-                    task.destination.clone(),
+            if unannounced {
+                bus.publish_attempt(
+                    updated,
+                    None,
+                    updated.bitmap.total_size(),
+                    updated.destination.clone(),
+                    reason,
+                );
+            } else {
+                bus.emit_committed_transition(
+                    task_id,
+                    expected_from,
+                    to,
+                    reason,
+                    updated.updated_at_ms,
                 );
             }
-            bus.emit_committed_transition(
-                task_id,
-                expected_from,
-                to,
-                reason,
-                updated.updated_at_ms,
-            );
         }
         Ok(outcome)
     }
@@ -395,13 +406,7 @@ impl TransferKernel {
         let id = spec.task.id;
         let kind = spec.task.kind;
         let namespace = spec.task.namespace.clone();
-        // The precondition pins the prior state of a successful resume. New
-        // and restarted transfers both claim from Queued.
-        let previous_state = match spec.precondition {
-            TaskClaimPrecondition::Matches { state, .. } => state,
-            TaskClaimPrecondition::Any | TaskClaimPrecondition::Absent => TransferState::Queued,
-        };
-        let receipt = claim_tracker.begin_claim(previous_state);
+        let receipt = claim_tracker.begin_claim();
         let outcome = self
             .storage
             .claim_task_running_with_receipt(spec, Some(receipt))
@@ -412,11 +417,12 @@ impl TransferKernel {
             TaskClaimOutcome::Claimed { prev_state, task } => {
                 let task = *task;
                 claim_tracker.mark_active();
-                self.pool.bus().begin_attempt(
+                self.pool.bus().publish_attempt(
                     &task,
-                    prev_state,
+                    Some(prev_state),
                     total_bytes.unwrap_or(0),
                     destination,
+                    None,
                 );
                 Ok(Some(task))
             }

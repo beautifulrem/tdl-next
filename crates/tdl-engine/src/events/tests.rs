@@ -65,7 +65,7 @@ fn resumed_claim_announces_verified_bytes_before_the_first_worker_update() {
     task.bitmap.mark_range_done(0, 4096);
     for previous in [TransferState::Paused, TransferState::Failed] {
         let mut rx = bus.subscribe();
-        bus.begin_attempt(&task, previous, 8192, None);
+        bus.publish_attempt(&task, Some(previous), 8192, None, None);
         bus.emit(EngineEvent::TaskStateChanged {
             task_id: task.id,
             from: Some(TransferState::Running),
@@ -444,7 +444,7 @@ fn committed_restart_after_clock_rollback_keeps_the_event_timeline() {
     bus.emit_progress(final_sample, true);
     assert_eq!(bus.task_snapshots()[0].updated_at_ms, commit_ms);
     let mut rx = bus.subscribe();
-    bus.begin_attempt(&task, Queued, 1000, None);
+    bus.publish_attempt(&task, Some(Queued), 1000, None, None);
     assert!(matches!(rx.try_recv(), Ok(EngineEvent::TaskAdded { .. })));
     let started = bus.task_snapshots()[0].updated_at_ms;
     assert!(started > 500, "a resync must distinguish this attempt");
@@ -481,4 +481,24 @@ fn committed_payload_reset_survives_clock_rollback_without_promoting_late_sample
     next.total_bytes = 900;
     bus.emit_progress(next, false);
     assert_eq!(bus.task_snapshots()[0].bytes_done, 50);
+}
+
+#[test]
+fn a_canceled_workers_late_sample_cannot_advance_a_successor() {
+    let bus = EngineEventBus::new(16, Duration::ZERO);
+    let mut task = TransferTask::new(Namespace::default(), TransferKind::Upload, 1000, 600);
+    task.state = TransferState::Running;
+    let old = crate::CancelToken::new();
+    let mut late = sample_progress(task.id, 500);
+    late.kind = TransferKind::Upload;
+    old.cancel();
+    bus.publish_attempt(&task, Some(TransferState::Queued), 1000, None, None);
+    let mut rx = bus.subscribe();
+    bus.emit_worker_progress(late.clone(), &old);
+    assert!(rx.try_recv().is_err());
+    assert_eq!(bus.task_snapshots()[0].bytes_done, 0);
+    bus.emit_worker_progress(late, &crate::CancelToken::new());
+    assert!(
+        matches!(rx.try_recv(), Ok(EngineEvent::TransferProgress(s)) if s.bytes_done == 500 && s.updated_at_ms == 600)
+    );
 }

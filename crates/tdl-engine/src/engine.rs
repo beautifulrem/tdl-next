@@ -47,15 +47,9 @@ const CLAIM_SETTLED_COMPLETED: u8 = 5;
 pub(crate) enum ClaimPhase {
     Unclaimed,
     /// The writer acknowledged a claim after its caller stopped polling.
-    Unannounced(TransferState),
+    Unannounced,
     Active,
     Settled(TransferState),
-}
-
-#[derive(Debug)]
-pub(crate) struct PendingClaim {
-    receipt: oneshot::Receiver<()>,
-    previous_state: TransferState,
 }
 
 /// Tracks whether a tracked transfer execution claimed its SQLite row and whether it already
@@ -63,20 +57,17 @@ pub(crate) struct PendingClaim {
 #[derive(Debug, Default)]
 pub(crate) struct ClaimTracker {
     phase: AtomicU8,
-    pending: StdMutex<Option<PendingClaim>>,
+    pending: StdMutex<Option<oneshot::Receiver<()>>>,
 }
 
 impl ClaimTracker {
-    pub(crate) fn begin_claim(&self, previous_state: TransferState) -> oneshot::Sender<()> {
-        let (tx, receipt) = oneshot::channel();
-        *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(PendingClaim {
-            receipt,
-            previous_state,
-        });
+    pub(crate) fn begin_claim(&self) -> oneshot::Sender<()> {
+        let (tx, rx) = oneshot::channel();
+        *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx);
         tx
     }
 
-    pub(crate) fn take_pending(&self) -> Option<PendingClaim> {
+    pub(crate) fn take_pending(&self) -> Option<oneshot::Receiver<()>> {
         self.pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())

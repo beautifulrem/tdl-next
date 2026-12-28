@@ -31,13 +31,14 @@ pub enum TransferUpdateKind {
 }
 
 impl TransferUpdateKind {
-    /// A fresh claim starts from Queued, including an explicit `--restart`.
-    /// A duplicate TaskAdded alone does not establish a new attempt.
+    /// Only a committed claim can move an inactive task straight to Running.
+    /// A stopped claim with no prior announcement is a restored snapshot.
     pub fn transition(from: Option<TransferState>, to: TransferState) -> Self {
-        if from == Some(TransferState::Queued) && to == TransferState::Running {
-            Self::Claim
-        } else {
-            Self::StateChange
+        use TransferState::{Canceled, Failed, Paused, Queued, Running};
+        match (from, to) {
+            (Some(Queued | Paused | Failed), Running) => Self::Claim,
+            (None, Paused | Canceled) => Self::Snapshot,
+            _ => Self::StateChange,
         }
     }
 }
@@ -156,7 +157,7 @@ impl TaskProgressSnapshot {
     /// Apply an accepted transition. Until the first sample of a restart
     /// arrives, do not show the previous attempt's completed counters.
     pub fn apply_state_change(&mut self, to: TransferState, at_ms: i64) {
-        if self.state.is_terminal() && to == TransferState::Running {
+        if self.state.is_terminal() && to != self.state {
             self.bytes_done = 0;
             self.chunks_done = 0;
         }
@@ -244,6 +245,7 @@ pub enum EngineEvent {
     },
     TaskStateChanged {
         task_id: TransferId,
+        /// `None` for a recovered attempt whose claim was never announced.
         from: Option<TransferState>,
         to: TransferState,
         reason: Option<String>,
@@ -314,12 +316,13 @@ impl EngineEventBus {
 
     /// A committed claim starts a new attempt, even for an ID already cached.
     /// An ordinary duplicate TaskAdded notification carries no such guarantee.
-    pub(crate) fn begin_attempt(
+    pub(crate) fn publish_attempt(
         &self,
         task: &TransferTask,
-        previous_state: TransferState,
+        previous_state: Option<TransferState>,
         total_bytes: u64,
         destination: Option<PathBuf>,
+        reason: Option<String>,
     ) {
         let mut snapshot = TaskProgressSnapshot::queued(
             task.id,
@@ -328,8 +331,9 @@ impl EngineEventBus {
             total_bytes,
             task.updated_at_ms,
         );
-        snapshot.state = TransferState::Running;
+        snapshot.state = task.state;
         snapshot.bytes_done = task.bitmap.completed_bytes();
+        snapshot.normalize_for_state();
         let mut cache = self.lock_tasks();
         if let Some(prior) = cache.entries.get(&task.id) {
             // A full resync must be able to distinguish the successor even
@@ -348,7 +352,9 @@ impl EngineEventBus {
                 pending: false,
             },
         );
-        if previous.is_some() {
+        if is_idle_task_state(task.state) {
+            cache.record_idle(task.id);
+        } else if previous.is_some() {
             cache.clear_idle(task.id);
         }
         let _ = self.tx.send(EngineEvent::TaskAdded {
@@ -360,15 +366,15 @@ impl EngineEventBus {
         });
         let _ = self.tx.send(EngineEvent::TaskStateChanged {
             task_id: task.id,
-            from: Some(previous_state),
-            to: TransferState::Running,
-            reason: None,
+            from: previous_state,
+            to: task.state,
+            reason,
             at_ms: snapshot.updated_at_ms,
         });
         // A fresh subscriber has only seen TaskAdded's zero counters. Publish
         // verified bytes before opening the writer, even if the previous
         // attempt had the same counts. A new attempt also clears stale rates.
-        if snapshot.bytes_done > 0 || previous.is_some() {
+        if snapshot.bytes_done > 0 || previous.is_some() || previous_state.is_none() {
             let _ = self.tx.send(EngineEvent::TransferProgress(snapshot));
         }
         drop(cache);
@@ -497,20 +503,40 @@ impl EngineEventBus {
     /// Records a progress snapshot in the state cache and broadcasts it if the coalescing
     /// interval has elapsed (or `force` is true, e.g., on completion).
     pub(crate) fn emit_progress(&self, snapshot: TaskProgressSnapshot, force: bool) {
-        self.publish_progress(snapshot, force, false);
+        self.publish_progress(snapshot, force, false, None);
     }
 
     /// Only a committed payload replacement may lower byte counts on a regressed clock.
     pub(crate) fn emit_payload_reset(&self, snapshot: TaskProgressSnapshot) {
-        self.publish_progress(snapshot, true, true);
+        self.publish_progress(snapshot, true, true, None);
     }
 
-    fn publish_progress(&self, mut snapshot: TaskProgressSnapshot, force: bool, reset: bool) {
+    /// A dropped parent cancels its workers before a successor can claim the ID.
+    pub(crate) fn emit_worker_progress(
+        &self,
+        snapshot: TaskProgressSnapshot,
+        cancel: &crate::CancelToken,
+    ) {
+        self.publish_progress(snapshot, false, false, Some(cancel));
+    }
+
+    fn publish_progress(
+        &self,
+        mut snapshot: TaskProgressSnapshot,
+        force: bool,
+        reset: bool,
+        worker: Option<&crate::CancelToken>,
+    ) {
         let task_id = snapshot.task_id;
         let finished = is_finished_task_state(snapshot.state);
         let idle = is_idle_task_state(snapshot.state);
         let now = Instant::now();
         let mut cache = self.lock_tasks();
+        // Check under the same lock as publish_attempt. An old worker may
+        // have sampled before cancellation and reached this lock afterwards.
+        if worker.is_some_and(crate::CancelToken::is_cancelled) {
+            return;
+        }
         let previous = cache.entries.get(&task_id);
         let prev_sent = previous.and_then(|c| c.last_sent);
         if let Some(prior) = previous.map(|c| &c.snapshot)

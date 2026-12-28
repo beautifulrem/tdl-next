@@ -615,7 +615,13 @@ fn a_newer_sqlite_row_can_restart_the_same_id_after_a_terminal_state() {
 
 #[test]
 fn a_restart_observed_live_or_during_resync_accepts_the_next_progress() {
-    for resync in [false, true] {
+    for previous in [
+        None,
+        Some(TransferState::Queued),
+        Some(TransferState::Paused),
+        Some(TransferState::Failed),
+    ] {
+        let resync = previous.is_none();
         let mut app = mono_app();
         let mut task = TransferTask::new(Namespace::default(), TransferKind::Download, 4096, 100);
         let id = task.id;
@@ -636,7 +642,7 @@ fn a_restart_observed_live_or_during_resync_accepts_the_next_progress() {
             });
             app.apply_engine_event(EngineEvent::TaskStateChanged {
                 task_id: id,
-                from: Some(TransferState::Queued),
+                from: previous,
                 to: TransferState::Running,
                 reason: None,
                 at_ms: 200,

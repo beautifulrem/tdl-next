@@ -277,8 +277,10 @@ impl TransferKernel {
                 w.reset_total_size(0).await?;
             }
             state.reset_payload();
-        }
-        if payload_changed || previous_size != task.media.as_ref().and_then(|m| m.size) {
+            self.pool
+                .bus()
+                .emit_payload_reset(state.snapshot(task, task.state));
+        } else if previous_size != task.media.as_ref().and_then(|m| m.size) {
             self.emit_stream_progress(task, state, true);
         }
         Ok(())

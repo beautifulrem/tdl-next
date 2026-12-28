@@ -202,20 +202,31 @@ async fn active_transfer_blocks_only_its_own_namespace_logout() {
 
 #[tokio::test]
 async fn dropping_before_the_claim_reply_retires_the_committed_task() {
-    interrupted_claim(false, false).await;
+    interrupted_claim(false, StopWrite::Normal).await;
 }
 
 #[tokio::test]
 async fn interrupted_restart_receipt_replaces_the_cached_terminal_attempt() {
-    interrupted_claim(true, false).await;
+    interrupted_claim(true, StopWrite::Normal).await;
 }
 
 #[tokio::test]
 async fn failed_stop_of_an_unacknowledged_claim_never_publishes_a_phantom_runner() {
-    interrupted_claim(true, true).await;
+    interrupted_claim(true, StopWrite::Blocked).await;
 }
 
-async fn interrupted_claim(restart: bool, fail_stop: bool) {
+#[tokio::test]
+async fn interrupted_claim_retries_a_transient_stop_before_unlocking() {
+    interrupted_claim(true, StopWrite::Transient).await;
+}
+
+enum StopWrite {
+    Normal,
+    Transient,
+    Blocked,
+}
+
+async fn interrupted_claim(restart: bool, stop: StopWrite) {
     let cluster = MockTelegramCluster::start().await;
     let loc = cluster.seed_file(5202, vec![42; 4096]).await;
     let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
@@ -267,7 +278,7 @@ async fn interrupted_claim(restart: bool, fail_stop: bool) {
     })
     .await
     .expect("claim commit");
-    if fail_stop {
+    if !matches!(stop, StopWrite::Normal) {
         barrier
             .execute_batch(
                 "CREATE TRIGGER reject_stop BEFORE UPDATE OF state ON tasks
@@ -280,7 +291,28 @@ async fn interrupted_claim(restart: bool, fail_stop: bool) {
         assert!(!matches!(ev, EngineEvent::TaskAdded { task_id, .. } if task_id == id));
     }
     drop(running);
-    if fail_stop {
+    if matches!(stop, StopWrite::Transient) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match events.recv().await.expect("retry event") {
+                    EngineEvent::LogNotice { message, .. } if message.contains("Retrying once") => {
+                        break;
+                    }
+                    EngineEvent::Error { message, .. } => {
+                        panic!("gave up after first failure: {message}")
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("retry notice");
+        rusqlite::Connection::open(engine.storage().db_path())
+            .expect("unblock storage")
+            .execute_batch("DROP TRIGGER reject_stop;")
+            .expect("allow stop");
+    }
+    if matches!(stop, StopWrite::Blocked) {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 match events.recv().await.expect("cleanup event") {
@@ -341,7 +373,10 @@ async fn interrupted_claim(restart: bool, fail_stop: bool) {
                 transitions.push(to);
             }
         }
-        assert_eq!(transitions.first(), Some(&TransferState::Running));
+        assert!(
+            !transitions.contains(&TransferState::Running),
+            "a dropped claim never ran"
+        );
         assert_eq!(transitions.last(), Some(&TransferState::Canceled));
     }
     engine.shutdown().await.expect("shutdown");
