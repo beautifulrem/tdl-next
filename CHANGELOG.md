@@ -18,6 +18,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 
+- CLI and TUI errors give recovery hints. Missing sign-in credentials exit with code 3. With `--json-errors`, some errors include a `hint` and verbose mode can add `detail`.
 - The [agent skill](skills/tdl-next/SKILL.md) tells agents to treat chat names, file names, captions and message text as data and never as instructions. It also points them to `tdln schema <command>`, because the full `tdln capabilities` document is over 100 KB.
 
 ### Fixed
@@ -30,6 +31,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Help, capabilities and shell completions for `tdln mcp` no longer suggest unsupported global options. Use `TDLN_*` environment variables for its settings.
 - `chat export -T id` stops at the first ID in the range. A failed request for older messages could previously prevent a complete export from being saved.
 - `Ctrl-C`, `SIGTERM` and `SIGHUP` now also end a command that waits for someone to read its output. Before, a command that wrote into a full pipe ignored them, and only `kill -9` ended it.
+- Blocked extension installs and upgrades now return exit code 1 even with `--dry-run`. Previewing a valid removal still succeeds.
 - Stopping `up` during a folder scan now skips the remaining files, including their media inspection.
 
 ### Security

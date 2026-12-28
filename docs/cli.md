@@ -146,6 +146,8 @@ All options except `-T` need `-T desktop`. The old `--code` flag is deprecated; 
 
 The command stops if the namespace is already signed in. `--logout-desktop` checks the Desktop session again before it deletes files, and stops if the slot now holds another account.
 
+If Telegram rejects a saved session, you can sign in under a new namespace. To reuse the old name, back up the data you need first. `tdln logout <NAMESPACE>` deletes local account data and tasks. Check the logout result to see whether Telegram also ended the remote session.
+
 ## tdln account
 
 ```text
@@ -155,7 +157,7 @@ tdln account logout [NAMESPACE]
 
 `account ls` (or `list`) shows the namespaces that are signed in. `-o`, `--output` defaults to `table`; `--json` and `--jsonl` override it. If a credential store cannot be read, the command lists the accounts it can read and prints a warning.
 
-A backup can contain a namespace without its sign-in. Such a namespace is not listed here, and the TUI marks it `profile`. To sign in under its name, clear it first with `tdln logout <NAMESPACE>`.
+A backup can contain a namespace without its sign-in. Such a namespace is not listed here, and the TUI marks it `profile`. Sign in under a new name to keep the profile. To reuse its name, back up any data you need before clearing the profile and its tasks with `tdln logout <NAMESPACE>`.
 
 ## tdln logout
 
@@ -440,7 +442,7 @@ tdln extension list
 tdln extension remove <NAME>... [--dry-run]
 ```
 
-Go `tdl` extensions do not run in `tdln`, because they are unsigned programs that would receive your session. These commands list and delete what is left in `~/.tdl-next/extensions`. `install` and `upgrade` always fail with exit code `1`. See [Migrating from Go `tdl`](migration.md).
+Go `tdl` extensions do not run in `tdln`, because they are unsigned programs that would receive your session. These commands list and delete what is left in `~/.tdl-next/extensions`. `install` and `upgrade` return exit code `1` even with `--dry-run`. A successful preview of `remove` returns `0` and leaves the files in place. See [Migrating from Go `tdl`](migration.md).
 
 ## tdln version
 

@@ -163,11 +163,7 @@ fn report_blocked_action(
     } else {
         write_stderr_line(err_msg)?;
     }
-    Ok(if dry_run {
-        CliExit::Ok
-    } else {
-        CliExit::General
-    })
+    Ok(CliExit::General)
 }
 
 async fn run_remove(

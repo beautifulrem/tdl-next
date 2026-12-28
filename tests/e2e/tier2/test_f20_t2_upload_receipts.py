@@ -320,7 +320,7 @@ def test_explicit_rejection_and_receipt_rollback_failure_are_both_reported(
             flags = ["--restart"] if restart else []
             result = runner.run([*args, "--rm", *flags], env=env).assert_exit(5)
             db.execute("DROP TRIGGER reject_rollback")
-        assert "CHAT_WRITE_FORBIDDEN" in result.stderr
+        assert "do not have permission to send messages" in result.stderr
         assert "receipt rollback blocked" in result.stderr
         assert "--restart" in runner.run(args, env=env).assert_exit(4).stderr
         assert sha256_file(source) == expected and not cluster.state.sent_media

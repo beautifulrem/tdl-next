@@ -6,7 +6,7 @@ use tdl_core::Namespace;
 use tdl_engine::{AuthSessionInfo, TdataImportOptions, inspect_tdata};
 
 use super::queries::{load_dialogs, refresh_accounts, refresh_tasks_and_history};
-use super::{Ctx, Worker};
+use super::{Ctx, Worker, format_engine_error};
 use crate::state::{Redacted, WorkerUpdate};
 
 impl Worker {
@@ -19,7 +19,11 @@ impl Worker {
                     req_id,
                     token,
                 },
-                Err(err) => auth_failed(&c, req_id, format!("Login code start failed: {err}")),
+                Err(err) => auth_failed(
+                    &c,
+                    req_id,
+                    format!("Login code start failed: {}", format_engine_error(&err)),
+                ),
             };
             c.send(upd).await;
         });
@@ -94,8 +98,12 @@ impl Worker {
                     } else {
                         "QR login step failed"
                     };
-                    c.send(auth_failed(&c, req_id, format!("{label}: {err}")))
-                        .await;
+                    c.send(auth_failed(
+                        &c,
+                        req_id,
+                        format!("{label}: {}", format_engine_error(&err)),
+                    ))
+                    .await;
                 }
             }
         });
@@ -123,7 +131,7 @@ impl Worker {
                     c.send(auth_failed(
                         &c,
                         req_id,
-                        format!("tdata inspect failed: {err}"),
+                        format!("tdata inspect failed: {}", format_engine_error(&err)),
                     ))
                     .await;
                 }
@@ -192,7 +200,7 @@ impl Worker {
                     .send(auth_failed(
                         &self.ctx,
                         req_id,
-                        format!("tdata import failed: {err}"),
+                        format!("tdata import failed: {}", format_engine_error(&err)),
                     ))
                     .await;
             }
@@ -262,11 +270,12 @@ impl Worker {
                 });
             }
             Err(err) => {
+                let msg = format!("Logout failed: {}", format_engine_error(&err));
                 if target_is_active {
                     self.ctx
                         .send(WorkerUpdate::LogoutFailed {
                             namespace: self.ctx.ns.clone(),
-                            message: format!("Logout failed: {err}"),
+                            message: msg,
                         })
                         .await;
                     self.spawn(|c| async move {
@@ -274,7 +283,7 @@ impl Worker {
                         refresh_tasks_and_history(&c).await;
                     });
                 } else {
-                    self.ctx.banner(true, format!("Logout failed: {err}")).await;
+                    self.ctx.banner(true, msg).await;
                     self.spawn(|c| async move { refresh_accounts(&c).await });
                 }
             }
@@ -299,9 +308,9 @@ fn auth_failed(c: &Ctx, req_id: u64, message: String) -> WorkerUpdate {
 }
 
 fn login_failed(c: &Ctx, req_id: u64, err: &tdl_engine::EngineError) -> WorkerUpdate {
-    let message = match err {
-        tdl_engine::EngineError::AuthError(inner) => format!("Login failed: {inner}"),
-        other => format!("Login failed: {other}"),
-    };
-    auth_failed(c, req_id, message)
+    auth_failed(
+        c,
+        req_id,
+        format!("Login failed: {}", format_engine_error(err)),
+    )
 }

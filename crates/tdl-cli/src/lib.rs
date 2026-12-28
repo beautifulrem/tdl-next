@@ -91,6 +91,7 @@ where
         .and_then(system_proxy::redact_endpoint);
     let json_errors = cli.global.json_errors
         || (matches!(&cli.command, cli::Commands::External(_)) && parse_json_errors);
+    let verbose_errors = cli.global.debug || cli.global.verbose;
     let failure = match &cli.command {
         cli::Commands::Download(_) => ("batch_failed", "One or more downloads failed"),
         cli::Commands::Doctor(_) => ("unhealthy", "One or more diagnostic checks failed"),
@@ -108,7 +109,7 @@ where
                     }
                     _ => failure,
                 };
-                code.report_json(err_code, msg, None);
+                code.report_json(err_code, msg, None, None, None);
             }
             code
         }
@@ -116,6 +117,7 @@ where
             err,
             cancel::interrupted_signal(&sig_num),
             json_errors,
+            verbose_errors,
             &out_cfg,
             proxy_endpoint.as_deref(),
         ),
@@ -159,6 +161,7 @@ fn report_failure(
     err: CliError,
     sig: Option<i32>,
     json_errors: bool,
+    verbose_errors: bool,
     out_cfg: &OutputConfig,
     proxy_endpoint: Option<&str>,
 ) -> CliExit {
@@ -168,22 +171,58 @@ fn report_failure(
     };
     let code = err.exit_code(sig);
     if !err.is_silent() {
+        let diag = err.diagnostic();
+        let detail = diag.as_ref().and_then(|d| d.verbose_detail(verbose_errors));
         if json_errors {
-            code.report_json(err.machine_code(code), &err.to_string(), err.engine_error());
+            let message = diag
+                .as_ref()
+                .map_or_else(|| err.to_string(), |d| d.summary.clone());
+            let hint = diag.as_ref().and_then(|d| d.hint.as_deref());
+            code.report_json(
+                err.machine_code(code),
+                &message,
+                err.engine_error(),
+                hint,
+                detail,
+            );
         } else {
-            let detected = system_proxy::active();
-            let hint = if err.is_connection_failure() {
+            let connection_failure = err.is_connection_failure();
+            let conn_hint = if connection_failure {
+                let detected = system_proxy::active();
                 connecting::connection_hint(proxy_endpoint, detected.as_ref())
             } else {
                 String::new()
             };
             let paint = style::Paint::stderr(out_cfg);
-            let msg = tdl_core::text::sanitize_single_line(&err.to_string());
+            let raw_summary = diag
+                .as_ref()
+                .map_or_else(|| err.to_string(), |d| d.summary.clone());
+            let msg = tdl_core::text::sanitize_single_line(&raw_summary);
             let _ = output::write_stderr_line(&format!(
                 "{} {msg}{}",
                 paint.ink("error:", style::Ink::Err),
-                paint.ink(&hint, style::Ink::Dim)
+                paint.ink(&conn_hint, style::Ink::Dim)
             ));
+            if !connection_failure
+                && let Some(hint) = diag
+                    .as_ref()
+                    .and_then(|d| d.hint.as_deref())
+                    .map(tdl_core::text::sanitize_single_line)
+                    .filter(|h| !h.is_empty())
+            {
+                let _ = output::write_stderr_line(&format!(
+                    "{} {}",
+                    paint.ink("hint:", style::Ink::Dim),
+                    paint.ink(&hint, style::Ink::Dim)
+                ));
+            }
+            if let Some(detail) = detail.map(tdl_core::text::sanitize_single_line) {
+                let _ = output::write_stderr_line(&format!(
+                    "{} {}",
+                    paint.ink("detail:", style::Ink::Dim),
+                    paint.ink(&detail, style::Ink::Dim)
+                ));
+            }
         }
     }
     code
@@ -279,7 +318,13 @@ fn handle_clap_error(err: &clap::Error, out_cfg: &OutputConfig, json_errors: boo
                 Err(io_err) if io_err.kind() == ErrorKind::BrokenPipe => CliExit::Ok,
                 Err(io_err) => {
                     if json_errors {
-                        CliExit::Storage.report_json("storage", &io_err.to_string(), None);
+                        CliExit::Storage.report_json(
+                            "storage",
+                            &io_err.to_string(),
+                            None,
+                            None,
+                            None,
+                        );
                     } else {
                         let _ = writeln!(io::stderr(), "error: {io_err}");
                     }
@@ -290,14 +335,14 @@ fn handle_clap_error(err: &clap::Error, out_cfg: &OutputConfig, json_errors: boo
         // A clap render echoes the offending argv back; under --json-errors emit a fixed
         // message instead so a secret passed as a flag value can never leak.
         _ if json_errors => {
-            let mut record = CliExit::Usage.error_record(
+            let hint = usage_hint(err);
+            let record = CliExit::Usage.error_record(
                 "usage",
                 "Invalid arguments; see --help for usage",
                 None,
+                hint.as_deref(),
+                None,
             );
-            if let Some(hint) = usage_hint(err) {
-                record["hint"] = hint.into();
-            }
             let _ = crate::output::write_stderr_line(&record.to_string());
             CliExit::Usage
         }

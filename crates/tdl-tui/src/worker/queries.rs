@@ -8,7 +8,7 @@ use tokio::task::JoinSet;
 
 use crate::state::WorkerUpdate;
 
-use super::Ctx;
+use super::{Ctx, format_engine_error, format_storage_error};
 
 /// A late request must not overwrite a newer refresh of the same view.
 /// Lock registration and publication, leaving network requests concurrent.
@@ -105,7 +105,13 @@ pub(super) async fn refresh_tasks_and_history(c: &Ctx) {
             let namespace = c.ns.clone();
             c.send(WorkerUpdate::TasksLoaded { namespace, tasks }).await;
         }
-        Err(err) => c.banner(true, format!("Failed to list tasks: {err}")).await,
+        Err(err) => {
+            c.banner(
+                true,
+                format!("Failed to list tasks: {}", format_storage_error(err)),
+            )
+            .await
+        }
     }
 
     match c.storage.query_history(&c.ns, c.history_limit).await {
@@ -115,8 +121,11 @@ pub(super) async fn refresh_tasks_and_history(c: &Ctx) {
                 .await;
         }
         Err(err) => {
-            c.banner(true, format!("Failed to query history: {err}"))
-                .await
+            c.banner(
+                true,
+                format!("Failed to query history: {}", format_storage_error(err)),
+            )
+            .await
         }
     }
 }
@@ -126,7 +135,7 @@ pub(super) async fn load_chat_media(c: &Ctx, peer: PeerRefData, is_forum: bool, 
         match c.engine.list_forum_topics(&peer, &c.ns_cancel).await {
             Ok(topics) => (topics, None),
             Err(err) if err.is_canceled() => return,
-            Err(err) => (Vec::new(), Some(err.to_string())),
+            Err(err) => (Vec::new(), Some(format_engine_error(&err))),
         }
     } else {
         (Vec::new(), None)
@@ -139,7 +148,7 @@ pub(super) async fn load_chat_media(c: &Ctx, peer: PeerRefData, is_forum: bool, 
     let (messages, error) = match c.engine.get_history(&peer, query, &c.ns_cancel).await {
         Ok(messages) => (messages, None),
         Err(err) if err.is_canceled() => return,
-        Err(err) => (Vec::new(), Some(err.to_string())),
+        Err(err) => (Vec::new(), Some(format_engine_error(&err))),
     };
     c.send(WorkerUpdate::ChatMediaLoaded {
         before,
@@ -163,7 +172,7 @@ pub(super) async fn load_dialogs(c: &Ctx) {
     let (dialogs, error) = match c.engine.list_dialogs(&c.ns_cancel).await {
         Ok(dialogs) => (dialogs, None),
         Err(err) if err.is_canceled() => return,
-        Err(err) => (Vec::new(), Some(err.to_string())),
+        Err(err) => (Vec::new(), Some(format_engine_error(&err))),
     };
     c.dialog_refresh
         .publish(
@@ -202,7 +211,7 @@ pub(super) async fn refresh_network(c: &Ctx, ntp_probe: Option<&str>) {
             }
             (Some(Box::new(report)), None)
         }
-        Err(err) => (None, Some(err.to_string())),
+        Err(err) => (None, Some(format_engine_error(&err))),
     };
     let ntp_offset_ms = doctor
         .as_ref()
@@ -231,9 +240,13 @@ pub(super) async fn refresh_accounts(c: &Ctx) {
         c.storage.list_namespaces_with_revisions()
     );
     let (accounts, mut warnings) =
-        accounts_res.unwrap_or_else(|err| (Vec::new(), vec![err.to_string()]));
+        accounts_res.unwrap_or_else(|err| (Vec::new(), vec![format_engine_error(&err)]));
     if let Err(err) = &namespaces_res {
-        warnings.push(err.to_string());
+        warnings.push(
+            tdl_engine::EngineError::Storage(err.to_string())
+                .diagnostic()
+                .compact(),
+        );
     }
     let error = (!warnings.is_empty()).then(|| warnings.join("; "));
     // Authentication is read separately from the key store. If it raced a
