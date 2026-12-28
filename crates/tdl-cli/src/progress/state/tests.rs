@@ -422,3 +422,56 @@ fn late_running_progress_after_completed_preserves_completed_and_full_progress()
     assert_eq!(task.bytes_per_sec, 0);
     assert_eq!(task.active_workers, 0);
 }
+
+#[test]
+fn a_committed_restart_or_a_fresh_resync_can_reuse_a_terminal_id() {
+    for terminal in [TransferState::Completed, TransferState::Canceled] {
+        for resync in [false, true] {
+            let mut state = InlineProgressState::default();
+            let id = TransferId::new();
+            let mut snap = TaskProgressSnapshot::queued(
+                id,
+                tdl_core::Namespace::default(),
+                tdl_core::TransferKind::Download,
+                4096,
+                100,
+            );
+            snap.state = terminal;
+            state.reconcile_snapshot(vec![snap.clone()], DcPoolTelemetry::default());
+            snap.state = TransferState::Running;
+            snap.updated_at_ms = 200;
+            snap.bytes_done = 0;
+            if resync {
+                state.reconcile_snapshot(vec![snap], DcPoolTelemetry::default());
+            } else {
+                state.apply_event(
+                    EngineEvent::TaskAdded {
+                        task_id: id,
+                        namespace: snap.namespace.clone(),
+                        kind: snap.kind,
+                        total_bytes: snap.total_bytes,
+                        destination: None,
+                    },
+                    false,
+                );
+                state.apply_event(
+                    EngineEvent::TaskStateChanged {
+                        task_id: id,
+                        from: Some(TransferState::Queued),
+                        to: TransferState::Running,
+                        reason: None,
+                        at_ms: 200,
+                    },
+                    false,
+                );
+                state.apply_event(EngineEvent::TransferProgress(snap), false);
+            }
+            assert_eq!(
+                state.tasks[&id].state,
+                TransferState::Running,
+                "{terminal:?}, resync={resync}"
+            );
+            assert_eq!(state.tasks[&id].bytes_done, 0);
+        }
+    }
+}

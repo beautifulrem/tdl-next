@@ -4,7 +4,8 @@ use std::time::{Duration, Instant};
 use tdl_core::text::{format_rate, sanitize_single_line};
 use tdl_core::{TransferId, TransferKind, TransferState, format_binary_bytes};
 use tdl_engine::{
-    DcPoolTelemetry, EngineEvent, NoticeLevel, TaskProgressSnapshot, is_stale_transfer_update,
+    DcPoolTelemetry, EngineEvent, NoticeLevel, TaskProgressSnapshot, TransferUpdateKind,
+    is_stale_transfer_update,
 };
 
 use super::render::Row;
@@ -125,11 +126,11 @@ impl InlineProgressState {
             ),
             EngineEvent::TaskStateChanged {
                 task_id,
+                from,
                 to,
                 reason,
                 at_ms,
-                ..
-            } => self.on_task_state_changed(task_id, to, reason.as_deref(), at_ms),
+            } => self.on_task_state_changed(task_id, from, to, reason.as_deref(), at_ms),
             EngineEvent::TaskDestinationChanged {
                 task_id,
                 destination,
@@ -141,7 +142,7 @@ impl InlineProgressState {
                 None
             }
             EngineEvent::TransferProgress(snap) => {
-                let (snap, _) = self.record_progress(snap, true)?;
+                let (snap, _) = self.record_progress(snap, TransferUpdateKind::Progress)?;
                 if debug {
                     self.last_diag = Some(format!(
                         "debug: chunk={}/{} workers={}/{} rate={}",
@@ -185,7 +186,7 @@ impl InlineProgressState {
     pub(super) fn record_progress(
         &mut self,
         mut snap: TaskProgressSnapshot,
-        progress_only: bool,
+        kind: TransferUpdateKind,
     ) -> Option<(&TaskProgressSnapshot, bool)> {
         use std::collections::btree_map::Entry;
         snap.normalize_for_state();
@@ -198,7 +199,7 @@ impl InlineProgressState {
                     old.state,
                     snap.updated_at_ms,
                     snap.state,
-                    progress_only,
+                    kind,
                 ) {
                     return None;
                 }
@@ -266,17 +267,17 @@ impl InlineProgressState {
     fn on_task_state_changed(
         &mut self,
         task_id: TransferId,
+        from: Option<TransferState>,
         to: TransferState,
         reason: Option<&str>,
         at_ms: i64,
     ) -> Option<LogLine> {
         if let Some(snap) = self.tasks.get_mut(&task_id) {
-            if is_stale_transfer_update(snap.updated_at_ms, snap.state, at_ms, to, false) {
+            let kind = TransferUpdateKind::transition(from, to);
+            if is_stale_transfer_update(snap.updated_at_ms, snap.state, at_ms, to, kind) {
                 return None;
             }
-            snap.state = to;
-            snap.updated_at_ms = at_ms;
-            snap.normalize_for_state();
+            snap.apply_state_change(to, at_ms);
         }
         let name = self
             .labels
@@ -332,7 +333,7 @@ impl InlineProgressState {
                 || (keep_idle && !t.state.is_active() && t.state != TransferState::Queued)
         });
         for snap in tasks {
-            self.record_progress(snap, false);
+            self.record_progress(snap, TransferUpdateKind::Snapshot);
         }
         self.labels.retain(|id, _| self.tasks.contains_key(id));
         self.total_added = self.tasks.len();

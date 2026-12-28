@@ -2,7 +2,9 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use tdl_core::{TransferId, TransferState, TransferTask};
-use tdl_engine::{EngineEvent, EngineSnapshot, TaskProgressSnapshot, is_stale_transfer_update};
+use tdl_engine::{
+    EngineEvent, EngineSnapshot, TaskProgressSnapshot, TransferUpdateKind, is_stale_transfer_update,
+};
 
 use super::types::{RateLimitRecord, stored_progress};
 use super::{MAX_RATE_LIMIT_EVENTS, TransferListState, TuiApp};
@@ -61,10 +63,12 @@ impl TuiApp {
                 continue;
             }
             t.normalize_for_state();
-            if self
-                .transfers
-                .is_stale_snapshot(t.task_id, t.updated_at_ms, t.state, false)
-            {
+            if self.transfers.is_stale_snapshot(
+                t.task_id,
+                t.updated_at_ms,
+                t.state,
+                TransferUpdateKind::Snapshot,
+            ) {
                 continue;
             }
             if !t.state.is_active()
@@ -76,6 +80,15 @@ impl TuiApp {
                     .is_none_or(|persisted| !persisted.state.is_active())
             {
                 continue;
+            }
+            // The next incremental update is checked against both views.
+            // A full resync may have observed a restart missed by the store poll.
+            if let Some(row) = self.transfers.persisted_tasks.get_mut(&t.task_id)
+                && row.state.is_terminal()
+                && t.state.is_active()
+            {
+                row.state = t.state;
+                row.updated_at_ms = t.updated_at_ms;
             }
             self.transfers.live_snapshots.insert(t.task_id, t);
         }
@@ -117,9 +130,13 @@ impl TuiApp {
                     });
             }
             EngineEvent::TaskStateChanged {
-                task_id, to, at_ms, ..
+                task_id,
+                from,
+                to,
+                at_ms,
+                ..
             } => {
-                needs_clamp = self.transfers.change_state(task_id, to, at_ms);
+                needs_clamp = self.transfers.change_state(task_id, from, to, at_ms);
             }
             EngineEvent::TaskDestinationChanged {
                 task_id,
@@ -169,7 +186,7 @@ impl TransferListState {
         task_id: TransferId,
         updated_at_ms: i64,
         state: TransferState,
-        progress_only: bool,
+        kind: TransferUpdateKind,
     ) -> bool {
         self.live_snapshots.get(&task_id).is_some_and(|existing| {
             is_stale_transfer_update(
@@ -177,7 +194,7 @@ impl TransferListState {
                 existing.state,
                 updated_at_ms,
                 state,
-                progress_only,
+                kind,
             )
         }) || self.persisted_tasks.get(&task_id).is_some_and(|persisted| {
             is_stale_transfer_update(
@@ -185,7 +202,7 @@ impl TransferListState {
                 persisted.state,
                 updated_at_ms,
                 state,
-                progress_only,
+                kind,
             )
         })
     }
@@ -197,16 +214,20 @@ impl TransferListState {
             .or_else(|| self.persisted_tasks.get(&id).map(|t| t.state))
     }
 
-    fn change_state(&mut self, task_id: TransferId, to: TransferState, at_ms: i64) -> bool {
-        if self.is_stale_snapshot(task_id, at_ms, to, false) {
+    fn change_state(
+        &mut self,
+        task_id: TransferId,
+        from: Option<TransferState>,
+        to: TransferState,
+        at_ms: i64,
+    ) -> bool {
+        if self.is_stale_snapshot(task_id, at_ms, to, TransferUpdateKind::transition(from, to)) {
             return false;
         }
         let was_completed = self.previous_state(task_id) == Some(TransferState::Completed);
         self.fx_completed |= to == TransferState::Completed && !was_completed;
         if let Some(snap) = self.live_snapshots.get_mut(&task_id) {
-            snap.state = to;
-            snap.updated_at_ms = at_ms;
-            snap.normalize_for_state();
+            snap.apply_state_change(to, at_ms);
         }
         if let Some(task) = self.persisted_tasks.get_mut(&task_id) {
             task.state = to;
@@ -217,7 +238,12 @@ impl TransferListState {
 
     fn progress(&mut self, mut snap: TaskProgressSnapshot) -> bool {
         snap.normalize_for_state();
-        if self.is_stale_snapshot(snap.task_id, snap.updated_at_ms, snap.state, true) {
+        if self.is_stale_snapshot(
+            snap.task_id,
+            snap.updated_at_ms,
+            snap.state,
+            TransferUpdateKind::Progress,
+        ) {
             return false;
         }
         let prev_state = self.previous_state(snap.task_id);
@@ -257,7 +283,13 @@ impl TransferListState {
                 .get(&task.id)
                 .copied()
                 .unwrap_or((task.updated_at_ms, task.state));
-            if is_stale_transfer_update(task.updated_at_ms, task.state, raw_ms, raw_state, false) {
+            if is_stale_transfer_update(
+                task.updated_at_ms,
+                task.state,
+                raw_ms,
+                raw_state,
+                TransferUpdateKind::Snapshot,
+            ) {
                 if task.state.is_active()
                     && let Some(&sample) = self.external_samples.get(&task.id)
                 {
@@ -321,7 +353,7 @@ impl TransferListState {
                     prev.state,
                     task.updated_at_ms,
                     task.state,
-                    false,
+                    TransferUpdateKind::Snapshot,
                 )
             {
                 task = prev;
@@ -332,7 +364,7 @@ impl TransferListState {
                     live.state,
                     task.updated_at_ms,
                     task.state,
-                    false,
+                    TransferUpdateKind::Snapshot,
                 )
             {
                 task.state = live.state;
@@ -352,7 +384,13 @@ fn refresh_stored_progress(
     rate: Option<f64>,
     reset: bool,
 ) {
-    if is_stale_transfer_update(snap.updated_at_ms, snap.state, raw_ms, raw_state, false) {
+    if is_stale_transfer_update(
+        snap.updated_at_ms,
+        snap.state,
+        raw_ms,
+        raw_state,
+        TransferUpdateKind::Snapshot,
+    ) {
         return;
     }
     snap.state = raw_state;

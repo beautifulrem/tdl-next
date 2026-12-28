@@ -6,7 +6,7 @@
 //! consumers must parse by `type` rather than assume every line is progress.
 
 use serde_json::json;
-use tdl_engine::{EngineEvent, TaskProgressSnapshot};
+use tdl_engine::{EngineEvent, TaskProgressSnapshot, TransferUpdateKind};
 
 use super::{InlineProgressState, write_plain_stderr};
 
@@ -36,7 +36,7 @@ pub(super) fn apply(state: &mut InlineProgressState, event: EngineEvent) {
             task_id
         }
         EngineEvent::TransferProgress(snap) => {
-            if let Some((snap, true)) = state.record_progress(snap, true) {
+            if let Some((snap, true)) = state.record_progress(snap, TransferUpdateKind::Progress) {
                 emit(snap);
             }
             return;

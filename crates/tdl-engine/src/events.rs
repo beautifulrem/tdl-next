@@ -20,25 +20,51 @@ const fn is_idle_task_state(state: TransferState) -> bool {
     is_finished_task_state(state) || matches!(state, TransferState::Paused)
 }
 
-/// Rejects out-of-order transfer updates when reconciling progress and snapshots.
-/// Terminal states (`Completed`, `Canceled`) are immutable across all timestamps:
-/// any incoming update with a different state is rejected, while same-state terminal
-/// updates follow timestamp ordering. At equal timestamps, a full snapshot or state
-/// change can resume a paused or failed task, but a delayed progress event cannot.
+/// What produced a transfer update. A committed claim or a full read can
+/// reveal a new attempt using the same deterministic transfer ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferUpdateKind {
+    Progress,
+    StateChange,
+    Snapshot,
+    Claim,
+}
+
+impl TransferUpdateKind {
+    /// A fresh claim starts from Queued, including an explicit `--restart`.
+    /// A duplicate TaskAdded alone does not establish a new attempt.
+    pub fn transition(from: Option<TransferState>, to: TransferState) -> Self {
+        if from == Some(TransferState::Queued) && to == TransferState::Running {
+            Self::Claim
+        } else {
+            Self::StateChange
+        }
+    }
+}
+
+/// A terminal state cannot be undone by late events from the same attempt.
+/// A strictly newer SQLite or engine snapshot can recover a missed restart.
 pub fn is_stale_transfer_update(
     existing_ms: i64,
     existing_state: TransferState,
     incoming_ms: i64,
     incoming_state: TransferState,
-    progress_only: bool,
+    kind: TransferUpdateKind,
 ) -> bool {
-    if existing_state.is_terminal() && incoming_state != existing_state {
+    if existing_ms > incoming_ms {
         return true;
     }
-    if existing_ms != incoming_ms {
-        return existing_ms > incoming_ms;
+    if existing_state.is_terminal() && incoming_state != existing_state {
+        return match kind {
+            TransferUpdateKind::Claim => incoming_state != TransferState::Running,
+            TransferUpdateKind::Snapshot => existing_ms == incoming_ms,
+            TransferUpdateKind::StateChange | TransferUpdateKind::Progress => true,
+        };
     }
-    progress_only && is_idle_task_state(existing_state) && incoming_state.is_active()
+    existing_ms == incoming_ms
+        && kind == TransferUpdateKind::Progress
+        && is_idle_task_state(existing_state)
+        && incoming_state.is_active()
 }
 
 /// The latest snapshot of a task and when its progress was last broadcast.
@@ -127,6 +153,18 @@ pub struct TaskProgressSnapshot {
 }
 
 impl TaskProgressSnapshot {
+    /// Apply an accepted transition. Until the first sample of a restart
+    /// arrives, do not show the previous attempt's completed counters.
+    pub fn apply_state_change(&mut self, to: TransferState, at_ms: i64) {
+        if self.state.is_terminal() && to == TransferState::Running {
+            self.bytes_done = 0;
+            self.chunks_done = 0;
+        }
+        self.state = to;
+        self.updated_at_ms = at_ms;
+        self.normalize_for_state();
+    }
+
     /// Clears inactive telemetry and reconciles known or observed sizes on completion.
     pub fn normalize_for_state(&mut self) {
         if self.state == TransferState::Completed {
@@ -375,7 +413,7 @@ impl EngineEventBus {
                         cached.snapshot.state,
                         *at_ms,
                         *to,
-                        false,
+                        TransferUpdateKind::StateChange,
                     ) {
                         return;
                     }
@@ -385,9 +423,7 @@ impl EngineEventBus {
                     if std::mem::take(&mut cached.pending) {
                         pending = Some(cached.snapshot.clone());
                     }
-                    cached.snapshot.state = *to;
-                    cached.snapshot.updated_at_ms = *at_ms;
-                    cached.snapshot.normalize_for_state();
+                    cached.snapshot.apply_state_change(*to, *at_ms);
                     if is_finished_task_state(*to) {
                         cached.last_sent = None;
                     }
@@ -431,7 +467,7 @@ impl EngineEventBus {
                 prior.state,
                 snapshot.updated_at_ms,
                 snapshot.state,
-                true,
+                TransferUpdateKind::Progress,
             ) {
                 return;
             }

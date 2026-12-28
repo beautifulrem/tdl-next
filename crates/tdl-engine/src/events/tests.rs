@@ -312,85 +312,44 @@ fn task_added_serializes_non_utf8_unix_destination() {
 }
 
 #[test]
-fn is_stale_transfer_update_enforces_terminal_state_immutability() {
+fn terminal_events_are_final_within_an_attempt_but_a_restart_is_visible() {
     use TransferState::{Canceled, Completed, Failed, Paused, Queued, Running};
+    use TransferUpdateKind::{Claim, Progress, Snapshot, StateChange};
 
-    // Terminal states reject any other state regardless of timestamp or progress_only.
-    for progress_only in [false, true] {
-        assert!(is_stale_transfer_update(
-            100,
-            Completed,
-            101,
-            Running,
-            progress_only
-        ));
-        assert!(is_stale_transfer_update(
-            100,
-            Canceled,
-            101,
-            Running,
-            progress_only
-        ));
-        assert!(is_stale_transfer_update(
-            100,
-            Completed,
-            101,
-            Failed,
-            progress_only
-        ));
-        assert!(is_stale_transfer_update(
-            100,
-            Completed,
-            100,
-            Canceled,
-            progress_only
-        ));
-        assert!(is_stale_transfer_update(
-            100,
-            Canceled,
-            100,
-            Completed,
-            progress_only
-        ));
-        assert!(is_stale_transfer_update(
-            100,
-            Completed,
-            101,
-            Canceled,
-            progress_only
-        ));
-
-        // Same-state terminal updates still follow timestamp ordering.
+    for terminal in [Completed, Canceled] {
+        for kind in [Progress, StateChange] {
+            for time in [99, 100, 101] {
+                for incoming in [Running, Failed, Paused, Queued, Completed, Canceled] {
+                    assert_eq!(
+                        is_stale_transfer_update(100, terminal, time, incoming, kind),
+                        time < 100 || terminal != incoming,
+                        "{terminal:?} -> {incoming:?} at {time} ({kind:?})"
+                    );
+                }
+            }
+        }
+        assert!(is_stale_transfer_update(100, terminal, 99, Running, Claim));
         assert!(!is_stale_transfer_update(
-            100,
-            Completed,
-            100,
-            Completed,
-            progress_only
+            100, terminal, 100, Running, Claim
+        ));
+        assert!(is_stale_transfer_update(
+            100, terminal, 100, Running, Snapshot
         ));
         assert!(!is_stale_transfer_update(
-            100,
-            Completed,
-            101,
-            Completed,
-            progress_only
-        ));
-        assert!(is_stale_transfer_update(
-            100,
-            Completed,
-            99,
-            Completed,
-            progress_only
+            100, terminal, 101, Running, Snapshot
         ));
     }
-
-    // Paused and Failed tasks can still resume to Running/Queued.
-    for state in [Paused, Failed] {
-        assert!(!is_stale_transfer_update(100, state, 101, Running, false));
-        assert!(!is_stale_transfer_update(100, state, 101, Running, true));
-        assert!(!is_stale_transfer_update(100, state, 100, Running, false));
-        assert!(is_stale_transfer_update(100, state, 100, Running, true));
-        assert!(!is_stale_transfer_update(100, state, 101, Queued, false));
+    for old in [Paused, Failed] {
+        assert!(is_stale_transfer_update(100, old, 100, Running, Progress));
+        assert!(!is_stale_transfer_update(100, old, 101, Running, Progress));
+        assert!(!is_stale_transfer_update(
+            100,
+            old,
+            100,
+            Running,
+            StateChange
+        ));
+        assert!(!is_stale_transfer_update(100, old, 101, Queued, Snapshot));
     }
 }
 
