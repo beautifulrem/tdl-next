@@ -144,64 +144,7 @@ jobs:
           for workflow in .github/workflows/{release,npm-publish}.yml; do
             yq -e '.concurrency.queue == "max" and .concurrency.cancel-in-progress == false' "$workflow"
           done
-          python3 - <<'PY'
-          import json, pathlib, re, subprocess, sys
-          try:
-              import yaml
-          except ModuleNotFoundError:
-              yaml = None
-
-          sha_re = re.compile(r"^[0-9a-f]{40}$")
-          workflows_dir = pathlib.Path(".github/workflows")
-          workflow_files = sorted(
-              p for p in workflows_dir.iterdir()
-              if p.is_file() and p.suffix in {".yml", ".yaml"}
-          )
-          if not workflow_files:
-              sys.exit("No workflow files found in .github/workflows/")
-
-          errors = []
-          for path in workflow_files:
-              if yaml is not None:
-                  data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-              else:
-                  raw = subprocess.check_output(["yq", "-o=json", ".", str(path)], text=True)
-                  data = json.loads(raw) or {}
-              jobs = data.get("jobs") or {}
-              if not isinstance(jobs, dict):
-                  continue
-              for job_id, job in jobs.items():
-                  if not isinstance(job, dict):
-                      continue
-                  refs = []
-                  if "uses" in job:
-                      refs.append((f"jobs.{job_id}.uses", job["uses"]))
-                  for idx, step in enumerate(job.get("steps") or []):
-                      if isinstance(step, dict) and "uses" in step:
-                          label = step.get("name") or f"step[{idx}]"
-                          refs.append((f"jobs.{job_id}.steps[{idx}] ({label})", step["uses"]))
-                  for loc, ref in refs:
-                      if not isinstance(ref, str):
-                          errors.append(f"{path}: {loc}: non-string uses value: {ref!r}")
-                          continue
-                      ref = ref.strip()
-                      if ref.startswith("./") or ref.startswith("docker://"):
-                          continue
-                      if "@" not in ref:
-                          errors.append(f"{path}: {loc}: remote action missing @<40-hex-sha>: {ref}")
-                          continue
-                      action, target = ref.rsplit("@", 1)
-                      if not action or not sha_re.fullmatch(target):
-                          errors.append(
-                              f"{path}: {loc}: remote action must pin to a 40-char lowercase hex commit SHA: {ref}"
-                          )
-
-          if errors:
-              print("Unpinned GitHub Actions references detected:", file=sys.stderr)
-              for err in errors:
-                  print(f"  - {err}", file=sys.stderr)
-              sys.exit(1)
-          PY
+          python3 scripts/check-action-pins.py
           actionlint -color .github/workflows/ci.yml .github/workflows/release.yml .github/workflows/npm-publish.yml
 
   rust-test:
