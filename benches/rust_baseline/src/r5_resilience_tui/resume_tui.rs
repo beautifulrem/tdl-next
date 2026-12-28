@@ -148,19 +148,20 @@ pub(super) async fn run_fault_crash_resume(
         total_storage_bitmap_flushes += u128::from(phase2_flushes);
     }
 
-    let n = iters as u128;
-    let resumed_bytes = (total_resumed / n) as u64;
+    // A single duplicate over multiple iterations must not be reported as zero.
+    let mean = |total: u128| total as f64 / iters as f64;
+    let resumed_bytes = (total_resumed / iters as u128) as u64;
     Ok(BenchOutput {
         bytes_per_op: SIZE - resumed_bytes,
         extra: serde_json::json!({
             "resumed_bytes": resumed_bytes,
-            "phase1_rpcs": (total_phase1_rpcs / n) as u64,
-            "phase2_rpcs": (total_phase2_rpcs / n) as u64,
-            "duplicate_rpcs": (total_duplicate_rpcs / n) as u64,
-            "actual_bytes_served": (total_actual_bytes_served / n) as u64,
-            "total_bytes_served": (total_all_bytes_served / n) as u64,
-            "retransmitted_bytes": (total_retransmitted_bytes / n) as u64,
-            "storage_bitmap_flushes": (total_storage_bitmap_flushes / n) as u64,
+            "phase1_rpcs": mean(total_phase1_rpcs),
+            "phase2_rpcs": mean(total_phase2_rpcs),
+            "duplicate_rpcs": mean(total_duplicate_rpcs),
+            "actual_bytes_served": mean(total_actual_bytes_served),
+            "total_bytes_served": mean(total_all_bytes_served),
+            "retransmitted_bytes": mean(total_retransmitted_bytes),
+            "storage_bitmap_flushes": mean(total_storage_bitmap_flushes),
         }),
         ..BenchOutput::measured(scenario, iters, total_ns)
     })
