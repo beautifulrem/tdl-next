@@ -159,25 +159,29 @@ impl EngineError {
                 ),
                 detail: None,
             },
+            Self::AuthError(msg) if session_rejected(msg) => ErrorDiagnostic {
+                summary: "Telegram rejected this session".into(),
+                hint: Some(
+                    "To reuse a saved namespace, back up its data first. `tdln logout <NAMESPACE>` deletes local data and may not end the remote session. Then run `tdln login` in that namespace.".into(),
+                ),
+                detail: Some(sanitize_single_line(msg)),
+            },
             Self::AuthError(msg) => {
-                if let Some((plain, raw)) = translate_embedded_rpc(msg) {
-                    ErrorDiagnostic {
-                        summary: plain.to_string(),
-                        hint: Some("Run `tdln login` to sign in or refresh your session.".to_string()),
-                        detail: Some(raw),
+                let (summary, detail) = match translate_embedded_rpc(msg) {
+                    Some((plain, raw)) => (plain.to_string(), Some(raw)),
+                    None => {
+                        let clean = sanitize_single_line(msg);
+                        if clean.is_empty() {
+                            ("Authentication required".to_string(), None)
+                        } else {
+                            (clean, None)
+                        }
                     }
-                } else {
-                    let clean = sanitize_single_line(msg);
-                    let summary = if clean.is_empty() {
-                        "Authentication required".to_string()
-                    } else {
-                        clean
-                    };
-                    ErrorDiagnostic {
-                        summary,
-                        hint: Some("Run `tdln login` to sign in or refresh your session.".to_string()),
-                        detail: None,
-                    }
+                };
+                ErrorDiagnostic {
+                    summary,
+                    hint: Some("Run `tdln login` to sign in.".into()),
+                    detail,
                 }
             }
             // Only the interactive password prompt should show the account's own hint.
@@ -329,6 +333,19 @@ fn format_with_prefix(prefix: &str, msg: &str) -> String {
     }
 }
 
+fn session_rejected(msg: &str) -> bool {
+    use tdl_protocol::ProtocolError;
+    matches!(
+        extract_rpc_reason(msg).unwrap_or(msg),
+        "AUTH_KEY_UNREGISTERED"
+            | "AUTH_KEY_INVALID"
+            | "AUTH_KEY_DUPLICATED"
+            | "SESSION_REVOKED"
+            | "SESSION_EXPIRED"
+    ) || msg == ProtocolError::AuthKeyUnregistered.to_string()
+        || msg == ProtocolError::AuthKeyDuplicated.to_string()
+}
+
 // ProtocolError::ProtocolViolation wraps RPC errors without a typed mapping.
 fn protocol_rpc(msg: &str) -> Option<(&str, &str)> {
     let raw = msg.strip_prefix("protocol violation: ").unwrap_or(msg);
@@ -453,6 +470,32 @@ mod tests {
                 .as_deref()
                 .is_some_and(|h| h.contains("tdln login"))
         );
+    }
+
+    #[test]
+    fn auth_recovery_distinguishes_rejected_sessions_from_missing_logins() {
+        for error in [
+            EngineError::from(ProtocolError::AuthKeyDuplicated),
+            EngineError::from(ProtocolError::AuthKeyUnregistered),
+            EngineError::AuthError("rpc error 401: SESSION_REVOKED".into()),
+        ] {
+            let diag = error.diagnostic();
+            let hint = diag.hint.expect("recovery steps");
+            assert!(hint.contains("back up"));
+            assert!(hint.contains("deletes local data"));
+            assert!(hint.contains("may not end the remote session"));
+            assert!(
+                hint.find("tdln logout").expect("cleanup")
+                    < hint.find("tdln login").expect("login")
+            );
+        }
+        for error in [
+            EngineError::from(StorageError::SecretNotFound("SESSION_REVOKED".into())),
+            EngineError::from(ProtocolError::InvalidCode),
+        ] {
+            let diag = error.diagnostic();
+            assert!(!diag.compact().contains("tdln logout"));
+        }
     }
 
     #[test]

@@ -148,6 +148,8 @@ tdln login [-T desktop|code|qr] [OPTIONS]
 
 如果命名空间已经登录，命令会停止。`--logout-desktop` 删除文件前会再次检查 Desktop 会话，如果该位置已换成其他账号就会停止。
 
+如果 Telegram 拒绝了已保存的会话，可以换一个命名空间登录。要继续使用原来的名称，请先备份需要的数据。`tdln logout <NAMESPACE>` 会删除本地账号资料和任务。请查看退出结果，确认 Telegram 是否也结束了远端会话。
+
 ## tdln account
 
 ```text
