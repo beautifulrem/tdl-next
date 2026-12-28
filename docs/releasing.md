@@ -98,7 +98,7 @@ Add `-f dry_run=true` to check everything without publishing.
 
 **Homebrew or Scoop still has the old version.** The job that updates the manifests pushes to `main`, and fails if `main` changed at the same moment. Run the failed job again.
 
-**The nightly did not change.** This is intended if the tested commit is older than the current nightly, or if the workflow files on `main` have changed since. The next commit on `main` that runs CI creates a new one. Commits that change only documentation do not.
+**The nightly did not change.** This is intended if the tested commit is older than the current nightly, or if the workflow files on `main` have changed since. The next commit on `main` that passes CI creates a new one.
 
 **The container check fails after a Debian update.** Both the [`Dockerfile`](../Dockerfile) and [`scripts/Dockerfile.release`](../scripts/Dockerfile.release) pin the same series of `ca-certificates`. If Debian replaces it, update both files together.
 
