@@ -165,7 +165,10 @@ mod tests {
             .await
             .expect("reopen");
         let store = vault();
-        let listed = storage.list_session_profiles(&store).await.expect("list");
+        let (listed, _) = storage
+            .list_session_profiles_with_warnings(&store)
+            .await
+            .expect("list");
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].namespace, a);
         assert!(matches!(

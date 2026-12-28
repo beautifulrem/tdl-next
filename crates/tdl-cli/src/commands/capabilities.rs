@@ -1,4 +1,4 @@
-use clap::{ArgAction, Command, CommandFactory};
+use clap::{ArgAction, Command};
 use schemars::{JsonSchema, generate::SchemaSettings};
 use serde_json::{Value, json};
 use tdl_engine::ForwardSummary;
@@ -21,7 +21,7 @@ pub(super) fn run(output: OutputConfig, path: &[String]) -> Result<(), CliError>
         CliExit::SigInt,
         CliExit::SigTerm,
     ];
-    let mut cli = Cli::command();
+    let mut cli = Cli::build_command();
     cli.build();
     let mut selected = &cli;
     for name in path {

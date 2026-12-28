@@ -11,14 +11,17 @@ async fn transfer_history_times_each_run_without_changing_creation_order() {
             .await
             .expect("storage");
         let claim = store
-            .claim_task_running(TaskClaimSpec {
-                task: task.clone(),
-                restart: start != 1_000,
-                precondition: TaskClaimPrecondition::Any,
-                part_header_crc32: None,
-                metadata_update: None,
-                now_ms: start,
-            })
+            .claim_task_running_with_receipt(
+                TaskClaimSpec {
+                    task: task.clone(),
+                    restart: start != 1_000,
+                    precondition: TaskClaimPrecondition::Any,
+                    part_header_crc32: None,
+                    metadata_update: None,
+                    now_ms: start,
+                },
+                None,
+            )
             .await
             .expect("claim");
         assert!(matches!(claim, TaskClaimOutcome::Claimed { .. }));
@@ -197,7 +200,7 @@ async fn missing_task_rejects_a_resume_but_accepts_a_new_claim() {
     let task = TransferTask::new(Namespace::default(), TransferKind::Upload, 4096, 100);
     let mut spec = claim(&task, 200, 1);
     let stale = store
-        .claim_task_running(spec.clone())
+        .claim_task_running_with_receipt(spec.clone(), None)
         .await
         .expect("resume");
     assert!(matches!(stale, TaskClaimOutcome::Stale));
@@ -212,7 +215,10 @@ async fn missing_task_rejects_a_resume_but_accepts_a_new_claim() {
     );
 
     spec.precondition = TaskClaimPrecondition::for_resume(None);
-    let result = store.claim_task_running(spec).await.expect("create");
+    let result = store
+        .claim_task_running_with_receipt(spec, None)
+        .await
+        .expect("create");
     assert!(matches!(result, TaskClaimOutcome::Claimed {
         prev_state: TransferState::Queued, task
     } if task.state == TransferState::Running));
@@ -348,7 +354,7 @@ async fn stale_state_changes_and_claims_do_not_mutate_the_winning_upload() {
     let task_id = seed.id;
     let meta_key = format!("upload_state:{task_id}");
     let TaskClaimOutcome::Claimed { task, .. } = handle_a
-        .claim_task_running(claim(&seed, 200, 2))
+        .claim_task_running_with_receipt(claim(&seed, 200, 2), None)
         .await
         .expect("claim")
     else {
@@ -408,10 +414,13 @@ async fn stale_state_changes_and_claims_do_not_mutate_the_winning_upload() {
         version(row.state, row.attempt, seed.updated_at_ms),
     ] {
         let stale = handle_b
-            .claim_task_running(TaskClaimSpec {
-                precondition,
-                ..claim(&seed, 270, 999)
-            })
+            .claim_task_running_with_receipt(
+                TaskClaimSpec {
+                    precondition,
+                    ..claim(&seed, 270, 999)
+                },
+                None,
+            )
             .await
             .expect("stale claim");
         assert!(
@@ -467,15 +476,18 @@ async fn cancel_clears_upload_metadata_and_restart_preserves_creation_time() {
     let mut restart_seed = seed.clone();
     restart_seed.created_at_ms = 999;
     let restarted = handle_b
-        .claim_task_running(TaskClaimSpec {
-            task: restart_seed,
-            restart: true,
-            precondition: TaskClaimPrecondition::Any,
-            part_header_crc32: None,
-            metadata_update: None,
-            // The wall clock moved back after the terminal transition at 280.
-            now_ms: 200,
-        })
+        .claim_task_running_with_receipt(
+            TaskClaimSpec {
+                task: restart_seed,
+                restart: true,
+                precondition: TaskClaimPrecondition::Any,
+                part_header_crc32: None,
+                metadata_update: None,
+                // The wall clock moved back after the terminal transition at 280.
+                now_ms: 200,
+            },
+            None,
+        )
         .await
         .expect("restart claim");
     let TaskClaimOutcome::Claimed {

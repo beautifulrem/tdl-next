@@ -16,9 +16,9 @@ architectural modernization inspired by:
 
 2. Key Direct & Ecosystem Rust Dependencies
 -------------------------------------------
-`tdl-next` incorporates the following third-party open-source libraries via Cargo
-(full transitive license and RustSec advisory compliance is enforced in CI via
-`deny.toml` and `cargo-deny`):
+`tdl-next` incorporates the following third-party open-source libraries via Cargo.
+CI uses `cargo-deny` to check direct and transitive dependencies against the
+license and RustSec advisory policies in `deny.toml`, including documented exceptions.
 
 - `grammers` (`grammers-mtsender`, `grammers-mtproto`, `grammers-session`,
   `grammers-crypto`, `grammers-tl-types` 0.12.0)

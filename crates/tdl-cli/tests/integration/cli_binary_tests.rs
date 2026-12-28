@@ -583,4 +583,62 @@ fn doctor_preserves_configured_ntp_server_under_inspect_bootstrap() {
     assert!(report["ntp"]["probe_server"].is_null());
 }
 
+#[cfg(feature = "mcp")]
+#[test]
+fn mcp_help_hides_global_options_and_runtime_still_rejects_them() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    let help = tdln_with_data(tmp.path(), tmp.path())
+        .args(["mcp", "--help"])
+        .output()
+        .expect("run tdln mcp --help");
+    assert_eq!(help.status.code(), Some(0), "{help:?}");
+    let stdout = String::from_utf8(help.stdout).expect("utf8 help");
+    assert!(
+        !stdout.contains("Global Options"),
+        "mcp --help should omit Global Options:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("--debug") && !stdout.contains("--ns"),
+        "mcp --help should not advertise global flags:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("--allow-send"),
+        "mcp --help should list --allow-send:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("TDLN_*"),
+        "mcp --help should direct users to TDLN_* env vars:\n{stdout}"
+    );
+
+    // Other subcommands must keep displaying Global Options.
+    let dl_help = tdln_with_data(tmp.path(), tmp.path())
+        .args(["download", "--help"])
+        .output()
+        .expect("run tdln download --help");
+    assert_eq!(dl_help.status.code(), Some(0), "{dl_help:?}");
+    let dl_stdout = String::from_utf8(dl_help.stdout).expect("utf8 download help");
+    assert!(
+        dl_stdout.contains("Global Options"),
+        "download --help should retain Global Options:\n{dl_stdout}"
+    );
+
+    for args in [&["mcp", "--debug"][..], &["-n", "work", "mcp"][..]] {
+        let out = tdln_with_data(tmp.path(), tmp.path())
+            .args(args)
+            .output()
+            .expect("run tdln mcp with global flag");
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for {args:?}, got {out:?}"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("TDLN_*"),
+            "expected TDLN_* guidance for {args:?}, got: {stderr}"
+        );
+    }
+}
+
 mod environment;
