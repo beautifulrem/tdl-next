@@ -15,17 +15,14 @@ use crate::{StorageError, StorageHandle, open_regular_file_nofollow};
 
 /// Errors returned by [`StorageHandle::validate_and_verify_download_part`], preserving
 /// raw [`std::io::Error`] kinds (such as `PermissionDenied`) alongside storage and path errors.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum ResumePartError {
-    Storage(StorageError),
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+    #[error("unsafe staging file: {0}")]
     UnsafePath(String),
-    Io(std::io::Error),
-}
-
-impl From<StorageError> for ResumePartError {
-    fn from(err: StorageError) -> Self {
-        Self::Storage(err)
-    }
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
 }
 
 pub(crate) fn valid_chunk_len(len: u64) -> bool {
@@ -131,37 +128,8 @@ impl StorageHandle {
         // Do not tie up a SQLite reader while scanning the staging file.
         tokio::task::spawn_blocking(move || {
             let (mut file, _) = open_regular_file_nofollow(&path)?;
-            let mut buf = Vec::new();
-            let mut damaged = ChunkBitmap::new(bitmap.total_size());
-            let mut pos = 0;
-            for check in checks {
-                let ChunkCheck { offset, len, crc32 } = check;
-                if len > bitmap.total_size().saturating_sub(offset)
-                    || !bitmap.contains_range(offset, len)
-                {
-                    continue;
-                }
-                if pos != offset {
-                    file.seek(SeekFrom::Start(offset))?;
-                }
-                buf.resize(len as usize, 0);
-                file.read_exact(&mut buf)?;
-                pos = offset + len;
-                if crc32fast::hash(&buf) != crc32 {
-                    damaged.mark_range_done(offset, len);
-                }
-            }
-            if damaged.ranges().is_empty() {
-                return Ok(bitmap);
-            }
-            for gap in bitmap.missing_ranges() {
-                damaged.mark_range_done(gap.start, gap.len());
-            }
-            let mut valid = ChunkBitmap::new(bitmap.total_size());
-            for range in damaged.missing_ranges() {
-                valid.mark_range_done(range.start, range.len());
-            }
-            Ok(valid)
+            scan_download_chunks(&mut file, bitmap, checks, None)?
+                .ok_or_else(|| StorageError::Io("staged download header changed".into()))
         })
         .await
         .map_err(|e| StorageError::Io(format!("download verification task failed: {e}")))?
@@ -230,78 +198,8 @@ impl StorageHandle {
                 return Ok(None);
             }
 
-            // When the first applicable chunk check already covers [0..header_len), reuse its
-            // buffer for header CRC-32 validation instead of issuing a separate 4 KiB read.
-            let first_check_covers_header = expected_header_crc.is_some()
-                && checks.first().is_some_and(|c| {
-                    c.offset == 0
-                        && c.len >= header_len as u64
-                        && c.len <= total_size
-                        && bitmap.contains_range(0, c.len)
-                });
-
-            let mut pos = 0u64;
-            if let Some(expected_crc) = expected_header_crc
-                && !first_check_covers_header
-            {
-                let mut header = [0u8; 4096];
-                let header = &mut header[..header_len];
-                match file.read_exact(header) {
-                    Ok(()) if compute_part_header_crc32(header) == expected_crc => {
-                        pos = header_len as u64;
-                    }
-                    Ok(()) => return Ok(None),
-                    Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(None),
-                    Err(e) => return Err(ResumePartError::Io(e)),
-                }
-            }
-
-            if checks.is_empty() {
-                return Ok(Some(bitmap));
-            }
-
-            let mut buf = Vec::new();
-            let mut damaged = ChunkBitmap::new(total_size);
-            for (idx, check) in checks.into_iter().enumerate() {
-                let ChunkCheck { offset, len, crc32 } = check;
-                if len > total_size.saturating_sub(offset) || !bitmap.contains_range(offset, len) {
-                    continue;
-                }
-                if pos != offset {
-                    file.seek(SeekFrom::Start(offset))
-                        .map_err(ResumePartError::Io)?;
-                }
-                buf.resize(len as usize, 0);
-                if let Err(e) = file.read_exact(&mut buf) {
-                    if idx == 0 && first_check_covers_header && e.kind() == ErrorKind::UnexpectedEof
-                    {
-                        return Ok(None);
-                    }
-                    return Err(ResumePartError::Io(e));
-                }
-                pos = offset + len;
-                if idx == 0
-                    && first_check_covers_header
-                    && let Some(expected_crc) = expected_header_crc
-                    && compute_part_header_crc32(&buf[..header_len]) != expected_crc
-                {
-                    return Ok(None);
-                }
-                if crc32fast::hash(&buf) != crc32 {
-                    damaged.mark_range_done(offset, len);
-                }
-            }
-            if damaged.ranges().is_empty() {
-                return Ok(Some(bitmap));
-            }
-            for gap in bitmap.missing_ranges() {
-                damaged.mark_range_done(gap.start, gap.len());
-            }
-            let mut valid = ChunkBitmap::new(total_size);
-            for range in damaged.missing_ranges() {
-                valid.mark_range_done(range.start, range.len());
-            }
-            Ok(Some(valid))
+            scan_download_chunks(&mut file, bitmap, checks, expected_header_crc)
+                .map_err(ResumePartError::Io)
         })
         .await
         .map_err(|e| {
@@ -309,5 +207,104 @@ impl StorageHandle {
                 "download verification task failed: {e}"
             )))
         })?
+    }
+}
+
+/// Read each recorded range once. Only a complete header with a different CRC
+/// is a confirmed mismatch. A short read after the length check is an I/O
+/// failure, so the caller must preserve the partial download.
+fn scan_download_chunks(
+    file: &mut (impl Read + Seek),
+    bitmap: ChunkBitmap,
+    checks: Vec<ChunkCheck>,
+    expected_header_crc: Option<u32>,
+) -> std::io::Result<Option<ChunkBitmap>> {
+    let total_size = bitmap.total_size();
+    let header_len = total_size.min(4096) as usize;
+    let covered = |c: &ChunkCheck| {
+        c.len <= total_size.saturating_sub(c.offset) && bitmap.contains_range(c.offset, c.len)
+    };
+    let mut checks = checks.into_iter().filter(covered).peekable();
+    let mut pos = 0;
+    let mut buf = Vec::new();
+    let mut damaged = ChunkBitmap::new(total_size);
+    let mut pending_crc = expected_header_crc;
+    if let Some(expected) = pending_crc
+        && !checks
+            .peek()
+            .is_some_and(|c| c.offset == 0 && c.len >= header_len as u64)
+    {
+        buf.resize(header_len, 0);
+        file.read_exact(&mut buf)?;
+        if compute_part_header_crc32(&buf) != expected {
+            return Ok(None);
+        }
+        pending_crc = None;
+        pos = header_len as u64;
+    }
+    for ChunkCheck { offset, len, crc32 } in checks {
+        if pos != offset {
+            file.seek(SeekFrom::Start(offset))?;
+        }
+        buf.resize(len as usize, 0);
+        file.read_exact(&mut buf)?;
+        pos = offset + len;
+        if let Some(expected) = pending_crc.take()
+            && compute_part_header_crc32(&buf[..header_len]) != expected
+        {
+            return Ok(None);
+        }
+        if crc32fast::hash(&buf) != crc32 {
+            damaged.mark_range_done(offset, len);
+        }
+    }
+    if damaged.ranges().is_empty() {
+        return Ok(Some(bitmap));
+    }
+    for gap in bitmap.missing_ranges() {
+        damaged.mark_range_done(gap.start, gap.len());
+    }
+    let mut valid = ChunkBitmap::new(total_size);
+    for range in damaged.missing_ranges() {
+        valid.mark_range_done(range.start, range.len());
+    }
+    Ok(Some(valid))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn short_read_of_first_chunk_does_not_authorize_replacement() {
+        let data = vec![0x5a; 8192];
+        let header = &data[..4096];
+        let expected = compute_part_header_crc32(header);
+        let mut bitmap = ChunkBitmap::new(8192);
+        bitmap.mark_range_done(0, 8192);
+        let check = ChunkCheck {
+            offset: 0,
+            len: 8192,
+            crc32: crc32fast::hash(&data),
+        };
+        // The length was valid at open but the rest of the first chunk is now unavailable.
+        let result = scan_download_chunks(
+            &mut Cursor::new(header),
+            bitmap.clone(),
+            vec![check],
+            Some(expected),
+        );
+        assert_eq!(
+            result.expect_err("short read").kind(),
+            ErrorKind::UnexpectedEof
+        );
+        let result = scan_download_chunks(
+            &mut Cursor::new(&data),
+            bitmap,
+            vec![check],
+            Some(!expected),
+        );
+        assert!(result.expect("complete read").is_none());
     }
 }

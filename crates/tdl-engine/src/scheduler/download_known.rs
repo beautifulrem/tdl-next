@@ -557,7 +557,9 @@ impl TransferKernel {
 
             let written_len = payload.len() as u64;
             let payload = Bytes::from(payload);
-            let crc_opt = writer.write_chunk(spec.offset, payload.clone()).await?;
+            let crc_opt = writer
+                .write_download_chunk(spec.offset, payload.clone())
+                .await?;
             // Keep the bitmap and counter in step with the storage queue.
             // Cancellation can stop a worker at any subsequent await,
             // including the first header flush and short-read replanning.

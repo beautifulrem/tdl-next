@@ -474,12 +474,62 @@ async fn verified_header_resume_does_not_reemit_crc_for_non_header_writes() {
     .expect("open resumed");
 
     let non_header_crc = writer
-        .write_chunk(4096, Bytes::from(vec![0x77u8; 4096]))
+        .write_download_chunk(4096, Bytes::from(vec![0x77u8; 4096]))
         .await
         .expect("write non-header chunk");
     assert_eq!(
         non_header_crc, None,
         "resumed non-header write must not re-emit an already-persisted header CRC"
     );
+    let current = writer
+        .write_chunk(4096, Bytes::from_static(b"tail"))
+        .await
+        .expect("public write");
+    assert_eq!(
+        current,
+        Some(crc),
+        "public writes still report the full header CRC"
+    );
+    let unchanged = writer
+        .write_download_chunk(0, Bytes::from(head))
+        .await
+        .expect("same header");
+    assert_eq!(unchanged, None);
+    writer.close().await;
+}
+
+#[tokio::test]
+async fn verified_header_partial_rewrite_keeps_unmodified_bytes_in_checksum() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = resolve_download_paths(
+        dir.path(),
+        Path::new("partial-header.bin"),
+        TransferId::new(),
+        false,
+    )
+    .expect("resolve");
+    let mut head = vec![0x55; 4096];
+    std::fs::write(paths.part_path.as_path(), &head).expect("seed part");
+    let writer = BoundedDiskWriter::open_with_mode(
+        paths,
+        4096,
+        StagingOpenMode::Resume {
+            header_ranges: Vec::new(),
+            min_len: 4096,
+            verified_header_crc: Some(compute_part_header_crc32(&head)),
+        },
+        &DiskIoConfig::default(),
+    )
+    .await
+    .expect("verified header");
+
+    for offset in [127, 257] {
+        head[offset] = 0x66;
+        let crc = writer
+            .write_chunk(offset as u64, Bytes::from_static(&[0x66]))
+            .await
+            .expect("patch header");
+        assert_eq!(crc, Some(compute_part_header_crc32(&head)));
+    }
     writer.close().await;
 }

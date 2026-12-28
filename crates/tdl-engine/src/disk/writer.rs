@@ -14,10 +14,17 @@ use crate::CancelToken;
 use crate::config::DiskIoConfig;
 use crate::error::EngineError;
 
+#[derive(Clone, Copy)]
+enum HeaderReport {
+    Current,
+    Changed,
+}
+
 enum DiskCmd {
     Write {
         offset: u64,
         data: Bytes,
+        report: HeaderReport,
         _permit: OwnedSemaphorePermit,
         reply: oneshot::Sender<Result<Option<u32>, EngineError>>,
     },
@@ -40,6 +47,7 @@ struct HeaderTracker {
     buf: Vec<u8>,
     bitmap: ChunkBitmap,
     computed_crc: Option<u32>,
+    crc_only: bool,
 }
 
 impl HeaderTracker {
@@ -50,6 +58,7 @@ impl HeaderTracker {
             buf: vec![0u8; header_len],
             bitmap: ChunkBitmap::new(header_len as u64),
             computed_crc: None,
+            crc_only: false,
         }
     }
 
@@ -86,24 +95,38 @@ impl HeaderTracker {
             self.bitmap.mark_range_done(0, self.header_len as u64);
         }
         self.computed_crc = Some(crc);
+        self.crc_only = true;
     }
 
-    fn observe_write(&mut self, offset: u64, data: &[u8]) -> Option<u32> {
-        if self.header_len == 0 || offset >= self.header_len as u64 || data.is_empty() {
-            return None;
-        }
-        let start = offset as usize;
-        let copy_len = data.len().min(self.header_len - start);
-        self.buf[start..start + copy_len].copy_from_slice(&data[..copy_len]);
-        self.bitmap.mark_range_done(offset, copy_len as u64);
-        if self.bitmap.is_complete() {
-            let crc = compute_part_header_crc32(&self.buf);
-            let prev = self.computed_crc.replace(crc);
-            if prev != Some(crc) {
-                return Some(crc);
+    fn observe_write(
+        &mut self,
+        file: &mut File,
+        offset: u64,
+        data: &[u8],
+        report: HeaderReport,
+    ) -> std::io::Result<Option<u32>> {
+        let previous = self.computed_crc;
+        if offset < self.header_len as u64 && !data.is_empty() {
+            let start = offset as usize;
+            let copy_len = data.len().min(self.header_len - start);
+            // A verified resume initially knows only the checksum. A partial
+            // rewrite needs the untouched bytes. Normal appends and complete
+            // replacements still need no header read.
+            if self.crc_only && copy_len < self.header_len {
+                file.rewind()?;
+                file.read_exact(&mut self.buf)?;
+            }
+            self.crc_only = false;
+            self.buf[start..start + copy_len].copy_from_slice(&data[..copy_len]);
+            self.bitmap.mark_range_done(offset, copy_len as u64);
+            if self.bitmap.is_complete() {
+                self.computed_crc = Some(compute_part_header_crc32(&self.buf));
             }
         }
-        None
+        Ok(match report {
+            HeaderReport::Changed if previous == self.computed_crc => None,
+            _ => self.computed_crc,
+        })
     }
 
     fn reconfigure_from_file(
@@ -252,6 +275,26 @@ impl BoundedDiskWriter {
     ///
     /// Returns `Some(crc32)` once `[0, 4096.min(total_size))` has been fully written.
     pub async fn write_chunk(&self, offset: u64, data: Bytes) -> Result<Option<u32>, EngineError> {
+        self.write_chunk_inner(offset, data, HeaderReport::Current)
+            .await
+    }
+
+    /// Notify the scheduler only when the header CRC first becomes available or changes.
+    pub(crate) async fn write_download_chunk(
+        &self,
+        offset: u64,
+        data: Bytes,
+    ) -> Result<Option<u32>, EngineError> {
+        self.write_chunk_inner(offset, data, HeaderReport::Changed)
+            .await
+    }
+
+    async fn write_chunk_inner(
+        &self,
+        offset: u64,
+        data: Bytes,
+        report: HeaderReport,
+    ) -> Result<Option<u32>, EngineError> {
         let permit_cost =
             u32::try_from(data.len().clamp(1, self.max_buffered_bytes)).unwrap_or(u32::MAX);
         let permit = Arc::clone(&self.bytes_sem)
@@ -262,6 +305,7 @@ impl BoundedDiskWriter {
         self.request(|reply| DiskCmd::Write {
             offset,
             data,
+            report,
             _permit: permit,
             reply,
         })
@@ -362,6 +406,7 @@ fn disk_writer_actor(
             DiskCmd::Write {
                 offset,
                 data,
+                report,
                 _permit: _,
                 reply,
             } => {
@@ -381,7 +426,9 @@ fn disk_writer_actor(
                             .map_err(|e| EngineError::from_io_with_path(&part_display, e))?;
                     }
                     expected_len = expected_len.max(offset.saturating_add(data.len() as u64));
-                    Ok(header.observe_write(offset, &data))
+                    header
+                        .observe_write(&mut file, offset, &data, report)
+                        .map_err(|e| EngineError::from_io_with_path(&part_display, e))
                 })();
                 let _ = reply.send(res);
             }
