@@ -52,9 +52,9 @@ const HELP_RIGHT: [HelpSection; 3] = [
         "Accounts",
         &[
             ("Enter", "switch account"),
-            ("c Q", "sign in / with QR (any view)"),
-            ("i", "import Telegram Desktop (any view)"),
-            ("L", "log out"),
+            ("c Q", "sign in or add account (QR)"),
+            ("i", "import Telegram Desktop"),
+            ("L", "log out / clear profile"),
         ],
     ),
 ];

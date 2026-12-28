@@ -394,6 +394,20 @@ pub(crate) fn empty_state(
     frame.render_widget(Paragraph::new(lines).alignment(Alignment::Center), inner);
 }
 
+/// Centered empty state for a filtered list: shows `headline` and a key hint to clear the
+/// filter (or focus the pane first).
+pub(crate) fn filtered_empty_state(
+    frame: &mut Frame<'_>,
+    inner: Rect,
+    fx: &Fx,
+    theme: &TuiTheme,
+    headline: &str,
+    hint_pair: (&str, &str),
+) {
+    let hint = key_hints(theme, &[hint_pair], usize::from(inner.width)).centered();
+    empty_state(frame, inner, fx, theme, headline, hint);
+}
+
 /// Renders a centered modal panel, dropping empty spacer lines first on short terminals so
 /// errors and key hints stay visible.
 pub(crate) fn render_modal(

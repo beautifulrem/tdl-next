@@ -670,13 +670,19 @@ fn help_overlay_renders_full_account_labels_without_clipping() {
         app.handle_key(key(KeyCode::Char('?')));
         let text = screen(&mut app, size).join("\n");
         assert!(
-            text.contains("import Telegram Desktop (any view)"),
+            text.contains("sign in or add account (QR)"),
             "{size:?}:\n{text}"
         );
         assert!(
-            text.contains("sign in / with QR (any view)"),
+            text.contains("import Telegram Desktop"),
             "{size:?}:\n{text}"
         );
+        if size.0 >= 76 {
+            assert!(
+                text.contains("log out / clear profile"),
+                "{size:?}:\n{text}"
+            );
+        }
         assert!(text.contains("filter this view"), "{size:?}:\n{text}");
     }
 }

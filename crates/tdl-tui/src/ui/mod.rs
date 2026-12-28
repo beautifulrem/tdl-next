@@ -315,13 +315,25 @@ fn view_actions(app: &TuiApp) -> Vec<(&'static str, &'static str)> {
             ],
         },
         TuiView::Network => vec![("R", "refresh")],
-        TuiView::Accounts => vec![
-            ("Enter", "switch"),
-            ("c", "sign in"),
-            ("Q", "QR sign-in"),
-            ("i", "import"),
-            ("L", "log out"),
-        ],
+        TuiView::Accounts => {
+            if app.active_account_authenticated() {
+                vec![
+                    ("Enter", "switch"),
+                    ("c", "add account"),
+                    ("Q", "add via QR"),
+                    ("i", "import"),
+                    ("L", "log out"),
+                ]
+            } else {
+                vec![
+                    ("Enter", "switch"),
+                    ("c", "sign in"),
+                    ("Q", "QR sign-in"),
+                    ("i", "import"),
+                    ("L", "log out"),
+                ]
+            }
+        }
     };
     if app.active_view != TuiView::Accounts && !app.active_account_authenticated() {
         actions.insert(0, ("c", "sign in"));

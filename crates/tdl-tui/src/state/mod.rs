@@ -17,9 +17,11 @@ use crate::theme::TuiTheme;
 
 pub use types::{
     AccountEntry, AuthModal, ChatEntry, ChatsPaneFocus, RateLimitRecord, Redacted, RenderHitboxes,
-    StatusBanner, UiCommand, UpdateOffer, UpdatePhase, UpdateState, WorkerUpdate,
+    SignInIntent, StatusBanner, UiCommand, UpdateOffer, UpdatePhase, UpdateState, WorkerUpdate,
 };
-pub(crate) use types::{message_media_name, task_label, task_name};
+pub(crate) use types::{
+    PendingSignIn, PendingSignInWait, message_media_name, task_label, task_name,
+};
 
 /// Throughput samples kept for the Network chart, one per tick: enough to fill a wide
 /// terminal at two samples per cell.
@@ -108,6 +110,7 @@ impl TuiApp {
     /// Switches to `view`, dropping the previous view's list filter, and clamps selection indices.
     pub fn set_view(&mut self, view: TuiView) -> Option<UiCommand> {
         if view != self.active_view {
+            self.auth.pending_sign_in = None;
             self.chats.media_goal = None;
             self.chats.media_index = None;
             self.filter_active = false;
@@ -177,6 +180,9 @@ impl TuiApp {
                     return;
                 }
             }
+            UiCommand::Logout(_) | UiCommand::LogoutSession { .. } => {
+                self.auth.pending_sign_in = None;
+            }
             UiCommand::LoadDialogs => self.chats.dialogs_loading = false,
             UiCommand::LoadChatMedia { peer, .. } => {
                 self.chats.media_goal = None;
@@ -204,6 +210,7 @@ impl TuiApp {
     /// Undoes [`Self::switch_namespace`] when its command never reached the worker, which
     /// therefore still runs the namespace the switch left.
     fn namespace_switch_not_sent(&mut self) {
+        self.auth.pending_sign_in = None;
         let Some(previous) = self.accounts.switching_from.take() else {
             return;
         };
@@ -372,9 +379,18 @@ impl TuiApp {
     }
 
     fn logged_out(&mut self, summary: &tdl_engine::LogoutSummary) {
+        let pending = self.auth.pending_sign_in.take_if(|p| {
+            p.wait_for == PendingSignInWait::LogoutCompleted
+                && p.namespace == summary.namespace
+                && summary.namespace == self.active_namespace
+        });
         if summary.namespace == self.active_namespace {
             self.transfers.live_snapshots.clear();
             self.clear_active_account_data(false);
+        }
+        if let Some(pending) = pending {
+            self.open_deferred_sign_in(pending.intent);
+            return;
         }
         self.set_status(
             false,
@@ -411,6 +427,25 @@ impl TuiApp {
             self.accounts.session_changed = false;
             self.set_status(false, "Account reopened");
         }
+        let Some(pending) = self.auth.pending_sign_in.take_if(|p| {
+            p.wait_for == PendingSignInWait::SessionOpened && p.namespace == self.active_namespace
+        }) else {
+            return;
+        };
+        if self.active_account_authenticated() {
+            return;
+        }
+        if self.active_account_has_profile_without_credentials() {
+            let revision = self.accounts.revisions.get(&self.active_namespace).cloned();
+            self.status = None;
+            self.auth.modal = Some(AuthModal::ConfirmLogout {
+                namespace: self.active_namespace.clone(),
+                revision,
+                next_sign_in: Some(pending.intent),
+            });
+            return;
+        }
+        self.open_deferred_sign_in(pending.intent);
     }
     fn switch_failed(&mut self, active_namespace: Namespace, message: &str) {
         self.active_namespace = active_namespace;
@@ -419,6 +454,7 @@ impl TuiApp {
         self.set_status(true, message);
     }
     fn logout_failed(&mut self, message: &str) {
+        self.auth.pending_sign_in = None;
         self.chats.dialogs_loading = false;
         for d in &mut self.chats.dialogs {
             d.loading_before = None;

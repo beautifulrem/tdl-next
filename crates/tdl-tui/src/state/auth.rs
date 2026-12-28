@@ -3,7 +3,7 @@ use tdl_protocol::CodeToken;
 use zeroize::Zeroize as _;
 
 use super::TuiApp;
-use super::types::{AuthModal, Redacted};
+use super::types::{AuthModal, Redacted, SignInIntent, UiCommand};
 
 impl TuiApp {
     /// Whether a sign-in step is currently awaiting a worker reply.
@@ -91,6 +91,30 @@ impl TuiApp {
         self.auth.pending = None;
         self.auth.qr_poll_token = 0;
         self.auth.qr_cache = None;
+        self.auth.pending_sign_in = None;
+        self.auth.queued_command = None;
+    }
+
+    /// Opens a deferred sign-in modal after a namespace switch or logout completes, queuing
+    /// `UiCommand::LoginQrStart` when the intent is QR login.
+    pub(crate) fn open_deferred_sign_in(&mut self, intent: SignInIntent) {
+        self.show_help = false;
+        self.status = None;
+        self.auth.modal = Some(intent.into_modal());
+        if intent == SignInIntent::QrLogin {
+            let req_id = self.begin_auth_req();
+            self.auth.qr_poll_token = req_id;
+            self.auth.queued_command = Some(UiCommand::LoginQrStart { req_id });
+        } else {
+            self.auth.pending = None;
+            self.auth.qr_poll_token = 0;
+            self.auth.queued_command = None;
+        }
+    }
+
+    /// Takes a follow-up auth command queued by a worker update so the event loop can dispatch it.
+    pub(crate) fn take_pending_auth_command(&mut self) -> Option<UiCommand> {
+        self.auth.queued_command.take()
     }
 
     fn finish_active_auth(&mut self, namespace: &tdl_core::Namespace, status: &str) {
@@ -176,7 +200,7 @@ impl TuiApp {
         }
     }
 
-    fn clear_error_status(&mut self) {
+    pub(crate) fn clear_error_status(&mut self) {
         if self.status.as_ref().is_some_and(|s| s.is_error) {
             self.status = None;
         }

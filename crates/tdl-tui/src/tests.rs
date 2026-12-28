@@ -521,4 +521,112 @@ async fn a_dropped_sign_in_command_can_be_retried_without_closing_the_dialog() {
     );
 }
 
+fn render_text(app: &mut TuiApp, width: u16, height: u16) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
+    terminal.draw(|f| render(f, app)).expect("draw");
+    let buf = terminal.backend().buffer();
+    (0..buf.area.height)
+        .map(|y| {
+            (0..buf.area.width)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn filtered_empty_states_across_all_five_panes_and_esc_recovery() {
+    let cases = [
+        (
+            TuiView::Transfers,
+            "No matching transfers.",
+            "Nothing is downloading.",
+        ),
+        (
+            TuiView::Queue,
+            "No matching queue tasks.",
+            "No unfinished tasks.",
+        ),
+        (
+            TuiView::History,
+            "No matching history.",
+            "No finished transfers yet.",
+        ),
+        (
+            TuiView::Accounts,
+            "No matching accounts.",
+            "No accounts yet.",
+        ),
+        (TuiView::Chats, "No matching chats.", "No chats found."),
+    ];
+
+    for (view, filtered_headline, empty_headline) in cases {
+        let mut app = mono_app();
+        app.set_view(view);
+        if view == TuiView::Accounts {
+            app.accounts.entries.clear();
+        }
+        if view == TuiView::Chats {
+            app.chats.dialogs_loading = false;
+            app.chats.focus = ChatsPaneFocus::ChatsList;
+        }
+
+        // Unfiltered truly-empty state preserves original wording.
+        let empty_screen = render_text(&mut app, 90, 24);
+        assert!(
+            empty_screen.contains(empty_headline),
+            "{view:?} unfiltered should show {empty_headline:?}:\n{empty_screen}"
+        );
+        assert!(
+            !empty_screen.contains(filtered_headline),
+            "{view:?} unfiltered must not show {filtered_headline:?}:\n{empty_screen}"
+        );
+
+        // Active filter hiding all rows shows filter-specific headline and Esc hint.
+        app.filter_query = "no-such-match".to_string();
+        let filtered_screen = render_text(&mut app, 90, 24);
+        assert!(
+            filtered_screen.contains(filtered_headline),
+            "{view:?} filtered should show {filtered_headline:?}:\n{filtered_screen}"
+        );
+        assert!(
+            filtered_screen.contains("Esc clear filter"),
+            "{view:?} filtered should show Esc clear filter hint:\n{filtered_screen}"
+        );
+        assert!(
+            !filtered_screen.contains(empty_headline),
+            "{view:?} filtered must not show {empty_headline:?}:\n{filtered_screen}"
+        );
+
+        // Pressing Esc clears the filter.
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(
+            app.filter_query.is_empty(),
+            "{view:?} Esc must clear filter"
+        );
+        let restored_screen = render_text(&mut app, 90, 24);
+        assert!(
+            restored_screen.contains(empty_headline),
+            "{view:?} after Esc should restore unfiltered state:\n{restored_screen}"
+        );
+    }
+
+    // Chats list pane unfocused while filtered shows `h focus chats` instead of `Esc clear filter`.
+    let mut app = mono_app();
+    app.set_view(TuiView::Chats);
+    app.chats.dialogs_loading = false;
+    app.chats.focus = ChatsPaneFocus::MediaList;
+    app.filter_query = "absent-chat".to_string();
+    let unfocused = render_text(&mut app, 90, 24);
+    assert!(
+        unfocused.contains("No matching chats."),
+        "unfocused filtered chats should show headline:\n{unfocused}"
+    );
+    assert!(
+        unfocused.contains("h focus chats"),
+        "unfocused filtered chats should show h focus chats hint:\n{unfocused}"
+    );
+}
+
 mod shutdown;

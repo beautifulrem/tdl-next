@@ -1,9 +1,12 @@
 use std::path::PathBuf;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use tdl_core::Namespace;
 
 use crate::config::TuiView;
-use crate::state::{AuthModal, Redacted, TuiApp, UiCommand};
+use crate::state::{
+    AuthModal, PendingSignIn, PendingSignInWait, Redacted, SignInIntent, TuiApp, UiCommand,
+};
 
 impl TuiApp {
     /// Sets a wait banner and returns `true` when an account switch is still in flight.
@@ -21,35 +24,42 @@ impl TuiApp {
         false
     }
 
-    /// Brings the Accounts view forward and opens `modal` there, unless the active account is
-    /// already signed in. When `start_qr` is true, starts a fresh QR sign-in request.
-    pub(super) fn open_sign_in(&mut self, modal: AuthModal, start_qr: bool) -> Option<UiCommand> {
+    /// Brings the Accounts view forward and starts `intent`. If the active namespace is
+    /// already signed in, prompts for a new namespace first; if it has a credential-less
+    /// saved profile, confirms clearing that profile first.
+    pub(super) fn open_sign_in(&mut self, intent: SignInIntent) -> Option<UiCommand> {
         let refresh = self.set_view(TuiView::Accounts);
         if self.block_while_switching() {
             return refresh;
         }
         if self.active_account_authenticated() {
-            self.set_status(
-                true,
-                &format!(
-                    "{} is already signed in. Add another account with `tdln -n <name> tui`.",
-                    self.active_namespace
-                ),
-            );
+            self.status = None;
+            self.auth.pending = None;
+            self.auth.qr_poll_token = 0;
+            self.auth.pending_sign_in = None;
+            self.auth.modal = Some(AuthModal::NewNamespace {
+                name: String::new(),
+                intent,
+            });
             return refresh;
         }
-        if self
-            .accounts
-            .entries
-            .iter()
-            .any(|a| a.namespace == self.active_namespace && a.user_id.is_some())
-        {
-            self.set_status(true, "Saved profile without credentials. Use another namespace or run `tdln logout` first.");
+        if self.active_account_has_profile_without_credentials() {
+            self.status = None;
+            self.auth.pending = None;
+            self.auth.qr_poll_token = 0;
+            self.auth.pending_sign_in = None;
+            let revision = self.accounts.revisions.get(&self.active_namespace).cloned();
+            self.auth.modal = Some(AuthModal::ConfirmLogout {
+                namespace: self.active_namespace.clone(),
+                revision,
+                next_sign_in: Some(intent),
+            });
             return refresh;
         }
         self.status = None;
-        self.auth.modal = Some(modal);
-        if start_qr {
+        self.auth.pending_sign_in = None;
+        self.auth.modal = Some(intent.into_modal());
+        if intent == SignInIntent::QrLogin {
             let req_id = self.begin_auth_req();
             self.auth.qr_poll_token = req_id;
             Some(UiCommand::LoginQrStart { req_id })
@@ -68,13 +78,18 @@ impl TuiApp {
         if self.auth_pending() {
             return None;
         }
+        let is_new_namespace = matches!(self.auth.modal, Some(AuthModal::NewNamespace { .. }));
         let modal = self.auth.modal.as_mut()?;
         if edit_auth_field(modal, key) {
+            if is_new_namespace {
+                self.clear_error_status();
+            }
             return None;
         }
         let next_req = self.auth.sequence.wrapping_add(1).max(1);
         let mut set_qr_token = false;
         let cmd = match modal {
+            AuthModal::NewNamespace { .. } => return self.submit_new_namespace(key.code),
             AuthModal::ConfirmLogout { .. } => return self.confirm_logout(key.code),
             AuthModal::PhoneInput { phone } => (key.code == KeyCode::Enter).then(|| {
                 let phone_val = phone.trim().to_string();
@@ -142,55 +157,87 @@ impl TuiApp {
         cmd
     }
 
+    fn submit_new_namespace(&mut self, code: KeyCode) -> Option<UiCommand> {
+        if code != KeyCode::Enter {
+            return None;
+        }
+        let Some(AuthModal::NewNamespace { name, intent }) = self.auth.modal.as_ref() else {
+            return None;
+        };
+        let intent = *intent;
+        let ns = match Namespace::new(name.trim()) {
+            Ok(ns) => ns,
+            Err(err) => {
+                self.set_status(true, &err.to_string());
+                return None;
+            }
+        };
+        if self
+            .accounts
+            .entries
+            .iter()
+            .any(|a| a.namespace == ns && a.authenticated)
+        {
+            self.set_status(
+                true,
+                &format!("Namespace '{ns}' is already signed in. Choose another name."),
+            );
+            return None;
+        }
+        let cmd = self.switch_namespace(ns.clone());
+        self.auth.pending_sign_in = Some(PendingSignIn {
+            namespace: ns,
+            intent,
+            wait_for: PendingSignInWait::SessionOpened,
+        });
+        Some(cmd)
+    }
+
     fn confirm_logout(&mut self, code: KeyCode) -> Option<UiCommand> {
         let AuthModal::ConfirmLogout {
             namespace,
             revision,
+            next_sign_in,
         } = self.auth.modal.take()?
         else {
             return None;
         };
         if !matches!(code, KeyCode::Char('y' | 'Y')) {
+            self.auth.pending_sign_in = None;
             return None;
         }
-        match revision {
+        let cmd = match revision {
             Some(revision) => Some(UiCommand::LogoutSession {
-                namespace,
+                namespace: namespace.clone(),
                 revision,
             }),
-            None if namespace == self.active_namespace => Some(UiCommand::Logout(Some(namespace))),
+            None if namespace == self.active_namespace => {
+                Some(UiCommand::Logout(Some(namespace.clone())))
+            }
             None => Some(UiCommand::RefreshAll),
+        };
+        if let Some(intent) = next_sign_in
+            && matches!(
+                cmd,
+                Some(UiCommand::Logout(_) | UiCommand::LogoutSession { .. })
+            )
+        {
+            self.auth.pending_sign_in = Some(PendingSignIn {
+                namespace,
+                intent,
+                wait_for: PendingSignInWait::LogoutCompleted,
+            });
         }
+        cmd
     }
 
     pub(super) fn account_shortcut(&mut self, code: KeyCode) -> Option<UiCommand> {
         match code {
             // Sign-in keys work from every view: they bring the Accounts view forward and
             // open the flow there, so a signed-out user never has to find view 6 first.
-            KeyCode::Char('c') => self.open_sign_in(
-                AuthModal::PhoneInput {
-                    phone: String::new(),
-                },
-                false,
-            ),
-            KeyCode::Char('Q') => self.open_sign_in(
-                AuthModal::QrLogin {
-                    login_url: Redacted::new(String::new()),
-                    expires_unix: 0,
-                    status: "Starting QR login…".to_string(),
-                },
-                true,
-            ),
-            KeyCode::Char('i') => self.open_sign_in(
-                AuthModal::TdataImport {
-                    path: String::new(),
-                    passcode: Redacted::new(String::with_capacity(64)),
-                    editing_passcode: false,
-                    inspection: None,
-                    selected_account: 0,
-                },
-                false,
-            ),
+            KeyCode::Char('c') => self.open_sign_in(SignInIntent::PhoneInput),
+            KeyCode::Char('Q') => self.open_sign_in(SignInIntent::QrLogin),
+            KeyCode::Char('i') => self.open_sign_in(SignInIntent::TdataImport),
             KeyCode::Char('L') if self.active_view == TuiView::Accounts => {
                 if self.block_while_switching() {
                     return None;
@@ -208,6 +255,7 @@ impl TuiApp {
                 self.auth.modal = Some(AuthModal::ConfirmLogout {
                     namespace: ns,
                     revision,
+                    next_sign_in: None,
                 });
                 None
             }

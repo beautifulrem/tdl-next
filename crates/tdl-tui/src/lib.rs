@@ -31,8 +31,8 @@ pub use config::{TuiColorMode, TuiConfig, TuiView};
 pub use error::{TuiError, TuiExit};
 pub use state::{
     AccountState, AuthModal, AuthState, ChatEntry, ChatState, ChatsPaneFocus, NetworkState,
-    RateLimitRecord, Redacted, StatusBanner, TransferListState, TuiApp, UiCommand, UpdateOffer,
-    UpdatePhase, UpdateState, WorkerUpdate,
+    RateLimitRecord, Redacted, SignInIntent, StatusBanner, TransferListState, TuiApp, UiCommand,
+    UpdateOffer, UpdatePhase, UpdateState, WorkerUpdate,
 };
 pub use terminal::{TerminalGuard, ensure_tty};
 pub use theme::TuiTheme;
@@ -242,6 +242,12 @@ impl FrameState {
     async fn tick(&mut self, app: &mut TuiApp, worker: &mut WorkerHandle) -> bool {
         self.dirty |= app.on_tick();
         if !self.worker_closed
+            && let Some(cmd) = app.take_pending_auth_command()
+        {
+            dispatch_user_command(worker, app, &mut self.worker_closed, cmd).await;
+            self.dirty = true;
+        }
+        if !self.worker_closed
             && let Some(cmd) = app.next_media_page()
         {
             dispatch_user_command(worker, app, &mut self.worker_closed, cmd).await;
@@ -357,6 +363,12 @@ where
         if draw_now || tick {
             for update in frame.pending_updates.drain(..) {
                 app.apply_worker_update(update);
+            }
+            if !frame.worker_closed
+                && let Some(cmd) = app.take_pending_auth_command()
+            {
+                dispatch_user_command(worker, app, &mut frame.worker_closed, cmd).await;
+                draw_now = true;
             }
         }
         if tick {

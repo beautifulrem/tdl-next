@@ -319,6 +319,7 @@ fn typing_and_pasting_edit_the_open_dialogs_field() {
         AuthModal::ConfirmLogout {
             namespace: Namespace::default(),
             revision: None,
+            next_sign_in: None,
         },
     ] {
         app.auth.modal = Some(modal);
@@ -543,4 +544,239 @@ fn paste_strips_trailing_newlines_without_corrupting_masked_passwords() {
         panic!("expected TdataImport");
     };
     assert_eq!(passcode.as_str(), "s3cret ");
+}
+
+#[test]
+fn signed_in_chained_namespace_creation_opens_deferred_sign_in_modal() {
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+    for (shortcut, target_name) in [('c', "work"), ('Q', "qr_acct"), ('i', "desktop1")] {
+        let mut app = mono_app();
+        app.accounts.entries[0].authenticated = true;
+
+        let _ = app.handle_key(key(KeyCode::Char(shortcut)));
+        assert_eq!(app.active_view, TuiView::Accounts);
+        assert!(matches!(
+            app.auth.modal,
+            Some(AuthModal::NewNamespace { .. })
+        ));
+
+        for ch in target_name.chars() {
+            assert!(app.handle_key(key(KeyCode::Char(ch))).is_none());
+        }
+        let target_ns = Namespace::new(target_name).expect("valid namespace");
+        let cmd = app.handle_key(key(KeyCode::Enter));
+        assert!(
+            matches!(cmd, Some(UiCommand::SwitchNamespace(ref ns)) if ns == &target_ns),
+            "shortcut '{shortcut}' expected SwitchNamespace({target_ns}), got {cmd:?}"
+        );
+        assert!(app.auth.modal.is_none());
+        assert!(app.auth.pending_sign_in.is_some());
+
+        app.apply_worker_update(WorkerUpdate::SessionOpened {
+            namespace: target_ns.clone(),
+        });
+        assert!(app.auth.pending_sign_in.is_none());
+
+        match shortcut {
+            'c' => {
+                assert!(matches!(app.auth.modal, Some(AuthModal::PhoneInput { .. })));
+                assert!(app.take_pending_auth_command().is_none());
+            }
+            'Q' => {
+                assert!(matches!(app.auth.modal, Some(AuthModal::QrLogin { .. })));
+                assert!(app.auth_pending());
+                assert!(matches!(
+                    app.take_pending_auth_command(),
+                    Some(UiCommand::LoginQrStart { .. })
+                ));
+            }
+            'i' => {
+                assert!(matches!(
+                    app.auth.modal,
+                    Some(AuthModal::TdataImport { .. })
+                ));
+                assert!(app.take_pending_auth_command().is_none());
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
+fn new_namespace_modal_rejects_invalid_and_authenticated_names_inline() {
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    let mut app = mono_app();
+    app.accounts.entries[0].authenticated = true;
+    app.accounts.entries.push(crate::state::AccountEntry {
+        namespace: Namespace::new("work").expect("work"),
+        authenticated: true,
+        app_kind: "builtin".to_string(),
+        home_dc: 2,
+        user_id: Some(77),
+        username: Some("worker".to_string()),
+    });
+
+    app.handle_key(key(KeyCode::Char('c')));
+    assert!(matches!(
+        app.auth.modal,
+        Some(AuthModal::NewNamespace { .. })
+    ));
+
+    // Empty name fails Namespace::new validation without switching.
+    assert!(app.handle_key(key(KeyCode::Enter)).is_none());
+    assert!(app.status.as_ref().is_some_and(|s| s.is_error));
+    assert!(app.auth.pending_sign_in.is_none());
+    assert!(matches!(
+        app.auth.modal,
+        Some(AuthModal::NewNamespace { .. })
+    ));
+
+    // Invalid syntax fails Namespace::new validation without switching.
+    assert!(app.handle_paste("bad..ns"));
+    assert!(
+        app.status.is_none(),
+        "editing clears prior validation error"
+    );
+    assert!(app.handle_key(key(KeyCode::Enter)).is_none());
+    assert!(
+        app.status
+            .as_ref()
+            .is_some_and(|s| s.is_error && s.message.contains(".."))
+    );
+    assert!(app.auth.pending_sign_in.is_none());
+
+    // Existing authenticated namespace is rejected inline without switching.
+    app.auth.modal = Some(AuthModal::NewNamespace {
+        name: "work".to_string(),
+        intent: crate::state::SignInIntent::PhoneInput,
+    });
+    assert!(app.handle_key(key(KeyCode::Enter)).is_none());
+    assert!(
+        app.status
+            .as_ref()
+            .is_some_and(|s| s.is_error && s.message.contains("already signed in"))
+    );
+    assert_eq!(app.active_namespace, Namespace::default());
+    assert!(app.auth.pending_sign_in.is_none());
+}
+
+#[test]
+fn credential_less_profile_recovery_chains_logout_into_sign_in() {
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+    for shortcut in ['c', 'Q', 'i'] {
+        let mut app = mono_app();
+        app.accounts.entries[0].user_id = Some(42);
+        app.accounts.entries[0].authenticated = false;
+
+        let _ = app.handle_key(key(KeyCode::Char(shortcut)));
+        assert!(matches!(
+            app.auth.modal,
+            Some(AuthModal::ConfirmLogout {
+                next_sign_in: Some(_),
+                ..
+            })
+        ));
+
+        let cmd = app.handle_key(key(KeyCode::Char('y')));
+        assert!(matches!(cmd, Some(UiCommand::Logout(Some(ns))) if ns == app.active_namespace));
+        assert!(app.auth.modal.is_none());
+        assert!(app.auth.pending_sign_in.is_some());
+
+        app.apply_worker_update(WorkerUpdate::LoggedOut(tdl_engine::LogoutSummary {
+            namespace: app.active_namespace.clone(),
+            remote_logged_out: false,
+            local_purged: true,
+        }));
+        assert!(app.auth.pending_sign_in.is_none());
+        match shortcut {
+            'c' => assert!(matches!(app.auth.modal, Some(AuthModal::PhoneInput { .. }))),
+            'Q' => {
+                assert!(matches!(app.auth.modal, Some(AuthModal::QrLogin { .. })));
+                assert!(matches!(
+                    app.take_pending_auth_command(),
+                    Some(UiCommand::LoginQrStart { .. })
+                ));
+            }
+            'i' => assert!(matches!(
+                app.auth.modal,
+                Some(AuthModal::TdataImport { .. })
+            )),
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
+fn pending_sign_in_intent_clears_on_esc_manual_navigation_and_worker_errors() {
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    let work = Namespace::new("work").expect("work");
+
+    let start_pending_switch = || {
+        let mut app = mono_app();
+        app.accounts.entries[0].authenticated = true;
+        app.handle_key(key(KeyCode::Char('c')));
+        app.handle_paste("work");
+        let cmd = app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(cmd, Some(UiCommand::SwitchNamespace(_))));
+        assert!(app.auth.pending_sign_in.is_some());
+        app
+    };
+
+    // 1. Esc in normal mode cancels pending sign-in.
+    let mut app = start_pending_switch();
+    app.handle_key(key(KeyCode::Esc));
+    assert!(app.auth.pending_sign_in.is_none());
+    app.apply_worker_update(WorkerUpdate::SessionOpened {
+        namespace: work.clone(),
+    });
+    assert!(app.auth.modal.is_none());
+
+    // 2. Manual view switch cancels pending sign-in.
+    let mut app = start_pending_switch();
+    app.handle_key(key(KeyCode::Char('1')));
+    assert!(app.auth.pending_sign_in.is_none());
+    app.apply_worker_update(WorkerUpdate::SessionOpened {
+        namespace: work.clone(),
+    });
+    assert!(app.auth.modal.is_none());
+
+    // 3. Manual namespace switch cancels pending sign-in.
+    let mut app = start_pending_switch();
+    let other = Namespace::new("other").expect("other");
+    let _ = app.switch_namespace(other.clone());
+    assert!(app.auth.pending_sign_in.is_none());
+    app.apply_worker_update(WorkerUpdate::SessionOpened { namespace: other });
+    assert!(app.auth.modal.is_none());
+
+    // 4. NamespaceSwitchFailed cancels pending sign-in and sets error banner.
+    let mut app = start_pending_switch();
+    app.apply_worker_update(WorkerUpdate::NamespaceSwitchFailed {
+        requested: work.clone(),
+        active_namespace: Namespace::default(),
+        message: "switch failed".to_string(),
+    });
+    assert!(app.auth.pending_sign_in.is_none());
+    assert!(app.auth.modal.is_none());
+    assert!(app.status.as_ref().is_some_and(|s| s.is_error));
+
+    // 5. SessionChanged cancels pending sign-in.
+    let mut app = start_pending_switch();
+    app.apply_worker_update(WorkerUpdate::SessionChanged { namespace: work });
+    assert!(app.auth.pending_sign_in.is_none());
+
+    // 6. LogoutFailed cancels pending sign-in and sets error banner.
+    let mut app = mono_app();
+    app.accounts.entries[0].user_id = Some(42);
+    app.handle_key(key(KeyCode::Char('c')));
+    app.handle_key(key(KeyCode::Char('y')));
+    assert!(app.auth.pending_sign_in.is_some());
+    app.apply_worker_update(WorkerUpdate::LogoutFailed {
+        namespace: Namespace::default(),
+        message: "logout failed".to_string(),
+    });
+    assert!(app.auth.pending_sign_in.is_none());
+    assert!(app.auth.modal.is_none());
+    assert!(app.status.as_ref().is_some_and(|s| s.is_error));
 }
