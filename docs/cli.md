@@ -324,7 +324,7 @@ tdln recover -f <FILE> [--passphrase <PASSPHRASE>] [--replace-corrupt]
 | `backup --encrypt` | Ask for a passphrase and encrypt the backup. |
 | `recover -f`, `--file <FILE>` | Backup to restore. If it is encrypted, `recover` asks for the passphrase. |
 | `--passphrase <PASSPHRASE>` | Passphrase as an argument. Other programs can see it, so prefer `--encrypt` or `TDLN_BACKUP_PASSPHRASE`. |
-| `recover --replace-corrupt` | Validate the backup, take the transfer lock and move damaged files into `<data_dir>/corrupt-<timestamp>/` before import. This can include `tdln.sqlite` with its sidecars, `vault.enc` and an invalid `vault.key`. |
+| `recover --replace-corrupt` | Validate the backup, take the transfer lock and move files with confirmed structural damage into `<data_dir>/corrupt-<timestamp>/` before import. This can include `tdln.sqlite` with its sidecars, `vault.enc` and an invalid `vault.key`. |
 
 A backup contains every namespace, compressed. By default, the names of encrypted files end in `.backup.tdln.enc`. If any account's credentials cannot be read, the backup stops.
 

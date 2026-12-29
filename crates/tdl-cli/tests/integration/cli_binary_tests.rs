@@ -629,51 +629,12 @@ fn recover_replace_corrupt_cli_quarantines_corrupt_stores_and_hints_without_flag
     let enc_file = tmp.path().join("accounts.backup.tdln.enc");
     let secret = "cli-recover-pass-123";
 
-    // Seed a backup with a real namespace + vault credentials using tdl_storage directly.
-    {
-        let rt = tokio::runtime::Runtime::new().expect("rt");
-        rt.block_on(async {
-            let storage = tdl_storage::StorageHandle::open(
-                tdl_storage::StorageOptions::in_data_dir(&src_dir),
-            )
-            .await
-            .expect("open seed storage");
-            let secrets = tdl_storage::SecretStore::open(
-                &src_dir,
-                tdl_storage::SecretBackendMode::EncryptedFileOnly,
-            )
-            .expect("open seed secrets");
-            let ns = tdl_core::Namespace::default();
-            let mut dc_auth_keys = std::collections::BTreeMap::new();
-            dc_auth_keys.insert(2, zeroize::Zeroizing::new([0x42u8; 256]));
-            let creds = tdl_storage::AccountCredentials {
-                namespace: ns.clone(),
-                app_kind: "desktop".to_string(),
-                app_id: 2040,
-                app_hash: zeroize::Zeroizing::new("b18441a1ff607e10a989891a5462e627".to_string()),
-                dc_auth_keys,
-                proxy_password: None,
-                user_id: Some(77_007),
-            };
-            secrets.store_account(&creds).expect("store seed account");
-            let mut rec = tdl_storage::NamespaceRecord::new(
-                ns.clone(),
-                "desktop".to_string(),
-                Some(2040),
-                2,
-                1_700_000_000_000,
-            );
-            rec.user_id = Some(77_007);
-            rec.username = Some("cli_corrupt_user".to_string());
-            rec.secret_ref = Some(secrets.secret_ref_for(&ns));
-            storage
-                .upsert_namespace_profile(rec)
-                .await
-                .expect("upsert seed ns");
-            storage.shutdown().await.expect("shutdown seed storage");
-        });
-    }
-
+    // Seed and back up through the same scrubbed CLI environment. A
+    // developer's vault settings must never affect either subprocess.
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let cluster = rt.block_on(tdl_testkit::MockTelegramCluster::start());
+    std::fs::create_dir_all(&src_dir).expect("mkdir src");
+    login_mock_cluster(&cluster, tmp.path(), &src_dir);
     let bk = tdln_with_data(tmp.path(), &src_dir)
         .args(["backup", "-d", enc_file.to_str().expect("utf8"), "--json"])
         .env("TDLN_DISABLE_KEYRING", "1")
@@ -735,6 +696,17 @@ fn recover_replace_corrupt_cli_quarantines_corrupt_stores_and_hints_without_flag
     assert!(!String::from_utf8_lossy(&wrong.stderr).contains("--replace-corrupt"));
     assert!(quarantine_dirs(&protected).is_empty());
     assert_eq!(std::fs::read(&vault).expect("vault"), before);
+
+    // A damaged encrypted body and a wrong passphrase are ambiguous.
+    // Preserve the original bytes even with the correct local passphrase.
+    let damaged = &before[..before.len() - 1];
+    write_corrupt(&vault, damaged);
+    let auth_failure = restore(Some("local-test-vault"));
+    assert_eq!(auth_failure.status.code(), Some(5), "{auth_failure:?}");
+    assert!(!String::from_utf8_lossy(&auth_failure.stderr).contains("--replace-corrupt"));
+    assert!(quarantine_dirs(&protected).is_empty());
+    assert_eq!(std::fs::read(&vault).expect("damaged vault"), damaged);
+    write_corrupt(&vault, &before);
 
     // A later error must name any files already moved. Leave the original
     // vault intact and retain the damaged database in its recovery folder.

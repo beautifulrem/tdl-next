@@ -119,10 +119,10 @@ Telegram 发现同一个会话在两处同时使用，于是结束了它。两�
 
 ## 本地数据库或加密保险库损坏
 
-如果 `tdln` 以退出码 `5` 失败，并提示 `database integrity check failed`、`file is not a database` 或 `secret vault corrupted or authentication failed`：
+如果 `tdln` 以退出码 `5` 失败，并提示 `database integrity check failed`、`file is not a database`、`invalid vault file` 或 `secret vault corrupted or authentication failed`，请按以下步骤检查。
 
-1. **先检查 `TDLN_VAULT_PASSPHRASE`。** 正常的 `vault.enc` 在口令输入错误时也会报 `vault AEAD authentication failed`。请先确认环境变量无误后再重试。
-2. **确认本地文件损坏后，使用 `--replace-corrupt` 从备份恢复：**
+1. **先检查 `TDLN_VAULT_PASSPHRASE`。** 正常的 `vault.enc` 在口令输入错误时也会报 `vault AEAD authentication failed`。请同时核对原密钥。密文损坏也可能导致相同的错误。如果认证仍然失败，请保留原数据目录，将 `TDLN_DATA_DIR` 指向空目录，再从已验证的备份恢复。
+2. **确认文件结构损坏后，用 `--replace-corrupt` 从备份恢复。** 例如，以下命令可以隔离文件头不完整的保险库。
 
 ```sh
 tdln recover --replace-corrupt -f accounts.backup.tdln.enc

@@ -326,7 +326,7 @@ tdln recover -f <FILE> [--passphrase <PASSPHRASE>] [--replace-corrupt]
 | `backup --encrypt` | 询问口令并加密备份。 |
 | `recover -f`、`--file <FILE>` | 要恢复的备份。如果已加密，`recover` 会询问口令。 |
 | `--passphrase <PASSPHRASE>` | 以参数传入口令。其他程序能看到它，建议改用 `--encrypt` 或 `TDLN_BACKUP_PASSPHRASE`。 |
-| `recover --replace-corrupt` | 校验备份并取得传输锁后，将损坏的文件移到 `<data_dir>/corrupt-<timestamp>/`，再导入备份。可能移动的文件包括 `tdln.sqlite` 及其辅助文件、`vault.enc` 和无效的 `vault.key`。 |
+| `recover --replace-corrupt` | 校验备份并取得传输锁后，将确认有结构损坏的文件移到 `<data_dir>/corrupt-<timestamp>/`，再导入备份。可能移动的文件包括 `tdln.sqlite` 及其辅助文件、`vault.enc` 和无效的 `vault.key`。 |
 
 备份包含所有命名空间，并经过压缩。默认情况下，加密的文件以 `.backup.tdln.enc` 结尾。如果有账号的凭据无法读取，备份会停止。
 

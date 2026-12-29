@@ -5,8 +5,7 @@ use serde::{Deserialize, Serialize};
 use tdl_storage::{
     BackupManager, BackupOptions as StorageBackupOptions, MAX_BACKUP_UNCOMPRESSED_BYTES,
     NamespaceBackupBundle, QuarantineDir, RecoverReport, SecretStore, SecretStoreUse, StorageError,
-    StorageHandle, StorageOptions, check_sqlite_file_header, reject_symlink_entry,
-    validate_file_target_path,
+    StorageHandle, StorageOptions, reject_symlink_entry, validate_file_target_path,
 };
 use zeroize::Zeroizing;
 
@@ -226,12 +225,10 @@ pub async fn recover_backup_in_data_dir(
         if cancel.is_cancelled() {
             return Err(EngineError::Canceled);
         }
-        let open = match check_sqlite_file_header(&db_options.db_path) {
-            Ok(()) => {
-                StorageHandle::open_with_lock_cancellation(db_options.clone(), cancel.clone()).await
-            }
-            Err(err) => Err(err),
-        };
+        // Storage preflight checks the committed schema, including any
+        // hot journal, before a writer can touch the original sidecars.
+        let open =
+            StorageHandle::open_with_lock_cancellation(db_options.clone(), cancel.clone()).await;
         let storage = match open {
             Ok(storage) => storage,
             Err(err @ StorageError::DatabaseCorrupted(_)) => {

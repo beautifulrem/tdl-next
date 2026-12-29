@@ -320,13 +320,15 @@ A backup copies your Telegram session, it does not create a new one. After you m
 
 Let transfers finish before you run `tdln recover`. If you restore a different account into a namespace, its old transfer history is cleared. Your files stay.
 
-If your local `tdln.sqlite` or `vault.enc` is corrupted, verify `TDLN_VAULT_PASSPHRASE` first, then recover with `--replace-corrupt`:
+Use `--replace-corrupt` when `tdln` reports a failed database integrity check or an `invalid vault file`, such as a truncated header.
 
 ```sh
 tdln recover --replace-corrupt -f accounts.backup.tdln.enc
 ```
 
-After checking the backup, `tdln` moves damaged files to `<data_dir>/corrupt-<timestamp>/` and prints their paths. On Unix the directory permissions are `0700`. The import can update credentials in healthy stores. If recovery stops after moving files, keep the quarantine directory and your backup until you have verified the restored accounts.
+A damaged encrypted body can produce the same authentication error as a wrong passphrase or key. Check `TDLN_VAULT_PASSPHRASE` and the original key. If authentication still fails, `tdln` leaves `vault.enc` in place even with this flag. Keep the original data directory and restore a verified backup into a new, empty `TDLN_DATA_DIR`.
+
+After checking the backup, `tdln` moves files with confirmed structural damage to `<data_dir>/corrupt-<timestamp>/` and prints their paths. On Unix the directory permissions are `0700`. The import can update credentials in healthy stores. If recovery stops after moving files, keep the quarantine directory and your backup until you have verified the restored accounts.
 
 ## Where tdln keeps its data
 

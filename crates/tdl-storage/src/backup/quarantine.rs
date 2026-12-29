@@ -1,43 +1,13 @@
 use std::fs;
-use std::io::{ErrorKind, Read as _};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::error::StorageError;
 use crate::fs_sec::{
-    ensure_secure_dir, open_regular_file_nofollow, path_exists_non_symlink, reject_symlink_entry,
-    sidecar_path, symlink_metadata_stable, sync_dir, validate_db_paths,
+    ensure_secure_dir, path_exists_non_symlink, reject_symlink_entry, sidecar_path,
+    symlink_metadata_stable, sync_dir, validate_db_paths,
 };
-
-const SQLITE_HEADER_MAGIC: &[u8; 16] = b"SQLite format 3\0";
-
-/// Checks an existing non-empty SQLite database file header before opening it read-write, so a
-/// non-SQLite file fails with [`StorageError::DatabaseCorrupted`] before SQLite can unlink
-/// orphaned `-wal`/`-shm`/`-journal` sidecars.
-pub fn check_sqlite_file_header(db_path: &Path) -> Result<(), StorageError> {
-    if db_path.as_os_str() == ":memory:" || !path_exists_non_symlink(db_path)? {
-        return Ok(());
-    }
-    let (mut file, _) = open_regular_file_nofollow(db_path)?;
-    let mut header = [0u8; 16];
-    let mut read = 0usize;
-    while read < header.len() {
-        let n = file.read(&mut header[read..])?;
-        if n == 0 {
-            break;
-        }
-        read += n;
-    }
-    if read == 0 {
-        return Ok(());
-    }
-    if read < SQLITE_HEADER_MAGIC.len() || &header != SQLITE_HEADER_MAGIC {
-        return Err(StorageError::DatabaseCorrupted(
-            "file is not a database".to_string(),
-        ));
-    }
-    Ok(())
-}
 
 /// Lazily created `0o700` quarantine directory inside `<data_dir>` for moving corrupted local
 /// store files out of the way during `tdln recover --replace-corrupt`.

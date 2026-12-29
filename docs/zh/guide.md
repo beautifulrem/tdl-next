@@ -322,13 +322,15 @@ tdln recover -f accounts.backup.tdln.enc
 
 执行 `tdln recover` 前，先等传输结束。如果把另一个账号恢复到已有的命名空间，原来的传输记录会清空，你的文件不受影响。
 
-如果本地的 `tdln.sqlite` 或 `vault.enc` 已损坏，请先核对 `TDLN_VAULT_PASSPHRASE`，再使用 `--replace-corrupt` 恢复：
+当 `tdln` 报告数据库完整性检查失败，或因保险库文件头不完整等原因提示 `invalid vault file` 时，可用 `--replace-corrupt` 从备份恢复。
 
 ```sh
 tdln recover --replace-corrupt -f accounts.backup.tdln.enc
 ```
 
-校验备份后，`tdln` 会将损坏的文件移到 `<data_dir>/corrupt-<timestamp>/` 并输出路径。Unix 上的目录权限为 `0700`。导入也可能更新正常存储中的凭据。如果移动文件后恢复中断，请保留隔离目录和备份，直到核对完恢复的账号。
+密文损坏、口令错误和密钥不匹配都可能导致同一种认证错误。请先核对 `TDLN_VAULT_PASSPHRASE` 和原密钥。如果认证仍然失败，即使带上这个选项，`tdln` 也会保留原来的 `vault.enc`。请保留原数据目录，将 `TDLN_DATA_DIR` 指向新的空目录，再从已验证的备份恢复。
+
+校验备份后，`tdln` 会将确认有结构损坏的文件移到 `<data_dir>/corrupt-<timestamp>/` 并输出路径。Unix 上的目录权限为 `0700`。导入也可能更新正常存储中的凭据。如果移动文件后恢复中断，请保留隔离目录和备份，直到核对完恢复的账号。
 
 ## tdln 的数据存放位置
 

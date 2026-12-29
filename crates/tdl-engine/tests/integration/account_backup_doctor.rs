@@ -1,4 +1,3 @@
-#[cfg(unix)]
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -693,6 +692,33 @@ async fn recover_replace_corrupt_protects_newer_schema_and_vault_versions() {
         before_db_bytes
     );
     assert!(!future_db_dir.join("tdln.sqlite-wal").exists());
+    assert!(!future_db_dir.join("tdln.sqlite-shm").exists());
+
+    // A crashed writer may have committed the version only to the WAL.
+    // Recover must not overwrite the database or rebuild its missing index.
+    let source = tmp.path().join("wal_source");
+    let conn = rusqlite::Connection::open(&source).expect("create WAL source");
+    conn.pragma_update(None, "user_version", tdl_storage::LATEST_SCHEMA_VERSION)
+        .expect("supported version");
+    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
+        .expect("enable WAL");
+    conn.pragma_update(None, "user_version", future_version)
+        .expect("commit newer version");
+    let main = fs::read(&source).expect("read main file");
+    let wal = fs::read(tmp.path().join("wal_source-wal")).expect("read WAL");
+    drop(conn);
+    let wal_path = future_db_dir.join("tdln.sqlite-wal");
+    write_strict_file(&db_path, &main);
+    write_strict_file(&wal_path, &wal);
+    let err = recover_backup_in_data_dir(&future_db_cfg, make_opts(), &cancel)
+        .await
+        .expect_err("future schema in WAL");
+    assert!(
+        matches!(err, EngineError::UnsupportedSchemaVersion { found, .. } if found == future_version)
+    );
+    assert!(find_quarantine_dirs(&future_db_dir).is_empty());
+    assert_eq!(fs::read(&db_path).expect("main file after"), main);
+    assert_eq!(fs::read(&wal_path).expect("WAL after"), wal);
     assert!(!future_db_dir.join("tdln.sqlite-shm").exists());
 
     // 2. Newer vault KDF version (both full-length and short 9-byte header): --replace-corrupt

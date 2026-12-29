@@ -117,10 +117,10 @@ If the message says `source cleanup is pending`, the files did arrive, but `--rm
 
 ## Corrupted local database or encrypted vault
 
-If `tdln` fails with exit code `5` and reports `database integrity check failed`, `file is not a database`, or `secret vault corrupted or authentication failed`:
+If `tdln` fails with exit code `5` and reports `database integrity check failed`, `file is not a database`, `invalid vault file`, or `secret vault corrupted or authentication failed`, follow these steps.
 
-1. **Check `TDLN_VAULT_PASSPHRASE` first.** A mistyped passphrase on a healthy `vault.enc` also reports `vault AEAD authentication failed`. Fix the environment variable and retry before replacing anything.
-2. **Restore from a backup with `--replace-corrupt`.** Once you have confirmed the local files are damaged (for example after disk corruption or a failed upgrade), run:
+1. **Check `TDLN_VAULT_PASSPHRASE` first.** A mistyped passphrase on a healthy `vault.enc` also reports `vault AEAD authentication failed`. Check the original key too. A damaged encrypted body can cause the same error. If authentication still fails, preserve the data directory and restore a verified backup into an empty `TDLN_DATA_DIR`.
+2. **Use `--replace-corrupt` for confirmed structural damage.** For example, the command below can quarantine a vault with an incomplete header.
 
 ```sh
 tdln recover --replace-corrupt -f accounts.backup.tdln.enc

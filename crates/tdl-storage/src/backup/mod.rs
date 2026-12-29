@@ -12,7 +12,7 @@ use zeroize::{Zeroize as _, Zeroizing};
 
 use codec::validate_bundle_version;
 pub use codec::{BACKUP_BUNDLE_VERSION, MAX_BACKUP_UNCOMPRESSED_BYTES, has_encrypted_backup_magic};
-pub use quarantine::{QuarantineDir, check_sqlite_file_header};
+pub use quarantine::QuarantineDir;
 
 use crate::error::StorageError;
 use crate::handle::StorageHandle;
