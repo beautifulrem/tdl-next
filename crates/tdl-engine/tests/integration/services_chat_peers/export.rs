@@ -204,6 +204,296 @@ async fn export_short_id_batch_and_latest_replies_from_the_linked_forum() {
 }
 
 #[tokio::test]
+async fn export_id_range_stops_on_trailing_service_boundary_in_one_rpc() {
+    let cluster = MockTelegramCluster::start().await;
+    cluster
+        .seed_channel(MockChannelSpec::broadcast(
+            5011,
+            501_111,
+            "Service Tail",
+            Some("servicetail5011"),
+        ))
+        .await;
+    for (id, service) in [(15, true), (16, false)] {
+        cluster
+            .seed_message_rich(
+                MockMessageSpec::new(5011, id, format!("msg {id}")),
+                MockMessageExtras {
+                    date: Some(1_700_000_000 + id * 10),
+                    service,
+                    has_media: false,
+                    ..Default::default()
+                },
+            )
+            .await;
+    }
+
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let output = tmp.path().join("trailing_service.json");
+    cluster.clear_audit_log().await;
+
+    let summary = engine
+        .export_chat(
+            ChatExportOptions {
+                chat: Some("5011".into()),
+                export_type: ChatExportType::Id {
+                    min_id: Some(15),
+                    max_id: Some(16),
+                },
+                all: true,
+                output: output.clone(),
+                ..Default::default()
+            },
+            engine.cancel_token(),
+        )
+        .await
+        .expect("bounded export");
+    assert_eq!(summary.exported_count, 1);
+    let parsed = read_export(&output);
+    let ids: Vec<_> = parsed["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .map(|m| m["id"].as_i64().expect("id"))
+        .collect();
+    assert_eq!(ids, vec![16]);
+
+    let history_rpcs = cluster
+        .audit_log()
+        .await
+        .into_iter()
+        .filter(|r| r.rpc_name == "messages.getHistory")
+        .count();
+    assert_eq!(history_rpcs, 1, "must stop on trailing Service(15)");
+
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
+async fn export_id_range_survives_fault_on_second_history_rpc_at_service_boundary() {
+    use tdl_testkit::{GenericFaultAction, GenericFaultRule};
+
+    let cluster = MockTelegramCluster::start().await;
+    cluster
+        .seed_channel(MockChannelSpec::broadcast(
+            5012,
+            501_222,
+            "Service Fault",
+            Some("servicefault5012"),
+        ))
+        .await;
+    for (id, service) in [(15, true), (16, false)] {
+        cluster
+            .seed_message_rich(
+                MockMessageSpec::new(5012, id, format!("msg {id}")),
+                MockMessageExtras {
+                    date: Some(1_700_000_000 + id * 10),
+                    service,
+                    has_media: false,
+                    ..Default::default()
+                },
+            )
+            .await;
+    }
+
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    cluster
+        .faults
+        .update(|f| {
+            f.generic_rules.push(GenericFaultRule {
+                code: 0,
+                message: String::new(),
+                ..GenericFaultRule::new("messages.getHistory", GenericFaultAction::Pass)
+            });
+            f.generic_rules.push(GenericFaultRule {
+                code: 500,
+                message: "INTERNAL".to_string(),
+                ..GenericFaultRule::new("messages.getHistory", GenericFaultAction::RpcError)
+            });
+        })
+        .await;
+
+    let output = tmp.path().join("service_fault.json");
+    cluster.clear_audit_log().await;
+
+    let summary = engine
+        .export_chat(
+            ChatExportOptions {
+                chat: Some("5012".into()),
+                export_type: ChatExportType::Id {
+                    min_id: Some(15),
+                    max_id: Some(16),
+                },
+                all: true,
+                output: output.clone(),
+                ..Default::default()
+            },
+            engine.cancel_token(),
+        )
+        .await
+        .expect("export must not issue a second getHistory RPC");
+    assert_eq!(summary.exported_count, 1);
+    assert!(output.exists(), "export file must be saved");
+    let parsed = read_export(&output);
+    let ids: Vec<_> = parsed["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .map(|m| m["id"].as_i64().expect("id"))
+        .collect();
+    assert_eq!(ids, vec![16]);
+
+    let history_rpcs = cluster
+        .audit_log()
+        .await
+        .into_iter()
+        .filter(|r| r.rpc_name == "messages.getHistory")
+        .count();
+    assert_eq!(history_rpcs, 1);
+
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
+async fn export_id_range_from_zero_stops_at_message_id_one_in_one_rpc() {
+    let cluster = MockTelegramCluster::start().await;
+    cluster
+        .seed_channel(MockChannelSpec::broadcast(
+            5013,
+            501_333,
+            "Min Zero",
+            Some("minzero5013"),
+        ))
+        .await;
+    for id in 1..=3i32 {
+        cluster
+            .seed_message_rich(
+                MockMessageSpec::new(5013, id, format!("msg {id}")),
+                MockMessageExtras {
+                    date: Some(1_700_000_000 + id * 10),
+                    has_media: false,
+                    ..Default::default()
+                },
+            )
+            .await;
+    }
+
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let output = tmp.path().join("min_zero.json");
+    cluster.clear_audit_log().await;
+
+    let summary = engine
+        .export_chat(
+            ChatExportOptions {
+                chat: Some("5013".into()),
+                export_type: ChatExportType::Id {
+                    min_id: Some(0),
+                    max_id: Some(3),
+                },
+                all: true,
+                output: output.clone(),
+                ..Default::default()
+            },
+            engine.cancel_token(),
+        )
+        .await
+        .expect("min_id=0 export");
+    assert_eq!(summary.exported_count, 3);
+    let parsed = read_export(&output);
+    let ids: Vec<_> = parsed["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .map(|m| m["id"].as_i64().expect("id"))
+        .collect();
+    assert_eq!(ids, vec![3, 2, 1]);
+
+    let history_rpcs = cluster
+        .audit_log()
+        .await
+        .into_iter()
+        .filter(|r| r.rpc_name == "messages.getHistory")
+        .count();
+    assert_eq!(history_rpcs, 1, "must stop at message ID 1");
+
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
+async fn export_full_page_ending_on_service_boundary_stops_in_one_rpc() {
+    let cluster = MockTelegramCluster::start().await;
+    cluster
+        .seed_channel(MockChannelSpec::broadcast(
+            5014,
+            501_444,
+            "Full Page Service Tail",
+            Some("fullpageservice5014"),
+        ))
+        .await;
+    for id in 1..=114i32 {
+        cluster
+            .seed_message_rich(
+                MockMessageSpec::new(5014, id, format!("msg {id}")),
+                MockMessageExtras {
+                    date: Some(1_700_000_000 + id * 10),
+                    service: id == 15,
+                    has_media: false,
+                    ..Default::default()
+                },
+            )
+            .await;
+    }
+
+    let (tmp, engine, backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let output = tmp.path().join("full_page_service.json");
+    cluster.clear_audit_log().await;
+
+    let summary = engine
+        .export_chat(
+            ChatExportOptions {
+                chat: Some("5014".into()),
+                export_type: ChatExportType::Id {
+                    min_id: Some(15),
+                    max_id: Some(114),
+                },
+                all: true,
+                output: output.clone(),
+                ..Default::default()
+            },
+            engine.cancel_token(),
+        )
+        .await
+        .expect("full page service tail export");
+    assert_eq!(summary.exported_count, 99);
+    let parsed = read_export(&output);
+    let ids: Vec<_> = parsed["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .map(|m| m["id"].as_i64().expect("id"))
+        .collect();
+    let expected: Vec<i64> = (16..=114).rev().collect();
+    assert_eq!(ids, expected);
+
+    let history_rpcs = cluster
+        .audit_log()
+        .await
+        .into_iter()
+        .filter(|r| r.rpc_name == "messages.getHistory")
+        .count();
+    assert_eq!(
+        history_rpcs, 1,
+        "100-item page ending on Service(15) must stop without a second RPC"
+    );
+
+    engine.shutdown().await.expect("shutdown");
+    backend.shutdown().await;
+}
+
+#[tokio::test]
 async fn export_users_skips_inaccessible_buckets_and_rejects_a_user_peer() {
     let cluster = linked_forum().await;
     cluster
@@ -492,8 +782,51 @@ async fn export_skips_service_only_page() {
             .await
             .expect("export");
         assert_eq!(res.exported_count, 1, "chat {chat} thread {thread:?}");
-        let parsed = read_export(out);
+        let parsed = read_export(&out);
         assert_eq!(parsed["messages"][0]["id"], 51);
+
+        // The same raw page ends an ID range at 52 even though the entire
+        // page was filtered out. Do not request ID 51 outside that range.
+        cluster.clear_audit_log().await;
+        let empty = engine
+            .export_chat(
+                ChatExportOptions {
+                    chat: Some(chat.into()),
+                    export_type: ChatExportType::Id {
+                        min_id: Some(52),
+                        max_id: Some(151),
+                    },
+                    all: true,
+                    thread,
+                    output: out.clone(),
+                    ..Default::default()
+                },
+                engine.cancel_token(),
+            )
+            .await
+            .expect("bounded service-only export");
+        assert_eq!(empty.exported_count, 0);
+        assert!(
+            read_export(&out)["messages"]
+                .as_array()
+                .expect("messages")
+                .is_empty()
+        );
+        let rpc = if thread.is_some() {
+            "messages.getReplies"
+        } else {
+            "messages.getHistory"
+        };
+        assert_eq!(
+            cluster
+                .audit_log()
+                .await
+                .iter()
+                .filter(|entry| entry.rpc_name == rpc)
+                .count(),
+            1,
+            "do not fetch past the service-only {rpc} boundary"
+        );
     }
     engine.shutdown().await.expect("shutdown");
     backend.shutdown().await;
