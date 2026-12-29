@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tdl_core::{Namespace, TransferId, TransferKind, TransferState, TransferTask};
+use tdl_core::{ChunkAlign, Namespace, TransferId, TransferKind, TransferState, TransferTask};
 use tdl_protocol::AppConfigHints;
 use tokio::sync::broadcast;
 
@@ -55,27 +55,129 @@ pub fn is_stale_transfer_update(
     if existing_ms > incoming_ms {
         return true;
     }
+    if kind == TransferUpdateKind::StateChange
+        && is_finished_task_state(existing_state)
+        && incoming_state == existing_state
+    {
+        return true;
+    }
     if existing_state.is_terminal() && incoming_state != existing_state {
         return match kind {
-            TransferUpdateKind::Claim => incoming_state != TransferState::Running,
+            TransferUpdateKind::Claim => {
+                incoming_state != TransferState::Running || existing_ms == incoming_ms
+            }
             TransferUpdateKind::Snapshot => existing_ms == incoming_ms,
             TransferUpdateKind::StateChange | TransferUpdateKind::Progress => true,
         };
     }
-    existing_ms == incoming_ms
-        && kind == TransferUpdateKind::Progress
+    kind == TransferUpdateKind::Progress
         && is_idle_task_state(existing_state)
         && incoming_state.is_active()
+}
+
+/// Identity of the bytes in a stream. Compute it once per payload, without
+/// retaining access hashes or file references in the event cache.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StreamPayload(Arc<str>);
+
+impl StreamPayload {
+    pub(crate) fn new(location: &tdl_protocol::FileLocation) -> Self {
+        Self(crate::services::plan::fingerprint(location.payload_id()).into())
+    }
 }
 
 /// The latest snapshot of a task and when its progress was last broadcast.
 #[derive(Debug)]
 struct CachedTask {
     snapshot: TaskProgressSnapshot,
+    stream: Option<StreamPayload>,
     /// `None` once the task finishes, so its next progress (after a restart) is sent at once.
     last_sent: Option<Instant>,
     /// Whether a progress update was coalesced since the last broadcast for this task.
     pending: bool,
+}
+
+impl CachedTask {
+    /// Recover a committed payload change whose event was lost. Streams have
+    /// no durable bitmap until EOF, even after a refresh reveals the size.
+    fn reconcile_download(
+        &mut self,
+        task: &TransferTask,
+        next: &mut TaskProgressSnapshot,
+        part_size: i32,
+        remaining: Option<u64>,
+    ) -> bool {
+        let mut total = task.bitmap.total_size();
+        if total == 0
+            && let Some(media) = &task.media
+        {
+            total = media.size.unwrap_or_default();
+            if self
+                .stream
+                .as_ref()
+                .is_some_and(|key| key == &StreamPayload::new(&media.location))
+            {
+                // The same bytes still back the live offset. A refreshed
+                // size can commit just before the worker is dropped.
+                if next.total_bytes == total {
+                    return false;
+                }
+                next.total_bytes = total;
+                next.eta_seconds = None;
+                return true;
+            }
+        }
+        // Equal lengths alone cannot establish that the payload is unchanged.
+        self.stream = None;
+        let done = task.bitmap.completed_bytes();
+        // An interrupted replacement can leave the old attempt's partial
+        // chunk count behind. An empty bitmap has just one contiguous gap.
+        // AppConfig validates that part_size divides 1 MiB, so even at a
+        // boundary the count is exact without materializing a second plan.
+        // A stream with a learned length still has a zero-size bitmap.
+        let full_plan = if part_size > 0 {
+            let count = task.bitmap.total_size().div_ceil(part_size as u64);
+            if count <= tdl_protocol::MAX_PLANNED_CHUNKS as u64 {
+                count
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        if next.total_bytes == total
+            && next.bytes_done == done
+            && (done > 0
+                || (next.chunks_done == 0
+                    && next.total_chunks == full_plan
+                    && next.bytes_per_sec == 0
+                    && next.eta_seconds.is_none()))
+        {
+            return false;
+        }
+        (next.chunks_done, next.total_chunks) = if done == 0 {
+            (0, full_plan)
+        } else if let Some(left) = remaining {
+            // The plan counts requests in this attempt, excluding any
+            // resumed bytes. A short read can add more requests, so a new
+            // commit advances the counter even if the gap count is unchanged.
+            let (plan, minimum) =
+                if next.total_bytes == total && next.bytes_done < done && next.total_chunks > 0 {
+                    (next.total_chunks, next.chunks_done.saturating_add(1))
+                } else {
+                    (full_plan, 1)
+                };
+            let completed = plan.saturating_sub(left).max(minimum);
+            (completed, completed.saturating_add(left))
+        } else {
+            (0, 0)
+        };
+        next.total_bytes = total;
+        next.bytes_done = done;
+        next.bytes_per_sec = 0;
+        next.eta_seconds = None;
+        true
+    }
 }
 
 #[derive(Debug, Default)]
@@ -348,6 +450,7 @@ impl EngineEventBus {
             task.id,
             CachedTask {
                 snapshot: snapshot.clone(),
+                stream: None,
                 last_sent: None,
                 pending: false,
             },
@@ -386,6 +489,67 @@ impl EngineEventBus {
             task_id: None,
             message,
         });
+    }
+
+    /// Only the owner may call this, after stopping the workers and before
+    /// releasing the task guard. A worker can lose its publication (or its
+    /// entire future) after SQLite commits a new payload or rate-limit state.
+    pub(crate) fn reconcile_interrupted(
+        &self,
+        task: &TransferTask,
+        latest: Option<TaskProgressSnapshot>,
+        part_size: i32,
+        align: ChunkAlign,
+    ) {
+        // Only a missing or stale worker sample needs the remaining plan.
+        // Count outside the cache lock so unrelated transfers can publish.
+        let remaining = if task.kind == TransferKind::Download
+            && !task.bitmap.ranges().is_empty()
+            && latest.as_ref().is_none_or(|s| {
+                s.bytes_done != task.bitmap.completed_bytes()
+                    || s.total_bytes != task.bitmap.total_size()
+            }) {
+            task.bitmap
+                .missing_aligned_chunk_count(part_size, align)
+                .ok()
+                .map(|n| n as u64)
+        } else {
+            None
+        };
+        let mut cache = self.lock_tasks();
+        let Some(entry) = cache.entries.get_mut(&task.id) else {
+            return;
+        };
+        let previous = &entry.snapshot;
+        if !previous.state.is_active() || !task.state.is_active() {
+            return;
+        }
+        let from = previous.state;
+        let previous_at_ms = previous.updated_at_ms;
+        let has_sample = latest.is_some();
+        let mut next = latest.unwrap_or_else(|| previous.clone());
+        let changed = task.kind == TransferKind::Download
+            && entry.reconcile_download(task, &mut next, part_size, remaining);
+        if !has_sample && !changed && from == task.state {
+            return;
+        }
+        let at_ms = next
+            .updated_at_ms
+            .max(task.updated_at_ms)
+            .max(previous_at_ms);
+        next.apply_state_change(task.state, at_ms);
+        entry.pending = false;
+        entry.snapshot = next.clone();
+        if from != task.state {
+            let _ = self.tx.send(EngineEvent::TaskStateChanged {
+                task_id: task.id,
+                from: Some(from),
+                to: task.state,
+                reason: None,
+                at_ms,
+            });
+        }
+        let _ = self.tx.send(EngineEvent::TransferProgress(next));
     }
 
     /// Store the same timeline subscribers have already observed. A later
@@ -451,6 +615,7 @@ impl EngineEventBus {
                             *total_bytes,
                             tdl_core::now_unix_ms(),
                         ),
+                        stream: None,
                         last_sent: None,
                         pending: false,
                     });
@@ -516,12 +681,16 @@ impl EngineEventBus {
     /// Records a progress snapshot in the state cache and broadcasts it if the coalescing
     /// interval has elapsed (or `force` is true, e.g., on completion).
     pub(crate) fn emit_progress(&self, snapshot: TaskProgressSnapshot, force: bool) {
-        self.publish_progress(snapshot, force, false, None);
+        self.publish_progress(snapshot, force, false, None, None);
     }
 
     /// Only a committed payload replacement may lower byte counts on a regressed clock.
-    pub(crate) fn emit_payload_reset(&self, snapshot: TaskProgressSnapshot) {
-        self.publish_progress(snapshot, true, true, None);
+    pub(crate) fn emit_payload_reset(
+        &self,
+        snapshot: TaskProgressSnapshot,
+        worker: Option<&crate::CancelToken>,
+    ) {
+        self.publish_progress(snapshot, true, true, worker, None);
     }
 
     /// A dropped parent cancels its workers before a successor can claim the ID.
@@ -530,7 +699,17 @@ impl EngineEventBus {
         snapshot: TaskProgressSnapshot,
         cancel: &crate::CancelToken,
     ) {
-        self.publish_progress(snapshot, false, false, Some(cancel));
+        self.publish_progress(snapshot, false, false, Some(cancel), None);
+    }
+
+    pub(crate) fn emit_stream_progress(
+        &self,
+        snapshot: TaskProgressSnapshot,
+        payload: &StreamPayload,
+        force: bool,
+        reset: bool,
+    ) {
+        self.publish_progress(snapshot, force, reset, None, Some(payload.clone()));
     }
 
     fn publish_progress(
@@ -539,6 +718,7 @@ impl EngineEventBus {
         force: bool,
         reset: bool,
         worker: Option<&crate::CancelToken>,
+        stream: Option<StreamPayload>,
     ) {
         let task_id = snapshot.task_id;
         let finished = is_finished_task_state(snapshot.state);
@@ -597,6 +777,7 @@ impl EngineEventBus {
             task_id,
             CachedTask {
                 snapshot,
+                stream,
                 last_sent,
                 pending: !should_send,
             },

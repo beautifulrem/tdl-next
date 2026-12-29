@@ -317,20 +317,23 @@ fn terminal_events_are_final_within_an_attempt_but_a_restart_is_visible() {
     use TransferUpdateKind::{Claim, Progress, Snapshot, StateChange};
 
     for terminal in [Completed, Canceled] {
-        for kind in [Progress, StateChange] {
-            for time in [99, 100, 101] {
-                for incoming in [Running, Failed, Paused, Queued, Completed, Canceled] {
-                    assert_eq!(
-                        is_stale_transfer_update(100, terminal, time, incoming, kind),
-                        time < 100 || terminal != incoming,
-                        "{terminal:?} -> {incoming:?} at {time} ({kind:?})"
-                    );
-                }
+        for time in [99, 100, 101] {
+            for incoming in [Running, Failed, Paused, Queued, Completed, Canceled] {
+                assert_eq!(
+                    is_stale_transfer_update(100, terminal, time, incoming, Progress),
+                    time < 100 || terminal != incoming,
+                    "{terminal:?} -> {incoming:?} at {time} (Progress)"
+                );
+                assert!(
+                    is_stale_transfer_update(100, terminal, time, incoming, StateChange),
+                    "{terminal:?} -> {incoming:?} at {time} (StateChange)"
+                );
             }
         }
         assert!(is_stale_transfer_update(100, terminal, 99, Running, Claim));
+        assert!(is_stale_transfer_update(100, terminal, 100, Running, Claim));
         assert!(!is_stale_transfer_update(
-            100, terminal, 100, Running, Claim
+            100, terminal, 101, Running, Claim
         ));
         assert!(is_stale_transfer_update(
             100, terminal, 100, Running, Snapshot
@@ -341,7 +344,7 @@ fn terminal_events_are_final_within_an_attempt_but_a_restart_is_visible() {
     }
     for old in [Paused, Failed] {
         assert!(is_stale_transfer_update(100, old, 100, Running, Progress));
-        assert!(!is_stale_transfer_update(100, old, 101, Running, Progress));
+        assert!(is_stale_transfer_update(100, old, 101, Running, Progress));
         assert!(!is_stale_transfer_update(
             100,
             old,
@@ -349,8 +352,26 @@ fn terminal_events_are_final_within_an_attempt_but_a_restart_is_visible() {
             Running,
             StateChange
         ));
+        assert!(!is_stale_transfer_update(100, old, 100, Running, Claim));
         assert!(!is_stale_transfer_update(100, old, 101, Queued, Snapshot));
     }
+    assert!(is_stale_transfer_update(
+        100,
+        Failed,
+        100,
+        Failed,
+        StateChange
+    ));
+    assert!(is_stale_transfer_update(
+        100,
+        Failed,
+        101,
+        Failed,
+        StateChange
+    ));
+    assert!(!is_stale_transfer_update(
+        100, Failed, 101, Failed, Progress
+    ));
 }
 
 #[test]
@@ -472,7 +493,7 @@ fn committed_payload_reset_survives_clock_rollback_without_promoting_late_sample
     let mut reset = sample_progress(id, 0);
     reset.updated_at_ms = 300;
     reset.total_bytes = 900;
-    bus.emit_payload_reset(reset);
+    bus.emit_payload_reset(reset, None);
     assert!(matches!(
         rx.try_recv(),
         Ok(EngineEvent::TransferProgress(s)) if s.updated_at_ms == 500 && s.bytes_done == 0 && s.total_bytes == 900
@@ -530,4 +551,308 @@ fn a_canceled_workers_late_sample_cannot_advance_a_successor() {
     assert!(
         matches!(rx.try_recv(), Ok(EngineEvent::TransferProgress(s)) if s.bytes_done == 500 && s.updated_at_ms == 600)
     );
+}
+
+#[test]
+fn event_bus_drops_duplicate_finished_state_changes() {
+    for finished in [
+        TransferState::Completed,
+        TransferState::Canceled,
+        TransferState::Failed,
+    ] {
+        let bus = EngineEventBus::new(16, Duration::ZERO);
+        let task_id = TransferId::new();
+        bus.emit_progress(sample_progress(task_id, 500), true);
+        bus.emit(EngineEvent::TaskStateChanged {
+            task_id,
+            from: Some(TransferState::Running),
+            to: finished,
+            reason: None,
+            at_ms: 600,
+        });
+        let settled = bus.task_snapshots()[0].clone();
+        let mut rx = bus.subscribe();
+
+        for at_ms in [600, 601] {
+            bus.emit(EngineEvent::TaskStateChanged {
+                task_id,
+                from: Some(TransferState::Running),
+                to: finished,
+                reason: Some("duplicate".into()),
+                at_ms,
+            });
+            assert!(
+                rx.try_recv().is_err(),
+                "duplicate {finished:?} at {at_ms} must not broadcast"
+            );
+            assert_eq!(bus.task_snapshots()[0], settled);
+        }
+    }
+}
+
+#[test]
+fn a_canceled_workers_payload_reset_cannot_zero_a_successor() {
+    let bus = EngineEventBus::new(16, Duration::ZERO);
+    let mut task = TransferTask::new(Namespace::default(), TransferKind::Download, 1000, 600);
+    task.state = TransferState::Running;
+    let old = crate::CancelToken::new();
+    old.cancel();
+    bus.publish_attempt(&task, Some(TransferState::Queued), 1000, None, None);
+    let mut progressed = sample_progress(task.id, 500);
+    progressed.updated_at_ms = 650;
+    bus.emit_progress(progressed, true);
+    let mut rx = bus.subscribe();
+
+    let mut stale_reset = sample_progress(task.id, 0);
+    stale_reset.updated_at_ms = 660;
+    stale_reset.total_bytes = 900;
+    bus.emit_payload_reset(stale_reset.clone(), Some(&old));
+    assert!(rx.try_recv().is_err());
+    assert_eq!(bus.task_snapshots()[0].bytes_done, 500);
+
+    let active = crate::CancelToken::new();
+    bus.emit_payload_reset(stale_reset, Some(&active));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(EngineEvent::TransferProgress(s)) if s.bytes_done == 0 && s.total_bytes == 900
+    ));
+}
+
+#[test]
+fn event_bus_drops_late_progress_after_paused_or_failed() {
+    for idle in [TransferState::Paused, TransferState::Failed] {
+        let bus = EngineEventBus::new(16, Duration::ZERO);
+        let task_id = TransferId::new();
+        bus.emit_progress(sample_progress(task_id, 500), true);
+        bus.emit(EngineEvent::TaskStateChanged {
+            task_id,
+            from: Some(TransferState::Running),
+            to: idle,
+            reason: None,
+            at_ms: 600,
+        });
+        let settled = bus.task_snapshots()[0].clone();
+        let mut rx = bus.subscribe();
+
+        let mut late = sample_progress(task_id, 550);
+        late.updated_at_ms = 601;
+        bus.emit_progress(late, true);
+        assert!(
+            rx.try_recv().is_err(),
+            "+1 ms progress after {idle:?} must not broadcast"
+        );
+        assert_eq!(bus.task_snapshots()[0], settled);
+    }
+}
+
+#[test]
+fn owner_reconciles_a_committed_reset_and_resume_missed_by_canceled_workers() {
+    use TransferState::{Paused, Running, WaitingRateLimit};
+
+    for dropped in [false, true] {
+        let bus = EngineEventBus::new(16, Duration::from_secs(60));
+        let mut task = TransferTask::new(Namespace::default(), TransferKind::Download, 1000, 300);
+        task.state = Running;
+        let id = task.id;
+        bus.emit_progress(sample_progress(id, 800), true);
+        bus.emit_committed_transition(id, Running, WaitingRateLimit, None, 900, None);
+        let mut rx = bus.subscribe();
+        let worker = crate::CancelToken::new();
+        worker.cancel();
+        bus.emit_committed_transition(id, WaitingRateLimit, Running, None, 300, Some(&worker));
+        bus.emit_payload_reset(sample_progress(id, 0), Some(&worker));
+        assert!(rx.try_recv().is_err());
+
+        // A normally interrupted runner still has a final sample. Cleanup
+        // after dropping the future has only the committed SQLite row.
+        let latest = (!dropped).then(|| sample_progress(id, 0));
+        bus.reconcile_interrupted(&task, latest, 4096, ChunkAlign::Standard4KiB);
+        bus.emit_committed_transition(id, Running, Paused, None, 310, None);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(EngineEvent::TaskStateChanged {
+                from: Some(WaitingRateLimit),
+                to: Running,
+                at_ms: 900,
+                ..
+            })
+        ));
+        assert!(matches!(rx.try_recv(), Ok(EngineEvent::TransferProgress(p))
+            if p.bytes_done == 0 && p.chunks_done == 0 && p.state == Running && p.updated_at_ms == 900));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(EngineEvent::TaskStateChanged { to: Paused, .. })
+        ));
+        assert!(rx.try_recv().is_err());
+        let row = &bus.task_snapshots()[0];
+        assert_eq!((row.state, row.bytes_done, row.chunks_done), (Paused, 0, 0));
+    }
+}
+
+#[test]
+fn interrupted_stream_keeps_its_uncheckpointed_offset_only_for_the_same_payload() {
+    let media = |id, size| tdl_core::MediaDescriptor {
+        location: tdl_protocol::FileLocation::Document {
+            dc_id: 1,
+            id,
+            access_hash: 2,
+            file_reference: vec![1],
+            thumb_size: None,
+        },
+        size,
+        file_name: None,
+        mime_type: None,
+        origin: tdl_core::OriginRef::Unknown,
+    };
+    for (published, size) in [(None, None), (Some(1000), Some(1000)), (None, Some(1000))] {
+        let bus = EngineEventBus::new(16, Duration::ZERO);
+        let mut task = TransferTask::new(Namespace::default(), TransferKind::Download, 0, 300);
+        task.state = TransferState::Running;
+        let original = media(123, None);
+        let key = StreamPayload::new(&original.location);
+        let mut stream = sample_progress(task.id, 500);
+        stream.total_bytes = published.unwrap_or_default();
+        stream.eta_seconds = published.map(|_| 1);
+        bus.emit_stream_progress(stream.clone(), &key, true, false);
+        let mut refreshed = media(123, size);
+        refreshed.location = original.location.with_file_reference(vec![2]);
+        task.media = Some(refreshed);
+        bus.reconcile_interrupted(&task, None, 4096, ChunkAlign::Standard4KiB);
+        // A size update can commit just before its event is lost.
+        stream.total_bytes = size.unwrap_or_default();
+        assert_eq!(bus.task_snapshots(), vec![stream]);
+
+        // The replacement committed, but its worker was dropped before the
+        // reset event. The same advertised length must not keep stale bytes.
+        task.media = Some(media(456, size));
+        bus.reconcile_interrupted(&task, None, 4096, ChunkAlign::Standard4KiB);
+        let row = &bus.task_snapshots()[0];
+        assert_eq!((row.bytes_done, row.chunks_done), (0, 0));
+        assert_eq!(row.total_bytes, size.unwrap_or_default());
+    }
+}
+
+#[test]
+fn interrupted_zero_byte_reset_recomputes_total_chunks_for_resumed_and_fresh_tasks() {
+    for dropped in [false, true] {
+        // Same-length and shorter replacements, a fresh plan, and an
+        // unaligned final chunk just past the 1 MiB boundary.
+        for (initial_bytes, old_chunks, total, planned) in [
+            (8_192, 2, 16_384, 4),
+            (8_192, 2, 12_288, 3),
+            (0, 4, 16_384, 4),
+            (8_192, 2, 1_048_577, 257),
+            (
+                0,
+                1,
+                4096 * tdl_protocol::MAX_PLANNED_CHUNKS as u64,
+                tdl_protocol::MAX_PLANNED_CHUNKS as u64,
+            ),
+            (0, 1, 4096 * tdl_protocol::MAX_PLANNED_CHUNKS as u64 + 1, 0),
+        ] {
+            let bus = EngineEventBus::new(16, Duration::ZERO);
+            let mut task =
+                TransferTask::new(Namespace::default(), TransferKind::Download, total, 300);
+            task.state = TransferState::Running;
+            let mut sample = sample_progress(task.id, initial_bytes);
+            sample.total_bytes = 16_384;
+            sample.chunks_done = 0;
+            sample.total_chunks = old_chunks;
+            bus.emit_progress(sample.clone(), true);
+            let mut rx = bus.subscribe();
+
+            // An ordinary worker sample includes the committed byte count
+            // but can still carry the old plan. Dropping it leaves no sample.
+            sample.bytes_done = 0;
+            bus.reconcile_interrupted(
+                &task,
+                (!dropped).then_some(sample),
+                4096,
+                ChunkAlign::Standard4KiB,
+            );
+            let row = &bus.task_snapshots()[0];
+            assert_eq!(
+                (row.bytes_done, row.chunks_done, row.total_chunks),
+                (0, 0, planned)
+            );
+            assert_eq!(
+                (row.total_bytes, row.bytes_per_sec, row.eta_seconds),
+                (total, 0, None)
+            );
+            assert!(matches!(rx.try_recv(), Ok(EngineEvent::TransferProgress(p)) if &p == row));
+        }
+    }
+}
+
+#[test]
+fn interrupted_download_preserves_nonempty_attempt_counters() {
+    let bus = EngineEventBus::new(16, Duration::ZERO);
+    let mut task = TransferTask::new(Namespace::default(), TransferKind::Download, 16_384, 300);
+    task.state = TransferState::Running;
+    task.bitmap.mark_range_done(0, 8_192);
+    let mut sample = sample_progress(task.id, 8_192);
+    sample.total_bytes = 16_384;
+    sample.chunks_done = 1;
+    sample.total_chunks = 2;
+    bus.emit_progress(sample.clone(), true);
+    bus.reconcile_interrupted(&task, Some(sample.clone()), 4096, ChunkAlign::Standard4KiB);
+    assert_eq!(bus.task_snapshots(), vec![sample]);
+}
+
+#[test]
+fn interrupted_download_includes_chunks_committed_after_the_last_sample() {
+    for dropped in [false, true] {
+        for (resumed, total_chunks) in [(0, 3), (4096, 2)] {
+            let bus = EngineEventBus::new(16, Duration::from_secs(60));
+            let mut task =
+                TransferTask::new(Namespace::default(), TransferKind::Download, 12_288, 1);
+            task.state = TransferState::Running;
+            task.bitmap.mark_range_done(0, 8192);
+
+            let mut sample = sample_progress(task.id, 4096);
+            sample.total_bytes = 12_288;
+            sample.total_chunks = total_chunks;
+            sample.chunks_done = u64::from(resumed == 0);
+            bus.emit_progress(sample.clone(), true);
+            let mut rx = bus.subscribe();
+            bus.reconcile_interrupted(
+                &task,
+                (!dropped).then_some(sample),
+                4096,
+                ChunkAlign::Standard4KiB,
+            );
+
+            let row = &bus.task_snapshots()[0];
+            assert_eq!(
+                (row.bytes_done, row.chunks_done, row.total_chunks),
+                (8192, total_chunks - 1, total_chunks)
+            );
+            assert!(matches!(rx.try_recv(), Ok(EngineEvent::TransferProgress(p)) if &p == row));
+        }
+    }
+}
+
+#[test]
+fn interrupted_download_counts_interior_gaps_with_the_attempt_alignment() {
+    for (align, planned) in [(ChunkAlign::Standard4KiB, 3), (ChunkAlign::Precise1KiB, 2)] {
+        let bus = EngineEventBus::new(16, Duration::ZERO);
+        let mut task = TransferTask::new(Namespace::default(), TransferKind::Download, 32_768, 1);
+        task.state = TransferState::Running;
+        // Resuming with bytes 12..16 KiB on disk leaves an interior gap
+        // of 12 KiB. Standard mode splits it into 8 + 4 KiB requests.
+        task.bitmap.mark_range_done(12_288, 4096);
+        let mut sample = sample_progress(task.id, 4096);
+        sample.total_bytes = 32_768;
+        sample.total_chunks = planned;
+        sample.chunks_done = 0;
+        bus.emit_progress(sample, true);
+
+        task.bitmap.mark_range_done(16_384, 16_384);
+        bus.reconcile_interrupted(&task, None, 16_384, align);
+        let row = &bus.task_snapshots()[0];
+        assert_eq!(
+            (row.bytes_done, row.chunks_done, row.total_chunks),
+            (20_480, 1, planned)
+        );
+    }
 }

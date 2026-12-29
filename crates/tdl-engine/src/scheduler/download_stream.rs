@@ -12,10 +12,11 @@ use super::{KernelDownloadRequest, StagedDownload, TransferKernel};
 use crate::CancelToken;
 use crate::disk::{BoundedDiskWriter, StagingPaths};
 use crate::error::EngineError;
-use crate::events::TaskProgressSnapshot;
+use crate::events::{StreamPayload, TaskProgressSnapshot};
 use crate::scheduler::retry::FloodHandler;
 
 struct StreamState {
+    payload: StreamPayload,
     offset: u64,
     chunks_done: u64,
     mtime: Option<i32>,
@@ -56,8 +57,9 @@ impl StreamState {
         }
     }
 
-    fn new(initial_refreshes: u32) -> Self {
+    fn new(initial_refreshes: u32, location: &tdl_protocol::FileLocation) -> Self {
         Self {
+            payload: StreamPayload::new(location),
             offset: 0,
             chunks_done: 0,
             mtime: None,
@@ -113,7 +115,8 @@ impl StreamState {
         Ok(Some((next_offset, eof)))
     }
 
-    fn reset_payload(&mut self) {
+    fn reset_payload(&mut self, location: &tdl_protocol::FileLocation) {
+        self.payload = StreamPayload::new(location);
         self.offset = 0;
         self.chunks_done = 0;
         self.mtime = None;
@@ -158,7 +161,7 @@ impl TransferKernel {
             overwrite_cdn: true,
         };
         let part_size = self.config.app.part_size;
-        let mut state = StreamState::new(initial_refreshes);
+        let mut state = StreamState::new(initial_refreshes, &req.media.location);
 
         loop {
             let req_limit = clamp_unknown_size_limit(state.offset, part_size)?;
@@ -271,15 +274,20 @@ impl TransferKernel {
                 .update_task_media(task.id, media, 0, None, tdl_core::now_unix_ms())
                 .await?;
         }
+        if payload_changed {
+            state.reset_payload(&chosen.location);
+        }
         endpoint.apply_refreshed_location(chosen.location).await;
         if payload_changed {
             if let Some(w) = writer {
                 w.reset_total_size(0).await?;
             }
-            state.reset_payload();
-            self.pool
-                .bus()
-                .emit_payload_reset(state.snapshot(task, task.state));
+            self.pool.bus().emit_stream_progress(
+                state.snapshot(task, task.state),
+                &state.payload,
+                true,
+                true,
+            );
         } else if previous_size != task.media.as_ref().and_then(|m| m.size) {
             self.emit_stream_progress(task, state, true);
         }
@@ -287,9 +295,12 @@ impl TransferKernel {
     }
 
     fn emit_stream_progress(&self, task: &TransferTask, state: &StreamState, force: bool) {
-        self.pool
-            .bus()
-            .emit_progress(state.snapshot(task, task.state), force);
+        self.pool.bus().emit_stream_progress(
+            state.snapshot(task, task.state),
+            &state.payload,
+            force,
+            false,
+        );
     }
 
     async fn finalize_unknown_size_download(

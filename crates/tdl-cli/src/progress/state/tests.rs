@@ -481,3 +481,144 @@ fn a_committed_restart_or_a_fresh_resync_can_reuse_a_terminal_id() {
         }
     }
 }
+
+#[test]
+fn same_ms_claim_after_completed_is_rejected() {
+    let mut state = InlineProgressState::default();
+    let id = TransferId::new();
+    let mut snap = TaskProgressSnapshot::queued(
+        id,
+        tdl_core::Namespace::default(),
+        tdl_core::TransferKind::Download,
+        4096,
+        1000,
+    );
+    snap.state = TransferState::Completed;
+    snap.normalize_for_state();
+    state.reconcile_snapshot(vec![snap], DcPoolTelemetry::default());
+
+    state.apply_event(
+        EngineEvent::TaskStateChanged {
+            task_id: id,
+            from: Some(TransferState::Queued),
+            to: TransferState::Running,
+            reason: None,
+            at_ms: 1000,
+        },
+        false,
+    );
+    assert_eq!(state.tasks[&id].state, TransferState::Completed);
+
+    state.apply_event(
+        EngineEvent::TaskStateChanged {
+            task_id: id,
+            from: Some(TransferState::Queued),
+            to: TransferState::Running,
+            reason: None,
+            at_ms: 1001,
+        },
+        false,
+    );
+    assert_eq!(state.tasks[&id].state, TransferState::Running);
+}
+
+#[test]
+fn duplicate_finished_state_changes_are_deduplicated_in_cli_and_jsonl() {
+    for finished in [
+        TransferState::Completed,
+        TransferState::Canceled,
+        TransferState::Failed,
+    ] {
+        let mut cli_state = InlineProgressState::default();
+        let mut jsonl_state = InlineProgressState::default();
+        let id = TransferId::new();
+        let added = EngineEvent::TaskAdded {
+            task_id: id,
+            namespace: tdl_core::Namespace::default(),
+            kind: tdl_core::TransferKind::Download,
+            total_bytes: 2048,
+            destination: Some(std::path::PathBuf::from("dup.bin")),
+        };
+        cli_state.apply_event(added.clone(), false);
+        assert!(crate::progress::jsonl::apply_to_line(&mut jsonl_state, added).is_some());
+
+        let first = EngineEvent::TaskStateChanged {
+            task_id: id,
+            from: Some(TransferState::Running),
+            to: finished,
+            reason: Some("done".into()),
+            at_ms: 1000,
+        };
+        assert!(
+            cli_state.apply_event(first.clone(), false).is_some(),
+            "first {finished:?} must emit a CLI log line"
+        );
+        assert!(
+            crate::progress::jsonl::apply_to_line(&mut jsonl_state, first).is_some(),
+            "first {finished:?} must emit a JSONL record"
+        );
+
+        for at_ms in [1000, 1001] {
+            let duplicate = EngineEvent::TaskStateChanged {
+                task_id: id,
+                from: Some(TransferState::Running),
+                to: finished,
+                reason: Some("duplicate".into()),
+                at_ms,
+            };
+            assert!(
+                cli_state.apply_event(duplicate.clone(), false).is_none(),
+                "duplicate {finished:?} at {at_ms} must not emit a second CLI log line"
+            );
+            assert!(
+                crate::progress::jsonl::apply_to_line(&mut jsonl_state, duplicate).is_none(),
+                "duplicate {finished:?} at {at_ms} must not emit a second JSONL record"
+            );
+        }
+    }
+}
+
+#[test]
+fn late_progress_after_paused_or_failed_does_not_revive_task() {
+    for idle in [TransferState::Paused, TransferState::Failed] {
+        let mut state = InlineProgressState::default();
+        let id = TransferId::new();
+        let mut settled = TaskProgressSnapshot::queued(
+            id,
+            tdl_core::Namespace::default(),
+            tdl_core::TransferKind::Download,
+            4096,
+            1000,
+        );
+        settled.state = idle;
+        settled.bytes_done = 1024;
+        state.reconcile_snapshot(vec![settled], DcPoolTelemetry::default());
+
+        let late = TaskProgressSnapshot {
+            task_id: id,
+            namespace: tdl_core::Namespace::default(),
+            kind: tdl_core::TransferKind::Download,
+            state: TransferState::Running,
+            bytes_done: 2048,
+            total_bytes: 4096,
+            chunks_done: 2,
+            total_chunks: 4,
+            bytes_per_sec: 512,
+            eta_seconds: Some(4),
+            active_workers: 1,
+            target_workers: 2,
+            updated_at_ms: 1001,
+        };
+        assert!(
+            crate::progress::jsonl::apply_to_line(
+                &mut state,
+                EngineEvent::TransferProgress(late.clone())
+            )
+            .is_none(),
+            "+1 ms progress after {idle:?} must not emit JSONL"
+        );
+        state.apply_event(EngineEvent::TransferProgress(late), false);
+        assert_eq!(state.tasks[&id].state, idle);
+        assert_eq!(state.tasks[&id].bytes_done, 1024);
+    }
+}

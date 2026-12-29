@@ -695,3 +695,111 @@ fn a_missed_restart_already_paused_can_resume_after_resync() {
         );
     }
 }
+
+#[test]
+fn same_ms_claim_after_completed_does_not_revert_to_running() {
+    let mut app = mono_app();
+    let mut task = TransferTask::new(Namespace::default(), TransferKind::Download, 4096, 1000);
+    let id = task.id;
+    task.state = TransferState::Completed;
+    app.transfers
+        .apply_tasks_loaded_at(vec![task], Instant::now());
+
+    app.apply_engine_event(EngineEvent::TaskStateChanged {
+        task_id: id,
+        from: Some(TransferState::Queued),
+        to: TransferState::Running,
+        reason: None,
+        at_ms: 1000,
+    });
+    assert_eq!(
+        app.transfers.persisted_tasks[&id].state,
+        TransferState::Completed
+    );
+
+    app.apply_engine_event(EngineEvent::TaskStateChanged {
+        task_id: id,
+        from: Some(TransferState::Queued),
+        to: TransferState::Running,
+        reason: None,
+        at_ms: 1001,
+    });
+    assert_eq!(
+        app.transfers.persisted_tasks[&id].state,
+        TransferState::Running
+    );
+}
+
+#[test]
+fn duplicate_terminal_state_change_is_ignored() {
+    let mut app = mono_app();
+    let mut task = TransferTask::new(Namespace::default(), TransferKind::Download, 4096, 1000);
+    let id = task.id;
+    task.state = TransferState::Completed;
+    app.transfers
+        .apply_tasks_loaded_at(vec![task], Instant::now());
+    app.transfers.fx_completed = false;
+
+    app.apply_engine_event(EngineEvent::TaskStateChanged {
+        task_id: id,
+        from: Some(TransferState::Running),
+        to: TransferState::Completed,
+        reason: None,
+        at_ms: 1001,
+    });
+    assert_eq!(app.transfers.persisted_tasks[&id].updated_at_ms, 1000);
+    assert!(!app.transfers.fx_completed);
+}
+
+#[test]
+fn late_progress_after_paused_or_failed_does_not_revive_task() {
+    for idle in [TransferState::Paused, TransferState::Failed] {
+        let mut app = mono_app();
+        let mut task = TransferTask::new(Namespace::default(), TransferKind::Download, 4096, 1000);
+        let id = task.id;
+        task.state = idle;
+        app.transfers
+            .apply_tasks_loaded_at(vec![task], Instant::now());
+        let mut settled = paused_progress(id, 1000);
+        settled.state = idle;
+        app.transfers.live_snapshots.insert(id, settled);
+
+        let mut late = paused_progress(id, 1001);
+        late.state = TransferState::Running;
+        late.bytes_done = 2048;
+        app.apply_engine_event(EngineEvent::TransferProgress(late));
+
+        assert_eq!(app.transfers.persisted_tasks[&id].state, idle);
+        assert_eq!(app.transfers.live_snapshots[&id].state, idle);
+        assert_eq!(app.transfers.live_snapshots[&id].updated_at_ms, 1000);
+    }
+}
+
+#[test]
+fn resync_after_a_missed_resume_accepts_following_progress() {
+    for idle in [TransferState::Paused, TransferState::Failed] {
+        let mut app = mono_app();
+        let mut task = TransferTask::new(Namespace::default(), TransferKind::Download, 4096, 1000);
+        let id = task.id;
+        task.state = idle;
+        app.transfers
+            .apply_tasks_loaded_at(vec![task], Instant::now());
+
+        let mut resumed = paused_progress(id, 1100);
+        resumed.state = TransferState::Running;
+        app.apply_worker_update(snapshot(resumed.clone()));
+        assert_eq!(
+            app.transfers.live_snapshots[&id].state,
+            TransferState::Running
+        );
+        resumed.updated_at_ms = 1200;
+        resumed.bytes_done = 2048;
+        app.apply_engine_event(EngineEvent::TransferProgress(resumed));
+        assert_eq!(app.transfers.live_snapshots[&id].bytes_done, 2048);
+        assert_eq!(
+            app.transfers.persisted_tasks[&id].state,
+            TransferState::Running
+        );
+        assert_eq!(app.transfers.persisted_tasks[&id].updated_at_ms, 1200);
+    }
+}

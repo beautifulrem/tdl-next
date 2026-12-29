@@ -8,6 +8,7 @@ struct RefreshFloodHook {
     expired_once: AtomicBool,
     floods: AtomicU32,
     refreshes: AtomicU32,
+    hold_after_first_chunk: Option<Arc<Notify>>,
 }
 
 #[async_trait]
@@ -24,6 +25,12 @@ impl InMemHooks for RefreshFloodHook {
     ) -> Option<Result<DownloadChunk, ProtocolError>> {
         if !self.expired_once.swap(true, Ordering::AcqRel) {
             return Some(Err(ProtocolError::FileReferenceExpired));
+        }
+        if offset > 0
+            && let Some(ready) = &self.hold_after_first_chunk
+        {
+            ready.notify_one();
+            return std::future::pending().await;
         }
         Some(Ok(payload_chunk(&self.payload, offset, limit, 0)))
     }
@@ -68,6 +75,7 @@ async fn serve_read_through_refresh_floods(
         expired_once: AtomicBool::new(false),
         floods: AtomicU32::new(floods),
         refreshes: AtomicU32::new(0),
+        hold_after_first_chunk: None,
     });
     let tmp = tempdir().expect("tempdir");
     let data_dir = tmp.path().join("state");
@@ -462,6 +470,7 @@ async fn stream_checks_size_learned_on_reference_refresh_before_publication() {
             expired_once: AtomicBool::new(false),
             floods: AtomicU32::new(0),
             refreshes: AtomicU32::new(0),
+            hold_after_first_chunk: None,
         })
         .await;
         let id = tdl_core::TransferId::new();
@@ -501,4 +510,56 @@ async fn stream_checks_size_learned_on_reference_refresh_before_publication() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn dropping_a_refreshed_stream_keeps_the_offset_on_pause() {
+    let ready = Arc::new(Notify::new());
+    let size = 2 * 1024 * 1024;
+    let (tmp, engine) = setup_hooked_engine(RefreshFloodHook {
+        payload: vec![42; size],
+        reported_size: size as u64,
+        expired_once: AtomicBool::new(false),
+        floods: AtomicU32::new(0),
+        refreshes: AtomicU32::new(0),
+        hold_after_first_chunk: Some(ready.clone()),
+    })
+    .await;
+    let id = tdl_core::TransferId::new();
+    let req = KernelDownloadRequest {
+        task_id: Some(id),
+        ..download_request(tmp.path().join("out"), dummy_media(None, "stream.bin"))
+    };
+
+    let mut events = engine.subscribe();
+    let running = Box::pin(engine.run_download(req, engine.cancel_token()));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            result = running => panic!("stream ended before the second chunk: {result:?}"),
+            _ = ready.notified() => {}
+        }
+        // Leaving the select drops the download. Wait for its owner to
+        // reconcile the persisted row and announce the pause.
+        loop {
+            if matches!(events.recv().await.expect("state event"),
+                EngineEvent::TaskStateChanged { task_id, to: TransferState::Paused, .. } if task_id == id) {
+                break;
+            }
+        }
+    }).await.expect("paused after the first chunk");
+
+    let row = engine
+        .get_task(id)
+        .await
+        .expect("read task")
+        .expect("stored task");
+    assert_eq!(row.bitmap.total_size(), 0);
+    assert_eq!(row.media.expect("refreshed media").size, Some(size as u64));
+    assert_eq!(row.state, TransferState::Paused);
+    let snapshot = &engine.snapshot().await.tasks[0];
+    assert_eq!(snapshot.state, TransferState::Paused);
+    assert_eq!(snapshot.total_bytes, size as u64);
+    assert_eq!(snapshot.chunks_done, 1);
+    assert!(snapshot.bytes_done > 0 && snapshot.bytes_done < snapshot.total_bytes);
+    engine.shutdown().await.expect("shutdown");
 }

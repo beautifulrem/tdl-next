@@ -600,6 +600,14 @@ impl EngineHandle {
                 if !task.state.is_active() {
                     return Ok(phase);
                 }
+                if phase == ClaimPhase::Active {
+                    self.bus().reconcile_interrupted(
+                        &task,
+                        None,
+                        self.config().app.part_size,
+                        self.config().align,
+                    );
+                }
                 task.state
             }
             _ => return Ok(phase),
@@ -614,6 +622,7 @@ impl EngineHandle {
                 target,
                 Some(reason.into()),
                 phase == ClaimPhase::Unannounced,
+                None,
             )
             .await?;
         let TaskStateUpdateOutcome::Updated(updated) = outcome else {

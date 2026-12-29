@@ -63,6 +63,27 @@ impl Drop for ProgressDisplay {
     }
 }
 
+/// Only grow the terminal area for new rows. Cursor Next Line reuses
+/// existing rows without scrolling. Always end on the last line of text
+/// so the erase below the frame preserves that line.
+fn append_live_rows(out: &mut String, previous: &[String], lines: &[String]) {
+    for (idx, line) in lines.iter().enumerate() {
+        if idx > 0 {
+            if idx < previous.len() {
+                out.push_str("\x1b[1E");
+            } else {
+                out.push('\n');
+            }
+        }
+        if idx + 1 < lines.len() && previous.get(idx) == Some(line) {
+            continue;
+        }
+        out.push_str("\x1b[2K");
+        out.push_str(line);
+    }
+    out.push_str("\x1b[J");
+}
+
 impl ProgressDisplay {
     fn apply(&mut self, event: tdl_engine::EngineEvent) {
         if self.jsonl {
@@ -98,27 +119,25 @@ impl ProgressDisplay {
         }
 
         let mut out = String::new();
-        let prev = self.last_rendered.len();
+        let prev = self.last_rendered.len().min(usize::from(rows.max(1)));
         if prev > 1 {
             out.push_str(&format!("\x1b[{}A\r", prev - 1));
         } else if prev == 1 {
             out.push('\r');
         }
 
-        // Finished files scroll up above the live rows, so they stay in the terminal history.
+        // Each finished file consumes one of the old live rows before
+        // scrolling into history. Reuse only the rows left below the log.
+        let retained = self
+            .last_rendered
+            .get(self.log.len()..prev)
+            .unwrap_or_default();
         for line in self.log.drain(..) {
             out.push_str("\x1b[2K");
             out.push_str(&line.row(usize::from(area.width)).render(&self.paint));
             out.push('\n');
         }
-        for (idx, line) in lines.iter().enumerate() {
-            if idx > 0 {
-                out.push('\n');
-            }
-            out.push_str("\x1b[2K");
-            out.push_str(line);
-        }
-        out.push_str("\x1b[J");
+        append_live_rows(&mut out, retained, &lines);
 
         crate::connecting::retire();
         self.cursor
@@ -215,13 +234,16 @@ impl InlineProgressTask {
                         Err(RecvError::Closed) => break,
                     },
                     _ = interval.tick(), if tty_inline => {
-                        display.state.frame = display.state.frame.wrapping_add(1);
                         if display.state.tasks.is_empty() && display.log.is_empty() {
                             continue;
                         }
                     }
                 }
+                display.state.frame = display.state.frame.wrapping_add(1);
                 display.draw();
+                // An event can trigger a draw just before a timer tick.
+                // Start a fresh period and discard any missed ticks.
+                interval.reset();
                 last_draw = Some(Instant::now());
             }
             if display.drain(&mut rx) || lagged {
@@ -272,6 +294,37 @@ fn write_plain_stderr(msg: &str) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::append_live_rows;
+
+    #[test]
+    fn animation_reuses_live_rows_and_only_appends_new_ones() {
+        let mut rows: Vec<String> = (0..8).map(|n| format!("file {n}")).collect();
+        let mut out = String::new();
+        append_live_rows(&mut out, &[], &rows);
+        assert_eq!(out.matches('\n').count(), 7);
+        for tick in 0..100 {
+            let previous = rows.clone();
+            rows[0] = format!("frame {tick}");
+            out.clear();
+            append_live_rows(&mut out, &previous, &rows);
+            assert!(!out.contains('\n'));
+            assert_eq!(out.matches("\x1b[1E").count(), 7);
+            assert!(!out.contains("file 1"));
+            assert!(out.ends_with("file 7\x1b[J"));
+        }
+
+        // Two completion messages consumed two lines above the next frame.
+        out.clear();
+        append_live_rows(&mut out, &rows[2..], &rows);
+        assert_eq!(out.matches('\n').count(), 2);
+
+        // A smaller frame still writes its last row before clearing below it.
+        out.clear();
+        append_live_rows(&mut out, &rows, &rows[..2]);
+        assert!(out.ends_with("file 1\x1b[J"));
+        assert!(!out.contains('\n'));
+    }
+
     #[cfg(not(windows))]
     #[test]
     fn non_windows_stderr_vt_supported_is_true() {
