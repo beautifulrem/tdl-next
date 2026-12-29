@@ -5,6 +5,9 @@
 use std::io::{self, Write};
 use std::path::Path;
 
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+
 use crate::StorageError;
 
 #[cfg(unix)]
@@ -19,17 +22,27 @@ const READER: &std::ffi::CStr = c"tdln-sqlite-prefix-reader";
 #[cfg(unix)]
 pub fn init_preflight_reader() -> io::Result<bool> {
     use std::io::Read;
+    use std::os::fd::AsFd;
     use std::os::unix::ffi::OsStrExt;
 
     let mut args = std::env::args_os();
     if args
         .next()
         .is_some_and(|a| a.as_bytes() == READER.to_bytes())
-        && args.next().is_some_and(|a| a == "-c")
-        && let Some(len) = args.next().and_then(|a| a.to_str()?.parse::<u64>().ok())
-        && args.next().is_none()
+        && args.len() == 3
     {
-        io::copy(&mut io::stdin().lock().take(len), &mut io::stdout().lock())?;
+        let mut number = || {
+            args.next()
+                .and_then(|a| a.to_str()?.parse::<u64>().ok())
+                .ok_or_else(|| io::Error::other("invalid preflight reader arguments"))
+        };
+        let (len, dev, ino) = (number()?, number()?, number()?);
+        let input = std::fs::File::from(io::stdin().as_fd().try_clone_to_owned()?);
+        let opened = input.metadata()?;
+        if !opened.is_file() || (opened.dev(), opened.ino()) != (dev, ino) {
+            return Err(io::Error::other("database changed during open"));
+        }
+        io::copy(&mut input.take(len), &mut io::stdout().lock())?;
         return Ok(true);
     }
     EMBEDDED.store(true, std::sync::atomic::Ordering::Release);
@@ -70,6 +83,10 @@ fn copy_isolated(path: &Path, len: u64, dest: &mut impl Write) -> io::Result<u64
     // Open only in the child. Neither the database path nor the parent's
     // environment needs to be passed on the reader's command line. Keep
     // no-follow and nonblocking semantics if the path changes before open.
+    let expected = crate::fs_sec::symlink_metadata_stable(path)?;
+    if !expected.is_file() {
+        return Err(io::Error::other("expected a regular database file"));
+    }
     let (reader, writer) = io::pipe()?;
     let mut actions = PosixSpawnFileActions::init()?;
     actions.add_dup2(writer.as_raw_fd(), 1)?;
@@ -80,21 +97,24 @@ fn copy_isolated(path: &Path, len: u64, dest: &mut impl Write) -> io::Result<u64
         Mode::empty(),
     )?;
     actions.add_open(2, "/dev/null", OFlag::O_WRONLY, Mode::empty())?;
-    let (program, name) = if EMBEDDED.load(std::sync::atomic::Ordering::Acquire) {
-        (std::env::current_exe()?, READER)
+    let count = CString::new(len.to_string())?;
+    let (dev, ino);
+    let (program, args): (_, &[&CStr]) = if EMBEDDED.load(std::sync::atomic::Ordering::Acquire) {
+        dev = CString::new(expected.dev().to_string())?;
+        ino = CString::new(expected.ino().to_string())?;
+        (std::env::current_exe()?, &[READER, &count, &dev, &ino])
     } else {
         let head = ["/usr/bin/head", "/bin/head"]
             .into_iter()
             .find(|p| Path::new(p).is_file())
             .ok_or_else(|| io::Error::other("SQLite preflight requires a prefix reader"))?;
-        (head.into(), c"head")
+        (head.into(), &[c"head", c"-c", &count])
     };
-    let count = CString::new(len.to_string())?;
     let pid = posix_spawn(
         program.as_path(),
         &actions,
         &PosixSpawnAttr::init()?,
-        &[name, c"-c", count.as_c_str()],
+        args,
         &[] as &[&CStr],
     )?;
     drop(writer);
