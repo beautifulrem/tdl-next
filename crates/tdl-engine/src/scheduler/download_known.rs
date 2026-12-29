@@ -402,15 +402,20 @@ impl TransferKernel {
                     }
                 }
                 let dc_id = shared.endpoint.effective_dc().await;
+                // Keep worker counters paired with the in-memory byte count.
+                // Reconciliation can then detect a later SQLite commit.
                 let snapshot = self.download_progress(
                     &shared,
-                    task.bitmap.completed_bytes(),
+                    shared.bitmap.lock().await.completed_bytes(),
                     dc_id,
                     task.state,
                 );
-                self.pool
-                    .bus()
-                    .reconcile_interrupted(task, Some(snapshot), shared.part_size);
+                self.pool.bus().reconcile_interrupted(
+                    task,
+                    Some(snapshot),
+                    shared.part_size,
+                    shared.align,
+                );
                 return Err(err);
             }
 
@@ -727,7 +732,7 @@ mod tests {
         let mut rx = bus.subscribe();
 
         let fallback_sample = test_snapshot(task.id, 0, 0);
-        bus.reconcile_interrupted(&task, Some(fallback_sample), shared.part_size);
+        bus.reconcile_interrupted(&task, Some(fallback_sample), shared.part_size, shared.align);
         let row = &bus.task_snapshots()[0];
         assert_eq!(
             (row.bytes_done, row.total_bytes, row.total_chunks),
@@ -746,7 +751,7 @@ mod tests {
         assert_eq!(task.media.as_ref().and_then(|m| m.size), Some(8_192));
 
         let resized_sample = test_snapshot(task.id, 0, 8_192);
-        bus.reconcile_interrupted(&task, Some(resized_sample), shared.part_size);
+        bus.reconcile_interrupted(&task, Some(resized_sample), shared.part_size, shared.align);
         let row = &bus.task_snapshots()[0];
         assert_eq!(
             (row.bytes_done, row.total_bytes, row.total_chunks),

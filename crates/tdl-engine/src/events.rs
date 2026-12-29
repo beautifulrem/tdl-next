@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tdl_core::{Namespace, TransferId, TransferKind, TransferState, TransferTask};
+use tdl_core::{ChunkAlign, Namespace, TransferId, TransferKind, TransferState, TransferTask};
 use tdl_protocol::AppConfigHints;
 use tokio::sync::broadcast;
 
@@ -105,6 +105,7 @@ impl CachedTask {
         task: &TransferTask,
         next: &mut TaskProgressSnapshot,
         part_size: i32,
+        remaining: Option<u64>,
     ) -> bool {
         let mut total = task.bitmap.total_size();
         if total == 0
@@ -134,7 +135,7 @@ impl CachedTask {
         // AppConfig validates that part_size divides 1 MiB, so even at a
         // boundary the count is exact without materializing a second plan.
         // A stream with a learned length still has a zero-size bitmap.
-        let total_chunks = if done == 0 && part_size > 0 {
+        let full_plan = if part_size > 0 {
             let count = task.bitmap.total_size().div_ceil(part_size as u64);
             if count <= tdl_protocol::MAX_PLANNED_CHUNKS as u64 {
                 count
@@ -148,16 +149,31 @@ impl CachedTask {
             && next.bytes_done == done
             && (done > 0
                 || (next.chunks_done == 0
-                    && next.total_chunks == total_chunks
+                    && next.total_chunks == full_plan
                     && next.bytes_per_sec == 0
                     && next.eta_seconds.is_none()))
         {
             return false;
         }
+        (next.chunks_done, next.total_chunks) = if done == 0 {
+            (0, full_plan)
+        } else if let Some(left) = remaining {
+            // The plan counts requests in this attempt, excluding any
+            // resumed bytes. A short read can add more requests, so a new
+            // commit advances the counter even if the gap count is unchanged.
+            let (plan, minimum) =
+                if next.total_bytes == total && next.bytes_done < done && next.total_chunks > 0 {
+                    (next.total_chunks, next.chunks_done.saturating_add(1))
+                } else {
+                    (full_plan, 1)
+                };
+            let completed = plan.saturating_sub(left).max(minimum);
+            (completed, completed.saturating_add(left))
+        } else {
+            (0, 0)
+        };
         next.total_bytes = total;
         next.bytes_done = done;
-        next.chunks_done = 0;
-        next.total_chunks = total_chunks;
         next.bytes_per_sec = 0;
         next.eta_seconds = None;
         true
@@ -483,7 +499,23 @@ impl EngineEventBus {
         task: &TransferTask,
         latest: Option<TaskProgressSnapshot>,
         part_size: i32,
+        align: ChunkAlign,
     ) {
+        // Only a missing or stale worker sample needs the remaining plan.
+        // Count outside the cache lock so unrelated transfers can publish.
+        let remaining = if task.kind == TransferKind::Download
+            && !task.bitmap.ranges().is_empty()
+            && latest.as_ref().is_none_or(|s| {
+                s.bytes_done != task.bitmap.completed_bytes()
+                    || s.total_bytes != task.bitmap.total_size()
+            }) {
+            task.bitmap
+                .missing_aligned_chunk_count(part_size, align)
+                .ok()
+                .map(|n| n as u64)
+        } else {
+            None
+        };
         let mut cache = self.lock_tasks();
         let Some(entry) = cache.entries.get_mut(&task.id) else {
             return;
@@ -497,7 +529,7 @@ impl EngineEventBus {
         let has_sample = latest.is_some();
         let mut next = latest.unwrap_or_else(|| previous.clone());
         let changed = task.kind == TransferKind::Download
-            && entry.reconcile_download(task, &mut next, part_size);
+            && entry.reconcile_download(task, &mut next, part_size, remaining);
         if !has_sample && !changed && from == task.state {
             return;
         }
