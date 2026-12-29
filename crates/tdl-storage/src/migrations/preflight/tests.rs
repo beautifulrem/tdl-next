@@ -190,3 +190,84 @@ fn data_only_appends_keep_the_observed_wal_prefix_readable() -> Result<(), Stora
     assert_eq!(attempts, 1);
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+#[ignore = "invoked as a child process by preflight_preserves_posix_locks_held_by_active_rollback_connection"]
+fn posix_lock_probe_child() {
+    let path = std::env::var_os("TDLN_PREFLIGHT_LOCK_PROBE_DB")
+        .expect("TDLN_PREFLIGHT_LOCK_PROBE_DB must be set");
+    let conn = Connection::open(&path).expect("child open db");
+    conn.busy_timeout(std::time::Duration::ZERO)
+        .expect("child zero busy timeout");
+    let err = conn
+        .execute_batch("BEGIN IMMEDIATE; UPDATE sentinel SET value = 'external'; COMMIT;")
+        .expect_err("parent EXCLUSIVE lock must block external writer");
+    assert_eq!(
+        err.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy),
+        "expected SQLITE_BUSY while parent holds rollback lock, got: {err}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn preflight_preserves_posix_locks_held_by_active_rollback_connection() -> Result<(), StorageError>
+{
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("tdln.sqlite");
+    let db = Connection::open(&path)?;
+    db.execute_batch(
+        "PRAGMA journal_mode = DELETE;
+         CREATE TABLE sentinel(value TEXT);
+         INSERT INTO sentinel VALUES ('initial');",
+    )?;
+    db.pragma_update(None, "user_version", LATEST_SCHEMA_VERSION)?;
+
+    let assert_external_writer_blocked = |stage: &str| {
+        let exe = std::env::current_exe().expect("test binary path");
+        let output = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "migrations::preflight::tests::posix_lock_probe_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("TDLN_PREFLIGHT_LOCK_PROBE_DB", &path)
+            .output()
+            .expect("spawn lock probe child");
+        assert!(
+            output.status.success(),
+            "external writer was not blocked after {stage}:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+
+    // Case 1: active rollback-journal transaction before pages flush to -journal (exercises main_header).
+    db.execute_batch("BEGIN EXCLUSIVE; UPDATE sentinel SET value = 'from_tx';")?;
+    assert_eq!(read_header(&path)?.version, LATEST_SCHEMA_VERSION);
+    assert_external_writer_blocked("main_header");
+
+    // Case 2: flushed rollback journal on disk (exercises with_private_copy).
+    db.cache_flush()?;
+    assert!(
+        std::fs::metadata(sidecar_path(&path, "-journal"))?.len() > 0,
+        "expected non-empty rollback journal after cache_flush"
+    );
+    assert_eq!(read_header(&path)?.version, LATEST_SCHEMA_VERSION);
+    assert_external_writer_blocked("with_private_copy(Header)");
+
+    // Case 3: full private copy (exercises with_private_copy(Namespaces)).
+    let files = observe(&path)?;
+    let v: u32 = with_private_copy(&path, &files, CopyMode::Namespaces, |copy_db, _| {
+        Ok(copy_db.pragma_query_value(None, "user_version", |r| r.get(0))?)
+    })?;
+    assert_eq!(v, LATEST_SCHEMA_VERSION);
+    assert_external_writer_blocked("with_private_copy(Namespaces)");
+
+    db.execute_batch("COMMIT;")?;
+    let final_val: String = db.query_row("SELECT value FROM sentinel", [], |r| r.get(0))?;
+    assert_eq!(final_val, "from_tx");
+    Ok(())
+}
