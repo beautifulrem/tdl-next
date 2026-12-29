@@ -17,7 +17,8 @@ fn rejects_future_without_writes(path: &Path) {
     let report = inspect_data_dir_preflight(
         path.parent().expect("database directory"),
         &tdl_core::Namespace::default(),
-    );
+    )
+    .expect("preflight");
     assert_eq!(report.unsupported_schema_version, Some(future));
     assert!(
         files(path) == before,
@@ -94,7 +95,7 @@ fn hot_rollback_journal_preserves_future_data_and_recovers_supported_data()
             rejects_future_without_writes(&path);
         } else {
             let before = files(&path);
-            let report = inspect_data_dir_preflight(tmp.path(), &tdl_core::Namespace::default());
+            let report = inspect_data_dir_preflight(tmp.path(), &tdl_core::Namespace::default())?;
             assert!(
                 files(&path) == before,
                 "hot journal changed during inspection"
@@ -106,5 +107,27 @@ fn hot_rollback_journal_preserves_future_data_and_recovers_supported_data()
             verify_quick_check(&writer)?;
         }
     }
+    Ok(())
+}
+
+#[test]
+fn preflight_preserves_database_path_errors_before_inspecting_a_newer_vault()
+-> Result<(), StorageError> {
+    let tmp = tempfile::tempdir()?;
+    let db = tmp.path().join("tdln.sqlite");
+    let vault = tmp.path().join("vault.enc");
+    std::fs::write(&vault, b"TDLVLT01\x63")?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(tmp.path().join("missing"), &db)?;
+    #[cfg(not(unix))]
+    std::fs::create_dir(&db)?;
+    let err = inspect_data_dir_preflight(tmp.path(), &tdl_core::Namespace::default())
+        .expect_err("an uninspectable database is not an empty account store");
+    assert!(
+        matches!(err, StorageError::UnsafePath(ref message) if message.contains("tdln.sqlite"))
+    );
+    assert_eq!(std::fs::read(vault)?, b"TDLVLT01\x63");
+    assert!(!sidecar_path(&db, "-wal").exists());
+    assert!(!sidecar_path(&db, "-shm").exists());
     Ok(())
 }

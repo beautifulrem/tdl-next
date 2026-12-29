@@ -111,12 +111,14 @@ impl StoragePreflight {
 
 /// Inspects SQLite and the selected namespace's vault header without opening
 /// the original database in SQLite or creating sidecars in the data directory.
+/// Path inspection errors must take precedence over an unrelated vault.
 pub fn inspect_data_dir_preflight(
     data_dir: &Path,
     namespace: &tdl_core::Namespace,
-) -> StoragePreflight {
+) -> Result<StoragePreflight, StorageError> {
     let db_path = StorageOptions::in_data_dir(data_dir).db_path;
-    let db_exists = matches!(path_exists_non_symlink(&db_path), Ok(true));
+    let db_exists = path_exists_non_symlink(&db_path)?;
+    validate_db_paths(&db_path)?;
     let (db_strict_perms_ok, db_perm_error) = if db_exists {
         match verify_strict_db_files(&db_path) {
             Ok(()) => (true, None),
@@ -126,20 +128,18 @@ pub fn inspect_data_dir_preflight(
         (true, None)
     };
 
-    let header = (db_exists && validate_db_paths(&db_path).is_ok())
-        .then(|| preflight::read_header(&db_path).ok())
-        .flatten();
-    let can_resolve_backend = !db_exists || header.is_some();
+    let header = db_exists
+        .then(|| preflight::read_header(&db_path))
+        .transpose()?;
     let schema_version = header.as_ref().map_or(0, |h| h.version);
     let unsupported_schema_version =
         (schema_version > LATEST_SCHEMA_VERSION).then_some(schema_version);
     let journal_mode = header.map_or_else(|| "unknown".into(), |h| h.journal_mode);
     let unsupported_vault_kdf = inspect_unsupported_vault_kdf(data_dir).filter(|_| {
-        can_resolve_backend
-            && preflight::uses_vault(&db_path, data_dir, namespace, schema_version).unwrap_or(false)
+        preflight::uses_vault(&db_path, data_dir, namespace, schema_version).unwrap_or(false)
     });
 
-    StoragePreflight {
+    Ok(StoragePreflight {
         db_path,
         db_exists,
         db_strict_perms_ok,
@@ -148,7 +148,7 @@ pub fn inspect_data_dir_preflight(
         journal_mode,
         unsupported_schema_version,
         unsupported_vault_kdf,
-    }
+    })
 }
 
 /// Reads `PRAGMA user_version` and rejects databases created by a newer binary.
@@ -494,7 +494,7 @@ fn preflight_detects_future_schema_without_mutating_file() -> Result<(), Storage
     }
 
     let before_bytes = std::fs::read(&db_path)?;
-    let preflight = inspect_data_dir_preflight(tmp.path(), &tdl_core::Namespace::default());
+    let preflight = inspect_data_dir_preflight(tmp.path(), &tdl_core::Namespace::default())?;
     assert!(preflight.has_version_mismatch());
     assert_eq!(preflight.schema_version, future_version);
     assert_eq!(preflight.unsupported_schema_version, Some(future_version));
