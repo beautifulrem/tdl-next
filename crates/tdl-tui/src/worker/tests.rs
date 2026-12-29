@@ -299,11 +299,20 @@ async fn late_query_during_desktop_import_does_not_close_the_new_session() {
     let query = ctx.clone();
     // The import persists the session before reconnecting the worker.
     storage
-        .save_session_split_with_proxy(
+        .save_new_login(
             &secrets,
             &ctx.ns,
             &AppProfile::desktop(),
-            (Some(1001), None),
+            (
+                tdl_protocol::AuthOutcome {
+                    user_id: 1001,
+                    username: None,
+                    first_name: None,
+                    last_name: None,
+                    is_bot: false,
+                },
+                None,
+            ),
             &cluster.build_client_session().export_snapshot(),
             100,
         )

@@ -216,11 +216,11 @@ async fn stopped_engine_cannot_purge_a_saved_account() {
     let cluster = MockTelegramCluster::start().await;
     let store = engine.storage();
     store
-        .save_session_split_with_proxy(
+        .save_new_login(
             engine.secrets(),
             &ns,
             &tdl_core::AppProfile::builtin(),
-            (Some(1001), None),
+            (sessions::test_auth(1001), None),
             &cluster.build_client_session().export_snapshot(),
             100,
         )

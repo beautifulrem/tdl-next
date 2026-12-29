@@ -55,11 +55,20 @@ async fn dl_rejects_userinfo_and_port_in_telegram_url_with_exit_2() {
         false,
     );
     storage
-        .save_session_split_with_proxy(
+        .save_new_login(
             &secrets,
             &Namespace::default(),
             &AppProfile::builtin(),
-            (Some(1001), None),
+            (
+                tdl_protocol::AuthOutcome {
+                    user_id: 1001,
+                    username: None,
+                    first_name: None,
+                    last_name: None,
+                    is_bot: false,
+                },
+                None,
+            ),
             &session.export_snapshot(),
             1_700_000_000,
         )

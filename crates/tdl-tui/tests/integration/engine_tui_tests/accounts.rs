@@ -8,15 +8,40 @@ async fn save_account(
     user: i64,
     now_ms: i64,
 ) {
-    storage
-        .save_session_split_with_proxy(
-            secrets,
+    let tmp = tempfile::tempdir().expect("stage tempdir");
+    let stage_db = StorageHandle::open_in_dir(tmp.path())
+        .await
+        .expect("open stage storage");
+    let stage_secrets = SecretStore::open(
+        tmp.path(),
+        tdl_storage::SecretBackendMode::EncryptedFileOnly,
+    )
+    .expect("open stage secrets");
+    stage_db
+        .save_new_login(
+            &stage_secrets,
             ns,
             &tdl_core::AppProfile::builtin(),
-            (Some(user), None),
+            (
+                tdl_protocol::AuthOutcome {
+                    user_id: user,
+                    username: None,
+                    first_name: None,
+                    last_name: None,
+                    is_bot: false,
+                },
+                None,
+            ),
             &cluster.build_client_session().export_snapshot(),
             now_ms,
         )
+        .await
+        .expect("stage test account");
+    let bundle = tdl_storage::BackupManager::export_bundle(&stage_db, &stage_secrets)
+        .await
+        .expect("export staged account");
+    stage_db.shutdown().await.expect("shutdown stage storage");
+    tdl_storage::BackupManager::import_bundle(storage, secrets, &bundle, now_ms)
         .await
         .expect("persist test account");
 }

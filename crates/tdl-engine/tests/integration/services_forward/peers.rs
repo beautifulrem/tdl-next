@@ -235,9 +235,10 @@ async fn shutdown_persisted_resolved_peers_allow_fresh_engine_forward_from_expor
     let secrets =
         SecretStore::open(&data_dir, SecretBackendMode::EncryptedFileOnly).expect("open secrets");
     let (snapshot, _creds) = storage
-        .load_session_rehydrated(&secrets, &tdl_core::Namespace::default())
+        .load_session_with_revision(&secrets, &tdl_core::Namespace::default())
         .await
         .expect("load session")
+        .0
         .expect("session present");
     assert!(
         snapshot

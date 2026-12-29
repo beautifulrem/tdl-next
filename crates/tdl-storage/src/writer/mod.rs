@@ -84,7 +84,6 @@ pub(crate) struct AtomicMetrics {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SessionWrite {
-    Refresh,
     Login,
     Restore,
 }
@@ -105,7 +104,6 @@ impl SessionWrite {
 pub(crate) struct PreparedSession {
     pub(crate) record: NamespaceRecord,
     pub(crate) mode: SessionWrite,
-    pub(crate) prior_keys: crate::secrets::PriorAuthKeys,
     pub(crate) dc_endpoints: Vec<DcEndpointRecord>,
     pub(crate) peers: Vec<CachedPeerRecord>,
     pub(crate) updates_state: Option<SnapshotUpdatesState>,

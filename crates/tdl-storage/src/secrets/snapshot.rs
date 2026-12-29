@@ -8,7 +8,7 @@ use tdl_protocol::{
 };
 use zeroize::Zeroizing;
 
-use super::{AccountCredentials, AccountScope, PriorAuthKeys, SecretStore, run_secret_blocking};
+use super::{AccountCredentials, AccountScope, SecretStore, run_secret_blocking};
 use crate::error::StorageError;
 use crate::handle::StorageHandle;
 use crate::models::{CachedPeerRecord, DcEndpointRecord, NamespaceRecord, SessionRevision};
@@ -258,31 +258,6 @@ impl StorageHandle {
         SessionWrite::Login.check_occupied(ns, signed_in)
     }
 
-    /// Persists a [`SessionSnapshot`] alongside optional `user_id` and `proxy_password`.
-    /// Once started, the storage changes continue even if the caller stops waiting.
-    pub async fn save_session_split_with_proxy(
-        &self,
-        secrets: &SecretStore,
-        namespace: &Namespace,
-        app_profile: &AppProfile,
-        account_ctx: (Option<i64>, Option<Zeroizing<String>>),
-        snapshot: &SessionSnapshot,
-        now_ms: i64,
-    ) -> Result<(), StorageError> {
-        let (user_id, proxy_password) = account_ctx;
-        let (creds, meta) = split_session_snapshot(
-            namespace.clone(),
-            app_profile,
-            user_id,
-            proxy_password,
-            snapshot,
-        )?;
-
-        self.persist_session(secrets, namespace, creds, meta, None, now_ms)
-            .await
-            .map(drop)
-    }
-
     /// Writes the profile and credentials for a newly authorized session. A login
     /// cannot replace an account that was saved while authorization was pending.
     pub async fn save_new_login(
@@ -302,19 +277,6 @@ impl StorageHandle {
             proxy_password,
             snapshot,
         )?;
-        self.persist_session(secrets, namespace, creds, meta, Some(profile), now_ms)
-            .await
-    }
-
-    async fn persist_session(
-        &self,
-        secrets: &SecretStore,
-        namespace: &Namespace,
-        creds: AccountCredentials,
-        meta: SessionNonSecretMetadata,
-        login: Option<tdl_protocol::AuthOutcome>,
-        now_ms: i64,
-    ) -> Result<SessionRevision, StorageError> {
         let mut record = NamespaceRecord::new(
             namespace.clone(),
             &creds.app_kind,
@@ -323,16 +285,11 @@ impl StorageHandle {
             now_ms,
         );
         record.user_id = creds.user_id;
+        record.username = profile.username;
+        record.first_name = profile.first_name;
+        record.last_name = profile.last_name;
+        record.is_bot = profile.is_bot;
         record.secret_ref = Some(secrets.secret_ref_for(namespace));
-        let mode = if let Some(login) = login {
-            record.username = login.username;
-            record.first_name = login.first_name;
-            record.last_name = login.last_name;
-            record.is_bot = login.is_bot;
-            SessionWrite::Login
-        } else {
-            SessionWrite::Refresh
-        };
 
         let storage = self.clone();
         let secrets = secrets.clone();
@@ -340,16 +297,11 @@ impl StorageHandle {
         run_secret_blocking(move || {
             let sec = secrets.lock_exclusive()?;
             // The writer also checks the owner in the transaction.
-            if mode == SessionWrite::Login {
-                storage.check_login_locked(&sec.read, &record.namespace)?;
-            }
+            storage.check_login_locked(&sec.read, &record.namespace)?;
             let prev = sec.store_account_returning_previous(&creds)?;
             let session = PreparedSession {
                 record,
-                mode,
-                prior_keys: prev
-                    .as_ref()
-                    .map_or(PriorAuthKeys::Absent, |old| old.compare_keys(&creds)),
+                mode: SessionWrite::Login,
                 dc_endpoints: meta.dc_endpoints,
                 updates_state: Some(meta.updates_state),
                 peers: meta.peers,
@@ -360,15 +312,6 @@ impl StorageHandle {
                 })
         })
         .await
-    }
-
-    /// Loads and rehydrates a [`SessionSnapshot`] and [`AccountCredentials`] from SQLite + [`SecretStore`].
-    pub async fn load_session_rehydrated(
-        &self,
-        secrets: &SecretStore,
-        namespace: &Namespace,
-    ) -> Result<Option<(SessionSnapshot, AccountCredentials)>, StorageError> {
-        Ok(self.load_session_with_revision(secrets, namespace).await?.0)
     }
 
     /// Read the revision and session together while the shared credential lock is held.
@@ -477,8 +420,7 @@ impl StorageHandle {
         secrets: &SecretStore,
         revision: SessionRevision,
     ) -> Result<(), StorageError> {
-        self.purge_namespace(secrets, revision.namespace.clone(), Some(revision), false)
-            .await
+        self.purge_namespace(secrets, revision, false).await
     }
 
     /// Clears a stale profile only if its revision still matches and the secret
@@ -488,28 +430,16 @@ impl StorageHandle {
         secrets: &SecretStore,
         revision: SessionRevision,
     ) -> Result<(), StorageError> {
-        self.purge_namespace(secrets, revision.namespace.clone(), Some(revision), true)
-            .await
-    }
-
-    /// Purges a namespace's credentials from [`SecretStore`] and cascades its SQLite metadata.
-    /// Once started, the storage changes continue even if the caller stops waiting.
-    pub async fn purge_namespace_all(
-        &self,
-        secrets: &SecretStore,
-        namespace: &Namespace,
-    ) -> Result<(), StorageError> {
-        self.purge_namespace(secrets, namespace.clone(), None, false)
-            .await
+        self.purge_namespace(secrets, revision, true).await
     }
 
     async fn purge_namespace(
         &self,
         secrets: &SecretStore,
-        namespace: Namespace,
-        expected: Option<SessionRevision>,
+        expected: SessionRevision,
         require_empty: bool,
     ) -> Result<(), StorageError> {
+        let namespace = expected.namespace.clone();
         let storage = self.clone();
         let secrets = secrets.clone();
         let rt = tokio::runtime::Handle::current();
@@ -521,18 +451,16 @@ impl StorageHandle {
             let storage_inner = storage.clone();
             run_secret_blocking(move || {
                 let sec = secrets.lock_exclusive()?;
-                if let Some(expected) = expected {
-                    let actual = storage_inner.read_snapshot_blocking(|conn| {
-                        if let Some(record) = query_namespace(conn, namespace.as_str())? {
-                            secrets.check_store_reference(&record)?;
-                        }
-                        query_session_revision(conn, &namespace)
-                    })?;
-                    if expected != actual {
-                        return Err(tdl_core::CoreError::InvalidConfig(format!(
-                            "session for namespace '{namespace}' changed during logout; local state was preserved"
-                        )).into());
+                let actual = storage_inner.read_snapshot_blocking(|conn| {
+                    if let Some(record) = query_namespace(conn, namespace.as_str())? {
+                        secrets.check_store_reference(&record)?;
                     }
+                    query_session_revision(conn, &namespace)
+                })?;
+                if expected != actual {
+                    return Err(tdl_core::CoreError::InvalidConfig(format!(
+                        "session for namespace '{namespace}' changed during logout; local state was preserved"
+                    )).into());
                 }
                 // A keyring can become available again without a SQLite revision change.
                 if require_empty {
