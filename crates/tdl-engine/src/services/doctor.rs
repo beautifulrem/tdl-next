@@ -127,6 +127,7 @@ pub async fn doctor_preflight_diagnostics(
     .await
     .map_err(|e| EngineError::Io(format!("doctor preflight probe panicked: {e}")))?;
 
+    let preflight = preflight?;
     if !preflight.has_version_mismatch() {
         return Ok(None);
     }

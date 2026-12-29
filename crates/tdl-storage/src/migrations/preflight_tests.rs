@@ -17,7 +17,8 @@ fn rejects_future_without_writes(path: &Path) {
     let report = inspect_data_dir_preflight(
         path.parent().expect("database directory"),
         &tdl_core::Namespace::default(),
-    );
+    )
+    .expect("preflight");
     assert_eq!(report.unsupported_schema_version, Some(future));
     assert!(
         files(path) == before,
@@ -94,7 +95,7 @@ fn hot_rollback_journal_preserves_future_data_and_recovers_supported_data()
             rejects_future_without_writes(&path);
         } else {
             let before = files(&path);
-            let report = inspect_data_dir_preflight(tmp.path(), &tdl_core::Namespace::default());
+            let report = inspect_data_dir_preflight(tmp.path(), &tdl_core::Namespace::default())?;
             assert!(
                 files(&path) == before,
                 "hot journal changed during inspection"
@@ -110,138 +111,24 @@ fn hot_rollback_journal_preserves_future_data_and_recovers_supported_data()
 }
 
 #[test]
-fn preflight_retries_when_wal_sidecar_disappears_after_main_copy() -> Result<(), StorageError> {
+fn preflight_preserves_database_path_errors_before_inspecting_a_newer_vault()
+-> Result<(), StorageError> {
     let tmp = tempfile::tempdir()?;
-    let path = tmp.path().join("tdln.sqlite");
-    let future = LATEST_SCHEMA_VERSION + 1;
-
-    let db = Connection::open(&path)?;
-    db.pragma_update(None, "user_version", LATEST_SCHEMA_VERSION)?;
-    db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;")?;
-    db.pragma_update(None, "user_version", future)?;
+    let db = tmp.path().join("tdln.sqlite");
+    let vault = tmp.path().join("vault.enc");
+    std::fs::write(&vault, b"TDLVLT01\x63")?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(tmp.path().join("missing"), &db)?;
+    #[cfg(not(unix))]
+    std::fs::create_dir(&db)?;
+    let err = inspect_data_dir_preflight(tmp.path(), &tdl_core::Namespace::default())
+        .expect_err("an uninspectable database is not an empty account store");
     assert!(
-        sidecar_path(&path, "-wal").exists(),
-        "WAL sidecar must exist before simulated writer close"
+        matches!(err, StorageError::UnsafePath(ref message) if message.contains("tdln.sqlite"))
     );
-
-    let mut live_writer = Some(db);
-    let mut attempts = 0u32;
-    let version: u32 = preflight::with_private_copy_hook(
-        &path,
-        |conn| Ok(conn.pragma_query_value(None, "user_version", |r| r.get(0))?),
-        |attempt| {
-            attempts = attempt;
-            // Simulate a healthy writer checkpointing and removing -wal mid-snapshot.
-            if attempt == 1 {
-                live_writer.take();
-            }
-        },
-    )?;
-
-    assert_eq!(
-        attempts, 2,
-        "preflight must retry the full snapshot after -wal vanishes"
-    );
-    assert_eq!(
-        version, future,
-        "retried snapshot must observe the checkpointed future schema version"
-    );
-    assert!(
-        !sidecar_path(&path, "-wal").exists(),
-        "writer close should have removed -wal"
-    );
-    Ok(())
-}
-
-#[test]
-fn preflight_retries_when_wal_is_reset_and_rewritten_after_main_copy() -> Result<(), StorageError> {
-    let tmp = tempfile::tempdir()?;
-    let path = tmp.path().join("tdln.sqlite");
-    let future = LATEST_SCHEMA_VERSION + 1;
-
-    let db = Connection::open(&path)?;
-    db.pragma_update(None, "user_version", LATEST_SCHEMA_VERSION)?;
-    db.execute_batch(
-        "PRAGMA journal_mode = WAL;
-         PRAGMA wal_autocheckpoint = 0;
-         CREATE TABLE sentinel(value INTEGER);
-         INSERT INTO sentinel VALUES (1);",
-    )?;
-    // Move the schema version forward only in the WAL; the main file still holds
-    // LATEST_SCHEMA_VERSION until the checkpoint runs below.
-    db.pragma_update(None, "user_version", future)?;
-    assert!(
-        sidecar_path(&path, "-wal").metadata()?.len() > 0,
-        "WAL sidecar must be nonempty before simulated reset"
-    );
-
-    let mut attempts = 0u32;
-    let version: u32 = preflight::with_private_copy_hook(
-        &path,
-        |conn| Ok(conn.pragma_query_value(None, "user_version", |r| r.get(0))?),
-        |attempt| {
-            attempts = attempt;
-            // Simulate a concurrent writer running wal_checkpoint(TRUNCATE) and committing
-            // a new transaction after the old main file was copied, producing a new nonempty
-            // WAL with fresh header salts that does not contain page 1's user_version update.
-            if attempt == 1 {
-                db.execute_batch(
-                    "PRAGMA wal_checkpoint(TRUNCATE);
-                     INSERT INTO sentinel VALUES (2);",
-                )
-                .expect("checkpoint and rewrite WAL");
-                assert!(
-                    sidecar_path(&path, "-wal")
-                        .metadata()
-                        .expect("rewritten WAL metadata")
-                        .len()
-                        > 0,
-                    "rewritten WAL must be nonempty"
-                );
-            }
-        },
-    )?;
-
-    assert_eq!(
-        attempts, 2,
-        "preflight must retry the full snapshot after -wal header salts change"
-    );
-    assert_eq!(
-        version, future,
-        "retried snapshot must observe the checkpointed future schema version"
-    );
-    assert!(
-        sidecar_path(&path, "-wal").metadata()?.len() > 0,
-        "live WAL must remain nonempty"
-    );
-    Ok(())
-}
-
-#[cfg(unix)]
-#[test]
-fn preflight_preserves_symlink_db_error_and_does_not_treat_as_absent() -> Result<(), StorageError> {
-    use std::os::unix::fs::symlink;
-
-    let tmp = tempfile::tempdir()?;
-    let target = tmp.path().join("real.sqlite");
-    std::fs::write(&target, b"placeholder")?;
-    symlink(&target, tmp.path().join("tdln.sqlite"))?;
-    // Write a short unsupported-version vault header alongside the symlinked DB.
-    std::fs::write(tmp.path().join("vault.enc"), b"TDLNV001\x09")?;
-
-    let report = inspect_data_dir_preflight(tmp.path(), &tdl_core::Namespace::default());
-    assert!(!report.db_exists);
-    assert!(!report.db_strict_perms_ok);
-    assert!(
-        report
-            .db_perm_error
-            .as_deref()
-            .is_some_and(|msg| msg.contains("symlink")),
-        "expected symlink inspection error, got {:?}",
-        report.db_perm_error
-    );
-    assert_eq!(report.unsupported_vault_kdf, None);
-    assert!(!report.has_version_mismatch());
+    assert_eq!(std::fs::read(vault)?, b"TDLVLT01\x63");
+    assert!(!sidecar_path(&db, "-wal").exists());
+    assert!(!sidecar_path(&db, "-shm").exists());
     Ok(())
 }
 

@@ -1,61 +1,162 @@
-//! Read version metadata without opening SQLite on the user's files. Even
-//! SQLITE_OPEN_READ_ONLY can create WAL sidecars, and it cannot roll back a
-//! hot DELETE journal. The real writer checks the version again before setup.
+//! Read the committed version without letting SQLite change the user's
+//! files. Even a read-only connection can create or rebuild WAL sidecars.
 use std::fs::File;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
-use std::time::Duration;
+use std::time::SystemTime;
 
 use rusqlite::{Connection, OpenFlags};
 use tdl_core::Namespace;
 
 use super::{LATEST_SCHEMA_VERSION, StorageError};
-use crate::fs_sec::{
-    open_regular_file_nofollow, open_regular_file_nofollow_if_present, sidecar_path,
-    symlink_metadata_stable,
-};
+use crate::fs_sec::{open_regular_file_nofollow, sidecar_path, symlink_metadata_stable};
 use crate::queries::query_all_namespaces;
 use crate::secrets::{SecretBackendKind, SecretStore};
-
-const MAX_COPY_ATTEMPTS: u32 = 8;
-const WAL_HEADER_LEN: usize = 32;
 
 pub(super) struct Header {
     pub version: u32,
     pub journal_mode: String,
 }
 
-fn has_data(path: &Path) -> Result<bool, StorageError> {
-    match symlink_metadata_stable(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
+const SUFFIXES: [&str; 3] = ["", "-wal", "-journal"];
+const WAL_HEADER: u64 = 32;
+
+#[derive(PartialEq, Eq)]
+struct Stamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    identity: (u64, u64),
+}
+
+impl Stamp {
+    fn get(path: &Path) -> Result<Option<Self>, StorageError> {
+        let meta = match symlink_metadata_stable(path) {
+            Ok(meta) if meta.is_file() => meta,
+            Ok(_) => {
                 return Err(StorageError::UnsafePath(format!(
-                    "refusing symlink at '{}'",
+                    "expected a regular file at '{}'",
                     path.display()
                 )));
             }
-            Ok(meta.len() > 0)
-        }
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(StorageError::Io(format!(
-            "failed to inspect '{}': {e}",
-            path.display()
-        ))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        Ok(Some(Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            identity: {
+                use std::os::unix::fs::MetadataExt as _;
+                (meta.dev(), meta.ino())
+            },
+        }))
     }
 }
 
-/// Fast path for checkpointed databases. SQLite's database file format
-/// stores the read/write versions at 18/19 and user_version at 60..64.
-/// https://sqlite.org/fileformat2.html#the_database_header
-pub(super) fn read_header(path: &Path) -> Result<Header, StorageError> {
-    if has_data(&sidecar_path(path, "-wal"))? || has_data(&sidecar_path(path, "-journal"))? {
-        return with_private_copy(path, |db| {
-            Ok(Header {
-                version: db.pragma_query_value(None, "user_version", |r| r.get(0))?,
-                journal_mode: db.pragma_query_value(None, "journal_mode", |r| r.get(0))?,
-            })
-        });
+type Files = [Option<Stamp>; 3];
+
+fn observe(path: &Path) -> Result<Files, StorageError> {
+    let [db, wal, journal] = SUFFIXES.map(|suffix| Stamp::get(&sidecar_path(path, suffix)));
+    Ok([db?, wal?, journal?])
+}
+
+/// A checkpoint can restart the WAL in place with the same length and
+/// modification time. SQLite changes the two header salts on every restart.
+/// https://sqlite.org/fileformat2.html#walreset
+fn wal_generation(path: &Path, files: &Files) -> Result<Option<[u8; 8]>, StorageError> {
+    let [_, wal, _] = files;
+    if wal.as_ref().is_none_or(|f| f.len <= WAL_HEADER) {
+        return Ok(None);
     }
+    let (mut file, _) = open_regular_file_nofollow(&sidecar_path(path, "-wal"))?;
+    file.seek(SeekFrom::Start(16))?;
+    let mut salts = [0; 8];
+    file.read_exact(&mut salts)?;
+    Ok(Some(salts))
+}
+
+/// Both the scan and the private copy stop at the observed WAL length.
+/// Appending frames to that generation leaves its committed prefix intact.
+/// The caller checks the generation separately, even for identical stamps.
+fn same_inputs_or_wal_append(before: &Files, after: &Files) -> bool {
+    let [db, wal, journal] = before;
+    let [new_db, new_wal, new_journal] = after;
+    if db != new_db || journal != new_journal {
+        return false;
+    }
+    if wal == new_wal {
+        return true;
+    }
+    let (Some(old), Some(new)) = (wal, new_wal) else {
+        return false;
+    };
+    #[cfg(unix)]
+    if old.identity != new.identity {
+        return false;
+    }
+    old.len > WAL_HEADER && new.len > old.len
+}
+
+/// A checkpoint can replace or unlink a sidecar after we start reading the
+/// main file. Discard even a successful inspection if its inputs changed.
+fn stable_snapshot<T>(
+    path: &Path,
+    mut inspect: impl FnMut(&Files) -> Result<T, StorageError>,
+) -> Result<T, StorageError> {
+    for _ in 0..4 {
+        let before = observe(path)?;
+        // Compare generations around the whole inspection, including the
+        // main-file read. A mismatched pair can look valid or corrupt. Check
+        // metadata before propagating any error from a disappearing WAL.
+        let checked = wal_generation(path, &before).and_then(|generation| {
+            let result = inspect(&before);
+            let same = generation == wal_generation(path, &before)?;
+            Ok(same.then_some(result))
+        });
+        if same_inputs_or_wal_append(&before, &observe(path)?)
+            && let Some(result) = checked?
+        {
+            return result;
+        }
+    }
+    Err(StorageError::Io(
+        "database changed repeatedly during preflight; retry the operation".into(),
+    ))
+}
+
+pub(super) fn read_header(path: &Path) -> Result<Header, StorageError> {
+    stable_snapshot(path, |files| {
+        let [_, wal, journal] = files;
+        if journal.as_ref().is_none_or(|f| f.len == 0) {
+            let main = main_header(path);
+            let Some(wal) = wal.as_ref().filter(|f| f.len > 0) else {
+                return main;
+            };
+            if let Ok(header) = &main
+                && header.journal_mode == "wal"
+                && !wal_may_change_header(path, wal.len, header.version)?
+            {
+                return main;
+            }
+        }
+        // Only user_version reads the metadata without loading the schema.
+        // PRAGMA journal_mode can traverse pages intentionally omitted from
+        // the sparse file. Read the mode directly after recovery instead.
+        with_private_copy(path, files, CopyMode::Header, |db, copy| {
+            let version = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+            drop(db);
+            let journal_mode = main_header(copy)?.journal_mode;
+            Ok(Header {
+                version,
+                journal_mode,
+            })
+        })
+    })
+}
+
+/// https://sqlite.org/fileformat2.html#the_database_header
+fn main_header(path: &Path) -> Result<Header, StorageError> {
     let (mut file, meta) = open_regular_file_nofollow(path)?;
     if meta.len() == 0 {
         return Ok(Header {
@@ -63,12 +164,12 @@ pub(super) fn read_header(path: &Path) -> Result<Header, StorageError> {
             journal_mode: "delete".into(),
         });
     }
-    let mut header = [0u8; 64];
     if meta.len() < 100 {
         return Err(StorageError::DatabaseCorrupted(
             "file is not a database (truncated SQLite header)".into(),
         ));
     }
+    let mut header = [0u8; 64];
     file.read_exact(&mut header)?;
     if !header.starts_with(b"SQLite format 3\0") {
         return Err(StorageError::DatabaseCorrupted(
@@ -86,68 +187,62 @@ pub(super) fn read_header(path: &Path) -> Result<Header, StorageError> {
     })
 }
 
-enum CopyAttempt<T> {
-    Done(T),
-    Retry(&'static str),
-}
-
-/// A committed version may exist only in WAL, or a hot journal can undo
-/// an uncommitted version. Let SQLite do the replay in a private directory.
-/// The SHM index is disposable and must be rebuilt from the copied WAL.
-fn with_private_copy<T>(
-    path: &Path,
-    inspect: impl FnMut(&Connection) -> Result<T, StorageError>,
-) -> Result<T, StorageError> {
-    with_private_copy_hook(path, inspect, |_| {})
-}
-
-pub(super) fn with_private_copy_hook<T>(
-    path: &Path,
-    mut inspect: impl FnMut(&Connection) -> Result<T, StorageError>,
-    mut after_main_copy: impl FnMut(u32),
-) -> Result<T, StorageError> {
-    for attempt in 1..=MAX_COPY_ATTEMPTS {
-        match try_private_copy(path, &mut inspect, || after_main_copy(attempt))? {
-            CopyAttempt::Done(value) => return Ok(value),
-            CopyAttempt::Retry(reason) if attempt < MAX_COPY_ATTEMPTS => {
-                std::thread::sleep(Duration::from_millis(10 * u64::from(attempt)));
-                let _ = reason;
+/// A WAL with no alternate version of page one needs no temporary space.
+/// Examine every complete candidate, including uncommitted and stale frames.
+/// Any disagreement or unfamiliar format defers to SQLite for actual replay.
+/// https://sqlite.org/fileformat2.html#walformat
+fn wal_may_change_header(path: &Path, len: u64, version: u32) -> Result<bool, StorageError> {
+    const FRAME_HEADER: u64 = 24;
+    if len <= WAL_HEADER {
+        return Ok(false);
+    }
+    let (mut file, _) = open_regular_file_nofollow(&sidecar_path(path, "-wal"))?;
+    let mut fixed = [0u8; 12];
+    file.read_exact(&mut fixed)?;
+    let word = |i: usize| u32::from_be_bytes([fixed[i], fixed[i + 1], fixed[i + 2], fixed[i + 3]]);
+    let page_size = word(8) as u64;
+    if !matches!(word(0), 0x377f0682 | 0x377f0683)
+        || word(4) != 3_007_000
+        || !(512..=65_536).contains(&page_size)
+        || !page_size.is_power_of_two()
+    {
+        return Ok(true);
+    }
+    let frame_size = FRAME_HEADER + page_size;
+    for frame in 0..(len - WAL_HEADER) / frame_size {
+        let pos = WAL_HEADER + frame * frame_size;
+        file.seek(SeekFrom::Start(pos))?;
+        let mut number = [0; 4];
+        file.read_exact(&mut number)?;
+        if u32::from_be_bytes(number) == 1 {
+            file.seek(SeekFrom::Start(pos + FRAME_HEADER))?;
+            let mut header = [0u8; 64];
+            file.read_exact(&mut header)?;
+            if !header.starts_with(b"SQLite format 3\0")
+                || header[18..20] != [2, 2]
+                || header[60..64] != version.to_be_bytes()
+            {
+                return Ok(true);
             }
-            CopyAttempt::Retry(reason) => return Err(StorageError::Io(reason.into())),
         }
     }
-    Err(StorageError::Io("database changed during preflight".into()))
+    Ok(false)
 }
 
-fn read_wal_header(path: &Path) -> Result<CopyAttempt<Option<Vec<u8>>>, StorageError> {
-    let Some((mut file, meta)) = open_regular_file_nofollow_if_present(path)? else {
-        return Ok(CopyAttempt::Done(None));
-    };
-    if meta.len() == 0 {
-        return Ok(CopyAttempt::Done(None));
-    }
-    let head_len = usize::try_from(meta.len().min(WAL_HEADER_LEN as u64)).unwrap_or(WAL_HEADER_LEN);
-    let mut header = vec![0u8; head_len];
-    match file.read_exact(&mut header) {
-        Ok(()) => Ok(CopyAttempt::Done(Some(header))),
-        Err(err) if err.kind() == ErrorKind::UnexpectedEof => Ok(CopyAttempt::Retry(
-            "database sidecar changed during preflight",
-        )),
-        Err(err) => Err(err.into()),
-    }
+enum CopyMode {
+    Header,
+    Namespaces,
 }
 
-fn try_private_copy<T>(
+/// Keep the logical database length for SQLite's page-count checks. Header
+/// inspection copies at most one maximum-size page from the main file. Only
+/// resolving a namespace binding for an incompatible vault needs all tables.
+fn with_private_copy<T>(
     path: &Path,
-    inspect: &mut impl FnMut(&Connection) -> Result<T, StorageError>,
-    after_main_copy: impl FnOnce(),
-) -> Result<CopyAttempt<T>, StorageError> {
-    let wal_header_before = match read_wal_header(&sidecar_path(path, "-wal"))? {
-        CopyAttempt::Done(header) => header,
-        CopyAttempt::Retry(reason) => return Ok(CopyAttempt::Retry(reason)),
-    };
-    let had_journal = has_data(&sidecar_path(path, "-journal"))?;
-
+    files: &Files,
+    mode: CopyMode,
+    inspect: impl FnOnce(Connection, &Path) -> Result<T, StorageError>,
+) -> Result<T, StorageError> {
     let mut builder = tempfile::Builder::new();
     #[cfg(unix)]
     {
@@ -156,88 +251,34 @@ fn try_private_copy<T>(
     }
     let dir = builder.prefix("tdln-preflight-").tempdir()?;
     let copy = dir.path().join("tdln.sqlite");
-
-    let (file, meta) = open_regular_file_nofollow(path)?;
-    let mut dest = File::create_new(&copy)?;
-    // A live database can keep growing. Only copy the bytes observed on open.
-    let n = std::io::copy(&mut file.take(meta.len()), &mut dest)?;
-    if n != meta.len() {
-        return Ok(CopyAttempt::Retry("database changed during preflight"));
-    }
-
-    after_main_copy();
-
-    for (suffix, expected_present, expected_header) in [
-        (
-            "-wal",
-            wal_header_before.is_some(),
-            wal_header_before.as_deref(),
-        ),
-        ("-journal", had_journal, None),
-    ] {
-        let src = sidecar_path(path, suffix);
-        let Some((file, meta)) = open_regular_file_nofollow_if_present(&src)? else {
-            if expected_present {
-                return Ok(CopyAttempt::Retry(
-                    "database sidecar disappeared during preflight",
-                ));
-            }
-            continue;
-        };
-        if meta.len() == 0 {
-            if expected_present {
-                return Ok(CopyAttempt::Retry(
-                    "database sidecar changed during preflight",
-                ));
-            }
+    for (suffix, stamp) in SUFFIXES.into_iter().zip(files) {
+        let len = stamp.as_ref().map_or(0, |s| s.len);
+        if !suffix.is_empty() && len == 0 {
             continue;
         }
-        if !expected_present {
-            return Ok(CopyAttempt::Retry(
-                "database sidecar appeared during preflight",
-            ));
-        }
+        let (file, _) = open_regular_file_nofollow(&sidecar_path(path, suffix))?;
         let mut dest = File::create_new(sidecar_path(&copy, suffix))?;
-        let mut limited = file.take(meta.len());
-        let mut copied = 0u64;
-        if let Some(expected_header) = expected_header {
-            let head_len =
-                usize::try_from(meta.len().min(WAL_HEADER_LEN as u64)).unwrap_or(WAL_HEADER_LEN);
-            let mut actual_header = vec![0u8; head_len];
-            if let Err(err) = limited.read_exact(&mut actual_header) {
-                if err.kind() == ErrorKind::UnexpectedEof {
-                    return Ok(CopyAttempt::Retry(
-                        "database sidecar changed during preflight",
-                    ));
-                }
-                return Err(err.into());
-            }
-            if actual_header != expected_header {
-                return Ok(CopyAttempt::Retry(
-                    "database WAL was reset during preflight",
-                ));
-            }
-            dest.write_all(&actual_header)?;
-            copied = head_len as u64;
+        let bytes = if suffix.is_empty() && matches!(mode, CopyMode::Header) {
+            len.min(65_536)
+        } else {
+            len
+        };
+        if std::io::copy(&mut file.take(bytes), &mut dest)? != bytes {
+            return Err(StorageError::Io("database changed during preflight".into()));
         }
-        let rest = std::io::copy(&mut limited, &mut dest)?;
-        if copied + rest != meta.len() {
-            return Ok(CopyAttempt::Retry(
-                "database sidecar changed during preflight",
-            ));
+        if bytes < len {
+            dest.set_len(len)?;
         }
     }
-
     let db = Connection::open_with_flags(
         &copy,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    Ok(CopyAttempt::Done(inspect(&db)?))
+    inspect(db, &copy)
 }
 
-/// Look up the same saved binding as Inspect bootstrap. If the schema is
-/// incompatible or the backend cannot be resolved, let that error take
-/// precedence over an unrelated vault left in the data directory.
+/// Match the selected namespace's Inspect binding. An unavailable binding
+/// takes precedence over an unrelated vault left in the data directory.
 pub(super) fn uses_vault(
     path: &Path,
     data_dir: &Path,
@@ -250,8 +291,15 @@ pub(super) fn uses_vault(
     let records = if version == 0 {
         Vec::new()
     } else {
-        with_private_copy(path, query_all_namespaces)?
+        stable_snapshot(path, |files| {
+            with_private_copy(path, files, CopyMode::Namespaces, |db, _| {
+                query_all_namespaces(&db)
+            })
+        })?
     };
     Ok(SecretStore::inspect_backend(data_dir, namespace, &records)?
         == SecretBackendKind::EncryptedFile)
 }
+
+#[cfg(test)]
+mod tests;
