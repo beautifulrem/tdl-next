@@ -666,7 +666,7 @@ fn owner_reconciles_a_committed_reset_and_resume_missed_by_canceled_workers() {
         // A normally interrupted runner still has a final sample. Cleanup
         // after dropping the future has only the committed SQLite row.
         let latest = (!dropped).then(|| sample_progress(id, 0));
-        bus.reconcile_interrupted(&task, latest);
+        bus.reconcile_interrupted(&task, latest, 4096);
         bus.emit_committed_transition(id, Running, Paused, None, 310, None);
         assert!(matches!(
             rx.try_recv(),
@@ -717,7 +717,7 @@ fn interrupted_stream_keeps_its_uncheckpointed_offset_only_for_the_same_payload(
         let mut refreshed = media(123, size);
         refreshed.location = original.location.with_file_reference(vec![2]);
         task.media = Some(refreshed);
-        bus.reconcile_interrupted(&task, None);
+        bus.reconcile_interrupted(&task, None, 4096);
         // A size update can commit just before its event is lost.
         stream.total_bytes = size.unwrap_or_default();
         assert_eq!(bus.task_snapshots(), vec![stream]);
@@ -725,9 +725,71 @@ fn interrupted_stream_keeps_its_uncheckpointed_offset_only_for_the_same_payload(
         // The replacement committed, but its worker was dropped before the
         // reset event. The same advertised length must not keep stale bytes.
         task.media = Some(media(456, size));
-        bus.reconcile_interrupted(&task, None);
+        bus.reconcile_interrupted(&task, None, 4096);
         let row = &bus.task_snapshots()[0];
         assert_eq!((row.bytes_done, row.chunks_done), (0, 0));
         assert_eq!(row.total_bytes, size.unwrap_or_default());
     }
+}
+
+#[test]
+fn interrupted_zero_byte_reset_recomputes_total_chunks_for_resumed_and_fresh_tasks() {
+    for dropped in [false, true] {
+        // Same-length and shorter replacements, a fresh plan, and an
+        // unaligned final chunk just past the 1 MiB boundary.
+        for (initial_bytes, old_chunks, total, planned) in [
+            (8_192, 2, 16_384, 4),
+            (8_192, 2, 12_288, 3),
+            (0, 4, 16_384, 4),
+            (8_192, 2, 1_048_577, 257),
+            (
+                0,
+                1,
+                4096 * tdl_protocol::MAX_PLANNED_CHUNKS as u64,
+                tdl_protocol::MAX_PLANNED_CHUNKS as u64,
+            ),
+            (0, 1, 4096 * tdl_protocol::MAX_PLANNED_CHUNKS as u64 + 1, 0),
+        ] {
+            let bus = EngineEventBus::new(16, Duration::ZERO);
+            let mut task =
+                TransferTask::new(Namespace::default(), TransferKind::Download, total, 300);
+            task.state = TransferState::Running;
+            let mut sample = sample_progress(task.id, initial_bytes);
+            sample.total_bytes = 16_384;
+            sample.chunks_done = 0;
+            sample.total_chunks = old_chunks;
+            bus.emit_progress(sample.clone(), true);
+            let mut rx = bus.subscribe();
+
+            // An ordinary worker sample includes the committed byte count
+            // but can still carry the old plan. Dropping it leaves no sample.
+            sample.bytes_done = 0;
+            bus.reconcile_interrupted(&task, (!dropped).then_some(sample), 4096);
+            let row = &bus.task_snapshots()[0];
+            assert_eq!(
+                (row.bytes_done, row.chunks_done, row.total_chunks),
+                (0, 0, planned)
+            );
+            assert_eq!(
+                (row.total_bytes, row.bytes_per_sec, row.eta_seconds),
+                (total, 0, None)
+            );
+            assert!(matches!(rx.try_recv(), Ok(EngineEvent::TransferProgress(p)) if &p == row));
+        }
+    }
+}
+
+#[test]
+fn interrupted_download_preserves_nonempty_attempt_counters() {
+    let bus = EngineEventBus::new(16, Duration::ZERO);
+    let mut task = TransferTask::new(Namespace::default(), TransferKind::Download, 16_384, 300);
+    task.state = TransferState::Running;
+    task.bitmap.mark_range_done(0, 8_192);
+    let mut sample = sample_progress(task.id, 8_192);
+    sample.total_bytes = 16_384;
+    sample.chunks_done = 1;
+    sample.total_chunks = 2;
+    bus.emit_progress(sample.clone(), true);
+    bus.reconcile_interrupted(&task, Some(sample.clone()), 4096);
+    assert_eq!(bus.task_snapshots(), vec![sample]);
 }

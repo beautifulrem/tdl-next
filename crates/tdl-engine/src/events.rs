@@ -100,7 +100,12 @@ struct CachedTask {
 impl CachedTask {
     /// Recover a committed payload change whose event was lost. Streams have
     /// no durable bitmap until EOF, even after a refresh reveals the size.
-    fn reconcile_download(&mut self, task: &TransferTask, next: &mut TaskProgressSnapshot) -> bool {
+    fn reconcile_download(
+        &mut self,
+        task: &TransferTask,
+        next: &mut TaskProgressSnapshot,
+        part_size: i32,
+    ) -> bool {
         let mut total = task.bitmap.total_size();
         if total == 0
             && let Some(media) = &task.media
@@ -124,16 +129,35 @@ impl CachedTask {
         // Equal lengths alone cannot establish that the payload is unchanged.
         self.stream = None;
         let done = task.bitmap.completed_bytes();
+        // An interrupted replacement can leave the old attempt's partial
+        // chunk count behind. An empty bitmap has just one contiguous gap.
+        // AppConfig validates that part_size divides 1 MiB, so even at a
+        // boundary the count is exact without materializing a second plan.
+        // A stream with a learned length still has a zero-size bitmap.
+        let total_chunks = if done == 0 && part_size > 0 {
+            let count = task.bitmap.total_size().div_ceil(part_size as u64);
+            if count <= tdl_protocol::MAX_PLANNED_CHUNKS as u64 {
+                count
+            } else {
+                0
+            }
+        } else {
+            0
+        };
         if next.total_bytes == total
             && next.bytes_done == done
-            && (done > 0 || next.chunks_done == 0)
+            && (done > 0
+                || (next.chunks_done == 0
+                    && next.total_chunks == total_chunks
+                    && next.bytes_per_sec == 0
+                    && next.eta_seconds.is_none()))
         {
             return false;
         }
         next.total_bytes = total;
         next.bytes_done = done;
         next.chunks_done = 0;
-        next.total_chunks = 0;
+        next.total_chunks = total_chunks;
         next.bytes_per_sec = 0;
         next.eta_seconds = None;
         true
@@ -458,6 +482,7 @@ impl EngineEventBus {
         &self,
         task: &TransferTask,
         latest: Option<TaskProgressSnapshot>,
+        part_size: i32,
     ) {
         let mut cache = self.lock_tasks();
         let Some(entry) = cache.entries.get_mut(&task.id) else {
@@ -471,8 +496,8 @@ impl EngineEventBus {
         let previous_at_ms = previous.updated_at_ms;
         let has_sample = latest.is_some();
         let mut next = latest.unwrap_or_else(|| previous.clone());
-        let changed =
-            task.kind == TransferKind::Download && entry.reconcile_download(task, &mut next);
+        let changed = task.kind == TransferKind::Download
+            && entry.reconcile_download(task, &mut next, part_size);
         if !has_sample && !changed && from == task.state {
             return;
         }

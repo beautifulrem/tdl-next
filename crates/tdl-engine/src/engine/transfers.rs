@@ -601,7 +601,8 @@ impl EngineHandle {
                     return Ok(phase);
                 }
                 if phase == ClaimPhase::Active {
-                    self.bus().reconcile_interrupted(&task, None);
+                    self.bus()
+                        .reconcile_interrupted(&task, None, self.config().app.part_size);
                 }
                 task.state
             }
