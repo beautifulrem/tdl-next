@@ -376,20 +376,26 @@ impl TransferKernel {
 
             Err(err) => {
                 self.flush_interrupted_progress(task.id).await;
-                // The storage overlay also includes chunks from a worker cut off mid-commit.
-                task.bitmap = match self.storage.get_resume_bitmap(task.id).await {
-                    Ok(Some(bitmap)) => bitmap,
-                    Ok(None) => shared.bitmap.lock().await.clone(),
-                    Err(error) => {
-                        tracing::warn!(task_id = %task.id, %error, "using in-memory download progress");
-                        shared.bitmap.lock().await.clone()
+                // The row includes the bitmap overlay and any transition that
+                // committed before a worker was aborted. Shared state can lag both.
+                match self.storage.get_task(task.id).await {
+                    Ok(Some(stored)) => *task = stored,
+                    result => {
+                        if let Err(error) = result {
+                            tracing::warn!(task_id = %task.id, %error, "using in-memory download progress");
+                        }
+                        task.bitmap = shared.bitmap.lock().await.clone();
+                        task.state = *shared.task_state.lock().await;
                     }
-                };
-                task.state = *shared.task_state.lock().await;
-                // Publish the final committed bitmap before the failure transition so no
-                // stale throttled counts can outlive the error.
-                self.emit_progress_snapshot(&shared, task.bitmap.completed_bytes(), true)
-                    .await;
+                }
+                let dc_id = shared.endpoint.effective_dc().await;
+                let snapshot = self.download_progress(
+                    &shared,
+                    task.bitmap.completed_bytes(),
+                    dc_id,
+                    task.state,
+                );
+                self.pool.bus().reconcile_interrupted(task, Some(snapshot));
                 return Err(err);
             }
 

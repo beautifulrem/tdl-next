@@ -774,3 +774,32 @@ fn late_progress_after_paused_or_failed_does_not_revive_task() {
         assert_eq!(app.transfers.live_snapshots[&id].updated_at_ms, 1000);
     }
 }
+
+#[test]
+fn resync_after_a_missed_resume_accepts_following_progress() {
+    for idle in [TransferState::Paused, TransferState::Failed] {
+        let mut app = mono_app();
+        let mut task = TransferTask::new(Namespace::default(), TransferKind::Download, 4096, 1000);
+        let id = task.id;
+        task.state = idle;
+        app.transfers
+            .apply_tasks_loaded_at(vec![task], Instant::now());
+
+        let mut resumed = paused_progress(id, 1100);
+        resumed.state = TransferState::Running;
+        app.apply_worker_update(snapshot(resumed.clone()));
+        assert_eq!(
+            app.transfers.live_snapshots[&id].state,
+            TransferState::Running
+        );
+        resumed.updated_at_ms = 1200;
+        resumed.bytes_done = 2048;
+        app.apply_engine_event(EngineEvent::TransferProgress(resumed));
+        assert_eq!(app.transfers.live_snapshots[&id].bytes_done, 2048);
+        assert_eq!(
+            app.transfers.persisted_tasks[&id].state,
+            TransferState::Running
+        );
+        assert_eq!(app.transfers.persisted_tasks[&id].updated_at_ms, 1200);
+    }
+}

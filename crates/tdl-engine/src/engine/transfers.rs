@@ -600,6 +600,9 @@ impl EngineHandle {
                 if !task.state.is_active() {
                     return Ok(phase);
                 }
+                if phase == ClaimPhase::Active {
+                    self.bus().reconcile_interrupted(&task, None);
+                }
                 task.state
             }
             _ => return Ok(phase),

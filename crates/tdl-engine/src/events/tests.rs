@@ -644,3 +644,59 @@ fn event_bus_drops_late_progress_after_paused_or_failed() {
         assert_eq!(bus.task_snapshots()[0], settled);
     }
 }
+
+#[test]
+fn owner_reconciles_a_committed_reset_and_resume_missed_by_canceled_workers() {
+    use TransferState::{Paused, Running, WaitingRateLimit};
+
+    for dropped in [false, true] {
+        let bus = EngineEventBus::new(16, Duration::from_secs(60));
+        let mut task = TransferTask::new(Namespace::default(), TransferKind::Download, 1000, 300);
+        task.state = Running;
+        let id = task.id;
+        bus.emit_progress(sample_progress(id, 800), true);
+        bus.emit_committed_transition(id, Running, WaitingRateLimit, None, 900, None);
+        let mut rx = bus.subscribe();
+        let worker = crate::CancelToken::new();
+        worker.cancel();
+        bus.emit_committed_transition(id, WaitingRateLimit, Running, None, 300, Some(&worker));
+        bus.emit_payload_reset(sample_progress(id, 0), Some(&worker));
+        assert!(rx.try_recv().is_err());
+
+        // A normally interrupted runner still has a final sample. Cleanup
+        // after dropping the future has only the committed SQLite row.
+        let latest = (!dropped).then(|| sample_progress(id, 0));
+        bus.reconcile_interrupted(&task, latest);
+        bus.emit_committed_transition(id, Running, Paused, None, 310, None);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(EngineEvent::TaskStateChanged {
+                from: Some(WaitingRateLimit),
+                to: Running,
+                at_ms: 900,
+                ..
+            })
+        ));
+        assert!(matches!(rx.try_recv(), Ok(EngineEvent::TransferProgress(p))
+            if p.bytes_done == 0 && p.chunks_done == 0 && p.state == Running && p.updated_at_ms == 900));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(EngineEvent::TaskStateChanged { to: Paused, .. })
+        ));
+        assert!(rx.try_recv().is_err());
+        let row = &bus.task_snapshots()[0];
+        assert_eq!((row.state, row.bytes_done, row.chunks_done), (Paused, 0, 0));
+    }
+}
+
+#[test]
+fn interrupted_stream_keeps_its_uncheckpointed_offset() {
+    let bus = EngineEventBus::new(16, Duration::ZERO);
+    let mut task = TransferTask::new(Namespace::default(), TransferKind::Download, 0, 300);
+    task.state = TransferState::Running;
+    let mut stream = sample_progress(task.id, 500);
+    stream.total_bytes = 0;
+    bus.emit_progress(stream.clone(), true);
+    bus.reconcile_interrupted(&task, None);
+    assert_eq!(bus.task_snapshots(), vec![stream]);
+}

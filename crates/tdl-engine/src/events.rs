@@ -395,6 +395,64 @@ impl EngineEventBus {
         });
     }
 
+    /// Only the owner may call this, after stopping the workers and before
+    /// releasing the task guard. A worker can lose its publication (or its
+    /// entire future) after SQLite commits a new payload or rate-limit state.
+    pub(crate) fn reconcile_interrupted(
+        &self,
+        task: &TransferTask,
+        latest: Option<TaskProgressSnapshot>,
+    ) {
+        let mut cache = self.lock_tasks();
+        let Some(entry) = cache.entries.get_mut(&task.id) else {
+            return;
+        };
+        let previous = &entry.snapshot;
+        if !previous.state.is_active() || !task.state.is_active() {
+            return;
+        }
+        let from = previous.state;
+        let has_sample = latest.is_some();
+        let mut next = latest.unwrap_or_else(|| previous.clone());
+        let total = task.bitmap.total_size();
+        let done = task.bitmap.completed_bytes();
+        // A stream has no durable bitmap until EOF. Preserve its live offset
+        // unless this was a switch from a known-size payload.
+        let changed = task.kind == TransferKind::Download
+            && (total > 0 || next.total_bytes > 0)
+            && (next.total_bytes != total
+                || next.bytes_done != done
+                || (done == 0 && next.chunks_done > 0));
+        if changed {
+            next.total_bytes = total;
+            next.bytes_done = done;
+            next.chunks_done = 0;
+            next.total_chunks = 0;
+            next.bytes_per_sec = 0;
+            next.eta_seconds = None;
+        }
+        if !has_sample && !changed && from == task.state {
+            return;
+        }
+        let at_ms = next
+            .updated_at_ms
+            .max(task.updated_at_ms)
+            .max(previous.updated_at_ms);
+        next.apply_state_change(task.state, at_ms);
+        entry.pending = false;
+        entry.snapshot = next.clone();
+        if from != task.state {
+            let _ = self.tx.send(EngineEvent::TaskStateChanged {
+                task_id: task.id,
+                from: Some(from),
+                to: task.state,
+                reason: None,
+                at_ms,
+            });
+        }
+        let _ = self.tx.send(EngineEvent::TransferProgress(next));
+    }
+
     /// Store the same timeline subscribers have already observed. A later
     /// restart may happen after this task has fallen out of the bounded cache.
     pub(crate) fn transition_time(&self, task_id: TransferId, now_ms: i64) -> i64 {

@@ -28,7 +28,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `dl` rejects `--topic`, `--incremental`, and `--watch` with `--url` or `--file` before sign-in. These combinations now return usage error 2.
 - `chat ls --name` and `--max` skip topic requests for forums outside the result. An error fetching those topics could delay or stop the command.
 - When `up` refuses to send a file again because nobody confirmed the first time, the message names the file. Before, you had to guess which file of a folder to look for in the chat.
-- Late progress updates no longer make completed or canceled transfers look active again. An explicit `--restart` still shows the new run.
+- Late progress updates no longer make paused, failed, completed or canceled transfers look active again. Progress continues after a resume or an explicit `--restart`, even if the TUI missed the transition.
 - `dl --dry-run` refuses a folder that is a symbolic link to nothing, as the download itself does. Before, it showed a plan that could not work.
 - Help, capabilities and shell completions for `tdln mcp` no longer suggest unsupported global options. Use `TDLN_*` environment variables for its settings.
 - `chat export -T id` stops at the first ID in the range. A failed request for older messages could previously prevent a complete export from being saved.
