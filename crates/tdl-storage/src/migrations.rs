@@ -116,20 +116,22 @@ pub fn inspect_data_dir_preflight(
     namespace: &tdl_core::Namespace,
 ) -> StoragePreflight {
     let db_path = StorageOptions::in_data_dir(data_dir).db_path;
-    let db_exists = matches!(path_exists_non_symlink(&db_path), Ok(true));
-    let (db_strict_perms_ok, db_perm_error) = if db_exists {
-        match verify_strict_db_files(&db_path) {
+    let db_state = path_exists_non_symlink(&db_path);
+    let db_exists = matches!(db_state, Ok(true));
+    let db_absent = matches!(db_state, Ok(false));
+    let (db_strict_perms_ok, db_perm_error) = match &db_state {
+        Ok(true) => match verify_strict_db_files(&db_path) {
             Ok(()) => (true, None),
             Err(e) => (false, Some(e.to_string())),
-        }
-    } else {
-        (true, None)
+        },
+        Ok(false) => (true, None),
+        Err(e) => (false, Some(e.to_string())),
     };
 
     let header = (db_exists && validate_db_paths(&db_path).is_ok())
         .then(|| preflight::read_header(&db_path).ok())
         .flatten();
-    let can_resolve_backend = !db_exists || header.is_some();
+    let can_resolve_backend = db_absent || header.is_some();
     let schema_version = header.as_ref().map_or(0, |h| h.version);
     let unsupported_schema_version =
         (schema_version > LATEST_SCHEMA_VERSION).then_some(schema_version);

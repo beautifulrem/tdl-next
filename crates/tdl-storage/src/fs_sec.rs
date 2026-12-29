@@ -273,6 +273,24 @@ pub fn open_regular_file_nofollow(path: &Path) -> Result<(File, std::fs::Metadat
     open_regular_file_verified(path, &meta)
 }
 
+/// Opens `path` for reading if it exists, returning `Ok(None)` when absent or unlinked before
+/// open, while preserving `StorageError::UnsafePath` for symlinks or non-regular files.
+pub(crate) fn open_regular_file_nofollow_if_present(
+    path: &Path,
+) -> Result<Option<(File, std::fs::Metadata)>, StorageError> {
+    let meta = match symlink_metadata_stable(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    ensure_regular_file_meta(path, &meta)?;
+    match open_regular_file_verified_io(path, &meta) {
+        Ok(opened) => Ok(Some(opened)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(map_open_regular_file_error(e)),
+    }
+}
+
 /// Opens an existing regular non-symlink file for reading and writing, verifying descriptor identity.
 pub fn open_regular_file_rw_nofollow(
     path: &Path,

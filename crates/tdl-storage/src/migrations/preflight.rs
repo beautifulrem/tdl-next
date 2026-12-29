@@ -2,16 +2,22 @@
 //! SQLITE_OPEN_READ_ONLY can create WAL sidecars, and it cannot roll back a
 //! hot DELETE journal. The real writer checks the version again before setup.
 use std::fs::File;
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::path::Path;
+use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags};
 use tdl_core::Namespace;
 
 use super::{LATEST_SCHEMA_VERSION, StorageError};
-use crate::fs_sec::{open_regular_file_nofollow, path_exists_non_symlink, sidecar_path};
+use crate::fs_sec::{
+    open_regular_file_nofollow, open_regular_file_nofollow_if_present, sidecar_path,
+    symlink_metadata_stable,
+};
 use crate::queries::query_all_namespaces;
 use crate::secrets::{SecretBackendKind, SecretStore};
+
+const MAX_COPY_ATTEMPTS: u32 = 8;
 
 pub(super) struct Header {
     pub version: u32,
@@ -19,7 +25,22 @@ pub(super) struct Header {
 }
 
 fn has_data(path: &Path) -> Result<bool, StorageError> {
-    Ok(path_exists_non_symlink(path)? && std::fs::symlink_metadata(path)?.len() > 0)
+    match symlink_metadata_stable(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(StorageError::UnsafePath(format!(
+                    "refusing symlink at '{}'",
+                    path.display()
+                )));
+            }
+            Ok(meta.len() > 0)
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(StorageError::Io(format!(
+            "failed to inspect '{}': {e}",
+            path.display()
+        ))),
+    }
 }
 
 /// Fast path for checkpointed databases. SQLite's database file format
@@ -64,13 +85,47 @@ pub(super) fn read_header(path: &Path) -> Result<Header, StorageError> {
     })
 }
 
+enum CopyAttempt<T> {
+    Done(T),
+    Retry(&'static str),
+}
+
 /// A committed version may exist only in WAL, or a hot journal can undo
 /// an uncommitted version. Let SQLite do the replay in a private directory.
 /// The SHM index is disposable and must be rebuilt from the copied WAL.
 fn with_private_copy<T>(
     path: &Path,
-    inspect: impl FnOnce(&Connection) -> Result<T, StorageError>,
+    inspect: impl FnMut(&Connection) -> Result<T, StorageError>,
 ) -> Result<T, StorageError> {
+    with_private_copy_hook(path, inspect, |_| {})
+}
+
+pub(super) fn with_private_copy_hook<T>(
+    path: &Path,
+    mut inspect: impl FnMut(&Connection) -> Result<T, StorageError>,
+    mut after_main_copy: impl FnMut(u32),
+) -> Result<T, StorageError> {
+    for attempt in 1..=MAX_COPY_ATTEMPTS {
+        match try_private_copy(path, &mut inspect, || after_main_copy(attempt))? {
+            CopyAttempt::Done(value) => return Ok(value),
+            CopyAttempt::Retry(reason) if attempt < MAX_COPY_ATTEMPTS => {
+                std::thread::sleep(Duration::from_millis(10 * u64::from(attempt)));
+                let _ = reason;
+            }
+            CopyAttempt::Retry(reason) => return Err(StorageError::Io(reason.into())),
+        }
+    }
+    Err(StorageError::Io("database changed during preflight".into()))
+}
+
+fn try_private_copy<T>(
+    path: &Path,
+    inspect: &mut impl FnMut(&Connection) -> Result<T, StorageError>,
+    after_main_copy: impl FnOnce(),
+) -> Result<CopyAttempt<T>, StorageError> {
+    let had_wal = has_data(&sidecar_path(path, "-wal"))?;
+    let had_journal = has_data(&sidecar_path(path, "-journal"))?;
+
     let mut builder = tempfile::Builder::new();
     #[cfg(unix)]
     {
@@ -79,24 +134,54 @@ fn with_private_copy<T>(
     }
     let dir = builder.prefix("tdln-preflight-").tempdir()?;
     let copy = dir.path().join("tdln.sqlite");
-    for suffix in ["", "-wal", "-journal"] {
+
+    let (file, meta) = open_regular_file_nofollow(path)?;
+    let mut dest = File::create_new(&copy)?;
+    // A live database can keep growing. Only copy the bytes observed on open.
+    let n = std::io::copy(&mut file.take(meta.len()), &mut dest)?;
+    if n != meta.len() {
+        return Ok(CopyAttempt::Retry("database changed during preflight"));
+    }
+
+    after_main_copy();
+
+    for (suffix, expected_present) in [("-wal", had_wal), ("-journal", had_journal)] {
         let src = sidecar_path(path, suffix);
-        if !suffix.is_empty() && !has_data(&src)? {
+        let Some((file, meta)) = open_regular_file_nofollow_if_present(&src)? else {
+            if expected_present {
+                return Ok(CopyAttempt::Retry(
+                    "database sidecar disappeared during preflight",
+                ));
+            }
+            continue;
+        };
+        if meta.len() == 0 {
+            if expected_present {
+                return Ok(CopyAttempt::Retry(
+                    "database sidecar changed during preflight",
+                ));
+            }
             continue;
         }
-        let (file, meta) = open_regular_file_nofollow(&src)?;
+        if !expected_present {
+            return Ok(CopyAttempt::Retry(
+                "database sidecar appeared during preflight",
+            ));
+        }
         let mut dest = File::create_new(sidecar_path(&copy, suffix))?;
-        // A live WAL can keep growing. Only copy the bytes observed on open.
         let n = std::io::copy(&mut file.take(meta.len()), &mut dest)?;
         if n != meta.len() {
-            return Err(StorageError::Io("database changed during preflight".into()));
+            return Ok(CopyAttempt::Retry(
+                "database sidecar changed during preflight",
+            ));
         }
     }
+
     let db = Connection::open_with_flags(
         &copy,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    inspect(&db)
+    Ok(CopyAttempt::Done(inspect(&db)?))
 }
 
 /// Look up the same saved binding as Inspect bootstrap. If the schema is
