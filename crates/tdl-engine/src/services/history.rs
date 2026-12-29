@@ -15,8 +15,9 @@ pub(crate) struct HistoryPages<'a> {
 }
 
 impl HistoryPages<'_> {
-    /// The next page, empty at the end. A short page can still have a successor.
-    pub(crate) async fn next(&mut self) -> Result<Vec<MessageSummary>, EngineError> {
+    /// Only `None` means EOF. Even a page with no visible messages can
+    /// supply a cursor for checking the caller's lower bound.
+    pub(crate) async fn next(&mut self) -> Result<Option<Vec<MessageSummary>>, EngineError> {
         let query = self.query;
         let page = retry_rpc(self.engine, None, self.cancel, || match self.thread {
             Some(id) => self.engine.backend().get_replies_page(self.peer, id, query),
@@ -35,8 +36,10 @@ impl HistoryPages<'_> {
             // Clear offset_date after page 1 so same-timestamp messages are never skipped.
             self.query.offset_date = 0;
             self.query.offset_id = next_id;
+            self.query.add_offset = 0;
+            return Ok(Some(page.messages));
         }
-        Ok(page.messages)
+        Ok(None)
     }
 }
 

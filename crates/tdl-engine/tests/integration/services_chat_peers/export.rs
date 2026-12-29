@@ -782,8 +782,51 @@ async fn export_skips_service_only_page() {
             .await
             .expect("export");
         assert_eq!(res.exported_count, 1, "chat {chat} thread {thread:?}");
-        let parsed = read_export(out);
+        let parsed = read_export(&out);
         assert_eq!(parsed["messages"][0]["id"], 51);
+
+        // The same raw page ends an ID range at 52 even though the entire
+        // page was filtered out. Do not request ID 51 outside that range.
+        cluster.clear_audit_log().await;
+        let empty = engine
+            .export_chat(
+                ChatExportOptions {
+                    chat: Some(chat.into()),
+                    export_type: ChatExportType::Id {
+                        min_id: Some(52),
+                        max_id: Some(151),
+                    },
+                    all: true,
+                    thread,
+                    output: out.clone(),
+                    ..Default::default()
+                },
+                engine.cancel_token(),
+            )
+            .await
+            .expect("bounded service-only export");
+        assert_eq!(empty.exported_count, 0);
+        assert!(
+            read_export(&out)["messages"]
+                .as_array()
+                .expect("messages")
+                .is_empty()
+        );
+        let rpc = if thread.is_some() {
+            "messages.getReplies"
+        } else {
+            "messages.getHistory"
+        };
+        assert_eq!(
+            cluster
+                .audit_log()
+                .await
+                .iter()
+                .filter(|entry| entry.rpc_name == rpc)
+                .count(),
+            1,
+            "do not fetch past the service-only {rpc} boundary"
+        );
     }
     engine.shutdown().await.expect("shutdown");
     backend.shutdown().await;

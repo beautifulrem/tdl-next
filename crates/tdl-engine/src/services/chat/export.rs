@@ -160,21 +160,19 @@ async fn stream_export_chat_to_file(
         },
         cancel,
     };
+    let lower_id = match opts.export_type {
+        ChatExportType::Id {
+            min_id: Some(id), ..
+        } => id.max(1),
+        _ => 1,
+    };
     let mut exported_count = 0usize;
 
-    loop {
-        let batch = pages.next().await?;
-        if batch.is_empty() {
-            break;
-        }
+    while let Some(batch) = pages.next().await? {
         let (page_buf, stop_pagination) = serialize_export_page(batch, &opts, &mut exported_count)?;
         part = write_export_chunk(part, page_buf, &out_str).await?;
         // Keep older messages visible so a missing or filtered boundary still ends the scan.
-        if stop_pagination
-            || pages.query.offset_id <= 1
-            || matches!(opts.export_type, ChatExportType::Id { min_id: Some(id), .. }
-                if pages.query.offset_id <= id.max(1))
-        {
+        if stop_pagination || pages.query.offset_id <= lower_id {
             break;
         }
     }

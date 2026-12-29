@@ -225,18 +225,17 @@ async fn list_chat_media(
     };
     let mut found = Vec::new();
     let mut newest_id = 0;
-    loop {
-        let page = pages.next().await?;
-        let Some(first) = page.first() else {
-            return Ok((found, newest_id));
-        };
-        newest_id = newest_id.max(first.id);
+    while let Some(page) = pages.next().await? {
+        if let Some(first) = page.first() {
+            newest_id = newest_id.max(first.id);
+        }
         found.extend(page.into_iter().filter(|m| m.media.is_some()));
         // Both bounds are exclusive. No older ID can fit between them now.
         if pages.query.offset_id <= history.min_id.saturating_add(1) {
-            return Ok((found, newest_id));
+            break;
         }
     }
+    Ok((found, newest_id))
 }
 
 pub(crate) async fn fetch_dialog_message_groups(
