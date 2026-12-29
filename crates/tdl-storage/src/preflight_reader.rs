@@ -18,7 +18,8 @@ const READER: &std::ffi::CStr = c"tdln-sqlite-prefix-reader";
 /// Enable the embedded reader in a Unix executable before starting the runtime.
 /// When invoked as the reader itself, copy only the requested prefix from the
 /// pre-opened standard input and return true so the caller can exit immediately.
-/// Other hosts use the system head utility without re-executing arbitrary callers.
+/// Unregistered library hosts fall back to a descriptor-verifying system
+/// interpreter without re-executing arbitrary callers, or fail closed.
 #[cfg(unix)]
 pub fn init_preflight_reader() -> io::Result<bool> {
     use std::io::Read;
@@ -98,17 +99,15 @@ fn copy_isolated(path: &Path, len: u64, dest: &mut impl Write) -> io::Result<u64
     )?;
     actions.add_open(2, "/dev/null", OFlag::O_WRONLY, Mode::empty())?;
     let count = CString::new(len.to_string())?;
-    let (dev, ino);
+    let dev = CString::new(expected.dev().to_string())?;
+    let ino = CString::new(expected.ino().to_string())?;
+    let fallback_args;
     let (program, args): (_, &[&CStr]) = if EMBEDDED.load(std::sync::atomic::Ordering::Acquire) {
-        dev = CString::new(expected.dev().to_string())?;
-        ino = CString::new(expected.ino().to_string())?;
         (std::env::current_exe()?, &[READER, &count, &dev, &ino])
     } else {
-        let head = ["/usr/bin/head", "/bin/head"]
-            .into_iter()
-            .find(|p| Path::new(p).is_file())
-            .ok_or_else(|| io::Error::other("SQLite preflight requires a prefix reader"))?;
-        (head.into(), &[c"head", c"-c", &count])
+        let (prog, argv) = fallback_reader(&count, &dev, &ino)?;
+        fallback_args = argv;
+        (prog, &fallback_args)
     };
     let pid = posix_spawn(
         program.as_path(),
@@ -134,4 +133,135 @@ fn copy_isolated(path: &Path, len: u64, dest: &mut impl Write) -> io::Result<u64
         )));
     }
     Ok(copied)
+}
+
+#[cfg(unix)]
+const PERL_FALLBACK: &std::ffi::CStr = c"my($n,$d,$i)=@ARGV;my@s=stat(STDIN)or exit 1;exit 1 if!-f _||\"$s[0]\"ne$d||\"$s[1]\"ne$i;binmode STDIN;binmode STDOUT;while($n>0){my$r=read STDIN,my$b,$n<65536?$n:65536;defined$r or exit 1;last if$r==0;print STDOUT $b or exit 1;$n-=$r;}close STDOUT or exit 1;";
+
+#[cfg(unix)]
+const PYTHON_FALLBACK: &std::ffi::CStr = c"import os,stat,sys\ns=os.fstat(0)\nif not stat.S_ISREG(s.st_mode)or str(s.st_dev)!=sys.argv[2]or str(s.st_ino)!=sys.argv[3]:sys.exit(1)\nn=int(sys.argv[1])\no=sys.stdout.buffer\nwhile n>0:\n b=os.read(0,min(n,65536))\n if not b:break\n o.write(b)\n n-=len(b)\no.flush()\n";
+
+#[cfg(unix)]
+fn fallback_reader<'a>(
+    count: &'a std::ffi::CStr,
+    dev: &'a std::ffi::CStr,
+    ino: &'a std::ffi::CStr,
+) -> io::Result<(std::path::PathBuf, [&'a std::ffi::CStr; 7])> {
+    if let Some(perl) = ["/usr/bin/perl", "/bin/perl"]
+        .into_iter()
+        .find(|p| Path::new(p).is_file())
+    {
+        return Ok((
+            perl.into(),
+            [c"perl", c"-e", PERL_FALLBACK, c"--", count, dev, ino],
+        ));
+    }
+    if let Some(python) = ["/usr/bin/python3", "/bin/python3"]
+        .into_iter()
+        .find(|p| Path::new(p).is_file())
+    {
+        return Ok((
+            python.into(),
+            [c"python3", c"-I", c"-c", PYTHON_FALLBACK, count, dev, ino],
+        ));
+    }
+    Err(io::Error::other(
+        "SQLite preflight requires init_preflight_reader or a verifying prefix reader",
+    ))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    use std::ffi::{CStr, CString};
+    use std::os::unix::ffi::OsStrExt;
+    use std::process::{Command, Stdio};
+
+    fn run_fallback_script(
+        program: &Path,
+        args: &[&CStr],
+        stdin: Stdio,
+    ) -> io::Result<std::process::Output> {
+        let mut cmd = Command::new(program);
+        cmd.env_clear()
+            .stdin(stdin)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        for arg in &args[1..] {
+            cmd.arg(std::ffi::OsStr::from_bytes(arg.to_bytes()));
+        }
+        cmd.output()
+    }
+
+    #[test]
+    fn fallback_readers_verify_descriptor_identity_and_type() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let original = tmp.path().join("db");
+        let other = tmp.path().join("other");
+        let data = b"SQLite format 3\0extra-bytes";
+        std::fs::write(&original, data)?;
+        std::fs::write(&other, b"different-content")?;
+
+        let meta = original.metadata()?;
+        let count = CString::new("16")?;
+        let dev = CString::new(meta.dev().to_string())?;
+        let ino = CString::new(meta.ino().to_string())?;
+
+        let selected = fallback_reader(&count, &dev, &ino)?;
+        let mut candidates: Vec<(std::path::PathBuf, [&CStr; 7])> = vec![selected];
+        if let Some(python) = ["/usr/bin/python3", "/bin/python3"]
+            .into_iter()
+            .find(|p| Path::new(p).is_file())
+            && candidates[0].0 != Path::new(python)
+            && Command::new(python)
+                .env_clear()
+                .args(["-I", "-c", ""])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        {
+            candidates.push((
+                python.into(),
+                [
+                    c"python3",
+                    c"-I",
+                    c"-c",
+                    PYTHON_FALLBACK,
+                    &count,
+                    &dev,
+                    &ino,
+                ],
+            ));
+        }
+
+        for (program, args) in candidates {
+            // Matching regular file copies only the requested prefix.
+            let ok = run_fallback_script(
+                &program,
+                &args,
+                Stdio::from(std::fs::File::open(&original)?),
+            )?;
+            assert!(ok.status.success(), "{program:?}: {ok:?}");
+            assert_eq!(ok.stdout, &data[..16], "{program:?}");
+
+            // Different regular file (mismatched inode) fails with no bytes copied.
+            let changed =
+                run_fallback_script(&program, &args, Stdio::from(std::fs::File::open(&other)?))?;
+            assert!(!changed.status.success(), "{program:?}: {changed:?}");
+            assert!(changed.stdout.is_empty(), "{program:?}");
+
+            // Non-regular descriptor (pipe) fails with no bytes copied.
+            let (pipe_read, pipe_write) = io::pipe()?;
+            drop(pipe_write);
+            let non_regular = run_fallback_script(&program, &args, Stdio::from(pipe_read))?;
+            assert!(
+                !non_regular.status.success(),
+                "{program:?}: {non_regular:?}"
+            );
+            assert!(non_regular.stdout.is_empty(), "{program:?}");
+        }
+        Ok(())
+    }
 }
