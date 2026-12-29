@@ -1,3 +1,5 @@
+mod preflight;
+
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -107,9 +109,12 @@ impl StoragePreflight {
     }
 }
 
-/// Inspects `<data_dir>/tdln.sqlite` (`SQLITE_OPEN_READ_ONLY`) and `<data_dir>/vault.enc`
-/// (first 9 bytes) without mutating files or creating `-wal`/`-shm` sidecars.
-pub fn inspect_data_dir_preflight(data_dir: &Path) -> StoragePreflight {
+/// Inspects SQLite and the selected namespace's vault header without opening
+/// the original database in SQLite or creating sidecars in the data directory.
+pub fn inspect_data_dir_preflight(
+    data_dir: &Path,
+    namespace: &tdl_core::Namespace,
+) -> StoragePreflight {
     let db_path = StorageOptions::in_data_dir(data_dir).db_path;
     let db_exists = matches!(path_exists_non_symlink(&db_path), Ok(true));
     let (db_strict_perms_ok, db_perm_error) = if db_exists {
@@ -121,28 +126,18 @@ pub fn inspect_data_dir_preflight(data_dir: &Path) -> StoragePreflight {
         (true, None)
     };
 
-    let mut schema_version = 0u32;
-    let mut journal_mode = "unknown".to_string();
-    let mut unsupported_schema_version = None;
-
-    if db_exists && validate_db_paths(&db_path).is_ok() {
-        let ro_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        if let Ok(conn) = Connection::open_with_flags(&db_path, ro_flags) {
-            if let Ok(v) = conn.query_row("PRAGMA user_version;", [], |row| row.get::<_, u32>(0)) {
-                schema_version = v;
-                if v > LATEST_SCHEMA_VERSION {
-                    unsupported_schema_version = Some(v);
-                }
-            }
-            if let Ok(mode) =
-                conn.query_row("PRAGMA journal_mode;", [], |row| row.get::<_, String>(0))
-            {
-                journal_mode = mode;
-            }
-        }
-    }
-
-    let unsupported_vault_kdf = inspect_unsupported_vault_kdf(data_dir);
+    let header = (db_exists && validate_db_paths(&db_path).is_ok())
+        .then(|| preflight::read_header(&db_path).ok())
+        .flatten();
+    let can_resolve_backend = !db_exists || header.is_some();
+    let schema_version = header.as_ref().map_or(0, |h| h.version);
+    let unsupported_schema_version =
+        (schema_version > LATEST_SCHEMA_VERSION).then_some(schema_version);
+    let journal_mode = header.map_or_else(|| "unknown".into(), |h| h.journal_mode);
+    let unsupported_vault_kdf = inspect_unsupported_vault_kdf(data_dir).filter(|_| {
+        can_resolve_backend
+            && preflight::uses_vault(&db_path, data_dir, namespace, schema_version).unwrap_or(false)
+    });
 
     StoragePreflight {
         db_path,
@@ -159,6 +154,10 @@ pub fn inspect_data_dir_preflight(data_dir: &Path) -> StoragePreflight {
 /// Reads `PRAGMA user_version` and rejects databases created by a newer binary.
 fn check_schema_version(conn: &Connection) -> Result<u32, StorageError> {
     let v: u32 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
+    require_supported_version(v)
+}
+
+fn require_supported_version(v: u32) -> Result<u32, StorageError> {
     if v > LATEST_SCHEMA_VERSION {
         return Err(StorageError::UnsupportedSchemaVersion {
             found: v,
@@ -180,11 +179,7 @@ pub(crate) fn open_writer_connection(
     validate_db_paths(db_path)?;
 
     if path_exists_non_symlink(db_path)? {
-        let ro_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let ro_conn = open_with_busy_retry(db_path, ro_flags, cancel, |conn| {
-            check_schema_version(conn).map(|_| ())
-        })?;
-        drop(ro_conn);
+        require_supported_version(preflight::read_header(db_path)?.version)?;
     }
 
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -499,7 +494,7 @@ fn preflight_detects_future_schema_without_mutating_file() -> Result<(), Storage
     }
 
     let before_bytes = std::fs::read(&db_path)?;
-    let preflight = inspect_data_dir_preflight(tmp.path());
+    let preflight = inspect_data_dir_preflight(tmp.path(), &tdl_core::Namespace::default());
     assert!(preflight.has_version_mismatch());
     assert_eq!(preflight.schema_version, future_version);
     assert_eq!(preflight.unsupported_schema_version, Some(future_version));
@@ -509,3 +504,6 @@ fn preflight_detects_future_schema_without_mutating_file() -> Result<(), Storage
     assert!(!crate::fs_sec::sidecar_path(&db_path, "-shm").exists());
     Ok(())
 }
+
+#[cfg(test)]
+mod preflight_tests;

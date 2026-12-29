@@ -159,6 +159,24 @@ impl fmt::Debug for SecretStore {
 }
 
 impl SecretStore {
+    /// Resolve the same backend as an Existing session without creating a
+    /// directory or opening the vault. Existing never performs a test write.
+    pub(crate) fn inspect_backend(
+        data_dir: &Path,
+        namespace: &Namespace,
+        records: &[NamespaceRecord],
+    ) -> Result<SecretBackendKind, StorageError> {
+        let hash = compute_dir_hash16(&std::fs::canonicalize(data_dir)?);
+        let binding = backend::saved_backend(&hash, namespace, records)?;
+        Ok(resolve_backend(
+            SecretBackendMode::Auto,
+            &hash,
+            binding,
+            SecretStoreUse::Existing,
+        )?
+        .active_backend)
+    }
+
     /// Opens a [`SecretStore`] scoped to `data_dir` with `SecretBackendMode::Auto`.
     pub fn open_auto(data_dir: &Path) -> Result<Self, StorageError> {
         Self::open(data_dir, SecretBackendMode::Auto)

@@ -86,6 +86,14 @@ impl SecretStore {
             return Ok(VaultPayload::default());
         }
         let raw = read_strict_bounded_file(&self.vault_path, MAX_VAULT_FILE_BYTES, "vault.enc")?;
+        // A newer format need not use this version's salt, nonce or tag
+        // lengths. Recognize its version before applying the current layout.
+        if raw.starts_with(VAULT_MAGIC)
+            && let Some(&found) = raw.get(8)
+            && !matches!(found, KDF_KEY_FILE_HKDF | KDF_ARGON2ID_PASSPHRASE)
+        {
+            return Err(StorageError::UnsupportedVaultVersion { found });
+        }
         if raw.len() < VAULT_HEADER_LEN + 16 {
             return Err(StorageError::VaultCorrupted(
                 "vault file truncated".to_string(),
@@ -376,6 +384,13 @@ mod vault_version_tests {
         assert!(!display.contains("corrupted"), "{display}");
         assert!(!display.contains("authentication failed"), "{display}");
         assert_eq!(std::fs::read(&vault_path).expect("read vault after"), raw);
+
+        // The current minimum size is irrelevant to an unknown format.
+        atomic_write_secure(&vault_path, &raw[..9]).expect("short versioned header");
+        assert_eq!(
+            store.list_account_namespaces().expect_err("new layout"),
+            StorageError::UnsupportedVaultVersion { found: 99 },
+        );
     }
 }
 

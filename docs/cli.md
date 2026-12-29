@@ -366,6 +366,8 @@ tdln doctor [--strict] [--ntp-probe <HOST>]
 
 Checks the configuration, database, credential store, and network, and prints no secrets. With a proxy, it checks only that the proxy answers. It does not check that you are signed in.
 
+If the database or the selected vault requires a newer version, `doctor` reports the version and skips the network checks. Upgrade `tdln` or restore a backup from before the upgrade into an empty data directory. The preflight leaves the original files in place. If SQLite has a pending journal, the check needs temporary space for a private copy of the database and journal.
+
 | Option | Description |
 |---|---|
 | `--strict` | Exit with `1` if there is a problem. Without it, the exit code is `0`. |

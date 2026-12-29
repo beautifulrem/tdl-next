@@ -115,9 +115,10 @@ pub async fn doctor_preflight_diagnostics(
     app: &AppConfig,
 ) -> Result<Option<DoctorReport>, EngineError> {
     let data_dir = app.data_dir.clone();
+    let namespace = app.namespace.clone();
     let ca_path = app.custom_ca_pem_path.clone();
     let (preflight, custom_ca_readable) = tokio::task::spawn_blocking(move || {
-        let preflight = inspect_data_dir_preflight(&data_dir);
+        let preflight = inspect_data_dir_preflight(&data_dir, &namespace);
         let ca_ok = ca_path
             .as_ref()
             .map(|p| tdl_core::read_bounded_ca_pem(p).is_ok());
@@ -646,9 +647,55 @@ mod tests {
         assert!(!tmp.path().join("tdln.sqlite-shm").exists());
     }
 
+    async fn bind_store(data_dir: &std::path::Path, keyring: bool) {
+        use tdl_storage::{
+            NamespaceRecord, SecretBackendMode, SecretStore, StorageHandle, StorageOptions,
+        };
+        let ns = tdl_core::Namespace::default();
+        let vault =
+            SecretStore::open(data_dir, SecretBackendMode::EncryptedFileOnly).expect("vault");
+        let reference = vault.secret_ref_for(&ns);
+        let mut record = NamespaceRecord::new(ns, "builtin", None, 2, 1);
+        record.secret_ref = Some(if keyring {
+            reference.replacen("vault:", "keyring:", 1)
+        } else {
+            reference
+        });
+        let storage = StorageHandle::open(StorageOptions::in_data_dir(data_dir))
+            .await
+            .expect("open");
+        storage
+            .upsert_namespace_profile(record)
+            .await
+            .expect("bind store");
+        storage.shutdown().await.expect("close");
+    }
+
+    #[tokio::test]
+    async fn preflight_ignores_a_leftover_vault_for_a_keyring_account() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        bind_store(tmp.path(), true).await;
+        let vault = tmp.path().join("vault.enc");
+        std::fs::write(&vault, b"TDLVLT01\x63").expect("vault header");
+        let app = AppConfig {
+            data_dir: tmp.path().to_owned(),
+            ..AppConfig::default()
+        };
+        // Normal bootstrap will check access to the selected keyring. Its
+        // availability must never determine the interpretation of this file.
+        assert!(
+            doctor_preflight_diagnostics(&app)
+                .await
+                .expect("probe")
+                .is_none()
+        );
+        assert_eq!(std::fs::read(vault).expect("read"), b"TDLVLT01\x63");
+    }
+
     #[tokio::test]
     async fn preflight_doctor_reports_unsupported_vault_kdf_without_mutating_files() {
         let tmp = tempfile::tempdir().expect("tempdir");
+        bind_store(tmp.path(), false).await;
         let vault_path = tmp.path().join("vault.enc");
         let mut raw = Vec::with_capacity(8 + 1 + 32 + 12 + 16);
         raw.extend_from_slice(b"TDLVLT01");
