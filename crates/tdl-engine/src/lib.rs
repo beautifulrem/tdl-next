@@ -56,7 +56,8 @@ pub use services::dl::{
 };
 pub use services::doctor::{
     ConnectivityDiagnostics, DoctorReport, NtpDiagnostics, RedactedConfigReport,
-    RedactedProxyReport, SecretDiagnostics, StorageDiagnostics, format_doctor_table,
+    RedactedProxyReport, SecretDiagnostics, StorageDiagnostics, doctor_preflight_diagnostics,
+    format_doctor_table,
 };
 pub use services::forward::{
     ForwardDryRunItem, ForwardMode, ForwardOptions, ForwardSummary, ForwardedItem,

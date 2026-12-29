@@ -56,6 +56,14 @@ pub enum EngineError {
     #[error("storage error: {0}")]
     Storage(String),
 
+    #[error(
+        "database schema version v{found} is newer than this binary supports (supported: v{supported})"
+    )]
+    UnsupportedSchemaVersion { found: u32, supported: u32 },
+
+    #[error("unsupported secret vault KDF version {found}")]
+    UnsupportedVaultVersion { found: u8 },
+
     #[error("disk full or insufficient space at '{path}': {detail}")]
     DiskFull { path: String, detail: String },
 
@@ -212,6 +220,12 @@ impl From<StorageError> for EngineError {
             }
             StorageError::Domain(c) => Self::from(c),
             StorageError::Io(msg) => Self::Io(msg),
+            StorageError::UnsupportedSchemaVersion { found, supported } => {
+                Self::UnsupportedSchemaVersion { found, supported }
+            }
+            StorageError::UnsupportedVaultVersion { found } => {
+                Self::UnsupportedVaultVersion { found }
+            }
             other => Self::Storage(other.to_string()),
         }
     }

@@ -17,7 +17,10 @@ use crate::error::StorageError;
 
 pub use store::SecretStore;
 pub(crate) use store::{AccountScope, PreviousAccountPayload};
-pub(crate) use vault::{aead_open_chacha20, aead_seal_chacha20, derive_argon2_key, fill_random};
+pub(crate) use vault::{
+    aead_open_chacha20, aead_seal_chacha20, derive_argon2_key, fill_random,
+    inspect_unsupported_vault_kdf,
+};
 
 pub(super) const KEYRING_SERVICE: &str = "tdl-next";
 pub(super) const VAULT_FILE_NAME: &str = "vault.enc";

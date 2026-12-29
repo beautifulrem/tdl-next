@@ -15,32 +15,55 @@ use super::{
 use crate::error::StorageError;
 use crate::fs_sec::{
     atomic_write_secure, atomic_write_secure_noclobber, ensure_secure_dir,
-    open_strict_existing_file, path_exists_non_symlink, reject_symlink_entry,
+    open_regular_file_nofollow, open_strict_existing_file, path_exists_non_symlink,
+    reject_symlink_entry,
 };
 
 const MAX_VAULT_FILE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Read-only, non-mutating check of `<data_dir>/vault.enc`'s 9-byte header.
+/// Returns `Some(kdf_kind)` when `vault.enc` exists, has valid `VAULT_MAGIC`,
+/// and specifies an unrecognized KDF version.
+pub(crate) fn inspect_unsupported_vault_kdf(data_dir: &Path) -> Option<u8> {
+    let vault_path = data_dir.join(super::VAULT_FILE_NAME);
+    if !matches!(path_exists_non_symlink(&vault_path), Ok(true)) {
+        return None;
+    }
+    let (file, _) = open_regular_file_nofollow(&vault_path).ok()?;
+    let header = read_vault_header(file).ok()?;
+    unsupported_kdf(&header)
+}
+
+fn read_vault_header(file: impl std::io::Read) -> Result<Zeroizing<Vec<u8>>, StorageError> {
+    let mut header = Zeroizing::new(Vec::with_capacity(9));
+    file.take(9).read_to_end(&mut header)?;
+    Ok(header)
+}
+
+fn vault_kdf(header: &[u8]) -> Option<u8> {
+    header.strip_prefix(VAULT_MAGIC)?.first().copied()
+}
+
+fn unsupported_kdf(header: &[u8]) -> Option<u8> {
+    vault_kdf(header).filter(|&kdf| !matches!(kdf, KDF_KEY_FILE_HKDF | KDF_ARGON2ID_PASSPHRASE))
+}
 
 fn read_existing_vault_kdf(path: &Path) -> Result<Option<u8>, StorageError> {
     if !path_exists_non_symlink(path)? {
         return Ok(None);
     }
-    let file = open_strict_existing_file(path)?;
-    let mut header = Vec::with_capacity(9);
-    file.take(9).read_to_end(&mut header)?;
-    if header.len() < 9 || &header[0..8] != VAULT_MAGIC {
-        return Ok(None);
-    }
-    Ok(Some(header[8]))
+    let header = read_vault_header(open_strict_existing_file(path)?)?;
+    Ok(vault_kdf(&header))
 }
 
-fn read_strict_bounded_file(
-    path: &Path,
+fn finish_bounded_read(
+    file: std::fs::File,
+    mut raw: Zeroizing<Vec<u8>>,
     max_bytes: usize,
     label: &str,
 ) -> Result<Zeroizing<Vec<u8>>, StorageError> {
-    let file = open_strict_existing_file(path)?;
-    let mut raw = Zeroizing::new(Vec::new());
-    file.take((max_bytes as u64).saturating_add(1))
+    let remaining = max_bytes.saturating_sub(raw.len()) as u64;
+    file.take(remaining.saturating_add(1))
         .read_to_end(&mut raw)?;
     if raw.len() > max_bytes {
         return Err(StorageError::VaultCorrupted(format!(
@@ -66,7 +89,14 @@ impl SecretStore {
         if !path_exists_non_symlink(&self.vault_path)? {
             return Ok(VaultPayload::default());
         }
-        let raw = read_strict_bounded_file(&self.vault_path, MAX_VAULT_FILE_BYTES, "vault.enc")?;
+        // Check the version before applying either size bound. Continue
+        // on the same file handle so the header and body cannot diverge.
+        let mut file = open_strict_existing_file(&self.vault_path)?;
+        let header = read_vault_header(&mut file)?;
+        if let Some(found) = unsupported_kdf(&header) {
+            return Err(StorageError::UnsupportedVaultVersion { found });
+        }
+        let raw = finish_bounded_read(file, header, MAX_VAULT_FILE_BYTES, "vault.enc")?;
         if raw.len() < VAULT_HEADER_LEN + 16 {
             return Err(StorageError::VaultCorrupted(
                 "vault file truncated".to_string(),
@@ -93,9 +123,7 @@ impl SecretStore {
                 derive_argon2_key(pass.as_bytes(), salt)?
             }
             other => {
-                return Err(StorageError::VaultCorrupted(format!(
-                    "unsupported vault KDF version {other}"
-                )));
+                return Err(StorageError::UnsupportedVaultVersion { found: other });
             }
         };
 
@@ -130,12 +158,17 @@ impl SecretStore {
         } else {
             KDF_KEY_FILE_HKDF
         };
-        if let Some(existing_kdf) = read_existing_vault_kdf(&self.vault_path)?
-            && existing_kdf != requested_kdf
-        {
-            return Err(StorageError::SecretStoreUnavailable(format!(
-                "vault KDF {existing_kdf} does not match configured KDF {requested_kdf}; explicit vault migration required"
-            )));
+        if let Some(existing_kdf) = read_existing_vault_kdf(&self.vault_path)? {
+            if !matches!(existing_kdf, KDF_KEY_FILE_HKDF | KDF_ARGON2ID_PASSPHRASE) {
+                return Err(StorageError::UnsupportedVaultVersion {
+                    found: existing_kdf,
+                });
+            }
+            if existing_kdf != requested_kdf {
+                return Err(StorageError::SecretStoreUnavailable(format!(
+                    "vault KDF {existing_kdf} does not match configured KDF {requested_kdf}; explicit vault migration required"
+                )));
+            }
         }
 
         let mut salt = [0u8; 32];
@@ -191,7 +224,8 @@ impl SecretStore {
                 "vault.key missing while vault.enc exists".to_string(),
             ));
         }
-        let raw = read_strict_bounded_file(&self.vault_key_path, 32, "vault.key")?;
+        let file = open_strict_existing_file(&self.vault_key_path)?;
+        let raw = finish_bounded_read(file, Zeroizing::default(), 32, "vault.key")?;
         if raw.len() != 32 {
             return Err(StorageError::VaultCorrupted(format!(
                 "invalid vault.key length {} (expected 32)",
@@ -324,6 +358,72 @@ pub(super) fn compute_dir_hash16(canon_dir: &Path) -> String {
 fn compute_legacy_dir_hash16(canon_dir: &Path) -> String {
     let hash = digest::digest(&digest::SHA256, canon_dir.to_string_lossy().as_bytes());
     tdl_protocol::encode_hex_lower(&hash.as_ref()[..8])
+}
+
+#[cfg(test)]
+mod vault_version_tests {
+    use super::*;
+    use crate::secrets::SecretBackendMode;
+
+    #[test]
+    fn unsupported_vault_kdf_returns_typed_error_and_preflight_detects_it() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let vault_path = tmp.path().join(super::super::VAULT_FILE_NAME);
+        let mut raw = Vec::with_capacity(VAULT_HEADER_LEN + 16);
+        raw.extend_from_slice(VAULT_MAGIC);
+        raw.push(99);
+        raw.extend_from_slice(&[0u8; 32 + 12 + 16]);
+        atomic_write_secure(&vault_path, &raw).expect("write synthetic vault");
+
+        assert_eq!(inspect_unsupported_vault_kdf(tmp.path()), Some(99));
+        assert_eq!(std::fs::read(&vault_path).expect("read vault"), raw);
+
+        let store = SecretStore::open(tmp.path(), SecretBackendMode::EncryptedFileOnly)
+            .expect("open secret store");
+        let err = store
+            .list_account_namespaces()
+            .expect_err("kdf 99 must be rejected");
+        assert_eq!(err, StorageError::UnsupportedVaultVersion { found: 99 });
+        let display = err.to_string().to_ascii_lowercase();
+        assert!(!display.contains("corrupted"), "{display}");
+        assert!(!display.contains("authentication failed"), "{display}");
+        assert_eq!(std::fs::read(&vault_path).expect("read vault after"), raw);
+
+        // The current minimum size is irrelevant to an unknown format.
+        atomic_write_secure(&vault_path, &raw[..9]).expect("short versioned header");
+        assert_eq!(
+            store.list_account_namespaces().expect_err("new layout"),
+            StorageError::UnsupportedVaultVersion { found: 99 },
+        );
+
+        // A future format can also exceed the current file-size limit.
+        let set_size = || {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&vault_path)
+                .expect("vault file")
+                .set_len(MAX_VAULT_FILE_BYTES as u64 + 1)
+                .expect("extend synthetic vault");
+        };
+        set_size();
+        assert_eq!(inspect_unsupported_vault_kdf(tmp.path()), Some(99));
+        assert_eq!(
+            store.list_account_namespaces().expect_err("larger layout"),
+            StorageError::UnsupportedVaultVersion { found: 99 },
+        );
+        assert_eq!(
+            std::fs::metadata(&vault_path).expect("vault").len(),
+            MAX_VAULT_FILE_BYTES as u64 + 1
+        );
+
+        raw[8] = KDF_KEY_FILE_HKDF;
+        atomic_write_secure(&vault_path, &raw).expect("supported version");
+        set_size();
+        assert!(matches!(
+            store.list_account_namespaces().expect_err("current size limit"),
+            StorageError::VaultCorrupted(reason) if reason.contains("exceeds")
+        ));
+    }
 }
 
 #[cfg(all(test, unix))]
