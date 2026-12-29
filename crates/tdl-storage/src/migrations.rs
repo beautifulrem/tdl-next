@@ -310,25 +310,15 @@ pub(crate) fn verify_integrity(conn: &Connection) -> Result<String, StorageError
     run_pragma_check(conn, "PRAGMA integrity_check;")
 }
 
-/// Busy/locked errors stay retryable `Sqlite`; anything else during an integrity
-/// check means the database is corrupted.
-fn pragma_check_err(e: rusqlite::Error) -> StorageError {
-    if is_rusqlite_busy(&e) {
-        StorageError::Sqlite(e.to_string())
-    } else {
-        StorageError::DatabaseCorrupted(e.to_string())
-    }
-}
-
+// Only a failed integrity result or SQLite's corruption codes identify
+// a damaged database. Lock, permission and I/O errors must propagate.
 fn run_pragma_check(conn: &Connection, sql: &str) -> Result<String, StorageError> {
-    let mut stmt = conn.prepare(sql).map_err(pragma_check_err)?;
-    let rows = stmt
-        .query_map([], |row| row.get::<_, String>(0))
-        .map_err(pragma_check_err)?;
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
 
     let mut messages = Vec::new();
     for item in rows {
-        let val = item.map_err(pragma_check_err)?;
+        let val = item?;
         messages.push(val);
     }
 

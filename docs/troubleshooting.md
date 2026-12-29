@@ -19,6 +19,7 @@ With a proxy, it checks only that the proxy answers, not that Telegram can be re
 - [A download fails or finds no files](#a-download-fails-or-finds-no-files)
 - [An upload refuses to run again](#an-upload-refuses-to-run-again)
 - [Hidden files are left behind](#hidden-files-are-left-behind)
+- [Corrupted local database or encrypted vault](#corrupted-local-database-or-encrypted-vault)
 - [Problems on Linux servers and in containers](#problems-on-linux-servers-and-in-containers)
 - [The screen looks wrong](#the-screen-looks-wrong)
 
@@ -113,6 +114,21 @@ If the message says `source cleanup is pending`, the files did arrive, but `--rm
 |---|---|---|
 | `.tdln.<id>.part`, in old versions `<filename>.part` | An unfinished download | Run the same `tdln dl` command again to finish it, or cancel it in the [TUI](tui.md). |
 | `.tdln-rm-<id>.tmp` | A file that `up --rm` was deleting when it was interrupted. It can be the only copy. | Do not delete it. Run any `tdln up` to finish the cleanup. If that fails, the message names the file. |
+
+## Corrupted local database or encrypted vault
+
+If `tdln` fails with exit code `5` and reports `database integrity check failed`, `file is not a database`, `invalid vault file`, or `secret vault corrupted or authentication failed`, follow these steps.
+
+1. **Check `TDLN_VAULT_PASSPHRASE` first.** A mistyped passphrase on a healthy `vault.enc` also reports `vault AEAD authentication failed`. Check the original key too. A damaged encrypted body can cause the same error. If authentication still fails, preserve the data directory and restore a verified backup into an empty `TDLN_DATA_DIR`.
+2. **Use `--replace-corrupt` for confirmed structural damage.** For example, the command below can quarantine a vault with an incomplete header.
+
+```sh
+tdln recover --replace-corrupt -f accounts.backup.tdln.enc
+```
+
+A backup that fails validation leaves the local stores untouched. After validation, `tdln` holds the exclusive transfer lock while it moves damaged files and imports the backup. A vault authentication error alone never triggers a move. When the database is quarantined, its `-wal`, `-shm` and `-journal` files go with it.
+
+If recovery fails after a move, check the paths in the error and preserve the entire `corrupt-<timestamp>` folder. Verify the accounts with `tdln account ls` before retrying. Recovery can update a healthy store and clear old transfer history when a namespace changes accounts.
 
 ## Problems on Linux servers and in containers
 

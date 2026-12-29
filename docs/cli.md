@@ -317,7 +317,7 @@ Both exports replace an existing file only when the new one is complete.
 
 ```text
 tdln backup [-d <FILE|DIR>] [--encrypt | --passphrase <PASSPHRASE>]
-tdln recover -f <FILE> [--passphrase <PASSPHRASE>]
+tdln recover -f <FILE> [--passphrase <PASSPHRASE>] [--replace-corrupt]
 ```
 
 | Option | Description |
@@ -326,10 +326,13 @@ tdln recover -f <FILE> [--passphrase <PASSPHRASE>]
 | `backup --encrypt` | Ask for a passphrase and encrypt the backup. |
 | `recover -f`, `--file <FILE>` | Backup to restore. If it is encrypted, `recover` asks for the passphrase. |
 | `--passphrase <PASSPHRASE>` | Passphrase as an argument. Other programs can see it, so prefer `--encrypt` or `TDLN_BACKUP_PASSPHRASE`. |
+| `recover --replace-corrupt` | Validate the backup, take the transfer lock and move files with confirmed structural damage into `<data_dir>/corrupt-<timestamp>/` before import. This can include `tdln.sqlite` with its sidecars, `vault.enc` and an invalid `vault.key`. |
 
 A backup contains every namespace, compressed. By default, the names of encrypted files end in `.backup.tdln.enc`. If any account's credentials cannot be read, the backup stops.
 
-`recover` changes all accounts or none. If undoing a failed restore also fails, keep the backup and check `tdln account ls` before you try again. See [Back up accounts](guide.md#back-up-accounts-or-move-to-another-machine).
+A wrong backup passphrase stops recovery before local stores are opened. If the local vault cannot be authenticated, check `TDLN_VAULT_PASSPHRASE` and the original key. Even with `--replace-corrupt`, authentication failure alone will leave the vault in place.
+
+Healthy stores stay in place, but the import can replace credentials. Restoring a different account into an existing namespace clears its transfer history. Files already quarantined remain there if import fails or you interrupt recovery. Keep the backup and the reported paths. Check `tdln account ls` before retrying. See [Back up accounts](guide.md#back-up-accounts-or-move-to-another-machine).
 
 ## tdln update
 

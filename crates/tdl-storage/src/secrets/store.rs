@@ -103,6 +103,38 @@ impl ExclusiveSecretGuard<'_> {
             .store
             .restore_namespace_secrets_inner(namespace, prev)
     }
+
+    /// An authentication failure is ambiguous. Quarantine only confirmed
+    /// structural damage and validate both paths before moving either file.
+    pub(crate) fn quarantine_corrupt_vault_if_needed(
+        &self,
+        quarantine: &mut crate::backup::QuarantineDir,
+    ) -> Result<(), StorageError> {
+        let store = self.read.store;
+        if store.status.active_backend != SecretBackendKind::EncryptedFile {
+            return Ok(());
+        }
+        let vault_exists = path_exists_non_symlink(&store.vault_path)?;
+        if vault_exists {
+            match store.read_or_init_vault() {
+                Ok(_) => return Ok(()),
+                Err(StorageError::InvalidVaultFile(_)) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        let invalid_key = match store.validate_keyfile_if_present() {
+            Ok(()) => false,
+            Err(StorageError::InvalidVaultFile(_)) => true,
+            Err(err) => return Err(err),
+        };
+        if vault_exists {
+            quarantine.quarantine_file(&store.vault_path)?;
+        }
+        if invalid_key {
+            quarantine.quarantine_file(&store.vault_key_path)?;
+        }
+        Ok(())
+    }
 }
 
 /// Reads under a shared or exclusive lock so readers never observe torn cross-store state.

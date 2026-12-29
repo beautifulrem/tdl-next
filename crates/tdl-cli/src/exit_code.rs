@@ -210,6 +210,7 @@ impl CliError {
             return Some(engine.diagnostic());
         }
         match self {
+            Self::Storage(StorageError::Domain(core)) => Some(core_error_diagnostic(core)),
             Self::Storage(err) => Some(EngineError::from(err.clone()).diagnostic()),
             Self::Core(core) => Some(core_error_diagnostic(core)),
             Self::Usage(msg) => Some(ErrorDiagnostic {
@@ -270,6 +271,7 @@ impl CliError {
 
 fn engine_error_exit(err: &EngineError, interrupted_signal: Option<i32>) -> CliExit {
     match err {
+        EngineError::Recovery { source, .. } => engine_error_exit(source, interrupted_signal),
         EngineError::Canceled => match interrupted_signal {
             Some(sig) => CliExit::from_signal(sig),
             None => CliExit::General,
@@ -282,6 +284,7 @@ fn engine_error_exit(err: &EngineError, interrupted_signal: Option<i32>) -> CliE
         | EngineError::InvalidResponse(_)
         | EngineError::RateLimited { .. } => CliExit::Network,
         EngineError::Storage(_)
+        | EngineError::LocalStoreCorrupted(_)
         | EngineError::UnsupportedSchemaVersion { .. }
         | EngineError::UnsupportedVaultVersion { .. }
         | EngineError::DiskFull { .. }
@@ -396,6 +399,7 @@ mod tests {
             (StorageError::SecretStoreUnavailable(s()), Storage),
             (StorageError::SecretNotFound(s()), Auth),
             (StorageError::VaultCorrupted(s()), Storage),
+            (StorageError::InvalidVaultFile(s()), Storage),
             (StorageError::UnsupportedVaultVersion { found: 99 }, Storage),
             (StorageError::BackupFormat(s()), Storage),
             (StorageError::BackupTooLarge { limit_bytes: 1 }, Storage),
@@ -441,6 +445,7 @@ mod tests {
             ),
             (EngineError::InvalidResponse(s()), Network),
             (EngineError::Storage(s()), Storage),
+            (EngineError::LocalStoreCorrupted(s()), Storage),
             (
                 EngineError::UnsupportedSchemaVersion {
                     found: 5,

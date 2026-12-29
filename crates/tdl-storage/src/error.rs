@@ -37,6 +37,10 @@ pub enum StorageError {
     #[error("secret vault corrupted or authentication failed: {0}")]
     VaultCorrupted(String),
 
+    /// A structural file error, distinct from a missing or incorrect key.
+    #[error("invalid vault file: {0}")]
+    InvalidVaultFile(String),
+
     #[error("unsupported secret vault KDF version {found}")]
     UnsupportedVaultVersion { found: u8 },
 
@@ -77,7 +81,11 @@ impl From<std::io::Error> for StorageError {
 
 impl From<rusqlite::Error> for StorageError {
     fn from(err: rusqlite::Error) -> Self {
-        Self::Sqlite(err.to_string())
+        use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase};
+        match err.sqlite_error_code() {
+            Some(DatabaseCorrupt | NotADatabase) => Self::DatabaseCorrupted(err.to_string()),
+            _ => Self::Sqlite(err.to_string()),
+        }
     }
 }
 

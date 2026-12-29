@@ -3,13 +3,15 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicI32;
 
 use tdl_core::{AppConfig, Namespace, format_binary_bytes};
-use tdl_engine::{BackupOptions, CancelToken, EngineConfig, RecoverOptions, recover_backup};
+use tdl_engine::{
+    BackupOptions, CancelToken, EngineConfig, RecoverOptions, recover_backup_in_data_dir,
+};
 use tdl_storage::BackupManager;
 use zeroize::Zeroizing;
 
 use crate::cancel::{OnCancel, finish_command, interrupted_signal, spawn_cancel_watcher};
 use crate::cli::{BackupArgs, RecoverArgs};
-use crate::config::{BootstrapPreset, bootstrap, open_local_stores};
+use crate::config::{BootstrapPreset, bootstrap};
 use crate::exit_code::{CliError, CliExit};
 use crate::output::{OutputConfig, write_json, write_stdout_line};
 use crate::prompt::prompt_password_cancellable;
@@ -104,6 +106,7 @@ async fn recover_options(
         file: args.file,
         passphrase: None,
         max_uncompressed_bytes: None,
+        replace_corrupt: args.replace_corrupt,
     };
     let passphrase = if let Some(value) = args.secret.passphrase {
         Zeroizing::new(value)
@@ -144,35 +147,45 @@ pub(super) async fn run_recover(
     }
 
     let config = EngineConfig::from_app_config(app)?;
-    let (storage, secrets) =
-        open_local_stores(&config.app, &cancel, tdl_storage::SecretStoreUse::Recover).await?;
-    let res: Result<CliExit, CliError> = async {
-        let recover = recover_backup(&config, &storage, &secrets, options);
-        let report = OnCancel::Drop.run(&cancel, &local_sig, recover).await?;
-
-        if output.json || output.jsonl {
-            write_json(&output, &report)?;
-        } else {
-            let joined: Vec<&str> = report
-                .namespaces_imported
-                .iter()
-                .map(Namespace::as_str)
-                .collect();
-            write_stdout_line(&Paint::stdout(&output).receipt(
-                Outcome::Ok,
-                &format!("Recovered {}", count(joined.len(), "namespace")),
-                &[joined.join(", ")],
-            ))?;
+    // Recovery owns a cross-process lock through import or rollback and
+    // writer shutdown. Wait for it to finish even when a signal arrives.
+    let result = recover_backup_in_data_dir(&config, options, &cancel).await;
+    if let Some(sig) = interrupted_signal(&local_sig) {
+        let paths = match &result {
+            Ok(report) => &report.quarantined_paths,
+            Err(tdl_engine::EngineError::Recovery { paths, .. }) => paths,
+            Err(_) => return Err(CliError::Signal(sig)),
+        };
+        for path in paths {
+            let _ = crate::output::write_stderr_line(&format!("Quarantined: {path:?}"));
         }
-        Ok(CliExit::Ok)
+        return Err(CliError::Signal(sig));
     }
-    .await;
+    let report = result?;
 
-    finish_command(
-        async { Ok(storage.shutdown().await?) },
-        &cancel,
-        &local_sig,
-        res,
-    )
-    .await
+    if output.json || output.jsonl {
+        write_json(&output, &report)?;
+    } else {
+        let joined: Vec<&str> = report
+            .namespaces_imported
+            .iter()
+            .map(Namespace::as_str)
+            .collect();
+        let mut details = vec![joined.join(", ")];
+        if !report.quarantined_paths.is_empty() {
+            details.push(format!(
+                "quarantined {}",
+                count(report.quarantined_paths.len(), "file")
+            ));
+        }
+        write_stdout_line(&Paint::stdout(&output).receipt(
+            Outcome::Ok,
+            &format!("Recovered {}", count(joined.len(), "namespace")),
+            &details,
+        ))?;
+        for path in &report.quarantined_paths {
+            write_stdout_line(&format!("Quarantined: {}", path.display()))?;
+        }
+    }
+    Ok(CliExit::Ok)
 }

@@ -234,7 +234,7 @@ tdln schema chat export --json
 | `chat export` | `chat_id`、`output_path`、`exported_count`。使用 `-o -` 时是导出内容本身 |
 | `chat users` | `chat_id`、`output_path`、`users_count`、`admins_count`、`kicked_count`、`banned_count`、`bots_count`、`skipped_buckets`。使用 `-o -` 时是成员列表本身 |
 | `backup` | `output_path`、`encrypted`、`namespaces_exported`、`bytes_written` |
-| `recover` | `namespaces_imported`、`sessions_imported`、`peers_imported` |
+| `recover` | `namespaces_imported`、`sessions_imported`、`peers_imported`，有文件被隔离时还包含 `quarantined_paths` |
 | `update` | 检查更新：`current_version`、`latest_version`、`asset_name`、`asset_url`、`checksum_url`、`signature_url`、`update_available`、`forced`。安装后：`check`、`updated`、`binary_path`、`sha256_hex`、`signature_verified`。已是最新版本时使用 `--yes`：两组都有，且 `updated: false`。使用 `--notify`：`notify`。 |
 | `doctor` | `version`、`healthy`、`config`、`storage`、`secrets`、`pool`、`ntp`、`connectivity`、`network_probe` |
 | `extension list` | `deprecated`、`execution_blocked`、`extensions_dir`、`legacy_entries`、`guidance` |

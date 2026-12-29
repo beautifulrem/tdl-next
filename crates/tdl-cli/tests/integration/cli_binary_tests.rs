@@ -623,6 +623,228 @@ fn backup_and_recover_accept_passphrase_from_env_and_hide_it_from_help() {
 }
 
 #[test]
+fn recover_replace_corrupt_cli_quarantines_corrupt_stores_and_hints_without_flag() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let src_dir = tmp.path().join("src");
+    let enc_file = tmp.path().join("accounts.backup.tdln.enc");
+    let secret = "cli-recover-pass-123";
+
+    // Seed and back up through the same scrubbed CLI environment. A
+    // developer's vault settings must never affect either subprocess.
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let cluster = rt.block_on(tdl_testkit::MockTelegramCluster::start());
+    std::fs::create_dir_all(&src_dir).expect("mkdir src");
+    login_mock_cluster(&cluster, tmp.path(), &src_dir);
+    let bk = tdln_with_data(tmp.path(), &src_dir)
+        .args(["backup", "-d", enc_file.to_str().expect("utf8"), "--json"])
+        .env("TDLN_DISABLE_KEYRING", "1")
+        .env("TDLN_BACKUP_PASSPHRASE", secret)
+        .output()
+        .expect("run tdln backup");
+    assert_eq!(bk.status.code(), Some(0), "{bk:?}");
+
+    let write_corrupt = |path: &std::path::Path, bytes: &[u8]| {
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(path, bytes).expect("write corrupt");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                .expect("chmod 0600");
+        }
+    };
+    let quarantine_dirs = |dir: &std::path::Path| -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_dir()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|s| s.starts_with("corrupt-"))
+            })
+            .collect()
+    };
+
+    // A correct backup passphrase cannot substitute for the local vault passphrase.
+    let protected = tmp.path().join("protected");
+    let restore = |pass: Option<&str>| {
+        let mut cmd = tdln_with_data(tmp.path(), &protected);
+        cmd.args([
+            "recover",
+            "--replace-corrupt",
+            "-f",
+            enc_file.to_str().expect("path"),
+        ])
+        .env("TDLN_DISABLE_KEYRING", "1")
+        .env("TDLN_BACKUP_PASSPHRASE", secret)
+        .env_remove("TDLN_VAULT_PASSPHRASE");
+        if let Some(value) = pass {
+            cmd.env("TDLN_VAULT_PASSPHRASE", value);
+        }
+        cmd.output().expect("restore")
+    };
+    let seed = restore(Some("local-test-vault"));
+    assert!(seed.status.success(), "{seed:?}");
+    let vault = protected.join("vault.enc");
+    let before = std::fs::read(&vault).expect("vault");
+    let wrong = restore(Some("incorrect-test-passphrase"));
+    assert_eq!(wrong.status.code(), Some(5), "{wrong:?}");
+    assert!(!String::from_utf8_lossy(&wrong.stderr).contains("--replace-corrupt"));
+    assert!(quarantine_dirs(&protected).is_empty());
+    assert_eq!(std::fs::read(&vault).expect("vault"), before);
+
+    // A damaged encrypted body and a wrong passphrase are ambiguous.
+    // Preserve the original bytes even with the correct local passphrase.
+    let damaged = &before[..before.len() - 1];
+    write_corrupt(&vault, damaged);
+    let auth_failure = restore(Some("local-test-vault"));
+    assert_eq!(auth_failure.status.code(), Some(5), "{auth_failure:?}");
+    assert!(!String::from_utf8_lossy(&auth_failure.stderr).contains("--replace-corrupt"));
+    assert!(quarantine_dirs(&protected).is_empty());
+    assert_eq!(std::fs::read(&vault).expect("damaged vault"), damaged);
+    write_corrupt(&vault, &before);
+
+    // A later error must name any files already moved. Leave the original
+    // vault intact and retain the damaged database in its recovery folder.
+    let db = protected.join("tdln.sqlite");
+    write_corrupt(&db, b"bad local database");
+    let failed = restore(None);
+    assert_eq!(failed.status.code(), Some(5), "{failed:?}");
+    let dirs = quarantine_dirs(&protected);
+    assert_eq!(dirs.len(), 1, "{failed:?}");
+    let saved = dirs[0].join("tdln.sqlite");
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        stderr.contains(dirs[0].file_name().expect("dir").to_str().expect("path")),
+        "{stderr}"
+    );
+    assert!(stderr.contains("tdln.sqlite"), "{stderr}");
+    assert_eq!(
+        std::fs::read(saved).expect("quarantined db"),
+        b"bad local database"
+    );
+    assert_eq!(std::fs::read(&vault).expect("vault"), before);
+
+    // 1. Both tdln.sqlite and vault.enc corrupted.
+    let both_dir = tmp.path().join("both_corrupt");
+    write_corrupt(&both_dir.join("tdln.sqlite"), b"not a database");
+    write_corrupt(&both_dir.join("tdln.sqlite-wal"), b"bad wal");
+    write_corrupt(&both_dir.join("vault.enc"), b"bad vault bytes");
+
+    // Default recover without --replace-corrupt exits 5 with actionable hint.
+    let fail_no_flag = tdln_with_data(tmp.path(), &both_dir)
+        .args(["recover", "-f", enc_file.to_str().expect("utf8")])
+        .env("TDLN_DISABLE_KEYRING", "1")
+        .env("TDLN_BACKUP_PASSPHRASE", secret)
+        .output()
+        .expect("run recover without --replace-corrupt");
+    assert_eq!(fail_no_flag.status.code(), Some(5), "{fail_no_flag:?}");
+    let stderr = String::from_utf8_lossy(&fail_no_flag.stderr);
+    assert!(stderr.contains("--replace-corrupt"), "{stderr}");
+    assert!(stderr.contains("TDLN_VAULT_PASSPHRASE"), "{stderr}");
+    assert!(quarantine_dirs(&both_dir).is_empty());
+
+    // Wrong backup passphrase with --replace-corrupt exits 5 and creates no quarantine dir.
+    let fail_wrong_pass = tdln_with_data(tmp.path(), &both_dir)
+        .args([
+            "recover",
+            "--replace-corrupt",
+            "-f",
+            enc_file.to_str().expect("utf8"),
+        ])
+        .env("TDLN_DISABLE_KEYRING", "1")
+        .env("TDLN_BACKUP_PASSPHRASE", "wrong-passphrase")
+        .output()
+        .expect("run recover --replace-corrupt with wrong passphrase");
+    assert_eq!(
+        fail_wrong_pass.status.code(),
+        Some(5),
+        "{fail_wrong_pass:?}"
+    );
+    assert!(quarantine_dirs(&both_dir).is_empty());
+
+    // Recover with --replace-corrupt succeeds, quarantines all corrupt files into one 0o700 dir,
+    // and prints quarantined paths.
+    let ok_both = tdln_with_data(tmp.path(), &both_dir)
+        .args([
+            "recover",
+            "--replace-corrupt",
+            "-f",
+            enc_file.to_str().expect("utf8"),
+        ])
+        .env("TDLN_DISABLE_KEYRING", "1")
+        .env("TDLN_BACKUP_PASSPHRASE", secret)
+        .output()
+        .expect("run recover --replace-corrupt");
+    assert_eq!(ok_both.status.code(), Some(0), "{ok_both:?}");
+    let stdout = String::from_utf8_lossy(&ok_both.stdout);
+    assert!(stdout.contains("Quarantined:"), "{stdout}");
+    let q_dirs = quarantine_dirs(&both_dir);
+    assert_eq!(q_dirs.len(), 1, "expected one quarantine dir: {q_dirs:?}");
+    assert!(q_dirs[0].join("tdln.sqlite").is_file());
+    assert!(q_dirs[0].join("tdln.sqlite-wal").is_file());
+    assert!(q_dirs[0].join("vault.enc").is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            std::fs::metadata(&q_dirs[0])
+                .expect("meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+    }
+
+    // 2. Corrupt only vault.enc on the now-healthy dir: default exits 5 with hint; --replace-corrupt --json succeeds.
+    write_corrupt(&both_dir.join("vault.enc"), b"corrupt-vault-only");
+    let vault_fail = tdln_with_data(tmp.path(), &both_dir)
+        .args(["recover", "-f", enc_file.to_str().expect("utf8")])
+        .env("TDLN_DISABLE_KEYRING", "1")
+        .env("TDLN_BACKUP_PASSPHRASE", secret)
+        .output()
+        .expect("run recover on corrupt vault without flag");
+    assert_eq!(vault_fail.status.code(), Some(5), "{vault_fail:?}");
+    let vault_stderr = String::from_utf8_lossy(&vault_fail.stderr);
+    assert!(vault_stderr.contains("--replace-corrupt"), "{vault_stderr}");
+    assert!(
+        vault_stderr.contains("TDLN_VAULT_PASSPHRASE"),
+        "{vault_stderr}"
+    );
+
+    let vault_ok = tdln_with_data(tmp.path(), &both_dir)
+        .args([
+            "recover",
+            "--replace-corrupt",
+            "-f",
+            enc_file.to_str().expect("utf8"),
+            "--json",
+        ])
+        .env("TDLN_DISABLE_KEYRING", "1")
+        .env("TDLN_BACKUP_PASSPHRASE", secret)
+        .output()
+        .expect("run recover --replace-corrupt --json on corrupt vault");
+    assert_eq!(vault_ok.status.code(), Some(0), "{vault_ok:?}");
+    let rec_json: serde_json::Value = serde_json::from_slice(&vault_ok.stdout).expect("json");
+    let quarantined = rec_json["quarantined_paths"]
+        .as_array()
+        .expect("quarantined_paths array");
+    assert_eq!(quarantined.len(), 1, "{rec_json}");
+    assert!(
+        quarantined[0]
+            .as_str()
+            .expect("path str")
+            .ends_with("vault.enc"),
+        "{rec_json}"
+    );
+}
+
+#[test]
 fn doctor_preserves_configured_ntp_server_under_inspect_bootstrap() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let out = tdln_with_data(tmp.path(), tmp.path())
@@ -910,6 +1132,104 @@ fn unsupported_vault_kdf_99_doctor_reports_degraded_health_and_account_ls_exits_
         std::fs::read(&vault_path).expect("read vault after"),
         raw,
         "vault.enc bytes must remain unchanged"
+    );
+}
+
+#[test]
+fn recover_replace_corrupt_protects_newer_schema_and_short_vault_header() {
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let cluster = rt.block_on(tdl_testkit::MockTelegramCluster::start());
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let src_dir = tmp.path().join("src");
+    std::fs::create_dir_all(&src_dir).expect("mkdir src");
+    login_mock_cluster(&cluster, &src_dir, &src_dir);
+
+    let backup_file = tmp.path().join("valid.backup.tdln");
+    let bak = tdln_with_data(&src_dir, &src_dir)
+        .args(["backup", "-d"])
+        .arg(&backup_file)
+        .output()
+        .expect("run backup");
+    assert_eq!(bak.status.code(), Some(0), "{bak:?}");
+
+    let has_quarantine_dir = |dir: &std::path::Path| -> bool {
+        std::fs::read_dir(dir)
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .any(|e| {
+                e.path().is_dir()
+                    && e.file_name()
+                        .to_str()
+                        .is_some_and(|n| n.starts_with("corrupt-"))
+            })
+    };
+
+    // 1. Newer-schema tdln.sqlite (DELETE mode + user_version = LATEST + 1)
+    let schema_dir = tmp.path().join("future_schema");
+    std::fs::create_dir_all(&schema_dir).expect("mkdir schema_dir");
+    let init = tdln_with_data(&schema_dir, &schema_dir)
+        .args(["doctor", "--json"])
+        .env("TDLN_MTPROTO_ENDPOINT", "127.0.0.1:9")
+        .output()
+        .expect("init schema_dir");
+    assert_eq!(init.status.code(), Some(0), "{init:?}");
+    let db_path = schema_dir.join("tdln.sqlite");
+    let mut db_bytes = std::fs::read(&db_path).expect("read tdln.sqlite");
+    db_bytes[18] = 1;
+    db_bytes[19] = 1;
+    db_bytes[60..64].copy_from_slice(&(tdl_storage::LATEST_SCHEMA_VERSION + 1).to_be_bytes());
+    std::fs::write(&db_path, &db_bytes).expect("write future tdln.sqlite");
+    let _ = std::fs::remove_file(schema_dir.join("tdln.sqlite-wal"));
+    let _ = std::fs::remove_file(schema_dir.join("tdln.sqlite-shm"));
+
+    let rec_schema = tdln_with_data(&schema_dir, &schema_dir)
+        .args(["recover", "--replace-corrupt", "-f"])
+        .arg(&backup_file)
+        .output()
+        .expect("recover against future schema");
+    assert_eq!(rec_schema.status.code(), Some(5), "{rec_schema:?}");
+    let schema_stderr = String::from_utf8_lossy(&rec_schema.stderr);
+    assert!(schema_stderr.contains("Upgrade"), "{schema_stderr}");
+    assert!(
+        !schema_stderr.contains("--replace-corrupt"),
+        "{schema_stderr}"
+    );
+    assert!(!has_quarantine_dir(&schema_dir));
+    assert_eq!(std::fs::read(&db_path).expect("read db after"), db_bytes);
+    assert!(!schema_dir.join("tdln.sqlite-wal").exists());
+    assert!(!schema_dir.join("tdln.sqlite-shm").exists());
+
+    // 2. Short newer-version vault.enc header (9 bytes: TDLVLT01 + KDF 99)
+    let vault_dir = tmp.path().join("future_vault");
+    std::fs::create_dir_all(&vault_dir).expect("mkdir vault_dir");
+    login_mock_cluster(&cluster, &vault_dir, &vault_dir);
+    let vault_path = vault_dir.join("vault.enc");
+    let short_v99 = b"TDLVLT01\x63";
+    std::fs::write(&vault_path, short_v99).expect("write short kdf 99 vault.enc");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&vault_path, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod 0600 vault.enc");
+    }
+
+    let rec_vault = tdln_with_data(&vault_dir, &vault_dir)
+        .args(["recover", "--replace-corrupt", "-f"])
+        .arg(&backup_file)
+        .output()
+        .expect("recover against short future vault");
+    assert_eq!(rec_vault.status.code(), Some(5), "{rec_vault:?}");
+    let vault_stderr = String::from_utf8_lossy(&rec_vault.stderr);
+    assert!(vault_stderr.contains("99"), "{vault_stderr}");
+    assert!(vault_stderr.contains("Upgrade"), "{vault_stderr}");
+    assert!(
+        !vault_stderr.contains("--replace-corrupt"),
+        "{vault_stderr}"
+    );
+    assert!(!has_quarantine_dir(&vault_dir));
+    assert_eq!(
+        std::fs::read(&vault_path).expect("read vault after"),
+        short_v99
     );
 }
 

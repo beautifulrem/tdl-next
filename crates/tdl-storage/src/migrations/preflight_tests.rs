@@ -131,3 +131,30 @@ fn preflight_preserves_database_path_errors_before_inspecting_a_newer_vault()
     assert!(!sidecar_path(&db, "-shm").exists());
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn preflight_preserves_unsafe_path_for_symlink_sidecar() -> Result<(), StorageError> {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("tdln.sqlite");
+    let db = Connection::open(&path)?;
+    db.pragma_update(None, "user_version", LATEST_SCHEMA_VERSION)?;
+    drop(db);
+
+    let decoy = tmp.path().join("decoy");
+    std::fs::write(&decoy, b"not a wal")?;
+    symlink(&decoy, sidecar_path(&path, "-wal"))?;
+
+    assert!(matches!(
+        preflight::read_header(&path),
+        Err(StorageError::UnsafePath(_))
+    ));
+    assert!(matches!(
+        inspect_data_dir_preflight(tmp.path(), &tdl_core::Namespace::default()),
+        Err(StorageError::UnsafePath(_))
+    ));
+    assert_eq!(std::fs::read(decoy)?, b"not a wal");
+    Ok(())
+}
