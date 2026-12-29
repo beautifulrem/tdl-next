@@ -153,6 +153,70 @@ fn preflight_retries_when_wal_sidecar_disappears_after_main_copy() -> Result<(),
     Ok(())
 }
 
+#[test]
+fn preflight_retries_when_wal_is_reset_and_rewritten_after_main_copy() -> Result<(), StorageError> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("tdln.sqlite");
+    let future = LATEST_SCHEMA_VERSION + 1;
+
+    let db = Connection::open(&path)?;
+    db.pragma_update(None, "user_version", LATEST_SCHEMA_VERSION)?;
+    db.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA wal_autocheckpoint = 0;
+         CREATE TABLE sentinel(value INTEGER);
+         INSERT INTO sentinel VALUES (1);",
+    )?;
+    // Move the schema version forward only in the WAL; the main file still holds
+    // LATEST_SCHEMA_VERSION until the checkpoint runs below.
+    db.pragma_update(None, "user_version", future)?;
+    assert!(
+        sidecar_path(&path, "-wal").metadata()?.len() > 0,
+        "WAL sidecar must be nonempty before simulated reset"
+    );
+
+    let mut attempts = 0u32;
+    let version: u32 = preflight::with_private_copy_hook(
+        &path,
+        |conn| Ok(conn.pragma_query_value(None, "user_version", |r| r.get(0))?),
+        |attempt| {
+            attempts = attempt;
+            // Simulate a concurrent writer running wal_checkpoint(TRUNCATE) and committing
+            // a new transaction after the old main file was copied, producing a new nonempty
+            // WAL with fresh header salts that does not contain page 1's user_version update.
+            if attempt == 1 {
+                db.execute_batch(
+                    "PRAGMA wal_checkpoint(TRUNCATE);
+                     INSERT INTO sentinel VALUES (2);",
+                )
+                .expect("checkpoint and rewrite WAL");
+                assert!(
+                    sidecar_path(&path, "-wal")
+                        .metadata()
+                        .expect("rewritten WAL metadata")
+                        .len()
+                        > 0,
+                    "rewritten WAL must be nonempty"
+                );
+            }
+        },
+    )?;
+
+    assert_eq!(
+        attempts, 2,
+        "preflight must retry the full snapshot after -wal header salts change"
+    );
+    assert_eq!(
+        version, future,
+        "retried snapshot must observe the checkpointed future schema version"
+    );
+    assert!(
+        sidecar_path(&path, "-wal").metadata()?.len() > 0,
+        "live WAL must remain nonempty"
+    );
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn preflight_preserves_symlink_db_error_and_does_not_treat_as_absent() -> Result<(), StorageError> {

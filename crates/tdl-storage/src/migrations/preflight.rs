@@ -2,7 +2,7 @@
 //! SQLITE_OPEN_READ_ONLY can create WAL sidecars, and it cannot roll back a
 //! hot DELETE journal. The real writer checks the version again before setup.
 use std::fs::File;
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Write};
 use std::path::Path;
 use std::time::Duration;
 
@@ -18,6 +18,7 @@ use crate::queries::query_all_namespaces;
 use crate::secrets::{SecretBackendKind, SecretStore};
 
 const MAX_COPY_ATTEMPTS: u32 = 8;
+const WAL_HEADER_LEN: usize = 32;
 
 pub(super) struct Header {
     pub version: u32,
@@ -118,12 +119,33 @@ pub(super) fn with_private_copy_hook<T>(
     Err(StorageError::Io("database changed during preflight".into()))
 }
 
+fn read_wal_header(path: &Path) -> Result<CopyAttempt<Option<Vec<u8>>>, StorageError> {
+    let Some((mut file, meta)) = open_regular_file_nofollow_if_present(path)? else {
+        return Ok(CopyAttempt::Done(None));
+    };
+    if meta.len() == 0 {
+        return Ok(CopyAttempt::Done(None));
+    }
+    let head_len = usize::try_from(meta.len().min(WAL_HEADER_LEN as u64)).unwrap_or(WAL_HEADER_LEN);
+    let mut header = vec![0u8; head_len];
+    match file.read_exact(&mut header) {
+        Ok(()) => Ok(CopyAttempt::Done(Some(header))),
+        Err(err) if err.kind() == ErrorKind::UnexpectedEof => Ok(CopyAttempt::Retry(
+            "database sidecar changed during preflight",
+        )),
+        Err(err) => Err(err.into()),
+    }
+}
+
 fn try_private_copy<T>(
     path: &Path,
     inspect: &mut impl FnMut(&Connection) -> Result<T, StorageError>,
     after_main_copy: impl FnOnce(),
 ) -> Result<CopyAttempt<T>, StorageError> {
-    let had_wal = has_data(&sidecar_path(path, "-wal"))?;
+    let wal_header_before = match read_wal_header(&sidecar_path(path, "-wal"))? {
+        CopyAttempt::Done(header) => header,
+        CopyAttempt::Retry(reason) => return Ok(CopyAttempt::Retry(reason)),
+    };
     let had_journal = has_data(&sidecar_path(path, "-journal"))?;
 
     let mut builder = tempfile::Builder::new();
@@ -145,7 +167,14 @@ fn try_private_copy<T>(
 
     after_main_copy();
 
-    for (suffix, expected_present) in [("-wal", had_wal), ("-journal", had_journal)] {
+    for (suffix, expected_present, expected_header) in [
+        (
+            "-wal",
+            wal_header_before.is_some(),
+            wal_header_before.as_deref(),
+        ),
+        ("-journal", had_journal, None),
+    ] {
         let src = sidecar_path(path, suffix);
         let Some((file, meta)) = open_regular_file_nofollow_if_present(&src)? else {
             if expected_present {
@@ -169,8 +198,30 @@ fn try_private_copy<T>(
             ));
         }
         let mut dest = File::create_new(sidecar_path(&copy, suffix))?;
-        let n = std::io::copy(&mut file.take(meta.len()), &mut dest)?;
-        if n != meta.len() {
+        let mut limited = file.take(meta.len());
+        let mut copied = 0u64;
+        if let Some(expected_header) = expected_header {
+            let head_len =
+                usize::try_from(meta.len().min(WAL_HEADER_LEN as u64)).unwrap_or(WAL_HEADER_LEN);
+            let mut actual_header = vec![0u8; head_len];
+            if let Err(err) = limited.read_exact(&mut actual_header) {
+                if err.kind() == ErrorKind::UnexpectedEof {
+                    return Ok(CopyAttempt::Retry(
+                        "database sidecar changed during preflight",
+                    ));
+                }
+                return Err(err.into());
+            }
+            if actual_header != expected_header {
+                return Ok(CopyAttempt::Retry(
+                    "database WAL was reset during preflight",
+                ));
+            }
+            dest.write_all(&actual_header)?;
+            copied = head_len as u64;
+        }
+        let rest = std::io::copy(&mut limited, &mut dest)?;
+        if copied + rest != meta.len() {
             return Ok(CopyAttempt::Retry(
                 "database sidecar changed during preflight",
             ));
