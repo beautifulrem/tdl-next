@@ -13,6 +13,7 @@ mod migrations;
 mod models;
 mod path_codec;
 mod pool;
+mod preflight_reader;
 mod queries;
 mod reconcile;
 mod secrets;
@@ -37,6 +38,8 @@ pub use models::{
     TaskStateUpdateOutcome, TransferHistoryEntry, compute_part_header_crc32,
 };
 pub use path_codec::{decode_path, encode_path};
+#[cfg(unix)]
+pub use preflight_reader::init_preflight_reader;
 pub use reconcile::try_validate_part_for_resume;
 pub use secrets::{
     AccountCredentials, SecretBackendKind, SecretBackendMode, SecretBackendStatus, SecretStore,

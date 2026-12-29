@@ -761,7 +761,17 @@ fn future_schema_v5_doctor_reports_degraded_health_and_leaves_db_untouched() {
     assert!(text_out.contains("tdln recover"), "{text_out}");
 
     // `tdln doctor --json` must exit 0 and emit healthy=false with schema_version=5.
-    let doc_json = tdln_with_data(tmp.path(), tmp.path())
+    let mut doctor = tdln_with_data(tmp.path(), tmp.path());
+    #[cfg(unix)]
+    {
+        // A standalone tdln must not depend on utilities from the user's PATH.
+        use std::os::unix::fs::PermissionsExt;
+        let head = tmp.path().join("head");
+        std::fs::write(&head, b"#!/bin/sh\nexit 1\n").expect("write stub");
+        std::fs::set_permissions(&head, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        doctor.env("PATH", tmp.path());
+    }
+    let doc_json = doctor
         .args(["doctor", "--json"])
         .output()
         .expect("run doctor --json on v5");

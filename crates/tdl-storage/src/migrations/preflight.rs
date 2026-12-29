@@ -10,6 +10,7 @@ use tdl_core::Namespace;
 
 use super::{LATEST_SCHEMA_VERSION, StorageError};
 use crate::fs_sec::{open_regular_file_nofollow, sidecar_path, symlink_metadata_stable};
+use crate::preflight_reader::copy_main_file_prefix;
 use crate::queries::query_all_namespaces;
 use crate::secrets::{SecretBackendKind, SecretStore};
 
@@ -155,88 +156,15 @@ pub(super) fn read_header(path: &Path) -> Result<Header, StorageError> {
     })
 }
 
-/// Read up to `bytes` from the main database file without opening it in this
-/// process on Unix. Closing any file descriptor for an inode releases every
-/// POSIX `fcntl` advisory lock held by the current process on that inode,
-/// including locks held by an active SQLite connection in rollback-journal mode.
-#[cfg(unix)]
-fn copy_main_file_prefix(
-    path: &Path,
-    bytes: u64,
-    dest: &mut impl std::io::Write,
-) -> Result<u64, StorageError> {
-    if bytes == 0 {
-        return Ok(0);
+/// https://sqlite.org/fileformat2.html#the_database_header
+fn parse_main_header(header: &[u8], len: u64) -> Result<Header, StorageError> {
+    if len == 0 {
+        return Ok(Header {
+            version: 0,
+            journal_mode: "delete".into(),
+        });
     }
-    let mut child = spawn_head(path, bytes)?;
-    let Some(stdout) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(StorageError::Io(
-            "preflight reader missing stdout pipe".into(),
-        ));
-    };
-    let copied = std::io::copy(&mut stdout.take(bytes), dest);
-    let output = child.wait_with_output()?;
-    let copied = copied?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = stderr.trim();
-        let msg = if detail.is_empty() {
-            format!("preflight reader exited with {}", output.status)
-        } else {
-            format!("preflight reader failed: {detail}")
-        };
-        return Err(StorageError::Io(msg));
-    }
-    Ok(copied)
-}
-
-#[cfg(unix)]
-fn spawn_head(path: &Path, bytes: u64) -> std::io::Result<std::process::Child> {
-    use std::process::{Command, Stdio};
-
-    let count = bytes.to_string();
-    let mut last_err = None;
-    for program in ["head", "/usr/bin/head", "/bin/head"] {
-        match Command::new(program)
-            .arg("-c")
-            .arg(&count)
-            .arg("--")
-            .arg(path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-        {
-            Ok(child) => return Ok(child),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => last_err = Some(err),
-            Err(err) => return Err(err),
-        }
-    }
-    Err(last_err.unwrap_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "head utility not found for preflight inspection",
-        )
-    }))
-}
-
-#[cfg(not(unix))]
-fn copy_main_file_prefix(
-    path: &Path,
-    bytes: u64,
-    dest: &mut impl std::io::Write,
-) -> Result<u64, StorageError> {
-    if bytes == 0 {
-        return Ok(0);
-    }
-    let (file, _) = open_regular_file_nofollow(path)?;
-    Ok(std::io::copy(&mut file.take(bytes), dest)?)
-}
-
-fn parse_main_header(header: &[u8]) -> Result<Header, StorageError> {
-    if header.len() < 64 || !header.starts_with(b"SQLite format 3\0") {
+    if len < 100 || header.len() < 64 || !header.starts_with(b"SQLite format 3\0") {
         return Err(StorageError::DatabaseCorrupted(
             "file is not a database".into(),
         ));
@@ -252,50 +180,24 @@ fn parse_main_header(header: &[u8]) -> Result<Header, StorageError> {
     })
 }
 
-/// https://sqlite.org/fileformat2.html#the_database_header
 fn main_header(path: &Path) -> Result<Header, StorageError> {
-    let meta = symlink_metadata_stable(path)?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(StorageError::UnsafePath(format!(
-            "path '{}' is not a regular non-symlink file",
-            path.display()
-        )));
-    }
-    if meta.len() == 0 {
-        return Ok(Header {
-            version: 0,
-            journal_mode: "delete".into(),
-        });
-    }
-    if meta.len() < 100 {
-        return Err(StorageError::DatabaseCorrupted(
-            "file is not a database (truncated SQLite header)".into(),
-        ));
-    }
+    let stamp = Stamp::get(path)?.ok_or_else(|| StorageError::Io("missing database".into()))?;
+    // Check readability even for a truncated header. An I/O failure does
+    // not establish corruption and must never authorize replacement.
+    let bytes = stamp.len.min(64);
     let mut header = Vec::with_capacity(64);
-    if copy_main_file_prefix(path, 64, &mut header)? != 64 {
+    if copy_main_file_prefix(path, bytes, &mut header)? != bytes {
         return Err(StorageError::Io("database changed during preflight".into()));
     }
-    parse_main_header(&header)
+    parse_main_header(&header, stamp.len)
 }
 
 /// Reads the header from a closed private temporary copy directly in-process.
 fn main_header_local(path: &Path) -> Result<Header, StorageError> {
-    let (mut file, meta) = open_regular_file_nofollow(path)?;
-    if meta.len() == 0 {
-        return Ok(Header {
-            version: 0,
-            journal_mode: "delete".into(),
-        });
-    }
-    if meta.len() < 100 {
-        return Err(StorageError::DatabaseCorrupted(
-            "file is not a database (truncated SQLite header)".into(),
-        ));
-    }
-    let mut header = [0u8; 64];
-    file.read_exact(&mut header)?;
-    parse_main_header(&header)
+    let (file, meta) = open_regular_file_nofollow(path)?;
+    let mut header = Vec::with_capacity(64);
+    file.take(64).read_to_end(&mut header)?;
+    parse_main_header(&header, meta.len())
 }
 
 /// A WAL with no alternate version of page one needs no temporary space.

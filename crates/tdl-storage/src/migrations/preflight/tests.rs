@@ -193,29 +193,50 @@ fn data_only_appends_keep_the_observed_wal_prefix_readable() -> Result<(), Stora
 
 #[cfg(unix)]
 #[test]
-#[ignore = "invoked as a child process by preflight_preserves_posix_locks_held_by_active_rollback_connection"]
-fn posix_lock_probe_child() {
-    let path = std::env::var_os("TDLN_PREFLIGHT_LOCK_PROBE_DB")
-        .expect("TDLN_PREFLIGHT_LOCK_PROBE_DB must be set");
-    let conn = Connection::open(&path).expect("child open db");
-    conn.busy_timeout(std::time::Duration::ZERO)
-        .expect("child zero busy timeout");
-    let err = conn
-        .execute_batch("BEGIN IMMEDIATE; UPDATE sentinel SET value = 'external'; COMMIT;")
-        .expect_err("parent EXCLUSIVE lock must block external writer");
-    assert_eq!(
-        err.sqlite_error_code(),
-        Some(rusqlite::ErrorCode::DatabaseBusy),
-        "expected SQLITE_BUSY while parent holds rollback lock, got: {err}"
-    );
-}
-
-#[cfg(unix)]
-#[test]
 fn preflight_preserves_posix_locks_held_by_active_rollback_connection() -> Result<(), StorageError>
 {
+    // A second connection in the same process would consult SQLite's own
+    // lock table and hide any loss of the actual POSIX lock.
+    // Re-enter this test in a separate process so SQLite cannot satisfy
+    // the probe from its in-process lock table. Require a marker from the
+    // child so a stale --exact filter cannot pass with zero tests.
+    const CHILD_DB: &str = "TDLN_TEST_PREFLIGHT_LOCK_DB";
+    if let Some(path) = std::env::var_os(CHILD_DB) {
+        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        db.busy_timeout(std::time::Duration::ZERO)?;
+        match db.execute_batch("BEGIN IMMEDIATE") {
+            Ok(()) => {
+                db.execute_batch("ROLLBACK")?;
+                println!("LOCK_AVAILABLE");
+            }
+            Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => {
+                println!("LOCK_BUSY");
+            }
+            Err(e) => return Err(e.into()),
+        }
+        return Ok(());
+    }
+
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("tdln.sqlite");
+    let busy = || {
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "migrations::preflight::tests::preflight_preserves_posix_locks_held_by_active_rollback_connection",
+                "--nocapture",
+            ])
+            .env(CHILD_DB, &path)
+            .output()
+            .expect("start independent SQLite writer");
+        let out = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success()
+                && (out.contains("LOCK_BUSY") || out.contains("LOCK_AVAILABLE")),
+            "{output:?}"
+        );
+        out.contains("LOCK_BUSY")
+    };
     let db = Connection::open(&path)?;
     db.execute_batch(
         "PRAGMA journal_mode = DELETE;
@@ -224,50 +245,54 @@ fn preflight_preserves_posix_locks_held_by_active_rollback_connection() -> Resul
     )?;
     db.pragma_update(None, "user_version", LATEST_SCHEMA_VERSION)?;
 
-    let assert_external_writer_blocked = |stage: &str| {
-        let exe = std::env::current_exe().expect("test binary path");
-        let output = std::process::Command::new(exe)
-            .args([
-                "--exact",
-                "migrations::preflight::tests::posix_lock_probe_child",
-                "--ignored",
-                "--nocapture",
-            ])
-            .env("TDLN_PREFLIGHT_LOCK_PROBE_DB", &path)
-            .output()
-            .expect("spawn lock probe child");
-        assert!(
-            output.status.success(),
-            "external writer was not blocked after {stage}:\nstdout:\n{}\nstderr:\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    };
-
-    // Case 1: active rollback-journal transaction before pages flush to -journal (exercises main_header).
-    db.execute_batch("BEGIN EXCLUSIVE; UPDATE sentinel SET value = 'from_tx';")?;
+    // The first write creates the journal, so read the raw header first.
+    db.execute_batch("BEGIN EXCLUSIVE;")?;
+    assert!(!sidecar_path(&path, "-journal").exists());
+    assert!(busy(), "the transaction must exclude another writer");
     assert_eq!(read_header(&path)?.version, LATEST_SCHEMA_VERSION);
-    assert_external_writer_blocked("main_header");
+    assert!(busy(), "main_header released the writer lock");
 
-    // Case 2: flushed rollback journal on disk (exercises with_private_copy).
+    db.execute_batch("UPDATE sentinel SET value = 'from_tx';")?;
     db.cache_flush()?;
     assert!(
         std::fs::metadata(sidecar_path(&path, "-journal"))?.len() > 0,
         "expected non-empty rollback journal after cache_flush"
     );
     assert_eq!(read_header(&path)?.version, LATEST_SCHEMA_VERSION);
-    assert_external_writer_blocked("with_private_copy(Header)");
+    assert!(busy(), "sparse copy released the writer lock");
 
-    // Case 3: full private copy (exercises with_private_copy(Namespaces)).
+    // Resolving a vault binding needs a full copy of the database.
     let files = observe(&path)?;
     let v: u32 = with_private_copy(&path, &files, CopyMode::Namespaces, |copy_db, _| {
         Ok(copy_db.pragma_query_value(None, "user_version", |r| r.get(0))?)
     })?;
     assert_eq!(v, LATEST_SCHEMA_VERSION);
-    assert_external_writer_blocked("with_private_copy(Namespaces)");
+    assert!(busy(), "full copy released the writer lock");
 
     db.execute_batch("COMMIT;")?;
+    assert!(!busy(), "a writer must succeed after commit");
     let final_val: String = db.query_row("SELECT value FROM sentinel", [], |r| r.get(0))?;
     assert_eq!(final_val, "from_tx");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_short_header_is_not_evidence_of_corruption() -> Result<(), StorageError> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("tdln.sqlite");
+    std::fs::write(&path, b"short")?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000))?;
+    // Root can still read the file in some build environments.
+    if File::open(&path).is_err() {
+        assert!(matches!(read_header(&path), Err(StorageError::Io(_))));
+    }
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    assert!(matches!(
+        read_header(&path),
+        Err(StorageError::DatabaseCorrupted(_))
+    ));
     Ok(())
 }

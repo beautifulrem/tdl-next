@@ -69,6 +69,7 @@ ipnet = { version = "2", features = ["serde"] }
 libc = { version = "0.2", features = ["extra_traits"] }
 linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "if_ether", "ioctl", "net", "netlink", "no_std", "prctl", "xdp"] }
 mio = { version = "1", features = ["net", "os-ext"] }
+nix = { version = "0.31", features = ["feature", "fs", "process", "term"] }
 percent-encoding = { version = "2" }
 proc-macro2 = { version = "1" }
 quote = { version = "1" }
@@ -92,7 +93,7 @@ hyper-util = { version = "0.1", features = ["client-legacy", "client-proxy", "ht
 ipnet = { version = "2", features = ["serde"] }
 libc = { version = "0.2", features = ["extra_traits"] }
 mio = { version = "1", features = ["net", "os-ext"] }
-nix = { version = "0.31", features = ["feature", "fs"] }
+nix = { version = "0.31", features = ["feature", "fs", "process", "term"] }
 percent-encoding = { version = "2" }
 rustix = { version = "1", features = ["fs", "process", "stdio", "termios", "time"] }
 security-framework-sys = { version = "2" }

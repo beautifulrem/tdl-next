@@ -3427,6 +3427,7 @@ dependencies = [
  "base64",
  "crc32fast",
  "keyring",
+ "nix",
  "ring",
  "rusqlite",
  "rustix",
