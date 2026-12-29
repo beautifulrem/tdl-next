@@ -129,14 +129,30 @@ async fn purge_session_rolls_back_secrets_when_sqlite_delete_fails() {
         .store_serve_token(&ns, &serve_token)
         .expect("store serve token");
 
-    let stale_handle = storage.clone();
-    storage.shutdown().await.expect("shutdown writer");
-
-    let err = stale_handle
-        .purge_session(&secrets, revision)
+    // Let the revision check succeed. The delete runs only after credentials
+    // and the serve token have been taken out of the secret store.
+    rusqlite::Connection::open(storage.db_path())
+        .expect("open second writer")
+        .execute_batch(
+            "CREATE TRIGGER reject_purge BEFORE DELETE ON namespaces
+             BEGIN SELECT RAISE(ABORT, 'forced purge delete failure'); END;",
+        )
+        .expect("install trigger");
+    let err = storage
+        .purge_session(&secrets, revision.clone())
         .await
-        .expect_err("purge must fail once writer is shut down");
-    assert!(matches!(err, StorageError::ActorClosed), "got: {err:?}");
+        .expect_err("the namespace delete must fail");
+    assert!(
+        matches!(&err, StorageError::Sqlite(msg) if msg.contains("forced purge delete failure")),
+        "{err:?}"
+    );
+    assert_eq!(
+        storage
+            .session_revision(&ns)
+            .await
+            .expect("revision preserved"),
+        revision
+    );
     assert_eq!(
         secrets.load_account(&ns).expect("account restored").user_id,
         Some(777)
@@ -145,6 +161,7 @@ async fn purge_session_rolls_back_secrets_when_sqlite_delete_fails() {
         secrets.load_serve_token(&ns).expect("serve token restored"),
         serve_token
     );
+    storage.shutdown().await.expect("shutdown");
 }
 
 #[tokio::test]

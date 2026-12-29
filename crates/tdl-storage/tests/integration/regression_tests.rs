@@ -124,7 +124,7 @@ fn concurrent_secret_store_eight_threads_barrier_never_corrupts_vault() {
 }
 
 #[tokio::test]
-async fn import_bundle_and_save_session_split_roll_back_secrets_on_a_closed_writer() {
+async fn import_bundle_rolls_back_secrets_on_a_closed_writer() {
     let tmp = tempdir().expect("tempdir");
     let dir1 = tmp.path().join("store1");
     let dir2 = tmp.path().join("store2");
@@ -157,9 +157,7 @@ async fn import_bundle_and_save_session_split_roll_back_secrets_on_a_closed_writ
         .expect("import custom profile");
     storage2.shutdown().await.expect("shutdown2");
 
-    // Mid-import failure rollback test: with storage2 shut down while secrets2 is live, attempt
-    // import_bundle updating existing_ns AND adding brand_new_ns, plus save_session_split on split_fail_ns.
-
+    // Update an existing profile and add another in the same import.
     let mut update_bundle = exported.clone();
     let mut base_entry = exported.namespaces["existing_ns"].clone();
     base_entry.app_kind = "builtin".to_string();
@@ -204,29 +202,49 @@ async fn import_bundle_and_save_session_split_roll_back_secrets_on_a_closed_writ
         "brand_new_ns must be rolled back from SecretStore"
     );
 
-    // Also verify save_new_login rolls back SecretStore on SQLite failure.
-    let ns_split_fail = Namespace::new("split_fail_ns").expect("ns");
-    let err2 = closed_clone
+    storage1.shutdown().await.expect("shutdown1");
+}
+
+#[tokio::test]
+async fn new_login_rolls_back_credentials_on_namespace_insert_failure() {
+    let tmp = tempdir().expect("tempdir");
+    let (storage, secrets) = open_stores(tmp.path()).await;
+    let ns = Namespace::new("login_fail").expect("ns");
+    // A closed reader fails the availability check before credentials are written.
+    rusqlite::Connection::open(storage.db_path())
+        .expect("open second writer")
+        .execute_batch(
+            "CREATE TRIGGER reject_login BEFORE INSERT ON namespaces
+             BEGIN SELECT RAISE(ABORT, 'forced login insert failure'); END;",
+        )
+        .expect("install trigger");
+    let error = storage
         .save_new_login(
-            &secrets2,
-            &ns_split_fail,
-            &custom_profile,
+            &secrets,
+            &ns,
+            &AppProfile::desktop(),
             (auth_outcome(1002), None),
-            &old_snapshot,
+            &snapshot(0x11),
             4000,
         )
         .await
-        .expect_err("closed writer must fail save_new_login");
-    assert!(matches!(err2, StorageError::ActorClosed));
+        .expect_err("the namespace insert must fail");
     assert!(
-        matches!(
-            secrets2.load_account(&ns_split_fail),
-            Err(StorageError::SecretNotFound(_))
-        ),
-        "save_session_split failure must roll back SecretStore"
+        matches!(&error, StorageError::Sqlite(msg) if msg.contains("forced login insert failure")),
+        "{error:?}"
     );
-
-    storage1.shutdown().await.expect("shutdown1");
+    assert!(matches!(
+        secrets.load_account(&ns),
+        Err(StorageError::SecretNotFound(_))
+    ));
+    assert!(
+        storage
+            .get_namespace(&ns)
+            .await
+            .expect("namespace")
+            .is_none()
+    );
+    storage.shutdown().await.expect("shutdown");
 }
 
 #[tokio::test]
