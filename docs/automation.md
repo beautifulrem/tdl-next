@@ -163,6 +163,7 @@ How to read `progress`:
 
 - Treat every line as the full state of that `task_id`. Lines can repeat, and several updates can be merged into one.
 - After `resync`, drop what you know and start from the lines that follow.
+- A paused or failed task can resume with the same `task_id`. Keep reading after a pause. Two updates can share an `updated_at_ms` value, so process them in the order received.
 - A `total_bytes` of `0` can mean that the size is not known yet.
 - `bytes_done` includes data kept from an earlier run. If the file changes on Telegram during the download, the count goes back to `0`.
 - Chunk counters cover only this run. A file that was already complete on disk can finish with `0` of `0` chunks.

@@ -161,8 +161,29 @@ impl ChunkBitmap {
         chunk_size: i32,
         align: ChunkAlign,
     ) -> Result<Vec<ChunkSpec>, CoreError> {
+        let mut chunks = Vec::new();
+        self.visit_missing_chunks(chunk_size, align, |spec| chunks.push(spec))?;
+        Ok(chunks)
+    }
+
+    /// Counts the same requests as [`Self::missing_aligned_chunks`] without
+    /// allocating a second list of requests for an interrupted transfer.
+    pub fn missing_aligned_chunk_count(
+        &self,
+        chunk_size: i32,
+        align: ChunkAlign,
+    ) -> Result<usize, CoreError> {
+        self.visit_missing_chunks(chunk_size, align, |_| {})
+    }
+
+    fn visit_missing_chunks(
+        &self,
+        chunk_size: i32,
+        align: ChunkAlign,
+        mut visit: impl FnMut(ChunkSpec),
+    ) -> Result<usize, CoreError> {
         if self.is_complete() {
-            return Ok(Vec::new());
+            return Ok(0);
         }
         if i64::try_from(self.total_size).is_err() {
             return Err(CoreError::InvalidChunkSpec(format!(
@@ -175,7 +196,7 @@ impl ChunkBitmap {
         let align_bytes = align.bytes();
         let step = chunk_size as u64;
 
-        let mut planned: Vec<ChunkSpec> = Vec::new();
+        let mut planned = 0;
         let mut covered_up_to = 0u64;
 
         for gap in self.missing_ranges() {
@@ -188,7 +209,7 @@ impl ChunkBitmap {
             debug_assert!(offset >= covered_up_to);
 
             while offset < gap.end {
-                if planned.len() >= MAX_PLANNED_CHUNKS {
+                if planned >= MAX_PLANNED_CHUNKS {
                     return Err(CoreError::InvalidChunkSpec(format!(
                         "missing_aligned_chunks exceeded planner cap {MAX_PLANNED_CHUNKS}"
                     )));
@@ -213,7 +234,8 @@ impl ChunkBitmap {
                     CoreError::InvalidChunkSpec("chunk cursor overflow".to_string())
                 })?;
                 covered_up_to = covered_up_to.max(offset);
-                planned.push(spec);
+                visit(spec);
+                planned += 1;
             }
         }
 
@@ -506,6 +528,7 @@ mod tests {
                 bm.mark_range_done(off, len);
             }
             let chunks = bm.missing_aligned_chunks(chunk_size, align).expect("plan");
+            prop_assert_eq!(bm.missing_aligned_chunk_count(chunk_size, align).expect("count"), chunks.len());
             let mut covered = ChunkBitmap::new(total_size);
             let mut prev_end = 0u64;
             for spec in &chunks {

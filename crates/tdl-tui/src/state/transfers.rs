@@ -89,8 +89,10 @@ impl TuiApp {
                 continue;
             }
             // The next incremental update is checked against both views.
-            // A full resync may have observed a restart missed by the store poll.
-            if restarted && let Some(row) = self.transfers.persisted_tasks.get_mut(&t.task_id) {
+            // A full resync can observe a restart or resume missed by the store poll.
+            if let Some(row) = self.transfers.persisted_tasks.get_mut(&t.task_id)
+                && (restarted || (t.state.is_active() && !row.state.is_active()))
+            {
                 row.state = t.state;
                 row.updated_at_ms = t.updated_at_ms;
             }

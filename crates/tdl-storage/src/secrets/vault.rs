@@ -30,36 +30,40 @@ pub(crate) fn inspect_unsupported_vault_kdf(data_dir: &Path) -> Option<u8> {
         return None;
     }
     let (file, _) = open_regular_file_nofollow(&vault_path).ok()?;
-    let mut header = Vec::with_capacity(9);
-    file.take(9).read_to_end(&mut header).ok()?;
-    if header.len() < 9 || &header[0..8] != VAULT_MAGIC {
-        return None;
-    }
-    let kdf_kind = header[8];
-    (!matches!(kdf_kind, KDF_KEY_FILE_HKDF | KDF_ARGON2ID_PASSPHRASE)).then_some(kdf_kind)
+    let header = read_vault_header(file).ok()?;
+    unsupported_kdf(&header)
+}
+
+fn read_vault_header(file: impl std::io::Read) -> Result<Zeroizing<Vec<u8>>, StorageError> {
+    let mut header = Zeroizing::new(Vec::with_capacity(9));
+    file.take(9).read_to_end(&mut header)?;
+    Ok(header)
+}
+
+fn vault_kdf(header: &[u8]) -> Option<u8> {
+    header.strip_prefix(VAULT_MAGIC)?.first().copied()
+}
+
+fn unsupported_kdf(header: &[u8]) -> Option<u8> {
+    vault_kdf(header).filter(|&kdf| !matches!(kdf, KDF_KEY_FILE_HKDF | KDF_ARGON2ID_PASSPHRASE))
 }
 
 fn read_existing_vault_kdf(path: &Path) -> Result<Option<u8>, StorageError> {
     if !path_exists_non_symlink(path)? {
         return Ok(None);
     }
-    let file = open_strict_existing_file(path)?;
-    let mut header = Vec::with_capacity(9);
-    file.take(9).read_to_end(&mut header)?;
-    if header.len() < 9 || &header[0..8] != VAULT_MAGIC {
-        return Ok(None);
-    }
-    Ok(Some(header[8]))
+    let header = read_vault_header(open_strict_existing_file(path)?)?;
+    Ok(vault_kdf(&header))
 }
 
-fn read_strict_bounded_file(
-    path: &Path,
+fn finish_bounded_read(
+    file: std::fs::File,
+    mut raw: Zeroizing<Vec<u8>>,
     max_bytes: usize,
     label: &str,
 ) -> Result<Zeroizing<Vec<u8>>, StorageError> {
-    let file = open_strict_existing_file(path)?;
-    let mut raw = Zeroizing::new(Vec::new());
-    file.take((max_bytes as u64).saturating_add(1))
+    let remaining = max_bytes.saturating_sub(raw.len()) as u64;
+    file.take(remaining.saturating_add(1))
         .read_to_end(&mut raw)?;
     if raw.len() > max_bytes {
         return Err(StorageError::VaultCorrupted(format!(
@@ -85,15 +89,14 @@ impl SecretStore {
         if !path_exists_non_symlink(&self.vault_path)? {
             return Ok(VaultPayload::default());
         }
-        let raw = read_strict_bounded_file(&self.vault_path, MAX_VAULT_FILE_BYTES, "vault.enc")?;
-        // A newer format need not use this version's salt, nonce or tag
-        // lengths. Recognize its version before applying the current layout.
-        if raw.starts_with(VAULT_MAGIC)
-            && let Some(&found) = raw.get(8)
-            && !matches!(found, KDF_KEY_FILE_HKDF | KDF_ARGON2ID_PASSPHRASE)
-        {
+        // Check the version before applying either size bound. Continue
+        // on the same file handle so the header and body cannot diverge.
+        let mut file = open_strict_existing_file(&self.vault_path)?;
+        let header = read_vault_header(&mut file)?;
+        if let Some(found) = unsupported_kdf(&header) {
             return Err(StorageError::UnsupportedVaultVersion { found });
         }
+        let raw = finish_bounded_read(file, header, MAX_VAULT_FILE_BYTES, "vault.enc")?;
         if raw.len() < VAULT_HEADER_LEN + 16 {
             return Err(StorageError::InvalidVaultFile(
                 "vault file truncated".to_string(),
@@ -237,7 +240,8 @@ impl SecretStore {
             ));
         }
         self.validate_keyfile_if_present()?;
-        let raw = read_strict_bounded_file(&self.vault_key_path, 32, "vault.key")?;
+        let file = open_strict_existing_file(&self.vault_key_path)?;
+        let raw = finish_bounded_read(file, Zeroizing::default(), 32, "vault.key")?;
         if raw.len() != 32 {
             return Err(StorageError::InvalidVaultFile(format!(
                 "invalid vault.key length {} (expected 32)",
@@ -407,6 +411,34 @@ mod vault_version_tests {
             store.list_account_namespaces().expect_err("new layout"),
             StorageError::UnsupportedVaultVersion { found: 99 },
         );
+
+        // A future format can also exceed the current file-size limit.
+        let set_size = || {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&vault_path)
+                .expect("vault file")
+                .set_len(MAX_VAULT_FILE_BYTES as u64 + 1)
+                .expect("extend synthetic vault");
+        };
+        set_size();
+        assert_eq!(inspect_unsupported_vault_kdf(tmp.path()), Some(99));
+        assert_eq!(
+            store.list_account_namespaces().expect_err("larger layout"),
+            StorageError::UnsupportedVaultVersion { found: 99 },
+        );
+        assert_eq!(
+            std::fs::metadata(&vault_path).expect("vault").len(),
+            MAX_VAULT_FILE_BYTES as u64 + 1
+        );
+
+        raw[8] = KDF_KEY_FILE_HKDF;
+        atomic_write_secure(&vault_path, &raw).expect("supported version");
+        set_size();
+        assert!(matches!(
+            store.list_account_namespaces().expect_err("current size limit"),
+            StorageError::VaultCorrupted(reason) if reason.contains("exceeds")
+        ));
     }
 }
 

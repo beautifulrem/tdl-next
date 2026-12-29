@@ -147,12 +147,14 @@ fn preflight_preserves_unsafe_path_for_symlink_sidecar() -> Result<(), StorageEr
     std::fs::write(&decoy, b"not a wal")?;
     symlink(&decoy, sidecar_path(&path, "-wal"))?;
 
-    let err = preflight::read_header(&path)
-        .err()
-        .expect("symlink -wal must fail preflight");
-    assert!(
-        matches!(err, StorageError::UnsafePath(_)),
-        "expected UnsafePath, got {err:?}"
-    );
+    assert!(matches!(
+        preflight::read_header(&path),
+        Err(StorageError::UnsafePath(_))
+    ));
+    assert!(matches!(
+        inspect_data_dir_preflight(tmp.path(), &tdl_core::Namespace::default()),
+        Err(StorageError::UnsafePath(_))
+    ));
+    assert_eq!(std::fs::read(decoy)?, b"not a wal");
     Ok(())
 }

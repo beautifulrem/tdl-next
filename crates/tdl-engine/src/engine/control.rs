@@ -201,7 +201,7 @@ impl EngineHandle {
             match self
                 .inner
                 .kernel
-                .persist_transition_if(id, task.state, to, Some(reason.to_string()))
+                .persist_transition_if(id, task.state, to, Some(reason.to_string()), None)
                 .await?
             {
                 TaskStateUpdateOutcome::Updated(updated) => {

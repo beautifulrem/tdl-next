@@ -21,7 +21,17 @@ async fn run_scenario(
     r5_resilience_tui::run_r5_resilience_tui_scenario(name, iters).await
 }
 
-fn main() -> ExitCode {
+fn main() -> std::io::Result<ExitCode> {
+    // Reopening a database should exercise the same reader as tdln, even
+    // on a minimal benchmark host without a system interpreter.
+    #[cfg(unix)]
+    if tdl_storage::init_preflight_reader()? {
+        return Ok(ExitCode::SUCCESS);
+    }
+    Ok(run())
+}
+
+fn run() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let mut is_sanity = false;
     let mut scenario: Option<String> = None;

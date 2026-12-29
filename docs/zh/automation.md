@@ -165,6 +165,7 @@ tdln dl -f telegram.json -d ./media --skip-same --progress-jsonl > result.jsonl 
 
 - 每一行都是该 `task_id` 的完整状态。行可能重复，多次更新也可能合并成一次。
 - 收到 `resync` 后，丢弃已有的状态，从后面的行重新开始。
+- 暂停或失败的任务可以使用同一 `task_id` 继续传输。暂停后请继续读取。两条更新的 `updated_at_ms` 可能相同，请按收到的顺序处理。
 - `total_bytes` 为 `0` 可能表示大小未知。
 - `bytes_done` 包含以前保留的数据。如果下载期间 Telegram 上的文件有变化，它会回到 `0`。
 - 分块计数只统计本次运行。如果文件在磁盘上已经完整，结束时可能是 `0` / `0`。

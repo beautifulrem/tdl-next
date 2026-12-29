@@ -920,6 +920,34 @@ fn mcp_help_hides_global_options_and_runtime_still_rejects_them() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn preflight_reader_accepts_only_the_expected_file() -> std::io::Result<()> {
+    use std::os::unix::{fs::MetadataExt, process::CommandExt};
+    let tmp = tempfile::tempdir()?;
+    let original = tmp.path().join("db");
+    let other = tmp.path().join("other");
+    std::fs::write(&original, b"expected")?;
+    std::fs::write(&other, b"different")?;
+    let expected = original.metadata()?;
+    let read = |path: &std::path::Path| {
+        tdln_cmd()
+            .arg0("tdln-sqlite-prefix-reader")
+            .arg("3")
+            .arg(expected.dev().to_string())
+            .arg(expected.ino().to_string())
+            .stdin(std::fs::File::open(path)?)
+            .output()
+    };
+    let ok = read(&original)?;
+    assert!(ok.status.success());
+    assert_eq!(ok.stdout, b"exp");
+    let changed = read(&other)?;
+    assert!(!changed.status.success());
+    assert!(changed.stdout.is_empty());
+    Ok(())
+}
+
 #[test]
 fn future_schema_v5_doctor_reports_degraded_health_and_leaves_db_untouched() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -983,7 +1011,17 @@ fn future_schema_v5_doctor_reports_degraded_health_and_leaves_db_untouched() {
     assert!(text_out.contains("tdln recover"), "{text_out}");
 
     // `tdln doctor --json` must exit 0 and emit healthy=false with schema_version=5.
-    let doc_json = tdln_with_data(tmp.path(), tmp.path())
+    let mut doctor = tdln_with_data(tmp.path(), tmp.path());
+    #[cfg(unix)]
+    {
+        // A standalone tdln must not depend on utilities from the user's PATH.
+        use std::os::unix::fs::PermissionsExt;
+        let head = tmp.path().join("head");
+        std::fs::write(&head, b"#!/bin/sh\nexit 1\n").expect("write stub");
+        std::fs::set_permissions(&head, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        doctor.env("PATH", tmp.path());
+    }
+    let doc_json = doctor
         .args(["doctor", "--json"])
         .output()
         .expect("run doctor --json on v5");

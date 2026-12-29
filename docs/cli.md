@@ -73,6 +73,8 @@ Global options work before or after the command name. A flag wins over its envir
 
 `-h`, `--help` prints help, and `-V`, `--version` prints the version number.
 
+**SQLite startup.** Commands that open the database check its version first. A normal WAL with no schema version change needs no temporary copy. A pending rollback journal or a WAL that may change the version requires writable temporary space for the journals and a private database header. The temporary file has the same logical length as the database, so a filesystem without sparse files may need that much free space. On Unix, point `TMPDIR` at a writable directory with enough space. On Windows, use `TEMP` or `TMP`.
+
 ## Environment variables
 
 These have no global flag of their own. On/off variables accept `1`, `true`, `yes`, `on` and `0`, `false`, `no`, `off`.
@@ -369,7 +371,7 @@ tdln doctor [--strict] [--ntp-probe <HOST>]
 
 Checks the configuration, database, credential store, and network, and prints no secrets. With a proxy, it checks only that the proxy answers. It does not check that you are signed in.
 
-If the database or the selected vault requires a newer version, `doctor` reports the version and skips the network checks. Upgrade `tdln` or restore a backup from before the upgrade into an empty data directory. The preflight leaves the original files in place. If SQLite has a pending journal, the check needs temporary space for a private copy of the database and journal.
+If the database or the selected vault requires a newer version, `doctor` reports the version and skips the network checks. Upgrade `tdln` or restore a backup from before the upgrade into an empty data directory. The preflight leaves the original files in place. The [SQLite startup](#global-options) space requirements apply here too. If the vault uses an unknown format, checking which account uses it can also require a full private database copy.
 
 | Option | Description |
 |---|---|

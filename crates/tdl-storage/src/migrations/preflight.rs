@@ -10,6 +10,7 @@ use tdl_core::Namespace;
 
 use super::{LATEST_SCHEMA_VERSION, StorageError};
 use crate::fs_sec::{open_regular_file_nofollow, sidecar_path, symlink_metadata_stable};
+use crate::preflight_reader::copy_main_file_prefix;
 use crate::queries::query_all_namespaces;
 use crate::secrets::{SecretBackendKind, SecretStore};
 
@@ -146,7 +147,7 @@ pub(super) fn read_header(path: &Path) -> Result<Header, StorageError> {
         with_private_copy(path, files, CopyMode::Header, |db, copy| {
             let version = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
             drop(db);
-            let journal_mode = main_header(copy)?.journal_mode;
+            let journal_mode = main_header_local(copy)?.journal_mode;
             Ok(Header {
                 version,
                 journal_mode,
@@ -156,22 +157,14 @@ pub(super) fn read_header(path: &Path) -> Result<Header, StorageError> {
 }
 
 /// https://sqlite.org/fileformat2.html#the_database_header
-fn main_header(path: &Path) -> Result<Header, StorageError> {
-    let (mut file, meta) = open_regular_file_nofollow(path)?;
-    if meta.len() == 0 {
+fn parse_main_header(header: &[u8], len: u64) -> Result<Header, StorageError> {
+    if len == 0 {
         return Ok(Header {
             version: 0,
             journal_mode: "delete".into(),
         });
     }
-    if meta.len() < 100 {
-        return Err(StorageError::DatabaseCorrupted(
-            "file is not a database (truncated SQLite header)".into(),
-        ));
-    }
-    let mut header = [0u8; 64];
-    file.read_exact(&mut header)?;
-    if !header.starts_with(b"SQLite format 3\0") {
+    if len < 100 || header.len() < 64 || !header.starts_with(b"SQLite format 3\0") {
         return Err(StorageError::DatabaseCorrupted(
             "file is not a database".into(),
         ));
@@ -185,6 +178,26 @@ fn main_header(path: &Path) -> Result<Header, StorageError> {
         }
         .into(),
     })
+}
+
+fn main_header(path: &Path) -> Result<Header, StorageError> {
+    let stamp = Stamp::get(path)?.ok_or_else(|| StorageError::Io("missing database".into()))?;
+    // Check readability even for a truncated header. An I/O failure does
+    // not establish corruption and must never authorize replacement.
+    let bytes = stamp.len.min(64);
+    let mut header = Vec::with_capacity(64);
+    if copy_main_file_prefix(path, bytes, &mut header)? != bytes {
+        return Err(StorageError::Io("database changed during preflight".into()));
+    }
+    parse_main_header(&header, stamp.len)
+}
+
+/// Reads the header from a closed private temporary copy directly in-process.
+fn main_header_local(path: &Path) -> Result<Header, StorageError> {
+    let (file, meta) = open_regular_file_nofollow(path)?;
+    let mut header = Vec::with_capacity(64);
+    file.take(64).read_to_end(&mut header)?;
+    parse_main_header(&header, meta.len())
 }
 
 /// A WAL with no alternate version of page one needs no temporary space.
@@ -256,14 +269,20 @@ fn with_private_copy<T>(
         if !suffix.is_empty() && len == 0 {
             continue;
         }
-        let (file, _) = open_regular_file_nofollow(&sidecar_path(path, suffix))?;
+        let src = sidecar_path(path, suffix);
         let mut dest = File::create_new(sidecar_path(&copy, suffix))?;
         let bytes = if suffix.is_empty() && matches!(mode, CopyMode::Header) {
             len.min(65_536)
         } else {
             len
         };
-        if std::io::copy(&mut file.take(bytes), &mut dest)? != bytes {
+        let copied = if suffix.is_empty() {
+            copy_main_file_prefix(&src, bytes, &mut dest)?
+        } else {
+            let (file, _) = open_regular_file_nofollow(&src)?;
+            std::io::copy(&mut file.take(bytes), &mut dest)?
+        };
+        if copied != bytes {
             return Err(StorageError::Io("database changed during preflight".into()));
         }
         if bytes < len {
