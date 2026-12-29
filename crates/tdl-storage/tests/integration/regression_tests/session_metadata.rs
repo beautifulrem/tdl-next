@@ -99,8 +99,9 @@ async fn purge_removes_only_the_selected_namespaces_transfer_metadata() {
     }
 
     // Purging `work` deletes its upload_idem and task-scoped metadata, never touching `work_2`.
+    let rev_a = storage.session_revision(&ns_a).await.expect("revision");
     storage
-        .purge_namespace_all(&secrets, &ns_a)
+        .purge_session(&secrets, rev_a)
         .await
         .expect("purge work");
     for (key, expected) in [
@@ -151,18 +152,30 @@ impl Account {
         }
     }
 
-    async fn save(&self, owner: Option<i64>, snapshot: &SessionSnapshot) {
+    async fn save_login(&self, owner: i64, snapshot: &SessionSnapshot) {
         self.db
-            .save_session_split_with_proxy(
+            .save_new_login(
                 &self.secrets,
                 &self.task.namespace,
                 &AppProfile::desktop(),
-                (owner, None),
+                (auth_outcome(owner), None),
                 snapshot,
                 1000,
             )
             .await
-            .expect("save session");
+            .expect("save login");
+    }
+
+    async fn restore(&self, owner: Option<i64>, snapshot: &SessionSnapshot) {
+        let archive = snapshot_bundle(
+            self.task.namespace.as_str(),
+            &AppProfile::desktop(),
+            owner,
+            snapshot,
+        );
+        BackupManager::import_bundle(&self.db, &self.secrets, &archive, 1000)
+            .await
+            .expect("restore session");
     }
 
     async fn seed_upload(&self) {
@@ -208,7 +221,7 @@ impl Account {
 #[tokio::test]
 async fn skipped_revision_write_rolls_back_the_restore_and_keeps_uploads() {
     let account = Account::open().await;
-    account.save(Some(1001), &snapshot(0x11)).await;
+    account.save_login(1001, &snapshot(0x11)).await;
     account.seed_upload().await;
     let ns = &account.task.namespace;
     let db = &account.db;
@@ -239,11 +252,11 @@ async fn skipped_revision_write_rolls_back_the_restore_and_keeps_uploads() {
 #[tokio::test]
 async fn switching_owners_and_restoring_without_an_owner_clear_uploads() {
     let account = Account::open().await;
+    account.save_login(1001, &snapshot(0x11)).await;
     account.seed_upload().await;
-    account.save(Some(1001), &snapshot(0x11)).await;
     account.check_upload("first known user", true, true).await;
 
-    account.save(Some(2002), &snapshot(0x22)).await;
+    account.restore(Some(2002), &snapshot(0x22)).await;
     account.check_upload("new user", false, false).await;
     account.seed_upload().await;
 
@@ -282,21 +295,14 @@ async fn switching_owners_and_restoring_without_an_owner_clear_uploads() {
 }
 
 #[tokio::test]
-async fn adding_a_dc_keeps_progress_but_rotating_keys_preserves_only_the_receipt() {
+async fn restoring_same_owner_preserves_receipt_and_clears_upload_progress() {
     let account = Account::open().await;
-    let mut session = snapshot(0x33);
-    account.save(Some(3003), &session).await;
+    account.save_login(3003, &snapshot(0x33)).await;
     account.seed_upload().await;
-    session.dc_options.push(SnapshotDcOption {
-        id: 4,
-        ipv4: SocketAddrV4::new(Ipv4Addr::new(149, 154, 167, 91), 443),
-        ipv6: SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0),
-        auth_key_hex: Some(tdl_protocol::encode_hex_lower(&[0x44; 256])),
-    });
-    account.save(Some(3003), &session).await;
-    account.check_upload("added DC", true, true).await;
-    account.save(Some(3003), &snapshot(0x55)).await;
-    account.check_upload("rotated keys", true, false).await;
+    account.restore(Some(3003), &snapshot(0x55)).await;
+    account
+        .check_upload("same-owner restore", true, false)
+        .await;
     account.db.shutdown().await.expect("shutdown");
 }
 
@@ -315,42 +321,11 @@ fn cached_peer(id: i64) -> CachedPeerRecord {
 }
 
 #[tokio::test]
-async fn anonymous_refresh_keeps_the_owner_only_with_continuous_keys() {
-    let account = Account::open().await;
-    account.save(Some(3003), &snapshot(0x55)).await;
-    account.seed_upload().await;
-    account.save(None, &snapshot(0x66)).await;
-    assert_eq!(account.profile().await.user_id, None);
-    account
-        .check_upload("known to anonymous with new key", false, false)
-        .await;
-
-    account.seed_upload().await;
-    account.save(Some(4004), &snapshot(0x77)).await;
-    account
-        .check_upload("anonymous to known with new key", false, false)
-        .await;
-
-    account.seed_upload().await;
-    let ns = &account.task.namespace;
-    account
-        .db
-        .upsert_peers_for_account(ns, 4004, vec![cached_peer(4004)], 1018)
-        .await
-        .expect("seed peer");
-    account.save(None, &snapshot(0x77)).await;
-    assert_eq!(account.profile().await.user_id, Some(4004));
-    assert!(!query_peer_rows(account.db.db_path(), ns).is_empty());
-    account.check_upload("same-key refresh", true, true).await;
-    account.db.shutdown().await.expect("shutdown");
-}
-
-#[tokio::test]
-async fn anonymous_save_after_a_metadata_only_restore_cannot_inherit_a_profile() {
+async fn anonymous_restore_after_a_metadata_only_restore_cannot_inherit_a_profile() {
     for user_id in [Some(4004), None] {
         let account = Account::open().await;
         let ns = &account.task.namespace;
-        account.save(Some(4004), &snapshot(0x77)).await;
+        account.save_login(4004, &snapshot(0x77)).await;
         account.seed_upload().await;
         let mut entry = desktop_entry();
         entry.user_id = user_id;
@@ -368,7 +343,7 @@ async fn anonymous_save_after_a_metadata_only_restore_cannot_inherit_a_profile()
             .await;
         assert!(!query_peer_rows(account.db.db_path(), ns).is_empty());
         account.seed_upload().await;
-        account.save(None, &snapshot(0x88)).await;
+        account.restore(None, &snapshot(0x88)).await;
         let profile = account.profile().await;
         assert_eq!(profile.user_id, None);
         assert_eq!(profile.username, None);
@@ -386,11 +361,11 @@ async fn anonymous_save_after_a_metadata_only_restore_cannot_inherit_a_profile()
 #[tokio::test]
 async fn missing_vault_keeps_receipts_only_for_the_same_known_user() {
     let account = Account::open().await;
-    account.save(None, &snapshot(0x99)).await;
+    account.restore(None, &snapshot(0x99)).await;
     for (key, same_user) in [(0xAA, false), (0xBB, true)] {
         account.seed_upload().await;
         std::fs::remove_file(account.dir.path().join("vault.enc")).expect("simulate vault reset");
-        account.save(Some(6006), &snapshot(key)).await;
+        account.restore(Some(6006), &snapshot(key)).await;
         account.check_upload("vault reset", same_user, false).await;
     }
     account.db.shutdown().await.expect("shutdown");

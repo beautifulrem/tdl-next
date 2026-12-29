@@ -5,16 +5,13 @@ use tdl_core::{Namespace, TransferId};
 use tdl_protocol::SnapshotUpdatesState;
 
 use super::tasks::ensure_namespace_in_tx;
-use super::{
-    OverlayMap, PreparedSession, SeqGuard, SessionWrite, require_one_row, with_immediate_tx,
-};
+use super::{OverlayMap, PreparedSession, SeqGuard, require_one_row, with_immediate_tx};
 use crate::error::StorageError;
 use crate::models::SessionRevision;
 use crate::models::{
     CachedPeerRecord, DcEndpointRecord, NamespaceRecord, peer_kind_to_str, revision_key,
 };
 use crate::queries::query_namespace;
-use crate::secrets::PriorAuthKeys;
 
 fn upsert_namespace_profile_in_tx(
     tx: &Connection,
@@ -383,30 +380,12 @@ fn save_session_in_tx(
     if let Some(prev) = query_namespace(tx, ns.as_str())? {
         session.mode.check_occupied(ns, prev.user_id.is_some())?;
         record.created_at_ms = prev.created_at_ms;
-        let user_changed = record.user_id.is_some() && prev.user_id != record.user_id;
-        let switched_account = prev.user_id.is_some() && user_changed;
         let same_owner = prev.user_id.is_some() && prev.user_id == record.user_id;
-        let preserved = session.prior_keys == PriorAuthKeys::Preserved;
-        let keys_changed = session.prior_keys == PriorAuthKeys::Replaced
-            || (prev.secret_ref.is_some() && !preserved);
-        let unverified = record.user_id.is_none() && !preserved;
-        let replace_profile =
-            session.mode != SessionWrite::Refresh || (keys_changed && !same_owner) || unverified;
-
-        // Only a continuous refresh can inherit the old profile and peer cache.
-        purge_peers = replace_profile || user_changed;
-        if !purge_peers {
-            record.user_id = prev.user_id;
-            record.username = prev.username;
-            record.first_name = prev.first_name;
-            record.last_name = prev.last_name;
-            record.is_bot = prev.is_bot;
-        }
-
-        // Key rotation invalidates unfinished uploads. A new or unverified
-        // owner must also lose the prior account's tasks and delivery receipts.
-        purge_transfers = switched_account || (replace_profile && !same_owner);
-        purge_upload_state = replace_profile || keys_changed;
+        purge_peers = true;
+        // Replacing a session invalidates unfinished uploads; a different or
+        // unverified owner must also lose the prior account's tasks and receipts.
+        purge_transfers = !same_owner;
+        purge_upload_state = true;
     }
 
     upsert_namespace_profile_in_tx(tx, &record)?;

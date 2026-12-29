@@ -128,8 +128,12 @@ async fn late_mark_chunk_done_on_deleted_task_never_poisons_writer_actor() {
         SecretStore::open(tmp.path(), SecretBackendMode::EncryptedFileOnly).expect("open secrets");
     storage.upsert_task(&t1).await.expect("upsert t1");
     storage.upsert_task(&t3).await.expect("upsert t3");
+    let doomed_rev = storage
+        .session_revision(&doomed_ns)
+        .await
+        .expect("session_revision");
     storage
-        .purge_namespace_all(&secrets, &doomed_ns)
+        .purge_session(&secrets, doomed_rev)
         .await
         .expect("delete t1 with its namespace");
 

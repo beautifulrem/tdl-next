@@ -77,9 +77,10 @@ async fn readable_keyring_without_default_collection_saves_and_reopens_login() {
         SecretBackendKind::EncryptedFile
     );
     let (_, account) = storage
-        .load_session_rehydrated(&reopened, &ns)
+        .load_session_with_revision(&reopened, &ns)
         .await
         .expect("read vault")
+        .0
         .expect("stored login");
     assert_eq!(account.user_id, Some(7));
     assert!(account.has_home_dc_key(2));

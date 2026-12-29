@@ -208,9 +208,10 @@ async fn native_backup_recover_multi_dc_custom_profile_encrypted_and_rollback() 
     );
 
     let (rehydrated, creds) = dst_storage
-        .load_session_rehydrated(&dst_secrets, &default_ns)
+        .load_session_with_revision(&dst_secrets, &default_ns)
         .await
         .expect("load default")
+        .0
         .expect("default present");
     assert_eq!(rehydrated.home_dc, 2);
     assert_eq!(creds.dc_auth_keys.len(), 3);

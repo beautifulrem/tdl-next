@@ -240,34 +240,6 @@ impl AccountCredentialsDto {
             proxy_password: self.proxy_password.take().map(Zeroizing::new),
         })
     }
-
-    fn compare_keys(&self, next: &AccountCredentials) -> PriorAuthKeys {
-        if self.dc_auth_keys_b64.is_empty() {
-            return PriorAuthKeys::Absent;
-        }
-        let Ok(keys) =
-            decode_auth_keys_b64(&self.dc_auth_keys_b64, "", StorageError::VaultCorrupted)
-        else {
-            return PriorAuthKeys::Replaced;
-        };
-        if keys
-            .iter()
-            .all(|(id, key)| next.dc_auth_keys.get(id) == Some(key))
-        {
-            PriorAuthKeys::Preserved
-        } else {
-            PriorAuthKeys::Replaced
-        }
-    }
-}
-
-/// An absent key set gives no evidence of session continuity. A corrupt
-/// prior payload is treated as replaced, just like a removed or rotated key.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PriorAuthKeys {
-    Absent,
-    Preserved,
-    Replaced,
 }
 
 /// Base64-encodes each DC's `auth_key`; whoever owns the result must zeroize it on drop.

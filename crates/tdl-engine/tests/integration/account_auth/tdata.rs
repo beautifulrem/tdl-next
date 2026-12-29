@@ -199,9 +199,10 @@ async fn auth_tdata_passcode_multi_account_symlink_rejection_and_logout() {
     // Profile backfill only trusts a signed-in user that matches the stored record.
     let (snap, creds) = engine
         .storage()
-        .load_session_rehydrated(engine.secrets(), &Namespace::default())
+        .load_session_with_revision(engine.secrets(), &Namespace::default())
         .await
         .expect("rehydrate")
+        .0
         .expect("present");
     assert_eq!(snap.home_dc, 4);
     assert_eq!(creds.dc_auth_keys.get(&4).expect("dc4 key").as_ref(), &key1);
@@ -241,7 +242,7 @@ async fn auth_tdata_passcode_multi_account_symlink_rejection_and_logout() {
     assert!(
         engine
             .storage()
-            .load_session_rehydrated(engine.secrets(), &Namespace::default())
+            .load_session_with_revision(engine.secrets(), &Namespace::default())
             .await
             .is_err()
     );
@@ -348,9 +349,10 @@ async fn auth_tdata_import_refused_when_namespace_already_signed_in() {
     assert!(
         engine
             .storage()
-            .load_session_rehydrated(engine.secrets(), &Namespace::default())
+            .load_session_with_revision(engine.secrets(), &Namespace::default())
             .await
             .expect("rehydrate")
+            .0
             .is_none(),
         "no session must be persisted by the refused import"
     );
