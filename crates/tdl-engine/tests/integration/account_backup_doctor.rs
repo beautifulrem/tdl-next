@@ -346,6 +346,27 @@ fn write_strict_file(path: &std::path::Path, bytes: &[u8]) {
 
 #[tokio::test]
 async fn recover_replace_corrupt_quarantines_only_corrupt_stores_and_protects_bad_backups() {
+    // The entry point must open a fresh database after quarantine, so it
+    // selects the backend itself. Isolate this test from the host keyring
+    // and passphrase without mutating the environment of sibling tests.
+    if std::env::var("TDLN_DISABLE_KEYRING").as_deref() != Ok("1")
+        || std::env::var_os("TDLN_VAULT_PASSPHRASE").is_some()
+    {
+        let output = Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "account_backup_doctor::recover_replace_corrupt_quarantines_only_corrupt_stores_and_protects_bad_backups",
+            ])
+            .env("TDLN_DISABLE_KEYRING", "1")
+            .env_remove("TDLN_VAULT_PASSPHRASE")
+            .output()
+            .expect("run recovery test with an encrypted file backend");
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "isolated recovery test failed: {output:?}"
+        );
+        return;
+    }
     let cluster = MockTelegramCluster::start().await;
     cluster
         .configure_auth(|cfg| {
@@ -577,9 +598,14 @@ async fn recover_replace_corrupt_quarantines_only_corrupt_stores_and_protects_ba
     // 4. Both tdln.sqlite and vault.enc corrupted: both land in ONE 0o700 quarantine directory.
     let both_dir = tmp.path().join("corrupt_both");
     let both_cfg = make_cfg(&both_dir);
-    write_strict_file(&both_dir.join("tdln.sqlite"), b"corrupt-sqlite-header");
-    write_strict_file(&both_dir.join("vault.enc"), b"corrupt-vault-bytes");
-    write_strict_file(&both_dir.join("vault.key"), b"short-key");
+    let damaged: [(&str, &[u8]); 3] = [
+        ("tdln.sqlite", b"corrupt-sqlite-header"),
+        ("vault.enc", b"corrupt-vault-bytes"),
+        ("vault.key", b"short-key"),
+    ];
+    for (name, bytes) in damaged {
+        write_strict_file(&both_dir.join(name), bytes);
+    }
     let both_rep =
         recover_backup_in_data_dir(&both_cfg, make_opts(&enc_bak, bak_pass, true), &cancel)
             .await
@@ -592,9 +618,11 @@ async fn recover_replace_corrupt_quarantines_only_corrupt_stores_and_protects_ba
         1,
         "all quarantined files must share one quarantine directory"
     );
-    assert!(both_q_dirs[0].join("tdln.sqlite").is_file());
-    for path in &both_rep.quarantined_paths {
-        assert_eq!(path.parent(), Some(both_q_dirs[0].as_path()));
+    assert_eq!(both_rep.quarantined_paths.len(), damaged.len());
+    for (name, original) in damaged {
+        let path = both_q_dirs[0].join(name);
+        assert!(both_rep.quarantined_paths.contains(&path), "{path:?}");
+        assert_eq!(fs::read(path).expect("quarantined file"), original);
     }
 }
 
