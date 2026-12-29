@@ -128,7 +128,9 @@ Telegram 发现同一个会话在两处同时使用，于是结束了它。两�
 tdln recover --replace-corrupt -f accounts.backup.tdln.enc
 ```
 
-`tdln` 会先校验并解密备份文件，再获取独占传输锁。只有损坏的本地存储文件（`tdln.sqlite` 及其 `-wal`/`-shm`/`-journal` 辅助文件，以及/或 `vault.enc` 和损坏的 `vault.key`）会被移入数据目录中权限为 `0700` 的隔离文件夹 `<data_dir>/corrupt-<timestamp>/`。正常的存储不会被隔离，任何文件都不会被永久删除；如果备份文件无效或备份口令错误，数据目录会保持原样。
+备份校验失败时，本地存储保持原样。校验通过后，`tdln` 会持有独占传输锁，移动损坏文件并导入备份。单凭保险库认证失败不会触发隔离。隔离数据库时，`-wal`、`-shm` 和 `-journal` 辅助文件也会一起移动。
+
+如果移动文件后恢复失败，请查看错误中列出的路径，并保留整个 `corrupt-<timestamp>` 目录。重试前先用 `tdln account ls` 核对账号。恢复可能更新正常的存储，同一命名空间换成其他账号时还会清空原有传输记录。
 
 ## Linux 服务器和容器中的问题
 

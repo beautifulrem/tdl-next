@@ -147,8 +147,21 @@ pub(super) async fn run_recover(
     }
 
     let config = EngineConfig::from_app_config(app)?;
-    let recover = recover_backup_in_data_dir(&config, options, &cancel);
-    let report = OnCancel::Drop.run(&cancel, &local_sig, recover).await?;
+    // Recovery owns a cross-process lock through import or rollback and
+    // writer shutdown. Wait for it to finish even when a signal arrives.
+    let result = recover_backup_in_data_dir(&config, options, &cancel).await;
+    if let Some(sig) = interrupted_signal(&local_sig) {
+        let paths = match &result {
+            Ok(report) => &report.quarantined_paths,
+            Err(tdl_engine::EngineError::Recovery { paths, .. }) => paths,
+            Err(_) => return Err(CliError::Signal(sig)),
+        };
+        for path in paths {
+            let _ = crate::output::write_stderr_line(&format!("Quarantined: {path:?}"));
+        }
+        return Err(CliError::Signal(sig));
+    }
+    let report = result?;
 
     if output.json || output.jsonl {
         write_json(&output, &report)?;

@@ -32,6 +32,10 @@ pub enum StorageError {
     #[error("secret vault corrupted or authentication failed: {0}")]
     VaultCorrupted(String),
 
+    /// A structural file error, distinct from a missing or incorrect key.
+    #[error("invalid vault file: {0}")]
+    InvalidVaultFile(String),
+
     #[error("backup format error: {0}")]
     BackupFormat(String),
 
@@ -46,20 +50,6 @@ pub enum StorageError {
 }
 
 impl StorageError {
-    /// Returns `true` when this error indicates a corrupted SQLite database file.
-    pub fn is_database_corruption(&self) -> bool {
-        match self {
-            Self::DatabaseCorrupted(_) => true,
-            Self::Sqlite(msg) => {
-                let lower = msg.to_ascii_lowercase();
-                lower.contains("not a database")
-                    || lower.contains("database disk image is malformed")
-                    || lower.contains("file is encrypted or is not a database")
-            }
-            _ => false,
-        }
-    }
-
     /// Keep the original error category when compensation succeeded. If it
     /// failed, callers must know the credentials may be out of sync with SQLite.
     pub(crate) fn with_secret_rollback(self, rollback: Result<(), Self>) -> Self {
@@ -83,7 +73,11 @@ impl From<std::io::Error> for StorageError {
 
 impl From<rusqlite::Error> for StorageError {
     fn from(err: rusqlite::Error) -> Self {
-        Self::Sqlite(err.to_string())
+        use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase};
+        match err.sqlite_error_code() {
+            Some(DatabaseCorrupt | NotADatabase) => Self::DatabaseCorrupted(err.to_string()),
+            _ => Self::Sqlite(err.to_string()),
+        }
     }
 }
 

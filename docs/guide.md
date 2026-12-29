@@ -326,7 +326,7 @@ If your local `tdln.sqlite` or `vault.enc` is corrupted, verify `TDLN_VAULT_PASS
 tdln recover --replace-corrupt -f accounts.backup.tdln.enc
 ```
 
-`tdln` validates the backup before touching local files, moves only the corrupted store files into a `0700` `<data_dir>/corrupt-<timestamp>/` quarantine directory, and prints the quarantined paths.
+After checking the backup, `tdln` moves damaged files to `<data_dir>/corrupt-<timestamp>/` and prints their paths. On Unix the directory permissions are `0700`. The import can update credentials in healthy stores. If recovery stops after moving files, keep the quarantine directory and your backup until you have verified the restored accounts.
 
 ## Where tdln keeps its data
 

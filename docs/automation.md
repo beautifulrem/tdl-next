@@ -231,7 +231,7 @@ For AI agents, the repository has a ready-made [agent skill](installation.md#ai-
 | `chat export` | `chat_id`, `output_path`, `exported_count`. With `-o -`: the export itself |
 | `chat users` | `chat_id`, `output_path`, `users_count`, `admins_count`, `kicked_count`, `banned_count`, `bots_count`, `skipped_buckets`. With `-o -`: the member list itself |
 | `backup` | `output_path`, `encrypted`, `namespaces_exported`, `bytes_written` |
-| `recover` | `namespaces_imported`, `sessions_imported`, `peers_imported` |
+| `recover` | `namespaces_imported`, `sessions_imported`, `peers_imported` and, if files were moved, `quarantined_paths` |
 | `update` | For a check: `current_version`, `latest_version`, `asset_name`, `asset_url`, `checksum_url`, `signature_url`, `update_available`, `forced`. After an installation: `check`, `updated`, `binary_path`, `sha256_hex`, `signature_verified`. With `--yes` on a current version: both, with `updated: false`. With `--notify`: `notify`. |
 | `doctor` | `version`, `healthy`, `config`, `storage`, `secrets`, `pool`, `ntp`, `connectivity`, `network_probe` |
 | `extension list` | `deprecated`, `execution_blocked`, `extensions_dir`, `legacy_entries`, `guidance` |

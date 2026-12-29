@@ -218,7 +218,7 @@ impl CliError {
             }
             Self::Storage(StorageError::Io(msg)) => Some(EngineError::Io(msg.clone()).diagnostic()),
             Self::Storage(StorageError::Domain(core)) => Some(core_error_diagnostic(core)),
-            Self::Storage(other) => Some(EngineError::Storage(other.to_string()).diagnostic()),
+            Self::Storage(other) => Some(EngineError::from(other.clone()).diagnostic()),
             Self::Core(core) => Some(core_error_diagnostic(core)),
             Self::Usage(msg) => Some(ErrorDiagnostic {
                 summary: msg.clone(),
@@ -278,6 +278,7 @@ impl CliError {
 
 fn engine_error_exit(err: &EngineError, interrupted_signal: Option<i32>) -> CliExit {
     match err {
+        EngineError::Recovery { source, .. } => engine_error_exit(source, interrupted_signal),
         EngineError::Canceled => match interrupted_signal {
             Some(sig) => CliExit::from_signal(sig),
             None => CliExit::General,
@@ -290,6 +291,7 @@ fn engine_error_exit(err: &EngineError, interrupted_signal: Option<i32>) -> CliE
         | EngineError::InvalidResponse(_)
         | EngineError::RateLimited { .. } => CliExit::Network,
         EngineError::Storage(_)
+        | EngineError::LocalStoreCorrupted(_)
         | EngineError::DiskFull { .. }
         | EngineError::Io(_)
         | EngineError::UnsafePath(_)
@@ -395,6 +397,7 @@ mod tests {
             (StorageError::SecretStoreUnavailable(s()), Storage),
             (StorageError::SecretNotFound(s()), Auth),
             (StorageError::VaultCorrupted(s()), Storage),
+            (StorageError::InvalidVaultFile(s()), Storage),
             (StorageError::BackupFormat(s()), Storage),
             (StorageError::BackupTooLarge { limit_bytes: 1 }, Storage),
             (StorageError::BackupAuthFailed, Storage),
@@ -439,6 +442,7 @@ mod tests {
             ),
             (EngineError::InvalidResponse(s()), Network),
             (EngineError::Storage(s()), Storage),
+            (EngineError::LocalStoreCorrupted(s()), Storage),
             (
                 EngineError::DiskFull {
                     path: s(),

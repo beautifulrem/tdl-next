@@ -708,6 +708,55 @@ fn recover_replace_corrupt_cli_quarantines_corrupt_stores_and_hints_without_flag
             .collect()
     };
 
+    // A correct backup passphrase cannot substitute for the local vault passphrase.
+    let protected = tmp.path().join("protected");
+    let restore = |pass: Option<&str>| {
+        let mut cmd = tdln_with_data(tmp.path(), &protected);
+        cmd.args([
+            "recover",
+            "--replace-corrupt",
+            "-f",
+            enc_file.to_str().expect("path"),
+        ])
+        .env("TDLN_DISABLE_KEYRING", "1")
+        .env("TDLN_BACKUP_PASSPHRASE", secret)
+        .env_remove("TDLN_VAULT_PASSPHRASE");
+        if let Some(value) = pass {
+            cmd.env("TDLN_VAULT_PASSPHRASE", value);
+        }
+        cmd.output().expect("restore")
+    };
+    let seed = restore(Some("local-test-vault"));
+    assert!(seed.status.success(), "{seed:?}");
+    let vault = protected.join("vault.enc");
+    let before = std::fs::read(&vault).expect("vault");
+    let wrong = restore(Some("incorrect-test-passphrase"));
+    assert_eq!(wrong.status.code(), Some(5), "{wrong:?}");
+    assert!(!String::from_utf8_lossy(&wrong.stderr).contains("--replace-corrupt"));
+    assert!(quarantine_dirs(&protected).is_empty());
+    assert_eq!(std::fs::read(&vault).expect("vault"), before);
+
+    // A later error must name any files already moved. Leave the original
+    // vault intact and retain the damaged database in its recovery folder.
+    let db = protected.join("tdln.sqlite");
+    write_corrupt(&db, b"bad local database");
+    let failed = restore(None);
+    assert_eq!(failed.status.code(), Some(5), "{failed:?}");
+    let dirs = quarantine_dirs(&protected);
+    assert_eq!(dirs.len(), 1, "{failed:?}");
+    let saved = dirs[0].join("tdln.sqlite");
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        stderr.contains(dirs[0].file_name().expect("dir").to_str().expect("path")),
+        "{stderr}"
+    );
+    assert!(stderr.contains("tdln.sqlite"), "{stderr}");
+    assert_eq!(
+        std::fs::read(saved).expect("quarantined db"),
+        b"bad local database"
+    );
+    assert_eq!(std::fs::read(&vault).expect("vault"), before);
+
     // 1. Both tdln.sqlite and vault.enc corrupted.
     let both_dir = tmp.path().join("both_corrupt");
     write_corrupt(&both_dir.join("tdln.sqlite"), b"not a database");

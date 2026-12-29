@@ -298,7 +298,7 @@ impl BackupManager {
                 }))
             })?;
             if let Some(q) = quarantine {
-                report.quarantined_paths = q.into_paths();
+                report.quarantined_paths = q.paths();
             }
             Ok(report)
         })

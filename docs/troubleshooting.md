@@ -126,7 +126,9 @@ If `tdln` fails with exit code `5` and reports `database integrity check failed`
 tdln recover --replace-corrupt -f accounts.backup.tdln.enc
 ```
 
-`tdln` validates and decrypts the backup archive first, then acquires the exclusive transfer lock. Only corrupted store files (`tdln.sqlite` and its `-wal`/`-shm`/`-journal` sidecars, and/or `vault.enc` and a corrupted `vault.key`) are moved into a `0700` quarantine folder `<data_dir>/corrupt-<timestamp>/`. Healthy stores are left untouched, nothing is permanently deleted, and a bad backup archive or wrong backup passphrase leaves your data directory unchanged.
+A backup that fails validation leaves the local stores untouched. After validation, `tdln` holds the exclusive transfer lock while it moves damaged files and imports the backup. A vault authentication error alone never triggers a move. When the database is quarantined, its `-wal`, `-shm` and `-journal` files go with it.
+
+If recovery fails after a move, check the paths in the error and preserve the entire `corrupt-<timestamp>` folder. Verify the accounts with `tdln account ls` before retrying. Recovery can update a healthy store and clear old transfer history when a namespace changes accounts.
 
 ## Problems on Linux servers and in containers
 

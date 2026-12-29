@@ -1,11 +1,12 @@
 use std::fs;
 use std::io::{ErrorKind, Read as _};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use crate::error::StorageError;
 use crate::fs_sec::{
     ensure_secure_dir, open_regular_file_nofollow, path_exists_non_symlink, reject_symlink_entry,
-    sidecar_path, symlink_metadata_stable, sync_dir,
+    sidecar_path, symlink_metadata_stable, sync_dir, validate_db_paths,
 };
 
 const SQLITE_HEADER_MAGIC: &[u8; 16] = b"SQLite format 3\0";
@@ -44,8 +45,9 @@ pub fn check_sqlite_file_header(db_path: &Path) -> Result<(), StorageError> {
 pub struct QuarantineDir {
     data_dir: PathBuf,
     stamp: String,
-    dir: Option<PathBuf>,
-    quarantined_paths: Vec<PathBuf>,
+    // Keep an observer in the caller so a subsequent error (including an
+    // import or shutdown error) never loses the paths already moved.
+    moved: Arc<Mutex<Vec<PathBuf>>>,
 }
 
 impl QuarantineDir {
@@ -56,24 +58,21 @@ impl QuarantineDir {
         Self {
             data_dir: data_dir.into(),
             stamp: format_utc_quarantine_stamp(unix_secs),
-            dir: None,
-            quarantined_paths: Vec::new(),
+            moved: Arc::default(),
         }
     }
 
     /// Returns the paths of all files quarantined so far.
-    pub fn paths(&self) -> &[PathBuf] {
-        &self.quarantined_paths
-    }
-
-    /// Consumes the handle and returns the quarantined file paths.
-    pub fn into_paths(self) -> Vec<PathBuf> {
-        self.quarantined_paths
+    pub fn paths(&self) -> Vec<PathBuf> {
+        self.moved.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Moves `db_path` and any existing `-wal`, `-shm`, and `-journal` sidecars into this
     /// quarantine directory.
     pub fn quarantine_sqlite_files(&mut self, db_path: &Path) -> Result<(), StorageError> {
+        // The main file may fail the header check before SQLite validates
+        // the sidecars. Reject an invalid member before moving any of them.
+        validate_db_paths(db_path)?;
         self.quarantine_file(db_path)?;
         for suffix in ["-wal", "-shm", "-journal"] {
             self.quarantine_file(&sidecar_path(db_path, suffix))?;
@@ -101,9 +100,21 @@ impl QuarantineDir {
             ))
         })?;
 
-        let quarantine_dir = self.ensure_dir()?;
+        let mut moved = self.moved.lock().unwrap_or_else(|e| e.into_inner());
+        let quarantine_dir = match moved.first().and_then(|path| path.parent()) {
+            Some(dir) => {
+                ensure_secure_dir(dir)?;
+                dir.to_owned()
+            }
+            None => self.create_dir()?,
+        };
         let dst = quarantine_dir.join(file_name);
-        reject_symlink_entry(&dst)?;
+        if path_exists_non_symlink(&dst)? {
+            return Err(StorageError::UnsafePath(format!(
+                "quarantined file '{}' already exists",
+                dst.display()
+            )));
+        }
         fs::rename(src, &dst).map_err(|e| {
             StorageError::Io(format!(
                 "failed to quarantine '{}' to '{}': {e}",
@@ -113,15 +124,11 @@ impl QuarantineDir {
         })?;
         sync_dir(&quarantine_dir);
         sync_dir(&self.data_dir);
-        self.quarantined_paths.push(dst.clone());
+        moved.push(dst.clone());
         Ok(Some(dst))
     }
 
-    fn ensure_dir(&mut self) -> Result<PathBuf, StorageError> {
-        if let Some(existing) = &self.dir {
-            ensure_secure_dir(existing)?;
-            return Ok(existing.clone());
-        }
+    fn create_dir(&self) -> Result<PathBuf, StorageError> {
         ensure_secure_dir(&self.data_dir)?;
         let mut sequence = 0u64;
         loop {
@@ -136,7 +143,6 @@ impl QuarantineDir {
                 Ok(()) => {
                     ensure_secure_dir(&candidate)?;
                     sync_dir(&self.data_dir);
-                    self.dir = Some(candidate.clone());
                     return Ok(candidate);
                 }
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => {
@@ -188,4 +194,48 @@ fn format_utc_quarantine_stamp(unix_secs: u64) -> String {
         year += 1;
     }
     format!("{year:04}-{month:02}-{day:02}-{hour:02}_{minute:02}_{second:02}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_the_complete_sqlite_set_before_moving_any_member() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db = tmp.path().join("tdln.sqlite");
+        let wal = sidecar_path(&db, "-wal");
+        let shm = sidecar_path(&db, "-shm");
+        fs::write(&db, b"damaged").expect("db");
+        fs::write(&wal, b"original wal").expect("wal");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&db, &shm).expect("invalid sidecar");
+        #[cfg(not(unix))]
+        fs::create_dir(&shm).expect("invalid sidecar");
+        let mut q = QuarantineDir::new(tmp.path());
+        assert!(matches!(
+            q.quarantine_sqlite_files(&db),
+            Err(StorageError::UnsafePath(_))
+        ));
+        assert!(q.paths().is_empty());
+        assert_eq!(fs::read(&db).expect("unchanged db"), b"damaged");
+        assert_eq!(fs::read(&wal).expect("unchanged wal"), b"original wal");
+        assert_eq!(fs::read_dir(tmp.path()).expect("directory").count(), 3);
+    }
+
+    #[test]
+    fn repeated_move_preserves_the_original_and_the_path_on_failure() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db = tmp.path().join("tdln.sqlite");
+        fs::write(&db, b"original").expect("db");
+        let mut q = QuarantineDir::new(tmp.path());
+        let observer = q.clone();
+        q.quarantine_sqlite_files(&db).expect("first move");
+        fs::write(&db, b"replacement").expect("new db");
+        assert!(q.quarantine_sqlite_files(&db).is_err());
+        let paths = observer.paths();
+        assert_eq!(paths.len(), 1);
+        assert_eq!(fs::read(&paths[0]).expect("quarantine"), b"original");
+        assert_eq!(fs::read(&db).expect("new db"), b"replacement");
+    }
 }

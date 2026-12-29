@@ -481,7 +481,7 @@ async fn recover_replace_corrupt_quarantines_only_corrupt_stores_and_protects_ba
     )
     .await
     .expect_err("corrupt db without replace_corrupt must fail");
-    assert!(matches!(no_flag_err, EngineError::Storage(_)));
+    assert!(matches!(no_flag_err, EngineError::LocalStoreCorrupted(_)));
     assert!(find_quarantine_dirs(&corrupt_db_dir).is_empty());
 
     // With replace_corrupt=true, corrupted tdln.sqlite + sidecar are quarantined and restored.
@@ -546,7 +546,7 @@ async fn recover_replace_corrupt_quarantines_only_corrupt_stores_and_protects_ba
     )
     .await
     .expect_err("corrupt vault without replace_corrupt must fail");
-    assert!(matches!(vault_no_flag, EngineError::Storage(_)));
+    assert!(matches!(vault_no_flag, EngineError::LocalStoreCorrupted(_)));
     assert!(find_quarantine_dirs(&corrupt_vault_dir).is_empty());
 
     let vault_rep = tdl_engine::recover_backup(

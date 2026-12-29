@@ -15,7 +15,7 @@ use crate::config::EngineConfig;
 use crate::engine::EngineHandle;
 use crate::error::EngineError;
 use crate::transfer_lock::{
-    ExclusiveTransferLock, transfer_lock_path, try_exclusive_transfer_lock,
+    ExclusiveTransferLock, TransferLockGuard, transfer_lock_path, try_exclusive_transfer_lock,
 };
 
 /// Options for writing a native `.backup.tdln` or encrypted `.backup.tdln.enc` archive.
@@ -147,11 +147,9 @@ pub async fn recover_backup(
     };
     let quarantine = (opts.replace_corrupt && storage.db_path().as_os_str() != ":memory:")
         .then(|| QuarantineDir::new(&config.app.data_dir));
-    // The import can outlive a cancelled CLI request. Keep its lock through commit or rollback.
     let storage = storage.clone();
     let secrets = secrets.clone();
-    tokio::spawn(async move {
-        let _guard = guard;
+    run_locked_recovery(guard, quarantine.clone(), async move {
         BackupManager::import_bundle_with_quarantine(
             &storage,
             &secrets,
@@ -160,16 +158,46 @@ pub async fn recover_backup(
             quarantine,
         )
         .await
+        .map_err(EngineError::from)
     })
     .await
-    .map_err(|e| EngineError::Io(format!("backup import task panicked: {e}")))?
-    .map_err(EngineError::from)
 }
 
-/// Validate a backup archive, acquire the exclusive transfer lock, and import into
-/// `config.app.data_dir`. When `opts.replace_corrupt` is enabled, corrupted local `tdln.sqlite`
-/// (with sidecars) and/or `vault.enc` (and corrupt `vault.key`) files are moved into a `0o700`
-/// `<data_dir>/corrupt-<timestamp>/` quarantine directory before opening fresh stores.
+/// Keep the transfer lock in a blocking owner. Dropping a JoinHandle or
+/// shutting down the caller's runtime cannot abort a running blocking task.
+/// The private runtime drains its own workers before the lock is released.
+async fn run_locked_recovery(
+    guard: Option<TransferLockGuard>,
+    quarantine: Option<QuarantineDir>,
+    recovery: impl Future<Output = Result<RecoverReport, EngineError>> + Send + 'static,
+) -> Result<RecoverReport, EngineError> {
+    let result = tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(recovery)
+    })
+    .await
+    .unwrap_or_else(|e| Err(EngineError::Io(format!("recovery task panicked: {e}"))));
+    result.map_err(|source| {
+        let paths = quarantine
+            .as_ref()
+            .map(QuarantineDir::paths)
+            .unwrap_or_default();
+        if paths.is_empty() {
+            source
+        } else {
+            EngineError::Recovery {
+                source: Box::new(source),
+                paths,
+            }
+        }
+    })
+}
+
+/// Validate the backup before touching local stores. Only confirmed damage
+/// can trigger quarantine, which remains in place even if a later step fails.
 pub async fn recover_backup_in_data_dir(
     config: &EngineConfig,
     opts: RecoverOptions,
@@ -180,7 +208,6 @@ pub async fn recover_backup_in_data_dir(
     if cancel.is_cancelled() {
         return Err(EngineError::Canceled);
     }
-
     let lock_path = Some(config.app.data_dir.join("tdln.transfer.lock"));
     let ExclusiveTransferLock::Acquired(guard) = try_exclusive_transfer_lock(lock_path).await?
     else {
@@ -188,92 +215,76 @@ pub async fn recover_backup_in_data_dir(
             "cannot recover accounts while transfers or another recovery are active".into(),
         ));
     };
-    if cancel.is_cancelled() {
-        return Err(EngineError::Canceled);
-    }
 
     let mut quarantine = opts
         .replace_corrupt
         .then(|| QuarantineDir::new(&config.app.data_dir));
-
     let db_options = StorageOptions::in_data_dir(&config.app.data_dir);
-    let db_path = db_options.db_path.clone();
-    let header_path = db_path.clone();
-    let header_check = tokio::task::spawn_blocking(move || check_sqlite_file_header(&header_path))
-        .await
-        .map_err(|e| EngineError::Io(format!("sqlite header check task panicked: {e}")))?;
-    let open_res = match header_check {
-        Ok(()) => tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(EngineError::Canceled),
-            res = StorageHandle::open_with_lock_cancellation(db_options.clone(), cancel.clone()) => res,
-        },
-        Err(err) => Err(err),
-    };
-    let storage = match open_res {
-        Ok(storage) => storage,
-        Err(err) if err.is_database_corruption() => {
-            let Some(mut q) = quarantine.take() else {
-                return Err(err.into());
-            };
-            let q = tokio::task::spawn_blocking(move || -> Result<QuarantineDir, StorageError> {
-                q.quarantine_sqlite_files(&db_path)?;
-                Ok(q)
-            })
+    let namespace = config.app.namespace.clone();
+    let cancel = cancel.clone();
+    run_locked_recovery(guard, quarantine.clone(), async move {
+        if cancel.is_cancelled() {
+            return Err(EngineError::Canceled);
+        }
+        let open = match check_sqlite_file_header(&db_options.db_path) {
+            Ok(()) => {
+                StorageHandle::open_with_lock_cancellation(db_options.clone(), cancel.clone()).await
+            }
+            Err(err) => Err(err),
+        };
+        let storage = match open {
+            Ok(storage) => storage,
+            Err(err @ StorageError::DatabaseCorrupted(_)) => {
+                let Some(q) = &mut quarantine else {
+                    return Err(err.into());
+                };
+                if cancel.is_cancelled() {
+                    return Err(EngineError::Canceled);
+                }
+                q.quarantine_sqlite_files(&db_options.db_path)?;
+                if cancel.is_cancelled() {
+                    return Err(EngineError::Canceled);
+                }
+                StorageHandle::open_with_lock_cancellation(db_options, cancel.clone()).await?
+            }
+            Err(err) => return Err(err.into()),
+        };
+
+        // From this point on, drain the writer on every exit, including
+        // cancellation during secret-store setup or a failed import.
+        let result = async {
+            if cancel.is_cancelled() {
+                return Err(EngineError::Canceled);
+            }
+            let secrets = storage
+                .open_secret_store(&namespace, SecretStoreUse::Recover)
+                .await?
+                .with_lock_cancellation(cancel.clone());
+            if cancel.is_cancelled() {
+                return Err(EngineError::Canceled);
+            }
+            BackupManager::import_bundle_with_quarantine(
+                &storage,
+                &secrets,
+                &bundle,
+                tdl_core::now_unix_ms(),
+                quarantine,
+            )
             .await
-            .map_err(|e| EngineError::Io(format!("quarantine sqlite task panicked: {e}")))??;
-            quarantine = Some(q);
-            tokio::select! {
-                biased;
-                () = cancel.cancelled() => return Err(EngineError::Canceled),
-                res = StorageHandle::open_with_lock_cancellation(db_options, cancel.clone()) => res?,
-            }
+            .map_err(EngineError::from)
         }
-        Err(err) => return Err(err.into()),
-    };
-
-    let secrets_res = tokio::select! {
-        biased;
-        () = cancel.cancelled() => Err(EngineError::Canceled),
-        res = storage.open_secret_store(&config.app.namespace, SecretStoreUse::Recover) => {
-            res.map_err(EngineError::from)
-        }
-    };
-    let secrets = match secrets_res {
-        Ok(secrets) => secrets.with_lock_cancellation(cancel.clone()),
-        Err(err) => {
-            if let Err(error) = storage.shutdown().await {
-                tracing::warn!(%error, "failed to close storage after opening the secret store failed");
-            }
-            return Err(err);
-        }
-    };
-
-    // The import can outlive a cancelled CLI request. Keep its lock through commit, rollback, and
-    // SQLite shutdown.
-    tokio::spawn(async move {
-        let _guard = guard;
-        let res = BackupManager::import_bundle_with_quarantine(
-            &storage,
-            &secrets,
-            &bundle,
-            tdl_core::now_unix_ms(),
-            quarantine,
-        )
         .await;
-        let shutdown_res = storage.shutdown().await;
-        match (res, shutdown_res) {
+        match (result, storage.shutdown().await) {
             (Ok(report), Ok(())) => Ok(report),
-            (Ok(_), Err(err)) => Err(EngineError::from(err)),
-            (Err(err), Ok(())) => Err(EngineError::from(err)),
+            (Ok(_), Err(err)) => Err(err.into()),
+            (Err(err), Ok(())) => Err(err),
             (Err(err), Err(shutdown_err)) => {
                 tracing::warn!(%shutdown_err, "failed to close storage after recover error");
-                Err(EngineError::from(err))
+                Err(err)
             }
         }
     })
     .await
-    .map_err(|e| EngineError::Io(format!("backup import task panicked: {e}")))?
 }
 
 fn resolve_and_validate_backup_dst(
@@ -349,6 +360,44 @@ mod tests {
     use crate::error::EngineError;
 
     use super::{format_utc_backup_stamp, resolve_and_validate_backup_dst};
+
+    #[tokio::test]
+    async fn dropped_recovery_retains_the_lock_until_the_worker_is_drained() {
+        use super::{ExclusiveTransferLock, run_locked_recovery, try_exclusive_transfer_lock};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("tdln.transfer.lock");
+        let probe = || try_exclusive_transfer_lock(Some(path.clone()));
+        let ExclusiveTransferLock::Acquired(guard) = probe().await.expect("lock") else {
+            panic!("new lock contended");
+        };
+        let (ready, started) = tokio::sync::oneshot::channel();
+        let (finish, release) = tokio::sync::oneshot::channel();
+        let worker = tokio::spawn(run_locked_recovery(guard, None, async move {
+            ready.send(()).expect("ready");
+            release.await.expect("release");
+            Ok(super::RecoverReport::default())
+        }));
+        started.await.expect("started");
+        worker.abort();
+        assert!(worker.await.expect_err("dropped caller").is_cancelled());
+        assert!(matches!(
+            probe().await.expect("held"),
+            ExclusiveTransferLock::Contended
+        ));
+        finish.send(()).expect("finish");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while matches!(
+                probe().await.expect("check release"),
+                ExclusiveTransferLock::Contended
+            ) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("worker released lock");
+    }
 
     #[test]
     fn utc_backup_stamp_formats_epoch_and_leap_boundaries() {

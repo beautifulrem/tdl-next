@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- `recover --replace-corrupt` can move a damaged local database or vault to a private folder before restoring a verified backup. It reports the paths even if a later step fails.
 - `dl --serve` prints up to 20 stream URLs and an example for `mpv`. With `--json` or `--jsonl`, the startup line lists every stream in `items`.
 - `tdln mcp` runs a [Model Context Protocol](https://modelcontextprotocol.io) server for AI agents that cannot run commands. Its tools list chats, read messages and download files, and it sends to Telegram only when started with `--allow-send`. See [MCP server](docs/installation.md#mcp-server).
 - In `tdln tui`, a filtered list explains how to clear a search with no matches. Use `c`, `Q` or `i` to add another account or sign in again after confirming removal of a profile without credentials.

@@ -248,9 +248,14 @@ impl EngineError {
                     detail: (!clean.is_empty()).then_some(clean),
                 }
             }
-            Self::Storage(msg) => {
+            Self::Recovery { source, paths } => {
+                let mut diagnostic = source.diagnostic();
+                diagnostic.summary.push_str(&format!(". Quarantined files remain at {paths:?}"));
+                diagnostic
+            }
+            Self::Storage(msg) | Self::LocalStoreCorrupted(msg) => {
                 let clean = sanitize_single_line(msg);
-                let hint = if is_local_store_corruption_message(&clean) {
+                let hint = if matches!(self, Self::LocalStoreCorrupted(_)) {
                     "Verify TDLN_VAULT_PASSPHRASE if using an encrypted vault, or run `tdln recover --replace-corrupt -f <FILE>` to quarantine corrupted local files and restore from backup."
                 } else {
                     "Run `tdln doctor` to inspect local database and secret store health."
@@ -305,16 +310,6 @@ fn format_with_prefix(prefix: &str, msg: &str) -> String {
     } else {
         format!("{prefix}: {clean}")
     }
-}
-
-fn is_local_store_corruption_message(clean: &str) -> bool {
-    let lower = clean.to_ascii_lowercase();
-    lower.contains("database integrity check failed")
-        || lower.contains("secret vault corrupted or authentication failed")
-        || (lower.contains("sqlite error")
-            && (lower.contains("not a database")
-                || lower.contains("database disk image is malformed")
-                || lower.contains("file is encrypted or is not a database")))
 }
 
 fn access_diagnostic(prefix: &str, msg: &str, hint: &str) -> ErrorDiagnostic {
@@ -764,9 +759,8 @@ mod tests {
     fn local_store_corruption_storage_errors_recommend_replace_corrupt_and_vault_passphrase() {
         for err in [
             EngineError::from(StorageError::DatabaseCorrupted("quick_check failed".into())),
-            EngineError::from(StorageError::Sqlite("file is not a database".into())),
-            EngineError::from(StorageError::VaultCorrupted(
-                "vault AEAD authentication failed".into(),
+            EngineError::from(StorageError::InvalidVaultFile(
+                "invalid vault header".into(),
             )),
         ] {
             let diag = err.diagnostic();
@@ -782,6 +776,13 @@ mod tests {
         }
 
         for non_corrupt in [
+            EngineError::from(StorageError::BackupFormat(
+                "invalid namespace 'database integrity check failed'".into(),
+            )),
+            EngineError::from(StorageError::Sqlite("not a database".into())),
+            EngineError::from(StorageError::VaultCorrupted(
+                "vault authentication failed".into(),
+            )),
             EngineError::from(StorageError::BackupAuthFailed),
             EngineError::from(StorageError::BackupFormat("invalid JSON".into())),
             EngineError::from(StorageError::SecretStoreUnavailable(

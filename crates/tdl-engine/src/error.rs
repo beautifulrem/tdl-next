@@ -56,6 +56,15 @@ pub enum EngineError {
     #[error("storage error: {0}")]
     Storage(String),
 
+    #[error("storage error: {0}")]
+    LocalStoreCorrupted(String),
+
+    #[error("{source}. Quarantined files remain at {paths:?}")]
+    Recovery {
+        source: Box<EngineError>,
+        paths: Vec<std::path::PathBuf>,
+    },
+
     #[error("disk full or insufficient space at '{path}': {detail}")]
     DiskFull { path: String, detail: String },
 
@@ -79,6 +88,7 @@ impl EngineError {
     /// Returns true if the operation was cooperatively canceled.
     pub fn is_canceled(&self) -> bool {
         matches!(self, Self::Canceled)
+            || matches!(self, Self::Recovery { source, .. } if source.is_canceled())
     }
 
     /// Returns true if this error represents a transient or rate-limited condition.
@@ -212,6 +222,9 @@ impl From<StorageError> for EngineError {
             }
             StorageError::Domain(c) => Self::from(c),
             StorageError::Io(msg) => Self::Io(msg),
+            err @ (StorageError::DatabaseCorrupted(_) | StorageError::InvalidVaultFile(_)) => {
+                Self::LocalStoreCorrupted(err.to_string())
+            }
             other => Self::Storage(other.to_string()),
         }
     }

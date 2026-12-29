@@ -326,11 +326,13 @@ tdln recover -f <FILE> [--passphrase <PASSPHRASE>] [--replace-corrupt]
 | `backup --encrypt` | 询问口令并加密备份。 |
 | `recover -f`、`--file <FILE>` | 要恢复的备份。如果已加密，`recover` 会询问口令。 |
 | `--passphrase <PASSPHRASE>` | 以参数传入口令。其他程序能看到它，建议改用 `--encrypt` 或 `TDLN_BACKUP_PASSPHRASE`。 |
-| `recover --replace-corrupt` | 在校验备份并获取传输锁后，将损坏的本地 `tdln.sqlite`（及其辅助文件）和/或 `vault.enc`（及损坏的 `vault.key`）移入权限为 `0700` 的 `<data_dir>/corrupt-<timestamp>/` 隔离目录后再恢复。正常的存储不会被隔离。 |
+| `recover --replace-corrupt` | 校验备份并取得传输锁后，将损坏的文件移到 `<data_dir>/corrupt-<timestamp>/`，再导入备份。可能移动的文件包括 `tdln.sqlite` 及其辅助文件、`vault.enc` 和无效的 `vault.key`。 |
 
 备份包含所有命名空间，并经过压缩。默认情况下，加密的文件以 `.backup.tdln.enc` 结尾。如果有账号的凭据无法读取，备份会停止。
 
-`recover` 要么恢复全部账号，要么什么都不改。不加 `--replace-corrupt` 时，本地数据库或保险库损坏会以退出码 `5` 失败，以免误输 `TDLN_VAULT_PASSPHRASE` 覆盖正常的保险库。如果恢复失败后连撤销也失败，请保留备份，先检查 `tdln account ls` 再重试。见[备份账号](guide.md#备份账号或换到另一台电脑)。
+如果备份口令错误，恢复会在打开本地存储前停止。如果本地保险库认证失败，请核对 `TDLN_VAULT_PASSPHRASE` 和原密钥。即使指定了 `--replace-corrupt`，单凭认证失败也不会移动保险库。
+
+正常的存储文件会留在原位，但导入可能替换凭据。如果将另一个账号恢复到已有的命名空间，原来的传输记录会清空。恢复失败或中断时，已隔离的文件会留在隔离目录中。请保留备份并记下输出的路径，重试前先用 `tdln account ls` 核对账号。见[备份账号](guide.md#备份账号或换到另一台电脑)。
 
 ## tdln update
 

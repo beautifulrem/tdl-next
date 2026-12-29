@@ -328,7 +328,7 @@ tdln recover -f accounts.backup.tdln.enc
 tdln recover --replace-corrupt -f accounts.backup.tdln.enc
 ```
 
-`tdln` 会先校验备份再改动本地文件，仅将损坏的存储文件移入权限为 `0700` 的 `<data_dir>/corrupt-<timestamp>/` 隔离目录，并输出隔离后的路径。
+校验备份后，`tdln` 会将损坏的文件移到 `<data_dir>/corrupt-<timestamp>/` 并输出路径。Unix 上的目录权限为 `0700`。导入也可能更新正常存储中的凭据。如果移动文件后恢复中断，请保留隔离目录和备份，直到核对完恢复的账号。
 
 ## tdln 的数据存放位置
 

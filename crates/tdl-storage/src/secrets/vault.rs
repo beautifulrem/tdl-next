@@ -68,12 +68,12 @@ impl SecretStore {
         }
         let raw = read_strict_bounded_file(&self.vault_path, MAX_VAULT_FILE_BYTES, "vault.enc")?;
         if raw.len() < VAULT_HEADER_LEN + 16 {
-            return Err(StorageError::VaultCorrupted(
+            return Err(StorageError::InvalidVaultFile(
                 "vault file truncated".to_string(),
             ));
         }
         if &raw[0..8] != VAULT_MAGIC {
-            return Err(StorageError::VaultCorrupted(
+            return Err(StorageError::InvalidVaultFile(
                 "invalid vault header magic".to_string(),
             ));
         }
@@ -116,7 +116,7 @@ impl SecretStore {
                 )
             })?;
         let payload: VaultPayload = serde_json::from_slice(&plaintext)
-            .map_err(|e| StorageError::VaultCorrupted(format!("corrupt vault JSON: {e}")))?;
+            .map_err(|e| StorageError::InvalidVaultFile(format!("corrupt vault JSON: {e}")))?;
         Ok(payload)
     }
 
@@ -189,11 +189,12 @@ impl SecretStore {
         if !path_exists_non_symlink(&self.vault_key_path)? {
             return Ok(());
         }
-        let raw = read_strict_bounded_file(&self.vault_key_path, 32, "vault.key")?;
-        if raw.len() != 32 {
-            return Err(StorageError::VaultCorrupted(format!(
-                "invalid vault.key length {} (expected 32)",
-                raw.len()
+        let length = open_strict_existing_file(&self.vault_key_path)?
+            .metadata()?
+            .len();
+        if length != 32 {
+            return Err(StorageError::InvalidVaultFile(format!(
+                "invalid vault.key length {length} (expected 32)"
             )));
         }
         Ok(())
@@ -205,9 +206,10 @@ impl SecretStore {
                 "vault.key missing while vault.enc exists".to_string(),
             ));
         }
+        self.validate_keyfile_if_present()?;
         let raw = read_strict_bounded_file(&self.vault_key_path, 32, "vault.key")?;
         if raw.len() != 32 {
-            return Err(StorageError::VaultCorrupted(format!(
+            return Err(StorageError::InvalidVaultFile(format!(
                 "invalid vault.key length {} (expected 32)",
                 raw.len()
             )));
