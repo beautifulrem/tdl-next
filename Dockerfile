@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM rust:1.96-bookworm AS builder
+FROM rust:1.96-bookworm@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663 AS builder
 
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
@@ -13,10 +13,10 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --release --locked --bin tdln && \
     cp /src/target/release/tdln /usr/local/bin/tdln
 
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends 'ca-certificates=20250419~deb12u*' && \
+    apt-get install -y --no-install-recommends ca-certificates && \
     rm -rf /var/lib/apt/lists/* && \
     groupadd -g 10001 tdln && \
     useradd -u 10001 -g 10001 -m -d /home/tdln -s /usr/sbin/nologin tdln && \
