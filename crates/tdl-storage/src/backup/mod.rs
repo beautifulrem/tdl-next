@@ -19,8 +19,8 @@ use crate::handle::StorageHandle;
 use crate::models::{CachedPeerRecord, DcEndpointRecord, NamespaceRecord};
 use crate::queries::{query_all_namespaces, query_dc_endpoints, query_peers, query_updates_state};
 use crate::secrets::{
-    AccountCredentials, AccountScope, PreviousAccountPayload, PriorAuthKeys, SecretStore,
-    decode_auth_keys_b64, encode_auth_keys_b64, run_secret_blocking,
+    AccountCredentials, AccountScope, PreviousAccountPayload, SecretStore, decode_auth_keys_b64,
+    encode_auth_keys_b64, run_secret_blocking,
 };
 use crate::writer::{PreparedSession, SessionWrite};
 
@@ -275,9 +275,6 @@ impl BackupManager {
                     let ns = &record.namespace;
                     if let Some(creds) = credentials {
                         let prev = sec.store_account_returning_previous(&creds)?;
-                        if let Some(old) = &prev {
-                            session.prior_keys = old.compare_keys(&creds);
-                        }
                         rollback_snapshots.push((ns.clone(), prev));
                         record.secret_ref = Some(secrets.secret_ref_for(ns));
                         if creds.has_home_dc_key(record.home_dc) {
@@ -399,7 +396,6 @@ fn stage_bundle_import(
             session: PreparedSession {
                 record,
                 mode: SessionWrite::Restore,
-                prior_keys: PriorAuthKeys::Absent,
                 dc_endpoints: entry.dc_endpoints.clone(),
                 peers: entry.peers.clone(),
                 updates_state,

@@ -100,8 +100,6 @@ Add `-f dry_run=true` to check everything without publishing.
 
 **The nightly did not change.** This is intended if the tested commit is older than the current nightly, or if the workflow files on `main` have changed since. The next commit on `main` that passes CI creates a new one.
 
-**The container check fails after a Debian update.** Both the [`Dockerfile`](../Dockerfile) and [`scripts/Dockerfile.release`](../scripts/Dockerfile.release) pin the same series of `ca-certificates`. If Debian replaces it, update both files together.
-
 ## What release.yml does
 
 1. **Build** five programs with `cargo build --release --locked`. Linux builds use `cargo-zigbuild` for glibc 2.28, and a check makes sure that no newer symbol is needed.

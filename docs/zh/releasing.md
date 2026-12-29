@@ -102,8 +102,6 @@ gh workflow run npm-publish.yml --ref main -f tag=v0.2.4
 
 **nightly 没有更新。** 如果测试过的提交比当前的 nightly 更旧，或者 `main` 上的工作流文件之后又有改动，这是正常现象。`main` 上下一个通过 CI 的提交会生成新的 nightly。
 
-**Debian 更新后容器检查失败。** [`Dockerfile`](../../Dockerfile) 和 [`scripts/Dockerfile.release`](../../scripts/Dockerfile.release) 固定了同一系列的 `ca-certificates`。如果 Debian 换了系列，请同时更新两个文件。
-
 ## release.yml 的步骤
 
 1. **编译**五个程序，使用 `cargo build --release --locked`。Linux 版本用 `cargo-zigbuild` 针对 glibc 2.28 编译，并检查是否用到了更新的符号。

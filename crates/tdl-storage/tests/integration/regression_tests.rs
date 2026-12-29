@@ -41,7 +41,9 @@ fn has_updates_state(db_path: &std::path::Path, ns: &Namespace) -> bool {
     .is_ok()
 }
 
-use super::common::{bundle, desktop_entry, open_stores, synthetic_auth_key};
+use super::common::{
+    auth_outcome, bundle, desktop_entry, open_stores, snapshot_bundle, synthetic_auth_key,
+};
 
 fn snapshot(seed: u8) -> SessionSnapshot {
     SessionSnapshot {
@@ -122,7 +124,7 @@ fn concurrent_secret_store_eight_threads_barrier_never_corrupts_vault() {
 }
 
 #[tokio::test]
-async fn import_bundle_and_save_session_split_roll_back_secrets_on_a_closed_writer() {
+async fn import_bundle_rolls_back_secrets_on_a_closed_writer() {
     let tmp = tempdir().expect("tempdir");
     let dir1 = tmp.path().join("store1");
     let dir2 = tmp.path().join("store2");
@@ -133,11 +135,11 @@ async fn import_bundle_and_save_session_split_roll_back_secrets_on_a_closed_writ
     let old_snapshot = snapshot(0x11);
     let custom_profile = AppProfile::custom(99_999, "my_custom_hash_secret").expect("custom");
     storage1
-        .save_session_split_with_proxy(
+        .save_new_login(
             &secrets1,
             &ns_existing,
             &custom_profile,
-            (None, None),
+            (auth_outcome(1001), None),
             &old_snapshot,
             1000,
         )
@@ -155,9 +157,7 @@ async fn import_bundle_and_save_session_split_roll_back_secrets_on_a_closed_writ
         .expect("import custom profile");
     storage2.shutdown().await.expect("shutdown2");
 
-    // Mid-import failure rollback test: with storage2 shut down while secrets2 is live, attempt
-    // import_bundle updating existing_ns AND adding brand_new_ns, plus save_session_split on split_fail_ns.
-
+    // Update an existing profile and add another in the same import.
     let mut update_bundle = exported.clone();
     let mut base_entry = exported.namespaces["existing_ns"].clone();
     base_entry.app_kind = "builtin".to_string();
@@ -202,29 +202,49 @@ async fn import_bundle_and_save_session_split_roll_back_secrets_on_a_closed_writ
         "brand_new_ns must be rolled back from SecretStore"
     );
 
-    // Also verify save_session_split rolls back SecretStore on SQLite failure.
-    let ns_split_fail = Namespace::new("split_fail_ns").expect("ns");
-    let err2 = closed_clone
-        .save_session_split_with_proxy(
-            &secrets2,
-            &ns_split_fail,
-            &custom_profile,
-            (None, None),
-            &old_snapshot,
+    storage1.shutdown().await.expect("shutdown1");
+}
+
+#[tokio::test]
+async fn new_login_rolls_back_credentials_on_namespace_insert_failure() {
+    let tmp = tempdir().expect("tempdir");
+    let (storage, secrets) = open_stores(tmp.path()).await;
+    let ns = Namespace::new("login_fail").expect("ns");
+    // A closed reader fails the availability check before credentials are written.
+    rusqlite::Connection::open(storage.db_path())
+        .expect("open second writer")
+        .execute_batch(
+            "CREATE TRIGGER reject_login BEFORE INSERT ON namespaces
+             BEGIN SELECT RAISE(ABORT, 'forced login insert failure'); END;",
+        )
+        .expect("install trigger");
+    let error = storage
+        .save_new_login(
+            &secrets,
+            &ns,
+            &AppProfile::desktop(),
+            (auth_outcome(1002), None),
+            &snapshot(0x11),
             4000,
         )
         .await
-        .expect_err("closed writer must fail save_session_split");
-    assert!(matches!(err2, StorageError::ActorClosed));
+        .expect_err("the namespace insert must fail");
     assert!(
-        matches!(
-            secrets2.load_account(&ns_split_fail),
-            Err(StorageError::SecretNotFound(_))
-        ),
-        "save_session_split failure must roll back SecretStore"
+        matches!(&error, StorageError::Sqlite(msg) if msg.contains("forced login insert failure")),
+        "{error:?}"
     );
-
-    storage1.shutdown().await.expect("shutdown1");
+    assert!(matches!(
+        secrets.load_account(&ns),
+        Err(StorageError::SecretNotFound(_))
+    ));
+    assert!(
+        storage
+            .get_namespace(&ns)
+            .await
+            .expect("namespace")
+            .is_none()
+    );
+    storage.shutdown().await.expect("shutdown");
 }
 
 #[tokio::test]
@@ -247,11 +267,11 @@ async fn contacts_hash_does_not_inject_zero_id_peer_and_roundtrips_via_export() 
 
     let ns = Namespace::default();
     storage
-        .save_session_split_with_proxy(
+        .save_new_login(
             &secrets,
             &ns,
             &AppProfile::desktop(),
-            (Some(42_000), None),
+            (auth_outcome(42_000), None),
             &base_snap,
             1000,
         )
@@ -291,9 +311,10 @@ async fn contacts_hash_does_not_inject_zero_id_peer_and_roundtrips_via_export() 
         .expect("upsert peers");
 
     let (rehydrated, _) = storage
-        .load_session_rehydrated(&secrets, &ns)
+        .load_session_with_revision(&secrets, &ns)
         .await
         .expect("load")
+        .0
         .expect("exists");
 
     assert!(
@@ -397,11 +418,11 @@ async fn user_switch_and_secretless_recover_purge_stale_peers_secrets_and_update
     };
 
     storage
-        .save_session_split_with_proxy(
+        .save_new_login(
             &secrets,
             &ns,
             &AppProfile::desktop(),
-            (Some(1001), None),
+            (auth_outcome(1001), None),
             &snap_u1,
             100,
         )
@@ -439,33 +460,8 @@ async fn user_switch_and_secretless_recover_purge_stale_peers_secrets_and_update
         .mark_download_chunk_done(download.id, 8192, 4096, &[7; 4096], None, 101)
         .await
         .expect("chunk");
-    // Re-saving the same user_id preserves enriched peer columns and download state.
-    storage
-        .save_session_split_with_proxy(
-            &secrets,
-            &ns,
-            &AppProfile::desktop(),
-            (Some(1001), None),
-            &snap_u1,
-            102,
-        )
-        .await
-        .expect("resave same user 1001");
-    let peers_same = query_peer_rows(storage.db_path(), &ns);
-    assert_eq!(peers_same.len(), 1);
-    assert_eq!(peers_same[0].1.as_deref(), Some("15550001"));
-    assert!(storage.get_task(download.id).await.expect("get").is_some());
-    assert_eq!(
-        storage
-            .get_app_metadata(&rewrite)
-            .await
-            .expect("get")
-            .as_deref(),
-        Some("true")
-    );
 
-    // Logging a different user_id (2002) into the same namespace must purge user 1001's peers.
-
+    // Restoring a different user_id (2002) into the same namespace must purge user 1001's peers and transfers.
     let snap_u2 = SessionSnapshot {
         peers: vec![SnapshotPeer {
             id: 2002,
@@ -477,17 +473,10 @@ async fn user_switch_and_secretless_recover_purge_stale_peers_secrets_and_update
         updates_state: snap_u1.updates_state,
         ..snapshot(0x32)
     };
-    storage
-        .save_session_split_with_proxy(
-            &secrets,
-            &ns,
-            &AppProfile::desktop(),
-            (Some(2002), None),
-            &snap_u2,
-            200,
-        )
+    let u2_bundle = snapshot_bundle(ns.as_str(), &AppProfile::desktop(), Some(2002), &snap_u2);
+    BackupManager::import_bundle(&storage, &secrets, &u2_bundle, 200)
         .await
-        .expect("save user 2002");
+        .expect("restore user 2002");
     storage
         .upsert_peers_for_account(
             &ns,

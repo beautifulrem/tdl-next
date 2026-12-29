@@ -17,7 +17,7 @@ use zeroize::Zeroizing;
 
 use super::vault::compute_dir_hash16;
 use super::{
-    AccountCredentials, AccountCredentialsDto, PriorAuthKeys, SecretBackendKind, SecretBackendMode,
+    AccountCredentials, AccountCredentialsDto, SecretBackendKind, SecretBackendMode,
     SecretBackendStatus, SecretStoreUse, SecretString, ServeAuthToken, VAULT_FILE_NAME,
     VAULT_KEY_FILE_NAME, VAULT_LOCK_FILE_NAME, global_vault_lock,
 };
@@ -42,16 +42,6 @@ impl Drop for VaultFileLock {
 pub(crate) enum PreviousAccountPayload {
     Vault(AccountCredentialsDto),
     Keyring(Zeroizing<Vec<u8>>),
-}
-
-impl PreviousAccountPayload {
-    pub(crate) fn compare_keys(&self, next: &AccountCredentials) -> PriorAuthKeys {
-        match self {
-            Self::Vault(dto) => dto.compare_keys(next),
-            Self::Keyring(bytes) => serde_json::from_slice::<AccountCredentialsDto>(bytes)
-                .map_or(PriorAuthKeys::Replaced, |dto| dto.compare_keys(next)),
-        }
-    }
 }
 
 enum PreviousServeTokenPayload {

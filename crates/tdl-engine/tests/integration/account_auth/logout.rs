@@ -24,15 +24,12 @@ async fn stale_logged_in_engine_cannot_send_or_log_out_a_replacement() {
     let other = tdl_storage::StorageHandle::open_in_dir(&tmp.path().join("state"))
         .await
         .expect("second process");
-    other
-        .save_session_split_with_proxy(
-            engine.secrets(),
-            &ns,
-            &AppProfile::desktop(),
-            (Some(info.user_id), None),
-            &cluster.build_client_session().export_snapshot(),
-            101,
-        )
+    let replacement_bundle = desktop_bundle(
+        &ns,
+        Some(info.user_id),
+        &cluster.build_client_session().export_snapshot(),
+    );
+    tdl_storage::BackupManager::import_bundle(&other, engine.secrets(), &replacement_bundle, 101)
         .await
         .expect("replace even with the same owner");
     let source = tmp.path().join("keep.bin");
@@ -161,25 +158,32 @@ async fn delayed_logout_cannot_purge_a_new_session_in_the_same_namespace() {
         .await;
         let ns = Namespace::default();
         let app = AppProfile::desktop();
-        let save = |id| {
-            engine.storage().save_session_split_with_proxy(
+        engine
+            .storage()
+            .save_new_login(
                 engine.secrets(),
                 &ns,
                 &app,
-                (Some(id), None),
+                (test_auth(1001), None),
                 &snapshot,
                 100,
             )
-        };
-        save(1001).await.expect("first session");
+            .await
+            .expect("first session");
         let old = engine.clone();
         let logout = tokio::spawn(async move { old.logout(None).await });
         tokio::time::timeout(std::time::Duration::from_secs(5), gate.entered.notified())
             .await
             .expect("logout entered");
-        save(next_user)
-            .await
-            .expect("new session at the same timestamp");
+        let next_bundle = desktop_bundle(&ns, Some(next_user), &snapshot);
+        tdl_storage::BackupManager::import_bundle(
+            engine.storage(),
+            engine.secrets(),
+            &next_bundle,
+            100,
+        )
+        .await
+        .expect("new session at the same timestamp");
         let task =
             tdl_core::TransferTask::new(ns.clone(), tdl_core::TransferKind::Download, 2048, 101);
         engine.storage().upsert_task(&task).await.expect("new task");
@@ -240,11 +244,11 @@ async fn account_list_namespaces_and_logout_isolation_and_unreachable_graceful()
 
     engine
         .storage()
-        .save_session_split_with_proxy(
+        .save_new_login(
             engine.secrets(),
             &default_ns,
             &profile,
-            (Some(42_001), None),
+            (test_auth(42_001), None),
             &snap,
             1000,
         )
@@ -271,11 +275,11 @@ async fn account_list_namespaces_and_logout_isolation_and_unreachable_graceful()
 
     engine
         .storage()
-        .save_session_split_with_proxy(
+        .save_new_login(
             engine.secrets(),
             &work_ns,
             &profile,
-            (Some(99_009), None),
+            (test_auth(99_009), None),
             &snap,
             2000,
         )
@@ -369,11 +373,11 @@ async fn account_list_namespaces_and_logout_isolation_and_unreachable_graceful()
     // Re-save default, shut down backend so remote log_out fails/unreachable -> logout still succeeds gracefully + emits LogNotice(Warn)!
     engine
         .storage()
-        .save_session_split_with_proxy(
+        .save_new_login(
             engine.secrets(),
             &default_ns,
             &profile,
-            (Some(42_001), None),
+            (test_auth(42_001), None),
             &snap,
             4000,
         )
