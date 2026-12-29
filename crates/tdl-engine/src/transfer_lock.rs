@@ -52,19 +52,16 @@ impl crate::EngineHandle {
         cancel: &CancelToken,
     ) -> Result<TransferLocks, EngineError> {
         self.validate_transfer_namespace(namespace)?;
-        let locks = TransferLocks {
-            _global: acquire_shared_transfer_lock(
-                transfer_lock_path(self.storage(), self.config()),
-                cancel,
-            )
-            .await?,
-            _account: acquire_shared_transfer_lock(
-                account_lock_path(self.storage(), self.config(), namespace),
-                cancel,
-            )
-            .await?,
-        };
+        let locks = acquire_shared_transfer_locks(
+            transfer_lock_path(self.storage(), self.config()),
+            account_lock_path(self.storage(), self.config(), namespace),
+            cancel,
+        )
+        .await?;
         self.ensure_current_session().await?;
+        if cancel.is_cancelled() {
+            return Err(EngineError::Canceled);
+        }
         Ok(locks)
     }
 }
@@ -207,7 +204,80 @@ pub(crate) async fn acquire_item_lock(
     }
 }
 
-pub(crate) async fn acquire_shared_transfer_lock(
+enum SharedLockAttempt {
+    Acquired(TransferLockGuard),
+    WouldBlock(std::fs::File),
+}
+
+fn try_lock_shared_file(
+    path: &Path,
+    file: std::fs::File,
+) -> Result<SharedLockAttempt, EngineError> {
+    match file.try_lock_shared() {
+        Ok(()) => Ok(SharedLockAttempt::Acquired(TransferLockGuard {
+            _file: file,
+        })),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(SharedLockAttempt::WouldBlock(file)),
+        Err(std::fs::TryLockError::Error(e)) => Err(EngineError::from_io_with_path(
+            path.display().to_string(),
+            e,
+        )),
+    }
+}
+
+enum FastLockPairOutcome {
+    Both {
+        global: Option<TransferLockGuard>,
+        account: Option<TransferLockGuard>,
+    },
+    GlobalContended {
+        global_file: std::fs::File,
+    },
+    AccountContended {
+        global: Option<TransferLockGuard>,
+        account_file: std::fs::File,
+    },
+}
+
+/// A blocking job can finish after cancellation, even on an uncontended
+/// path. Drop its result (including any guards) before reporting cancellation.
+async fn shared_lock_attempt<T: Send + 'static>(
+    cancel: &CancelToken,
+    operation: impl FnOnce() -> Result<T, EngineError> + Send + 'static,
+) -> Result<T, EngineError> {
+    let outcome = tokio::task::spawn_blocking(operation)
+        .await
+        .map_err(|e| EngineError::Io(format!("transfer shared lock task panicked: {e}")))?;
+    if cancel.is_cancelled() {
+        return Err(EngineError::Canceled);
+    }
+    outcome
+}
+
+async fn wait_for_shared_transfer_lock(
+    mut file: std::fs::File,
+    lock_path: PathBuf,
+    cancel: &CancelToken,
+) -> Result<TransferLockGuard, EngineError> {
+    loop {
+        tokio::select! {
+            () = cancel.cancelled() => return Err(EngineError::Canceled),
+            () = tokio::time::sleep(Duration::from_millis(25)) => {}
+        }
+        if cancel.is_cancelled() {
+            return Err(EngineError::Canceled);
+        }
+        let p = lock_path.clone();
+        match shared_lock_attempt(cancel, move || try_lock_shared_file(&p, file)).await? {
+            SharedLockAttempt::Acquired(guard) => return Ok(guard),
+            SharedLockAttempt::WouldBlock(returned_file) => {
+                file = returned_file;
+            }
+        }
+    }
+}
+
+async fn acquire_shared_transfer_lock(
     lock_path: Option<PathBuf>,
     cancel: &CancelToken,
 ) -> Result<Option<TransferLockGuard>, EngineError> {
@@ -217,35 +287,99 @@ pub(crate) async fn acquire_shared_transfer_lock(
     let Some(lock_path) = lock_path else {
         return Ok(None);
     };
-    let mut file = {
-        let p = lock_path.clone();
-        tokio::task::spawn_blocking(move || open_transfer_lock_file(&p))
-            .await
-            .map_err(|e| EngineError::Io(format!("transfer shared lock open panicked: {e}")))??
-    };
-    loop {
-        if cancel.is_cancelled() {
-            return Err(EngineError::Canceled);
-        }
-        let p = lock_path.clone();
-        match tokio::task::spawn_blocking(move || match file.try_lock_shared() {
-            Ok(()) => Ok(Ok(TransferLockGuard { _file: file })),
-            Err(std::fs::TryLockError::WouldBlock) => Ok(Err(file)),
-            Err(std::fs::TryLockError::Error(e)) => {
-                Err(EngineError::from_io_with_path(p.display().to_string(), e))
-            }
-        })
-        .await
-        .map_err(|e| EngineError::Io(format!("transfer shared lock task panicked: {e}")))??
-        {
-            Ok(guard) => return Ok(Some(guard)),
-            Err(returned_file) => {
-                file = returned_file;
-                tokio::select! {
-                    () = cancel.cancelled() => return Err(EngineError::Canceled),
-                    () = tokio::time::sleep(Duration::from_millis(25)) => {}
+    let p = lock_path.clone();
+    match shared_lock_attempt(cancel, move || {
+        let file = open_transfer_lock_file(&p)?;
+        try_lock_shared_file(&p, file)
+    })
+    .await?
+    {
+        SharedLockAttempt::Acquired(guard) => Ok(Some(guard)),
+        SharedLockAttempt::WouldBlock(file) => Ok(Some(
+            wait_for_shared_transfer_lock(file, lock_path, cancel).await?,
+        )),
+    }
+}
+
+fn try_lock_shared_pair(
+    global_path: Option<&Path>,
+    account_path: Option<&Path>,
+) -> Result<FastLockPairOutcome, EngineError> {
+    let global = match global_path {
+        Some(path) => {
+            let file = open_transfer_lock_file(path)?;
+            match try_lock_shared_file(path, file)? {
+                SharedLockAttempt::Acquired(guard) => Some(guard),
+                SharedLockAttempt::WouldBlock(global_file) => {
+                    return Ok(FastLockPairOutcome::GlobalContended { global_file });
                 }
             }
+        }
+        None => None,
+    };
+    let account = match account_path {
+        Some(path) => {
+            let file = open_transfer_lock_file(path)?;
+            match try_lock_shared_file(path, file)? {
+                SharedLockAttempt::Acquired(guard) => Some(guard),
+                SharedLockAttempt::WouldBlock(account_file) => {
+                    return Ok(FastLockPairOutcome::AccountContended {
+                        global,
+                        account_file,
+                    });
+                }
+            }
+        }
+        None => None,
+    };
+    Ok(FastLockPairOutcome::Both { global, account })
+}
+
+async fn acquire_shared_transfer_locks(
+    global_path: Option<PathBuf>,
+    account_path: Option<PathBuf>,
+    cancel: &CancelToken,
+) -> Result<TransferLocks, EngineError> {
+    if cancel.is_cancelled() {
+        return Err(EngineError::Canceled);
+    }
+    if global_path.is_none() && account_path.is_none() {
+        return Ok(TransferLocks {
+            _global: None,
+            _account: None,
+        });
+    }
+    let gp = global_path.clone();
+    let ap = account_path.clone();
+    match shared_lock_attempt(cancel, move || {
+        try_lock_shared_pair(gp.as_deref(), ap.as_deref())
+    })
+    .await?
+    {
+        FastLockPairOutcome::Both { global, account } => Ok(TransferLocks {
+            _global: global,
+            _account: account,
+        }),
+        FastLockPairOutcome::GlobalContended { global_file } => {
+            let global_path = global_path.expect("global_path is Some when global is contended");
+            let global = wait_for_shared_transfer_lock(global_file, global_path, cancel).await?;
+            let account = acquire_shared_transfer_lock(account_path, cancel).await?;
+            Ok(TransferLocks {
+                _global: Some(global),
+                _account: account,
+            })
+        }
+        FastLockPairOutcome::AccountContended {
+            global,
+            account_file,
+        } => {
+            let account_path =
+                account_path.expect("account_path is Some when account is contended");
+            let account = wait_for_shared_transfer_lock(account_file, account_path, cancel).await?;
+            Ok(TransferLocks {
+                _global: global,
+                _account: Some(account),
+            })
         }
     }
 }
@@ -380,5 +514,245 @@ mod tests {
                 & 0o777;
             assert_eq!(victim_mode, 0o644, "must not chmod symlink target");
         }
+    }
+
+    #[tokio::test]
+    async fn acquire_shared_transfer_locks_succeeds_uncontended_and_for_in_memory() {
+        let cancel = CancelToken::new();
+        let mem = acquire_shared_transfer_locks(None, None, &cancel)
+            .await
+            .expect("in-memory locks");
+        assert!(mem._global.is_none());
+        assert!(mem._account.is_none());
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let global_path = tmp.path().join("tdln.transfer.lock");
+        let account_path = tmp.path().join("tdln.transfer.64656661756c74.lock");
+
+        let locks = acquire_shared_transfer_locks(
+            Some(global_path.clone()),
+            Some(account_path.clone()),
+            &cancel,
+        )
+        .await
+        .expect("uncontended shared locks");
+
+        assert!(matches!(
+            try_exclusive_transfer_lock(Some(global_path.clone()))
+                .await
+                .expect("try global"),
+            ExclusiveTransferLock::Contended
+        ));
+        assert!(matches!(
+            try_exclusive_transfer_lock(Some(account_path.clone()))
+                .await
+                .expect("try account"),
+            ExclusiveTransferLock::Contended
+        ));
+
+        drop(locks);
+
+        assert!(matches!(
+            try_exclusive_transfer_lock(Some(global_path))
+                .await
+                .expect("try global after drop"),
+            ExclusiveTransferLock::Acquired(Some(_))
+        ));
+        assert!(matches!(
+            try_exclusive_transfer_lock(Some(account_path))
+                .await
+                .expect("try account after drop"),
+            ExclusiveTransferLock::Acquired(Some(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn acquire_shared_transfer_locks_waits_when_global_contended_and_cancels() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let global_path = tmp.path().join("tdln.transfer.lock");
+        let account_path = tmp.path().join("tdln.transfer.64656661756c74.lock");
+
+        let exclusive_global = match try_exclusive_transfer_lock(Some(global_path.clone()))
+            .await
+            .expect("acquire exclusive global")
+        {
+            ExclusiveTransferLock::Acquired(Some(guard)) => guard,
+            _ => panic!("expected exclusive global lock"),
+        };
+
+        // Cancellation while waiting on global lock returns Canceled.
+        let cancel = CancelToken::new();
+        let cancel_clone = cancel.clone();
+        let gp = global_path.clone();
+        let ap = account_path.clone();
+        let waiter = tokio::spawn(async move {
+            acquire_shared_transfer_locks(Some(gp), Some(ap), &cancel_clone).await
+        });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        cancel.cancel();
+        let err = waiter
+            .await
+            .expect("join")
+            .expect_err("must cancel while global contended");
+        assert!(matches!(err, EngineError::Canceled), "got {err:?}");
+
+        // Releasing the exclusive global lock allows the waiter to acquire both locks.
+        let cancel2 = CancelToken::new();
+        let gp2 = global_path.clone();
+        let ap2 = account_path.clone();
+        let waiter2 = tokio::spawn(async move {
+            acquire_shared_transfer_locks(Some(gp2), Some(ap2), &cancel2).await
+        });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        drop(exclusive_global);
+        let locks = waiter2
+            .await
+            .expect("join")
+            .expect("locks acquired after release");
+        assert!(matches!(
+            try_exclusive_transfer_lock(Some(global_path))
+                .await
+                .expect("try global"),
+            ExclusiveTransferLock::Contended
+        ));
+        assert!(matches!(
+            try_exclusive_transfer_lock(Some(account_path))
+                .await
+                .expect("try account"),
+            ExclusiveTransferLock::Contended
+        ));
+        drop(locks);
+    }
+
+    async fn wait_for_global_lock(global_path: &Path) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if matches!(
+                try_exclusive_transfer_lock(Some(global_path.to_owned()))
+                    .await
+                    .expect("probe global"),
+                ExclusiveTransferLock::Contended
+            ) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "global lock should be held while waiting on account lock"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[test]
+    fn canceled_queued_lock_attempt_drops_single_and_paired_guards() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let global = dir.path().join("global.lock");
+            let account = dir.path().join("account.lock");
+            for pair in [false, true] {
+                // Occupy the only blocking thread and poll once to enqueue the
+                // acquisition. Cancellation now deterministically wins the race.
+                let (release, wait) = std::sync::mpsc::channel();
+                let blocker = tokio::task::spawn_blocking(move || wait.recv().expect("release"));
+                let cancel = CancelToken::new();
+                let mut acquisition = std::pin::pin!(async {
+                    if pair {
+                        acquire_shared_transfer_locks(
+                            Some(global.clone()),
+                            Some(account.clone()),
+                            &cancel,
+                        )
+                        .await
+                        .map(drop)
+                    } else {
+                        acquire_shared_transfer_lock(Some(global.clone()), &cancel)
+                            .await
+                            .map(drop)
+                    }
+                });
+                std::future::poll_fn(|cx| {
+                    assert!(acquisition.as_mut().poll(cx).is_pending());
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                cancel.cancel();
+                release.send(()).expect("release");
+                blocker.await.expect("join");
+                assert!(matches!(acquisition.await, Err(EngineError::Canceled)));
+                for path in [&global, &account] {
+                    assert!(matches!(
+                        try_exclusive_transfer_lock(Some(path.to_owned()))
+                            .await
+                            .expect("probe"),
+                        ExclusiveTransferLock::Acquired(Some(_))
+                    ));
+                }
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn acquire_shared_transfer_locks_keeps_global_held_while_account_contended() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let global_path = tmp.path().join("tdln.transfer.lock");
+        let account_path = tmp.path().join("tdln.transfer.64656661756c74.lock");
+
+        let exclusive_account = match try_exclusive_transfer_lock(Some(account_path.clone()))
+            .await
+            .expect("acquire exclusive account")
+        {
+            ExclusiveTransferLock::Acquired(Some(guard)) => guard,
+            _ => panic!("expected exclusive account lock"),
+        };
+
+        let cancel = CancelToken::new();
+        let cancel_clone = cancel.clone();
+        let gp = global_path.clone();
+        let ap = account_path.clone();
+        let waiter = tokio::spawn(async move {
+            acquire_shared_transfer_locks(Some(gp), Some(ap), &cancel_clone).await
+        });
+
+        wait_for_global_lock(&global_path).await;
+
+        // Cancelling releases the held global lock.
+        cancel.cancel();
+        let err = waiter
+            .await
+            .expect("join")
+            .expect_err("must cancel while account contended");
+        assert!(matches!(err, EngineError::Canceled), "got {err:?}");
+        assert!(matches!(
+            try_exclusive_transfer_lock(Some(global_path.clone()))
+                .await
+                .expect("global released after cancel"),
+            ExclusiveTransferLock::Acquired(Some(_))
+        ));
+
+        // Now verify normal acquisition after exclusive account lock is released.
+        let cancel2 = CancelToken::new();
+        let gp2 = global_path.clone();
+        let ap2 = account_path.clone();
+        let waiter2 = tokio::spawn(async move {
+            acquire_shared_transfer_locks(Some(gp2), Some(ap2), &cancel2).await
+        });
+        wait_for_global_lock(&global_path).await;
+        drop(exclusive_account);
+        let locks = waiter2
+            .await
+            .expect("join")
+            .expect("locks acquired after account release");
+        assert!(matches!(
+            try_exclusive_transfer_lock(Some(account_path))
+                .await
+                .expect("account held"),
+            ExclusiveTransferLock::Contended
+        ));
+        drop(locks);
     }
 }
