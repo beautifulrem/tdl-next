@@ -257,14 +257,18 @@ async fn sqlite_v1_to_v2_migration_drops_legacy_tables_and_preserves_data() {
 
     let secrets =
         SecretStore::open(tmp.path(), SecretBackendMode::EncryptedFileOnly).expect("open secrets");
-    handle
-        .purge_namespace_all(&secrets, &Namespace::default())
+    let rev = handle
+        .session_revision(&Namespace::default())
         .await
-        .expect("purge_namespace_all");
+        .expect("session_revision");
+    handle
+        .purge_session(&secrets, rev)
+        .await
+        .expect("purge_session");
     assert_eq!(
         audit_rows("default"),
         0,
-        "purge_namespace_all must purge config_audit rows"
+        "purge_session must purge config_audit rows"
     );
 
     handle.shutdown().await.expect("shutdown");

@@ -107,14 +107,21 @@ async fn invalid_backup_entries_leave_metadata_and_vault_untouched() {
 }
 
 #[tokio::test]
-async fn purge_namespace_all_rolls_back_secrets_when_sqlite_delete_fails() {
+async fn purge_session_rolls_back_secrets_when_sqlite_delete_fails() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (storage, secrets) = open_stores(dir.path()).await;
     let ns = Namespace::default();
     let profile = AppProfile::desktop();
     let snapshot = tdl_protocol::TdlSession::new(2).export_snapshot();
-    storage
-        .save_session_split_with_proxy(&secrets, &ns, &profile, (Some(777), None), &snapshot, 100)
+    let revision = storage
+        .save_new_login(
+            &secrets,
+            &ns,
+            &profile,
+            (auth_outcome(777), None),
+            &snapshot,
+            100,
+        )
         .await
         .expect("seed namespace");
     let serve_token = ServeAuthToken::generate().expect("generate serve token");
@@ -126,7 +133,7 @@ async fn purge_namespace_all_rolls_back_secrets_when_sqlite_delete_fails() {
     storage.shutdown().await.expect("shutdown writer");
 
     let err = stale_handle
-        .purge_namespace_all(&secrets, &ns)
+        .purge_session(&secrets, revision)
         .await
         .expect_err("purge must fail once writer is shut down");
     assert!(matches!(err, StorageError::ActorClosed), "got: {err:?}");
@@ -187,7 +194,7 @@ async fn invalid_dc_ids_are_rejected_before_saving() {
     let tmp = tempdir().expect("tempdir");
     let (storage, secrets) = open_stores(tmp.path()).await;
     let ns = Namespace::new("work").expect("ns");
-    // Write-side symmetry: store_account and save_session_split_with_proxy reject invalid DC IDs
+    // Write-side symmetry: store_account and save_new_login reject invalid DC IDs
     // before mutating vault or SQLite.
     for bad_dc in [0i32, -2, i32::MIN] {
         let bad_creds = AccountCredentials {
@@ -224,11 +231,11 @@ async fn invalid_dc_ids_are_rejected_before_saving() {
         snapshot.media_only_endpoints = media.map(|id| (id, addr)).into_iter().collect();
         snapshot.cdn_endpoints = cdn.map(|id| (id, addr)).into_iter().collect();
         let err = storage
-            .save_session_split_with_proxy(
+            .save_new_login(
                 &secrets,
                 &ns,
                 &AppProfile::desktop(),
-                (Some(1001), None),
+                (auth_outcome(1001), None),
                 &snapshot,
                 5_000,
             )
@@ -268,9 +275,10 @@ async fn ipv6_sidecars_round_trip_but_corrupt_database_rows_fail_closed() {
         .await
         .expect("valid negative IPv6 sidecar bundle");
     let (rehydrated, _) = storage
-        .load_session_rehydrated(&secrets, &ns)
+        .load_session_with_revision(&secrets, &ns)
         .await
         .expect("rehydrate sidecar")
+        .0
         .expect("present");
     assert!(
         rehydrated.dc_options.iter().all(|o| o.id > 0),
@@ -280,12 +288,13 @@ async fn ipv6_sidecars_round_trip_but_corrupt_database_rows_fail_closed() {
         rehydrated.media_only_endpoints.get(&-2),
         Some(&"[2001:db8::2]:443".parse::<SocketAddr>().expect("v6"))
     );
+    let roundtrip_ns = Namespace::new("work_roundtrip").expect("ns");
     storage
-        .save_session_split_with_proxy(
+        .save_new_login(
             &secrets,
-            &ns,
+            &roundtrip_ns,
             &AppProfile::desktop(),
-            (Some(1001), None),
+            (auth_outcome(1001), None),
             &rehydrated,
             5_001,
         )
@@ -307,7 +316,7 @@ async fn ipv6_sidecars_round_trip_but_corrupt_database_rows_fail_closed() {
         )
         .expect("inject corrupt dc_endpoints row");
         let err = storage
-            .load_session_rehydrated(&secrets, &ns)
+            .load_session_with_revision(&secrets, &ns)
             .await
             .expect_err("corrupt dc_endpoints row must fail closed");
         assert!(
@@ -326,7 +335,7 @@ async fn ipv6_sidecars_round_trip_but_corrupt_database_rows_fail_closed() {
     )
     .expect("inject corrupt home_dc");
     let err = storage
-        .load_session_rehydrated(&secrets, &ns)
+        .load_session_with_revision(&secrets, &ns)
         .await
         .expect_err("corrupt home_dc <= 0 must fail closed");
     assert!(

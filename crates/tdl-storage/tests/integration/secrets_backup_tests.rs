@@ -20,7 +20,7 @@ use tdl_storage::{
 use tempfile::tempdir;
 use zeroize::Zeroizing;
 
-use super::common::{bundle, desktop_entry, open_stores, synthetic_auth_key};
+use super::common::{auth_outcome, bundle, desktop_entry, open_stores, synthetic_auth_key};
 
 mod archive;
 mod validation;
@@ -98,11 +98,11 @@ async fn canceled_split_session_save_commits_sqlite_metadata() {
     let snapshot = tdl_protocol::TdlSession::new(1).export_snapshot();
     drop_pending(
         dir.path(),
-        storage.save_session_split_with_proxy(
+        storage.save_new_login(
             &secrets,
             &ns,
             &profile,
-            (Some(123), None),
+            (auth_outcome(123), None),
             &snapshot,
             100,
         ),
@@ -128,11 +128,18 @@ async fn canceled_split_session_purge_removes_sqlite_metadata() {
     let ns = Namespace::default();
     let profile = AppProfile::desktop();
     let snapshot = tdl_protocol::TdlSession::new(1).export_snapshot();
-    storage
-        .save_session_split_with_proxy(&secrets, &ns, &profile, (Some(123), None), &snapshot, 100)
+    let rev = storage
+        .save_new_login(
+            &secrets,
+            &ns,
+            &profile,
+            (auth_outcome(123), None),
+            &snapshot,
+            100,
+        )
         .await
         .expect("seed namespace");
-    drop_pending(dir.path(), storage.purge_namespace_all(&secrets, &ns)).await;
+    drop_pending(dir.path(), storage.purge_session(&secrets, rev)).await;
     assert!(wait_for_namespace(&storage, &ns, false).await.is_none());
     assert!(matches!(
         secrets.load_account(&ns),
@@ -182,9 +189,10 @@ async fn profiles_do_not_reuse_credentials_from_another_store_or_owner() {
         .await
         .expect("profile");
     let (_, valid) = db
-        .load_session_rehydrated(&second, &ns)
+        .load_session_with_revision(&second, &ns)
         .await
         .expect("load")
+        .0
         .expect("session");
     assert_eq!(valid.user_id, Some(202));
     assert_eq!(
@@ -215,16 +223,17 @@ async fn profiles_do_not_reuse_credentials_from_another_store_or_owner() {
             .await
             .is_err()
     );
-    assert!(db.load_session_rehydrated(&second, &ns).await.is_err());
+    assert!(db.load_session_with_revision(&second, &ns).await.is_err());
     assert!(BackupManager::export_bundle(&db, &second).await.is_err());
     record.secret_ref = None;
     db.upsert_namespace_profile(record)
         .await
         .expect("metadata only");
     assert!(
-        db.load_session_rehydrated(&second, &ns)
+        db.load_session_with_revision(&second, &ns)
             .await
             .expect("profile only")
+            .0
             .is_none()
     );
     let backup = BackupManager::export_bundle(&db, &second)
@@ -296,11 +305,11 @@ async fn secret_store_encrypted_vault_and_session_split_rehydrate_zero_key_in_sq
     let profile = AppProfile::custom(4242, "very_secret_custom_app_hash").expect("profile");
     let proxy_pw = Some(Zeroizing::new("secret_proxy_pw".to_string()));
     storage
-        .save_session_split_with_proxy(
+        .save_new_login(
             &secrets,
             &ns,
             &profile,
-            (Some(555), proxy_pw),
+            (auth_outcome(555), proxy_pw),
             &snapshot,
             10_000,
         )
@@ -340,11 +349,11 @@ async fn secret_store_encrypted_vault_and_session_split_rehydrate_zero_key_in_sq
     );
 
     // Rehydrate SessionSnapshot cleanly.
-    let (rehydrated, creds_back) = storage
-        .load_session_rehydrated(&secrets, &ns)
+    let (loaded, revision) = storage
+        .load_session_with_revision(&secrets, &ns)
         .await
-        .expect("rehydrate")
-        .expect("session exists");
+        .expect("rehydrate");
+    let (rehydrated, creds_back) = loaded.expect("session exists");
     assert_eq!(rehydrated.home_dc, 2);
     assert_eq!(
         rehydrated.dc_options[0].auth_key_hex.as_deref(),
@@ -360,7 +369,7 @@ async fn secret_store_encrypted_vault_and_session_split_rehydrate_zero_key_in_sq
 
     // Purge namespace cleans everything.
     storage
-        .purge_namespace_all(&secrets, &ns)
+        .purge_session(&secrets, revision)
         .await
         .expect("purge");
     assert!(matches!(
