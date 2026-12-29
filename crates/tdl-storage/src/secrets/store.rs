@@ -113,6 +113,42 @@ impl ExclusiveSecretGuard<'_> {
             .store
             .restore_namespace_secrets_inner(namespace, prev)
     }
+
+    /// Under the already-held exclusive `vault.lock`, validates an `EncryptedFile` vault and
+    /// quarantines `vault.enc` (and a corrupt `vault.key` if keyfile validation fails) only when
+    /// corruption (`StorageError::VaultCorrupted`) is detected.
+    pub(crate) fn quarantine_corrupt_vault_if_needed(
+        &self,
+        quarantine: &mut crate::backup::QuarantineDir,
+    ) -> Result<(), StorageError> {
+        let store = self.read.store;
+        if store.status.active_backend != SecretBackendKind::EncryptedFile {
+            return Ok(());
+        }
+        if path_exists_non_symlink(&store.vault_path)? {
+            match store.read_or_init_vault() {
+                Ok(_) => return Ok(()),
+                Err(StorageError::VaultCorrupted(_)) => {
+                    quarantine.quarantine_file(&store.vault_path)?;
+                    if matches!(
+                        store.validate_keyfile_if_present(),
+                        Err(StorageError::VaultCorrupted(_))
+                    ) {
+                        quarantine.quarantine_file(&store.vault_key_path)?;
+                    }
+                    return Ok(());
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        if matches!(
+            store.validate_keyfile_if_present(),
+            Err(StorageError::VaultCorrupted(_))
+        ) {
+            quarantine.quarantine_file(&store.vault_key_path)?;
+        }
+        Ok(())
+    }
 }
 
 /// Reads under a shared or exclusive lock so readers never observe torn cross-store state.

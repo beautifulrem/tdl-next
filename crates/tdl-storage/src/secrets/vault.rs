@@ -185,6 +185,20 @@ impl SecretStore {
         Ok(())
     }
 
+    pub(super) fn validate_keyfile_if_present(&self) -> Result<(), StorageError> {
+        if !path_exists_non_symlink(&self.vault_key_path)? {
+            return Ok(());
+        }
+        let raw = read_strict_bounded_file(&self.vault_key_path, 32, "vault.key")?;
+        if raw.len() != 32 {
+            return Err(StorageError::VaultCorrupted(format!(
+                "invalid vault.key length {} (expected 32)",
+                raw.len()
+            )));
+        }
+        Ok(())
+    }
+
     fn derive_key_from_keyfile(&self, salt: &[u8]) -> Result<Zeroizing<[u8; 32]>, StorageError> {
         if !path_exists_non_symlink(&self.vault_key_path)? {
             return Err(StorageError::SecretStoreUnavailable(

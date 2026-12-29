@@ -250,12 +250,14 @@ impl EngineError {
             }
             Self::Storage(msg) => {
                 let clean = sanitize_single_line(msg);
+                let hint = if is_local_store_corruption_message(&clean) {
+                    "Verify TDLN_VAULT_PASSPHRASE if using an encrypted vault, or run `tdln recover --replace-corrupt -f <FILE>` to quarantine corrupted local files and restore from backup."
+                } else {
+                    "Run `tdln doctor` to inspect local database and secret store health."
+                };
                 ErrorDiagnostic {
                     summary: format_with_prefix("Storage error", &clean),
-                    hint: Some(
-                        "Run `tdln doctor` to inspect local database and secret store health."
-                            .to_string(),
-                    ),
+                    hint: Some(hint.to_string()),
                     detail: (!clean.is_empty()).then_some(clean),
                 }
             }
@@ -303,6 +305,16 @@ fn format_with_prefix(prefix: &str, msg: &str) -> String {
     } else {
         format!("{prefix}: {clean}")
     }
+}
+
+fn is_local_store_corruption_message(clean: &str) -> bool {
+    let lower = clean.to_ascii_lowercase();
+    lower.contains("database integrity check failed")
+        || lower.contains("secret vault corrupted or authentication failed")
+        || (lower.contains("sqlite error")
+            && (lower.contains("not a database")
+                || lower.contains("database disk image is malformed")
+                || lower.contains("file is encrypted or is not a database")))
 }
 
 fn access_diagnostic(prefix: &str, msg: &str, hint: &str) -> ErrorDiagnostic {
@@ -746,5 +758,46 @@ mod tests {
     #[test]
     fn engine_error_size_stays_within_128_bytes() {
         assert!(std::mem::size_of::<EngineError>() <= 128);
+    }
+
+    #[test]
+    fn local_store_corruption_storage_errors_recommend_replace_corrupt_and_vault_passphrase() {
+        for err in [
+            EngineError::from(StorageError::DatabaseCorrupted("quick_check failed".into())),
+            EngineError::from(StorageError::Sqlite("file is not a database".into())),
+            EngineError::from(StorageError::VaultCorrupted(
+                "vault AEAD authentication failed".into(),
+            )),
+        ] {
+            let diag = err.diagnostic();
+            let hint = diag.hint.expect("corruption hint");
+            assert!(
+                hint.contains("--replace-corrupt"),
+                "expected --replace-corrupt hint, got: {hint}"
+            );
+            assert!(
+                hint.contains("TDLN_VAULT_PASSPHRASE"),
+                "expected TDLN_VAULT_PASSPHRASE hint, got: {hint}"
+            );
+        }
+
+        for non_corrupt in [
+            EngineError::from(StorageError::BackupAuthFailed),
+            EngineError::from(StorageError::BackupFormat("invalid JSON".into())),
+            EngineError::from(StorageError::SecretStoreUnavailable(
+                "vault requires TDLN_VAULT_PASSPHRASE".into(),
+            )),
+        ] {
+            let diag = non_corrupt.diagnostic();
+            let hint = diag.hint.expect("generic storage hint");
+            assert!(
+                hint.contains("tdln doctor"),
+                "expected tdln doctor hint, got: {hint}"
+            );
+            assert!(
+                !hint.contains("--replace-corrupt"),
+                "unexpected --replace-corrupt hint for non-corruption error: {hint}"
+            );
+        }
     }
 }

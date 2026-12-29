@@ -1,7 +1,9 @@
 mod codec;
+mod quarantine;
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use tdl_core::{AppProfile, Namespace};
@@ -10,6 +12,7 @@ use zeroize::{Zeroize as _, Zeroizing};
 
 use codec::validate_bundle_version;
 pub use codec::{BACKUP_BUNDLE_VERSION, MAX_BACKUP_UNCOMPRESSED_BYTES, has_encrypted_backup_magic};
+pub use quarantine::{QuarantineDir, check_sqlite_file_header};
 
 use crate::error::StorageError;
 use crate::handle::StorageHandle;
@@ -45,6 +48,8 @@ pub struct RecoverReport {
     pub namespaces_imported: Vec<Namespace>,
     pub sessions_imported: usize,
     pub peers_imported: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quarantined_paths: Vec<PathBuf>,
 }
 
 /// Native TDL Next JSON backup bundle serialized inside `.backup.tdln` / `.backup.tdln.enc`.
@@ -214,6 +219,12 @@ impl BackupManager {
         })
     }
 
+    /// Validates all entries in a [`NamespaceBackupBundle`] in memory without opening or
+    /// modifying local SQLite or secret stores.
+    pub fn validate_bundle(bundle: &NamespaceBackupBundle) -> Result<(), StorageError> {
+        stage_bundle_import(bundle, 0).map(|_| ())
+    }
+
     /// Validates and imports a backup into SQLite and the [`SecretStore`]. Once started,
     /// applying the import or rolling back its secret writes continues even if the caller
     /// stops waiting.
@@ -226,12 +237,29 @@ impl BackupManager {
         bundle: &NamespaceBackupBundle,
         now_ms: i64,
     ) -> Result<RecoverReport, StorageError> {
+        Self::import_bundle_with_quarantine(storage, secrets, bundle, now_ms, None).await
+    }
+
+    /// Like [`Self::import_bundle`], and when `quarantine` is `Some`, quarantines a corrupted
+    /// local `EncryptedFile` vault (and corrupt `vault.key` if keyfile validation fails) under
+    /// the exclusive `vault.lock` before importing.
+    pub async fn import_bundle_with_quarantine(
+        storage: &StorageHandle,
+        secrets: &SecretStore,
+        bundle: &NamespaceBackupBundle,
+        now_ms: i64,
+        quarantine: Option<QuarantineDir>,
+    ) -> Result<RecoverReport, StorageError> {
         let staged = stage_bundle_import(bundle, now_ms)?;
         let storage = storage.clone();
         let secrets = secrets.clone();
         let rt = tokio::runtime::Handle::current();
         run_secret_blocking(move || {
             let sec = secrets.lock_exclusive()?;
+            let mut quarantine = quarantine;
+            if let Some(ref mut q) = quarantine {
+                sec.quarantine_corrupt_vault_if_needed(q)?;
+            }
             let mut report = RecoverReport::default();
             let mut rollback_snapshots = Vec::with_capacity(staged.len());
             // The blocking job keeps the lock until the writer replies and any
@@ -269,6 +297,9 @@ impl BackupManager {
                     sec.restore_account(ns, prev)
                 }))
             })?;
+            if let Some(q) = quarantine {
+                report.quarantined_paths = q.into_paths();
+            }
             Ok(report)
         })
         .await

@@ -623,6 +623,207 @@ fn backup_and_recover_accept_passphrase_from_env_and_hide_it_from_help() {
 }
 
 #[test]
+fn recover_replace_corrupt_cli_quarantines_corrupt_stores_and_hints_without_flag() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let src_dir = tmp.path().join("src");
+    let enc_file = tmp.path().join("accounts.backup.tdln.enc");
+    let secret = "cli-recover-pass-123";
+
+    // Seed a backup with a real namespace + vault credentials using tdl_storage directly.
+    {
+        let rt = tokio::runtime::Runtime::new().expect("rt");
+        rt.block_on(async {
+            let storage = tdl_storage::StorageHandle::open(
+                tdl_storage::StorageOptions::in_data_dir(&src_dir),
+            )
+            .await
+            .expect("open seed storage");
+            let secrets = tdl_storage::SecretStore::open(
+                &src_dir,
+                tdl_storage::SecretBackendMode::EncryptedFileOnly,
+            )
+            .expect("open seed secrets");
+            let ns = tdl_core::Namespace::default();
+            let mut dc_auth_keys = std::collections::BTreeMap::new();
+            dc_auth_keys.insert(2, zeroize::Zeroizing::new([0x42u8; 256]));
+            let creds = tdl_storage::AccountCredentials {
+                namespace: ns.clone(),
+                app_kind: "desktop".to_string(),
+                app_id: 2040,
+                app_hash: zeroize::Zeroizing::new("b18441a1ff607e10a989891a5462e627".to_string()),
+                dc_auth_keys,
+                proxy_password: None,
+                user_id: Some(77_007),
+            };
+            secrets.store_account(&creds).expect("store seed account");
+            let mut rec = tdl_storage::NamespaceRecord::new(
+                ns.clone(),
+                "desktop".to_string(),
+                Some(2040),
+                2,
+                1_700_000_000_000,
+            );
+            rec.user_id = Some(77_007);
+            rec.username = Some("cli_corrupt_user".to_string());
+            rec.secret_ref = Some(secrets.secret_ref_for(&ns));
+            storage
+                .upsert_namespace_profile(rec)
+                .await
+                .expect("upsert seed ns");
+            storage.shutdown().await.expect("shutdown seed storage");
+        });
+    }
+
+    let bk = tdln_with_data(tmp.path(), &src_dir)
+        .args(["backup", "-d", enc_file.to_str().expect("utf8"), "--json"])
+        .env("TDLN_DISABLE_KEYRING", "1")
+        .env("TDLN_BACKUP_PASSPHRASE", secret)
+        .output()
+        .expect("run tdln backup");
+    assert_eq!(bk.status.code(), Some(0), "{bk:?}");
+
+    let write_corrupt = |path: &std::path::Path, bytes: &[u8]| {
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(path, bytes).expect("write corrupt");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                .expect("chmod 0600");
+        }
+    };
+    let quarantine_dirs = |dir: &std::path::Path| -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_dir()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|s| s.starts_with("corrupt-"))
+            })
+            .collect()
+    };
+
+    // 1. Both tdln.sqlite and vault.enc corrupted.
+    let both_dir = tmp.path().join("both_corrupt");
+    write_corrupt(&both_dir.join("tdln.sqlite"), b"not a database");
+    write_corrupt(&both_dir.join("tdln.sqlite-wal"), b"bad wal");
+    write_corrupt(&both_dir.join("vault.enc"), b"bad vault bytes");
+
+    // Default recover without --replace-corrupt exits 5 with actionable hint.
+    let fail_no_flag = tdln_with_data(tmp.path(), &both_dir)
+        .args(["recover", "-f", enc_file.to_str().expect("utf8")])
+        .env("TDLN_DISABLE_KEYRING", "1")
+        .env("TDLN_BACKUP_PASSPHRASE", secret)
+        .output()
+        .expect("run recover without --replace-corrupt");
+    assert_eq!(fail_no_flag.status.code(), Some(5), "{fail_no_flag:?}");
+    let stderr = String::from_utf8_lossy(&fail_no_flag.stderr);
+    assert!(stderr.contains("--replace-corrupt"), "{stderr}");
+    assert!(stderr.contains("TDLN_VAULT_PASSPHRASE"), "{stderr}");
+    assert!(quarantine_dirs(&both_dir).is_empty());
+
+    // Wrong backup passphrase with --replace-corrupt exits 5 and creates no quarantine dir.
+    let fail_wrong_pass = tdln_with_data(tmp.path(), &both_dir)
+        .args([
+            "recover",
+            "--replace-corrupt",
+            "-f",
+            enc_file.to_str().expect("utf8"),
+        ])
+        .env("TDLN_DISABLE_KEYRING", "1")
+        .env("TDLN_BACKUP_PASSPHRASE", "wrong-passphrase")
+        .output()
+        .expect("run recover --replace-corrupt with wrong passphrase");
+    assert_eq!(
+        fail_wrong_pass.status.code(),
+        Some(5),
+        "{fail_wrong_pass:?}"
+    );
+    assert!(quarantine_dirs(&both_dir).is_empty());
+
+    // Recover with --replace-corrupt succeeds, quarantines all corrupt files into one 0o700 dir,
+    // and prints quarantined paths.
+    let ok_both = tdln_with_data(tmp.path(), &both_dir)
+        .args([
+            "recover",
+            "--replace-corrupt",
+            "-f",
+            enc_file.to_str().expect("utf8"),
+        ])
+        .env("TDLN_DISABLE_KEYRING", "1")
+        .env("TDLN_BACKUP_PASSPHRASE", secret)
+        .output()
+        .expect("run recover --replace-corrupt");
+    assert_eq!(ok_both.status.code(), Some(0), "{ok_both:?}");
+    let stdout = String::from_utf8_lossy(&ok_both.stdout);
+    assert!(stdout.contains("Quarantined:"), "{stdout}");
+    let q_dirs = quarantine_dirs(&both_dir);
+    assert_eq!(q_dirs.len(), 1, "expected one quarantine dir: {q_dirs:?}");
+    assert!(q_dirs[0].join("tdln.sqlite").is_file());
+    assert!(q_dirs[0].join("tdln.sqlite-wal").is_file());
+    assert!(q_dirs[0].join("vault.enc").is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            std::fs::metadata(&q_dirs[0])
+                .expect("meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+    }
+
+    // 2. Corrupt only vault.enc on the now-healthy dir: default exits 5 with hint; --replace-corrupt --json succeeds.
+    write_corrupt(&both_dir.join("vault.enc"), b"corrupt-vault-only");
+    let vault_fail = tdln_with_data(tmp.path(), &both_dir)
+        .args(["recover", "-f", enc_file.to_str().expect("utf8")])
+        .env("TDLN_DISABLE_KEYRING", "1")
+        .env("TDLN_BACKUP_PASSPHRASE", secret)
+        .output()
+        .expect("run recover on corrupt vault without flag");
+    assert_eq!(vault_fail.status.code(), Some(5), "{vault_fail:?}");
+    let vault_stderr = String::from_utf8_lossy(&vault_fail.stderr);
+    assert!(vault_stderr.contains("--replace-corrupt"), "{vault_stderr}");
+    assert!(
+        vault_stderr.contains("TDLN_VAULT_PASSPHRASE"),
+        "{vault_stderr}"
+    );
+
+    let vault_ok = tdln_with_data(tmp.path(), &both_dir)
+        .args([
+            "recover",
+            "--replace-corrupt",
+            "-f",
+            enc_file.to_str().expect("utf8"),
+            "--json",
+        ])
+        .env("TDLN_DISABLE_KEYRING", "1")
+        .env("TDLN_BACKUP_PASSPHRASE", secret)
+        .output()
+        .expect("run recover --replace-corrupt --json on corrupt vault");
+    assert_eq!(vault_ok.status.code(), Some(0), "{vault_ok:?}");
+    let rec_json: serde_json::Value = serde_json::from_slice(&vault_ok.stdout).expect("json");
+    let quarantined = rec_json["quarantined_paths"]
+        .as_array()
+        .expect("quarantined_paths array");
+    assert_eq!(quarantined.len(), 1, "{rec_json}");
+    assert!(
+        quarantined[0]
+            .as_str()
+            .expect("path str")
+            .ends_with("vault.enc"),
+        "{rec_json}"
+    );
+}
+
+#[test]
 fn doctor_preserves_configured_ntp_server_under_inspect_bootstrap() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let out = tdln_with_data(tmp.path(), tmp.path())

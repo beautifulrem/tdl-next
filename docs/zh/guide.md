@@ -322,6 +322,14 @@ tdln recover -f accounts.backup.tdln.enc
 
 执行 `tdln recover` 前，先等传输结束。如果把另一个账号恢复到已有的命名空间，原来的传输记录会清空，你的文件不受影响。
 
+如果本地的 `tdln.sqlite` 或 `vault.enc` 已损坏，请先核对 `TDLN_VAULT_PASSPHRASE`，再使用 `--replace-corrupt` 恢复：
+
+```sh
+tdln recover --replace-corrupt -f accounts.backup.tdln.enc
+```
+
+`tdln` 会先校验备份再改动本地文件，仅将损坏的存储文件移入权限为 `0700` 的 `<data_dir>/corrupt-<timestamp>/` 隔离目录，并输出隔离后的路径。
+
 ## tdln 的数据存放位置
 
 所有数据都在 `~/.tdl-next`，Windows 上是 `%USERPROFILE%\.tdl-next`。设置 `TDLN_DATA_DIR` 可以更改位置。

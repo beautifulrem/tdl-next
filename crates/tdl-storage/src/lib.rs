@@ -20,7 +20,8 @@ mod writer;
 
 pub use backup::{
     BACKUP_BUNDLE_VERSION, BackupManager, BackupOptions, MAX_BACKUP_UNCOMPRESSED_BYTES,
-    NamespaceBackupBundle, NamespaceBackupEntry, RecoverReport, has_encrypted_backup_magic,
+    NamespaceBackupBundle, NamespaceBackupEntry, QuarantineDir, RecoverReport,
+    check_sqlite_file_header, has_encrypted_backup_magic,
 };
 pub use chunk_checks::ResumePartError;
 pub use error::StorageError;

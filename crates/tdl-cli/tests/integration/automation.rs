@@ -608,7 +608,7 @@ const V1_COMMANDS: &[(&str, &str, &str)] = &[
     ),
     ("chat users", "", "chat:c= output:o= raw"),
     ("backup", "", "dst:d= passphrase= encrypt"),
-    ("recover", "", "file:f=! passphrase="),
+    ("recover", "", "file:f=! passphrase= replace_corrupt"),
     (
         "update",
         "upgrade",

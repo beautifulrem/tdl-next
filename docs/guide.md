@@ -320,6 +320,14 @@ A backup copies your Telegram session, it does not create a new one. After you m
 
 Let transfers finish before you run `tdln recover`. If you restore a different account into a namespace, its old transfer history is cleared. Your files stay.
 
+If your local `tdln.sqlite` or `vault.enc` is corrupted, verify `TDLN_VAULT_PASSPHRASE` first, then recover with `--replace-corrupt`:
+
+```sh
+tdln recover --replace-corrupt -f accounts.backup.tdln.enc
+```
+
+`tdln` validates the backup before touching local files, moves only the corrupted store files into a `0700` `<data_dir>/corrupt-<timestamp>/` quarantine directory, and prints the quarantined paths.
+
 ## Where tdln keeps its data
 
 Everything is in `~/.tdl-next`, or `%USERPROFILE%\.tdl-next` on Windows. Set `TDLN_DATA_DIR` to move it.

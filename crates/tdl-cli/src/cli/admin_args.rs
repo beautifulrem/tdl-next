@@ -138,6 +138,10 @@ pub struct RecoverArgs {
 
     #[command(flatten)]
     pub secret: BackupPassphraseArgs,
+
+    /// Quarantine corrupted local database or vault files before restoring
+    #[arg(long = "replace-corrupt")]
+    pub replace_corrupt: bool,
 }
 
 #[derive(Debug, Args)]

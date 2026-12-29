@@ -21,6 +21,7 @@ tdln doctor
 - [下载失败或没有找到文件](#下载失败或没有找到文件)
 - [上传命令拒绝再次执行](#上传命令拒绝再次执行)
 - [留下了隐藏文件](#留下了隐藏文件)
+- [本地数据库或加密保险库损坏](#本地数据库或加密保险库损坏)
 - [Linux 服务器和容器中的问题](#linux-服务器和容器中的问题)
 - [界面显示不正常](#界面显示不正常)
 
@@ -115,6 +116,19 @@ Telegram 发现同一个会话在两处同时使用，于是结束了它。两�
 |---|---|---|
 | `.tdln.<id>.part`，旧版本是 `<filename>.part` | 未完成的下载 | 重新执行同一条 `tdln dl` 命令来完成，或在[全屏界面](tui.md)中取消。 |
 | `.tdln-rm-<id>.tmp` | `up --rm` 删除到一半时中断的文件，可能是唯一的副本 | 不要删除。执行任意一次 `tdln up` 来完成清理。如果失败，错误信息会给出文件名。 |
+
+## 本地数据库或加密保险库损坏
+
+如果 `tdln` 以退出码 `5` 失败，并提示 `database integrity check failed`、`file is not a database` 或 `secret vault corrupted or authentication failed`：
+
+1. **先检查 `TDLN_VAULT_PASSPHRASE`。** 正常的 `vault.enc` 在口令输入错误时也会报 `vault AEAD authentication failed`。请先确认环境变量无误后再重试。
+2. **确认本地文件损坏后，使用 `--replace-corrupt` 从备份恢复：**
+
+```sh
+tdln recover --replace-corrupt -f accounts.backup.tdln.enc
+```
+
+`tdln` 会先校验并解密备份文件，再获取独占传输锁。只有损坏的本地存储文件（`tdln.sqlite` 及其 `-wal`/`-shm`/`-journal` 辅助文件，以及/或 `vault.enc` 和损坏的 `vault.key`）会被移入数据目录中权限为 `0700` 的隔离文件夹 `<data_dir>/corrupt-<timestamp>/`。正常的存储不会被隔离，任何文件都不会被永久删除；如果备份文件无效或备份口令错误，数据目录会保持原样。
 
 ## Linux 服务器和容器中的问题
 

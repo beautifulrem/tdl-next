@@ -315,7 +315,7 @@ Both exports replace an existing file only when the new one is complete.
 
 ```text
 tdln backup [-d <FILE|DIR>] [--encrypt | --passphrase <PASSPHRASE>]
-tdln recover -f <FILE> [--passphrase <PASSPHRASE>]
+tdln recover -f <FILE> [--passphrase <PASSPHRASE>] [--replace-corrupt]
 ```
 
 | Option | Description |
@@ -324,10 +324,11 @@ tdln recover -f <FILE> [--passphrase <PASSPHRASE>]
 | `backup --encrypt` | Ask for a passphrase and encrypt the backup. |
 | `recover -f`, `--file <FILE>` | Backup to restore. If it is encrypted, `recover` asks for the passphrase. |
 | `--passphrase <PASSPHRASE>` | Passphrase as an argument. Other programs can see it, so prefer `--encrypt` or `TDLN_BACKUP_PASSPHRASE`. |
+| `recover --replace-corrupt` | After validating the backup and acquiring the transfer lock, move corrupted local `tdln.sqlite` (and sidecars) and/or `vault.enc` (and corrupt `vault.key`) into a `0700` `<data_dir>/corrupt-<timestamp>/` quarantine directory before restoring. Healthy stores are not quarantined. |
 
 A backup contains every namespace, compressed. By default, the names of encrypted files end in `.backup.tdln.enc`. If any account's credentials cannot be read, the backup stops.
 
-`recover` changes all accounts or none. If undoing a failed restore also fails, keep the backup and check `tdln account ls` before you try again. See [Back up accounts](guide.md#back-up-accounts-or-move-to-another-machine).
+`recover` changes all accounts or none. Without `--replace-corrupt`, a corrupted local database or vault fails with exit code `5` so a mistyped `TDLN_VAULT_PASSPHRASE` never replaces a healthy vault. If undoing a failed restore also fails, keep the backup and check `tdln account ls` before you try again. See [Back up accounts](guide.md#back-up-accounts-or-move-to-another-machine).
 
 ## tdln update
 
