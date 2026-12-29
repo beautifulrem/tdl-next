@@ -388,12 +388,13 @@ impl TransferKernel {
                     }
                 }
                 let dc_id = shared.endpoint.effective_dc().await;
-                let snapshot = self.download_progress(
+                let mut snapshot = self.download_progress(
                     &shared,
                     task.bitmap.completed_bytes(),
                     dc_id,
                     task.state,
                 );
+                reconcile_interrupted_snapshot(&mut snapshot, task, shared.part_size, shared.align);
                 self.pool.bus().reconcile_interrupted(task, Some(snapshot));
                 return Err(err);
             }
@@ -601,5 +602,146 @@ impl TransferKernel {
                 .await;
         }
         Ok(())
+    }
+}
+
+/// Reconciles an interrupted download's progress sample against the committed
+/// SQLite row when a payload reset cleared the bitmap before shared counters updated.
+fn reconcile_interrupted_snapshot(
+    snapshot: &mut crate::events::TaskProgressSnapshot,
+    task: &TransferTask,
+    part_size: i32,
+    align: ChunkAlign,
+) {
+    if task.bitmap.completed_bytes() != 0 {
+        return;
+    }
+    let total = task.bitmap.total_size();
+    snapshot.total_bytes = if total > 0 {
+        total
+    } else {
+        task.media
+            .as_ref()
+            .and_then(|media| media.size)
+            .unwrap_or_default()
+    };
+    snapshot.chunks_done = 0;
+    snapshot.total_chunks = task
+        .bitmap
+        .missing_aligned_chunks(part_size, align)
+        .map_or(0, |chunks| chunks.len() as u64);
+    snapshot.bytes_per_sec = 0;
+    snapshot.eta_seconds = None;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tdl_core::{ChunkAlign, ChunkBitmap, Namespace, TransferKind, TransferState, TransferTask};
+
+    use super::reconcile_interrupted_snapshot;
+    use crate::events::{EngineEvent, EngineEventBus, TaskProgressSnapshot};
+
+    fn download_snapshot(
+        task: &TransferTask,
+        bytes_done: u64,
+        total_bytes: u64,
+        chunks_done: u64,
+        total_chunks: u64,
+    ) -> TaskProgressSnapshot {
+        TaskProgressSnapshot {
+            task_id: task.id,
+            namespace: task.namespace.clone(),
+            kind: TransferKind::Download,
+            state: task.state,
+            bytes_done,
+            total_bytes,
+            chunks_done,
+            total_chunks,
+            bytes_per_sec: 4_096,
+            eta_seconds: Some(2),
+            active_workers: 1,
+            target_workers: 1,
+            updated_at_ms: 500,
+        }
+    }
+
+    #[test]
+    fn interrupted_zero_byte_reset_recomputes_total_chunks_for_resumed_and_fresh_tasks() {
+        let part_size = 4_096;
+        let align = ChunkAlign::Standard4KiB;
+
+        // 1. Resumed-with-commits + same-size reset interrupted before shared counters updated:
+        //    previous attempt committed 2 of 4 chunks, so resumed shared.total_chunks was 2.
+        let bus = EngineEventBus::new(16, Duration::ZERO);
+        let mut task = TransferTask::new(Namespace::default(), TransferKind::Download, 16_384, 300);
+        task.state = TransferState::Running;
+        bus.emit_progress(download_snapshot(&task, 8_192, 16_384, 0, 2), true);
+        let mut rx = bus.subscribe();
+
+        let mut sample = download_snapshot(&task, 0, 16_384, 0, 2);
+        reconcile_interrupted_snapshot(&mut sample, &task, part_size, align);
+        assert_eq!(
+            (
+                sample.total_bytes,
+                sample.bytes_done,
+                sample.chunks_done,
+                sample.total_chunks,
+                sample.bytes_per_sec,
+                sample.eta_seconds,
+            ),
+            (16_384, 0, 0, 4, 0, None)
+        );
+        bus.reconcile_interrupted(&task, Some(sample));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(EngineEvent::TransferProgress(p))
+                if p.bytes_done == 0 && p.total_bytes == 16_384 && p.chunks_done == 0 && p.total_chunks == 4
+        ));
+        assert_eq!(bus.task_snapshots()[0].total_chunks, 4);
+
+        // 2. Resumed-with-commits + different-size reset interrupted before shared counters updated.
+        task.bitmap = ChunkBitmap::new(12_288);
+        let mut sample = download_snapshot(&task, 0, 16_384, 1, 2);
+        reconcile_interrupted_snapshot(&mut sample, &task, part_size, align);
+        assert_eq!(
+            (sample.total_bytes, sample.chunks_done, sample.total_chunks),
+            (12_288, 0, 3)
+        );
+        bus.reconcile_interrupted(&task, Some(sample));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(EngineEvent::TransferProgress(p))
+                if p.bytes_done == 0 && p.total_bytes == 12_288 && p.chunks_done == 0 && p.total_chunks == 3
+        ));
+
+        // 3. No-commits case: fresh download interrupted with 0 completed bytes keeps full plan (4).
+        let mut fresh =
+            TransferTask::new(Namespace::default(), TransferKind::Download, 16_384, 300);
+        fresh.state = TransferState::Running;
+        let mut sample = download_snapshot(&fresh, 0, 16_384, 0, 4);
+        reconcile_interrupted_snapshot(&mut sample, &fresh, part_size, align);
+        assert_eq!(
+            (sample.total_bytes, sample.chunks_done, sample.total_chunks),
+            (16_384, 0, 4)
+        );
+
+        // 4. Non-zero committed progress preserves shared chunk counters.
+        let mut committed =
+            TransferTask::new(Namespace::default(), TransferKind::Download, 16_384, 300);
+        committed.state = TransferState::Running;
+        committed.bitmap.mark_range_done(0, 8_192);
+        let mut sample = download_snapshot(&committed, 8_192, 16_384, 1, 2);
+        reconcile_interrupted_snapshot(&mut sample, &committed, part_size, align);
+        assert_eq!(
+            (
+                sample.chunks_done,
+                sample.total_chunks,
+                sample.bytes_per_sec,
+                sample.eta_seconds,
+            ),
+            (1, 2, 4_096, Some(2))
+        );
     }
 }
