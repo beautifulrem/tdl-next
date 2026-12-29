@@ -167,3 +167,26 @@ fn a_nonempty_restarted_wal_cannot_be_paired_with_the_previous_main_file()
     assert_eq!(attempts, 2);
     Ok(())
 }
+
+#[test]
+fn data_only_appends_keep_the_observed_wal_prefix_readable() -> Result<(), StorageError> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("tdln.sqlite");
+    let writer = Connection::open(&path)?;
+    writer.execute_batch(
+        "CREATE TABLE log (value); PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;",
+    )?;
+    writer.pragma_update(None, "user_version", LATEST_SCHEMA_VERSION + 1)?;
+    let mut attempts = 0;
+    let version: u32 = stable_snapshot(&path, |files| {
+        attempts += 1;
+        writer.execute("INSERT INTO log VALUES (42)", [])?;
+        // Copy the prefix whose length was captured before the append.
+        with_private_copy(&path, files, CopyMode::Header, |db, _| {
+            Ok(db.pragma_query_value(None, "user_version", |r| r.get(0))?)
+        })
+    })?;
+    assert_eq!(version, LATEST_SCHEMA_VERSION + 1);
+    assert_eq!(attempts, 1);
+    Ok(())
+}

@@ -19,6 +19,7 @@ pub(super) struct Header {
 }
 
 const SUFFIXES: [&str; 3] = ["", "-wal", "-journal"];
+const WAL_HEADER: u64 = 32;
 
 #[derive(PartialEq, Eq)]
 struct Stamp {
@@ -65,7 +66,7 @@ fn observe(path: &Path) -> Result<Files, StorageError> {
 /// https://sqlite.org/fileformat2.html#walreset
 fn wal_generation(path: &Path, files: &Files) -> Result<Option<[u8; 8]>, StorageError> {
     let [_, wal, _] = files;
-    if wal.as_ref().is_none_or(|f| f.len <= 32) {
+    if wal.as_ref().is_none_or(|f| f.len <= WAL_HEADER) {
         return Ok(None);
     }
     let (mut file, _) = open_regular_file_nofollow(&sidecar_path(path, "-wal"))?;
@@ -73,6 +74,28 @@ fn wal_generation(path: &Path, files: &Files) -> Result<Option<[u8; 8]>, Storage
     let mut salts = [0; 8];
     file.read_exact(&mut salts)?;
     Ok(Some(salts))
+}
+
+/// Both the scan and the private copy stop at the observed WAL length.
+/// Appending frames to that generation leaves its committed prefix intact.
+/// The caller checks the generation separately, even for identical stamps.
+fn same_inputs_or_wal_append(before: &Files, after: &Files) -> bool {
+    let [db, wal, journal] = before;
+    let [new_db, new_wal, new_journal] = after;
+    if db != new_db || journal != new_journal {
+        return false;
+    }
+    if wal == new_wal {
+        return true;
+    }
+    let (Some(old), Some(new)) = (wal, new_wal) else {
+        return false;
+    };
+    #[cfg(unix)]
+    if old.identity != new.identity {
+        return false;
+    }
+    old.len > WAL_HEADER && new.len > old.len
 }
 
 /// A checkpoint can replace or unlink a sidecar after we start reading the
@@ -91,7 +114,7 @@ fn stable_snapshot<T>(
             let same = generation == wal_generation(path, &before)?;
             Ok(same.then_some(result))
         });
-        if before == observe(path)?
+        if same_inputs_or_wal_append(&before, &observe(path)?)
             && let Some(result) = checked?
         {
             return result;
@@ -169,7 +192,6 @@ fn main_header(path: &Path) -> Result<Header, StorageError> {
 /// Any disagreement or unfamiliar format defers to SQLite for actual replay.
 /// https://sqlite.org/fileformat2.html#walformat
 fn wal_may_change_header(path: &Path, len: u64, version: u32) -> Result<bool, StorageError> {
-    const WAL_HEADER: u64 = 32;
     const FRAME_HEADER: u64 = 24;
     if len <= WAL_HEADER {
         return Ok(false);
