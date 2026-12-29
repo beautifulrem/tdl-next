@@ -18,8 +18,9 @@ const READER: &std::ffi::CStr = c"tdln-sqlite-prefix-reader";
 /// Enable the embedded reader in a Unix executable before starting the runtime.
 /// When invoked as the reader itself, copy only the requested prefix from the
 /// pre-opened standard input and return true so the caller can exit immediately.
-/// Unregistered library hosts fall back to a descriptor-verifying system
-/// interpreter without re-executing arbitrary callers, or fail closed.
+/// Unregistered Unix hosts such as a test harness use system Perl or Python 3
+/// to verify the descriptor instead of re-executing an arbitrary program. If
+/// neither interpreter is available the inspection returns an I/O error.
 #[cfg(unix)]
 pub fn init_preflight_reader() -> io::Result<bool> {
     use std::io::Read;
@@ -135,11 +136,44 @@ fn copy_isolated(path: &Path, len: u64, dest: &mut impl Write) -> io::Result<u64
     Ok(copied)
 }
 
+// The scripts receive only three decimal numbers. Keep reads bounded and
+// validate the opened file before writing any part of it to the parent.
 #[cfg(unix)]
-const PERL_FALLBACK: &std::ffi::CStr = c"my($n,$d,$i)=@ARGV;my@s=stat(STDIN)or exit 1;exit 1 if!-f _||\"$s[0]\"ne$d||\"$s[1]\"ne$i;binmode STDIN;binmode STDOUT;while($n>0){my$r=read STDIN,my$b,$n<65536?$n:65536;defined$r or exit 1;last if$r==0;print STDOUT $b or exit 1;$n-=$r;}close STDOUT or exit 1;";
+const PERL_FALLBACK: &std::ffi::CStr = cr#"
+my ($remaining, $dev, $ino) = @ARGV;
+my @file = stat(STDIN) or exit 1;
+exit 1 unless -f _ && "$file[0]" eq $dev && "$file[1]" eq $ino;
+binmode STDIN;
+binmode STDOUT;
+while ($remaining > 0) {
+    my $size = $remaining < 65536 ? $remaining : 65536;
+    my $read = read STDIN, my $buffer, $size;
+    defined $read or exit 1;
+    last if $read == 0;
+    print STDOUT $buffer or exit 1;
+    $remaining -= $read;
+}
+close STDOUT or exit 1;
+"#;
 
 #[cfg(unix)]
-const PYTHON_FALLBACK: &std::ffi::CStr = c"import os,stat,sys\ns=os.fstat(0)\nif not stat.S_ISREG(s.st_mode)or str(s.st_dev)!=sys.argv[2]or str(s.st_ino)!=sys.argv[3]:sys.exit(1)\nn=int(sys.argv[1])\no=sys.stdout.buffer\nwhile n>0:\n b=os.read(0,min(n,65536))\n if not b:break\n o.write(b)\n n-=len(b)\no.flush()\n";
+const PYTHON_FALLBACK: &std::ffi::CStr = cr#"
+import os
+import stat
+import sys
+
+remaining, dev, ino = map(int, sys.argv[1:])
+file = os.fstat(0)
+if not stat.S_ISREG(file.st_mode) or (file.st_dev, file.st_ino) != (dev, ino):
+    sys.exit(1)
+while remaining > 0:
+    block = os.read(0, min(remaining, 65536))
+    if not block:
+        break
+    sys.stdout.buffer.write(block)
+    remaining -= len(block)
+sys.stdout.buffer.flush()
+"#;
 
 #[cfg(unix)]
 fn fallback_reader<'a>(
@@ -199,12 +233,13 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let original = tmp.path().join("db");
         let other = tmp.path().join("other");
-        let data = b"SQLite format 3\0extra-bytes";
-        std::fs::write(&original, data)?;
+        // Cross the 64 KiB read boundary and leave a trailing suffix.
+        let data = b"SQLite format 3\0extra-bytes".repeat(4096);
+        std::fs::write(&original, &data)?;
         std::fs::write(&other, b"different-content")?;
 
         let meta = original.metadata()?;
-        let count = CString::new("16")?;
+        let count = CString::new("65537")?;
         let dev = CString::new(meta.dev().to_string())?;
         let ino = CString::new(meta.ino().to_string())?;
 
@@ -244,7 +279,7 @@ mod tests {
                 Stdio::from(std::fs::File::open(&original)?),
             )?;
             assert!(ok.status.success(), "{program:?}: {ok:?}");
-            assert_eq!(ok.stdout, &data[..16], "{program:?}");
+            assert!(ok.stdout == data[..65_537], "{program:?} prefix mismatch");
 
             // Different regular file (mismatched inode) fails with no bytes copied.
             let changed =
