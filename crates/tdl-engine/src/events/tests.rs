@@ -690,13 +690,44 @@ fn owner_reconciles_a_committed_reset_and_resume_missed_by_canceled_workers() {
 }
 
 #[test]
-fn interrupted_stream_keeps_its_uncheckpointed_offset() {
-    let bus = EngineEventBus::new(16, Duration::ZERO);
-    let mut task = TransferTask::new(Namespace::default(), TransferKind::Download, 0, 300);
-    task.state = TransferState::Running;
-    let mut stream = sample_progress(task.id, 500);
-    stream.total_bytes = 0;
-    bus.emit_progress(stream.clone(), true);
-    bus.reconcile_interrupted(&task, None);
-    assert_eq!(bus.task_snapshots(), vec![stream]);
+fn interrupted_stream_keeps_its_uncheckpointed_offset_only_for_the_same_payload() {
+    let media = |id, size| tdl_core::MediaDescriptor {
+        location: tdl_protocol::FileLocation::Document {
+            dc_id: 1,
+            id,
+            access_hash: 2,
+            file_reference: vec![1],
+            thumb_size: None,
+        },
+        size,
+        file_name: None,
+        mime_type: None,
+        origin: tdl_core::OriginRef::Unknown,
+    };
+    for (published, size) in [(None, None), (Some(1000), Some(1000)), (None, Some(1000))] {
+        let bus = EngineEventBus::new(16, Duration::ZERO);
+        let mut task = TransferTask::new(Namespace::default(), TransferKind::Download, 0, 300);
+        task.state = TransferState::Running;
+        let original = media(123, None);
+        let key = StreamPayload::new(&original.location);
+        let mut stream = sample_progress(task.id, 500);
+        stream.total_bytes = published.unwrap_or_default();
+        stream.eta_seconds = published.map(|_| 1);
+        bus.emit_stream_progress(stream.clone(), &key, true, false);
+        let mut refreshed = media(123, size);
+        refreshed.location = original.location.with_file_reference(vec![2]);
+        task.media = Some(refreshed);
+        bus.reconcile_interrupted(&task, None);
+        // A size update can commit just before its event is lost.
+        stream.total_bytes = size.unwrap_or_default();
+        assert_eq!(bus.task_snapshots(), vec![stream]);
+
+        // The replacement committed, but its worker was dropped before the
+        // reset event. The same advertised length must not keep stale bytes.
+        task.media = Some(media(456, size));
+        bus.reconcile_interrupted(&task, None);
+        let row = &bus.task_snapshots()[0];
+        assert_eq!((row.bytes_done, row.chunks_done), (0, 0));
+        assert_eq!(row.total_bytes, size.unwrap_or_default());
+    }
 }
