@@ -50,8 +50,8 @@ pub use traits::{
 };
 pub use types::{
     AppConfigHints, AudioMeta, CdnRedirectInfo, DcEndpointTable, DialogSummary, DownloadChunk,
-    ExportedAuth, FileHashEntry, FileLocation, ForumTopicSummary, ForwardRequest, HistoryQuery,
-    LaneLease, MediaPoolMetrics, MediaSummary, MessageEntityData, MessageEntityKind,
+    ExportedAuth, FileHashEntry, FileLocation, ForumTopicSummary, ForwardRequest, HistoryPage,
+    HistoryQuery, LaneLease, MediaPoolMetrics, MediaSummary, MessageEntityData, MessageEntityKind,
     MessageSummary, OriginRef, ParticipantFilter, PayloadId, PeerIdKind, PeerRefData,
     SendExistingMediaItem, SendExistingMediaRequest, SendMediaRequest, SendTextRequest,
     TakeoutConfig, TakeoutSessionId, UploadedFileDescriptor, UserSummary, VideoMeta,

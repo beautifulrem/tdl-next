@@ -171,8 +171,9 @@ async fn stream_export_chat_to_file(
         part = write_export_chunk(part, page_buf, &out_str).await?;
         // Keep older messages visible so a missing or filtered boundary still ends the scan.
         if stop_pagination
+            || pages.query.offset_id <= 1
             || matches!(opts.export_type, ChatExportType::Id { min_id: Some(id), .. }
-                if pages.query.offset_id <= id)
+                if pages.query.offset_id <= id.max(1))
         {
             break;
         }

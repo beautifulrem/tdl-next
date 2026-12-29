@@ -10,8 +10,8 @@ use crate::links::LinkTarget;
 use crate::takeout::wrap_with_takeout;
 use crate::traits::ChatBackend;
 use crate::types::{
-    DialogSummary, ForumTopicSummary, HistoryQuery, MediaSummary, MessageSummary, OriginRef,
-    ParticipantFilter, PeerRefData, TakeoutSessionId, UserSummary,
+    DialogSummary, ForumTopicSummary, HistoryPage, HistoryQuery, MediaSummary, MessageSummary,
+    OriginRef, ParticipantFilter, PeerRefData, TakeoutSessionId, UserSummary,
 };
 
 #[async_trait]
@@ -42,6 +42,16 @@ impl ChatBackend for GrammersBackend {
         peer: &PeerRefData,
         query: HistoryQuery,
     ) -> Result<Vec<MessageSummary>, ProtocolError> {
+        self.get_history_page(peer, query)
+            .await
+            .map(|page| page.messages)
+    }
+
+    async fn get_history_page(
+        &self,
+        peer: &PeerRefData,
+        query: HistoryQuery,
+    ) -> Result<HistoryPage, ProtocolError> {
         self.message_page(peer, None, query).await
     }
 
@@ -51,6 +61,17 @@ impl ChatBackend for GrammersBackend {
         msg_id: i32,
         query: HistoryQuery,
     ) -> Result<Vec<MessageSummary>, ProtocolError> {
+        self.get_replies_page(peer, msg_id, query)
+            .await
+            .map(|page| page.messages)
+    }
+
+    async fn get_replies_page(
+        &self,
+        peer: &PeerRefData,
+        msg_id: i32,
+        query: HistoryQuery,
+    ) -> Result<HistoryPage, ProtocolError> {
         self.message_page(peer, Some(msg_id), query).await
     }
 
@@ -123,7 +144,7 @@ impl GrammersBackend {
         peer: &PeerRefData,
         thread: Option<i32>,
         mut query: HistoryQuery,
-    ) -> Result<Vec<MessageSummary>, ProtocolError> {
+    ) -> Result<HistoryPage, ProtocolError> {
         loop {
             // Apply a relative offset once. If extraction drops the entire
             // page, continue strictly before its last raw entry.
@@ -166,7 +187,7 @@ impl GrammersBackend {
                 tl::enums::messages::Messages::NotModified(_) => None,
             };
             let Some(last) = last else {
-                return Ok(Vec::new());
+                return Ok(HistoryPage::default());
             };
             let next = match last {
                 tl::enums::Message::Message(m) => m.id,
@@ -175,13 +196,19 @@ impl GrammersBackend {
             };
             let batch = extract_messages_from_tl(raw, peer, &self.session);
             if !batch.is_empty() {
-                return Ok(batch);
+                return Ok(HistoryPage {
+                    messages: batch,
+                    next_offset_id: Some(next),
+                });
             }
             // A page of filtered service/empty messages is not EOF. Advance by the raw cursor.
             if next <= 0 || (add_offset >= 0 && query.offset_id > 0 && next >= query.offset_id) {
                 return Err(ProtocolError::ProtocolViolation(
                     "message pagination did not advance".into(),
                 ));
+            }
+            if next <= query.min_id.max(0).saturating_add(1) {
+                return Ok(HistoryPage::default());
             }
             query.offset_id = next;
             query.offset_date = 0;

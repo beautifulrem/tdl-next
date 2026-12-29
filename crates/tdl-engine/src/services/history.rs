@@ -19,11 +19,14 @@ impl HistoryPages<'_> {
     pub(crate) async fn next(&mut self) -> Result<Vec<MessageSummary>, EngineError> {
         let query = self.query;
         let page = retry_rpc(self.engine, None, self.cancel, || match self.thread {
-            Some(id) => self.engine.backend().get_replies(self.peer, id, query),
-            None => self.engine.backend().get_history(self.peer, query),
+            Some(id) => self.engine.backend().get_replies_page(self.peer, id, query),
+            None => self.engine.backend().get_history_page(self.peer, query),
         })
         .await?;
-        if let Some(next_id) = page.last().map(|m| m.id) {
+        if let Some(next_id) = page
+            .next_offset_id
+            .or_else(|| page.messages.last().map(|m| m.id))
+        {
             if next_id <= 0 || (query.offset_id != 0 && next_id >= query.offset_id) {
                 return Err(EngineError::Protocol(
                     "message pagination did not advance".to_string(),
@@ -33,7 +36,7 @@ impl HistoryPages<'_> {
             self.query.offset_date = 0;
             self.query.offset_id = next_id;
         }
-        Ok(page)
+        Ok(page.messages)
     }
 }
 
