@@ -14,6 +14,11 @@ pub enum StorageError {
     #[error("database integrity check failed: {0}")]
     DatabaseCorrupted(String),
 
+    #[error(
+        "database schema version v{found} is newer than this binary supports (supported: v{supported})"
+    )]
+    UnsupportedSchemaVersion { found: u32, supported: u32 },
+
     #[error("SQLite error: {0}")]
     Sqlite(String),
 
@@ -35,6 +40,9 @@ pub enum StorageError {
     /// A structural file error, distinct from a missing or incorrect key.
     #[error("invalid vault file: {0}")]
     InvalidVaultFile(String),
+
+    #[error("unsupported secret vault KDF version {found}")]
+    UnsupportedVaultVersion { found: u8 },
 
     #[error("backup format error: {0}")]
     BackupFormat(String),

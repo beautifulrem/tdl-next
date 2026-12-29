@@ -948,4 +948,279 @@ fn mcp_help_hides_global_options_and_runtime_still_rejects_them() {
     }
 }
 
+#[test]
+fn future_schema_v5_doctor_reports_degraded_health_and_leaves_db_untouched() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // Bootstrap a real SQLite database via doctor, then switch header to DELETE mode + user_version=5.
+    let init = tdln_with_data(tmp.path(), tmp.path())
+        .args(["doctor", "--json"])
+        .env("TDLN_MTPROTO_ENDPOINT", "127.0.0.1:9")
+        .output()
+        .expect("init doctor");
+    assert_eq!(init.status.code(), Some(0), "{init:?}");
+
+    let db_path = tmp.path().join("tdln.sqlite");
+    let mut db_bytes = std::fs::read(&db_path).expect("read tdln.sqlite");
+    assert!(db_bytes.len() >= 100, "valid sqlite header");
+    // SQLite header offsets: 18/19 = legacy/DELETE journal format (1, 1); 60..64 = user_version (BE u32).
+    db_bytes[18] = 1;
+    db_bytes[19] = 1;
+    db_bytes[60..64].copy_from_slice(&(tdl_storage::LATEST_SCHEMA_VERSION + 1).to_be_bytes());
+    std::fs::write(&db_path, &db_bytes).expect("write v5 sqlite");
+    let _ = std::fs::remove_file(tmp.path().join("tdln.sqlite-wal"));
+    let _ = std::fs::remove_file(tmp.path().join("tdln.sqlite-shm"));
+
+    // Normal command (account ls) must exit 5 with upgrade/recover guidance and leave bytes untouched.
+    let acct = tdln_with_data(tmp.path(), tmp.path())
+        .args(["account", "ls"])
+        .output()
+        .expect("run account ls on v5");
+    assert_eq!(acct.status.code(), Some(5), "{acct:?}");
+    let acct_stderr = String::from_utf8_lossy(&acct.stderr);
+    let acct_lower = acct_stderr.to_ascii_lowercase();
+    assert!(
+        !acct_lower.contains("integrity check failed"),
+        "{acct_stderr}"
+    );
+    assert!(!acct_lower.contains("corrupted"), "{acct_stderr}");
+    assert!(acct_stderr.contains("tdln recover"), "{acct_stderr}");
+    assert_eq!(
+        std::fs::read(&db_path).expect("read db after account ls"),
+        db_bytes,
+        "account ls must not mutate future-schema tdln.sqlite"
+    );
+    assert!(!tmp.path().join("tdln.sqlite-wal").exists());
+    assert!(!tmp.path().join("tdln.sqlite-shm").exists());
+
+    // `tdln doctor` (text) must exit 0, report WARN + schema v5 + recover hint, and not mutate files.
+    let doc_text = tdln_with_data(tmp.path(), tmp.path())
+        .args(["doctor"])
+        .output()
+        .expect("run doctor text on v5");
+    assert_eq!(doc_text.status.code(), Some(0), "{doc_text:?}");
+    let text_out = String::from_utf8(doc_text.stdout).expect("utf8 stdout");
+    assert!(text_out.contains("Status: WARN"), "{text_out}");
+    assert!(
+        text_out.contains(&format!(
+            "schema=v{}",
+            tdl_storage::LATEST_SCHEMA_VERSION + 1
+        )),
+        "{text_out}"
+    );
+    assert!(text_out.contains("tdln recover"), "{text_out}");
+
+    // `tdln doctor --json` must exit 0 and emit healthy=false with schema_version=5.
+    let doc_json = tdln_with_data(tmp.path(), tmp.path())
+        .args(["doctor", "--json"])
+        .output()
+        .expect("run doctor --json on v5");
+    assert_eq!(doc_json.status.code(), Some(0), "{doc_json:?}");
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&doc_json.stdout).expect("valid doctor json");
+    assert_eq!(parsed["healthy"], false);
+    assert_eq!(
+        parsed["storage"]["schema_version"],
+        tdl_storage::LATEST_SCHEMA_VERSION + 1
+    );
+    assert!(
+        parsed["storage"]["integrity_check"].as_str().is_some_and(
+            |s| s.contains("tdln recover") && !s.to_ascii_lowercase().contains("corrupt")
+        ),
+        "{parsed}"
+    );
+
+    // `tdln doctor --strict` must exit 1 (General) when unhealthy.
+    let doc_strict = tdln_with_data(tmp.path(), tmp.path())
+        .args(["doctor", "--strict"])
+        .output()
+        .expect("run doctor --strict on v5");
+    assert_eq!(doc_strict.status.code(), Some(1), "{doc_strict:?}");
+
+    assert_eq!(
+        std::fs::read(&db_path).expect("read db after doctor"),
+        db_bytes,
+        "doctor must not mutate future-schema tdln.sqlite"
+    );
+    assert!(!tmp.path().join("tdln.sqlite-wal").exists());
+    assert!(!tmp.path().join("tdln.sqlite-shm").exists());
+}
+
+#[test]
+fn unsupported_vault_kdf_99_doctor_reports_degraded_health_and_account_ls_exits_5() {
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let cluster = rt.block_on(tdl_testkit::MockTelegramCluster::start());
+    let tmp = tempfile::tempdir().expect("tempdir");
+    login_mock_cluster(&cluster, tmp.path(), tmp.path());
+
+    let vault_path = tmp.path().join("vault.enc");
+    let mut raw = std::fs::read(&vault_path).expect("read vault.enc");
+    assert!(
+        raw.len() >= 9 && &raw[0..8] == b"TDLVLT01",
+        "valid vault header"
+    );
+    raw[8] = 99;
+    std::fs::write(&vault_path, &raw).expect("write kdf 99 vault.enc");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&vault_path, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod 0600 vault.enc");
+    }
+
+    // `tdln doctor` (text) exits 0 with degraded health and KDF 99 guidance.
+    let doc_text = tdln_with_data(tmp.path(), tmp.path())
+        .args(["doctor"])
+        .output()
+        .expect("run doctor text on kdf 99");
+    assert_eq!(doc_text.status.code(), Some(0), "{doc_text:?}");
+    let text_out = String::from_utf8(doc_text.stdout).expect("utf8 stdout");
+    assert!(text_out.contains("Status: WARN"), "{text_out}");
+    assert!(text_out.contains("KDF version 99"), "{text_out}");
+    assert!(text_out.contains("tdln recover"), "{text_out}");
+
+    // `tdln doctor --json` exits 0 with healthy=false and store_error naming KDF 99.
+    let doc_json = tdln_with_data(tmp.path(), tmp.path())
+        .args(["doctor", "--json"])
+        .output()
+        .expect("run doctor --json on kdf 99");
+    assert_eq!(doc_json.status.code(), Some(0), "{doc_json:?}");
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&doc_json.stdout).expect("valid doctor json");
+    assert_eq!(parsed["healthy"], false);
+    assert!(
+        parsed["secrets"]["store_error"]
+            .as_str()
+            .is_some_and(|s| s.contains("99") && s.contains("tdln recover")),
+        "{parsed}"
+    );
+
+    // `tdln doctor --strict` exits 1.
+    let doc_strict = tdln_with_data(tmp.path(), tmp.path())
+        .args(["doctor", "--strict"])
+        .output()
+        .expect("run doctor --strict on kdf 99");
+    assert_eq!(doc_strict.status.code(), Some(1), "{doc_strict:?}");
+
+    // `tdln account ls` exits 5 with non-corruption version mismatch guidance.
+    let acct = tdln_with_data(tmp.path(), tmp.path())
+        .args(["account", "ls"])
+        .output()
+        .expect("run account ls on kdf 99");
+    assert_eq!(acct.status.code(), Some(5), "{acct:?}");
+    let acct_stderr = String::from_utf8_lossy(&acct.stderr);
+    let acct_lower = acct_stderr.to_ascii_lowercase();
+    assert!(!acct_lower.contains("corrupted"), "{acct_stderr}");
+    assert!(
+        !acct_lower.contains("authentication failed"),
+        "{acct_stderr}"
+    );
+    assert!(acct_stderr.contains("99"), "{acct_stderr}");
+    assert!(acct_stderr.contains("tdln recover"), "{acct_stderr}");
+
+    assert_eq!(
+        std::fs::read(&vault_path).expect("read vault after"),
+        raw,
+        "vault.enc bytes must remain unchanged"
+    );
+}
+
+#[test]
+fn recover_replace_corrupt_protects_newer_schema_and_short_vault_header() {
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let cluster = rt.block_on(tdl_testkit::MockTelegramCluster::start());
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let src_dir = tmp.path().join("src");
+    std::fs::create_dir_all(&src_dir).expect("mkdir src");
+    login_mock_cluster(&cluster, &src_dir, &src_dir);
+
+    let backup_file = tmp.path().join("valid.backup.tdln");
+    let bak = tdln_with_data(&src_dir, &src_dir)
+        .args(["backup", "-d"])
+        .arg(&backup_file)
+        .output()
+        .expect("run backup");
+    assert_eq!(bak.status.code(), Some(0), "{bak:?}");
+
+    let has_quarantine_dir = |dir: &std::path::Path| -> bool {
+        std::fs::read_dir(dir)
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .any(|e| {
+                e.path().is_dir()
+                    && e.file_name()
+                        .to_str()
+                        .is_some_and(|n| n.starts_with("corrupt-"))
+            })
+    };
+
+    // 1. Newer-schema tdln.sqlite (DELETE mode + user_version = LATEST + 1)
+    let schema_dir = tmp.path().join("future_schema");
+    std::fs::create_dir_all(&schema_dir).expect("mkdir schema_dir");
+    let init = tdln_with_data(&schema_dir, &schema_dir)
+        .args(["doctor", "--json"])
+        .env("TDLN_MTPROTO_ENDPOINT", "127.0.0.1:9")
+        .output()
+        .expect("init schema_dir");
+    assert_eq!(init.status.code(), Some(0), "{init:?}");
+    let db_path = schema_dir.join("tdln.sqlite");
+    let mut db_bytes = std::fs::read(&db_path).expect("read tdln.sqlite");
+    db_bytes[18] = 1;
+    db_bytes[19] = 1;
+    db_bytes[60..64].copy_from_slice(&(tdl_storage::LATEST_SCHEMA_VERSION + 1).to_be_bytes());
+    std::fs::write(&db_path, &db_bytes).expect("write future tdln.sqlite");
+    let _ = std::fs::remove_file(schema_dir.join("tdln.sqlite-wal"));
+    let _ = std::fs::remove_file(schema_dir.join("tdln.sqlite-shm"));
+
+    let rec_schema = tdln_with_data(&schema_dir, &schema_dir)
+        .args(["recover", "--replace-corrupt", "-f"])
+        .arg(&backup_file)
+        .output()
+        .expect("recover against future schema");
+    assert_eq!(rec_schema.status.code(), Some(5), "{rec_schema:?}");
+    let schema_stderr = String::from_utf8_lossy(&rec_schema.stderr);
+    assert!(schema_stderr.contains("Upgrade"), "{schema_stderr}");
+    assert!(
+        !schema_stderr.contains("--replace-corrupt"),
+        "{schema_stderr}"
+    );
+    assert!(!has_quarantine_dir(&schema_dir));
+    assert_eq!(std::fs::read(&db_path).expect("read db after"), db_bytes);
+    assert!(!schema_dir.join("tdln.sqlite-wal").exists());
+    assert!(!schema_dir.join("tdln.sqlite-shm").exists());
+
+    // 2. Short newer-version vault.enc header (9 bytes: TDLVLT01 + KDF 99)
+    let vault_dir = tmp.path().join("future_vault");
+    std::fs::create_dir_all(&vault_dir).expect("mkdir vault_dir");
+    login_mock_cluster(&cluster, &vault_dir, &vault_dir);
+    let vault_path = vault_dir.join("vault.enc");
+    let short_v99 = b"TDLVLT01\x63";
+    std::fs::write(&vault_path, short_v99).expect("write short kdf 99 vault.enc");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&vault_path, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod 0600 vault.enc");
+    }
+
+    let rec_vault = tdln_with_data(&vault_dir, &vault_dir)
+        .args(["recover", "--replace-corrupt", "-f"])
+        .arg(&backup_file)
+        .output()
+        .expect("recover against short future vault");
+    assert_eq!(rec_vault.status.code(), Some(5), "{rec_vault:?}");
+    let vault_stderr = String::from_utf8_lossy(&rec_vault.stderr);
+    assert!(vault_stderr.contains("99"), "{vault_stderr}");
+    assert!(vault_stderr.contains("Upgrade"), "{vault_stderr}");
+    assert!(
+        !vault_stderr.contains("--replace-corrupt"),
+        "{vault_stderr}"
+    );
+    assert!(!has_quarantine_dir(&vault_dir));
+    assert_eq!(
+        std::fs::read(&vault_path).expect("read vault after"),
+        short_v99
+    );
+}
+
 mod environment;

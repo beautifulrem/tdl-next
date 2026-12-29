@@ -65,6 +65,14 @@ pub enum EngineError {
         paths: Vec<std::path::PathBuf>,
     },
 
+    #[error(
+        "database schema version v{found} is newer than this binary supports (supported: v{supported})"
+    )]
+    UnsupportedSchemaVersion { found: u32, supported: u32 },
+
+    #[error("unsupported secret vault KDF version {found}")]
+    UnsupportedVaultVersion { found: u8 },
+
     #[error("disk full or insufficient space at '{path}': {detail}")]
     DiskFull { path: String, detail: String },
 
@@ -224,6 +232,12 @@ impl From<StorageError> for EngineError {
             StorageError::Io(msg) => Self::Io(msg),
             err @ (StorageError::DatabaseCorrupted(_) | StorageError::InvalidVaultFile(_)) => {
                 Self::LocalStoreCorrupted(err.to_string())
+            }
+            StorageError::UnsupportedSchemaVersion { found, supported } => {
+                Self::UnsupportedSchemaVersion { found, supported }
+            }
+            StorageError::UnsupportedVaultVersion { found } => {
+                Self::UnsupportedVaultVersion { found }
             }
             other => Self::Storage(other.to_string()),
         }

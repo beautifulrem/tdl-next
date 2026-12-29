@@ -210,15 +210,8 @@ impl CliError {
             return Some(engine.diagnostic());
         }
         match self {
-            Self::Storage(StorageError::SecretNotFound(ns)) => {
-                Some(EngineError::from(StorageError::SecretNotFound(ns.clone())).diagnostic())
-            }
-            Self::Storage(StorageError::UnsafePath(msg)) => {
-                Some(EngineError::UnsafePath(msg.clone()).diagnostic())
-            }
-            Self::Storage(StorageError::Io(msg)) => Some(EngineError::Io(msg.clone()).diagnostic()),
             Self::Storage(StorageError::Domain(core)) => Some(core_error_diagnostic(core)),
-            Self::Storage(other) => Some(EngineError::from(other.clone()).diagnostic()),
+            Self::Storage(err) => Some(EngineError::from(err.clone()).diagnostic()),
             Self::Core(core) => Some(core_error_diagnostic(core)),
             Self::Usage(msg) => Some(ErrorDiagnostic {
                 summary: msg.clone(),
@@ -292,6 +285,8 @@ fn engine_error_exit(err: &EngineError, interrupted_signal: Option<i32>) -> CliE
         | EngineError::RateLimited { .. } => CliExit::Network,
         EngineError::Storage(_)
         | EngineError::LocalStoreCorrupted(_)
+        | EngineError::UnsupportedSchemaVersion { .. }
+        | EngineError::UnsupportedVaultVersion { .. }
         | EngineError::DiskFull { .. }
         | EngineError::Io(_)
         | EngineError::UnsafePath(_)
@@ -392,12 +387,20 @@ mod tests {
                 Storage,
             ),
             (StorageError::DatabaseCorrupted(s()), Storage),
+            (
+                StorageError::UnsupportedSchemaVersion {
+                    found: 5,
+                    supported: 4,
+                },
+                Storage,
+            ),
             (StorageError::Sqlite(s()), Storage),
             (StorageError::ActorClosed, Storage),
             (StorageError::SecretStoreUnavailable(s()), Storage),
             (StorageError::SecretNotFound(s()), Auth),
             (StorageError::VaultCorrupted(s()), Storage),
             (StorageError::InvalidVaultFile(s()), Storage),
+            (StorageError::UnsupportedVaultVersion { found: 99 }, Storage),
             (StorageError::BackupFormat(s()), Storage),
             (StorageError::BackupTooLarge { limit_bytes: 1 }, Storage),
             (StorageError::BackupAuthFailed, Storage),
@@ -443,6 +446,14 @@ mod tests {
             (EngineError::InvalidResponse(s()), Network),
             (EngineError::Storage(s()), Storage),
             (EngineError::LocalStoreCorrupted(s()), Storage),
+            (
+                EngineError::UnsupportedSchemaVersion {
+                    found: 5,
+                    supported: 4,
+                },
+                Storage,
+            ),
+            (EngineError::UnsupportedVaultVersion { found: 99 }, Storage),
             (
                 EngineError::DiskFull {
                     path: s(),
@@ -669,6 +680,43 @@ mod tests {
                     .contains("premium="),
                 "internal flag leaked in {record}"
             );
+        }
+    }
+
+    #[test]
+    fn version_mismatch_cli_storage_and_engine_errors_exit_5_with_recover_hint() {
+        let storage_cases = [
+            StorageError::UnsupportedSchemaVersion {
+                found: 5,
+                supported: 4,
+            },
+            StorageError::UnsupportedVaultVersion { found: 99 },
+        ];
+        for storage_err in storage_cases {
+            for cli_err in [
+                CliError::Storage(storage_err.clone()),
+                CliError::Engine(EngineError::from(storage_err)),
+            ] {
+                let exit = cli_err.exit_code(None);
+                assert_eq!(exit, CliExit::Storage);
+                assert_eq!(exit.as_u8(), 5);
+                let diag = cli_err.diagnostic().expect("diagnostic");
+                let summary_lower = diag.summary.to_ascii_lowercase();
+                assert!(
+                    !summary_lower.contains("corrupt"),
+                    "summary={}",
+                    diag.summary
+                );
+                assert!(
+                    !summary_lower.contains("authentication failed"),
+                    "summary={}",
+                    diag.summary
+                );
+                let hint = diag.hint.as_deref().expect("hint");
+                assert!(hint.contains("Upgrade"), "hint={hint}");
+                assert!(hint.contains("tdln recover"), "hint={hint}");
+                assert!(!hint.contains("tdln doctor"), "hint={hint}");
+            }
         }
     }
 }

@@ -4,7 +4,9 @@ use std::time::Duration;
 
 use serde::Serialize;
 use tdl_core::AppConfig;
-use tdl_engine::{CancelToken, DoctorReport, EngineHandle, format_doctor_table};
+use tdl_engine::{
+    CancelToken, DoctorReport, EngineHandle, doctor_preflight_diagnostics, format_doctor_table,
+};
 use tokio::net::TcpStream;
 
 use crate::cancel::{OnCancel, cancel_error};
@@ -144,22 +146,27 @@ pub(super) async fn run(
     sig_num: Arc<AtomicI32>,
 ) -> Result<CliExit, CliError> {
     let configured_ntp = app.ntp_server.clone();
-    let (mut report, probe_summary) = run_session(
-        app,
-        BootstrapPreset::Inspect,
-        sig_num,
-        |engine, boot_app, cancel, local_sig| async move {
-            collect_diagnostics(
-                &engine,
-                &boot_app,
-                args.ntp_probe.as_deref(),
-                &cancel,
-                &local_sig,
+    let (mut report, probe_summary) =
+        if let Some(preflight_report) = doctor_preflight_diagnostics(&app).await? {
+            (preflight_report, NetworkProbeSummary::default())
+        } else {
+            run_session(
+                app,
+                BootstrapPreset::Inspect,
+                sig_num,
+                |engine, boot_app, cancel, local_sig| async move {
+                    collect_diagnostics(
+                        &engine,
+                        &boot_app,
+                        args.ntp_probe.as_deref(),
+                        &cancel,
+                        &local_sig,
+                    )
+                    .await
+                },
             )
-            .await
-        },
-    )
-    .await?;
+            .await?
+        };
     if report.config.ntp_server.is_none()
         && let Some(server) = configured_ntp
     {

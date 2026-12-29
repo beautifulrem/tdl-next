@@ -31,7 +31,7 @@ pub use fs_sec::{
     verify_strict_db_files,
 };
 pub use handle::StorageHandle;
-pub use migrations::LATEST_SCHEMA_VERSION;
+pub use migrations::{LATEST_SCHEMA_VERSION, StoragePreflight, inspect_data_dir_preflight};
 pub use models::{
     CachedPeerRecord, DcEndpointRecord, NamespaceRecord, ReconcileReport, SessionRevision,
     StorageMetrics, StorageOptions, TaskClaimOutcome, TaskClaimPrecondition, TaskClaimSpec,

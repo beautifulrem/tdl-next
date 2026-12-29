@@ -598,3 +598,146 @@ async fn recover_replace_corrupt_quarantines_only_corrupt_stores_and_protects_ba
         assert_eq!(path.parent(), Some(both_q_dirs[0].as_path()));
     }
 }
+
+#[tokio::test]
+async fn recover_replace_corrupt_protects_newer_schema_and_vault_versions() {
+    let cluster = MockTelegramCluster::start().await;
+    cluster
+        .configure_auth(|cfg| {
+            cfg.qr_polls_before_success = 1;
+            cfg.require_2fa = false;
+            cfg.user_id = 77_007;
+            cfg.username = Some("future_format_user".to_string());
+        })
+        .await;
+    let (tmp, engine, backend) = setup_engine_with_session(
+        cluster.build_unauthed_client_session(),
+        &cluster,
+        AppConfig::default(),
+    )
+    .await;
+
+    let _ = engine.login_qr_step(&[]).await.expect("qr start");
+    let step2 = engine.login_qr_step(&[]).await.expect("qr step");
+    assert!(matches!(step2, QrStepOutcome::Success(_)));
+
+    let backup_path = tmp.path().join("valid.backup.tdln");
+    engine
+        .backup(BackupOptions {
+            dst: Some(backup_path.clone()),
+            passphrase: None,
+            compression_level: 3,
+        })
+        .await
+        .expect("create backup");
+    engine.shutdown().await.expect("shutdown seed engine");
+    backend.shutdown().await;
+
+    let make_opts = || RecoverOptions {
+        file: backup_path.clone(),
+        passphrase: None,
+        max_uncompressed_bytes: None,
+        replace_corrupt: true,
+    };
+    let cancel = CancelToken::new();
+
+    // 1. Newer SQLite schema version: --replace-corrupt must fail with UnsupportedSchemaVersion,
+    // leave tdln.sqlite bytes untouched, create no -wal/-shm sidecars, and create no quarantine dir.
+    let future_db_dir = tmp.path().join("future_schema");
+    fs::create_dir_all(&future_db_dir).expect("mkdir future_db_dir");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&future_db_dir, fs::Permissions::from_mode(0o700))
+            .expect("chmod 0700 future_db_dir");
+    }
+    let db_path = future_db_dir.join("tdln.sqlite");
+    let future_version = tdl_storage::LATEST_SCHEMA_VERSION + 1;
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("create future db");
+        conn.execute_batch(&format!(
+            "PRAGMA journal_mode = DELETE;
+             CREATE TABLE sentinel (id INTEGER PRIMARY KEY);
+             PRAGMA user_version = {future_version};"
+        ))
+        .expect("set future user_version");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600))
+            .expect("chmod 0600 tdln.sqlite");
+    }
+    let before_db_bytes = fs::read(&db_path).expect("read future db");
+    let future_db_cfg = EngineConfig::from_app_config(AppConfig {
+        data_dir: future_db_dir.clone(),
+        ..AppConfig::default()
+    })
+    .expect("future_db_cfg");
+    let db_err = recover_backup_in_data_dir(&future_db_cfg, make_opts(), &cancel)
+        .await
+        .expect_err("newer schema must not be replaced");
+    assert!(
+        matches!(
+            db_err,
+            EngineError::UnsupportedSchemaVersion {
+                found,
+                supported,
+            } if found == future_version && supported == tdl_storage::LATEST_SCHEMA_VERSION
+        ),
+        "unexpected error: {db_err:?}"
+    );
+    assert!(find_quarantine_dirs(&future_db_dir).is_empty());
+    assert_eq!(
+        fs::read(&db_path).expect("read future db after"),
+        before_db_bytes
+    );
+    assert!(!future_db_dir.join("tdln.sqlite-wal").exists());
+    assert!(!future_db_dir.join("tdln.sqlite-shm").exists());
+
+    // 2. Newer vault KDF version (both full-length and short 9-byte header): --replace-corrupt
+    // must fail with UnsupportedVaultVersion, leave vault.enc untouched, and never quarantine it.
+    let future_vault_dir = tmp.path().join("future_vault");
+    let vault_storage = StorageHandle::open(StorageOptions::in_data_dir(&future_vault_dir))
+        .await
+        .expect("open vault_storage");
+    let vault_secrets = SecretStore::open(&future_vault_dir, SecretBackendMode::EncryptedFileOnly)
+        .expect("open encrypted file vault");
+    let future_vault_cfg = EngineConfig::from_app_config(AppConfig {
+        data_dir: future_vault_dir.clone(),
+        ..AppConfig::default()
+    })
+    .expect("future_vault_cfg");
+
+    let vault_path = future_vault_dir.join("vault.enc");
+    let mut full_v99 = Vec::with_capacity(69);
+    full_v99.extend_from_slice(b"TDLVLT01");
+    full_v99.push(99);
+    full_v99.extend_from_slice(&[0u8; 60]);
+    for sample in [full_v99.as_slice(), &b"TDLVLT01\x63"[..]] {
+        write_strict_file(&vault_path, sample);
+        let err = tdl_engine::recover_backup(
+            &future_vault_cfg,
+            &vault_storage,
+            &vault_secrets,
+            make_opts(),
+        )
+        .await
+        .expect_err("newer vault version must not be replaced");
+        assert!(
+            matches!(err, EngineError::UnsupportedVaultVersion { found: 99 }),
+            "unexpected error for len={}: {err:?}",
+            sample.len()
+        );
+        assert!(find_quarantine_dirs(&future_vault_dir).is_empty());
+        assert_eq!(
+            fs::read(&vault_path).expect("read future vault after"),
+            sample
+        );
+    }
+
+    vault_storage
+        .shutdown()
+        .await
+        .expect("shutdown vault_storage");
+}

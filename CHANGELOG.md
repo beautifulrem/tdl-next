@@ -26,6 +26,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- `doctor` reports unsupported database and vault versions before startup. Opening a newer database leaves its journal files intact.
 - `dl` rejects `--topic`, `--incremental`, and `--watch` with `--url` or `--file` before sign-in. These combinations now return usage error 2.
 - `chat ls --name` and `--max` skip topic requests for forums outside the result. An error fetching those topics could delay or stop the command.
 - When `up` refuses to send a file again because nobody confirmed the first time, the message names the file. Before, you had to guess which file of a folder to look for in the chat.

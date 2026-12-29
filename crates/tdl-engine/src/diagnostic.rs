@@ -266,6 +266,28 @@ impl EngineError {
                     detail: (!clean.is_empty()).then_some(clean),
                 }
             }
+            Self::UnsupportedSchemaVersion { found, supported } => ErrorDiagnostic {
+                summary: format!(
+                    "Database schema version v{found} is newer than this binary supports (supported: v{supported})"
+                ),
+                hint: Some(
+                    "Upgrade `tdln` to a newer version, or restore a pre-upgrade backup with `tdln recover` into a clean data directory."
+                        .to_string(),
+                ),
+                detail: Some(format!(
+                    "SQLite PRAGMA user_version={found}, max supported={supported}"
+                )),
+            },
+            Self::UnsupportedVaultVersion { found } => ErrorDiagnostic {
+                summary: format!(
+                    "Secret vault uses unsupported KDF version {found} (created by a newer version of `tdln`)"
+                ),
+                hint: Some(
+                    "Upgrade `tdln` to a newer version, or restore a pre-upgrade backup with `tdln recover` into a clean data directory."
+                        .to_string(),
+                ),
+                detail: Some(format!("vault.enc kdf_kind={found}")),
+            },
             Self::DiskFull { path, detail } => ErrorDiagnostic {
                 summary: format!("Not enough disk space at '{}'", sanitize_single_line(path)),
                 hint: Some(
@@ -551,6 +573,11 @@ mod tests {
             },
             EngineError::InvalidResponse("bad json".into()),
             EngineError::Storage("db locked".into()),
+            EngineError::UnsupportedSchemaVersion {
+                found: 5,
+                supported: 4,
+            },
+            EngineError::UnsupportedVaultVersion { found: 99 },
             EngineError::DiskFull {
                 path: "/tmp".into(),
                 detail: "no space left on device".into(),
@@ -748,6 +775,48 @@ mod tests {
         .diagnostic();
         assert!(!diag.compact().contains("personal hint"));
         assert!(diag.detail.is_none());
+    }
+
+    #[test]
+    fn version_mismatch_diagnostics_emit_upgrade_and_recover_guidance() {
+        let schema_err = EngineError::from(StorageError::UnsupportedSchemaVersion {
+            found: 5,
+            supported: 4,
+        });
+        assert!(matches!(
+            schema_err,
+            EngineError::UnsupportedSchemaVersion {
+                found: 5,
+                supported: 4
+            }
+        ));
+        let schema_diag = schema_err.diagnostic();
+        assert!(schema_diag.summary.contains("v5"));
+        assert!(schema_diag.summary.contains("v4"));
+        assert!(!schema_diag.summary.to_ascii_lowercase().contains("corrupt"));
+        let schema_hint = schema_diag.hint.as_deref().expect("schema hint");
+        assert!(schema_hint.contains("Upgrade"), "hint={schema_hint}");
+        assert!(schema_hint.contains("tdln recover"), "hint={schema_hint}");
+        assert!(!schema_hint.contains("tdln doctor"), "hint={schema_hint}");
+
+        let vault_err = EngineError::from(StorageError::UnsupportedVaultVersion { found: 99 });
+        assert!(matches!(
+            vault_err,
+            EngineError::UnsupportedVaultVersion { found: 99 }
+        ));
+        let vault_diag = vault_err.diagnostic();
+        assert!(vault_diag.summary.contains("99"));
+        assert!(!vault_diag.summary.to_ascii_lowercase().contains("corrupt"));
+        assert!(
+            !vault_diag
+                .summary
+                .to_ascii_lowercase()
+                .contains("authentication failed")
+        );
+        let vault_hint = vault_diag.hint.as_deref().expect("vault hint");
+        assert!(vault_hint.contains("Upgrade"), "hint={vault_hint}");
+        assert!(vault_hint.contains("tdln recover"), "hint={vault_hint}");
+        assert!(!vault_hint.contains("tdln doctor"), "hint={vault_hint}");
     }
 
     #[test]
