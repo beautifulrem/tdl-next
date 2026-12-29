@@ -145,6 +145,21 @@ struct DownloadSharedState {
 }
 
 impl DownloadSharedState {
+    /// Copies in-memory fallback state when `get_task` fails or returns no row.
+    /// Holds `bitmap` while reading `total_size` so `task.media.size` comes from
+    /// the same payload epoch as `task.bitmap` without copying stale `self.media`.
+    async fn sync_fallback_task(&self, task: &mut TransferTask) {
+        let (bitmap, total_size) = {
+            let bitmap = self.bitmap.lock().await;
+            (bitmap.clone(), self.total_size.load(Ordering::Acquire))
+        };
+        task.bitmap = bitmap;
+        if let Some(media) = &mut task.media {
+            media.size = (total_size > 0).then_some(total_size);
+        }
+        task.state = *self.task_state.lock().await;
+    }
+
     async fn requeue_short_read(
         &self,
         spec: ChunkRequest,
@@ -383,8 +398,7 @@ impl TransferKernel {
                         if let Err(error) = result {
                             tracing::warn!(task_id = %task.id, %error, "using in-memory download progress");
                         }
-                        task.bitmap = shared.bitmap.lock().await.clone();
-                        task.state = *shared.task_state.lock().await;
+                        shared.sync_fallback_task(task).await;
                     }
                 }
                 let dc_id = shared.endpoint.effective_dc().await;
@@ -603,5 +617,140 @@ impl TransferKernel {
                 .await;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tdl_core::{OriginRef, TransferKind};
+    use tdl_protocol::FileLocation;
+
+    use super::*;
+    use crate::events::{EngineEvent, EngineEventBus, TaskProgressSnapshot};
+
+    fn test_media(size: Option<u64>) -> MediaDescriptor {
+        MediaDescriptor {
+            origin: OriginRef::Unknown,
+            file_name: Some("sample.bin".into()),
+            mime_type: None,
+            size,
+            location: FileLocation::Document {
+                dc_id: 2,
+                id: 42,
+                access_hash: 7,
+                file_reference: vec![1, 2, 3],
+                thumb_size: None,
+            },
+        }
+    }
+
+    fn test_shared(task: &TransferTask, media: MediaDescriptor) -> DownloadSharedState {
+        let total_size = task.bitmap.total_size();
+        let cancel = CancelToken::new();
+        DownloadSharedState {
+            task_id: task.id,
+            attempt_cancel: cancel.clone(),
+            namespace: task.namespace.clone(),
+            part_size: 4096,
+            align: ChunkAlign::Standard4KiB,
+            total_size: AtomicU64::new(total_size),
+            media: media.clone(),
+            endpoint: ChunkEndpointState::new(media.location),
+            bitmap: Mutex::new(task.bitmap.clone()),
+            queue: Mutex::new(ChunkQueue {
+                pending: VecDeque::new(),
+                cancel: cancel.child_token(),
+            }),
+            size_epoch_lock: RwLock::new(()),
+            reset_epoch: AtomicU64::new(0),
+            refresh_count: AtomicU32::new(0),
+            progress: DownloadProgress {
+                chunks_done: AtomicU64::new(0),
+                total_chunks: AtomicU64::new(total_size.div_ceil(4096)),
+                active_workers: AtomicU64::new(0),
+                started_at: Instant::now(),
+                resumed_bytes: AtomicU64::new(0),
+            },
+            mtime: AtomicI32::new(0),
+            task_state: Mutex::new(task.state),
+            header_flushed: AtomicBool::new(false),
+            switch_to_stream: Mutex::new(None),
+            takeout_id: None,
+        }
+    }
+
+    fn test_snapshot(
+        task_id: TransferId,
+        bytes_done: u64,
+        total_bytes: u64,
+    ) -> TaskProgressSnapshot {
+        TaskProgressSnapshot {
+            task_id,
+            namespace: Namespace::default(),
+            kind: TransferKind::Download,
+            state: TransferState::Running,
+            bytes_done,
+            total_bytes,
+            chunks_done: 0,
+            total_chunks: total_bytes.div_ceil(4096),
+            bytes_per_sec: 0,
+            eta_seconds: None,
+            active_workers: 1,
+            target_workers: 1,
+            updated_at_ms: 500,
+        }
+    }
+
+    #[tokio::test]
+    async fn fallback_sync_updates_media_size_from_shared_epoch() {
+        let initial_media = test_media(Some(16_384));
+        let mut task = TransferTask::new(Namespace::default(), TransferKind::Download, 16_384, 100);
+        task.state = TransferState::Running;
+        task.media = Some(initial_media.clone());
+        let shared = test_shared(&task, initial_media);
+
+        // Simulate a known-to-unknown reset where shared.bitmap and shared.total_size
+        // move to 0 while shared.media and local task.media still hold the old size.
+        {
+            let mut bm = shared.bitmap.lock().await;
+            shared.total_size.store(0, Ordering::Release);
+            *bm = ChunkBitmap::new(0);
+        }
+        shared.sync_fallback_task(&mut task).await;
+        assert_eq!(task.bitmap.total_size(), 0);
+        assert_eq!(task.media.as_ref().and_then(|m| m.size), None);
+
+        let bus = EngineEventBus::new(16, Duration::ZERO);
+        bus.emit_progress(test_snapshot(task.id, 4_096, 16_384), true);
+        let mut rx = bus.subscribe();
+
+        let fallback_sample = test_snapshot(task.id, 0, 0);
+        bus.reconcile_interrupted(&task, Some(fallback_sample), shared.part_size);
+        let row = &bus.task_snapshots()[0];
+        assert_eq!(
+            (row.bytes_done, row.total_bytes, row.total_chunks),
+            (0, 0, 0)
+        );
+        assert!(matches!(rx.try_recv(), Ok(EngineEvent::TransferProgress(p)) if &p == row));
+
+        // Simulate a known-to-known resize to 8,192 bytes in the same fallback helper.
+        {
+            let mut bm = shared.bitmap.lock().await;
+            shared.total_size.store(8_192, Ordering::Release);
+            *bm = ChunkBitmap::new(8_192);
+        }
+        shared.sync_fallback_task(&mut task).await;
+        assert_eq!(task.bitmap.total_size(), 8_192);
+        assert_eq!(task.media.as_ref().and_then(|m| m.size), Some(8_192));
+
+        let resized_sample = test_snapshot(task.id, 0, 8_192);
+        bus.reconcile_interrupted(&task, Some(resized_sample), shared.part_size);
+        let row = &bus.task_snapshots()[0];
+        assert_eq!(
+            (row.bytes_done, row.total_bytes, row.total_chunks),
+            (0, 8_192, 2)
+        );
     }
 }
