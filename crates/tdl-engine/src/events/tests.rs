@@ -317,20 +317,23 @@ fn terminal_events_are_final_within_an_attempt_but_a_restart_is_visible() {
     use TransferUpdateKind::{Claim, Progress, Snapshot, StateChange};
 
     for terminal in [Completed, Canceled] {
-        for kind in [Progress, StateChange] {
-            for time in [99, 100, 101] {
-                for incoming in [Running, Failed, Paused, Queued, Completed, Canceled] {
-                    assert_eq!(
-                        is_stale_transfer_update(100, terminal, time, incoming, kind),
-                        time < 100 || terminal != incoming,
-                        "{terminal:?} -> {incoming:?} at {time} ({kind:?})"
-                    );
-                }
+        for time in [99, 100, 101] {
+            for incoming in [Running, Failed, Paused, Queued, Completed, Canceled] {
+                assert_eq!(
+                    is_stale_transfer_update(100, terminal, time, incoming, Progress),
+                    time < 100 || terminal != incoming,
+                    "{terminal:?} -> {incoming:?} at {time} (Progress)"
+                );
+                assert!(
+                    is_stale_transfer_update(100, terminal, time, incoming, StateChange),
+                    "{terminal:?} -> {incoming:?} at {time} (StateChange)"
+                );
             }
         }
         assert!(is_stale_transfer_update(100, terminal, 99, Running, Claim));
+        assert!(is_stale_transfer_update(100, terminal, 100, Running, Claim));
         assert!(!is_stale_transfer_update(
-            100, terminal, 100, Running, Claim
+            100, terminal, 101, Running, Claim
         ));
         assert!(is_stale_transfer_update(
             100, terminal, 100, Running, Snapshot
@@ -341,7 +344,7 @@ fn terminal_events_are_final_within_an_attempt_but_a_restart_is_visible() {
     }
     for old in [Paused, Failed] {
         assert!(is_stale_transfer_update(100, old, 100, Running, Progress));
-        assert!(!is_stale_transfer_update(100, old, 101, Running, Progress));
+        assert!(is_stale_transfer_update(100, old, 101, Running, Progress));
         assert!(!is_stale_transfer_update(
             100,
             old,
@@ -349,8 +352,26 @@ fn terminal_events_are_final_within_an_attempt_but_a_restart_is_visible() {
             Running,
             StateChange
         ));
+        assert!(!is_stale_transfer_update(100, old, 100, Running, Claim));
         assert!(!is_stale_transfer_update(100, old, 101, Queued, Snapshot));
     }
+    assert!(is_stale_transfer_update(
+        100,
+        Failed,
+        100,
+        Failed,
+        StateChange
+    ));
+    assert!(is_stale_transfer_update(
+        100,
+        Failed,
+        101,
+        Failed,
+        StateChange
+    ));
+    assert!(!is_stale_transfer_update(
+        100, Failed, 101, Failed, Progress
+    ));
 }
 
 #[test]
@@ -472,7 +493,7 @@ fn committed_payload_reset_survives_clock_rollback_without_promoting_late_sample
     let mut reset = sample_progress(id, 0);
     reset.updated_at_ms = 300;
     reset.total_bytes = 900;
-    bus.emit_payload_reset(reset);
+    bus.emit_payload_reset(reset, None);
     assert!(matches!(
         rx.try_recv(),
         Ok(EngineEvent::TransferProgress(s)) if s.updated_at_ms == 500 && s.bytes_done == 0 && s.total_bytes == 900
@@ -530,4 +551,96 @@ fn a_canceled_workers_late_sample_cannot_advance_a_successor() {
     assert!(
         matches!(rx.try_recv(), Ok(EngineEvent::TransferProgress(s)) if s.bytes_done == 500 && s.updated_at_ms == 600)
     );
+}
+
+#[test]
+fn event_bus_drops_duplicate_finished_state_changes() {
+    for finished in [
+        TransferState::Completed,
+        TransferState::Canceled,
+        TransferState::Failed,
+    ] {
+        let bus = EngineEventBus::new(16, Duration::ZERO);
+        let task_id = TransferId::new();
+        bus.emit_progress(sample_progress(task_id, 500), true);
+        bus.emit(EngineEvent::TaskStateChanged {
+            task_id,
+            from: Some(TransferState::Running),
+            to: finished,
+            reason: None,
+            at_ms: 600,
+        });
+        let settled = bus.task_snapshots()[0].clone();
+        let mut rx = bus.subscribe();
+
+        for at_ms in [600, 601] {
+            bus.emit(EngineEvent::TaskStateChanged {
+                task_id,
+                from: Some(TransferState::Running),
+                to: finished,
+                reason: Some("duplicate".into()),
+                at_ms,
+            });
+            assert!(
+                rx.try_recv().is_err(),
+                "duplicate {finished:?} at {at_ms} must not broadcast"
+            );
+            assert_eq!(bus.task_snapshots()[0], settled);
+        }
+    }
+}
+
+#[test]
+fn a_canceled_workers_payload_reset_cannot_zero_a_successor() {
+    let bus = EngineEventBus::new(16, Duration::ZERO);
+    let mut task = TransferTask::new(Namespace::default(), TransferKind::Download, 1000, 600);
+    task.state = TransferState::Running;
+    let old = crate::CancelToken::new();
+    old.cancel();
+    bus.publish_attempt(&task, Some(TransferState::Queued), 1000, None, None);
+    let mut progressed = sample_progress(task.id, 500);
+    progressed.updated_at_ms = 650;
+    bus.emit_progress(progressed, true);
+    let mut rx = bus.subscribe();
+
+    let mut stale_reset = sample_progress(task.id, 0);
+    stale_reset.updated_at_ms = 660;
+    stale_reset.total_bytes = 900;
+    bus.emit_payload_reset(stale_reset.clone(), Some(&old));
+    assert!(rx.try_recv().is_err());
+    assert_eq!(bus.task_snapshots()[0].bytes_done, 500);
+
+    let active = crate::CancelToken::new();
+    bus.emit_payload_reset(stale_reset, Some(&active));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(EngineEvent::TransferProgress(s)) if s.bytes_done == 0 && s.total_bytes == 900
+    ));
+}
+
+#[test]
+fn event_bus_drops_late_progress_after_paused_or_failed() {
+    for idle in [TransferState::Paused, TransferState::Failed] {
+        let bus = EngineEventBus::new(16, Duration::ZERO);
+        let task_id = TransferId::new();
+        bus.emit_progress(sample_progress(task_id, 500), true);
+        bus.emit(EngineEvent::TaskStateChanged {
+            task_id,
+            from: Some(TransferState::Running),
+            to: idle,
+            reason: None,
+            at_ms: 600,
+        });
+        let settled = bus.task_snapshots()[0].clone();
+        let mut rx = bus.subscribe();
+
+        let mut late = sample_progress(task_id, 550);
+        late.updated_at_ms = 601;
+        bus.emit_progress(late, true);
+        assert!(
+            rx.try_recv().is_err(),
+            "+1 ms progress after {idle:?} must not broadcast"
+        );
+        assert_eq!(bus.task_snapshots()[0], settled);
+    }
 }

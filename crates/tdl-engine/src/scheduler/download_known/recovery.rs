@@ -165,9 +165,10 @@ impl TransferKernel {
         // replacement epoch's zeroed counters before any new commits.
         let dc_id = shared.endpoint.effective_dc().await;
         let state = shared.task_state.lock().await;
-        self.pool
-            .bus()
-            .emit_payload_reset(self.download_progress(shared, 0, dc_id, *state));
+        self.pool.bus().emit_payload_reset(
+            self.download_progress(shared, 0, dc_id, *state),
+            Some(&shared.attempt_cancel),
+        );
         Ok(())
     }
 
@@ -188,6 +189,7 @@ impl TransferKernel {
                 TransferState::WaitingRateLimit,
                 TransferState::Running,
                 None,
+                Some(&shared.attempt_cancel),
             )
             .await?;
         *state_guard = match outcome {

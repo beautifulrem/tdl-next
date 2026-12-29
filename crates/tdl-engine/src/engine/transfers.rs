@@ -614,6 +614,7 @@ impl EngineHandle {
                 target,
                 Some(reason.into()),
                 phase == ClaimPhase::Unannounced,
+                None,
             )
             .await?;
         let TaskStateUpdateOutcome::Updated(updated) = outcome else {

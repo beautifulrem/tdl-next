@@ -339,8 +339,9 @@ impl TransferKernel {
         expected_from: TransferState,
         to: TransferState,
         reason: Option<String>,
+        worker: Option<&crate::CancelToken>,
     ) -> Result<TaskStateUpdateOutcome, EngineError> {
-        self.persist_transition_with_claim_if(task_id, expected_from, to, reason, false)
+        self.persist_transition_with_claim_if(task_id, expected_from, to, reason, false, worker)
             .await
     }
 
@@ -353,6 +354,7 @@ impl TransferKernel {
         to: TransferState,
         reason: Option<String>,
         unannounced: bool,
+        worker: Option<&crate::CancelToken>,
     ) -> Result<TaskStateUpdateOutcome, EngineError> {
         let bus = self.pool.bus();
         let write = || {
@@ -394,7 +396,7 @@ impl TransferKernel {
                     to,
                     reason,
                     updated.updated_at_ms,
-                    None,
+                    worker,
                 );
             }
         }
@@ -463,6 +465,7 @@ impl TransferKernel {
                 task.id,
                 TransferState::WaitingRateLimit,
                 TransferState::Running,
+                None,
                 None,
             )
             .await?

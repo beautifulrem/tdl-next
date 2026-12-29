@@ -55,15 +55,22 @@ pub fn is_stale_transfer_update(
     if existing_ms > incoming_ms {
         return true;
     }
+    if kind == TransferUpdateKind::StateChange
+        && is_finished_task_state(existing_state)
+        && incoming_state == existing_state
+    {
+        return true;
+    }
     if existing_state.is_terminal() && incoming_state != existing_state {
         return match kind {
-            TransferUpdateKind::Claim => incoming_state != TransferState::Running,
+            TransferUpdateKind::Claim => {
+                incoming_state != TransferState::Running || existing_ms == incoming_ms
+            }
             TransferUpdateKind::Snapshot => existing_ms == incoming_ms,
             TransferUpdateKind::StateChange | TransferUpdateKind::Progress => true,
         };
     }
-    existing_ms == incoming_ms
-        && kind == TransferUpdateKind::Progress
+    kind == TransferUpdateKind::Progress
         && is_idle_task_state(existing_state)
         && incoming_state.is_active()
 }
@@ -520,8 +527,12 @@ impl EngineEventBus {
     }
 
     /// Only a committed payload replacement may lower byte counts on a regressed clock.
-    pub(crate) fn emit_payload_reset(&self, snapshot: TaskProgressSnapshot) {
-        self.publish_progress(snapshot, true, true, None);
+    pub(crate) fn emit_payload_reset(
+        &self,
+        snapshot: TaskProgressSnapshot,
+        worker: Option<&crate::CancelToken>,
+    ) {
+        self.publish_progress(snapshot, true, true, worker);
     }
 
     /// A dropped parent cancels its workers before a successor can claim the ID.
