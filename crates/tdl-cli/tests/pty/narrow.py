@@ -59,19 +59,22 @@ assert "\x1b[?25l" in text and "\x1b[?25h" in text, (
 )
 assert "\x1b[6n" not in stdout_bytes.decode("utf-8", errors="replace")
 
-# Strip non-layout ANSI sequences and split on cursor-up redraws/newlines to check every rendered line
-clean_frames = re.split(r"\x1b\[\d+A\r?", text)
+# Cursor Up starts a redraw, or just CR when the previous frame had one row.
+# A CRLF is a normal line break. Cursor Next Line reuses an existing row.
+clean_frames = re.split(r"\x1b\[\d+A\r?|\r(?!\n)", text)
 ansi_re = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 # Finished files scroll up above the live rows; the live viewport starts at the header.
 header_re = re.compile(r"^\S \d+/\d+")
 for frame in clean_frames:
-    lines = [ansi_re.sub("", line).replace("\r", "") for line in frame.split("\n")]
-    non_empty = [line for line in lines if line]
+    lines = [ansi_re.sub("", line) for line in re.split(r"\r?\n|\x1b\[1E", frame)]
+    # Count skipped, unchanged rows inside the frame, excluding the final newline.
+    while lines and not lines[-1]:
+        lines.pop()
     live = next(
-        (non_empty[i:] for i, line in enumerate(non_empty) if header_re.match(line)),
-        non_empty,
+        (lines[i:] for i, line in enumerate(lines) if header_re.match(line)),
+        lines,
     )
     assert len(live) <= 8, f"frame exceeded 8 rows ({len(live)}): {live!r}"
-    for line in non_empty:
+    for line in lines:
         w = display_width(line)
         assert w <= 30, f"line width {w} > 30: {line!r}"
