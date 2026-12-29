@@ -459,21 +459,33 @@ impl TransferKernel {
         task: &mut TransferTask,
     ) -> Result<(), EngineError> {
         if task.state == TransferState::WaitingRateLimit {
-            match self
-                .persist_transition_if(
-                    task.id,
-                    TransferState::WaitingRateLimit,
-                    TransferState::Running,
-                    None,
-                )
-                .await?
-            {
-                TaskStateUpdateOutcome::Updated(updated) => sync_task_state_fields(task, &updated),
-                TaskStateUpdateOutcome::StateMismatch(actual) => {
-                    task.state = actual;
-                    if let Some(stored) = self.storage.get_task(task.id).await? {
-                        sync_task_state_fields(task, &stored);
-                    }
+            return self.reconcile_rate_limit_and_flush(task).await;
+        }
+        self.storage.flush().await?;
+        Ok(())
+    }
+
+    /// At the stream boundary a stopped worker may already have queued a
+    /// transition. Check inside the writer, behind any such command, even
+    /// when the local state still says Running. Retain its attempt counter.
+    pub(super) async fn reconcile_rate_limit_and_flush(
+        &self,
+        task: &mut TransferTask,
+    ) -> Result<(), EngineError> {
+        match self
+            .persist_transition_if(
+                task.id,
+                TransferState::WaitingRateLimit,
+                TransferState::Running,
+                None,
+            )
+            .await?
+        {
+            TaskStateUpdateOutcome::Updated(updated) => sync_task_state_fields(task, &updated),
+            TaskStateUpdateOutcome::StateMismatch(actual) => {
+                task.state = actual;
+                if let Some(stored) = self.storage.get_task(task.id).await? {
+                    sync_task_state_fields(task, &stored);
                 }
             }
         }

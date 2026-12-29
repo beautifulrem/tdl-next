@@ -59,6 +59,9 @@ impl crate::EngineHandle {
         )
         .await?;
         self.ensure_current_session().await?;
+        if cancel.is_cancelled() {
+            return Err(EngineError::Canceled);
+        }
         Ok(locks)
     }
 }
@@ -236,6 +239,21 @@ enum FastLockPairOutcome {
     },
 }
 
+/// A blocking job can finish after cancellation, even on an uncontended
+/// path. Drop its result (including any guards) before reporting cancellation.
+async fn shared_lock_attempt<T: Send + 'static>(
+    cancel: &CancelToken,
+    operation: impl FnOnce() -> Result<T, EngineError> + Send + 'static,
+) -> Result<T, EngineError> {
+    let outcome = tokio::task::spawn_blocking(operation)
+        .await
+        .map_err(|e| EngineError::Io(format!("transfer shared lock task panicked: {e}")))?;
+    if cancel.is_cancelled() {
+        return Err(EngineError::Canceled);
+    }
+    outcome
+}
+
 async fn wait_for_shared_transfer_lock(
     mut file: std::fs::File,
     lock_path: PathBuf,
@@ -250,10 +268,7 @@ async fn wait_for_shared_transfer_lock(
             return Err(EngineError::Canceled);
         }
         let p = lock_path.clone();
-        match tokio::task::spawn_blocking(move || try_lock_shared_file(&p, file))
-            .await
-            .map_err(|e| EngineError::Io(format!("transfer shared lock task panicked: {e}")))??
-        {
+        match shared_lock_attempt(cancel, move || try_lock_shared_file(&p, file)).await? {
             SharedLockAttempt::Acquired(guard) => return Ok(guard),
             SharedLockAttempt::WouldBlock(returned_file) => {
                 file = returned_file;
@@ -273,12 +288,11 @@ async fn acquire_shared_transfer_lock(
         return Ok(None);
     };
     let p = lock_path.clone();
-    match tokio::task::spawn_blocking(move || {
+    match shared_lock_attempt(cancel, move || {
         let file = open_transfer_lock_file(&p)?;
         try_lock_shared_file(&p, file)
     })
-    .await
-    .map_err(|e| EngineError::Io(format!("transfer shared lock task panicked: {e}")))??
+    .await?
     {
         SharedLockAttempt::Acquired(guard) => Ok(Some(guard)),
         SharedLockAttempt::WouldBlock(file) => Ok(Some(
@@ -337,9 +351,10 @@ async fn acquire_shared_transfer_locks(
     }
     let gp = global_path.clone();
     let ap = account_path.clone();
-    match tokio::task::spawn_blocking(move || try_lock_shared_pair(gp.as_deref(), ap.as_deref()))
-        .await
-        .map_err(|e| EngineError::Io(format!("transfer shared lock task panicked: {e}")))??
+    match shared_lock_attempt(cancel, move || {
+        try_lock_shared_pair(gp.as_deref(), ap.as_deref())
+    })
+    .await?
     {
         FastLockPairOutcome::Both { global, account } => Ok(TransferLocks {
             _global: global,
@@ -609,6 +624,78 @@ mod tests {
         drop(locks);
     }
 
+    async fn wait_for_global_lock(global_path: &Path) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if matches!(
+                try_exclusive_transfer_lock(Some(global_path.to_owned()))
+                    .await
+                    .expect("probe global"),
+                ExclusiveTransferLock::Contended
+            ) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "global lock should be held while waiting on account lock"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[test]
+    fn canceled_queued_lock_attempt_drops_single_and_paired_guards() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let global = dir.path().join("global.lock");
+            let account = dir.path().join("account.lock");
+            for pair in [false, true] {
+                // Occupy the only blocking thread and poll once to enqueue the
+                // acquisition. Cancellation now deterministically wins the race.
+                let (release, wait) = std::sync::mpsc::channel();
+                let blocker = tokio::task::spawn_blocking(move || wait.recv().expect("release"));
+                let cancel = CancelToken::new();
+                let mut acquisition = std::pin::pin!(async {
+                    if pair {
+                        acquire_shared_transfer_locks(
+                            Some(global.clone()),
+                            Some(account.clone()),
+                            &cancel,
+                        )
+                        .await
+                        .map(drop)
+                    } else {
+                        acquire_shared_transfer_lock(Some(global.clone()), &cancel)
+                            .await
+                            .map(drop)
+                    }
+                });
+                std::future::poll_fn(|cx| {
+                    assert!(acquisition.as_mut().poll(cx).is_pending());
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                cancel.cancel();
+                release.send(()).expect("release");
+                blocker.await.expect("join");
+                assert!(matches!(acquisition.await, Err(EngineError::Canceled)));
+                for path in [&global, &account] {
+                    assert!(matches!(
+                        try_exclusive_transfer_lock(Some(path.to_owned()))
+                            .await
+                            .expect("probe"),
+                        ExclusiveTransferLock::Acquired(Some(_))
+                    ));
+                }
+            }
+        });
+    }
+
     #[tokio::test]
     async fn acquire_shared_transfer_locks_keeps_global_held_while_account_contended() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -631,23 +718,7 @@ mod tests {
             acquire_shared_transfer_locks(Some(gp), Some(ap), &cancel_clone).await
         });
 
-        // Wait until the fast path has acquired the global lock and is retrying the account lock.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        loop {
-            if matches!(
-                try_exclusive_transfer_lock(Some(global_path.clone()))
-                    .await
-                    .expect("probe global"),
-                ExclusiveTransferLock::Contended
-            ) {
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "global lock should be held while waiting on account lock"
-            );
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        wait_for_global_lock(&global_path).await;
 
         // Cancelling releases the held global lock.
         cancel.cancel();
@@ -670,13 +741,7 @@ mod tests {
         let waiter2 = tokio::spawn(async move {
             acquire_shared_transfer_locks(Some(gp2), Some(ap2), &cancel2).await
         });
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        assert!(matches!(
-            try_exclusive_transfer_lock(Some(global_path))
-                .await
-                .expect("global held during account retry"),
-            ExclusiveTransferLock::Contended
-        ));
+        wait_for_global_lock(&global_path).await;
         drop(exclusive_account);
         let locks = waiter2
             .await

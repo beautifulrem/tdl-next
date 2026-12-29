@@ -19,10 +19,7 @@ use super::download_common::{
     fetch_chunk_resilient,
 };
 use super::resume::plan_gap_in_file;
-use super::{
-    ActiveWorkerGuard, KernelDownloadRequest, StagedDownload, TransferKernel,
-    sync_task_state_fields,
-};
+use super::{ActiveWorkerGuard, KernelDownloadRequest, StagedDownload, TransferKernel};
 use crate::CancelToken;
 use crate::disk::{BoundedDiskWriter, StagingOpenMode, StagingPaths, VerifiedHeader};
 use crate::error::EngineError;
@@ -369,12 +366,7 @@ impl TransferKernel {
                     location: location.clone(),
                     ..shared.media.clone()
                 });
-                task.state = *shared.task_state.lock().await;
-                let was_rate_limited = task.state == TransferState::WaitingRateLimit;
-                self.clear_rate_limit_and_flush(task).await?;
-                if !was_rate_limited && let Some(stored) = self.storage.get_task(task.id).await? {
-                    sync_task_state_fields(task, &stored);
-                }
+                self.reconcile_rate_limit_and_flush(task).await?;
                 return Ok(KnownInnerOutcome::SwitchToStream {
                     location,
                     refreshes_used: shared.refresh_count.load(Ordering::Acquire),

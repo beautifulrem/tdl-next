@@ -457,3 +457,41 @@ async fn canceled_slot_waiter_does_not_cancel_or_unlink_concurrently_claimed_tas
     drop(slot_guard);
     engine.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn stream_switch_uses_the_stored_rate_limit_and_attempt_after_workers_stop() {
+    let tmp = tempdir().expect("tempdir");
+    let engine = open_in_mem_engine(tmp.path(), AppConfig::default()).await;
+    for state in [TransferState::WaitingRateLimit, TransferState::Running] {
+        let mut local = TransferTask::new(Namespace::default(), TransferKind::Download, 0, 100);
+        local.state = TransferState::Running;
+        // A worker completed a write but was stopped before publishing its
+        // result to the shared state at the known-size to stream boundary.
+        let mut stored = local.clone();
+        stored.attempt = 7;
+        stored.updated_at_ms = 200;
+        stored.state = state;
+        if state == TransferState::WaitingRateLimit {
+            stored.rate_limit_until_ms = Some(500);
+        }
+        engine.storage().upsert_task(&stored).await.expect("seed");
+        engine
+            .inner
+            .kernel
+            .reconcile_rate_limit_and_flush(&mut local)
+            .await
+            .expect("stream boundary");
+        let row = engine.get_task(local.id).await.expect("read").expect("row");
+        assert_eq!(local.state, TransferState::Running);
+        assert_eq!(local.state, row.state);
+        assert_eq!(local.rate_limit_until_ms, None);
+        assert_eq!(row.rate_limit_until_ms, None);
+        assert_eq!(local.attempt, row.attempt);
+        assert_eq!(
+            local.attempt,
+            7 + u32::from(state == TransferState::WaitingRateLimit)
+        );
+        assert_eq!(local.updated_at_ms, row.updated_at_ms);
+    }
+    engine.shutdown().await.expect("shutdown");
+}
