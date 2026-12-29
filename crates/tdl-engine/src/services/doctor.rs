@@ -3,7 +3,9 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use tdl_core::{AppConfig, StorageKind};
 use tdl_protocol::ProxyConfig;
-use tdl_storage::{SecretBackendKind, verify_strict_db_files};
+use tdl_storage::{
+    LATEST_SCHEMA_VERSION, SecretBackendKind, inspect_data_dir_preflight, verify_strict_db_files,
+};
 
 use crate::engine::EngineHandle;
 use crate::error::EngineError;
@@ -103,6 +105,141 @@ pub struct DoctorReport {
     pub connectivity: ConnectivityDiagnostics,
 }
 
+const VERSION_MISMATCH_RECOVERY_HINT: &str = "Upgrade `tdln` to a newer version, or restore a pre-upgrade backup with `tdln recover` into a clean data directory.";
+
+/// Performs a read-only, non-mutating pre-flight check of `tdln.sqlite` and `vault.enc`
+/// before full engine bootstrap. Returns `Ok(Some(DoctorReport))` with `healthy: false`
+/// when a newer SQLite schema or unsupported vault KDF version is detected, or `Ok(None)`
+/// when normal engine bootstrap should proceed.
+pub async fn doctor_preflight_diagnostics(
+    app: &AppConfig,
+) -> Result<Option<DoctorReport>, EngineError> {
+    let data_dir = app.data_dir.clone();
+    let ca_path = app.custom_ca_pem_path.clone();
+    let (preflight, custom_ca_readable) = tokio::task::spawn_blocking(move || {
+        let preflight = inspect_data_dir_preflight(&data_dir);
+        let ca_ok = ca_path
+            .as_ref()
+            .map(|p| tdl_core::read_bounded_ca_pem(p).is_ok());
+        (preflight, ca_ok)
+    })
+    .await
+    .map_err(|e| EngineError::Io(format!("doctor preflight probe panicked: {e}")))?;
+
+    if !preflight.has_version_mismatch() {
+        return Ok(None);
+    }
+
+    let config = build_redacted_config_report(app, custom_ca_readable);
+
+    let integrity_check = if let Some(found) = preflight.unsupported_schema_version {
+        format!(
+            "unsupported schema version v{found} (supported: v{LATEST_SCHEMA_VERSION}); {VERSION_MISMATCH_RECOVERY_HINT}"
+        )
+    } else if preflight.db_exists {
+        "skipped (pre-flight version check)".to_string()
+    } else {
+        "not initialized".to_string()
+    };
+
+    let storage = StorageDiagnostics {
+        db_path: preflight.db_path,
+        db_strict_perms_ok: preflight.db_strict_perms_ok,
+        db_perm_error: preflight.db_perm_error,
+        integrity_check,
+        journal_mode: preflight.journal_mode,
+        schema_version: preflight.schema_version,
+        pending_overlay_bitmaps: 0,
+        total_writes: 0,
+        wal_checkpoint_count: 0,
+        namespaces_count: 0,
+    };
+
+    let secrets = if let Some(found) = preflight.unsupported_vault_kdf {
+        SecretDiagnostics {
+            active_backend: "encrypted_file".to_string(),
+            keyring_probe_ok: false,
+            fallback_reason: Some("pre-flight vault header inspection".to_string()),
+            stored_accounts_count: 0,
+            store_error: Some(format!(
+                "unsupported secret vault KDF version {found}; {VERSION_MISMATCH_RECOVERY_HINT}"
+            )),
+        }
+    } else {
+        SecretDiagnostics {
+            active_backend: "unknown".to_string(),
+            keyring_probe_ok: false,
+            fallback_reason: Some(
+                "skipped due to incompatible database schema version".to_string(),
+            ),
+            stored_accounts_count: 0,
+            store_error: None,
+        }
+    };
+
+    let ntp = NtpDiagnostics {
+        configured_server: app.ntp_server.clone(),
+        cached_offset_ms: None,
+        probe_server: None,
+        probe_offset_ms: None,
+        probe_error: None,
+    };
+
+    let connectivity = ConnectivityDiagnostics {
+        home_dc: 0,
+        primary_dc_count: 0,
+        media_only_dc_count: 0,
+        cdn_dc_count: 0,
+        dc_options_ok: false,
+        dc_options_error: Some("skipped due to incompatible local storage version".to_string()),
+    };
+
+    Ok(Some(DoctorReport {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        healthy: false,
+        config,
+        storage,
+        secrets,
+        pool: DcPoolTelemetry::default(),
+        ntp,
+        connectivity,
+    }))
+}
+
+fn build_redacted_config_report(
+    app: &AppConfig,
+    custom_ca_readable: Option<bool>,
+) -> RedactedConfigReport {
+    let proxy = redact_proxy_report(app, custom_ca_readable);
+
+    let storage_kind = match app.storage.kind {
+        StorageKind::Sqlite => "sqlite",
+    }
+    .to_string();
+
+    RedactedConfigReport {
+        namespace: app.namespace.as_str().to_string(),
+        data_dir: app.data_dir.clone(),
+        storage_kind,
+        app_kind: app.app_profile.kind_label().to_string(),
+        api_id: app.app_profile.api_id(),
+        threads: app.threads,
+        limit: app.limit,
+        pool_size: app.pool_size,
+        part_size: app.part_size,
+        reconnect_timeout_ms: app
+            .reconnect_timeout
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+        proxy,
+        ntp_server: app.ntp_server.clone(),
+        mtproto_endpoint: app.mtproto_endpoint.map(|a| a.to_string()),
+        update_base_url: app
+            .update_base_url
+            .as_deref()
+            .map(tdl_core::redact_url_credentials),
+    }
+}
+
 pub(crate) async fn doctor_diagnostics(
     engine: &EngineHandle,
     ntp_probe: Option<&str>,
@@ -140,35 +277,7 @@ pub(crate) async fn doctor_diagnostics(
         .await
         .map_err(|e| EngineError::Io(format!("doctor blocking probe panicked: {e}")))?;
 
-    let app = &engine.config().app;
-    let proxy = redact_proxy_report(app, custom_ca_readable);
-
-    let storage_kind = match app.storage.kind {
-        StorageKind::Sqlite => "sqlite",
-    }
-    .to_string();
-
-    let config = RedactedConfigReport {
-        namespace: app.namespace.as_str().to_string(),
-        data_dir: app.data_dir.clone(),
-        storage_kind,
-        app_kind: app.app_profile.kind_label().to_string(),
-        api_id: app.app_profile.api_id(),
-        threads: app.threads,
-        limit: app.limit,
-        pool_size: app.pool_size,
-        part_size: app.part_size,
-        reconnect_timeout_ms: app
-            .reconnect_timeout
-            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
-        proxy,
-        ntp_server: app.ntp_server.clone(),
-        mtproto_endpoint: app.mtproto_endpoint.map(|a| a.to_string()),
-        update_base_url: app
-            .update_base_url
-            .as_deref()
-            .map(tdl_core::redact_url_credentials),
-    };
+    let config = build_redacted_config_report(&engine.config().app, custom_ca_readable);
 
     let storage = probe_storage_diagnostics(engine, db_strict_perms_ok, db_perm_error).await?;
 
@@ -423,6 +532,15 @@ pub fn format_doctor_table(report: &DoctorReport) -> String {
             report.ntp.probe_offset_ms, report.ntp.probe_error
         ));
     }
+    let has_schema_mismatch = report.storage.schema_version > LATEST_SCHEMA_VERSION;
+    let has_vault_mismatch = report
+        .secrets
+        .store_error
+        .as_deref()
+        .is_some_and(|e| e.contains("unsupported secret vault KDF version"));
+    if has_schema_mismatch || has_vault_mismatch {
+        lines.push(format!("Hint: {VERSION_MISMATCH_RECOVERY_HINT}"));
+    }
     lines.join("\n")
 }
 
@@ -471,5 +589,94 @@ mod tests {
             record_storage_probe_error(&mut integrity, tdl_storage::StorageError::ActorClosed),
             Err(EngineError::Storage(msg)) if msg.contains("actor")
         ));
+    }
+
+    #[tokio::test]
+    async fn preflight_doctor_reports_future_schema_without_mutating_files() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("tdln.sqlite");
+        let future_version = LATEST_SCHEMA_VERSION + 1;
+        {
+            let conn = rusqlite::Connection::open(&db_path).expect("create db");
+            conn.execute_batch(&format!(
+                "PRAGMA journal_mode = DELETE;
+                 CREATE TABLE sentinel (id INTEGER PRIMARY KEY);
+                 PRAGMA user_version = {future_version};"
+            ))
+            .expect("set user_version");
+        }
+        let before = std::fs::read(&db_path).expect("read before");
+
+        let app = AppConfig {
+            data_dir: tmp.path().to_path_buf(),
+            ..AppConfig::default()
+        };
+        let report = doctor_preflight_diagnostics(&app)
+            .await
+            .expect("preflight succeeds")
+            .expect("mismatch report");
+        assert!(!report.healthy);
+        assert_eq!(report.storage.schema_version, future_version);
+        assert!(
+            report
+                .storage
+                .integrity_check
+                .contains(&format!("v{future_version}"))
+        );
+        assert!(report.storage.integrity_check.contains("tdln recover"));
+        assert!(
+            !report
+                .storage
+                .integrity_check
+                .to_ascii_lowercase()
+                .contains("corrupt")
+        );
+
+        let table = format_doctor_table(&report);
+        assert!(table.contains("Status: WARN"), "{table}");
+        assert!(
+            table.contains(&format!("schema=v{future_version}")),
+            "{table}"
+        );
+        assert!(table.contains("Hint:"), "{table}");
+        assert!(table.contains("tdln recover"), "{table}");
+
+        assert_eq!(std::fs::read(&db_path).expect("read after"), before);
+        assert!(!tmp.path().join("tdln.sqlite-wal").exists());
+        assert!(!tmp.path().join("tdln.sqlite-shm").exists());
+    }
+
+    #[tokio::test]
+    async fn preflight_doctor_reports_unsupported_vault_kdf_without_mutating_files() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let vault_path = tmp.path().join("vault.enc");
+        let mut raw = Vec::with_capacity(8 + 1 + 32 + 12 + 16);
+        raw.extend_from_slice(b"TDLVLT01");
+        raw.push(99);
+        raw.extend_from_slice(&[0u8; 32 + 12 + 16]);
+        std::fs::write(&vault_path, &raw).expect("write vault");
+
+        let app = AppConfig {
+            data_dir: tmp.path().to_path_buf(),
+            ..AppConfig::default()
+        };
+        let report = doctor_preflight_diagnostics(&app)
+            .await
+            .expect("preflight succeeds")
+            .expect("mismatch report");
+        assert!(!report.healthy);
+        let store_err = report.secrets.store_error.as_deref().expect("store_error");
+        assert!(store_err.contains("99"), "{store_err}");
+        assert!(store_err.contains("tdln recover"), "{store_err}");
+        assert!(
+            !store_err.to_ascii_lowercase().contains("corrupt"),
+            "{store_err}"
+        );
+
+        let table = format_doctor_table(&report);
+        assert!(table.contains("Status: WARN"), "{table}");
+        assert!(table.contains("KDF version 99"), "{table}");
+        assert!(table.contains("Hint:"), "{table}");
+        assert_eq!(std::fs::read(&vault_path).expect("read after"), raw);
     }
 }

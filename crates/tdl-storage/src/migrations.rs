@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, ErrorCode, OpenFlags, params};
@@ -6,8 +6,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::StorageError;
 use crate::fs_sec::{
-    enforce_db_sidecar_permissions, ensure_secure_dir, validate_db_paths, validate_file_target_path,
+    enforce_db_sidecar_permissions, ensure_secure_dir, path_exists_non_symlink, validate_db_paths,
+    validate_file_target_path, verify_strict_db_files,
 };
+use crate::models::StorageOptions;
+use crate::secrets::inspect_unsupported_vault_kdf;
 
 /// Latest schema migration version applied when opening storage.
 pub const LATEST_SCHEMA_VERSION: u32 = 4;
@@ -82,6 +85,89 @@ fn busy_backoff(attempt: u32) -> Duration {
     Duration::from_millis(10 + u64::from(attempt.min(10)) * 5 + jitter)
 }
 
+/// Read-only pre-flight version compatibility report for a data directory.
+///
+/// Populated without creating or mutating `tdln.sqlite`, `-wal`/`-shm` sidecars, or `vault.enc`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoragePreflight {
+    pub db_path: PathBuf,
+    pub db_exists: bool,
+    pub db_strict_perms_ok: bool,
+    pub db_perm_error: Option<String>,
+    pub schema_version: u32,
+    pub journal_mode: String,
+    pub unsupported_schema_version: Option<u32>,
+    pub unsupported_vault_kdf: Option<u8>,
+}
+
+impl StoragePreflight {
+    /// Returns `true` when either the SQLite schema or the secret vault KDF is unsupported.
+    pub fn has_version_mismatch(&self) -> bool {
+        self.unsupported_schema_version.is_some() || self.unsupported_vault_kdf.is_some()
+    }
+}
+
+/// Inspects `<data_dir>/tdln.sqlite` (`SQLITE_OPEN_READ_ONLY`) and `<data_dir>/vault.enc`
+/// (first 9 bytes) without mutating files or creating `-wal`/`-shm` sidecars.
+pub fn inspect_data_dir_preflight(data_dir: &Path) -> StoragePreflight {
+    let db_path = StorageOptions::in_data_dir(data_dir).db_path;
+    let db_exists = matches!(path_exists_non_symlink(&db_path), Ok(true));
+    let (db_strict_perms_ok, db_perm_error) = if db_exists {
+        match verify_strict_db_files(&db_path) {
+            Ok(()) => (true, None),
+            Err(e) => (false, Some(e.to_string())),
+        }
+    } else {
+        (true, None)
+    };
+
+    let mut schema_version = 0u32;
+    let mut journal_mode = "unknown".to_string();
+    let mut unsupported_schema_version = None;
+
+    if db_exists && validate_db_paths(&db_path).is_ok() {
+        let ro_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        if let Ok(conn) = Connection::open_with_flags(&db_path, ro_flags) {
+            if let Ok(v) = conn.query_row("PRAGMA user_version;", [], |row| row.get::<_, u32>(0)) {
+                schema_version = v;
+                if v > LATEST_SCHEMA_VERSION {
+                    unsupported_schema_version = Some(v);
+                }
+            }
+            if let Ok(mode) =
+                conn.query_row("PRAGMA journal_mode;", [], |row| row.get::<_, String>(0))
+            {
+                journal_mode = mode;
+            }
+        }
+    }
+
+    let unsupported_vault_kdf = inspect_unsupported_vault_kdf(data_dir);
+
+    StoragePreflight {
+        db_path,
+        db_exists,
+        db_strict_perms_ok,
+        db_perm_error,
+        schema_version,
+        journal_mode,
+        unsupported_schema_version,
+        unsupported_vault_kdf,
+    }
+}
+
+/// Reads `PRAGMA user_version` and rejects databases created by a newer binary.
+fn check_schema_version(conn: &Connection) -> Result<u32, StorageError> {
+    let v: u32 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
+    if v > LATEST_SCHEMA_VERSION {
+        return Err(StorageError::UnsupportedSchemaVersion {
+            found: v,
+            supported: LATEST_SCHEMA_VERSION,
+        });
+    }
+    Ok(v)
+}
+
 /// Opens the single-writer SQLite connection with strict WAL PRAGMAs, integrity verification,
 /// versioned migrations, and `0o600` sidecar permissions.
 pub(crate) fn open_writer_connection(
@@ -93,11 +179,20 @@ pub(crate) fn open_writer_connection(
     ensure_secure_dir(crate::fs_sec::parent_dir_or_dot(db_path)?)?;
     validate_db_paths(db_path)?;
 
+    if path_exists_non_symlink(db_path)? {
+        let ro_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let ro_conn = open_with_busy_retry(db_path, ro_flags, cancel, |conn| {
+            check_schema_version(conn).map(|_| ())
+        })?;
+        drop(ro_conn);
+    }
+
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_CREATE
         | OpenFlags::SQLITE_OPEN_NO_MUTEX;
 
     open_with_busy_retry(db_path, flags, cancel, |conn| {
+        check_schema_version(conn)?;
         configure_writer_pragmas(conn)?;
         verify_quick_check(conn)?;
         run_migrations(conn, now_ms)?;
@@ -251,16 +346,7 @@ fn run_pragma_check(conn: &Connection, sql: &str) -> Result<String, StorageError
 
 /// Applies pending schema migrations inside an immediate transaction and updates `PRAGMA user_version`.
 fn run_migrations(conn: &mut Connection, now_ms: i64) -> Result<(), StorageError> {
-    let read_version = |db: &Connection| {
-        let v: u32 = db.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
-        if v > LATEST_SCHEMA_VERSION {
-            return Err(StorageError::DatabaseCorrupted(format!(
-                "database schema version {v} is newer than supported {LATEST_SCHEMA_VERSION}"
-            )));
-        }
-        Ok(v)
-    };
-    if read_version(conn)? == LATEST_SCHEMA_VERSION {
+    if check_schema_version(conn)? == LATEST_SCHEMA_VERSION {
         return Ok(());
     }
 
@@ -273,7 +359,7 @@ fn run_migrations(conn: &mut Connection, now_ms: i64) -> Result<(), StorageError
          ) STRICT;",
     )?;
     // Re-read inside the IMMEDIATE transaction so a concurrent process cannot race and downgrade.
-    let current_version = read_version(&tx)?;
+    let current_version = check_schema_version(&tx)?;
 
     for migration in MIGRATIONS {
         if current_version >= migration.version {
@@ -326,12 +412,100 @@ fn failed_migration_keeps_legacy_rows_and_schema_version_for_retry() -> Result<(
 #[test]
 fn newer_schema_is_left_untouched() -> Result<(), StorageError> {
     let mut db = Connection::open_in_memory()?;
-    db.pragma_update(None, "user_version", LATEST_SCHEMA_VERSION + 1)?;
-    assert!(matches!(
-        run_migrations(&mut db, 1),
-        Err(StorageError::DatabaseCorrupted(_))
-    ));
+    let future_version = LATEST_SCHEMA_VERSION + 1;
+    db.pragma_update(None, "user_version", future_version)?;
+    let err = run_migrations(&mut db, 1).expect_err("newer schema must fail");
+    assert_eq!(
+        err,
+        StorageError::UnsupportedSchemaVersion {
+            found: future_version,
+            supported: LATEST_SCHEMA_VERSION,
+        }
+    );
+    let display = err.to_string().to_ascii_lowercase();
+    assert!(!display.contains("integrity check failed"), "{display}");
+    assert!(!display.contains("corrupted"), "{display}");
     let tables: i64 = db.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get(0))?;
     assert_eq!(tables, 0);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn future_schema_open_writer_leaves_file_bytes_and_sidecars_untouched() -> Result<(), StorageError>
+{
+    let tmp = tempfile::tempdir()?;
+    let db_path = tmp.path().join("tdln.sqlite");
+    let future_version = LATEST_SCHEMA_VERSION + 1;
+
+    {
+        let conn = Connection::open(&db_path)?;
+        conn.execute_batch(&format!(
+            "PRAGMA journal_mode = DELETE;
+             CREATE TABLE sentinel (id INTEGER PRIMARY KEY);
+             PRAGMA user_version = {future_version};"
+        ))?;
+    }
+
+    let before_bytes = std::fs::read(&db_path)?;
+    let before_digest = ring::digest::digest(&ring::digest::SHA256, &before_bytes);
+
+    let err = open_writer_connection(&db_path, 1, None)
+        .expect_err("open_writer_connection must reject future schema version");
+    assert_eq!(
+        err,
+        StorageError::UnsupportedSchemaVersion {
+            found: future_version,
+            supported: LATEST_SCHEMA_VERSION,
+        }
+    );
+
+    let after_bytes = std::fs::read(&db_path)?;
+    let after_digest = ring::digest::digest(&ring::digest::SHA256, &after_bytes);
+    assert_eq!(
+        before_bytes, after_bytes,
+        "tdln.sqlite bytes must not change"
+    );
+    assert_eq!(
+        before_digest.as_ref(),
+        after_digest.as_ref(),
+        "tdln.sqlite SHA-256 digest must not change"
+    );
+    assert!(
+        !crate::fs_sec::sidecar_path(&db_path, "-wal").exists(),
+        "-wal sidecar must not be created"
+    );
+    assert!(
+        !crate::fs_sec::sidecar_path(&db_path, "-shm").exists(),
+        "-shm sidecar must not be created"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn preflight_detects_future_schema_without_mutating_file() -> Result<(), StorageError> {
+    let tmp = tempfile::tempdir()?;
+    let db_path = tmp.path().join("tdln.sqlite");
+    let future_version = LATEST_SCHEMA_VERSION + 1;
+
+    {
+        let conn = Connection::open(&db_path)?;
+        conn.execute_batch(&format!(
+            "PRAGMA journal_mode = DELETE;
+             CREATE TABLE sentinel (id INTEGER PRIMARY KEY);
+             PRAGMA user_version = {future_version};"
+        ))?;
+    }
+
+    let before_bytes = std::fs::read(&db_path)?;
+    let preflight = inspect_data_dir_preflight(tmp.path());
+    assert!(preflight.has_version_mismatch());
+    assert_eq!(preflight.schema_version, future_version);
+    assert_eq!(preflight.unsupported_schema_version, Some(future_version));
+    assert_eq!(preflight.unsupported_vault_kdf, None);
+    assert_eq!(std::fs::read(&db_path)?, before_bytes);
+    assert!(!crate::fs_sec::sidecar_path(&db_path, "-wal").exists());
+    assert!(!crate::fs_sec::sidecar_path(&db_path, "-shm").exists());
     Ok(())
 }
