@@ -431,6 +431,16 @@ pub struct HistoryQuery {
     pub takeout_id: Option<TakeoutSessionId>,
 }
 
+/// One page returned by `get_history_page` or `get_replies_page`, including
+/// the raw Telegram tail cursor across regular, service, and empty entries.
+/// A cursor with no extracted messages is a filtered page. An empty page
+/// without a cursor means there are no more raw entries.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryPage {
+    pub messages: Vec<MessageSummary>,
+    pub next_offset_id: Option<i32>,
+}
+
 /// Filter for `list_participants`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ParticipantFilter {

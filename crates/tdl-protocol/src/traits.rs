@@ -7,9 +7,10 @@ use crate::proxy::ProxyConfig;
 use crate::session::SessionSnapshot;
 use crate::types::{
     AppConfigHints, CdnRedirectInfo, DcEndpointTable, DialogSummary, DownloadChunk, FileLocation,
-    ForumTopicSummary, ForwardRequest, HistoryQuery, LaneLease, MediaPoolMetrics, MediaSummary,
-    MessageSummary, OriginRef, ParticipantFilter, PeerRefData, SendExistingMediaRequest,
-    SendMediaRequest, SendTextRequest, TakeoutConfig, TakeoutSessionId, UserSummary,
+    ForumTopicSummary, ForwardRequest, HistoryPage, HistoryQuery, LaneLease, MediaPoolMetrics,
+    MediaSummary, MessageSummary, OriginRef, ParticipantFilter, PeerRefData,
+    SendExistingMediaRequest, SendMediaRequest, SendTextRequest, TakeoutConfig, TakeoutSessionId,
+    UserSummary,
 };
 
 /// Datacenter routing, transport configuration and session snapshots.
@@ -54,6 +55,20 @@ pub trait ChatBackend: Send + Sync {
         query: HistoryQuery,
     ) -> Result<Vec<MessageSummary>, ProtocolError>;
 
+    /// Queries paginated message history from `peer` along with the raw Telegram tail cursor.
+    async fn get_history_page(
+        &self,
+        peer: &PeerRefData,
+        query: HistoryQuery,
+    ) -> Result<HistoryPage, ProtocolError> {
+        let messages = self.get_history(peer, query).await?;
+        let next_offset_id = messages.last().map(|m| m.id);
+        Ok(HistoryPage {
+            messages,
+            next_offset_id,
+        })
+    }
+
     /// Queries replies in a discussion thread (`messages.getReplies`).
     async fn get_replies(
         &self,
@@ -61,6 +76,21 @@ pub trait ChatBackend: Send + Sync {
         msg_id: i32,
         query: HistoryQuery,
     ) -> Result<Vec<MessageSummary>, ProtocolError>;
+
+    /// Queries replies in a discussion thread (`messages.getReplies`) along with the raw tail cursor.
+    async fn get_replies_page(
+        &self,
+        peer: &PeerRefData,
+        msg_id: i32,
+        query: HistoryQuery,
+    ) -> Result<HistoryPage, ProtocolError> {
+        let messages = self.get_replies(peer, msg_id, query).await?;
+        let next_offset_id = messages.last().map(|m| m.id);
+        Ok(HistoryPage {
+            messages,
+            next_offset_id,
+        })
+    }
 
     /// Resolves the linked discussion chat for a broadcast channel, if any.
     async fn get_linked_chat(

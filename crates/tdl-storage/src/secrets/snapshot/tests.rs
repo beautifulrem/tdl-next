@@ -1,7 +1,67 @@
 use std::time::Duration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+
 use super::*;
-use crate::SecretBackendMode;
+use crate::{
+    BACKUP_BUNDLE_VERSION, BackupManager, NamespaceBackupBundle, NamespaceBackupEntry,
+    SecretBackendMode,
+};
+
+fn test_auth(user_id: i64) -> tdl_protocol::AuthOutcome {
+    tdl_protocol::AuthOutcome {
+        user_id,
+        username: None,
+        first_name: None,
+        last_name: None,
+        is_bot: false,
+    }
+}
+
+fn desktop_bundle(ns: &Namespace, user_id: i64, snap: &SessionSnapshot) -> NamespaceBackupBundle {
+    let dc_auth_keys_b64 = snap
+        .dc_options
+        .iter()
+        .filter_map(|dc| {
+            let key = decode_hex_256(dc.auth_key_hex.as_deref()?)?;
+            Some((dc.id, STANDARD.encode(&key[..])))
+        })
+        .collect();
+    let dc_endpoints = snap
+        .dc_options
+        .iter()
+        .map(|dc| DcEndpointRecord {
+            dc_id: dc.id,
+            ipv4: dc.ipv4.to_string(),
+            ipv6: dc.ipv6.to_string(),
+            media_only_addr: None,
+            cdn_addr: None,
+        })
+        .collect();
+    NamespaceBackupBundle {
+        version: BACKUP_BUNDLE_VERSION,
+        namespaces: BTreeMap::from([(
+            ns.to_string(),
+            NamespaceBackupEntry {
+                app_kind: "desktop".to_string(),
+                api_id: Some(AppProfile::desktop().api_id()),
+                app_hash: None,
+                proxy_password: None,
+                home_dc: snap.home_dc,
+                user_id: Some(user_id),
+                username: None,
+                first_name: None,
+                last_name: None,
+                is_bot: false,
+                dc_auth_keys_b64,
+                dc_endpoints,
+                updates_state: Some(snap.updates_state.clone()),
+                peers: snap.peers.iter().map(CachedPeerRecord::from).collect(),
+            },
+        )]),
+    }
+}
 
 #[test]
 fn rehydrate_preserves_auth_keys_without_dc_endpoint_rows() {
@@ -51,7 +111,7 @@ async fn concurrent_split_save_and_rehydrate_never_observe_torn_state() {
     let snap1 = make_snap(1, 0x11);
     let snap2 = make_snap(2, 0x22);
     storage
-        .save_session_split_with_proxy(&secrets, &ns, &profile, (Some(101), None), &snap1, 1)
+        .save_new_login(&secrets, &ns, &profile, (test_auth(101), None), &snap1, 1)
         .await
         .expect("seed");
 
@@ -64,9 +124,10 @@ async fn concurrent_split_save_and_rehydrate_never_observe_torn_state() {
         let mut reads = 0usize;
         while !reader_done.load(std::sync::atomic::Ordering::Acquire) || reads < 5 {
             let (snap, creds) = reader_storage
-                .load_session_rehydrated(&reader_secrets, &reader_ns)
+                .load_session_with_revision(&reader_secrets, &reader_ns)
                 .await
                 .expect("rehydrate")
+                .0
                 .expect("namespace must remain visible");
             let expected_uid = match snap.home_dc {
                 1 => Some(101),
@@ -82,23 +143,13 @@ async fn concurrent_split_save_and_rehydrate_never_observe_torn_state() {
         }
     });
 
+    let bundle1 = desktop_bundle(&ns, 101, &snap1);
+    let bundle2 = desktop_bundle(&ns, 202, &snap2);
     for step in 0..16 {
-        let (uid, snap) = if step % 2 == 0 {
-            (202, &snap2)
-        } else {
-            (101, &snap1)
-        };
-        storage
-            .save_session_split_with_proxy(
-                &secrets,
-                &ns,
-                &profile,
-                (Some(uid), None),
-                snap,
-                10 + step,
-            )
+        let bundle = if step % 2 == 0 { &bundle2 } else { &bundle1 };
+        BackupManager::import_bundle(&storage, &secrets, bundle, 10 + step)
             .await
-            .expect("save");
+            .expect("restore");
     }
     done.store(true, std::sync::atomic::Ordering::Release);
     reader.await.expect("reader join");
@@ -123,17 +174,18 @@ fn rehydrate_and_export_bundle_do_not_deadlock_on_two_blocking_threads() {
         let profile = AppProfile::desktop();
         let snap = tdl_protocol::TdlSession::new(2).export_snapshot();
         storage
-            .save_session_split_with_proxy(&secrets, &ns, &profile, (Some(42), None), &snap, 1)
+            .save_new_login(&secrets, &ns, &profile, (test_auth(42), None), &snap, 1)
             .await
             .expect("save");
 
         let loaded = tokio::time::timeout(
             Duration::from_secs(5),
-            storage.load_session_rehydrated(&secrets, &ns),
+            storage.load_session_with_revision(&secrets, &ns),
         )
         .await
-        .expect("load_session_rehydrated must not deadlock")
+        .expect("load_session_with_revision must not deadlock")
         .expect("load ok")
+        .0
         .expect("session present");
         assert_eq!(loaded.1.user_id, Some(42));
 
@@ -147,20 +199,21 @@ fn rehydrate_and_export_bundle_do_not_deadlock_on_two_blocking_threads() {
         assert!(bundle.namespaces.contains_key("default"));
 
         // Stress concurrent async pooled reads + paired rehydrate/export + mark_chunk_done +
-        // save_session_split + purge_namespace_all on max_blocking_threads(2) with a tight
+        // save_new_login + purge_session on max_blocking_threads(2) with a tight
         // writer queue (16) to guard against AB-BA blocking-pool deadlocks.
         let ns_purge = Namespace::new("purge_target").expect("ns");
-        storage
-            .save_session_split_with_proxy(
+        let purge_rev = storage
+            .save_new_login(
                 &secrets,
                 &ns_purge,
                 &profile,
-                (Some(99), None),
+                (test_auth(99), None),
                 &snap,
                 2,
             )
             .await
             .expect("seed purge ns");
+        let ns_save = Namespace::new("save_target").expect("ns");
         let mut tasks = Vec::new();
         for i in 0..16u64 {
             let t = tdl_core::TransferTask::new(
@@ -185,7 +238,7 @@ fn rehydrate_and_export_bundle_do_not_deadlock_on_two_blocking_threads() {
                 let sec = secrets.clone();
                 let n = ns.clone();
                 set.spawn(async move {
-                    s.load_session_rehydrated(&sec, &n)
+                    s.load_session_with_revision(&sec, &n)
                         .await
                         .expect("rehydrate");
                 });
@@ -201,21 +254,20 @@ fn rehydrate_and_export_bundle_do_not_deadlock_on_two_blocking_threads() {
             {
                 let s = storage.clone();
                 let sec = secrets.clone();
-                let n = ns.clone();
+                let n = ns_save.clone();
                 let p = profile.clone();
                 let sn = snap.clone();
                 set.spawn(async move {
-                    s.save_session_split_with_proxy(&sec, &n, &p, (Some(42), None), &sn, 200)
+                    s.save_new_login(&sec, &n, &p, (test_auth(42), None), &sn, 200)
                         .await
-                        .expect("save_session_split");
+                        .expect("save_new_login");
                 });
             }
             {
                 let s = storage.clone();
                 let sec = secrets.clone();
-                let n = ns_purge.clone();
                 set.spawn(async move {
-                    s.purge_namespace_all(&sec, &n).await.expect("purge");
+                    s.purge_session(&sec, purge_rev).await.expect("purge");
                 });
             }
             while let Some(res) = set.join_next().await {

@@ -18,6 +18,71 @@ use zeroize::Zeroizing;
 
 use crate::common::{open_engine, setup_engine_with_session};
 
+fn test_auth(user_id: i64) -> tdl_protocol::AuthOutcome {
+    tdl_protocol::AuthOutcome {
+        user_id,
+        username: None,
+        first_name: None,
+        last_name: None,
+        is_bot: false,
+    }
+}
+
+fn desktop_bundle(
+    ns: &Namespace,
+    owner: Option<i64>,
+    snapshot: &tdl_protocol::SessionSnapshot,
+) -> tdl_storage::NamespaceBackupBundle {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+
+    let dc_auth_keys_b64 = snapshot
+        .dc_options
+        .iter()
+        .filter_map(|dc| {
+            let key = tdl_protocol::decode_hex_256(dc.auth_key_hex.as_deref()?)?;
+            Some((dc.id, STANDARD.encode(&key[..])))
+        })
+        .collect();
+    let dc_endpoints = snapshot
+        .dc_options
+        .iter()
+        .map(|dc| tdl_storage::DcEndpointRecord {
+            dc_id: dc.id,
+            ipv4: dc.ipv4.to_string(),
+            ipv6: dc.ipv6.to_string(),
+            media_only_addr: None,
+            cdn_addr: None,
+        })
+        .collect();
+    tdl_storage::NamespaceBackupBundle {
+        version: tdl_storage::BACKUP_BUNDLE_VERSION,
+        namespaces: std::collections::BTreeMap::from([(
+            ns.to_string(),
+            tdl_storage::NamespaceBackupEntry {
+                app_kind: "desktop".to_string(),
+                api_id: Some(AppProfile::desktop().api_id()),
+                app_hash: None,
+                proxy_password: None,
+                home_dc: snapshot.home_dc,
+                user_id: owner,
+                username: None,
+                first_name: None,
+                last_name: None,
+                is_bot: false,
+                dc_auth_keys_b64,
+                dc_endpoints,
+                updates_state: Some(snapshot.updates_state.clone()),
+                peers: snapshot
+                    .peers
+                    .iter()
+                    .map(tdl_storage::CachedPeerRecord::from)
+                    .collect(),
+            },
+        )]),
+    }
+}
+
 #[tokio::test]
 async fn login_completion_cannot_overwrite_an_account_saved_after_code_request() {
     check_account_saved_after_code_request(Some(2002)).await;
@@ -49,18 +114,25 @@ async fn check_account_saved_after_code_request(owner: Option<i64>) {
     let ns = Namespace::default();
     let other = cluster.build_client_session();
     let snapshot = other.export_snapshot();
-    engine
-        .storage()
-        .save_session_split_with_proxy(
-            engine.secrets(),
-            &ns,
-            &AppProfile::desktop(),
-            (owner, None),
-            &snapshot,
-            100,
-        )
-        .await
-        .expect("other login completed");
+    if let Some(uid) = owner {
+        engine
+            .storage()
+            .save_new_login(
+                engine.secrets(),
+                &ns,
+                &AppProfile::desktop(),
+                (test_auth(uid), None),
+                &snapshot,
+                100,
+            )
+            .await
+            .expect("other login completed");
+    } else {
+        let bundle = desktop_bundle(&ns, None, &snapshot);
+        tdl_storage::BackupManager::import_bundle(engine.storage(), engine.secrets(), &bundle, 100)
+            .await
+            .expect("other restore completed");
+    }
     let prior = engine
         .secrets()
         .load_account(&ns)
@@ -182,9 +254,10 @@ async fn auth_phone_code_migrate_2fa_srp_and_relogin_guard() {
 
     let (rehydrated, creds) = engine
         .storage()
-        .load_session_rehydrated(engine.secrets(), &Namespace::default())
+        .load_session_with_revision(engine.secrets(), &Namespace::default())
         .await
         .expect("rehydrate")
+        .0
         .expect("session stored");
     assert_eq!(rehydrated.home_dc, 2);
     assert_eq!(creds.user_id, Some(11_001));

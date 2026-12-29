@@ -366,8 +366,7 @@ impl TransferKernel {
                     location: location.clone(),
                     ..shared.media.clone()
                 });
-                task.state = *shared.task_state.lock().await;
-                self.clear_rate_limit_and_flush(task).await?;
+                self.reconcile_rate_limit_and_flush(task).await?;
                 return Ok(KnownInnerOutcome::SwitchToStream {
                     location,
                     refreshes_used: shared.refresh_count.load(Ordering::Acquire),
@@ -585,7 +584,10 @@ impl TransferKernel {
                 .await?;
             bm.mark_range_done(spec.offset, written_len);
             shared.progress.chunks_done.fetch_add(1, Ordering::Relaxed);
-            if crc_opt.is_some() && !shared.header_flushed.swap(true, Ordering::AcqRel) {
+            if crc_opt.is_some()
+                && !shared.header_flushed.swap(true, Ordering::AcqRel)
+                && !bm.is_complete()
+            {
                 self.storage.flush().await?;
             }
 

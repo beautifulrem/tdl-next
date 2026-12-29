@@ -1,5 +1,70 @@
 use super::*;
 
+pub(super) fn test_auth(user_id: i64) -> tdl_protocol::AuthOutcome {
+    tdl_protocol::AuthOutcome {
+        user_id,
+        username: None,
+        first_name: None,
+        last_name: None,
+        is_bot: false,
+    }
+}
+
+fn desktop_bundle(
+    ns: &Namespace,
+    user_id: i64,
+    snapshot: &tdl_protocol::SessionSnapshot,
+) -> tdl_storage::NamespaceBackupBundle {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+
+    let dc_auth_keys_b64 = snapshot
+        .dc_options
+        .iter()
+        .filter_map(|dc| {
+            let key = tdl_protocol::decode_hex_256(dc.auth_key_hex.as_deref()?)?;
+            Some((dc.id, STANDARD.encode(&key[..])))
+        })
+        .collect();
+    let dc_endpoints = snapshot
+        .dc_options
+        .iter()
+        .map(|dc| tdl_storage::DcEndpointRecord {
+            dc_id: dc.id,
+            ipv4: dc.ipv4.to_string(),
+            ipv6: dc.ipv6.to_string(),
+            media_only_addr: None,
+            cdn_addr: None,
+        })
+        .collect();
+    tdl_storage::NamespaceBackupBundle {
+        version: tdl_storage::BACKUP_BUNDLE_VERSION,
+        namespaces: std::collections::BTreeMap::from([(
+            ns.to_string(),
+            tdl_storage::NamespaceBackupEntry {
+                app_kind: "desktop".to_string(),
+                api_id: Some(tdl_core::AppProfile::desktop().api_id()),
+                app_hash: None,
+                proxy_password: None,
+                home_dc: snapshot.home_dc,
+                user_id: Some(user_id),
+                username: None,
+                first_name: None,
+                last_name: None,
+                is_bot: false,
+                dc_auth_keys_b64,
+                dc_endpoints,
+                updates_state: Some(snapshot.updates_state.clone()),
+                peers: snapshot
+                    .peers
+                    .iter()
+                    .map(tdl_storage::CachedPeerRecord::from)
+                    .collect(),
+            },
+        )]),
+    }
+}
+
 #[tokio::test]
 async fn waiting_dialog_query_rechecks_the_session_before_retrying() {
     struct FloodOnce(std::sync::atomic::AtomicUsize);
@@ -39,11 +104,11 @@ async fn waiting_dialog_query_rechecks_the_session_before_retrying() {
         result = &mut dialogs => panic!("expected a flood wait, got {result:?}"),
     }
     store
-        .save_session_split_with_proxy(
+        .save_new_login(
             engine.secrets(),
             &ns,
             &tdl_core::AppProfile::builtin(),
-            (Some(1001), None),
+            (test_auth(1001), None),
             &cluster.build_client_session().export_snapshot(),
             100,
         )
@@ -64,11 +129,11 @@ async fn session_checks_wait_for_the_local_login_binding() {
     let cluster = MockTelegramCluster::start().await;
     let commit = engine.begin_login_commit().await;
     store
-        .save_session_split_with_proxy(
+        .save_new_login(
             engine.secrets(),
             &ns,
             &tdl_core::AppProfile::builtin(),
-            (Some(1001), None),
+            (test_auth(1001), None),
             &cluster.build_client_session().export_snapshot(),
             100,
         )
@@ -105,15 +170,8 @@ async fn transfer_previews_reject_session_replacement_during_peer_resolution() {
             &self,
             _target: &LinkTarget,
         ) -> Option<Result<PeerRefData, ProtocolError>> {
-            self.store
-                .save_session_split_with_proxy(
-                    &self.secrets,
-                    &Namespace::default(),
-                    &tdl_core::AppProfile::desktop(),
-                    (Some(1001), None),
-                    &self.snapshot,
-                    100,
-                )
+            let bundle = desktop_bundle(&Namespace::default(), 1001, &self.snapshot);
+            tdl_storage::BackupManager::import_bundle(&self.store, &self.secrets, &bundle, 100)
                 .await
                 .expect("replace session while resolving");
             None
