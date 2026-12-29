@@ -60,6 +60,21 @@ fn observe(path: &Path) -> Result<Files, StorageError> {
     Ok([db?, wal?, journal?])
 }
 
+/// A checkpoint can restart the WAL in place with the same length and
+/// modification time. SQLite changes the two header salts on every restart.
+/// https://sqlite.org/fileformat2.html#walreset
+fn wal_generation(path: &Path, files: &Files) -> Result<Option<[u8; 8]>, StorageError> {
+    let [_, wal, _] = files;
+    if wal.as_ref().is_none_or(|f| f.len <= 32) {
+        return Ok(None);
+    }
+    let (mut file, _) = open_regular_file_nofollow(&sidecar_path(path, "-wal"))?;
+    file.seek(SeekFrom::Start(16))?;
+    let mut salts = [0; 8];
+    file.read_exact(&mut salts)?;
+    Ok(Some(salts))
+}
+
 /// A checkpoint can replace or unlink a sidecar after we start reading the
 /// main file. Discard even a successful inspection if its inputs changed.
 fn stable_snapshot<T>(
@@ -68,8 +83,17 @@ fn stable_snapshot<T>(
 ) -> Result<T, StorageError> {
     for _ in 0..4 {
         let before = observe(path)?;
-        let result = inspect(&before);
-        if before == observe(path)? {
+        // Compare generations around the whole inspection, including the
+        // main-file read. A mismatched pair can look valid or corrupt. Check
+        // metadata before propagating any error from a disappearing WAL.
+        let checked = wal_generation(path, &before).and_then(|generation| {
+            let result = inspect(&before);
+            let same = generation == wal_generation(path, &before)?;
+            Ok(same.then_some(result))
+        });
+        if before == observe(path)?
+            && let Some(result) = checked?
+        {
             return result;
         }
     }

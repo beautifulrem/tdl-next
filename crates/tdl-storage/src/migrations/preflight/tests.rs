@@ -125,3 +125,45 @@ fn sparse_preflight_works_when_the_schema_spans_distant_pages() -> Result<(), St
     assert_eq!(header.journal_mode, "wal");
     Ok(())
 }
+
+#[test]
+fn a_nonempty_restarted_wal_cannot_be_paired_with_the_previous_main_file()
+-> Result<(), StorageError> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("tdln.sqlite");
+    let wal = sidecar_path(&path, "-wal");
+    let copy = tmp.path().join("inspection");
+    let db = Connection::open(&path)?;
+    db.execute_batch("CREATE TABLE data (n); INSERT INTO data VALUES (1);")?;
+    db.pragma_update(None, "user_version", LATEST_SCHEMA_VERSION)?;
+    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")?;
+    db.pragma_update(None, "user_version", LATEST_SCHEMA_VERSION + 1)?;
+
+    let mut attempts = 0;
+    let version: u32 = stable_snapshot(&path, |_| {
+        attempts += 1;
+        std::fs::copy(&path, &copy)?;
+        if attempts == 1 {
+            let main_time = std::fs::metadata(&path)?.modified()?;
+            let old_wal = std::fs::metadata(&wal)?;
+            db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); UPDATE data SET n=2;")?;
+            let new_len = std::fs::metadata(&wal)?.len();
+            assert!(new_len > 32);
+            assert_eq!(new_len, old_wal.len());
+            // Model a filesystem whose timestamps cannot distinguish these writes.
+            for (file, time) in [(&path, main_time), (&wal, old_wal.modified()?)] {
+                File::options().write(true).open(file)?.set_modified(time)?;
+            }
+        }
+        std::fs::copy(&wal, sidecar_path(&copy, "-wal"))?;
+        let snapshot = Connection::open(&copy)?;
+        let value = snapshot.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if attempts == 1 {
+            assert_eq!(value, LATEST_SCHEMA_VERSION);
+        }
+        Ok(value)
+    })?;
+    assert_eq!(version, LATEST_SCHEMA_VERSION + 1);
+    assert_eq!(attempts, 2);
+    Ok(())
+}
