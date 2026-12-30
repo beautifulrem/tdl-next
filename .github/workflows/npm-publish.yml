@@ -100,7 +100,7 @@ jobs:
           ls -la
           sha256sum -c "${prefix}_checksums.txt"
 
-      - name: Stage packages and smoke-test the launcher
+      - name: Stage packages and smoke-test packed tarballs
         env:
           TAG: ${{ inputs.tag }}
           VERSION: ${{ steps.meta.outputs.version }}
@@ -108,13 +108,49 @@ jobs:
         run: |
           set -euo pipefail
           python3 scripts/stage-npm.py --version "$TAG" --artifacts-dir dist --out-dir npm_stage
-          mkdir -p npm_stage/tdl-next/node_modules
-          cp -R npm_stage/tdl-next-linux-x64-gnu npm_stage/tdl-next/node_modules/
           cmp "npm/tdl-next/$LAUNCHER" "npm_stage/tdl-next/$LAUNCHER"
-          OUT="$(node "npm_stage/tdl-next/$LAUNCHER" version --json)"
-          echo "$OUT"
-          jq -e --arg version "$VERSION" '.version == $version' <<<"$OUT"
-          rm -rf npm_stage/tdl-next/node_modules
+
+          smoke_root="$(mktemp -d "${RUNNER_TEMP:-/tmp}/tdln-npm-smoke.XXXXXXXX")"
+          trap 'rm -rf "$smoke_root"' EXIT
+          pack_dir="$smoke_root/pack"
+          prefix="$smoke_root/prefix"
+          home_dir="$smoke_root/home"
+          data_dir="$smoke_root/data"
+          npm_cache="$smoke_root/npm-cache"
+          mkdir -p "$pack_dir" "$home_dir" "$data_dir" "$npm_cache"
+
+          platform_tgz="$pack_dir/$(npm pack --pack-destination "$pack_dir" ./npm_stage/tdl-next-linux-x64-gnu | tail -n 1)"
+          root_tgz="$pack_dir/$(npm pack --pack-destination "$pack_dir" ./npm_stage/tdl-next | tail -n 1)"
+          test -f "$platform_tgz"
+          test -f "$root_tgz"
+
+          npm_config_cache="$npm_cache" \
+            npm install -g --offline --no-audit --no-fund --prefix "$prefix" "$platform_tgz" "$root_tgz"
+
+          test -x "$prefix/bin/tdln"
+          test -x "$prefix/bin/tdl-next"
+          test -f "$prefix/lib/node_modules/tdl-next/skills/tdl-next/SKILL.md"
+          test -f "$prefix/lib/node_modules/tdl-next/skills/tdl-next/references/guide.md"
+
+          (
+            cd "$smoke_root"
+            export HOME="$home_dir"
+            export TDLN_DATA_DIR="$data_dir"
+            export TDLN_NO_UPDATE_CHECK=1
+            for shim in tdln tdl-next; do
+              bin_path="$prefix/bin/$shim"
+              version_out="$("$bin_path" version --json)"
+              printf '%s\n' "$version_out"
+              jq -e --arg version "$VERSION" '.name == "tdln" and .version == $version' <<<"$version_out" >/dev/null
+              skill_out="$("$bin_path" skill)"
+              test -n "$skill_out"
+            done
+            acct_out_1="$("$prefix/bin/tdln" account ls --json)"
+            jq -e 'type == "array"' <<<"$acct_out_1" >/dev/null
+            test -f "$TDLN_DATA_DIR/tdln.sqlite"
+            acct_out_2="$("$prefix/bin/tdl-next" account ls --json)"
+            jq -e 'type == "array"' <<<"$acct_out_2" >/dev/null
+          )
 
       - name: Upload staged packages
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
