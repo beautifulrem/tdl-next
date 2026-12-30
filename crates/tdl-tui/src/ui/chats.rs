@@ -89,11 +89,19 @@ fn draw_chats(
                 Line::default(),
             )
         } else if let Some(err) = &app.chats.dialogs_error {
-            (
-                "Can't reach Telegram.".to_string(),
-                Line::styled(truncate_to_width(&sanitize_single_line(err), w), theme.err)
-                    .centered(),
-            )
+            let detail = Line::styled(truncate_to_width(&sanitize_single_line(err), w), theme.err)
+                .centered();
+            let hint = kit::key_hints(theme, &[("R", "reload")], w).centered();
+            kit::empty_state_with_detail(
+                frame,
+                inner,
+                &app.fx,
+                theme,
+                "Can't reach Telegram.",
+                detail,
+                hint,
+            );
+            return (Some(inner), 0);
         } else if !app.filter_query.trim().is_empty() {
             let clear = if focused {
                 ("Esc", "clear filter")
