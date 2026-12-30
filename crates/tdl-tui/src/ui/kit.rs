@@ -394,6 +394,38 @@ pub(crate) fn empty_state(
     frame.render_widget(Paragraph::new(lines).alignment(Alignment::Center), inner);
 }
 
+/// Centered three-line empty state with a secondary detail line (such as an error message)
+/// between the headline and recovery hint. On short panels (`inner.height < 3`), drops blank
+/// padding and the detail line so the headline and recovery hint stay visible.
+pub(crate) fn empty_state_with_detail(
+    frame: &mut Frame<'_>,
+    inner: Rect,
+    fx: &Fx,
+    theme: &TuiTheme,
+    headline: &str,
+    detail: Line<'static>,
+    hint: Line<'static>,
+) {
+    if inner.height < 3 {
+        empty_state(frame, inner, fx, theme, headline, hint);
+        return;
+    }
+    let width = usize::from(inner.width);
+    let top = usize::from(inner.height.saturating_sub(3) / 3);
+    let first = inner.y + top as u16;
+    fx.plasma(
+        frame.buffer_mut(),
+        theme,
+        inner,
+        (first.saturating_sub(1), first + 3),
+    );
+    let mut lines = vec![Line::raw(""); top];
+    lines.push(Line::styled(truncate_to_width(headline, width), theme.base));
+    lines.push(detail);
+    lines.push(hint);
+    frame.render_widget(Paragraph::new(lines).alignment(Alignment::Center), inner);
+}
+
 /// Centered empty state for a filtered list: shows `headline` and a key hint to clear the
 /// filter (or focus the pane first).
 pub(crate) fn filtered_empty_state(

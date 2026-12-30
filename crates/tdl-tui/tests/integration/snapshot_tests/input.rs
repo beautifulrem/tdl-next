@@ -265,14 +265,211 @@ fn enter_toggles_transfer_and_queue_details() {
 
 #[test]
 fn refresh_retries_after_a_dialog_error() {
-    let mut app = seed_rich_app(TuiTheme::from_mode(TuiColorMode::Color));
-    // Chats: pressing 'R' triggers LoadDialogs and sets dialogs_loading.
+    let mut app = TuiApp::new(
+        TuiConfig::default(),
+        TuiTheme::from_mode(TuiColorMode::Color),
+    );
     app.handle_key(key(KeyCode::Char('4')));
-    app.chats.dialogs_error = Some("temporary offline".to_string());
+    assert_eq!(app.active_view, TuiView::Chats);
+
+    // 1. Initial load failure on empty dialogs: shows inline `R reload` hint and footer error.
+    app.apply_worker_update(WorkerUpdate::DialogsLoaded {
+        namespace: app.active_namespace.clone(),
+        dialogs: Vec::new(),
+        error: Some("temporary offline".to_string()),
+    });
+    assert!(app.status.as_ref().is_some_and(|s| {
+        s.is_error
+            && s.message
+                .contains("Refresh dialogs failed: temporary offline")
+    }));
+    let err_lines = screen(&mut app, (100, 28));
+    let err_frame = err_lines.join("\n");
+    let err_footer = err_lines.last().expect("footer row");
+    assert!(err_frame.contains("Can't reach Telegram."), "{err_frame}");
+    assert!(err_frame.contains("temporary offline"), "{err_frame}");
+    assert!(err_frame.contains("R reload"), "{err_frame}");
+    assert!(
+        err_footer.contains("Refresh dialogs failed: temporary offline"),
+        "{err_footer}"
+    );
+    assert!(!err_footer.contains("Enter open"), "{err_footer}");
+
+    // Short panel (inner.height < 3): drops padding and detail so headline and `R reload` stay visible.
+    let short_frame = screen(&mut app, (80, 6)).join("\n");
+    assert!(
+        short_frame.contains("Can't reach Telegram."),
+        "{short_frame}"
+    );
+    assert!(short_frame.contains("R reload"), "{short_frame}");
+
+    // 2. Pressing `R` starts reload and clears the stale dialog error banner while loading.
     let refresh_cmd = app.handle_key(key(KeyCode::Char('R')));
     assert!(matches!(refresh_cmd, Some(UiCommand::LoadDialogs)));
     assert!(app.chats.dialogs_loading);
     assert!(app.chats.dialogs_error.is_none());
+    assert!(app.status.is_none());
+    let loading_lines = screen(&mut app, (100, 28));
+    let loading_frame = loading_lines.join("\n");
+    let loading_footer = loading_lines.last().expect("footer row");
+    assert!(loading_frame.contains("Loading chats…"), "{loading_frame}");
+    assert!(loading_footer.contains("Enter open"), "{loading_footer}");
+    assert!(loading_footer.contains("R reload"), "{loading_footer}");
+
+    // 3. Recovery with populated English and Chinese dialogs restores list and footer hints.
+    let recovered_dialogs = vec![
+        DialogSummary {
+            peer: PeerRefData {
+                id: 3001,
+                kind: PeerIdKind::Channel,
+                access_hash: Some(11),
+            },
+            title: "Engineering Docs".to_string(),
+            username: Some("engdocs".to_string()),
+            is_forum: false,
+            is_broadcast: true,
+            is_megagroup: false,
+            noforwards: false,
+        },
+        DialogSummary {
+            peer: PeerRefData {
+                id: 3002,
+                kind: PeerIdKind::Channel,
+                access_hash: Some(22),
+            },
+            title: "项目文档".to_string(),
+            username: Some("projdocs".to_string()),
+            is_forum: false,
+            is_broadcast: true,
+            is_megagroup: false,
+            noforwards: false,
+        },
+    ];
+    app.apply_worker_update(WorkerUpdate::DialogsLoaded {
+        namespace: app.active_namespace.clone(),
+        dialogs: recovered_dialogs,
+        error: None,
+    });
+    app.on_tick();
+    app.handle_key(key(KeyCode::Esc));
+    assert!(app.status.is_none());
+    assert!(app.chats.dialogs_error.is_none());
+    let ok_lines = screen(&mut app, (100, 28));
+    let ok_frame = ok_lines.join("\n");
+    let ok_footer = ok_lines.last().expect("footer row");
+    assert!(ok_frame.contains("Engineering Docs"), "{ok_frame}");
+    assert!(ok_frame.replace(' ', "").contains("项目文档"), "{ok_frame}");
+    assert!(!ok_frame.contains("Chats [!]"), "{ok_frame}");
+    assert!(ok_footer.contains("Enter open"), "{ok_footer}");
+    assert!(ok_footer.contains("R reload"), "{ok_footer}");
+
+    // 4. Reload failure with previously cached dialogs shows `Chats [!]` and error banner,
+    //    and direct recovery to an empty dialog list clears both and restores footer hints.
+    app.apply_worker_update(WorkerUpdate::DialogsLoaded {
+        namespace: app.active_namespace.clone(),
+        dialogs: Vec::new(),
+        error: Some("network timeout".to_string()),
+    });
+    let cached_err_lines = screen(&mut app, (100, 28));
+    let cached_err_frame = cached_err_lines.join("\n");
+    let cached_err_footer = cached_err_lines.last().expect("footer row");
+    assert!(cached_err_frame.contains("Chats [!]"), "{cached_err_frame}");
+    assert!(
+        cached_err_footer.contains("Refresh dialogs failed: network timeout"),
+        "{cached_err_footer}"
+    );
+
+    app.apply_worker_update(WorkerUpdate::DialogsLoaded {
+        namespace: app.active_namespace.clone(),
+        dialogs: Vec::new(),
+        error: None,
+    });
+    app.on_tick();
+    app.handle_key(key(KeyCode::Esc));
+    assert!(app.status.is_none());
+    assert!(app.chats.dialogs_error.is_none());
+    let empty_ok_lines = screen(&mut app, (100, 28));
+    let empty_ok_frame = empty_ok_lines.join("\n");
+    let empty_ok_footer = empty_ok_lines.last().expect("footer row");
+    assert!(
+        empty_ok_frame.contains("No chats found."),
+        "{empty_ok_frame}"
+    );
+    assert!(empty_ok_frame.contains("R reload"), "{empty_ok_frame}");
+    assert!(!empty_ok_frame.contains("Chats [!]"), "{empty_ok_frame}");
+    assert!(empty_ok_footer.contains("Enter open"), "{empty_ok_footer}");
+    assert!(empty_ok_footer.contains("R reload"), "{empty_ok_footer}");
+}
+
+#[test]
+fn dialog_reload_preserves_info_toasts_and_unrelated_errors() {
+    let mut app = TuiApp::new(
+        TuiConfig::default(),
+        TuiTheme::from_mode(TuiColorMode::Color),
+    );
+    app.handle_key(key(KeyCode::Char('4')));
+
+    // Non-error info toast is preserved across `R` retry and successful `DialogsLoaded`.
+    app.handle_key(key(KeyCode::Char('t')));
+    let toast_msg = app
+        .status
+        .as_ref()
+        .expect("theme info toast")
+        .message
+        .clone();
+    assert!(!app.status.as_ref().expect("info toast").is_error);
+
+    assert!(matches!(
+        app.handle_key(key(KeyCode::Char('R'))),
+        Some(UiCommand::LoadDialogs)
+    ));
+    assert_eq!(
+        app.status
+            .as_ref()
+            .map(|s| (s.is_error, s.message.as_str())),
+        Some((false, toast_msg.as_str()))
+    );
+
+    app.apply_worker_update(WorkerUpdate::DialogsLoaded {
+        namespace: app.active_namespace.clone(),
+        dialogs: Vec::new(),
+        error: None,
+    });
+    assert_eq!(
+        app.status
+            .as_ref()
+            .map(|s| (s.is_error, s.message.as_str())),
+        Some((false, toast_msg.as_str()))
+    );
+
+    // Unrelated error banner is also preserved across `R` retry and successful `DialogsLoaded`.
+    app.apply_worker_update(WorkerUpdate::StatusBanner {
+        namespace: app.active_namespace.clone(),
+        is_error: true,
+        message: "Worker disconnected; restart the TUI to retry".to_string(),
+    });
+    assert!(matches!(
+        app.handle_key(key(KeyCode::Char('R'))),
+        Some(UiCommand::LoadDialogs)
+    ));
+    assert_eq!(
+        app.status
+            .as_ref()
+            .map(|s| (s.is_error, s.message.as_str())),
+        Some((true, "Worker disconnected; restart the TUI to retry"))
+    );
+
+    app.apply_worker_update(WorkerUpdate::DialogsLoaded {
+        namespace: app.active_namespace.clone(),
+        dialogs: Vec::new(),
+        error: None,
+    });
+    assert_eq!(
+        app.status
+            .as_ref()
+            .map(|s| (s.is_error, s.message.as_str())),
+        Some((true, "Worker disconnected; restart the TUI to retry"))
+    );
 }
 
 #[test]

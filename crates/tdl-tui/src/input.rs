@@ -217,6 +217,7 @@ impl TuiApp {
                 } else {
                     self.chats.dialogs_loading = true;
                     self.chats.dialogs_error = None;
+                    self.clear_dialog_error_status();
                     Some(UiCommand::LoadDialogs)
                 }
             }

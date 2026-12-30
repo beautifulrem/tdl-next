@@ -30,6 +30,8 @@ const MAX_THROUGHPUT_SAMPLES: usize = 600;
 const TOAST_TICKS: u64 = 50;
 /// Maximum number of rate-limit events retained in diagnostics history.
 const MAX_RATE_LIMIT_EVENTS: usize = 50;
+/// Prefix used for dialog-refresh failure status banners so recovery clears only them.
+const DIALOG_REFRESH_ERROR_PREFIX: &str = "Refresh dialogs failed: ";
 
 /// Synchronous state machine and view-model for the fullscreen TUI.
 #[derive(Debug)]
@@ -337,6 +339,18 @@ impl TuiApp {
         });
     }
 
+    /// Clears the status banner only if it is a dialog-refresh error, preserving info toasts
+    /// and unrelated error banners (such as worker disconnect or transfer errors).
+    pub(crate) fn clear_dialog_error_status(&mut self) {
+        if self
+            .status
+            .as_ref()
+            .is_some_and(|s| s.is_error && s.message.starts_with(DIALOG_REFRESH_ERROR_PREFIX))
+        {
+            self.status = None;
+        }
+    }
+
     pub(crate) fn dialog_mut(
         &mut self,
         peer: &tdl_protocol::PeerRefData,
@@ -626,6 +640,9 @@ impl TuiApp {
     ) {
         self.chats.dialogs_loading = false;
         self.chats.dialogs_error = error;
+        if self.chats.dialogs_error.is_none() {
+            self.clear_dialog_error_status();
+        }
         if !dialogs.is_empty() || self.chats.dialogs_error.is_none() {
             let mut prev_by_peer: HashMap<(PeerIdKind, i64), ChatEntry> = self
                 .chats
@@ -654,7 +671,7 @@ impl TuiApp {
                 })
                 .collect();
         } else if let Some(ref err) = self.chats.dialogs_error {
-            let message = format!("Refresh dialogs failed: {err}");
+            let message = format!("{DIALOG_REFRESH_ERROR_PREFIX}{err}");
             self.set_status(true, &message);
         }
     }
