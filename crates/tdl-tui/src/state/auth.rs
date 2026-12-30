@@ -30,6 +30,10 @@ impl TuiApp {
         self.take_pending_auth(req_id) || (req_id != 0 && self.auth.qr_poll_token == req_id)
     }
 
+    pub(crate) fn set_auth_error(&mut self, message: &str) {
+        self.auth.error = Some(crate::text::sanitize_single_line(message));
+    }
+
     pub(super) fn apply_auth_failed(&mut self, req_id: u64, message: String) {
         if !self.accept_auth_reply(req_id) {
             return;
@@ -49,7 +53,7 @@ impl TuiApp {
             }
             _ => {}
         }
-        self.set_status(true, &message);
+        self.set_auth_error(&message);
     }
 
     pub(super) fn apply_auth_code_sent(&mut self, req_id: u64, token: CodeToken) {
@@ -97,6 +101,7 @@ impl TuiApp {
         self.auth.qr_cache = None;
         self.auth.pending_sign_in = None;
         self.auth.queued_command = None;
+        self.auth.error = None;
     }
 
     /// Opens a deferred sign-in modal after a namespace switch or logout completes, queuing
@@ -104,6 +109,7 @@ impl TuiApp {
     pub(crate) fn open_deferred_sign_in(&mut self, intent: SignInIntent) {
         self.show_help = false;
         self.status = None;
+        self.auth.error = None;
         self.auth.modal = Some(intent.into_modal());
         if intent == SignInIntent::QrLogin {
             let req_id = self.begin_auth_req();
@@ -155,7 +161,7 @@ impl TuiApp {
         {
             *slot = Some(inspection);
             *selected_account = 0;
-            self.clear_error_status();
+            self.auth.error = None;
         }
     }
 
@@ -193,7 +199,7 @@ impl TuiApp {
                 expires_unix,
             } => {
                 self.show_help = false;
-                self.clear_error_status();
+                self.auth.error = None;
                 self.auth.modal = Some(AuthModal::QrLogin {
                     login_url: Redacted::from(login_url),
                     expires_unix,
@@ -204,15 +210,10 @@ impl TuiApp {
         }
     }
 
-    pub(crate) fn clear_error_status(&mut self) {
-        if self.status.as_ref().is_some_and(|s| s.is_error) {
-            self.status = None;
-        }
-    }
-
     /// Shared tail of the code-sent and password-required steps: open the input modal.
     fn auth_input_required(&mut self, modal: AuthModal, message: &str) {
         self.show_help = false;
+        self.auth.error = None;
         self.auth.modal = Some(modal);
         self.set_status(false, message);
     }

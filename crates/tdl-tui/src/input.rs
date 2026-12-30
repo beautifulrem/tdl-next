@@ -8,8 +8,8 @@ use zeroize::Zeroizing;
 
 use crate::config::TuiView;
 #[cfg(test)]
-use crate::state::Redacted;
-use crate::state::{AuthModal, ChatsPaneFocus, TuiApp, UiCommand, UpdatePhase};
+use crate::state::{AuthModal, Redacted};
+use crate::state::{ChatsPaneFocus, TuiApp, UiCommand, UpdatePhase};
 use crate::text::sanitize_single_line;
 
 impl TuiApp {
@@ -280,15 +280,12 @@ impl TuiApp {
             return false;
         }
         if let Some(modal) = self.auth.modal.as_mut() {
-            let is_new_namespace = matches!(modal, AuthModal::NewNamespace { .. });
             let Some(field) = modal.field_mut() else {
                 return false;
             };
             field.push_str(&clean);
             modal.invalidate_tdata_inspection();
-            if is_new_namespace {
-                self.clear_error_status();
-            }
+            self.auth.error = None;
             return true;
         }
         if self.show_help || self.show_update {

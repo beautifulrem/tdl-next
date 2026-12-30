@@ -25,6 +25,9 @@ pub struct AuthState {
     /// Cached Unicode QR code rows for the current `AuthModal::QrLogin` URL so rendering
     /// does not re-encode the matrix every tick.
     pub(super) qr_cache: Option<(Redacted<String>, Vec<String>)>,
+    /// Modal-scoped sign-in error shown inside the active auth dialog, cleared on edit,
+    /// paste, retry, or modal dismissal.
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Default)]

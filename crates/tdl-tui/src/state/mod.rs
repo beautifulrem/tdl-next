@@ -204,6 +204,10 @@ impl TuiApp {
                 if cmd.auth_req_id() == self.auth.pending {
                     self.auth.pending = None;
                 }
+                if !worker_closed && self.auth.modal.is_some() {
+                    self.set_auth_error(error);
+                    return;
+                }
             }
             UiCommand::InstallUpdate { version } => {
                 if let Some(update) = self.update.as_mut().filter(|u| {
@@ -468,6 +472,7 @@ impl TuiApp {
         if self.active_account_has_profile_without_credentials() {
             let revision = self.accounts.revisions.get(&self.active_namespace).cloned();
             self.status = None;
+            self.auth.error = None;
             self.auth.modal = Some(AuthModal::ConfirmLogout {
                 namespace: self.active_namespace.clone(),
                 revision,

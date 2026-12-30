@@ -252,6 +252,7 @@ fn a_step_sent_again_after_esc_gets_its_own_answer() {
         ));
         assert!(app.auth_pending());
         assert!(!app.status.as_ref().is_some_and(|s| s.is_error));
+        assert!(app.auth.error.is_none());
 
         app.apply_worker_update(WorkerUpdate::AuthCodeSent {
             namespace: Namespace::default(),
@@ -387,7 +388,8 @@ fn qr_auth_failure_stops_auto_polling() {
         message: "QR poll failed".to_string(),
     });
     assert_eq!(app.auth.qr_poll_token, 0);
-    assert!(app.status.as_ref().is_some_and(|status| status.is_error));
+    assert!(app.auth.error.is_some());
+    assert!(app.status.is_none());
 }
 
 #[test]
@@ -419,6 +421,7 @@ fn stale_auth_req_id_reply_does_not_affect_superseded_flow() {
         message: "stale failure".to_string(),
     });
     assert!(app.auth_pending());
+    assert!(app.auth.error.is_none());
     assert!(app.status.is_none());
 
     let stale_info = tdl_engine::AuthSessionInfo {
@@ -633,7 +636,8 @@ fn new_namespace_modal_rejects_invalid_and_authenticated_names_inline() {
 
     // Empty name fails Namespace::new validation without switching.
     assert!(app.handle_key(key(KeyCode::Enter)).is_none());
-    assert!(app.status.as_ref().is_some_and(|s| s.is_error));
+    assert!(app.auth.error.is_some());
+    assert!(app.status.is_none());
     assert!(app.auth.pending_sign_in.is_none());
     assert!(matches!(
         app.auth.modal,
@@ -643,15 +647,17 @@ fn new_namespace_modal_rejects_invalid_and_authenticated_names_inline() {
     // Invalid syntax fails Namespace::new validation without switching.
     assert!(app.handle_paste("bad..ns"));
     assert!(
-        app.status.is_none(),
+        app.auth.error.is_none(),
         "editing clears prior validation error"
     );
     assert!(app.handle_key(key(KeyCode::Enter)).is_none());
     assert!(
-        app.status
-            .as_ref()
-            .is_some_and(|s| s.is_error && s.message.contains(".."))
+        app.auth
+            .error
+            .as_deref()
+            .is_some_and(|err| err.contains(".."))
     );
+    assert!(app.status.is_none());
     assert!(app.auth.pending_sign_in.is_none());
 
     // Existing authenticated namespace is rejected inline without switching.
@@ -661,10 +667,12 @@ fn new_namespace_modal_rejects_invalid_and_authenticated_names_inline() {
     });
     assert!(app.handle_key(key(KeyCode::Enter)).is_none());
     assert!(
-        app.status
-            .as_ref()
-            .is_some_and(|s| s.is_error && s.message.contains("already signed in"))
+        app.auth
+            .error
+            .as_deref()
+            .is_some_and(|err| err.contains("already signed in"))
     );
+    assert!(app.status.is_none());
     assert_eq!(app.active_namespace, Namespace::default());
     assert!(app.auth.pending_sign_in.is_none());
 }
@@ -1039,4 +1047,254 @@ fn a_failed_inventory_cannot_start_sign_in_for_a_synthetic_account() {
                 .is_some_and(|s| s.is_error && s.message.contains("Refresh"))
         );
     }
+}
+
+fn render_screen(app: &mut TuiApp) -> (String, String) {
+    let mut term =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 26)).expect("terminal");
+    term.draw(|f| crate::render(f, app)).expect("draw");
+    let buf = term.backend().buffer();
+    let rows: Vec<String> = (0..buf.area.height)
+        .map(|y| {
+            let mut row = String::new();
+            let mut x = 0;
+            while x < buf.area.width {
+                let sym = buf[(x, y)].symbol();
+                row.push_str(sym);
+                let w = crate::text::display_width(sym).max(1);
+                x = x.saturating_add(u16::try_from(w).unwrap_or(1));
+            }
+            row
+        })
+        .collect();
+    let footer = rows.last().cloned().unwrap_or_default();
+    (rows.join("\n"), footer)
+}
+
+#[test]
+fn phone_signin_modal_error_lifecycle_en() {
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    let mut app = mono_app();
+
+    // Open phone sign-in and submit blank -> inline modal error, footer intact.
+    app.handle_key(key(KeyCode::Char('c')));
+    assert!(app.handle_key(key(KeyCode::Enter)).is_none());
+    assert_eq!(app.auth.error.as_deref(), Some("Enter a phone number."));
+    assert!(app.status.is_none());
+    let (screen, footer) = render_screen(&mut app);
+    assert!(screen.contains("Enter a phone number."), "{screen}");
+    assert!(!footer.contains("Enter a phone number."), "{footer}");
+
+    // Typing clears the inline validation error.
+    app.handle_key(key(KeyCode::Char('+')));
+    assert!(app.auth.error.is_none());
+    assert!(app.handle_paste("15550100"));
+
+    // Submit phone -> failure stays in modal only.
+    let Some(UiCommand::LoginCodeStart { req_id, .. }) = app.handle_key(key(KeyCode::Enter)) else {
+        panic!("expected LoginCodeStart");
+    };
+    app.apply_worker_update(WorkerUpdate::AuthFailed {
+        namespace: Namespace::default(),
+        req_id,
+        message: "PHONE_NUMBER_INVALID".to_string(),
+    });
+    assert_eq!(app.auth.error.as_deref(), Some("PHONE_NUMBER_INVALID"));
+    assert!(app.status.is_none());
+    let (screen, footer) = render_screen(&mut app);
+    assert!(screen.contains("✗ PHONE_NUMBER_INVALID"), "{screen}");
+    assert!(!footer.contains("PHONE_NUMBER_INVALID"), "{footer}");
+
+    // Edit clears error, and retry renders spinner without stale error above it.
+    app.handle_key(key(KeyCode::Backspace));
+    assert!(app.auth.error.is_none());
+    app.handle_key(key(KeyCode::Char('1')));
+    let Some(UiCommand::LoginCodeStart { req_id: req2, .. }) = app.handle_key(key(KeyCode::Enter))
+    else {
+        panic!("expected retry LoginCodeStart");
+    };
+    let (screen, _) = render_screen(&mut app);
+    assert!(screen.contains("Waiting for Telegram…"), "{screen}");
+    assert!(!screen.contains("PHONE_NUMBER_INVALID"), "{screen}");
+
+    // Failure + Esc + view-switch keeps footer shortcuts visible across views.
+    app.apply_worker_update(WorkerUpdate::AuthFailed {
+        namespace: Namespace::default(),
+        req_id: req2,
+        message: "FLOOD_WAIT_30".to_string(),
+    });
+    assert!(app.auth.error.is_some());
+    app.handle_key(key(KeyCode::Esc));
+    assert!(app.auth.modal.is_none());
+    assert!(app.auth.error.is_none());
+    assert!(app.status.is_none());
+    let (_, footer) = render_screen(&mut app);
+    assert!(footer.contains("c sign in"), "{footer}");
+    assert!(!footer.contains("FLOOD_WAIT_30"), "{footer}");
+
+    app.handle_key(key(KeyCode::Char('1')));
+    assert_eq!(app.active_view, TuiView::Transfers);
+    let (_, footer) = render_screen(&mut app);
+    assert!(footer.contains("p pause"), "{footer}");
+    assert!(!footer.contains("FLOOD_WAIT_30"), "{footer}");
+
+    // Success path including blank CodeInput submit and paste recovery.
+    app.handle_key(key(KeyCode::Char('c')));
+    assert!(app.handle_paste("+15550101"));
+    let Some(UiCommand::LoginCodeStart { req_id: req3, .. }) = app.handle_key(key(KeyCode::Enter))
+    else {
+        panic!("expected LoginCodeStart");
+    };
+    app.apply_worker_update(WorkerUpdate::AuthCodeSent {
+        namespace: Namespace::default(),
+        req_id: req3,
+        token: tdl_protocol::CodeToken {
+            phone: "+15550101".to_string(),
+            phone_code_hash: "hash".to_string(),
+        },
+    });
+    assert!(app.auth.error.is_none());
+    assert!(app.handle_key(key(KeyCode::Enter)).is_none());
+    assert_eq!(app.auth.error.as_deref(), Some("Enter the login code."));
+    assert!(app.handle_paste("12345"));
+    assert!(app.auth.error.is_none());
+    let Some(UiCommand::LoginCodeComplete {
+        req_id: code_req, ..
+    }) = app.handle_key(key(KeyCode::Enter))
+    else {
+        panic!("expected LoginCodeComplete");
+    };
+    app.apply_worker_update(WorkerUpdate::AuthCompleted {
+        req_id: code_req,
+        info: tdl_engine::AuthSessionInfo {
+            namespace: Namespace::default(),
+            user_id: 42,
+            username: Some("alice".to_string()),
+            first_name: None,
+            last_name: None,
+            is_bot: false,
+            home_dc: 2,
+        },
+    });
+    assert!(app.auth.modal.is_none());
+    assert!(app.auth.error.is_none());
+    assert!(
+        app.status
+            .as_ref()
+            .is_some_and(|s| !s.is_error && s.message.contains("Authenticated"))
+    );
+}
+
+#[test]
+fn tdata_import_modal_error_lifecycle_zh() {
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    let mut app = mono_app();
+
+    // Open tdata import, paste a Chinese path, and inspect an empty folder.
+    app.handle_key(key(KeyCode::Char('i')));
+    assert!(app.handle_paste("/tmp/桌面/电报数据"));
+    let Some(UiCommand::InspectTdata {
+        req_id: inspect_req,
+        ..
+    }) = app.handle_key(key(KeyCode::F(2)))
+    else {
+        panic!("expected InspectTdata");
+    };
+    app.apply_worker_update(WorkerUpdate::TdataInspected {
+        namespace: Namespace::default(),
+        req_id: inspect_req,
+        inspection: TdataInspection {
+            tdata_dir: PathBuf::from("/tmp/桌面/电报数据"),
+            accounts: Vec::new(),
+        },
+    });
+    let (screen, _) = render_screen(&mut app);
+    assert!(
+        screen.contains("No accounts found in this tdata folder."),
+        "{screen}"
+    );
+
+    // Import failure with Chinese error renders inside modal, not footer.
+    let Some(UiCommand::ImportTdata {
+        req_id: import_req, ..
+    }) = app.handle_key(key(KeyCode::Enter))
+    else {
+        panic!("expected ImportTdata");
+    };
+    app.apply_worker_update(WorkerUpdate::AuthFailed {
+        namespace: Namespace::default(),
+        req_id: import_req,
+        message: "导入失败：密码错误".to_string(),
+    });
+    assert_eq!(app.auth.error.as_deref(), Some("导入失败：密码错误"));
+    assert!(app.status.is_none());
+    let (screen, footer) = render_screen(&mut app);
+    assert!(screen.contains("✗ 导入失败：密码错误"), "{screen}");
+    assert!(!footer.contains("导入失败：密码错误"), "{footer}");
+
+    // Paste clears error and retry renders spinner without stale error.
+    assert!(app.handle_paste("/备份"));
+    assert!(app.auth.error.is_none());
+    let Some(UiCommand::ImportTdata {
+        req_id: retry_req, ..
+    }) = app.handle_key(key(KeyCode::Enter))
+    else {
+        panic!("expected retry ImportTdata");
+    };
+    let (screen, _) = render_screen(&mut app);
+    assert!(screen.contains("Waiting for Telegram…"), "{screen}");
+    assert!(!screen.contains("导入失败：密码错误"), "{screen}");
+
+    // Failure + Esc + view-switch leaves footer shortcuts intact across views.
+    app.apply_worker_update(WorkerUpdate::AuthFailed {
+        namespace: Namespace::default(),
+        req_id: retry_req,
+        message: "导入失败：目录不可读".to_string(),
+    });
+    app.handle_key(key(KeyCode::Esc));
+    assert!(app.auth.modal.is_none());
+    assert!(app.auth.error.is_none());
+    assert!(app.status.is_none());
+    let (_, footer) = render_screen(&mut app);
+    assert!(footer.contains("i import"), "{footer}");
+    assert!(!footer.contains("导入失败：目录不可读"), "{footer}");
+
+    app.handle_key(key(KeyCode::Char('1')));
+    assert_eq!(app.active_view, TuiView::Transfers);
+    let (_, footer) = render_screen(&mut app);
+    assert!(footer.contains("p pause"), "{footer}");
+    assert!(!footer.contains("导入失败：目录不可读"), "{footer}");
+
+    // Re-open and succeed.
+    app.handle_key(key(KeyCode::Char('i')));
+    assert!(app.handle_paste("/tmp/桌面/电报数据"));
+    let Some(UiCommand::ImportTdata { req_id: ok_req, .. }) = app.handle_key(key(KeyCode::Enter))
+    else {
+        panic!("expected ImportTdata");
+    };
+    app.apply_worker_update(WorkerUpdate::TdataImported {
+        req_id: ok_req,
+        outcome: tdl_engine::TdataImportOutcome {
+            tdata_dir: PathBuf::from("/tmp/桌面/电报数据"),
+            account_index: 0,
+            file_key: "key".to_string(),
+            desktop_logged_out: false,
+            session: tdl_engine::AuthSessionInfo {
+                namespace: Namespace::default(),
+                user_id: 77,
+                username: None,
+                first_name: None,
+                last_name: None,
+                is_bot: false,
+                home_dc: 2,
+            },
+        },
+    });
+    assert!(app.auth.modal.is_none());
+    assert!(app.auth.error.is_none());
+    assert!(
+        app.status
+            .as_ref()
+            .is_some_and(|s| !s.is_error && s.message.contains("Imported tdata account 77"))
+    );
 }
