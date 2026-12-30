@@ -41,6 +41,7 @@ impl TuiApp {
         }
         if self.active_account_authenticated() {
             self.status = None;
+            self.auth.error = None;
             self.auth.pending = None;
             self.auth.qr_poll_token = 0;
             self.auth.pending_sign_in = None;
@@ -52,6 +53,7 @@ impl TuiApp {
         }
         if self.active_account_has_profile_without_credentials() {
             self.status = None;
+            self.auth.error = None;
             self.auth.pending = None;
             self.auth.qr_poll_token = 0;
             self.auth.pending_sign_in = None;
@@ -64,6 +66,7 @@ impl TuiApp {
             return refresh;
         }
         self.status = None;
+        self.auth.error = None;
         self.auth.pending_sign_in = None;
         self.auth.modal = Some(intent.into_modal());
         if intent == SignInIntent::QrLogin {
@@ -85,44 +88,69 @@ impl TuiApp {
         if self.auth_pending() {
             return None;
         }
-        let is_new_namespace = matches!(self.auth.modal, Some(AuthModal::NewNamespace { .. }));
         let modal = self.auth.modal.as_mut()?;
         if edit_auth_field(modal, key) {
-            if is_new_namespace {
-                self.clear_error_status();
-            }
+            self.auth.error = None;
             return None;
         }
         let next_req = self.auth.sequence.wrapping_add(1).max(1);
         let mut set_qr_token = false;
+        let mut validation_error: Option<&'static str> = None;
         let cmd = match modal {
             AuthModal::NewNamespace { .. } => return self.submit_new_namespace(key.code),
             AuthModal::ConfirmLogout { .. } => return self.confirm_logout(key.code),
-            AuthModal::PhoneInput { phone } => (key.code == KeyCode::Enter).then(|| {
-                let phone_val = phone.trim().to_string();
-                (!phone_val.is_empty()).then_some(UiCommand::LoginCodeStart {
-                    req_id: next_req,
-                    phone: phone_val,
-                })
-            })?,
-            AuthModal::CodeInput { token, code } => (key.code == KeyCode::Enter).then(|| {
-                let code_val = Redacted::new(code.trim().to_string());
-                (!code_val.is_empty()).then_some(UiCommand::LoginCodeComplete {
-                    req_id: next_req,
-                    token: token.clone(),
-                    code: code_val,
-                })
-            })?,
+            AuthModal::PhoneInput { phone } => {
+                if key.code == KeyCode::Enter {
+                    let phone_val = phone.trim().to_string();
+                    if phone_val.is_empty() {
+                        validation_error = Some("Enter a phone number.");
+                        None
+                    } else {
+                        Some(UiCommand::LoginCodeStart {
+                            req_id: next_req,
+                            phone: phone_val,
+                        })
+                    }
+                } else {
+                    None
+                }
+            }
+            AuthModal::CodeInput { token, code } => {
+                if key.code == KeyCode::Enter {
+                    let code_val = Redacted::new(code.trim().to_string());
+                    if code_val.is_empty() {
+                        validation_error = Some("Enter the login code.");
+                        None
+                    } else {
+                        Some(UiCommand::LoginCodeComplete {
+                            req_id: next_req,
+                            token: token.clone(),
+                            code: code_val,
+                        })
+                    }
+                } else {
+                    None
+                }
+            }
             AuthModal::PasswordInput {
                 challenge,
                 password,
-            } => (key.code == KeyCode::Enter && !password.is_empty()).then(|| {
-                UiCommand::LoginPassword {
-                    req_id: next_req,
-                    challenge: challenge.clone(),
-                    password: Redacted::new(password.as_bytes().to_vec()),
+            } => {
+                if key.code == KeyCode::Enter {
+                    if password.is_empty() {
+                        validation_error = Some("Enter your 2FA password.");
+                        None
+                    } else {
+                        Some(UiCommand::LoginPassword {
+                            req_id: next_req,
+                            challenge: challenge.clone(),
+                            password: Redacted::new(password.as_bytes().to_vec()),
+                        })
+                    }
+                } else {
+                    None
                 }
-            }),
+            }
             AuthModal::QrLogin {
                 login_url, status, ..
             } => (key.code == KeyCode::Enter).then(|| {
@@ -154,7 +182,12 @@ impl TuiApp {
                 selected_account,
             ),
         };
+        if let Some(msg) = validation_error {
+            self.set_auth_error(msg);
+            return None;
+        }
         if let Some(req_id) = cmd.as_ref().and_then(UiCommand::auth_req_id) {
+            self.auth.error = None;
             self.auth.sequence = req_id;
             self.auth.pending = Some(req_id);
             if set_qr_token {
@@ -175,7 +208,7 @@ impl TuiApp {
         let ns = match Namespace::new(name.trim()) {
             Ok(ns) => ns,
             Err(err) => {
-                self.set_status(true, &err.to_string());
+                self.set_auth_error(&err.to_string());
                 return None;
             }
         };
@@ -185,10 +218,9 @@ impl TuiApp {
             .iter()
             .any(|a| a.namespace == ns && a.authenticated)
         {
-            self.set_status(
-                true,
-                &format!("Namespace '{ns}' is already signed in. Choose another name."),
-            );
+            self.set_auth_error(&format!(
+                "Namespace '{ns}' is already signed in. Choose another name."
+            ));
             return None;
         }
         self.begin_switch(&ns);
@@ -266,6 +298,7 @@ impl TuiApp {
                     .get(self.accounts.selected)
                     .map(|a| a.namespace.clone())?;
                 self.status = None;
+                self.auth.error = None;
                 let revision = self.accounts.revisions.get(&ns).cloned();
                 if revision.is_none() && ns != self.active_namespace {
                     self.set_status(true, "Refresh accounts before logging out");

@@ -64,10 +64,12 @@ pub(super) fn render_auth_modal(frame: &mut Frame<'_>, app: &mut TuiApp, area: R
     let (title, mut lines, hints) =
         build_modal_body(app, modal_state, qr_rows, qr_fits, w, area.height);
 
-    if let Some(banner) = app.status.as_ref().filter(|b| b.is_error) {
+    if !app.auth_pending()
+        && let Some(err) = app.auth.error.as_deref()
+    {
         lines.push(Line::default());
         lines.extend(
-            wrap_to_width(&format!("✗ {}", sanitize_single_line(&banner.message)), w)
+            wrap_to_width(&format!("✗ {}", sanitize_single_line(err)), w)
                 .into_iter()
                 .map(|chunk| Line::styled(chunk, theme.err)),
         );
@@ -297,24 +299,28 @@ fn build_tdata_modal_body(
     }
     if let Some(insp) = inspection {
         lines.push(Line::default());
-        let (start, end) =
-            super::visible_window(selected_account, insp.accounts.len(), max_accounts);
-        for (idx, acc) in insp.accounts[start..end].iter().enumerate() {
-            let abs_idx = start + idx;
-            let picked = abs_idx == selected_account;
-            lines.push(Line::from(vec![
-                Span::styled(if picked { "● " } else { "○ " }, theme.accent),
-                Span::styled(
-                    truncate_to_width(
-                        &format!(
-                            "account {} · user {} · DC {}",
-                            acc.index, acc.user_id, acc.main_dc
+        if insp.accounts.is_empty() {
+            lines.push(text("No accounts found in this tdata folder.", theme.muted));
+        } else {
+            let (start, end) =
+                super::visible_window(selected_account, insp.accounts.len(), max_accounts);
+            for (idx, acc) in insp.accounts[start..end].iter().enumerate() {
+                let abs_idx = start + idx;
+                let picked = abs_idx == selected_account;
+                lines.push(Line::from(vec![
+                    Span::styled(if picked { "● " } else { "○ " }, theme.accent),
+                    Span::styled(
+                        truncate_to_width(
+                            &format!(
+                                "account {} · user {} · DC {}",
+                                acc.index, acc.user_id, acc.main_dc
+                            ),
+                            w.saturating_sub(2),
                         ),
-                        w.saturating_sub(2),
+                        if picked { theme.title } else { theme.base },
                     ),
-                    if picked { theme.title } else { theme.base },
-                ),
-            ]));
+                ]));
+            }
         }
     }
     (

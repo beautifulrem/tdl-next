@@ -559,8 +559,6 @@ fn qr_modal_renders_scannable_qr_and_countdown() {
 
 #[test]
 fn tdata_modal_error_banner_wraps_instead_of_truncating() {
-    use tdl_tui::StatusBanner;
-
     let mut app = seed_rich_app(TuiTheme::from_mode(TuiColorMode::Color));
 
     app.handle_key(key(KeyCode::Char('6')));
@@ -575,10 +573,7 @@ fn tdata_modal_error_banner_wraps_instead_of_truncating() {
     let long_err = "tdata inspect failed: invalid engine input or configuration: \
                     tdata local key decryption failed for account idx=0: \
                     wrong passcode or corrupted key data file";
-    app.status = Some(StatusBanner {
-        is_error: true,
-        message: long_err.to_string(),
-    });
+    app.auth.error = Some(long_err.to_string());
 
     let lines = screen(&mut app, (100, 30));
     let joined = lines.join("\n");

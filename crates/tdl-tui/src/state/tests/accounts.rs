@@ -34,9 +34,11 @@ fn auth_failed_clears_modal_input_and_sets_single_banner() {
         }
         other => panic!("modal must stay open at CodeInput, got {other:?}"),
     }
-    let banner = app.status.as_ref().expect("banner");
-    assert!(banner.is_error);
-    assert_eq!(banner.message, "Login failed: invalid login code");
+    assert_eq!(
+        app.auth.error.as_deref(),
+        Some("Login failed: invalid login code")
+    );
+    assert!(!app.status.as_ref().is_some_and(|s| s.is_error));
 
     // TdataImport passcode is also cleared on AuthFailed.
     app.auth.modal = Some(AuthModal::TdataImport {
@@ -335,7 +337,8 @@ fn tdata_inspect_and_qr_progress_clear_stale_auth_error_banner() {
         req_id: req1,
         message: "tdata inspect failed: wrong passcode".to_string(),
     });
-    assert!(app.status.as_ref().is_some_and(|s| s.is_error));
+    assert!(app.auth.error.is_some());
+    assert!(app.status.is_none());
     let req2 = app.begin_auth_req();
     app.apply_worker_update(WorkerUpdate::TdataInspected {
         namespace: ns.clone(),
@@ -345,6 +348,7 @@ fn tdata_inspect_and_qr_progress_clear_stale_auth_error_banner() {
             accounts: Vec::new(),
         },
     });
+    assert!(app.auth.error.is_none());
     assert!(app.status.is_none());
 
     // QrStepOutcome::Token clears a stale error from a prior QR poll failure.
@@ -359,7 +363,8 @@ fn tdata_inspect_and_qr_progress_clear_stale_auth_error_banner() {
         req_id: qr1,
         message: "QR poll failed: transient".to_string(),
     });
-    assert!(app.status.as_ref().is_some_and(|s| s.is_error));
+    assert!(app.auth.error.is_some());
+    assert!(app.status.is_none());
     let qr2 = app.begin_auth_req();
     app.apply_worker_update(WorkerUpdate::AuthQrStep {
         namespace: ns,
@@ -369,6 +374,7 @@ fn tdata_inspect_and_qr_progress_clear_stale_auth_error_banner() {
             expires_unix: 123,
         },
     });
+    assert!(app.auth.error.is_none());
     assert!(app.status.is_none());
 }
 
@@ -452,4 +458,47 @@ fn logged_out_status_banner_uses_plain_language_summary() {
     );
     assert!(!banner.message.contains("remote="));
     assert!(!banner.message.contains("local_purged="));
+}
+
+#[test]
+fn command_not_sent_routes_active_modal_queue_busy_to_auth_error_and_disconnect_to_status() {
+    let mut app = mono_app();
+    app.auth.modal = Some(AuthModal::PhoneInput {
+        phone: "+15550100".to_string(),
+    });
+    let req_id = app.begin_auth_req();
+    app.command_not_sent(
+        UiCommand::LoginCodeStart {
+            req_id,
+            phone: "+15550100".to_string(),
+        },
+        false,
+    );
+    assert!(!app.auth_pending());
+    assert!(
+        app.auth
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("Worker queue busy"))
+    );
+    assert!(
+        app.status.is_none(),
+        "queue-busy modal auth error must not hijack global status"
+    );
+
+    let req2 = app.begin_auth_req();
+    app.command_not_sent(
+        UiCommand::LoginCodeStart {
+            req_id: req2,
+            phone: "+15550100".to_string(),
+        },
+        true,
+    );
+    assert!(!app.auth_pending());
+    assert!(
+        app.status
+            .as_ref()
+            .is_some_and(|s| s.is_error && s.message.contains("Worker disconnected")),
+        "worker disconnect must stay on global status"
+    );
 }
