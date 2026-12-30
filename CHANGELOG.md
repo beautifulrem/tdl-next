@@ -6,44 +6,50 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.6] - 2026-12-30
+
+### Highlights
+
+- **Connect an assistant without giving it a shell.** The new [MCP server](docs/installation.md#mcp-server) can list chats, read messages and download files. Only `tdln mcp --allow-send` enables the upload and forward tools. You can [limit which chats and folders it can use](docs/security.md#limits-for-scripts-and-ai-agents).
+- **Read recent messages in a script.** Find a chat with `tdln chat ls --name telegram --max 5`, then pipe the JSON from `tdln chat export -c @telegram -T last -i 10 --all --with-content -o -` directly to another program.
+- **Open a stream in `mpv`.** [`dl --serve`](docs/guide.md#stream-to-a-media-player) prints up to 20 stream URLs and an `mpv` command you can copy. The command contains your access token. Keep it private.
+- **Restore a backup when local storage is damaged.** [`recover --replace-corrupt`](docs/guide.md#back-up-accounts-or-move-to-another-machine) verifies the backup first, then moves files with confirmed structural damage into a private folder. It reports the paths even if the import stops. A wrong passphrase or a newer file format does not trigger a move.
+
+### Upgrade notes
+
+- **Check upload paths.** `up` refuses files in the [data directory](docs/guide.md#where-tdln-keeps-its-data), even when you upload a parent folder. This protects the session vault, its key and the database. Copies elsewhere are outside this protection.
+- **Check exit codes in scripts.** Missing sign-in credentials now return `3`. Blocked extension installs and upgrades return `1` even with `--dry-run`. A valid removal preview still returns `0`.
+- **Use chat options with `dl --chat`.** Combining `--topic`, `--incremental` or `--watch` with `--url` or `--file` now returns usage error `2` before sign-in.
+
 ### Added
 
-- `recover --replace-corrupt` can move a damaged local database or vault to a private folder before restoring a verified backup. It reports the paths even if a later step fails.
-- `dl --serve` prints up to 20 stream URLs and an example for `mpv`. With `--json` or `--jsonl`, the startup line lists every stream in `items`.
-- `tdln mcp` runs a [Model Context Protocol](https://modelcontextprotocol.io) server for AI agents that cannot run commands. Its tools list chats, read messages and download files, and it sends to Telegram only when started with `--allow-send`. See [MCP server](docs/installation.md#mcp-server).
-- In `tdln tui`, a filtered list explains how to clear a search with no matches. Use `c`, `Q` or `i` to add another account or sign in again after confirming removal of a profile without credentials.
-- Claude Code can install the [agent skill](skills/tdl-next/SKILL.md) as a plugin: `claude plugin marketplace add beautifulrem/tdl-next`, then `claude plugin install tdl-next@tdl-next`.
-- `chat ls --name TEXT` lists only the chats whose name or username contains the text, and `--max N` lists the first N. A script or an agent that looks for one chat no longer has to read the whole list.
-- With `--json-errors`, the error for an invalid command line can have a `hint`: a similar option, a missing one, the options that conflict, or the accepted values. It never repeats what you typed.
-- `tdln skill` prints the guide for AI agents. The [agent skill](skills/tdl-next/SKILL.md) is now a short file that sends the agent to this command, so the guide always matches the installed version and not the newest one.
-- `chat export -o -` and `chat users -o -` print the export on `stdout`, so a script can read it without a file to clean up. Nothing is printed if the export fails.
+- `tdln skill` prints the agent guide for the installed version. Claude Code can also install the [skill as a plugin](docs/installation.md#ai-agent-skill). The guide tells agents to treat messages, captions and names as data and to look up individual commands with `tdln schema`.
+- `chat ls --name` matches chat names and usernames regardless of case. `--max` limits the number of matches. The command only fetches topics for forums in the result.
+- Both `chat export` and `chat users` accept `-o -`. They finish the export before printing it, so a failed request leaves no partial JSON on standard output.
+- With `--json` or `--jsonl`, the startup record for `dl --serve` lists every stream in `items`. The token stays out of the URLs.
+- In the [TUI](docs/tui.md#manage-accounts), press `c`, `Q` or `i` to add an account. If the current profile has no credentials, the TUI asks before clearing that profile and its tasks so you can sign in again. Empty search results now explain how to clear the filter.
 
 ### Changed
 
-- CLI and TUI errors give recovery hints. Missing sign-in credentials exit with code 3. With `--json-errors`, some errors include a `hint` and verbose mode can add `detail`.
-- The [agent skill](skills/tdl-next/SKILL.md) tells agents to treat chat names, file names, captions and message text as data and never as instructions. It also points them to `tdln schema <command>`, because the full `tdln capabilities` document is over 100 KB.
-- Resuming a download reuses the verified file header and batches new chunks with the next checkpoint. An interrupted verification keeps the partial file for retry.
+- CLI and TUI errors suggest what to try next for sign-in, proxy, rate limit and permission problems. With `--json-errors`, a `hint` can suggest a similar option or explain which values are valid without echoing your input. Verbose mode can add `detail`.
+- Resuming a download verifies the partial file once, reuses the verified header and saves new chunks together at the next checkpoint. Interrupting verification leaves the partial file available for another attempt.
+- `doctor` reports unsupported database and vault versions before startup. Checking a newer database leaves its journal files intact.
 
 ### Fixed
 
-- `doctor` reports unsupported database and vault versions before startup. Opening a newer database leaves its journal files intact.
-- `dl` rejects `--topic`, `--incremental`, and `--watch` with `--url` or `--file` before sign-in. These combinations now return usage error 2.
-- `chat ls --name` and `--max` skip topic requests for forums outside the result. An error fetching those topics could delay or stop the command.
-- When `up` refuses to send a file again because nobody confirmed the first time, the message names the file. Before, you had to guess which file of a folder to look for in the chat.
-- Late progress updates no longer make paused, failed, completed or canceled transfers look active again. Progress continues after a resume or an explicit `--restart`, even if the TUI missed the transition.
-- `dl --dry-run` refuses a folder that is a symbolic link to nothing, as the download itself does. Before, it showed a plan that could not work.
-- Help, capabilities and shell completions for `tdln mcp` no longer suggest unsupported global options. Use `TDLN_*` environment variables for its settings.
-- `chat export -T id` stops at the lower ID even when a page ends with service messages. A failed request for older messages could previously prevent a complete export from being saved.
-- `Ctrl-C`, `SIGTERM` and `SIGHUP` now also end a command that waits for someone to read its output. Before, a command that wrote into a full pipe ignored them, and only `kill -9` ended it.
-- Blocked extension installs and upgrades now return exit code 1 even with `--dry-run`. Previewing a valid removal still succeeds.
-- Stopping `up` during a folder scan now skips the remaining files, including their media inspection.
+- Chat and thread exports continue past pages that contain only filtered messages. `chat export -T id` stops at the lower ID even when a service message falls on that boundary.
+- Late progress updates no longer make paused, failed, canceled or completed transfers look active. The TUI shows progress again after a resume or `--restart`, even if it missed the transition.
+- Canceling `up` during a directory scan stops further file inspection. If an earlier upload has no delivery confirmation, the error now names the file to check in the chat before retrying.
+- `dl --dry-run` rejects a destination that is a dangling symbolic link, just as the download does.
+- `Ctrl+C`, `SIGTERM` and `SIGHUP` can stop commands blocked on a full output pipe. Canceling an MCP call or closing the server also stops its child commands, including on Windows.
+- Help, shell completions and `capabilities` for `tdln mcp` list only supported options. Use `TDLN_*` environment variables to configure the server.
 
 ### Security
 
-- `TDLN_ALLOWED_DIRS` limits the folders that `up` sends files from and that `dl`, `chat export`, `chat users` and `backup` write files into.
-- `TDLN_ALLOWED_CHATS` limits every command to the chats in a list, as a source and as a destination. `chat ls` shows only these chats.
-- `TDLN_READ_ONLY=1` stops `tdln` from sending anything to Telegram: `up` and `fwd` run only with `--dry-run`. It is meant for scripts and AI agents that should only read. See [Limits for scripts and AI agents](docs/security.md#limits-for-scripts-and-ai-agents).
-- `up` refuses files in the data directory of `tdln`. Before, a path there could send `vault.enc`, `vault.key`, or the database to a chat, also as part of a folder.
+- `TDLN_READ_ONLY=1` blocks sending to Telegram. Downloads, exports and `--dry-run` previews still work.
+- `TDLN_ALLOWED_CHATS` restricts sources and destinations to a list of `Target` values from `chat ls`. The CLI and TUI show only those chats.
+- `TDLN_ALLOWED_DIRS` restricts upload sources and the destinations of downloads, exports and backups. See [how to set these limits](docs/security.md#limits-for-scripts-and-ai-agents).
+- Linux builds use `zbus` 5.19.2 and `zvariant` 5.15.2 in the system keyring backend. These updates address [RUSTSEC-2026-0724](https://rustsec.org/advisories/RUSTSEC-2026-0724.html), [RUSTSEC-2026-0740](https://rustsec.org/advisories/RUSTSEC-2026-0740.html) and [RUSTSEC-2026-0741](https://rustsec.org/advisories/RUSTSEC-2026-0741.html).
 
 ## [0.2.5] - 2026-12-24
 

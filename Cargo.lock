@@ -3618,7 +3618,7 @@ dependencies = [
 
 [[package]]
 name = "tdl-cli"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "clap",
  "clap_complete",
@@ -3648,7 +3648,7 @@ dependencies = [
 
 [[package]]
 name = "tdl-core"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "cap-fs-ext",
  "cap-primitives",
@@ -3675,7 +3675,7 @@ dependencies = [
 
 [[package]]
 name = "tdl-engine"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "async-trait",
  "base64",
@@ -3714,7 +3714,7 @@ dependencies = [
 
 [[package]]
 name = "tdl-protocol"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "aes",
  "async-trait",
@@ -3746,7 +3746,7 @@ dependencies = [
 
 [[package]]
 name = "tdl-serve"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "bytes",
  "hashlink",
@@ -3772,7 +3772,7 @@ dependencies = [
 
 [[package]]
 name = "tdl-storage"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "argon2",
  "base64",
@@ -3800,7 +3800,7 @@ dependencies = [
 
 [[package]]
 name = "tdl-testkit"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "aes",
  "base64",
@@ -3829,7 +3829,7 @@ dependencies = [
 
 [[package]]
 name = "tdl-tui"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "crossterm",
  "qrcode",
@@ -4603,7 +4603,7 @@ dependencies = [
 
 [[package]]
 name = "workspace-hack"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "bitflags",
  "cc",
