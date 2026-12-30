@@ -124,9 +124,8 @@ async fn purge_session_rolls_back_secrets_when_sqlite_delete_fails() {
         )
         .await
         .expect("seed namespace");
-    let serve_token = ServeAuthToken::generate().expect("generate serve token");
-    secrets
-        .store_serve_token(&ns, &serve_token)
+    let serve_token = secrets
+        .load_or_create_serve_token(&ns)
         .expect("store serve token");
 
     // Let the revision check succeed. The delete runs only after credentials

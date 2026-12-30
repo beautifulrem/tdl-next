@@ -534,29 +534,6 @@ impl SecretStore {
             .collect()
     }
 
-    /// Stores a `tdl-serve` bearer token scoped to `namespace`.
-    pub fn store_serve_token(
-        &self,
-        namespace: &Namespace,
-        token: &ServeAuthToken,
-    ) -> Result<(), StorageError> {
-        let _guard = self.lock_exclusive()?;
-        match self.status.active_backend {
-            SecretBackendKind::OsKeyring => Self::keyring_set_password(
-                &self.keyring_user("serve_token", namespace.as_str()),
-                token.as_str(),
-            ),
-            SecretBackendKind::EncryptedFile => {
-                let mut vault = self.read_or_init_vault()?;
-                vault.serve_tokens.insert(
-                    namespace.as_str().to_string(),
-                    SecretString::new(token.as_str().to_string()),
-                );
-                self.write_vault(&vault)
-            }
-        }
-    }
-
     /// Atomically loads or creates the `tdl-serve` bearer token scoped to `namespace`.
     pub fn load_or_create_serve_token(
         &self,

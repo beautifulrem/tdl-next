@@ -15,7 +15,7 @@ use tdl_protocol::{
 use tdl_storage::{
     AccountCredentials, BACKUP_BUNDLE_VERSION, BackupManager, BackupOptions, CachedPeerRecord,
     DcEndpointRecord, MAX_BACKUP_UNCOMPRESSED_BYTES, NamespaceBackupEntry, NamespaceRecord,
-    SecretBackendKind, SecretBackendMode, SecretStore, ServeAuthToken, StorageError, StorageHandle,
+    SecretBackendKind, SecretBackendMode, SecretStore, StorageError, StorageHandle,
 };
 use tempfile::tempdir;
 use zeroize::Zeroizing;
@@ -316,8 +316,9 @@ async fn secret_store_encrypted_vault_and_session_split_rehydrate_zero_key_in_sq
         .await
         .expect("save split");
 
-    let token = ServeAuthToken::generate().expect("gen token");
-    secrets.store_serve_token(&ns, &token).expect("store token");
+    let token = secrets
+        .load_or_create_serve_token(&ns)
+        .expect("store token");
     assert_eq!(secrets.load_serve_token(&ns).expect("load token"), token);
 
     // Verify Debug redacts all secrets.

@@ -158,8 +158,7 @@ fn argon_vault_child_driver() {
         SecretBackendKind::EncryptedFile
     );
     let ns = Namespace::default();
-    let tok = tdl_storage::ServeAuthToken::generate().expect("gen");
-    store.store_serve_token(&ns, &tok).expect("store");
+    let tok = store.load_or_create_serve_token(&ns).expect("store");
     assert!(
         !dir.join("vault.key").exists(),
         "Argon2id mode should not write vault.key"
@@ -246,8 +245,7 @@ fn keyfile_vault_child_driver() {
     let dir = PathBuf::from(std::env::var_os("TDLN_VAULT_DIR").expect("dir"));
     let store = SecretStore::open_auto(&dir).expect("open auto");
     let ns = Namespace::default();
-    let tok = tdl_storage::ServeAuthToken::generate().expect("gen");
-    store.store_serve_token(&ns, &tok).expect("store");
+    store.load_or_create_serve_token(&ns).expect("store");
     assert!(
         dir.join("vault.key").exists(),
         "keyfile mode must write vault.key"
@@ -262,10 +260,9 @@ fn vault_kdf_mismatch_child_driver() {
     }
     let dir = PathBuf::from(std::env::var_os("TDLN_VAULT_DIR").expect("dir"));
     let store = SecretStore::open_auto(&dir).expect("open auto");
-    let ns = Namespace::default();
-    let tok = tdl_storage::ServeAuthToken::generate().expect("gen");
+    let ns = Namespace::new("kdf_mismatch").expect("namespace");
     let err = store
-        .store_serve_token(&ns, &tok)
+        .load_or_create_serve_token(&ns)
         .expect_err("KDF mismatch must reject write");
     let message = err.to_string();
     assert!(
