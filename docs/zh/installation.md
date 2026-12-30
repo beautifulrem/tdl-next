@@ -28,11 +28,11 @@
 curl -fsSL https://raw.githubusercontent.com/beautifulrem/tdl-next/main/scripts/install.sh | sh
 ```
 
-要指定版本或目录，在 `sh -s --` 后面加选项：
+要指定安装目录，在 `sh -s --` 后加 `--dir`。要固定版本，再加 `--version` 和一个[已发布的版本标签](https://github.com/beautifulrem/tdl-next/releases)。
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/beautifulrem/tdl-next/main/scripts/install.sh | sh -s -- \
-  --version v0.2.6 --dir "$HOME/.local/bin"
+  --dir "$HOME/.local/bin"
 ```
 
 | 选项 | 变量 | 说明 |
@@ -51,12 +51,14 @@ curl -fsSL https://raw.githubusercontent.com/beautifulrem/tdl-next/main/scripts/
 irm https://raw.githubusercontent.com/beautifulrem/tdl-next/main/scripts/install.ps1 | iex
 ```
 
-脚本会把 `tdln` 加入 `PATH`，所以之后要打开一个新的终端。传入参数的方法：
+用 `-InstallDir` 指定安装目录。要固定版本，再加 `-Version` 和一个[已发布的版本标签](https://github.com/beautifulrem/tdl-next/releases)。
 
 ```powershell
 $script = irm https://raw.githubusercontent.com/beautifulrem/tdl-next/main/scripts/install.ps1
-& ([scriptblock]::Create($script)) -Version "v0.2.6" -InstallDir "$Env:LOCALAPPDATA\Programs\tdln"
+& ([scriptblock]::Create($script)) -InstallDir "$Env:LOCALAPPDATA\Programs\tdln"
 ```
+
+安装后请打开新的终端，让脚本对 `PATH` 的修改生效。
 
 | 参数 | 说明 |
 |---|---|
