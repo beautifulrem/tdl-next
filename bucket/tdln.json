@@ -1,5 +1,5 @@
 {
-    "version": "0.2.5",
+    "version": "0.2.6",
     "description": "Fast, resumable Telegram downloader, uploader and exporter",
     "homepage": "https://github.com/beautifulrem/tdl-next",
     "license": "AGPL-3.0-only",
@@ -8,8 +8,8 @@
     },
     "architecture": {
         "64bit": {
-            "url": "https://github.com/beautifulrem/tdl-next/releases/download/v0.2.5/tdln_Windows_64bit.zip",
-            "hash": "4ee7ce69647b75f126df040b1865cc80ff0bbc6466e50763f5d4b64fe8e759fc"
+            "url": "https://github.com/beautifulrem/tdl-next/releases/download/v0.2.6/tdln_Windows_64bit.zip",
+            "hash": "52aac411f1d9d5f7bbcb510382007151ecc5b03ba17609434e1beca9a9616599"
         }
     },
     "bin": "tdln.exe",
