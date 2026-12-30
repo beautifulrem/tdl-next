@@ -26,11 +26,11 @@ The script downloads the latest stable release and checks its SHA-256 checksum. 
 curl -fsSL https://raw.githubusercontent.com/beautifulrem/tdl-next/main/scripts/install.sh | sh
 ```
 
-To choose a version or folder, add options after `sh -s --`:
+To choose an installation folder, pass `--dir` after `sh -s --`. To pin a version, add `--version` followed by a [published release tag](https://github.com/beautifulrem/tdl-next/releases).
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/beautifulrem/tdl-next/main/scripts/install.sh | sh -s -- \
-  --version v0.2.5 --dir "$HOME/.local/bin"
+  --dir "$HOME/.local/bin"
 ```
 
 | Option | Variable | Description |
@@ -49,12 +49,14 @@ In PowerShell 5.1 or newer:
 irm https://raw.githubusercontent.com/beautifulrem/tdl-next/main/scripts/install.ps1 | iex
 ```
 
-Then open a new terminal, because the script adds `tdln` to your `PATH`. To pass parameters:
+To choose an installation folder, pass `-InstallDir`. To pin a version, add `-Version` followed by a [published release tag](https://github.com/beautifulrem/tdl-next/releases).
 
 ```powershell
 $script = irm https://raw.githubusercontent.com/beautifulrem/tdl-next/main/scripts/install.ps1
-& ([scriptblock]::Create($script)) -Version "v0.2.5" -InstallDir "$Env:LOCALAPPDATA\Programs\tdln"
+& ([scriptblock]::Create($script)) -InstallDir "$Env:LOCALAPPDATA\Programs\tdln"
 ```
+
+Open a new terminal after installation so it picks up the change to your `PATH`.
 
 | Parameter | Description |
 |---|---|
