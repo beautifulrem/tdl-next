@@ -166,6 +166,113 @@ jobs:
           Copy-Item README.md, README_zh.md, LICENSE, NOTICE -Destination dist_stage
           Compress-Archive -Path dist_stage\* -DestinationPath "dist\${{ matrix.asset }}" -Force
 
+      - name: Smoke-test packaged archive (Unix)
+        if: matrix.archive == 'tar.gz' && (matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'aarch64-apple-darwin')
+        shell: bash
+        env:
+          ASSET: ${{ matrix.asset }}
+          BIN: ${{ matrix.bin }}
+        run: |
+          set -euo pipefail
+          smoke_root="$(mktemp -d "${RUNNER_TEMP:-/tmp}/tdln-archive-smoke.XXXXXXXX")"
+          trap 'rm -rf "$smoke_root"' EXIT
+          mkdir -p "$smoke_root/extract" "$smoke_root/home" "$smoke_root/data"
+          tar -xzf "dist/${ASSET}" -C "$smoke_root/extract"
+          bin_path="$smoke_root/extract/${BIN}"
+          test -x "$bin_path"
+          (
+            cd "$smoke_root"
+            export HOME="$smoke_root/home"
+            export TDLN_DATA_DIR="$smoke_root/data"
+            export TDLN_NO_UPDATE_CHECK=1
+            version_out="$("$bin_path" version --json)"
+            printf '%s\n' "$version_out"
+            jq -e '.name == "tdln" and (.version | type == "string" and length > 0)' <<<"$version_out" >/dev/null
+            skill_out="$("$bin_path" skill)"
+            test -n "$skill_out"
+            acct_out_1="$("$bin_path" account ls --json)"
+            jq -e 'type == "array"' <<<"$acct_out_1" >/dev/null
+            test -f "$TDLN_DATA_DIR/tdln.sqlite"
+            acct_out_2="$("$bin_path" account ls --json)"
+            jq -e 'type == "array"' <<<"$acct_out_2" >/dev/null
+          )
+
+      - name: Smoke-test packaged archive (Windows)
+        if: matrix.archive == 'zip' && matrix.target == 'x86_64-pc-windows-msvc'
+        shell: pwsh
+        env:
+          ASSET: ${{ matrix.asset }}
+          BIN: ${{ matrix.bin }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $baseTemp = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [System.IO.Path]::GetTempPath() }
+          $smokeRoot = Join-Path $baseTemp ("tdln-archive-smoke-" + [Guid]::NewGuid().ToString("N"))
+          $extractDir = Join-Path $smokeRoot 'extract'
+          $homeDir = Join-Path $smokeRoot 'home'
+          $dataDir = Join-Path $smokeRoot 'data'
+          $archivePath = (Resolve-Path (Join-Path 'dist' $env:ASSET)).Path
+          New-Item -ItemType Directory -Path $extractDir, $homeDir, $dataDir -Force | Out-Null
+          try {
+            Expand-Archive -LiteralPath $archivePath -DestinationPath $extractDir -Force
+            $binPath = Join-Path $extractDir $env:BIN
+            if (-not (Test-Path -LiteralPath $binPath -PathType Leaf)) {
+              throw "Expected binary '$binPath' not found after archive extraction"
+            }
+            $prevHome = $env:HOME
+            $prevUserProfile = $env:USERPROFILE
+            $prevDataDir = $env:TDLN_DATA_DIR
+            $prevNoUpdate = $env:TDLN_NO_UPDATE_CHECK
+            $env:HOME = $homeDir
+            $env:USERPROFILE = $homeDir
+            $env:TDLN_DATA_DIR = $dataDir
+            $env:TDLN_NO_UPDATE_CHECK = '1'
+            Push-Location $smokeRoot
+            try {
+              $versionOut = & $binPath version --json | Out-String
+              if ($LASTEXITCODE -ne 0) { throw "version --json failed (exit $LASTEXITCODE)" }
+              Write-Output $versionOut
+              $versionObj = $versionOut | ConvertFrom-Json
+              if ($versionObj.name -ne 'tdln' -or [string]::IsNullOrWhiteSpace($versionObj.version)) {
+                throw "Unexpected version --json payload: $versionOut"
+              }
+
+              $skillOut = & $binPath skill | Out-String
+              if ($LASTEXITCODE -ne 0) { throw "skill failed (exit $LASTEXITCODE)" }
+              if ([string]::IsNullOrWhiteSpace($skillOut)) {
+                throw "skill command produced empty output"
+              }
+
+              $acctOut1 = & $binPath account ls --json | Out-String
+              if ($LASTEXITCODE -ne 0) { throw "first account ls --json failed (exit $LASTEXITCODE)" }
+              $acct1 = ConvertFrom-Json -InputObject $acctOut1 -NoEnumerate
+              if ($acct1 -isnot [System.Array]) {
+                throw "Expected JSON array from first account ls --json: $acctOut1"
+              }
+
+              $dbPath = Join-Path $dataDir 'tdln.sqlite'
+              if (-not (Test-Path -LiteralPath $dbPath -PathType Leaf)) {
+                throw "Expected '$dbPath' to be created by account ls --json"
+              }
+
+              $acctOut2 = & $binPath account ls --json | Out-String
+              if ($LASTEXITCODE -ne 0) { throw "second account ls --json failed (exit $LASTEXITCODE)" }
+              $acct2 = ConvertFrom-Json -InputObject $acctOut2 -NoEnumerate
+              if ($acct2 -isnot [System.Array]) {
+                throw "Expected JSON array from second account ls --json: $acctOut2"
+              }
+            } finally {
+              Pop-Location
+              $env:HOME = $prevHome
+              $env:USERPROFILE = $prevUserProfile
+              $env:TDLN_DATA_DIR = $prevDataDir
+              $env:TDLN_NO_UPDATE_CHECK = $prevNoUpdate
+            }
+          } finally {
+            if (Test-Path -LiteralPath $smokeRoot) {
+              Remove-Item -LiteralPath $smokeRoot -Recurse -Force
+            }
+          }
+
       - name: Upload release artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -304,6 +411,106 @@ jobs:
           cat tdln_checksums.txt
           sha256sum -c tdln_checksums.txt
 
+      - name: Smoke-test scripts/install.sh over local HTTP
+        env:
+          VERSION_TAG: ${{ steps.meta.outputs.version_tag }}
+        run: |
+          set -euo pipefail
+          smoke_root="$(mktemp -d "${RUNNER_TEMP:-/tmp}/tdln-install-smoke.XXXXXXXX")"
+          server_pid=""
+          cleanup() {
+            if [[ -n "$server_pid" ]]; then
+              kill "$server_pid" 2>/dev/null || true
+              wait "$server_pid" 2>/dev/null || true
+            fi
+            rm -rf "$smoke_root"
+          }
+          trap cleanup EXIT
+
+          release_dir="$smoke_root/http/beautifulrem/tdl-next/releases/download/${VERSION_TAG}"
+          mkdir -p "$release_dir" "$smoke_root/install" "$smoke_root/home" "$smoke_root/data"
+          cp dist/tdln_Linux_64bit.tar.gz dist/tdln_checksums.txt "$release_dir/"
+
+          python3 -c '
+          import functools, http.server, os, pathlib, sys
+          directory, port_file = sys.argv[1], sys.argv[2]
+          handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=directory)
+          server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+          tmp = pathlib.Path(port_file + ".tmp")
+          tmp.write_text(str(server.server_address[1]), encoding="utf-8")
+          os.replace(tmp, port_file)
+          server.serve_forever()
+          ' "$smoke_root/http" "$smoke_root/port" &
+          server_pid=$!
+
+          for _ in $(seq 1 50); do
+            if [[ -s "$smoke_root/port" ]]; then
+              break
+            fi
+            sleep 0.1
+          done
+          test -s "$smoke_root/port"
+          port="$(cat "$smoke_root/port")"
+
+          TDLN_DOWNLOAD_BASE_URL="http://127.0.0.1:${port}" \
+            sh scripts/install.sh --version "$VERSION_TAG" --dir "$smoke_root/install"
+
+          bin_path="$smoke_root/install/tdln"
+          test -x "$bin_path"
+          (
+            cd "$smoke_root"
+            export HOME="$smoke_root/home"
+            export TDLN_DATA_DIR="$smoke_root/data"
+            export TDLN_NO_UPDATE_CHECK=1
+            version_out="$("$bin_path" version --json)"
+            printf '%s\n' "$version_out"
+            jq -e '.name == "tdln" and (.version | type == "string" and length > 0)' <<<"$version_out" >/dev/null
+            skill_out="$("$bin_path" skill)"
+            test -n "$skill_out"
+            acct_out_1="$("$bin_path" account ls --json)"
+            jq -e 'type == "array"' <<<"$acct_out_1" >/dev/null
+            test -f "$TDLN_DATA_DIR/tdln.sqlite"
+            acct_out_2="$("$bin_path" account ls --json)"
+            jq -e 'type == "array"' <<<"$acct_out_2" >/dev/null
+          )
+
+      - name: Extract Linux binaries for multi-arch GHCR container
+        run: |
+          set -euo pipefail
+          mkdir -p docker_bins/amd64 docker_bins/arm64
+          tar -xzf dist/tdln_Linux_64bit.tar.gz -C docker_bins/amd64 tdln
+          tar -xzf dist/tdln_Linux_arm64.tar.gz -C docker_bins/arm64 tdln
+          chmod 0755 docker_bins/amd64/tdln docker_bins/arm64/tdln
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      - name: Build linux/amd64 image for smoke test
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          file: scripts/Dockerfile.release
+          platforms: linux/amd64
+          load: true
+          tags: ${{ steps.meta.outputs.image_repo }}:smoke
+
+      - name: Smoke-test GHCR container binary and glibc ABI
+        run: docker run --rm "${{ steps.meta.outputs.image_repo }}:smoke" version
+
+      - name: Check container storage with host-owned bind mounts
+        env:
+          IMAGE: ${{ steps.meta.outputs.image_repo }}:smoke
+        run: |
+          set -euo pipefail
+          root="$(mktemp -d "$RUNNER_TEMP/tdln-mount.XXXXXXXX")"
+          mkdir -p "$root/data" "$root/downloads"
+          docker run --rm --network none --user "$(id -u):$(id -g)" \
+            -e HOME=/data -e TDLN_NO_UPDATE_CHECK=1 \
+            -v "$root/data:/data" -v "$root/downloads:/downloads" \
+            "$IMAGE" account ls --json
+          test -f "$root/data/tdln.sqlite"
+          test "$(stat -c %u "$root/data/tdln.sqlite")" = "$(id -u)"
+
       - name: Attest build provenance
         if: steps.meta.outputs.should_publish == 'true'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
@@ -378,43 +585,6 @@ jobs:
           overwrite_files: true
           fail_on_unmatched_files: true
           files: dist/tdln_*
-
-      - name: Extract Linux binaries for multi-arch GHCR container
-        run: |
-          set -euo pipefail
-          mkdir -p docker_bins/amd64 docker_bins/arm64
-          tar -xzf dist/tdln_Linux_64bit.tar.gz -C docker_bins/amd64 tdln
-          tar -xzf dist/tdln_Linux_arm64.tar.gz -C docker_bins/arm64 tdln
-          chmod 0755 docker_bins/amd64/tdln docker_bins/arm64/tdln
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
-
-      - name: Build linux/amd64 image for smoke test
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
-        with:
-          context: .
-          file: scripts/Dockerfile.release
-          platforms: linux/amd64
-          load: true
-          tags: ${{ steps.meta.outputs.image_repo }}:smoke
-
-      - name: Smoke-test GHCR container binary and glibc ABI
-        run: docker run --rm "${{ steps.meta.outputs.image_repo }}:smoke" version
-
-      - name: Check container storage with host-owned bind mounts
-        env:
-          IMAGE: ${{ steps.meta.outputs.image_repo }}:smoke
-        run: |
-          set -euo pipefail
-          root="$(mktemp -d "$RUNNER_TEMP/tdln-mount.XXXXXXXX")"
-          mkdir -p "$root/data" "$root/downloads"
-          docker run --rm --network none --user "$(id -u):$(id -g)" \
-            -e HOME=/data -e TDLN_NO_UPDATE_CHECK=1 \
-            -v "$root/data:/data" -v "$root/downloads:/downloads" \
-            "$IMAGE" account ls --json
-          test -f "$root/data/tdln.sqlite"
-          test "$(stat -c %u "$root/data/tdln.sqlite")" = "$(id -u)"
 
       - name: Log in to GitHub Container Registry
         if: steps.meta.outputs.should_publish == 'true'
